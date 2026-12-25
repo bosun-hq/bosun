@@ -137,59 +137,9 @@ machine. Signing out takes that machine offline and leaves it enrolled for the n
 sign-in. Use the account's device settings to remove the machine from the account.
 Threads created while signed out stay on this computer under 本机线程.
 
-## iOS simulator
+## iOS and Android
 
-On an Apple Silicon Mac with NSH 0.6.1, Xcode, an installed iOS Simulator
-runtime and the Rust `aarch64-apple-ios-sim` target, run from the repository root.
-Set `SIMULATOR_UDID` to the simulator you want to use.
-
-```sh
-build_dir=$(mktemp -d)
-export CARGO_TARGET_DIR="$build_dir/cargo"
-python3 scripts/package-ios-simulator.py --out "$build_dir/app"
-xcrun simctl install "$SIMULATOR_UDID" "$build_dir/app/Bosun.app"
-xcrun simctl launch "$SIMULATOR_UDID" dev.bosun.client.dev
-```
-
-The wrapper links the simulator Keychain entitlements into the NSH Rust
-runner. The simulator prefix is `BOSUNTEST1`. The app's private group is
-`BOSUNTEST1.dev.bosun.client.dev`, and the notification group shared with the
-extension is `BOSUNTEST1.dev.bosun.notifications`. Physical-device signing
-uses the provisioning profile's App Identifier Prefix. See
-[the secure-store setup](ext/secure-store/README.md#ios-app-and-extension).
-
-For the staging simulator, use the same wrapper and retain the installed
-bundle ID so upgrades can read its existing Keychain. For the beta acceptance
-bundle, run:
-
-```sh
-python3 scripts/package-ios-simulator.py --staging --id dev.bosun.client.betaacceptance --out "$build_dir/app"
-```
-
-The wrapper pins the combined staging relay endpoint and verifies the linked and compiled
-Keychain groups before exposing the package. A direct simulator package built
-without those groups cannot restore an existing sign-in or complete a new one.
-
-The iOS entry uses the shared signed enrollment and live data source. Sign in
-with the same relay account as the Mac, compare the pairing codes on both
-devices, then approve the iPhone candidate on the Mac. The iPhone closes its
-live relay socket and stops reconnecting in the background. It reconnects when
-foregrounded and resumes from its verified local cursors.
-
-```sh
-bun tests/integration/ios-simulator.ts "$SIMULATOR_UDID" "$build_dir/fixture"
-python3 apps/client/ext/secure-store/tests/ios_simulator.py
-```
-
-The first test installs a disposable NSH app on the chosen simulator and runs
-a local relay with a Mac client sponsor. It verifies signed enrollment,
-decrypted timeline projection, identity after process relaunch, and catch-up
-after a UIKit background and foreground transition. The second test checks
-access-group isolation using three signed apps on a temporary simulator.
-
-For the simulator build with the WidgetKit extension, add `--live-activity`.
-The signed app with the embedded extension is in `$build_dir/app/with-activity`.
-See the [iOS packaging guide](../../docs/packaging.md).
+The iOS app is built from [apps/ios](../ios/README.md), and Android uses the [hosted web app](../../docs/packaging.md#android).
 
 ## Layout
 

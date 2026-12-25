@@ -51,20 +51,13 @@ jobs:
       - name: Install the pinned macOS build tools
         run: |
           test "$(uname -m)" = arm64
-          rustup toolchain install 1.97.0 --profile minimal
           rustup toolchain install 1.100.0 --profile minimal
-          tools="$(mktemp -d "$RUNNER_TEMP/bosun-nsh.XXXXXXXX")"
-          curl --fail --silent --show-error --location --output "$tools/nsh.tar.gz" \
-            https://github.com/longbridge/nsh/releases/download/v0.6.1/nsh-macos-arm64.tar.gz
-          printf 'ee1aed2a4d111fe90e6cceca4b9d5f834c9e11cfda525f8be984261a329c06de  %s\n' "$tools/nsh.tar.gz" | shasum -a 256 -c
-          tar -xzf "$tools/nsh.tar.gz" -C "$tools"
-          printf '%s\n' "$tools/nsh/bin" >> "$GITHUB_PATH"
           bash scripts/setup-ios-release-tools.sh --asc-only
       - run: bun install --frozen-lockfile
       - name: Build, sign and notarize the macOS packages
         env:
-          RUSTUP_TOOLCHAIN: 1.97.0
-          BOSUN_PRODUCTION_RELAY_URL: ${{ vars.BOSUN_PRODUCTION_RELAY_URL }}
+          RUSTUP_TOOLCHAIN: 1.100.0
+          BOSUN_PRODUCTION_API_ORIGIN: ${{ vars.BOSUN_PRODUCTION_API_ORIGIN }}
           BOSUN_MACOS_SIGNING_IDENTITY: ${{ vars.BOSUN_MACOS_SIGNING_IDENTITY }}
           BOSUN_MACOS_SIGNING_P12_B64: ${{ secrets.BOSUN_MACOS_SIGNING_P12_B64 }}
           BOSUN_MACOS_SIGNING_P12_PASSWORD: ${{ secrets.BOSUN_MACOS_SIGNING_P12_PASSWORD }}
@@ -73,7 +66,7 @@ jobs:
           BOSUN_MACOS_NOTARY_KEY_B64: ${{ secrets.BOSUN_MACOS_NOTARY_KEY_B64 }}
         run: |
           set -euo pipefail
-          for variable in BOSUN_PRODUCTION_RELAY_URL BOSUN_MACOS_SIGNING_IDENTITY \
+          for variable in BOSUN_PRODUCTION_API_ORIGIN BOSUN_MACOS_SIGNING_IDENTITY \
             BOSUN_MACOS_SIGNING_P12_B64 BOSUN_MACOS_SIGNING_P12_PASSWORD BOSUN_MACOS_NOTARY_KEY_ID \
             BOSUN_MACOS_NOTARY_ISSUER_ID BOSUN_MACOS_NOTARY_KEY_B64; do
             [[ -n "${!variable:-}" ]] || { echo "::error::Set $variable in bosun-release-signing"; exit 1; }
@@ -104,14 +97,16 @@ jobs:
           umask 022
           export CARGO_TARGET_DIR="$signing/cargo"
           mkdir -p dist/release/daemons
-          bun scripts/package-macos-release.ts dist/release/macos
-          RUSTUP_TOOLCHAIN=1.100.0 CARGO_TARGET_DIR="$signing/cargo-bosund" RUSTFLAGS="-D warnings" \
+          CARGO_TARGET_DIR="$signing/cargo-bosund" RUSTFLAGS="-D warnings" \
             cargo test --locked --manifest-path crates/bosund/Cargo.toml
-          RUSTUP_TOOLCHAIN=1.100.0 CARGO_TARGET_DIR="$signing/cargo-bosund" \
+          CARGO_TARGET_DIR="$signing/cargo-bosund" \
             bun scripts/build-bosund.ts darwin-arm64 dist/release/daemons/bosun-darwin-arm64
           test "$(/usr/bin/lipo -archs dist/release/daemons/bosun-darwin-arm64)" = arm64
           dist/release/daemons/bosun-darwin-arm64 version
           dist/release/daemons/bosun-darwin-arm64 __check-event-loop-watchdog
+          # The app ships the same daemon build, signed again inside the bundle.
+          BOSUN_CLI_BIN="$PWD/dist/release/daemons/bosun-darwin-arm64" \
+            bun scripts/package-macos-release.ts dist/release/macos
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         id: packages
         with:

@@ -232,19 +232,31 @@ The client's `apps/client/nsh.json` grants what the platform lets the app do; tw
   need either a grant per host (each one widens what a press can reach) or a machine-side fetch through the daemon (a protocol change); neither
   is in place, and `network.hosts` was deliberately not widened for this.
 
+## Build a macOS test candidate
+
+Push a tag named `rc/MAJOR.MINOR.PATCH-rc.N`, with the version from `apps/bosund/package.json`, to build the new desktop app on GitHub:
+
+```sh
+git tag -a rc/0.1.4-rc.9 -m 'Bosun 0.1.4-rc.9'
+git push origin rc/0.1.4-rc.9
+```
+
+The **macOS release candidate** run uploads the app for Apple Silicon with the Rust daemon inside, the daemon as a separate archive, and `SHA256SUMS`. It needs no secrets. The files are ad hoc signed and not notarized, so macOS blocks a copy downloaded with a browser until you allow it. Do not replace an installed Bosun with this app: it has the same bundle ID, but its signature does not match the one that the Keychain items trust. The run does not create a GitHub release.
+
 ## Tag release candidates
 
-Use a protected, immutable release tag `vMAJOR.MINOR.PATCH` on the first-parent history of `main`. Before tagging, set the same version in `apps/client/nsh.json` and `apps/bosund/package.json`, increment the client's build number, and refresh and commit the Bun lockfile if it changes.
+Use a protected, immutable release tag `vMAJOR.MINOR.PATCH` on the first-parent history of `main`. Before tagging, set the same version in `apps/client/nsh.json`, `apps/bosund/package.json` and `apps/desktop/Cargo.toml`, increment the client's build number, and refresh and commit the Bun lockfile if it changes.
 
 - Require reviewed pull requests for updates to `main`, including the release workflows, live-tag action and packaging scripts. Block force pushes and branch deletion.
 - Restrict creation of matching release tags to designated release maintainers. Block tag updates and deletion in a separate ruleset that also applies to creators.
-- Set the repository Actions variable `BOSUN_RELEASE_DISTRIBUTION_BASE_URL` to the parent HTTPS directory, for example `https://downloads.example.com/bosun/`. Assembly appends the verified tag, such as `v0.1.0/`, and requires that directory to return 2xx directly to an unauthenticated HEAD request. The endpoint can return an empty response. Use a host reachable by Homebrew users, with no login, signed URL, query or fragment.
+- Set the repository Actions variable `BOSUN_RELEASE_DISTRIBUTION_BASE_URL` to `https://github.com/bosun-hq/bosun/releases/download/` for GitHub Releases. Assembly checks the current repository's public tag page at `/releases/tag/<tag>` and generates Homebrew links under `/releases/download/<tag>/`. GitHub serves individual files there without a directory listing. Upload the approved assets to the same tag with the generated filenames before publishing the tap.
+- For a separate download host, use the parent HTTPS directory, for example `https://downloads.example.com/bosun/`. Assembly appends the verified tag, such as `v0.1.0/`, and checks that directory. Both checks require a direct 2xx response to an unauthenticated HTTPS HEAD request. Use a public address without credentials, a query or a fragment.
 
-Set the Actions environment variable `BOSUN_PRODUCTION_RELAY_URL` to the complete secure WebSocket endpoint, such as `wss://relay.example.test/ws`. Configure it in `bosun-release` for Linux, `bosun-release-signing` for macOS, `bosun-ios-release` for TestFlight, and `bosun-android-release` for Play. These jobs pass the URL to the packager, which uses it for the client default and the NSH network capability. A production build requires this value. Restrict all four release environments to version tags.
+Set the Actions environment variable `BOSUN_PRODUCTION_RELAY_URL` to the complete secure WebSocket endpoint, such as `wss://relay.example.test/ws`. Configure it in `bosun-release` for Linux. The job passes the URL to the packager, which uses it for the client default and the NSH network capability. The macOS release (`apps/desktop`) and the iOS release (`apps/ios`) use `BOSUN_PRODUCTION_API_ORIGIN` instead: the HTTPS origin of the production account service (`bosun-api`), such as `https://api.example.test`, with no path. Configure it in both `bosun-release-signing` and `bosun-ios-release`. A production build requires its value. Restrict all three release environments to version tags.
 
-A push of a valid release tag starts **stage release**. It checks the live tag, versions and main history, confirms that the signing settings below are set, runs native enrollment tests, and builds the Linux, macOS, iOS and Android bundles on GitHub-hosted runners. The desktop assembly job downloads both desktop clients and both daemons by their producing jobs' artifact IDs and rechecks the live tag. It uploads the desktop candidate as `bosun-release-vMAJOR.MINOR.PATCH`. The signed IPA and AAB are separate artifacts in the same run. The workflow's built-in token has read-only repository access.
+A push of a valid release tag starts **stage release**. It checks the live tag, versions and main history, confirms that the signing settings below are set, and builds the Linux, macOS and iOS bundles on GitHub-hosted runners. The desktop assembly job downloads both desktop clients and both daemons by their producing jobs' artifact IDs and rechecks the live tag. It uploads the desktop candidate as `bosun-release-vMAJOR.MINOR.PATCH`. The signed IPA is a separate artifact in the same run. Android has no release bundle: it uses the [hosted web app](#android). The workflow's built-in token has read-only repository access.
 
-The settings check lists every missing name for each platform and stops the run before the enrollment and build jobs. Add the missing settings and re-run the failed jobs on the same tag. It checks only that each setting has a value. The build jobs validate the certificates and keys, and assembly checks that the distribution directory answers. If an environment requires approval, expect a request for this check and another for each later stage that uses it: one for the Linux, macOS and Android builds, and two for iOS (the preflight jobs, then TestFlight). `release.yml` passes environment secrets to the workflows it calls with `secrets: inherit`. Without it, GitHub gives those workflows empty values even when the secrets are set.
+The settings check lists every missing name for each platform and stops the run before the build jobs. Add the missing settings and re-run the failed jobs on the same tag. It checks only that each setting has a value. The build jobs validate the certificates and keys, and assembly checks the tag page or download directory. If an environment requires approval, expect a request for this check and another for each later stage that uses it: one for each of the Linux and macOS builds, and two for iOS (the preflight jobs, then TestFlight). `release.yml` passes environment secrets to the workflows it calls with `secrets: inherit`. Without it, GitHub gives those workflows empty values even when the secrets are set.
 
 Download the completed candidate and run `shasum -a 256 -c SHA256SUMS`. After distribution is approved, host both daemon archives and the macOS ZIP at the exact URLs in the formula and cask. Verify that each download is accessible without credentials and matches its checksum before publishing the tap. Place `bosun.rb` in `Formula/` and `bosun-desktop.rb` in `Casks/`. Install the desktop app with `brew install --cask <tap>/bosun-desktop` on Apple Silicon and verify Gatekeeper accepts the installed app. An operator with release permission can use the generated notes and attach the approved files to the existing tag's GitHub release.
 
@@ -312,12 +324,13 @@ The paused machine's records can reach the relay after the parent has shown the 
 
 A public candidate requires a **Developer ID Application** identity for `dev.bosun.client`, Hardened Runtime, Apple's timestamp, notarization and a stapled ticket. Verify Keychain continuity with two builds signed by the same certificate in a disposable macOS account before upgrading a tester's install. Moving from a different certificate requires its own continuity check.
 
-Provision an Apple Silicon signing Mac with Xcode command-line tools, Git, Bun 1.4.3, NSH 0.6.1 (2f51d86), and a Rust toolchain of at least 1.97. Import the approved certificate and private key interactively into the signing account's Keychain. Keep the private key there. In the signing account, use `xcrun notarytool store-credentials` to save scoped credentials under a named profile. Supply the password via its interactive prompt or a protected App Store Connect API key file via the `--key` file argument. Keep credential material out of shell arguments, environment variables and logs. [Apple's Keychain profile setup](https://developer.apple.com/documentation/technotes/tn3147-migrating-to-the-latest-notarization-tool)
+Provision an Apple Silicon signing Mac with Xcode command-line tools, Git, Bun 1.4.3, and Rust 1.100.0. The staging client also needs NSH 0.6.1 (2f51d86). Import the approved certificate and private key interactively into the signing account's Keychain. Keep the private key there. In the signing account, use `xcrun notarytool store-credentials` to save scoped credentials under a named profile. Supply the password via its interactive prompt or a protected App Store Connect API key file via the `--key` file argument. Keep credential material out of shell arguments, environment variables and logs. [Apple's Keychain profile setup](https://developer.apple.com/documentation/technotes/tn3147-migrating-to-the-latest-notarization-tool)
 
 The tag workflow builds on a GitHub-hosted Apple Silicon runner. After a read-only job verifies the live tag and main history, the signing job checks the tag again and imports its signing certificate and notarization credentials in a temporary Keychain. Configure `bosun-release-signing` to require release approval and allow deployments from version tags.
 
 Set these variables in `bosun-release-signing`:
 
+- `BOSUN_PRODUCTION_API_ORIGIN` is the HTTPS origin of the production account service.
 - `BOSUN_MACOS_SIGNING_IDENTITY` is the Developer ID Application certificate's SHA-1 fingerprint from `security find-identity -v -p codesigning`.
 - `BOSUN_MACOS_NOTARY_KEY_ID` and `BOSUN_MACOS_NOTARY_ISSUER_ID` identify the App Store Connect team API key used by `notarytool`.
 
@@ -325,14 +338,14 @@ Set the environment secrets `BOSUN_MACOS_SIGNING_P12_B64`, `BOSUN_MACOS_SIGNING_
 
 #### Run the desktop release locally
 
-Use a clean checkout of the reviewed release tag on an Apple Silicon Mac. Confirm the pinned Developer ID is present in the login Keychain and check authentication with `xcrun notarytool history --keychain-profile bosun-release`. Set `BOSUN_PRODUCTION_RELAY_URL` and `BOSUN_MACOS_SIGNING_IDENTITY` for the build, then run the following from the repository root.
+Use a clean checkout of the reviewed release tag on an Apple Silicon Mac. Confirm the pinned Developer ID is present in the login Keychain and check authentication with `xcrun notarytool history --keychain-profile bosun-release`. Set `BOSUN_PRODUCTION_API_ORIGIN` and `BOSUN_MACOS_SIGNING_IDENTITY` for the build, then run the following from the repository root.
 
 ```sh
 bun install --frozen-lockfile
 mkdir -p dist/release
 (
   set -eu
-  export BOSUN_PRODUCTION_RELAY_URL BOSUN_MACOS_SIGNING_IDENTITY
+  export BOSUN_PRODUCTION_API_ORIGIN BOSUN_MACOS_SIGNING_IDENTITY
   export BOSUN_MACOS_NOTARY_PROFILE=bosun-release
   df -k .
   CARGO_TARGET_DIR="$(mktemp -d "$PWD/.bosun-release-cargo.XXXXXXXX")"
@@ -343,9 +356,11 @@ mkdir -p dist/release
 )
 ```
 
+**Data from the old client.** The new app uses the bundle ID, data directory and Keychain items of a production build of the old `apps/client`, but it cannot read the account data that client saved. When it finds a signed-in old store, it moves `client.sqlite` into `old-client-backup` inside `~/Library/Application Support/dev.bosun.client` and asks the user to sign in again. Nothing is deleted: the backup keeps its Keychain database key, and the device keys carry over so that sign-in can reuse the approved device. Anything that was never synced, such as an unsent draft, stays only in the backup. This has been tested with synthetic data, not with a real old installation on a Mac.
+
 The output directory must be new. Keep the ZIP in `dist/release/macos`. Extract a fresh copy and verify it with the commands below before making the ZIP available at the approved distribution URL.
 
-The wrapper checks the app's bundle ID, version, arm64 runner and native modules, submits the signed app ZIP with `notarytool`, and requires an Accepted response. It staples and validates the ticket on the app, checks Gatekeeper, then creates the final downloadable ZIP. On timeout, check the submission state in the signing account before retrying. On a clean macOS profile, download and extract the final ZIP, run `codesign --verify --deep --strict Bosun.app`, `xcrun stapler validate Bosun.app` and `spctl --assess --type execute Bosun.app`, then open the app and verify onboarding. [Apple's notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow).
+The wrapper builds the desktop app with the Rust daemon in `Contents/Helpers/bosun`, checks the bundle ID, version and arm64 binaries, submits the signed app ZIP with `notarytool`, and requires an Accepted response. It staples and validates the ticket on the app, checks Gatekeeper, then creates the final downloadable ZIP. On timeout, check the submission state in the signing account before retrying. On a clean macOS profile, download and extract the final ZIP, run `codesign --verify --deep --strict Bosun.app`, `xcrun stapler validate Bosun.app` and `spctl --assess --type execute Bosun.app`, then open the app and verify onboarding. [Apple's notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow).
 
 ### Linux client
 
@@ -370,53 +385,47 @@ The tarball extracts to `Bosun/`. Run `./Bosun/Bosun` with its adjacent `nsh/` d
 - **macOS** needs a Developer ID and a provisioned signing account, two-build Keychain continuity, and fresh Gatekeeper and onboarding checks on the downloaded release.
 - **Ubuntu 24.04 x86-64** needs native package installation, desktop launch and relay checks in a disposable graphical session. Verify a fresh daemon installation, the service lifecycle, and Homebrew installation against the hosted artifacts.
 - **AppImage and Flatpak** need their own packaging tools. NSH 0.6.1 emits a GTK directory and tarball. Before offering an AppImage, pin the bundling tool and verify both launch and the Secret Service path on the target desktop, including FUSE availability or extract-and-run. For Flatpak, pin a runtime that provides the linked GTK and WebKit versions, specify portal and Secret Service permissions, and test installation, upgrade and relay access in the sandbox before Flathub submission.
-- **iOS TestFlight** needs Apple Developer and App Store Connect access, distribution profiles for the app and its Live Activity extension, and a fresh build number. Install from TestFlight on an iPhone to verify onboarding, push and Live Activity. [NSH publishing](https://nsh.dev/docs/publish/).
+- **iOS TestFlight** needs Apple Developer and App Store Connect access, a distribution profile for the app, and a fresh build number. Install from TestFlight on an iPhone to verify sign-in through GitHub and Google, push, and attachments.
+- **Android** needs the web app served over HTTPS. Install it from Chrome on a phone to verify sign-in, notifications, and file upload.
 
 ### iOS TestFlight
 
-The iOS release jobs build and sign on a GitHub-hosted
-Apple Silicon `macos-26` runner with Xcode and the iOS SDK
-version 26 or later. Both jobs use the same tool setup. It installs Rust
-1.100.0 with the iPhoneOS target and selects it for NSH. It verifies Bun 1.4.3,
-NSH 0.6.1 (2f51d86), ASC CLI 6.6.1 and Python 3.9 or later, and records the
-installed XcodeGen version. The credential-free preflight builds the unsigned
-arm64 app and widget from the tagged production source before signing starts.
-The signed IPA is retained as a workflow artifact and uploaded to TestFlight
-through ASC CLI 6.6.1.
+The iOS app is the shared web UI (`apps/web`) inside a small native shell. See
+[apps/ios](../apps/ios/README.md) for how it works and for simulator builds.
 
-**Bosun Staging** uses `bosun-relay.douni.one` for the relay and
-permits that host in the packaged NSH network capability. The app and extension retain the production bundle
-IDs, so installing one channel replaces the other. Staging uses the existing
-iOS development SQLCipher directory `dev.bosun.client.dev` and the
-`dev.bosun.dev.*` Keychain services, including the Live Activity credential and
-snapshot. Production uses `dev.bosun.client` and the existing release services.
-Each build opens only its own namespace. The iOS packager checks the compiled
-host and extension for the corresponding storage services.
+The iOS release jobs build and sign on a GitHub-hosted Apple Silicon `macos-26`
+runner with Xcode and the iOS SDK version 26 or later. Both jobs use the same
+tool setup: Bun 1.4.3, ASC CLI 6.6.1, Python 3.9 or later, and XcodeGen, whose
+installed version is recorded. The preflight builds the unsigned arm64 app from
+the tagged production source before signing starts, without signing credentials.
+The signed IPA is kept as a workflow artifact and uploaded to TestFlight
+through the ASC CLI.
 
-Use the **Bosun Codes** App Store Connect record with the registered app IDs
-`dev.bosun.client` and `dev.bosun.client.activity`. The host App Store profile
-needs production Push Notifications. The host uses its private Keychain group
-plus `$(AppIdentifierPrefix)dev.bosun.notifications`. The extension uses the
-shared group only. The extension provides the Lock Screen and Dynamic Island Live Activity.
-ActivityKit support is declared in the host Info.plist.
+**Bosun Staging** connects to the test service given with `--api-origin`. It keeps
+the production bundle ID, so installing one channel replaces the other, and it uses
+the `dev.bosun.dev.*` Keychain services. Production uses `dev.bosun.*`. Each
+build opens only its own entries. The packager checks the compiled app for the
+service address and the Keychain services of its channel.
 
-Restrict the `bosun-ios-release` GitHub Actions environment to version tags.
-The workflow accepts the iOS app’s numeric Apple ID as the environment
-secret `ASC_APP_ID` or the existing environment variable of that name. The
-signing and publishing steps use these environment secrets:
+Use the **Bosun Codes** App Store Connect record with the registered app ID
+`dev.bosun.client`. The App Store profile needs production Push Notifications.
+
+In the `bosun-ios-release` GitHub Actions environment, restricted to version
+tags, set the variable `BOSUN_PRODUCTION_API_ORIGIN` and these secrets:
 
 - `ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_PRIVATE_KEY_B64` for the publishing API key.
 - `IOS_DIST_P12_B64` and `IOS_DIST_P12_PASSWORD` for Apple Distribution signing.
-- `IOS_HOST_PROFILE_B64` and `IOS_WIDGET_PROFILE_B64` for the two App Store provisioning profiles.
+- `IOS_HOST_PROFILE_B64` for the App Store provisioning profile.
+- `ASC_APP_ID` for the app's numeric Apple ID. An environment variable of that name also works.
 
-When the distribution certificate expires, replace the identity and both
-profiles together. The protected signing preflight runs alongside the unsigned
-build. Its one-minute check verifies the profile type, expiry, certificate,
-bundle IDs, and UUID-named copies in both Xcode profile caches. The exporter
-uses the same macOS account home and cleans up the files it installs. The
-packager verifies both signatures and the exported Keychain groups. GitHub retains the
-signed IPA for 14 days. Check the build's processing status and internal-only
-mark in TestFlight. Production APNs credentials belong on the push gateway.
+When the distribution certificate expires, replace the identity and the profile
+together. The protected signing preflight runs alongside the unsigned build. Its
+one-minute check verifies the profile's type, expiry, certificate and bundle ID,
+and its UUID-named copies in both Xcode profile caches. The exporter uses the
+same macOS account home and cleans up the files it installs. The packager
+verifies the signature and the exported entitlements. GitHub keeps the signed
+IPA for 14 days. Check the build's processing status and internal-only mark in
+TestFlight. Production APNs credentials belong on `bosun-api`.
 
 Bosun implements application-level end-to-end encryption, including cryptography
 outside Apple's system-only APIs. Staging leaves `ITSAppUsesNonExemptEncryption`
@@ -425,22 +434,26 @@ An account owner must determine the applicable classification and answer the
 export questions under TestFlight → build → **Manage**, or attach previously
 approved documentation if Apple requests it. [Apple's TestFlight instructions](https://developer.apple.com/help/app-store-connect/test-a-beta-version/provide-export-compliance-information-for-beta-builds).
 
+### Android
 
-### Android internal testing
+Android is delivered as the hosted web app. There is no APK, AAB or Google Play
+release, and a release tag builds nothing for Android. Build the site and serve
+`apps/web/dist` over HTTPS at the root of its own origin:
 
-Before tagging, set `build` in `apps/client/nsh.json` to an integer higher than
-every previous Google Play upload. The tag build uses it as the AAB's version code
-and reads the production relay from `bosun-android-release`. Set the
-`BOSUN_ANDROID_FIREBASE_CONFIG` environment variable for the app's Firebase
-configuration and the following environment secrets:
+```sh
+VITE_BOSUN_API_ORIGIN=https://api.example.test bun run --cwd apps/web build
+```
 
-- `BOSUN_ANDROID_UPLOAD_KEYSTORE_BASE64`, `BOSUN_ANDROID_KEYSTORE_PASSWORD`,
-  `BOSUN_ANDROID_KEY_ALIAS`, and `BOSUN_ANDROID_KEY_PASSWORD` for the upload key.
-- `BOSUN_PLAY_SERVICE_ACCOUNT` for publishing to Google Play internal testing.
+- `VITE_BOSUN_API_ORIGIN` is the HTTPS origin of `bosun-api`, without a path. A test
+  site uses the origin of its own service.
+- Add the site's origin to `BOSUN_WEB_ORIGINS` of `bosun-api`, which otherwise
+  refuses its requests.
+- Answer unknown paths with `index.html`, and serve `index.html`, `sw.js` and
+  `manifest.webmanifest` with `Cache-Control: no-cache` so that an update reaches
+  installed apps. Files under `assets/` have a hash in their name and can be cached
+  for good.
+- Set the VAPID key of `bosun-api` for notifications.
 
-To upload, dispatch **publish Android internal test** on that protected version
-tag and enter the completed **stage release** workflow run ID. The publisher
-downloads the matching `bosun-android-vMAJOR.MINOR.PATCH` artifact and verifies
-the AAB signature. The dispatch leaves the release in draft by default. For
-staging tests, build a local debug APK with
-`bash scripts/package-android.sh debug <output.apk>`.
+In Chrome on Android, open the site and choose **Install app**. Chrome builds
+the installed app from the manifest and its icons. Users of the earlier native
+Android app sign in again in the web app and approve it as a new device.

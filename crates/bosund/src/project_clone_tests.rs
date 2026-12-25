@@ -1,6 +1,5 @@
 use super::*;
 use chrono::Utc;
-use std::os::unix::fs::PermissionsExt;
 use tempfile::tempdir;
 
 struct World {
@@ -59,12 +58,13 @@ impl World {
         parse_clone(body, &self.home, &self.state, &self.browser)
     }
 
-    /// A program that stands in for `ssh`.
-    fn ssh(&self, script: &str) -> PathBuf {
+    /// A command that stands in for `ssh`. The shell reads the script instead of the kernel running
+    /// it: a process that another test starts meanwhile can hold the new file open for writing, and
+    /// the kernel then refuses to run it.
+    fn ssh(&self, script: &str) -> OsString {
         let path = self.home.join("fake-ssh");
-        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        path
+        fs::write(&path, format!("{script}\n")).unwrap();
+        format!("sh '{}'", path.display()).into()
     }
 
     async fn clone(&self, script: &str, timeout: Duration) -> Result<String, Reason> {
@@ -77,7 +77,7 @@ impl World {
             &self.home,
             &self.state,
             &self.projects,
-            &SshCommand { command: ssh.into(), variant: None },
+            &SshCommand { command: ssh, variant: None },
             timeout,
         )
         .await

@@ -68,6 +68,10 @@ describe("package-desktop-gpui.ts", () => {
     const production = buildStepEnv(defaultEndpoint, { BOSUN_RELEASE_STORAGE: "0" });
     expect(production.cargoEnv.BOSUN_RELEASE_STORAGE).toBe("1");
     expect(production.cargoEnv.BOSUN_DEFAULT_API_ORIGIN).toBeUndefined();
+    // The stable release names its production service and still uses production storage.
+    const stable = buildStepEnv({ ...opts, releaseStorage: true }, {});
+    expect(stable.cargoEnv.BOSUN_RELEASE_STORAGE).toBe("1");
+    expect(stable.cargoEnv.BOSUN_DEFAULT_API_ORIGIN).toBe("https://beta.example.test");
 
     const plist = buildInfoPlist(opts, true);
     expect(plist).toContain("<key>BosunDefaultApiOrigin</key>");

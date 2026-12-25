@@ -22,18 +22,5 @@ test "$(bun --version)" = 1.4.3
 python3 -c 'import sys; print(sys.version); sys.exit(sys.version_info < (3, 9))'
 jq --version
 
-export RUSTUP_TOOLCHAIN=1.100.0
-printf 'RUSTUP_TOOLCHAIN=%s\n' "$RUSTUP_TOOLCHAIN" >> "$GITHUB_ENV"
-rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-apple-ios
-rustc --version | grep -E '^rustc 1\.100\.0 '
-rustup target list --installed --toolchain "$RUSTUP_TOOLCHAIN" | grep -Fx aarch64-apple-ios
-
 if ! command -v xcodegen >/dev/null; then brew install xcodegen; fi
 xcodegen --version
-curl --fail --silent --show-error --location --output "$tools/nsh.tar.gz" \
-  https://github.com/longbridge/nsh/releases/download/v0.6.1/nsh-macos-arm64.tar.gz
-printf 'ee1aed2a4d111fe90e6cceca4b9d5f834c9e11cfda525f8be984261a329c06de  %s\n' "$tools/nsh.tar.gz" | shasum -a 256 -c
-tar -xzf "$tools/nsh.tar.gz" -C "$tools"
-"$tools/nsh/bin/nsh" --version | grep -Fx 'nsh 0.6.1 (2f51d86)'
-
-printf '%s\n' "$tools/nsh/bin" >> "$GITHUB_PATH"

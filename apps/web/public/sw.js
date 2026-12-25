@@ -1,10 +1,11 @@
 /* Bosun PWA Service Worker: Strict allowlisted app shell cache + zero-plaintext VAPID Web Push */
-const CACHE_NAME = "bosun-pwa-shell-v2";
+const CACHE_NAME = "bosun-pwa-shell-v3";
 const SHELL_ASSETS = [
   "/",
   "/manifest.webmanifest",
   "/icons/bosun-mark.svg",
-  "/icons/app-icon-ios.svg",
+  "/icons/icon-192.png",
+  "/icons/badge-96.png",
 ];
 
 const EXACT_STATIC_PATHS = new Set([
@@ -157,7 +158,9 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(
       fetch(req)
         .then((res) => {
-          if (isCacheableResponse(req, res)) {
+          // Opening an image or the manifest by itself is a navigation too, and is not the app.
+          const isPage = /^text\/html\b/i.test(res.headers.get("content-type") || "");
+          if (isPage && isCacheableResponse(req, res)) {
             const clone = res.clone();
             caches.open(CACHE_NAME).then((c) => c.put("/", clone)).catch(() => undefined);
           }
@@ -220,8 +223,9 @@ self.addEventListener("push", (event) => {
       body: payload.body,
       tag,
       renotify: urgent,
-      icon: "/icons/app-icon-ios.svg",
-      badge: "/icons/bosun-mark.svg",
+      icon: "/icons/icon-192.png",
+      // Android draws only the shape of the badge.
+      badge: "/icons/badge-96.png",
       data: { url: payload.url, kind: payload.kind, v: payload.v },
     }),
   );

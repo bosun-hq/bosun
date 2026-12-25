@@ -17,7 +17,7 @@ pub use model::{
 };
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, ffi, params};
@@ -27,6 +27,9 @@ use zeroize::Zeroizing;
 use crate::credentials::{CredentialKey, CredentialStore};
 
 const PROJECTION_ACCOUNT_KEY: &str = "projection-account-v0";
+const ACCOUNT_PROFILE_KEY: &str = "account-profile-v0";
+/// Only the old desktop client (`apps/client`) writes this setting.
+const OLD_CLIENT_IDENTITY_KEY: &str = "device-identity-v0";
 
 /// Encrypted local projection, search index, settings, and durable command outbox.
 pub struct LocalStore {
@@ -73,6 +76,68 @@ impl LocalStore {
             db,
             _lock: Some(lock),
         })
+    }
+
+    /// Opens the store in `directory`. A signed-in store that the old desktop client left there is
+    /// first moved, not deleted, into a new `old-client-backup` folder beside it, whose path is
+    /// returned. The database key stays the same, so the backup can still be decrypted.
+    pub fn open_replacing_old_client(
+        directory: &Path,
+        creds: &dyn CredentialStore,
+    ) -> Result<(Self, Option<PathBuf>), LocalStoreError> {
+        let store = Self::open(directory, creds)?;
+        if !store.is_signed_in_old_client()? {
+            return Ok((store, None));
+        }
+        let key = creds
+            .get_bytes(&CredentialKey::sqlcipher_key())?
+            .ok_or(LocalStoreError::CredentialMissing)?;
+        let key: &[u8; 32] = key
+            .as_slice()
+            .try_into()
+            .map_err(|_| LocalStoreError::Unreadable)?;
+
+        // Hold the store lock throughout, so no other instance opens a half-moved database.
+        let Self { db, _lock: lock } = store;
+        let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        if busy != 0 {
+            return Err(LocalStoreError::Busy);
+        }
+        db.close().map_err(|(_, error)| error)?;
+        let backup = create_backup_directory(directory)?;
+        // The database goes last: if a move is interrupted, the next launch still finds it.
+        for name in [
+            "client.sqlite-journal",
+            "client.sqlite-wal",
+            "client.sqlite-shm",
+            "client.sqlite",
+        ] {
+            match fs::rename(directory.join(name), backup.join(name)) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.into());
+                }
+                _ => {}
+            }
+        }
+        let db = open_encrypted_connection(&directory.join("client.sqlite"), key)?;
+        Ok((Self { db, _lock: lock }, Some(backup)))
+    }
+
+    /// The old client saved its account profile and device identity as JSON text inside a JSON
+    /// string. This app saves the profile as an object and never writes the identity setting.
+    fn is_signed_in_old_client(&self) -> Result<bool, LocalStoreError> {
+        let names_account = |value: Value| {
+            value
+                .as_str()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .is_some_and(|saved| saved["account"].is_string())
+        };
+        match self.get_setting(None, ACCOUNT_PROFILE_KEY)? {
+            None | Some(Value::Null) => Ok(self
+                .get_setting(None, OLD_CLIENT_IDENTITY_KEY)?
+                .is_some_and(names_account)),
+            Some(profile) => Ok(names_account(profile)),
+        }
     }
 
     /// Opens an encrypted SQLCipher database at `path` directly using a 32-byte key.
@@ -661,6 +726,28 @@ fn projection_account(db: &Connection) -> rusqlite::Result<Option<String>> {
         .optional()?;
     raw.map(|value| serde_json::from_str(&value).map_err(|_| rusqlite::Error::InvalidQuery))
         .transpose()
+}
+
+fn create_backup_directory(directory: &Path) -> Result<PathBuf, LocalStoreError> {
+    let mut attempt = 1;
+    loop {
+        let path = directory.join(match attempt {
+            1 => "old-client-backup".to_owned(),
+            n => format!("old-client-backup-{n}"),
+        });
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 fn lock_store(directory: &Path) -> Result<fs::File, LocalStoreError> {

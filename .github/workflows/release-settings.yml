@@ -52,7 +52,7 @@ jobs:
           persist-credentials: false
       - name: Require the macOS signing and notarization settings
         env:
-          BOSUN_PRODUCTION_RELAY_URL: ${{ vars.BOSUN_PRODUCTION_RELAY_URL }}
+          BOSUN_PRODUCTION_API_ORIGIN: ${{ vars.BOSUN_PRODUCTION_API_ORIGIN }}
           BOSUN_MACOS_SIGNING_IDENTITY: ${{ vars.BOSUN_MACOS_SIGNING_IDENTITY }}
           BOSUN_MACOS_NOTARY_KEY_ID: ${{ vars.BOSUN_MACOS_NOTARY_KEY_ID }}
           BOSUN_MACOS_NOTARY_ISSUER_ID: ${{ vars.BOSUN_MACOS_NOTARY_ISSUER_ID }}
@@ -61,7 +61,7 @@ jobs:
           BOSUN_MACOS_NOTARY_KEY_B64: ${{ secrets.BOSUN_MACOS_NOTARY_KEY_B64 && 'set' }}
         run: |
           bash .github/scripts/require-settings.sh bosun-release-signing \
-            variable:BOSUN_PRODUCTION_RELAY_URL variable:BOSUN_MACOS_SIGNING_IDENTITY \
+            variable:BOSUN_PRODUCTION_API_ORIGIN variable:BOSUN_MACOS_SIGNING_IDENTITY \
             variable:BOSUN_MACOS_NOTARY_KEY_ID variable:BOSUN_MACOS_NOTARY_ISSUER_ID \
             secret:BOSUN_MACOS_SIGNING_P12_B64 secret:BOSUN_MACOS_SIGNING_P12_PASSWORD \
             secret:BOSUN_MACOS_NOTARY_KEY_B64
@@ -78,11 +78,10 @@ jobs:
           persist-credentials: false
       - name: Require the iOS signing and TestFlight settings
         env:
-          BOSUN_PRODUCTION_RELAY_URL: ${{ vars.BOSUN_PRODUCTION_RELAY_URL }}
+          BOSUN_PRODUCTION_API_ORIGIN: ${{ vars.BOSUN_PRODUCTION_API_ORIGIN }}
           IOS_DIST_P12_B64: ${{ secrets.IOS_DIST_P12_B64 && 'set' }}
           IOS_DIST_P12_PASSWORD: ${{ secrets.IOS_DIST_P12_PASSWORD && 'set' }}
           IOS_HOST_PROFILE_B64: ${{ secrets.IOS_HOST_PROFILE_B64 && 'set' }}
-          IOS_WIDGET_PROFILE_B64: ${{ secrets.IOS_WIDGET_PROFILE_B64 && 'set' }}
           # The workflow also accepts ASC_APP_ID as an environment variable.
           ASC_APP_ID: ${{ (secrets.ASC_APP_ID || vars.ASC_APP_ID) && 'set' }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID && 'set' }}
@@ -90,33 +89,7 @@ jobs:
           ASC_PRIVATE_KEY_B64: ${{ secrets.ASC_PRIVATE_KEY_B64 && 'set' }}
         run: |
           bash .github/scripts/require-settings.sh bosun-ios-release \
-            variable:BOSUN_PRODUCTION_RELAY_URL \
+            variable:BOSUN_PRODUCTION_API_ORIGIN \
             secret:IOS_DIST_P12_B64 secret:IOS_DIST_P12_PASSWORD \
-            secret:IOS_HOST_PROFILE_B64 secret:IOS_WIDGET_PROFILE_B64 \
+            secret:IOS_HOST_PROFILE_B64 \
             secret:ASC_APP_ID secret:ASC_KEY_ID secret:ASC_ISSUER_ID secret:ASC_PRIVATE_KEY_B64
-
-  android:
-    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.deleted == false
-    runs-on: ubuntu-latest
-    environment: bosun-android-release
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Require the Android upload key settings
-        env:
-          BOSUN_PRODUCTION_RELAY_URL: ${{ vars.BOSUN_PRODUCTION_RELAY_URL }}
-          BOSUN_ANDROID_UPLOAD_KEYSTORE_BASE64: ${{ secrets.BOSUN_ANDROID_UPLOAD_KEYSTORE_BASE64 && 'set' }}
-          BOSUN_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.BOSUN_ANDROID_KEYSTORE_PASSWORD && 'set' }}
-          BOSUN_ANDROID_KEY_ALIAS: ${{ secrets.BOSUN_ANDROID_KEY_ALIAS && 'set' }}
-          BOSUN_ANDROID_KEY_PASSWORD: ${{ secrets.BOSUN_ANDROID_KEY_PASSWORD && 'set' }}
-          BOSUN_ANDROID_FIREBASE_CONFIG: ${{ vars.BOSUN_ANDROID_FIREBASE_CONFIG }}
-        run: |
-          [[ -n "$BOSUN_ANDROID_FIREBASE_CONFIG" ]] ||
-            echo "::warning::BOSUN_ANDROID_FIREBASE_CONFIG is not set in bosun-android-release, so this Android build will not receive push notifications"
-          bash .github/scripts/require-settings.sh bosun-android-release \
-            variable:BOSUN_PRODUCTION_RELAY_URL \
-            secret:BOSUN_ANDROID_UPLOAD_KEYSTORE_BASE64 secret:BOSUN_ANDROID_KEYSTORE_PASSWORD \
-            secret:BOSUN_ANDROID_KEY_ALIAS secret:BOSUN_ANDROID_KEY_PASSWORD

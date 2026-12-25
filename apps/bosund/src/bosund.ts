@@ -4399,7 +4399,8 @@ export class Bosund {
     } catch (error) {
       this.log(`task launch attempt=${start.id.attempt} error=${errorName(error)}`);
       // A stale launch, whose attempt was claimed again, records nothing and delays nothing.
-      const row = tasks.launchRow(start);
+      // After a stop the store may be closed. The next start takes the claim again.
+      const row = this.stopping ? null : tasks.launchRow(start);
       if (row?.startHandoff === false && (error instanceof CommandError || error instanceof ProtocolError) &&
           (error.code === "not_readable" || error.code === "busy")) {
         deferred = true;
@@ -4410,16 +4411,18 @@ export class Bosund {
         reason: error instanceof ProtocolError || error instanceof CommandError ? resultReason(error.code) : "runtime_unavailable",
       });
     } finally {
-      if (!deferred) this.workspaces.observe(start.childThread);
-      if (runtime && (runtime !== this.threads.get(start.childThread) || !this.opts.identity.canWriteThread(start.childThread))) {
-        tasks.releaseUnstarted(token, start);
-      }
-      // A claim this launch still owns, neither handed off nor settled, is released and taken again. The journal row
-      // decides: `beginStart` may have consumed the ticket without settling.
-      const owned = this.stopping ? null : tasks.launchRow(start);
-      if (owned?.state === "accepted" && owned.startHandoff === false) {
-        this.childFolderRetry.set(start.childThread, this.now() + 2_000);
-        tasks.releaseUnstarted(token, start);
+      if (!this.stopping) {
+        if (!deferred) this.workspaces.observe(start.childThread);
+        if (runtime && (runtime !== this.threads.get(start.childThread) || !this.opts.identity.canWriteThread(start.childThread))) {
+          tasks.releaseUnstarted(token, start);
+        }
+        // A claim this launch still owns, neither handed off nor settled, is released and taken again. The journal row
+        // decides: `beginStart` may have consumed the ticket without settling.
+        const owned = tasks.launchRow(start);
+        if (owned?.state === "accepted" && owned.startHandoff === false) {
+          this.childFolderRetry.set(start.childThread, this.now() + 2_000);
+          tasks.releaseUnstarted(token, start);
+        }
       }
     }
   }
