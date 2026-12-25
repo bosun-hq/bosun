@@ -104,6 +104,7 @@ import {
 } from "./models/diff-parser.ts";
 import { formatRelativeTime } from "./models/format.ts";
 import { quotaFailures } from "./models/quota-error.ts";
+import { approvalDetails } from "./models/approval-details.ts";
 import { isRuntimeSignedIn, RUNTIME_REGISTRY, runtimeMeta } from "./models/runtime-visibility.ts";
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { isUsageAllowed, usageHistory } from "./models/usage-history.ts";
@@ -675,6 +676,7 @@ function recordBodyToTimelineItem(
         ...(diffs.length > 0 ? { diffs } : {}),
         ...(hosts.length > 0 ? { hosts } : {}),
         ...(grants.length > 0 ? { grants } : {}),
+        ...approvalDetails(data, nameOf),
         ...(receipt ? { receipt } : {}),
         ts,
       };
@@ -2595,6 +2597,7 @@ export class WebLiveSession implements BosunDataSource {
         ...(inv.projectClone ? { supportsProjectClone: true } : {}),
         ...(inv.threadMove === true && this.list.get(opened.envelope.author)?.role === "machine" ? { supportsThreadMove: true } : {}),
         ...(taskPolicy ? { taskPolicy } : {}),
+        ...(inv.ownTaskDecision ? { ownTaskDecision: inv.ownTaskDecision } : {}),
         ...(inv.taskPolicyPeerReset ? { supportsTaskPolicyReset: true } : {}),
         ...(inv.developmentPorts ? { developmentPorts: inv.developmentPorts } : {}),
         ...(discovered.length > 0 ? { discovered } : {}),

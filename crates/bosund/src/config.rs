@@ -338,6 +338,12 @@ impl BosunConfig {
         }
     }
 
+    /// What happens to a task that a thread of this machine starts in its own project: it runs, unless a
+    /// rule was chosen. A machine without a rule still asks about other machines' tasks.
+    pub fn own_task_decision(&self) -> &str {
+        self.task_policy_default_decision.as_deref().unwrap_or("accept")
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.version != 1 {
             return Err(ConfigError::Invalid(format!(

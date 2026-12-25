@@ -38,6 +38,17 @@ describe("what a machine allows other machines", () => {
     ]));
   });
 
+  it("says what happens to the machine's own tasks, when it is known", () => {
+    const { source, machine } = setup({ ownTaskDecision: "accept" });
+    const page = render(<MachinePermissions source={source} machine={machine} />);
+    expect(screen.getByTestId("task-policy-default")).toHaveTextContent("先问我");
+    expect(screen.getByTestId("task-policy-own")).toHaveTextContent("直接运行");
+    page.rerender(<MachinePermissions source={source} machine={{ ...machine, ownTaskDecision: "ask" }} />);
+    expect(screen.getByTestId("task-policy-own")).toHaveTextContent("先问我");
+    page.rerender(<MachinePermissions source={source} machine={setup().machine} />);
+    expect(screen.queryByTestId("task-policy-own")).not.toBeInTheDocument();
+  });
+
   it("limits the projects one by one", async () => {
     const { source, machine } = setup();
     machine.taskPolicy = { ...machine.taskPolicy!, default: { ...machine.taskPolicy!.default, projects: ["prj_inference"] } };
