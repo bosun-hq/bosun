@@ -2,7 +2,7 @@
 //! `Textarea` (full CJK IME + multiline), `> 400 KB` paste-to-attachment rule via `classify_paste`,
 //! queued message tray, Model & Effort picker strictly filtered by `visible_runtimes`, and Permission picker.
 
-use bosun_client_core::bosun_protocol::PermissionMode;
+use bosun_client_core::bosun_protocol::{PermissionMode, RuntimeId};
 use bosun_client_core::{ClientAction, NoticeTone, format_percent, visible_runtimes};
 use gpui::{
     Context, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
@@ -708,7 +708,7 @@ impl BosunApp {
             Some(self.draft_runtime)
         };
         let modes = MODES.into_iter().filter(move |(mode, _)| {
-            runtime != Some(bosun_client_core::RuntimeId::Agy) || *mode != PermissionMode::ReadOnly
+            runtime != Some(RuntimeId::Agy) || *mode != PermissionMode::ReadOnly
         });
         let hover_weak = theme.fill_weak;
         let current_mode = if in_thread {
