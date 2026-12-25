@@ -65,3 +65,6 @@ export * from "./models/workspace-sharing.ts";
 export * from "./models/attach-workspace.ts";
 export * from "./models/workspace-chip.ts";
 export * from "./desktop-bridge.ts";
+export * from "./s3-storage.ts";
+export * from "./native-history-consent.ts";
+export * from "./models/native-import.ts";

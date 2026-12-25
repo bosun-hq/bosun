@@ -647,6 +647,42 @@ pub fn start_bundled_bosun_daemon(
     Ok(Some(child))
 }
 
+/// Asks the daemon on this computer whether it imports the Claude Code and Codex sessions found there.
+/// With `change` (account, device, choice) it applies the choice first. The daemon refuses one that was
+/// made for another account.
+#[cfg(unix)]
+pub fn native_history(change: Option<(&str, &str, bool)>) -> Result<Value, EditorError> {
+    let dir = resolve_local_socket_dir(None).ok_or(EditorError::LocalPairUnavailable)?;
+    native_history_at(&dir, change)
+}
+
+#[cfg(not(unix))]
+pub fn native_history(_change: Option<(&str, &str, bool)>) -> Result<Value, EditorError> {
+    Err(EditorError::LocalPairUnavailable)
+}
+
+#[cfg(unix)]
+fn native_history_at(dir: &Path, change: Option<(&str, &str, bool)>) -> Result<Value, EditorError> {
+    let request = match change {
+        None => json!({ "v": 0, "t": "native_history_get" }),
+        Some((account, device, enabled)) => {
+            json!({ "v": 0, "t": "native_history_set", "account": account, "device": device, "enabled": enabled })
+        }
+    };
+    let mut client = LocalPairClient::connect_path(&dir.join("native-history.sock"), LOCAL_PAIR_MAX_BYTES)?;
+    client.send_line(&request.to_string())?;
+    let line = client.recv_line(Duration::from_secs(5))?.ok_or(EditorError::LocalPairUnavailable)?;
+    let reply: Value = serde_json::from_str(&line).map_err(|err| EditorError::Io(err.to_string()))?;
+    match (&reply["t"], &reply["account"], &reply["device"], &reply["enabled"]) {
+        (Value::String(kind), Value::String(account), Value::String(device), Value::Bool(enabled))
+            if kind == "native_history_status" =>
+        {
+            Ok(json!({ "account": account, "device": device, "enabled": enabled }))
+        }
+        _ => Err(EditorError::LocalPairUnavailable),
+    }
+}
+
 /// Inspects the local Bosun daemon both via its verified same-UID `local-relay.sock` (`local_status`)
 /// and read-only owner-checked `$BOSUN_HOME` state (`state.db` + `machine-key.json`), never mutating
 /// daemon files and never matching by display name.
@@ -1295,4 +1331,47 @@ pub fn inspect_project_directory(path: &Path) -> Result<PickedProjectDirectory, 
         inode: metadata.ino().to_string(),
         birthtime_ns: birthtime.to_string(),
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn the_daemon_is_asked_about_importing_earlier_sessions() {
+        let dir = env::temp_dir().join(format!("bosun_history_{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(native_history_at(&dir, None).is_err());
+
+        let path = dir.join("native-history.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let daemon = std::thread::spawn(move || {
+            [
+                json!({ "v": 0, "t": "native_history_status", "account": "acc", "device": "dev", "enabled": true }),
+                json!({ "v": 0, "t": "native_history_error", "reason": "invalid" }),
+            ]
+            .map(|reply| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                stream.write_all(format!("{reply}\n").as_bytes()).unwrap();
+                serde_json::from_str::<Value>(&line).unwrap()
+            })
+        });
+        let status = native_history_at(&dir, Some(("acc", "dev", true))).unwrap();
+        assert_eq!(status, json!({ "account": "acc", "device": "dev", "enabled": true }));
+        assert!(native_history_at(&dir, None).is_err());
+        assert_eq!(
+            daemon.join().unwrap(),
+            [
+                json!({ "v": 0, "t": "native_history_set", "account": "acc", "device": "dev", "enabled": true }),
+                json!({ "v": 0, "t": "native_history_get" }),
+            ]
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

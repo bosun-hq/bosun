@@ -11,7 +11,11 @@ import { DEFAULT_CHAT, usePreferences } from "../state/preferences.tsx";
 import { isShortcut, shortcutHint } from "../state/shortcuts.ts";
 import { isMacDesktopBridge, handleWindowDragDoubleClick, handleWindowDragMouseDown } from "./DesktopChrome.tsx";
 import { ChoiceSelect, SearchInput } from "./FormControls.tsx";
+import { AboutPage } from "../settings/AboutPage.tsx";
 import { AccountPage } from "../settings/AccountPage.tsx";
+import { ImportPage } from "../settings/ImportPage.tsx";
+import { PrivacyPage } from "../settings/PrivacyPage.tsx";
+import { StoragePage } from "../settings/StoragePage.tsx";
 import { StateDot } from "../settings/parts.tsx";
 import { MachinePage } from "../settings/MachinePage.tsx";
 import { ChatPage } from "../settings/ChatPage.tsx";
@@ -26,7 +30,6 @@ import { localMachinePending, ThisComputer } from "../settings/ThisComputer.tsx"
 import { LoginMethodsPage } from "../settings/LoginMethodsPage.tsx";
 import { isLoopbackBrowserOrigin } from "../screens/SignInScreen.tsx";
 import { Icon } from "./Icon.tsx";
-import { StatusDot } from "./Primitives.tsx";
 
 export type DesktopSettingsPageId =
   | "account"
@@ -44,6 +47,8 @@ export type DesktopSettingsSection =
   | "appearance"
   | "mcp"
   | "notifications"
+  | "storage"
+  | "import"
   | "about";
 
 const NAV_GROUPS = ["账号", "Agent 与环境", "应用", "数据与工具"] as const;
@@ -64,13 +69,15 @@ const NAVIGATION: readonly NavItem[] = [
   { id: "general", label: "通用与外观", group: 2, keywords: "主题 配色 深色 浅色 跟随系统 发送快捷键 快捷键" },
   { id: "chat", label: "对话与通知", group: 2, keywords: "聊天 排队 插话 通知 Web Push 推送 锁屏" },
   { id: "usage-sources", label: "用量与来源", group: 3, keywords: "用量 图表样式 泳道 堆叠 累计 矩阵 来源" },
-  { id: "privacy", label: "隐私、存储与导入", group: 3, keywords: "隐私与加密 端到端加密 中继 关于 版本" },
+  { id: "privacy", label: "隐私、存储与导入", group: 3, keywords: "隐私与加密 端到端加密 中继 存储 S3 附件 导入 历史会话 关于 版本" },
 ];
 
 const PARENT_OF: Partial<Record<DesktopSettingsSection, DesktopSettingsPageId>> = {
   appearance: "general",
   mcp: "permissions",
   notifications: "chat",
+  storage: "privacy",
+  import: "privacy",
   about: "privacy",
 };
 
@@ -85,16 +92,10 @@ const SUB_TABS: Partial<Record<DesktopSettingsPageId, readonly { id: DesktopSett
   ],
   privacy: [
     { id: "privacy", label: "隐私与加密" },
+    { id: "storage", label: "存储" },
+    { id: "import", label: "导入" },
     { id: "about", label: "关于" },
   ],
-};
-
-const CONNECTION_LABELS: Record<string, string> = {
-  connected: "在线",
-  connecting: "正在连接",
-  reconnecting: "重新连接中",
-  offline: "离线",
-  needs_recovery: "需要恢复同步",
 };
 
 const NAV_ICONS: Record<DesktopSettingsPageId, string> = {
@@ -648,69 +649,10 @@ export function DesktopSettingsPage({
             )}
 
             {/* ---- 9. 隐私、存储与导入 (`PrivacyPage.tsx` + `AboutPage.tsx`) ---- */}
-            {section === "privacy" && (
-              <div data-testid="settings-privacy-page" className="bosun-settings-body">
-                <SettingSection title="传输与加密">
-                  <SettingRow label="当前会话传输">
-                    <span data-testid="settings-privacy-transport" style={{ fontSize: 13.5, color: "var(--subtitle)" }}>
-                      {isDemo
-                        ? "演示模式（未连接外部中继）"
-                        : isDesktopBridge
-                          ? "本机桌面宿主桥接（127.0.0.1 令牌鉴权）"
-                          : connectionState === "connected"
-                            ? "已连接中继（端到端加密）"
-                            : CONNECTION_LABELS[connectionState] ?? connectionState}
-                    </span>
-                  </SettingRow>
-                  <SettingRow label="中继">
-                    <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                      <StatusDot tone={!isDemo && connectionState === "connected" ? "success" : "neutral"} />
-                      <span data-testid="settings-privacy-connection" style={{ fontSize: 12, color: "var(--description)" }}>
-                        {isDemo ? "未连接（演示数据）" : CONNECTION_LABELS[connectionState] ?? connectionState}
-                      </span>
-                      <span className="mono" style={{ fontSize: 13, color: "var(--subtitle)" }}>
-                        {isDemo ? "—" : source.relayUrl ?? relayUrl}
-                      </span>
-                    </div>
-                  </SettingRow>
-                  <SettingRow label="设备密钥存储" last>
-                    <span style={{ fontSize: 13.5, color: "var(--subtitle)" }}>
-                      {isDemo ? "演示模式无持久密钥" : isDesktopBridge ? "系统钥匙串，或你指定的密钥文件" : "浏览器受保护本地存储"}
-                    </span>
-                  </SettingRow>
-                </SettingSection>
-
-                <SettingSection title="数据">
-                  <SettingRow label="使用数据和崩溃报告">
-                    <span style={{ fontSize: 13.5, color: "var(--subtitle)" }}>不发送</span>
-                  </SettingRow>
-                  <SettingRow
-                    label="端到端加密"
-                    detail="对话内容与操作审批仅在已授权设备间加密传输，中继服务器无法读取明文。浏览器访问受当前站点安全边界保护。"
-                    last
-                  >
-                    <span style={{ fontSize: 13, color: "var(--subtitle)" }}>已启用</span>
-                  </SettingRow>
-                </SettingSection>
-              </div>
-            )}
-
-            {section === "about" && (
-              <div data-testid="settings-about-page" className="bosun-settings-body">
-                <SettingSection title="Bosun">
-                  <SettingRow label="客户端模式">
-                    <span className="mono" style={{ fontSize: 13, color: "var(--subtitle)" }}>
-                      {isDesktopBridge ? "Bosun Desktop (WKWebView)" : "Bosun Web"}
-                    </span>
-                  </SettingRow>
-                  <SettingRow label="数据源" last>
-                    <span className="mono" style={{ fontSize: 13, color: "var(--subtitle)" }}>
-                      {source.mode}
-                    </span>
-                  </SettingRow>
-                </SettingSection>
-              </div>
-            )}
+            {section === "privacy" && <PrivacyPage source={source} relayUrl={relayUrl} />}
+            {section === "storage" && <StoragePage port={source.storage} desktopApp={isDesktopBridge} />}
+            {section === "import" && <ImportPage source={source} />}
+            {section === "about" && <AboutPage source={source} />}
           </div>
         </div>
       </div>

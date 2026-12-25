@@ -362,8 +362,9 @@ describe("notes on this device", () => {
       window.sessionStorage.clear();
       window.__BOSUN_DESKTOP_BRIDGE__ = { baseUrl: `http://127.0.0.1:${port}`, token: "t", client: "bosun-desktop", accountSettings };
       const { unmount } = render(<App authServices={{ fetchImpl }} />);
+      const signedOut = { look: 1, full: true, ...stateOf({ kind: "signed_out" }), stateGone: [], threadsGone: [], artifactPreviews: {} };
       const signOutElsewhere = () =>
-        events.enqueue(new TextEncoder().encode(`event: state\ndata: ${JSON.stringify(stateOf({ kind: "signed_out" }))}\n\n`));
+        events.enqueue(new TextEncoder().encode(`event: state\ndata: ${JSON.stringify(signedOut)}\n\n`));
       return { quit: unmount, signOutElsewhere };
     };
     try {
