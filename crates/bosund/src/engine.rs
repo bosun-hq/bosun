@@ -136,7 +136,7 @@ use crate::usage_history::{
     claude_metadata_path, compute_ledger_source_key, is_local_account_id, probe_local_claude_usage,
     project_usage_summary_for_secret, read_local_active_accounts_from_disk_filtered,
     scan_v1_local_usage_cached, BoundLiveLimits, CachedLocalUsageScan, DayZone, RecordedTurnUsage,
-    RuntimeTurnUsageEntry, TurnUsageLedger, UsageImportStatus, UsageScanRoots, UsageSourceStore,
+    RuntimeTurnUsageEntry, TurnUsageLedger, UsageHistoryError, UsageImportStatus, UsageScanRoots, UsageSourceStore,
     UsageSummary, CLAUDE_USAGE_PROBE_TIMEOUT_SECS,
 };
 
@@ -663,6 +663,7 @@ pub async fn start_daemon(
         agy_probe_gate: Arc::new(tokio::sync::Mutex::new(())),
         agy_probe_state: Mutex::new(AgyProbeState::default()),
         runtime_sign_in: Default::default(),
+        runtime_watch: Default::default(),
         scratch_streams: Default::default(),
         live_frames: Default::default(),
         meta_reads: Default::default(),
@@ -1578,6 +1579,7 @@ pub(crate) struct EngineShared {
     pub(crate) live_frames: Arc<live_frames::LiveFrames>,
     pub(crate) meta_reads: crate::thread_meta::MetaReads,
     pub(crate) runtime_sign_in: Mutex<crate::runtimes::sign_in::SignIn>,
+    pub(crate) runtime_watch: Mutex<crate::runtimes::watch::Watch>,
     pub(crate) usage_last_scanned_at: Mutex<Option<i64>>,
     /// Secret-independent local usage scan (canonical `acct_*` IDs + physical log source keys).
     /// Projected per discovery session using that session's active account key secret.
@@ -6804,23 +6806,24 @@ impl EngineTurnDispatcher {
                             native_session_id: usage_native_sid,
                             input_includes_cached,
                         } => {
+                            let entry = RecordedTurnUsage {
+                                runtime,
+                                thread_id: stream_tid.clone(),
+                                native_session_id: usage_native_sid,
+                                model: usage_model.or_else(|| stream_model.clone()),
+                                // Its steps in Antigravity's own log are never earlier.
+                                ts_ms: run_started_at,
+                                input_tokens,
+                                output_tokens,
+                                cached_tokens,
+                                cache_write_tokens,
+                                input_includes_cached,
+                            };
+                            crate::context_usage::spent(&stream_shared, &entry);
                             // Claude & Codex have canonical local JSONL session logs scanned by
                             // `usage_history`; only record & persist ACP (`agy`) turns here so
                             // Claude/Codex turns are never double-counted.
                             if runtime == RuntimeId::Agy {
-                                let entry = RecordedTurnUsage {
-                                    runtime,
-                                    thread_id: stream_tid.clone(),
-                                    native_session_id: usage_native_sid,
-                                    model: usage_model.or_else(|| stream_model.clone()),
-                                    // Its steps in Antigravity's own log are never earlier.
-                                    ts_ms: run_started_at,
-                                    input_tokens,
-                                    output_tokens,
-                                    cached_tokens,
-                                    cache_write_tokens,
-                                    input_includes_cached,
-                                };
                                 let _ = stream_shared
                                     .usage_store
                                     .append_recorded_turn_usage(&entry.to_persisted());
@@ -8622,6 +8625,10 @@ async fn run_in_process_engine(
                 crate::thread_move::mailbox_tick(&shared, Utc::now().timestamp_millis());
                 if !disable_background_probes {
                     ask_for_due_quotas(&shared);
+                    if shared.runtime_watch.lock().unwrap().changed(Utc::now().timestamp_millis()) {
+                        info!("an agent's CLI or sign-in changed");
+                        refresh_interval.reset_immediately();
+                    }
                 }
                 let _ = shared.tick_automation(Utc::now().timestamp_millis());
             }
@@ -10176,6 +10183,9 @@ fn cached_runtime_version(shared: &EngineShared, runtime: RuntimeId) -> Option<S
 /// Asks one agent for its models and, if allowed, its quota.
 pub(crate) async fn ask_agent(shared: Arc<EngineShared>, runtime: RuntimeId, manual: bool) -> Answer {
     shared.quota_clock.lock().unwrap().asked(runtime, Utc::now().timestamp_millis());
+    if manual {
+        shared.runtime_watch.lock().unwrap().person_asked(Utc::now().timestamp_millis());
+    }
     let answered = match runtime {
         RuntimeId::Agy => ask_agy(Arc::clone(&shared), manual).await,
         RuntimeId::Codex => ask_codex(Arc::clone(&shared), manual).await,
@@ -10193,7 +10203,17 @@ pub(crate) async fn ask_agent(shared: Arc<EngineShared>, runtime: RuntimeId, man
         .chain(groups.iter().flat_map(|group| &group.windows).filter_map(|window| window.reset_at))
         .collect();
     let now = Utc::now().timestamp_millis();
-    shared.quota_clock.lock().unwrap().answered(runtime, matches!(answered, Answer::Told | Answer::NoQuota), &resets, now);
+    let sign_in_at = (runtime == RuntimeId::Agy && shared.runtime_sign_in.lock().unwrap().agy_signed_out())
+        .then(|| now + shared.runtime_watch.lock().unwrap().agy_sign_in_interval(now));
+    let mut clock = shared.quota_clock.lock().unwrap();
+    clock.answered(runtime, matches!(answered, Answer::Told | Answer::NoQuota | Answer::NoPlan), &resets, now);
+    if answered == Answer::RateLimited {
+        clock.rate_limited(runtime, now);
+    }
+    if let Some(at) = sign_in_at {
+        clock.ask_by(runtime, at);
+    }
+    drop(clock);
     answered
 }
 
@@ -10239,8 +10259,9 @@ async fn ask_agy(shared: Arc<EngineShared>, manual: bool) -> Answer {
     };
     let Some(ver) = version else {
         warn!(runtime = "agy", "agy --version probe returned no version");
-        shared.discovery_notify.notify_one();
-        return Answer::NoQuota;
+        let answer = Answer::Failed(QuotaErrorReason::Failed);
+        crate::quota::asked(&shared, RuntimeId::Agy, answer);
+        return answer;
     };
 
     let signed_out = shared.runtime_sign_in.lock().unwrap().agy_signed_out();
@@ -10256,7 +10277,7 @@ async fn ask_agy(shared: Arc<EngineShared>, manual: bool) -> Answer {
         return Answer::NoQuota;
     }
     if signed_in == Some(false) {
-        return Answer::Failed;
+        return Answer::Failed(QuotaErrorReason::Failed);
     }
     // The last manual refresh was with the earlier sign-in, so it holds nothing up.
     let outcome = fetch_agy_quota(&bin, &ver, &shared.usage_store, manual && !signed_out, None).await;
@@ -10280,7 +10301,7 @@ async fn ask_agy(shared: Arc<EngineShared>, manual: bool) -> Answer {
             }
         }
         AgyQuotaOutcome::ErrorRetainedCache { reason, .. } => {
-            answer = Answer::Failed;
+            answer = Answer::Failed(reason);
             // The CLI's own words can name the account, so only the kind of failure is logged.
             warn!(runtime = "agy", version = %ver, reason = reason.as_str(), "agy quota probe failed");
             // `agy usage` has no code for a missing sign-in. `agy acp` does.
@@ -10338,7 +10359,7 @@ async fn ask_codex(shared: Arc<EngineShared>, manual: bool) -> Answer {
         None => probe_cli_version(RuntimeId::Codex, &bin).await,
     }) else {
         unreachable();
-        return Answer::NoQuota;
+        return Answer::Failed(QuotaErrorReason::Failed);
     };
     let codex_usage_allowed = shared
         .config
@@ -10383,12 +10404,16 @@ async fn ask_codex(shared: Arc<EngineShared>, manual: bool) -> Answer {
     if changed {
         shared.discovery_notify.notify_one();
     }
-    if !codex_usage_allowed || (live.login.is_some() && !live.quota_asked) {
+    if !codex_usage_allowed || live.login == Some(LoginState::LoggedOut) {
         Answer::NoQuota
-    } else if live.limits.is_empty() {
-        Answer::Failed
-    } else {
+    } else if !live.limits.is_empty() {
         Answer::Told
+    } else if let Some(reason) = live.failure {
+        Answer::Failed(reason)
+    } else if live.login.is_some() && !live.quota_asked {
+        Answer::NoPlan
+    } else {
+        Answer::Failed(QuotaErrorReason::Failed)
     }
 }
 
@@ -10403,7 +10428,7 @@ async fn ask_claude(shared: Arc<EngineShared>, manual: bool) -> Answer {
         Some(v) => Some(v),
         None => probe_cli_version(RuntimeId::Claude, &bin).await,
     }) else {
-        return Answer::NoQuota;
+        return Answer::Failed(QuotaErrorReason::Failed);
     };
     let claude_usage_allowed = shared
         .config
@@ -10416,19 +10441,18 @@ async fn ask_claude(shared: Arc<EngineShared>, manual: bool) -> Answer {
     // When usage is allowed, `probe_claude_usage` already sends `initialize` and receives
     // `models` in the same Claude CLI process, saving a full redundant CLI startup!
     if claude_usage_allowed {
-        answer = Answer::Failed;
-        if let Ok((usage_probe, disk_backed)) = probe_local_claude_usage(
-            &bin,
-            &claude_metadata_path(&home),
-            CLAUDE_USAGE_PROBE_TIMEOUT_SECS,
-        ).await
-        {
+        let probed = probe_local_claude_usage(&bin, &claude_metadata_path(&home), CLAUDE_USAGE_PROBE_TIMEOUT_SECS).await;
+        answer = Answer::Failed(match &probed {
+            Err(UsageHistoryError::Timeout) => QuotaErrorReason::Timeout,
+            _ => QuotaErrorReason::Failed,
+        });
+        if let Ok((usage_probe, disk_backed)) = probed {
             answer = match &usage_probe {
                 probe if probe.rate_limited => Answer::RateLimited,
                 // Without a plan, there is no quota to tell.
-                probe if probe.plan.is_none() => Answer::NoQuota,
+                probe if probe.plan.is_none() => Answer::NoPlan,
                 probe if probe.rate_limits_available => Answer::Told,
-                _ => Answer::Failed,
+                probe => Answer::Failed(probe.failure.unwrap_or(QuotaErrorReason::Failed)),
             };
             if let Some(ref models) = usage_probe.models {
                 if !models.is_empty()
@@ -10886,7 +10910,7 @@ fn build_discovery_inventory_with_extras(
         "disabled": cfg.disabled_runtimes,
     });
 
-    let usage_consent = cfg.usage_consent_state();
+    let usage_allowed: Vec<&str> = cfg.usage_not_refused().into_iter().map(RuntimeId::as_str).collect();
 
     // Strict closed `machineSettings` matching `readMachineSettings` in `@bosun/protocol`.
     let mut machine_settings_map = Map::new();
@@ -10897,10 +10921,11 @@ fn build_discovery_inventory_with_extras(
     machine_settings_map.insert("usageSourceActions".into(), json!(true));
     machine_settings_map.insert(
         "usageConsent".into(),
+        // Clients read "undecided" as "not read", which is only true of earlier daemons.
         json!({
-            "decided": usage_consent.decided,
-            "allowedRuntimes": usage_consent.allowed_runtimes,
-            "revision": usage_consent.revision,
+            "decided": true,
+            "allowedRuntimes": usage_allowed,
+            "revision": cfg.usage_consent_state().revision,
         }),
     );
     if !extras.usage_sources.is_empty() {
@@ -11854,18 +11879,18 @@ pub(crate) mod tests {
         assert!(runtimes[0].get("profiles").is_none());
         assert!(runtimes[1].get("profiles").is_none());
         assert_eq!(runtimes[2]["profiles"], json!(["agy_native_default"]));
-        // Before usage consent, runtime quotaGroups must NOT be exposed in discovery.
+        // Nobody decided about usage here, so every agent's is read and shown.
         assert_eq!(
             ms["usageConsent"],
-            json!({ "decided": false, "allowedRuntimes": [], "revision": 0 })
+            json!({ "decided": true, "allowedRuntimes": ["claude", "codex", "agy"], "revision": 0 })
         );
-        assert!(runtimes[2].get("quotaGroups").is_none());
+        assert_eq!(runtimes[2]["quotaGroups"][0]["key"], "gemini");
         for rt in runtimes {
             assert!(rt["limits"].is_array());
             assert_eq!(rt["healthy"], true);
         }
 
-        // Grant usage consent for Antigravity and verify its quotaGroups appear in discovery.
+        // Only Antigravity's usage is left allowed.
         let consent_cmd = build_command(
             &bundle.client,
             &daemon.identity.device,
@@ -18583,13 +18608,13 @@ done
     }
 
     #[tokio::test]
-    async fn usage_consent_gates_reads_allows_subset_remembers_deny_and_survives_restart() {
+    async fn usage_is_read_until_the_person_refuses_it_and_the_refusal_survives_a_restart() {
         let tmp = tempdir().unwrap();
         let daemon = start_test_daemon(tmp.path()).await;
         let now_ms = Utc::now().timestamp_millis();
 
         // Pre-seed cached limits and recorded turns for BOTH Claude and Codex to prove neither
-        // leaks before consent, only approved agents appear after partial allow, and deny clears both.
+        // leaks after a refusal: only the allowed agents appear, and a refusal of all clears both.
         let claude_limit = crate::protocol::RuntimeLimitSummary {
             window: crate::protocol::LimitWindowKind::FiveHour,
             remaining: Some(0.81),
@@ -18707,7 +18732,7 @@ done
             (res_body.unwrap(), disc_out)
         }
 
-        // 1. Fresh undecided daemon: usageConsent.decided == false, zero usage, zero limits.
+        // 1. Nobody decided on a fresh daemon: the usage of every agent is there.
         client
             .send_json(&json!({ "v": 0, "t": "discs", "account": bundle.account, "after": "" }))
             .unwrap();
@@ -18725,33 +18750,10 @@ done
         .unwrap();
         assert_eq!(
             inv0["machineSettings"]["usageConsent"],
-            json!({ "decided": false, "allowedRuntimes": [], "revision": 0 })
+            json!({ "decided": true, "allowedRuntimes": ["claude", "codex", "agy"], "revision": 0 })
         );
-        assert!(inv0.get("usage").is_none());
-        for rt in inv0["runtimes"].as_array().unwrap() {
-            assert_eq!(rt["limits"].as_array().unwrap().len(), 0);
-        }
-
-        // Direct scan and import command must both refuse while undecided.
-        assert!(
-            !ensure_usage_history_scanned(
-                Arc::clone(&daemon.shared),
-                0
-            )
-            .await
-        );
-        assert!(daemon.shared.cached_local_usage.lock().unwrap().is_none());
-
+        assert!(ensure_usage_history_scanned(Arc::clone(&daemon.shared), 0).await);
         let expires_at = Utc::now().timestamp_millis() + 60_000;
-        let import_id = send_cmd_and_recv_result(
-            &mut client,
-            "cmd_import_undecided",
-            json!({ "op": "usage_history_import", "expiresAt": expires_at }),
-        );
-        let (import_res, _) =
-            await_result_and_disc(&mut client, &bundle, &daemon, &import_id, None).await;
-        assert_eq!(import_res["outcome"], "rejected");
-        assert_eq!(import_res["reason"], "unavailable");
 
         // 2. Allow ONLY Claude (revision 0 -> 1).
         let allow_id = send_cmd_and_recv_result(
@@ -18846,13 +18848,17 @@ done
         for rt in inv3["runtimes"].as_array().unwrap() {
             assert_eq!(rt["limits"].as_array().unwrap().len(), 0);
         }
-        assert!(
-            !ensure_usage_history_scanned(
-                Arc::clone(&daemon.shared),
-                0
-            )
-            .await
+        assert!(!ensure_usage_history_scanned(Arc::clone(&daemon.shared), 0).await);
+        assert!(daemon.shared.cached_local_usage.lock().unwrap().is_none());
+        let import_id = send_cmd_and_recv_result(
+            &mut client,
+            "cmd_import_refused",
+            json!({ "op": "usage_history_import", "expiresAt": expires_at }),
         );
+        let (import_res, _) =
+            await_result_and_disc(&mut client, &bundle, &daemon, &import_id, None).await;
+        assert_eq!(import_res["outcome"], "rejected");
+        assert_eq!(import_res["reason"], "unavailable");
 
         let persisted = crate::config::read_config(&daemon.paths).unwrap().unwrap();
         assert_eq!(
@@ -18860,6 +18866,7 @@ done
             crate::config::UsageConsentConfig {
                 decided: true,
                 allowed_runtimes: vec![],
+                refused_runtimes: Some(vec!["claude".into(), "codex".into(), "agy".into()]),
                 revision: 2,
             }
         );
@@ -21417,6 +21424,7 @@ done
             daemon.shared.config.lock().unwrap().usage_consent = Some(crate::config::UsageConsentConfig {
                 decided: true,
                 allowed_runtimes: vec!["codex".to_owned()],
+                refused_runtimes: Some(vec!["claude".to_owned(), "agy".to_owned()]),
                 revision: 1,
             });
         }
@@ -22698,7 +22706,7 @@ done
             )
             .await;
             assert_eq!(st, 200);
-            assert!(!resp["result"]["isError"].as_bool().unwrap_or(false));
+            assert!(!resp["result"]["isError"].as_bool().unwrap_or(false), "{resp}");
             let parsed: Value =
                 serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
                     .unwrap();

@@ -12,7 +12,7 @@ export * from "./models/limit-reset.ts";
 export * from "./models/loading-copy.ts";
 export * from "./models/quota-view-model.ts";
 export * from "./models/quota-error.ts";
-export { usageConsentRequests } from "./models/usage-history.ts";
+export { isUsageAllowed, usageConsentRequests } from "./models/usage-history.ts";
 export * from "./models/status.ts";
 export * from "./models/approval-batch.ts";
 export * from "./models/account-error-text.ts";

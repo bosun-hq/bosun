@@ -3,6 +3,7 @@ import {
   LIMIT_WINDOWS,
   readDiscoveredProjects,
   readRuntimeQuotaError,
+  readRuntimeSummaries,
   readUsageSummary,
   type RuntimeLimitSummary,
   type RuntimeQuotaGroup,
@@ -14,6 +15,7 @@ import {
   fromB64u,
   ProtocolError,
   readProjectFolders,
+  readUsageConsent,
   WORKSPACE_CLEANUP_DELAYS,
   type FolderNavigation,
   type ProjectFolders,
@@ -59,6 +61,8 @@ import {
   type IncomingTaskOutcome,
 } from "./models/incoming-tasks.ts";
 import { quotaFailures } from "./models/quota-error.ts";
+import { withUsageAllowed } from "./models/usage-history.ts";
+import { usageSnapshot } from "./models/usage-snapshot.ts";
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
 import { followUpReply, readSubtaskResult, sendFollowUpReply } from "./models/thread-messages.ts";
@@ -227,6 +231,8 @@ interface RustRuntimeStatus {
   quotaGroups?: unknown[];
   nativeUsage?: RuntimeSummary["nativeUsage"];
   quotaError?: unknown;
+  /** The parts of the machine's own row about usage, as it sent them. */
+  reportedUsage?: Record<string, unknown> | null;
   loginProbeFailed?: boolean;
   apiKeyAuth?: boolean;
   models?: RustRuntimeModel[];
@@ -249,6 +255,7 @@ interface RustMachineView {
   supportsThreadMove?: boolean;
   discovered?: unknown;
   usage?: unknown;
+  usageConsent?: unknown;
   workspaceCleanup?: string | null;
   runtimes: RustRuntimeStatus[];
 }
@@ -1087,6 +1094,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       const singleMachine = (this.snapshot?.state.machines?.length ?? 0) <= 1;
       const machineLastSeen = validBridgeTimestamp(m.lastSeenMs);
       const parsedUsage = machineLastSeen !== undefined ? readUsageSummary(m.usage, machineLastSeen) : undefined;
+      const usageConsent = readUsageConsent(m.usageConsent);
       const discovered = readDiscoveredProjects(m.discovered) ?? [];
       const workspaceCleanup = WORKSPACE_CLEANUP_DELAYS.find(delay => delay === m.workspaceCleanup);
       return {
@@ -1102,6 +1110,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         ...(Object.keys(permissionCaps).length > 0 ? { permissionCaps } : {}),
         disabledRuntimes,
         ...(parsedUsage ? { usage: parsedUsage } : {}),
+        ...(usageConsent ? { usageConsent } : {}),
         ...(workspaceCleanup ? { workspaceCleanup } : {}),
         supportsWorktree: true,
         supportsScratch: true,
@@ -1122,6 +1131,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           const parsedLimits = rt.loggedIn ? parseBridgeLimits(rt.limits) : [];
           const parsedQuotaGroups = rt.loggedIn ? parseBridgeQuotaGroups(rt.quotaGroups) : undefined;
           const quotaError = readRuntimeQuotaError(rt.quotaError);
+          const login = rt.loggedIn ? "logged_in" : rt.loginProbeFailed ? "unknown" : "logged_out";
+          const reported = rt.reportedUsage
+            ? readRuntimeSummaries([{ ...rt.reportedUsage, id: rtId, version: rt.version, login }])?.[0]
+            : undefined;
           let limits: RuntimeLimitSummary[] = parsedLimits;
           if (rt.loggedIn && limits.length === 0 && !parsedQuotaGroups?.length) {
             const quotaMatch = singleMachine
@@ -1149,7 +1162,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           return {
             id: rtId,
             version: rt.version ?? "",
-            login: rt.loggedIn ? "logged_in" : rt.loginProbeFailed ? "unknown" : "logged_out",
+            login,
             ...(rt.loginProbeFailed ? { loginProbeFailed: true as const } : {}),
             ...(rt.apiKeyAuth ? { apiKeyAuth: true as const } : {}),
             healthy: rt.healthy,
@@ -1157,6 +1170,11 @@ export class DesktopBridgeDataSource implements BosunDataSource {
             limits,
             ...(parsedQuotaGroups ? { quotaGroups: parsedQuotaGroups } : {}),
             ...(quotaError ? { quotaError } : {}),
+            ...(reported?.quotaNone ? { quotaNone: true as const } : {}),
+            ...(reported?.turnUsage ? { turnUsage: reported.turnUsage } : {}),
+            ...(reported?.threadUsages ? { threadUsages: reported.threadUsages } : {}),
+            ...(reported?.contextUsage ? { contextUsage: reported.contextUsage } : {}),
+            ...(reported?.contextUsages ? { contextUsages: reported.contextUsages } : {}),
             ...(Array.isArray(rt.nativeUsage) && rt.nativeUsage.length > 0 ? { nativeUsage: rt.nativeUsage } : {}),
             models: (rt.models ?? []).map(mod => {
               const ctxText = typeof mod.contextWindow === "number" && mod.contextWindow > 0
@@ -1881,6 +1899,9 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   }
 
   usage(filter: { range: UsageRange; machineId: MachineId | null; runtime: RuntimeLabel | null }): UsageSnapshot {
+    const reporting = this.machines();
+    // An app of an earlier version hands over only totals.
+    if (reporting.some(machine => machine.usage || machine.usageConsent)) return usageSnapshot(reporting, filter, Date.now());
     const u = this.snapshot?.state.usage;
     const allDaily = u?.daily ?? [];
     const supportedRanges: UsageRange[] =
@@ -2887,6 +2908,17 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     await this.dispatchAction({
       kind: "refreshUsage",
       ...(machineId ? { machineId } : {}),
+    });
+  }
+
+  async allowUsage(machineId: MachineId, runtimes: readonly RuntimeId[], allowed = true): Promise<void> {
+    const consent = this.machines().find(machine => machine.id === machineId)?.usageConsent;
+    if (!consent) throw new ProtocolError("unsupported_op", rejectionText("unsupported_op"));
+    await this.dispatchAction({
+      kind: "setUsageConsent",
+      machineId,
+      runtimeIds: withUsageAllowed(consent.allowedRuntimes, runtimes, allowed),
+      revision: consent.revision,
     });
   }
 

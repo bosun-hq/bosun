@@ -921,6 +921,13 @@ enum DesktopBridgeAction {
         runtime_id: String,
         enabled: bool,
     },
+    SetUsageConsent {
+        #[serde(rename = "machineId")]
+        machine_id: String,
+        #[serde(rename = "runtimeIds")]
+        runtime_ids: Vec<String>,
+        revision: u64,
+    },
     SetThemeMode {
         mode: String,
     },
@@ -1571,6 +1578,25 @@ async fn handle_bridge_action(
                 machine_id,
                 runtime,
                 enabled,
+            }
+        }
+        DesktopBridgeAction::SetUsageConsent {
+            machine_id,
+            runtime_ids,
+            revision,
+        } => {
+            let mut runtimes = Vec::with_capacity(runtime_ids.len());
+            for id in &runtime_ids {
+                let Some(runtime) = try_parse_runtime_id(id) else {
+                    write_unsupported_runtime(stream, id).await?;
+                    return Ok(());
+                };
+                runtimes.push(runtime);
+            }
+            ClientAction::SetUsageConsent {
+                machine_id,
+                runtimes,
+                revision,
             }
         }
         DesktopBridgeAction::SetThemeMode { mode } => {

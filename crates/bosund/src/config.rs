@@ -139,16 +139,43 @@ pub struct TaskPolicyPeer {
 }
 
 /// Persistent per-agent usage access consent stored in `~/.bosun/config.json`.
-/// Before `decided` is true (or for any runtime omitted from `allowed_runtimes`),
-/// the daemon must not scan system-wide session history or probe sign-in/quota usage.
+/// Usage is read for every runtime the person did not refuse, also for one installed later. For a refused one
+/// the daemon must not scan system-wide session history or probe quota usage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageConsentConfig {
     pub decided: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_runtimes: Vec<String>,
+    /// None in a config saved before refusals were kept: then only an empty `allowed_runtimes` is a refusal, of all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_runtimes: Option<Vec<String>>,
     #[serde(default)]
     pub revision: u64,
+}
+
+impl UsageConsentConfig {
+    fn refuses(&self, rt: RuntimeId) -> bool {
+        self.decided
+            && match &self.refused_runtimes {
+                Some(refused) => refused.iter().any(|r| r == rt.as_str()),
+                None => self.allowed_runtimes.is_empty(),
+            }
+    }
+
+    /// The person's new choice. A runtime left out is refused, unless it is not `installed` here: then it
+    /// was not theirs to choose, and only an earlier refusal still holds. Nothing chosen refuses all.
+    pub fn choose(&self, allowed: Vec<String>, installed: impl Fn(RuntimeId) -> bool) -> Self {
+        let refused = RuntimeId::ALL.into_iter().filter(|&rt| {
+            !allowed.iter().any(|r| r == rt.as_str()) && (allowed.is_empty() || installed(rt) || self.refuses(rt))
+        });
+        Self {
+            decided: true,
+            refused_runtimes: Some(refused.map(|rt| rt.as_str().to_owned()).collect()),
+            allowed_runtimes: allowed,
+            revision: self.revision + 1,
+        }
+    }
 }
 
 fn is_zero_u64(v: &u64) -> bool {
@@ -269,8 +296,15 @@ impl BosunConfig {
             .unwrap_or(UsageConsentConfig {
                 decided: false,
                 allowed_runtimes: Vec::new(),
+                refused_runtimes: None,
                 revision: 0,
             })
+    }
+
+    /// The runtimes whose usage the person did not refuse, whether they are turned on or not.
+    pub fn usage_not_refused(&self) -> Vec<RuntimeId> {
+        let consent = self.usage_consent_state();
+        RuntimeId::ALL.into_iter().filter(|&rt| !consent.refuses(rt)).collect()
     }
 
     /// Whether the operator allows native execution profiles, which only Antigravity needs. A setting
@@ -301,13 +335,8 @@ impl BosunConfig {
     }
 
     pub fn is_usage_allowed(&self, rt: RuntimeId) -> bool {
-        match &self.usage_consent {
-            Some(c) if c.decided => {
-                c.allowed_runtimes.iter().any(|r| r == rt.as_str())
-                    && !self.disabled_runtimes.iter().any(|r| r == rt.as_str())
-            }
-            _ => false,
-        }
+        !self.usage_consent.as_ref().is_some_and(|consent| consent.refuses(rt))
+            && !self.disabled_runtimes.iter().any(|r| r == rt.as_str())
     }
 
     pub fn has_any_usage_allowed(&self) -> bool {
@@ -648,5 +677,33 @@ mod tests {
         file["runtimeUpdateChecks"] = false.into();
         fs::write(&paths.config, file.to_string()).unwrap();
         assert!(load_or_create_config(&paths, &id).unwrap().update_checks_off());
+    }
+
+    #[test]
+    fn usage_is_allowed_until_a_person_refuses_it_also_for_an_agent_installed_later() {
+        let allowed = |consent: Option<UsageConsentConfig>| {
+            let mut cfg = BosunConfig::default_for_device("dev_x", false);
+            cfg.usage_consent = consent;
+            cfg.usage_allowed_runtimes()
+        };
+        use RuntimeId::{Agy, Claude, Codex};
+        assert_eq!(allowed(None), [Claude, Codex, Agy]);
+
+        // Saved before refusals were kept.
+        let saved = |json: &str| serde_json::from_str::<UsageConsentConfig>(json).unwrap();
+        assert_eq!(allowed(Some(saved(r#"{"decided":true,"revision":2}"#))), []);
+        let old = saved(r#"{"decided":true,"allowedRuntimes":["claude","codex"],"revision":1}"#);
+        assert_eq!(allowed(Some(old.clone())), [Claude, Codex, Agy]);
+
+        let without_agy = |id| id != Agy;
+        let chosen = old.choose(vec!["claude".into()], without_agy);
+        assert_eq!((chosen.revision, allowed(Some(chosen.clone()))), (2, vec![Claude, Agy]));
+        let refused = chosen.choose(vec!["claude".into()], |_| true);
+        assert_eq!(allowed(Some(refused.clone())), [Claude]);
+        // It stays refused while it is not installed, and until it is chosen again.
+        let again = refused.choose(vec!["claude".into(), "codex".into()], without_agy);
+        assert_eq!(allowed(Some(again.clone())), [Claude, Codex]);
+        assert_eq!(allowed(Some(again.choose(vec!["agy".into()], |_| true))), [Agy]);
+        assert_eq!(allowed(Some(again.choose(vec![], |_| false))), []);
     }
 }

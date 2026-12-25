@@ -1,7 +1,7 @@
 // StatusBar readings, duration/reset formatting, and responsive density/slot math
 // ported verbatim from `apps/client/src/data/status.ts` (origin/main b57ea271).
 import { runtimeLimitIsCurrent, USAGE_CLOCK_SKEW_MS, USAGE_STALE_MS, type RuntimeSummary } from "@bosun/identity";
-import { compactNumber } from "./format.ts";
+import { compactNumber, formatMoney } from "./format.ts";
 import { formatLimitReset } from "./limit-reset.ts";
 import {
   hasCurrentQuotaGroups,
@@ -180,6 +180,19 @@ export function threadContext(
   return readings
     .filter(reading => reading.threadId === snapshot.summary.id && reading.size > 0)
     .reduce<(typeof readings)[number] | null>((best, reading) => (!best || reading.at > best.at ? reading : best), null);
+}
+
+/** What a thread and its last turn used, or null while its agent has not said. */
+export function threadUsage(
+  thread: Pick<ThreadSnapshot["summary"], "id">,
+  machine: Pick<Machine, "runtimes"> | null | undefined,
+): { total: string; turn: string } | null {
+  const row = (machine?.runtimes ?? []).flatMap(rt => rt.threadUsages ?? [])
+    .filter(usage => usage.threadId === thread.id)
+    .sort((a, b) => b.at - a.at)[0];
+  const text = ({ input, output, costUsd }: { input: number; output: number; costUsd: number | null }) =>
+    `${compactNumber(input + output)} token${costUsd === null ? "" : ` · 约 ${formatMoney(costUsd)}`}`;
+  return row ? { total: text(row.total), turn: text(row.turn) } : null;
 }
 
 export type StatusDensity = "full" | "medium" | "numbers";

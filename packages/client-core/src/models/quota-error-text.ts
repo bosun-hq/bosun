@@ -7,6 +7,8 @@ export const QUOTA_ERROR_TEXT: Record<RuntimeQuotaError["reason"], string> = {
   failed: "命令行工具出错",
   unreadable: "返回的内容无法识别",
   stopped: "读取会消耗 token，已停止",
+  outdated: "命令行工具版本太旧，更新后才能读取",
+  rate_limited: "服务商限制了读取次数，稍后会自动重试",
 };
 
 /** When a refresh by hand is possible again, after one a moment ago. */

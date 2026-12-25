@@ -26,6 +26,7 @@ import {
   detectWebPushEnvironment,
   PERMISSION_MODE_META,
   isRuntimeSignedIn,
+  isUsageAllowed,
   runtimeMeta,
   VISIBLE_RUNTIMES,
   visibleMachineRuntimes,
@@ -751,12 +752,11 @@ export function DesktopSettingsPage({
     }
   };
 
-  const handleRuntimeEnabled = async (machineId: string, runtime: RuntimeId, enabled: boolean) => {
-    if (!source.setRuntimeEnabled) return;
+  const saveRuntimeSetting = async (save: () => Promise<void>) => {
     setSwitchingRuntime(true);
     setRefreshRuntimesError(null);
     try {
-      await source.setRuntimeEnabled(machineId, runtime, enabled);
+      await save();
     } catch {
       setRefreshRuntimesError("没能保存开关，请确认机器在线后重试。");
     } finally {
@@ -1327,7 +1327,7 @@ export function DesktopSettingsPage({
                             onCopy={handleCopyCommand}
                             {...(source.setRuntimeEnabled
                               ? {
-                                  onToggle: (enabled: boolean) => void handleRuntimeEnabled(activeMachine.id, rt.id, enabled),
+                                  onToggle: (enabled: boolean) => void saveRuntimeSetting(() => source.setRuntimeEnabled!(activeMachine.id, rt.id, enabled)),
                                   toggleDisabled: switchingRuntime || !activeMachine.online,
                                 }
                               : {})}
@@ -1335,6 +1335,29 @@ export function DesktopSettingsPage({
                         ))
                       )}
                     </SettingSection>
+
+                    {source.allowUsage && activeMachine.usageConsent && activeMachine.runtimes.length > 0 && (
+                      <SettingSection title="用量与额度">
+                        <p style={{ margin: "0 0 4px", fontSize: 12.5, lineHeight: 1.5, color: "var(--description)" }}>
+                          默认读取这台机器上的会话记录和登录账号，用来显示额度、费用和 token。可以按运行时关闭。
+                        </p>
+                        {activeMachine.runtimes.map((rt, idx) => {
+                          const { label } = runtimeMeta(rt.id);
+                          const allowed = isUsageAllowed(activeMachine, rt.id);
+                          return (
+                            <SettingRow key={rt.id} label={label} last={idx === activeMachine.runtimes.length - 1}>
+                              <SettingToggle
+                                testId={`usage-allowed:${rt.id}`}
+                                label={`读取 ${label} 的用量`}
+                                checked={allowed}
+                                disabled={switchingRuntime || !activeMachine.online}
+                                onToggle={() => void saveRuntimeSetting(() => source.allowUsage!(activeMachine.id, [rt.id], !allowed))}
+                              />
+                            </SettingRow>
+                          );
+                        })}
+                      </SettingSection>
+                    )}
 
                     {(() => {
                       const missingProviders = VISIBLE_RUNTIMES.filter(

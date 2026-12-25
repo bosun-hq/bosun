@@ -104,11 +104,11 @@ import {
   parseRecordFileChanges,
 } from "./models/diff-parser.ts";
 import { formatRelativeTime } from "./models/format.ts";
-import { quotaFailures } from "./models/quota-error.ts";
 import { approvalDetails } from "./models/approval-details.ts";
 import { isRuntimeSignedIn, RUNTIME_REGISTRY, runtimeMeta, runtimeModeCap, strictestMode } from "./models/runtime-visibility.ts";
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
-import { isUsageAllowed, usageHistory } from "./models/usage-history.ts";
+import { withUsageAllowed } from "./models/usage-history.ts";
+import { usageSnapshot } from "./models/usage-snapshot.ts";
 import { followUpReply, parseQuestionAnswer, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
 import { toolRunOf } from "./models/tool-runs.ts";
 import { forgetDiffNotes } from "./diff-note-store.ts";
@@ -1502,47 +1502,7 @@ export class WebLiveSession implements BosunDataSource {
   }
 
   usage(filter: UsageFilter): UsageSnapshot {
-    const machines = this.machines().filter(m => !filter.machineId || m.id === filter.machineId);
-    const now = Date.now();
-    const history = usageHistory(machines, filter, now);
-    const activeRuntimes = new Set<RuntimeLabel>(history.activeRuntimes);
-    const limits: UsageSnapshot["limits"] = [];
-    for (const machine of machines) {
-      for (const rt of machine.runtimes) {
-        if (!isRuntimeSignedIn(rt) || rt.healthy === false) continue;
-        const meta = runtimeMeta(rt.id);
-        if (filter.runtime && meta.label !== filter.runtime) continue;
-        if (isUsageAllowed(machine, rt.id)) activeRuntimes.add(meta.label);
-        const groups = extractRuntimeQuotaGroups(machine, rt, now);
-        for (const [group, win] of groups.flatMap(g => g.windows.map(w => [g, w] as const))) {
-          if (win.remaining === null && !win.limited) continue;
-          const name = win.window === "five_hour" ? "5 小时窗口" : win.window === "weekly" ? "周额度" : "用量窗口";
-          limits.push({
-            id: `${machine.id}:${rt.id}:${group.label ? `${group.key}:` : ""}${win.window}`,
-            machineId: machine.id,
-            machineName: machine.name,
-            runtimeId: rt.id,
-            runtime: meta.label,
-            windowLabel: group.label ? `${group.label} · ${name}` : name,
-            kind: "percent",
-            remainingPct: win.remaining != null ? Math.round(win.remaining * 100) : 0,
-            limited: win.limited,
-            ...(group.quotaError ? { cached: true } : {}),
-            ...(win.resetAt !== null ? { resetAt: win.resetAt } : {}),
-          });
-        }
-      }
-    }
-    const limitNotes = quotaFailures(machines, now, filter.runtime).map(failure => failure.text);
-    return {
-      ...history,
-      range: filter.range,
-      ...(limitNotes.length ? { limitNotes } : {}),
-      // The history does not say how many sessions it covers.
-      sessions: 0,
-      activeRuntimes: RUNTIME_REGISTRY.map(r => r.label).filter(label => activeRuntimes.has(label)),
-      limits: limits.sort((a, b) => Number(b.limited) - Number(a.limited) || (a.remainingPct ?? 100) - (b.remainingPct ?? 100)),
-    };
+    return usageSnapshot(this.machines(), filter, Date.now());
   }
 
   devices(): DeviceRosterItem[] {
@@ -2612,6 +2572,7 @@ export class WebLiveSession implements BosunDataSource {
         ...(Object.keys(permissionCaps).length > 0 ? { permissionCaps } : {}),
         runtimes,
         ...(disabledRuntimes ? { disabledRuntimes } : {}),
+        ...(settings?.runtimePreferences ? { runtimePreferencesRevision: settings.runtimePreferences.revision } : {}),
         ...(usage ? { usage } : {}),
         ...(settings?.usageConsent ? { usageConsent: settings.usageConsent } : {}),
         ...(inv.usageImport ? { usageImport: inv.usageImport } : {}),
@@ -5457,14 +5418,22 @@ export class WebLiveSession implements BosunDataSource {
     if (failed && results.every(result => result.status === "rejected")) throw failed.reason;
   }
 
-  async allowUsage(machineId: MachineId, runtimes: readonly RuntimeId[]): Promise<void> {
+  async allowUsage(machineId: MachineId, runtimes: readonly RuntimeId[], allowed = true): Promise<void> {
     const consent = this.onlineMachine(machineId).usageConsent;
     if (!consent) throw new ProtocolError("unsupported_op", rejectionText("unsupported_op"));
     await this.directoryCommand(machineId, {
       op: "machine_usage_consent_set",
-      allowedRuntimes: [...new Set([...consent.allowedRuntimes, ...runtimes])],
+      allowedRuntimes: withUsageAllowed(consent.allowedRuntimes, runtimes, allowed),
       ifRevision: consent.revision,
       expiresAt: Date.now() + DIRECTORY_COMMAND_TTL_MS,
+    });
+  }
+
+  async setRuntimeEnabled(machineId: MachineId, runtime: RuntimeId, enabled: boolean): Promise<void> {
+    const ifRevision = this.onlineMachine(machineId).runtimePreferencesRevision;
+    if (ifRevision === undefined) throw new ProtocolError("unsupported_op", rejectionText("unsupported_op"));
+    await this.directoryCommand(machineId, {
+      op: "machine_runtime_set", runtime, enabled, ifRevision, expiresAt: Date.now() + DIRECTORY_COMMAND_TTL_MS,
     });
   }
 

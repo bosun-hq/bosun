@@ -2038,7 +2038,9 @@ impl CodexProcess {
                         && own_thread.as_deref().is_none_or(|own| params["threadId"] == own)
                     {
                         // Also the total that a resumed thread repeats before its first turn.
-                        usage.observe(&params["tokenUsage"]);
+                        if !usage.observe(&params["tokenUsage"]) {
+                            continue;
+                        }
                     }
                     if foreign {
                         if let Some(event) = subagents.foreign(&method, &params) {

@@ -96,6 +96,9 @@ impl MockLocalDaemonState {
             "os": "macOS",
             "at": now,
             "workspaceCleanup": { "after": self.cleanup_after, "bytes": 0 },
+            "machineSettings": {
+                "usageConsent": { "decided": true, "allowedRuntimes": ["claude", "codex", "agy"], "revision": 4 }
+            },
             "runtimes": [
                 {
                     "id": "claude",
@@ -127,6 +130,7 @@ impl MockLocalDaemonState {
                     "login": "logged_in",
                     "healthy": true,
                     "version": "1.5.0",
+                    "turnUsage": [{ "thread": "", "day": "2026-01-01", "at": now, "input": 3, "output": 4, "cached": 0 }],
                     "quotaGroups": [
                         {
                             "key": "gemini",
@@ -511,7 +515,7 @@ fn spawn_mock_local_relay(
                                             "disposition": "applied",
                                         })
                                     }
-                                    "runtime_refresh" | "machine_runtime_set" => {
+                                    "runtime_refresh" | "machine_runtime_set" | "machine_usage_consent_set" => {
                                         extra_disc = Some(guard.build_disc_envelope());
                                         json!({
                                             "op": "command_result",
@@ -973,6 +977,20 @@ async fn local_use_needs_no_account_and_the_next_launch_returns_to_it() {
         .await
         .unwrap();
     assert!(daemon.lock().unwrap().received_ops.iter().any(|op| op == "machine_runtime_set"));
+
+    let machine = engine.state().machines.into_iter().find(|m| m.id == device).unwrap();
+    assert_eq!(machine.usage_consent.unwrap()["revision"], 4);
+    let agy = machine.runtimes.iter().find(|rt| rt.id == RuntimeId::Agy).unwrap();
+    assert_eq!(agy.reported_usage.as_ref().unwrap()["turnUsage"][0]["output"], 4);
+    engine
+        .dispatch(ClientAction::SetUsageConsent {
+            machine_id: device.clone(),
+            runtimes: vec![RuntimeId::Claude],
+            revision: 4,
+        })
+        .await
+        .unwrap();
+    assert!(daemon.lock().unwrap().received_ops.iter().any(|op| op == "machine_usage_consent_set"));
 
     assert!(!engine.state().settings.agent_setup_done);
     engine.dispatch(ClientAction::FinishAgentSetup).await.unwrap();

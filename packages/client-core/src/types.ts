@@ -87,6 +87,7 @@ export interface Machine {
   permissionCaps?: Partial<Record<RuntimeId, PermissionMode>>;
   runtimes: RuntimeSummary[];
   disabledRuntimes?: RuntimeId[];
+  runtimePreferencesRevision?: number;
   blockedRuntimes?: RuntimeId[];
   projects: ProjectInfo[];
   usage?: UsageSummary;
@@ -997,7 +998,7 @@ export interface BosunDataSource {
   setWorkspaceCleanup(machineId: MachineId, after: WorkspaceCleanupAfter): Promise<void>;
   refreshUsage(machineId?: MachineId): Promise<void>;
   /** Lets a machine read the history and quota of these agents, on top of those it may read already. */
-  allowUsage?(machineId: MachineId, runtimes: readonly RuntimeId[]): Promise<void>;
+  allowUsage?(machineId: MachineId, runtimes: readonly RuntimeId[], allowed?: boolean): Promise<void>;
   refreshRuntimes?(machineId: MachineId): Promise<void>;
   getWebPushCapability?(): { supported: boolean; vapidPublicKey?: string };
   getRegisteredWebPush?(): WebPushRegistrationPayload | null;

@@ -41,6 +41,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             discovered: None,
             permission_cap: Some(PermissionMode::AutoEdit),
             usage: None,
+            usage_consent: None,
             workspace_cleanup: None,
             last_seen_ms: DEMO_BASE_TS,
             runtimes: vec![
@@ -62,6 +63,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     quota_groups: vec![],
                     native_usage: vec![],
                     quota_error: None,
+                    reported_usage: None,
                     login_probe_failed: false,
                     api_key_auth: false,
                     models: vec![
@@ -107,6 +109,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     quota_groups: vec![],
                     native_usage: vec![],
                     quota_error: None,
+                    reported_usage: None,
                     login_probe_failed: false,
                     api_key_auth: false,
                     models: vec![
@@ -153,6 +156,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     quota_groups: vec![],
                     native_usage: vec![],
                     quota_error: None,
+                    reported_usage: None,
                     login_probe_failed: false,
                     api_key_auth: false,
                     models: vec![ModelOptionView {
@@ -186,6 +190,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             discovered: None,
             permission_cap: Some(PermissionMode::AutoEdit),
             usage: None,
+            usage_consent: None,
             workspace_cleanup: None,
             last_seen_ms: DEMO_BASE_TS - 12_000,
             runtimes: vec![
@@ -207,6 +212,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     quota_groups: vec![],
                     native_usage: vec![],
                     quota_error: None,
+                    reported_usage: None,
                     login_probe_failed: false,
                     api_key_auth: false,
                     models: vec![ModelOptionView {
@@ -240,6 +246,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     quota_groups: vec![],
                     native_usage: vec![],
                     quota_error: None,
+                    reported_usage: None,
                     login_probe_failed: false,
                     api_key_auth: false,
                     models: vec![],

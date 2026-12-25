@@ -165,6 +165,14 @@ function readTaskPolicy(value: unknown): MachineTaskPolicy | undefined {
   if (canonicalBytes(policy).length <= MAX_MACHINE_TASK_POLICY_BYTES) return policy;
 }
 
+export function readUsageConsent(value: unknown): MachineSettings["usageConsent"] {
+  if (!object(value) || !only(value, "decided", "allowedRuntimes", "revision")) return;
+  const { decided, allowedRuntimes: allowed, revision } = value;
+  if (typeof decided !== "boolean" || !isPolicyRevision(revision) || !Array.isArray(allowed) || allowed.length > 16 ||
+      !allowed.every(policyId) || new Set(allowed).size !== allowed.length) return;
+  return { decided, allowedRuntimes: [...allowed], revision };
+}
+
 export function readMachineSettings(value: unknown): MachineSettings | undefined {
   if (!object(value) || !only(value, "daemonVersion", "registeredProjects", "labelRevision", "usageSources", "usageSourceActions", "usageConsent", "runtimePreferences", "nativeImportConsent", "taskPolicy")) return;
   const { daemonVersion, registeredProjects, labelRevision, nativeImportConsent } = value;
@@ -174,13 +182,7 @@ export function readMachineSettings(value: unknown): MachineSettings | undefined
     object(v) && policyId(v.id) && policyId(v.runtime) && typeof v.host === "string" && v.host.length <= 260 && object(v.values) &&
     Object.entries(v.values).every(([k,n]) => ["used","limit","reset","tokens","balance"].includes(k) && typeof n === "number" && Number.isFinite(n)) &&
     (v.error === undefined || typeof v.error === "string" && v.error.length <= 128) && (v.at === undefined || isPolicyRevision(v.at))) : undefined;
-  const rawConsent = value.usageConsent;
-  const usageConsent = object(rawConsent) && only(rawConsent, "decided", "allowedRuntimes", "revision") &&
-    typeof rawConsent.decided === "boolean" && isPolicyRevision(rawConsent.revision) &&
-    Array.isArray(rawConsent.allowedRuntimes) && rawConsent.allowedRuntimes.length <= 16 &&
-    rawConsent.allowedRuntimes.every(policyId) && new Set(rawConsent.allowedRuntimes).size === rawConsent.allowedRuntimes.length
-    ? { decided: rawConsent.decided, allowedRuntimes: [...rawConsent.allowedRuntimes], revision: rawConsent.revision }
-    : undefined;
+  const usageConsent = readUsageConsent(value.usageConsent);
   const prefs = value.runtimePreferences;
   const runtimePreferences = object(prefs) && isPolicyRevision(prefs.revision) && Array.isArray(prefs.disabled) &&
     prefs.disabled.length <= 64 && prefs.disabled.every(policyId) ? { revision: prefs.revision, disabled: prefs.disabled } : undefined;

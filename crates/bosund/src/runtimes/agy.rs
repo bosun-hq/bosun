@@ -481,7 +481,7 @@ pub async fn fetch_agy_quota(
         let error = format!(
             "agy version {agy_version} is below minimum {AGY_USAGE_MINIMUM_VERSION} for `agy usage --json`"
         );
-        return keep_cache(usage_store, QuotaErrorReason::Failed, error, now);
+        return keep_cache(usage_store, QuotaErrorReason::Outdated, error, now);
     }
 
     // 2. Zero-turn circuit breaker gate.

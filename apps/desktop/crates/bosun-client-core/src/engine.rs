@@ -443,6 +443,13 @@ pub enum ClientAction {
         runtime: RuntimeId,
         enabled: bool,
     },
+    /// The runtimes whose history and quota a machine may read from now on. The others are refused.
+    SetUsageConsent {
+        machine_id: String,
+        runtimes: Vec<RuntimeId>,
+        /// Of the choice this one replaces.
+        revision: u64,
+    },
     CompleteOnboarding,
     SetThemeMode(ThemeMode),
     SetUsageChartStyle(UsageChartStyle),
@@ -816,6 +823,16 @@ impl std::fmt::Debug for ClientAction {
                 .field("machine_id", machine_id)
                 .field("runtime", runtime)
                 .field("enabled", enabled)
+                .finish(),
+            Self::SetUsageConsent {
+                machine_id,
+                runtimes,
+                revision,
+            } => f
+                .debug_struct("SetUsageConsent")
+                .field("machine_id", machine_id)
+                .field("runtimes", runtimes)
+                .field("revision", revision)
                 .finish(),
             Self::CompleteOnboarding => f.write_str("CompleteOnboarding"),
             Self::SetThemeMode(m) => f.debug_tuple("SetThemeMode").field(m).finish(),
@@ -5698,6 +5715,26 @@ impl ClientEngine {
                 })
             }
 
+            ClientAction::SetUsageConsent {
+                machine_id,
+                runtimes,
+                revision,
+            } => {
+                self.resolve_target_machines(Some(&machine_id))?;
+                self.send_live_command_and_await_ack_opts(
+                    &machine_id,
+                    &json!({
+                        "op": "machine_usage_consent_set",
+                        "allowedRuntimes": runtimes,
+                        "ifRevision": revision,
+                        "expiresAt": Utc::now().timestamp_millis() + 30_000,
+                    }),
+                    false,
+                )
+                .await?;
+                Ok(ActionOutcome::Ok)
+            }
+
             ClientAction::CompleteOnboarding => self.mutate(|d| {
                 d.state.onboarding_completed = true;
                 Ok(ActionOutcome::Ok)
@@ -10106,6 +10143,15 @@ fn unnamed_runtime_cap(
     }
 }
 
+fn reported_usage(row: &Value) -> Option<Value> {
+    let parts: serde_json::Map<String, Value> =
+        ["turnUsage", "threadUsages", "contextUsage", "contextUsages", "quotaNone"]
+            .into_iter()
+            .filter_map(|key| Some((key.to_owned(), row.get(key)?.clone())))
+            .collect();
+    (!parts.is_empty()).then_some(Value::Object(parts))
+}
+
 fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inventory: &Value) {
     let name = inventory
         .get("name")
@@ -10339,6 +10385,7 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
                         quota_groups: raw_quota_groups,
                         native_usage: raw_native_usage,
                         quota_error: rt.get("quotaError").cloned(),
+                        reported_usage: reported_usage(rt),
                         login_probe_failed,
                         api_key_auth,
                         models,
@@ -10377,6 +10424,9 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
         discovered: inventory.get("discovered").cloned(),
         permission_cap: machine_cap,
         usage: machine_usage,
+        usage_consent: inventory
+            .pointer("/machineSettings/usageConsent")
+            .cloned(),
         workspace_cleanup: inventory
             .pointer("/workspaceCleanup/after")
             .and_then(Value::as_str)

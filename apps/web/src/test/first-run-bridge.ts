@@ -18,6 +18,7 @@ export function firstRunBridge(start: { signsIn?: "needs_approval"; localError?:
     machine: false,
     sponsor: false,
     localError: start.localError,
+    usageConsent: { decided: true, allowedRuntimes: ["claude", "codex", "agy"], revision: 0 },
     toasts: [] as { id: string; tone: string; title: string; detail?: string }[],
     runtimes: [
       runtime("codex", "Codex", {
@@ -32,7 +33,7 @@ export function firstRunBridge(start: { signsIn?: "needs_approval"; localError?:
       connectionState: { kind: core.auth.kind === "signed_out" ? "disconnected" : "connected" },
       authState: core.auth,
       machines: core.machine
-        ? [{ id: NEW_MAC, name: "Mac mini", platform: "macOS", online: true, isLocal: true, lastSeenMs: Date.now(), runtimes: core.runtimes }]
+        ? [{ id: NEW_MAC, name: "Mac mini", platform: "macOS", online: true, isLocal: true, lastSeenMs: Date.now(), runtimes: core.runtimes, usageConsent: core.usageConsent }]
         : [],
       projects: [],
       threads: [],
@@ -78,6 +79,9 @@ export function firstRunBridge(start: { signsIn?: "needs_approval"; localError?:
         return { kind: "ok" };
       case "setRuntimeEnabled":
         core.runtimes = core.runtimes.map(rt => (rt.id === action.runtimeId ? { ...rt, enabled: Boolean(action.enabled) } : rt));
+        return { kind: "ok" };
+      case "setUsageConsent":
+        core.usageConsent = { decided: true, allowedRuntimes: action.runtimeIds as string[], revision: Number(action.revision) + 1 };
         return { kind: "ok" };
       case "createThread":
         return { kind: "threadCreated", threadId: "thr_first" };

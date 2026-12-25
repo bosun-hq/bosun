@@ -12,6 +12,7 @@ pub mod codex;
 pub mod discovery;
 mod effort_caps;
 pub(crate) mod sign_in;
+pub(crate) mod watch;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

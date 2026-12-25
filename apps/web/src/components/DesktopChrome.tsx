@@ -57,6 +57,7 @@ import {
   quotaFailures,
   statusReadings,
   threadContext,
+  threadUsage,
   usageConsentRequests,
   type ArtifactItem,
   type AttentionItem,
@@ -1834,6 +1835,7 @@ export function DetailsPopover({
 }) {
   const { summary } = snapshot;
   const context = threadContext(snapshot, machine);
+  const usage = threadUsage(summary, machine);
   const pct = context ? Math.min(100, Math.round((context.used / context.size) * 100)) : 0;
   const filledCells = Math.round((pct / 100) * 40);
 
@@ -1877,6 +1879,17 @@ export function DetailsPopover({
             {summary.location.branch}
           </span>
         </div>
+
+        {usage && (
+          <div data-testid="details-usage" style={{ borderTop: "1px solid var(--hairline)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 6 }}>
+            {([["最近一轮", usage.turn], ["整个线程", usage.total]] as const).map(([label, value]) => (
+              <div key={label} className="bosun-details-row">
+                <span style={{ color: "var(--description)" }}>{label}</span>
+                <span className="mono tabular" style={{ color: "var(--title)" }}>{value}</span>
+              </div>
+            ))}
+          </div>
+        )}
 
         {context && <div data-testid="details-context" style={{ borderTop: "1px solid var(--hairline)", paddingTop: 10 }}>
           <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>

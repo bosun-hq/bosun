@@ -92,6 +92,10 @@ pub struct RuntimeStatusView {
     pub native_usage: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_error: Option<serde_json::Value>,
+    /// What the machine's row says about tokens and context (`turnUsage`, `threadUsages`,
+    /// `contextUsage`, `contextUsages`, `quotaNone`), as the daemon sent it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_usage: Option<serde_json::Value>,
     #[serde(default)]
     pub login_probe_failed: bool,
     #[serde(default)]
@@ -152,6 +156,9 @@ pub struct MachineView {
     pub permission_cap: Option<PermissionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<serde_json::Value>,
+    /// Whose usage the machine may read (`machineSettings.usageConsent`), as the daemon sent it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_consent: Option<serde_json::Value>,
     /// How long finished worktrees are kept (`off`, `1h`, `2h`, `6h`, `24h`), as the machine reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_cleanup: Option<String>,

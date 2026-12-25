@@ -12,7 +12,7 @@ import {
   type RuntimeSummary,
 } from "@bosun/identity";
 import { formatLimitReset } from "./limit-reset.ts";
-import { cachedQuotaText } from "./quota-error-text.ts";
+import { cachedQuotaText, QUOTA_ERROR_TEXT } from "./quota-error-text.ts";
 import { pastClockText, resetText } from "./reset-time.ts";
 import {
   isVisibleRuntime,
@@ -62,6 +62,8 @@ export interface NormalizedQuotaGroup {
   quotaError?: RuntimeQuotaError;
   scheduledContinues?: { threadId: ThreadId; title: string; resumeAt: number }[];
   emptyState?: "missing" | "recheck_login";
+  /** Why it is missing, as far as the machine tells. */
+  emptyReason?: string;
 }
 
 export interface PopoverRuntimeSection {
@@ -764,6 +766,7 @@ export function buildPopoverQuotaView(
           windows: [],
           limited: false,
           emptyState: "missing",
+          ...missingReason(onlineById.get(machineId), rtSpec.id),
         });
       }
     }
@@ -795,6 +798,12 @@ export function buildPopoverQuotaView(
     : null;
 
   return { sections, sharedMachineName, multiMachine };
+}
+
+function missingReason(machine: Machine | undefined, id: string): { emptyReason?: string } {
+  const runtime = machine?.runtimes?.find(row => row.id === id);
+  if (runtime?.quotaNone || runtime?.apiKeyAuth) return { emptyReason: "当前登录方式没有套餐额度" };
+  return runtime?.quotaError ? { emptyReason: `没有读到额度：${QUOTA_ERROR_TEXT[runtime.quotaError.reason]}` } : {};
 }
 
 /** Deterministic digest of current observed quota timestamps/values for auto-clearing transient refresh errors. */

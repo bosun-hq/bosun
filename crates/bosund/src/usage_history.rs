@@ -37,6 +37,7 @@ use crate::protocol::{
     LimitWindowKind, RuntimeId, RuntimeLimitSummary, RuntimeModel, RuntimeQuotaGroup,
     RuntimeQuotaWindow,
 };
+use crate::quota::QuotaErrorReason;
 use crate::runtimes::catalog::normalize_claude_models;
 use crate::runtimes::claude::claude_launch_env;
 use crate::service::{atomic_write_private, create_private_dir, uuid_v4};
@@ -1853,6 +1854,9 @@ pub struct ClaudeUsageProbeResult {
     pub limits: Vec<RuntimeLimitSummary>,
     pub quota_groups: Vec<RuntimeQuotaGroup>,
     pub rate_limited: bool,
+    /// Why there are no limits, as far as the CLI tells.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<QuotaErrorReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<RuntimeModel>>,
 }
@@ -2082,6 +2086,8 @@ async fn probe_claude_usage_inner(
             limits: Vec::new(),
             quota_groups: Vec::new(),
             rate_limited: false,
+            // Earlier versions do not tell whose limits they would report.
+            failure: (identity_mismatch && api_provider.is_none()).then_some(QuotaErrorReason::Outdated),
             models: init_models,
         });
     }
@@ -2096,6 +2102,7 @@ async fn probe_claude_usage_inner(
 
     let mut usage_payload: Option<Value> = None;
     let mut rate_limited = false;
+    let mut failure = None;
     while let Ok(Some(line)) = lines.next_line().await {
         total_bytes += line.len() + 1;
         if total_bytes > MAX_CLAUDE_PROBE_STDOUT_BYTES {
@@ -2126,6 +2133,11 @@ async fn probe_claude_usage_inner(
                         .unwrap_or_default();
                     if looks_rate_limited(err_text) {
                         rate_limited = true;
+                    } else if err_text.to_ascii_lowercase().contains("subtype") {
+                        // It does not know the request `get_usage`.
+                        failure = Some(QuotaErrorReason::Outdated);
+                    } else {
+                        failure = Some(QuotaErrorReason::of_message(err_text));
                     }
                 }
                 _ => {}
@@ -2160,6 +2172,7 @@ async fn probe_claude_usage_inner(
         limits: parsed.limits,
         quota_groups: parsed.quota_groups,
         rate_limited,
+        failure,
         models: init_models,
     })
 }
@@ -7056,6 +7069,11 @@ pub(crate) fn claude_metadata_path(home: &Path) -> PathBuf {
         .join(".claude.json")
 }
 
+/// The claude.ai account that Claude Code recorded for itself.
+pub(crate) fn claude_account_on_disk(path: &Path) -> Option<String> {
+    read_claude_identity(path).map(|identity| identity.id)
+}
+
 fn read_claude_identity(path: &Path) -> Option<ClaudeIdentity> {
     const LIMIT: u64 = 2 * 1024 * 1024;
     let meta = fs::metadata(path).ok()?;
@@ -9404,6 +9422,19 @@ mod tests {
         assert_eq!(parse_http1_response(huge_body.as_bytes()).unwrap_err(), "响应过大");
     }
 
+    /// Another test that starts a process at the wrong moment holds a script open for writing a little longer,
+    /// and Linux does not run a file that is.
+    #[cfg(unix)]
+    fn runnable(script: &Path) {
+        for _ in 0..200 {
+            let run = std::process::Command::new(script).stdin(std::process::Stdio::null()).output();
+            if !run.is_err_and(|err| err.kind() == std::io::ErrorKind::ExecutableFileBusy) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn claude_quota_binds_only_a_fresh_verified_login_without_cli_uuid() {
@@ -9436,6 +9467,7 @@ mod tests {
                 "#!/bin/sh\nread init\necho '{init}'\nread usage || exit 0\n{after_init}\necho '{usage}'\n"
             )).unwrap();
             fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+            runnable(&binary);
         };
 
         configure(cli.clone(), ":");
@@ -9496,6 +9528,7 @@ echo '{{"type":"control_response","response":{{"request_id":"bosun_usage_get","s
         );
         fs::write(&mock_claude, script).unwrap();
         fs::set_permissions(&mock_claude, fs::Permissions::from_mode(0o755)).unwrap();
+        runnable(&mock_claude);
 
         let res = probe_claude_usage(&mock_claude, Some("DEV@example.com"), 5)
             .await
