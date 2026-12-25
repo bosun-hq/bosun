@@ -24,7 +24,7 @@ export function DisabledRuntimeNotice({ source, machine, runtimeId, runtime, des
       <div className="composer-inner composer-blocked" data-testid="runtime-disabled">
         <p>这台机器已停用 {runtime}，启用后可继续发送消息。</p>
         <Button testId="runtime-enable" label="启用运行时" busy={busy} busyLabel="正在启用…"
-          disabled={!machine.online || !source.setRuntimeEnabled || (machine.runtimePreferencesRevision === undefined && source.mode !== "demo")} onClick={() => void enable()} />
+          disabled={!machine.online || !source.setRuntimeEnabled || (machine.runtimePreferencesRevision === undefined && source.mode !== "demo")} onClick={() => enable()} />
         {failed && <p role="alert" data-tone="danger">未能保存，请重试。</p>}
       </div>
     </div>

@@ -62,7 +62,7 @@ export function RenameDialog({ name, rename, onClose }: { name: string; rename: 
     <Modal id="settings-rename-dialog" title="重命名" onClose={onClose} busy={busy} dirty={next !== name} discardTitle="放弃修改?"
       footer={request => <>
         <Button testId="settings-rename-cancel" label="取消" variant="tertiary" disabled={busy} onClick={request} />
-        <Button testId="settings-rename-save" label="保存" busyLabel="正在保存…" variant="primary" busy={busy} disabled={!ready} onClick={() => void save()} />
+        <Button testId="settings-rename-save" label="保存" busyLabel="正在保存…" variant="primary" busy={busy} disabled={!ready} onClick={() => save()} />
       </>}>
       <Field id="settings-rename-input" label="名称" autoFocus value={value} onChange={setValue} onSubmit={() => void save()} disabled={busy} />
       {failed && <ErrorLine>{failed}</ErrorLine>}

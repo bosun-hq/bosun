@@ -28,6 +28,7 @@ import {
 } from "@bosun/client-core";
 import { ProtocolError } from "@bosun/protocol";
 import { BottomSheet, SegmentedControl, StatusDot } from "./Primitives.tsx";
+import { ActionButton } from "./kit.tsx";
 
 type OnboardingStage =
   | { kind: "idle" }
@@ -418,17 +419,17 @@ export function ConnectMachineDialog({
               需要保持与中继服务器的连接才能签发一次性机器配对邀请。请等待重连或点击重试。
             </p>
           </div>
-          <button
+          <ActionButton
             type="button"
             className="btn btn--secondary btn--sm"
             data-testid="connect-machine-retry-btn"
-            aria-busy={reconnecting || undefined}
+            busy={reconnecting}
             disabled={reconnecting}
-            onClick={() => void retryConnection()}
+            onClick={() => retryConnection()}
           >
             <RefreshCw size={13} strokeWidth={1.8} className={reconnecting ? "bosun-spin" : ""} />
             <span>{reconnecting ? "正在重连…" : "重试"}</span>
-          </button>
+          </ActionButton>
         </div>
       )}
 
@@ -469,15 +470,15 @@ export function ConnectMachineDialog({
                   剩余 {countdownText}
                 </span>
               )}
-              <button
+              <ActionButton
                 type="button"
                 className="bosun-inline-action"
                 data-testid="connect-invite-regenerate"
-                onClick={() => void startFreshInvite()}
+                onClick={() => startFreshInvite()}
               >
                 <RefreshCw size={12.5} strokeWidth={1.8} />
                 <span>重新生成</span>
-              </button>
+              </ActionButton>
             </div>
           </div>
 
@@ -569,24 +570,24 @@ export function ConnectMachineDialog({
             </p>
           </div>
           <div className="bosun-connect-modal__action-row">
-            <button
+            <ActionButton
               type="button"
               className="btn btn--secondary"
               data-testid="connect-sas-decline"
               disabled={busyAction}
-              onClick={() => void handleSasDecision(false)}
+              onClick={() => handleSasDecision(false)}
             >
               数字不一致，拒绝
-            </button>
-            <button
+            </ActionButton>
+            <ActionButton
               type="button"
               className="btn btn--primary"
               data-testid="connect-sas-approve"
               disabled={busyAction}
-              onClick={() => void handleSasDecision(true)}
+              onClick={() => handleSasDecision(true)}
             >
               {busyAction ? "等待确认…" : "验证码一致，继续"}
-            </button>
+            </ActionButton>
           </div>
         </div>
       )}
@@ -625,24 +626,24 @@ export function ConnectMachineDialog({
             </div>
           </div>
           <div className="bosun-connect-modal__action-row">
-            <button
+            <ActionButton
               type="button"
               className="btn btn--secondary"
               data-testid="connect-confirm-decline"
               disabled={busyAction}
-              onClick={() => void handleCandidateDecision(false)}
+              onClick={() => handleCandidateDecision(false)}
             >
               拒绝
-            </button>
-            <button
+            </ActionButton>
+            <ActionButton
               type="button"
               className="btn btn--primary"
               data-testid="connect-confirm-approve"
               disabled={busyAction}
-              onClick={() => void handleCandidateDecision(true)}
+              onClick={() => handleCandidateDecision(true)}
             >
               {busyAction ? "正在授权…" : "确认添加机器"}
-            </button>
+            </ActionButton>
           </div>
         </div>
       )}
@@ -673,16 +674,16 @@ export function ConnectMachineDialog({
             </div>
           </div>
           <div className="bosun-connect-modal__action-row">
-            <button
+            <ActionButton
               type="button"
               className="btn btn--secondary"
               data-testid="connect-paired-refresh"
               disabled={refreshing}
-              onClick={() => void handleRefreshMachines()}
+              onClick={() => handleRefreshMachines()}
             >
               <RefreshCw size={13} strokeWidth={1.8} className={refreshing ? "bosun-spin" : undefined} />
               <span>刷新机器列表</span>
-            </button>
+            </ActionButton>
             <button
               type="button"
               className="btn btn--primary"
@@ -705,15 +706,15 @@ export function ConnectMachineDialog({
             </div>
             <p className="bosun-connect-modal__alert-desc">{stage.message}</p>
           </div>
-          <button
+          <ActionButton
             type="button"
             className="btn btn--primary btn--sm"
             data-testid="connect-machine-retry-btn"
-            onClick={() => void startFreshInvite()}
+            onClick={() => startFreshInvite()}
           >
             <RefreshCw size={13} strokeWidth={1.8} />
             <span>重新生成</span>
-          </button>
+          </ActionButton>
         </div>
       )}
 
@@ -764,16 +765,16 @@ export function ConnectMachineDialog({
         <div className="bosun-connect-modal__footer">
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             {source.refreshMachines && (
-              <button
+              <ActionButton
                 type="button"
                 className="btn btn--ghost btn--sm"
                 data-testid="connect-machine-refresh-btn"
                 disabled={refreshing}
-                onClick={() => void handleRefreshMachines()}
+                onClick={() => handleRefreshMachines()}
               >
                 <RefreshCw size={13} strokeWidth={1.8} className={refreshing ? "bosun-spin" : undefined} />
                 <span>刷新机器列表</span>
-              </button>
+              </ActionButton>
             )}
             {onOpenSettings && (
               <button

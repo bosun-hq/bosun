@@ -25,6 +25,7 @@ import { unsentStart, type UnsentStart } from "../screens/NewThreadScreen.tsx";
 import { ChoiceSelect } from "./FormControls.tsx";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
 import { TicketModal } from "./TicketModal.tsx";
+import { ActionButton } from "./kit.tsx";
 
 /** Why tickets of this project cannot be written now. */
 export function ticketsBlocked(source: BosunDataSource, home: ProjectHome): string | null {
@@ -172,17 +173,17 @@ export function TicketRow({
       <button type="button" data-testid={`ticket-choose:${ticket.id}`} className="btn btn--ghost btn--sm" aria-haspopup="dialog" disabled={busy} onClick={() => setDialog("start")}>
         选择机器
       </button>
-      <button
+      <ActionButton
         type="button"
         data-testid={`ticket-start:${ticket.id}`}
         className="btn btn--secondary btn--sm"
-        aria-busy={(busy && !dialog) || undefined}
+        busy={busy && !dialog}
         disabled={busy}
         {...(usual.input ? { title: `在 ${usual.machine!.name} 上用 ${usual.catalog!.runtime} 开始` } : {})}
-        onClick={() => (usual.input ? void start(usual.input) : setDialog("start"))}
+        onClick={() => (usual.input ? start(usual.input) : setDialog("start"))}
       >
         {busy && !dialog ? "正在开始…" : "开始"}
-      </button>
+      </ActionButton>
     </span>}
   </>);
   return (
@@ -297,7 +298,7 @@ export function TicketDialog({
     const { id } = draft;
     const text = { title: draft.title.trim(), text: draft.text.trim() };
     if (!ticket) update({ base: text });
-    void run(async () => {
+    return run(async () => {
       if (!current || !sameText(text, current)) await source.saveTicket!(home.chat!.id, { id, rev: current?.rev ?? 0, ...text });
     });
   };
@@ -313,9 +314,9 @@ export function TicketDialog({
         <>
           <span className="bosun-modal__question" role="alert">删除这一条？</span>
           <button type="button" className="btn btn--secondary" disabled={busy} onClick={() => setDeleting(false)}>保留</button>
-          <button type="button" className="btn btn--danger" data-testid="ticket-delete-confirm" disabled={busy} onClick={() => void run(() => source.deleteTicket!(home.chat!.id, ticket!.id))}>
+          <ActionButton type="button" className="btn btn--danger" data-testid="ticket-delete-confirm" disabled={busy} onClick={() => run(() => source.deleteTicket!(home.chat!.id, ticket!.id))}>
             删除
-          </button>
+          </ActionButton>
         </>
       ) : (
         <>
@@ -330,9 +331,9 @@ export function TicketDialog({
           }}>
             {dirty ? "放弃修改" : "取消"}
           </button>
-          <button type="submit" className="btn btn--primary" data-testid="ticket-save" aria-busy={busy || undefined} disabled={!ready}>
+          <ActionButton type="submit" className="btn btn--primary" data-testid="ticket-save" disabled={!ready}>
             {busy ? "正在保存…" : "保存"}
-          </button>
+          </ActionButton>
         </>
       )}
     >
@@ -404,9 +405,9 @@ function StartTicketDialog({
       footer={
         <>
           <button type="button" className="btn btn--secondary" disabled={busy} onClick={onClose}>取消</button>
-          <button type="submit" className="btn btn--primary" data-testid="ticket-start-confirm" aria-busy={busy || undefined} disabled={busy || !start.input}>
+          <ActionButton type="submit" className="btn btn--primary" data-testid="ticket-start-confirm" disabled={busy || !start.input}>
             {busy ? "正在开始…" : "开始"}
-          </button>
+          </ActionButton>
         </>
       }
     >

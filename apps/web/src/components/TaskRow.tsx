@@ -23,6 +23,7 @@ import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { TaskRequestRow } from "./TaskRequestRow.tsx";
 import { TaskMarks } from "./TaskMarks.tsx";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
+import { ActionButton } from "./kit.tsx";
 
 export function PullRequestLink({ pr }: { pr: WorkTaskPullRequest }) {
   return (
@@ -98,9 +99,9 @@ function PullRequestFixRow({ fix, source, threadId }: { fix: PullRequestFix; sou
       </span>
       {typeof state === "object" && state && <span role="alert" className="truncate" style={{ color: "var(--danger)" }}>发送未完成：{state.error}</span>}
       {sent && state !== "sending" && <span className="bosun-thread-pr__sent">已发给 Agent</span>}
-      <button type="button" className="btn btn--secondary btn--sm" disabled={state === "sending"} onClick={() => void send()}>
+      <ActionButton type="button" className="btn btn--secondary btn--sm" disabled={state === "sending"} onClick={() => send()}>
         {state === "sending" ? "发送中…" : sent ? "再发一次" : fix.kind === "checks" ? "让 Agent 修复" : "让 Agent 修改"}
-      </button>
+      </ActionButton>
     </div>
   );
 }

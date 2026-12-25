@@ -10,6 +10,7 @@ import {
   type WorkspaceFileDiff,
 } from "@bosun/client-core";
 import { DiffView } from "./DiffView.tsx";
+import { ActionButton } from "./kit.tsx";
 
 const KIND_LABEL: Record<WorkspaceChange["kind"], string> = { add: "新增", update: "修改", delete: "删除" };
 
@@ -73,9 +74,9 @@ export function WorkspaceChangesSection({ source, thread }: { source: BosunDataS
       <div className="bosun-workspace-changes__head">
         <span>工作文件夹里未提交的改动</span>
         {active && (
-          <button type="button" className="bosun-chrome-icon-btn" aria-label="重新读取改动" disabled={loading} onClick={() => void load()}>
+          <ActionButton type="button" className="bosun-chrome-icon-btn" aria-label="重新读取改动" disabled={loading} onClick={() => load()}>
             <RefreshCw size={13} strokeWidth={1.8} />
-          </button>
+          </ActionButton>
         )}
       </div>
       {!active ? (

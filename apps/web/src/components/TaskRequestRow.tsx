@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { ChevronRight } from "lucide-react";
 import type { ApprovalItem, BosunDataSource, QuestionItem, WorkTaskRequest, WorkTaskTarget } from "@bosun/client-core";
+import { ActionButton } from "./kit.tsx";
 
 const MAX_OPTIONS = 4;
 
@@ -73,41 +74,41 @@ export function TaskRequestRow({
         <div className="bosun-task-request__answers">
           {item.kind === "approval" ? (
             <>
-              <button
+              <ActionButton
                 type="button"
                 className="btn btn--secondary btn--sm"
                 data-testid={`task-request-decline:${request.id}`}
                 disabled={busy}
-                onClick={() => void run(() => source.approve(target.threadId, item.id, "decline"))}
+                onClick={() => run(() => source.approve(target.threadId, item.id, "decline"))}
               >
                 拒绝
-              </button>
-              <button
+              </ActionButton>
+              <ActionButton
                 type="button"
                 className="btn btn--primary btn--sm"
                 data-testid={`task-request-approve:${request.id}`}
                 disabled={busy}
-                onClick={() => void run(() => source.approve(target.threadId, item.id, "approve_once"))}
+                onClick={() => run(() => source.approve(target.threadId, item.id, "approve_once"))}
               >
                 批准一次
-              </button>
+              </ActionButton>
             </>
           ) : (
             question!.options.map(option => (
-              <button
+              <ActionButton
                 key={option.label}
                 type="button"
                 className="btn btn--secondary btn--sm"
                 title={option.description}
                 disabled={busy}
                 onClick={() =>
-                  void run(() =>
+                  run(() =>
                     source.answerQuestion(target.threadId, item.id, { [question!.id]: { selected: [option.label], other: null } }),
                   )
                 }
               >
                 <span className="truncate">{option.label}</span>
-              </button>
+              </ActionButton>
             ))
           )}
         </div>

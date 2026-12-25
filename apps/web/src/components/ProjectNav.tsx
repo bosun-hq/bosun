@@ -2,6 +2,7 @@ import React from "react";
 import { Folder, Pin, PinOff } from "lucide-react";
 import type { BosunDataSource, ProjectHome, ProjectHomes, WorkTask } from "@bosun/client-core";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
+import { ActionButton } from "./kit.tsx";
 
 export interface ProjectActivity {
   needsYou: number;
@@ -63,16 +64,16 @@ export function ProjectRow({
         ) : null}
       </button>
       {chat && source.setThreadPinned && (
-        <button
+        <ActionButton
           type="button"
           data-testid={`project-pin:${home.key}`}
           className="bosun-project-row__pin"
           aria-label={home.pinned ? `取消置顶 ${home.name}` : `置顶 ${home.name}`}
           title={home.pinned ? "取消置顶" : "置顶"}
-          onClick={() => void source.setThreadPinned!(chat.id, !home.pinned)}
+          onClick={() => source.setThreadPinned!(chat.id, !home.pinned)}
         >
           {home.pinned ? <PinOff size={14} strokeWidth={1.8} /> : <Pin size={14} strokeWidth={1.8} />}
-        </button>
+        </ActionButton>
       )}
     </div>
   );

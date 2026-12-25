@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Loader2, Monitor, Plus, Server } from "lucide-react";
+import { Monitor, Plus, Server } from "lucide-react";
 import {
   formatRelativeTime,
   type BosunDataSource,
@@ -10,6 +10,7 @@ import {
 } from "@bosun/client-core";
 import { DesktopSegGroup } from "../screens/UsageTab.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
+import { ActionButton } from "./kit.tsx";
 
 export const TILE_W = 220;
 export const TILE_H = 84;
@@ -129,9 +130,7 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
     }
   };
   const face = (name: string, label: string, working: string) =>
-    doing === name
-      ? <><Loader2 size={14} strokeWidth={2} className="bosun-spin" aria-hidden="true" />{working}</>
-      : label;
+    doing === name ? working : label;
 
   return (
     <div className="bosun-task-actions" data-testid={`task-actions:${task.id}`}>
@@ -157,26 +156,26 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
             </button>
           )}
           {canStop && (
-            <button
+            <ActionButton
               type="button"
               data-testid={`task-stop:${task.id}`}
               className="btn btn--secondary btn--sm"
               disabled={busy}
-              onClick={() => void runAction("stop", () => source.cancelSubtask(task.id))}
+              onClick={() => runAction("stop", () => source.cancelSubtask(task.id))}
             >
               {task.state === "queued" ? face("stop", "取消", "正在取消…") : face("stop", "停止", "正在停止…")}
-            </button>
+            </ActionButton>
           )}
           {canRetry && (
-            <button
+            <ActionButton
               type="button"
               data-testid={`task-retry:${task.id}`}
               className="btn btn--secondary btn--sm"
               disabled={busy || targetOffline}
-              onClick={() => void runAction("retry", () => source.retrySubtask!(task.id))}
+              onClick={() => runAction("retry", () => source.retrySubtask!(task.id))}
             >
               {face("retry", "重试", "正在重试…")}
-            </button>
+            </ActionButton>
           )}
         </div>
       )}
@@ -187,24 +186,24 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
             <div style={{ fontSize: 12.5, color: "var(--warning-fg)" }}>{task.pendingPrompt}</div>
           )}
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <button
+            <ActionButton
               type="button"
               data-testid={`task-approve:${task.id}`}
               className="btn btn--primary btn--sm"
               disabled={busy}
-              onClick={() => void runAction("approve", () => source.approveSubtask(task.id, "approve_once"))}
+              onClick={() => runAction("approve", () => source.approveSubtask(task.id, "approve_once"))}
             >
               {face("approve", "批准一次", "正在批准…")}
-            </button>
-            <button
+            </ActionButton>
+            <ActionButton
               type="button"
               data-testid={`task-decline:${task.id}`}
               className="btn btn--secondary btn--sm"
               disabled={busy}
-              onClick={() => void runAction("decline", () => source.approveSubtask(task.id, "decline"))}
+              onClick={() => runAction("decline", () => source.approveSubtask(task.id, "decline"))}
             >
               {face("decline", "拒绝", "正在拒绝…")}
-            </button>
+            </ActionButton>
           </div>
         </div>
       )}
@@ -256,7 +255,7 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
                   }
                 }}
               />
-              <button
+              <ActionButton
                 type="button"
                 data-testid={`task-reply-send:${task.id}`}
                 className="btn btn--primary btn--sm"
@@ -264,7 +263,7 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
                 onClick={() => {
                   const text = replyDraft.trim();
                   if (!text) return;
-                  void runAction("reply", async () => {
+                  return runAction("reply", async () => {
                     await source.replyToSubtask(task.id, text);
                     setReplyDraft("");
                     setReplyOpen(false);
@@ -272,7 +271,7 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
                 }}
               >
                 {face("reply", "发送", "正在发送…")}
-              </button>
+              </ActionButton>
             </div>
           )}
         </div>

@@ -85,7 +85,7 @@ export function RuntimeRows({ source, machine, onOpenUsage, missingOpen = false 
         <span>{checked ? `检查时间：${updateAgo(checked, now)}` : "尚无检查时间"}</span>
         {source.refreshRuntimes && (
           <Button testId="settings-refresh-runtimes" label="重新检测" busyLabel="检测中…" busy={refreshing} compact variant="tertiary"
-            disabled={!reachable(machine)} onClick={() => void refresh()} />
+            disabled={!reachable(machine)} onClick={() => refresh()} />
         )}
       </div>
       {failed && <ErrorLine testId="settings-refresh-runtimes-error">重新检测失败，请重试。</ErrorLine>}
@@ -179,7 +179,7 @@ function RuntimeRow({ source, machine, runtime: rt, now, open, onToggle }: {
       </button>
       {source.setRuntimeEnabled && (machine.runtimePreferencesRevision !== undefined || source.mode === "demo") && (
         <Toggle testId={`runtime-enabled:${rt.id}`} label={`启用 ${label}`} checked={!off} disabled={busy || !reachable(machine)}
-          onChange={enabled => void save(enabled)} />
+          onChange={enabled => save(enabled)} />
       )}
     </div>
     {error && <ErrorLine>{error}</ErrorLine>}
@@ -318,7 +318,7 @@ export function UpdateChecks({ source, machine, phone = false }: { source: Bosun
             + "每个大约最多每 6 小时一次。对方能看到它的 IP 地址、时间和软件包名称。不会发送其他内容。"}
         </p>
         <div>
-          <Button label="开启" compact busy={busy} disabled={disabled} onClick={() => void change(true)} />
+          <Button label="开启" compact busy={busy} disabled={disabled} onClick={() => change(true)} />
           <Button label="以后再说" compact variant="tertiary" onClick={dismiss} />
         </div>
         {failed && <ErrorLine>未能保存，请重试。</ErrorLine>}
@@ -328,7 +328,7 @@ export function UpdateChecks({ source, machine, phone = false }: { source: Bosun
   return <>
     <Row last label="检查运行时更新" detail={phone ? undefined : "向公共 npm 源和 Homebrew 查询这台机器上 CLI 的新版本。"}>
       <Toggle testId="settings-runtime-updates" label="检查运行时更新" checked={state === "on"} disabled={disabled}
-        onChange={enabled => void change(enabled)} />
+        onChange={enabled => change(enabled)} />
     </Row>
     {failed && <ErrorLine>未能保存，请重试。</ErrorLine>}
   </>;

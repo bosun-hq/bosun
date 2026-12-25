@@ -6,6 +6,7 @@ import {
   type LocalMachineStep,
 } from "@bosun/client-core";
 import { ProtocolError } from "@bosun/protocol";
+import { ActionButton } from "./kit.tsx";
 
 /** Runs one answer at a time and keeps its error, for the first question and for Settings. */
 export function useLocalMachineAnswer(onAnswer: (allow: boolean) => Promise<void>) {
@@ -156,25 +157,25 @@ export function LocalMachineModal({
 
         {!connecting && (
           <div style={{ display: "flex", gap: 8 }}>
-            <button
+            <ActionButton
               type="button"
               className="btn btn--primary"
               data-testid="local-machine-allow-btn"
               style={{ flex: 1 }}
               disabled={busy !== null}
-              onClick={() => void choose(true)}
+              onClick={() => choose(true)}
             >
               {error ? "重试" : otherAccount ? "换到这个账号" : "接入这台电脑"}
-            </button>
-            <button
+            </ActionButton>
+            <ActionButton
               type="button"
               className="btn btn--secondary"
               data-testid="local-machine-decline-btn"
               disabled={busy !== null}
-              onClick={() => void choose(false)}
+              onClick={() => choose(false)}
             >
               {otherAccount ? "先不换" : "暂不接入"}
-            </button>
+            </ActionButton>
           </div>
         )}
       </div>

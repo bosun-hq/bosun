@@ -60,7 +60,7 @@ import {
   type WebLocalStore,
 } from "@bosun/client-core";
 import { ProtocolError } from "@bosun/protocol";
-import { Bullets, Button, Modal } from "../components/kit.tsx";
+import { ActionButton, Bullets, Button, Modal } from "../components/kit.tsx";
 import { AccountSwitchDialog } from "../components/AccountSwitchDialog.tsx";
 import { LeftCopiesNotice } from "../components/LeftCopiesNotice.tsx";
 import { SignInPoster } from "../components/SignInPoster.tsx";
@@ -1603,7 +1603,7 @@ export function SignInScreen({
                   footer={request => <>
                     <Button testId="signin-leave-cancel" label="取消" variant="tertiary" onClick={request} />
                     <Button testId="signin-leave-confirm" label="删除副本并继续" variant="danger-soft"
-                      onClick={() => { setLeaving(false); void handleUseLocally(); }} />
+                      onClick={() => { setLeaving(false); return handleUseLocally(); }} />
                   </>}>
                   <Bullets lines={["这个账号留在这台电脑上的会话副本会被删除", "在这台电脑上运行过的会话都还在"]} />
                 </Modal>
@@ -1621,17 +1621,17 @@ export function SignInScreen({
                         {(["github", "google"] as const)
                           .filter(provider => providers?.[provider])
                           .map(provider => (
-                            <button
+                            <ActionButton
                               key={provider}
                               type="button"
                               className="bosun-signin__provider"
                               data-testid={`signin-oauth-${provider}-btn`}
                               disabled={busy}
-                              onClick={() => void handleStartOAuth(provider)}
+                              onClick={() => handleStartOAuth(provider)}
                             >
                               <span>用 {OAUTH_PROVIDER_LABEL[provider]} 继续</span>
                               <ExternalLink size={16} strokeWidth={1.8} aria-hidden="true" />
-                            </button>
+                            </ActionButton>
                           ))}
                       </div>
                       <div className="bosun-signin__divider" role="presentation">
@@ -1666,28 +1666,27 @@ export function SignInScreen({
                           if (errorMsg) setErrorMsg(null);
                         }}
                       />
-                      <button
+                      <ActionButton
                         type="submit"
                         className="bosun-signin__send"
                         data-testid="signin-send-otp-btn"
-                        aria-busy={busy || undefined}
+                        busy={busy}
                         disabled={busy || !email.trim() || emailSendCooldownSec > 0}
                       >
-                        {busy && <Loader2 size={14} strokeWidth={1.8} className="bosun-spin" aria-hidden="true" />}
                         <span className="tabular">{emailSendLabel}</span>
-                      </button>
+                      </ActionButton>
                     </div>
                     {messages}
                     {canRetryVerifiedSession ? (
-                      <button
+                      <ActionButton
                         type="button"
                         className="bosun-signin__link-btn bosun-signin__link-btn--row"
                         data-testid="signin-retry-verified-btn"
                         disabled={busy}
-                        onClick={() => void handleRetryVerifiedSession()}
+                        onClick={() => handleRetryVerifiedSession()}
                       >
                         重试完成登录
-                      </button>
+                      </ActionButton>
                     ) : resumablePendingForInput ? (
                       <button
                         type="button"
@@ -1707,16 +1706,16 @@ export function SignInScreen({
                       : "第一次登录会自动创建账号，无需密码。"}
                   </p>
                   {onUseLocally && !onReturnToNativeLocal && (
-                    <button
+                    <ActionButton
                       type="button"
                       className="bosun-signin__link-btn bosun-signin__link-btn--row"
                       data-testid="signin-use-locally-btn"
-                      aria-busy={startingLocal || undefined}
+                      busy={startingLocal}
                       disabled={busy}
                       onClick={() => { if (leftCopies) setLeaving(true); else void handleUseLocally(); }}
                     >
                       {startingLocal ? "正在启动…" : "先在本机使用"}
-                    </button>
+                    </ActionButton>
                   )}
                 </div>
               )}
@@ -1775,26 +1774,25 @@ export function SignInScreen({
                     </div>
                   </div>
                   {messages}
-                  <button
+                  <ActionButton
                     type="submit"
                     className="bosun-signin__submit"
                     data-testid="signin-verify-otp-btn"
-                    aria-busy={busy || undefined}
+                    busy={busy}
                     disabled={busy || otp.length !== 6}
                   >
-                    {busy && <Loader2 size={16} strokeWidth={1.8} className="bosun-spin" aria-hidden="true" />}
                     <span>{busy ? "验证中…" : "验证并登录"}</span>
-                  </button>
+                  </ActionButton>
                   <div className="bosun-signin__otp-footer">
-                    <button
+                    <ActionButton
                       type="button"
                       className="bosun-signin__link-btn tabular"
                       data-testid="signin-resend-otp-btn"
                       disabled={busy || resendCooldownSec > 0}
-                      onClick={() => void handleResendOtp()}
+                      onClick={() => handleResendOtp()}
                     >
                       {resendCooldownSec > 0 ? `${resendCooldownSec} 秒后可重新发送` : "重新发送"}
-                    </button>
+                    </ActionButton>
                     <span id="signin-otp-hint" className="bosun-signin__hint">
                       没收到？看看垃圾邮件
                     </span>
@@ -1816,23 +1814,23 @@ export function SignInScreen({
                     </div>
                     <div className="bosun-signin__rule" />
                     <div className="bosun-signin__actions">
-                      <button
+                      <ActionButton
                         type="button"
                         className="bosun-signin__secondary-btn"
                         data-testid="signin-oauth-reopen-btn"
-                        onClick={() => void handleReopenOAuth()}
+                        onClick={() => handleReopenOAuth()}
                       >
                         <ExternalLink size={16} strokeWidth={1.8} aria-hidden="true" />
                         <span>重新打开浏览器</span>
-                      </button>
-                      <button
+                      </ActionButton>
+                      <ActionButton
                         type="button"
                         className="bosun-signin__ghost-btn"
                         data-testid="signin-oauth-cancel-btn"
                         onClick={handleCancelOAuth}
                       >
                         取消，换一种方式
-                      </button>
+                      </ActionButton>
                     </div>
                   </div>
                   {messages}
@@ -1879,16 +1877,16 @@ export function SignInScreen({
                         <div className="bosun-signin__rule" />
                         <div className="bosun-signin__actions bosun-signin__actions--end">
                           {onUseLocally && handover !== "expired" && (
-                            <button
+                            <ActionButton
                               type="button"
                               className="bosun-signin__ghost-btn"
                               data-testid="signin-use-locally-btn"
-                              aria-busy={startingLocal || undefined}
+                              busy={startingLocal}
                               disabled={busy}
-                              onClick={() => void handleUseLocally()}
+                              onClick={() => handleUseLocally()}
                             >
                               {startingLocal ? "正在启动…" : "先在本机使用"}
-                            </button>
+                            </ActionButton>
                           )}
                           {handover !== "waiting" && (
                             <button

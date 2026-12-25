@@ -27,6 +27,7 @@ import { RuntimeLogo } from "../components/RuntimeLogo.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
 import { UsageConsentNote } from "../components/UsageConsentNote.tsx";
 import { usePreferences } from "../state/preferences.tsx";
+import { ActionButton } from "../components/kit.tsx";
 
 export const ALL_USAGE_RANGES: readonly { id: UsageRange; label: string }[] = [
   { id: "24h", label: "24 小时" },
@@ -362,17 +363,17 @@ export function UsageBarActions({
           <UsageSwitches controller={controller} supportedRanges={supportedRanges} />
         </div>
       )}
-      <button
+      <ActionButton
         type="button"
         className="bosun-chrome-icon-btn"
         data-testid="usage-refresh"
         aria-label="刷新"
         title="刷新"
         disabled={controller.refreshing}
-        onClick={() => void controller.onRefresh()}
+        onClick={() => controller.onRefresh()}
       >
         <RefreshCw size={15} strokeWidth={1.8} className={controller.refreshing ? "bosun-spin" : undefined} />
-      </button>
+      </ActionButton>
       <button
         type="button"
         className="bosun-chrome-icon-btn"
@@ -1456,15 +1457,15 @@ export function UsageTab({
             </button>
           )}
 
-          <button
+          <ActionButton
             type="button"
             className="btn--icon"
             aria-label="刷新用量"
             disabled={refreshing}
-            onClick={() => void onRefresh()}
+            onClick={() => onRefresh()}
           >
             <RefreshCw size={17} strokeWidth={1.8} />
-          </button>
+          </ActionButton>
         </div>
       </header>
 

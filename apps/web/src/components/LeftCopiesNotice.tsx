@@ -24,7 +24,7 @@ export function LeftCopiesNotice({ copies, browser, busy }: { copies: LeftCopies
         <Modal id="signin-copies-dialog" title={`删除${place}上的会话副本？`} busy={deleting} onClose={() => setState("idle")}
           footer={request => <>
             <Button testId="signin-copies-cancel" label="取消" variant="tertiary" disabled={deleting} onClick={request} />
-            <Button testId="signin-copies-confirm" label="删除" busyLabel="正在删除…" busy={deleting} variant="danger-soft" onClick={() => void remove()} />
+            <Button testId="signin-copies-confirm" label="删除" busyLabel="正在删除…" busy={deleting} variant="danger-soft" onClick={() => remove()} />
           </>}>
           <Bullets lines={[
             `${place}上保存的 ${copies.threads} 个会话副本会被删除`,

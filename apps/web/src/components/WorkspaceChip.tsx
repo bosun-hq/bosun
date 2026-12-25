@@ -126,7 +126,7 @@ export function WorkspaceChip({ source, thread, unreachable, onRetry, onOpenThre
       {unreachable && (
         <Button testId="workspace-retry" label="重试" compact variant="tertiary" busy={checking} onClick={() => {
           setChecking(true);
-          void onRetry().finally(() => setChecking(false));
+          return onRetry().finally(() => setChecking(false));
         }} />
       )}
       <WorkspaceConfirm actions={actions} />

@@ -58,9 +58,9 @@ export function ScratchSection({ source, machine }: { source: BosunDataSource; m
     setRemoving(undefined);
     void read();
   };
-  const retry = <Button testId="scratch-retry" label="重试" variant="tertiary" compact onClick={() => void read()} />;
+  const retry = <Button testId="scratch-retry" label="重试" variant="tertiary" compact onClick={() => read()} />;
   return (
-    <Section title="临时目录" action={stalled && <Button testId="scratch-refresh" label="刷新" variant="tertiary" compact onClick={() => { setChecks(0); void read(); }} />}>
+    <Section title="临时目录" action={stalled && <Button testId="scratch-refresh" label="刷新" variant="tertiary" compact onClick={() => { setChecks(0); return read(); }} />}>
       {!online ? <p className="set-note" data-testid="scratch-offline">机器离线，暂时无法读取。</p>
         : !rows ? failed
           ? <div className="set-failed"><ErrorLine testId="scratch-error">无法读取临时目录。</ErrorLine>{retry}</div>
@@ -90,7 +90,7 @@ export function ScratchSection({ source, machine }: { source: BosunDataSource; m
             <Button testId="scratch-remove-cancel" label={failure && !failure.retry ? "关闭" : "取消"} variant="tertiary" disabled={removing !== undefined} onClick={request} />
             {(!failure || failure.retry) && (
               <Button testId="scratch-remove-confirm" label={!online ? "机器离线" : failure ? "重试移除" : "移除文件"} busyLabel="正在移除…" variant="danger-soft"
-                busy={removing !== undefined} disabled={!online} onClick={() => void remove(target)} />
+                busy={removing !== undefined} disabled={!online} onClick={() => remove(target)} />
             )}
           </>}>
           <Bullets lines={[`这会永久删除 ${machine.name} 上该线程临时目录里的所有文件，无法恢复`, "线程和聊天记录会保留，但不能再向它派新任务"]} />

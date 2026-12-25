@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import React, { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type FormEvent, type FormHTMLAttributes, type MouseEvent, type ReactNode, type Ref, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { Icon } from "./Icon.tsx";
 import { useModalFocus } from "./useModalFocus.ts";
@@ -6,16 +6,95 @@ import "../styles/kit.css";
 
 /** The buttons, dialogs and small parts that pages share. */
 
+/** True from the press until the promise that `run` returned settles. The button gets the focus back that `disabled` took. */
+function usePending(button: RefObject<HTMLButtonElement | null>) {
+  const [pending, setPending] = useState(false);
+  const running = useRef(false);
+  const focused = useRef(false);
+  useEffect(() => {
+    if (pending || !focused.current) return;
+    focused.current = false;
+    if (document.activeElement === document.body) button.current?.focus({ preventScroll: true });
+  }, [pending, button]);
+  const run = (action: () => unknown) => {
+    if (running.current) return;
+    const result = action();
+    if (!result || typeof (result as Promise<unknown>).then !== "function") return;
+    running.current = true;
+    focused.current = document.activeElement === button.current;
+    setPending(true);
+    const settle = () => { running.current = false; setPending(false); };
+    (result as Promise<unknown>).then(settle, (error: unknown) => { settle(); throw error; });
+  };
+  return { pending, run };
+}
+
+/** The width of the button at rest, so that the spinner doesn't resize it. */
+function useIdleWidth(button: RefObject<HTMLButtonElement | null>, busy: boolean, label?: string) {
+  const [idleWidth, setIdleWidth] = useState<number>();
+  useLayoutEffect(() => {
+    if (!busy && button.current) setIdleWidth(button.current.offsetWidth || undefined);
+  }, [busy, label, button]);
+  return busy ? idleWidth : undefined;
+}
+
+const Submitting = createContext(false);
+
+/** A form that is sent once: its `ActionButton type="submit"` waits while the promise that `onSubmit` returns is open. */
+export function ActionForm({ onSubmit, ...rest }: Omit<FormHTMLAttributes<HTMLFormElement>, "onSubmit"> & {
+  ref?: Ref<HTMLFormElement>;
+  onSubmit: (event: FormEvent<HTMLFormElement>) => unknown;
+  [data: `data-${string}`]: unknown;
+}) {
+  const none = useRef<HTMLButtonElement>(null);
+  const { pending, run } = usePending(none);
+  return (
+    <Submitting.Provider value={pending}>
+      <form {...rest} onSubmit={event => { event.preventDefault(); run(() => onSubmit(event)); }} />
+    </Submitting.Provider>
+  );
+}
+
+/**
+ * A plain button for a press that waits for something. While the promise that `onClick` returns is open, or `busy` is set,
+ * it draws a spinner in place of its icon, keeps its width and takes no clicks.
+ */
+export function ActionButton({ busy = false, disabled, onClick, children, style, type = "button", ...rest }: Omit<ButtonHTMLAttributes<HTMLButtonElement>, "onClick"> & {
+  busy?: boolean;
+  onClick?: (event: MouseEvent<HTMLButtonElement>) => unknown;
+  [data: `data-${string}`]: unknown;
+}) {
+  const button = useRef<HTMLButtonElement>(null);
+  const { pending, run } = usePending(button);
+  const submitting = useContext(Submitting);
+  const waiting = busy || pending || (type === "submit" && submitting);
+  const minWidth = useIdleWidth(button, waiting);
+  return (
+    <button
+      {...rest}
+      ref={button}
+      type={type}
+      aria-busy={waiting || undefined}
+      disabled={disabled || waiting}
+      style={minWidth ? { ...style, minWidth } : style}
+      onClick={onClick && (event => run(() => onClick(event)))}
+    >
+      {waiting && <Spinner />}
+      {children}
+    </button>
+  );
+}
+
 export type ButtonVariant = "primary" | "secondary" | "tertiary" | "danger" | "danger-soft";
 
-export function Button({ label, ariaLabel, variant = "secondary", compact, busy, busyLabel, disabled, leading, testId, onClick, autoFocus, submit, dim }: {
+export function Button({ label, ariaLabel, variant = "secondary", compact, busy: givenBusy = false, busyLabel, disabled, leading, testId, onClick, autoFocus, submit, dim }: {
   label: string;
   /** Says which row the button is about. */
   ariaLabel?: string;
   variant?: ButtonVariant;
   /** 28px tall */
   compact?: boolean;
-  /** Draws a spinner, keeps the width, and takes no clicks. */
+  /** Draws a spinner, keeps the width, and takes no clicks. So does an open promise from `onClick`. */
   busy?: boolean;
   busyLabel?: string;
   disabled?: boolean;
@@ -23,15 +102,14 @@ export function Button({ label, ariaLabel, variant = "secondary", compact, busy,
   dim?: boolean;
   leading?: ReactNode;
   testId?: string;
-  onClick?: () => void;
+  onClick?: () => unknown;
   autoFocus?: boolean;
   submit?: boolean;
 }) {
   const button = useRef<HTMLButtonElement>(null);
-  const [idleWidth, setIdleWidth] = useState<number>();
-  useLayoutEffect(() => {
-    if (!busy && button.current) setIdleWidth(button.current.offsetWidth || undefined);
-  }, [busy, label]);
+  const { pending, run } = usePending(button);
+  const busy = givenBusy || pending;
+  const idleWidth = useIdleWidth(button, busy, label);
   return (
     <button
       ref={button}
@@ -44,7 +122,7 @@ export function Button({ label, ariaLabel, variant = "secondary", compact, busy,
       disabled={disabled || busy}
       autoFocus={autoFocus}
       style={busy ? { minWidth: idleWidth } : undefined}
-      onClick={onClick}
+      onClick={onClick && (() => run(onClick))}
     >
       {busy ? <Spinner /> : leading}
       <span>{busy ? busyLabel ?? label : label}</span>
@@ -52,7 +130,15 @@ export function Button({ label, ariaLabel, variant = "secondary", compact, busy,
   );
 }
 
-export const Spinner = ({ size = 16 }: { size?: number }) => <span className="kit-spinner"><Icon name="spinner-arc" size={size} /></span>;
+/** A faint ring with a quarter arc turning on it, in the color of the text beside it. */
+export const Spinner = ({ size = 16 }: { size?: number }) => (
+  <span className="kit-spinner" aria-hidden="true">
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round">
+      <circle cx="8" cy="8" r="6.5" opacity={0.28} />
+      <path d="M8 1.5A6.5 6.5 0 0 1 14.5 8" />
+    </svg>
+  </span>
+);
 
 export function TextButton({ label, testId, onClick }: { label: string; testId?: string; onClick: () => void }) {
   return <button type="button" className="kit-text-btn" data-testid={testId} onClick={onClick}>{label}</button>;
@@ -221,12 +307,16 @@ export function MoreMenu({ label, testId, items }: { label: string; testId?: str
 }
 
 export function Toggle({ label, checked, disabled = false, testId, onChange }: {
-  label: string; checked: boolean; disabled?: boolean; testId?: string; onChange: (checked: boolean) => void;
+  label: string; checked: boolean; disabled?: boolean; testId?: string;
+  /** While the promise this returns is open, the thumb shows a spinner. */
+  onChange: (checked: boolean) => unknown;
 }) {
+  const button = useRef<HTMLButtonElement>(null);
+  const { pending, run } = usePending(button);
   return (
-    <button type="button" role="switch" aria-checked={checked} aria-label={label} data-testid={testId} disabled={disabled}
-      className={`bosun-toggle${checked ? " bosun-toggle--on" : ""}`} onClick={() => onChange(!checked)}>
-      <span className="bosun-toggle__thumb" />
+    <button ref={button} type="button" role="switch" aria-checked={checked} aria-label={label} data-testid={testId} disabled={disabled || pending} aria-busy={pending || undefined}
+      className={`bosun-toggle${checked ? " bosun-toggle--on" : ""}`} onClick={() => run(() => onChange(!checked))}>
+      <span className="bosun-toggle__thumb">{pending && <Spinner size={12} />}</span>
     </button>
   );
 }

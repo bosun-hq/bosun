@@ -16,7 +16,16 @@
 .kit-btn--danger { background: var(--danger); color: var(--primary-foreground); }
 .kit-btn--danger:hover:not(:disabled) { opacity: 0.9; }
 .kit-btn--danger-soft { background: var(--danger-bg); color: var(--danger); }
-.kit-spinner { display: inline-flex; flex-shrink: 0; animation: bosun-spin-anim 800ms linear infinite; }
+/* The spinner takes the place of the button's icon. */
+button[aria-busy="true"] { cursor: default; }
+button[aria-busy="true"] > .kit-spinner ~ svg { display: none; }
+.bosun-toggle__thumb .kit-spinner { color: var(--surface); }
+.bosun-toggle--on .bosun-toggle__thumb .kit-spinner { color: var(--primary); }
+.bosun-toggle__thumb { display: inline-flex; align-items: center; justify-content: center; }
+button[aria-busy="true"]:disabled { opacity: 1; }
+/* A button that works keeps its color: only one that cannot be used is gray. */
+.btn--primary[aria-busy="true"]:disabled { background: var(--primary); color: var(--primary-foreground); }
+.kit-spinner { display: inline-flex; vertical-align: middle; flex-shrink: 0; animation: bosun-spin-anim 800ms linear infinite; }
 .kit-text-btn { flex-shrink: 0; height: 28px; padding: 0 8px; border-radius: 999px; font-size: 13px; line-height: 20px; font-weight: 500; color: var(--title); }
 .kit-text-btn:hover { background: var(--fill-weak); }
 .kit-text-btn:active { background: var(--fill); }

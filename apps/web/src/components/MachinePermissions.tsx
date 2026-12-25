@@ -86,7 +86,7 @@ function TaskPermissions({ source, machine, phone }: { source: BosunDataSource; 
   const cap = taskPolicyCap(policy);
   const { decision, projects } = policy.default;
   const scope = taskPolicyProjects(policy, machine);
-  const edit = (next: TaskPolicyEdit) => void change(() => source.setTaskPolicy!(machine.id, next));
+  const edit = (next: TaskPolicyEdit) => change(() => source.setTaskPolicy!(machine.id, next));
 
   const describe = (rule: TaskPolicyDecision) =>
     rule === "reject" ? "不接受它的任务" : `${rule === "accept" ? "直接运行它的任务" : "每个任务都先问我"}；${scope}；最高${PERMISSION_MODE_META[cap].label}`;
@@ -190,7 +190,7 @@ function DevelopmentServersSetting({ source, machine, phone }: { source: BosunDa
             : "你的其他设备能看到智能体启动的服务，读取它的首页，也能停止它。只包括监听 127.0.0.1 或 ::1 的服务。",
         control: (
           <Toggle label="在线程里列出开发服务" checked={enabled} disabled={disabled || Boolean(locked) || (unreachable && !enabled)}
-            onChange={() => void change(() => source.setDevelopmentPorts!(machine.id, !enabled))} />
+            onChange={() => change(() => source.setDevelopmentPorts!(machine.id, !enabled))} />
         ),
       }]}
     />

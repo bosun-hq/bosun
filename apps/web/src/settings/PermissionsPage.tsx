@@ -64,7 +64,7 @@ export function PermissionsPage({ source }: { source: BosunDataSource }) {
         {error?.rule === rule.id && <ErrorLine>{error.text}</ErrorLine>}
       </div>
       <Button testId={`permission-revoke:${rule.id}`} ariaLabel={`撤销 ${ruleText(rule)}`} label="撤销" busyLabel="正在撤销…" variant="tertiary" compact
-        busy={revoking === rule.id} disabled={!reachable(machine) || revoking !== undefined} onClick={() => void revoke(machine, rule)} />
+        busy={revoking === rule.id} disabled={!reachable(machine) || revoking !== undefined} onClick={() => revoke(machine, rule)} />
     </div>
   );
   const sessions = ruled.map(machine => ({ machine, rules: (loaded[machine.id]?.rules ?? []).filter(rule => rule.scope === "session") }))
@@ -91,7 +91,7 @@ export function PermissionsPage({ source }: { source: BosunDataSource }) {
               : (
                 <div className="set-failed">
                   <ErrorLine testId={`permission-error:${machine.id}`}>无法读取规则。</ErrorLine>
-                  <Button testId={`permission-retry:${machine.id}`} label="重试" variant="tertiary" compact onClick={() => void read(machine.id)} />
+                  <Button testId={`permission-retry:${machine.id}`} label="重试" variant="tertiary" compact onClick={() => read(machine.id)} />
                 </div>
               ))}
             {rules && groups.length === 0 && <p className="set-note">还没有规则。</p>}

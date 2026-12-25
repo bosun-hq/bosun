@@ -14,6 +14,7 @@ import {
 import { Icon } from "./Icon.tsx";
 import { BottomSheet } from "./Primitives.tsx";
 import { usePopoverPlacement } from "./usePopoverPlacement.ts";
+import { ActionButton } from "./kit.tsx";
 
 const MODE_ICON: Record<PermissionMode, string> = {
   read_only: "eye",
@@ -130,7 +131,7 @@ export function ModePicker({
       const result = onSelect(mode);
       if (result && typeof (result as Promise<void>).then === "function") {
         setBusy(true);
-        void (result as Promise<void>)
+        return (result as Promise<void>)
           .then(() => {
             if (mode === "full_access") setFullAccessConfirmed(true);
             setAskingMode(null);
@@ -163,7 +164,7 @@ export function ModePicker({
       if (!isNarrow) setOpen(false);
       return;
     }
-    void apply(mode);
+    return apply(mode);
   };
 
   const pillLabel = `${pending ? "待切换 " : ""}${PERMISSION_MODE_META[shown].shortLabel}`;
@@ -175,7 +176,7 @@ export function ModePicker({
   const renderDesktopMenuRow = (mode: PermissionMode) => {
     const active = shown === mode;
     return (
-      <button
+      <ActionButton
         key={mode}
         type="button"
         role="menuitemradio"
@@ -197,7 +198,7 @@ export function ModePicker({
         <span className="bosun-mode-row__check" aria-hidden={!active}>
           {active && <Icon name="check" size={16} color="var(--title)" />}
         </span>
-      </button>
+      </ActionButton>
     );
   };
 
@@ -205,7 +206,7 @@ export function ModePicker({
     const active = shown === mode;
     const desc = modeMenuDescription(mode, runtime);
     return (
-      <button
+      <ActionButton
         key={mode}
         type="button"
         role="menuitemradio"
@@ -236,7 +237,7 @@ export function ModePicker({
         <span className="bosun-mode-row__check" aria-hidden={!active}>
           {active && <Check size={17} strokeWidth={2} style={{ color: "var(--title)" }} />}
         </span>
-      </button>
+      </ActionButton>
     );
   };
 
@@ -321,15 +322,15 @@ export function ModePicker({
                 </div>
               )}
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                <button
+                <ActionButton
                   type="button"
                   className="btn btn--danger"
                   disabled={busy}
                   data-testid="mode-full-confirm"
-                  onClick={() => void apply(askingMode)}
+                  onClick={() => apply(askingMode)}
                 >
                   {busy ? "切换中…" : `切换到${PERMISSION_MODE_META[askingMode].label}`}
-                </button>
+                </ActionButton>
                 <button
                   type="button"
                   className="btn btn--secondary"
@@ -401,15 +402,15 @@ export function ModePicker({
               >
                 取消
               </button>
-              <button
+              <ActionButton
                 type="button"
                 className="btn btn--danger btn--kit"
                 data-testid="mode-full-confirm"
                 disabled={busy}
-                onClick={() => void apply("full_access")}
+                onClick={() => apply("full_access")}
               >
                 {busy ? "切换中…" : "完全放行"}
-              </button>
+              </ActionButton>
             </div>
           </div>
         </div>

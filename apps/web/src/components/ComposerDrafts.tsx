@@ -75,7 +75,7 @@ export function DraftRecovery({ snapshot }: { snapshot: ThreadSnapshot }) {
             <span className="draft-recovery__actions">
               <CopyButton label={copies.length === 1 ? "复制原文" : `复制第 ${i + 1} 条原文`} text={copy.text} />
               <Button compact variant="tertiary" label="删除副本" busy={deleting === copy.id} disabled={deleting !== null}
-                onClick={() => void drop(copy.id)} />
+                onClick={() => drop(copy.id)} />
             </span>
           </li>
         ))}

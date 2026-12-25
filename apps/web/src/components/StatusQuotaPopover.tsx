@@ -35,6 +35,7 @@ import {
   type ThreadId,
 } from "@bosun/client-core";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
+import { ActionButton } from "./kit.tsx";
 
 const EXIT_ANIMATION_MS = 130;
 
@@ -544,22 +545,22 @@ export function QuotaDetail({
           <span className="bosun-quota-detail__title">运行时用量</span>
           <div className="bosun-quota-detail__header-right">
             <StatusText tone="muted">剩余额度</StatusText>
-            <button
+            <ActionButton
               type="button"
               data-testid="quota-popover-refresh"
               aria-label="刷新额度"
               title="刷新额度"
               disabled={connection !== "connected" || quotaRefresh.loading}
-              aria-busy={quotaRefresh.loading || undefined}
+              busy={quotaRefresh.loading}
               className="bosun-quota-refresh-btn"
-              onClick={() => void onRefresh({ manual: true })}
+              onClick={() => onRefresh({ manual: true })}
             >
               <RefreshCw
                 size={14}
                 strokeWidth={1.8}
                 className={quotaRefresh.loading ? "bosun-spin" : undefined}
               />
-            </button>
+            </ActionButton>
           </div>
         </div>
         {view.sharedMachineName && (

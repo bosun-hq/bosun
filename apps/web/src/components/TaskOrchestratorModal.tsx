@@ -18,6 +18,7 @@ import { threadTitle, unsentStart, type UnsentStart } from "../screens/NewThread
 import { ChoiceSelect } from "./FormControls.tsx";
 import { StatusDot } from "./Primitives.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
+import { ActionButton } from "./kit.tsx";
 
 export const MAX_ORCHESTRATION_WORKERS = 4;
 
@@ -772,15 +773,15 @@ export function TaskOrchestratorModal({
                   >
                     取消
                   </button>
-                  <button
+                  <ActionButton
                     type="button"
                     data-testid="orchestrator-start"
                     className="btn btn--primary btn--sm"
                     disabled={!canSubmit}
-                    onClick={() => void executeStart()}
+                    onClick={() => executeStart()}
                   >
                     {submitting ? "正在启动…" : "开始编排"}
-                  </button>
+                  </ActionButton>
                 </div>
               </div>
             </>

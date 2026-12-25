@@ -5,7 +5,7 @@ import {
   resendSeconds, resent, sendBlocked, sendFailed, sending, sent, SOCIAL_NAMES,
   type EmailChange, type LoginMethod, type LoginMethodsList, type LoginMethodsPort, type SocialProvider,
 } from "@bosun/client-core";
-import { Bullets, Button, CodeBoxes, ErrorLine, Field, Modal, MoreMenu, Spinner } from "../components/kit.tsx";
+import { ActionButton, Bullets, Button, CodeBoxes, ErrorLine, Field, Modal, MoreMenu, Spinner } from "../components/kit.tsx";
 import { Icon } from "../components/Icon.tsx";
 import { Section } from "./parts.tsx";
 import "../styles/settings.css";
@@ -87,7 +87,7 @@ export function LoginMethodsPage({ port, heading = true }: { port: LoginMethodsP
     return () => { clearInterval(every); clearTimeout(stop); window.removeEventListener("focus", look); };
   }, [waiting, refresh]);
 
-  const retry = () => { if (!list) setPhase("loading"); void refresh(); };
+  const retry = () => { if (!list) setPhase("loading"); return refresh(); };
   const methods = list?.methods ?? [];
   const only = (id: string) => removalDecision(methods, id) === "last";
   const emails = methods.filter(method => method.kind === "email");
@@ -213,7 +213,7 @@ export function LoginMethodsPage({ port, heading = true }: { port: LoginMethodsP
               return rows.map(method => (
                 <MethodRow key={`${provider}:${method.id}`} id={`login-${provider}`} icon={provider} name={method.login ?? name} meta={methodMeta(method, Date.now())} below={failure}>
                   <Button testId={`login-${provider}-unlink`} label="取消关联" busyLabel="正在取消关联…" compact variant="tertiary"
-                    busy={busy === provider} disabled={busy !== null} dim={only(method.id)} onClick={() => void unlink(method)} />
+                    busy={busy === provider} disabled={busy !== null} dim={only(method.id)} onClick={() => unlink(method)} />
                 </MethodRow>
               ));
             }
@@ -225,7 +225,7 @@ export function LoginMethodsPage({ port, heading = true }: { port: LoginMethodsP
                 {pending
                   ? <Button testId={`login-${provider}-stop`} label="不再等待" compact variant="tertiary" onClick={() => setWaiting(null)} />
                   : offered && <Button testId={`login-${provider}-link`} label="关联" busyLabel="正在打开…" compact
-                      busy={busy === provider} disabled={busy !== null} onClick={() => void link(provider)} />}
+                      busy={busy === provider} disabled={busy !== null} onClick={() => link(provider)} />}
               </MethodRow>
             );
           })}
@@ -376,11 +376,11 @@ function CodeDialog({ id, title, port, known, current, send, confirm, confirmLab
       footer={request => state.step === "code" ? <>
         <Button testId={`${id}-back`} label="上一步" variant="tertiary" disabled={busy} onClick={() => setState(back(state))} />
         <Button testId={`${id}-confirm`} label={confirmLabels[0]} busyLabel={confirmLabels[1]} variant="primary" busy={busy && state.code.length === 6}
-          disabled={confirmBlocked(state)} onClick={() => void submit()} />
+          disabled={confirmBlocked(state)} onClick={() => submit()} />
       </> : <>
         <Button testId={`${id}-cancel`} label="取消" variant="tertiary" disabled={busy} onClick={request} />
         <Button testId={`${id}-send`} label="发送验证码" busyLabel="正在发送…" variant="primary" busy={busy}
-          disabled={state.step !== "address" || !isEmailAddress(state.address)} onClick={() => void sendCode()} />
+          disabled={state.step !== "address" || !isEmailAddress(state.address)} onClick={() => sendCode()} />
       </>}>
       {state.step === "address" && <>
         <p>{!verify ? "验证码会发到新邮箱。验证通过前，旧邮箱仍然可以登录。" : known ? `验证码会发到 ${maskEmail(known)}。` : "验证码会发到你当前的登录邮箱。"}</p>
@@ -395,7 +395,7 @@ function CodeDialog({ id, title, port, known, current, send, confirm, confirmLab
         <p className="set-resend">
           没收到？{seconds > 0
             ? <span data-testid={`${id}-wait`}>{seconds} 秒后可以重新发送。</span>
-            : <button type="button" data-testid={`${id}-resend`} disabled={busy} onClick={() => void sendCode()}>重新发送</button>}
+            : <ActionButton type="button" data-testid={`${id}-resend`} disabled={busy} onClick={() => sendCode()}>重新发送</ActionButton>}
         </p>
       </>}
       {error && <ErrorLine testId={`${id}-error`}>{error}</ErrorLine>}
@@ -432,7 +432,7 @@ function DeleteDialog({ name, remove, gone, onClose, onLast, onReauth }: {
     <Modal id="login-delete-dialog" title={`删除通行密钥「${name}」?`} onClose={onClose} busy={busy}
       footer={request => <>
         <Button testId="login-delete-cancel" label="取消" variant="tertiary" disabled={busy} onClick={request} />
-        <Button testId="login-delete-confirm" label="删除" busyLabel="正在删除…" variant="danger-soft" busy={busy} onClick={() => void confirm()} />
+        <Button testId="login-delete-confirm" label="删除" busyLabel="正在删除…" variant="danger-soft" busy={busy} onClick={() => confirm()} />
       </>}>
       <Bullets lines={["之后不能再用它登录 Bosun", "密码管理器里的那条记录需要你自己删除", "已经登录的设备不受影响"]} />
       {error && <ErrorLine testId="login-delete-error">{error}</ErrorLine>}

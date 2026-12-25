@@ -17,6 +17,7 @@ import { DiffView } from "./DiffView.tsx";
 import { MarkdownBody } from "./MarkdownBody.tsx";
 import { StatusDot } from "./Primitives.tsx";
 import { useModalFocus } from "./useModalFocus.ts";
+import { ActionButton } from "./kit.tsx";
 
 const NO_BRIEF: ThreadBrief = { rev: 0, text: "", by: "user", ts: 0 };
 const SEEN_KEY = "bosun.briefs.seen";
@@ -234,20 +235,20 @@ function ThreadBriefDialog({
                 <button type="button" className="btn btn--secondary" disabled={busy} onClick={() => (brief.text ? update(null) : (update(null), onClose()))}>
                   {draft.text === draft.base ? "取消" : "放弃修改"}
                 </button>
-                <button
+                <ActionButton
                   type="submit"
                   className="btn btn--primary"
                   data-testid="thread-brief-save"
-                  aria-busy={busy || undefined}
+                  busy={busy}
                   disabled={busy || tooLong || draft.text.trim() === brief.text}
                 >
                   {busy ? "正在保存…" : "保存"}
-                </button>
+                </ActionButton>
               </>
             ) : comparing && before ? (
-              <button type="button" className="btn btn--secondary" data-testid="thread-brief-restore" disabled={busy} onClick={() => void save(before.text)}>
+              <ActionButton type="button" className="btn btn--secondary" data-testid="thread-brief-restore" disabled={busy} onClick={() => save(before.text)}>
                 {busy ? "正在恢复…" : "恢复上一版"}
-              </button>
+              </ActionButton>
             ) : (
               <button type="button" className="btn btn--secondary" data-testid="thread-brief-edit" onClick={() => update({ base: brief.text, text: brief.text })}>
                 修改
