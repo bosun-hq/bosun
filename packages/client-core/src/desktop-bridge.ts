@@ -52,6 +52,7 @@ import {
   type IncomingTaskOutcome,
 } from "./models/incoming-tasks.ts";
 import { quotaFailures } from "./models/quota-error.ts";
+import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
 import { followUpReply, readSubtaskResult, sendFollowUpReply } from "./models/thread-messages.ts";
 import type {
@@ -1982,6 +1983,12 @@ export class DesktopBridgeDataSource implements BosunDataSource {
 
     const machines = this.machines();
     const limitNotes = quotaFailures(machines, Date.now(), filter.runtime).map(failure => failure.text);
+    // A window the host did not name has the time the machine was last seen, not that of a reading.
+    const isCached = (runtime: Machine["runtimes"][number], machine: Machine) => {
+      const read = extractRuntimeQuotaGroups(machine, runtime, Date.now())
+        .filter(group => group.windows.some(window => window.window !== "unknown"));
+      return !!runtime.quotaError && (!read.length || read.some(group => group.quotaError));
+    };
     const limits: QuotaLimitItem[] = (u.quotas ?? [])
       .map(q => {
         const rtId = normalizeRuntimeId(q.runtime);
@@ -1996,7 +2003,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           kind: "percent" as const,
           remainingPct: Math.round(q.remainingFraction * 100),
           limited: q.remainingFraction <= 0,
-          ...(machines.some(m => m.online && m.runtimes.some(rt => rt.id === rtId && rt.quotaError)) ? { cached: true } : {}),
+          ...(machines.some(m => m.online && m.runtimes.some(rt => rt.id === rtId && isCached(rt, m))) ? { cached: true } : {}),
         };
       })
       .filter(q => !filter.runtime || q.runtime === filter.runtime)
