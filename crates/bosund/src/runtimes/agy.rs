@@ -11,6 +11,7 @@
 //!   and `notStarted` sliding-window detection.
 
 use chrono::{DateTime, Utc};
+use futures_util::future::OptionFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -1207,6 +1208,8 @@ fn usage_row(result: Option<&Value>, model: Option<&str>, context: Option<(u64, 
 
 /// Time a stopped turn gets to end by itself before its process is ended.
 const FORCE_STOP: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 10_000 });
+/// Time the command loop waits until a stop is written. After it, the stop is still on its way.
+const CANCEL_LIMIT: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 1_000 });
 /// Time the CLI gets to show that it received a prompt.
 const RECEIPT_LIMIT: Duration = Duration::from_millis(if cfg!(test) { 1_500 } else { 60_000 });
 
@@ -1262,19 +1265,21 @@ impl AgyAcpAdapter {
         self.hooks.lock().unwrap_or_else(|e| e.into_inner()).extras.effort
     }
 
-    /// Waits for the prompt's result. There is no limit on a turn that has begun: it may be waiting
+    /// Sends the prompt and waits for its result. There is no limit on a turn that has begun: it may be waiting
     /// for the person, or for a tool that runs for hours. A long silence only gets a notice.
-    async fn wait_for_result(
-        &self,
-        proc: &AcpProcess,
-        mut answer: oneshot::Receiver<link::Reply>,
-        receipts: u64,
-    ) -> link::Reply {
-        let receipt = tokio::time::Instant::now() + RECEIPT_LIMIT;
+    async fn prompt(&self, proc: &AcpProcess, prompt: Value) -> link::Reply {
+        let receipts = proc.link.receipts();
+        let mut sending = Box::pin(proc.link.send("session/prompt", prompt));
+        let mut answer: Option<oneshot::Receiver<link::Reply>> = None;
+        let mut receipt = tokio::time::Instant::now() + RECEIPT_LIMIT;
         let mut received = false;
         let mut limit: Option<tokio::time::Instant> = None;
         let mut look = tokio::time::Instant::now();
         loop {
+            // The stop may have come before this turn listened to the signal.
+            if limit.is_none() && (self.interrupted.load(Ordering::SeqCst) || proc.link.halted().is_some()) {
+                limit = Some(tokio::time::Instant::now() + FORCE_STOP);
+            }
             let expired = async {
                 match limit {
                     Some(at) => tokio::time::sleep_until(at).await,
@@ -1282,15 +1287,16 @@ impl AgyAcpAdapter {
                 }
             };
             tokio::select! {
-                answer = &mut answer => return answer.unwrap_or_else(|_| Err(outcome::gone())),
+                sent = &mut sending, if answer.is_none() => {
+                    answer = Some(sent?);
+                    receipt = tokio::time::Instant::now() + RECEIPT_LIMIT;
+                }
+                Some(answer) = OptionFuture::from(answer.as_mut()) => {
+                    return answer.unwrap_or_else(|_| Err(outcome::gone()));
+                }
                 () = self.signal.notified() => {
                     if self.closing.load(Ordering::SeqCst) {
                         return Err(outcome::gone());
-                    }
-                    if limit.is_none()
-                        && (self.interrupted.load(Ordering::SeqCst) || proc.link.halted().is_some())
-                    {
-                        limit = Some(tokio::time::Instant::now() + FORCE_STOP);
                     }
                 }
                 () = expired => {
@@ -1300,7 +1306,8 @@ impl AgyAcpAdapter {
                 () = tokio::time::sleep_until(look) => look = proc.link.watch_silence(),
                 () = tokio::time::sleep_until(receipt), if !received => {
                     received = true;
-                    if proc.link.receipts() == receipts {
+                    // Without an answer to wait for, the CLI stopped reading in the middle of the line.
+                    if answer.is_none() || proc.link.receipts() == receipts {
                         proc.shutdown().await;
                         return Err(unconfirmed());
                     }
@@ -1564,16 +1571,7 @@ impl RuntimeAdapter for AgyAcpAdapter {
             });
 
             let prompt = json!({ "sessionId": sid, "prompt": prompt_blocks });
-            let receipts = link.receipts();
-            let res = match tokio::time::timeout(RECEIPT_LIMIT, link.send("session/prompt", prompt)).await {
-                Ok(Ok(answer)) => self.wait_for_result(&proc, answer, receipts).await,
-                Ok(Err(error)) => Err(error),
-                // The CLI stopped reading in the middle of the line.
-                Err(_) => {
-                    proc.shutdown().await;
-                    Err(unconfirmed())
-                }
-            };
+            let res = self.prompt(&proc, prompt).await;
 
             let stopped = self.interrupted.load(Ordering::SeqCst);
             let reason = match (&res, stopped) {
@@ -1639,7 +1637,10 @@ impl RuntimeAdapter for AgyAcpAdapter {
             // First, since a CLI that stopped reading holds up what follows.
             self.signal.notify_one();
             if let Some(proc) = proc {
-                proc.link.cancel_turn().await;
+                let link = Arc::clone(&proc.link);
+                // A prompt that is still being written holds the input.
+                let cancel = tokio::spawn(async move { link.cancel_turn().await });
+                let _ = tokio::time::timeout(CANCEL_LIMIT, cancel).await;
                 proc.link.close_cards("interrupted");
             }
             Ok(())
