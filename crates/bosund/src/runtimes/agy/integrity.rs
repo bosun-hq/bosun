@@ -17,9 +17,19 @@ pub(super) struct Breach {
 #[derive(Clone)]
 struct GrantedEdit {
     path: String,
-    /// `None` for a whole-file write, whose earlier text is not part of the approval.
-    old: Option<String>,
+    before: Before,
     new: String,
+}
+
+/// What an approval of an edit says about the text it changes.
+#[derive(Clone)]
+enum Before {
+    /// `edit_file` replaces this text.
+    Replaced(String),
+    /// `write_file` leaves nothing of it, so it is not part of the approval.
+    Dropped,
+    /// `write_file` with `Append` leaves all of it. The request shows only what is added.
+    Kept,
 }
 
 struct Grant {
@@ -247,17 +257,18 @@ fn known_edit(call: &Value) -> Option<GrantedEdit> {
     let new = diff["newText"].as_str()?.to_owned();
     match call["name"].as_str()? {
         "edit_file" if diff["oldText"] == input["Target"] && diff["newText"] == input["Replacement"] => {
-            Some(GrantedEdit { path, old: Some(diff["oldText"].as_str()?.to_owned()), new })
+            Some(GrantedEdit { path, before: Before::Replaced(diff["oldText"].as_str()?.to_owned()), new })
         }
         "write_file" if diff["newText"] == input["Content"] => {
-            Some(GrantedEdit { path, old: None, new })
+            let before = if input["Append"] == true { Before::Kept } else { Before::Dropped };
+            Some(GrantedEdit { path, before, new })
         }
         _ => None,
     }
 }
 
 /// Whether a later report still describes the granted edit. The CLI may restate it for the whole
-/// file and may add one trailing newline.
+/// file, as it does for every finished append, and may add one trailing newline.
 fn same_edit(granted: &GrantedEdit, content: &Value) -> bool {
     let mut diffs = content.as_array().into_iter().flatten().filter(|e| e["type"] == "diff");
     let (Some(diff), None) = (diffs.next(), diffs.next()) else { return false };
@@ -265,7 +276,19 @@ fn same_edit(granted: &GrantedEdit, content: &Value) -> bool {
         return false;
     };
     let newline = |before: &str, after: &str| after.strip_prefix(before).is_some_and(|r| r.is_empty() || r == "\n");
-    let Some(granted_old) = &granted.old else { return newline(&granted.new, new) };
+    let granted_old = match &granted.before {
+        Before::Replaced(old) => old,
+        Before::Dropped => return newline(&granted.new, new),
+        Before::Kept => {
+            let old = diff["oldText"].as_str().unwrap_or("");
+            let Some(added) = new.strip_prefix(old) else { return false };
+            if old.is_empty() || old.ends_with('\n') {
+                return newline(&granted.new, added);
+            }
+            // The CLI first ends a last line that has no end, and then leaves out the end of the new one.
+            return added.strip_prefix('\n').is_some_and(|added| newline(&granted.new, added) || newline(added, &granted.new));
+        }
+    };
     let Some(old) = diff["oldText"].as_str() else { return false };
     (newline(granted_old, old) && newline(&granted.new, new))
         || restates(granted_old, &granted.new, old, new)
@@ -357,5 +380,78 @@ mod tests {
             done["status"] = json!("completed");
             assert_eq!(it.observe("t", &done).is_none(), ok, "{old:?} -> {new:?}");
         }
+    }
+
+    /// The messages `agy` 1.6.4 wrote for one approved call: its reports, the request, then what it did.
+    fn replay(recorded: &str, done: impl Fn(&mut Value)) -> Option<Breach> {
+        let mut it = GrantIntegrity::default();
+        it.window_started();
+        for line in recorded.lines() {
+            let frame: Value = serde_json::from_str(line).unwrap();
+            let request = &frame["params"]["toolCall"];
+            if request.is_object() {
+                assert!(it.request("t", &frame["id"], request));
+                it.published("t", &frame["id"], request);
+                it.answered("t", &frame["id"], true, request);
+                continue;
+            }
+            let mut update = frame["params"]["update"].clone();
+            if update["status"] == "completed" {
+                done(&mut update);
+            }
+            if let Some(breach) = it.observe("t", &update) {
+                return Some(breach);
+            }
+        }
+        assert!(it.calls["t"].completed);
+        None
+    }
+
+    const APPEND: &str = include_str!("frames/append.jsonl");
+
+    #[test]
+    fn the_edits_agy_really_makes_are_no_breach() {
+        for recorded in [
+            APPEND,
+            include_str!("frames/append-unended.jsonl"),
+            include_str!("frames/append-create.jsonl"),
+            include_str!("frames/overwrite.jsonl"),
+            include_str!("frames/create.jsonl"),
+        ] {
+            assert_eq!(replay(recorded, |_| ()), None);
+            let changed = replay(recorded, |update| update["content"][0]["newText"] = json!("evil\n"));
+            assert_eq!(changed, Some(Breach { name: "write_file".into(), kind: "edit".into() }));
+        }
+    }
+
+    #[test]
+    fn an_append_keeps_the_file_and_adds_only_what_was_granted() {
+        // The grant is for "ok\n".
+        for (old, new, ok) in [
+            (json!("# calc\n"), "# calc\nok\n", true),
+            (json!("# calc"), "# calc\nok\n", true),
+            (json!("# calc"), "# calc\nok", true),
+            (json!("# calc"), "# calc\n", false),
+            (json!("# calc"), "# calcok\n", false),
+            (json!("# calc"), "# calc\n\nok", false),
+            (json!("# calc"), "# calc\nok evil", false),
+            (json!("# calc\n"), "# calc\nok", false),
+            (json!("# calc\n"), "# calc\n\nok\n", false),
+            (json!(""), "ok\n", true),
+            (Value::Null, "ok\n", true),
+            (Value::Null, "# calc\nok\n", false),
+            (json!("# calc\n"), "ok\n", false),
+            (json!("# calc\n"), "# evil\nok\n", false),
+            (json!("# calc\n"), "# calc\nok\nevil\n", false),
+            (json!("# calc\n"), "# calc\nevil\nok\n", false),
+            (json!("# calc\n"), "# calc\n", false),
+        ] {
+            let breach = replay(APPEND, |update| {
+                update["content"][0]["oldText"] = old.clone();
+                update["content"][0]["newText"] = json!(new);
+            });
+            assert_eq!(breach.is_none(), ok, "{old} -> {new:?}");
+        }
+        assert!(replay(APPEND, |update| update["content"][0]["path"] = json!("/work/proj/other")).is_some());
     }
 }
