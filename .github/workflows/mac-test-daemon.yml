@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   daemon:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -21,7 +21,7 @@ jobs:
           bun-version: 1.4.3
       - run: bun install --frozen-lockfile
       - run: |
-          rustup toolchain install 1.100.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal  --target aarch64-apple-darwin
           echo 'RUSTUP_TOOLCHAIN=1.100.0' >> "$GITHUB_ENV"
       - run: |
           set -euo pipefail
