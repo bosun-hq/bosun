@@ -703,6 +703,7 @@ async fn artifact_cards_follow_verified_records_and_only_move_forward() {
             title: "Weekly report".into(),
             artifact_kind: ArtifactKind::Html,
             entry: None,
+            files: None,
             byte_len: v1.len() as u64,
             preview_url: None,
             version: 1,

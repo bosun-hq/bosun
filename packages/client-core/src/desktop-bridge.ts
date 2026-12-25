@@ -75,7 +75,7 @@ import { commandFailure } from "./models/command-failure.ts";
 import { readRetryOffer } from "./models/task-offers.ts";
 import { readSubtaskMoves } from "./models/reassign.ts";
 import { readAttemptPause, readThreadPause, usageLimitNotice } from "./models/usage-limits.ts";
-import { daemonReason, daemonText, rejectionText } from "./models/daemon-text.ts";
+import { daemonText, rejectionText, subtaskText } from "./models/daemon-text.ts";
 import {
   assertIncomingDecision,
   incomingTaskAttention,
@@ -336,6 +336,8 @@ interface RustProjectView {
 interface RustThreadSummary {
   id: string;
   parentThreadId?: string | null;
+  taskId?: string;
+  taskAttempt?: number;
   title: string;
   machineId: string;
   machineName: string;
@@ -1473,6 +1475,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     return {
       id: t.id,
       ...(derivedParent ? { parentThreadId: derivedParent } : {}),
+      ...(t.taskId ? { taskId: t.taskId } : {}),
+      ...(t.taskAttempt ? { taskAttempt: t.taskAttempt } : {}),
       ...(t.homeThreadId ? { homeThreadId: t.homeThreadId } : {}),
       ...(t.continues ? { continues: t.continues } : {}),
       ...(forkedFrom && forkedFrom.sourceThread !== t.id ? { forkedFrom } : {}),
@@ -1600,21 +1604,21 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       state,
       ...(usagePause ? { usagePause } : {}),
       ...(phase ? { phase } : {}),
-      ...(sub.currentAction ? { currentAction: daemonText(sub.currentAction, this.machineNameOf) } : {}),
+      ...(sub.currentAction ? { currentAction: subtaskText(state, sub.currentAction, this.machineNameOf) } : {}),
       ...(sub.dependsOn && sub.dependsOn.length > 0 ? { dependsOn: sub.dependsOn } : {}),
       ...(sub.progressTotal && sub.progressTotal > 0
         ? { progress: { completed: sub.progressCompleted ?? 0, total: sub.progressTotal } }
         : {}),
       ...(sub.blockingReason ? { blockingReason: sub.blockingReason } : {}),
       ...(sub.blockingReason && state === "waiting_input" ? { pendingPrompt: sub.blockingReason } : {}),
-      ...(sub.errorDetail ? { errorDetail: daemonReason(sub.errorDetail, this.machineNameOf) } : {}),
-      ...(sub.resultSummary ? { resultSummary: sub.resultSummary } : {}),
+      ...(sub.errorDetail ? { errorDetail: subtaskText(state, sub.errorDetail, this.machineNameOf) } : {}),
+      ...(sub.resultSummary ? { resultSummary: subtaskText(state, sub.resultSummary, this.machineNameOf) } : {}),
       ...(sub.attempt ? { attempt: sub.attempt } : {}),
       ...(sub.attemptId ? { attemptId: sub.attemptId } : {}),
       ...(sub.canRetry || state === "failed" || state === "cancelled" ? { canRetry: Boolean(sub.canRetry) } : {}),
       ...(retryOffer ? { retryOffer } : {}),
       ...(moves ? { moves } : {}),
-      summary: daemonText(sub.latestOutput ?? "", this.machineNameOf),
+      summary: subtaskText(state, sub.latestOutput ?? "", this.machineNameOf),
       updatedAt: sub.updatedAtMs,
       ts: sub.updatedAtMs,
     };
@@ -1981,7 +1985,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
             machineOnline: true,
             runtime: summary.location.runtime,
             state: mapSubtaskState(String(raw.status ?? "running")),
-            summary: daemonText(String(raw.summary ?? ""), this.machineNameOf),
+            summary: subtaskText(mapSubtaskState(String(raw.status ?? "running")), String(raw.summary ?? ""), this.machineNameOf),
             updatedAt: ts,
             ts,
           });
@@ -2016,6 +2020,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           artifactKind,
           version,
           bytes: deleted || !Number.isFinite(rawBytes) || rawBytes < 0 ? 0 : rawBytes,
+          ...(typeof raw.files === "number" ? { files: raw.files } : {}),
           mime,
           state: deleted ? "deleted" : "active",
           ...(previewHtml !== undefined ? { previewHtml } : {}),
@@ -2031,7 +2036,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         const notice = typeof raw.compaction === "string"
           ? compactionItem(id, raw.compaction, data, ts)
           : data.code === "usage_limited" && data.failure
-          ? usageLimitNotice({ item: String(data.item), status: "failed", data: { failure: data.failure, endedAt: ts }, ts })
+          ? usageLimitNotice({ item: String(data.item), status: "failed", data: { failure: data.failure, runtime: data.runtime, endedAt: ts }, ts })
           : noticeItem(failed ? "error" : "notice", id, data, ts, this.machineNameOf);
         if (notice) items.push(notice);
       }

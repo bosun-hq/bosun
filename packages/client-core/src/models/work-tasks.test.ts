@@ -176,6 +176,19 @@ describe("buildWorkTasks", () => {
     expect(tasks.get("root")).toMatchObject({ status: "running", note: "1 个子任务未结束" });
   });
 
+  it("asks for the current attempt only and keeps the earlier ones in its history", () => {
+    const attempt = (n: number) => thread(`child_${n}`, { taskId: "s", taskAttempt: n, parentThreadId: "root", badge: "new_result" });
+    const input = (childThreadId?: string) => ({
+      threads: [thread("root"), attempt(2), attempt(1), attempt(3)],
+      subtasks: [subtask("s", { state: childThreadId ? "running" as const : "queued" as const, ...(childThreadId ? { childThreadId } : {}) })],
+    });
+    const tasks = tasksById(input("child_3"));
+    expect([...tasks.keys()].sort()).toEqual(["root", "s"]);
+    expect(tasks.get("s")!.earlierAttempts).toEqual([{ threadId: "child_1", attempt: 1 }, { threadId: "child_2", attempt: 2 }]);
+    // A queued attempt has no thread yet.
+    expect(tasksById(input()).get("s")!.earlierAttempts).toHaveLength(3);
+  });
+
   it("puts a child session's approval on the subtask only, and points at the exact item", () => {
     const tasks = tasksById({
       threads: [thread("root", { badge: "waiting_approval" }), thread("child", { parentThreadId: "root" })],

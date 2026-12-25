@@ -953,9 +953,9 @@ test("a task that never ran says so in the user's language, from its state and n
     [{ state: "declined", now: "The user declined the task." }, { state: "declined", summary: "这个任务被拒绝了，没有运行。" }],
     [
       { state: "not_started", reason: "expired", now: "The task was not started (expired)." },
-      { state: "not_started", summary: "这个请求已经过期，需要重新发起。" },
+      { state: "not_started", summary: "等待太久，任务已经过期，没有运行。" },
     ],
-    [{ state: "not_started", reason: "odd_code", now: "The task was not started (odd_code)." }, { state: "not_started", summary: "任务没有启动（odd_code）。" }],
+    [{ state: "not_started", reason: "odd_code", now: "The task was not started (odd_code)." }, { state: "not_started", summary: "任务没有启动。" }],
   ];
   cards.forEach(([{ now, ...data }], i) => h.seal({
     item: `itm_task_${i}`, kind: "task", status: "failed", ts: ts + i + 1,

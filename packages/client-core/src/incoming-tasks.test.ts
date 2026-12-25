@@ -239,7 +239,7 @@ describe("texts from the machine", () => {
     );
     expect(daemonText("Confirmed scope for 1 subtask(s): untrusted_remote_target:dev_gone", nameOf)).not.toContain("dev_gone");
     expect(daemonText("Waiting for target approval")).toBe("等待在目标机器上接受");
-    expect(daemonText("Target ended task (NotStarted): expired")).toBe("这个请求已经过期，需要重新发起。");
+    expect(daemonText("Target ended task (NotStarted): expired")).toBe("等待太久，任务已经过期，没有运行。");
     expect(daemonText("Blocked: 用哪个端口？")).toBe("等待回答：用哪个端口？");
   });
 
@@ -265,6 +265,10 @@ describe("texts from the machine", () => {
     expect(notice({ code: "runtime_auth_retry", text: "Authentication failed. The runtime is retrying." })).toMatchObject({ tone: "warning" });
     expect(notice({ code: "constructor", text: "own\u202e words", level: "warning" })).toMatchObject({ tone: "warning", title: "own words" });
     expect(noticeItem("error", "n", { message: "Reconnecting", willRetry: true }, 1)).toMatchObject({ tone: "neutral", title: "运行时遇到临时错误，已自动重试" });
-    expect(noticeItem("error", "n", { message: "boom" }, 1)).toMatchObject({ tone: "danger", title: "出错了", body: "boom" });
+    expect(noticeItem("error", "n", { message: "boom" }, 1)).toMatchObject({ tone: "danger", title: "出错了", detail: "boom" });
+    expect(noticeItem("error", "n", { class: "runtime_unavailable", message: "Claude Code could not start (bad_config)" }, 1)).toMatchObject({
+      title: "运行时不可用", body: expect.stringContaining("没能启动"), detail: "Claude Code could not start (bad_config)",
+    });
+    expect(noticeItem("error", "n", { class: "provider_error", message: "模型没有回应" }, 1)).toMatchObject({ body: "模型没有回应" });
   });
 });

@@ -382,6 +382,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 title: "GPUI Core Migration Benchmark Report".into(),
                 artifact_kind: ArtifactKind::Html,
                 entry: Some("index.html".into()),
+                files: None,
                 byte_len: DEMO_ARTIFACT_HTML.len() as u64,
                 preview_url: None,
                 version: 1,

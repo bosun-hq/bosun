@@ -252,6 +252,8 @@ export interface ThreadSummary {
   parentThreadId?: ThreadId;
   /** The task this thread runs. A task that no thread asked for has no parent. */
   taskId?: string;
+  /** Which attempt of that task it runs, from 1. */
+  taskAttempt?: number;
   /** `project` marks a session made to be the main chat of its project. */
   role?: "project";
   /** The main chat of the project that the user opened this Thread in. */
@@ -778,6 +780,8 @@ export interface ArtifactItem {
   artifactKind: "html" | "site" | "markdown" | "text" | "image";
   version: number;
   bytes: number;
+  /** How many files a site has. */
+  files?: number;
   mime: string;
   state: "active" | "deleted";
   previewHtml?: string;
@@ -798,6 +802,10 @@ export interface NoticeItem {
   tone: "danger" | "warning" | "info" | "neutral";
   title: string;
   body: string;
+  /** The program's own words, when `body` explains them. */
+  detail?: string;
+  /** The agent that ran then. The thread can have another one now. */
+  runtime?: RuntimeLabel;
   /** One line without a card: something that only happened. */
   quiet?: boolean;
   /** It still goes on. */

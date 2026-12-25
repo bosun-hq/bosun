@@ -1646,6 +1646,7 @@ fn apply_artifact_record(d: &mut EngineData, thread_id: &str, record: ArtifactRe
             title: active.title.clone(),
             artifact_kind: active.kind,
             entry: active.entry.clone(),
+            files: active.files,
             byte_len: active.bytes,
             preview_url: kept_preview_url.filter(|_| unchanged),
             version,
@@ -1663,6 +1664,7 @@ fn apply_artifact_record(d: &mut EngineData, thread_id: &str, record: ArtifactRe
             title: title.clone(),
             artifact_kind: *kind,
             entry: None,
+            files: None,
             byte_len: 0,
             preview_url: None,
             version,
@@ -5871,8 +5873,10 @@ impl ClientEngine {
                         sub.blocking_reason = Some(format!("{} is offline", sub.machine_name));
                         return Ok(ActionOutcome::Ok);
                     }
-                    sub.attempt = sub.attempt.saturating_add(1);
-                    sub.attempt_id = Some(format!("{subtask_id}.a{}", sub.attempt));
+                    // The card of the new attempt can arrive before the answer to the command.
+                    if !sub.next_attempt(&attempt_id) {
+                        return Ok(ActionOutcome::Ok);
+                    }
                     sub.status = SubtaskStatus::Running;
                     sub.phase = "building".into();
                     sub.current_action = format!("正在进行第 {} 次尝试", sub.attempt);
@@ -10786,6 +10790,8 @@ fn stored_thread_from_summary(summary: &ThreadSummaryView) -> StoredThread {
             "role": summary.project.role,
             "home": summary.project.home_thread_id,
             "parentThread": summary.project.parent_thread_id,
+            "task": summary.project.task_id,
+            "attempt": summary.project.task_id.as_ref().zip(summary.project.task_attempt).map(|(task, attempt)| format!("{task}.a{attempt}")),
             "createdAt": summary.project.created_at_ms,
             "continues": summary.project.continues,
             "forkedFrom": summary.project.forked_from,
@@ -12092,10 +12098,16 @@ fn read_thread_identity(summary: &mut ThreadSummaryView, header: &Value) {
     let home = other_thread("/home");
     let continues = other_thread("/continues");
     let ticket = other_thread("/ticket");
+    let task = other_thread("/task").or_else(|| other_thread("/parent/task"));
+    let attempt = other_thread("/attempt")
+        .or_else(|| other_thread("/parent/attempt"))
+        .and_then(|id| id.rsplit_once(".a")?.1.parse().ok());
     let project = &mut summary.project;
     project.parent_thread_id = parent.or(project.parent_thread_id.take());
     project.home_thread_id = home.or(project.home_thread_id.take());
     project.continues = continues.or(project.continues.take());
+    project.task_id = task.or(project.task_id.take());
+    project.task_attempt = attempt.or(project.task_attempt);
     project.ticket_id = ticket.or(project.ticket_id.take());
     project.imported |= header.get("importedFrom").is_some();
     let own = header.get("machine").is_none_or(|machine| machine == summary.machine_id.as_str());
@@ -13544,7 +13556,7 @@ fn apply_verified_record_body(
                     tone: NoticeTone::Info,
                     text: String::new(),
                     ts_ms: data["endedAt"].as_i64().unwrap_or(ts),
-                    data: Some(json!({ "code": "usage_limited", "item": item_id, "status": status, "failure": data["failure"] })),
+                    data: Some(json!({ "code": "usage_limited", "item": item_id, "status": status, "runtime": data["runtime"], "failure": data["failure"] })),
                     compaction: None,
                 };
                 match detail.timeline.iter_mut().find(|item| item.id() == view.id()) {

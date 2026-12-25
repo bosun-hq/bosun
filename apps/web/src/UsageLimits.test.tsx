@@ -115,6 +115,9 @@ it("explains the pause in the timeline and marks the row in the sidebar", async 
   await press("notice-details:n_1");
   expect(screen.getByTestId("notice-body:n_1")).toHaveTextContent(/会话（5 小时）.+resets 6pm/);
   cleanup();
+  show({ items: [{ kind: "notice", id: "n_1", code: "usage_limited", tone: "warning", title: "", body: "", quiet: true, ts: 1, limit, runtime: "Codex" }] }, PAUSE);
+  expect(screen.getByTestId("limit-notice:n_1")).toHaveTextContent("因 Codex 用量上限暂停");
+  cleanup();
   render(<ThreadLimitMark thread={template} subtasks={[paused("tsk_1")]} />);
   expect(screen.getByRole("img", { name: "1 个子任务因用量暂停" })).toHaveTextContent("1 暂停");
 });

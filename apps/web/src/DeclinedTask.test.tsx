@@ -1,6 +1,6 @@
 import React from "react";
 import { afterEach, expect, it, vi } from "vitest";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { DemoDataSource, type SubtaskItem } from "@bosun/client-core";
 import { TaskLine } from "./components/TaskLine.tsx";
 import { TaskRow, useWorkTasks } from "./components/TaskRow.tsx";
@@ -39,15 +39,19 @@ it("shows a declined task as declined, without a check and without a retry", () 
 it("shows the result message of a declined task in Chinese", () => {
   const snapshot = structuredClone(source.thread(declined.parentThreadId)!);
   const result = (taskId: string, md: string) => ({ kind: "user" as const, id: `itm_task_result_${taskId}.a1`, md, ts: 1, subtaskResult: { taskId, failed: true } });
-  snapshot.items = [declined, result(declined.id, "The user declined the task."), result("tsk_other", "Tests fail.")];
+  snapshot.items = [declined, result(declined.id, "The user declined the task."), result("tsk_other", "Tests fail."), result("tsk_start", "Claude Code could not start (bad_config)")];
   vi.spyOn(source, "thread").mockReturnValue(snapshot);
   const { container } = render(
     <PreferencesProvider>
       <ThreadScreen source={source} threadId={declined.parentThreadId} showBackButton={false} onBack={vi.fn()} onOpenMachineSettings={vi.fn()} />
     </PreferencesProvider>,
   );
-  const [first, second] = [...container.querySelectorAll('[data-testid^="task-result:"]')];
+  const [first, second, third] = [...container.querySelectorAll('[data-testid^="task-result:"]')];
   expect(first).toHaveTextContent(SUMMARY);
   expect(first).not.toHaveTextContent("The user declined");
   expect(second).toHaveTextContent("Tests fail.");
+  expect(third).toHaveTextContent("没能启动");
+  expect(third).not.toHaveTextContent("bad_config");
+  fireEvent.click(within(third as HTMLElement).getByRole("button", { name: "详情" }));
+  expect(third).toHaveTextContent("Claude Code could not start (bad_config)");
 });

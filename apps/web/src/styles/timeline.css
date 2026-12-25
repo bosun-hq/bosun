@@ -234,3 +234,9 @@ button.work-line[aria-expanded="true"]:not([data-thought]) { background: var(--f
 @media (prefers-reduced-motion: reduce) {
   .lightbox, .pic img, .drawing__details { animation: none; }
 }
+
+/* What a program wrote itself, under the sentence that explains it */
+.original > button { padding: 0; font-size: 12px; line-height: 20px; color: var(--description); }
+.original > button:hover { color: var(--subtitle); }
+.original > pre { margin: 4px 0 0; padding: 8px 10px; border-radius: 8px; background: var(--fill-weak); font: 12px/18px var(--font-mono, monospace); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--subtitle); user-select: text; }
+.bosun-task-attempts { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 2px 12px 6px 36px; }
