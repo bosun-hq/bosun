@@ -83,6 +83,8 @@ import {
 } from "./screens/UsageTab.tsx";
 import { PreferencesProvider, usePreferences } from "./state/preferences.tsx";
 import { useWorkspaceLayout } from "./state/workspace-layout.tsx";
+import { mobileLinkRoute } from "@bosun/client-core/mobile";
+import { attachMobilePush, mobilePushFor, mobileShell } from "./mobile/shell.ts";
 
 type MainTab = "threads" | "tasks" | "usage" | "settings";
 
@@ -186,23 +188,29 @@ function BosunShell({
       setMobileKeyboardOpen(false);
       return;
     }
+    // The keyboard either covers the page, which shrinks only the visual viewport, or shrinks the page itself.
+    const full = { width: window.innerWidth, height: window.innerHeight };
     const check = () => {
       const vv = window.visualViewport;
+      if (window.innerWidth !== full.width) Object.assign(full, { width: window.innerWidth, height: window.innerHeight });
+      full.height = Math.max(full.height, window.innerHeight);
       const active = document.activeElement;
       const editing =
         active instanceof HTMLInputElement ||
         active instanceof HTMLTextAreaElement ||
         (active instanceof HTMLElement && active.isContentEditable);
-      const shrunk = vv ? vv.height < window.innerHeight - 120 : false;
+      const shrunk = Math.min(vv?.height ?? window.innerHeight, window.innerHeight) < full.height - 120;
       setMobileKeyboardOpen(Boolean(editing && shrunk));
     };
     const vv = window.visualViewport;
     vv?.addEventListener("resize", check);
+    window.addEventListener("resize", check);
     document.addEventListener("focusin", check);
     document.addEventListener("focusout", check);
     check();
     return () => {
       vv?.removeEventListener("resize", check);
+      window.removeEventListener("resize", check);
       document.removeEventListener("focusin", check);
       document.removeEventListener("focusout", check);
     };
@@ -631,10 +639,12 @@ function BosunShell({
       const signingOutAccountId = current.source.accountId;
       const signingOutDeviceId = current.source.deviceId;
       const allowLoopback = authServices?.allowInsecureLoopback ?? isLoopbackBrowserOrigin();
-      current.source.close?.();
       nativeBridgeSourceRef.current = null;
       // Transition out of the workspace immediately so an active session is never retained.
       setAuth({ status: "unauthenticated", notice: "正在退出登录…", canRetryRestore: false });
+      // The server only takes this phone off its notifications while the session is still open.
+      await mobilePushFor(current.source)?.signOut();
+      current.source.close?.();
 
       if (!initialSource && relayUrl && signingOutAccountId && signingOutDeviceId) {
         try {
@@ -667,6 +677,7 @@ function BosunShell({
             relayUrl,
             allowInsecureLoopback: allowLoopback,
             ...(authServices?.fetchImpl ? { fetchImpl: authServices.fetchImpl } : {}),
+            ...(authServices?.openSocket ? { openSocket: authServices.openSocket } : {}),
           });
           await client.signOut();
         } catch {
@@ -709,6 +720,29 @@ function BosunShell({
     });
   }, [activeSource, initialSource, resetTransientUi, getAuthStore]);
 
+  useEffect(() => (activeSource ? attachMobilePush(activeSource) : undefined), [activeSource]);
+
+  // Updates pending route state only; auth gate still blocks workspace rendering until authenticated.
+  const followRoute = useCallback((route: ParsedDeepLink) => {
+    setTab(route.tab);
+    setCreatingThread(false);
+    setActiveThreadId(route.threadId);
+    setFocusItemId(route.itemId);
+  }, []);
+
+  // `bosun://` links that iOS hands to the installed app.
+  useEffect(() => {
+    const shell = mobileShell();
+    if (!shell) return;
+    return shell.on("app.link", event => {
+      const route = mobileLinkRoute(event.url);
+      if (route) followRoute(parseInitialDeepLink("/", "", `#${route}`));
+    });
+  }, [followRoute]);
+  useEffect(() => {
+    void mobileShell()?.call("app.theme", { preference: theme, dark: resolvedTheme === "dark" }).catch(() => {});
+  }, [theme, resolvedTheme]);
+
   // Listen to Service Worker push notification deep-link messages (`/thread/:id?item=:item`)
   useEffect(() => {
     if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return;
@@ -718,17 +752,12 @@ function BosunShell({
       const data = event.data as { type?: string; url?: string } | null;
       if (data?.type === "bosun:navigate" && typeof data.url === "string") {
         const parsedUrl = new URL(data.url, window.location.origin);
-        const route = parseInitialDeepLink(parsedUrl.pathname, parsedUrl.search, parsedUrl.hash);
-        // Updates pending route state only; auth gate still blocks workspace rendering until authenticated.
-        setTab(route.tab);
-        setCreatingThread(false);
-        setActiveThreadId(route.threadId);
-        setFocusItemId(route.itemId);
+        followRoute(parseInitialDeepLink(parsedUrl.pathname, parsedUrl.search, parsedUrl.hash));
       }
     };
     sw.addEventListener("message", onMessage);
     return () => sw.removeEventListener?.("message", onMessage);
-  }, []);
+  }, [followRoute]);
 
   // Set below, where the projects are known.
   const openNewThreadRef = useRef<() => void>(() => {});

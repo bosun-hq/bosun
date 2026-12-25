@@ -36,19 +36,15 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           bun install --frozen-lockfile
-      - name: Install the release scripts' dependencies
-        working-directory: release
-        run: bun install --frozen-lockfile
-      - name: Build the unsigned iPhoneOS app and widget
+      - name: Build the unsigned iPhoneOS app
         env:
           PYTHONDONTWRITEBYTECODE: "1"
           BOSUN_IOS_UNSIGNED_SOURCE: ${{ github.workspace }}/source
           BOSUN_IOS_UNSIGNED_CHANNEL: production
-          BOSUN_PRODUCTION_RELAY_URL: ${{ vars.BOSUN_PRODUCTION_RELAY_URL }}
+          BOSUN_PRODUCTION_API_ORIGIN: ${{ vars.BOSUN_PRODUCTION_API_ORIGIN }}
         run: |
           set -euo pipefail
           df -k "$RUNNER_TEMP"
-          export CARGO_TARGET_DIR="$BOSUN_IOS_TOOLS/cargo"
           python3 -m unittest discover -s release/scripts -p 'test_package_ios_release.py' -v
       - name: Clean the SDK test build and release tools
         if: always()

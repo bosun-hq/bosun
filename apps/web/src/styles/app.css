@@ -10415,6 +10415,11 @@ button.settings-row:hover {
   outline: none;
 }
 
+/* The box around it shows the focus. */
+.bosun-signin__email-input:focus-visible {
+  outline: none;
+}
+
 .bosun-signin__email-input::placeholder {
   color: var(--helper);
 }

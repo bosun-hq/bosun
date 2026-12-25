@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { ChevronLeft, ExternalLink, FileCode2, FileText, Globe, Image as ImageIcon, RefreshCw, ShieldAlert, X } from "lucide-react";
 import { formatBytes, type ArtifactItem } from "@bosun/client-core";
+import { mobileShell } from "../mobile/shell.ts";
 
 /**
  * Strict Content-Security-Policy placed FIRST inside a trusted outer document for every
@@ -128,6 +129,16 @@ export function openArtifactInSafeNewTab(item: ArtifactItem, theme: "light" | "d
         type: "text/plain;charset=utf-8",
       });
 
+  const shell = mobileShell();
+  if (shell) {
+    // The app has no tabs. The share sheet can open or save the file.
+    const name = `${item.title.replace(/[\\/:*?"<>|\u0000-\u001f]/g, " ").trim() || "artifact"}.${hasHtml ? "html" : "txt"}`;
+    void blob.arrayBuffer()
+      .then(bytes => shell.shareFile(name, blob.type, new Uint8Array(bytes)))
+      .catch(() => {});
+    return true;
+  }
+
   const url = URL.createObjectURL(blob);
   window.open(url, "_blank", "noopener,noreferrer");
   setTimeout(() => {
@@ -190,6 +201,7 @@ export function ArtifactPreviewPane({
   const canOpenNativeExternal = Boolean(isActive && item && onOpenExternal);
   const canOpenWebFallback = Boolean(isActive && item && !onOpenExternal && (hasHtml || hasText));
   const canOpenExternal = canOpenNativeExternal || canOpenWebFallback;
+  const openLabel = canOpenNativeExternal ? "在系统浏览器打开" : mobileShell() ? "分享文件" : "在新标签打开";
 
   const srcDoc = useMemo(() => {
     if (!hasHtml || !item?.previewHtml) return null;
@@ -262,8 +274,8 @@ export function ArtifactPreviewPane({
               className={`bosun-artifact-pane__action-btn${mobile ? " bosun-artifact-pane__action-btn--touch" : ""}`}
               data-testid="artifact-pane-external"
               disabled={openingExternal}
-              aria-label={canOpenNativeExternal ? "在系统浏览器打开" : "在新标签打开"}
-              title={canOpenNativeExternal ? "在系统浏览器打开" : "在新标签打开"}
+              aria-label={openLabel}
+              title={openLabel}
               onClick={() => void handleOpenExternal()}
             >
               <ExternalLink size={13} strokeWidth={1.8} />

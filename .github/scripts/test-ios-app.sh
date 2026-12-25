@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Builds the iOS app for the simulator and runs its tests there. Leaves the app, the test results and the
+# screenshots in the given directory.
+set -euo pipefail
+
+out="$1"
+command -v xcodegen >/dev/null || brew install xcodegen
+xcodebuild -version
+device="$(xcrun simctl list devices available --json | jq -r '
+  [.devices | to_entries[] | select(.key | contains("SimRuntime.iOS")) | . as $runtime | .value[]
+    | select(.name | startswith("iPhone")) | {udid, name, runtime: $runtime.key}]
+  | sort_by(.runtime | [scan("[0-9]+") | tonumber]) | last | .udid // empty')"
+[[ -n "$device" ]] || { echo "::error::This runner has no iPhone simulator"; exit 1; }
+xcrun simctl boot "$device" || true
+xcrun simctl bootstatus "$device" -b
+# With a hardware keyboard connected the simulator never shows its own.
+defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
+
+mkdir -p "$out"
+bun apps/ios/Tests/server.ts > "$out/server" &
+server=$!
+trap 'kill "$server"' EXIT
+until [[ -s "$out/server" ]]; do sleep 0.2; done
+# xcodebuild passes TEST_RUNNER_* to the tests without the prefix.
+status=0
+TEST_RUNNER_BOSUN_TEST_SERVER="$(cat "$out/server")" \
+  bun scripts/build-ios-app.ts simulator --out "$out" --test "id=$device" || status=$?
+if [[ -d "$out/Tests.xcresult" ]]; then
+  xcrun xcresulttool export attachments --path "$out/Tests.xcresult" --output-path "$out/screenshots" || true
+fi
+exit "$status"

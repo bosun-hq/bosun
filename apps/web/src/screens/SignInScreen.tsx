@@ -57,6 +57,7 @@ import {
 } from "@bosun/client-core";
 import { ProtocolError } from "@bosun/protocol";
 import { SignInPoster } from "../components/SignInPoster.tsx";
+import { mobileShell } from "../mobile/shell.ts";
 import { usePreferences } from "../state/preferences.tsx";
 
 export interface WebAuthServices {
@@ -1301,7 +1302,9 @@ export function SignInScreen({
     // waiting step keeps a plain link to the same page in case the tab was blocked anyway.
     const attempt = webClientFor(validated.socketUrl).createOAuthAttempt(provider);
     try {
-      window.open(attempt.startUrl, "_blank", "noopener");
+      const shell = mobileShell();
+      if (shell) void shell.openExternal(attempt.startUrl).catch(() => {});
+      else window.open(attempt.startUrl, "_blank", "noopener");
     } catch {
       // The fallback link on the waiting step covers this.
     }
@@ -1391,6 +1394,8 @@ export function SignInScreen({
         // The server consumed the attempt and set the session cookie; from here on a failure must
         // offer "finish signing in" instead of sending the person back through the provider.
         sessionEstablished = true;
+        // The provider's page covers the app until someone closes it.
+        void mobileShell()?.closeExternal().catch(() => {});
         verifiedEmail = result.email ?? "";
         const lookup = await client.lookupAccount();
         verifiedEmail = lookup.email ?? verifiedEmail;

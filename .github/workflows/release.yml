@@ -37,29 +37,18 @@ jobs:
     uses: ./.github/workflows/release-settings.yml
     secrets: inherit
 
-  enrollment:
-    needs: settings
-    uses: ./.github/workflows/native-enrollment-gate.yml
-    with:
-      source_sha: ${{ github.sha }}
-
   linux:
-    needs: enrollment
+    needs: settings
     uses: ./.github/workflows/package-linux.yml
 
   macos:
-    needs: enrollment
+    needs: settings
     uses: ./.github/workflows/sign-macos-release.yml
     secrets: inherit
 
   ios:
-    needs: enrollment
+    needs: settings
     uses: ./.github/workflows/ios-release.yml
-    secrets: inherit
-
-  android:
-    needs: enrollment
-    uses: ./.github/workflows/package-android.yml
     secrets: inherit
 
   assemble:

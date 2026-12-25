@@ -48,9 +48,9 @@ bun run typecheck
 
 ## 发布
 
-[GitHub Actions CI](.github/workflows/ci.yml) 在 GitHub 托管 runner 上运行检查。推送 `vMAJOR.MINOR.PATCH` tag 并通过校验后，[发布工作流](.github/workflows/release.yml)会构建 macOS ZIP、Linux DEB 和 tarball、签名后的 iOS IPA 与 Android AAB，以及 macOS 和 Linux 守护进程归档。
+[GitHub Actions CI](.github/workflows/ci.yml) 在 GitHub 托管 runner 上运行检查。推送 `vMAJOR.MINOR.PATCH` tag 并通过校验后，[发布工作流](.github/workflows/release.yml)会构建 macOS ZIP、Linux DEB 和 tarball、签名后的 iOS IPA，以及 macOS 和 Linux 守护进程归档。
 
-iOS job 会把签名的 IPA 上传到 TestFlight。Google Play 内测由单独的手动工作流上传 tag 构建生成的 AAB。打 tag 前需要在发布环境配置 `BOSUN_PRODUCTION_RELAY_URL`，macOS 需要的是 `BOSUN_PRODUCTION_API_ORIGIN`。具体配置和产物见[发布指南](docs/packaging.md#tag-release-candidates)。
+iOS job 会把签名的 IPA 上传到 TestFlight。Android 使用[托管的网页应用](docs/packaging.md#android)，在手机的 Chrome 里安装。打 tag 前需要在发布环境配置 `BOSUN_PRODUCTION_RELAY_URL`（Linux）和 `BOSUN_PRODUCTION_API_ORIGIN`（macOS、iOS）。具体配置和产物见[发布指南](docs/packaging.md#tag-release-candidates)。
 
 [服务端镜像工作流](.github/workflows/relay-image.yml)发布 Linux amd64 和 arm64 镜像 `ghcr.io/bosun-hq/bosun-relay` 与 `ghcr.io/bosun-hq/bosun-api`。在 `bosun-hq/bosun` 推送 `relay-vMAJOR.MINOR.PATCH` tag，或从该仓库的 `main` 手动运行工作流。首次发布涉及包可见性设置，见 [GHCR 发布说明](deploy/relay/README.md#publish-the-images)。
 

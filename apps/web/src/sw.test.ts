@@ -331,12 +331,12 @@ describe("apps/web/public/sw.js runtime cache security", () => {
     expect(h.putCalls).toHaveLength(0);
   });
 
-  it("caches allowlisted public static assets and clean 200 navigation responses under bosun-pwa-shell-v2", async () => {
+  it("caches allowlisted public static assets and clean 200 navigation responses under bosun-pwa-shell-v3", async () => {
     const h = createSwHarness(async (req) => {
       return new MockResponse(`body:${new URL(req.url).pathname}`, {
         status: 200,
         type: "basic",
-        headers: { "Cache-Control": "public, max-age=31536000, immutable" },
+        headers: { "Cache-Control": "public, max-age=31536000, immutable", "Content-Type": "text/html; charset=utf-8" },
       });
     });
 
@@ -357,7 +357,7 @@ describe("apps/web/public/sw.js runtime cache security", () => {
     expect(nav.intercepted).toBe(true);
     expect(nav.response?.status).toBe(200);
 
-    expect(h.putCalls.every(c => c.cacheName === "bosun-pwa-shell-v2")).toBe(true);
+    expect(h.putCalls.every(c => c.cacheName === "bosun-pwa-shell-v3")).toBe(true);
     expect(h.putCalls.map(c => new URL(c.key).pathname)).toEqual([
       "/assets/index-abc.js",
       "/assets/app-123.css",
@@ -365,5 +365,31 @@ describe("apps/web/public/sw.js runtime cache security", () => {
       "/manifest.webmanifest",
       "/",
     ]);
+  });
+
+  it("never intercepts the server's own paths, whatever the response headers say", async () => {
+    const h = createSwHarness(async () => new MockResponse("{}", { headers: { "Cache-Control": "public, max-age=600" } }));
+    for (const path of ["/api", "/api/auth/session", "/v0/auth/oauth/start", "/v1/x", "/ws", "/auth/x.js", "/oauth/callback", "/API/x"]) {
+      for (const mode of ["same-origin", "navigate"]) {
+        const result = await h.dispatchFetch(new MockRequest(`${ORIGIN}${path}`, { mode }));
+        expect(result.intercepted, `${mode} ${path}`).toBe(false);
+      }
+    }
+    expect(h.putCalls).toHaveLength(0);
+  });
+
+  it("keeps only a page as the offline shell, and answers a route with it when offline", async () => {
+    let online = true;
+    const h = createSwHarness(async (req) => {
+      if (!online) throw new TypeError("offline");
+      const type = req.url.endsWith(".png") ? "image/png" : "text/html";
+      return new MockResponse(type, { headers: { "Content-Type": type } });
+    });
+    await h.dispatchFetch(new MockRequest(`${ORIGIN}/`, { mode: "navigate" }));
+    await h.dispatchFetch(new MockRequest(`${ORIGIN}/icons/icon-512.png`, { mode: "navigate" }));
+    expect(h.putCalls.map(call => call.response.bodyText)).toEqual(["text/html"]);
+    online = false;
+    const offline = await h.dispatchFetch(new MockRequest(`${ORIGIN}/thread/abc`, { mode: "navigate" }));
+    expect(offline.response?.bodyText).toBe("text/html");
   });
 });

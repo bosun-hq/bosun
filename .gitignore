@@ -8,6 +8,7 @@ apps/.bosun-release-client-*/
 .env.*
 !.env.example
 .DS_Store
+__pycache__/
 
 # Screenshots written locally by the apps/client *Screenshots / *Shots tests; never committed
 /apps/client/screenshots/

@@ -160,7 +160,7 @@ test("the release workflow verifies the tag with the action from the checked-out
   }
 });
 
-test("all four client bundles depend on validated tag pushes", async () => {
+test("all three client bundles depend on validated tag pushes", async () => {
   type Job = { needs?: string; uses?: string; if?: string; secrets?: string };
   type Workflow = { on: Record<string, unknown>; jobs: Record<string, Job> };
   const readWorkflow = async (name: string) =>
@@ -172,24 +172,21 @@ test("all four client bundles depend on validated tag pushes", async () => {
   expect(release.jobs.settings).toEqual({
     needs: "validate", uses: "./.github/workflows/release-settings.yml", secrets: "inherit",
   });
-  expect(release.jobs.enrollment?.needs).toBe("settings");
   const builders = {
     linux: "package-linux",
     macos: "sign-macos-release",
     ios: "ios-release",
-    android: "package-android",
   };
   for (const [platform, workflow] of Object.entries(builders)) {
     // Without secrets: inherit, environment secrets are silently empty in the called workflow.
     expect(release.jobs[platform]).toEqual({
-      needs: "enrollment", uses: `./.github/workflows/${workflow}.yml`,
+      needs: "settings", uses: `./.github/workflows/${workflow}.yml`,
       ...(platform === "linux" ? {} : { secrets: "inherit" }),
     });
     expect(Object.keys((await readWorkflow(workflow)).on)).toEqual(["workflow_call"]);
   }
-  const publisher = await readWorkflow("release-android");
-  expect(Object.keys(publisher.on)).toEqual(["workflow_dispatch"]);
-  expect(publisher.jobs.internal?.needs).toBe("validate");
+  // Android installs the hosted web app, so a release has nothing to build or sign for it.
+  expect(Object.keys(release.jobs).sort()).toEqual(["assemble", "settings", "validate", ...Object.keys(builders)].sort());
 });
 
 test("the settings check covers every secret and environment the called release workflows use", async () => {
@@ -208,7 +205,7 @@ test("the settings check covers every secret and environment the called release 
   expect(distribution!.environment).toBeUndefined();
   const builders: Record<string, string[]> = {
     linux: ["package-linux"], macos: ["sign-macos-release"],
-    ios: ["ios-release", "ios-release-preflight"], android: ["package-android"],
+    ios: ["ios-release", "ios-release-preflight"],
   };
   expect(Object.keys(platforms).sort()).toEqual(Object.keys(builders).sort());
   for (const [platform, workflows] of Object.entries(builders)) {
@@ -221,9 +218,9 @@ test("the settings check covers every secret and environment the called release 
     const run = check.steps!.map(step => step.run ?? "").join("\n");
     for (const name of names("secrets", jobs)) expect(run).toContain(`secret:${name}`);
     for (const name of names("vars", jobs)) {
-      // ASC_APP_ID can be a secret or a variable. A missing Firebase configuration only warns.
+      // ASC_APP_ID can be a secret or a variable.
       if (name === "ASC_APP_ID") continue;
-      expect(run).toContain(name === "BOSUN_ANDROID_FIREBASE_CONFIG" ? `"$${name}"` : `variable:${name}`);
+      expect(run).toContain(`variable:${name}`);
     }
     for (const step of check.steps!) {
       for (const [name, value] of Object.entries(step.env ?? {})) {
@@ -232,6 +229,14 @@ test("the settings check covers every secret and environment the called release 
         if (value.includes("secrets.")) expect(value).toEndWith("&& 'set' }}");
       }
     }
+  }
+});
+
+test("the release needs no Android signing and no iOS extension profile", async () => {
+  const directory = join(import.meta.dir, "../.github/workflows");
+  for (const file of new Bun.Glob("*.yml").scanSync(directory)) {
+    const text = await Bun.file(join(directory, file)).text();
+    expect([file, text.match(/BOSUN_ANDROID_\w+|BOSUN_PLAY_\w+|IOS_WIDGET_\w+/)?.[0]]).toEqual([file, undefined]);
   }
 });
 
