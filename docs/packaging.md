@@ -355,7 +355,7 @@ mkdir -p dist/release
 )
 ```
 
-**Data from the old client.** The new app uses the bundle ID, data directory and Keychain items of a production build of the old `apps/client`, but it cannot read the account profile which that client saved, and it exits at launch. No stable version of the old client was published on GitHub. Before running the new app on a Mac that has data from one, move `~/Library/Application Support/dev.bosun.client` aside.
+**Data from the old client.** The new app uses the bundle ID, data directory and Keychain items of a production build of the old `apps/client`, but it cannot read the account data that client saved. When it finds a signed-in old store, it moves `client.sqlite` into `old-client-backup` inside `~/Library/Application Support/dev.bosun.client` and asks the user to sign in again. Nothing is deleted: the backup keeps its Keychain database key, and the device keys carry over so that sign-in can reuse the approved device. Anything that was never synced, such as an unsent draft, stays only in the backup. This has been tested with synthetic data, not with a real old installation on a Mac.
 
 The output directory must be new. Keep the ZIP in `dist/release/macos`. Extract a fresh copy and verify it with the commands below before making the ZIP available at the approved distribution URL.
 
