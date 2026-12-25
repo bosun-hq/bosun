@@ -273,7 +273,7 @@ function DeviceRow({ phone, device, lastSeen, removal, onRename, onSecurityCode,
         <div className="settings-actions">
           {entries.map(entry => (
             <button key={entry.id} type="button" data-testid={entry.id} data-danger={entry.danger || undefined}
-              onClick={() => { setOpen(false); entry.onSelect(); }}>{entry.label}</button>
+              onClick={() => { setOpen(false); void entry.onSelect?.(); }}>{entry.label}</button>
           ))}
         </div>
       </BottomSheet>
