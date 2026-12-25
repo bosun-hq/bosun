@@ -39,7 +39,7 @@ async fn a_cli_that_lacks_what_bosun_needs_gets_no_session() {
         (r#""resume":{}"#, r#""resume":null"#, "Antigravity cannot resume sessions"),
         (r#""version":"1.5.25""#, r#""version":"v1.5.25""#, "Antigravity did not report a version Bosun can check"),
     ] {
-        let f = Fixture::new(r#"*'"method":"session/new"'*) log "$line"; reply '{"sessionId":"s1"}' ;;"#);
+        let f = Fixture::new(r#"*'"method":"session/new"'*) log "$line"; reply '{"sessionId":"s1","modes":{"currentModeId":"default","availableModes":[]}}' ;;"#);
         f.edit_stub(from, to);
         assert_eq!(f.adapter.start_or_resume(f.config.clone()).await.unwrap_err().to_string(), message);
         assert_eq!(f.log(), "");
@@ -50,7 +50,7 @@ async fn a_cli_that_lacks_what_bosun_needs_gets_no_session() {
 async fn an_image_is_sent_only_to_a_cli_that_takes_images() {
     for takes in [true, false] {
         let f = Fixture::new(
-            r#"*'"method":"session/new"'*) reply '{"sessionId":"s1"}' ;;
+            r#"*'"method":"session/new"'*) reply '{"sessionId":"s1","modes":{"currentModeId":"default","availableModes":[]}}' ;;
 *'"method":"session/prompt"'*) log "$line"; reply '{"stopReason":"end_turn"}' ;;"#,
         );
         if !takes {
@@ -112,7 +112,7 @@ async fn a_setting_counts_only_when_the_cli_reports_and_offers_it() {
         ("m2", "echo []", false),
     ] {
         let f = Fixture::new(&format!(
-            r#"*'"method":"session/new"'*) reply '{{"sessionId":"s1"}}' ;;
+            r#"*'"method":"session/new"'*) reply '{{"sessionId":"s1","modes":{{"currentModeId":"default","availableModes":[]}}}}' ;;
 *'"method":"session/set_config_option"'*) {OPTIONS}
 reply "{{\"configOptions\":$({options})}}" ;;"#
         ));
@@ -159,7 +159,7 @@ update '{"sessionUpdate":"something_new"}'"#).await;
 
 #[tokio::test]
 async fn a_cli_that_stops_reading_does_not_hold_the_turn() {
-    let f = Fixture::new(r#"*'"method":"session/new"'*) reply '{"sessionId":"s1"}'; exec sleep 30 ;;"#);
+    let f = Fixture::new(r#"*'"method":"session/new"'*) reply '{"sessionId":"s1","modes":{"currentModeId":"default","availableModes":[]}}'; exec sleep 30 ;;"#);
     f.adapter.start_or_resume(f.config.clone()).await.unwrap();
     let request = TurnRequest { prompt: "x".repeat(1 << 20), model: None };
     let sent = tokio::time::timeout(Duration::from_secs(8), f.adapter.send_turn(request, None)).await;

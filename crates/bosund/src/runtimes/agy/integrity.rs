@@ -117,6 +117,11 @@ impl GrantIntegrity {
         }
     }
 
+    /// Whether an answerable request for the call has arrived in this process.
+    pub(super) fn has_asked(&self, tool: &str) -> bool {
+        self.calls.get(tool).is_some_and(|call| call.tracked)
+    }
+
     pub(super) fn may_grant(&self, tool: &str, id: &Value) -> bool {
         self.calls.get(tool).is_some_and(|call| {
             !self.breached

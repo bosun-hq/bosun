@@ -1285,7 +1285,7 @@ The one item, `itm_links`, with a thread's own half of its links to other thread
 { "item": "itm_n1", "kind": "notice", "status": "completed",
   "data": { "level": "info", "code": "server_restarted", "text": "bosund restarted; the run was cancelled." } }
 ```
-Codes include `session_restarted` (§10.2), `worktree_cleaned` (§5.11), `server_restarted`, `context_recovered` (T3 "Recovered context"), `runtime_updated`, `hash_chain_break`, and for §5.7 `usage_limited`, `limit_postponed`, `limit_resume_stopped`, `limit_resumed`, and, for §10.5, `agy_question_unavailable` and `agy_secret_unsupported` (`{ code, level: "warning", text }`, carrying no question content).
+Codes include `session_restarted` (§10.2), `worktree_cleaned` (§5.11), `server_restarted`, `context_recovered` (T3 "Recovered context"), `runtime_updated`, `hash_chain_break`, and for §5.7 `usage_limited`, `limit_postponed`, `limit_resume_stopped`, `limit_resumed`, and, for §10.5, `agy_question_unavailable` and `agy_secret_unsupported` (`{ code, level: "warning", text }`, carrying no question content), `agy_action_not_asked` and `agy_silent`.
 
 The parent writer appends a completed `notice` once per verified native
 receipt of a final subtask outcome (§8.4). The closed data shape is
@@ -7267,7 +7267,15 @@ filesystem, command or network confinement for it.
   conformance run, commands agy considered safe, reads inside the
   project, web searches, its planning steps and its own sub-agents ran
   without a request, and calls with the same tool name, kind and input
-  keys asked or not depending on their input. Bosun configures no
+  keys asked or not depending on their input. File edits are no
+  exception: the run saw edits ask, but the CLI's own allow rules, its
+  settings and the place of the file can let an edit run without a
+  request, also outside the project. `approval_required` therefore means
+  that every request agy sends needs an approval, not that every edit or
+  command sends one. When a call of kind `edit` or `execute` that sent no
+  answerable request is reported `completed`, the Rust writer writes the
+  notice `agy_action_not_asked`, once per turn; the action has already
+  happened, and nothing is stopped for it. Bosun configures no
   confinement. A client that authorizes the profile consents to this.
   Bosun's guarantees are limited to: (a) Bosun grants a request agy
   sends only with a client-device-signed approval bound to that exact
@@ -7436,7 +7444,7 @@ filesystem, command or network confinement for it.
   `unsupported_target` for a switch. A `read_only` ceiling refuses the
   profile. agy is not admitted as a subtask in this version (§§8.4, 8.6).
 - **Native mode.** After every open the adapter confirms native mode
-  `default`. When the open reported another mode it sends
+  `default`. When the open reported another mode or none it sends
   `session/set_mode` and requires its result and a matching mode update;
   before every prompt the tracked mode must be `default`. On a mode change
   Bosun did not request it stops granting, sends `session/cancel`,
@@ -7576,7 +7584,13 @@ filesystem, command or network confinement for it.
   `delivery_unknown` and is never replayed automatically. `end_turn`
   completes; `cancelled` is `interrupted` after an interrupt and
   `cancelled` otherwise; the other stop reasons follow the shared ACP
-  mapping in neutral wording. No agy quota error has been captured, so no
+  mapping in neutral wording. A turn has no time limit. When the CLI has
+  reported nothing for its session for 10 minutes, or for 60 while a tool
+  call runs, the Rust writer writes the notice `agy_silent`, once per
+  silence and never while a request or question is open; it stops
+  nothing. A `session/update` or request that does not carry exactly the
+  adapter's session ID is no receipt and changes nothing; such a request
+  is answered as cancelled or unsupported. No agy quota error has been captured, so no
   failure maps to `usage_limit` (§5.7).
 - **Records.** An `execute` call is a `command` with `{ shell }` source and
   no `exitCode`. An `edit` whose diff carries `oldText` is a `file_change`

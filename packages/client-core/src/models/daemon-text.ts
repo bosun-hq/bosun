@@ -181,6 +181,13 @@ export function noticeText(kind: "notice" | "error", data: Record<string, unknow
       return { title: "已请求停止", body: "" };
     case "server_restarted":
       return { title: "Bosun 在那台机器上重启了，这次运行已中断", body: "" };
+    case "agy_action_not_asked":
+      return {
+        title: "Antigravity 未经询问就修改了文件或运行了命令",
+        body: "哪些操作需要批准由 Antigravity 按自己的规则决定。这个操作已经完成，Bosun 只能显示它，无法事先拦下。",
+      };
+    case "agy_silent":
+      return { title: "Antigravity 很久没有任何进展", body: "它可能仍在工作。如果这一轮卡住了，你可以停止它。" };
     case "task_result_delivered":
       return { title: "子任务的结果已交回这个线程", body: "" };
     default:

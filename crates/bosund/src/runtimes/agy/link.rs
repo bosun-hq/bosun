@@ -2,6 +2,7 @@
 
 use super::integrity::{Breach, GrantIntegrity};
 use super::questions::{self, Questions};
+use super::silence::Silence;
 use super::*;
 use crate::engine::late_tools::Finish;
 use crate::native_children::NativeChildren;
@@ -151,6 +152,9 @@ pub(super) struct Link {
     questions: StdMutex<Questions>,
     /// Question cards whose request the CLI took back.
     withdrawn: StdMutex<HashSet<String>>,
+    /// Whether this turn already told that an action ran without a request.
+    told_unasked: AtomicBool,
+    silence: StdMutex<Silence>,
     tool_changed: Notify,
     integrity: StdMutex<GrantIntegrity>,
     pub native: StdMutex<Native>,
@@ -250,7 +254,8 @@ impl Link {
         if is_set(options, id, value) { Ok(()) } else { Err(outcome::configuration(None, what)) }
     }
 
-    /// Keeps the CLI in the mode in which it asks. A session can come back in another one.
+    /// Keeps the CLI in the mode in which it asks. A session can come back in another one, or in one the
+    /// CLI does not name.
     pub(super) async fn pin_mode(&self) -> Result<(), AdapterError> {
         if self.in_native_mode() {
             return Ok(());
@@ -278,9 +283,8 @@ impl Link {
         }
     }
 
-    /// A CLI without modes reports none.
     pub(super) fn in_native_mode(&self) -> bool {
-        guard(&self.native).mode.as_deref().is_none_or(|mode| mode == NATIVE_MODE)
+        guard(&self.native).mode.as_deref() == Some(NATIVE_MODE)
     }
 
     pub(super) fn data_dir(&self) -> Option<PathBuf> {
@@ -318,6 +322,8 @@ impl Link {
         *guard(&self.speaking) = None;
         guard(&self.halt).take_if(|halt| *halt == Halt::Rules);
         guard(&self.integrity).window_started();
+        self.told_unasked.store(false, Ordering::SeqCst);
+        guard(&self.silence).heard();
         self.accepting.store(true, Ordering::SeqCst);
     }
 
@@ -377,11 +383,12 @@ impl Link {
             }
             *halted = Some(halt);
         }
+        // First, since a CLI that stopped reading holds up what follows.
+        self.signal.notify_one();
         self.cancel_turn().await;
         let (reason, code, text) = halt.notice();
         self.close_cards(reason);
         self.warn(code, text);
-        self.signal.notify_one();
     }
 
     async fn breached(&self, breach: &Breach) {
@@ -410,6 +417,21 @@ impl Link {
         }
     }
 
+    /// Tells the person once per silence that the turn may be stuck, and returns when to look again.
+    pub(super) fn watch_silence(&self) -> tokio::time::Instant {
+        let asking = guard(&self.answers).iter().any(|answer| !answer.is_finished());
+        let working = guard(&self.tools).values().any(|call| ended(call).is_none());
+        let waits = asking || !self.accepting.load(Ordering::SeqCst);
+        let (silent, next) = guard(&self.silence).look(waits, working);
+        if let Some(minutes) = silent {
+            self.warn(
+                "agy_silent",
+                &format!("Antigravity has reported nothing for {minutes} minutes. It may still be working; if the turn is stuck, you can stop it"),
+            );
+        }
+        next
+    }
+
     // ── what the CLI writes ─────────────────────────────────────────────────
 
     async fn receive(self: &Arc<Self>, frame: Value) {
@@ -422,18 +444,19 @@ impl Link {
             return;
         };
         let params = &frame["params"];
-        let foreign = params["sessionId"].as_str().is_some_and(|id| {
-            guard(&self.session).as_deref().is_some_and(|own| own != id)
-        });
+        let own = self.is_own(params);
+        if own {
+            guard(&self.silence).heard();
+        }
         // An ID of null still asks for an answer.
         let id = frame.get("id").cloned();
         match (method, id) {
-            ("session/update", _) if !foreign => self.update(params).await,
+            ("session/update", _) if own && params["update"].is_object() => self.update(&params["update"]).await,
             ("session/request_permission", Some(id)) => self.permission(id, params).await,
             ("elicitation/create", Some(id)) if self.relaying => self.question(id, params).await,
             ("$/cancel_request", _) => self.withdraw_question(&params["requestId"]),
             (method, Some(id)) if method.to_ascii_lowercase().contains("elicit") => {
-                let running = self.accepting.load(Ordering::SeqCst) && guard(&self.session).as_deref() == params["sessionId"].as_str();
+                let running = own && self.accepting.load(Ordering::SeqCst);
                 if running && method == "elicitation/create" {
                     guard(&self.questions).noticed(params["toolCallId"].as_str(), questions::UNAVAILABLE);
                     self.warn(questions::UNAVAILABLE.0, questions::UNAVAILABLE.1);
@@ -444,6 +467,16 @@ impl Link {
             }
             (_, Some(id)) => self.reject(&id, -32601, "Unsupported ACP request").await,
             _ => {}
+        }
+    }
+
+    /// Whether a message names this process's session. While `session/resume` runs it is the one asked for;
+    /// a new session has no ID before its answer.
+    fn is_own(&self, params: &Value) -> bool {
+        let Some(named) = params["sessionId"].as_str().filter(|id| !id.is_empty()) else { return false };
+        match guard(&self.session).as_deref() {
+            Some(own) => own == named,
+            None => guard(&self.resuming).as_deref() == Some(named),
         }
     }
 
@@ -487,8 +520,7 @@ impl Link {
         *guard(&self.session) = session.filter(|id| !id.is_empty());
     }
 
-    async fn update(&self, params: &Value) {
-        let update = params.get("update").unwrap_or(params);
+    async fn update(&self, update: &Value) {
         let kind = update["sessionUpdate"].as_str().unwrap_or_default();
         if matches!(
             kind,
@@ -521,7 +553,7 @@ impl Link {
                     });
                 }
             }
-            _ => parse_acp_session_updates(params).into_iter().for_each(|event| self.emit(event)),
+            _ => parse_acp_session_updates(update).into_iter().for_each(|event| self.emit(event)),
         }
     }
 
@@ -546,7 +578,8 @@ impl Link {
     async fn mode_reported(&self, mode: &str) {
         let before = guard(&self.native).mode.replace(mode.to_owned());
         self.mode_changed.notify_waiters();
-        if mode != NATIVE_MODE && before.as_deref() != Some(mode) && guard(&self.session).is_some() {
+        // What a process still says while it is being closed stops nothing: the next open checks the mode again.
+        if mode != NATIVE_MODE && before.as_deref() != Some(mode) && guard(&self.session).is_some() && self.is_alive() {
             self.stop(Halt::Drift).await;
         }
     }
@@ -558,11 +591,14 @@ impl Link {
         let breach = guard(&self.integrity).observe(&call_id, update);
         let late = guard(&self.late).remove(&call_id);
         if let Some(before) = late {
-            self.late_update(&call_id, merge_acp_tool_call(Some(&before), update));
+            let merged = merge_acp_tool_call(Some(&before), update);
+            self.tell_unasked(&call_id, &merged);
+            self.late_update(&call_id, merged);
         } else if !guard(&self.closed).contains(&call_id) {
             if guard(&self.events).is_some() {
                 let merged = self.merge(&call_id, update);
                 self.tool_changed.notify_waiters();
+                self.tell_unasked(&call_id, &merged);
                 if !guard(&self.questions).track(&call_id, &merged, true) {
                     self.show(&call_id, update, &merged);
                 }
@@ -574,6 +610,20 @@ impl Link {
             self.breached(&breach).await;
         } else if let Some(halt) = self.fence().filter(|_| self.accepting.load(Ordering::SeqCst)) {
             self.stop(halt).await;
+        }
+    }
+
+    /// The CLI decides what it asks (§10.5), so the person is told, once per turn, that it did not.
+    fn tell_unasked(&self, call_id: &str, merged: &Value) {
+        if ended(merged) == Some(true)
+            && matches!(merged["kind"].as_str(), Some("edit" | "execute"))
+            && !guard(&self.integrity).has_asked(call_id)
+            && !self.told_unasked.swap(true, Ordering::SeqCst)
+        {
+            self.warn(
+                "agy_action_not_asked",
+                "Antigravity edited a file or ran a command without asking for approval. It decides by its own rules which actions ask; Bosun can only show the ones that do not",
+            );
         }
     }
 
@@ -684,7 +734,7 @@ impl Link {
     /// Runs in the order of the CLI's output, so the grant check knows of the request before any
     /// later report of the call.
     async fn permission(self: &Arc<Self>, id: Value, params: &Value) {
-        let foreign = guard(&self.session).as_deref() != params["sessionId"].as_str();
+        let foreign = !self.is_own(params);
         if !foreign {
             self.received();
         }
@@ -767,6 +817,7 @@ impl Link {
             || acp_cancelled_permission_reply(id),
             |(_, option)| acp_allow_once_permission_reply(id, option),
         );
+        guard(&self.silence).heard();
         self.write(&reply).await;
         allowed
     }
@@ -884,7 +935,7 @@ impl Link {
     // ── questions ───────────────────────────────────────────────────────────
 
     async fn question(self: &Arc<Self>, id: Value, params: &Value) {
-        let own = guard(&self.session).as_deref() == params["sessionId"].as_str();
+        let own = self.is_own(params);
         if own {
             self.received();
         }
@@ -953,6 +1004,7 @@ impl Link {
         });
         self.open_card(Card::Question(request_id.clone(), id.clone()));
         let resolution = answered.await.ok();
+        guard(&self.silence).heard();
         guard(&self.cards).retain(|card| !matches!(card, Card::Question(open, _) if *open == request_id));
         let (declined, result) = match &resolution {
             Some(answer) if answer.decline => (true, json!({ "action": "decline" })),
@@ -1107,6 +1159,8 @@ impl AcpProcess {
             relaying,
             questions: Default::default(),
             withdrawn: Default::default(),
+            told_unasked: AtomicBool::new(false),
+            silence: Default::default(),
             tool_changed: Notify::new(),
             integrity: Default::default(),
             native: Default::default(),

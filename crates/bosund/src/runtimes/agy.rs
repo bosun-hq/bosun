@@ -52,6 +52,7 @@ mod link;
 mod outcome;
 mod quarantine;
 pub(crate) mod questions;
+mod silence;
 
 use link::{AcpProcess, AgyHooks, Halt};
 
@@ -1254,7 +1255,7 @@ impl AgyAcpAdapter {
     }
 
     /// Waits for the prompt's result. There is no limit on a turn that has begun: it may be waiting
-    /// for the person.
+    /// for the person, or for a tool that runs for hours. A long silence only gets a notice.
     async fn wait_for_result(
         &self,
         proc: &AcpProcess,
@@ -1264,6 +1265,7 @@ impl AgyAcpAdapter {
         let receipt = tokio::time::Instant::now() + RECEIPT_LIMIT;
         let mut received = false;
         let mut limit: Option<tokio::time::Instant> = None;
+        let mut look = tokio::time::Instant::now();
         loop {
             let expired = async {
                 match limit {
@@ -1287,6 +1289,7 @@ impl AgyAcpAdapter {
                     proc.shutdown().await;
                     return Err(outcome::gone());
                 }
+                () = tokio::time::sleep_until(look) => look = proc.link.watch_silence(),
                 () = tokio::time::sleep_until(receipt), if !received => {
                     received = true;
                     if proc.link.receipts() == receipts {
@@ -1625,11 +1628,12 @@ impl RuntimeAdapter for AgyAcpAdapter {
         Box::pin(async move {
             self.interrupted.store(true, Ordering::SeqCst);
             let proc = self.state.lock().await.process.clone();
+            // First, since a CLI that stopped reading holds up what follows.
+            self.signal.notify_one();
             if let Some(proc) = proc {
                 proc.link.cancel_turn().await;
                 proc.link.close_cards("interrupted");
             }
-            self.signal.notify_one();
             Ok(())
         })
     }
@@ -2065,11 +2069,11 @@ if [ "$1" = "acp" ]; then
         ;;
       *'"method":"session/new"'*)
         id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy_sess_1"}}}}\n' "$id"
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy_sess_1","modes":{{"currentModeId":"default","availableModes":[]}}}}}}\n' "$id"
         ;;
       *'"method":"session/resume"'*)
         id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy_sess_1"}}}}\n' "$id"
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy_sess_1","modes":{{"currentModeId":"default","availableModes":[]}}}}}}\n' "$id"
         ;;
       *'"method":"session/prompt"'*)
         id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
@@ -2216,7 +2220,7 @@ while IFS= read -r line; do
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentInfo":{{"name":"agy","version":"1.5.25"}},"agentCapabilities":{{"promptCapabilities":{{"image":true}},"sessionCapabilities":{{"resume":{{}}}}}}}}}}\n' "$id"
       ;;
     *'"method":"session/new"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy_int_1"}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy_int_1","modes":{{"currentModeId":"default","availableModes":[]}}}}}}\n' "$id"
       ;;
     *'"method":"session/set_config_option"'*)
       case "$line" in
@@ -2423,7 +2427,7 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"agy","version":"1.5.25"},"agentCapabilities":{"promptCapabilities":{"image":true},"sessionCapabilities":{"resume":{}}}}}\n' "$id"
       ;;
     *'"method":"session/new"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy_decl_1"}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy_decl_1","modes":{"currentModeId":"default","availableModes":[]}}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
       printf '{"jsonrpc":"2.0","id":801,"method":"session/request_permission","params":{"sessionId":"agy_decl_1","toolCall":{"toolCallId":"tc_d1","name":"run_command","kind":"execute","rawInput":{"CommandLine":"rm -rf build"}},"options":[{"kind":"allow_once","name":"allow_once","optionId":"once_1"},{"kind":"reject_once","name":"reject_once","optionId":"no_1"}]}}\n'
@@ -2557,11 +2561,11 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"agy","version":"1.5.30"},"agentCapabilities":{"promptCapabilities":{"image":true},"sessionCapabilities":{"resume":{}}}}}\n' "$id"
       ;;
     *'"method":"session/new"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy_usage_sess_1","configOptions":[{"id":"model","category":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]}]}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy_usage_sess_1","modes":{"currentModeId":"default","availableModes":[]},"configOptions":[{"id":"model","category":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]}]}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update","used":12000,"size":1000000}}}\n'
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"pong"}}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy_usage_sess_1","update":{"sessionUpdate":"usage_update","used":12000,"size":1000000}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy_usage_sess_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"pong"}}}}\n'
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":12780,"outputTokens":23,"cachedReadTokens":10000,"cachedWriteTokens":0,"thoughtTokens":21,"totalTokens":12803}}}\n' "$id"
       ;;
   esac
