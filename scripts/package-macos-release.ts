@@ -1,14 +1,35 @@
-// Reuse the signing and designated requirement used by official QA builds.
+// Without --staging this packages the stable release: the desktop app from apps/desktop with the Rust daemon inside.
+// With --staging it packages the legacy client for signed demos and QA.
 import { dirname, join } from "node:path";
-import { rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { stagingRelayEndpoints } from "@bosun/identity";
 import { sha256 } from "./bosund-artifact";
+import { packageDesktopGpui, validateHttpsOrigin, type PackageOptions } from "./package-desktop-gpui";
 import { packageMacos } from "./package-macos";
-import { productionRelayEndpoint, stagingBlobEndpoint } from "./package-client-relay";
+import { stagingBlobEndpoint } from "./package-client-relay";
 import { appId, checkNativeRunner, checkNsh, clientBuild, clientVersion, command, git, repo, stageOutput, stableTag } from "./release-tools";
 
 const identityName = "BOSUN_MACOS_SIGNING_IDENTITY";
 const profileName = "BOSUN_MACOS_NOTARY_PROFILE";
+
+const originName = "BOSUN_PRODUCTION_API_ORIGIN";
+
+/** The stable desktop build: production service and storage, signed with the pinned identity. */
+export function desktopRelease(outDir: string, pin: string, origin: string | undefined, daemon: string | undefined,
+  desktopVersion: string): PackageOptions {
+  if (!origin?.trim()) throw new Error(`Set ${originName} to the HTTPS origin of the production account service.`);
+  const apiOrigin = validateHttpsOrigin(origin, originName);
+  if (!apiOrigin.startsWith("https://")) throw new Error(`${originName} must use https://.`);
+  if (desktopVersion !== clientVersion) {
+    throw new Error(`apps/desktop/Cargo.toml (${desktopVersion}) must match the release version ${clientVersion}.`);
+  }
+  return {
+    repoRoot: repo, target: "macos", outDir, dryRun: false, codesign: pin, embedBosunCli: true,
+    ...(daemon && { bosunCliBin: daemon }),
+    apiOrigin, releaseStorage: true, version: clientVersion, buildNumber: String(clientBuild),
+    releaseChannel: "stable", releaseLabel: clientVersion, bundleId: appId, appName: "Bosun",
+  };
+}
 
 interface StagingRelease {
   account: string;
@@ -60,7 +81,7 @@ export async function releaseRunner(contents: string, metadata: Record<string, u
     throw new Error("Unexpected macOS app metadata.");
   }
   const name = metadata.CFBundleExecutable;
-  if (typeof name !== "string" || (staging ? !/^[A-Za-z][A-Za-z0-9 ._-]{0,127}$/.test(name) : name !== "Bosun")) {
+  if (typeof name !== "string" || (staging ? !/^[A-Za-z][A-Za-z0-9 ._-]{0,127}$/.test(name) : name !== "bosun-desktop")) {
     throw new Error("Unexpected macOS app executable.");
   }
   if (staging && (metadata.BosunBuildCommit !== staging.commit || metadata.BosunBuildNumber !== staging.build ||
@@ -75,10 +96,9 @@ async function packageRelease({ output, staging: release }: ReturnType<typeof re
   if (process.platform !== "darwin" || process.arch !== "arm64") {
     throw new Error("Build the macOS release on Apple Silicon.");
   }
-  if (!release) productionRelayEndpoint();
   if (!stableTag.test(`v${clientVersion}`)) throw new Error("Invalid client version.");
   if (process.env.NSH_RUNTIME) throw new Error("Unset NSH_RUNTIME to build the Bosun native runner.");
-  checkNsh();
+  if (release) checkNsh();
   const pin = process.env[identityName]?.trim().toUpperCase();
   const profile = process.env[profileName]?.trim();
   const keychain = process.env.BOSUN_MACOS_NOTARY_KEYCHAIN?.trim();
@@ -91,7 +111,21 @@ async function packageRelease({ output, staging: release }: ReturnType<typeof re
   }
 
   await stageOutput(output, async (staging) => {
-    const app = await packageMacos(repo, false, pin, undefined, release?.account, release?.live, release);
+    let app: string;
+    if (release) {
+      app = await packageMacos(repo, false, pin, undefined, release.account, release.live, release);
+    } else {
+      const cargo = Bun.TOML.parse(await Bun.file(join(repo, "apps/desktop/Cargo.toml")).text()) as
+        { workspace: { package: { version: string } } };
+      const work = mkdtempSync(join(dirname(staging), ".bosun-desktop-"));
+      try {
+        app = await packageDesktopGpui(desktopRelease(work, pin, process.env[originName], process.env.BOSUN_CLI_BIN,
+          cargo.workspace.package.version));
+      } catch (error) {
+        rmSync(work, { recursive: true, force: true });
+        throw error;
+      }
+    }
     try {
       const contents = join(app, "Contents");
       const metadata = JSON.parse(command(["/usr/bin/plutil", "-convert", "json", "-o", "-", "--",
@@ -100,10 +134,10 @@ async function packageRelease({ output, staging: release }: ReturnType<typeof re
       if (command(["/usr/bin/lipo", "-archs", runner], { capture: true }) !== "arm64") {
         throw new Error("Expected an Apple Silicon executable.");
       }
-      if (release && command(["/usr/bin/lipo", "-archs", join(contents, "Helpers", "bosund")], { capture: true }) !== "arm64") {
-        throw new Error("Expected an Apple Silicon staging helper.");
+      if (command(["/usr/bin/lipo", "-archs", join(contents, "Helpers", release ? "bosund" : "bosun")], { capture: true }) !== "arm64") {
+        throw new Error("Expected an Apple Silicon daemon helper.");
       }
-      await checkNativeRunner(runner);
+      if (release) await checkNativeRunner(runner);
       const zip = join(staging, release ? `bosun-staging-${release.build}-macos-arm64.zip` : `bosun-client-${clientVersion}-macos-arm64.zip`);
       const zipApp = () => command(["/usr/bin/ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", app, zip]);
       zipApp();

@@ -6,7 +6,7 @@ import manifest from "../apps/client/nsh.json" with { type: "json" };
 import { packageMacos, parseMacosArgs, resolveStagingService } from "./package-macos";
 import { productionRelayEndpoint } from "./package-client-relay";
 import { signMacosBosund } from "./macos-signing";
-import { releaseInputs, releaseRunner } from "./package-macos-release";
+import { desktopRelease, releaseInputs, releaseRunner } from "./package-macos-release";
 
 const pin = "AB".repeat(20);
 const otherPin = "CD".repeat(20);
@@ -399,6 +399,28 @@ test("the notarization wrapper rejects a changed helper or release metadata", as
   await expect(releaseRunner(contents, { ...metadata, CFBundleExecutable: "../bosund" }, staging)).rejects.toThrow("app executable");
   await Bun.write(helper, "changed helper fixture");
   await expect(releaseRunner(contents, metadata, staging)).rejects.toThrow("signed app metadata");
+});
+
+test("the stable release packages the new desktop app for the production service", async () => {
+  const pin = "A".repeat(40);
+  const origin = "https://api.example.test";
+  const release = desktopRelease("/out", pin, origin, "/daemon", manifest.version);
+  expect(release).toMatchObject({
+    target: "macos", codesign: pin, embedBosunCli: true, bosunCliBin: "/daemon", apiOrigin: origin,
+    releaseStorage: true, version: manifest.version, buildNumber: String(manifest.build),
+    releaseChannel: "stable", releaseLabel: manifest.version, bundleId: appId,
+  });
+  expect(() => desktopRelease("/out", pin, undefined, undefined, manifest.version)).toThrow("BOSUN_PRODUCTION_API_ORIGIN");
+  expect(() => desktopRelease("/out", pin, "http://127.0.0.1:1", undefined, manifest.version)).toThrow("https://");
+  expect(() => desktopRelease("/out", pin, origin, undefined, "9.9.9")).toThrow("must match the release version");
+  const metadata = { CFBundleIdentifier: appId, CFBundleShortVersionString: manifest.version,
+    CFBundleVersion: String(manifest.build), CFBundleExecutable: "bosun-desktop" };
+  expect(await releaseRunner("Contents", metadata)).toBe(join("Contents", "MacOS", "bosun-desktop"));
+  // The old client's executable must not ship as the stable release.
+  await expect(releaseRunner("Contents", { ...metadata, CFBundleExecutable: "Bosun" })).rejects.toThrow("app executable");
+  const cargo = Bun.TOML.parse(await Bun.file(join(import.meta.dir, "../apps/desktop/Cargo.toml")).text()) as
+    { workspace: { package: { version: string } } };
+  expect(cargo.workspace.package.version).toBe(manifest.version);
 });
 
 test("the signed staging packager rejects loopback accounts and mismatched live origins before signing", async () => {

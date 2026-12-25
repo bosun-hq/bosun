@@ -11,3 +11,5 @@ Logo：信号旗（从一个入口把消息发到每台机器）。设计稿见�
 | `app-icon-ios.svg` / `-light` | iOS App 图标源（1024 满版，系统加圆角） |
 
 颜色：墨黑 `#1d1d1c`、奶白 `#fbfaf9`、黄铜 `#d9a441`（只用在旗面）。不旋转、不加描边、不换旗面颜色；四周至少留旗面高度的一半。
+
+`bun scripts/app-icons.ts web` 从 `apps/client/assets/brand/app-icon-macos.png` 生成网页应用的 PNG 图标（`apps/web/public/icons`）。iOS 的 AppIcon 由打包脚本用同一张图生成，不提交到仓库。

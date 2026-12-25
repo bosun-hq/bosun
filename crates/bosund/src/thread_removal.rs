@@ -82,6 +82,7 @@ pub(crate) fn clean(shared: &EngineShared, orch: Option<&Orchestrator>, queue: &
     let _ = std::fs::remove_dir_all(shared.paths.home.join("attachments").join(thread));
     crate::thread_move::forget(shared, thread);
     crate::thread_links::forget(shared, thread);
+    crate::interrupted_reply::forget(shared, thread);
     if let Some(orch) = orch {
         forget_tasks(shared, orch, thread);
     }

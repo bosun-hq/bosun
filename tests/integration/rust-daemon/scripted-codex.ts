@@ -7,6 +7,8 @@ import { createInterface } from "node:readline";
 export type Step =
   | { call: string; args: Record<string, unknown>; as?: string }
   | { say: string }
+  /** Begin a message that never ends. */
+  | { write: string }
   /** Wait until the test releases this name. */
   | { hold: string }
   /** Stop at the usage limit unless the test has released this name. */
@@ -114,7 +116,11 @@ if (import.meta.main) {
         send({ method: "item/completed", params: { threadId: thread, turnId: id, item: { ...item, status: "completed",
           result: { content } } } });
       } else if ("say" in step) say(fill(step.say) as string);
-      else if ("hold" in step) await wait(() => existsSync(join(control, step.hold)));
+      else if ("write" in step) {
+        const item = { type: "agentMessage", id: `msg_${crypto.randomUUID()}`, text: "" };
+        send({ method: "item/started", params: { threadId: thread, turnId: id, item } });
+        send({ method: "item/agentMessage/delta", params: { threadId: thread, turnId: id, itemId: item.id, delta: step.write } });
+      } else if ("hold" in step) await wait(() => existsSync(join(control, step.hold)));
       else if ("digest" in step) {
         vars.digest = new Bun.CryptoHasher("sha256").update(readFileSync(fill(step.digest) as string)).digest("hex");
       } else if ("sleep" in step) await Bun.sleep(step.sleep);

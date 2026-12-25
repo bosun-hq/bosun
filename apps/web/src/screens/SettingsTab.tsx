@@ -30,7 +30,7 @@ import { RuntimeDot, SegmentedControl, StatusDot } from "../components/Primitive
 import { MachinePermissions } from "../components/MachinePermissions.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
 import { usePreferences } from "../state/preferences.tsx";
-import { useWebPush } from "../state/useWebPush.ts";
+import { usePushNotifications } from "../state/useMobilePush.ts";
 
 export type SettingsSubpage =
   | { kind: "root" }
@@ -299,7 +299,7 @@ export function SettingsTab({
   const devices = source.devices();
   const activeDevices = devices.filter(d => d.revokedAt === undefined);
   const removedDevices = devices.filter(d => d.revokedAt !== undefined);
-  const push = useWebPush(source, relayUrl, pushEnvOverride);
+  const push = usePushNotifications(source, relayUrl, pushEnvOverride);
   const activeThreadForMute = activeThreadId ? threads.find(t => t.id === activeThreadId) ?? null : null;
   const mutedThreadEntries = mutedThreadsForAccount(accountKey).map(id => ({
     id,

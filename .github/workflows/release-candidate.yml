@@ -1,0 +1,90 @@
+name: macOS release candidate
+
+# Builds the new desktop app and the Rust daemon for Apple Silicon from an rc/ tag.
+# The files are ad hoc signed and not notarized: they are for testing, not for distribution.
+# Stable v* tags use release.yml.
+on:
+  push:
+    tags: ["rc/*"]
+  pull_request:
+    paths:
+      - ".github/workflows/release-candidate.yml"
+      - "scripts/package-desktop-gpui.ts"
+      - "scripts/build-bosund.ts"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-candidate-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  macos:
+    if: github.event_name == 'push' && github.event.deleted == false || github.event_name == 'pull_request' && !github.event.pull_request.draft
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.3
+      - name: Read the candidate version
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          set -euo pipefail
+          version="$(bun -p 'require("./apps/bosund/package.json").version')"
+          label="$version-dev"
+          if [[ -n "$TAG" ]]; then
+            label="${TAG#rc/}"
+            [[ "$label" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-rc\.[1-9][0-9]*$ && "${BASH_REMATCH[1]}" == "$version" ]] || {
+              echo "::error::Name the tag rc/$version-rc.N to match apps/bosund/package.json"
+              exit 1
+            }
+          fi
+          printf 'VERSION=%s\nLABEL=%s\n' "$version" "$label" >> "$GITHUB_ENV"
+      - run: bun install --frozen-lockfile
+      - name: Install the pinned Rust toolchain
+        run: |
+          test "$(uname -m)" = arm64
+          rustup toolchain install 1.100.0 --profile minimal
+          echo 'RUSTUP_TOOLCHAIN=1.100.0' >> "$GITHUB_ENV"
+      - name: Build the daemon
+        run: |
+          set -euo pipefail
+          mkdir -p dist/daemon dist/upload
+          BOSUN_BUILD_COMMIT="$(git rev-parse HEAD)" \
+            bun scripts/build-bosund.ts darwin-arm64 dist/daemon/bosun-darwin-arm64
+          cp dist/daemon/bosun-darwin-arm64 dist/daemon/bosun
+          tar -czf "dist/upload/bosun-$LABEL-darwin-arm64.tar.gz" -C dist/daemon bosun
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bosun-daemon-${{ env.LABEL }}-macos-arm64
+          path: dist/upload/bosun-*-darwin-arm64.tar.gz
+          if-no-files-found: error
+      - name: Build the desktop app with the daemon inside
+        env:
+          # Higher than the builds uploaded by hand, the last of which was 61.
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          bun scripts/package-desktop-gpui.ts --target macos --out dist/app --codesign - \
+            --bosun-cli-bin dist/daemon/bosun-darwin-arm64 \
+            --version "$VERSION" --build "$((BUILD_NUMBER + 100))" --channel rc --release-label "$LABEL"
+          app=dist/app/Bosun.app
+          for binary in "$app/Contents/MacOS/bosun-desktop" "$app/Contents/Helpers/bosun"; do
+            test "$(lipo -archs "$binary")" = arm64
+          done
+          test "$("$app/Contents/Helpers/bosun" version)" = "bosun $VERSION"
+          test "$(plutil -extract BosunReleaseLabel raw "$app/Contents/Info.plist")" = "$LABEL"
+          ditto -c -k --keepParent "$app" "dist/upload/Bosun-$LABEL-macOS-arm64.zip"
+          cd dist/upload
+          shasum -a 256 ./*.zip ./*.tar.gz | sed 's|\./||' | tee SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bosun-${{ env.LABEL }}-macos-arm64
+          path: dist/upload/
+          if-no-files-found: error

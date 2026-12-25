@@ -140,6 +140,8 @@ export interface PackageOptions {
   buildNumber: string;
   releaseChannel: string;
   releaseLabel: string;
+  /** Keep keys and data in the production namespace even though `apiOrigin` names the service. */
+  releaseStorage?: boolean;
   bundleId: string;
   appName: string;
 }
@@ -349,6 +351,7 @@ export function parseArgs(
   let buildNumber = "60";
   let releaseChannel = "rc";
   let releaseLabel = "0.1.4-rc.7";
+  let releaseStorage = false;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -426,13 +429,15 @@ export function parseArgs(
       const val = argv[++i];
       if (!val) throw new Error("--channel requires a release channel string.");
       releaseChannel = val;
+    } else if (arg === "--release-storage") {
+      releaseStorage = true;
     } else if (arg === "--release-label") {
       const val = argv[++i];
       if (!val) throw new Error("--release-label requires a release label string.");
       releaseLabel = val;
     } else if (arg === "--help" || arg === "-h") {
       console.log(
-        "Usage: bun scripts/package-desktop-gpui.ts [--target macos|linux] [--out dist] [--api-origin https://...] [--cli-release-url https://...] [--cli-version 0.1.4-rc.7] [--bosun-cli-bin PATH] [--embed-bosun-cli|--no-embed-bosun-cli] [--version 0.1.4] [--build 60] [--channel rc] [--release-label 0.1.4-rc.7] [--dry-run] [--codesign [identity]]",
+        "Usage: bun scripts/package-desktop-gpui.ts [--target macos|linux] [--out dist] [--api-origin https://...] [--cli-release-url https://...] [--cli-version 0.1.4-rc.7] [--bosun-cli-bin PATH] [--embed-bosun-cli|--no-embed-bosun-cli] [--version 0.1.4] [--build 60] [--channel rc] [--release-label 0.1.4-rc.7] [--release-storage] [--dry-run] [--codesign [identity]]",
       );
       process.exit(0);
     }
@@ -459,6 +464,7 @@ export function parseArgs(
     buildNumber,
     releaseChannel,
     releaseLabel,
+    ...(releaseStorage ? { releaseStorage } : {}),
     bundleId: "dev.bosun.client",
     appName: "Bosun",
   };
@@ -543,9 +549,10 @@ export function buildStepEnv(
   // Same rule as `package-macos.ts` / `package-linux.ts`: a package built against the default
   // production service stores device keys and the local database in the production namespace
   // (`dev.bosun.*`); one built against a custom endpoint keeps the development namespace
-  // (`dev.bosun.dev.*`). Always set explicitly — `bosun-client-core` reads it with `option_env!`,
+  // (`dev.bosun.dev.*`). The stable release names its production service and passes `releaseStorage`.
+  // Always set explicitly — `bosun-client-core` reads it with `option_env!`,
   // and an inherited or missing value would silently ship production builds on dev storage.
-  cargoEnv.BOSUN_RELEASE_STORAGE = opts.apiOrigin ? "0" : "1";
+  cargoEnv.BOSUN_RELEASE_STORAGE = opts.apiOrigin && !opts.releaseStorage ? "0" : "1";
   return { webEnv, cargoEnv };
 }
 

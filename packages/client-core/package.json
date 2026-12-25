@@ -10,7 +10,8 @@
     "./live-session": "./src/live-session.ts",
     "./web-account": "./src/web-account.ts",
     "./web-device-keys": "./src/web-device-keys.ts",
-    "./indexeddb-local-store": "./src/indexeddb-local-store.ts"
+    "./indexeddb-local-store": "./src/indexeddb-local-store.ts",
+    "./mobile": "./src/mobile/index.ts"
   },
   "dependencies": {
     "@bosun/crypto": "workspace:*",
