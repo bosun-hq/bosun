@@ -2,6 +2,7 @@ use super::*;
 use crate::command_ledger::Admission;
 use crate::upgrade::DirectRouteTarget;
 use crate::config::BosunPaths;
+use crate::crypto::DeviceRole;
 use crate::engine::tests::{
     auth_client, bootstrap_and_auth_client, call_client_cmd, fixture_v1_runtimes, local_task_request,
     make_recording_adapter_factory, RecordedWakeTurn, HANG_UNTIL_SHUTDOWN,
@@ -712,6 +713,11 @@ async fn a_commit_needs_no_prepare() {
     assert_eq!(a.prompts(&old).len(), 1);
     // What the thread did stays readable, and it can be deleted.
     a.ok(json!({ "op": "thread_delete", "thread": old, "expiresAt": now() + 30_000 })).await;
+    // Another machine that asks for it still learns where it went on.
+    let machine = a.shared().terminal_device_list.lock().unwrap().active_devices(Some(DeviceRole::Machine))[0].clone();
+    let question = json!({ "op": "project_context", "chat": old });
+    let answer = crate::project_context::answer_machine(&a.shared(), &machine, &question).unwrap();
+    assert_eq!(answer["movedTo"], json!(to));
     a.stop().await;
 }
 

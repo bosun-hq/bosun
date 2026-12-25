@@ -2457,7 +2457,14 @@ impl EngineShared {
         )
         .map_err(|_| "unavailable")?;
         let raw = serde_json::to_string(&env).map_err(|_| "unavailable")?;
-        if matches!(body["op"].as_str(), Some("task_ack" | "read_ref" | "project_threads" | "project_context" | "project_decision")) {
+        let is_sent_once = matches!(
+            body["op"].as_str(),
+            Some(
+                "task_ack" | "read_ref" | "project_threads" | "project_context" | "project_links" | "project_recall"
+                    | "project_decision"
+            )
+        );
+        if is_sent_once {
             // The incoming task keeps its last report and repeats it, and `decision_outbox` its decisions.
             // A read is not worth repeating.
             self.send_raw_envelope_on(route, raw);
@@ -10211,13 +10218,17 @@ async fn ask_agy(shared: Arc<EngineShared>, manual: bool) -> Option<bool> {
 async fn ask_codex(shared: Arc<EngineShared>, manual: bool) -> Option<bool> {
     let known_ver = if manual { None } else { cached_runtime_version(&shared, RuntimeId::Codex) };
     let home = user_home();
+    let unreachable =
+        || shared.runtime_sign_in.lock().unwrap().codex_unreachable(&crate::runtimes::sign_in::codex_auth_file());
     let Some(bin) = find_runtime_binary(RuntimeId::Codex, &home) else {
+        unreachable();
         return None;
     };
     let Some(ver) = (match known_ver {
         Some(v) => Some(v),
         None => probe_cli_version(RuntimeId::Codex, &bin).await,
     }) else {
+        unreachable();
         return None;
     };
     let codex_usage_allowed = shared

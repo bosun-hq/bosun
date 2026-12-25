@@ -4,6 +4,7 @@
 //! agent's input, on the first turn of a native session and again once it changed. A Thread whose main
 //! chat is on another machine asks that machine before each turn, and keeps a copy for when it is off.
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -150,9 +151,14 @@ impl ProjectContext {
              for all of its threads, so Bosun adds them here. Follow them in this reply and in every later one, \
              as if they were part of the user's message. They replace every earlier version.\n\
              <bosun_project_context>\n{}</bosun_project_context>\n",
-            body.replace("</bosun_project_context", "<\\/bosun_project_context")
+            escape_tags(&body)
         )
     }
+}
+
+/// Text inside a block must not close it or open another one, which could pose as the user's rules.
+pub(crate) fn escape_tags(text: &str) -> String {
+    text.replace("</bosun_", "<\\/bosun_").replace("<bosun_", "<\\bosun_")
 }
 
 fn record(item: &str, kind: &str, run: Option<&str>, data: Value) -> RecordBody {
@@ -222,7 +228,10 @@ fn after_moves(shared: &EngineShared, mut chat: String) -> String {
     for _ in 0..MAX_MOVES {
         let next = match thread_move::current(shared, &chat) {
             Ok(Some(Move { state: MoveState::Moved, to })) => Some(to),
-            _ => moved_here(shared).into_iter().find_map(|(old, new)| (old == chat).then_some(new)),
+            _ => moved_here(shared)
+                .into_iter()
+                .find_map(|(old, new)| (old == chat).then_some(new))
+                .or_else(|| shared.task_store.get(task_store::MOVED_AWAY, &chat).ok().flatten()),
         };
         match next {
             Some(next) => chat = next,
@@ -418,6 +427,7 @@ fn update_copy(shared: &EngineShared, thread: &str, mut incoming: ProjectContext
         let list = shared.terminal_device_list.lock().unwrap();
         list.active_devices(Some(DeviceRole::Client)).into_iter().map(|device| device.device.clone()).collect()
     };
+    let _ = shared.events.index_items(thread);
     let mut threads = shared.threads.lock().unwrap();
     let Some(state) = threads.get_mut(thread) else {
         return;
@@ -450,7 +460,8 @@ fn other_machines(shared: &EngineShared) -> Vec<String> {
 }
 
 /// Asks the machine that holds the main chat. Nothing here says which one that is, so every machine
-/// that is online is asked, and only the right one accepts.
+/// that is online is asked, and only the right one accepts. The answer is `DELETED` when one says that
+/// it deleted the main chat and no other has it.
 async fn ask_holder(
     shared: &EngineShared,
     thread: &str,
@@ -466,13 +477,19 @@ async fn ask_holder(
             return None;
         }
         let body = &request(&chat);
+        let deleted = &AtomicBool::new(false);
         let answers = machines.iter().map(|machine| {
             Box::pin(async move {
                 let answer = ask(shared, route, machine, body, CONTEXT_TIMEOUT).await;
+                if answer.as_ref().is_some_and(|answer| answer["reason"] == DELETED) {
+                    deleted.store(true, Ordering::Relaxed);
+                }
                 answer.filter(|answer| answer["outcome"] == "accepted").ok_or(())
             })
         });
-        let (answer, _) = futures_util::future::select_ok(answers).await.ok()?;
+        let Ok((answer, _)) = futures_util::future::select_ok(answers).await else {
+            return deleted.load(Ordering::Relaxed).then(|| json!(DELETED));
+        };
         match answer["movedTo"].as_str() {
             Some(to) => chat = to.to_owned(),
             None => return Some(answer),
@@ -548,6 +565,7 @@ fn save(
     chat: &str,
     change: impl FnOnce(ProjectContext) -> Result<ProjectContext, SaveError>,
 ) -> Result<u64, SaveError> {
+    let _ = shared.events.index_items(chat);
     let mut threads = shared.threads.lock().unwrap();
     let state = threads
         .get_mut(chat)
@@ -927,8 +945,14 @@ const SAVED_LATER: &str = "The decision is saved here. The project's main chat i
 const TOO_LARGE: ToolError = ("too_large", "The project's context would exceed 64 KiB. Ask the user to shorten it");
 pub(crate) const UNAVAILABLE: ToolError = ("unavailable", "The project's main chat cannot be written right now");
 
+const DELETED: &str = "deleted";
+pub(crate) const CHAT_DELETED: ToolError =
+    (DELETED, "The project's main chat was deleted, so nothing keeps this decision. Do not record it again");
+
 pub(crate) enum Delivery {
     Saved(u64),
+    /// The main chat is gone for good.
+    Deleted,
     Refused(ToolError),
     NoAnswer,
 }
@@ -945,12 +969,16 @@ pub(crate) async fn deliver_decision(shared: &EngineShared, id: &str, waiting: &
             Err(error) => Delivery::Refused(error),
         };
     }
+    if shared.events.was_deleted(&chat).unwrap_or(false) {
+        return Delivery::Deleted;
+    }
     let request = |chat: &str| {
         json!({
             "op": "project_decision", "chat": chat, "thread": thread, "text": text, "id": id, "ts": ts, "late": late,
         })
     };
     match ask_holder(shared, thread, chat, request).await {
+        Some(answer) if answer == DELETED => Delivery::Deleted,
         Some(answer) if answer["error"] == "too_large" => Delivery::Refused(TOO_LARGE),
         Some(answer) => answer["rev"].as_u64().map_or(Delivery::Refused(UNAVAILABLE), Delivery::Saved),
         None => Delivery::NoAnswer,
@@ -1023,7 +1051,13 @@ pub(crate) fn answer_machine(
     let Some(chat) = chat else {
         // This machine may still know where it went.
         let later = after_moves(shared, asked.to_owned());
-        return if later == asked { Err("unknown_thread") } else { reply("movedTo", json!(later)) };
+        return if later != asked {
+            reply("movedTo", json!(later))
+        } else if shared.events.was_deleted(asked).unwrap_or(false) {
+            Err(DELETED)
+        } else {
+            Err("unknown_thread")
+        };
     };
     if body["op"] == "project_context" {
         let mut reply = Map::from_iter([("context".to_owned(), json!(stored(shared, &chat).unwrap_or_default()))]);

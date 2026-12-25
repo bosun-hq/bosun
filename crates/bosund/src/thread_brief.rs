@@ -9,7 +9,7 @@ use tracing::warn;
 
 use crate::engine::{EngineSession, EngineShared};
 use crate::identity_ext::DeviceInfo;
-use crate::project_context::{is_slash_command, latest, place, text_arg, Place, ToolError, MAX_BYTES, MAX_REV};
+use crate::project_context::{escape_tags, is_slash_command, latest, place, text_arg, Place, ToolError, MAX_BYTES, MAX_REV};
 use crate::protocol::{RecordBody, RuntimeId};
 use crate::thread_ops::ThreadOpError;
 
@@ -66,7 +66,7 @@ impl Brief {
              It says what this Thread has to do and why. It replaces every earlier version.\n\
              <bosun_thread_brief>\n{}\n</bosun_thread_brief>\n",
             self.rev,
-            if text.is_empty() { "(empty)".to_owned() } else { text.replace("</bosun_thread_brief", "<\\/bosun_thread_brief") }
+            if text.is_empty() { "(empty)".to_owned() } else { escape_tags(text) }
         )
     }
 }
@@ -116,6 +116,7 @@ fn save(
     text: &str,
     by: Author,
 ) -> Result<u64, SaveError> {
+    let _ = shared.events.index_items(thread);
     let mut threads = shared.threads.lock().unwrap();
     let state = threads.get_mut(thread).ok_or(SaveError::Unavailable)?;
     let raw = shared

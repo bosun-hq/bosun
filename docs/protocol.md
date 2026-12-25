@@ -5317,6 +5317,9 @@ stores the decision and sends it again after that machine is back. The command t
 `late: true`. The receiver saves an `id` once, also when the person has deleted that decision since. When there
 is no room for a `late` one, it becomes a conflict. Until then, every Thread of the project on the sending
 machine gets the decision with its context.
+A machine that deleted the main chat rejects `project_context` and `project_decision` with `deleted`. When no
+other machine has the chat, the decision is dropped, and the agent's call fails with `deleted`. A machine that
+only deleted what a move left behind still answers `movedTo`. A decision that nobody took is dropped after 7 days.
 
 ## 6. Multi-writer thread state (`meta`)
 

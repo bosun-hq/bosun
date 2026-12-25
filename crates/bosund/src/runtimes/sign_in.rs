@@ -41,6 +41,14 @@ impl SignIn {
         self.codex.as_ref().is_some_and(|(_, _, seen)| *seen != stamp(auth_file))
     }
 
+    /// Codex could not be asked about a changed sign-in file, so nothing is known about it. Without this it
+    /// would be asked again at every check.
+    pub(crate) fn codex_unreachable(&mut self, auth_file: &Path) {
+        if self.codex_signed_in_again(auth_file) {
+            self.codex_answered(&CodexLiveProbe::default(), auth_file);
+        }
+    }
+
     pub(crate) fn agy_answered(&mut self, probe: &AgyCatalogProbe) -> bool {
         std::mem::replace(&mut self.agy_signed_out, probe.signed_out) != probe.signed_out
     }
@@ -150,5 +158,13 @@ mod tests {
         assert!(state.codex_signed_in_again(&file));
         state.codex_answered(&probe(Some(LoginState::LoggedIn), false), &file);
         assert!(!state.codex_signed_in_again(&file));
+
+        // Without a CLI that runs, a changed file is noticed once.
+        state.codex_unreachable(&file);
+        assert_eq!(show(&state, LoginState::Unknown).0, LoginState::LoggedIn);
+        std::fs::write(&file, "{\"tokens\":12}").unwrap();
+        state.codex_unreachable(&file);
+        assert!(!state.codex_signed_in_again(&file));
+        assert_eq!(show(&state, LoginState::Unknown), (LoginState::Unknown, None, Some(true)));
     }
 }

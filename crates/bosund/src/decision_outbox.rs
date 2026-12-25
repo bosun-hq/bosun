@@ -10,7 +10,8 @@ use tokio::sync::Notify;
 use tracing::{error, warn};
 
 use crate::engine::{gen_id, EngineShared};
-use crate::project_context::{self, Decision, Delivery, ToolError, UNAVAILABLE};
+use crate::peer_commands::KEEP_MS;
+use crate::project_context::{self, Decision, Delivery, ToolError, CHAT_DELETED, UNAVAILABLE};
 use crate::task_store::PROJECT_DECISIONS;
 
 /// How long to wait before each further try after a machine came online.
@@ -48,7 +49,7 @@ pub(crate) fn waiting_for(shared: &EngineShared, chats: &[String]) -> Vec<Decisi
 fn remove(shared: &EngineShared, id: &str) {
     if let Err(err) = shared.task_store.remove(PROJECT_DECISIONS, id) {
         // It is sent again, and the other side knows it.
-        warn!(id, error = %err, "failed to forget a delivered decision");
+        warn!(id, error = %err, "failed to forget a decision");
     }
 }
 
@@ -73,6 +74,10 @@ pub(crate) async fn record(shared: &EngineShared, thread: &str, chat: &str, text
         Delivery::Refused(error) => {
             remove(shared, &id);
             Err(error)
+        }
+        Delivery::Deleted => {
+            remove(shared, &id);
+            Err(CHAT_DELETED)
         }
         Delivery::NoAnswer => {
             shared.decision_outbox.machine_online.notify_one();
@@ -110,7 +115,8 @@ pub(crate) fn spawn(shared: &Arc<EngineShared>) {
 }
 
 /// Returns whether some still wait.
-async fn deliver_all(shared: &EngineShared) -> bool {
+pub(crate) async fn deliver_all(shared: &EngineShared) -> bool {
+    let oldest = Utc::now().timestamp_millis() - KEEP_MS;
     let mut left = false;
     let mut threads = HashSet::new();
     for (id, decision) in waiting(shared) {
@@ -118,6 +124,11 @@ async fn deliver_all(shared: &EngineShared) -> bool {
             Delivery::Saved(_) => {
                 remove(shared, &id);
                 threads.insert(decision.thread);
+            }
+            Delivery::Deleted => remove(shared, &id),
+            Delivery::Refused(_) | Delivery::NoAnswer if decision.ts < oldest => {
+                warn!(id, chat = %decision.chat, "gave up on a decision that its main chat never took");
+                remove(shared, &id);
             }
             Delivery::Refused(_) | Delivery::NoAnswer => left = true,
         }
