@@ -14,7 +14,8 @@ jobs:
   enrollment:
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.deleted == false
     runs-on: macos-26
-    timeout-minutes: 35
+    # One cold build took more than 35 minutes on a slow runner and stopped the v0.1.3 release.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -33,7 +34,7 @@ jobs:
         run: |
           rustup toolchain install 1.100.0 --profile minimal --target aarch64-apple-ios-sim
           rustup target list --installed --toolchain 1.100.0 | grep -Fx aarch64-apple-ios-sim
-      - name: Verify macOS and iOS enrollment on the exact release source
+      - name: Verify iOS enrollment on the exact release source
         env:
           SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
           RUSTUP_TOOLCHAIN: 1.100.0
@@ -52,4 +53,5 @@ jobs:
           export PATH="$work/nsh/bin:$PATH"
           nsh --version | grep -Fx 'nsh 0.6.1 (2f51d86)'
           (cd source && bun install --frozen-lockfile)
-          bun gate/scripts/verify-native-enrollment.ts source
+          # The macOS release packages apps/desktop, so only iOS still ships this NSH client from here.
+          bun gate/scripts/verify-native-enrollment.ts source ios
