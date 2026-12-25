@@ -886,6 +886,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             preferred_editor: Some(EditorId::Cursor),
             installed_editors: vec![EditorId::Cursor, EditorId::VsCode, EditorId::Zed],
             local_daemon_running: true,
+            local_machine_offer: None,
             default_workspace_mode: WorkspaceMode::Worktree,
             default_permission_mode: PermissionMode::AutoEdit,
         },

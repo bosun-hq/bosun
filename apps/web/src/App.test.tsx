@@ -1270,6 +1270,40 @@ describe("Bosun Mobile Web PWA", () => {
     demo.close();
   });
 
+  it("asks once before this computer runs tasks, and offers it again in Settings after a no", async () => {
+    setDesktopViewport();
+    const demo = new DemoDataSource();
+    let offer: "ask" | "available" | null = "ask";
+    const answers: boolean[] = [];
+    const listeners = new Set<() => void>();
+    const source: BosunDataSource = Object.assign(Object.create(Object.getPrototypeOf(demo)), demo, {
+      localMachineOffer: () => offer,
+      answerLocalMachineOffer: async (allow: boolean) => {
+        answers.push(allow);
+        offer = allow ? null : "available";
+        for (const fn of listeners) fn();
+      },
+      subscribe: (fn: (ev: import("@bosun/client-core").DataEvent) => void) => {
+        const ping = () => fn({ type: "machines" });
+        listeners.add(ping);
+        return () => listeners.delete(ping);
+      },
+    });
+    render(<App initialSource={source} />);
+
+    expect(screen.getByTestId("local-machine-modal")).toHaveTextContent("退出 Bosun 后服务仍会运行");
+    fireEvent.click(screen.getByTestId("local-machine-decline-btn"));
+    await waitFor(() => expect(screen.queryByTestId("local-machine-modal")).not.toBeInTheDocument());
+
+    fireEvent.click(screen.getByTestId("sidebar-settings-btn"));
+    fireEvent.click(screen.getByTestId("settings-nav:machines"));
+    fireEvent.click(screen.getByTestId("settings-local-machine-btn"));
+    await waitFor(() => expect(screen.queryByTestId("settings-local-machine-btn")).not.toBeInTheDocument());
+    expect(answers).toEqual([false, true]);
+
+    demo.close();
+  });
+
   it("supports desktop bridge existing-account approval request and avoids dead-end buttons when no sponsor is online", async () => {
     setDesktopViewport();
     const calls: string[] = [];
