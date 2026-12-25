@@ -170,7 +170,7 @@ enum Commands {
         #[arg(short, long)]
         follow: bool,
     },
-    /// 设置本机的项目终端访问 (who may open terminals in this machine's projects).
+    /// Set who may open terminals in this machine's projects.
     Terminal {
         #[command(subcommand)]
         action: TerminalCommand,

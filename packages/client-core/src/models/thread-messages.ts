@@ -21,6 +21,27 @@ export function readSubtaskResult(itemId: string, text: string): Pick<UserItem, 
   return { md: text.slice(head[0].length), subtaskResult: { taskId: head[1]!, failed: Boolean(head[2]) } };
 }
 
+/** The answer in a record. What does not fit is left out. */
+export function parseQuestionAnswer(raw: object): QuestionAnswer {
+  const answer: QuestionAnswer = {};
+  for (const [id, value] of Object.entries(raw)) {
+    const { selected, other } = (value ?? {}) as { selected?: unknown; other?: unknown };
+    answer[id] = {
+      selected: Array.isArray(selected) ? selected.filter((s): s is string => typeof s === "string") : [],
+      other: typeof other === "string" && other ? other : null,
+    };
+  }
+  return answer;
+}
+
+/** The options that the reply to a follow-up question names, when it names nothing else. */
+function pickedIn(question: QuestionItem["questions"][number], reply: string | undefined): string[] {
+  const labels = question.options.map(o => o.label);
+  if (reply !== undefined && labels.includes(reply)) return [reply];
+  const parts = reply?.split("，") ?? [];
+  return parts.every(part => labels.includes(part)) ? parts : [];
+}
+
 /** A follow-up question does not hold up the agent. It is open until the person's next message, which answers it. */
 export function settleFollowUps(
   items: readonly TimelineItem[],
@@ -29,11 +50,18 @@ export function settleFollowUps(
 ): void {
   const later = [...queued.map(q => q.createdAt), ...onTheirWay.filter(w => !w.failed).map(w => w.sentAt)];
   let replied = false;
+  let reply: string | undefined;
   for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i]!;
-    if (item.kind === "user" && !item.subtaskResult) replied = true;
+    if (item.kind === "user" && !item.subtaskResult) {
+      replied = true;
+      reply = item.md;
+    }
     else if (item.kind === "question" && item.followUp && item.state !== "skipped") {
       item.state = replied || later.some(at => at >= item.ts) ? "answered" : "waiting";
+      const [question] = item.questions;
+      const picked = question && item.questions.length === 1 ? pickedIn(question, reply) : [];
+      if (picked.length > 0) item.answer = { [question!.id]: { selected: picked, other: null } };
     }
   }
 }

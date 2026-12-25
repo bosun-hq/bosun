@@ -1673,7 +1673,7 @@ export function DesktopSettingsPage({
                   </SettingRow>
                   <SettingRow label="设备密钥存储" last>
                     <span style={{ fontSize: 13.5, color: "var(--subtitle)" }}>
-                      {isDemo ? "演示模式无持久密钥" : isDesktopBridge ? "系统钥匙串保护" : "浏览器受保护本地存储"}
+                      {isDemo ? "演示模式无持久密钥" : isDesktopBridge ? "系统钥匙串，或你指定的密钥文件" : "浏览器受保护本地存储"}
                     </span>
                   </SettingRow>
                 </SettingSection>

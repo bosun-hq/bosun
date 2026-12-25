@@ -106,7 +106,7 @@ import { formatRelativeTime } from "./models/format.ts";
 import { isRuntimeSignedIn, RUNTIME_REGISTRY, runtimeMeta } from "./models/runtime-visibility.ts";
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { isUsageAllowed, usageHistory } from "./models/usage-history.ts";
-import { followUpReply, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
+import { followUpReply, parseQuestionAnswer, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
 import { toolRunOf } from "./models/tool-runs.ts";
 import { MemoryLocalStore, type ProjectionBatch, type WebLocalStore } from "./indexeddb-local-store.ts";
 import type {
@@ -759,6 +759,7 @@ function recordBodyToTimelineItem(
         questions,
         state: qState,
         ...(data.delivery === "follow_up" ? { followUp: true as const } : {}),
+        ...(qState === "answered" && data.answer && typeof data.answer === "object" ? { answer: parseQuestionAnswer(data.answer) } : {}),
         ts,
       };
     }
@@ -3738,7 +3739,9 @@ export class WebLiveSession implements BosunDataSource {
       snap.summary.links = mergeThreadLinks(readThreadLinks(body.data), snap.summary.links ?? []);
       return;
     }
-    snap.summary.updatedAt = Math.max(snap.summary.updatedAt, body.ts);
+    // Bosun's own upkeep is not something that happened in the thread.
+    const upkeep = body.kind === "workspace" || body.kind === "workspace_attachment" || body.kind === "project_context";
+    if (!upkeep) snap.summary.updatedAt = Math.max(snap.summary.updatedAt, body.ts);
     if (body.kind === "task_request" || (body.kind === "thread" && isIncomingTasksHeader(body.data))) {
       const records = this.incomingRecords.get(threadId) ?? new Map<string, RecordBody>();
       this.incomingRecords.set(threadId, records);

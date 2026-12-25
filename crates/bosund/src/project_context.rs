@@ -47,7 +47,7 @@ A message can start with <bosun_project_context>. It holds the goal, rules and d
 
 const THREAD_GUIDANCE: &str = "\
 This is a Thread of a project. A Thread is one goal.\n\
-When the goal is reached, call finish_thread with a short conclusion. Call it again if the conclusion changes.\n\
+When the goal is reached, call finish_thread with a short conclusion. Call it again if the conclusion changes. The user reads the conclusion next to your messages, so say things once: do not write the answer before the call and again after it.\n\
 Use record_decision only for what every later Thread of the project has to know.\n\
 Other Threads of the project may have solved part of this before. When their work matters, find it with bosun_search or bosun_thread_list and read it with bosun_thread_read. If this Thread builds on another one, call link_thread.\n";
 
@@ -887,7 +887,7 @@ async fn finish_thread(
     shared
         .emit_thread_record(thread, &result)
         .map_err(|_| ("unavailable", "The conclusion could not be saved"))?;
-    let mut reply = json!({ "ok": true });
+    let mut reply = json!({ "ok": true, "note": "The user sees this conclusion. Do not repeat it. End with one short line." });
     if let Some(text) = decision {
         match record_decision(shared, thread, place, text).await {
             Ok(Some(rev)) => reply["rev"] = json!(rev),
