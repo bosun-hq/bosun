@@ -5,6 +5,7 @@ use crate::thread_ops::RunFailure;
 use std::os::unix::fs::PermissionsExt;
 
 mod acp;
+mod limits;
 
 /// A scripted `agy acp`. The test's part runs once per prompt, with its request ID in `$id`.
 const HELPERS: &str = r#"#!/bin/sh
@@ -63,7 +64,7 @@ impl Fixture {
     /// A CLI that opens normally and runs `turn` for each prompt.
     async fn open(turn: &str) -> Self {
         let f = Self::new(&format!(
-            "*'\"method\":\"session/new\"'*|*'\"method\":\"session/resume\"'*) reply '{{\"sessionId\":\"s1\"}}' ;;\n\
+            "*'\"method\":\"session/new\"'*|*'\"method\":\"session/resume\"'*) reply '{{\"sessionId\":\"s1\",\"modes\":{{\"currentModeId\":\"default\",\"availableModes\":[]}}}}' ;;\n\
              *'\"method\":\"session/prompt\"'*)\n{turn}\n;;"
         ));
         f.adapter.start_or_resume(f.config.clone()).await.unwrap();
@@ -228,7 +229,7 @@ async fn a_session_the_cli_no_longer_has_is_lost() {
 
 #[tokio::test]
 async fn a_model_the_cli_refuses_stops_the_open() {
-    let f = Fixture::new(r#"*'"method":"session/new"'*) reply '{"sessionId":"s1"}' ;;
+    let f = Fixture::new(r#"*'"method":"session/new"'*) reply '{"sessionId":"s1","modes":{"currentModeId":"default","availableModes":[]}}' ;;
 *'"method":"session/set_config_option"'*) reply '{"configOptions":[{"id":"model","name":"Model","type":"select","currentValue":"other","options":[{"value":"other","name":"Other"}]}]}' ;;"#);
     let config = RuntimeSessionConfig { model: Some("wanted".into()), ..f.config.clone() };
     let error = f.adapter.start_or_resume(config).await.unwrap_err();
@@ -304,7 +305,7 @@ form() { say "{\"jsonrpc\":\"2.0\",\"id\":$1,\"method\":\"elicitation/create\",\
 
 async fn asking(turn: &str, versions: &'static [&'static str]) -> Fixture {
     let mut f = Fixture::new(&format!(
-        "*'\"method\":\"session/new\"'*) log \"$opening\"; reply '{{\"sessionId\":\"s1\"}}' ;;\n\
+        "*'\"method\":\"session/new\"'*) log \"$opening\"; reply '{{\"sessionId\":\"s1\",\"modes\":{{\"currentModeId\":\"default\",\"availableModes\":[]}}}}' ;;\n\
          *'\"method\":\"session/prompt\"'*)\n{QUESTIONS}\n{turn}\n;;"
     ));
     let stub = f.config.binary_override.clone().unwrap();

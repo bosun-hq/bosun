@@ -17,7 +17,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   else if (method.startsWith("session/") && method !== "session/prompt") {
     sessionId = params?.sessionId ?? sessionId;
     const options = [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }];
-    send({ id, result: { sessionId, configOptions: [{ id: "model", name: "Model", category: "model", type: "select", currentValue: "gemini-4-neon", options }] } });
+    send({ id, result: { sessionId, modes: { currentModeId: "default", availableModes: [] }, configOptions: [{ id: "model", name: "Model", category: "model", type: "select", currentValue: "gemini-4-neon", options }] } });
   } else if (method === "session/prompt") {
     const text = params.prompt.map((part: { text?: string }) => part.text ?? "").join("\n");
     send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `收到：${text.trim().split("\n").at(-1)}` } } } });
