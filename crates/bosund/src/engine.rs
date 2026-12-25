@@ -3224,8 +3224,13 @@ pub(crate) fn provision_child_thread_for_subtask(
     shared: &EngineShared,
     input: &ChildThreadProvisionInput<'_>,
 ) -> Result<(), &'static str> {
-    if shared.threads.lock().unwrap().contains_key(input.child_thread) {
-        return Ok(());
+    if let Some(child) = shared.threads.lock().unwrap().get(input.child_thread) {
+        // Its id can come from outside, and must not name a thread that is there for something else.
+        let is_own = child.task_id.as_deref() == Some(input.task_id);
+        return if is_own { Ok(()) } else { Err("thread_exists") };
+    }
+    if shared.events.is_retired(input.child_thread).unwrap_or(true) {
+        return Err("unknown_thread");
     }
     if crate::thread_move::is_blocked(shared, input.parent_thread) {
         return Err("moving");
@@ -3736,6 +3741,7 @@ fn settle_tasks_after_restart(shared: &EngineShared) {
 /// Catches a hydrated parent thread up with its tasks: re-emits cards that changed while the thread
 /// could not be written, then hands over results that were still waiting for it.
 pub(crate) fn resume_thread_tasks(shared: &EngineShared, thread_id: &str) {
+    crate::task_ask::reopen_cards(shared, thread_id);
     let Some(orch) = shared.current_orchestrator() else {
         return;
     };
@@ -10800,6 +10806,7 @@ fn build_discovery_inventory_with_extras(
         None => json!("all"),
     };
     let mut peers = cfg.task_policy_peers.clone();
+    peers.retain(|p| p.source != cfg.device.id);
     peers.sort_by(|a, b| a.source.cmp(&b.source));
     peers.dedup_by(|a, b| a.source == b.source);
 
@@ -10855,7 +10862,7 @@ fn build_discovery_inventory_with_extras(
         }),
     ];
     for peer in &peers {
-        if peer.source == cfg.device.id || peer.source == "default" {
+        if peer.source == "default" {
             continue;
         }
         policy_summaries.push(json!({
