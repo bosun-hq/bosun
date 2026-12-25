@@ -424,4 +424,47 @@ esac
     expect(session.thread(old)?.summary.move?.to).toBe(moved.threadId);
     expect(listed()).not.toContain(old);
   }, 60_000);
+
+  test("shows the token history of a computer once its owner allows it", async () => {
+    // Two turns as Codex 0.177.4 writes them: each request is in the file twice.
+    const now = Date.now();
+    for (const on of [studio, server]) {
+      const dir = join(on.home, ".codex/sessions", new Date(now).toISOString().slice(0, 10).replaceAll("-", "/"));
+      mkdirSync(dir, { recursive: true });
+      const id = `01a2ab68-7623-7df3-9ae5-${on.name === "studio" ? "a" : "b"}5766a38659c`;
+      const count = (n: number) => ({
+        input_tokens: 1000 * n, cached_input_tokens: 600 * n, cache_write_input_tokens: 0, output_tokens: 50 * n, reasoning_output_tokens: 10 * n, total_tokens: 1050 * n,
+      });
+      const lines = [
+        { type: "session_meta", payload: { account_scoped: true, session_id: id, id, cwd: on.repo, originator: "codex_exec", cli_version: "0.177.4", source: "exec", model_provider: "openai" } },
+        ...[1, 2].flatMap(n => [
+          { type: "turn_context", payload: { turn_id: `turn-${n}`, cwd: on.repo, model: "gpt-6-astra", summary: "none" } },
+          { type: "token_usage_record", payload: { thread_id: id, turn_id: `turn-${n}`, session_id: id, response_id: `resp_${n}`, model: "gpt-6-astra", usage: count(1), turn_token_usage: count(1), thread_token_usage: count(n) } },
+          { type: "event_msg", payload: { type: "token_count", info: { total_token_usage: count(n), last_token_usage: count(1), last_usage_includes_reasoning: true, model_context_window: 258400 }, rate_limits: null } },
+        ]),
+      ];
+      writeFileSync(join(dir, `rollout-2026-12-25T04-14-39-${id}.jsonl`),
+        lines.map((line, i) => JSON.stringify({ timestamp: new Date(now - 60_000 + i * 1000).toISOString(), ordinal: i, ...line })).join("\n") + "\n");
+    }
+    const usage = (machineId: string | null = null, range: "24h" | "7d" = "7d") => session.usage({ range, machineId, runtime: "Codex" });
+
+    expect(usage(studio.id)).toMatchObject({ totalTokens: 0, capabilities: { historyAvailable: false } });
+    expect(usage().consent?.map(c => `${c.machineId} ${c.runtimes}`).sort()).toEqual([studio, server].map(c => `${c.id} codex`).sort());
+
+    await session.allowUsage(studio.id, ["codex"]);
+    await until("the history of the studio", () => usage(studio.id).totalTokens > 0, 30_000);
+    expect(usage(studio.id)).toMatchObject({
+      totalTokens: 2100,
+      tokenSplit: { cacheRead: 1200, uncachedInput: 800, output: 100 },
+      models: [{ model: "gpt-6-astra", runtime: "Codex", tokens: 2100, shareTokens: 1 }],
+      capabilities: { historyAvailable: true, costAvailable: true },
+    });
+    expect(usage(studio.id).totalCostUsd).toBeGreaterThan(0);
+    expect(usage(studio.id, "24h").totalTokens).toBe(2100);
+    expect(usage().consent?.map(c => c.machineId)).toEqual([server.id]);
+
+    await session.allowUsage(server.id, ["codex"]);
+    await until("the history of both", () => usage().totalTokens === 4200, 30_000);
+    expect(usage().consent).toBeUndefined();
+  }, 90_000);
 });

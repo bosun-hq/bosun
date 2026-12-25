@@ -11,6 +11,7 @@ export * from "./models/reset-time.ts";
 export * from "./models/limit-reset.ts";
 export * from "./models/loading-copy.ts";
 export * from "./models/quota-view-model.ts";
+export { usageConsentRequests } from "./models/usage-history.ts";
 export * from "./models/status.ts";
 export * from "./models/approval-batch.ts";
 export * from "./models/daemon-text.ts";

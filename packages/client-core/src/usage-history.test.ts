@@ -1,0 +1,136 @@
+import { describe, expect, test } from "bun:test";
+import { readUsageSummary, shiftUsageDay, USAGE_HOUR_MS, type UsageRuntime, type UsageSummary } from "@bosun/identity";
+import { usageConsentRequests, usageHistory } from "./models/usage-history.ts";
+import type { Machine, UsageFilter } from "./types.ts";
+
+const DAY = "2026-12-25";
+const NOW = Date.parse(`${DAY}T12:10:00Z`);
+const SOURCE_A = `logsrc_${"a".repeat(26)}`;
+const SOURCE_B = `logsrc_${"b".repeat(26)}`;
+const ALL: UsageFilter = { range: "7d", machineId: null, runtime: null };
+
+type Count = { input: number; output: number; costUsd?: number; unpriced?: number; runtime?: UsageRuntime; account?: string | null; day?: string };
+
+function report(rows: Count[], opts: { source?: string; at?: number; models?: object[]; legacyOnly?: boolean; hoursIncomplete?: true } = {}): UsageSummary {
+  const at = opts.at ?? NOW;
+  const hour = Math.floor(at / USAGE_HOUR_MS) * USAGE_HOUR_MS;
+  const full = rows.map(r => ({
+    day: r.day ?? DAY, runtime: r.runtime ?? "codex", account: r.account ?? null, input: r.input, output: r.output,
+    requests: 2, unpriced: r.unpriced ?? 0, costUsd: r.costUsd ?? 1,
+  }));
+  const recent = full.filter(r => r.day >= shiftUsageDay(DAY, -13));
+  const read = readUsageSummary({
+    v: 1,
+    accounts: rows.flatMap(r => (r.account ? [{ runtime: r.runtime ?? "codex", id: r.account, windows: [] }] : [])),
+    ...(opts.source ? { sources: { codex: opts.source } } : {}),
+    history: { at, from: shiftUsageDay(DAY, -13), through: DAY, foldedAccounts: false, days: recent },
+    ...(opts.legacyOnly ? {} : {
+      extended: {
+        from: shiftUsageDay(DAY, -89), days: full, hourFrom: hour - 23 * USAGE_HOUR_MS, hourThrough: hour,
+        hours: full.filter(r => r.day === DAY).map(({ day: _day, ...r }) => ({ ...r, hour })),
+        ...(opts.hoursIncomplete ? { hoursIncomplete: true } : {}),
+      },
+    }),
+    ...(opts.models ? { modelBreakdown: { days: opts.models, hours: [] } } : {}),
+  }, at);
+  if (!read?.history || (!opts.legacyOnly && !read.extended)) throw new Error("invalid fixture");
+  return read;
+}
+
+function machine(id: string, over: Partial<Machine> = {}): Machine {
+  return {
+    id, name: id, os: "macOS", online: true, lastSeen: "", projects: [],
+    runtimes: [{ id: "codex", version: "0.177.4", login: "logged_in", accountCount: 1, limits: [] }],
+    usageConsent: { decided: true, allowedRuntimes: ["codex", "claude"], revision: 1 },
+    ...over,
+  };
+}
+
+describe("usage history of the machines", () => {
+  test("adds machines up and follows the range, machine and agent filters", () => {
+    const machines = [
+      machine("mac", { usage: report([
+        { input: 1000, output: 100, costUsd: 2 },
+        { input: 50, output: 5, runtime: "claude", costUsd: 1 },
+        { input: 400, output: 0, day: shiftUsageDay(DAY, -20), costUsd: 4 },
+      ], { source: SOURCE_A }) }),
+      machine("box", { usage: report([{ input: 10, output: 1, costUsd: 0.5 }], { source: SOURCE_B }) }),
+    ];
+    const week = usageHistory(machines, ALL, NOW);
+    expect([week.totalTokens, week.totalCostUsd, week.buckets.length]).toEqual([1166, 3.5, 7]);
+    expect(week.activeRuntimes).toEqual(["Claude Code", "Codex"]);
+    expect(week.buckets.at(-1)).toMatchObject({ label: "12/25", byRuntimeTokens: { Codex: 1111, "Claude Code": 55 } });
+    expect(usageHistory(machines, { ...ALL, range: "30d" }, NOW).totalTokens).toBe(1566);
+    expect(usageHistory(machines, { ...ALL, machineId: "box" }, NOW).totalTokens).toBe(11);
+    expect(usageHistory(machines, { ...ALL, runtime: "Claude Code" }, NOW).totalTokens).toBe(55);
+    const day = usageHistory(machines, { ...ALL, range: "24h" }, NOW);
+    expect([day.buckets.length, day.totalTokens, day.buckets.at(-1)!.byRuntimeTokens.Codex]).toEqual([24, 1166, 1111]);
+  });
+
+  test("adds the accounts of one machine", () => {
+    const usage = report([{ input: 10, output: 0, account: `use_${"a".repeat(26)}` }, { input: 5, output: 0, account: `use_${"b".repeat(26)}` }, { input: 1, output: 0 }]);
+    expect(usageHistory([machine("mac", { usage })], ALL, NOW).totalTokens).toBe(16);
+  });
+
+  test("counts the same logs once, by the newest report, and keeps days only the older one has", () => {
+    const early = shiftUsageDay(DAY, -3);
+    const old = machine("old", { online: false, usage: report([{ input: 200, output: 0 }, { input: 7, output: 0, day: early }], { source: SOURCE_A, at: NOW - 3 * USAGE_HOUR_MS }) });
+    const fresh = machine("new", { usage: report([{ input: 100, output: 0 }], { source: SOURCE_A }) });
+    for (const machines of [[old, fresh], [fresh, old]]) {
+      const all = usageHistory(machines, ALL, NOW);
+      expect(all.totalTokens).toBe(107);
+      expect(all.capabilities.notes).toBeUndefined();
+    }
+    expect(usageHistory([old, fresh], { ...ALL, machineId: "old" }, NOW).totalTokens).toBe(207);
+  });
+
+  test("leaves a report without a source out of the sum when another one names its source", () => {
+    const named = machine("named", { usage: report([{ input: 100, output: 0 }], { source: SOURCE_A }) });
+    const legacy = machine("legacy", { usage: report([{ input: 90, output: 0 }]) });
+    const all = usageHistory([named, legacy], ALL, NOW);
+    expect(all.totalTokens).toBe(100);
+    expect(all.capabilities.notes?.join()).toContain("legacy");
+    expect(usageHistory([legacy, machine("other", { usage: legacy.usage! })], ALL, NOW).totalTokens).toBe(180);
+  });
+
+  test("splits tokens and prices models, and says how much that covers", () => {
+    const row = { day: DAY, runtime: "codex", account: null, model: "gpt-6-astra", input: 800, output: 100, cacheRead: 600, cacheWrite: 0 };
+    const all = usageHistory([machine("mac", { usage: report([{ input: 1000, output: 200 }], { models: [row] }) })], ALL, NOW);
+    expect(all.tokenSplit).toMatchObject({ cacheRead: 600, uncachedInput: 200, output: 100 });
+    expect(all.models).toMatchObject([{ model: "gpt-6-astra", runtime: "Codex", tokens: 900, shareTokens: 0.75 }]);
+    expect(all.models[0]!.costUsd).toBeGreaterThan(0);
+    expect(all.capabilities).toMatchObject({ tokenSplitAvailable: true, cacheWriteAvailable: false, cacheSavingsAvailable: true });
+    expect(all.capabilities.notes?.join()).toContain("75%");
+  });
+
+  test("does not turn missing prices or missing history into zeros", () => {
+    const free = usageHistory([machine("mac", { usage: report([{ input: 10, output: 0, costUsd: 0, unpriced: 2 }]) })], ALL, NOW);
+    expect(free.capabilities).toMatchObject({ historyAvailable: true, costAvailable: false, tokenSplitAvailable: false });
+    const none = usageHistory([machine("mac"), machine("busy", { usageImport: "running" })], ALL, NOW);
+    expect(none.capabilities).toMatchObject({ historyAvailable: false, costAvailable: false });
+    expect(none.buckets).toEqual([]);
+    expect(none.capabilities.notes).toEqual(["“mac”还没有上报历史用量。", "正在读取“busy”的历史用量。"]);
+  });
+
+  test("says when a report is old, short, partial or from the future", () => {
+    const notes = (usage: UsageSummary, filter = ALL) => usageHistory([machine("mac", { usage })], filter, NOW).capabilities.notes?.join() ?? "";
+    const rows = [{ input: 1, output: 1 }];
+    expect(notes(report(rows, { at: NOW - USAGE_HOUR_MS }))).toContain("只统计到");
+    expect(notes(report(rows, { legacyOnly: true }), { ...ALL, range: "30d" })).toContain("只有 12/12 以后");
+    expect(notes(report(rows, { legacyOnly: true }), { ...ALL, range: "24h" })).toContain("没有按小时的用量");
+    expect(notes(report(rows, { hoursIncomplete: true }), { ...ALL, range: "24h" })).toContain("不完整");
+    const ahead = usageHistory([machine("mac", { usage: report(rows, { at: NOW + USAGE_HOUR_MS }) })], ALL, NOW);
+    expect(ahead.capabilities.historyAvailable).toBe(false);
+  });
+
+  test("asks for the agents a machine keeps back, and shows nothing of them", () => {
+    const undecided = machine("mac", { usage: report([{ input: 9, output: 9 }]), usageConsent: { decided: false, allowedRuntimes: [], revision: 0 } });
+    const all = usageHistory([undecided], ALL, NOW);
+    expect([all.totalTokens, all.capabilities.historyAvailable, all.capabilities.notes]).toEqual([0, false, undefined]);
+    expect(all.consent).toEqual([{ machineId: "mac", machineName: "mac", online: true, runtimes: ["codex"] }]);
+    expect(usageConsentRequests([undecided], { ...ALL, runtime: "Claude Code" })).toEqual([]);
+    const { usageConsent: _consent, ...older } = undecided;
+    expect(usageHistory([older], ALL, NOW)).toMatchObject({ totalTokens: 18 });
+    expect(usageConsentRequests([older], ALL)).toEqual([]);
+  });
+});

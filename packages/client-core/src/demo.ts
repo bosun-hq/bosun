@@ -10,6 +10,7 @@ import {
   type IncomingTaskOutcome,
 } from "./models/incoming-tasks.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
+import { usageConsentRequests } from "./models/usage-history.ts";
 import type {
   BrowserShareSessionRecord,
   ChildDecisionRecord,
@@ -47,6 +48,7 @@ import type {
   ProjectInfo,
   QuestionAnswer,
   QuotaLimitItem,
+  RuntimeId,
   RuntimeLabel,
   SecretDelivery,
   SubtaskItem,
@@ -2144,6 +2146,7 @@ export function deriveWebPushCekAndNonce(
       buckets,
       models,
       limits: filteredLimits,
+      consent: usageConsentRequests(this.machinesList, filter),
       capabilities: {
         ranges: ["24h", "7d", "30d", "90d"],
         machineFilter: true,
@@ -2816,6 +2819,15 @@ export function deriveWebPushCekAndNonce(
     const machine = this.machinesList.find(m => m.id === machineId);
     if (!machine) return;
     machine.workspaceCleanup = after;
+    this.emit({ type: "machines" });
+  }
+
+  async allowUsage(machineId: MachineId, runtimes: readonly RuntimeId[]): Promise<void> {
+    const consent = this.machinesList.find(m => m.id === machineId)?.usageConsent;
+    if (!consent) return;
+    consent.allowedRuntimes = [...new Set([...consent.allowedRuntimes, ...runtimes])];
+    consent.decided = true;
+    consent.revision += 1;
     this.emit({ type: "machines" });
   }
 

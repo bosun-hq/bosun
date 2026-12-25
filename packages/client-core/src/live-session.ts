@@ -103,7 +103,8 @@ import {
   parseRecordFileChanges,
 } from "./models/diff-parser.ts";
 import { formatRelativeTime } from "./models/format.ts";
-import { isRuntimeSignedIn, runtimeMeta } from "./models/runtime-visibility.ts";
+import { isRuntimeSignedIn, RUNTIME_REGISTRY, runtimeMeta } from "./models/runtime-visibility.ts";
+import { isUsageAllowed, usageHistory } from "./models/usage-history.ts";
 import { followUpReply, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
 import { toolRunOf } from "./models/tool-runs.ts";
 import { MemoryLocalStore, type ProjectionBatch, type WebLocalStore } from "./indexeddb-local-store.ts";
@@ -163,7 +164,7 @@ import type {
   ThreadSummary,
   TimelineItem,
   ToolStep,
-  UsageRange,
+  UsageFilter,
   UsageSnapshot,
   WebPushRegistrationPayload,
   CloneProjectInput,
@@ -1474,16 +1475,17 @@ export class WebLiveSession implements BosunDataSource {
     return out.sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
-  usage(filter: { range: UsageRange; machineId: MachineId | null; runtime: RuntimeLabel | null }): UsageSnapshot {
+  usage(filter: UsageFilter): UsageSnapshot {
     const machines = this.machines().filter(m => !filter.machineId || m.id === filter.machineId);
-    const activeRuntimes = new Set<RuntimeLabel>();
+    const history = usageHistory(machines, filter, Date.now());
+    const activeRuntimes = new Set<RuntimeLabel>(history.activeRuntimes);
     const limits: UsageSnapshot["limits"] = [];
     for (const machine of machines) {
       for (const rt of machine.runtimes) {
         if (!isRuntimeSignedIn(rt) || rt.healthy === false) continue;
         const meta = runtimeMeta(rt.id);
         if (filter.runtime && meta.label !== filter.runtime) continue;
-        activeRuntimes.add(meta.label);
+        if (isUsageAllowed(machine, rt.id)) activeRuntimes.add(meta.label);
         for (const win of rt.limits) {
           if (win.remaining === null && !win.limited) continue;
           limits.push({
@@ -1502,22 +1504,12 @@ export class WebLiveSession implements BosunDataSource {
       }
     }
     return {
+      ...history,
       range: filter.range,
-      sessions: this.threadsMap.size,
-      activeRuntimes: [...activeRuntimes],
-      totalCostUsd: 0,
-      totalTokens: 0,
-      tokenSplit: { cacheRead: 0, cacheWrite: 0, output: 0, uncachedInput: 0, cacheSavingsUsd: 0 },
-      buckets: [],
-      models: [],
+      // The history does not say how many sessions it covers.
+      sessions: 0,
+      activeRuntimes: RUNTIME_REGISTRY.map(r => r.label).filter(label => activeRuntimes.has(label)),
       limits: limits.sort((a, b) => (a.remainingPct ?? 100) - (b.remainingPct ?? 100)),
-      capabilities: {
-        ranges: ["24h", "7d", "30d", "90d"],
-        machineFilter: true,
-        tokenSplitAvailable: false,
-        cacheWriteAvailable: false,
-        cacheSavingsAvailable: false,
-      },
     };
   }
 
@@ -2564,7 +2556,8 @@ export class WebLiveSession implements BosunDataSource {
       const permissionCap: PermissionMode | undefined = typeof policyCapStr === "string"
         ? normalizeLiveMode(policyCapStr)
         : Object.values(permissionCaps)[0];
-      const taskPolicy = readMachineSettings(inv.machineSettings)?.taskPolicy;
+      const settings = readMachineSettings(inv.machineSettings);
+      const taskPolicy = settings?.taskPolicy;
       const usage = readUsageSummary(invAny.usage, inv.at);
       const discovered = readDiscoveredProjects(inv.discovered) ?? [];
       const machine: Machine = {
@@ -2579,6 +2572,8 @@ export class WebLiveSession implements BosunDataSource {
         runtimes,
         ...(disabledRuntimes ? { disabledRuntimes } : {}),
         ...(usage ? { usage } : {}),
+        ...(settings?.usageConsent ? { usageConsent: settings.usageConsent } : {}),
+        ...(inv.usageImport ? { usageImport: inv.usageImport } : {}),
         projects,
         supportsWorktree: true,
         ...(inv.scratchThreads ? { supportsScratch: true } : {}),
@@ -5290,6 +5285,17 @@ export class WebLiveSession implements BosunDataSource {
     if (succeeded === 0 && firstError !== null) {
       throw firstError;
     }
+  }
+
+  async allowUsage(machineId: MachineId, runtimes: readonly RuntimeId[]): Promise<void> {
+    const consent = this.onlineMachine(machineId).usageConsent;
+    if (!consent) throw new ProtocolError("unsupported_op", rejectionText("unsupported_op"));
+    await this.directoryCommand(machineId, {
+      op: "machine_usage_consent_set",
+      allowedRuntimes: [...new Set([...consent.allowedRuntimes, ...runtimes])],
+      ifRevision: consent.revision,
+      expiresAt: Date.now() + DIRECTORY_COMMAND_TTL_MS,
+    });
   }
 
   async refreshRuntimes(machineId: MachineId): Promise<void> {
