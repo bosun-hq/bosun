@@ -84,6 +84,8 @@ const MAX_CACHED_CANDIDATES: usize = 512;
 const GIT_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 const GIT_CHECKOUT_TIMEOUT: Duration = Duration::from_secs(180);
+/// Two lists of paths this long fit in one answer.
+const GIT_STATUS_ENTRIES: usize = 500;
 const GIT_DIFF_CAP_BYTES: usize = INLINE_TEXT_LIMIT + 1;
 const GIT_PORCELAIN_CAP_BYTES: usize = 256 * 1_024;
 
@@ -109,6 +111,16 @@ pub fn denied_project_component(component: &str) -> bool {
         lower.as_str(),
         "id_rsa" | "id_dsa" | "id_ecdsa" | "id_ecdsa_sk" | "id_ed25519" | "id_ed25519_sk"
     )
+}
+
+/// The same names as [`denied_project_component`], so that Git leaves them out of a diff.
+fn denied_pathspecs() -> Vec<String> {
+    const NAMES: [&str; 14] = [
+        ".env*", ".netrc", "*.key", "*.pem", "*.p12", "*.pfx", "*.ppk", "*.jks",
+        "id_rsa", "id_dsa", "id_ecdsa", "id_ecdsa_sk", "id_ed25519", "id_ed25519_sk",
+    ];
+    // A directory with such a name hides everything below it.
+    NAMES.iter().flat_map(|name| ["", "/**"].map(|below| format!(":(exclude,icase,glob)**/{name}{below}"))).collect()
 }
 
 /// Returns `true` if any component of `path` is sensitive/denied.
@@ -3759,16 +3771,47 @@ fn parse_porcelain_branch_header(header: &str) -> Option<String> {
 
 /// Runs `git status --porcelain=v1 -b -z --untracked-files=normal` inside `root`.
 pub fn git_status(root: &Path) -> Result<Value, &'static str> {
+    read_git_status(root, &["--untracked-files=normal"])
+}
+
+/// The changes a client may see: each new file by itself, nothing outside `root` when the repository is
+/// larger, and no name that §5.6 keeps out. A rename is a deletion and a new file.
+fn visible_git_status(root: &Path) -> Result<Value, &'static str> {
+    let mut status = read_git_status(root, &["--untracked-files=all", "--no-renames", "--", "."])?;
     let canonical_root = fs::canonicalize(root).map_err(|_| "unavailable")?;
+    // Git names the paths from the top of the repository.
+    let prefix = run_git_text(&canonical_root, &["rev-parse", "--show-prefix"], GIT_READ_TIMEOUT).ok_or("unavailable")?;
+    let prefix = prefix.trim_end_matches('\n');
+    let mut entries = Vec::new();
+    let mut truncated = status["truncated"] == true;
+    for entry in status["entries"].as_array().into_iter().flatten() {
+        let Some(path) = entry["path"].as_str().and_then(|path| path.strip_prefix(prefix)) else { continue };
+        if path.is_empty() || path.split('/').any(denied_project_component) {
+            continue;
+        }
+        if entries.len() == GIT_STATUS_ENTRIES {
+            truncated = true;
+            break;
+        }
+        entries.push(json!({ "status": entry["status"], "path": path }));
+    }
+    let lines = entries.iter().map(|entry| {
+        format!("{} {}", entry["status"].as_str().unwrap_or_default(), entry["path"].as_str().unwrap_or_default())
+    });
+    status["porcelain"] = json!(lines.collect::<Vec<_>>().join("\n"));
+    status["dirty"] = json!(!entries.is_empty());
+    status["entries"] = json!(entries);
+    status["truncated"] = json!(truncated);
+    Ok(status)
+}
+
+fn read_git_status(root: &Path, scope: &[&str]) -> Result<Value, &'static str> {
+    let canonical_root = fs::canonicalize(root).map_err(|_| "unavailable")?;
+    let mut args = vec!["status", "--porcelain=v1", "-b", "-z"];
+    args.extend(scope);
     let out = run_git_raw(
         &canonical_root,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-b",
-            "-z",
-            "--untracked-files=normal",
-        ],
+        &args,
         GIT_READ_TIMEOUT,
         GIT_PORCELAIN_CAP_BYTES,
     )
@@ -3842,7 +3885,8 @@ pub fn git_status(root: &Path) -> Result<Value, &'static str> {
     }))
 }
 
-/// Runs bounded `git diff` inside `root` (capped at 256 KiB inline text).
+/// Runs bounded `git diff` inside `root` (capped at 256 KiB inline text), without the files that §5.6 keeps out.
+/// A `rel_path` that Git does not track yet comes as an added file.
 pub fn git_diff(
     root: &Path,
     staged: bool,
@@ -3871,21 +3915,22 @@ pub fn git_diff(
     };
 
     let base_ref = match base {
-        Some(raw) if !raw.is_empty() => Some(validate_git_ref_arg(raw)?),
+        // Only a commit: `HEAD:.env` would compare with the content of a file that is kept out.
+        Some(raw) if !raw.is_empty() => Some(format!("{}^{{commit}}", validate_git_ref_arg(raw)?)),
         _ => None,
     };
 
-    let mut args: Vec<&str> = vec!["diff", "--no-ext-diff", "--no-color"];
+    let mut args: Vec<&str> = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--relative"];
     if staged {
         args.push("--cached");
     }
-    if let Some(b) = base_ref {
-        args.push(b);
-    }
+    args.extend(base_ref.as_deref());
     args.push("--");
-    if let Some(ref p) = verified_path {
-        args.push(p);
-    }
+    // A plain path could hold wildcards, and those would reach files that are kept out.
+    let scope = verified_path.as_ref().map_or_else(|| ".".to_owned(), |p| format!(":(literal){p}"));
+    let denied = denied_pathspecs();
+    args.push(&scope);
+    args.extend(denied.iter().map(String::as_str));
 
     let out = run_git_raw(&canonical_root, &args, GIT_READ_TIMEOUT, GIT_DIFF_CAP_BYTES)
         .ok_or("unavailable")?;
@@ -3893,7 +3938,18 @@ pub fn git_diff(
         return Err("unavailable");
     }
     if out.exit_code != Some(0) {
-        return Err("not_a_repo");
+        // Without a first commit there is no HEAD to compare with, and every file is new.
+        let added = match rel_path {
+            Some(p) if base == Some("HEAD") && !has_first_commit(&canonical_root) => new_file_diff(&canonical_root, p, true)?,
+            _ => None,
+        };
+        let (diff, truncated) = added.ok_or("not_a_repo")?;
+        return Ok(json!({ "bytes": diff.len(), "diff": diff, "staged": staged, "truncated": truncated }));
+    }
+    if let (true, false, Some(p)) = (out.stdout.is_empty(), staged, rel_path) {
+        if let Some((diff, truncated)) = new_file_diff(&canonical_root, p, false)? {
+            return Ok(json!({ "bytes": diff.len(), "diff": diff, "staged": staged, "truncated": truncated }));
+        }
     }
 
     let mut truncated = out.truncated || out.stdout.len() > INLINE_TEXT_LIMIT;
@@ -3918,6 +3974,52 @@ pub fn git_diff(
         "truncated": truncated,
         "bytes": bytes,
     }))
+}
+
+fn has_first_commit(root: &Path) -> bool {
+    run_git_text(root, &["rev-parse", "--verify", "-q", "HEAD"], GIT_READ_TIMEOUT).is_some()
+}
+
+/// A file that Git does not track and does not ignore, as a diff that adds it. Nothing for any other file.
+fn new_file_diff(root: &Path, path: &str, or_staged: bool) -> Result<Option<(String, bool)>, &'static str> {
+    // The content behind a link is not a change of the link.
+    if path.is_empty() || !fs::symlink_metadata(root.join(path)).is_ok_and(|meta| meta.is_file()) {
+        return Ok(None);
+    }
+    let literal = format!(":(literal){path}");
+    let mut args = vec!["ls-files", "--others", "--exclude-standard", "-z"];
+    if or_staged {
+        args.push("--cached");
+    }
+    args.extend(["--", &literal]);
+    let listed = run_git_text(root, &args, GIT_READ_TIMEOUT).ok_or("not_a_repo")?;
+    if listed.trim_end_matches('\0') != path {
+        return Ok(None);
+    }
+    let shown = path.replace(char::is_control, "?");
+    let (text, mut truncated) = match read_project_file_preview(root, path, INLINE_TEXT_LIMIT)? {
+        FilePreview::Text { text, truncated } => (text, truncated),
+        FilePreview::Binary { .. } => {
+            return Ok(Some((format!("Binary files /dev/null and b/{shown} differ\n"), false)));
+        }
+    };
+    if text.is_empty() {
+        return Ok(Some((String::new(), truncated)));
+    }
+    let lines = text.split_inclusive('\n').count();
+    let mut diff = format!("--- /dev/null\n+++ b/{shown}\n@@ -0,0 +1,{lines} @@\n");
+    for line in text.split_inclusive('\n') {
+        diff.push('+');
+        diff.push_str(line);
+    }
+    if !text.ends_with('\n') && !truncated {
+        diff.push_str("\n\\ No newline at end of file\n");
+    }
+    if diff.len() > INLINE_TEXT_LIMIT {
+        diff = truncate_utf8_bytes(&diff, INLINE_TEXT_LIMIT).to_owned();
+        truncated = true;
+    }
+    Ok(Some((diff, truncated)))
 }
 
 fn parse_optional_line_range(map: &Map<String, Value>) -> Result<Option<(usize, usize)>, &'static str> {
@@ -4088,7 +4190,7 @@ pub fn handle_file_op(body: &Value, root: &Path) -> Result<Value, &'static str> 
                 .unwrap_or(SEARCH_MAX_RESULTS);
             search_project_files(root, query, path, case_sensitive, max_results)
         }
-        "fs.gitStatus" | "git.status" => git_status(root),
+        "fs.gitStatus" | "git.status" => visible_git_status(root),
         "fs.gitDiff" | "git.diff" => {
             let staged = map.get("staged").and_then(Value::as_bool).unwrap_or(false);
             let rel_path = map.get("path").and_then(Value::as_str);
@@ -5313,6 +5415,85 @@ mod tests {
         assert!(diff["diff"].as_str().unwrap().contains("-line two"));
         assert!(diff["diff"].as_str().unwrap().contains("+modified line"));
         assert_eq!(diff["truncated"], false);
+    }
+
+    /// What a shell command left behind is visible, and what §5.6 keeps out is not, by name or by content.
+    #[test]
+    fn git_changes_show_new_files_and_keep_secrets_out() {
+        let tmp = tempdir().unwrap();
+        let repo = fs::canonicalize(tmp.path()).unwrap().join("proj");
+        init_git_repo_with_commit(&repo);
+        fs::create_dir_all(repo.join("app/new")).unwrap();
+        fs::create_dir_all(repo.join("app/.env.d")).unwrap();
+        fs::write(repo.join(".gitignore"), "*.log\n").unwrap();
+        for (path, text) in [("app/.env", "OLD_SECRET"), ("app/Server.KEY", "OLD_KEY"), ("app/.env.d/x", "OLD_X"), ("app/a.txt", "one\n"), ("app/gone.txt", "gone\n")] {
+            fs::write(repo.join(path), text).unwrap();
+        }
+        run_test_git(&repo, &["add", "-f", "."]);
+        run_test_git(&repo, &["commit", "-q", "-m", "files"]);
+        for (path, text) in [
+            ("app/.env", "NEW_SECRET"), ("app/Server.KEY", "NEW_KEY"), ("app/.env.d/x", "NEW_X"), ("app/a.txt", "two\n"),
+            ("app/new/b.txt", "first\nlast"), ("app/new/.env.local", "NEW_SECRET"), ("app/run.log", "IGNORED"), ("outside.txt", "OUTSIDE"),
+        ] {
+            fs::write(repo.join(path), text).unwrap();
+        }
+        fs::remove_file(repo.join("app/gone.txt")).unwrap();
+        fs::write(repo.join("app/new/pic.bin"), [0u8, 1, 2]).unwrap();
+        // The project is only a part of the repository.
+        let root = repo.join("app");
+        let diff = |body: Value| {
+            let mut request = json!({ "op": "git.diff" });
+            request.as_object_mut().unwrap().extend(body.as_object().unwrap().clone());
+            handle_file_op(&request, &root)
+        };
+
+        let status = handle_file_op(&json!({ "op": "git.status" }), &root).unwrap();
+        assert_eq!(status["entries"], json!([
+            { "status": " M", "path": "a.txt" },
+            { "status": " D", "path": "gone.txt" },
+            { "status": "??", "path": "new/b.txt" },
+            { "status": "??", "path": "new/pic.bin" },
+        ]));
+        assert_eq!((&status["dirty"], &status["truncated"]), (&json!(true), &json!(false)));
+        assert!(!status["porcelain"].as_str().unwrap().contains("env"));
+
+        let whole = diff(json!({ "base": "HEAD" })).unwrap()["diff"].as_str().unwrap().to_owned();
+        assert!(whole.contains("+two") && whole.contains("-gone"), "{whole}");
+        for hidden in ["SECRET", "KEY", "_X", "OUTSIDE", "IGNORED"] {
+            assert!(!whole.contains(hidden), "{whole}");
+        }
+        assert_eq!(
+            diff(json!({ "base": "HEAD", "path": "new/b.txt" })).unwrap()["diff"],
+            "--- /dev/null\n+++ b/new/b.txt\n@@ -0,0 +1,2 @@\n+first\n+last\n\\ No newline at end of file\n"
+        );
+        assert!(diff(json!({ "base": "HEAD", "path": "gone.txt" })).unwrap()["diff"].as_str().unwrap().contains("-gone"));
+        assert_eq!(diff(json!({ "path": "new/pic.bin" })).unwrap()["diff"], "Binary files /dev/null and b/new/pic.bin differ\n");
+        assert_eq!(diff(json!({ "base": "HEAD", "path": "run.log" })).unwrap()["diff"], "");
+        assert_eq!(diff(json!({ "base": "HEAD", "path": ".env" })), Err("denied"));
+        // Neither wildcards nor a file in place of a commit reach a kept-out file.
+        assert_eq!(diff(json!({ "base": "HEAD", "path": "*en*" })).unwrap()["diff"], "");
+        assert_eq!(diff(json!({ "base": "HEAD", "path": "[.]env" })).unwrap()["diff"], "");
+        assert!(diff(json!({ "base": "HEAD:app/.env", "path": "a.txt" })).is_err());
+    }
+
+    #[test]
+    fn git_changes_without_a_first_commit_or_a_repository() {
+        let tmp = tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        fs::write(root.join("a.txt"), "one\n").unwrap();
+        let ask = |body: Value| handle_file_op(&body, &root);
+        let diff = json!({ "op": "git.diff", "base": "HEAD", "path": "a.txt" });
+        assert_eq!(ask(json!({ "op": "git.status" })), Err("not_a_repo"));
+        assert_eq!(ask(diff.clone()), Err("not_a_repo"));
+
+        run_test_git(&root, &["init", "-q"]);
+        for staged in [false, true] {
+            if staged {
+                run_test_git(&root, &["add", "a.txt"]);
+            }
+            assert_eq!(ask(json!({ "op": "git.status" })).unwrap()["entries"][0]["path"], "a.txt");
+            assert!(ask(diff.clone()).unwrap()["diff"].as_str().unwrap().ends_with("@@ -0,0 +1,1 @@\n+one\n"));
+        }
     }
 
     #[test]

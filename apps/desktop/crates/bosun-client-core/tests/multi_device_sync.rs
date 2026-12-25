@@ -694,6 +694,35 @@ async fn an_unnamed_thread_shows_its_first_message_and_real_workspace() {
 }
 
 #[tokio::test]
+async fn a_thread_shows_the_changes_in_its_folder_as_the_machine_reads_them() {
+    let h = Harness::new().await;
+    let engine = h.connect().await;
+    let entries = json!([{ "status": "??", "path": "new.txt" }]);
+    for (path, asked, answer) in [
+        (None, json!({ "op": "git.status", "thread": h.thread }), json!({ "entries": entries })),
+        (
+            Some("new.txt".to_owned()),
+            json!({ "op": "git.diff", "thread": h.thread, "path": "new.txt", "base": "HEAD" }),
+            json!({ "diff": "+one" }),
+        ),
+    ] {
+        h.relay.lock().unwrap().reply = answer.clone();
+        let read = engine
+            .dispatch(ClientAction::ReadWorkspace { thread_id: h.thread.clone(), path })
+            .await;
+        let Ok(ActionOutcome::Workspace(found)) = read else { panic!("{read:?}") };
+        for (field, value) in answer.as_object().unwrap() {
+            assert_eq!(&found[field], value);
+        }
+        let sent = h.relay.lock().unwrap().commands.last().unwrap().clone();
+        let env: CommandEnvelope = serde_json::from_value(sent).unwrap();
+        let mut body = open_signed_command(&env, &h.desktop.sign_public, &h.machine).unwrap();
+        body.as_object_mut().unwrap().remove("ckpt");
+        assert_eq!(body, asked);
+    }
+}
+
+#[tokio::test]
 async fn directory_commands_name_folders_by_handle_and_are_not_kept_for_later() {
     let h = Harness::new().await;
     let engine = h.connect().await;

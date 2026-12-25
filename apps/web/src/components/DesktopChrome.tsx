@@ -74,6 +74,7 @@ import {
   type UnifiedFileDiff,
 } from "@bosun/client-core";
 import { DiffView } from "./DiffView.tsx";
+import { WorkspaceChangesSection } from "./WorkspaceChanges.tsx";
 import { ArtifactKindGlyph, ArtifactPreviewPane } from "./ArtifactPreviewPane.tsx";
 import { SearchInput } from "./FormControls.tsx";
 import { SegmentedControl, type SegmentedItem } from "./Primitives.tsx";
@@ -2006,6 +2007,7 @@ export interface RightSplitArtifactTab {
 }
 
 export function DesktopSplitPane({
+  source,
   snapshot,
   subtasks,
   activeTab: controlledTab,
@@ -2025,6 +2027,8 @@ export function DesktopSplitPane({
   onClose,
   onOpenArtifactExternal,
 }: {
+  /** Without it, only the edits that the thread recorded are listed. */
+  source?: BosunDataSource;
   snapshot: ThreadSnapshot;
   subtasks: readonly SubtaskItem[];
   activeTab?: string;
@@ -2291,9 +2295,13 @@ export function DesktopSplitPane({
               </div>
             ) : (
               <div style={{ fontSize: 13, color: "var(--description)", padding: 12 }}>
-                本线程尚无文件改动。
+                本线程还没有用编辑工具改过文件。
               </div>
             )
+          )}
+
+          {effectiveTab === "files" && source && (
+            <WorkspaceChangesSection key={snapshot.summary.id} source={source} thread={snapshot.summary} />
           )}
 
           {effectiveTab === "subtasks" && (

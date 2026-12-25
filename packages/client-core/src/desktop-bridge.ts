@@ -32,6 +32,7 @@ import {
 } from "./models/diff-parser.ts";
 import { assertAttachmentsFit, titleFromMessage } from "./models/first-message.ts";
 import { readThreadMove } from "./models/thread-chain.ts";
+import { readWorkspaceChanges, readWorkspaceDiff } from "./models/workspace-changes.ts";
 import {
   ThreadCreatedError,
   threadMovedError,
@@ -101,6 +102,9 @@ import type {
   WaitingMessage,
   WorkspaceCleanupAfter,
   WorkspaceMode,
+  WorkspaceChange,
+  WorkspaceChanges,
+  WorkspaceFileDiff,
 } from "./types.ts";
 
 export interface DesktopBridgeConfig {
@@ -233,6 +237,7 @@ interface RustMachineView {
   supportsProjectContext?: boolean;
   supportsProjectFolders?: boolean;
   supportsProjectClone?: boolean;
+  supportsWorkspaceChanges?: boolean;
   supportsThreadMove?: boolean;
   discovered?: unknown;
   usage?: unknown;
@@ -1060,6 +1065,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         ...(m.supportsProjectContext ? { supportsProjectContext: true } : {}),
         ...(m.supportsProjectFolders ? { supportsProjectFolders: true } : {}),
         ...(m.supportsProjectClone ? { supportsProjectClone: true } : {}),
+        ...(m.supportsWorkspaceChanges ? { supportsWorkspaceChanges: true } : {}),
         ...(m.supportsThreadMove ? { supportsThreadMove: true } : {}),
         ...(discovered.length > 0 ? { discovered } : {}),
         projects: mProjects,
@@ -2455,6 +2461,21 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     const page = readProjectFolders(outcome.projectFolders);
     if (!page) throw new ProtocolError("invalid", "机器返回的文件夹列表无法识别");
     return page;
+  }
+
+  async workspaceChanges(threadId: ThreadId): Promise<WorkspaceChanges> {
+    try {
+      const outcome = await this.dispatchAction({ kind: "readWorkspace", threadId });
+      return readWorkspaceChanges(outcome.workspace);
+    } catch (err) {
+      if (err instanceof ProtocolError && err.code === "not_a_repo") return { git: false, files: [], truncated: false };
+      throw err;
+    }
+  }
+
+  async workspaceDiff(threadId: ThreadId, file: WorkspaceChange): Promise<WorkspaceFileDiff> {
+    const outcome = await this.dispatchAction({ kind: "readWorkspace", threadId, path: file.path });
+    return readWorkspaceDiff(outcome.workspace, file);
   }
 
   async addFolder(machineId: MachineId, folder: string): Promise<string> {

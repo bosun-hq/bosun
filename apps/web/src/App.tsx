@@ -2117,6 +2117,7 @@ function BosunShell({
             {/* Collapsible docked right SplitPane (files/diff, subtasks, artifacts, HTML previews, AND linked child conversations) */}
             {desktopRoute === "threads" && splitOpen && activeSnapshot && (
               <DesktopSplitPane
+                source={source}
                 snapshot={activeSnapshot}
                 subtasks={activeThreadSubtasks}
                 activeTab={activeRightSplit?.activeTab ?? "files"}
