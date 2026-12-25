@@ -287,7 +287,7 @@ function AddSource({ machine, tools, onClose }: { machine: Machine; tools: Machi
       {advanced && <>
         <Field {...field} id="usage-source-header" label="请求头名称" value={header} onChange={setHeader} />
         {Object.entries(FIGURES).map(([name, label]) => (
-          <Field {...field} key={name} id={`usage-source-field:${name}`} label={`${label}字段路径`} placeholder={`如 data.${name}`} value={fields[kind][name] ?? ""}
+          <Field key={name} {...field} id={`usage-source-field:${name}`} label={`${label}字段路径`} placeholder={`如 data.${name}`} value={fields[kind][name] ?? ""}
             onChange={path => setFields({ ...fields, [kind]: { ...fields[kind], [name]: path } })} />
         ))}
       </>}

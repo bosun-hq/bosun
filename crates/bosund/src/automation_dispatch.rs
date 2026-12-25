@@ -1216,7 +1216,7 @@ pub(crate) async fn handle_automation_command(
                     .require_active(&child_machine_id, Some(DeviceRole::Machine))
                     .is_ok();
                 let cfg = shared.config.lock().unwrap();
-                let peer_policy_trusted = cfg.trusted_auto_accept
+                let peer_policy_trusted = cfg.accepts_account_tasks()
                     || cfg
                         .task_policy_peers
                         .iter()

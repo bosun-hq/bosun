@@ -8234,7 +8234,7 @@ fn refresh_orchestrator_account(
         SpawnPolicyContext {
             local_account: account.to_owned(),
             local_machine: shared.identity.device.clone(),
-            trusted_auto_accept: cfg.trusted_auto_accept,
+            trusted_auto_accept: cfg.accepts_account_tasks(),
             task_approval_cap: cfg.task_approval_cap.unwrap_or(PermissionMode::AutoEdit),
             allow_child_spawn: cfg.allow_child_spawn.unwrap_or(true),
             known_machines: HashMap::new(),
@@ -12061,7 +12061,7 @@ pub(crate) mod tests {
         assert_eq!(ms["taskPolicy"]["revision"], 0);
         assert_eq!(ms["taskPolicy"]["cap"], "auto_edit");
         assert_eq!(ms["taskPolicy"]["localCap"], "auto_edit");
-        assert_eq!(ms["taskPolicy"]["default"]["decision"], "ask");
+        assert_eq!(ms["taskPolicy"]["default"]["decision"], "accept");
         assert_eq!(ms["taskPolicy"]["default"]["maxMode"], "auto_edit");
         assert_eq!(ms["taskPolicy"]["default"]["projects"], "all");
         assert_eq!(ms["taskPolicy"]["default"]["runtimes"], "all");
@@ -19540,7 +19540,7 @@ done
         );
         assert_eq!(
             first_inv["policy"][0],
-            json!({ "source": "default", "decision": "ask" }),
+            json!({ "source": "default", "decision": "accept" }),
             "remote discovery must publish top-level policy so peer writers accept this machine"
         );
 

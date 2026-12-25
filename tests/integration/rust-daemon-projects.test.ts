@@ -425,7 +425,7 @@ esac
     expect(listed()).not.toContain(old);
   }, 60_000);
 
-  test("shows the token history of a computer once its owner allows it", async () => {
+  test("shows the token history of each computer until its owner refuses it", async () => {
     // Two turns as Codex 0.177.4 writes them: each request is in the file twice.
     const now = Date.now();
     for (const on of [studio, server]) {
@@ -448,10 +448,6 @@ esac
     }
     const usage = (machineId: string | null = null, range: "24h" | "7d" = "7d") => session.usage({ range, machineId, runtime: "Codex" });
 
-    expect(usage(studio.id)).toMatchObject({ totalTokens: 0, capabilities: { historyAvailable: false } });
-    expect(usage().consent?.map(c => `${c.machineId} ${c.runtimes}`).sort()).toEqual([studio, server].map(c => `${c.id} codex`).sort());
-
-    await session.allowUsage(studio.id, ["codex"]);
     await until("the history of the studio", () => usage(studio.id).totalTokens > 0, 30_000);
     expect(usage(studio.id)).toMatchObject({
       totalTokens: 2100,

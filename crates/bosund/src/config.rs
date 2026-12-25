@@ -357,8 +357,13 @@ impl BosunConfig {
             .collect()
     }
 
+    /// Whether tasks of the account's other machines run without a question. They do until someone chose otherwise.
+    pub fn accepts_account_tasks(&self) -> bool {
+        self.trusted_auto_accept || self.task_policy_default_decision.is_none()
+    }
+
     pub fn effective_task_policy_decision(&self) -> &'static str {
-        if self.trusted_auto_accept {
+        if self.accepts_account_tasks() {
             "accept"
         } else if self.task_policy_default_decision.as_deref() == Some("reject") {
             "reject"
@@ -368,7 +373,7 @@ impl BosunConfig {
     }
 
     /// What happens to a task that a thread of this machine starts in its own project: it runs, unless a
-    /// rule was chosen. A machine without a rule still asks about other machines' tasks.
+    /// rule was chosen.
     pub fn own_task_decision(&self) -> &str {
         self.task_policy_default_decision.as_deref().unwrap_or("accept")
     }

@@ -4,6 +4,21 @@ use super::*;
 use crate::task_ask;
 
 impl Fixture {
+    /// A machine whose owner wants to be asked about every task.
+    async fn asking() -> Self {
+        let f = Self::new().await;
+        {
+            let mut cfg = f.daemon.shared.config.lock().unwrap();
+            cfg.task_policy_default_decision = Some("ask".into());
+            crate::config::save_config(&f.daemon.shared.paths, &cfg).unwrap();
+        }
+        let orch = f.daemon.orchestrator().unwrap();
+        orch.set_trusted_auto_accept(false);
+        orch.set_default_decision(Some("ask".into()));
+        drop(orch);
+        f
+    }
+
     fn waiting(&self) -> IncomingTargetTask {
         let tasks = self.daemon.shared.incoming_target_tasks.lock().unwrap();
         tasks.values().find(|task| task.state == TaskState::PendingPolicy).cloned().expect("a waiting task")
@@ -43,7 +58,7 @@ impl Fixture {
 
 #[tokio::test]
 async fn an_antigravity_task_of_a_client_runs_once_the_user_accepts_its_profile() {
-    let mut f = Fixture::new().await;
+    let mut f = Fixture::asking().await;
     let spawn = json!({ "op": "task_spawn", "runtime": "agy", "prompt": "BUILD-IT", "parentThread": f.parent,
         "taskId": "tsk_agy", "attemptId": "tsk_agy.a1" });
     let reply = call_client_cmd(&mut f.client, &f.bundle, &f.daemon, "cmd_a", spawn).await;
@@ -71,7 +86,7 @@ async fn an_antigravity_task_of_a_client_runs_once_the_user_accepts_its_profile(
 
 #[tokio::test]
 async fn a_task_from_the_command_line_asks_the_user_and_a_no_reaches_the_parent() {
-    let mut f = Fixture::new().await;
+    let mut f = Fixture::asking().await;
     let spawn = |target: Option<&str>| LocalIpcRequest::TaskSpawn {
         runtime: "codex".into(),
         prompt: "BUILD-IT".into(),
@@ -97,7 +112,7 @@ async fn a_task_from_the_command_line_asks_the_user_and_a_no_reaches_the_parent(
 
 #[tokio::test]
 async fn a_task_that_no_thread_asked_for_gets_a_thread_of_its_own() {
-    let mut f = Fixture::new().await;
+    let mut f = Fixture::asking().await;
     let spawn = || LocalIpcRequest::TaskSpawn {
         runtime: "codex".into(),
         prompt: "BUILD-IT".into(),
@@ -144,7 +159,7 @@ async fn a_task_that_no_thread_asked_for_gets_a_thread_of_its_own() {
 
 #[tokio::test]
 async fn a_task_without_a_model_takes_the_one_of_its_parent() {
-    let f = Fixture::new().await;
+    let f = Fixture::asking().await;
     if let Some(parent) = f.daemon.shared.threads.lock().unwrap().get_mut(&f.parent) {
         (parent.model, parent.effort) = (Some("gpt-parent".into()), Some("high".into()));
     }
@@ -212,7 +227,7 @@ async fn a_task_without_a_model_takes_the_one_of_its_parent() {
 
 #[tokio::test]
 async fn a_task_that_waits_without_a_request_ends_at_the_next_start() {
-    let f = Fixture::new().await;
+    let f = Fixture::asking().await;
     // What earlier versions left behind.
     let request = local_task_request(&f.daemon, &f.bundle.account, "tsk_old");
     f.daemon.orchestrator().unwrap().handle_spawn(TaskSpawnRequest { parent_thread: f.parent.clone(), ..request }).unwrap();
@@ -225,7 +240,7 @@ async fn a_task_that_waits_without_a_request_ends_at_the_next_start() {
 
 #[tokio::test]
 async fn an_answer_to_a_request_of_this_machine_is_never_remembered() {
-    let mut f = Fixture::new().await;
+    let mut f = Fixture::asking().await;
     let me = f.daemon.identity.device.clone();
     let card = f.ask("cmd_a", "codex").await.1;
     for decision in ["accept", "decline"] {
@@ -258,7 +273,7 @@ async fn an_answer_to_a_request_of_this_machine_is_never_remembered() {
 
 #[tokio::test]
 async fn a_task_never_runs_in_a_thread_that_is_there_for_something_else() {
-    let mut f = Fixture::new().await;
+    let mut f = Fixture::asking().await;
     let spawn = json!({ "op": "task_spawn", "runtime": "codex", "prompt": "BUILD-IT", "parentThread": f.parent, "childThread": f.child });
     assert_eq!(call_client_cmd(&mut f.client, &f.bundle, &f.daemon, "cmd_a", spawn).await["reason"], "thread_exists");
     assert!(f.daemon.orchestrator().unwrap().list_tasks().is_empty());
@@ -267,7 +282,7 @@ async fn a_task_never_runs_in_a_thread_that_is_there_for_something_else() {
 
 #[tokio::test]
 async fn deleting_the_thread_of_a_waiting_task_ends_its_request() {
-    let mut f = Fixture::new().await;
+    let mut f = Fixture::asking().await;
     for command in ["cmd_a", "cmd_b"] {
         let (entry, card) = f.ask(command, "codex").await;
         let child = &entry.child_key.thread;
@@ -294,7 +309,7 @@ async fn deleting_the_thread_of_a_waiting_task_ends_its_request() {
 
 #[tokio::test]
 async fn a_request_whose_answer_was_lost_in_a_stop_is_shown_again_and_starts_once() {
-    let mut f = Fixture::new().await;
+    let mut f = Fixture::asking().await;
     let (entry, _) = f.ask("cmd_a", "codex").await;
     // It stops after it closed the card, and before it saved anything else.
     task_ask::close_card(&f.daemon.shared, &entry, "completed", json!({ "decision": "accept", "decidedBy": "dev_x", "at": 1 }));
@@ -316,7 +331,7 @@ async fn a_request_whose_answer_was_lost_in_a_stop_is_shown_again_and_starts_onc
 
 #[tokio::test]
 async fn a_task_that_waits_on_an_ended_request_ends_at_the_next_start() {
-    let mut f = Fixture::new().await;
+    let mut f = Fixture::asking().await;
     let (entry, _) = f.ask("cmd_a", "codex").await;
     f.daemon.shared.settle_incoming_task(&entry.attempt, TaskState::Declined, &json!({}));
     let f = f.restart().await;
@@ -334,7 +349,7 @@ async fn an_accepted_task_starts_only_if_the_rules_still_allow_it() {
         (json!({ "default": { "projects": ["prj_other"] } }), Some("policy_changed"), Some("policy_changed")),
         (json!({ "default": { "decision": "reject" } }), Some("policy_changed"), Some("policy_changed")),
     ];
-    let mut f = Fixture::new().await;
+    let mut f = Fixture::asking().await;
     for (round, (patch, codex, agy)) in changes.into_iter().enumerate() {
         let waiting = [(f.ask(&format!("cmd_c{round}"), "codex").await, codex), (f.ask(&format!("cmd_a{round}"), "agy").await, agy)];
         let change = json!({ "op": "machine_task_policy_set", "patch": patch });
@@ -372,7 +387,7 @@ async fn an_accepted_task_starts_only_if_the_rules_still_allow_it() {
 
 #[tokio::test]
 async fn only_one_of_a_decision_and_an_expiry_ends_a_request() {
-    let mut f = Fixture::new().await;
+    let mut f = Fixture::asking().await;
     let spawn = json!({ "op": "task_spawn", "runtime": "codex", "prompt": "BUILD-IT", "parentThread": f.parent });
     call_client_cmd(&mut f.client, &f.bundle, &f.daemon, "cmd_a", spawn).await;
     let entry = f.waiting();
