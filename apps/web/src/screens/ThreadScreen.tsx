@@ -128,6 +128,7 @@ export function ThreadScreen({
   canClosePane = false,
   availableThreads,
   activeRightArtifactId,
+  activeRightChildId,
   parentBreadcrumb,
   onFocusPane,
   onClosePane,
@@ -167,6 +168,7 @@ export function ThreadScreen({
   canClosePane?: boolean;
   availableThreads?: readonly ThreadSummary[];
   activeRightArtifactId?: string | null;
+  activeRightChildId?: ThreadId | null;
   parentBreadcrumb?: { title: string; onBackToParent: () => void };
   onFocusPane?: () => void;
   onClosePane?: () => void;
@@ -320,6 +322,8 @@ export function ThreadScreen({
   const [focusOnQuote, setFocusOnQuote] = useState(0);
   const quotes = keptQuotes ?? ownQuotes;
   const setQuotes = onQuotesChange ?? setOwnQuotes;
+  /** The subtask that the next message goes to. */
+  const [replyTo, setReplyTo] = useState<string>();
   const preparing = usePreparing(snapshot);
   const limits = useLimitStrip(source, snapshot?.summary, machine, snapshot?.queued.length ?? 0);
   const runtimeSwitch = useRuntimeSwitch(source, snapshot?.summary, snapshot?.queued.length ?? 0);
@@ -579,6 +583,13 @@ export function ThreadScreen({
         if (summary.workStatus) void source.setThreadWorkStatus?.(threadId, null).catch(() => {});
       }));
 
+  const replyTask = items.find((item): item is SubtaskItem => item.kind === "subtask" && item.id === replyTo);
+  const reply = replyTask && (async (text: string, files: readonly PendingAttachment[]) => {
+    if (files.length > 0) throw new Error("回复子任务时不能带附件，请先移除附件。");
+    await source.replyToSubtask(replyTask.id, text);
+    setReplyTo(undefined);
+  });
+
   const canFork = canSend && threadActions !== null && source.forkThread !== undefined && forkMachine(summary, source.machines()) !== undefined;
   const points = canFork ? forkPoints(items, summary.running) : undefined;
   const forkFrom = (itemId: string) => (points?.has(itemId)
@@ -697,6 +708,8 @@ export function ThreadScreen({
             onOpenTarget={openTaskTarget}
             onOpenThread={openTaskThread}
             {...(onOpenSubtask ? { onOpenSubtask } : {})}
+            besideId={activeRightChildId}
+            onReply={canSend ? task => { setReplyTo(task.id); setFocusOnQuote(n => n + 1); } : undefined}
           />
         );
       }
@@ -956,7 +969,7 @@ export function ThreadScreen({
         desktop={desktop}
         files={projectFiles}
         subtask={Boolean(summary.parentThreadId)}
-        sendsFiles={Boolean(source.sendsFiles)}
+        sendsFiles={Boolean(source.sendsFiles) && !replyTask}
         pendingApprovalCount={pendingApprovals.length}
         {...(chat.executionLocation
           ? {
@@ -1002,12 +1015,14 @@ export function ThreadScreen({
         }}
         onModeChange={modeRequest.send}
         clearsAtOnce
+        replyTo={replyTask && { runtime: replyTask.runtime, label: `回复子任务 · ${replyTask.machine} · ${replyTask.runtime}`, onRemove: () => setReplyTo(undefined) }}
         onSend={(text, attachments) => {
+          if (reply) return reply(text, attachments);
           goToNewest();
           return deliver(text, attachments, full => source.sendMessage(threadId, full, attachments));
         }}
-        onSteer={(text, attachments) => deliver(text, attachments, full => source.steer(threadId, full, attachments))}
-        onQueue={(text, attachments) => deliver(text, attachments, full => source.queueMessage(threadId, full, attachments))}
+        onSteer={(text, attachments) => reply ? reply(text, attachments) : deliver(text, attachments, full => source.steer(threadId, full, attachments))}
+        onQueue={(text, attachments) => reply ? reply(text, attachments) : deliver(text, attachments, full => source.queueMessage(threadId, full, attachments))}
         onInterrupt={() => source.interrupt(threadId)}
         {...(onNewThread ? { onNewThread } : {})}
         {...(onToggleTerminal ? { onToggleTerminal } : {})}

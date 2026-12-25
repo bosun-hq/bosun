@@ -153,7 +153,7 @@ export function AssistantMessage({ item, live, footer, open, last, meta, warning
 }
 
 const FOLD_LINES = 10;
-const folds = (md: string) => md.split("\n").length > FOLD_LINES || md.length > 800;
+export const folds = (md: string) => md.split("\n").length > FOLD_LINES || md.length > 800;
 
 /** The outcome of a subtask. It reaches the agent as a message, but the user did not write it. */
 export function TaskResult({ item, md, original, title, task, onOpenThread }: {

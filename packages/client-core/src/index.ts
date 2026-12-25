@@ -29,7 +29,7 @@ export { runStage, runStageText, type RunStage } from "./models/run-stage.ts";
 export * from "./models/notices.ts";
 export * from "./models/usage-limits.ts";
 export * from "./models/reassign.ts";
-export { retryCount, retryLines } from "./models/task-offers.ts";
+export { canRetrySubtask, retryCount, retryLines } from "./models/task-offers.ts";
 export * from "./models/dispatch-targets.ts";
 export * from "./models/incoming-tasks.ts";
 export * from "./models/project-context.ts";

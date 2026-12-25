@@ -1,5 +1,5 @@
 import { parseAnyRetryAction, parseTaskRetry, retryActionDigest } from "@bosun/protocol";
-import type { PermissionMode, SubtaskItem } from "../types.ts";
+import type { BosunDataSource, PermissionMode, SubtaskItem } from "../types.ts";
 
 /** What a `task_retry` signs: the digest of the exact action that the parent's machine put on the card. */
 export interface RetryOffer {
@@ -62,3 +62,7 @@ export function retryLines(task: SubtaskItem, modeLabel: string): string[] {
 }
 
 export const retryCount = ({ retryOffer }: SubtaskItem) => (retryOffer ? `已重试 ${retryOffer.used}/${retryOffer.limit}` : undefined);
+
+/** Whether an ended subtask can be run again from here. */
+export const canRetrySubtask = (source: Pick<BosunDataSource, "retrySubtask">, { state, canRetry }: SubtaskItem): boolean =>
+  Boolean(source.retrySubtask) && (state === "failed" || state === "not_started" || state === "cancelled") && canRetry !== false;
