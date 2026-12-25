@@ -17,7 +17,7 @@ use tracing::{info, warn};
 use crate::crypto::DeviceIdentity;
 use crate::identity_ext::{create_local_identity_bundle, parse_checkpoint, IdentityError, ListCheckpoint};
 use crate::local_relay::{
-    bind_private_socket, LocalAccountUpgradeRequest, LocalRelayBroker, LocalRelayError,
+    bind_private_socket, LocalAccountUpgradeRequest, LocalRelayBroker, LocalRelayError, PrivateSocket,
 };
 use crate::pairing::PLATFORM;
 use crate::upgrade::{perform_local_account_upgrade, UpgradeContext};
@@ -34,33 +34,56 @@ pub(crate) struct LocalPairing {
 }
 
 impl LocalPairing {
-    /// Serves `pair.sock` until the machine has an account or the daemon stops.
+    /// Serves `pair.sock` whenever the machine has no account, until the daemon stops. A machine that
+    /// leaves its account can join another one without a restart.
     pub(crate) fn serve(self, socket_dir: &Path, mut shutdown: watch::Receiver<bool>) -> Result<(), LocalRelayError> {
-        let socket = bind_private_socket(socket_dir, PAIR_SOCKET)?;
+        let mut socket = if self.is_paired() { None } else { Some(bind_private_socket(socket_dir, PAIR_SOCKET)?) };
+        let socket_dir = socket_dir.to_owned();
         tokio::spawn(async move {
-            while !self.is_paired() {
-                let accepted = tokio::select! {
-                    accepted = socket.listener.accept() => accepted,
-                    // The old app attaches the account through `local-relay.sock`.
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
-                    _ = shutdown.wait_for(|stop| *stop) => break,
-                };
-                let Ok((stream, _)) = accepted else {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
-                };
-                if !self.broker.is_trusted_peer(&stream, &socket.path, socket.inode).await {
-                    continue;
+            loop {
+                if let Some(socket) = socket.take() {
+                    self.serve_until_paired(&socket, &mut shutdown).await;
+                    socket.remove();
                 }
-                match tokio::time::timeout(PAIR_TIMEOUT, self.pair(stream)).await {
-                    Ok(Ok(())) => info!("this machine was added to an account"),
-                    Ok(Err(err)) => warn!(code = err.code(), "local pairing did not complete"),
-                    Err(_) => warn!(code = "timeout", "local pairing did not complete"),
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    _ = shutdown.wait_for(|stop| *stop) => return,
+                }
+                if !self.is_paired() {
+                    match bind_private_socket(&socket_dir, PAIR_SOCKET) {
+                        Ok(bound) => socket = Some(bound),
+                        Err(err) => {
+                            warn!(error = %err, "failed to bind pair.sock again");
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                    }
                 }
             }
-            socket.remove();
         });
         Ok(())
+    }
+
+    async fn serve_until_paired(&self, socket: &PrivateSocket, shutdown: &mut watch::Receiver<bool>) {
+        while !self.is_paired() {
+            let accepted = tokio::select! {
+                accepted = socket.listener.accept() => accepted,
+                // The old app attaches the account through `local-relay.sock`.
+                _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                _ = shutdown.wait_for(|stop| *stop) => break,
+            };
+            let Ok((stream, _)) = accepted else {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            };
+            if !self.broker.is_trusted_peer(&stream, &socket.path, socket.inode).await {
+                continue;
+            }
+            match tokio::time::timeout(PAIR_TIMEOUT, self.pair(stream)).await {
+                Ok(Ok(())) => info!("this machine was added to an account"),
+                Ok(Err(err)) => warn!(code = err.code(), "local pairing did not complete"),
+                Err(_) => warn!(code = "timeout", "local pairing did not complete"),
+            }
+        }
     }
 
     fn is_paired(&self) -> bool {

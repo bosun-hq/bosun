@@ -938,7 +938,7 @@ pub async fn start_daemon(
                 .local_socket_dir_override
                 .clone()
                 .unwrap_or_else(|| default_local_socket_dir(channel, &paths.home));
-            if broker.attached_account().is_none() && (cfg.relay.is_none() || broker.is_local_mode()) {
+            if cfg.relay.is_none() || broker.is_local_mode() {
                 let pairing = LocalPairing {
                     broker: Arc::clone(&broker),
                     upgrade: upgrade_ctx,
@@ -19465,6 +19465,15 @@ done
             broker2.active_account().as_deref(),
             Some(local_bundle.account.as_str())
         );
+        // It can join another account without a restart.
+        let pair_socket = sock_path2.with_file_name("pair.sock");
+        for _ in 0..80 {
+            if pair_socket.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(pair_socket.exists());
         assert!(relay_protocol_violations.lock().unwrap().is_empty());
 
         let _ = server_stop_tx.send(true);
