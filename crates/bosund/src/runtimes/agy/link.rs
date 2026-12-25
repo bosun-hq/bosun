@@ -4,6 +4,7 @@ use super::integrity::{Breach, GrantIntegrity};
 use super::questions::{self, Questions};
 use super::silence::Silence;
 use super::*;
+use crate::approvals::RuleEffect;
 use crate::engine::late_tools::Finish;
 use crate::native_children::NativeChildren;
 use crate::runtimes::agent_group::AgentGroupGuard;
@@ -305,6 +306,14 @@ impl Link {
             return Some(Halt::Quarantine);
         }
         self.rules_apply().then_some(Halt::Rules)
+    }
+
+    /// Whether the thread's mode lets a call run without asking the person, by the rules the other runtimes
+    /// follow. Without `auto_edit` every request gets a card.
+    fn runs_by_mode(&self, ctx: &RuntimeInteractionCtx, action: &ApprovalPolicyAction) -> bool {
+        let mode = ctx.permissions.thread_mode(&self.thread_id).unwrap_or(ctx.mode);
+        PermissionMode::AutoEdit.within_cap(PermissionMode::strictest(mode, ctx.permissions.mode_cap()))
+            && ctx.permissions.evaluate(PermissionMode::AutoEdit, action, &self.policy_scope(ctx)) == RuleEffect::Allow
     }
 
     fn policy_scope(&self, ctx: &RuntimeInteractionCtx) -> PolicyEvalContext {
@@ -613,11 +622,20 @@ impl Link {
         }
     }
 
+    /// Whether Bosun would have let the call run without asking.
+    fn would_run(&self, merged: &Value) -> bool {
+        let Some(ctx) = guard(&self.hooks).interaction_ctx.clone() else { return false };
+        let root = ctx.project_root.as_deref().unwrap_or(&self.cwd);
+        let (policy, ..) = build_acp_policy_and_binding(merged, &self.cwd, root, ctx.project_id.as_deref());
+        self.runs_by_mode(&ctx, &policy)
+    }
+
     /// The CLI decides what it asks (§10.5), so the person is told, once per turn, that it did not.
     fn tell_unasked(&self, call_id: &str, merged: &Value) {
         if ended(merged) == Some(true)
             && matches!(merged["kind"].as_str(), Some("edit" | "delete" | "move" | "execute"))
             && !guard(&self.integrity).has_asked(call_id)
+            && !self.would_run(merged)
             && !self.told_unasked.swap(true, Ordering::SeqCst)
         {
             self.warn(
@@ -833,9 +851,12 @@ impl Link {
             };
             let root = ctx.project_root.clone().unwrap_or_else(|| self.cwd.clone());
             let bound = bound_action(&merged);
-            // Every request gets a card: rules that allow are not applied to what the CLI asks (§10.5).
             let (policy, kind, label, action, summary, mut detail, exact_key) =
                 build_acp_policy_and_binding(&bound, &self.cwd, &root, ctx.project_id.as_deref());
+            if self.runs_by_mode(&ctx, &policy) {
+                self.answer(&tool, &id, &merged, Some((true, &allow_once))).await;
+                return;
+            }
 
             let request_id = new_interaction_id("apr");
             let item_id = new_interaction_id("itm");

@@ -119,7 +119,7 @@ use crate::terminal::{
 use crate::thread_limit::{self, Limits};
 use crate::thread_ops::{
     FailureClass, RunFailure, PROJECT_CHAT_ROLE, build_thread_genesis_record, build_tool_call_record, build_tool_result_record,
-    parse_model_effort,
+    mode_cap_for_runtime, parse_model_effort,
     profile_for_runtime, ArtifactStore, AttachmentMeta, BlobReference, ThreadGenesisInput,
     ThreadParent, ToolCallRecordInput, ToolResultRecordInput,
 };
@@ -3332,11 +3332,7 @@ pub(crate) fn provision_child_thread_for_subtask(
         }
     }
 
-    let target_cap = if profile_for_runtime(input.runtime).is_some() {
-        PermissionMode::strictest(PermissionMode::ApprovalRequired, shared.permissions.mode_cap())
-    } else {
-        shared.permissions.mode_cap()
-    };
+    let target_cap = PermissionMode::strictest(mode_cap_for_runtime(input.runtime), shared.permissions.mode_cap());
     let effective_mode = shared
         .permissions
         .set_thread_mode(input.child_thread, PermissionMode::strictest(input.mode, target_cap));
@@ -12783,8 +12779,7 @@ pub(crate) mod tests {
         assert!(inv["directLan"]["endpoints"].is_array());
         assert!(inv["permissionCaps"]["claude"].is_object());
         assert!(inv["permissionCaps"]["codex"].is_object());
-        // Antigravity must NOT advertise Bosun permissionModes.
-        assert!(inv["permissionCaps"].get("agy").is_none());
+        assert_eq!(inv["permissionCaps"]["agy"]["modes"], json!(["approval_required", "auto_edit"]));
         assert!(inv["mcpServers"].is_array());
         assert!(inv["workspaceCleanup"]["after"].is_string());
         assert!(inv["workspaceCleanup"]["bytes"].is_u64());
@@ -14417,7 +14412,7 @@ done
         assert_eq!(settings_notice.data["model"], "gpt-6.3-astra");
         assert_eq!(settings_notice.data["effort"], "high");
 
-        // 3. Fix 2: `thread_runtime_switch` from `codex` (`full_access`) -> `agy` MUST narrow mode to `approval_required`!
+        // 3. Fix 2: `thread_runtime_switch` from `codex` (`full_access`) -> `agy` MUST narrow mode to `auto_edit`!
         let switch_reply_id = send_cmd(
             &mut client,
             "cmd_qa_switch_agy",
@@ -14442,21 +14437,21 @@ done
         .unwrap();
         assert_eq!(switch_res["outcome"], "accepted");
 
-        // Verify in-memory ThreadRuntimeState AND PermissionPolicyStore both narrowed to ApprovalRequired!
+        // Verify in-memory ThreadRuntimeState AND PermissionPolicyStore both narrowed to AutoEdit!
         assert_eq!(
             daemon.shared.threads.lock().unwrap()[&thread_id].mode,
-            PermissionMode::ApprovalRequired
+            PermissionMode::AutoEdit
         );
         assert_eq!(
             daemon.permissions.thread_mode(&thread_id),
-            Some(PermissionMode::ApprovalRequired)
+            Some(PermissionMode::AutoEdit)
         );
         let switch_header = daemon.shared.threads.lock().unwrap()[&thread_id]
             .last_header
             .clone()
             .unwrap();
         assert_eq!(switch_header.data["runtime"], "agy");
-        assert_eq!(switch_header.data["mode"], "approval_required");
+        assert_eq!(switch_header.data["mode"], "auto_edit");
         let events = &daemon.shared.events;
         let stored = events.get_thread(&thread_id).unwrap().unwrap();
         assert_eq!(stored.runtime, RuntimeId::Agy);

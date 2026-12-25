@@ -18,6 +18,7 @@ import {
   reconcileMentionEdit,
   removeMentionToken,
   runtimeCatalogs,
+  modeCeiling,
   type FileMenuEntry,
   type FilteredCommand,
   type LocalCommandId,
@@ -153,8 +154,6 @@ export interface MobileComposerProps {
   permissionMode: PermissionMode;
   /** Highest allowed mode by machine/runtime policy cap. */
   permissionCeiling?: PermissionMode;
-  /** When true (e.g. `agy` native profile `agy_native_default`), locks mode to `approval_required`. */
-  nativeProfileLocked?: boolean;
   /** True inside an existing thread (runtime switch shows handover confirmation). */
   inThread?: boolean;
   /** True on desktop workspace layout (>= 900px). */
@@ -223,7 +222,6 @@ export function MobileComposer({
   modelChoice,
   permissionMode,
   permissionCeiling,
-  nativeProfileLocked = false,
   inThread = false,
   desktop = false,
   meta,
@@ -333,23 +331,21 @@ export function MobileComposer({
   const hasVisibleRuntimes = catalogs.length > 0;
 
   const effectiveCeiling = useMemo<PermissionMode>(() => {
-    if (nativeProfileLocked) return "approval_required";
     if (permissionCeiling) return permissionCeiling;
     const rtId = modelChoice?.runtimeId;
-    const rtCap = rtId ? machine?.permissionCaps?.[rtId] : undefined;
-    return rtCap ?? machine?.permissionCap ?? "full_access";
-  }, [nativeProfileLocked, permissionCeiling, modelChoice?.runtimeId, machine]);
+    return rtId ? modeCeiling(machine, rtId) : machine?.permissionCap ?? "full_access";
+  }, [permissionCeiling, modelChoice?.runtimeId, machine]);
 
   const localCommands = useMemo(
     () =>
       buildLocalCommands({
         canModel: hasVisibleRuntimes,
-        canMode: !nativeProfileLocked,
+        canMode: true,
         canNew: Boolean(onNewThread),
         stopState: inThread ? (running ? "running" : "idle") : "omit",
         canTerminal: desktop && Boolean(onToggleTerminal),
       }),
-    [hasVisibleRuntimes, nativeProfileLocked, onNewThread, inThread, running, desktop, onToggleTerminal],
+    [hasVisibleRuntimes, onNewThread, inThread, running, desktop, onToggleTerminal],
   );
 
   const canMentionFiles = files !== undefined;
@@ -769,10 +765,9 @@ export function MobileComposer({
               )}
 
               <ModePicker
-                value={nativeProfileLocked ? "approval_required" : permissionMode}
+                value={permissionMode}
                 ceiling={effectiveCeiling}
                 {...(modelChoice ? { runtime: modelChoice.runtimeId } : {})}
-                nativeProfileLocked={nativeProfileLocked}
                 pendingApprovalCount={pendingApprovalCount}
                 openRequest={modeOpenReq}
                 compact={!desktop}

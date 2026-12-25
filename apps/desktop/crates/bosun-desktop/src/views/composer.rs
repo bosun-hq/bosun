@@ -2,7 +2,7 @@
 //! `Textarea` (full CJK IME + multiline), `> 400 KB` paste-to-attachment rule via `classify_paste`,
 //! queued message tray, Model & Effort picker strictly filtered by `visible_runtimes`, and Permission picker.
 
-use bosun_client_core::bosun_protocol::{PermissionMode, RuntimeId};
+use bosun_client_core::bosun_protocol::PermissionMode;
 use bosun_client_core::{ClientAction, NoticeTone, format_percent, visible_runtimes};
 use gpui::{
     Context, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
@@ -273,10 +273,7 @@ impl BosunApp {
                                             })),
                                     )
                                     .child({
-                                        let is_agy_new = !in_thread && self.draft_runtime == RuntimeId::Agy;
-                                        let active_mode = if is_agy_new {
-                                            PermissionMode::ApprovalRequired
-                                        } else if in_thread {
+                                        let active_mode = if in_thread {
                                             self.state
                                                 .active_thread
                                                 .as_ref()
@@ -285,11 +282,7 @@ impl BosunApp {
                                         } else {
                                             self.draft_permission_mode
                                         };
-                                        let mode_label = if is_agy_new {
-                                            "需确认 · 原生"
-                                        } else {
-                                            permission_mode_label(active_mode)
-                                        };
+                                        let mode_label = permission_mode_label(active_mode);
                                         div()
                                             .id("composer-perm-trigger")
                                             .flex()
@@ -755,34 +748,6 @@ impl BosunApp {
             pop = pop.bottom(px(118.));
         } else {
             pop = pop.top(px(158.));
-        }
-
-        if !in_thread && self.draft_runtime == RuntimeId::Agy {
-            return pop.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(8.))
-                    .bg(theme.info_bg)
-                    .border_1()
-                    .border_color(theme.info_border)
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.title)
-                            .child("需确认（agy_native_default）"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(theme.description)
-                            .child("Antigravity (agy) 使用受控原生配置，建线程时固定以 approval_required 运行；Claude / Codex 默认 Auto 自动编辑。"),
-                    ),
-            );
         }
 
         pop.children(MODES.into_iter().map(|(mode, title, desc)| {

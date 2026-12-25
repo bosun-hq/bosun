@@ -800,6 +800,11 @@ fn build_acp_policy_and_binding(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let cls = classify_approval_path(project_root, raw_path);
+            // Of an edit that is none of the two known ones, or that shows another file, only the first path is known.
+            let one_file = matches!(raw_name, "edit_file" | "write_file")
+                && merged_call["content"].as_array().is_some_and(|blocks| {
+                    blocks.iter().filter(|block| block["type"] == "diff").all(|diff| diff["path"] == raw_path)
+                });
             let is_create =
                 raw_name == "write_file" && !raw_path.is_empty() && !Path::new(raw_path).exists();
             let rule_tool = if is_create { "Write" } else { "Edit" };
@@ -815,7 +820,7 @@ fn build_acp_policy_and_binding(
                 paths: cls.canonical.into_iter().collect(),
                 lexical_paths: cls.lexical.into_iter().collect(),
                 outside_project: cls.outside_project,
-                path_targets_unknown: !cls.resolved,
+                path_targets_unknown: !cls.resolved || !one_file,
                 protected_edit: cls.protected_path || cls.regular_file_or_new != Some(true),
                 ..Default::default()
             };

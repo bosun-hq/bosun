@@ -3919,14 +3919,15 @@ impl ClientEngine {
 
                 let is_scratch =
                     req.project_id.is_none() || req.workspace_mode == WorkspaceMode::Scratch;
-                let effective_mode = if req.runtime == RuntimeId::Agy {
-                    PermissionMode::ApprovalRequired
-                } else {
-                    let requested = canonical_permission_mode(req.permission_mode);
-                    match machine_cap {
-                        Some(cap) => PermissionMode::strictest(requested, cap),
-                        None => requested,
-                    }
+                let requested = match canonical_permission_mode(req.permission_mode) {
+                    // Antigravity can't be kept to reading.
+                    PermissionMode::ReadOnly if req.runtime == RuntimeId::Agy => PermissionMode::ApprovalRequired,
+                    mode => mode,
+                };
+                let effective_mode = match machine_cap {
+                    Some(cap) => PermissionMode::strictest(requested, cap),
+                    None if req.runtime == RuntimeId::Agy => PermissionMode::ApprovalRequired,
+                    None => requested,
                 };
 
                 let thread_id = if engine_mode == EngineMode::Live {
@@ -9963,7 +9964,12 @@ fn effective_cap_for(
     {
         return Some(rt_cap);
     }
-    d.machine_permission_caps.get(machine_id).copied()
+    let cap = d.machine_permission_caps.get(machine_id).copied();
+    // A machine that says nothing about Antigravity is older and runs it only with approval.
+    if runtime == RuntimeId::Agy {
+        return cap.map(|cap| PermissionMode::strictest(cap, PermissionMode::ApprovalRequired));
+    }
+    cap
 }
 
 fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inventory: &Value) {
@@ -10177,7 +10183,7 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
                         .find(|m| m.is_default)
                         .or_else(|| models.first())
                         .map(|m| m.id.clone());
-                    let rt_cap = rt_caps.get(&rt_id).copied().or(machine_cap);
+                    let rt_cap = effective_cap_for(d, machine_id, rt_id);
                     Some(RuntimeStatusView {
                         id: rt_id,
                         display_name: rt_id.metadata().display_name.to_owned(),

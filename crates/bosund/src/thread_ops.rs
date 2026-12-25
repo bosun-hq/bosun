@@ -357,6 +357,20 @@ pub const fn profile_for_runtime(runtime: RuntimeId) -> Option<&'static str> {
     }
 }
 
+/// The widest mode `runtime` runs in. Antigravity has no way to run without asking under its profile.
+pub const fn mode_cap_for_runtime(runtime: RuntimeId) -> PermissionMode {
+    match profile_for_runtime(runtime) {
+        Some(_) => PermissionMode::AutoEdit,
+        None => PermissionMode::FullAccess,
+    }
+}
+
+/// Whether a thread of `runtime` can be set to `mode`. A profile runtime can't be kept to reading.
+pub fn runtime_offers_mode(runtime: RuntimeId, mode: PermissionMode) -> bool {
+    profile_for_runtime(runtime).is_none()
+        || matches!(mode, PermissionMode::ApprovalRequired | PermissionMode::AutoEdit | PermissionMode::Auto)
+}
+
 /// Maps a V1 profile ID back to its owning runtime.
 pub fn runtime_for_profile(profile: &str) -> Option<RuntimeId> {
     match profile {
@@ -923,13 +937,7 @@ impl ParsedThreadCreate {
         let runtime = read_v1_runtime(map, "runtime")?;
 
         let mode = match map.get("mode").filter(|v| !v.is_null()) {
-            None => {
-                if profile_for_runtime(runtime).is_some() {
-                    PermissionMode::ApprovalRequired
-                } else {
-                    PermissionMode::AutoEdit
-                }
-            }
+            None => PermissionMode::AutoEdit,
             Some(Value::String(s)) => parse_permission_mode_command(s)
                 .ok_or_else(|| ThreadOpError::invalid("mode must be a valid permission mode"))?,
             Some(_) => return Err(ThreadOpError::invalid("mode must be a string")),
@@ -1031,11 +1039,11 @@ impl ParsedThreadCreate {
             }
             Some(expected) => {
                 if self.profile.as_deref() != Some(expected)
-                    || self.mode != PermissionMode::ApprovalRequired
+                    || !runtime_offers_mode(self.runtime, self.mode)
                 {
                     return Err(ThreadOpError::new(
                         "unsupported_setting",
-                        "profile runtime requires its profile and approval_required mode",
+                        "profile runtime requires its profile and approval_required or auto_edit mode",
                     ));
                 }
                 Ok(Some(expected))
@@ -6301,7 +6309,23 @@ mod tests {
         );
         assert_eq!(att.validate_profile().unwrap(), Some(AGY_NATIVE_PROFILE_ID));
 
-        // Agy with non-approval_required mode fails profile admission with `unsupported_setting`
+        // Agy starts in `auto_edit` like the others, also when no mode is named.
+        for (mode, runs) in [(json!(null), true), (json!("auto_edit"), true), (json!("read_only"), false)] {
+            let created = ParsedThreadCreate::parse(&json!({
+                "op": "thread_create",
+                "thread": SAMPLE_THREAD,
+                "nonce": "abc123",
+                "project": SAMPLE_PROJECT,
+                "runtime": "agy",
+                "profile": AGY_NATIVE_PROFILE_ID,
+                "mode": mode,
+            }))
+            .unwrap();
+            assert_eq!(created.validate_profile().is_ok(), runs, "{mode}");
+            assert!(!runs || created.mode == PermissionMode::AutoEdit);
+        }
+
+        // A mode Agy does not offer fails profile admission with `unsupported_setting`
         let bad_agy = ParsedThreadCreate::parse(&json!({
             "op": "thread_create",
             "thread": SAMPLE_THREAD,

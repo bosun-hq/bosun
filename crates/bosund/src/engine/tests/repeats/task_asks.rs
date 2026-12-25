@@ -55,7 +55,7 @@ async fn an_antigravity_task_of_a_client_runs_once_the_user_accepts_its_profile(
     let entry = f.waiting();
     let card = f.card(&entry);
     assert_eq!(card.status, "pending");
-    assert_eq!((&card.data["runtime"], &card.data["mode"]), (&json!("agy"), &json!("approval_required")));
+    assert_eq!((&card.data["runtime"], &card.data["mode"]), (&json!("agy"), &json!("auto")));
     assert_eq!((&card.data["profile"], &card.data["textPreview"]), (&json!("agy_native_default"), &json!("BUILD-IT")));
     for (command, more) in [("cmd_1", json!({})), ("cmd_2", json!({ "profile": "agy_native_default", "remember": true }))] {
         assert_eq!(f.decide(command, &card, "accept", more).await["reason"], "invalid");

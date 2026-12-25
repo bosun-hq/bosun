@@ -555,7 +555,7 @@ export function ModelPicker({
                 <div className="bosun-native-lock-box">
                   <div className="bosun-mode-row__title">Antigravity 原生执行配置</div>
                   <div className="bosun-mode-row__desc">
-                    切换到 Antigravity 后将遵循受控原生配置 agy_native_default，需确认模式生效。哪些操作需要批准由 Antigravity 自己决定，修改文件也可能不经询问。
+                    哪些操作需要批准由 Antigravity 自己决定，修改文件也可能不经询问。
                   </div>
                 </div>
               )}
@@ -622,9 +622,9 @@ export function ModelPicker({
             </p>
             {pendingSwitch.runtimeId === "agy" && (
               <div className="bosun-native-lock-box">
-                <div className="bosun-mode-row__title">Antigravity 原生执行配置（agy_native_default）</div>
+                <div className="bosun-mode-row__title">Antigravity 原生执行配置</div>
                 <div className="bosun-mode-row__desc">
-                  Antigravity 由原生 CLI 决定何时请求审批，修改文件也可能不经询问；每次询问均需在本设备独立签名批准一次。
+                  哪些操作需要批准由 Antigravity 自己决定，修改文件也可能不经询问。
                 </div>
               </div>
             )}

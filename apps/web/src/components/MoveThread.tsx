@@ -9,7 +9,7 @@ import {
   projectRemote,
   runtimeCatalogs,
   runtimeMeta,
-  strictestMode,
+  startingMode,
   successorOf,
   type BosunDataSource,
   type Machine,
@@ -228,8 +228,6 @@ export function MoveThreadDialog({
     const { model, effort, permissionMode } = thread.location;
     const known = same ? catalog.models.find(m => m.id === model) : undefined;
     const choice = known ? { model: known.id, effort } : buildModelChoice(catalog);
-    const cap = target.machine.permissionCaps?.[catalog.runtimeId] ?? target.machine.permissionCap;
-    const mode = catalog.runtimeId === "agy" ? "approval_required" : permissionMode;
     setPicked(target.machine.id);
     void run(() => source.moveThread!(threadId, {
       machineId: target.machine.id,
@@ -237,7 +235,7 @@ export function MoveThreadDialog({
       runtimeId: catalog.runtimeId,
       ...(choice.model ? { model: choice.model } : {}),
       ...(choice.effort ? { effort: choice.effort } : {}),
-      permissionMode: cap ? strictestMode(mode, cap) : mode,
+      permissionMode: startingMode(target.machine, catalog.runtimeId, permissionMode),
     }));
   };
 

@@ -5,6 +5,7 @@ use crate::thread_ops::RunFailure;
 use std::os::unix::fs::PermissionsExt;
 
 mod acp;
+mod auto;
 mod limits;
 
 /// A scripted `agy acp`. The test's part runs once per prompt, with its request ID in `$id`.

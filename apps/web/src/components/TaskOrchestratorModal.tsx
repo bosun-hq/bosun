@@ -2,7 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Plus, X } from "lucide-react";
 import {
   runtimeMeta,
-  strictestMode,
+  PERMISSION_MODE_META,
+  startingMode,
   visibleMachineRuntimes,
   type BosunDataSource,
   type Machine,
@@ -424,12 +425,7 @@ export function TaskOrchestratorModal({
     };
 
     const prompt = buildOrchestrationPrompt(plan);
-    const machineCap =
-      liveLead.permissionCaps?.[liveLeadRuntime.id] ?? liveLead.permissionCap ?? "full_access";
-    const permissionMode: PermissionMode =
-      liveLeadRuntime.id === "agy"
-        ? strictestMode("approval_required", machineCap)
-        : strictestMode("auto_edit", machineCap);
+    const permissionMode = startingMode(liveLead, liveLeadRuntime.id);
 
     setSubmitting(true);
     setError(null);
@@ -833,7 +829,7 @@ export function TaskOrchestratorModal({
               <code className="mono">agy_native_default</code> 启动主控线程：
             </p>
             <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13, lineHeight: 1.6, color: "var(--subtitle)" }}>
-              <li>主控线程固定以「需审批（approval_required）」模式运行。</li>
+              <li>主控线程以「{PERMISSION_MODE_META[startingMode(leadMachine, "agy")].label}」模式运行。</li>
               <li>子任务派发需经过验证后执行。</li>
               <li>哪些操作需要批准由 Antigravity 自己决定，修改文件（包括项目以外的文件）也可能不经询问。</li>
             </ul>

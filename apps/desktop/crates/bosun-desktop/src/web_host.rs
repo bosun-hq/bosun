@@ -1456,11 +1456,7 @@ async fn handle_bridge_action(
                 write_unsupported_runtime(stream, &runtime_id).await?;
                 return Ok(());
             };
-            let effective_mode = if rt == RuntimeId::Agy {
-                PermissionMode::ApprovalRequired
-            } else {
-                permission_mode.unwrap_or(PermissionMode::AutoEdit)
-            };
+            let effective_mode = permission_mode.unwrap_or(PermissionMode::AutoEdit);
             ClientAction::CreateThread(CreateThreadRequest {
                 machine_id,
                 project_id,

@@ -148,7 +148,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     version: Some("1.4.2".into()),
                     status_detail: Some("Sign in required".into()),
                     default_model: Some("gemini-2.5-pro".into()),
-                    permission_cap: Some(PermissionMode::ApprovalRequired),
+                    permission_cap: Some(PermissionMode::AutoEdit),
                     remaining_fraction: None,
                     limited: false,
                     observed_at_ms: None,

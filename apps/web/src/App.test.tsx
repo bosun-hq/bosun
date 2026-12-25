@@ -92,29 +92,29 @@ describe("Bosun Mobile Web PWA", () => {
     fireEvent.click(screen.getByTestId("mode-option:auto_edit"));
     expect(screen.queryByTestId("mode-sheet")).not.toBeInTheDocument();
 
-    // Switching runtime to Antigravity (agy) shows its effective native-profile mode (`approval_required`),
-    // locks ModeSheet honestly, and creates the thread with `approval_required`!
+    // Antigravity starts in 自动编辑 too. It offers no 只读 and no 完全放行.
     fireEvent.click(screen.getByTestId("model-trigger"));
     fireEvent.click(within(screen.getByTestId("model-sheet-runtimes")).getByRole("tab", { name: "Antigravity" }));
     const agyModelBtn = within(screen.getByTestId("model-sheet"))
       .getAllByTestId(/^model-option:/)[0]!;
     fireEvent.click(agyModelBtn);
     fireEvent.click(screen.getByLabelText("关闭"));
-    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("需确认 · 原生");
-    expect(screen.getByTestId("agy-native-profile-notice")).toHaveTextContent("agy_native_default");
+    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动编辑");
+    expect(screen.getByTestId("agy-native-profile-notice")).toHaveTextContent("由 Antigravity 自己决定");
     fireEvent.click(screen.getByTestId("mode-trigger"));
-    expect(screen.getByTestId("mode-native-profile-lock")).toBeInTheDocument();
-    expect(screen.queryByTestId("mode-option:auto_edit")).not.toBeInTheDocument();
+    expect(screen.getAllByTestId(/^mode-option:/).map(el => el.dataset.testid)).toEqual([
+      "mode-option:approval_required",
+      "mode-option:auto_edit",
+    ]);
     fireEvent.click(screen.getByLabelText("关闭"));
 
-    // Switching back to Claude restores 自动编辑 cleanly
+    // Switching back to Claude keeps 自动编辑
     fireEvent.click(screen.getByTestId("model-trigger"));
     fireEvent.click(within(screen.getByTestId("model-sheet-runtimes")).getByRole("tab", { name: "Claude" }));
     fireEvent.click(within(screen.getByTestId("model-sheet")).getAllByTestId(/^model-option:/)[0]!);
     fireEvent.click(screen.getByLabelText("关闭"));
     expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动编辑");
 
-    // Switch back to Antigravity and create thread -> passes `approval_required` (never `auto_edit`)
     fireEvent.click(screen.getByTestId("model-trigger"));
     fireEvent.click(within(screen.getByTestId("model-sheet-runtimes")).getByRole("tab", { name: "Antigravity" }));
     fireEvent.click(within(screen.getByTestId("model-sheet")).getAllByTestId(/^model-option:/)[0]!);
@@ -124,7 +124,7 @@ describe("Bosun Mobile Web PWA", () => {
     await waitFor(() => {
       const agyThread = demo.threads().find(t => t.title.includes("Verify agy profile thread"));
       expect(agyThread?.location.runtimeId).toBe("agy");
-      expect(agyThread?.location.permissionMode).toBe("approval_required");
+      expect(agyThread?.location.permissionMode).toBe("auto_edit");
     });
 
     demo.close();
@@ -659,7 +659,7 @@ describe("Bosun Mobile Web PWA", () => {
     expect(screen.queryByTestId("mode-full-dialog")).not.toBeInTheDocument();
     expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动编辑");
 
-    // Draft (new thread) desktop ModePicker uses the same compact style, enforces agy native lock, and respects caps
+    // Draft (new thread) desktop ModePicker uses the same compact style, and respects caps
     fireEvent.click(screen.getByTestId("new-thread-btn"));
     fireEvent.click(screen.getByTestId("mode-trigger"));
     const draftMenu = screen.getByTestId("mode-menu");
@@ -670,14 +670,16 @@ describe("Bosun Mobile Web PWA", () => {
       "mode-option:full_access",
     ]);
     fireEvent.click(screen.getByTestId("mode-trigger"));
-    // Switching draft runtime to Antigravity (agy) shows locked native profile notice instead of Auto options
+    // Antigravity offers only the two modes it can run in
     fireEvent.click(screen.getByTestId("model-trigger"));
     fireEvent.click(screen.getByTestId("model-runtime:agy"));
     fireEvent.click(screen.getByTestId("model-option:gemini-2.5-pro"));
     fireEvent.click(screen.getByTestId("model-trigger"));
     fireEvent.click(screen.getByTestId("mode-trigger"));
-    expect(screen.getByTestId("mode-native-profile-lock")).toHaveTextContent("agy_native_default");
-    expect(screen.queryByTestId("mode-option:auto_edit")).not.toBeInTheDocument();
+    expect(within(screen.getByTestId("mode-menu")).getAllByRole("menuitemradio").map(el => el.getAttribute("data-testid"))).toEqual([
+      "mode-option:approval_required",
+      "mode-option:auto_edit",
+    ]);
     fireEvent.click(screen.getByTestId("mode-trigger"));
     // Switching draft machine to gpu-box-01 via machine sheet dialog leaves agy and restores Auto popover
     fireEvent.click(screen.getByTestId("new-thread-machine-btn"));

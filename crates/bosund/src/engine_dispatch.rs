@@ -65,7 +65,8 @@ use crate::thread_ops::{
     build_runtime_switch_record, build_task_command_accepted_reply,
     build_task_command_rejected_reply, build_thread_delete_accepted_reply,
     build_thread_delete_rejected_reply, build_thread_genesis_record, is_client_task_cancellation,
-    model_effort_wire_str, parse_model_effort, permission_mode_wire_str, profile_for_runtime,
+    model_effort_wire_str, parse_model_effort, mode_cap_for_runtime, permission_mode_wire_str,
+    profile_for_runtime, runtime_offers_mode,
     ParsedArtifactDelete, ParsedArtifactReply, ParsedInterrupt, ParsedLimitResume,
     ParsedQueueEdit, ParsedSend, ParsedSessionRestart, ParsedTaskAbandon, ParsedTaskAck,
     ParsedTaskCancel, ParsedTaskHandoffPreview, ParsedTaskReassign, ParsedTaskReopen,
@@ -1674,6 +1675,9 @@ async fn handle_thread_settings(
                 return session.send_rejected(shared, sender, cmd_id, "stale_runtime");
             }
         }
+        if parsed_mode.is_some_and(|mode| !runtime_offers_mode(st.runtime, mode)) {
+            return session.send_rejected(shared, sender, cmd_id, "unsupported_setting");
+        }
         let before = RunSettings::of(st);
         let settings = match before.patched(body, &shared.models_of(st.runtime)) {
             Ok(settings) => settings,
@@ -1812,11 +1816,7 @@ async fn handle_thread_runtime_switch(
 
     let new_epoch = current_epoch + 1;
     let now_ms = Utc::now().timestamp_millis();
-    let target_cap = if profile_for_runtime(parsed.runtime).is_some() {
-        PermissionMode::strictest(PermissionMode::ApprovalRequired, shared.permissions.mode_cap())
-    } else {
-        shared.permissions.mode_cap()
-    };
+    let target_cap = PermissionMode::strictest(mode_cap_for_runtime(parsed.runtime), shared.permissions.mode_cap());
     let narrowed_mode = PermissionMode::strictest(current_mode, target_cap);
     let parsed_effort = parsed
         .effort
@@ -2871,14 +2871,22 @@ async fn handle_permission_command(
     let ckpt = current_proto_ckpt(session);
     let extra_mcp_rules = shared.mcp.managed_permission_rules();
 
-    let res = shared.permissions.handle_command(
-        body,
-        &sender.device,
-        cmd_id,
-        &extra_mcp_rules,
-        |tid| thread_exists(shared, tid),
-        |_tid| false,
-    );
+    let runtime = body["thread"].as_str().and_then(|tid| shared.threads.lock().unwrap().get(tid).map(|st| st.runtime));
+    let mode = body["mode"].as_str().and_then(crate::thread_ops::parse_permission_mode_command);
+    let refused = body["op"] == "permission_mode_set"
+        && runtime.zip(mode).is_some_and(|(runtime, mode)| !runtime_offers_mode(runtime, mode));
+    let res = if refused {
+        Err("unsupported_setting")
+    } else {
+        shared.permissions.handle_command(
+            body,
+            &sender.device,
+            cmd_id,
+            &extra_mcp_rules,
+            |tid| thread_exists(shared, tid),
+            |_tid| false,
+        )
+    };
 
     // The list also shows the rules of MCP servers, which are kept apart.
     let res = match (res, body["rule"].as_str()) {
@@ -4145,14 +4153,10 @@ fn handle_canonical_task_spawn(
         shared.permissions.mode_cap(),
     );
     if expected_profile.is_some() || profile.is_some() {
+        cap = PermissionMode::strictest(cap, mode_cap_for_runtime(runtime));
         if expected_profile != profile.as_deref()
-            || requested_mode != PermissionMode::ApprovalRequired
-        {
-            return record_refusal_and_ack("runtime_not_allowed", runtime);
-        }
-        cap = PermissionMode::strictest(cap, PermissionMode::ApprovalRequired);
-        if PermissionMode::strictest(PermissionMode::ApprovalRequired, cap)
-            != PermissionMode::ApprovalRequired
+            || !runtime_offers_mode(runtime, requested_mode)
+            || cap == PermissionMode::ReadOnly
         {
             return record_refusal_and_ack("runtime_not_allowed", runtime);
         }

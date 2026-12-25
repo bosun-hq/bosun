@@ -7,6 +7,8 @@ import {
   lastMachineOf,
   projectRemote,
   runtimeCatalogs,
+  modeCeiling,
+  startingMode,
   type BosunDataSource,
   type Machine,
   type ModelChoice,
@@ -215,14 +217,8 @@ export function NewThreadScreen({
 
   const activeRuntimeId = effectiveChoice?.runtimeId ?? "claude";
   const isNativeProfileRuntime = effectiveChoice?.runtimeId === "agy";
-  const machineCap = activeMachine?.permissionCaps?.[activeRuntimeId] ?? activeMachine?.permissionCap;
-  const modeRank = (m: PermissionMode) =>
-    m === "read_only" ? 0 : m === "approval_required" ? 1 : m === "auto_edit" ? 2 : 3;
-  const effectivePermissionMode: PermissionMode = isNativeProfileRuntime
-    ? "approval_required"
-    : machineCap && modeRank(permissionMode) > modeRank(machineCap)
-      ? machineCap
-      : permissionMode;
+  const machineCap = modeCeiling(activeMachine, activeRuntimeId);
+  const effectivePermissionMode = startingMode(activeMachine, activeRuntimeId, permissionMode);
 
   const handleCreate = async (text: string, attachments: PendingAttachment[]) => {
     if (!activeMachine || !effectiveChoice) return;
@@ -406,8 +402,7 @@ export function NewThreadScreen({
               machine={activeMachine}
               modelChoice={effectiveChoice}
               permissionMode={effectivePermissionMode}
-              {...(machineCap ? { permissionCeiling: machineCap } : {})}
-              nativeProfileLocked={isNativeProfileRuntime}
+              permissionCeiling={machineCap}
               desktop
               tallInput
               autoFocusOnMount
@@ -558,7 +553,7 @@ export function NewThreadScreen({
                 data-testid="agy-native-profile-notice"
                 className="bosun-new-thread-desktop__notice"
               >
-                当前运行时已应用原生配置 <span className="mono">agy_native_default</span> · 生效模式：需确认（approval_required）。哪些操作需要批准由 Antigravity 自己决定，修改文件也可能不经询问。
+                哪些操作需要批准由 Antigravity 自己决定，修改文件也可能不经询问。
               </div>
             )}
           </div>
@@ -600,7 +595,7 @@ export function NewThreadScreen({
                   border: "1px solid var(--info-border)",
                 }}
               >
-                当前运行时已应用原生配置 <span className="mono">agy_native_default</span> · 生效模式：需确认（approval_required）。哪些操作需要批准由 Antigravity 自己决定，修改文件也可能不经询问。
+                哪些操作需要批准由 Antigravity 自己决定，修改文件也可能不经询问。
               </div>
             )}
           </div>
@@ -739,8 +734,7 @@ export function NewThreadScreen({
         machine={activeMachine}
         modelChoice={effectiveChoice}
         permissionMode={effectivePermissionMode}
-        {...(machineCap ? { permissionCeiling: machineCap } : {})}
-        nativeProfileLocked={isNativeProfileRuntime}
+        permissionCeiling={machineCap}
         desktop={false}
         sendsFiles={Boolean(source.sendsFiles)}
         autoFocusOnMount

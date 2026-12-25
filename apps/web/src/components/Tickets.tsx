@@ -11,7 +11,7 @@ import {
   MAX_TICKET_TITLE,
   newTicketId,
   runtimeCatalogs,
-  strictestMode,
+  startingMode,
   type BosunDataSource,
   type CreateThreadInput,
   type Machine,
@@ -85,7 +85,6 @@ export function ticketStart(source: BosunDataSource, home: ProjectHome, choice: 
 
   const wanted = choice.model ?? (catalog.runtimeId === chat?.location.runtimeId ? chat.location.model : undefined);
   const picked = buildModelChoice(catalog, catalog.models.some(m => m.id === wanted) ? wanted : undefined);
-  const cap = machine.permissionCaps?.[catalog.runtimeId] ?? machine.permissionCap;
   return {
     machine,
     catalogs,
@@ -99,7 +98,7 @@ export function ticketStart(source: BosunDataSource, home: ProjectHome, choice: 
         runtimeId: catalog.runtimeId,
         ...(picked.model ? { model: picked.model } : {}),
         ...(picked.effort ? { effort: picked.effort } : {}),
-        permissionMode: catalog.runtimeId === "agy" ? "approval_required" : strictestMode("auto_edit", cap),
+        permissionMode: startingMode(machine, catalog.runtimeId),
       },
     }),
   };

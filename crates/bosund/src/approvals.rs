@@ -4152,7 +4152,7 @@ impl PermissionPolicyStore {
     /// Builds `permissionCaps` JSON for `DiscoveryEnvelope` (`apps/bosund/src/inventory/discovery.ts:697-710`),
     /// accepted by `readPermissionCaps` in `packages/protocol/src/permissions.ts:225-234`.
     ///
-    /// Strictly limited to V1 runtimes supporting Bosun permission modes (`claude`, `codex`).
+    /// A machine that names no `agy` here runs it only with `approval_required`.
     pub fn permission_caps_for_runtimes(&self, runtimes: &[RuntimeId]) -> Value {
         let cap = canonical_permission_mode(self.mode_cap());
         let cap_rank = canonical_mode_rank(cap);
@@ -4203,8 +4203,25 @@ impl PermissionPolicyStore {
                         }),
                     );
                 }
-                // Antigravity does not advertise Bosun permissionModes (`apps/bosund/src/runtimes/agy.ts:58`).
-                RuntimeId::Agy => {}
+                // Antigravity can't be kept to reading, and each of its requests is answered once.
+                RuntimeId::Agy if cap == PermissionMode::ReadOnly => {}
+                RuntimeId::Agy => {
+                    let cap = PermissionMode::strictest(cap, crate::thread_ops::mode_cap_for_runtime(*rt));
+                    let modes: Vec<&str> = [PermissionMode::ApprovalRequired, PermissionMode::AutoEdit]
+                        .into_iter()
+                        .filter(|mode| mode.within_cap(cap))
+                        .map(permission_mode_str)
+                        .collect();
+                    caps_map.insert(
+                        "agy".into(),
+                        json!({
+                            "modes": modes,
+                            "scopes": [ApprovalScope::Once.as_str()],
+                            "rules": false,
+                            "cap": permission_mode_str(cap),
+                        }),
+                    );
+                }
             }
         }
         Value::Object(caps_map)
@@ -6046,11 +6063,13 @@ mod tests {
         let rev_reply = build_permission_reply("cmd_7", 1236, Ok(revoked), None);
         assert_eq!(rev_reply["permissions"]["revoked"], rule.id);
 
-        // `permissionCaps` strictly exposes only V1 permission-capable runtimes (`claude`, `codex`).
         let caps = store.permission_caps_json();
         assert_eq!(caps["claude"]["rules"], true);
         assert_eq!(caps["codex"]["rules"], false);
-        assert!(caps.get("agy").is_none());
+        assert_eq!(
+            caps["agy"],
+            json!({ "modes": ["approval_required", "auto_edit"], "scopes": ["once"], "rules": false, "cap": "auto_edit" })
+        );
         assert_eq!(caps["claude"]["cap"], "full_access");
     }
 
@@ -6743,7 +6762,14 @@ enabled = false
             caps_auto["codex"]["modes"],
             json!(["read_only", "approval_required", "auto_edit"])
         );
-        assert!(caps_auto.get("agy").is_none());
+        assert_eq!(caps_auto["agy"]["modes"], json!(["approval_required", "auto_edit"]));
+        for (cap, agy) in [
+            (PermissionMode::ApprovalRequired, json!(["approval_required"])),
+            (PermissionMode::ReadOnly, Value::Null),
+        ] {
+            let store = PermissionPolicyStore::open(dir.path(), "dev_host", cap).unwrap();
+            assert_eq!(store.permission_caps_for_runtimes(&RuntimeId::ALL)["agy"]["modes"], agy);
+        }
 
         let store_full =
             PermissionPolicyStore::open(dir.path(), "dev_host", PermissionMode::FullAccess)

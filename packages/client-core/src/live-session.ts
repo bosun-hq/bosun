@@ -105,7 +105,7 @@ import {
 import { formatRelativeTime } from "./models/format.ts";
 import { quotaFailures } from "./models/quota-error.ts";
 import { approvalDetails } from "./models/approval-details.ts";
-import { isRuntimeSignedIn, RUNTIME_REGISTRY, runtimeMeta } from "./models/runtime-visibility.ts";
+import { isRuntimeSignedIn, RUNTIME_REGISTRY, runtimeMeta, startingMode } from "./models/runtime-visibility.ts";
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { isUsageAllowed, usageHistory } from "./models/usage-history.ts";
 import { followUpReply, messageAttachments, parseQuestionAnswer, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
@@ -2625,7 +2625,7 @@ export class WebLiveSession implements BosunDataSource {
         : undefined;
       const permissionCap: PermissionMode | undefined = typeof policyCapStr === "string"
         ? normalizeLiveMode(policyCapStr)
-        : Object.values(permissionCaps)[0];
+        : permissionCaps.claude ?? permissionCaps.codex;
       const usage = readUsageSummary(invAny.usage, inv.at);
       const discovered = readDiscoveredProjects(inv.discovered) ?? [];
       const machine: Machine = {
@@ -4821,10 +4821,7 @@ export class WebLiveSession implements BosunDataSource {
   async createThread(input: CreateThreadInput, ackTimeoutMs?: number): Promise<ThreadId> {
     assertAttachmentsFit(input.attachments);
     const descriptor = input.id ?? newThread(this.accountId, input.machineId);
-    const isProfileRuntime = input.runtimeId === "agy";
-    const mode: PermissionMode = isProfileRuntime
-      ? "approval_required"
-      : (input.permissionMode ?? "auto_edit");
+    const mode = startingMode(this.machinesMap.get(input.machineId), input.runtimeId, input.permissionMode);
     const isScratch = !input.projectId || input.workspaceMode === "scratch";
     // A machine that does not hold the main chat cannot read the project's context, so the Thread takes a copy along.
     const home = input.home ? this.mover.chains().heads.find(t => t.id === input.home) : undefined;

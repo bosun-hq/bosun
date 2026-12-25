@@ -314,14 +314,11 @@ pub(crate) async fn retry(
     let resolved = TargetChecks::new(shared, orch, parent_project)
         .resolve(&entry.target, &entry.project_id, entry.runtime, entry.model.as_deref())
         .map_err(|(code, _)| code)?;
-    for cap in [command.mode, parent_mode, resolved.cap] {
+    for cap in [command.mode, parent_mode, resolved.cap, resolved.runtime_cap] {
         entry.effective_mode = PermissionMode::strictest(entry.effective_mode, cap);
     }
-    if entry.profile.is_some() {
-        if entry.effective_mode == PermissionMode::ReadOnly {
-            return Err("unsupported_target");
-        }
-        entry.effective_mode = PermissionMode::ApprovalRequired;
+    if entry.profile.is_some() && entry.effective_mode == PermissionMode::ReadOnly {
+        return Err("unsupported_target");
     }
     entry.project_id = resolved.project_id;
     entry.same_workspace = resolved.same_workspace;

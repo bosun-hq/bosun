@@ -9,7 +9,7 @@ import {
   type IncomingTaskDecision,
   type IncomingTaskOutcome,
 } from "./models/incoming-tasks.ts";
-import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
+import { PERMISSION_MODE_META, runtimeMeta, startingMode } from "./models/runtime-visibility.ts";
 import { usageConsentRequests } from "./models/usage-history.ts";
 import type {
   BrowserShareSessionRecord,
@@ -334,6 +334,7 @@ export class DemoDataSource implements BosunDataSource {
         lastSeen: "刚刚",
         lastSeenAt: t - 12_000,
         workspaceCleanup: "24h",
+        permissionCaps: { agy: "auto_edit" },
         supportsWorktree: true,
         supportsScratch: true,
         supportsProjectChat: true,
@@ -2684,9 +2685,7 @@ export function deriveWebPushCekAndNonce(
     const id = input.id?.thread ?? `thr_${ts.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     const title = input.title || input.text.trim().split("\n")[0]?.slice(0, 48) || "新建对话";
 
-    const effectiveMode: PermissionMode = input.runtimeId === "agy"
-      ? "approval_required"
-      : (input.permissionMode ?? "auto_edit");
+    const effectiveMode = startingMode(machine, input.runtimeId, input.permissionMode);
 
     const snap: ThreadSnapshot = {
       summary: {
