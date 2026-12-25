@@ -1,7 +1,8 @@
 import React from "react";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DemoDataSource, LiveUserS3Storage, type LiveUserS3StorageOptions, type Machine } from "@bosun/client-core";
+import { clearFilePreviews, filePreviewBytes, useFilePreview } from "../files/useFilePreview.ts";
 import { AboutPage } from "./AboutPage.tsx";
 import { ImportPage } from "./ImportPage.tsx";
 import { PrivacyPage } from "./PrivacyPage.tsx";
@@ -107,6 +108,19 @@ describe("隐私 and 关于", () => {
     expect(screen.getByTestId("settings-privacy-connection")).toHaveTextContent("重新连接中");
     expect(screen.getByTestId("settings-privacy-relay")).toHaveTextContent(/^relay\.example\.test$/);
     expect(screen.getByText("仅本机，在这个浏览器里")).toBeInTheDocument();
+  });
+
+  it("shows how much the opened pictures and files take, and lets go of them", async () => {
+    clearFilePreviews();
+    const source = Object.assign(new DemoDataSource(), { readFile: async () => ({ text: "x".repeat(2048), truncated: false }) });
+    const { unmount } = renderHook(() => useFilePreview({ source, threadId: "thr_1", path: "a.ts", asked: 0, machineName: "a", reachable: true }));
+    await waitFor(() => expect(filePreviewBytes()).toBe(2048));
+    unmount();
+    render(<PrivacyPage source={source} />);
+    expect(screen.getByTestId("settings-cache-size")).toHaveTextContent(/^2(\.0)? KB/);
+    fireEvent.click(screen.getByTestId("settings-cache-clear"));
+    expect(screen.getByTestId("settings-cache-size")).toHaveTextContent(/^0 B/);
+    expect(screen.getByTestId("settings-cache-clear")).toBeDisabled();
   });
 
   it("shows the version and build of the desktop app", () => {

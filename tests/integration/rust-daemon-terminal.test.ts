@@ -36,7 +36,7 @@ type Screen = { handle: TerminalHandle; text: () => string; states: string[] };
 
 /** Opens a terminal once there is a way to the machine. */
 async function openTerminal(terminals: TerminalTransport, threadId: string, machine: () => Machine | undefined): Promise<Screen> {
-  await until(() => machine()?.terminalInstance, 15_000, "the terminals of the machine");
+  await until(() => !!machine()?.terminalInstance, 15_000, "the terminals of the machine");
   const { id: machineId, terminalInstance: instance } = machine()!;
   for (let attempt = 0; ; attempt++) {
     const states: string[] = [];
@@ -82,10 +82,10 @@ describe.skipIf(!hasRustDaemon)("terminals on a Rust daemon", () => {
       client.disconnect();
       const session = await browser(client);
       const find = () => session.machines().find(({ id }) => id === machine.device);
-      await until(() => session.thread(thread), 10_000, "the thread");
+      await until(() => !!session.thread(thread), 10_000, "the thread");
       await use(await openTerminal(session.terminals, thread, find));
       await session.setDevelopmentPorts(machine.device, true);
-      await until(() => find()?.developmentPorts?.enabled, 10_000, "the servers to be shared");
+      await until(() => find()?.developmentPorts?.enabled === true, 10_000, "the servers to be shared");
       expect(await session.developmentServers(thread)).toEqual([]);
     }, 90_000);
   }
@@ -98,7 +98,7 @@ describe.skipIf(!hasRustDaemon)("terminals on a Rust daemon", () => {
     const { client, machine } = daemon.fx;
     daemon.start();
     const thread = await daemon.createThread(client);
-    await until(() => daemon.inventory(), 10_000, "the inventory");
+    await until(() => !!daemon.inventory(), 10_000, "the inventory");
     const { terminalInstance } = daemon.inventory() as unknown as { terminalInstance: string };
 
     await client.call({ op: "development_ports_set", enabled: true });

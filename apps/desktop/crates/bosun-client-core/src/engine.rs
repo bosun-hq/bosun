@@ -11791,7 +11791,7 @@ fn restore_verified_state_from_store(
                     .and_then(Value::as_str)
                     .map(str::to_owned)
             })
-            .unwrap_or_else(|| writer_id.clone());
+            .unwrap_or_else(|| UNNAMED_MACHINE.to_owned());
         let rt = stored
             .header
             .get("runtime")

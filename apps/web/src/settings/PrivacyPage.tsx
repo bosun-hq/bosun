@@ -1,5 +1,7 @@
-import React from "react";
-import { getDesktopBridgeConfig, runtimeMeta, type BosunDataSource, type RuntimeId } from "@bosun/client-core";
+import React, { useState } from "react";
+import { formatBytes, getDesktopBridgeConfig, runtimeMeta, type BosunDataSource, type RuntimeId } from "@bosun/client-core";
+import { clearFilePreviews, filePreviewBytes } from "../files/useFilePreview.ts";
+import { pictureBytes, trimPictures } from "../state/pictures.ts";
 import { Group } from "./phone-kit.tsx";
 import { Row, Section, StateDot } from "./parts.tsx";
 import "../styles/settings.css";
@@ -33,6 +35,31 @@ function agentPrivacy(source: BosunDataSource): { runtime: RuntimeId; facts: Fac
   return [...found].map(([runtime, facts]) => ({ runtime, facts }));
 }
 
+/** The pictures and files that were opened, which are kept in memory only. */
+function PreviewCache() {
+  const [, redraw] = useState(0);
+  const pictures = pictureBytes();
+  const files = filePreviewBytes();
+  return (
+    <span className="set-relay">
+      <small data-testid="settings-cache-size">{formatBytes(pictures.all + files)} · 只在内存里，退出后清除</small>
+      <button
+        type="button"
+        className="btn btn--secondary btn--sm"
+        data-testid="settings-cache-clear"
+        disabled={pictures.unused + files === 0}
+        onClick={() => {
+          clearFilePreviews();
+          trimPictures(0);
+          redraw(n => n + 1);
+        }}
+      >
+        清空缓存
+      </button>
+    </span>
+  );
+}
+
 /** 隐私与加密: what Bosun guarantees, and what this client sees of it. */
 export function PrivacyPage({ source, relayUrl, phone = false }: { source: BosunDataSource; relayUrl?: string; phone?: boolean }) {
   const demo = source.mode === "demo";
@@ -59,7 +86,7 @@ export function PrivacyPage({ source, relayUrl, phone = false }: { source: Bosun
   ];
   const parts: { title: string; facts: Fact[] }[] = [
     { title: "加密", facts: encryption },
-    { title: "数据", facts: [{ id: "telemetry", label: "使用数据和崩溃报告", value: "不发送" }] },
+    { title: "数据", facts: [{ id: "telemetry", label: "使用数据和崩溃报告", value: "不发送" }, { id: "cache", label: "本机缓存", value: <PreviewCache />, detail: "打开过的图片和文件预览。" }] },
     ...agentPrivacy(source).map(({ runtime, facts }) => ({ title: runtimeMeta(runtime).label, facts })),
   ];
   const checks = <p className={phone ? "settings-note" : "set-hint"} data-testid="settings-privacy-updates">{UPDATE_CHECKS}</p>;

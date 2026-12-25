@@ -7,7 +7,8 @@ export type PanelTab =
   /** What the thread changed. A path picks the file to show first. */
   | { kind: "diff"; threadId: ThreadId; path?: string }
   | { kind: "terminal" }
-  | { kind: "browser" }
+  /** A page of a server that the thread runs. Without a port it is the first one. */
+  | { kind: "browser"; threadId: ThreadId; port?: number }
   | { kind: "subtasks" }
   | { kind: "artifacts" }
   /** A subtask's own thread. */
