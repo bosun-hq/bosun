@@ -126,7 +126,7 @@ fn without_timeline(detail: &ThreadDetailView) -> ThreadDetailView {
         changed_files,
         run_usage,
         item_runtimes,
-        // The window never gets these.
+        // A window gets only what follows from these two.
         item_runs: _,
         run_runtimes: _,
     } = detail;

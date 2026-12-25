@@ -162,6 +162,18 @@ it("turns an agent off on its machine, and says why it could not", async () => {
   expect(toggle).toBeEnabled();
 });
 
+it("does not call an agent signed in while its machine is offline", () => {
+  const source = new DemoDataSource();
+  const machine = source.machines().find(m => m.id === "dev_macbook_pro")!;
+  const { rerender } = render(<RuntimesPage source={source} machine={machine} onSelectMachine={() => {}} />);
+  const row = () => screen.getByTestId("settings-runtime:claude");
+  expect(row()).toHaveTextContent("已登录");
+  expect(row()).not.toHaveTextContent("机器离线");
+  rerender(<RuntimesPage source={source} machine={{ ...machine, online: false }} onSelectMachine={() => {}} />);
+  expect(row()).toHaveTextContent("机器离线 · 上次已登录");
+  expect(row().querySelector("i[data-tone]")).toHaveAttribute("data-tone", "off");
+});
+
 it("renames a machine that can be reached", async () => {
   const renameMachine = vi.fn(async () => {});
   const source = Object.assign(new DemoDataSource(), { renameMachine });

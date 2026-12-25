@@ -18197,6 +18197,8 @@ done
 
         assert!(final_summary.contains("CODEX_CHILD_REPLY_ALPHA"));
         assert!(final_summary.contains("AGY_CHILD_REPLY_BETA"));
+        let spawned = spawn_res.lock().unwrap().clone().unwrap().to_string();
+        assert!(spawned.contains("The user has approved this"), "{spawned}");
 
         // Inspect committed parent thread eventlog records:
         // - 2 completed `kind: "task"` cards (`.a1` attempts, `state: "done"`, exact `result.summary`)

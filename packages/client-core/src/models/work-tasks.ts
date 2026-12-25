@@ -312,15 +312,15 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
     const settled = failed && parent !== undefined && parent.updatedAt > subtask.updatedAt;
     const said = child?.workStatus;
     const itself = subtaskWorkStatus(subtask.state);
-    const own = failed && said?.value === "done"
+    const over = itself === "done" || itself === "ended";
+    const own: WorkTaskStatus = said?.value === "done" && (failed || itself === "ended")
       ? "done"
-      : settled ? "ended" : itself === "done" && said && said.value !== "done" ? "review" : itself;
+      : settled ? "ended" : over && said && said.value !== "done" ? "review" : itself;
     const inChild = child ? attentionByThread.get(child.id) ?? [] : [];
     const waiting = subtask.state === "waiting_approval" || subtask.state === "waiting_input";
     // An escalated decision repeats what a waiting subtask already asks.
     const requests = waiting || inChild.length > 0 ? inChild : decisionsBySubtask.get(subtask.id) ?? [];
-    const over: WorkTaskStatus = failed || own === "ended" ? "ended" : "done";
-    const status = parent?.archived ? over : requests.length > 0 ? "needs_you" : own;
+    const status: WorkTaskStatus = parent?.archived ? (own === "ended" || (failed && own !== "done") ? "ended" : "done") : requests.length > 0 ? "needs_you" : own;
     if (status === "needs_you" || status === "running") {
       const owner = parent?.id ?? subtask.parentThreadId;
       openSubtasksByParent.set(owner, (openSubtasksByParent.get(owner) ?? 0) + 1);

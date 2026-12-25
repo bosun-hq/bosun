@@ -1,3 +1,4 @@
+import { approvalDetails } from "./models/approval-details.ts";
 import { taskMetaOf } from "./models/task-marks.ts";
 import { readProjectTicket, readThreadBrief, type ProjectTicketEdit, type ThreadBriefEdit } from "./models/thread-brief.ts";
 import { answerChildApproval } from "./child-approval.ts";
@@ -1697,6 +1698,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           state,
           ...(hosts.length > 0 ? { hosts } : {}),
           ...(grants.length > 0 ? { grants } : {}),
+          ...approvalDetails({ type: rawType, action: raw.action }, this.machineNameOf),
           ...(approvalDiffs.length > 0 ? { diffs: approvalDiffs } : {}),
           ...(decisionId
             ? {

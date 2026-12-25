@@ -267,3 +267,29 @@ describe("desktop bridge artifacts", () => {
     bridge.close();
   });
 });
+
+test("answers and approvals keep the agent that made them, and a subtask card shows its work", () => {
+  const approval = (id: string, fields: Record<string, unknown>) => ({
+    kind: "approval_request", id, request_id: id, bind: "b", tool: "tool", title: "t", status: "pending", ts_ms: 1, ...fields,
+  });
+  const initial = snapshot([
+    { kind: "assistant_message", id: "a1", markdown: "old", streaming: false, ts_ms: 1 },
+    { kind: "assistant_message", id: "a2", markdown: "new", streaming: false, ts_ms: 2 },
+    approval("ap1", {
+      approval_type: "tool", once_only: true,
+      action: { server: "bosun", name: "spawn_task", input: { target: "dev_x", runtime: "agy", text: "看一下" } },
+    }),
+    approval("ap2", { approval_type: "command", command: "make", once_only: false }),
+  ]);
+  (initial as unknown as { threadDetails: Record<string, object> }).threadDetails[THREAD] = {
+    ...initial.threadDetails![THREAD], itemRuntimes: { a1: "codex", ap1: "codex" },
+  };
+  const bridge = makeBridge(initial, () => ({})).bridge;
+  const [a1, a2, ap1, ap2] = bridge.thread(THREAD)!.items;
+  expect(a1).toMatchObject({ runtime: "Codex" });
+  expect(a2).toMatchObject({ runtime: "Claude Code" });
+  expect(ap1).toMatchObject({ who: "Codex · Mac Studio", onceOnly: true, tasks: [{ text: "看一下", where: ["未知机器", "Antigravity"] }] });
+  expect(ap2).toMatchObject({ who: "Claude Code · Mac Studio" });
+  expect(ap2).not.toHaveProperty("onceOnly");
+  bridge.close();
+});

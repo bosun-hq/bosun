@@ -12568,6 +12568,9 @@ fn apply_verified_record_body(
                     .or_else(|| data_text("path"))
                     .unwrap_or_else(|| "待审批操作".to_owned()),
                 command_complete: is_command && command.is_some() && !approval_asks_for_more(&data),
+                action: (approval_type.as_deref() == Some("tool"))
+                    .then(|| data.get("action").cloned())
+                    .flatten(),
                 command: command
                     .or_else(|| if is_command { None } else { data_text("path") })
                     .or_else(|| data.pointer("/action/permissions").map(Value::to_string)),

@@ -587,6 +587,9 @@ pub enum TimelineItemView {
         /// `command` is everything being approved: no hidden arguments, environment or extra permissions.
         #[serde(default)]
         command_complete: bool,
+        /// The signed tool call of a `tool` approval, such as the subtasks that Bosun would start.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action: Option<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

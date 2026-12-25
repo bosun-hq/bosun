@@ -2401,6 +2401,7 @@ async fn handle_spawn_batch(
             explicit_ask_policy: e.is_local && checks.local_ask,
         })
         .collect();
+    let mut user_approved = false;
     if let CallerSpawnGateDecision::RequireConsolidatedApproval { reasons } =
         evaluate_caller_spawn_gate(current_mode, batch_profile.as_deref(), false, &gate_targets)
     {
@@ -2419,6 +2420,7 @@ async fn handle_spawn_batch(
         if !approved {
             return mcp_err("declined", Some("Task delegation was declined or cancelled"));
         }
+        user_approved = true;
     }
 
     // ALWAYS re-verify live parent mode, turn liveness, and expiry right before dispatching!
@@ -2517,19 +2519,21 @@ async fn handle_spawn_batch(
 
     shared.task_wait_notify.notify_waiters();
 
+    // `list_targets` says that some spawns wait for the user. Without this the agent tells them to approve again.
+    let approved = if user_approved { "The user has approved this and it needs no other approval. " } else { "" };
     if single_mode {
         let mut single = spawned_results.into_iter().next().unwrap_or_else(|| json!({}));
         if let Some(obj) = single.as_object_mut() {
             obj.insert(
                 "note".into(),
-                json!("Child completion wakes you automatically with a [result of <task>] message. End your turn now and do not poll."),
+                json!(format!("{approved}Child completion wakes you automatically with a [result of <task>] message. End your turn now and do not poll.")),
             );
         }
         mcp_ok(single)
     } else {
         mcp_ok(json!({
             "tasks": spawned_results,
-            "note": "End your turn after spawning; each outcome arrives later as a new [result of <task>] message. Do not poll.",
+            "note": format!("{approved}End your turn after spawning; each outcome arrives later as a new [result of <task>] message. Do not poll."),
         }))
     }
 }

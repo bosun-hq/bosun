@@ -715,6 +715,22 @@ async fn what_an_agent_wrote_keeps_its_name_after_a_switch() {
     assert_eq!(json!(h.detail(&h.open("fresh")))["itemRuntimes"], earlier);
 }
 
+#[tokio::test]
+async fn a_card_for_a_subtask_shows_what_would_run_and_takes_one_approval() {
+    let mut h = Harness::new().await;
+    h.write("itm_thread", "thread", "completed", json!({ "title": "T", "runtime": "claude", "mode": "auto_edit", "project": null }));
+    let action = json!({ "server": "bosun", "name": "spawn_task", "input": { "target": "dev_1", "runtime": "agy", "text": "Look" } });
+    h.write("ap1", "approval_request", "waiting", json!({ "request": "req_1", "bind": "b", "type": "tool", "action": action, "scope": ["once"] }));
+    h.write("ap2", "approval_request", "waiting", json!({
+        "request": "req_2", "bind": "b", "type": "command", "command": "make", "action": { "command": "make" }, "scope": ["once", "session"],
+    }));
+    let engine = h.connect("live").await;
+    h.shown(&engine, "ap2").await;
+    let cards = json!(h.detail(&engine).unwrap().timeline);
+    assert_eq!((&cards[0]["once_only"], &cards[0]["action"]), (&json!(true), &action));
+    assert_eq!((&cards[1]["once_only"], &cards[1]["action"]), (&json!(false), &Value::Null));
+}
+
 async fn remove(engine: &ClientEngine, device: &str) -> Result<(), String> {
     match engine.dispatch(ClientAction::RemoveDevice { device_id: device.into() }).await {
         Ok(_) => Ok(()),

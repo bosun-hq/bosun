@@ -147,7 +147,7 @@ async fn split_work_runs_on_three_runtimes_and_every_outcome_reaches_the_main_ag
     let cards = || -> Vec<Value> {
         daemon.events.read_records(&parent, 0, 0, 1024).unwrap().iter()
             .map(|r| serde_json::from_str::<RecordBody>(&r.payload_json).unwrap())
-            .filter(|r| r.kind == "approval_request").map(|r| json!(r.data)).collect()
+            .filter(|r| r.kind == "approval_request" && r.status == "waiting").map(|r| json!(r.data)).collect()
     };
     assert_eq!(cards().len(), 0);
 

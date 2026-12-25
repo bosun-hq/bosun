@@ -301,6 +301,8 @@ function BosunShell({
   const [tab, setTab] = useState<MainTab>(initialDeepLink.tab);
   const [activeThreadId, setActiveThreadId] = useState<ThreadId | null>(initialDeepLink.threadId);
   const [focusItemId, setFocusItemId] = useState<string | null>(initialDeepLink.itemId);
+  const lastWaitingRef = useRef<string | null>(null);
+  const openNextWaitingRef = useRef<() => void>(() => {});
   const [threadListView, setThreadListView] = useState<ThreadListView>(DEFAULT_THREAD_LIST_VIEW);
   const [creatingThread, setCreatingThread] = useState(false);
   const [newThreadProjectKey, setNewThreadProjectKey] = useState<string>();
@@ -991,17 +993,9 @@ function BosunShell({
       } else if (pressed("scratch") && creatingThread && !desktopSettings) {
         open("new-thread-workspace:scratch");
       } else if (pressed("next-waiting") && !desktopSettings) {
-        const next = activeSource.attentionItems()[0];
-        const incoming = next && incomingTaskAt(activeSource, next.threadId, next.itemId);
-        if (incoming) {
+        if (activeSource.attentionItems().length > 0) {
           e.preventDefault();
-          setIncomingTaskId(incoming);
-        } else if (next) {
-          e.preventDefault();
-          setTab("threads");
-          setCreatingThread(false);
-          setActiveThreadId(next.threadId);
-          setFocusItemId(next.itemId);
+          openNextWaitingRef.current();
         }
       }
     };
@@ -1386,6 +1380,17 @@ function BosunShell({
     }
     void source.markThreadRead?.(threadId);
   };
+
+  /** Goes on from the item it opened last, so that every item gets its turn. */
+  const openNextWaiting = () => {
+    const items = source.attentionItems();
+    const last = items.findIndex(item => item.id === lastWaitingRef.current);
+    const next = items[(last + 1) % items.length];
+    if (!next) return;
+    lastWaitingRef.current = next.id;
+    openThread(next.threadId, next.itemId);
+  };
+  openNextWaitingRef.current = openNextWaiting;
 
   const openThreadAt = (threadId: ThreadId, itemId?: string) => openThread(threadId, itemId);
 
@@ -2374,10 +2379,7 @@ function BosunShell({
           onSelectThread={(id, itemId) => openThread(id, itemId)}
           onSelectArtifact={openArtifactPreview}
           onNewThread={openNewThread}
-          onNextAttention={() => {
-            const next = source.attentionItems()[0];
-            if (next) openThread(next.threadId, next.itemId);
-          }}
+          onNextAttention={openNextWaiting}
           onOpenMachines={() => {
             setPaletteOpen(false);
             setDesktopSettings({ section: "machines" });
@@ -2691,10 +2693,7 @@ function BosunShell({
         onSelectThread={(id, itemId) => openThread(id, itemId)}
         onSelectArtifact={openArtifactPreview}
         onNewThread={openNewThread}
-        onNextAttention={() => {
-          const next = source.attentionItems()[0];
-          if (next) openThread(next.threadId, next.itemId);
-        }}
+        onNextAttention={openNextWaiting}
         onOpenMachines={() => {
           setPaletteOpen(false);
           openMachineSettings();
