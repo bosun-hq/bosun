@@ -3678,6 +3678,11 @@ export class WebLiveSession implements BosunDataSource {
     await this.applyAndPublishMeta(threadId, { ...body, hlc: this.hlcClock.tick() } as MetaUpdate);
   }
 
+  async setThreadTitle(threadId: ThreadId, title: string): Promise<void> {
+    if (!this.device || !this.hlcClock) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
+    await this.applyAndPublishMeta(threadId, { field: "title", value: title, hlc: this.hlcClock.tick() });
+  }
+
   async setThreadWorkStatus(threadId: ThreadId, value: WorkStatus | null): Promise<void> {
     await this.publishTaskMeta(threadId, { field: "workStatus", value });
   }
@@ -4937,7 +4942,10 @@ export class WebLiveSession implements BosunDataSource {
       project: isScratch ? null : input.projectId!,
       runtime: input.runtimeId,
       mode,
-      ...(!isScratch ? { workspace: input.workspaceMode === "main" ? "shared" : "worktree" } : {}),
+      ...(isScratch ? {}
+        : input.worktree ? { workspace: "attach", worktree: input.worktree }
+        : input.workspaceMode === "main" ? { workspace: "shared" }
+        : { workspace: "worktree", ...(input.base ? { base: input.base } : {}) }),
       ...(input.runtimeId === "agy" ? { profile: "agy_native_default" } : {}),
       ...(input.model ? { model: input.model } : {}),
       ...(input.effort ? { effort: input.effort } : {}),

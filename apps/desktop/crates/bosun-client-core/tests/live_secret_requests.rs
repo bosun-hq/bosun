@@ -681,6 +681,8 @@ async fn live_secret_requests_are_projected_sealed_to_the_machine_and_never_fake
             machine_id: machine_id.device.clone(),
             project_id: None,
             workspace_mode: WorkspaceMode::Scratch,
+            base: None,
+            worktree: None,
             runtime: RuntimeId::Claude,
             model: None,
             permission_mode: PermissionMode::AutoEdit,

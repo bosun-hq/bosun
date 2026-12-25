@@ -929,7 +929,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       createSuccessor: async input => void (await this.createThread(input)),
       setMeta: async (threadId, { field, value }) => {
         switch (field) {
-          case "title": return void (await this.dispatchAction({ kind: "setThreadTitle", threadId, title: value }));
+          case "title": return void (await this.setThreadTitle(threadId, value));
           case "movedTo": return void (await this.dispatchAction({ kind: "setThreadMovedTo", threadId, to: value }));
           case "pinned": return this.setThreadPinned(threadId, value);
           case "archived": return this.setThreadArchived(threadId, value);
@@ -1701,7 +1701,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         }
         const rawType = String(raw.approval_type ?? raw.type ?? raw.tool ?? "").toLowerCase();
         const approvalType: ApprovalItem["type"] =
-          rawType === "file_change" || rawType.includes("file") || approvalDiffs.length > 0
+          rawType === "file_change" || (raw.approval_type == null && (rawType.includes("file") || approvalDiffs.length > 0))
             ? "file_change"
             : rawType === "network"
               ? "network"
@@ -1710,6 +1710,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
               : rawType === "tool"
                 ? "tool"
                 : "command";
+        // Reading a file names a path as well, and changes nothing.
+        if (approvalType === "tool") approvalDiffs = [];
         const command = approvalType === "permissions" ? formatApprovalCommand({ type: rawType }, []) : formatApprovalCommand(raw, approvalDiffs);
         const grants = approvalGrants(raw.grants);
         const hosts = Array.isArray(raw.hosts) ? raw.hosts.filter((h): h is string => typeof h === "string" && h.length > 0) : [];
@@ -2756,6 +2758,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       machineId: input.machineId,
       ...(input.projectId ? { projectId: input.projectId } : {}),
       workspaceMode: input.workspaceMode,
+      ...(input.base ? { base: input.base } : {}),
+      ...(input.worktree ? { worktree: input.worktree } : {}),
       runtimeId: input.runtimeId,
       ...(input.model ? { model: input.model } : {}),
       permissionMode: input.permissionMode,
@@ -2801,6 +2805,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
 
   async deleteTicket(chatId: ThreadId, ticketId: string): Promise<void> {
     await this.changeTask(chatId, { type: "closeTicket", ticket: ticketId });
+  }
+
+  async setThreadTitle(threadId: ThreadId, title: string): Promise<void> {
+    await this.dispatchAction({ kind: "setThreadTitle", threadId, title });
   }
 
   async setThreadWorkStatus(threadId: ThreadId, value: WorkStatus | null): Promise<void> {

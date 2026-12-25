@@ -52,6 +52,7 @@ function parse(chord: string): { mods: Set<string>; key: string } {
 export const isApple = (): boolean =>
   typeof navigator !== "undefined" && /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent);
 
+const PUNCTUATION_CODE: Record<string, string> = { ".": "Period", ",": "Comma", "\\": "Backslash" };
 const EVENT_KEY: Record<string, string> = { up: "arrowup", down: "arrowdown" };
 
 /** Whether this key press is the shortcut, with exactly its modifiers. */
@@ -62,7 +63,10 @@ export function isShortcut(event: KeyboardEvent, id: ShortcutId, prefs?: Shortcu
   if (mods.has("mod") ? !mod : event.metaKey || event.ctrlKey) return false;
   if (event.shiftKey !== mods.has("shift") || event.altKey !== mods.has("alt")) return false;
   // Option changes the letter that an Apple keyboard types.
-  return event.key.toLowerCase() === (EVENT_KEY[key] ?? key) || (event.altKey && event.code === `Key${key.toUpperCase()}`);
+  return event.key.toLowerCase() === (EVENT_KEY[key] ?? key)
+    || (event.altKey && event.code === `Key${key.toUpperCase()}`)
+    // A Chinese input method types 。， and 、 with these keys.
+    || (/[^\x00-\x7f]/.test(event.key) && event.code === PUNCTUATION_CODE[key]);
 }
 
 const APPLE: Record<string, string> = { mod: "⌘", alt: "⌥", shift: "⇧" };

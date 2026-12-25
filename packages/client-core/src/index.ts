@@ -66,6 +66,8 @@ export * from "./models/mcp-inventory.ts";
 export * as mcp from "./models/mcp.ts";
 export * from "./models/workspace-sharing.ts";
 export * from "./models/attach-workspace.ts";
+export * from "./models/new-thread-workspace.ts";
+export * from "./models/project-picker.ts";
 export * from "./models/workspace-chip.ts";
 export * from "./desktop-bridge.ts";
 export * from "./s3-storage.ts";

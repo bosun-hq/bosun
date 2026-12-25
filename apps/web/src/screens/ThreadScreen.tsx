@@ -827,6 +827,7 @@ export function ThreadScreen({
         notice={modeRequest.failed ? "无法切换模式，当前模式未改变" : undefined}
         permissionCeiling={machineCap}
         inThread
+        started={summary.messageCount > 0 || items.some(item => item.kind === "user")}
         desktop={desktop}
         files={projectFiles}
         subtask={Boolean(summary.parentThreadId)}

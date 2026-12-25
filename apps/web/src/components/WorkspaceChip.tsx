@@ -5,6 +5,7 @@ import {
 } from "@bosun/client-core";
 import { Icon } from "./Icon.tsx";
 import { Button } from "./kit.tsx";
+import { useDismiss } from "./useDismiss.ts";
 import { usePopoverPlacement } from "./usePopoverPlacement.ts";
 import { useWorkspaceActions, WorkspaceConfirm, WorkspaceMessage } from "./WorkspaceActions.tsx";
 import "../styles/composer.css";
@@ -104,22 +105,7 @@ export function WorkspaceChip({ source, thread, unreachable, onRetry, onOpenThre
   const popover = useId();
   const { below, maxHeight } = usePopoverPlacement(root, open, 240);
   const asking = actions.confirming !== undefined;
-  useEffect(() => {
-    if (!open || asking) return;
-    const outside = (event: PointerEvent) => { if (!root.current?.contains(event.target as Node)) setOpen(false); };
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.stopPropagation();
-      setOpen(false);
-      root.current?.querySelector("button")?.focus();
-    };
-    window.addEventListener("pointerdown", outside);
-    window.addEventListener("keydown", onKey, true);
-    return () => {
-      window.removeEventListener("pointerdown", outside);
-      window.removeEventListener("keydown", onKey, true);
-    };
-  }, [open, asking]);
+  useDismiss(root, open && !asking, () => setOpen(false));
   if (!chip) return null;
   const badges = chipBadges(chip);
   return (

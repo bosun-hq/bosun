@@ -679,6 +679,8 @@ async fn local_direct_mode_wake_crud_restart_readback_and_structured_quota_windo
             machine_id: daemon_device_id.clone(),
             project_id: Some("prj_local".into()),
             workspace_mode: WorkspaceMode::MainDir,
+            base: None,
+            worktree: None,
             runtime: RuntimeId::Claude,
             model: None,
             permission_mode: PermissionMode::AutoEdit,

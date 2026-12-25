@@ -322,6 +322,7 @@ function BosunShell({
   const [newThreadDraft, setNewThreadDraft] = useState("");
   const [newThreadAttachments, setNewThreadAttachments] = useState<PendingAttachment[]>([]);
   /** What was typed on a project's own pages: `start:` its first message, `thread:` a new Thread in it. */
+  const [newThreadPlace, setNewThreadPlace] = useState<string | null>(null);
   const [projectDrafts, setProjectDrafts] = useState<Readonly<Record<string, ProjectDraft>>>({});
   /** The project whose main chat is being created, or could not be created completely. */
   const [projectStart, setProjectStart] = useState<{ key: string; failed: boolean } | null>(null);
@@ -990,6 +991,7 @@ function BosunShell({
         open("model-trigger");
       } else if (pressed("project-picker") && creatingThread && !desktopSettings) {
         open("new-thread-project-btn");
+        open("new-thread-scratch-only");
       } else if (pressed("scratch") && creatingThread && !desktopSettings) {
         open("new-thread-workspace:scratch");
       } else if (pressed("next-waiting") && !desktopSettings) {
@@ -1175,7 +1177,7 @@ function BosunShell({
     else workspace.assignThreadToPane(paneId, threadId);
     workspace.setPaneDraftText(paneId, threadId, text);
     workspace.setPaneDraftAttachments(paneId, threadId, attachments);
-    setSubtaskNotice({ parentThreadId: threadId, message });
+    if (message) setSubtaskNotice({ parentThreadId: threadId, message });
   };
 
   const openProject = (key: string, view: ProjectView = "chat") => {
@@ -1853,6 +1855,7 @@ function BosunShell({
     // Details of the chat take the place of the list.
     const fitsBeside = Boolean(openHome?.chat) && !isMultiPane && !splitOpen && mainW >= PROJECT_BESIDE_MIN_WIDTH;
     const beside = fitsBeside && !besideHidden;
+    const showsNewThread = desktopRoute === "new" || (desktopRoute === "threads" && !effectiveThreadId && !emptyProject);
     const detailsBeside = !beside && !isMultiPane && !splitOpen && detailsFitBeside(mainW);
     const showsDetails = desktopRoute === "threads" && detailsOpen && Boolean(activeSnapshot);
     const usageStacked = usageToolbarLayout(mainW, sidebarOpen) === "stacked";
@@ -1923,6 +1926,7 @@ function BosunShell({
             activeRoute={desktopRoute}
             thread={activeThreadSummary}
             {...(openHome ? { projectName: openHome.name } : {})}
+            {...(showsNewThread ? { newThreadPlace } : {})}
             {...(openHome && !isMultiPane && !beside
               ? {
                   projectTabs: (
@@ -2101,10 +2105,11 @@ function BosunShell({
 
               {desktopRoute === "threads" && emptyProject && renderProjectStart(emptyProject)}
 
-              {(desktopRoute === "new" || (desktopRoute === "threads" && !effectiveThreadId && !emptyProject)) && (
+              {showsNewThread && (
                 <NewThreadScreen
                   key={newThreadProjectKey}
                   source={source}
+                  onPlace={setNewThreadPlace}
                   {...(newThreadProject ? { startIn: newThreadProject } : {})}
                   {...(startOnMachineId ? { startOn: startOnMachineId } : {})}
                   desktop

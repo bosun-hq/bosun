@@ -43,6 +43,8 @@ export interface ModePickerProps {
   /** Incrementing signal to open the menu programmatically (e.g. `/mode` local command). */
   openRequest?: number;
   compact?: boolean;
+  /** Opens the menu under the pill, where the page has room for it. */
+  below?: boolean;
   /** A mode that was asked for and is not in force yet. */
   pending?: PermissionMode;
   onSelect: (mode: PermissionMode) => void | Promise<void>;
@@ -59,6 +61,7 @@ export function ModePicker({
   pendingApprovalCount = 0,
   openRequest = 0,
   compact = false,
+  below = false,
   pending,
   onSelect,
 }: ModePickerProps) {
@@ -269,8 +272,8 @@ export function ModePicker({
           role="menu"
           aria-label="权限模式"
           data-testid="mode-menu"
-          className={`bosun-mode-popover${placement.below ? " bosun-mode-popover--below" : ""}`}
-          style={{ maxHeight: placement.maxHeight }}
+          className={`bosun-mode-popover${below || placement.below ? " bosun-mode-popover--below" : ""}`}
+          {...(below ? {} : { style: { maxHeight: placement.maxHeight } })}
         >
           {options.map(renderDesktopMenuRow)}
           {MODE_RANK[ceiling] < MODE_RANK.full_access && (

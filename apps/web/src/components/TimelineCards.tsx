@@ -132,6 +132,8 @@ function SubmitError({ testId, message }: { testId: string; message: string }) {
   );
 }
 
+const READING_TOOLS = new Set(["Read", "Grep", "Glob", "LS", "NotebookRead"]);
+
 export function ApprovalCard({
   item,
   highlighted,
@@ -158,7 +160,7 @@ export function ApprovalCard({
   const typeLabel =
     item.type === "file_change" ? "文件编辑审批" :
     item.type === "network" ? "网络访问审批" :
-    item.type === "tool" ? "MCP 工具审批" :
+    item.type === "tool" ? (item.tool?.server === "claude" && READING_TOOLS.has(item.tool.name) ? "读取审批" : "MCP 工具审批") :
     item.type === "permissions" ? "权限审批" :
     "命令执行审批";
 

@@ -945,6 +945,8 @@ enum DesktopBridgeAction {
         project_id: Option<String>,
         #[serde(rename = "workspaceMode")]
         workspace_mode: String,
+        base: Option<String>,
+        worktree: Option<String>,
         #[serde(rename = "runtimeId")]
         runtime_id: String,
         model: Option<String>,
@@ -1598,6 +1600,8 @@ async fn handle_bridge_action(
             machine_id,
             project_id,
             workspace_mode,
+            base,
+            worktree,
             runtime_id,
             model,
             permission_mode,
@@ -1619,6 +1623,8 @@ async fn handle_bridge_action(
                 machine_id,
                 project_id,
                 workspace_mode: parse_workspace_mode(&workspace_mode),
+                base,
+                worktree,
                 runtime: rt,
                 model,
                 permission_mode: permission_mode.unwrap_or(PermissionMode::AutoEdit),
