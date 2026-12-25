@@ -184,7 +184,7 @@ function DevelopmentServersSetting({ source, machine, phone }: { source: BosunDa
         key: "ports",
         label: "在线程里列出开发服务",
         detail: unreachable
-          ? "你用的 Bosun 服务器把实时连接分开了，网页版还读不到开发服务。"
+          ? "你用的 Bosun 服务器没有给出能用的实时连接，这里读不到开发服务。"
           : locked
             ? "由这台机器的环境变量 BOSUN_DEV_PORTS 打开，要在那里关闭。"
             : "你的其他设备能看到智能体启动的服务，读取它的首页，也能停止它。只包括监听 127.0.0.1 或 ::1 的服务。",
@@ -197,12 +197,39 @@ function DevelopmentServersSetting({ source, machine, phone }: { source: BosunDa
   );
 }
 
-/** What a machine allows other devices: tasks from other machines, and the servers of its threads. */
+function TerminalsSetting({ source, machine, phone }: { source: BosunDataSource; machine: Machine; phone: boolean }) {
+  const { disabled, change, note } = useChange(machine);
+  const { mode, localOverride } = machine.terminalPolicy!;
+  const allowed = mode === "account";
+  return (
+    <Section
+      title="终端"
+      phone={phone}
+      note={note}
+      testId="machine-terminals"
+      rows={[{
+        key: "terminals",
+        label: "允许从客户端打开终端",
+        detail: <>
+          开启后，同一账号的客户端可以自动在这台机器所有已登记的项目里打开终端。
+          {localOverride && <> 这台机器本机已设为{localOverride === "account" ? "允许" : "禁用"}，优先于这里的设置。</>}
+        </>,
+        control: (
+          <Toggle label="允许从客户端打开终端" checked={allowed} disabled={disabled}
+            onChange={() => change(() => source.setTerminalsAllowed!(machine.id, !allowed))} />
+        ),
+      }]}
+    />
+  );
+}
+
+/** What a machine allows other devices: tasks from other machines, the servers of its threads, and terminals. */
 export function MachinePermissions({ source, machine, phone = false }: { source: BosunDataSource; machine: Machine; phone?: boolean }) {
   return (
     <>
       {machine.taskPolicy && source.setTaskPolicy && <TaskPermissions source={source} machine={machine} phone={phone} />}
       {machine.developmentPorts && source.setDevelopmentPorts && <DevelopmentServersSetting source={source} machine={machine} phone={phone} />}
+      {machine.terminalPolicy && source.setTerminalsAllowed && <TerminalsSetting source={source} machine={machine} phone={phone} />}
     </>
   );
 }

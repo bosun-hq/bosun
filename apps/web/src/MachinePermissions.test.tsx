@@ -61,7 +61,7 @@ describe("what a machine allows other machines", () => {
   it("says that an offline machine can't be changed", () => {
     const { source, machine } = setup({ online: false });
     render(<MachinePermissions source={source} machine={machine} phone />);
-    expect(screen.getAllByText("“gpu-box-01”不在线，等它上线后才能修改。")).toHaveLength(2);
+    expect(screen.getAllByText("“gpu-box-01”不在线，等它上线后才能修改。")).toHaveLength(3);
     for (const control of screen.getAllByRole("switch")) expect(control).toBeDisabled();
     expect(screen.getByTestId("task-policy-default")).toBeDisabled();
   });

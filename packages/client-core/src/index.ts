@@ -64,6 +64,7 @@ export * from "./live-session.ts";
 export * from "./demo.ts";
 export * from "./machine-settings.ts";
 export * from "./machine-tools.ts";
+export * from "./terminal.ts";
 export * from "./models/command-failure.ts";
 export * from "./models/project-removal.ts";
 export * from "./models/thread-actions.ts";

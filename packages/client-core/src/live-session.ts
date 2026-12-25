@@ -22,6 +22,7 @@ import {
   authenticateThreadMeta,
   buildCommand,
   buildPortMessage,
+  buildTerminalMessage,
   cutoffFor,
   DeviceList,
   isDeviceId,
@@ -31,12 +32,14 @@ import {
   openDiscovery,
   openGrant,
   openPortMessage,
+  openTerminalMessage,
   openThreadFrame,
   openThreadHistory,
   openThreadRecord,
   parseThreadDeletionsPage,
   verifyThreadDeleted,
   PAIR_TTL_MS,
+  RELAY_TRANSPORT_VERSION,
   readProjectSummaries,
   readRuntimeSummaries,
   readUsageSummary,
@@ -60,6 +63,7 @@ import {
   EMPTY_META_CURSOR,
   equalMetaCursor,
   extendMetaCursor,
+  isTerminalEnvelopeId,
   fromB64u,
   genesisHash,
   HlcClock,
@@ -105,6 +109,8 @@ import {
   MAX_WEB_SITE_ARCHIVE_BYTES,
 } from "./artifact-bundle.ts";
 import { DevelopmentPorts } from "./development-ports.ts";
+import { DirectLink } from "./direct-link.ts";
+import { LiveTerminalTransport, type TerminalRouteState, type TerminalTarget } from "./live-terminal.ts";
 import { machineInviteCommand } from "./machine-onboarding.ts";
 import { parseQuestionPrompts } from "./models/question-prompts.ts";
 import {
@@ -1065,13 +1071,30 @@ export class WebLiveSession implements BosunDataSource {
   private readonly keyrings = new Map<string, Keyring>();
   private readonly openedKeyMaterials = new Map<string, CommittedKey>();
   private readonly onlineDevices = new Set<string>();
-  private separateLiveRelay = false;
+  private readonly link: DirectLink;
   private readonly ports = new DevelopmentPorts((machineId, id, body) => {
     try {
-      return Boolean(this.device) && this.sendRawWire(buildPortMessage(this.list, this.device!, machineId, body, id));
+      return Boolean(this.device) && this.link.send(buildPortMessage(this.list, this.device!, machineId, body, id));
     } catch {
       return false;
     }
+  });
+  readonly terminals = new LiveTerminalTransport({
+    resolve: ({ threadId, machineId, instance }) => {
+      if (this.link.issue) throw new ProtocolError(this.link.issue, "这台服务器没有可用的实时连接");
+      const target = this.terminalTarget(threadId, instance);
+      return target?.machine === machineId && this.terminalRoute(target) !== "stale" ? target : undefined;
+    },
+    current: target => this.terminalRoute(target),
+    send: (to, id, body, admitted) => {
+      try {
+        return Boolean(this.device) && this.link.send(buildTerminalMessage(this.list, this.device!, to, body, id), body.expiresAt, admitted);
+      } catch {
+        return false;
+      }
+    },
+    cancel: (_, ids) => this.link.cancel(ids),
+    open: async message => openTerminalMessage(message, this.list, this.device!),
   });
   private hasPresenceRoster = false;
   /** When this session answered sign-ins. */
@@ -1244,6 +1267,17 @@ export class WebLiveSession implements BosunDataSource {
     this.fetchImpl = options.fetchImpl;
     this.s3ClientFactory = options.s3ClientFactory;
     this.allowInsecureLoopback = options.allowInsecureLoopback ?? true;
+    this.link = new DirectLink({
+      account: this.accountId,
+      accountUrl: this.socketUrl,
+      allowInsecureLoopback: this.allowInsecureLoopback,
+      openSocket: this.openSocket,
+      device: () => this.device,
+      ready: () => this.online,
+      write: text => this.sendRawWire(text),
+      onMessage: message => this.receiveDirect(message),
+      onChange: () => this.terminals.recheck(true),
+    });
     this.commandAckTimeoutMs = options.commandAckTimeoutMs ?? 15_000;
     this.pushAckTimeoutMs = options.pushAckTimeoutMs ?? 5_000;
     this.requireExistingKeys = options.requireExistingKeys ?? false;
@@ -1362,6 +1396,8 @@ export class WebLiveSession implements BosunDataSource {
       this.reconnectTimer = null;
     }
     this.blobs.disconnect();
+    this.link.disconnected();
+    this.terminals.stop();
     if (this.socket) {
       try {
         this.socket.close(1000, "auth_rejected");
@@ -1404,6 +1440,8 @@ export class WebLiveSession implements BosunDataSource {
       this.reconnectTimer = null;
     }
     this.blobs.disconnect();
+    this.link.disconnected();
+    this.terminals.stop();
     if (this.socket) {
       try {
         this.socket.close(1000, "client_closed");
@@ -1687,6 +1725,7 @@ export class WebLiveSession implements BosunDataSource {
       this.mover.scheduleRecovery();
       this.projectContexts.schedule();
     }
+    if (event.type === "threads" || event.type === "machines") this.terminals.recheck(event.type === "machines");
     for (const listener of this.listeners) {
       try {
         listener(event);
@@ -1871,7 +1910,9 @@ export class WebLiveSession implements BosunDataSource {
 
     ws.onopen = () => {
       if (this.socket !== ws || !this.device) return;
-      this.sendWire({ v: 0, t: "hello", mode: "device", account: this.accountId, device: this.device.device });
+      this.sendWire({
+        v: 0, t: "hello", mode: "device", account: this.accountId, device: this.device.device, relayTransportVersion: RELAY_TRANSPORT_VERSION,
+      });
     };
     ws.onmessage = event => {
       if (this.socket !== ws) return;
@@ -1899,7 +1940,9 @@ export class WebLiveSession implements BosunDataSource {
       this.hasPresenceRoster = false;
       this.pendingSetting?.settle(new ProtocolError("offline", "连接中断"));
       this.blobs.disconnect();
+      this.link.disconnected();
       this.ports.disconnected();
+      this.terminals.disconnect();
       this.followedThreads.clear();
       this.activeMetaSubs.clear();
       this.lastDevsAfter = null;
@@ -1991,19 +2034,25 @@ export class WebLiveSession implements BosunDataSource {
       return;
     }
 
-    if (type === "device_direct" && this.device) {
-      try {
-        this.ports.receive(openPortMessage(msg, this.list, this.device));
-      } catch {
-        // Not a message for the ports, or one that doesn't verify.
-      }
+    if (type === "device_direct") {
+      this.receiveDirect(msg);
+      return;
+    }
+
+    if (type === "mailbox_end") {
+      this.link.drained();
+      return;
+    }
+
+    if (type === "relay_token") {
+      this.link.receiveToken(msg);
       return;
     }
 
     if (type === "error") {
       const code = typeof msg.code === "string" ? msg.code : "error";
       if (code === "direct_unavailable" && typeof msg.id === "string") {
-        this.ports.undelivered(msg.id);
+        this.receiveDirect(msg);
         return;
       }
       if (typeof msg.id === "string") {
@@ -2045,7 +2094,6 @@ export class WebLiveSession implements BosunDataSource {
     }
 
     if (type === "welcome") {
-      this.separateLiveRelay = msg.relayTransport === true;
       this.reconnectAttempt = 0;
       this.pushWireTainted = false;
       this.devsSynced = false;
@@ -2090,6 +2138,7 @@ export class WebLiveSession implements BosunDataSource {
       if (this.deviceId) {
         this.onlineDevices.add(this.deviceId);
       }
+      this.link.welcomed(msg);
       this.setState("connected");
       this.emit({ type: "devices" });
       this.settleAuthOk();
@@ -5388,6 +5437,10 @@ export class WebLiveSession implements BosunDataSource {
     return this.machineChanges.setDevelopmentPorts(machineId, enabled);
   }
 
+  setTerminalsAllowed(machineId: MachineId, allowed: boolean): Promise<void> {
+    return this.machineChanges.setTerminalsAllowed(machineId, allowed);
+  }
+
   setRuntimeEnabled(machineId: MachineId, runtime: RuntimeId, enabled: boolean): Promise<void> {
     return this.machineChanges.setRuntimeEnabled(machineId, runtime, enabled);
   }
@@ -5407,9 +5460,56 @@ export class WebLiveSession implements BosunDataSource {
     return machine;
   }
 
-  /** A service with a separate live relay (§11.12) forwards nothing here, and this client doesn't know that relay. */
   get reachesDevelopmentServers(): boolean {
-    return !this.separateLiveRelay;
+    return this.link.issue === undefined;
+  }
+
+  /** A message that came straight from a machine, or the notice that one could not be handed over. */
+  private receiveDirect(message: Record<string, unknown>): void {
+    if (message.t === "error") {
+      if (message.code !== "direct_unavailable" || typeof message.id !== "string") return;
+      this.ports.undelivered(message.id);
+      this.terminals.unavailable(message.id);
+      return;
+    }
+    if (message.t !== "device_direct" || !this.device) return;
+    if (isTerminalEnvelopeId((message.cmd as { id?: unknown } | undefined)?.id)) {
+      // A message that doesn't verify is dropped.
+      void this.terminals.receive(message).catch(() => {});
+      return;
+    }
+    try {
+      this.ports.receive(openPortMessage(message, this.list, this.device));
+    } catch {
+      // Not a message for the ports, or one that doesn't verify.
+    }
+  }
+
+  private terminalTarget(threadId: ThreadId, instance: string): TerminalTarget | undefined {
+    const thread = this.threadsMap.get(threadId)?.summary;
+    const project = thread?.location.projectId;
+    if (!thread || !project || thread.location.machineRemoved || isThreadHandedOver(thread)) return undefined;
+    const epoch = Math.max(this.headOf(threadId).cursor.epoch, this.threadLatestPos.get(threadId)?.epoch ?? 0);
+    return { thread: threadId, machine: thread.location.machineId, project, epoch, instance };
+  }
+
+  /** Whether a terminal still belongs to its thread and to the service that runs on its machine, and has a way there. */
+  private terminalRoute(terminal: TerminalTarget): TerminalRouteState {
+    const target = this.terminalTarget(terminal.thread, terminal.instance);
+    const machine = this.machinesMap.get(terminal.machine);
+    if (!target || target.machine !== terminal.machine || target.project !== terminal.project || target.epoch !== terminal.epoch ||
+        !machine || machine.terminalInstance !== terminal.instance || !machine.projects.some(({ id }) => id === terminal.project)) return "stale";
+    try {
+      this.list.requireOpen();
+      this.list.requireActive(this.device!.device, "client");
+      this.list.requireActive(terminal.machine, "machine");
+    } catch {
+      return "stale";
+    }
+    if (!this.online) return { offline: "relay" };
+    if (!machine.online) return { offline: "presence" };
+    if (!this.link.reaches(terminal.machine)) return { offline: "direct_route" };
+    return this.devsSynced ? "current" : "syncing";
   }
 
   private serversOf(threadId: ThreadId): { machineId: MachineId; threadId: ThreadId } {

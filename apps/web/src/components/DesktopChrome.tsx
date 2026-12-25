@@ -26,7 +26,6 @@ import {
   Settings,
   SlidersHorizontal,
   SquarePen,
-  Terminal,
   Users,
   X,
 } from "lucide-react";
@@ -52,7 +51,6 @@ import {
   type ThreadId,
   type ThreadSnapshot,
   type ThreadSummary,
-  type ToolRunItem,
 } from "@bosun/client-core";
 import { ThreadMenuButton } from "./ThreadMenu.tsx";
 import { ThreadListState, useLoadPhase } from "./Loading.tsx";
@@ -1465,75 +1463,6 @@ export function DesktopTopBar({
         </div>
       ) : null}
     </header>
-  );
-}
-
-// ---- Bottom TerminalDock (`#282c34` surface, `apps/client/src/ui/TerminalPanel.tsx`) ----
-
-export function TerminalDock({
-  snapshot,
-  onClose,
-}: {
-  snapshot: ThreadSnapshot;
-  onClose: () => void;
-}) {
-  const shellEntries = useMemo(() => {
-    const out: { id: string; title: string; cmd: string; output?: string; exitCode?: number }[] = [];
-    for (const item of snapshot.items) {
-      if (item.kind === "tool_run") {
-        for (const step of (item as ToolRunItem).steps) {
-          if (step.kind === "shell" || step.code) {
-            out.push({
-              id: step.id,
-              title: step.title,
-              cmd: step.code ?? step.title,
-              ...(step.output ? { output: step.output } : {}),
-              ...(step.exitCode !== undefined ? { exitCode: step.exitCode } : {}),
-            });
-          }
-        }
-      }
-    }
-    return out;
-  }, [snapshot.items]);
-
-  return (
-    <div className="bosun-terminal-dock" data-testid="terminal-dock">
-      <div className="bosun-terminal-dock__head">
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 500 }}>
-          <Terminal size={13} strokeWidth={1.8} />
-          <span>终端 · {snapshot.summary.location.machineName}</span>
-          <span className="mono" style={{ opacity: 0.6 }}>{snapshot.summary.location.project}</span>
-        </span>
-        <button
-          type="button"
-          aria-label="关闭终端"
-          onClick={onClose}
-          style={{ color: "#9da5b4", padding: 4, display: "inline-flex" }}
-        >
-          <X size={14} strokeWidth={1.8} />
-        </button>
-      </div>
-      <div className="bosun-terminal-dock__body mono">
-        {shellEntries.length === 0 ? (
-          <div style={{ opacity: 0.6 }}>尚无命令执行输出。</div>
-        ) : (
-          shellEntries.map(entry => (
-            <div key={entry.id} style={{ marginBottom: 10 }}>
-              <div style={{ color: "#98c379" }}>$ {entry.cmd}</div>
-              {entry.output && (
-                <pre style={{ margin: "3px 0 0", whiteSpace: "pre-wrap", color: "#dcdfe4", fontFamily: "inherit" }}>
-                  {entry.output}
-                </pre>
-              )}
-              {entry.exitCode !== undefined && entry.exitCode !== 0 && (
-                <div style={{ color: "#e06c75", marginTop: 2 }}>exit code {entry.exitCode}</div>
-              )}
-            </div>
-          ))
-        )}
-      </div>
-    </div>
   );
 }
 

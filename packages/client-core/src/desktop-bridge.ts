@@ -3007,6 +3007,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     return this.machineChanges.setDevelopmentPorts(machineId, enabled);
   }
 
+  setTerminalsAllowed(machineId: MachineId, allowed: boolean): Promise<void> {
+    return this.machineChanges.setTerminalsAllowed(machineId, allowed);
+  }
+
   setRuntimeEnabled(machineId: MachineId, runtime: RuntimeId, enabled: boolean): Promise<void> {
     return this.machineChanges.setRuntimeEnabled(machineId, runtime, enabled);
   }
