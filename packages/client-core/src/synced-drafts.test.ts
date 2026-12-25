@@ -38,7 +38,7 @@ test("does not publish a text that is too long to be synced", async () => {
 test("the desktop app publishes a draft once, under its own device", async () => {
   const sent: unknown[] = [];
   const thread = { id: "thr_1", title: "t", machineId: "m", project: "p", taskFields: { "draft:dev_mac": { value: { text: "a", refs: [], attachments: [] }, at: 1 } } };
-  const source = new DesktopBridgeDataSource("http://127.0.0.1:1", { state: { threads: [thread], machines: [] }, details: {}, devices: [{ device: "dev_mac", name: "Mac", role: "client", platform: "macos", addedAt: 1, current: true, securityCode: [] }] } as never);
+  const source = new DesktopBridgeDataSource({ baseUrl: "http://127.0.0.1:1", token: "t", client: "bosun-desktop" }, { state: { threads: [thread], machines: [] }, details: {}, devices: [{ device: "dev_mac", name: "Mac", role: "client", platform: "macos", addedAt: 1, current: true, securityCode: [] }] } as never);
   Object.assign(source, { dispatchAction: async (action: unknown) => { sent.push(action); return {}; }, thread: () => ({ summary: { drafts: [{ device: "dev_mac", text: "a", at: 1 }] } }) });
   await source.publishDraft("thr_1", "a");
   expect(sent).toEqual([]);

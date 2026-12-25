@@ -20,6 +20,7 @@ import { revealLabel, useEditors } from "../editors/editors.ts";
 import type { EditorPlace } from "../editors/targets.ts";
 import { usePanelOpeners } from "../state/panel-openers.ts";
 import { Icon } from "./Icon.tsx";
+import { GitHubAnchor } from "./pr-panel/GitHubAnchor.tsx";
 import { ActionButton, ErrorLine } from "./kit.tsx";
 import { OpenInEditor } from "./OpenInEditor.tsx";
 import { dependencyOf, mapPlaceOf, subtaskStateLabel, type MapPlace } from "./OrchestrationMapView.tsx";
@@ -225,13 +226,13 @@ export function DetailsPanel({ source, snapshot, machine, subtasks, beside, onCl
 
         {pullRequest && (
           <Section>
-            <a className="bosun-details__row" href={pullRequest.url} target="_blank" rel="noreferrer" data-testid="details-pr">
+            <GitHubAnchor className="bosun-details__row" threadId={summary.id} href={pullRequest.url} data-testid="details-pr">
               <Icon name="pull-request" color={pullRequest.state === "closed" ? "var(--danger)" : "var(--success)"} />
               <span className="bosun-details__text">
                 <span>{pullRequest.title ?? pullRequest.repo}</span>
                 <small>#{pullRequest.number}{pullRequest.state ? ` · ${PULL_REQUEST_STATE_LABEL[pullRequest.state]}` : ""}</small>
               </span>
-            </a>
+            </GitHubAnchor>
           </Section>
         )}
 

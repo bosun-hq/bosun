@@ -20,7 +20,7 @@ import {
 } from "../state/right-panel.ts";
 import { ArtifactKindGlyph, ArtifactPreviewPane } from "./ArtifactPreviewPane.tsx";
 import { Icon } from "./Icon.tsx";
-import { PANEL_VIEWS, type PanelContext, type PanelView } from "./panel-views.tsx";
+import { GitHubTab, PANEL_VIEWS, type PanelContext, type PanelView } from "./panel-views.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { useStoredState } from "./useStoredState.ts";
 import "../styles/right-panel.css";
@@ -82,6 +82,8 @@ function Launcher({ context, onOpen, onHide }: { context: PanelContext; onOpen: 
 function tabFace(tab: PanelTab, context: PanelContext): { title: string; icon: React.ReactNode; count?: number } {
   if (tab.kind === "child") return { title: tab.title, icon: <RuntimeLogo runtime={tab.runtime} size={14} /> };
   if (tab.kind === "artifact") return { title: tab.title, icon: <ArtifactKindGlyph kind={tab.artifactKind} size={14} /> };
+  if (tab.kind === "pr") return { title: `PR #${tab.number}`, icon: <Icon name="pull-request" size={14} /> };
+  if (tab.kind === "issue") return { title: `Issue #${tab.number}`, icon: <Icon name="hexagon-dot" size={14} /> };
   const entry = viewOf(tab.kind);
   const count = entry?.count?.(context) ?? 0;
   return { title: entry?.label ?? "", icon: entry && <Icon name={entry.icon} size={14} />, ...(count > 0 ? { count } : {}) };
@@ -268,7 +270,8 @@ export function RightPanel({
         </div>
       );
     }
-    const View = viewOf(tab.kind)?.View;
+    // An issue opens from a link only, so 打开面板 does not list it.
+    const View = tab.kind === "issue" ? (GitHubTab as PanelView["View"]) : viewOf(tab.kind)?.View;
     if (!View) return null;
     // A subtask in this panel can ask for its own files and changes.
     const owner = "threadId" in tab && tab.threadId !== rest.snapshot.summary.id ? rest.source?.thread(tab.threadId) : undefined;

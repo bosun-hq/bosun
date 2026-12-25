@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef } from "react";
 import { ExternalLink } from "lucide-react";
 import {
   formatBytes,
+  github,
   isThreadHandedOver,
   type ArtifactItem,
   type BosunDataSource,
@@ -18,6 +19,7 @@ import { canBrowseFiles, pathInProject } from "../files/paths.ts";
 import { BrowserPanel, canShowServers } from "./BrowserPanel.tsx";
 import { DiffView, type DiffLayout } from "./DiffView.tsx";
 import { FilePanel } from "./FilePanel.tsx";
+import { PrPanel } from "./pr-panel/PrPanel.tsx";
 import { ActionButton } from "./kit.tsx";
 import { SegmentedControl } from "./Primitives.tsx";
 import { subtaskStateLabel } from "./OrchestrationMapView.tsx";
@@ -266,6 +268,15 @@ function TerminalTab({ terminals, snapshot, onClose }: PanelViewProps<"terminal"
     : <div className="terminal terminal--empty"><TerminalUnavailable terminals={terminals} snapshot={snapshot} /></div>;
 }
 
+export function GitHubTab({ source, snapshot, tab }: PanelViewProps<"pr" | "issue">) {
+  if (!source) return null;
+  const { kind, repo, number } = tab;
+  return <PrPanel key={`${kind}:${repo}#${number}`} source={source} snapshot={source.thread(tab.threadId) ?? snapshot} target={{ kind, repo, number }} ask={tab.kind === "pr" ? tab.view : undefined} request={tab} />;
+}
+
+/** The pull request that 打开面板 opens: the one of the thread's branch, or the first it opened. */
+const firstPullRequest = ({ source, snapshot }: PanelContext) => (source?.githubPreviews ? github.threadPullRequests(snapshot)[0] : undefined);
+
 function BrowserTab({ source, snapshot, tab }: PanelViewProps<"browser">) {
   const { openServer } = usePanelOpeners();
   return <BrowserPanel source={source} thread={snapshot.summary} tab={tab} onPick={port => openServer?.(snapshot.summary.id, port)} />;
@@ -314,6 +325,15 @@ export const PANEL_VIEWS: readonly PanelView[] = [
     },
     open: ({ snapshot }) => ({ kind: "diff", threadId: snapshot.summary.id }),
     View: DiffPanel,
+  }),
+  view({
+    kind: "pr",
+    label: "PR",
+    icon: "pull-request",
+    shortcut: "p",
+    available: context => firstPullRequest(context) !== undefined,
+    open: context => ({ ...firstPullRequest(context)!, kind: "pr", threadId: context.snapshot.summary.id, view: "summary" }),
+    View: GitHubTab,
   }),
   view({
     kind: "subtasks",

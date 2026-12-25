@@ -11,6 +11,8 @@ export interface MessageLinks {
   openFile?: (path: string, line?: number) => void;
   /** Opens what the thread changed, at a file. */
   openDiff?: (path: string) => void;
+  /** Opens a pull request or issue of the thread's repository. False when the address is none of those. */
+  openGitHub?: (url: string) => boolean;
 }
 
 /** What the links of a message can open inside the app. */

@@ -1030,6 +1030,12 @@ enum DesktopBridgeAction {
         thread_id: String,
         context: Value,
     },
+    #[serde(rename = "githubCommand")]
+    GitHubCommand {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        command: Value,
+    },
     ReadWorkspace {
         #[serde(rename = "threadId")]
         thread_id: String,
@@ -1782,6 +1788,9 @@ async fn handle_bridge_action(
         DesktopBridgeAction::SetProjectContext { thread_id, context } => {
             ClientAction::SetProjectContext { thread_id, context }
         }
+        DesktopBridgeAction::GitHubCommand { thread_id, command } => {
+            ClientAction::GitHubCommand { thread_id, command }
+        }
         DesktopBridgeAction::ReadWorkspace { thread_id, path } => {
             ClientAction::ReadWorkspace { thread_id, path }
         }
@@ -2298,6 +2307,11 @@ async fn handle_bridge_action(
             let mut body = json!({ "ok": false, "error": err.to_string() });
             match &err {
                 EngineError::CommandRejected(reason) => body["code"] = json!(reason),
+                EngineError::CommandRefused { code, retry_at, detail } => {
+                    body["code"] = json!(code);
+                    body["retryAt"] = json!(retry_at);
+                    body["detail"] = json!(detail);
+                }
                 EngineError::ThreadMoved { code, to } => {
                     body["code"] = json!(code);
                     body["to"] = json!(to);

@@ -487,6 +487,18 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
                                 }),
                                 native: None,
                             },
+                            RecordBody {
+                                item: "itm_pr_snapshot".into(),
+                                kind: "notice".into(),
+                                run: None,
+                                ts: 1008,
+                                status: "completed".into(),
+                                data: json!({
+                                    "code": "pr_snapshot",
+                                    "snapshot": { "url": "https://github.com/acme/app/pull/7", "state": "OPEN" },
+                                }),
+                                native: None,
+                            },
                         ];
                         for (idx, rb) in bodies.iter().enumerate() {
                             let (rec_env, hash) = build_record(
@@ -597,6 +609,20 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
                     assert_eq!((&body["method"], &body["expectedRuntimeEpoch"]), (&json!("context"), &json!(0)));
                     json!({ "op": "command_result", "replyTo": env.id, "outcome": "accepted", "disposition": "applied" })
                 }
+                "github.preview" => json!({
+                    "op": "command_result",
+                    "replyTo": env.id,
+                    "outcome": "accepted",
+                    "thread": body["thread"],
+                    "githubPreview": { "number": body["number"] },
+                }),
+                "github.previewPage" => json!({
+                    "op": "command_result",
+                    "replyTo": env.id,
+                    "outcome": "rejected",
+                    "reason": "rate_limited",
+                    "retryAt": 9_000,
+                }),
                 "limit_resume" => {
                     assert_eq!(body["origin"], "user");
                     assert_eq!((&body["pauseId"], &body["run"]), (&json!("pause_1"), &json!("run_limited")));
@@ -938,7 +964,26 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
         assert!(matches!(outcome, ActionOutcome::LimitResumed { goes_on } if goes_on == now), "{outcome:?}");
     }
 
-    // 3b. A fork of the thread is there before its first record, on the same machine and in the mode that was asked for.
+    // 3b. The pull request of its branch belongs to the thread too, and its machine reads it from GitHub.
+    let thread = engine.state().threads.into_iter().find(|t| t.id == thread_id).unwrap();
+    let pull_request = thread.project.pull_request.expect("the pull request is part of the thread");
+    assert_eq!((&pull_request["data"]["snapshot"]["state"], &pull_request["ts"]), (&json!("OPEN"), &json!(1008)));
+    let ask = |op: &str, thread: &str| {
+        let command = json!({ "op": op, "thread": thread, "kind": "pr", "repo": "acme/app", "number": 7 });
+        engine.dispatch(ClientAction::GitHubCommand { thread_id: thread_id.clone(), command })
+    };
+    let ActionOutcome::MachineAnswer(answer) = ask("github.preview", &thread_id).await.unwrap() else { panic!("an answer") };
+    assert_eq!(answer["githubPreview"], json!({ "number": 7 }));
+    let refused = ask("github.previewPage", &thread_id).await.unwrap_err();
+    assert!(
+        matches!(&refused, EngineError::CommandRefused { code, retry_at: Some(9_000), detail: None } if code == "rate_limited"),
+        "{refused:?}"
+    );
+    for (op, thread) in [("thread_delete", thread_id.as_str()), ("pr.merge", "thr_other")] {
+        assert!(matches!(ask(op, thread).await, Err(EngineError::InvalidInput(_))), "{op} of {thread} is not sent");
+    }
+
+    // 3c. A fork of the thread is there before its first record, on the same machine and in the mode that was asked for.
     let fork = ThreadFork {
         thread: thread_id.clone(),
         item: "itm_a".into(),

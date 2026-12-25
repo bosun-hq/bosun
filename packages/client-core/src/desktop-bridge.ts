@@ -31,9 +31,12 @@ import {
   type WorkStatus,
   parseHandoffPreview,
   type HandoffPreview,
+  type PrCheckoutResult,
+  type PrDiffTarget,
   type TaskClientCommand,
 } from "@bosun/protocol";
 import type { ScheduleWakeInput, WakeJobRecord } from "./automation.ts";
+import { CommandRejection } from "./command-rejection.ts";
 import { DesktopAccountSettings } from "./desktop-account-settings.ts";
 import { inviteMachineOnDesktop } from "./desktop-machine-invite.ts";
 import { MachineChanges, reachableMachine, readMachineReport, type MachineChange } from "./machine-settings.ts";
@@ -85,6 +88,9 @@ import {
   type IncomingTaskDecision,
   type IncomingTaskOutcome,
 } from "./models/incoming-tasks.ts";
+import { readPullRequest } from "./models/pull-requests.ts";
+import * as github from "./github/index.ts";
+import type { GitHubPreviewSource } from "./github/previews.ts";
 import { quotaFailures } from "./models/quota-error.ts";
 import { usageCalendar, withUsageAllowed } from "./models/usage-history.ts";
 import { usageSnapshot } from "./models/usage-snapshot.ts";
@@ -305,6 +311,7 @@ interface RustMachineView {
   supportsThreadBrief?: boolean;
   supportsPauseActions?: boolean;
   supportsProjectTickets?: boolean;
+  supportsCheckoutDetails?: boolean;
   supportsWorkspaceChanges?: boolean;
   supportsThreadMove?: boolean;
   discovered?: unknown;
@@ -372,6 +379,7 @@ interface RustThreadSummary {
   localChanges?: boolean;
   workspaceRecord?: { kind: string; data: Record<string, unknown> };
   limit?: Record<string, unknown>;
+  pullRequest?: { data: Record<string, unknown> };
   projectContext?: unknown;
   brief?: Record<string, unknown> & { ts: number };
   briefBefore?: Record<string, unknown> & { ts: number };
@@ -1011,6 +1019,52 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     set: (device, enabled) => this.askHistory({ kind: "setNativeHistory", accountId: this.historyAccount, device, enabled }),
   };
 
+  private previews: { account: string; source: github.LiveGitHubPreviews } | undefined;
+
+  /** The demo has no machine that could ask GitHub. What one account read is not shown to the next. */
+  get githubPreviews(): GitHubPreviewSource | undefined {
+    if (this.isDemo()) return undefined;
+    const account = this.accountId ?? "";
+    if (this.previews?.account !== account) {
+      this.previews?.source.close();
+      const source = new github.LiveGitHubPreviews(account, this.accountSettings, async id => this.githubAccess(id), {
+        githubPreview: async (_machine, request) =>
+          github.githubPreviewOf(await this.githubCommand(request.thread, { ...request }), request),
+      });
+      this.previews = { account, source };
+    }
+    return this.previews.source;
+  }
+
+  private githubAccess(threadId: ThreadId): github.GitHubPreviewAccess | null | undefined {
+    const index = this.index();
+    if (index.deletedThreads.has(threadId)) return null;
+    const summary = index.threads.get(threadId);
+    if (!summary) return undefined;
+    const { machineId, projectId = "" } = summary.location;
+    if (index.removedMachines.has(machineId)) return null;
+    const online = this.connection() === "connected" && index.machines.get(machineId)?.online === true;
+    // The app deletes its copies when it may no longer read a thread, so there is no key epoch to compare.
+    return { machine: machineId, project: projectId, epoch: 0, online };
+  }
+
+  private async githubCommand(threadId: ThreadId, command: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return (await this.dispatchAction({ kind: "githubCommand", threadId, command })).answer as Record<string, unknown>;
+  }
+
+  async mergePullRequest(threadId: ThreadId, target: PrDiffTarget): Promise<boolean> {
+    return github.mergePullRequest(threadId, target, {
+      pullRequest: () => this.index().threads.get(threadId)?.pullRequest,
+      command: body => this.githubCommand(threadId, body),
+    });
+  }
+
+  async checkoutPullRequest(threadId: ThreadId, machineId: MachineId, target: PrDiffTarget): Promise<PrCheckoutResult> {
+    if (this.index().threads.get(threadId)?.location.machineId !== machineId) throw new ProtocolError("stale", rejectionText("stale"));
+    const details = this.machines().find(machine => machine.id === machineId)?.supportsCheckoutDetails === true;
+    return github.checkoutPullRequest(threadId, target, details, body => this.githubCommand(threadId, body));
+  }
+
   private async askHistory(action: Record<string, unknown>): Promise<NativeHistoryStatus> {
     const status = (await this.dispatchAction(action)).status as NativeHistoryStatus;
     this.historyAccount = status.account;
@@ -1170,7 +1224,9 @@ export class DesktopBridgeDataSource implements BosunDataSource {
 
   private applySnapshot(payload: BridgeSnapshotPayload): void {
     const refusedBefore = this.accountRefusal() !== undefined;
+    const deletedBefore = this.previews && this.index().deletedThreads;
     this.snapshot = payload;
+    for (const id of payload.state.deletedThreadIds ?? []) if (deletedBefore?.has(id) === false) this.previews?.source.retireThread(id);
     this.relayUrl = payload.state.settings?.relayUrl;
     this.accountUrl = payload.state.settings?.accountUrl;
     const auth: unknown = payload.state.authState;
@@ -1291,7 +1347,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         throw new AccountHttpError(data.account.code, data.error ?? data.account.code, data.account.status ?? 0);
       }
       const code = resp.status === 401 || resp.status === 403 ? "unauthorized" : (data?.code ?? "internal");
-      throw new ProtocolError(code, refusalText(data ?? {}) ?? `这台电脑上的 Bosun 没有完成操作（${resp.status}），请重试。`);
+      throw new CommandRejection(code, refusalText(data ?? {}) ?? `这台电脑上的 Bosun 没有完成操作（${resp.status}），请重试。`, { ...data });
     }
     if (data?.snapshot) {
       this.applySnapshot(data.snapshot);
@@ -1357,6 +1413,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         ...(m.supportsThreadBrief ? { supportsThreadBrief: true } : {}),
         ...(m.supportsPauseActions ? { supportsPauseActions: true } : {}),
         ...(m.supportsProjectTickets ? { supportsProjectTickets: true } : {}),
+        ...(m.supportsCheckoutDetails ? { supportsCheckoutDetails: true } : {}),
         ...(m.supportsWorkspaceChanges ? { supportsWorkspaceChanges: true } : {}),
         ...(m.supportsThreadMove ? { supportsThreadMove: true } : {}),
         ...(discovered.length > 0 ? { discovered } : {}),
@@ -1485,6 +1542,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     const projectContext = readProjectContext(t.projectContext);
     const brief = t.brief && readThreadBrief(t.brief, t.brief.ts);
     const usagePause = t.limit && readThreadPause({ v: 0, item: "itm_limit", kind: "limit", ...t.limit });
+    const pullRequest = t.pullRequest && readPullRequest(t.pullRequest.data);
     const briefBefore = t.briefBefore && readThreadBrief(t.briefBefore, t.briefBefore.ts);
     const tickets = (t.tickets ?? []).flatMap(ticket => readProjectTicket(ticket, ticket.ts) ?? []);
     const move = readThreadMove(t.move, validBridgeTimestamp((t.move as { at?: unknown } | undefined)?.at));
@@ -1506,6 +1564,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       ...(brief ? { brief } : {}),
       ...(briefBefore ? { briefBefore } : {}),
       ...(usagePause ? { usagePause } : {}),
+      ...(pullRequest ? { pullRequest } : {}),
       ...(t.ticketId ? { ticketId: t.ticketId } : {}),
       ...(tickets.length > 0 ? { tickets } : {}),
       ...taskMetaOf(t.taskFields),
@@ -3474,6 +3533,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
 
   close(): void {
     this.mover.close();
+    this.previews?.source.close();
     this.direct?.stop();
     this.closed = true;
     this.lifetime.abort();
