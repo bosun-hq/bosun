@@ -1509,6 +1509,7 @@ async fn handle_interrupt(
     }
 
     let active = shared.threads.lock().unwrap().get(&thread).and_then(|st| st.active_run.clone());
+    let running = active.is_some();
     if let Some(run) = active {
         // A stop meant for a run that has ended must not stop the next one.
         if named.is_some_and(|named| named != run) {
@@ -1527,7 +1528,8 @@ async fn handle_interrupt(
     let mut had_live_adapter = false;
     if let Some((adapter, _)) = shared.supervisor.get_adapter(&thread).await {
         if adapter.is_alive().await {
-            had_live_adapter = true;
+            // The process of an idle thread has no turn whose items it could still end.
+            had_live_adapter = running;
             let _ = adapter.interrupt().await;
             if force {
                 let _ = adapter.shutdown().await;

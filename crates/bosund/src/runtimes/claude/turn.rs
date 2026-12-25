@@ -401,7 +401,12 @@ impl Turn {
         (self.models.len() == 1).then(|| self.models.iter().next().cloned()).flatten()
     }
 
-    /// The process is gone. `interrupted` says a person asked for the stop.
+    /// Whether no work of this turn goes on in the CLI, so that the next turn can use the same process.
+    pub(super) fn leaves_nothing(&self) -> bool {
+        !self.auth_failed && self.agents.at_rest()
+    }
+
+    /// Nothing more comes from this turn. `interrupted` says a person asked for the stop.
     pub(super) fn settle(mut self, interrupted: bool) -> Result<TurnResult, AdapterError> {
         self.end_thinking();
         let clean = self.ending.is_clean() && !self.auth_failed;

@@ -5247,7 +5247,7 @@ impl EngineTurnDispatcher {
                 binary_override: None,
                 native_session_id,
             };
-            if !adapter.is_alive().await {
+            if continued.is_err() || !adapter.goes_on(&session_config(saved_sid.clone())).await {
                 if saved_sid.is_none() && handoff.is_none() {
                     handoff = recovered_context();
                 }
@@ -14033,6 +14033,7 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn e2e_claude_and_agy_reasoning_finalize_once_around_a_tool_call() {
+        use scripted::Scripted;
         use crate::runtimes::{agy::AgyAcpAdapter, claude::ClaudeAdapter, RuntimeAdapter};
         use std::os::unix::fs::PermissionsExt;
 
@@ -14076,14 +14077,15 @@ while IFS= read -r line; do
   esac
 done
 "#;
+        let path = |runtime: RuntimeId| dir.path().join(runtime.as_str());
         let fixtures: [(Arc<dyn RuntimeAdapter>, &str); 2] = [
-            (Arc::new(ClaudeAdapter::new()), claude_script),
-            (Arc::new(AgyAcpAdapter::new(true)), agy_script),
+            (Arc::new(Scripted { inner: ClaudeAdapter::new(), script: path(RuntimeId::Claude) }), claude_script),
+            (Arc::new(Scripted { inner: AgyAcpAdapter::new(true), script: path(RuntimeId::Agy) }), agy_script),
         ];
         let mut observed = Vec::new();
         for (adapter, script) in fixtures {
+            let stub = path(adapter.runtime_id());
             let runtime = adapter.runtime_id().as_str();
-            let stub = dir.path().join(runtime);
             std::fs::write(&stub, script).unwrap();
             std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
             let nonce = b64u(&random_bytes::<16>());
@@ -14094,14 +14096,6 @@ done
                     "project": project.id, "runtime": runtime, "mode": "auto" }),
             ).await;
             assert_eq!(created["outcome"], "accepted");
-            adapter.start_or_resume(RuntimeSessionConfig {
-                thread_id: thread.clone(),
-                cwd: project_dir.clone(),
-                mode: PermissionMode::Auto,
-                model: None,
-                binary_override: Some(stub),
-                native_session_id: None,
-            }).await.unwrap();
             daemon.supervisor.register(&thread, adapter, None).await;
             let sent = call_client_cmd(
                 &mut client, &bundle, &daemon, &format!("send_{runtime}"),

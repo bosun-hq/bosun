@@ -55,6 +55,8 @@ pub(super) struct Subagents {
     /// Background work the CLI still waits for.
     background: HashSet<String>,
     any_background: bool,
+    /// A shell command or monitor went to the background.
+    any_command: bool,
     /// Shell commands and monitors by native task: their name, and their progress once in the background.
     commands: HashMap<String, Command>,
 }
@@ -82,6 +84,12 @@ impl Subagents {
 
     pub(super) fn running(&self) -> bool {
         !self.background.is_empty()
+    }
+
+    /// Whether the CLI has nothing left to do or to report. It starts a turn of its own when a command in
+    /// the background ends.
+    pub(super) fn at_rest(&self) -> bool {
+        !self.running() && !self.any_command
     }
 
     fn put(&mut self, item: &str, kind: &'static str, status: &str, mut data: Map<String, Value>, native: Value) -> TurnEvent {
@@ -197,6 +205,7 @@ impl Subagents {
                 let (item, now) = (new_interaction_id("itm"), chrono::Utc::now().timestamp_millis());
                 data["startedAt"] = json!(now);
                 command.shown = Some((item.clone(), now));
+                self.any_command = true;
                 (item, "running")
             }
             _ => return None,
@@ -212,6 +221,8 @@ impl Subagents {
         let task = message["task_id"].as_str().unwrap_or("");
         match message["subtype"].as_str()? {
             "background_tasks_changed" => {
+                self.any_command |= message["tasks"].as_array().into_iter().flatten()
+                    .any(|t| t["ambient"] != true && command_name(t["task_type"].as_str(), false).is_some());
                 self.background = message["tasks"].as_array().into_iter().flatten()
                     .filter(|t| t["ambient"] != true && t["subagent_type"] != "main-session")
                     .filter(|t| !matches!(t["task_type"].as_str(), Some("local_bash" | "monitor_mcp" | "monitor_ws")))

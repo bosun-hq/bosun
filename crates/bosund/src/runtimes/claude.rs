@@ -2,6 +2,7 @@
 //! transparent `--resume <session_id>`, live tool/diff events, rate-limit & context usage tracking,
 //! and interactive `control_request` (`can_use_tool` / `AskUserQuestion`) mediation.
 
+mod kept;
 mod outcome;
 mod policy;
 mod steer;
@@ -18,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use tracing::debug;
 
@@ -37,6 +38,7 @@ use crate::runtimes::agent_group::{AgentGroup, AgentGroupGuard};
 use crate::runtimes::discovery::find_runtime_binary;
 use crate::runtimes::codex::read_json_line;
 use crate::thread_ops::{FailureClass, RunFailure};
+use crate::usage_history::read_local_active_accounts_from_disk_filtered;
 use crate::runtimes::{
     build_unified_diff, ensure_loopback_no_proxy, is_native_secret_prompt, merge_extra_env, model_effort_str, new_interaction_id,
     parse_shell_command_segments, scrubbed_base_env, unified_diff_hunk, AdapterError,
@@ -45,6 +47,8 @@ use crate::runtimes::{
 };
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
+/// How the CLI names Bosun in its transcripts.
+const ENTRYPOINT: &str = "bosun";
 
 fn claude_config_dir() -> PathBuf {
     std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| user_home().join(".claude"))
@@ -55,11 +59,16 @@ pub(crate) fn api_key() -> Option<String> {
     std::env::var("ANTHROPIC_API_KEY").ok().filter(|key| !key.trim().is_empty())
 }
 
+/// The account Claude Code is signed in to on this machine.
+pub(crate) fn signed_in_account() -> Option<String> {
+    read_local_active_accounts_from_disk_filtered(Some(&[RuntimeId::Claude])).remove(&RuntimeId::Claude)
+}
+
 /// Scrubbed launch environment for `claude`, matching `apps/bosund/src/adapters/claude/launch.ts`.
 pub fn claude_launch_env() -> HashMap<String, String> {
     let mut env = scrubbed_base_env();
     env.remove("CLAUDE_CODE_PROJECT_DIR_NAME");
-    env.insert("CLAUDE_CODE_ENTRYPOINT".to_owned(), "bosun".to_owned());
+    env.insert("CLAUDE_CODE_ENTRYPOINT".to_owned(), ENTRYPOINT.to_owned());
     env.insert("DISABLE_TELEMETRY".to_owned(), "1".to_owned());
     env.insert("DISABLE_ERROR_REPORTING".to_owned(), "1".to_owned());
     ensure_loopback_no_proxy(&mut env);
@@ -70,7 +79,7 @@ pub fn claude_launch_env() -> HashMap<String, String> {
 pub fn claude_launch_env_with_extra(extra: &HashMap<String, String>) -> HashMap<String, String> {
     let mut env = claude_launch_env();
     merge_extra_env(&mut env, extra);
-    env.insert("CLAUDE_CODE_ENTRYPOINT".to_owned(), "bosun".to_owned());
+    env.insert("CLAUDE_CODE_ENTRYPOINT".to_owned(), ENTRYPOINT.to_owned());
     ensure_loopback_no_proxy(&mut env);
     env
 }
@@ -1953,9 +1962,31 @@ fn is_claude_auth_error_text(text: &str) -> bool {
 struct ClaudeProcess {
     group: AgentGroupGuard,
     child: Child,
-    stdin: Arc<Mutex<ChildStdin>>,
-    stdout: BufReader<ChildStdout>,
+    /// `None` once the CLI was told to leave.
+    stdin: Option<Arc<Mutex<ChildStdin>>>,
+    /// The CLI's output. A line that is half read must survive an interrupt, so its reader is a task of its own.
+    lines: mpsc::Receiver<Vec<u8>>,
+    _reader: tokio::task::JoinSet<()>,
     runtime_gen: String,
+    launch: kept::Launch,
+}
+
+impl ClaudeProcess {
+    /// Ends the process and everything it started.
+    async fn end(&mut self) {
+        self.group.finish();
+        let _ = self.child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+    }
+
+    /// Lets a CLI without a turn save its session and leave by itself.
+    async fn leave(self) {
+        let Self { mut group, mut child, stdin, lines: _lines, _reader, .. } = self;
+        drop(stdin);
+        group.leave(Duration::from_secs(2)).await;
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    }
 }
 
 /// How long a stop waits for a running turn before it ends the agent.
@@ -1983,9 +2014,22 @@ struct ClaudeHooks {
 }
 
 struct ClaudeState {
+    /// Started for a turn that has not begun.
     process: Option<ClaudeProcess>,
+    /// Waits for the next turn since the last one ended.
+    kept: Option<kept::Kept>,
     session_id: Option<String>,
     config: Option<RuntimeSessionConfig>,
+}
+
+impl ClaudeState {
+    async fn take_process(&mut self) -> Option<ClaudeProcess> {
+        match (self.process.take(), self.kept.take()) {
+            (Some(process), _) => Some(process),
+            (None, Some(kept)) => kept.wake().await,
+            (None, None) => None,
+        }
+    }
 }
 
 /// Official `claude` (`stream-json`) adapter with idle release + `--resume`, interactive
@@ -2009,6 +2053,7 @@ impl ClaudeAdapter {
             group: AgentGroup::default(),
             state: Mutex::new(ClaudeState {
                 process: None,
+                kept: None,
                 session_id: None,
                 config: None,
             }),
@@ -2047,36 +2092,63 @@ impl ClaudeAdapter {
         std::mem::take(&mut g.attachments)
     }
 
+    /// What a process for `config` is started with, apart from the session it resumes.
+    fn launch(&self, config: &RuntimeSessionConfig) -> Result<kept::Launch, AdapterError> {
+        let binary = Self::resolve_binary(config)?;
+        let file = std::fs::canonicalize(&binary).unwrap_or_else(|_| binary.clone());
+        let (interaction_ctx, extras, mode_override) = self.snapshot_hooks();
+        let mut config = RuntimeSessionConfig { native_session_id: None, ..config.clone() };
+        if let Some(mode) = mode_override {
+            config.mode = mode;
+        }
+        let args = build_claude_args_with_extras(&config, &extras, interaction_ctx.is_some());
+        let mut env = claude_launch_env_with_extra(&extras.extra_env);
+        if self.chosen_billing().is_some_and(|(_, mode)| mode == RuntimeBillingMode::ApiKey) {
+            env.extend(api_key().map(|key| ("ANTHROPIC_API_KEY".to_owned(), key)));
+        }
+        Ok(kept::Launch { binary, file, args, env, cwd: config.cwd, account: signed_in_account() })
+    }
+
+    /// Whether another program has had the session since the last turn, or has it now.
+    async fn left_alone(launch: &kept::Launch, session: &str) -> bool {
+        let state = launch.env.get("CLAUDE_CONFIG_DIR").map_or_else(claude_config_dir, PathBuf::from);
+        let (cwd, id) = (launch.cwd.clone(), session.to_owned());
+        let place = state.clone();
+        let ours = tokio::task::spawn_blocking(move || kept::wrote_last(&place, &cwd, &id, ENTRYPOINT)).await;
+        if !ours.unwrap_or(false) {
+            return false;
+        }
+        #[cfg(unix)]
+        if terminal::has_session_open(session, &launch.binary, &state).await {
+            return false;
+        }
+        true
+    }
+
     async fn spawn_process(
         &self,
         config: &RuntimeSessionConfig,
     ) -> Result<ClaudeProcess, AdapterError> {
-        let binary = Self::resolve_binary(config)?;
+        let launch = self.launch(config)?;
         #[cfg(unix)]
         if let Some(session) = &config.native_session_id {
-            if terminal::has_session_open(session, &binary, &claude_config_dir()).await {
+            if terminal::has_session_open(session, &launch.binary, &claude_config_dir()).await {
                 return Err(AdapterError::Failed(
                     RuntimeId::Claude,
                     RunFailure::generic(FailureClass::PermissionError, true, terminal::OCCUPIED),
                 ));
             }
         }
-        let (interaction_ctx, extras, mode_override) = self.snapshot_hooks();
-        let mut effective_cfg = config.clone();
-        if let Some(mode) = mode_override {
-            effective_cfg.mode = mode;
-        }
-        let args = build_claude_args_with_extras(&effective_cfg, &extras, interaction_ctx.is_some());
-        let mut env = claude_launch_env_with_extra(&extras.extra_env);
-        if self.chosen_billing().is_some_and(|(_, mode)| mode == RuntimeBillingMode::ApiKey) {
-            env.extend(api_key().map(|key| ("ANTHROPIC_API_KEY".to_owned(), key)));
-        }
+        let interactive = self.snapshot_hooks().0.is_some();
 
-        let mut cmd = Command::new(&binary);
-        cmd.args(&args)
-            .current_dir(&config.cwd)
+        let mut cmd = Command::new(&launch.binary);
+        cmd.args(&launch.args);
+        if let Some(session) = &config.native_session_id {
+            cmd.args(["--resume", session]);
+        }
+        cmd.current_dir(&launch.cwd)
             .env_clear()
-            .envs(&env)
+            .envs(&launch.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -2086,7 +2158,7 @@ impl ClaudeAdapter {
         let mut child = cmd
             .spawn()
             .map_err(|e| AdapterError::Io(RuntimeId::Claude, e))?;
-        let group = self.group.track(&child, &env);
+        let group = self.group.track(&child, &launch.env);
         let stdin = child
             .stdin
             .take()
@@ -2098,9 +2170,20 @@ impl ClaudeAdapter {
 
         let stdin = Arc::new(Mutex::new(stdin));
         *self.active_stdin.lock().await = Some(Arc::clone(&stdin));
+        let (lines_tx, lines) = mpsc::channel::<Vec<u8>>(64);
+        let mut reader = tokio::task::JoinSet::new();
+        reader.spawn(async move {
+            let mut stdout = BufReader::new(stdout);
+            let mut line = Vec::new();
+            while read_json_line(&mut stdout, &mut line).await.unwrap_or(false) {
+                if lines_tx.send(std::mem::take(&mut line)).await.is_err() {
+                    break;
+                }
+            }
+        });
         self.closing.store(false, Ordering::SeqCst);
         self.hooks.lock().unwrap_or_else(|e| e.into_inner()).payer = None;
-        if interaction_ctx.is_some() {
+        if interactive {
             // Every tool call asks Bosun first, also the ones Claude Code would allow itself.
             let initialize = json!({
                 "type": "control_request",
@@ -2117,9 +2200,11 @@ impl ClaudeAdapter {
         Ok(ClaudeProcess {
             group,
             child,
-            stdin,
-            stdout: BufReader::new(stdout),
+            stdin: Some(stdin),
+            lines,
+            _reader: reader,
             runtime_gen: new_interaction_id("gen"),
+            launch,
         })
     }
 }
@@ -2185,6 +2270,27 @@ impl RuntimeAdapter for ClaudeAdapter {
         g.attachments = paths;
     }
 
+    fn goes_on<'a>(&'a self, config: &'a RuntimeSessionConfig) -> AdapterFuture<'a, bool> {
+        Box::pin(async move {
+            let mut st = self.state.lock().await;
+            let unused = st.process.is_some();
+            let Some(mut process) = st.take_process().await else { return false };
+            let session = st.session_id.clone().filter(|_| !unused && st.session_id == config.native_session_id);
+            let fits = self.launch(config).is_ok_and(|launch| launch == process.launch)
+                && matches!(process.child.try_wait(), Ok(None));
+            if let Some(session) = session.filter(|_| fits) {
+                if Self::left_alone(&process.launch, &session).await {
+                    st.config = Some(config.clone());
+                    st.kept = Some(kept::Kept::new(process, Arc::clone(&self.alive)));
+                    return true;
+                }
+            }
+            self.alive.store(false, Ordering::SeqCst);
+            process.leave().await;
+            false
+        })
+    }
+
     fn start_or_resume<'a>(
         &'a self,
         config: RuntimeSessionConfig,
@@ -2193,6 +2299,7 @@ impl RuntimeAdapter for ClaudeAdapter {
             let proc = self.spawn_process(&config).await?;
             let remembered = config.native_session_id.clone();
             let mut st = self.state.lock().await;
+            st.kept = None;
             st.process = Some(proc);
             st.session_id = remembered.clone();
             st.config = Some(config);
@@ -2209,9 +2316,12 @@ impl RuntimeAdapter for ClaudeAdapter {
         Box::pin(async move {
             self.interrupt_flag.store(false, Ordering::SeqCst);
             let mut st = self.state.lock().await;
+            let again = st.process.is_none();
+            let mut process = st.take_process().await;
+            let again = again && process.is_some();
 
             // Transparently cold-start with `--resume <session_id>` if released while idle!
-            if st.process.is_none() {
+            if process.is_none() {
                 let mut cfg = st.config.clone().ok_or_else(|| {
                     AdapterError::Unavailable(
                         RuntimeId::Claude,
@@ -2222,8 +2332,7 @@ impl RuntimeAdapter for ClaudeAdapter {
                 if let Some(model) = req.model.clone() {
                     cfg.model = Some(model);
                 }
-                let proc = self.spawn_process(&cfg).await?;
-                st.process = Some(proc);
+                process = Some(self.spawn_process(&cfg).await?);
                 st.config = Some(cfg);
                 self.alive.store(true, Ordering::SeqCst);
             }
@@ -2247,38 +2356,51 @@ impl RuntimeAdapter for ClaudeAdapter {
             let attachments = self.take_attachments();
             let user_msg = steer::user_message(req.prompt, &attachments, false);
 
-            let ClaudeProcess { mut group, mut child, stdin: stdin_arc, stdout, runtime_gen } =
-                st.process.take().unwrap();
+            let Some(mut process) = process else {
+                return Err(AdapterError::Unavailable(RuntimeId::Claude, "claude process missing".into()));
+            };
+            let runtime_gen = process.runtime_gen.clone();
 
             // With a chosen way to pay, the message waits until the CLI has said which account it uses.
             let mut held = self.chosen_billing().map(|(gate, _)| (gate, user_msg.clone()));
+            if again {
+                *self.active_stdin.lock().await = process.stdin.clone();
+                // This process has said it already.
+                if let Some((gate, _)) = held.take() {
+                    let payer = self.hooks.lock().unwrap_or_else(|e| e.into_inner()).payer.clone();
+                    if let Err(err) = gate.admit(payer) {
+                        *self.active_stdin.lock().await = None;
+                        st.kept = Some(kept::Kept::new(process, Arc::clone(&self.alive)));
+                        return Err(err);
+                    }
+                }
+                // The agent may have left the CLI in its plan mode, which a new process would not be in.
+                let mode = self.snapshot_hooks().2.unwrap_or(fallback_mode);
+                if let Some(stdin) = &process.stdin {
+                    write_claude_stdin(stdin, &json!({
+                        "type": "control_request",
+                        "request_id": new_interaction_id("mod"),
+                        "request": { "subtype": "set_permission_mode", "mode": claude_permission_flag(mode) },
+                    })).await;
+                }
+            }
             let mut refused = None;
             if held.is_none() {
                 // A CLI that refuses to start says why on its output, so a failed write is no answer.
-                write_claude_stdin(&stdin_arc, &user_msg).await;
+                if let Some(stdin) = &process.stdin {
+                    write_claude_stdin(stdin, &user_msg).await;
+                }
                 self.unanswered.open(&user_msg);
             }
 
             let mut turn = turn::Turn::new(events_tx.clone(), cwd.clone(), st.session_id.clone());
-            let mut stdin = Some(stdin_arc);
             let plan_checks = policy::PlanChecks::default();
             let mut waiting: HashMap<String, oneshot::Sender<()>> = HashMap::new();
             let mut control_tasks = tokio::task::JoinSet::new();
-            // A line that is half read must survive an interrupt, so its reader is a task of its own.
-            let (lines_tx, mut lines) = mpsc::channel::<Vec<u8>>(64);
-            let mut reader = tokio::task::JoinSet::new();
-            reader.spawn(async move {
-                let mut stdout = stdout;
-                let mut line = Vec::new();
-                while read_json_line(&mut stdout, &mut line).await.unwrap_or(false) {
-                    if lines_tx.send(std::mem::take(&mut line)).await.is_err() {
-                        break;
-                    }
-                }
-            });
             let mut answered = false;
             let mut limit = held.is_some().then(|| tokio::time::Instant::now() + ACCOUNT_LIMIT);
             let mut may_continue = false;
+            let mut keep = false;
             loop {
                 let expired = async {
                     match limit {
@@ -2287,7 +2409,7 @@ impl RuntimeAdapter for ClaudeAdapter {
                     }
                 };
                 let line = tokio::select! {
-                    line = lines.recv() => line,
+                    line = process.lines.recv() => line,
                     () = self.signal.notified() => {
                         if self.closing.load(Ordering::SeqCst) {
                             break;
@@ -2302,7 +2424,7 @@ impl RuntimeAdapter for ClaudeAdapter {
                                     turn.ending.result = None;
                                 }
                                 may_continue = false;
-                                self.release_stdin(&mut stdin, &mut control_tasks).await;
+                                self.release_stdin(&mut process.stdin, &mut control_tasks).await;
                             }
                             limit = Some(tokio::time::Instant::now() + FORCE_STOP);
                         }
@@ -2322,7 +2444,15 @@ impl RuntimeAdapter for ClaudeAdapter {
                         if !std::mem::take(&mut may_continue) {
                             break;
                         }
-                        self.release_stdin(&mut stdin, &mut control_tasks).await;
+                        if turn.leaves_nothing() {
+                            if self.unanswered.finish() {
+                                keep = true;
+                                break;
+                            }
+                            limit = None;
+                            continue;
+                        }
+                        self.release_stdin(&mut process.stdin, &mut control_tasks).await;
                         limit = Some(tokio::time::Instant::now() + EXIT_LIMIT);
                         continue;
                     }
@@ -2335,7 +2465,7 @@ impl RuntimeAdapter for ClaudeAdapter {
                 match message["type"].as_str() {
                     Some("control_request") => {
                         let id = message["request_id"].as_str().unwrap_or("").to_owned();
-                        let Some(stdin) = stdin.clone().filter(|_| !id.is_empty()) else { continue };
+                        let Some(stdin) = process.stdin.clone().filter(|_| !id.is_empty()) else { continue };
                         let request = message["request"].clone();
                         let (ctx, extras, mode) = self.snapshot_hooks();
                         let (withdraw, withdrawn) = oneshot::channel();
@@ -2382,7 +2512,7 @@ impl RuntimeAdapter for ClaudeAdapter {
                             refused = Some(err);
                             break;
                         }
-                        if let Some(stdin) = &stdin {
+                        if let Some(stdin) = &process.stdin {
                             write_claude_stdin(stdin, &user_msg).await;
                             self.unanswered.open(&user_msg);
                         }
@@ -2407,7 +2537,19 @@ impl RuntimeAdapter for ClaudeAdapter {
                         && turn.ending.is_clean()
                         && !self.interrupt_flag.load(Ordering::SeqCst);
                     if !may_continue {
-                        self.release_stdin(&mut stdin, &mut control_tasks).await;
+                        let stopped = self.interrupt_flag.load(Ordering::SeqCst) && !turn.ending.is_auth();
+                        if (stopped || turn.ending.is_clean()) && turn.leaves_nothing() {
+                            if self.unanswered.finish() {
+                                keep = true;
+                                break;
+                            }
+                            // One more message has just arrived.
+                            turn.ending.result = None;
+                            answered = false;
+                            limit = None;
+                            continue;
+                        }
+                        self.release_stdin(&mut process.stdin, &mut control_tasks).await;
                     }
                     let wait = if may_continue { continue_limit(&turn) } else { EXIT_LIMIT };
                     limit = Some(tokio::time::Instant::now() + wait);
@@ -2424,11 +2566,20 @@ impl RuntimeAdapter for ClaudeAdapter {
                     break;
                 }
             }
-            self.release_stdin(&mut stdin, &mut control_tasks).await;
-            group.finish();
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-            self.alive.store(false, Ordering::SeqCst);
+            if keep {
+                // Half an answer in its input would spoil the next message.
+                let answers = async { while control_tasks.join_next().await.is_some() {} };
+                keep = tokio::time::timeout(kept::ANSWER_LIMIT, answers).await.is_ok()
+                    && !self.closing.load(Ordering::SeqCst);
+            }
+            if keep {
+                *self.active_stdin.lock().await = None;
+                st.kept = Some(kept::Kept::new(process, Arc::clone(&self.alive)));
+            } else {
+                self.release_stdin(&mut process.stdin, &mut control_tasks).await;
+                process.end().await;
+                self.alive.store(false, Ordering::SeqCst);
+            }
             let interrupted = self.interrupt_flag.load(Ordering::SeqCst);
             if let Some((gate, _)) = held.filter(|_| !interrupted && !turn.auth_failed) {
                 refused = gate.admit(None).err();
@@ -2501,18 +2652,30 @@ impl RuntimeAdapter for ClaudeAdapter {
             self.signal.notify_one();
             // A running turn holds the lock, and ends with its process.
             let idle = tokio::time::timeout(TURN_WAIT, self.state.lock()).await;
-            let mut proc = idle.ok().and_then(|mut st| st.process.take());
-            if proc.is_none() {
+            let mut process = match idle {
+                Ok(mut st) => st.take_process().await,
+                Err(_) => None,
+            };
+            if process.is_none() {
                 self.group.stop().await;
-                proc = self.state.lock().await.process.take();
+                process = self.state.lock().await.take_process().await;
             }
             *self.active_stdin.lock().await = None;
             self.alive.store(false, Ordering::SeqCst);
-            if let Some(mut p) = proc {
-                drop(p.stdin);
-                p.group.leave(Duration::from_secs(2)).await;
-                let _ = p.child.start_kill();
-                let _ = tokio::time::timeout(Duration::from_secs(2), p.child.wait()).await;
+            if let Some(process) = process {
+                process.leave().await;
+            }
+            Ok(())
+        })
+    }
+
+    fn release<'a>(&'a self) -> AdapterFuture<'a, Result<(), AdapterError>> {
+        Box::pin(async move {
+            // Whoever holds the lock has a turn for the process.
+            let Ok(mut st) = self.state.try_lock() else { return Ok(()) };
+            if let Some(process) = st.take_process().await {
+                self.alive.store(false, Ordering::SeqCst);
+                process.leave().await;
             }
             Ok(())
         })
@@ -2521,6 +2684,9 @@ impl RuntimeAdapter for ClaudeAdapter {
 
 #[cfg(all(test, unix))]
 mod lifecycle_tests;
+
+#[cfg(all(test, unix))]
+mod kept_tests;
 
 #[cfg(test)]
 mod tests {
