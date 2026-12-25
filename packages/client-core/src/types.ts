@@ -810,6 +810,12 @@ export interface DeviceRosterItem {
   securityCode: string[];
 }
 
+/**
+ * What a signed removal came to. Only the device list turns a device into a removed one, so `done` still waits for it. `uncertain`:
+ * no answer, and the removal may have been recorded.
+ */
+export type DeviceRemovalOutcome = { kind: "done" } | { kind: "uncertain" } | { kind: "refused"; text: string; retry: boolean };
+
 export interface PendingDeviceJoin {
   id: string;
   device: string;
@@ -927,6 +933,10 @@ export interface BosunDataSource {
   account?(): AccountProfile;
   /** Lists and changes the ways to sign in. Absent where nobody signed in. */
   readonly loginMethods?: LoginMethodsPort | undefined;
+  /** Gives a device of the account another name. */
+  renameDevice?(device: string, name: string): Promise<void>;
+  /** Signs a device out of the account for good. */
+  removeDevice?(device: string): Promise<DeviceRemovalOutcome>;
   pendingDeviceJoins?(): PendingDeviceJoin[];
   respondDeviceJoin?(id: string, approve: boolean): Promise<void>;
   /** Set in the desktop app while this computer could run tasks for the account and does not yet. */

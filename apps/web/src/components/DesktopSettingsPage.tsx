@@ -43,6 +43,10 @@ import { usePushNotifications } from "../state/useMobilePush.ts";
 import { isMacDesktopBridge, handleWindowDragDoubleClick, handleWindowDragMouseDown } from "./DesktopChrome.tsx";
 import { ChoiceSelect, SearchInput } from "./FormControls.tsx";
 import { MachinePermissions } from "./MachinePermissions.tsx";
+import { AccountPage } from "../settings/AccountPage.tsx";
+import { LoginMethodsPage } from "../settings/LoginMethodsPage.tsx";
+import { isLoopbackBrowserOrigin } from "../screens/SignInScreen.tsx";
+import { Icon } from "./Icon.tsx";
 import { StatusDot } from "./Primitives.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 
@@ -145,30 +149,10 @@ const RUNTIME_SETUP_GUIDANCE: Readonly<Partial<Record<RuntimeId, RuntimeSetupGui
   },
 };
 
-function NavIcon({ id, active }: { id: DesktopSettingsPageId; active: boolean }) {
-  const color = active ? "var(--title)" : "var(--subtitle)";
-  const props = { size: 16, strokeWidth: 1.8, style: { color, flexShrink: 0 } };
-  switch (id) {
-    case "account":
-      return <User {...props} />;
-    case "runtimes":
-      return <Cpu {...props} />;
-    case "machines":
-      return <Monitor {...props} />;
-    case "projects":
-      return <Folder {...props} />;
-    case "permissions":
-      return <Shield {...props} />;
-    case "general":
-      return <Palette {...props} />;
-    case "chat":
-      return <MessageSquare {...props} />;
-    case "usage-sources":
-      return <BarChart3 {...props} />;
-    case "privacy":
-      return <ShieldCheck {...props} />;
-  }
-}
+const NAV_ICONS: Record<DesktopSettingsPageId, string> = {
+  account: "user", runtimes: "runtimes", machines: "monitor", projects: "folder", permissions: "shield",
+  general: "contrast", chat: "chat", "usage-sources": "usage", privacy: "privacy",
+};
 
 function SettingSection({
   title,
@@ -389,6 +373,7 @@ export function DesktopSettingsPage({
   const [section, setSection] = useState<DesktopSettingsSection>(initialSection);
   const [selectedMachineId, setSelectedMachineId] = useState<string>(initialMachineId ?? "");
   const [navOpen, setNavOpen] = useState(true);
+  const [showLoginMethods, setShowLoginMethods] = useState(false);
   const [search, setSearch] = useState("");
   const [relayDraft, setRelayDraft] = useState(relayUrl);
   const [relaySavedNote, setRelaySavedNote] = useState(false);
@@ -454,6 +439,7 @@ export function DesktopSettingsPage({
     machines.find(m => m.isLocal && m.online) ??
     machines.find(m => m.isLocal) ??
     machines[0];
+  const loginMethods = currentPage === "account" && showLoginMethods ? source.loginMethods : undefined;
   const compact = windowWidth < 768;
   const pageTitle = NAVIGATION.find(item => item.id === currentPage)?.label ?? "设置";
   const subTabs = SUB_TABS[currentPage] ?? [];
@@ -469,6 +455,7 @@ export function DesktopSettingsPage({
 
   const selectNav = (item: NavItem) => {
     const hitTab = q ? SUB_TABS[item.id]?.find(t => matches(t.label)) : undefined;
+    setShowLoginMethods(false);
     setSection(hitTab ? hitTab.id : item.id);
   };
 
@@ -537,7 +524,8 @@ export function DesktopSettingsPage({
   const isDemo = source.mode === "demo";
   // The desktop app connects by itself. The address saved for the web page never reaches it.
   const ownServer = isDesktopBridge && !isDemo ? source.relayUrl : undefined;
-  const accountInitial = (source.accountId ?? "B").slice(0, 1).toUpperCase();
+  const accountProfile = source.account?.();
+  const accountInitial = (accountProfile?.name || accountProfile?.email || source.accountId || "B").slice(0, 1).toUpperCase();
   const runtimeModeLabel = isDemo
     ? "演示模式（本地模拟）"
     : connectionState === "connected"
@@ -627,7 +615,7 @@ export function DesktopSettingsPage({
                           {item.id === "account" && source.accountId ? (
                             <span className="bosun-settings-avatar">{accountInitial}</span>
                           ) : (
-                            <NavIcon id={item.id} active={current} />
+                            <Icon name={NAV_ICONS[item.id]} size={16} color={current ? "var(--title)" : "var(--subtitle)"} />
                           )}
                           <span className="truncate">{item.label}</span>
                         </button>
@@ -729,6 +717,23 @@ export function DesktopSettingsPage({
               </div>
             )}
 
+            {loginMethods && (
+              <div className="bosun-breadcrumb">
+                <span style={{ fontSize: 14, color: "var(--description)", flexShrink: 0 }}>设置</span>
+                <span style={{ color: "var(--helper)", flexShrink: 0 }}>/</span>
+                <button
+                  type="button"
+                  data-testid="settings-crumb-account"
+                  style={{ fontSize: 14, color: "var(--description)", flexShrink: 0 }}
+                  onClick={() => setShowLoginMethods(false)}
+                >
+                  账号与设备
+                </button>
+                <span style={{ color: "var(--helper)", flexShrink: 0 }}>/</span>
+                <span className="truncate" style={{ fontSize: 14, fontWeight: 500, color: "var(--title)" }}>登录方式</span>
+              </div>
+            )}
+
             {currentPage === "machines" && activeMachine && (
               <div className="bosun-breadcrumb" data-testid="settings-machine-crumb">
                 <span style={{ fontSize: 14, color: "var(--description)", flexShrink: 0 }}>机器</span>
@@ -791,7 +796,7 @@ export function DesktopSettingsPage({
 
         <div ref={scrollRef} className="scroll-body bosun-settings-panel" data-testid="settings-panel">
           <div className="bosun-settings-content">
-            <div className="bosun-settings-page-head">
+            {!loginMethods && <div className="bosun-settings-page-head">
               <div className="bosun-settings-page-head__row">
                 <h1 className="bosun-settings-page-title">{pageTitle}</h1>
                 {currentPage === "machines" && onOpenConnectMachine && (
@@ -832,155 +837,22 @@ export function DesktopSettingsPage({
                   onChange={setSection}
                 />
               )}
-            </div>
+            </div>}
 
             {/* ---- 1. 账号与设备 ---- */}
-            {currentPage === "account" && (
-              <div data-testid="settings-account-page" className="bosun-settings-body">
-                <SettingSection title="当前会话">
-                  <SettingRow label="运行模式">
-                    <span className="badge badge--neutral" data-testid="settings-runtime-mode">
-                      {runtimeModeLabel}
-                    </span>
-                  </SettingRow>
-                  <SettingRow label="账号 ID">
-                    <span className="mono" style={{ fontSize: 13, color: "var(--subtitle)" }}>
-                      {source.accountId ?? "—"}
-                    </span>
-                  </SettingRow>
-                  <SettingRow
-                    label="服务器地址"
-                    detail={
-                      isDemo
-                        ? "当前为演示模式，保存的地址仅在切换到账号登录时生效。"
-                        : ownServer
-                          ? "要换服务器，请先退出登录，再在登录页填写新地址。"
-                          : "修改后将在下次重新连接时生效。"
-                    }
-                    last
-                  >
-                    {ownServer ? (
-                      <span className="mono" data-testid="settings-server-address" style={{ fontSize: 13, color: "var(--subtitle)" }}>
-                        {ownServer}
-                      </span>
-                    ) : (
-                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                        <input
-                          type="url"
-                          aria-label="中继地址"
-                          className="field mono"
-                          style={{ width: 260, minHeight: 34, fontSize: 12.5 }}
-                          value={relayDraft}
-                          onChange={e => {
-                            setRelayDraft(e.target.value);
-                            setRelaySavedNote(false);
-                          }}
-                        />
-                        <button
-                          type="button"
-                          className="btn btn--secondary btn--sm"
-                          style={{ minHeight: 34 }}
-                          onClick={() => {
-                            setRelayUrl(relayDraft.trim());
-                            setRelaySavedNote(true);
-                          }}
-                        >
-                          {relaySavedNote ? "已保存" : "保存"}
-                        </button>
-                      </div>
-                    )}
-                  </SettingRow>
-                </SettingSection>
-
-                <SettingSection title={`${isDemo ? "示例设备列表" : "已授权设备"} (${activeDevices.length})`}>
-                  {activeDevices.length === 0 ? (
-                    <div style={{ fontSize: 13, color: "var(--description)", padding: "8px 0" }}>
-                      暂无已授权设备。
-                    </div>
-                  ) : (
-                    activeDevices.map((dev, idx) => (
-                      <SettingRow
-                        key={dev.device}
-                        label={`${dev.name}${dev.current ? "（当前设备）" : ""}`}
-                        detail={[
-                          dev.platform,
-                          dev.securityCode.length > 0
-                            ? `${isDemo ? "示例指纹" : "安全码"} ${dev.securityCode.slice(0, 4).join(" ")}`
-                            : null,
-                        ]
-                          .filter(Boolean)
-                          .join(" · ")}
-                        last={idx === activeDevices.length - 1}
-                      >
-                        <div
-                          data-testid={`settings-active-device:${dev.device}`}
-                          style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "var(--description)" }}
-                        >
-                          {dev.online === true ? (
-                            <>
-                              <StatusDot tone="success" />
-                              <span>在线</span>
-                            </>
-                          ) : dev.online === false ? (
-                            <>
-                              <StatusDot tone="neutral" />
-                              <span>离线</span>
-                            </>
-                          ) : (
-                            <span>已授权</span>
-                          )}
-                        </div>
-                      </SettingRow>
-                    ))
-                  )}
-                  <p
-                    data-testid="settings-pairing-guidance"
-                    style={{ margin: "10px 0 0", fontSize: 12.5, lineHeight: 1.5, color: "var(--description)" }}
-                  >
-                    要在其他设备上使用此账号，请在新设备登录同一邮箱并按提示完成授权。
-                  </p>
-                </SettingSection>
-
-                {removedDevices.length > 0 && (
-                  <SettingSection title={`已移除设备 (${removedDevices.length})`}>
-                    {removedDevices.map((dev, idx) => (
-                      <SettingRow
-                        key={dev.device}
-                        label={dev.name}
-                        detail={dev.platform}
-                        last={idx === removedDevices.length - 1}
-                      >
-                        <span
-                          data-testid={`settings-removed-device:${dev.device}`}
-                          style={{ fontSize: 12.5, color: "var(--helper)" }}
-                        >
-                          已移除
-                        </span>
-                      </SettingRow>
-                    ))}
-                  </SettingSection>
-                )}
-
-                <SettingSection title="会话操作">
-                  <SettingRow
-                    label={isDemo ? "切换到实时中继登录" : "退出当前账号"}
-                    detail="切换登录不会删除远端机器上的工作区文件。"
-                    last
-                  >
-                    <button
-                      type="button"
-                      className="btn btn--danger btn--sm"
-                      style={{ minHeight: 34 }}
-                      data-testid="switch-signin-btn"
-                      onClick={onSwitchToSignIn}
-                    >
-                      <LogOut size={14} strokeWidth={1.8} />
-                      <span>{isDemo ? "切换到实时中继登录" : "退出登录"}</span>
-                    </button>
-                  </SettingRow>
-                </SettingSection>
-              </div>
-            )}
+            {currentPage === "account" && (loginMethods
+              ? <LoginMethodsPage port={loginMethods} />
+              : (
+                <AccountPage
+                  source={source}
+                  onSignOut={onSwitchToSignIn}
+                  onAddDevice={onOpenConnectMachine}
+                  onOpenLoginMethods={() => setShowLoginMethods(true)}
+                  // The desktop app connects by itself, so an address kept here would never reach it.
+                  onServerChange={isMacDesktopBridge() || source.mode === "demo" ? undefined : setRelayUrl}
+                  allowInsecureServer={isLoopbackBrowserOrigin()}
+                />
+              ))}
 
             {/* ---- 2. 运行时 (`RuntimesPage.tsx`) ---- */}
             {currentPage === "runtimes" && (
