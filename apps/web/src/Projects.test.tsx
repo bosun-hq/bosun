@@ -11,6 +11,7 @@ import {
   type ThreadSnapshot,
   type TimelineItem,
   type WorkTaskRequest,
+  taskCode,
 } from "@bosun/client-core";
 import { App } from "./App.tsx";
 import { groupDispatched } from "./components/DispatchedTasks.tsx";
@@ -64,6 +65,7 @@ describe("project page", () => {
     expect(within(pinned).queryByTestId("project-row:project:inference-engine")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId(`project-row:${BOSUN}`));
+    fireEvent.click(screen.getByTestId("project-beside-hide"));
     const tabs = screen.getByTestId("project-tabs");
     expect(screen.getByTestId("thread-screen")).toHaveAttribute("data-thread-id", "thr_bosun_main");
     fireEvent.click(within(tabs).getByTestId("project-tab:tasks"));
@@ -82,6 +84,81 @@ describe("project page", () => {
     fireEvent.click(screen.getByTestId("project-tab:more"));
     fireEvent.click(screen.getByTestId("project-more:plans"));
     expect(screen.getByTestId("plan-delivery-panel")).toBeInTheDocument();
+  });
+});
+
+describe("the list beside the main chat", () => {
+  const list = () => screen.getByTestId("project-screen");
+  const openProject = (width = 1440) => {
+    setWidth(width);
+    render(<App initialSource={demo} />);
+    fireEvent.click(screen.getByTestId(`project-row:${BOSUN}`));
+  };
+
+  it("shows both on a wide screen, and one at a time where they do not fit", () => {
+    openProject();
+    expect(screen.getByTestId("thread-screen")).toHaveAttribute("data-thread-id", "thr_bosun_main");
+    fireEvent.click(within(list()).getByTestId("project-tab:context"));
+    expect(within(list()).getByTestId("project-context")).toBeInTheDocument();
+    expect(screen.getByTestId("thread-screen")).toBeInTheDocument();
+    act(() => setWidth(1100));
+    expect(screen.queryByTestId("thread-screen")).not.toBeInTheDocument();
+    expect(screen.getByTestId("project-context")).toBeInTheDocument();
+    expect(screen.queryByTestId("project-beside-show")).not.toBeInTheDocument();
+  });
+
+  it("remembers that the user hid it, and which groups are closed", () => {
+    openProject();
+    fireEvent.click(within(list()).getByTestId("task-group-needs_you-toggle"));
+    expect(within(list()).queryByTestId("task-row:thr_web_push")).not.toBeInTheDocument();
+    const chat = screen.getByTestId("thread-screen");
+    fireEvent.click(screen.getByTestId("project-beside-hide"));
+    // The chat does not start over.
+    expect(screen.getByTestId("thread-screen")).toBe(chat);
+    cleanup();
+    openProject();
+    expect(screen.queryByTestId("project-screen")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("project-beside-show"));
+    expect(within(list()).getByTestId("task-group-needs_you-toggle")).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("finds a task by number, title or pull request, also in a closed group", () => {
+    openProject();
+    const search = (value: string) => fireEvent.change(screen.getByTestId("tasks-search"), { target: { value } });
+    const code = screen.getByTestId("task-code:thr_web_push").textContent!;
+    for (const text of [code.toLowerCase(), "web 管线", "#412"]) {
+      search(text);
+      expect(within(list()).getByTestId("task-row:thr_web_push")).toBeInTheDocument();
+      expect(within(list()).queryByTestId("task-row:thr_mobile_safe_area")).not.toBeInTheDocument();
+    }
+    search("cors");
+    expect(within(list()).getByTestId("task-row:itm_sub_2")).toBeInTheDocument();
+    search("没有这个");
+    expect(within(list()).getByTestId("project-search-results")).toHaveTextContent("没有找到");
+  });
+
+  it("lists what threads contain under the ones it names, within the filters", () => {
+    openProject();
+    fireEvent.change(screen.getByTestId("tasks-search"), { target: { value: "推送" } });
+    expect(within(list()).getByTestId("task-row:thr_web_push")).toBeInTheDocument();
+    expect(within(list()).queryByTestId("project-search-hit:title:thr_web_push")).not.toBeInTheDocument();
+    expect(within(list()).getAllByTestId(/^project-search-hit:thr_web_push:/).length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByTestId("tasks-filter"));
+    fireEvent.click(screen.getByRole("option", { name: /^待做/ }));
+    expect(within(list()).getByTestId("ticket:tkt_demo_quiet_hours")).toBeInTheDocument();
+    expect(within(list()).queryByTestId(/^project-search-hit:/)).not.toBeInTheDocument();
+  });
+
+  it("keeps the number of a ticket when it starts", async () => {
+    openProject();
+    const ticket = within(list()).getByTestId("ticket:tkt_demo_quiet_hours");
+    const code = taskCode("tkt_demo_quiet_hours");
+    expect(ticket).toHaveTextContent(code);
+    fireEvent.click(within(ticket).getByTestId("ticket-start:tkt_demo_quiet_hours"));
+    await waitFor(() => expect(demo.threads().some(t => t.ticketId === "tkt_demo_quiet_hours")).toBe(true));
+    const started = demo.threads().find(t => t.ticketId === "tkt_demo_quiet_hours")!;
+    fireEvent.click(screen.getByTestId(`project-row:${BOSUN}`));
+    expect(await within(list()).findByTestId(`task-code:${started.id}`)).toHaveTextContent(code);
   });
 });
 
@@ -410,10 +487,11 @@ describe("requests in the list", () => {
     render(<App initialSource={demo} />);
     fireEvent.click(screen.getByTestId(`project-row:${BOSUN}`));
     fireEvent.click(screen.getByTestId("project-tab:tasks"));
+    fireEvent.click(screen.getByTestId("task-asks:thr_web_push"));
     const [button] = within(screen.getByTestId("task-row:thr_web_push")).getAllByRole("button", { name: "批准一次" });
     fireEvent.click(button!);
     await waitFor(() => expect(approve).toHaveBeenCalledWith("thr_web_push", expect.any(String), "approve_once"));
-    expect(screen.queryByTestId("thread-screen")).not.toBeInTheDocument();
+    expect(screen.getByTestId("thread-screen")).toHaveAttribute("data-thread-id", "thr_bosun_main");
   });
 
   it("offers no approval for a request that needs more than one line to read", () => {
@@ -421,6 +499,7 @@ describe("requests in the list", () => {
     render(<App initialSource={demo} />);
     fireEvent.click(screen.getByTestId(`project-row:${BOSUN}`));
     fireEvent.click(screen.getByTestId("project-tab:tasks"));
+    fireEvent.click(screen.getByTestId("task-asks:thr_web_push"));
     const row = screen.getByTestId("task-row:thr_web_push");
     const requests = within(row).getAllByTestId(/^task-request:/);
     expect(within(row).getAllByRole("button", { name: "批准一次" }).length).toBeLessThan(requests.length);

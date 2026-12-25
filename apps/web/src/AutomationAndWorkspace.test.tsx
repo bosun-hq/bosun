@@ -17,6 +17,15 @@ function setViewport(width: number, height = 900) {
   window.dispatchEvent(new Event("resize"));
 }
 
+/** The tools share one tab in the list beside the main chat. */
+function openProjectTool(tool: "plans" | "schedules" | "browser") {
+  // A project without a main chat has room for a tab of its own.
+  const tab = screen.queryByTestId(`project-tab:${tool}`);
+  if (tab) return void fireEvent.click(tab);
+  fireEvent.click(screen.getByTestId("project-tab:more"));
+  fireEvent.click(screen.getByTestId(`project-more:${tool}`));
+}
+
 describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Sharing", () => {
   beforeEach(() => {
     window.localStorage.clear();
@@ -138,17 +147,19 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
 
     // 1. Overview: each request opens where it is answered, and finished work is collapsed
     expect(screen.queryByTestId("task-center-back")).not.toBeInTheDocument();
-    expect(screen.getByTestId("task-group-needs_you")).toHaveTextContent("KV Cache 分块回收优化方案");
-    expect(screen.getByTestId("task-status:thr_web_push")).toHaveTextContent("等 CI");
+    fireEvent.click(screen.getByTestId("task-asks:thr_web_push"));
+    expect(screen.getByTestId("task-row:thr_web_push")).toHaveTextContent("等 CI");
     expect(screen.queryByTestId("task-row:itm_sub_2")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId("task-group-done-toggle"));
     expect(screen.getByTestId("task-row:itm_sub_2")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("task-asks:thr_kv_cache"));
+    expect(screen.getByTestId("task-group-needs_you")).toHaveTextContent("KV Cache 分块回收优化方案");
     fireEvent.click(screen.getByTestId("task-request:dec_escalate_prod_1"));
     expect(screen.getByTestId("decision-card:dec_escalate_prod_1")).toBeInTheDocument();
 
     // 2. Plan Lifecycle (P0 #2), Parent Child Decisions (P0 #3), Delivery Watches (P0 #4)
     fireEvent.click(screen.getByTestId("project-row:remote:github.com/bosun-hq/bosun"));
-    fireEvent.click(screen.getByTestId("project-tab:plans"));
+    openProjectTool("plans");
     expect(screen.getByTestId("plan-delivery-panel")).toBeInTheDocument();
     expect(screen.getByTestId("plan-status:plan_web_push_release")).toHaveTextContent("等待外部状态");
     expect(screen.getByTestId("plan-ext-wait:pi_2")).toHaveTextContent("外部等待");
@@ -156,7 +167,7 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     // Each project shows only its own records
     expect(screen.queryByTestId("plan-edit:plan_kv_rollout")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId("project-row:project:inference-engine"));
-    fireEvent.click(screen.getByTestId("project-tab:plans"));
+    openProjectTool("plans");
 
     // Edit & confirm `plan_kv_rollout`
     fireEvent.click(screen.getByTestId("plan-edit:plan_kv_rollout"));
@@ -186,7 +197,7 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     expect(await screen.findByTestId("decision-card:dec_escalate_prod_1")).toHaveTextContent("你已拒绝");
 
     fireEvent.click(screen.getByTestId("project-row:remote:github.com/bosun-hq/bosun"));
-    fireEvent.click(screen.getByTestId("project-tab:plans"));
+    openProjectTool("plans");
 
     // A decision that the parent agent took itself
     expect(screen.getByTestId("decision-card:dec_parent_auto_1")).toHaveTextContent("父 Agent 已自动处理");
@@ -197,7 +208,7 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     expect(await screen.findByTestId("watch-card:watch_ci_412")).toHaveTextContent("cancelled");
 
     // 3. Wake Timers (P0 #1) + Cron & Authenticated Webhooks (P1 #5)
-    fireEvent.click(screen.getByTestId("project-tab:schedules"));
+    openProjectTool("schedules");
     expect(screen.getByTestId("wake-webhook-panel")).toBeInTheDocument();
     expect(screen.getByTestId("wake-state:wake_arm_offline")).toHaveTextContent("等待在线");
     // Legacy wake jobs without explicit `action` default to `仅提醒` (`notify_only`)
@@ -244,7 +255,7 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     expect(await screen.findByText("Release Hook")).toBeInTheDocument();
 
     // 4. Scoped, Revocable Browser Sharing (P1 #8)
-    fireEvent.click(screen.getByTestId("project-tab:browser"));
+    openProjectTool("browser");
     expect(screen.getByTestId("browser-share-panel")).toBeInTheDocument();
 
     // Reject disallowed scheme
@@ -354,6 +365,7 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
 
     // 8. Opening linked subtask from Task Center list (`task-child:itm_sub_1`) opens parent on LEFT + child on RIGHT!
     fireEvent.click(screen.getByTestId("sidebar-tasks-btn"));
+    fireEvent.click(screen.getByTestId("task-expand:itm_sub_1"));
     fireEvent.click(screen.getByTestId("task-child:itm_sub_1"));
     expect(screen.getByTestId("subtask-right-pane")).toHaveAttribute("data-child-thread", "thr_sub_sw_verify");
     expect(within(screen.getByTestId("desktop-workspace-card")).getByTestId("thread-screen")).toHaveAttribute(
@@ -713,7 +725,7 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     fireEvent.click(screen.getByTestId("project-row:remote:github.com/bosun-hq/bosun"));
 
     // 2. Plan & Delivery: explicit unavailable notice, ZERO dead confirm/edit/pause/cancel/decision/watch buttons
-    fireEvent.click(screen.getByTestId("project-tab:plans"));
+    openProjectTool("plans");
     expect(screen.getByTestId("plan-delivery-unavailable")).toBeInTheDocument();
     expect(screen.queryByTestId("plan-confirm:plan_kv_rollout")).not.toBeInTheDocument();
     expect(screen.queryByTestId("plan-edit:plan_kv_rollout")).not.toBeInTheDocument();
@@ -721,7 +733,7 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     expect(screen.queryByTestId("watch-cancel:watch_ci_412")).not.toBeInTheDocument();
 
     // 3. Wake & Webhook: NO dead create forms or row mutation buttons; clear unavailable notices rendered
-    fireEvent.click(screen.getByTestId("project-tab:schedules"));
+    openProjectTool("schedules");
     expect(screen.getByTestId("wake-unavailable-notice")).toBeInTheDocument();
     expect(screen.getByTestId("webhook-unavailable-notice")).toBeInTheDocument();
     expect(screen.queryByTestId("wake-create-form")).not.toBeInTheDocument();
@@ -732,7 +744,7 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     expect(screen.queryByTestId("wake-delete:wake_ci_check")).not.toBeInTheDocument();
 
     // 4. Browser Share: NO dead create form or revoke button; clear unavailable notice rendered
-    fireEvent.click(screen.getByTestId("project-tab:browser"));
+    openProjectTool("browser");
     expect(screen.getByTestId("browser-share-unavailable-notice")).toBeInTheDocument();
     expect(screen.queryByTestId("browser-share-form")).not.toBeInTheDocument();
     expect(screen.queryByTestId("browser-share-submit")).not.toBeInTheDocument();
@@ -759,11 +771,11 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     });
     const { unmount: unmountFail } = render(<App initialSource={failingSource} />);
     fireEvent.click(screen.getByTestId("project-row:remote:github.com/bosun-hq/bosun"));
-    fireEvent.click(screen.getByTestId("project-tab:schedules"));
+    openProjectTool("schedules");
     fireEvent.click(screen.getByTestId("wake-pause:wake_ci_check"));
     expect(await screen.findByTestId("wake-webhook-error")).toHaveTextContent("权限不足");
 
-    fireEvent.click(screen.getByTestId("project-tab:browser"));
+    openProjectTool("browser");
     fireEvent.click(screen.getByTestId("browser-share-revoke:bshare_local_preview"));
     expect(await screen.findByTestId("browser-share-error")).toHaveTextContent("中继连接已断开");
     unmountFail();

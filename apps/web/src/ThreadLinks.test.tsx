@@ -99,7 +99,7 @@ describe("links between threads", () => {
 });
 
 describe("search in a project", () => {
-  const search = (value: string) => fireEvent.change(screen.getByTestId("project-search"), { target: { value } });
+  const search = (value: string) => fireEvent.change(screen.getByTestId("tasks-search"), { target: { value } });
 
   it.each([375, 1440])("opens the thread at the message that was found (%i px)", width => {
     openTasks(width);
@@ -118,7 +118,7 @@ describe("search in a project", () => {
     openTasks(1440);
     search("没有这个词吧");
     expect(screen.getByTestId("project-search-results")).toHaveTextContent("没有找到");
-    fireEvent.click(screen.getByTestId("project-search-clear"));
+    fireEvent.click(screen.getByTestId("tasks-search-clear"));
     expect(screen.getByTestId("task-row:thr_web_push")).toBeInTheDocument();
     search("正文由客户端解密");
     fireEvent.click(screen.getByTestId(/^project-search-hit:decision:/));

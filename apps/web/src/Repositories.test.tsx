@@ -234,7 +234,7 @@ describe("a machine that is offline", () => {
     await act(() => demo.sendMessage("thr_bosun_main", "明天继续"));
     expect(screen.getByTestId("waiting-message")).toHaveTextContent("明天继续等 MacBook Pro 上线");
 
-    click("project-tab:tasks");
+    click("task-asks:thr_web_push");
     expect(screen.getByTestId("task-offline:thr_web_push")).toHaveTextContent("机器离线 · 最后同步 5 分钟前 · 改动还在那台机器上");
   });
 });

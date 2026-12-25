@@ -390,7 +390,7 @@ export function NewThreadScreen({
           {home && (
             <button type="button" className="btn btn--ghost btn--sm bosun-new-thread-desktop__back" data-testid="new-thread-back" onClick={onBack}>
               <ArrowLeft size={16} strokeWidth={1.8} aria-hidden="true" />
-              <span>返回线程列表</span>
+              <span>返回</span>
             </button>
           )}
           <h1 className="bosun-new-thread-desktop__title">{desktopTitle}</h1>

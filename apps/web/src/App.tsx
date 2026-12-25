@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { BarChart3, Columns2, ListTodo, MessageSquare, Plus, Settings, X } from "lucide-react";
+import { BarChart3, Columns2, ListTodo, MessageSquare, PanelRightOpen, Plus, Settings, X } from "lucide-react";
 import {
   buildProjectHomes,
   buildWorkTasks,
@@ -67,6 +67,7 @@ import {
   type WebAuthServices,
 } from "./screens/SignInScreen.tsx";
 import { TasksTab, type ProjectTool } from "./screens/TasksTab.tsx";
+import { useStoredState } from "./components/useStoredState.ts";
 import { ProjectScreen, ProjectTabs, type ProjectView } from "./screens/ProjectScreen.tsx";
 import { IncomingTaskDialog } from "./components/IncomingTaskCard.tsx";
 import { canMoveThread, isThreadMovedOrMoving, MoveThreadDialog } from "./components/MoveThread.tsx";
@@ -281,6 +282,8 @@ function BosunShell({
   /** An open project that has no main chat yet. With one, the open thread says which project it is. */
   const [emptyProjectKey, setEmptyProjectKey] = useState<string | null>(null);
   const [projectView, setProjectView] = useState<{ key: string; view: ProjectView } | null>(null);
+  /** The user wants the main chat on its own, also where the list fits beside it. */
+  const [besideHidden, setBesideHidden] = useStoredState("bosun.web.project-list-hidden.v1", false, (v): v is boolean => typeof v === "boolean");
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [incomingTaskId, setIncomingTaskId] = useState<string | null>(null);
   /** The moves on this device that still run or have something to say. The first one that is not away shows. */
@@ -1072,9 +1075,12 @@ function BosunShell({
     home: ProjectHome,
     renderChat: (tabs: React.ReactNode) => React.ReactNode,
     tabsInPage = !isDesktop,
+    beside = false,
   ) => (
     <ProjectScreen
       tabsInPage={tabsInPage}
+      beside={beside}
+      onHideBeside={() => setBesideHidden(true)}
       key={home.key}
       source={source}
       homes={homes}
@@ -1644,6 +1650,9 @@ function BosunShell({
     const desktopRoute: DesktopRoute = creatingThread ? "new" : tab === "settings" ? "threads" : tab;
 
     const mainW = usageAvailableWidth(windowWidth, sidebarOpen, true, 280);
+    // Details of the chat take the place of the list.
+    const fitsBeside = Boolean(openHome?.chat) && !isMultiPane && !splitOpen && mainW >= PROJECT_BESIDE_MIN_WIDTH;
+    const beside = fitsBeside && !besideHidden;
     const usageStacked = usageToolbarLayout(mainW, sidebarOpen) === "stacked";
     const usageBaseSnap =
       desktopRoute === "usage"
@@ -1721,15 +1730,29 @@ function BosunShell({
             activeRoute={desktopRoute}
             thread={activeThreadSummary}
             {...(openHome ? { projectName: openHome.name } : {})}
-            {...(openHome && !isMultiPane
+            {...(openHome && !isMultiPane && !beside
               ? {
                   projectTabs: (
+                    <>
                     <ProjectTabs
                       view={viewOf(openHome)}
                       narrow={windowWidth < 1200}
                       touch={false}
                       onViewChange={view => setProjectView({ key: openHome.key, view })}
                     />
+                    {fitsBeside && (
+                      <button
+                        type="button"
+                        className="bosun-chrome-icon-btn"
+                        data-testid="project-beside-show"
+                        aria-label="在对话右侧显示列表"
+                        title="在对话右侧显示列表"
+                        onClick={() => setBesideHidden(false)}
+                      >
+                        <PanelRightOpen size={16} strokeWidth={1.8} />
+                      </button>
+                    )}
+                    </>
                   ),
                 }
               : {})}
@@ -1932,7 +1955,7 @@ function BosunShell({
                   onMoveThread={openMove}
                 />
                 );
-                return openHome ? renderProject(openHome, chat) : chat();
+                return openHome ? renderProject(openHome, chat, false, beside) : chat();
               })()}
 
               {desktopRoute === "threads" && !emptyProject && isMultiPane && (
@@ -2519,6 +2542,9 @@ interface ProjectDraft {
   text: string;
   attachments: PendingAttachment[];
 }
+
+/** Room for a readable chat and the list beside it. */
+const PROJECT_BESIDE_MIN_WIDTH = 960;
 
 const NO_DRAFT: ProjectDraft = { text: "", attachments: [] };
 

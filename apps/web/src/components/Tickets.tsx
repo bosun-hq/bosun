@@ -111,6 +111,7 @@ export function TicketRow({
   source,
   chatId,
   ticket,
+  code,
   projectName,
   onOpenThread,
   onCreatedUnsent,
@@ -118,6 +119,8 @@ export function TicketRow({
   source: BosunDataSource;
   chatId: ThreadId;
   ticket: ProjectTicket;
+  /** Shows it on one line, with this code. */
+  code?: string;
   projectName?: string;
   onOpenThread: (threadId: ThreadId) => void;
   onCreatedUnsent?: (unsent: UnsentStart) => void;
@@ -156,32 +159,53 @@ export function TicketRow({
 
   const latest = briefHeadline(ticket.text);
   const meta = [projectName, `${ticket.by === "agent" ? "Agent " : ""}${formatRelativeTime(ticket.createdAt)}记下`].filter(Boolean).join(" · ");
+  const actions = (
+    <span className="bosun-ticket__actions">
+      <button type="button" data-testid={`ticket-choose:${ticket.id}`} className="btn btn--ghost btn--sm" aria-haspopup="dialog" disabled={busy} onClick={() => setDialog("start")}>
+        选择机器
+      </button>
+      <button
+        type="button"
+        data-testid={`ticket-start:${ticket.id}`}
+        className="btn btn--secondary btn--sm"
+        aria-busy={(busy && !dialog) || undefined}
+        disabled={busy}
+        {...(usual.input ? { title: `在 ${usual.machine!.name} 上用 ${usual.catalog!.runtime} 开始` } : {})}
+        onClick={() => (usual.input ? void start(usual.input) : setDialog("start"))}
+      >
+        {busy && !dialog ? "正在开始…" : "开始"}
+      </button>
+    </span>
+  );
   return (
-    <div data-testid={`ticket:${ticket.id}`} className="bosun-task-row">
-      <div className="bosun-task-row__thread bosun-ticket">
-        <TaskStatusIcon status="todo" />
-        <button type="button" data-testid={`ticket-open:${ticket.id}`} className="bosun-task-row__link" aria-haspopup="dialog" onClick={() => setDialog("edit")}>
-          <span className="truncate bosun-task-row__title">{ticket.title}</span>
-          {latest && <span className="truncate bosun-task-row__latest">{latest}</span>}
-          <span className="truncate bosun-task-row__meta">{meta}</span>
-        </button>
-        <span className="bosun-ticket__actions">
-          <button type="button" data-testid={`ticket-choose:${ticket.id}`} className="btn btn--ghost btn--sm" aria-haspopup="dialog" disabled={busy} onClick={() => setDialog("start")}>
-            选择机器
-          </button>
+    <div data-testid={`ticket:${ticket.id}`} className={code ? "bosun-task-line" : "bosun-task-row"}>
+      {code ? (
+        <div className="bosun-task-line__row">
           <button
             type="button"
-            data-testid={`ticket-start:${ticket.id}`}
-            className="btn btn--secondary btn--sm"
-            aria-busy={(busy && !dialog) || undefined}
-            disabled={busy}
-            {...(usual.input ? { title: `在 ${usual.machine!.name} 上用 ${usual.catalog!.runtime} 开始` } : {})}
-            onClick={() => (usual.input ? void start(usual.input) : setDialog("start"))}
+            data-testid={`ticket-open:${ticket.id}`}
+            className="bosun-task-line__open"
+            aria-haspopup="dialog"
+            title={[ticket.title, latest, meta].filter(Boolean).join("\n")}
+            onClick={() => setDialog("edit")}
           >
-            {busy && !dialog ? "正在开始…" : "开始"}
+            <span className="bosun-task-line__code">{code}</span>
+            <TaskStatusIcon status="todo" size={16} />
+            <span className="truncate bosun-task-line__title">{ticket.title}</span>
           </button>
-        </span>
-      </div>
+          {actions}
+        </div>
+      ) : (
+        <div className="bosun-task-row__thread bosun-ticket">
+          <TaskStatusIcon status="todo" />
+          <button type="button" data-testid={`ticket-open:${ticket.id}`} className="bosun-task-row__link" aria-haspopup="dialog" onClick={() => setDialog("edit")}>
+            <span className="truncate bosun-task-row__title">{ticket.title}</span>
+            {latest && <span className="truncate bosun-task-row__latest">{latest}</span>}
+            <span className="truncate bosun-task-row__meta">{meta}</span>
+          </button>
+          {actions}
+        </div>
+      )}
       {error && !dialog && <p className="bosun-new-project__caption" role="alert">{error}</p>}
       {dialog === "edit" && <TicketDialog source={source} home={home} ticket={ticket} onClose={() => setDialog(null)} />}
       {dialog === "start" && (
