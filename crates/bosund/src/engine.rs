@@ -12073,10 +12073,15 @@ pub(crate) mod tests {
         inode: u64,
     ) -> Value {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-        let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
-        let (read, mut write) = stream.split();
-        let mut lines = tokio::io::BufReader::new(read).lines();
-        let challenge = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        // Right after it was paired, the daemon closes the connection until it has read the whole device list.
+        let (mut lines, mut write, challenge) = loop {
+            let (read, write) = tokio::net::UnixStream::connect(socket).await.unwrap().into_split();
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            if let Some(line) = lines.next_line().await.unwrap() {
+                break (lines, write, serde_json::from_str(&line).unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
         let folder = crate::identity_ext::LocalProjectDirectory {
             device: fs::metadata(path).unwrap().dev().to_string(),
             inode: inode.to_string(),
