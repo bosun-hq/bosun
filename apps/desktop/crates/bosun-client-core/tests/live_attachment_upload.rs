@@ -316,6 +316,8 @@ async fn run_attachment_flow(thread_scoped: bool) {
         let mut thread_chain: Option<(String, [u8; 32], u64, [u8; 32])> = None;
         let mut resolved: HashSet<String> = HashSet::new();
         let mut sent_messages = 0usize;
+        // A command that comes again gets its first answer, as from the daemon.
+        let mut answered: HashMap<String, String> = HashMap::new();
 
         while let Some(Ok(msg)) = ws.next().await {
             let Message::Text(text) = msg else { continue };
@@ -377,6 +379,10 @@ async fn run_attachment_flow(thread_scoped: bool) {
             let env: CommandEnvelope = serde_json::from_value(frame).unwrap();
             let body = open_signed_command(&env, &client_sign_pk, &machine_for_server)
                 .expect("client cmd must verify & decrypt");
+            if let Some(reply) = answered.get(&env.id) {
+                ws.send(Message::Text(reply.clone().into())).await.unwrap();
+                continue;
+            }
             executed_ops_srv.lock().unwrap().push(body.clone());
 
             let op = body["op"].as_str().unwrap_or_default();
@@ -543,9 +549,9 @@ async fn run_attachment_flow(thread_scoped: bool) {
                 &reply_body,
             )
             .unwrap();
-            ws.send(Message::Text(serde_json::to_string(&reply_env).unwrap().into()))
-                .await
-                .unwrap();
+            let reply = serde_json::to_string(&reply_env).unwrap();
+            answered.insert(env.id.clone(), reply.clone());
+            ws.send(Message::Text(reply.into())).await.unwrap();
             for g in post_grants {
                 ws.send(Message::Text(g.to_string().into())).await.unwrap();
             }
