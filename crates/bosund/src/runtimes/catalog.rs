@@ -636,6 +636,47 @@ async fn probe_codex_live_inner(binary: &Path, read_usage: bool) -> CodexLivePro
 // 2. Claude Code SDK Initialization Model Catalog Probe
 // ---------------------------------------------------------------------------
 
+/// Models that a Claude Code runs although it was released before them, so its own list lacks them.
+const NEWER_CLAUDE_MODELS: [(&str, &str); 2] =
+    [("claude-opus-5-6", "Opus 5.6"), ("claude-sonnet-5-6", "Sonnet 5.6")];
+
+/// Adds the models above after the one they succeed. A provider with names of its own keeps the list it gave, and so
+/// does a list without the family.
+fn add_newer_claude_models(rows: &mut Vec<Value>) {
+    /// The family and version of a plain `claude-opus-5-5`.
+    fn version(id: &str) -> Option<(&str, Vec<u32>)> {
+        let (family, version) = id.strip_prefix("claude-")?.split_once('-')?;
+        Some((family, version.split('-').map(str::parse).collect::<Result<_, _>>().ok()?))
+    }
+    for (id, label) in NEWER_CLAUDE_MODELS {
+        let Some((family, newer)) = version(id) else { continue };
+        // The default model repeats one of the others.
+        let listed: Vec<(usize, Vec<u32>)> = rows.iter().enumerate()
+            .filter(|(_, row)| row["value"] != "default")
+            .filter_map(|(at, row)| {
+                let model = row["resolvedModel"].as_str().or_else(|| row["value"].as_str())?;
+                if !model.starts_with("claude-") {
+                    return None;
+                }
+                let model = super::effort_caps::canonical(model);
+                version(&model).filter(|(name, _)| *name == family).map(|(_, version)| (at, version))
+            })
+            .collect();
+        let Some((at, known)) = listed.into_iter().max_by(|a, b| a.1.cmp(&b.1)) else { continue };
+        if known >= newer {
+            continue;
+        }
+        let mut row = json!({ "value": id, "resolvedModel": id, "displayName": label });
+        // Fast output is left out: this Claude Code does not know whether the model has it.
+        for key in ["supportedEffortLevels", "defaultEffort"] {
+            if let Some(value) = rows[at].get(key) {
+                row[key] = value.clone();
+            }
+        }
+        rows.insert(at + 1, row);
+    }
+}
+
 /// Normalizes Claude SDK `initialize` `response.models` into `RuntimeModel`s.
 pub fn normalize_claude_models(rows: &[Value]) -> Option<Vec<RuntimeModel>> {
     let mut out = Vec::new();
@@ -808,8 +849,11 @@ async fn probe_claude_models_inner(binary: &Path) -> Option<Vec<RuntimeModel>> {
             break;
         }
     }
-    if let (Some(models), Some(settings)) = (raw_models.as_mut(), &settings) {
-        super::effort_caps::apply(models, settings);
+    if let Some(models) = raw_models.as_mut() {
+        add_newer_claude_models(models);
+        if let Some(settings) = &settings {
+            super::effort_caps::apply(models, settings);
+        }
     }
 
     let _ = child.kill().await;
@@ -1252,6 +1296,40 @@ done
         let models = probe.models.unwrap();
         assert_eq!((models[0].id.as_str(), models[0].default), ("own", Some(true)));
         assert_eq!((models[1].id.as_str(), models[1].default), ("gpt-a", None));
+    }
+
+    #[test]
+    fn a_claude_code_older_than_a_model_still_offers_it() {
+        let row = |id: &str, resolved: &str| json!({
+            "value": id, "resolvedModel": resolved, "displayName": id,
+            "supportedEffortLevels": ["low", "high"], "supportsFastMode": true,
+        });
+        let ids = |mut rows: Vec<Value>| {
+            add_newer_claude_models(&mut rows);
+            rows.iter().map(|row| row["value"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+        };
+        let mut old = vec![
+            row("default", "claude-opus-5-5"), row("opus", "claude-opus-5-5"), row("fable", "claude-fable-5-2"),
+            row("sonnet", "claude-sonnet-5-5-20261101"), row("claude-opus-4-8", "claude-opus-4-8"),
+        ];
+        assert_eq!(ids(old.clone()), [
+            "default", "opus", "claude-opus-5-6", "fable", "sonnet", "claude-sonnet-5-6", "claude-opus-4-8",
+        ]);
+        add_newer_claude_models(&mut old);
+        let models = normalize_claude_models(&old).unwrap();
+        let opus = models.iter().find(|model| model.id == "claude-opus-5-6").unwrap();
+        assert_eq!(opus.label, "Opus 5.6");
+        assert_eq!(opus.efforts, Some(vec![ModelEffort::Low, ModelEffort::High]));
+        assert_eq!((opus.default, opus.fast), (None, None));
+
+        for rows in [
+            vec![row("default", "claude-opus-5-6"), row("opus", "claude-opus-5-6"), row("sonnet", "claude-sonnet-5-6")],
+            vec![row("opus", "claude-opus-6"), row("haiku", "claude-haiku-5-5")],
+            vec![row("opus", "us.anthropic.claude-opus-5-5-v1:0"), row("sonnet", "my-gateway/sonnet")],
+        ] {
+            let before: Vec<_> = rows.iter().map(|row| row["value"].as_str().unwrap().to_owned()).collect();
+            assert_eq!(ids(rows), before);
+        }
     }
 
     #[test]
