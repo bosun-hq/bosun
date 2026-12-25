@@ -10414,6 +10414,30 @@ pre.bosun-server-preview__frame {
   flex-wrap: wrap;
 }
 
+.bosun-auto-card__text {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+.bosun-auto-card__buttons {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.bosun-auto-delay {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--subtitle);
+}
+.bosun-auto-delay .field {
+  width: 96px;
+}
+.bosun-auto-thread {
+  min-width: 0;
+  max-width: 220px;
+}
 .bosun-auto-card__title {
   margin: 6px 0 0;
   font-size: 14.5px;
@@ -10443,7 +10467,6 @@ pre.bosun-server-preview__frame {
 }
 
 .bosun-wake-card__content {
-  flex: 1 1 0;
   min-width: 0;
   overflow-wrap: break-word;
 }
@@ -10488,13 +10511,6 @@ pre.bosun-server-preview__frame {
   overflow-wrap: break-word;
 }
 
-.bosun-wake-card__actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  flex-shrink: 0;
-}
 
 @media (max-width: 639px) {
   .bosun-wake-card .bosun-auto-card__head {

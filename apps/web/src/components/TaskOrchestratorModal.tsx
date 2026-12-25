@@ -13,6 +13,7 @@ import {
   type RuntimeId,
   type RuntimeLabel,
   type ThreadId,
+  nameApart,
 } from "@bosun/client-core";
 import { threadTitle, unsentStart, type UnsentStart } from "../screens/NewThreadScreen.tsx";
 import { ChoiceSelect } from "./FormControls.tsx";
@@ -68,14 +69,9 @@ export function availableRuntimesForMachine(
   });
 }
 
-function spawnArgument(key: "target" | "project" | "runtime", value: string): string {
-  return `(${key}: \`${value}\`)`;
-}
-
 /**
  * Exact pure prompt builder ported from `apps/client/src/ui/TaskOrchestrator.tsx:94-142`.
- * Preserves coordinator/worker routing so the lead coordinator invokes `spawn_tasks`/`spawn_task`
- * with exact target machine/project/runtime IDs instead of bypassing coordinator routing.
+ * The lead looks up the IDs by name, because the person reads this message too.
  */
 export function buildOrchestrationPrompt(plan: OrchestrationPlan): string {
   const goal = plan.goal.trim();
@@ -98,8 +94,8 @@ export function buildOrchestrationPrompt(plan: OrchestrationPlan): string {
     "",
     "## 编排执行要求",
     workers.length > 1
-      ? `请立即调用 Bosun 的 \`${toolName}\` 工具一次性批量派发以下 ${workers.length} 个子任务，严格使用下列 \`target\`、\`project\`、\`runtime\` 和 \`clientKey\` 参数，不要自行改写机器或项目 ID。`
-      : `请立即调用 Bosun 的 \`${toolName}\` 工具（或 \`spawn_tasks\`）派发以下子任务，严格使用下列 \`target\`、\`project\` 和 \`runtime\` 参数，不要自行改写机器或项目 ID。`,
+      ? `请立即调用 Bosun 的 \`${toolName}\` 工具一次性批量派发以下 ${workers.length} 个子任务，机器和项目的 ID 用 \`list_targets\` 按名称查，不要换成别的机器或项目。`
+      : `请立即调用 Bosun 的 \`${toolName}\` 工具（或 \`spawn_tasks\`）派发以下子任务，机器和项目的 ID 用 \`list_targets\` 按名称查，不要换成别的机器或项目。`,
     ...(enablePeers
       ? [
           "已开启跨机互联协作（`peers`）：请在 `spawn_tasks` 中为每个子任务传入对应的 `peers` 数组，以便各子任务在执行期间直接互通进展与接口约定。",
@@ -114,9 +110,9 @@ export function buildOrchestrationPrompt(plan: OrchestrationPlan): string {
       ? workers.filter(other => other.key !== worker.key).map(other => other.key)
       : [];
     lines.push(`${index + 1}. clientKey: \`${worker.key}\``);
-    lines.push(`   - 目标机器: ${worker.machineName} ${spawnArgument("target", worker.machineId)}`);
-    lines.push(`   - 目标项目: ${worker.projectName} ${spawnArgument("project", worker.projectId)}`);
-    lines.push(`   - 目标运行时: ${worker.runtimeLabel} ${spawnArgument("runtime", worker.runtimeId)}`);
+    lines.push(`   - 目标机器: ${worker.machineName}`);
+    lines.push(`   - 目标项目: ${worker.projectName}`);
+    lines.push(`   - 目标运行时: ${worker.runtimeLabel}`);
     if (enablePeers) {
       lines.push(`   - 互联协作 peers: [${peerKeys.map(key => `\`${key}\``).join(", ")}]`);
     }
@@ -381,11 +377,11 @@ export function TaskOrchestratorModal({
       resolvedWorkers.push({
         key: `worker_${idx + 1}`,
         machineId: targetMachine.id,
-        machineName: targetMachine.name,
+        machineName: nameApart(targetMachine, machines),
         runtimeId: targetRuntime.id,
         runtimeLabel: targetRuntime.label,
         projectId: targetProject.id,
-        projectName: targetProject.name,
+        projectName: nameApart(targetProject, targetMachine.projects),
         prompt: w.prompt.trim(),
       });
     }

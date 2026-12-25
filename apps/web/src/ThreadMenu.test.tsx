@@ -89,7 +89,7 @@ describe("the menu of a thread", () => {
     start();
     openMenu();
     click("thread-pin-btn");
-    expect(await screen.findByTestId("thread-menu-error")).toHaveTextContent("线程密钥正在更新，稍后重试。");
+    expect(await screen.findByTestId("thread-menu-popover-error")).toHaveTextContent("线程密钥正在更新，稍后重试。");
   });
 
   it("deletes a thread for good after one question, and closes it", async () => {
