@@ -1,4 +1,4 @@
-"""Build and sign the Bosun device app and its embedded WidgetKit extension."""
+"""Build and sign the Bosun iOS app for TestFlight."""
 
 import argparse
 import base64
@@ -16,12 +16,9 @@ import subprocess
 import tempfile
 from typing import NamedTuple
 
-from ios_staging_package import client_entry, restrict_staging_capabilities
-
 ROOT = Path(__file__).resolve().parents[1]
 BUNDLE_ID = "dev.bosun.client"
-WIDGET_ID = f"{BUNDLE_ID}.activity"
-RELAY_PACKAGER = Path(__file__).with_name("package-client-relay.ts").resolve()
+ORIGIN_NAME = "BOSUN_PRODUCTION_API_ORIGIN"
 
 
 def run(*argv):
@@ -69,36 +66,34 @@ def read_profile(path, bundle_id):
 
 
 def signing_inputs(args, report=False):
-    host = read_profile(args.host_profile, BUNDLE_ID)
-    widget = read_profile(args.widget_profile, WIDGET_ID)
-    if (host.team, host.prefix) != (widget.team, widget.prefix):
-        raise ValueError("The host and widget profiles must share a signing team and prefix")
-    if host.entitlements.get("aps-environment") != "production":
+    profile = read_profile(args.profile, BUNDLE_ID)
+    if profile.entitlements.get("aps-environment") != "production":
         raise ValueError(f"The App Store profile for {BUNDLE_ID} must allow production APNs")
     available = read("security", "find-identity", "-v", "-p", "codesigning", args.keychain).decode()
-    fingerprints = dict(re.findall(r'^\s*\d+\) ([0-9A-F]{40}) "(Apple Distribution: [^"]+)"', available, re.M))
-    for bundle_id, profile in [(BUNDLE_ID, host), (WIDGET_ID, widget)]:
-        matches = fingerprints.keys() & profile.fingerprints
-        if report:
-            print(f"iOS App Store  {bundle_id}  expires {profile.expires.date()}  certificate match: {'yes' if matches else 'no'}", flush=True)
-        if not matches:
-            raise ValueError(f"No installed Apple Distribution identity matches the profile for {bundle_id}")
-    matching = fingerprints.keys() & host.fingerprints & widget.fingerprints
+    installed = dict(re.findall(r'^\s*\d+\) ([0-9A-F]{40}) "(Apple Distribution: [^"]+)"', available, re.M))
+    matching = installed.keys() & profile.fingerprints
+    if report:
+        print(f"iOS App Store  {BUNDLE_ID}  expires {profile.expires.date()}  "
+              f"certificate match: {'yes' if matching else 'no'}", flush=True)
+    if not matching:
+        raise ValueError(f"No installed Apple Distribution identity matches the profile for {BUNDLE_ID}")
     if len(matching) != 1:
-        raise ValueError("Expected one shared Apple Distribution identity for the host and widget")
+        raise ValueError(f"Expected one Apple Distribution identity for {BUNDLE_ID}")
     identity = matching.pop()
-    return host, widget, identity, fingerprints[identity]
+    return profile, identity, installed[identity]
 
 
-def entitlements_for(allowed, groups):
-    if any(
-        not any(fnmatchcase(group, pattern) for pattern in allowed["keychain-access-groups"])
-        for group in groups
-    ):
-        raise ValueError("The profile does not authorize the required Bosun Keychain groups")
+def entitlements_for(profile):
+    """The app's own Keychain group, which every app has, and push. Nothing else the profile would allow."""
+    allowed = profile.entitlements
+    group = f"{profile.prefix}.{BUNDLE_ID}"
+    if not any(fnmatchcase(group, pattern) for pattern in allowed["keychain-access-groups"]):
+        raise ValueError("The profile does not authorize the Bosun Keychain group")
     keys = ("application-identifier", "com.apple.developer.team-identifier",
             "get-task-allow", "beta-reports-active")
-    return {key: allowed[key] for key in keys} | {"keychain-access-groups": groups}
+    return {key: allowed[key] for key in keys} | {
+        "keychain-access-groups": [group], "aps-environment": "production",
+    }
 
 
 def check_app(bundle, bundle_id, version, build):
@@ -115,6 +110,9 @@ def check_app(bundle, bundle_id, version, build):
     executable = bundle / info["CFBundleExecutable"]
     if read("xcrun", "lipo", "-archs", executable).strip() != b"arm64":
         raise ValueError(f"Expected a device arm64 executable for {bundle_id}")
+    privacy = bundle / "PrivacyInfo.xcprivacy"
+    if not privacy.is_file() or "NSPrivacyAccessedAPITypes" not in plistlib.loads(privacy.read_bytes()):
+        raise ValueError("The iOS app is missing its privacy manifest")
     return info_path, info
 
 
@@ -133,100 +131,31 @@ def sign(bundle, profile, entitlements, identity, keychain, workspace):
         raise ValueError(f"Signed entitlements do not match the release policy for {bundle.name}")
 
 
-def check_storage_namespace(app_binary, widget_binary, staging):
-    def service_present(binary, service):
-        # The shared access group has a team prefix, unlike the Keychain service.
-        return re.search(rb"(?<!\.)" + re.escape(service.encode()), binary) is not None
-
-    def verify(binary, prefix, alternate, suffixes):
-        if any(not service_present(binary, prefix + suffix)
-               or service_present(binary, alternate + suffix) for suffix in suffixes):
-            raise ValueError("The iOS executable was built with the wrong storage namespace")
-
-    development = "dev.bosun.dev"
-    production = "dev.bosun"
-    prefix, alternate = (development, production) if staging else (production, development)
-    verify(app_binary, prefix, alternate, (".device-keys", ".host-only", ".notifications", ".activity"))
-    verify(widget_binary, prefix, alternate, (".activity",))
-    if (b"dev.bosun.client.dev" in app_binary) != staging:
-        raise ValueError("The iOS executable was built with the wrong SQLCipher directory")
-
-
-def build_bundles(args, work, shared, private):
-    client = args.source_root / "apps/client"
+def build_app(args, work):
     staging = args.channel == "staging"
-    build_env = os.environ | {
-        # v13's existing iOS development namespace lives in a separate SQLCipher
-        # directory and Keychain services. Production retains its existing namespace.
-        "BOSUN_RELEASE_STORAGE": "0" if staging else "1",
-        "BOSUN_KEYCHAIN_ACCESS_GROUP": shared,
-        "BOSUN_KEYCHAIN_PRIVATE_ACCESS_GROUP": private,
-        "IPHONEOS_DEPLOYMENT_TARGET": "17.2",
-    }
-    # Apple's Python shim can inject a macOS SDK into an otherwise clean shell.
-    # Let each Cargo target select its own SDK when NSH builds host and device code.
-    build_env.pop("SDKROOT", None)
-    if build_env.get("NSH_RUNTIME"):
-        raise ValueError("Release packaging requires the Bosun native runner")
     payload = work / "Payload"
-    package_args = ["package", "--target", "ios", "--id", BUNDLE_ID, "--out", payload,
-                    "--icon", "assets/brand/app-icon-ios.png",
-                    "--app-version", args.version, "--build", args.build]
-    if staging:
-        with client_entry(client, staging=True) as entry:
-            subprocess.run(["nsh", *package_args, entry], cwd=client, env=build_env, check=True)
-    else:
-        subprocess.run(["bun", RELAY_PACKAGER, "nsh", client, *package_args],
-                       cwd=client, env=build_env, check=True)
+    build_env = os.environ.copy()
+    # Apple's Python shim can put a macOS SDK into an otherwise clean shell.
+    build_env.pop("SDKROOT", None)
+    subprocess.run([
+        "bun", "scripts/build-ios-app.ts", "device", "--channel", args.channel, "--api-origin", args.api_origin,
+        "--version", args.version, "--build", args.build, "--out", payload,
+    ], cwd=args.source_root, env=build_env, check=True)
     app = payload / "Bosun.app"
-    info_path, info = check_app(app, BUNDLE_ID, args.version, args.build)
-    binary = (app / info["CFBundleExecutable"]).read_bytes()
-    if any(group.encode() not in binary for group in (private, shared)):
-        raise ValueError("The device runner is missing its compiled Keychain access groups")
-    for name in (b"bosun/native", b"bosun/local-store", b"bosun/live-activity"):
-        if name not in binary:
-            raise ValueError(f"Bosun native runner is missing {name.decode()}")
-    if staging:
-        restrict_staging_capabilities(app, BUNDLE_ID)
-        # Let the account owner complete the export compliance questionnaire.
-        info.pop("ITSAppUsesNonExemptEncryption", None)
-        info.pop("ITSEncryptionExportComplianceCode", None)
-    modes = info.get("UIBackgroundModes", [])
-    info.update({
-        "CFBundleDisplayName": "Bosun Staging" if staging else "Bosun Codes",
-        "MinimumOSVersion": "17.2",
-        "NSSupportsLiveActivities": True,
-        "BosunActivityKeychainGroup": shared,
-        "UIDeviceFamily": [1],
-        "UILaunchScreen": {},
-        "UIBackgroundModes": list(dict.fromkeys([*modes, "remote-notification"])),
-    })
-    info_path.write_bytes(plistlib.dumps(info))
-
-    project = work / "widget"
-    shutil.copytree(client / "ios-widget", project)
-    run("xcodegen", "generate", "--spec", project / "project.yml")
-    products = work / "products"
-    run("xcodebuild", "-project", project / "BosunLiveActivity.xcodeproj",
-        "-target", "BosunActivityWidget", "-configuration", "Release", "-sdk", "iphoneos",
-        f"CONFIGURATION_BUILD_DIR={products}", f"OBJROOT={work / 'objects'}",
-        f"SYMROOT={work / 'build'}", "CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO",
-        f"BOSUN_APP_ID={BUNDLE_ID}", f"BOSUN_ACTIVITY_GROUP={shared}",
-        f"SWIFT_ACTIVE_COMPILATION_CONDITIONS={'' if staging else 'BOSUN_RELEASE_STORAGE'}",
-        f"MARKETING_VERSION={args.version}", f"CURRENT_PROJECT_VERSION={args.build}")
-    plugins = app / "PlugIns"
-    plugins.mkdir()
-    widget = plugins / "BosunActivityWidget.appex"
-    shutil.copytree(products / widget.name, widget, symlinks=True)
-    _, widget_info = check_app(widget, WIDGET_ID, args.version, args.build)
-    if (widget_info["BosunActivityKeychainGroup"] != shared
-            or widget_info["NSExtension"]["NSExtensionPointIdentifier"] != "com.apple.widgetkit-extension"):
-        raise ValueError("The app must embed the WidgetKit extension with the configured Keychain access group")
-    check_storage_namespace(binary, (widget / widget_info["CFBundleExecutable"]).read_bytes(), staging)
-    return app, widget
+    _, info = check_app(app, BUNDLE_ID, args.version, args.build)
+    if info["CFBundleDisplayName"] != ("Bosun Staging" if staging else "Bosun Codes"):
+        raise ValueError("The iOS app has the wrong display name")
+    if info["BosunKeychainPrefix"] != ("dev.bosun.dev" if staging else "dev.bosun"):
+        raise ValueError("The iOS app was built with the wrong storage namespace")
+    if not (app / "web/index.html").is_file():
+        raise ValueError("The iOS app is missing its page")
+    host = args.api_origin.removeprefix("https://").encode()
+    if not any(host in script.read_bytes() for script in (app / "web/assets").glob("*.js")):
+        raise ValueError("The iOS app's page was built for another service")
+    return app
 
 
-def write_internal_archive(app, work, team, signing_name, identity, host_uuid, widget_uuid):
+def write_internal_archive(app, work, team, signing_name, identity, uuid):
     archive = work / "Bosun.xcarchive"
     archived_app = archive / "Products/Applications" / app.name
     archived_app.parent.mkdir(parents=True)
@@ -257,7 +186,7 @@ def write_internal_archive(app, work, team, signing_name, identity, host_uuid, w
         "signingStyle": "manual",
         "signingCertificate": identity,
         "teamID": team,
-        "provisioningProfiles": {BUNDLE_ID: host_uuid, WIDGET_ID: widget_uuid},
+        "provisioningProfiles": {BUNDLE_ID: uuid},
     }))
     return archive, options
 
@@ -276,7 +205,7 @@ def apple_authorization(authorization, work):
 
 
 @contextmanager
-def installed_profiles(args, host_uuid, widget_uuid):
+def installed_profile(args, uuid):
     # Foundation can ignore a shell's HOME override when resolving the Xcode cache.
     home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
     env = os.environ | {"HOME": str(home)}
@@ -288,24 +217,20 @@ def installed_profiles(args, host_uuid, widget_uuid):
     with ExitStack() as cleanup:
         for directory in directories:
             directory.mkdir(parents=True, exist_ok=True)
-            for uuid, profile, bundle_id in [
-                (host_uuid, args.host_profile, BUNDLE_ID),
-                (widget_uuid, args.widget_profile, WIDGET_ID),
-            ]:
-                installed = directory / f"{uuid}.mobileprovision"
-                contents = profile.read_bytes()
-                if not installed.exists() and not installed.is_symlink():
-                    with open(installed, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)) as destination:
-                        cleanup.callback(installed.unlink)
-                        destination.write(contents)
-                if installed.is_symlink() or not installed.is_file() or installed.read_bytes() != contents:
-                    raise ValueError(f"Xcode profile cache contains a different file for {bundle_id}")
+            installed = directory / f"{uuid}.mobileprovision"
+            contents = args.profile.read_bytes()
+            if not installed.exists() and not installed.is_symlink():
+                with open(installed, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)) as destination:
+                    cleanup.callback(installed.unlink)
+                    destination.write(contents)
+            if installed.is_symlink() or not installed.is_file() or installed.read_bytes() != contents:
+                raise ValueError(f"Xcode profile cache contains a different file for {BUNDLE_ID}")
         yield env
 
 
-def export_internal(args, work, archive, options, auth, host_uuid, widget_uuid, output="export"):
+def export_internal(args, work, archive, options, auth, uuid, output="export"):
     key, key_id, issuer = auth
-    with installed_profiles(args, host_uuid, widget_uuid) as env:
+    with installed_profile(args, uuid) as env:
         subprocess.run([
             "xcodebuild", "-exportArchive", "-archivePath", archive, "-exportPath", work / output,
             "-exportOptionsPlist", options, "-authenticationKeyPath", key,
@@ -317,32 +242,28 @@ def verify_staging_export(args, work, ipa, original):
     extracted = work / "validate-export"
     run("ditto", "-x", "-k", ipa, extracted)
     app, = (extracted / "Payload").glob("*.app")
-    widget_path = Path("PlugIns/BosunActivityWidget.appex")
-    widget, = (app / "PlugIns").glob("*.appex")
-    if widget != app / widget_path:
+    if (app / "PlugIns").exists():
         raise ValueError("Unexpected TestFlight extension")
     _, info = check_app(app, BUNDLE_ID, args.version, args.build)
-    check_app(widget, WIDGET_ID, args.version, args.build)
     if (info["CFBundleDisplayName"] != "Bosun Staging" or "ITSAppUsesNonExemptEncryption" in info
             or "ITSEncryptionExportComplianceCode" in info):
         raise ValueError("Xcode changed the staging display name or encryption questionnaire")
     run("codesign", "--verify", "--deep", "--strict", app)
-    for exported, source in [(app, original), (widget, original / widget_path)]:
-        expected = signed_entitlements(source)
-        actual = signed_entitlements(exported)
-        if (actual.get("get-task-allow") is True
-                or set(actual["keychain-access-groups"]) != set(expected["keychain-access-groups"])
-                or any(actual.get(name) != expected.get(name) for name in (
-                    "application-identifier", "com.apple.developer.team-identifier",
-                    "aps-environment", "com.apple.security.application-groups",
-                ))):
-            raise ValueError(f"Xcode changed release entitlements for {exported.name}")
+    expected = signed_entitlements(original)
+    actual = signed_entitlements(app)
+    if (actual.get("get-task-allow") is True
+            or set(actual["keychain-access-groups"]) != set(expected["keychain-access-groups"])
+            or any(actual.get(name) != expected.get(name) for name in (
+                "application-identifier", "com.apple.developer.team-identifier",
+                "aps-environment", "com.apple.security.application-groups",
+            ))):
+        raise ValueError("Xcode changed the release entitlements")
 
 
-def stage_testflight(args, work, app, team, signing_name, identity, host_uuid, widget_uuid, authorization):
-    archive, options = write_internal_archive(app, work, team, signing_name, identity, host_uuid, widget_uuid)
+def stage_testflight(args, work, app, team, signing_name, identity, uuid, authorization):
+    archive, options = write_internal_archive(app, work, team, signing_name, identity, uuid)
     auth = apple_authorization(authorization, work)
-    export_internal(args, work, archive, options, auth, host_uuid, widget_uuid)
+    export_internal(args, work, archive, options, auth, uuid)
     ipa, = (work / "export").glob("*.ipa")
     verify_staging_export(args, work, ipa, app)
     _, key_id, issuer = auth
@@ -356,23 +277,16 @@ def stage_testflight(args, work, app, team, signing_name, identity, host_uuid, w
         upload = work / "UploadOptions.plist"
         upload.write_bytes(plistlib.dumps(plistlib.loads(options.read_bytes()) | {"destination": "upload"}))
         # Keep the validated local export available as a workflow artifact.
-        export_internal(args, work, archive, upload, auth, host_uuid, widget_uuid, "delivery")
+        export_internal(args, work, archive, upload, auth, uuid, "delivery")
     return ipa
 
 
 def package(args, work, authorization=None):
-    host_profile, widget_profile, identity, signing_name = signing_inputs(args)
-    shared = f"{host_profile.prefix}.dev.bosun.notifications"
-    private = f"{host_profile.prefix}.{BUNDLE_ID}"
-    host_entitlements = entitlements_for(host_profile.entitlements, [private, shared]) | {"aps-environment": "production"}
-    widget_entitlements = entitlements_for(widget_profile.entitlements, [shared])
-    app, widget = build_bundles(args, work, shared, private)
-    sign(widget, args.widget_profile, widget_entitlements, identity, args.keychain, work)
-    sign(app, args.host_profile, host_entitlements, identity, args.keychain, work)
-    run("codesign", "--verify", "--deep", "--strict", "--verbose=2", app)
+    profile, identity, signing_name = signing_inputs(args)
+    app = build_app(args, work)
+    sign(app, args.profile, entitlements_for(profile), identity, args.keychain, work)
     if args.testflight:
-        ipa = stage_testflight(args, work, app, host_profile.team, signing_name, identity,
-                              host_profile.uuid, widget_profile.uuid, authorization)
+        ipa = stage_testflight(args, work, app, profile.team, signing_name, identity, profile.uuid, authorization)
     else:
         ipa = work / "Bosun.ipa"
         run("ditto", "-c", "-k", "--keepParent", app.parent, ipa)
@@ -384,8 +298,9 @@ def main():
     parser.add_argument("--source-root", type=Path, default=ROOT)
     parser.add_argument("--channel", choices=("production", "staging"), default="production")
     parser.add_argument("--testflight", choices=("validate", "upload"))
-    parser.add_argument("--host-profile", type=Path, required=True)
-    parser.add_argument("--widget-profile", type=Path, required=True)
+    parser.add_argument("--api-origin", default=os.environ.get(ORIGIN_NAME),
+                        help=f"HTTPS origin of the account service. Defaults to {ORIGIN_NAME}")
+    parser.add_argument("--profile", type=Path, required=True)
     parser.add_argument("--keychain", type=Path, required=True)
     parser.add_argument("--check-signing", action="store_true")
     parser.add_argument("--version")
@@ -393,9 +308,9 @@ def main():
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.check_signing:
-        host, widget, _, _ = signing_inputs(args, report=True)
-        with installed_profiles(args, host.uuid, widget.uuid):
-            print("Verified both UUID-named profiles in both Xcode caches", flush=True)
+        profile, _, _ = signing_inputs(args, report=True)
+        with installed_profile(args, profile.uuid):
+            print("Verified the UUID-named profile in both Xcode caches", flush=True)
         return
     if args.version is None or args.build is None or args.output is None:
         parser.error("packaging requires --version, --build, and --output")
@@ -403,12 +318,10 @@ def main():
         parser.error("expected a numeric X.Y.Z version")
     if not re.fullmatch(r"[1-9][0-9]*", args.build):
         parser.error("expected a positive numeric build number")
-    if not os.environ.get("CARGO_TARGET_DIR"):
-        parser.error("set CARGO_TARGET_DIR to a task-owned directory")
+    if not re.fullmatch(r"https://[a-z0-9.-]+(:[0-9]+)?", args.api_origin or ""):
+        parser.error(f"set {ORIGIN_NAME} or --api-origin to the HTTPS origin of the account service")
     if (args.channel == "staging") != bool(args.testflight):
         parser.error("the staging channel requires --testflight validate or --testflight upload")
-    if args.channel == "production":
-        run("bun", RELAY_PACKAGER, "check")
     args.source_root = args.source_root.resolve()
     args.output = args.output.resolve()
     authorization = None

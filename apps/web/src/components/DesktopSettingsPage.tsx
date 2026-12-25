@@ -39,7 +39,7 @@ import {
 import { useLocalMachineAnswer } from "./LocalMachineModal.tsx";
 import { DesktopSegGroup } from "../screens/UsageTab.tsx";
 import { usePreferences, type DuringRunPreference } from "../state/preferences.tsx";
-import { useWebPush } from "../state/useWebPush.ts";
+import { usePushNotifications } from "../state/useMobilePush.ts";
 import { isMacDesktopBridge, handleWindowDragDoubleClick, handleWindowDragMouseDown } from "./DesktopChrome.tsx";
 import { ChoiceSelect, SearchInput } from "./FormControls.tsx";
 import { MachinePermissions } from "./MachinePermissions.tsx";
@@ -383,7 +383,7 @@ export function DesktopSettingsPage({
   const devices = source.devices();
   const activeDevices = devices.filter(d => d.revokedAt === undefined);
   const removedDevices = devices.filter(d => d.revokedAt !== undefined);
-  const push = useWebPush(source, relayUrl, pushEnvOverride);
+  const push = usePushNotifications(source, relayUrl, pushEnvOverride);
   const macInset = isMacDesktopBridge();
 
   const [section, setSection] = useState<DesktopSettingsSection>(initialSection);

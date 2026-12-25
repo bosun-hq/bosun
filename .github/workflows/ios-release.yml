@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - name: Verify the signing tool
         run: bash release/scripts/setup-ios-release-tools.sh --asc-only
-      - name: Check both App Store profiles and Xcode cache paths
+      - name: Check the App Store profile and Xcode cache paths
         timeout-minutes: 1
         env:
           ASC_BYPASS_KEYCHAIN: "1"
@@ -35,7 +35,6 @@ jobs:
           IOS_DIST_P12_B64: ${{ secrets.IOS_DIST_P12_B64 }}
           IOS_DIST_P12_PASSWORD: ${{ secrets.IOS_DIST_P12_PASSWORD }}
           IOS_HOST_PROFILE_B64: ${{ secrets.IOS_HOST_PROFILE_B64 }}
-          IOS_WIDGET_PROFILE_B64: ${{ secrets.IOS_WIDGET_PROFILE_B64 }}
         run: bash release/scripts/ios-release-signing.sh check
       - name: Clean the signing tool
         if: always()
@@ -79,9 +78,6 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           bun install --frozen-lockfile
-      - name: Install the release scripts' dependencies
-        working-directory: release
-        run: bun install --frozen-lockfile
       - name: Allocate the next App Store Connect build number
         id: build
         env:
@@ -107,9 +103,8 @@ jobs:
           IOS_DIST_P12_B64: ${{ secrets.IOS_DIST_P12_B64 }}
           IOS_DIST_P12_PASSWORD: ${{ secrets.IOS_DIST_P12_PASSWORD }}
           IOS_HOST_PROFILE_B64: ${{ secrets.IOS_HOST_PROFILE_B64 }}
-          IOS_WIDGET_PROFILE_B64: ${{ secrets.IOS_WIDGET_PROFILE_B64 }}
           BUILD_NUMBER: ${{ steps.build.outputs.number }}
-          BOSUN_PRODUCTION_RELAY_URL: ${{ vars.BOSUN_PRODUCTION_RELAY_URL }}
+          BOSUN_PRODUCTION_API_ORIGIN: ${{ vars.BOSUN_PRODUCTION_API_ORIGIN }}
         run: bash release/scripts/ios-release-signing.sh package
       - uses: ./release/.github/actions/verify-live-release-tag
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
