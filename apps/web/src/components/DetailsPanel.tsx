@@ -3,6 +3,8 @@ import {
   compactNumber,
   formatBytes,
   formatMoney,
+  github,
+  isThreadHandedOver,
   PULL_REQUEST_STATE_LABEL,
   threadContext,
   workspaceKind,
@@ -10,6 +12,7 @@ import {
   type ArtifactItem,
   type BosunDataSource,
   type Machine,
+  type PullRequestState,
   type SubtaskItem,
   type SubtaskState,
   type ThreadId,
@@ -20,6 +23,7 @@ import { revealLabel, useEditors } from "../editors/editors.ts";
 import type { EditorPlace } from "../editors/targets.ts";
 import { usePanelOpeners } from "../state/panel-openers.ts";
 import { Icon } from "./Icon.tsx";
+import { MergeButton } from "./pr-panel/actions.tsx";
 import { GitHubAnchor } from "./pr-panel/GitHubAnchor.tsx";
 import { ActionButton, ErrorLine } from "./kit.tsx";
 import { OpenInEditor } from "./OpenInEditor.tsx";
@@ -27,6 +31,12 @@ import { dependencyOf, mapPlaceOf, subtaskStateLabel, type MapPlace } from "./Or
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { ThreadServers } from "./ThreadServers.tsx";
 import { WorkspaceSection } from "./WorkspaceChip.tsx";
+
+const PULL_REQUEST_COLOR: Partial<Record<PullRequestState, string>> = {
+  checks_passed: "var(--success-fg)",
+  checks_running: "var(--warning-fg)",
+  checks_failed: "var(--danger)",
+};
 
 /** The card, its distance to the edge and the gap to the thread. */
 export const DETAILS_RESERVE = 340 + 12 + 12;
@@ -160,6 +170,8 @@ export function DetailsPanel({ source, snapshot, machine, subtasks, beside, onCl
 }) {
   const { summary } = snapshot;
   const { location, pullRequest } = summary;
+  const record = pullRequest?.record;
+  const mergeable = source.connection() === "connected" && machine?.online === true && !isThreadHandedOver(summary) && !location.machineRemoved && !summary.imported;
   const context = threadContext(snapshot, machine);
   const usage = threadUsage(snapshot.runUsage) ?? reportedThreadUsage(summary.id, machine);
   const artifacts = snapshot.items.filter((item): item is ArtifactItem => item.kind === "artifact");
@@ -226,13 +238,31 @@ export function DetailsPanel({ source, snapshot, machine, subtasks, beside, onCl
 
         {pullRequest && (
           <Section>
-            <GitHubAnchor className="bosun-details__row" threadId={summary.id} href={pullRequest.url} data-testid="details-pr">
-              <Icon name="pull-request" color={pullRequest.state === "closed" ? "var(--danger)" : "var(--success)"} />
-              <span className="bosun-details__text">
-                <span>{pullRequest.title ?? pullRequest.repo}</span>
-                <small>#{pullRequest.number}{pullRequest.state ? ` · ${PULL_REQUEST_STATE_LABEL[pullRequest.state]}` : ""}</small>
-              </span>
-            </GitHubAnchor>
+            <div className="bosun-details__pr">
+              <GitHubAnchor className="bosun-details__row" threadId={summary.id} href={pullRequest.url} data-testid="details-pr">
+                <Icon name="pull-request" color={pullRequest.state === "closed" ? "var(--danger)" : "var(--success)"} />
+                <span className="bosun-details__text">
+                  <span>{pullRequest.title ?? pullRequest.repo}</span>
+                  <small className="truncate">
+                    #{pullRequest.number}
+                    {record?.syncFailed && <span style={{ color: "var(--danger)" }}> · 同步失败</span>}
+                    {pullRequest.state && (
+                      <span style={{ color: PULL_REQUEST_COLOR[pullRequest.state] }}>
+                        {` · ${PULL_REQUEST_STATE_LABEL[pullRequest.state]}`}
+                        {record?.state === "open" && record.checks && ` ${record.checks.passed}/${record.checks.total}`}
+                      </span>
+                    )}
+                    {record?.state === "open" && !record.syncFailed && machine && ` · 由 ${machine.name} 同步`}
+                  </small>
+                </span>
+              </GitHubAnchor>
+              {record?.state === "open" && source.mergePullRequest && (
+                <MergeButton
+                  source={source} threadId={summary.id} repo={pullRequest.repo.toLowerCase()} number={pullRequest.number} head={record.headSha} testId="details-pr-merge"
+                  enabled={mergeable && github.canMerge(pullRequest, { repo: pullRequest.repo, number: pullRequest.number, expectedHeadSha: record.headSha })}
+                />
+              )}
+            </div>
           </Section>
         )}
 

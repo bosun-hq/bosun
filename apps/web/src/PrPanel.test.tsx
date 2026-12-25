@@ -102,6 +102,23 @@ describe("the pull request beside a thread", () => {
     expect(passed.queryByTestId("pr-merge")).not.toBeInTheDocument();
   });
 
+  it("merges from the thread's details too", async () => {
+    const merge = vi.spyOn(source, "mergePullRequest");
+    openThread();
+    fireEvent.click(screen.getByTestId("toggle-details"));
+    expect(screen.getByTestId("details-pr")).toHaveTextContent("#412 · 检查进行中 3/4 · 由 MacBook Pro 同步");
+    expect(screen.getByTestId("details-pr-merge")).toBeDisabled();
+    cleanup();
+
+    passChecks();
+    openThread();
+    fireEvent.click(screen.getByTestId("toggle-details"));
+    fireEvent.click(screen.getByTestId("details-pr-merge"));
+    fireEvent.click(screen.getByTestId("pr-merge-confirm-ok"));
+    await waitFor(() => expect(screen.queryByTestId("details-pr-merge")).not.toBeInTheDocument());
+    expect(merge).toHaveBeenCalledOnce();
+  });
+
   it("says when it is not known whether a merge went through", async () => {
     passChecks();
     vi.spyOn(source, "mergePullRequest").mockRejectedValue(new CommandRejection("delivery_unknown", "lost"));

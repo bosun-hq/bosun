@@ -1159,7 +1159,7 @@ export class DemoDataSource implements BosunDataSource {
           url: "https://github.com/bosun/bosun/pull/412",
           title: "Web Push 改用 aes128gcm",
           state: "checks_running",
-          record: { headSha: DEMO_PULL_REQUEST_SHA, state: "open", draft: false, checksPassed: false, syncFailed: false },
+          record: { headSha: DEMO_PULL_REQUEST_SHA, state: "open", draft: false, checksPassed: false, checks: { passed: 3, total: 4 }, syncFailed: false },
         },
         lastPreview: "等待批准运行测试命令、写入 apps/push/src/webpush.ts 及评论 PR",
       },

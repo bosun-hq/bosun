@@ -22,6 +22,8 @@ export interface PullRequestRecord {
   draft: boolean;
   /** Every check passed or was skipped. */
   checksPassed: boolean;
+  /** How many there are, and how many passed. Absent without any. */
+  checks?: { passed: number; total: number };
   /** The machine could not read it from GitHub again. */
   syncFailed: boolean;
 }
@@ -131,6 +133,7 @@ export function readPullRequest(data: Record<string, unknown>): WorkTaskPullRequ
     state: state === "MERGED" ? "merged" : state === "OPEN" ? "open" : "closed",
     draft: draft === true,
     checksPassed: results.every(result => PASSED_CHECK.test(result)),
+    ...(results.length > 0 ? { checks: { passed: results.filter(result => result === "SUCCESS").length, total: results.length } } : {}),
     syncFailed: typeof data.syncError === "string",
   } : undefined;
   return {

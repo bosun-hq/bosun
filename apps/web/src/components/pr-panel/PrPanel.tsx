@@ -81,7 +81,7 @@ export function PrPanel({ source, snapshot, target, ask, request }: PrPanelProps
               {comments && <span className="pr-line pr-note" data-testid="pr-comment-count" title="评论"><Icon name="side-chat" size={15} />{comments}</span>}
               <span className="pr-state-pill" data-state={state} data-kind={target.kind} data-testid="pr-state">{pr && <Icon name="pull-request" size={12} />}{STATE_LABEL[state]}</span>
               {actions && <CheckoutMenu {...actions} offer={offer} />}
-              {actions && gate.show && source.mergePullRequest && <MergeButton {...actions} enabled={gate.enabled} />}
+              {actions && gate.show && source.mergePullRequest && <MergeButton variant="primary" source={source} threadId={thread.id} repo={target.repo} number={target.number} head={pr.headSha} enabled={gate.enabled} onRefresh={ctx.refresh} />}
             </span>
           </div>
           <h2 data-testid="pr-title">{summary.title}</h2>
