@@ -198,6 +198,8 @@ export interface MobileComposerProps {
   focusRequest?: number;
   onModelChange: (choice: ModelChoice) => void | Promise<void>;
   onModeChange: (mode: PermissionMode) => void | Promise<void>;
+  /** The message is shown elsewhere while it is sent. If that fails, it comes back here. */
+  clearsAtOnce?: boolean;
   onSend: (text: string, attachments: PendingAttachment[]) => Promise<void>;
   onSteer?: (text: string, attachments: PendingAttachment[]) => Promise<void>;
   onQueue?: (text: string, attachments: PendingAttachment[]) => Promise<void>;
@@ -245,6 +247,7 @@ export function MobileComposer({
   focusRequest = 0,
   onModelChange,
   onModeChange,
+  clearsAtOnce = false,
   onSend,
   onSteer,
   onQueue,
@@ -279,6 +282,8 @@ export function MobileComposer({
   const [modeOpenReq, setModeOpenReq] = useState(0);
   const [sendChoicesOpen, setSendChoicesOpen] = useState(false);
   const [sending, setSending] = useState(false);
+  const latestText = useRef(text);
+  latestText.current = text;
   const [focusPulse, setFocusPulse] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -584,6 +589,15 @@ export function MobileComposer({
     setSendError(null);
     const body = text.trim();
     const files = [...attachments];
+    const clear = () => {
+      setText("");
+      setCursor(0);
+      setMentions([]);
+      setAttachments([]);
+      setPasteNotice(null);
+      if (textareaRef.current) textareaRef.current.style.height = "auto";
+    };
+    if (clearsAtOnce) clear();
     try {
       if (kind === "steer" && onSteer) {
         await onSteer(body, files);
@@ -592,14 +606,13 @@ export function MobileComposer({
       } else {
         await onSend(body, files);
       }
-      setText("");
-      setCursor(0);
-      setMentions([]);
-      setAttachments([]);
-      setPasteNotice(null);
-      if (textareaRef.current) textareaRef.current.style.height = "auto";
+      if (!clearsAtOnce) clear();
     } catch (err) {
       // The draft stays, so the user can send it again.
+      if (clearsAtOnce) {
+        setText([body, latestText.current].filter(part => part.trim()).join("\n\n"));
+        setAttachments(prev => [...files, ...prev]);
+      }
       setSendError(err instanceof Error && err.message ? err.message : "请稍后重试。");
     } finally {
       setSending(false);

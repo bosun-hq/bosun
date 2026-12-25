@@ -1002,11 +1002,17 @@ const COMMAND_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 /// The machine answers a clone when it is done, which takes minutes for a large repository.
 const CLONE_TIMEOUT: Duration = Duration::from_secs(600);
 
+fn first_message_command(thread: &str, text: &str) -> Value {
+    json!({ "op": "send", "thread": thread, "delivery": "new", "text": text })
+}
+
 /// Structured result returned by `ClientEngine::dispatch`.
 #[derive(Debug, Clone)]
 pub enum ActionOutcome {
     Ok,
     ThreadCreated { thread_id: String },
+    /// The thread is there, but its first message failed for the reason that `code` names.
+    ThreadCreatedUnsent { thread_id: String, code: String, error: String },
     /// One page of folders, as the machine sent it.
     Folders(Value),
     /// The uncommitted changes in a thread's folder, or the diff of one file, as the machine sent it.
@@ -3936,6 +3942,8 @@ impl ClientEngine {
                     }
                 };
 
+                let first_text = initial_prompt.as_ref().filter(|text| !text.trim().is_empty());
+                let mut first_message = None;
                 let thread_id = if engine_mode == EngineMode::Live {
                     let nonce = match &req.successor {
                         Some(successor) => successor.nonce.clone(),
@@ -4003,13 +4011,39 @@ impl ClientEngine {
                             body.insert("context".into(), context.clone());
                         }
                     }
-                    self.send_live_command_within(
-                        &req.machine_id,
-                        &Value::Object(body),
-                        true,
-                        timeout,
-                    )
-                    .await?;
+                    let body = Value::Object(body);
+                    let mut create = Box::pin(self.send_live_command_within(&req.machine_id, &body, true, timeout));
+                    // The machine takes commands in order, so the message doesn't wait for the answer
+                    // to the first one. Without the thread it is refused.
+                    let mut sending = first_text.map(|text| {
+                        let (engine, machine) = (self.clone(), req.machine_id.clone());
+                        let message = first_message_command(&tid, text);
+                        Box::pin(async move {
+                            engine
+                                .send_live_command_within(&machine, &message, true, timeout + COMMAND_ACK_TIMEOUT)
+                                .await
+                        })
+                    });
+                    let mut answered = None;
+                    let created = loop {
+                        tokio::select! {
+                            biased;
+                            created = &mut create => break created,
+                            sent = async { sending.as_mut().expect("checked by the guard").await },
+                                if sending.is_some() && answered.is_none() => answered = Some(sent),
+                        }
+                    };
+                    drop(create);
+                    if answered.is_some() {
+                        sending = None;
+                    }
+                    if let Err(err) = created {
+                        if let Some(sending) = sending {
+                            tokio::spawn(sending);
+                        }
+                        return Err(err);
+                    }
+                    first_message = Some((sending, answered));
                     if let Some(rh) = relay_handle_opt {
                         let meta_resume = {
                             let mut guard = self
@@ -4105,6 +4139,7 @@ impl ClientEngine {
                         streaming_text: None,
                         streaming_reasoning: None,
                         is_running: false,
+                        is_starting: false,
                         queued_messages: vec![],
                         context_used_tokens: 0,
                         context_limit_tokens: 200_000,
@@ -4121,7 +4156,29 @@ impl ClientEngine {
                     Ok(())
                 })?;
 
-                if let Some(prompt) = initial_prompt
+                if let Some((sending, answered)) = first_message {
+                    let mut sent = match (answered, sending) {
+                        (Some(sent), _) => Some(sent),
+                        (None, Some(sending)) => Some(sending.await),
+                        (None, None) => None,
+                    };
+                    if let (Some(text), Some(Err(EngineError::CommandRejected(reason)))) = (first_text, &sent)
+                        && reason == "unknown_thread"
+                    {
+                        // It got there before the thread, so it certainly did not run.
+                        let message = first_message_command(&thread_id, text);
+                        sent = Some(self.send_live_command_and_await_ack(&req.machine_id, &message).await);
+                    }
+                    if let Some(Err(err)) = sent {
+                        let code = match &err {
+                            EngineError::CommandRejected(reason) => reason.clone(),
+                            EngineError::DeliveryUnknown => "delivery_unknown".into(),
+                            EngineError::Relay(RelayError::Closed) => "offline".into(),
+                            _ => "internal".into(),
+                        };
+                        return Ok(ActionOutcome::ThreadCreatedUnsent { thread_id, code, error: err.to_string() });
+                    }
+                } else if let Some(prompt) = initial_prompt
                     && !prompt.trim().is_empty()
                 {
                     let _ = Box::pin(self.dispatch(ClientAction::SendMessage {
@@ -7790,7 +7847,8 @@ impl ClientEngine {
 
     pub async fn create_thread(&self, req: CreateThreadRequest) -> Result<String, EngineError> {
         match self.dispatch(ClientAction::CreateThread(req)).await? {
-            ActionOutcome::ThreadCreated { thread_id } => Ok(thread_id),
+            ActionOutcome::ThreadCreated { thread_id }
+            | ActionOutcome::ThreadCreatedUnsent { thread_id, .. } => Ok(thread_id),
             _ => unreachable!(),
         }
     }
@@ -11634,6 +11692,7 @@ fn restore_verified_state_from_store(
                 streaming_text: None,
                 streaming_reasoning: None,
                 is_running: false,
+                is_starting: false,
                 queued_messages: vec![],
                 context_used_tokens: 0,
                 context_limit_tokens: 200_000,
@@ -11976,6 +12035,7 @@ fn apply_verified_record_body(
                 streaming_text: None,
                 streaming_reasoning: None,
                 is_running: false,
+                is_starting: false,
                 queued_messages: vec![],
                 context_used_tokens: 0,
                 context_limit_tokens: 200_000,
@@ -13119,6 +13179,7 @@ fn apply_verified_record_body(
             }
             if let Some(detail) = d.thread_details.get_mut(thread_id) {
                 detail.is_running = running;
+                detail.is_starting = running && data["starting"] == true;
                 if !running {
                     detail.streaming_text = None;
                     detail.streaming_reasoning = None;

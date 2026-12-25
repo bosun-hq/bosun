@@ -818,6 +818,8 @@ replacement recovers from the fork's own records.
                          "window": { "kind": "weekly", "minutes": 10080, "bucket": "codex", "slot": "secondary" },
                          "account": "acct_7f2c", "resetAt": 1795580000000 } } }
 ```
+While the status is `running`, `data.starting: true` says that the runtime is still starting. The writer repeats the record with `false` once it has started, before the turn is handed over. A run whose runtime was already there has no such field, and readers that do not know it ignore it.
+
 Failure classes: `usage_limit`, `provider_error`, `transport_error`, `permission_error`, `validation_error`, `runtime_unavailable`, `unknown`.
 
 `failure` = `{ class, retryable, message }`, plus, **only** for `usage_limit` and then all three required:
@@ -1611,7 +1613,7 @@ No `seq`, no `prev`. `ct` = XChaCha20-Poly1305(thread key `key`, `nonce`, canoni
 | Body `kind` | Fields | Purpose |
 |---|---|---|
 | `delta` | `item`, `part` (`text` \| `reasoning` \| `output`), `idx`, `text` | Streaming. `idx` increases per `(item, part)`. A client that sees a gap waits for a valid snapshot or the final record. |
-| `delta_snapshot` | `item`, `part` (same enum as `delta`), `through`, `text` | Complete current render prefix through delta index `through`, for sender-side coalescing (§11.13). |
+| `delta_snapshot` | `item`, `part` (same enum as `delta`), `through`, `text` | Complete current render prefix through delta index `through`, for sender-side coalescing (§11.13). The relay gives no frames to a reader that is still catching up, so a writer repeats a short unfinished text twice a second at first, also when it did not grow, and every 2 s later. |
 | `heartbeat` | `run`, `state`, `at` | Every 15 s while a run is active; drives `stalled` (section 8). |
 | `typing` | `device` | Optional presence. `device` must equal the envelope `author`, else the frame is dropped (#123 N5). |
 

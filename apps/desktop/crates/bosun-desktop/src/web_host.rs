@@ -1760,6 +1760,11 @@ async fn handle_bridge_action(
                 ActionOutcome::ThreadCreated { thread_id } => {
                     json!({ "kind": "threadCreated", "threadId": thread_id })
                 }
+                ActionOutcome::ThreadCreatedUnsent { thread_id, code, error } => json!({
+                    "kind": "threadCreated",
+                    "threadId": thread_id,
+                    "unsent": { "code": code, "error": error },
+                }),
                 ActionOutcome::ThreadMove(result) => json!({ "kind": "threadMove", "move": result }),
                 ActionOutcome::Folders(page) => {
                     json!({ "kind": "folders", "projectFolders": page })

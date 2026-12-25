@@ -3554,7 +3554,7 @@ describe("Bosun Mobile Web PWA", () => {
     const { unmount } = render(<App initialSource={source} />);
     try {
       // 1. Thread running indicator follows authoritative summary.running even when latest commentary is complete!
-      expect(screen.getByTestId("thread-running-indicator")).toHaveTextContent("正在运行…");
+      expect(screen.getByTestId("thread-running-indicator")).toHaveTextContent("正在思考…");
 
       // Open right split pane: Files & Diff tab count includes BOTH fileDiffs (src/a.ts) AND extra changedFiles (assets/logo.bin) without duplicates!
       fireEvent.click(screen.getByTestId("toggle-split"));

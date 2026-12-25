@@ -328,6 +328,7 @@ interface RustThreadDetail {
   timeline: Record<string, unknown>[];
   streamingText?: string | null;
   isRunning: boolean;
+  isStarting?: boolean;
   queuedMessages: { id: string; text: string; queuedAtMs: number }[];
   contextUsedTokens?: number;
   contextLimitTokens?: number;
@@ -747,6 +748,10 @@ interface SnapshotIndex {
   threads: Map<ThreadId, ThreadSummary>;
 }
 
+function refusalText({ code, error }: { code?: string; error?: string }): string | undefined {
+  return localMachineErrorText(code) ?? (code && code !== "delivery_unknown" ? rejectionText(code) : undefined) ?? (error || undefined);
+}
+
 export class DesktopBridgeDataSource implements BosunDataSource {
   readonly mode = "live" as const;
   readonly clientKind = "bosun-desktop" as const;
@@ -1033,9 +1038,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         throw new AccountHttpError(data.account.code, data.error ?? data.account.code, data.account.status ?? 0);
       }
       const code = resp.status === 401 || resp.status === 403 ? "unauthorized" : (data?.code ?? "internal");
-      const refusal = localMachineErrorText(data?.code)
-        ?? (data?.code && code !== "delivery_unknown" ? rejectionText(data.code) : undefined);
-      throw new ProtocolError(code, refusal ?? (data?.error || `这台电脑上的 Bosun 没有完成操作（${resp.status}），请重试。`));
+      throw new ProtocolError(code, refusalText(data ?? {}) ?? `这台电脑上的 Bosun 没有完成操作（${resp.status}），请重试。`);
     }
     if (data?.snapshot) {
       this.applySnapshot(data.snapshot);
@@ -1251,6 +1254,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       pinned: t.pinned,
       // Nobody can tell whether a run on a machine that can't be reached goes on.
       running: Boolean(detail?.isRunning) && !(machine && !machine.online && !machine.presenceUnknown),
+      ...(detail?.isRunning && detail.isStarting ? { starting: true } : {}),
       lastPreview: t.preview,
     };
   }
@@ -2473,14 +2477,18 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       ...(input.home ? { home: input.home } : {}),
       ...(title ? { title } : {}),
       ...(input.effort ? { effort: input.effort } : {}),
-      text: "",
+      // Files go apart, once the thread is there.
+      text: files.length ? "" : input.text,
       ...(input.id && input.continues
         ? { successor: { nonce: input.id.nonce, continues: input.continues, expiresAt: input.expiresAt, ...(context ? { context } : {}) } }
         : {}),
     });
     const threadId = String(outcome.threadId ?? "");
-    // Sent apart, so that a message that fails still tells which thread was created.
-    if (files.length || input.text.trim()) {
+    const unsent = outcome.unsent as { code: string; error?: string } | undefined;
+    if (unsent) {
+      throw new ThreadCreatedError(threadId, new ProtocolError(unsent.code, refusalText(unsent) ?? "请稍后重试。"));
+    }
+    if (files.length) {
       try {
         await this.deliver("sendMessage", threadId, input.text, files);
       } catch (err) {

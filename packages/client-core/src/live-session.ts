@@ -275,6 +275,7 @@ interface ThreadStreamState {
 interface ThreadRunEntry {
   status: string;
   pos: ReadPosition;
+  starting: boolean;
 }
 
 export type NativePushOutcome = "registered" | "token_in_use" | "unavailable";
@@ -3229,11 +3230,11 @@ export class WebLiveSession implements BosunDataSource {
     return rs;
   }
 
-  private observeRunRecord(threadId: ThreadId, runId: string, status: string, pos: ReadPosition): void {
+  private observeRunRecord(threadId: ThreadId, runId: string, status: string, pos: ReadPosition, starting: boolean): void {
     const rs = this.runStateOf(threadId);
     const prev = rs.runs.get(runId);
     if (!prev || compareReadPosition(pos, prev.pos) >= 0) {
-      rs.runs.set(runId, { status, pos });
+      rs.runs.set(runId, { status, pos, starting });
     }
     if (!rs.latestRunPos || compareReadPosition(pos, rs.latestRunPos) >= 0) {
       rs.latestRunId = runId;
@@ -3264,7 +3265,12 @@ export class WebLiveSession implements BosunDataSource {
         : snap.summary.unread > 0
           ? "new_result"
           : null;
-    const changed = snap.summary.running !== nextRunning || snap.summary.badge !== nextBadge;
+    const run = this.threadRuns.get(threadId);
+    const nextStarting = nextRunning && Boolean(run?.latestRunId && run.runs.get(run.latestRunId)?.starting);
+    const changed = snap.summary.running !== nextRunning || snap.summary.badge !== nextBadge
+      || Boolean(snap.summary.starting) !== nextStarting;
+    if (nextStarting) snap.summary.starting = true;
+    else delete snap.summary.starting;
     snap.summary.running = nextRunning;
     snap.summary.badge = nextBadge;
     return changed;
@@ -3914,7 +3920,8 @@ export class WebLiveSession implements BosunDataSource {
     const streamState = this.streamStateOf(threadId);
     const known = this.threadRuns.get(threadId)?.runs.get(body.item);
     if (known && compareReadPosition(pos, known.pos) < 0) return;
-    this.observeRunRecord(threadId, body.item, body.status, pos);
+    const starting = (body.data as Record<string, unknown> | undefined)?.starting === true;
+    this.observeRunRecord(threadId, body.item, body.status, pos, starting);
     if (isTerminalRunStatus(body.status)) {
       if (streamState.assistant) streamState.finalizedItems.add(streamState.assistant.itemId);
       if (streamState.reasoning) streamState.finalizedItems.add(streamState.reasoning.itemId);
@@ -4407,7 +4414,7 @@ export class WebLiveSession implements BosunDataSource {
     target: string,
     body: { op: string; [k: string]: unknown },
     threadId?: string,
-    options?: { persistOutbox?: boolean; ackTimeoutMs?: number; file?: FileRequest },
+    options?: { persistOutbox?: boolean; ackTimeoutMs?: number; file?: FileRequest; onSent?: () => void },
   ): Promise<{ envelope: CommandEnvelope; result: Record<string, unknown> }> {
     if (!this.device) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
@@ -4463,6 +4470,7 @@ export class WebLiveSession implements BosunDataSource {
       if (persistOutbox) await this.localStore.acknowledge(id);
       throw new ProtocolError("offline", rejectionText("offline"));
     }
+    options?.onSent?.();
     try {
       const result = await ackPromise;
       return { envelope, result };
@@ -4825,8 +4833,19 @@ export class WebLiveSession implements BosunDataSource {
       ...(input.continues ? { continues: input.continues } : {}),
       ...(input.expiresAt ? { expiresAt: input.expiresAt } : {}),
     };
+    const text = brief && !keepsBrief ? `${input.text}\n\n${brief.text}` : input.text;
+    // The machine takes commands in order, so the message doesn't wait for the answer to the first one. Without the
+    // thread it is refused.
+    let early: Promise<unknown> | undefined;
+    const sendEarly = () => {
+      early = this.signDispatchAndAwaitAck(input.machineId, {
+        op: "send", thread: descriptor.thread, delivery: "new", text,
+      }, descriptor.thread, { ackTimeoutMs: (ackTimeoutMs ?? this.commandAckTimeoutMs) + this.commandAckTimeoutMs });
+      early.catch(() => {});
+    };
     await this.signDispatchAndAwaitAck(input.machineId, createBody, descriptor.thread, {
       ...(ackTimeoutMs ? { ackTimeoutMs } : {}),
+      ...(target?.online && input.text.trim() && !input.attachments?.length ? { onSent: sendEarly } : {}),
     });
 
     // The new Thread names the ticket, so this is only for the main chat's agent. A machine that is off reads it later.
@@ -4880,9 +4899,19 @@ export class WebLiveSession implements BosunDataSource {
       for (const other of linked) void this.linkThread(descriptor.thread, other.id, true).catch(() => {});
     }
     try {
-      await this.followThread(descriptor.thread);
-      if (input.text.trim() || input.attachments?.length) {
-        const text = brief && !keepsBrief ? `${input.text}\n\n${brief.text}` : input.text;
+      const following = this.followThread(descriptor.thread);
+      if (early) {
+        // The message is on its way whether or not this device can read the thread yet.
+        following.catch(() => {});
+        await early.catch((err: unknown) => {
+          // It got there before the thread, so it certainly did not run.
+          if (err instanceof ProtocolError && err.code === "unknown_thread") return this.sendMessage(descriptor.thread, text);
+          throw err;
+        });
+      }
+      if (early) await following.catch(() => {});
+      else await following;
+      if (!early && (input.text.trim() || input.attachments?.length)) {
         await this.sendMessage(descriptor.thread, text, input.attachments);
       }
     } catch (err) {

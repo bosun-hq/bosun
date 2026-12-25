@@ -5093,25 +5093,33 @@ impl EngineTurnDispatcher {
                 run_id: run_id.clone(),
             };
 
+            let mut running = RecordBody {
+                item: run_id.clone(),
+                kind: "run".to_owned(),
+                run: Some(run_id.clone()),
+                ts: Utc::now().timestamp_millis(),
+                status: "running".to_owned(),
+                data: json!({
+                    "runtime": runtime.as_str(),
+                    "model": model,
+                    "trigger": run_trigger,
+                    "steerSemantics": steer_semantics,
+                    "startedAt": run_started_at,
+                }),
+                native: None,
+            };
+            // A runtime can take seconds to start, so the person is told what the message waits for.
+            let cold = match self.shared.supervisor.get_adapter(thread_id).await {
+                Some((adapter, _)) if adapter.runtime_id() == runtime && handoff.is_none() => {
+                    !adapter.is_alive().await
+                }
+                _ => true,
+            };
             if has_thread_key {
-                let _ = self.shared.emit_thread_record(
-                    thread_id,
-                    &RecordBody {
-                        item: run_id.clone(),
-                        kind: "run".to_owned(),
-                        run: Some(run_id.clone()),
-                        ts: Utc::now().timestamp_millis(),
-                        status: "running".to_owned(),
-                        data: json!({
-                            "runtime": runtime.as_str(),
-                            "model": model,
-                            "trigger": run_trigger,
-                            "steerSemantics": steer_semantics,
-                            "startedAt": run_started_at,
-                        }),
-                        native: None,
-                    },
-                );
+                if cold {
+                    running.data["starting"] = json!(true);
+                }
+                let _ = self.shared.emit_thread_record(thread_id, &running);
             }
 
             let continued = crate::native_fork::before_turn(&self.shared, thread_id).await;
@@ -5345,6 +5353,11 @@ impl EngineTurnDispatcher {
                     }
                     return DispatchOutcome::Failed(err.to_string());
                 }
+            }
+            if has_thread_key && cold {
+                running.data["starting"] = json!(false);
+                running.ts = Utc::now().timestamp_millis();
+                let _ = self.shared.emit_thread_record(thread_id, &running);
             }
 
             if let Some(ref tid) = task_id {
