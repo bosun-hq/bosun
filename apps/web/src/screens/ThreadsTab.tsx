@@ -75,44 +75,47 @@ function ListRow({ row, active, onOpen }: { row: Row; active: boolean; onOpen: (
       onClick={onOpen}
     >
       <span className="bosun-home-row__main">
-        <span className="bosun-home-row__title">
-          <span className="truncate">{row.title}</span>
-          {thread?.pinned && (
-            <span data-testid={`thread-pinned:${thread.id}`} role="img" aria-label="已置顶">
-              <Pin size={12} strokeWidth={1.8} />
-            </span>
-          )}
-          {pr && (
-            <span className={`bosun-home-row__pr tabular${pr.state === "checks_failed" ? " bosun-home-row__pr--failed" : ""}`}>
-              #{pr.number}
-            </span>
-          )}
+        <span className="bosun-home-row__top">
+          <span className="bosun-home-row__title">
+            <span className="truncate">{row.title}</span>
+            {thread?.pinned && (
+              <span data-testid={`thread-pinned:${thread.id}`} role="img" aria-label="已置顶">
+                <Pin size={12} strokeWidth={1.8} />
+              </span>
+            )}
+            {pr && (
+              <span className={`bosun-home-row__pr tabular${pr.state === "checks_failed" ? " bosun-home-row__pr--failed" : ""}`}>
+                #{pr.number}
+              </span>
+            )}
+          </span>
+          <span className="bosun-home-row__state">
+            {waiting > 0 && kind ? (
+              <>
+                <StatusDot tone="warning" />
+                <span>{waiting > 1 ? `${waiting} 项待处理` : REQUEST_LABEL[kind]}</span>
+              </>
+            ) : thread?.running ? (
+              <TaskStatusIcon status="running" size={14} />
+            ) : (
+              thread && <span className="tabular">{formatRelativeTime(thread.updatedAt)}</span>
+            )}
+            {thread && thread.unread > 0 && (
+              <span data-testid={`thread-unread:${thread.id}`} className="bosun-home-row__unread">
+                <StatusDot tone="info" />
+                <span className="sr-only">{thread.unread} 未读</span>
+              </span>
+            )}
+          </span>
         </span>
+        {/* The project always shows. The preview takes the width that is left. */}
         <span className="bosun-home-row__sub">
           <RuntimeLogo runtime={row.runtime} size={12} />
-          {row.preview && <span className="truncate">{row.preview}</span>}
           <span className="bosun-home-row__project truncate">{row.project}</span>
+          {row.preview && <span className="bosun-home-row__preview truncate">{row.preview}</span>}
         </span>
       </span>
-      <span className="bosun-home-row__end">
-        {waiting > 0 && kind ? (
-          <>
-            <StatusDot tone="warning" />
-            <span>{waiting > 1 ? `${waiting} 项待处理` : REQUEST_LABEL[kind]}</span>
-          </>
-        ) : thread?.running ? (
-          <TaskStatusIcon status="running" size={14} />
-        ) : (
-          thread && <span className="tabular">{formatRelativeTime(thread.updatedAt)}</span>
-        )}
-        {thread && thread.unread > 0 && (
-          <span data-testid={`thread-unread:${thread.id}`} className="bosun-home-row__unread">
-            <StatusDot tone="info" />
-            <span className="sr-only">{thread.unread} 未读</span>
-          </span>
-        )}
-        <ChevronRight size={16} strokeWidth={1.8} aria-hidden="true" />
-      </span>
+      <ChevronRight size={16} strokeWidth={1.8} aria-hidden="true" />
     </button>
   );
 }

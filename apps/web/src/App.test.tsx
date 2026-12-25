@@ -580,6 +580,8 @@ describe("Bosun Mobile Web PWA", () => {
     expect(screen.getAllByTestId("thread-row:thr_web_push")).toHaveLength(1);
     expect(screen.getByTestId("thread-row:thr_web_push")).toHaveTextContent("3 项待处理");
     expect(screen.getByTestId("thread-row:thr_secret_sync")).toHaveTextContent("待填密钥");
+    // Every session names its project.
+    expect(screen.getByTestId("thread-row:thr_kv_cache")).toHaveTextContent("inference-engine");
 
     const filter = screen.getAllByTestId(/^home-filter:/).find(b => b.textContent === "inference-engine")!;
     fireEvent.click(filter);

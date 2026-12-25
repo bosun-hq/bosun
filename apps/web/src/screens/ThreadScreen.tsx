@@ -497,7 +497,7 @@ export function ThreadScreen({
           requestAnimationFrame(() => follow(el.scrollHeight - el.scrollTop - el.clientHeight < 2));
         }}
       >
-        {!desktop && <div className="bosun-thread-top">{top}</div>}
+        {!desktop && <div className="bosun-float-top">{top}</div>}
         <div className={secondary ? "timeline timeline--secondary" : desktop ? "timeline timeline--desktop" : "timeline"}>
           <EarlierPartLink source={source} thread={summary} empty={items.length === 0} {...(onOpenThread ? { onOpenThread } : {})} />
           {visibleItems.map(item => {

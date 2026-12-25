@@ -4920,38 +4920,6 @@ a:focus-visible,
   flex-wrap: wrap;
 }
 
-@media (max-width: 639px) {
-  .bosun-wake-strip {
-    padding: 8px 10px;
-  }
-
-  .bosun-wake-strip__row,
-  .bosun-wake-strip__item {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 6px;
-  }
-
-  .bosun-wake-strip__title {
-    white-space: normal;
-    overflow-wrap: break-word;
-  }
-
-  .bosun-wake-strip__actions,
-  .bosun-wake-strip__item-actions {
-    width: 100%;
-    flex-wrap: wrap;
-    padding-top: 4px;
-    border-top: 1px solid var(--hairline);
-    gap: 6px;
-  }
-
-  .bosun-wake-strip__btn {
-    min-height: 32px;
-    padding: 0 10px;
-  }
-}
-
 .bosun-batch-stack {
   display: flex;
   flex-direction: column;
@@ -6500,11 +6468,28 @@ a:focus-visible,
 }
 
 /* Settings Rows */
-.settings-group {
-  background: var(--surface);
-  border: 1px solid var(--hairline);
-  border-radius: 16px;
-  overflow: hidden;
+.settings-page {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.settings-page__body {
+  max-width: 712px;
+  margin: 0 auto;
+  padding: 8px 16px calc(32px + var(--safe-bottom));
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.settings-page .section-label {
+  min-height: 36px;
+  margin: 0;
+  padding: 0;
+  font-size: 14px;
 }
 
 .settings-row {
@@ -6513,11 +6498,24 @@ a:focus-visible,
   justify-content: space-between;
   gap: 12px;
   width: 100%;
-  min-height: 52px;
-  padding: 10px 14px;
+  min-height: 60px;
+  padding: 10px 0;
   text-align: left;
   border-top: 1px solid var(--hairline);
   transition: background-color 100ms var(--ease-out);
+}
+
+.settings-row__title {
+  font-size: 16px;
+  line-height: 22px;
+  color: var(--title);
+}
+
+.settings-row__sub {
+  margin-top: 2px;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--description);
 }
 
 .settings-row:first-child {
@@ -8491,6 +8489,9 @@ pre.bosun-server-preview__frame {
 
 /* The line that opens a Thread's brief, in the same place and form */
 .bosun-brief-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   width: 100%;
   min-width: 0;
   min-height: 32px;
@@ -12603,6 +12604,7 @@ pre.bosun-server-preview__frame {
 
 .bosun-home__header {
   flex-shrink: 0;
+  min-height: calc(62px + var(--safe-top));
   position: relative;
   display: flex;
   align-items: center;
@@ -12742,12 +12744,18 @@ pre.bosun-server-preview__frame {
   gap: 4px;
 }
 
+.bosun-home-row__top,
 .bosun-home-row__title,
 .bosun-home-row__sub,
-.bosun-home-row__end {
+.bosun-home-row__state {
   display: flex;
   align-items: center;
   min-width: 0;
+}
+
+.bosun-home-row__top {
+  justify-content: space-between;
+  gap: 12px;
 }
 
 .bosun-home-row__title {
@@ -12792,21 +12800,28 @@ pre.bosun-server-preview__frame {
 
 .bosun-home-row__project {
   flex: 0 0 auto;
-  max-width: 45%;
+  max-width: 100%;
+  font-weight: 500;
+  color: var(--subtitle);
 }
 
-.bosun-home-row__sub > .truncate + .bosun-home-row__project::before {
+.bosun-home-row__preview {
+  flex: 1 1 0;
+}
+
+.bosun-home-row__preview::before {
   content: "· ";
 }
 
-.bosun-home-row__end {
+.bosun-home-row__state {
   flex-shrink: 0;
   gap: 6px;
   font-size: 13px;
   color: var(--description);
 }
 
-.bosun-home-row__end > svg:last-child {
+.bosun-home-row > svg {
+  flex-shrink: 0;
   color: var(--helper);
 }
 
@@ -12917,8 +12932,17 @@ pre.bosun-server-preview__frame {
   line-height: 20px;
 }
 
-h1.bosun-mobile-header__title > .truncate {
+.bosun-mobile-header__title > .truncate {
   max-width: 100%;
+}
+
+.bosun-mobile-header__title > h1 {
+  margin: 0;
+  font: inherit;
+}
+
+.bosun-mobile-header__sub.truncate {
+  display: block;
 }
 
 .bosun-mobile-header__name,
@@ -12957,7 +12981,8 @@ h1.bosun-mobile-header__title > .truncate {
 }
 
 /* The header stays in place while the messages pass under it. */
-.bosun-thread-top {
+.bosun-float-top {
+  display: flow-root;
   position: sticky;
   top: 0;
   z-index: 20;
@@ -12965,21 +12990,27 @@ h1.bosun-mobile-header__title > .truncate {
   background: linear-gradient(var(--bg) calc(100% - 24px), transparent);
 }
 
-.bosun-thread-top > * {
+.bosun-float-top > * {
   pointer-events: auto;
 }
 
-.bosun-thread-top > .bosun-mobile-header {
+.bosun-float-top > .bosun-mobile-header {
   pointer-events: none;
 }
 
-.bosun-thread-top .bosun-float {
+.bosun-float-top .bosun-float {
   pointer-events: auto;
 }
 
-.bosun-thread-top .bosun-thread-pr,
-.bosun-thread-top .bosun-find-bar,
-.bosun-thread-top .bosun-mobile-parent-bar {
+/* The last row stays clear of the part that fades out. */
+.bosun-float-top > :is(.bosun-thread-pr, .bosun-thread-links, .bosun-thread-servers):last-child {
+  margin-bottom: 20px;
+  border-bottom: 0;
+}
+
+.bosun-float-top .bosun-thread-pr,
+.bosun-float-top .bosun-find-bar,
+.bosun-float-top .bosun-mobile-parent-bar {
   border-bottom: 0;
 }
 
@@ -13055,9 +13086,92 @@ h1.bosun-mobile-header__title > .truncate {
   padding-inline: 12px;
 }
 
+/* Phone: what will run and its buttons share the first line, the time has the line below to itself. */
 .bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .bosun-wake-strip {
-  border-radius: 16px;
+  padding: 10px 10px 10px 14px;
+  border-radius: 20px;
   background: var(--surface);
+}
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .bosun-wake-strip__row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px 12px;
+}
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) :is(.bosun-wake-strip__main, .bosun-wake-strip__meta) {
+  display: contents;
+}
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .bosun-wake-strip__actions {
+  grid-area: 1 / 2;
+  align-self: start;
+}
+
+/* The badge says the same. */
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .bosun-wake-strip__icon {
+  display: none;
+}
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .bosun-wake-strip__offline-hint {
+  grid-column: 1 / -1;
+  font-size: 12px;
+}
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .bosun-wake-strip__top {
+  grid-area: 2 / 1 / auto / -1;
+}
+
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .bosun-wake-strip__title {
+  grid-area: 1 / 1;
+  align-self: center;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+  color: var(--title);
+}
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .bosun-wake-strip__when {
+  font-weight: 500;
+  color: var(--body);
+}
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) :is(.bosun-wake-strip__tz, .bosun-wake-strip__rel) {
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--description);
+}
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .bosun-wake-strip__btn {
+  position: relative;
+  min-height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: var(--fill);
+  font-size: 13px;
+  color: var(--title);
+}
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .bosun-wake-strip__btn::after {
+  content: "";
+  position: absolute;
+  inset: -6px 0;
+}
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .bosun-wake-strip__btn[aria-expanded] {
+  padding: 0 6px;
+  background: transparent;
+  color: var(--description);
+}
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .bosun-wake-strip__list {
+  gap: 10px;
+  padding-top: 10px;
 }
 
 .composer-wrap:not(.composer-wrap--desktop) {
