@@ -32,6 +32,7 @@ import { MarkdownBody } from "../components/MarkdownBody.tsx";
 import type { ProjectTool } from "./TasksTab.tsx";
 import { LinkedThreads } from "../components/ThreadLinks.tsx";
 import { ThreadPullRequest } from "../components/TaskRow.tsx";
+import { rememberModel } from "../state/last-model.ts";
 import { ThreadServers } from "../components/ThreadServers.tsx";
 import { ThreadBriefBar } from "../components/ThreadBrief.tsx";
 import { ThreadResultCard } from "../components/ThreadResultCard.tsx";
@@ -779,7 +780,10 @@ export function ThreadScreen({
         {...(onDraftChange ? { onDraftChange } : {})}
         {...(attachments !== undefined ? { attachments } : {})}
         {...(onAttachmentsChange ? { onAttachmentsChange } : {})}
-        onModelChange={choice => source.setThreadModel(threadId, choice)}
+        onModelChange={choice => {
+          rememberModel(choice);
+          return source.setThreadModel(threadId, choice);
+        }}
         onModeChange={mode => source.setThreadPermissionMode(threadId, mode)}
         onSend={(text, attachments) => {
           goToNewest();

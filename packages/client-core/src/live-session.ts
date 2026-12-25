@@ -3740,7 +3740,8 @@ export class WebLiveSession implements BosunDataSource {
       return;
     }
     // Bosun's own upkeep is not something that happened in the thread.
-    const upkeep = body.kind === "workspace" || body.kind === "workspace_attachment" || body.kind === "project_context";
+    const upkeep = body.kind === "workspace" || body.kind === "workspace_attachment" || body.kind === "project_context"
+      || (body.kind === "notice" && body.data.code === "worktree_cleaned");
     if (!upkeep) snap.summary.updatedAt = Math.max(snap.summary.updatedAt, body.ts);
     if (body.kind === "task_request" || (body.kind === "thread" && isIncomingTasksHeader(body.data))) {
       const records = this.incomingRecords.get(threadId) ?? new Map<string, RecordBody>();

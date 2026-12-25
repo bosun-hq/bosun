@@ -822,6 +822,11 @@ describe("records of a project", () => {
       h.pushLive(h.seal({ item: "itm_result", kind: "thread_result", status: "completed", ts: ts + 5, data: { summary: "已上线" } }));
       await h.waitUntil(() => session.thread(h.threadId)?.summary.result?.summary === "已上线");
       check(session, "新目标");
+
+      // The automatic cleanup of an old worktree does not make its thread recent.
+      h.pushLive(h.seal({ item: "itm_worktree_cleaned", kind: "notice", status: "completed", ts: ts + 9_000, data: { code: "worktree_cleaned", workspace: h.threadId, freedBytes: 1 } }));
+      await h.waitUntil(() => session.thread(h.threadId)?.items.some(i => i.id === "itm_worktree_cleaned") ?? false);
+      expect(session.thread(h.threadId)!.summary.updatedAt).toBe(ts + 5);
     } finally {
       session.close();
     }
