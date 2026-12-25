@@ -24,6 +24,7 @@ export * from "./models/incoming-tasks.ts";
 export * from "./models/project-context.ts";
 export * from "./models/development-servers.ts";
 export * from "./models/workspace-changes.ts";
+export type { FileNode, ProjectFile } from "./models/project-files.ts";
 export * from "./models/task-policy.ts";
 export * from "./models/context-edits.ts";
 export { shownContext } from "./project-context-sync.ts";

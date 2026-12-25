@@ -22,6 +22,7 @@ import type {
 } from "./automation.ts";
 import type { ContextEdit } from "@bosun/protocol";
 import type { ProjectContext, ThreadResult } from "./models/project-context.ts";
+import type { FileNode, ProjectFile } from "./models/project-files.ts";
 import type { ProjectTicket, ProjectTicketEdit, ThreadBrief, ThreadBriefEdit } from "./models/thread-brief.ts";
 import type { ThreadMoveRecord } from "./models/thread-chain.ts";
 import type { ThreadLink } from "./models/thread-links.ts";
@@ -984,6 +985,9 @@ export interface BosunDataSource {
   /** The uncommitted changes in the thread's folder, read from the machine now. */
   workspaceChanges?(threadId: ThreadId): Promise<WorkspaceChanges>;
   workspaceDiff?(threadId: ThreadId, file: WorkspaceChange): Promise<WorkspaceFileDiff>;
+  /** The files of the thread's project, read from its machine. A `truncated` directory is listed by its own path. */
+  listFiles?(threadId: ThreadId, path?: string): Promise<FileNode[]>;
+  readFile?(threadId: ThreadId, path: string): Promise<ProjectFile>;
   setWorkspaceCleanup(machineId: MachineId, after: WorkspaceCleanupAfter): Promise<void>;
   refreshUsage(machineId?: MachineId): Promise<void>;
   /** Lets a machine read the history and quota of these agents, on top of those it may read already. */

@@ -90,9 +90,9 @@ import { UsageConsentNote } from "./UsageConsentNote.tsx";
 import {
   buildSidebarGroups,
   DEFAULT_GROUP_LIMIT,
-  RECENT_LIMIT,
   type SidebarGroup,
   GROUP_MODE_LABEL,
+  isSidebarGroupMode,
   groupSummaryBadges,
   shortBranchLabel,
   sidebarConnectionLabel,
@@ -107,7 +107,8 @@ import {
   type SidebarGroupMode,
   type SidebarStatusFilter,
 } from "./sidebar-model.ts";
-import { projectActivity, ProjectRow } from "./ProjectNav.tsx";
+import { ProjectGroupEntry, projectActivity, ProjectRow } from "./ProjectNav.tsx";
+import { useStoredState } from "./useStoredState.ts";
 import { subtaskStateLabel } from "./OrchestrationMapView.tsx";
 
 declare global {
@@ -623,7 +624,7 @@ export function DesktopSidebar({
 }) {
   const [filterText, setFilterText] = useState("");
   const [statusFilter, setStatusFilter] = useState<SidebarStatusFilter>("all");
-  const [groupBy, setGroupBy] = useState<SidebarGroupMode>("recent");
+  const [groupBy, setGroupBy] = useStoredState<SidebarGroupMode>("bosun.sidebar.groupBy", "project", isSidebarGroupMode);
   const [machineFilter, setMachineFilter] = useState<string | null>(null);
   const [filterPopoverOpen, setFilterPopoverOpen] = useState(false);
   const [archivedOpen, setArchivedOpen] = useState(false);
@@ -714,7 +715,7 @@ export function DesktopSidebar({
     [machineScopedThreads, subtasksByParent],
   );
 
-  const hasExtraFilters = machineFilter !== null || groupBy !== "recent";
+  const hasExtraFilters = machineFilter !== null || groupBy !== "project";
   const hasActiveFilter = Boolean(filterText.trim()) || machineFilter !== null || statusFilter !== "all";
 
   const groups = useMemo(
@@ -726,8 +727,9 @@ export function DesktopSidebar({
         filter: { query: filterText, machineId: machineFilter, status: statusFilter, groupBy },
         expandedGroups,
         selectedId: activeRoute === "threads" ? activeThreadId : null,
+        homes,
       }),
-    [activeThreads, machines, subtasksByParent, filterText, machineFilter, statusFilter, groupBy, expandedGroups, activeRoute, activeThreadId],
+    [homes, activeThreads, machines, subtasksByParent, filterText, machineFilter, statusFilter, groupBy, expandedGroups, activeRoute, activeThreadId],
   );
 
   const selectedMachineName = machineFilter
@@ -741,8 +743,6 @@ export function DesktopSidebar({
     machineFilter !== null || statusFilter !== "all"
       ? []
       : homes.list.filter(h => h.name.toLowerCase().includes(projectQuery));
-  const pinnedProjects = shownProjects.filter(h => h.pinned);
-  const otherProjects = shownProjects.filter(h => !h.pinned);
   const renderProjectRow = (home: ProjectHome) => (
     <ProjectRow
       key={home.key}
@@ -754,7 +754,7 @@ export function DesktopSidebar({
     />
   );
 
-  const sectionTitle = groupBy === "machine" ? "机器" : groupBy === "project" ? "会话" : null;
+  const sectionTitle = groupBy === "machine" ? "机器" : null;
   const showWaitingTop = attention.length > 0 && !hasActiveFilter && groupBy !== "status";
 
   const toggleGroup = (k: string) =>
@@ -770,16 +770,13 @@ export function DesktopSidebar({
   const connectionLabel = sidebarConnectionLabel(connection, Boolean(onSignIn));
   const hoveredThread = hoverInfo ? threads.find(t => t.id === hoverInfo.threadId) : undefined;
 
-  const pinnedGroup = groups.find(g => g.key === "pinned");
-
   const renderGroup = (group: SidebarGroup) => {
           const collapsed = !filterText.trim() && Boolean(collapsedGroups[group.key]);
           const badges = group.kind === "status" ? [] : groupSummaryBadges(group.counts);
           const groupExpanded = expandedGroups.has(group.key);
           return (
-            <div key={group.key} className={`bosun-sidebar-group${group.kind === "recent" ? " bosun-sidebar-group--flat" : ""}`} data-testid={`thread-group:${group.key}`}>
-              {group.key === "recent" && <div className="bosun-sidebar-section__head">{group.name}</div>}
-              {group.kind !== "recent" && <button
+            <div key={group.key} className="bosun-sidebar-group" data-testid={`thread-group:${group.key}`}>
+              <button
                 type="button"
                 aria-expanded={!collapsed}
                 data-testid={`group:${group.key}`}
@@ -810,10 +807,19 @@ export function DesktopSidebar({
                     )}
                   </span>
                 </span>
-              </button>}
+              </button>
 
               {!collapsed && (
                 <>
+                  {group.home && (
+                    <ProjectGroupEntry
+                      home={group.home}
+                      activity={activity.get(group.home.key)}
+                      selected={activeProjectKey === group.home.key}
+                      source={source}
+                      onOpen={() => onOpenProject(group.home!.key)}
+                    />
+                  )}
                   {group.visibleThreads.map(thread => {
                     const selected = activeRoute === "threads" && activeThreadId === thread.id;
                     const ticket = threadTicket(thread);
@@ -837,7 +843,7 @@ export function DesktopSidebar({
                     const branch = shortBranchLabel(thread.location.branch, ticket);
                     if (branch) metaParts.push(branch);
                     const metaText = metaParts.join(" · ");
-                    const detailText = [thread.pinned && group.key !== "pinned" && "置顶", thread.archived && "已归档"]
+                    const detailText = [thread.pinned && "置顶", thread.archived && "已归档"]
                       .filter(Boolean)
                       .join(" · ");
                     const rowMuted = machineMap.get(thread.location.machineId)?.online === false;
@@ -1050,7 +1056,7 @@ export function DesktopSidebar({
                       <span>还有 {group.hiddenCount} 个较早任务</span>
                     </button>
                   )}
-                  {group.hiddenCount === 0 && groupExpanded && group.threads.length > (group.kind === "recent" ? RECENT_LIMIT : DEFAULT_GROUP_LIMIT) && !filterText.trim() && (
+                  {group.hiddenCount === 0 && groupExpanded && group.threads.length > DEFAULT_GROUP_LIMIT && !filterText.trim() && (
                     <button
                       type="button"
                       data-testid={`group-less:${group.key}`}
@@ -1195,7 +1201,7 @@ export function DesktopSidebar({
                         setGroupBy(id);
                         setFilterPopoverOpen(false);
                       }}
-                      items={(["recent", "project", "machine", "status"] as const).map(id => ({
+                      items={(["project", "machine", "status"] as const).map(id => ({
                         id,
                         label: GROUP_MODE_LABEL[id],
                         testId: `sidebar-group-mode:${id}`,
@@ -1262,12 +1268,12 @@ export function DesktopSidebar({
                   <X size={10} strokeWidth={2} />
                 </button>
               )}
-              {groupBy !== "recent" && (
+              {groupBy !== "project" && (
                 <button
                   type="button"
                   className="bosun-filter-chip"
                   data-testid="sidebar-active-group-chip"
-                  onClick={() => setGroupBy("recent")}
+                  onClick={() => setGroupBy("project")}
                 >
                   <span>{GROUP_MODE_LABEL[groupBy]}</span>
                   <X size={10} strokeWidth={2} />
@@ -1353,31 +1359,43 @@ export function DesktopSidebar({
           </div>
         )}
 
-        {(pinnedProjects.length > 0 || pinnedGroup) && (
-          <section data-testid="sidebar-pinned">
-            <div className="bosun-sidebar-section__head">置顶</div>
-            {pinnedProjects.map(renderProjectRow)}
-            {pinnedGroup && renderGroup(pinnedGroup)}
-          </section>
-        )}
-        {otherProjects.length > 0 && (
+        {/* Projects are the groups themselves when the list is grouped by project, and a list above it otherwise. */}
+        {(groupBy === "project" || shownProjects.length > 0) && (
           <section data-testid="sidebar-projects">
-            <div className="bosun-sidebar-section__head">项目</div>
-            {otherProjects.map(renderProjectRow)}
+            <div className={`bosun-sidebar-section__head bosun-sidebar-section__head--action${!showWaitingTop ? " bosun-sidebar-section__head--first" : ""}`}>
+              <span>项目</span>
+              <button
+                type="button"
+                data-testid="sidebar-projects-new"
+                className="bosun-chrome-icon-btn bosun-sidebar-section__add"
+                aria-label="新建项目"
+                title="新建项目"
+                onClick={onNewProject}
+              >
+                <Plus size={13} strokeWidth={1.8} />
+              </button>
+            </div>
+            {groupBy !== "project" && shownProjects.map(renderProjectRow)}
+            {groupBy === "project" && homes.list.length === 0 && !hasActiveFilter && (
+              <button type="button" data-testid="sidebar-new-project-row" className="bosun-sidebar-row bosun-sidebar-new-project" onClick={onNewProject}>
+                <FolderPlus size={14} strokeWidth={1.8} />
+                <span>新建项目</span>
+              </button>
+            )}
           </section>
         )}
 
         {/* Section Heading (`项目` / `机器`, `Sidebar.tsx:799, 875`) */}
         {sectionTitle && (
-          <div className={`bosun-sidebar-section__head${!showWaitingTop ? " bosun-sidebar-section__head--first" : ""}`}>
+          <div className={`bosun-sidebar-section__head${!showWaitingTop && shownProjects.length === 0 ? " bosun-sidebar-section__head--first" : ""}`}>
             <span>{sectionTitle}</span>
           </div>
         )}
 
         {/* Grouped Thread Tree (`Sidebar.tsx:371-469`) */}
-        {groups.filter(g => g !== pinnedGroup).map(renderGroup)}
+        {groups.map(renderGroup)}
 
-        {hasActiveFilter && groups.length === 0 && shownProjects.length === 0 && (
+        {hasActiveFilter && groups.length === 0 && (groupBy === "project" || shownProjects.length === 0) && (
           <div className="bosun-sidebar-empty" data-testid="sidebar-filter-empty">
             <div style={{ fontSize: 12, color: "var(--description)" }}>没有符合当前筛选条件的任务</div>
             <button

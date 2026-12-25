@@ -115,6 +115,8 @@ import { forgetDiffNotes } from "./diff-note-store.ts";
 import { browserDeviceProfile } from "./device-profile.ts";
 import { MemoryLocalStore, type ProjectionBatch, type WebLocalStore } from "./indexeddb-local-store.ts";
 import { readWorkspaceChanges, readWorkspaceDiff } from "./models/workspace-changes.ts";
+import { decodeTree, projectFile, type FileNode, type ProjectFile } from "./models/project-files.ts";
+import { FileResultCollector, type FileRequest, type VerifiedFileResult } from "./file-results.ts";
 import type {
   BrowserShareSessionRecord,
   ChildDecisionRecord,
@@ -1114,6 +1116,8 @@ export class WebLiveSession implements BosunDataSource {
       message?: { target: string; threadId: ThreadId; text: string; files: number };
       /** The relay keeps the command for its target. */
       stored?: boolean;
+      /** Set for a file read, whose content arrives in frames beside the result. */
+      file?: FileResultCollector;
     }
   >();
   private waiting: (WaitingMessage & { threadId: ThreadId })[] = [];
@@ -2263,7 +2267,7 @@ export class WebLiveSession implements BosunDataSource {
       if (this.device) {
         try {
           const opened = openCommand(msg, { list: this.list, me: this.device });
-          await this.handleIncomingCommand(opened.body as Record<string, unknown>);
+          await this.handleIncomingCommand(opened.body as Record<string, unknown>, msg as unknown as CommandEnvelope);
         } catch {
           // Ignore unverified / unreadable command envelopes.
         }
@@ -3615,7 +3619,35 @@ export class WebLiveSession implements BosunDataSource {
     await this.applyAndPublishMeta(threadId, update);
   }
 
-  private async handleIncomingCommand(body: Record<string, unknown>): Promise<void> {
+  /** Takes one reply to a file read. Every reply restarts the wait, so a large file does not time out on its way. */
+  private acceptFileReply(id: string, envelope: CommandEnvelope, body: Record<string, unknown>): void {
+    const waiter = this.pendingCommands.get(id);
+    if (!waiter?.file) return;
+    const settle = () => {
+      this.pendingCommands.delete(id);
+      clearTimeout(waiter.timer);
+      waiter.file?.clear();
+    };
+    try {
+      const result = waiter.file.accept(envelope, body);
+      if (result === "drop") return;
+      if (result === "staged") {
+        waiter.timer.refresh?.();
+        return;
+      }
+      settle();
+      waiter.resolve({ file: result });
+    } catch (err) {
+      settle();
+      waiter.reject(err instanceof ProtocolError ? new ProtocolError(err.code, rejectionText(err.code)) : (err as Error));
+    }
+  }
+
+  private async handleIncomingCommand(body: Record<string, unknown>, envelope: CommandEnvelope): Promise<void> {
+    if (typeof body.replyTo === "string" && this.pendingCommands.get(body.replyTo)?.file) {
+      this.acceptFileReply(body.replyTo, envelope, body);
+      return;
+    }
     if (body.op === "command_result" && typeof body.replyTo === "string") {
       const waiter = this.pendingCommands.get(body.replyTo);
       await this.localStore.acknowledge(body.replyTo);
@@ -4375,7 +4407,7 @@ export class WebLiveSession implements BosunDataSource {
     target: string,
     body: { op: string; [k: string]: unknown },
     threadId?: string,
-    options?: { persistOutbox?: boolean; ackTimeoutMs?: number },
+    options?: { persistOutbox?: boolean; ackTimeoutMs?: number; file?: FileRequest },
   ): Promise<{ envelope: CommandEnvelope; result: Record<string, unknown> }> {
     if (!this.device) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
@@ -4404,7 +4436,7 @@ export class WebLiveSession implements BosunDataSource {
       const message = body.op === "send" && threadId && typeof body.text === "string"
         ? { target, threadId, text: body.text, files: Array.isArray(body.attachments) ? body.attachments.length : 0 }
         : undefined;
-      this.pendingCommands.set(id, { resolve, reject, timer, durable: persistOutbox, ...(message ? { message } : {}) });
+      this.pendingCommands.set(id, { resolve, reject, timer, durable: persistOutbox, ...(message ? { message } : {}), ...(options?.file ? { file: new FileResultCollector(envelope, options.file) } : {}) });
     });
     if (persistOutbox) {
       await this.localStore.enqueue({
@@ -5133,6 +5165,25 @@ export class WebLiveSession implements BosunDataSource {
 
   private readWorkspace(threadId: ThreadId, body: { op: string; [k: string]: unknown }): Promise<Record<string, unknown>> {
     return this.directoryCommand(this.onlineMachine(this.writerOf(threadId)).id, { ...body, thread: threadId });
+  }
+
+  private async readProjectFile(threadId: ThreadId, op: "fs.listTree" | "fs.readFile", path: string): Promise<VerifiedFileResult> {
+    const machine = this.onlineMachine(this.writerOf(threadId));
+    const epoch = this.keyrings.get(threadId)?.current?.fromEpoch;
+    if (epoch === undefined) throw new ProtocolError("not_found", rejectionText("not_found"));
+    const request: FileRequest = { op, thread: threadId, epoch, path };
+    const { result } = await this.signDispatchAndAwaitAck(machine.id, { ...request }, undefined, { persistOutbox: false, file: request });
+    return result.file as VerifiedFileResult;
+  }
+
+  async listFiles(threadId: ThreadId, path = ""): Promise<FileNode[]> {
+    const { bytes, truncated } = await this.readProjectFile(threadId, "fs.listTree", path);
+    return decodeTree(bytes, truncated, path);
+  }
+
+  async readFile(threadId: ThreadId, path: string): Promise<ProjectFile> {
+    const { bytes, format, truncated } = await this.readProjectFile(threadId, "fs.readFile", path);
+    return projectFile(format, bytes, truncated);
   }
 
   async setWorkspaceCleanup(machineId: MachineId, after: WorkspaceCleanupAfter): Promise<void> {

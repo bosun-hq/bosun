@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { canonicalBytes } from "@bosun/crypto";
 import { createDevice } from "@bosun/identity";
 import { b64u, type RecordBody } from "@bosun/protocol";
 import { changeDiffNotes, loadDiffNotes, MemoryLocalStore } from "./index.ts";
@@ -260,6 +261,30 @@ describe("what a device shows after a restart", () => {
     expect(unsure).not.toHaveProperty("failed");
     await restarted.dismissWaitingMessage(h.thread, unsure!.id);
     expect(restarted.waitingMessages(h.thread)).toEqual([]);
+  });
+
+  test("the files of a thread's project are listed and read from its machine, and a damaged reply is refused", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    const session = await h.connect(h.phone, new MemoryLocalStore());
+    await until(() => session.connection() === "connected" && Boolean(session.thread(h.thread)));
+    h.announce({});
+    await until(() => session.machines().some(m => m.id === h.machine.device && m.online));
+    const bytes = (text: string) => new TextEncoder().encode(text);
+    const tree = [
+      { children: [{ kind: "file", name: "a.ts" }], kind: "directory", name: "src", truncated: false },
+      { kind: "file", name: "README.md" },
+    ];
+    h.onCommand(envelope => h.replyFile(envelope, "tree", canonicalBytes(tree)));
+    expect(await session.listFiles(h.thread)).toEqual([
+      { name: "src", path: "src", kind: "directory", truncated: false, children: [{ name: "a.ts", path: "src/a.ts", kind: "file" }] },
+      { name: "README.md", path: "README.md", kind: "file" },
+    ]);
+    const long = "行\n".repeat(40_000);
+    h.onCommand(envelope => h.replyFile(envelope, "utf8", bytes(long)));
+    expect(await session.readFile(h.thread, "src/a.ts")).toEqual({ text: long, truncated: false });
+    h.onCommand(envelope => h.replyFile(envelope, "utf8", bytes("one"), "A".repeat(43)));
+    await expect(session.readFile(h.thread, "src/a.ts")).rejects.toMatchObject({ code: "invalid" });
   });
 
   test("the changes in a thread's folder are read from its machine, and a folder without Git is no error", async () => {

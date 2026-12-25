@@ -869,6 +869,12 @@ enum DesktopBridgeAction {
         thread_id: String,
         path: Option<String>,
     },
+    ReadProjectFile {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        path: String,
+        list: bool,
+    },
     BrowseFolders {
         #[serde(rename = "machineId")]
         machine_id: String,
@@ -1483,6 +1489,9 @@ async fn handle_bridge_action(
         DesktopBridgeAction::ReadWorkspace { thread_id, path } => {
             ClientAction::ReadWorkspace { thread_id, path }
         }
+        DesktopBridgeAction::ReadProjectFile { thread_id, path, list } => {
+            ClientAction::ReadProjectFile { thread_id, path, list }
+        }
         DesktopBridgeAction::BrowseFolders {
             machine_id,
             folder,
@@ -1758,6 +1767,10 @@ async fn handle_bridge_action(
                 ActionOutcome::Workspace(result) => {
                     json!({ "kind": "workspace", "workspace": result })
                 }
+                ActionOutcome::ProjectFile { format, bytes, truncated } => json!({
+                    "kind": "projectFile",
+                    "file": { "format": format, "data": bosun_crypto::b64u(&bytes), "truncated": truncated },
+                }),
                 ActionOutcome::ProjectRegistered { project_id } => {
                     json!({ "kind": "projectRegistered", "projectId": project_id })
                 }
