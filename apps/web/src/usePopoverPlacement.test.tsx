@@ -11,7 +11,8 @@ const place = (top: number) => {
   Object.defineProperty(window, "innerHeight", { value: 900, configurable: true });
   const button = document.createElement("button");
   vi.spyOn(button, "getBoundingClientRect").mockReturnValue({ top, bottom: top + 32 } as DOMRect);
-  return renderHook(() => usePopoverPlacement({ current: button }, true, 440)).result.current;
+  const anchor = { current: button };
+  return renderHook(() => usePopoverPlacement(anchor, true, 440)).result.current;
 };
 
 it("keeps a popover inside the window", () => {
