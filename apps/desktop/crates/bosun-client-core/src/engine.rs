@@ -4684,7 +4684,10 @@ impl ClientEngine {
                     let (wire_decision, wire_scope) = match decision {
                         ApprovalDecision::AllowOnce => ("approve_once", "once"),
                         ApprovalDecision::AllowForSession => ("approve_session", "session"),
+                        ApprovalDecision::AllowForProject => ("approve_once", "project"),
+                        ApprovalDecision::AllowForMachine => ("approve_once", "machine"),
                         ApprovalDecision::Deny => ("decline", "once"),
+                        ApprovalDecision::StopTurn => ("cancel", "once"),
                     };
                     let mut payload = json!({
                         "op": "approve",
@@ -12804,6 +12807,9 @@ fn apply_verified_record_body(
                 bind,
                 profile: data_text("profile"),
                 once_only: is_once_only(&data),
+                scopes: offered_scopes(&data),
+                can_stop_turn: lists(&data, "choices", "cancel"),
+                decline_note: decline_note(&data),
                 tool: data
                     .get("tool")
                     .or_else(|| data.get("type"))
@@ -13706,9 +13712,12 @@ fn apply_approval_in_memory(
             && rid == request_id
         {
             *status = match decision {
-                ApprovalDecision::AllowOnce => ApprovalStatus::ApprovedOnce,
+                ApprovalDecision::AllowOnce
+                | ApprovalDecision::AllowForProject
+                | ApprovalDecision::AllowForMachine => ApprovalStatus::ApprovedOnce,
                 ApprovalDecision::AllowForSession => ApprovalStatus::ApprovedSession,
                 ApprovalDecision::Deny => ApprovalStatus::Denied,
+                ApprovalDecision::StopTurn => ApprovalStatus::Cancelled,
             };
             *did_slot = Some(decision_id.to_owned());
             return Ok(());
@@ -13835,6 +13844,28 @@ fn is_once_only(data: &Value) -> bool {
         data.get(key).and_then(Value::as_array).is_some_and(|list| !list.iter().any(|entry| entry == wanted))
     };
     lists_without("choices", "approve_session") || lists_without("scope", "session")
+}
+
+fn lists(data: &Value, key: &str, wanted: &str) -> bool {
+    data.get(key).and_then(Value::as_array).is_some_and(|list| list.iter().any(|entry| entry == wanted))
+}
+
+/// The scopes of an approval besides this one time, narrowest first.
+fn offered_scopes(data: &Value) -> Vec<String> {
+    ["session", "project", "machine"]
+        .into_iter()
+        .filter(|scope| if *scope == "session" { !is_once_only(data) } else { lists(data, "scope", scope) })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Codex takes words with a refusal only for some requests, and then as the next message.
+fn decline_note(data: &Value) -> Option<String> {
+    if data.pointer("/native/provider").and_then(Value::as_str) != Some("codex") {
+        return None;
+    }
+    let next_turn = data.pointer("/action/declineFeedback").and_then(Value::as_str) == Some("next_turn");
+    Some(if next_turn { "next_turn" } else { "none" }.to_owned())
 }
 
 /// The command of a record or an approval, written as a string, as an argv array or as `{ "shell": … }`.

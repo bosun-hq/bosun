@@ -353,11 +353,13 @@ impl Link {
             self.breached(&breach).await;
         }
         let mut tools = std::mem::take(&mut *guard(&self.tools));
-        for event in guard(&self.questions).present(&self.thread_id, &tools) {
+        let events = guard(&self.questions).present(&self.thread_id, &tools);
+        for event in events {
             self.emit(event);
         }
         let children = self.children().filter(|_| self.is_alive());
-        for call in std::mem::take(&mut *guard(&self.started)) {
+        let started = std::mem::take(&mut *guard(&self.started));
+        for call in started {
             match tools.remove(&call).filter(|_| children.as_ref().is_some_and(|c| c.expect_tool(&call))) {
                 Some(state) => drop(guard(&self.late).insert(call, state)),
                 None => drop(guard(&self.closed).insert(call)),
@@ -370,7 +372,8 @@ impl Link {
     pub(super) fn close_cards(&self, reason: &str) {
         self.accepting.store(false, Ordering::SeqCst);
         let Some(ctx) = guard(&self.hooks).interaction_ctx.clone() else { return };
-        for card in std::mem::take(&mut *guard(&self.cards)) {
+        let cards = std::mem::take(&mut *guard(&self.cards));
+        for card in cards {
             match card {
                 Card::Approval(id) => ctx.broker.cancel_approval(&self.thread_id, &id, reason),
                 Card::Question(id, _) => ctx.broker.cancel_question(&self.thread_id, &id),

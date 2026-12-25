@@ -845,6 +845,16 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       await source.waitFor(child, r => r.kind === "assistant_message" && r.data.text === "ok: remote work", "child thread");
     }, 90_000);
 
+    test("a machine that ran a task goes on taking tasks after another device signs in", async () => {
+      await start();
+      for (const text of ["before", "after"]) {
+        await source.send(parent, run({ call: "spawn_task", args: job(text) }, { say: `spawned ${text}` }));
+        await until(() => target.prompts().includes(text), 15_000, text);
+        await until(() => results(source).some(result => result.includes(`ok: ${text}`)), 15_000, `the result of ${text}`);
+        if (text === "before") await target.addClient();
+      }
+    }, 90_000);
+
     test("a request outlives a restart of the target, and every end of it reaches the parent", async () => {
       await start({ target: asking });
       const offer = async (text: string) => {

@@ -71,13 +71,11 @@ import type { ProjectFiles } from "../components/useProjectFiles.ts";
 import { sendWithDiffNotes } from "../state/diff-notes.ts";
 import { sendKept } from "../state/drafts.ts";
 import { DraftRecovery } from "../components/ComposerDrafts.tsx";
-import {
-  ApprovalCard,
-  ArtifactCard,
-  PlanReviewCard,
-  QuestionCard,
-  SecretCard,
-} from "../components/TimelineCards.tsx";
+import { ArtifactCard } from "../components/TimelineCards.tsx";
+import { ApprovalCard, type FullAccess } from "../components/cards/ApprovalCard.tsx";
+import { PlanReviewCard } from "../components/cards/PlanReviewCard.tsx";
+import { docksQuestion, QuestionCard } from "../components/cards/QuestionCard.tsx";
+import { SecretCard } from "../components/cards/SecretCard.tsx";
 
 function subtaskOf(items: readonly TimelineItem[], { taskId }: NonNullable<UserItem["subtaskResult"]>): SubtaskItem | undefined {
   return items.find((i): i is SubtaskItem => i.kind === "subtask" && i.id === taskId);
@@ -212,6 +210,9 @@ export function ThreadScreen({
   const pendingApprovals = (snapshot?.items ?? []).filter(
     (i): i is ApprovalItem => i.kind === "approval" && i.state === "pending",
   );
+  // One request is open, and the others are a line each: the one that the person asked to see, or else the oldest.
+  const [askedApproval, setAskedApproval] = useState<string>();
+  const openApproval = pendingApprovals.find(item => item.id === askedApproval) ?? pendingApprovals[0];
 
   // Opens at the newest message and follows new ones, unless the user scrolled up to read.
   const following = useRef(true);
@@ -233,6 +234,7 @@ export function ThreadScreen({
   };
 
   const jumpToItem = (itemId: string) => {
+    if (pendingApprovals.some(item => item.id === itemId)) setAskedApproval(itemId);
     setHighlightedId(itemId);
     const el = document.getElementById(`timeline-item-${itemId}`);
     if (el && typeof el.scrollIntoView === "function") {
@@ -370,6 +372,27 @@ export function ThreadScreen({
   };
 
   const machineCap = modeCeiling(machine, summary.location.runtimeId);
+
+  const commandPlace = (cwd: string): string => {
+    const branch = summary.workspace?.branch ?? summary.attachment?.branch?.replace(/^refs\/heads\//, "");
+    const name = [location.project, branch].filter(Boolean).join(" · ");
+    const inside = location.path && (cwd === location.path || cwd.startsWith(`${location.path}/`)) ? cwd.slice(location.path.length + 1) : cwd;
+    if (!inside || inside === ".") return name || location.machineName;
+    return /^[/~]/.test(inside) || !name ? inside : `${name}/${inside}`;
+  };
+  const fullAccess: FullAccess = {
+    ...(machineCap && machineCap !== "full_access" ? { blocked: "受本机权限上限限制，无法开启" }
+      : location.permissionMode === "full_access" ? { blocked: "本线程已开启「完全放行」模式" }
+      // The others take another mode only between turns, and this has to come before the approval.
+      : location.runtimeId !== "claude" && location.runtimeId !== "codex" ? { blocked: "请先处理当前审批。可在输入框切换权限，本轮结束后生效。" }
+      : {}),
+    machine: location.machineName,
+    folder: location.path || location.project || "当前工作目录",
+    dirty: location.workspaceMode === "main" ? machine?.projects.find(project => project.id === location.projectId)?.dirty : undefined,
+    turnOn: () => source.setThreadPermissionMode(threadId, "full_access"),
+  };
+  // The last question that waits is answered above the message box.
+  const dockedQuestion = canSend ? items.findLast(item => item.kind === "question" && docksQuestion(item)) : undefined;
 
   const handleBatchApprove = async (targets: ApprovalItem[], decision: ApprovalDecision = "approve_once") => {
     if (batchBusy) return;
@@ -598,6 +621,12 @@ export function ThreadScreen({
           <ApprovalCard
             item={item}
             highlighted={highlightedId === item.id}
+            machine={location.machineName}
+            runtime={location.runtime}
+            place={commandPlace(item.cwd)}
+            others={pendingApprovals.length - 1}
+            onShow={item.id === openApproval?.id ? undefined : () => setAskedApproval(item.id)}
+            fullAccess={fullAccess}
             onApprove={async (id, decision, feedback) => {
               await source.approve(threadId, id, decision, feedback);
             }}
@@ -609,6 +638,7 @@ export function ThreadScreen({
           <QuestionCard
             item={item}
             highlighted={highlightedId === item.id}
+            as={item.id === dockedQuestion?.id ? "line" : "card"}
             onAnswer={(id, ans) => source.answerQuestion(threadId, id, ans)}
           />
         );
@@ -815,6 +845,18 @@ export function ThreadScreen({
       </div>
 
       <div className={desktop ? "bosun-thread-bottom bosun-thread-bottom--desktop" : "bosun-thread-bottom"}>
+      {dockedQuestion?.kind === "question" && (
+        <div className={desktop ? "ask-dock ask-dock--desktop" : "ask-dock"} data-testid="question-dock">
+          <QuestionCard
+            key={dockedQuestion.id}
+            item={dockedQuestion}
+            as="dock"
+            keys={desktop && !secondary && paneFocused}
+            onAnswer={(id, answer) => source.answerQuestion(threadId, id, answer)}
+          />
+        </div>
+      )}
+
       {/* Understated approval review & exact-matching-scope batch bars immediately above composer (`apps/client/src/ui/ThreadView.tsx`) */}
       {pendingApprovals.length >= 2 && (
         <div className={desktop ? "bosun-approval-dock bosun-approval-dock--desktop" : "bosun-approval-dock"}>

@@ -1,6 +1,10 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup } from "@testing-library/react";
 import { afterEach } from "vitest";
+import { pressGuard } from "../components/cards/Card.tsx";
+
+// A test presses a button as soon as it is drawn.
+pressGuard.ms = 0;
 
 afterEach(() => {
   cleanup();

@@ -45,7 +45,8 @@ impl EngineShared {
     }
 
     pub(crate) fn on_blobs_renewed(&self, message: &str) {
-        if let Some(thread) = self.blob_renewal.asked.lock().unwrap().remove(message) {
+        let asked = self.blob_renewal.asked.lock().unwrap().remove(message);
+        if let Some(thread) = asked {
             self.blob_renewal.renewed.lock().unwrap().insert(thread, Instant::now());
         }
     }

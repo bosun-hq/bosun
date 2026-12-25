@@ -343,7 +343,13 @@ pub struct ThreadSummaryView {
 pub enum ApprovalDecision {
     AllowOnce,
     AllowForSession,
+    /// The same action is allowed again in this project.
+    AllowForProject,
+    /// The same action is allowed again on this machine.
+    AllowForMachine,
     Deny,
+    /// Declines and stops the turn.
+    StopTurn,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -589,6 +595,15 @@ pub enum TimelineItemView {
         /// It can't be allowed for the rest of the session.
         #[serde(default)]
         once_only: bool,
+        /// The scopes that the machine offers besides this one time.
+        #[serde(default)]
+        scopes: Vec<String>,
+        /// The machine can stop the whole turn instead of only declining.
+        #[serde(default)]
+        can_stop_turn: bool,
+        /// Whether a declined request takes words: `none`, or `next_turn` for the next message. Without it they go with the answer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decline_note: Option<String>,
         tool: String,
         /// The daemon's `data.type` (`kind` is the serde tag of this enum).
         #[serde(default, skip_serializing_if = "Option::is_none")]

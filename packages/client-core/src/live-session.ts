@@ -117,8 +117,9 @@ import {
   parseRecordFileChanges,
 } from "./models/diff-parser.ts";
 import { formatRelativeTime } from "./models/format.ts";
+import { approvalOffers, approvalWire } from "./models/approval-offers.ts";
 import { approvalDetails } from "./models/approval-details.ts";
-import { isRuntimeSignedIn, RUNTIME_REGISTRY, runtimeMeta, startingMode } from "./models/runtime-visibility.ts";
+import { isRuntimeSignedIn, PERMISSION_MODE_META, RUNTIME_REGISTRY, runtimeMeta, startingMode } from "./models/runtime-visibility.ts";
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { followUpReply, messageAttachments, parseQuestionAnswer, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
 import { answerChildApproval } from "./child-approval.ts";
@@ -704,12 +705,6 @@ function recordBodyToTimelineItem(
       const diffs = parseRecordFileChanges(data.changes ?? data.diffs, { ...(projectPath ? { projectPath } : {}) });
       const hosts = approvalHosts(data);
       const grants = approvalGrants(data.action);
-      const rawScope = Array.isArray(data.scope)
-        ? (data.scope as unknown[]).filter((s): s is string => typeof s === "string")
-        : undefined;
-      const onceOnly = rawScope !== undefined && rawScope.length > 0 && !rawScope.includes("session")
-        ? true
-        : undefined;
       const resObj = data.resolution && typeof data.resolution === "object"
         ? (data.resolution as Record<string, unknown>)
         : undefined;
@@ -719,9 +714,11 @@ function recordBodyToTimelineItem(
         (rawDecision === "approve_once" || rawDecision === "approve_session" || rawDecision === "decline")
           ? {
               decision: rawDecision,
-              by: typeof resObj.by === "string" ? ctx?.deviceNameOf?.(resObj.by) ?? "另一台设备" : machineName,
+              by: resObj.by === "policy" ? "策略" : typeof resObj.by === "string" ? ctx?.deviceNameOf?.(resObj.by) ?? "另一台设备" : machineName,
               at: typeof resObj.at === "number" ? resObj.at : ts,
               signaturePreview: typeof data.bind === "string" ? data.bind.slice(0, 12) : "",
+              ...(typeof resObj.feedback === "string" && resObj.feedback ? { feedback: resObj.feedback } : {}),
+              ...(typeof resObj.rule === "string" ? { rule: resObj.rule } : {}),
             }
           : undefined;
       return {
@@ -740,7 +737,7 @@ function recordBodyToTimelineItem(
           ? data.reason === "daemon_restarted" ? "Bosun 在那台机器上重启了，这个请求已失效。" : ""
           : typeof data.reason === "string" ? daemonText(data.reason, nameOf) : "",
         state,
-        ...(onceOnly ? { onceOnly: true } : {}),
+        ...approvalOffers(data),
         ...(diffs.length > 0 ? { diffs } : {}),
         ...(hosts.length > 0 ? { hosts } : {}),
         ...(grants.length > 0 ? { grants } : {}),
@@ -799,6 +796,7 @@ function recordBodyToTimelineItem(
         machine: machineName,
         runtime: runtimeLabel,
         title,
+        ...(markdown.trim() && !resolutionSteps?.length ? { markdown } : {}),
         steps,
         ...(decisions ? { decisions } : {}),
         allowedModes: effectiveModes,
@@ -808,7 +806,7 @@ function recordBodyToTimelineItem(
         ...(chosenMode ? { chosenMode } : {}),
         ...(feedback ? { feedback } : {}),
         ...(state === "approved"
-          ? { resolution: `已确认并开始执行${chosenMode ? `（${chosenMode}）` : ""}` }
+          ? { resolution: `已确认并开始执行${chosenMode ? `（${PERMISSION_MODE_META[chosenMode].label}）` : ""}` }
           : state === "declined"
             ? { resolution: feedback ? `已发回修改：${feedback}` : "已发回修改" }
             : {}),
@@ -4754,14 +4752,12 @@ export class WebLiveSession implements BosunDataSource {
     const item = snap?.items.find((i): i is ApprovalItem =>
       i.kind === "approval" && (i.id === itemId || i.requestId === itemId),
     );
-    const scope = decision === "approve_session" ? "session" : "once";
     const { envelope } = await this.signDispatchAndAwaitAck(this.writerOf(threadId), {
       op: "approve",
       thread: threadId,
       request: item?.requestId ?? itemId,
       bind: item?.bindDigest ?? "",
-      decision,
-      scope,
+      ...approvalWire(decision),
       ...(item?.profile ? { profile: item.profile } : {}),
       ...(feedback ? { feedback } : {}),
     }, threadId);

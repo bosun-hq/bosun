@@ -1,5 +1,5 @@
 // Notices are shown BY CODE (apps/client/src/data/notice-codes.ts): every code the daemon emits has Chinese copy or is
-// deliberately raw, `interrupt_requested` is a quiet line `已请求停止`, and an unknown code keeps its text as bounded plain
+// deliberately raw, `interrupt_requested` is a quiet line `已停止`, and an unknown code keeps its text as bounded plain
 // text. Pure TypeScript; the daemon's codes are read from its source (./emitted-codes.ts).
 import { expect, test } from "bun:test";
 import type { RecordBody } from "@bosun/protocol";
@@ -112,7 +112,7 @@ test("interrupt_requested is the quiet line 已停止, from every adapter's reco
     const row = notice(`itm_i${index}`, data);
     expect(row).toEqual({ kind: "notice", id: `itm_i${index}`, tone: "neutral", icon: "stop", title: "已停止", body: "", quiet: true });
   }
-  expect(presentNotice({ code: "interrupt_requested", level: "info", text: "Interrupt requested" })).toMatchObject({ form: "line", title: "已请求停止" });
+  expect(presentNotice({ code: "interrupt_requested", level: "info", text: "Interrupt requested" })).toMatchObject({ form: "line", title: "已停止" });
   // Whatever text it carries, the English is not shown.
   expect(notice("itm_i9", { level: "info", code: "interrupt_requested", text: "something else" })?.title).toBe("已停止");
 });

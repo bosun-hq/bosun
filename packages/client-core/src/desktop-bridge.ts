@@ -90,6 +90,7 @@ import { followUpReply, messageAttachments, readSubtaskResult, sendFollowUpReply
 import { formatDuration, toolRunOf } from "./models/tool-runs.ts";
 import type {
   ApprovalDecision,
+  ApprovalScopeName,
   ApprovalItem,
   ApprovalReceipt,
   ArtifactItem,
@@ -1730,6 +1731,9 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           bindDigest: String(raw.bind ?? requestId),
           ...(typeof raw.profile === "string" && raw.profile ? { profile: raw.profile } : {}),
           ...(raw.once_only === true ? { onceOnly: true } : {}),
+          ...(Array.isArray(raw.scopes) ? { scopes: raw.scopes.filter((s): s is ApprovalScopeName => s === "session" || s === "project" || s === "machine") } : {}),
+          ...(raw.can_stop_turn === true ? { canStopTurn: true as const } : {}),
+          ...(raw.decline_note === "none" || raw.decline_note === "next_turn" ? { declineNote: raw.decline_note } : {}),
           type: approvalType,
           who: `${runtime} · ${summary.location.machineName}`,
           cwd: typeof raw.cwd === "string" ? raw.cwd : "",
@@ -1847,6 +1851,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           machine: summary.location.machineName,
           runtime,
           title: String(raw.title ?? "执行计划"),
+          ...(typeof raw.markdown === "string" && raw.markdown.trim() ? { markdown: raw.markdown } : {}),
           steps,
           ...(rawDecisions && rawDecisions.length > 0 ? { decisions: rawDecisions } : {}),
           continuousAutoRun: Boolean(raw.continuous_auto_run ?? raw.continuousAutoRun),
