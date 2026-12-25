@@ -48,6 +48,8 @@ use crate::thread_ops::{
 use crate::artifacts::{artifact_tool_catalog, ARTIFACT_TOOLS};
 use crate::recall::{recall_tool_catalog, RECALL_TOOLS};
 use crate::project_context::{self, PROJECT_TOOLS};
+use crate::project_tickets::{self, TICKET_TOOLS};
+use crate::thread_brief::{self, BRIEF_TOOLS};
 use crate::secrets::{secret_tool_catalog, SECRET_TOOLS};
 use crate::task_schema::ResultSchema;
 use crate::task_queue::{self, AttemptChange, Delegation};
@@ -107,7 +109,11 @@ pub const BOSUN_TASK_TOOLS: &[&str] = &[
 pub(crate) const RESULT_TOOL: &str = "submit_task_result";
 
 pub fn is_bosun_task_tool(name: &str) -> bool {
-    BOSUN_TASK_TOOLS.contains(&name) || PROJECT_TOOLS.contains(&name) || name == RESULT_TOOL
+    BOSUN_TASK_TOOLS.contains(&name)
+        || PROJECT_TOOLS.contains(&name)
+        || BRIEF_TOOLS.contains(&name)
+        || TICKET_TOOLS.contains(&name)
+        || name == RESULT_TOOL
 }
 
 pub fn is_bosun_readonly_tool(name: &str) -> bool {
@@ -121,7 +127,7 @@ pub fn is_bosun_readonly_tool(name: &str) -> bool {
         | "bosun_thread_read" | "bosun_search" | "bosun_thread_list"
     )
     // These only write Bosun's own records, and a repeated call changes nothing.
-    || PROJECT_TOOLS.contains(&name)
+    || PROJECT_TOOLS.contains(&name) || BRIEF_TOOLS.contains(&name) || TICKET_TOOLS.contains(&name)
 }
 
 #[derive(Debug, Clone)]
@@ -262,9 +268,13 @@ impl TaskMcpServer {
             auth_header: format!("Bearer {}", slot.token),
             catalog_id: slot.catalog_id.clone(),
             guidance: if project_chat {
-                format!("{ORCHESTRATION_GUIDANCE}{PROJECT_CHAT_GUIDANCE}")
+                format!("{ORCHESTRATION_GUIDANCE}{PROJECT_CHAT_GUIDANCE}{}", project_tickets::GUIDANCE)
             } else {
-                format!("{ORCHESTRATION_GUIDANCE}{}", project_context::thread_guidance(&self.shared, thread_id))
+                format!(
+                    "{ORCHESTRATION_GUIDANCE}{}{}",
+                    project_context::thread_guidance(&self.shared, thread_id),
+                    thread_brief::guidance(&self.shared, thread_id),
+                )
             },
             is_child,
         }
@@ -868,6 +878,8 @@ fn thread_tool_catalog(server: &TaskMcpServer, thread_id: &str) -> Value {
     let mut catalog = build_tool_catalog();
     if let Value::Array(ref mut tools) = catalog {
         tools.extend(project_context::tool_catalog(&server.shared, thread_id));
+        tools.extend(thread_brief::tool_catalog(&server.shared, thread_id));
+        tools.extend(project_tickets::tool_catalog(&server.shared, thread_id));
     }
     let contract = server
         .refresh_slot(thread_id)
@@ -1211,6 +1223,14 @@ async fn execute_bosun_tool(
             },
             None,
         ),
+        _ if BRIEF_TOOLS.contains(&tool_name) || TICKET_TOOLS.contains(&tool_name) => {
+            let done = if BRIEF_TOOLS.contains(&tool_name) {
+                thread_brief::call_tool(&server.shared, thread_id, &caller.run_id, tool_name, &args)
+            } else {
+                project_tickets::call_tool(&server.shared, thread_id, tool_name, &args)
+            };
+            (done.map_or_else(|(code, message)| mcp_err(code, Some(message)), mcp_ok), None)
+        }
         _ => (mcp_err("unknown_tool", None), None),
     };
 

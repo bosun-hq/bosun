@@ -19,6 +19,7 @@ import type {
 import { incomingTaskTitle, type IncomingTask } from "./incoming-tasks.ts";
 import { buildProjectIndex, type LogicalProject } from "./project-index.ts";
 import { pullRequestsByOwner, type WorkTaskPullRequest } from "./pull-requests.ts";
+import { openTickets, type ProjectTicket } from "./thread-brief.ts";
 
 /** The five states a user sees. Everything more specific is a note beside the state. */
 export type WorkTaskStatus = "needs_you" | "review" | "running" | "todo" | "done";
@@ -68,6 +69,8 @@ export interface WorkTask {
   subtask?: SubtaskItem;
   /** Set while a task from another machine waits to be accepted. It has no session yet. */
   incoming?: IncomingTask;
+  /** Set for work that was only written down. `threadId` is the main chat that keeps it. */
+  ticket?: ProjectTicket;
 }
 
 export interface WorkTaskInput {
@@ -305,6 +308,25 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
       updatedAt: subtask.updatedAt,
       subtask,
     });
+  }
+
+  for (const chat of input.threads) {
+    if (chat.role !== "project" || chat.archived) continue;
+    for (const ticket of openTickets(chat, input.threads)) {
+      tasks.push({
+        id: ticket.id,
+        project: projects.resolve(chat.location),
+        title: ticket.title,
+        status: "todo",
+        requests: [],
+        pullRequests: [],
+        threadId: chat.id,
+        machineName: chat.location.machineName,
+        runtime: chat.location.runtime,
+        updatedAt: ticket.updatedAt,
+        ticket,
+      });
+    }
   }
 
   for (const thread of input.threads) {

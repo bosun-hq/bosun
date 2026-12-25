@@ -189,6 +189,7 @@ fn lane_keys<'a>(op: &str, body: &'a Value) -> Option<Vec<&'a str>> {
                 | "session_restart" | "limit_resume" | "artifact_reply" | "artifact_delete" | "capture_ref"
                 | "permission_mode_set" | "pr.merge" | "pr.checkout" | "thread_move" | "project_context_set"
                 | "project_context_edit"
+                | "thread_brief_set" | "project_ticket_set" | "project_ticket_close"
                 | "thread_continue_import"
         );
     let mut keys: Vec<&str> = ["thread", "sourceThread"].iter().filter_map(|key| body[*key].as_str()).collect();

@@ -169,6 +169,10 @@ pub(crate) async fn dispatch_command(
         "interrupt" => handle_interrupt(session, shared, sender, cmd_id, body).await,
         "project_context_set" => crate::project_context::handle_set(session, shared, sender, cmd_id, body),
         "project_context_edit" => crate::project_context::handle_edit(session, shared, sender, cmd_id, body),
+        "thread_brief_set" => crate::thread_brief::handle_set(session, shared, sender, cmd_id, body),
+        "project_ticket_set" | "project_ticket_close" => {
+            crate::project_tickets::handle(session, shared, sender, cmd_id, body)
+        }
         "thread_settings" => handle_thread_settings(session, shared, sender, cmd_id, body).await,
         "thread_runtime_switch" => {
             handle_thread_runtime_switch(session, shared, sender, cmd_id, body).await
@@ -837,6 +841,9 @@ fn create_thread(
     if let Some(ref home) = parsed.home {
         data.insert("home".into(), json!(home));
     }
+    if let Some(ref ticket) = parsed.ticket {
+        data.insert("ticket".into(), json!(ticket));
+    }
     if let Some(ref m) = parsed.model {
         data.insert("model".into(), json!(m));
     }
@@ -909,6 +916,10 @@ fn create_thread(
     if let Some(ref context) = parsed.context {
         crate::project_context::save_snapshot(shared, &parsed.thread, context);
     }
+    if let Some(ref brief) = parsed.brief {
+        crate::thread_brief::save_first(shared, &parsed.thread, brief);
+    }
+    crate::project_tickets::save_moved(shared, &parsed.thread, &parsed.tickets);
 
     match ws_meta {
         CreatedWorkspaceMeta::OwnedWorktree {
@@ -2074,6 +2085,7 @@ async fn handle_thread_fork(
     shared.announce_fork(&parsed.thread, &fork);
 
     crate::project_context::copy_snapshot(shared, &parsed.source_thread, &parsed.thread);
+    crate::thread_brief::copy(shared, &parsed.source_thread, &parsed.thread);
 
     if let Some((branch, base_commit)) = fork_ws_meta {
         if !base_commit.is_empty() {

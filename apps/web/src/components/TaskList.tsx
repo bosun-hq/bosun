@@ -16,6 +16,7 @@ import { EmptyState } from "./Primitives.tsx";
 import { ChoiceSheet } from "./Sheets.tsx";
 import { TaskRow, useWorkTasks } from "./TaskRow.tsx";
 import { orchestratableMachines } from "./TaskOrchestratorModal.tsx";
+import type { UnsentStart } from "../screens/NewThreadScreen.tsx";
 
 const DONE_PAGE = 20;
 
@@ -174,6 +175,7 @@ export function TaskList({
   onOpenTarget,
   onOpenThread,
   onOpenSubtask,
+  onCreatedUnsent,
   onOpenMachineSettings,
   onOpenConnectMachine,
 }: {
@@ -183,6 +185,7 @@ export function TaskList({
   onOpenTarget: (target: WorkTaskTarget) => void;
   onOpenThread: (threadId: ThreadId, itemId?: string) => void;
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
+  onCreatedUnsent?: (unsent: UnsentStart) => void;
   onOpenMachineSettings?: () => void;
   onOpenConnectMachine?: () => void;
 }) {
@@ -307,6 +310,7 @@ export function TaskList({
                   onOpenTarget={onOpenTarget}
                   onOpenThread={onOpenThread}
                   {...(onOpenSubtask ? { onOpenSubtask } : {})}
+                  {...(onCreatedUnsent ? { onCreatedUnsent } : {})}
                 />
               )}
             </StatusGroup>

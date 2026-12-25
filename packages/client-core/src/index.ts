@@ -21,6 +21,7 @@ export * from "./models/development-servers.ts";
 export * from "./models/task-policy.ts";
 export * from "./models/context-edits.ts";
 export { shownContext } from "./project-context-sync.ts";
+export * from "./models/thread-brief.ts";
 export * from "./models/project-homes.ts";
 export * from "./models/project-index.ts";
 export * from "./models/thread-chain.ts";

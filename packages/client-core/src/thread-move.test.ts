@@ -58,7 +58,7 @@ async function createWorld() {
     ) as unknown as Wire & { scope: typeof id };
   const discovery = (m: DeviceIdentity, threadMove = true) => buildDiscovery({
     account: keys.account, author: m, seq: 1, accountKey: account.material,
-    inventory: { at: Date.now(), name: `m${machines.indexOf(m)}`, runtimes: [], projects: [], projectContext: true, projectContextEdits: true, ...(threadMove ? { threadMove: true } : {}) } as never,
+    inventory: { at: Date.now(), name: `m${machines.indexOf(m)}`, runtimes: [], projects: [], projectContext: true, projectContextEdits: true, threadBrief: true, projectTickets: true, ...(threadMove ? { threadMove: true } : {}) } as never,
   }) as unknown as Wire;
 
   class Socket {
@@ -307,6 +307,28 @@ describe("moving a thread whose machine is online", () => {
     // A Thread opened on a third machine needs a copy, also when the caller still names the old chat's successor.
     const child = await phone.createThread({ machineId: w.box.device, workspaceMode: "scratch", runtimeId: "codex", permissionMode: "auto_edit", home: threadId, title: "t", text: "" });
     expect(w.handled.find(h => h.body.thread === child)!.body).toMatchObject({ home: threadId, context: { goal: "上线" } });
+  });
+
+  test("a Thread takes its brief along, and a main chat its open tickets", async () => {
+    const w = await createWorld();
+    const chat = w.newId(w.mac);
+    w.open(chat.thread, w.mac, chat.nonce, { title: "项目", role: "project" });
+    const ticket = (id: string, state: string) =>
+      w.append(chat.thread, { item: `itm_${id}`, kind: "project_ticket", data: { id, rev: 2, title: id, text: "为什么", state, by: "agent", createdAt: 7 } });
+    ticket("tkt_open", "open");
+    ticket("tkt_done", "closed");
+    // Opened by the main chat's agent, so only its parent names the project.
+    const child = w.newId(w.mac);
+    w.open(child.thread, w.mac, child.nonce, { title: "子线程", parent: { thread: chat.thread } });
+    w.append(child.thread, { item: "itm_brief", kind: "thread_brief", data: { rev: 5, text: "写清楚", by: "agent" } });
+    const phone = await w.connect(w.phone);
+    await until(() => phone.thread(chat.thread)?.summary.tickets?.length === 2 && phone.thread(child.thread)?.summary.brief?.rev === 5);
+
+    await phone.moveThread(child.thread, to(w.mini));
+    await phone.moveThread(chat.thread, to(w.mini));
+    const [first, second] = w.handled.filter(h => h.body.op === "thread_create").map(h => h.body);
+    expect(first).toMatchObject({ home: chat.thread, brief: { text: "写清楚", by: "agent" } });
+    expect(second!.tickets).toEqual([{ id: "tkt_open", title: "tkt_open", text: "为什么", by: "agent", createdAt: 7 }]);
   });
 
   test("two devices at once end up with one new thread", async () => {

@@ -26,7 +26,7 @@ use crate::upgrade::DirectRouteTarget;
 const CONTEXT_ITEM: &str = "itm_context";
 const RESULT_ITEM: &str = "itm_result";
 /// Limit of the context and of a Thread's conclusion, as JSON.
-const MAX_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_BYTES: usize = 64 * 1024;
 /// Limits of what one machine tells another about its Threads.
 const MAX_ANSWERED: usize = 100;
 const MAX_ANSWERED_SUMMARY: usize = 4 * 1024;
@@ -35,7 +35,7 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTEXT_TIMEOUT: Duration = Duration::from_secs(3);
 /// How often a main chat may have moved.
 const MAX_MOVES: usize = 32;
-const MAX_REV: u64 = (1 << 53) - 2;
+pub(crate) const MAX_REV: u64 = (1 << 53) - 2;
 
 pub(crate) const PROJECT_TOOLS: [&str; 3] = ["finish_thread", "record_decision", "list_threads"];
 
@@ -269,7 +269,7 @@ pub(crate) fn fork_home(shared: &EngineShared, source: &str) -> Option<String> {
 
 // --- Reading and writing ---
 
-fn latest(shared: &EngineShared, thread: &str, item: &str) -> Option<Value> {
+pub(crate) fn latest(shared: &EngineShared, thread: &str, item: &str) -> Option<Value> {
     let raw = match shared.events.latest_record_of_item(thread, item) {
         Ok(raw) => raw?,
         Err(err) => {
@@ -688,7 +688,7 @@ fn with_waiting_decisions(
     Some((source, context))
 }
 
-fn is_slash_command(prompt: &str) -> bool {
+pub(crate) fn is_slash_command(prompt: &str) -> bool {
     let name = prompt.trim_start().strip_prefix('/').and_then(|rest| rest.split_whitespace().next());
     name.is_some_and(|name| name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':')))
 }
@@ -808,7 +808,7 @@ pub(crate) async fn call_tool(
     }
 }
 
-fn text_arg<'a>(args: &'a Value, name: &str) -> Result<Option<&'a str>, ToolError> {
+pub(crate) fn text_arg<'a>(args: &'a Value, name: &str) -> Result<Option<&'a str>, ToolError> {
     match &args[name] {
         Value::Null => Ok(None),
         Value::String(text) if text.len() > MAX_BYTES => Err(("too_large", "The text exceeds 64 KiB")),

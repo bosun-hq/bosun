@@ -22,6 +22,7 @@ import type {
 } from "./automation.ts";
 import type { ContextEdit } from "@bosun/protocol";
 import type { ProjectContext, ThreadResult } from "./models/project-context.ts";
+import type { ProjectTicket, ProjectTicketEdit, ThreadBrief, ThreadBriefEdit } from "./models/thread-brief.ts";
 import type { ThreadMoveRecord } from "./models/thread-chain.ts";
 import type { MoveThreadInput, MoveThreadResult, ThreadMoveStatus } from "./thread-mover.ts";
 
@@ -96,6 +97,10 @@ export interface Machine {
   supportsProjectContext?: boolean;
   /** The machine takes edits of the context that waited for it, and a newer context along with a message. */
   supportsContextEdits?: boolean;
+  /** Threads on this machine can have a brief. */
+  supportsThreadBrief?: boolean;
+  /** A main chat on this machine keeps tickets for later. */
+  supportsProjectTickets?: boolean;
   /** The machine lists its folders and registers one that the user picks. */
   supportsProjectFolders?: boolean;
   /** The machine can clone a repository into one of its folders. */
@@ -196,6 +201,14 @@ export interface ThreadSummary {
   projectContext?: ProjectContext;
   /** On a main chat: edits of its context that its machine may not have saved yet. `shownContext` applies them. */
   contextEdits?: ContextEdit[];
+  /** What this Thread has to do and why. */
+  brief?: ThreadBrief;
+  /** The version of the brief that the current one replaced. */
+  briefBefore?: ThreadBrief;
+  /** The ticket that this Thread was started from. */
+  ticketId?: string;
+  /** On a main chat: what was written down for later, also what was closed. See `openTickets`. */
+  tickets?: readonly ProjectTicket[];
   /** The pull request of the branch this thread works on. */
   pullRequest?: WorkTaskPullRequest;
   /** The closing summary, once the agent called the Thread finished. */
@@ -738,6 +751,12 @@ export interface CreateThreadInput {
   expiresAt?: number;
   /** The project context for a main chat that starts with one. */
   context?: ProjectContext;
+  /** What the Thread has to do. It goes with `home`. A machine that cannot keep one gets it in the first message. */
+  brief?: Pick<ThreadBrief, "text" | "by">;
+  /** The ticket of `home` that this Thread is started from. It is closed once the Thread exists. */
+  ticket?: string;
+  /** The open tickets of a main chat that this one carries on. */
+  tickets?: readonly ProjectTicket[];
 }
 
 export type DataEvent =
@@ -827,6 +846,12 @@ export interface BosunDataSource {
    * kept until the main chat's machine has saved it, so it also works while that machine is offline.
    */
   editProjectContext?(chatId: ThreadId, before: ProjectContext, after: ProjectContext, resolves?: readonly string[]): Promise<void>;
+  /** Replaces the brief of a Thread. Fails with `conflict` when `rev` is no longer the current one. */
+  setThreadBrief?(threadId: ThreadId, edit: ThreadBriefEdit): Promise<void>;
+  /** Adds a ticket (`rev` 0) or changes one. Fails with `conflict` when `rev` is no longer the current one. */
+  saveTicket?(chatId: ThreadId, edit: ProjectTicketEdit): Promise<void>;
+  /** Deletes a ticket that was not started. */
+  deleteTicket?(chatId: ThreadId, ticketId: string): Promise<void>;
   /** Carries a thread on in a new thread on another machine, and closes this one for good. */
   moveThread?(threadId: ThreadId, input: MoveThreadInput): Promise<MoveThreadResult>;
   /** What is known about a move of this thread that is not over, or that this device just made. */

@@ -612,3 +612,6 @@ async fn a_decision_that_arrives_again_is_saved_once() {
     assert_eq!((&saved["decisions"], &saved["conflicts"][0]["id"]), (&json!([]), &json!("dec_long")));
     f.daemon.shutdown().await;
 }
+
+#[path = "thread_brief_tests.rs"]
+mod thread_brief_tests;

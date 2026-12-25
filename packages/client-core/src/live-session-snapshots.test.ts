@@ -32,6 +32,9 @@ function talk(h: Harness, start = 1_700_000_000_000) {
   add("task", "task", "running", { task: "task_1", title: "child", state: "running" }, "run1");
   add("project_context", "project_context", "completed", { rev: 1, goal: "old", rules: "", decisions: [] });
   add("project_context", "project_context", "completed", { rev: 2, goal: "new", rules: "none", decisions: [] });
+  add("itm_brief", "thread_brief", "completed", { rev: 2, text: "do this", by: "agent" });
+  add("itm_brief_before", "thread_brief", "completed", { rev: 1, text: "do that", by: "user" });
+  add("itm_tkt_1", "project_ticket", "completed", { id: "tkt_1", rev: 1, title: "later", text: "", state: "open", by: "user", createdAt: 1 });
   add("result", "thread_result", "completed", { summary: "first result" }, "run1");
   add("a1", "assistant_message", "completed", { text: "work done" }, "run1");
   add("u3", "user_message", "cancelled", { text: "withdrawn", queue: { position: 2 } });
@@ -95,6 +98,7 @@ describe("a new device starts at the snapshot", () => {
       ]);
       expect(full.queued.map(message => message.id)).toEqual(["u4"]);
       expect(full.summary).toMatchObject({ title: "Named by a person", pinned: true, homeThreadId: "thr_home", projectContext: { goal: "new" } });
+      expect(full.summary).toMatchObject({ brief: { text: "do this" }, briefBefore: { text: "do that" }, tickets: [{ id: "tkt_1" }] });
 
       h.delivered.length = 0;
       const store = new MemoryLocalStore();

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { testAccountAuth } from "../../apps/api/src/access-fixture.ts";
 import { startRelay } from "../../apps/api/src/server.ts";
-import { shownContext, type WebLiveSession } from "../../packages/client-core/src/index.ts";
+import { newTicketId, openTickets, shownContext, type WebLiveSession } from "../../packages/client-core/src/index.ts";
 import { startLocalBlobStore } from "../../scripts/local-blob-store.ts";
 import { createSignedInWebSession, waitUntil } from "./web-session.ts";
 
@@ -211,6 +211,62 @@ describe.skipIf(!existsSync(BOSUND))("projects in the web app with Rust daemons"
     await until("the edit to be saved", () => shown().waiting === 0, 30_000);
     expect(session.thread(chat)?.summary.projectContext).toMatchObject({ rev: 2, goal: "离线写的目标", decisions: [{ id: "dec_off" }] });
     await until("the list to be taken back", () => !session.thread(chat)?.summary.contextEdits);
+  }, 90_000);
+
+  test("keeps tickets for later, and gives each Thread its brief on whichever computer it runs", async () => {
+    expect([studio, server].map(c => [c.machine()?.supportsThreadBrief, c.machine()?.supportsProjectTickets])).toEqual([[true, true], [true, true]]);
+    const prompt = (on: Computer, ask: string) =>
+      readFileSync(join(on.home, ".codex/fake-codex.log"), "utf8").split("\n").findLast(line => line.includes(ask));
+    const chat = await session.createThread({ ...base(studio), workspaceMode: "scratch", role: "project", title: "导出", text: "" });
+    const tickets = (id: string) => openTickets(session.threads().find(t => t.id === id), session.threads()).map(t => t.title).sort();
+
+    // Written on this device, stored by the main chat's computer.
+    const [later, dropped, kept] = [newTicketId(), newTicketId(), newTicketId()];
+    await session.saveTicket(chat, { id: later, rev: 0, title: "导出表格", text: "财务每月要用" });
+    await session.saveTicket(chat, { id: dropped, rev: 0, title: "不做了", text: "" });
+    await session.saveTicket(chat, { id: kept, rev: 0, title: "导出图片", text: "" });
+    await session.saveTicket(chat, { id: later, rev: 1, title: "导出 CSV", text: "财务每月要用 CSV" });
+    await expect(session.saveTicket(chat, { id: later, rev: 1, title: "过期的修改", text: "" })).rejects.toMatchObject({ code: "conflict" });
+    await session.deleteTicket(chat, dropped);
+    expect(tickets(chat)).toEqual(["导出 CSV", "导出图片"]);
+
+    // Started on the other computer.
+    const thread = await session.createThread({
+      ...inRepo(server), home: chat, ticket: later, title: "导出 CSV", brief: { text: "财务每月要用 CSV", by: "user" }, text: "开始导出",
+    });
+    expect(tickets(chat)).toEqual(["导出图片"]);
+    await until("a reply", () => text(thread).includes("开始导出"));
+    expect(prompt(server, "开始导出")).toContain("财务每月要用 CSV");
+    await until("the stored brief", () => session.thread(thread)?.summary.brief?.rev === 1);
+    expect(session.thread(thread)?.summary).toMatchObject({ ticketId: later, brief: { by: "user", text: "财务每月要用 CSV" } });
+    await until("the closed ticket", () => session.thread(chat)?.summary.tickets?.find(t => t.id === later)?.closed);
+
+    // A new version reaches the agent before its next turn, and only once.
+    await until("an idle thread", () => session.thread(thread)?.summary.running === false);
+    await session.setThreadBrief(thread, { rev: 1, text: "改成导出 Excel" });
+    await expect(session.setThreadBrief(thread, { rev: 1, text: "过期的修改" })).rejects.toMatchObject({ code: "conflict" });
+    for (const [ask, told] of [["第二轮", true], ["第三轮", false]] as const) {
+      await session.sendMessage(thread, ask, []);
+      await until("a reply", () => text(thread).includes(ask));
+      await until("an idle thread", () => session.thread(thread)?.summary.running === false);
+      expect(prompt(server, ask)!.includes("改成导出 Excel")).toBe(told);
+    }
+    await until("the version before", () => session.thread(thread)?.summary.briefBefore);
+    expect(session.thread(thread)?.summary.briefBefore?.text).toBe("财务每月要用 CSV");
+
+    // Both go along to another computer.
+    const { machineId, projectId, runtimeId, permissionMode } = inRepo(studio);
+    const moved = await session.moveThread(thread, { machineId, projectId, runtimeId, permissionMode });
+    await until("the brief there", () => session.thread(moved.threadId)?.summary.brief?.rev === 1);
+    await session.sendMessage(moved.threadId, "搬家后继续导出", []);
+    await until("a reply there", () => text(moved.threadId).includes("搬家后继续导出"));
+    expect(prompt(studio, "搬家后继续导出")).toContain("改成导出 Excel");
+
+    const { threadId: newChat } = await session.moveThread(chat, { ...base(server) });
+    await until("the tickets there", () => session.thread(newChat)?.summary.tickets?.some(t => t.rev === 1));
+    expect(tickets(newChat)).toEqual(["导出图片"]);
+    await session.saveTicket(newChat, { id: kept, rev: 1, title: "导出 PNG", text: "" });
+    expect(tickets(newChat)).toEqual(["导出 PNG"]);
   }, 90_000);
 
   test("approves a command", async () => {

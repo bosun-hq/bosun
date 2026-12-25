@@ -5289,6 +5289,8 @@ impl EngineTurnDispatcher {
             let mut project_context = crate::project_context::for_turn(
                 &self.shared, thread_id, runtime, native_session.as_deref(), &prompt,
             );
+            let mut brief =
+                crate::thread_brief::for_turn(&self.shared, thread_id, runtime, native_session.as_deref(), &prompt);
             let compacted = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mut carried =
                 payload["attemptId"].as_str().and_then(|attempt| crate::task_carry::waiting(&self.shared, attempt));
@@ -6960,10 +6962,12 @@ impl EngineTurnDispatcher {
             let carried_text = carried_text.filter(|_| !goes_on);
             let (header, prompt) =
                 if goes_on { (None, RESTART_CONTINUE_TEXT.to_owned()) } else { (header, results.prompt(&prompt)) };
-            let turn_request = |context: Option<&String>, project: Option<&crate::project_context::TurnContext>| TurnRequest {
+            let turn_request = |context: Option<&String>,
+                                project: Option<&crate::project_context::TurnContext>,
+                                brief: Option<&crate::thread_brief::TurnBrief>| TurnRequest {
                 prompt: self.shared.seed_prompt(
                     thread_id, payload["item"].as_str(), &run_id,
-                    [history.as_ref(), carried_text.as_ref(), context, project.map(|project| &project.text), header.as_ref(), Some(&prompt)]
+                    [history.as_ref(), carried_text.as_ref(), context, project.map(|project| &project.text), brief.map(|brief| &brief.text), header.as_ref(), Some(&prompt)]
                         .into_iter().flatten().map(String::as_str).collect::<Vec<_>>().join("\n"),
                 ),
                 model: model.clone(),
@@ -6975,7 +6979,7 @@ impl EngineTurnDispatcher {
                 Err(AdapterError::Unavailable(runtime, format!("the message queue can't be written: {err}")))
             } else {
                 adapter
-                    .send_turn(turn_request(handoff.as_ref(), project_context.as_ref()), Some(ev_tx.clone()))
+                    .send_turn(turn_request(handoff.as_ref(), project_context.as_ref(), brief.as_ref()), Some(ev_tx.clone()))
                     .await
             };
             // The provider refused before the turn ran, so sending it again can't repeat work.
@@ -6986,6 +6990,7 @@ impl EngineTurnDispatcher {
                 // The new session has none of the project's context.
                 project_context =
                     crate::project_context::for_turn(&self.shared, thread_id, runtime, None, &prompt);
+                brief = crate::thread_brief::for_turn(&self.shared, thread_id, runtime, None, &prompt);
                 res = match adapter.start_or_resume(session_config(None)).await {
                     Ok(_) => {
                         emit_session_restarted(&self.shared, thread_id, &run_id, reason);
@@ -6995,7 +7000,7 @@ impl EngineTurnDispatcher {
                             );
                         }
                         adapter
-                            .send_turn(turn_request(handoff.as_ref(), project_context.as_ref()), Some(ev_tx.clone()))
+                            .send_turn(turn_request(handoff.as_ref(), project_context.as_ref(), brief.as_ref()), Some(ev_tx.clone()))
                             .await
                     }
                     Err(err) => Err(err),
@@ -7038,13 +7043,14 @@ impl EngineTurnDispatcher {
                 return DispatchOutcome::RetryLater("daemon_shutdown".into());
             }
 
+            let session = res.as_ref().ok().and_then(|turn| turn.native_session_id.as_deref()).or(native_session.as_deref());
+            let completed = res.as_ref().is_ok_and(|turn| !turn.interrupted) && !emitted_error;
+            let compacted = compacted.load(std::sync::atomic::Ordering::SeqCst);
             crate::project_context::after_turn(
-                &self.shared,
-                thread_id,
-                project_context.as_ref(),
-                res.as_ref().ok().and_then(|turn| turn.native_session_id.as_deref()).or(native_session.as_deref()),
-                res.as_ref().is_ok_and(|turn| !turn.interrupted) && !emitted_error,
-                compacted.load(std::sync::atomic::Ordering::SeqCst),
+                &self.shared, thread_id, project_context.as_ref(), session, completed, compacted,
+            );
+            crate::thread_brief::after_turn(
+                &self.shared, thread_id, &run_id, brief.as_ref(), session, completed, compacted,
             );
 
             match res {
@@ -10827,6 +10833,8 @@ fn build_discovery_inventory_with_extras(
         "projectChat": true,
         "projectContext": true,
         "projectContextEdits": true,
+        "threadBrief": true,
+        "projectTickets": true,
         "scratchDirectoryManagement": true,
         "projectRemoval": true,
         "sendNotAfter": true,
@@ -12607,6 +12615,8 @@ pub(crate) mod tests {
             "projectChat",
             "projectContext",
             "projectContextEdits",
+            "threadBrief",
+            "projectTickets",
             "scratchDirectoryManagement",
             "projectRemoval",
             "sendNotAfter",

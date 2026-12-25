@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { ArrowLeft, ChevronDown, Network, Plus, Split } from "lucide-react";
+import { ArrowLeft, ChevronDown, ListPlus, Network, Plus, Split } from "lucide-react";
 import {
   projectSource,
   type BosunDataSource,
@@ -16,6 +16,7 @@ import { SegmentedControl } from "../components/Primitives.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
 import { orchestrationReadiness, TaskList } from "../components/TaskList.tsx";
 import { TaskOrchestratorModal } from "../components/TaskOrchestratorModal.tsx";
+import { TicketDialog } from "../components/Tickets.tsx";
 import type { UnsentStart } from "./NewThreadScreen.tsx";
 import { PROJECT_TOOL_TITLE, ProjectToolPanel, type ProjectTool } from "./TasksTab.tsx";
 
@@ -130,6 +131,7 @@ export function ProjectScreen({
   // Another section replaces the page that starts a Thread.
   if (starting && view !== "tasks") setStarting(false);
   const [orchestratorOpen, setOrchestratorOpen] = useState(false);
+  const [ticketOpen, setTicketOpen] = useState(false);
 
   const tabs = tabsInPage && (
     <div className="bosun-project-tabs">
@@ -183,6 +185,12 @@ export function ProjectScreen({
                     <Plus size={16} strokeWidth={1.8} aria-hidden="true" />
                     <span>新线程</span>
                   </button>
+                  {source.saveTicket && (
+                    <button type="button" data-testid="project-new-ticket" className="btn btn--secondary btn--sm" aria-haspopup="dialog" onClick={() => setTicketOpen(true)}>
+                      <ListPlus size={16} strokeWidth={1.8} aria-hidden="true" />
+                      <span>记到待做</span>
+                    </button>
+                  )}
                   {desktop && (
                     <button
                       type="button"
@@ -208,6 +216,7 @@ export function ProjectScreen({
                   desktop={desktop}
                   onOpenTarget={openTarget}
                   onOpenThread={onOpenThread}
+                  onCreatedUnsent={onCreatedUnsent}
                   {...(onOpenSubtask ? { onOpenSubtask } : {})}
                   {...(onOpenMachineSettings ? { onOpenMachineSettings } : {})}
                   {...(onOpenConnectMachine ? { onOpenConnectMachine } : {})}
@@ -229,6 +238,7 @@ export function ProjectScreen({
           </div>
         </div>
       )}
+      {ticketOpen && <TicketDialog source={source} home={home} onClose={() => setTicketOpen(false)} />}
       {orchestratorOpen && (
         <TaskOrchestratorModal source={source} home={home} onClose={() => setOrchestratorOpen(false)} onCreated={onOpenThread} onCreatedUnsent={onCreatedUnsent} />
       )}

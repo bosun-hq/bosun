@@ -38,6 +38,10 @@ export interface Inventory {
   projectContext?: true;
   /** The machine takes edits of a project's context that waited for it, and a newer context with a message (§5.18). */
   projectContextEdits?: true;
+  /** A Thread can have a brief (`thread_brief_set`, and `brief` and `ticket` in `thread_create`). */
+  threadBrief?: true;
+  /** A main chat keeps tickets for later (`project_ticket_set`, `project_ticket_close`). */
+  projectTickets?: true;
   scratchDirectoryManagement?: true;
   /** §11.5 (with `worktreeWorkspace: true`): `project_workspaces` and attaching a thread to an existing worktree. */
   workspaceAttach?: true;
@@ -218,6 +222,8 @@ export function openDiscovery(raw: unknown, ctx: { list: DeviceList; accountKeys
     else delete inventory.developmentPorts;
   }
   if (author.role !== "machine" || inventory.projectContextEdits !== true) delete inventory.projectContextEdits;
+  if (author.role !== "machine" || inventory.threadBrief !== true) delete inventory.threadBrief;
+  if (author.role !== "machine" || inventory.projectTickets !== true) delete inventory.projectTickets;
   if (inventory.scratchThreads !== true) delete inventory.scratchThreads;
   if (inventory.os !== "macOS" && inventory.os !== "Linux") delete inventory.os;
   if (inventory.scratchThreads !== true || inventory.scratchDirectoryManagement !== true) delete inventory.scratchDirectoryManagement;

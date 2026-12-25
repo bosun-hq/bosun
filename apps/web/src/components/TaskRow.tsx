@@ -22,6 +22,8 @@ import { SharedTaskActions } from "./OrchestrationMapView.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { TaskRequestRow } from "./TaskRequestRow.tsx";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
+import { TicketRow } from "./Tickets.tsx";
+import type { UnsentStart } from "../screens/NewThreadScreen.tsx";
 
 function PullRequestLink({ pr }: { pr: WorkTaskPullRequest }) {
   return (
@@ -126,6 +128,7 @@ export function TaskRow({
   onOpenTarget,
   onOpenThread,
   onOpenSubtask,
+  onCreatedUnsent,
 }: {
   task: WorkTask;
   showProject?: boolean;
@@ -134,8 +137,21 @@ export function TaskRow({
   onOpenTarget: (target: WorkTaskTarget) => void;
   onOpenThread: (threadId: ThreadId, itemId?: string) => void;
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
+  onCreatedUnsent?: (unsent: UnsentStart) => void;
 }) {
   const { subtask } = task;
+  if (task.ticket) {
+    return (
+      <TicketRow
+        source={source}
+        chatId={task.threadId}
+        ticket={task.ticket}
+        {...(showProject ? { projectName: task.project.name } : {})}
+        onOpenThread={onOpenThread}
+        {...(onCreatedUnsent ? { onCreatedUnsent } : {})}
+      />
+    );
+  }
   if (task.incoming) return <IncomingTaskCard task={task.incoming} source={source} />;
   const open = () => {
     if (!subtask?.childThreadId) onOpenThread(task.threadId);

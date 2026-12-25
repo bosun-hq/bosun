@@ -182,6 +182,9 @@ import {
 import { PULL_REQUEST_ITEM, readPullRequest } from "./models/pull-requests.ts";
 import type { TaskPolicyEdit } from "./models/task-policy.ts";
 import { readProjectContext, readThreadResult, type ProjectContext } from "./models/project-context.ts";
+import {
+  readProjectTicket, readThreadBrief, withTicket, type ProjectTicket, type ProjectTicketEdit, type ThreadBriefEdit,
+} from "./models/thread-brief.ts";
 import { assertAttachmentsFit, titleFromMessage } from "./models/first-message.ts";
 import { isThreadHandedOver, readThreadMove } from "./models/thread-chain.ts";
 import {
@@ -916,7 +919,7 @@ function recordBodyToTimelineItem(
  * protocol (`hello`/challenge-auth, `devs_get`, `grants`, `disc`, thread `sub`/`rec`/`frm`,
  * signed `cmd` envelopes, encrypted blob transfer, and `push_register_web`).
  */
-type ThreadIdentity = Pick<ThreadSummary, "role" | "createdAt" | "homeThreadId" | "parentThreadId" | "continues">;
+type ThreadIdentity = Pick<ThreadSummary, "role" | "createdAt" | "homeThreadId" | "ticketId" | "parentThreadId" | "continues">;
 
 /** The parts of a thread header that never change after the thread was created. */
 function readThreadIdentity(threadId: ThreadId, header: Record<string, unknown>): ThreadIdentity {
@@ -928,6 +931,7 @@ function readThreadIdentity(threadId: ThreadId, header: Record<string, unknown>)
   return {
     ...(parentThreadId ? { parentThreadId } : {}),
     ...(homeThreadId ? { homeThreadId } : {}),
+    ...(typeof header.ticket === "string" ? { ticketId: header.ticket } : {}),
     ...(continues ? { continues } : {}),
     ...(header.role === "project" ? { role: "project" as const } : {}),
     ...(typeof header.createdAt === "number" && Number.isSafeInteger(header.createdAt) ? { createdAt: header.createdAt } : {}),
@@ -2568,6 +2572,8 @@ export class WebLiveSession implements BosunDataSource {
         ...(inv.projectChat ? { supportsProjectChat: true } : {}),
         ...(inv.projectContext ? { supportsProjectContext: true } : {}),
         ...(inv.projectContextEdits ? { supportsContextEdits: true } : {}),
+        ...(inv.threadBrief ? { supportsThreadBrief: true } : {}),
+        ...(inv.projectTickets ? { supportsProjectTickets: true } : {}),
         ...(inv.projectFolders ? { supportsProjectFolders: true } : {}),
         ...(inv.projectClone ? { supportsProjectClone: true } : {}),
         ...(inv.threadMove === true && this.list.get(opened.envelope.author)?.role === "machine" ? { supportsThreadMove: true } : {}),
@@ -3731,6 +3737,13 @@ export class WebLiveSession implements BosunDataSource {
       const context = readProjectContext(body.data);
       // A replay must not put an older version back.
       if (context && context.rev >= (snap.summary.projectContext?.rev ?? 0)) snap.summary.projectContext = context;
+    } else if (body.kind === "thread_brief") {
+      const brief = readThreadBrief(body.data, body.ts);
+      const field = body.item === "itm_brief" ? "brief" : "briefBefore";
+      if (brief && brief.rev >= (snap.summary[field]?.rev ?? 0)) snap.summary[field] = brief;
+    } else if (body.kind === "project_ticket") {
+      const ticket = readProjectTicket(body.data, body.ts);
+      if (ticket) snap.summary.tickets = withTicket(snap.summary.tickets, ticket);
     } else if (body.kind === THREAD_MOVED_KIND) {
       const move = readThreadMove(body.data, body.ts);
       if (move && this.admitItemPosition(threadId, body.item, pos, first)) snap.summary.move = move;
@@ -4695,6 +4708,10 @@ export class WebLiveSession implements BosunDataSource {
       ?? (home && home.location.machineId !== input.machineId && (home.projectContext || home.contextEdits)
         ? this.projectContexts.copyOf(home)
         : undefined);
+    const target = this.machinesMap.get(input.machineId);
+    const brief = input.home && input.brief?.text.trim() ? input.brief : undefined;
+    const keepsBrief = Boolean(target?.supportsThreadBrief);
+    const tickets = target?.supportsProjectTickets ? input.tickets : undefined;
     const createBody: { op: string; [k: string]: unknown } = {
       op: "thread_create",
       thread: descriptor.thread,
@@ -4710,12 +4727,18 @@ export class WebLiveSession implements BosunDataSource {
       ...(input.home ? { home: input.home } : {}),
       ...((input.role || input.home) && input.title ? { title: input.title } : {}),
       ...(context ? { context: withoutRev(context) } : {}),
+      ...(keepsBrief && brief ? { brief: { text: brief.text, by: brief.by } } : {}),
+      ...(keepsBrief && input.home && input.ticket ? { ticket: input.ticket } : {}),
+      ...(tickets?.length ? { tickets: tickets.map(({ id, title, text, by, createdAt }) => ({ id, title, text, by, createdAt })) } : {}),
       ...(input.continues ? { continues: input.continues } : {}),
       ...(input.expiresAt ? { expiresAt: input.expiresAt } : {}),
     };
     await this.signDispatchAndAwaitAck(input.machineId, createBody, descriptor.thread, {
       ...(ackTimeoutMs ? { ackTimeoutMs } : {}),
     });
+
+    // The new Thread names the ticket, so this is only for the main chat's agent. A machine that is off reads it later.
+    if (input.home && input.ticket) void this.closeTicket(input.home, input.ticket, descriptor.thread).catch(() => {});
 
     const machine = this.machinesMap.get(input.machineId);
     const projectObj = input.projectId ? machine?.projects.find(p => p.id === input.projectId) : undefined;
@@ -4727,6 +4750,8 @@ export class WebLiveSession implements BosunDataSource {
           ...(input.home ? { homeThreadId: input.home } : {}),
           ...(input.continues ? { continues: input.continues.thread } : {}),
           ...(input.context ? { projectContext: { ...input.context, rev: 0 } } : {}),
+          ...(keepsBrief && brief ? { brief: { rev: 0, text: brief.text, by: brief.by, ts: Date.now() } } : {}),
+          ...(input.home && input.ticket ? { ticketId: input.ticket } : {}),
           title: input.title || titleFromMessage(input.text) || "新会话",
           location: {
             machineId: input.machineId,
@@ -4756,7 +4781,8 @@ export class WebLiveSession implements BosunDataSource {
     try {
       await this.followThread(descriptor.thread);
       if (input.text.trim() || input.attachments?.length) {
-        await this.sendMessage(descriptor.thread, input.text, input.attachments);
+        const text = brief && !keepsBrief ? `${input.text}\n\n${brief.text}` : input.text;
+        await this.sendMessage(descriptor.thread, text, input.attachments);
       }
     } catch (err) {
       throw new ThreadCreatedError(descriptor.thread, err);
@@ -4844,6 +4870,53 @@ export class WebLiveSession implements BosunDataSource {
 
   async editProjectContext(chatId: ThreadId, before: ProjectContext, after: ProjectContext, resolves: readonly string[] = []): Promise<void> {
     await this.projectContexts.edit(chatId, before, after, resolves);
+  }
+
+  async setThreadBrief(threadId: ThreadId, { rev, text }: ThreadBriefEdit): Promise<void> {
+    await this.signDispatchAndAwaitAck(this.writerOf(threadId), { op: "thread_brief_set", thread: threadId, rev, text }, threadId);
+    // The stored record follows the receipt, as for the project's context.
+    const summary = this.threadsMap.get(threadId)?.summary;
+    if (summary && (summary.brief?.rev ?? 0) <= rev && summary.brief?.text !== text) {
+      if (summary.brief) summary.briefBefore = summary.brief;
+      summary.brief = { rev: rev + 1, text, by: "user", ts: Date.now() };
+      this.emit({ type: "thread", threadId });
+      this.emit({ type: "threads" });
+    }
+  }
+
+  async saveTicket(chatId: ThreadId, { id, rev, title, text }: ProjectTicketEdit): Promise<void> {
+    await this.signDispatchAndAwaitAck(
+      this.writerOf(chatId),
+      { op: "project_ticket_set", thread: chatId, ticket: id, rev, title, text },
+      chatId,
+    );
+    const now = Date.now();
+    const known = this.threads().find(t => t.id === chatId)?.tickets?.find(t => t.id === id);
+    this.showTicket(chatId, {
+      by: "user", createdAt: now, ...known, id, rev: rev + 1, title, text, updatedAt: now, closed: false,
+    });
+  }
+
+  async deleteTicket(chatId: ThreadId, ticketId: string): Promise<void> {
+    await this.closeTicket(chatId, ticketId);
+  }
+
+  private async closeTicket(chatId: ThreadId, ticketId: string, startedAs?: ThreadId): Promise<void> {
+    const chat = this.mover.chains().current(chatId);
+    await this.signDispatchAndAwaitAck(
+      this.writerOf(chat),
+      { op: "project_ticket_close", thread: chat, ticket: ticketId, ...(startedAs ? { startedAs } : {}) },
+      chat,
+    );
+    const known = this.threads().find(t => t.id === chat)?.tickets?.find(t => t.id === ticketId);
+    if (known && !known.closed) this.showTicket(chat, { ...known, rev: known.rev + 1, closed: true });
+  }
+
+  private showTicket(chatId: ThreadId, ticket: ProjectTicket): void {
+    const summary = this.threadsMap.get(chatId)?.summary;
+    if (!summary) return;
+    summary.tickets = withTicket(summary.tickets, ticket);
+    this.emit({ type: "threads" });
   }
 
   async setThreadModel(threadId: ThreadId, choice: ModelChoice): Promise<void> {

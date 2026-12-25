@@ -8515,6 +8515,36 @@ pre.bosun-server-preview__frame {
   padding: 12px;
 }
 
+/* The line that opens a Thread's brief, in the same place and form */
+.bosun-brief-bar {
+  width: 100%;
+  min-width: 0;
+  min-height: 32px;
+  text-align: left;
+}
+
+.bosun-brief-bar:hover {
+  background: var(--fill-weak);
+}
+
+.bosun-brief-bar svg,
+.bosun-brief-bar__label {
+  flex-shrink: 0;
+}
+
+.bosun-brief-bar__label {
+  color: var(--title);
+}
+
+.bosun-brief-bar__when {
+  flex-shrink: 0;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
 .bosun-pr-row:hover .bosun-pr-row__number {
   text-decoration: underline;
 }
@@ -12183,5 +12213,94 @@ pre.bosun-server-preview__frame {
 
   .bosun-offline__message {
     padding-block: 4px;
+  }
+}
+
+/* The brief of a Thread, and tickets for later */
+.bosun-brief {
+  width: 640px;
+}
+
+.bosun-brief__note {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.bosun-brief__note button {
+  flex-shrink: 0;
+  color: var(--title);
+}
+
+.bosun-brief__body {
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+/* Headings stay smaller than the window's title. */
+.bosun-brief__body :is(h1, h2, h3, h4) {
+  margin: 16px 0 6px;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+}
+
+.bosun-brief__body .md-body > :first-child {
+  margin-top: 0;
+}
+
+.bosun-modal textarea.bosun-brief__text {
+  height: 360px;
+  max-height: none;
+}
+
+.bosun-modal textarea.bosun-ticket__text {
+  height: 160px;
+}
+
+/* A document has long lines of prose. */
+.bosun-brief .diff-line {
+  min-width: 0;
+}
+
+.bosun-brief .diff-code {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.bosun-task-row__thread.bosun-ticket {
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+}
+
+.bosun-ticket__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.bosun-ticket__delete {
+  margin-right: auto;
+}
+
+@media (max-width: 767px) {
+  .bosun-modal textarea.bosun-brief__text {
+    height: 45dvh;
+  }
+
+  .bosun-task-row__thread.bosun-ticket {
+    grid-template-columns: 18px minmax(0, 1fr);
+  }
+
+  .bosun-ticket__actions {
+    grid-column: 2;
+    margin-top: 8px;
+    justify-content: flex-end;
+  }
+}
+
+@media (max-width: 639px) {
+  .bosun-ticket__delete {
+    margin-right: 0;
   }
 }

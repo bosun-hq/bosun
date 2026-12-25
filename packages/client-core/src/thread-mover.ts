@@ -325,8 +325,12 @@ export class ThreadMover {
     const thread = this.summary(job.thread)!;
     const { input } = job;
     // Threads of a project name its current main chat, also when that one has moved since.
-    const home = thread.homeThreadId ? chain.current(thread.homeThreadId) : undefined;
-    const context = thread.role === "project" ? chain.heads.find(t => t.id === chain.current(thread.id))?.projectContext : undefined;
+    const parent = thread.parentThreadId ? this.summary(chain.current(thread.parentThreadId)) : undefined;
+    const opener = thread.homeThreadId ?? (parent?.role === "project" ? parent.id : undefined);
+    const home = opener ? chain.current(opener) : undefined;
+    const head = chain.heads.find(t => t.id === chain.current(thread.id));
+    const context = thread.role === "project" ? head?.projectContext : undefined;
+    const tickets = thread.role === "project" ? head?.tickets?.filter(t => !t.closed) : undefined;
     const members = [...chain.members(job.thread)];
     // Sent again with the same time: a later one would outlast the wait of a device that wants to cancel.
     const expiresAt = job.createExpiresAt ?? Date.now() + CREATE_WINDOW_MS;
@@ -350,6 +354,8 @@ export class ThreadMover {
         ...(thread.role ? { role: thread.role } : {}),
         ...(home ? { home } : {}),
         ...(context ? { context } : {}),
+        ...(home && head?.brief ? { brief: head.brief } : {}),
+        ...(tickets?.length ? { tickets } : {}),
         title: thread.title,
         text: "",
       });

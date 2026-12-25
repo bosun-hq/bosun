@@ -63,6 +63,7 @@ import type {
 } from "./types.ts";
 import { applyContextEdits, diffContext } from "./models/context-edits.ts";
 import { EMPTY_PROJECT_CONTEXT, type ProjectContext } from "./models/project-context.ts";
+import { withTicket, type ProjectTicket, type ProjectTicketEdit, type ThreadBriefEdit } from "./models/thread-brief.ts";
 import { parseCloneAddress } from "./models/repositories.ts";
 import { applyTaskPolicyEdit, type TaskPolicyEdit } from "./models/task-policy.ts";
 import { isThreadHandedOver } from "./models/thread-chain.ts";
@@ -306,6 +307,8 @@ export class DemoDataSource implements BosunDataSource {
         supportsProjectChat: true,
         supportsProjectContext: true,
         supportsContextEdits: true,
+        supportsThreadBrief: true,
+        supportsProjectTickets: true,
         supportsProjectFolders: true,
         supportsProjectClone: true,
         supportsThreadMove: true,
@@ -403,6 +406,8 @@ export class DemoDataSource implements BosunDataSource {
         supportsProjectChat: true,
         supportsProjectContext: true,
         supportsContextEdits: true,
+        supportsThreadBrief: true,
+        supportsProjectTickets: true,
         supportsProjectFolders: true,
         supportsProjectClone: true,
         supportsThreadMove: true,
@@ -463,6 +468,8 @@ export class DemoDataSource implements BosunDataSource {
         supportsProjectChat: true,
         supportsProjectContext: true,
         supportsContextEdits: true,
+        supportsThreadBrief: true,
+        supportsProjectTickets: true,
         supportsProjectFolders: true,
         supportsProjectClone: true,
         supportsThreadMove: true,
@@ -918,6 +925,28 @@ export class DemoDataSource implements BosunDataSource {
             { id: "dec_tabs", text: "手机底部导航固定四项，不再增加。", ts: t - 26 * 60 * MINUTE },
           ],
         },
+        tickets: [
+          {
+            id: "tkt_demo_quiet_hours",
+            rev: 1,
+            title: "推送支持免打扰时段",
+            text: "## 要做什么\n\n晚上 11 点到早上 7 点只推送失败和审批。\n\n## 为什么\n\n夜里跑长任务时，完成通知会把人吵醒。",
+            by: "user",
+            createdAt: t - 5 * 60 * MINUTE,
+            updatedAt: t - 5 * 60 * MINUTE,
+            closed: false,
+          },
+          {
+            id: "tkt_demo_widget",
+            rev: 1,
+            title: "锁屏小组件显示等你处理的数量",
+            text: "",
+            by: "agent",
+            createdAt: t - 2 * DAY,
+            updatedAt: t - 2 * DAY,
+            closed: false,
+          },
+        ],
         title: "bosun",
         location: {
           machineId: "dev_macbook_pro",
@@ -1001,6 +1030,19 @@ export class DemoDataSource implements BosunDataSource {
     const thread1: ThreadSnapshot = {
       summary: {
         id: "thr_web_push",
+        homeThreadId: "thr_bosun_main",
+        brief: {
+          rev: 2,
+          text: "## 要做什么\n\n浏览器推送改用 `aes128gcm`，手机收到通知后能直接打开审批。\n\n## 为什么\n\n旧的 `aesgcm` 已经从标准里移除，Safari 收不到通知。\n\n## 怎样算完成\n\n- Chrome、Firefox 和 Safari 都能收到\n- 通知里不出现命令内容\n- 点通知直接到对应的审批卡片",
+          by: "agent",
+          ts: t - 18 * MINUTE,
+        },
+        briefBefore: {
+          rev: 1,
+          text: "## 要做什么\n\n浏览器推送改用 `aes128gcm`。\n\n## 为什么\n\n旧的 `aesgcm` 已经从标准里移除，Safari 收不到通知。\n\n## 怎样算完成\n\n- Chrome、Firefox 和 Safari 都能收到\n- 通知里不出现命令内容",
+          by: "user",
+          ts: t - 90 * MINUTE,
+        },
         title: "重构 Web Push 加密管线与移动端审批推送",
         location: {
           machineId: "dev_macbook_pro",
@@ -2598,6 +2640,9 @@ export function deriveWebPushCekAndNonce(
         ...(input.home ? { homeThreadId: input.home } : {}),
         ...(input.continues ? { continues: input.continues.thread } : {}),
         ...(input.context ? { context: input.context } : {}),
+        ...(input.brief ? { brief: { ...input.brief, rev: 1, ts } } : {}),
+        ...(input.ticket ? { ticketId: input.ticket } : {}),
+        ...(input.tickets ? { tickets: input.tickets } : {}),
         createdAt: ts,
         title,
         location: {
@@ -2683,6 +2728,34 @@ export function deriveWebPushCekAndNonce(
     } else {
       summary.contextEdits = edits;
     }
+    this.emit({ type: "threads" });
+  }
+
+  async setThreadBrief(threadId: ThreadId, { rev, text }: ThreadBriefEdit): Promise<void> {
+    const { summary } = this.getThreadOrThrow(threadId);
+    if ((summary.brief?.rev ?? 0) !== rev) throw new ProtocolError("conflict", "需求文档已更新");
+    if (summary.brief) summary.briefBefore = summary.brief;
+    summary.brief = { rev: rev + 1, text, by: "user", ts: this.now() };
+    this.emit({ type: "thread", threadId });
+    this.emit({ type: "threads" });
+  }
+
+  async saveTicket(chatId: ThreadId, { id, rev, title, text }: ProjectTicketEdit): Promise<void> {
+    const known = this.getThreadOrThrow(chatId).summary.tickets?.find(t => t.id === id);
+    if (known?.closed) throw new ProtocolError("unknown_item", "这个线程已经开始或删除");
+    if ((known?.rev ?? 0) !== rev) throw new ProtocolError("conflict", "内容已更新");
+    const now = this.now();
+    this.showTicket(chatId, { by: "user", createdAt: now, ...known, id, rev: rev + 1, title, text, updatedAt: now, closed: false });
+  }
+
+  async deleteTicket(chatId: ThreadId, ticketId: string): Promise<void> {
+    const known = this.getThreadOrThrow(chatId).summary.tickets?.find(t => t.id === ticketId);
+    if (known) this.showTicket(chatId, { ...known, rev: known.rev + 1, closed: true });
+  }
+
+  private showTicket(chatId: ThreadId, ticket: ProjectTicket): void {
+    const { summary } = this.getThreadOrThrow(chatId);
+    summary.tickets = withTicket(summary.tickets, ticket);
     this.emit({ type: "threads" });
   }
 
