@@ -11,6 +11,7 @@ import {
   isLowRemaining,
   LOW_REMAINING,
   parseNativeUsageQuotaGroups,
+  quotaFailures,
   quotaObservationDigest,
   resetIn,
   runtimeCatalogs,
@@ -605,5 +606,65 @@ describe("quota of a live machine", () => {
     const thread = (id: string) => ({ summary: { id } }) as Parameters<typeof threadContext>[0];
     expect(threadContext(thread("thr_1"), machine)).toMatchObject({ used: 48_000, size: 258_400 });
     expect(threadContext(thread("thr_2"), machine)).toBeNull();
+  });
+});
+
+describe("a quota that could not be read again", () => {
+  const failed = { reason: "network", at: NOW - 1 } as const;
+  const agy = (over: Partial<RuntimeSummary>) => baseMachine({ runtimes: [baseRuntime("agy", over)] });
+
+  test("keeps the last numbers, marked as cached with their time and the reason", () => {
+    const machine = agy({ quotaGroups: agyGroups(NOW - 5 * MIN), quotaError: failed });
+    const groups = buildPopoverQuotaView([machine], "connected", NOW).sections[0]!.groups;
+    expect(groups.flatMap(group => group.windows.map(w => [w.percentText, w.stale]))).toEqual([["100%", true], ["22%", true], ["97%", true], ["68%", true]]);
+    expect(groups[0]!.staleNote).toMatch(/^缓存数据，更新于 .+ · 刷新失败：网络连接失败$/);
+    expect(quotaFailures([machine], NOW)).toEqual([{ text: expect.stringMatching(/^“Mac mini”的 Antigravity 额度刷新失败：网络连接失败。显示的是 .+ 的缓存数据。$/), cached: true }]);
+    expect(quotaFailures([machine], NOW, "Codex")).toEqual([]);
+    expect(statusReadings([machine], [], NOW).rows[0]).toMatchObject({ period: "上次" });
+  });
+
+  test("a newer number is not cached", () => {
+    const machine = agy({ quotaGroups: agyGroups(NOW), quotaError: failed });
+    expect(buildPopoverQuotaView([machine], "connected", NOW).sections[0]!.groups.some(group => group.staleNote || group.quotaError)).toBe(false);
+  });
+
+  test("without numbers it says why, and shows no zero", () => {
+    const machine = agy({ quotaError: { reason: "timeout", at: NOW } });
+    expect(quotaFailures([machine], NOW)).toEqual([{ text: "“Mac mini”的 Antigravity 额度刷新失败：读取超时。", cached: false }]);
+    expect(buildPopoverQuotaView([machine], "connected", NOW).sections.flatMap(section => section.groups.flatMap(group => group.windows))).toEqual([]);
+  });
+
+  test("a missing sign-in is named, and a machine that is offline says nothing", () => {
+    const machine = agy({ login: "logged_out" });
+    expect(quotaFailures([machine], NOW)).toEqual([{ text: "“Mac mini”的 Antigravity 未登录，请在这台机器上重新登录。", cached: false }]);
+    expect(quotaFailures([{ ...machine, online: false }], NOW)).toEqual([]);
+  });
+
+  test("the desktop app passes the reason on", () => {
+    const bridge = new DesktopBridgeDataSource(
+      { baseUrl: "http://127.0.0.1:41234", token: "tok_q9", client: "bosun-desktop" },
+      {
+        state: {
+          connectionState: { kind: "connected" },
+          authState: { kind: "local_only" },
+          machines: [{
+            id: "dev_mac", name: "Mac mini", platform: "macOS", online: true, isLocal: true, lastSeenMs: Date.now(),
+            runtimes: [{
+              id: "agy", displayName: "Antigravity", installed: true, enabled: true, loggedIn: true, healthy: true,
+              quotaError: { reason: "network", at: Date.now() },
+            }],
+          }],
+          projects: [], threads: [], attention: [], subtasks: [],
+          usage: {
+            totalTokens: 0, totalCostUsd: 0, activeSessions: 0, daily: [], byRuntime: [],
+            quotas: [{ runtime: "agy", window: "weekly", remainingFraction: 0.97 }],
+          },
+        },
+        threadDetails: {},
+      } as unknown as ConstructorParameters<typeof DesktopBridgeDataSource>[1],
+    );
+    const usage = bridge.usage({ range: "30d", machineId: null, runtime: null });
+    expect(usage.limitNotes).toEqual([expect.stringContaining("额度刷新失败：网络连接失败")]);
+    expect(usage.limits.map(limit => [limit.remainingPct, limit.cached])).toEqual([[97, true]]);
   });
 });

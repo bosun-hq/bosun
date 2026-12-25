@@ -667,6 +667,8 @@ export interface QuotaLimitItem {
   /** Uniform pace reference 0..100 (where expected remaining would be). */
   pacePct?: number;
   limited?: boolean;
+  /** Read before the last, failed refresh. */
+  cached?: boolean;
   resetAt?: number;
   /** For `tokens`: raw numeric count (formatted via compactNumber). */
   tokenCount?: number;
@@ -698,6 +700,8 @@ export interface UsageSnapshot {
   buckets: UsageBucket[];
   models: UsageModelRow[];
   limits: QuotaLimitItem[];
+  /** Why quotas are missing or old, one line for each agent on a machine. */
+  limitNotes?: string[];
   capabilities?: UsageCapabilities;
   consent?: UsageConsentRequest[];
 }

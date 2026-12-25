@@ -2,6 +2,7 @@ import { MAX_BLOB_PLAINTEXT_BYTES } from "@bosun/crypto";
 import {
   LIMIT_WINDOWS,
   readDiscoveredProjects,
+  readRuntimeQuotaError,
   readUsageSummary,
   type RuntimeLimitSummary,
   type RuntimeQuotaGroup,
@@ -50,6 +51,7 @@ import {
   type IncomingTaskDecision,
   type IncomingTaskOutcome,
 } from "./models/incoming-tasks.ts";
+import { quotaFailures } from "./models/quota-error.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
 import { followUpReply, readSubtaskResult, sendFollowUpReply } from "./models/thread-messages.ts";
 import type {
@@ -207,6 +209,7 @@ interface RustRuntimeStatus {
   limits?: unknown[];
   quotaGroups?: unknown[];
   nativeUsage?: RuntimeSummary["nativeUsage"];
+  quotaError?: unknown;
   loginProbeFailed?: boolean;
   apiKeyAuth?: boolean;
   models?: RustRuntimeModel[];
@@ -1053,6 +1056,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           // `"five_hour"`, `resetAt: now + 1h`, or `Date.now()` timestamps.
           const parsedLimits = rt.loggedIn ? parseBridgeLimits(rt.limits) : [];
           const parsedQuotaGroups = rt.loggedIn ? parseBridgeQuotaGroups(rt.quotaGroups) : undefined;
+          const quotaError = readRuntimeQuotaError(rt.quotaError);
           let limits: RuntimeLimitSummary[] = parsedLimits;
           if (rt.loggedIn && limits.length === 0 && !parsedQuotaGroups?.length) {
             const quotaMatch = singleMachine
@@ -1087,6 +1091,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
             accountCount: rt.loggedIn ? 1 : 0,
             limits,
             ...(parsedQuotaGroups ? { quotaGroups: parsedQuotaGroups } : {}),
+            ...(quotaError ? { quotaError } : {}),
             ...(Array.isArray(rt.nativeUsage) && rt.nativeUsage.length > 0 ? { nativeUsage: rt.nativeUsage } : {}),
             models: (rt.models ?? []).map(mod => {
               const ctxText = typeof mod.contextWindow === "number" && mod.contextWindow > 0
@@ -1975,6 +1980,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         .sort((a, b) => b.costUsd - a.costUsd || b.tokens - a.tokens);
     }
 
+    const machines = this.machines();
+    const limitNotes = quotaFailures(machines, Date.now(), filter.runtime).map(failure => failure.text);
     const limits: QuotaLimitItem[] = (u.quotas ?? [])
       .map(q => {
         const rtId = normalizeRuntimeId(q.runtime);
@@ -1989,6 +1996,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           kind: "percent" as const,
           remainingPct: Math.round(q.remainingFraction * 100),
           limited: q.remainingFraction <= 0,
+          ...(machines.some(m => m.online && m.runtimes.some(rt => rt.id === rtId && rt.quotaError)) ? { cached: true } : {}),
         };
       })
       .filter(q => !filter.runtime || q.runtime === filter.runtime)
@@ -2015,6 +2023,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       buckets,
       models,
       limits,
+      ...(limitNotes.length ? { limitNotes } : {}),
       capabilities: {
         ranges: supportedRanges,
         machineFilter: false,
