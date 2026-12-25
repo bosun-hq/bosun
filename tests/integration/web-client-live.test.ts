@@ -599,7 +599,7 @@ describe("Live Loopback E2E: Mobile Web PWA (@bosun/client-core) <-> Account Rel
         handleNextMachineCmd(),
       ]);
       expect(rejErr).not.toBeNull();
-      expect(rejErr?.message).toContain("bind_mismatch");
+      expect(rejErr).toMatchObject({ code: "bind_mismatch", message: "这个请求的内容变了，没有执行。请让它重新发起。" });
       expect(webSession.thread(threadId)?.summary.location.permissionMode).toBe("approval_required");
 
       // Declined plan -> sends `op: "approve"` + `decision: "decline"` + `feedback`, NO `mode`, mode stays approval_required!
@@ -656,7 +656,7 @@ describe("Live Loopback E2E: Mobile Web PWA (@bosun/client-core) <-> Account Rel
         replayPromise.then(() => null, e => e as Error),
         handleNextMachineCmd(),
       ]);
-      expect(replayErr?.message).toContain("already_resolved");
+      expect(replayErr).toMatchObject({ code: "already_resolved", message: "这个请求已经处理过了。" });
       expect(planApproveExecutions).toBe(1);
 
       // 6c. Live subtask controls: reply (`task_send`), cancel (`task_cancel`), retry (`task_retry`)!
