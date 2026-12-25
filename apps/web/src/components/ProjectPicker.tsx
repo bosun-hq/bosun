@@ -46,6 +46,8 @@ function Palette({ source, machines, selected, onPickNone, onPick, onAdd, onClos
   const filter = { query, machineId };
   const rows = useMemo(() => pickerRows(machines, uses, { query, machineId }), [machines, uses, query, machineId]);
   const found = source.addDiscovered && onAdd ? pickerFound(machines, filter) : [];
+  // Machines tell the paths of folders they found, but not of the projects they have.
+  const paths = machines.some(machine => machine.projects.some(project => project.path) || (onAdd && machine.discovered?.length));
   const searching = query.trim() !== "";
   const none = Boolean(onPickNone) && !searching && (!machineId || Boolean(machines.find(machine => machine.id === machineId)?.supportsScratch));
   const options = pickerOptions(rows, expanded, none, found);
@@ -192,7 +194,7 @@ function Palette({ source, machines, selected, onPickNone, onPick, onAdd, onClos
         <input
           data-testid="project-search"
           aria-label="搜索项目"
-          placeholder="搜索项目、路径或机器"
+          placeholder={`搜索项目、${paths ? "路径" : "仓库"}或机器`}
           autoComplete="off"
           autoCorrect="off"
           spellCheck={false}
@@ -228,7 +230,7 @@ function Palette({ source, machines, selected, onPickNone, onPick, onAdd, onClos
         </>)}
         {rows.map(row => (row.kind === "single" ? singleRow(row) : groupRow(row)))}
         {rows.length === 0 && found.length === 0 && (searching
-          ? <div className="project-picker__empty" data-testid="project-empty"><Button label="清除搜索" variant="tertiary" onClick={() => setQuery("")} /></div>
+          ? <div className="project-picker__empty" data-testid="project-empty"><p>没有匹配的项目</p><Button label="清除搜索" variant="tertiary" onClick={() => setQuery("")} /></div>
           : <p className="project-picker__empty">{machineId ? "这台机器上没有项目" : "还没有项目"}</p>)}
         {found.length > 0 && <h3 className="project-picker__found">发现的项目</h3>}
         {found.map(item => {

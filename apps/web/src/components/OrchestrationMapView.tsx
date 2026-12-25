@@ -15,6 +15,7 @@ import { ActionButton } from "./kit.tsx";
 import { SubtaskRetryDialog } from "./SubtaskRetryDialog.tsx";
 
 export const TILE_W = 220;
+const TILE_MARGIN = 24;
 export const TILE_H = 84;
 const COL_GAP = 64;
 const ROW_GAP = 12;
@@ -763,6 +764,20 @@ export function OrchestrationMapView({
   }, [graph, selectedNodeId]);
 
   const selectedNode = graph?.nodes.find(n => n.id === selectedNodeId) ?? null;
+
+  // A graph wider than the page scrolls, and the card that the details are about stays in sight.
+  const scroll = useRef<HTMLDivElement>(null);
+  const place = selectedNode && `${selectedNode.id}:${selectedNode.col}:${selectedNode.row}`;
+  useEffect(() => {
+    const view = scroll.current;
+    if (!view || !selectedNode) return;
+    const nearest = (from: number, to: number, start: number, size: number) => (to > start + size ? to - size : from < start ? from : start);
+    const left = tileLeft(selectedNode.col) - TILE_MARGIN;
+    const top = tileTop(selectedNode.row) - TILE_MARGIN;
+    view.scrollLeft = nearest(left, left + TILE_W + 2 * TILE_MARGIN, view.scrollLeft, view.clientWidth);
+    view.scrollTop = nearest(top, top + TILE_H + 2 * TILE_MARGIN, view.scrollTop, view.clientHeight);
+    // The position in the graph is what matters, not each new graph object.
+  }, [place, narrow]);
   const nodeById = useMemo(
     () => new Map((graph?.nodes ?? []).map(n => [n.id, n])),
     [graph],
@@ -919,7 +934,7 @@ export function OrchestrationMapView({
         </div>
       ) : (
         <div className={`bosun-task-map-split${narrow ? " bosun-task-map-split--narrow" : ""}`}>
-          <div className="bosun-task-map-canvas-scroll" data-testid="task-map-scroll">
+          <div ref={scroll} className="bosun-task-map-canvas-scroll" data-testid="task-map-scroll">
             <div
               className="bosun-task-map-stage"
               data-testid="task-map"

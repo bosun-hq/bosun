@@ -109,8 +109,10 @@ it("writes a task for another machine into the draft with /dispatch", async () =
   fireEvent.keyDown(input(), { key: "ArrowRight" });
   await press("dispatch-runtime:codex");
   expect(screen.getByTestId("dispatch-crumb")).toHaveTextContent("工作站 · Codex");
+  await press("dispatch-model:default");
   await press("dispatch-project:prj_t");
-  expect(input().value).toMatch(/^请用 bosun 的 spawn_task 把下面的任务派给另一台机器[^]*target: mch_target[^]*runtime: codex[^]*project: prj_t.*\n任务：$/);
+  expect(input().value).toMatch(/^请用 Bosun 把下面的任务派给另一台机器[^]*\n机器：工作站\nAgent：Codex\n[^]*项目：.*\n任务：$/);
+  expect(input().value).not.toMatch(/mch_|prj_|spawn_task/);
   expect(send).not.toHaveBeenCalled();
 });
 
