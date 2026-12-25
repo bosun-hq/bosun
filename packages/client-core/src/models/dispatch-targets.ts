@@ -13,6 +13,8 @@ const NEEDS_APPROVAL: RuntimeId = "agy";
 export interface DispatchRow {
   id: string;
   name: string;
+  /** What to call it in a message. */
+  told?: string;
   /** Why it cannot be picked. */
   disabledReason?: string;
 }
@@ -22,6 +24,13 @@ export interface DispatchRuntime extends DispatchRow {
   name: RuntimeLabel;
   /** Something to know that does not stop the pick. */
   note?: string;
+  models: DispatchModel[];
+}
+
+export interface DispatchModel {
+  id: string;
+  name: string;
+  default: boolean;
 }
 
 export interface DispatchMachine extends DispatchRow {
@@ -68,12 +77,19 @@ function runtimeReason(row: RuntimeSummary, target: Machine, source: Machine | u
   return target.runsSubtaskProfiles ? undefined : "目标机器的 Bosun 版本不支持 Antigravity 子任务";
 }
 
+/** What to call one of `rows` in a message: its name, with its ID when another one has the same name. */
+export const nameApart = ({ id, name }: { id: string; name: string }, rows: readonly { id: string; name: string }[]): string =>
+  rows.some(other => other.id !== id && other.name === name) ? `${name}（${id}）` : name;
+
+const withTold = <T extends DispatchRow>(rows: readonly T[]): T[] =>
+  rows.map(row => ({ ...row, told: nameApart(row, rows) }));
+
 const byName = <T extends DispatchRow>(a: T, b: T) => a.name.localeCompare(b.name) || (a.id < b.id ? -1 : 1);
 
 /** Every other machine of the account, those that can take a task first. */
 export function dispatchTargets(sourceId: MachineId, machines: readonly Machine[]): DispatchMachine[] {
   const source = machines.find(machine => machine.id === sourceId);
-  return machines.filter(machine => machine.id !== sourceId).map((machine): DispatchMachine => {
+  return withTold(machines.filter(machine => machine.id !== sourceId).map((machine): DispatchMachine => {
     const rule = ruleFor(machine, sourceId);
     const limits = rule && "projects" in rule ? rule : undefined;
     const reported = visibleMachineRuntimes(machine);
@@ -84,13 +100,15 @@ export function dispatchTargets(sourceId: MachineId, machines: readonly Machine[
       const name = runtimeById(id)!.label;
       return [{
         id, name,
+        // "Default" as a model of its own is what leaving the model out means.
+        models: (row.models ?? []).filter(model => !/^default\b/i.test(model.label.trim())).map(model => ({ id: model.id, name: model.label, default: Boolean(model.default) })),
         ...(reason ? { disabledReason: reason } : id === NEEDS_APPROVAL ? { note: `派给 ${name} 的任务每次都需要你在本线程批准执行配置` } : {}),
       }];
     });
-    const projects = machine.projects.map((project): DispatchRow => ({
+    const projects = withTold(machine.projects.map((project): DispatchRow => ({
       id: project.id, name: project.name || "未命名项目",
       ...(!allows(limits?.projects, project.id) && { disabledReason: REASONS.projectNotAllowed }),
-    })).sort(byName);
+    }))).sort(byName);
     const usable = (rows: readonly DispatchRow[]) => rows.some(row => !row.disabledReason);
     const reason = !machine.online ? REASONS.offline
       : machine.presenceUnknown ? REASONS.presenceUnknown
@@ -104,7 +122,7 @@ export function dispatchTargets(sourceId: MachineId, machines: readonly Machine[
       id: machine.id, name: machine.name, runtimes, projects,
       ...(reason ? { disabledReason: reason } : rule?.decision === "ask" ? { note: "接单前需要在这台机器上批准" } : {}),
     };
-  }).sort((a, b) => Number(!!a.disabledReason) - Number(!!b.disabledReason) || byName(a, b));
+  })).sort((a, b) => Number(!!a.disabledReason) - Number(!!b.disabledReason) || byName(a, b));
 }
 
 /** The second line of a machine that can be picked. */
@@ -114,20 +132,26 @@ export function dispatchMachineDetail({ runtimes, projects, note }: DispatchMach
 }
 
 export interface DispatchChoice {
-  machine: Pick<DispatchMachine, "id" | "name">;
+  machine: Pick<DispatchMachine, "id" | "name" | "told">;
   runtime: Pick<DispatchRuntime, "id" | "name">;
-  project: Pick<DispatchRow, "id" | "name">;
+  /** Left out, the task runs on what its machine uses by default. */
+  model?: Pick<DispatchModel, "id" | "name"> | undefined;
+  project: Pick<DispatchRow, "id" | "name" | "told">;
 }
 
-/** Puts the instruction around what is written already. The text before it stays in place, so that `@` names keep theirs. */
-export function dispatchDraft(current: string, { machine, runtime, project }: DispatchChoice): string {
+/**
+ * Puts the instruction around what is written already. The text before it stays in place, so that `@` names keep theirs.
+ * It names things as the person knows them: the agent looks up their IDs with `list_targets`.
+ */
+export function dispatchDraft(current: string, { machine, runtime, model, project }: DispatchChoice): string {
   const kept = current.replace(/\s+$/u, "");
   const instruction = [
-    `请用 bosun 的 spawn_task 把${kept ? "上面" : "下面"}的任务派给另一台机器，不要在当前机器上做：`,
-    `执行机：${machine.name}（target: ${machine.id}）`,
-    `运行器：${runtime.name}（runtime: ${runtime.id}）`,
-    `项目：${project.name}（project: ${project.id}）`,
-    ...(runtime.id === NEEDS_APPROVAL ? [`（${runtime.name} 子任务需要我在本线程批准执行配置）`] : []),
+    `请用 Bosun 把${kept ? "上面" : "下面"}的任务派给另一台机器，不要在当前机器上做：`,
+    `机器：${machine.told ?? machine.name}`,
+    `Agent：${runtime.name}`,
+    ...(model ? [`模型：${model.name}`] : []),
+    `项目：${project.told ?? project.name}`,
+    ...(runtime.id === NEEDS_APPROVAL ? [`${runtime.name} 子任务需要我在本线程批准执行配置。`] : []),
   ].join("\n");
   return kept ? `${kept}\n\n${instruction}` : `${instruction}\n任务：`;
 }

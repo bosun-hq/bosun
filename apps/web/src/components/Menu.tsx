@@ -194,7 +194,7 @@ export function Menu({ label, items, anchor, align = "end", width, testId, onClo
         : item.items && expanded === item.id
           ? <div key={item.id} role="none">{row(item)}<div className="kit-menu__sub" role="group" aria-label={item.label}>{item.items.map(row)}</div></div>
           : row(item))}
-      {error && <p className="kit-menu__error" role="alert">{error}</p>}
+      {error && <p className="kit-menu__error" role="alert" data-testid={testId && `${testId}-error`}>{error}</p>}
     </div>,
     document.body,
   );

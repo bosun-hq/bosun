@@ -935,7 +935,7 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
       expect(content).toHaveTextContent("下次触发 09:00");
       expect(actions).toHaveClass("bosun-wake-card__actions");
       expect(within(actions).getAllByRole("button")).toHaveLength(4);
-      expect(within(actions).getByRole("button", { name: "会话" })).toBeInTheDocument();
+      expect(within(actions).getByRole("button", { name: "打开会话" })).toBeInTheDocument();
       expect(within(actions).getByTestId("wake-pause:wake_nightly_audit")).toBeInTheDocument();
       expect(within(actions).getByTestId("wake-cancel:wake_nightly_audit")).toBeInTheDocument();
       expect(within(actions).getByTestId("wake-delete:wake_nightly_audit")).toBeInTheDocument();

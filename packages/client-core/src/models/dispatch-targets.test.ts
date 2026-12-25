@@ -45,6 +45,11 @@ test("Antigravity needs both machines to support it, and an approval each time",
 
 test("writes the instruction after the text, or a line to type the task on", () => {
   const choice = { machine: { id: "mch_1", name: "工作站" }, runtime: { id: "codex", name: "Codex" }, project: { id: "prj_1", name: "web" } } as const;
-  expect(dispatchDraft("  ", choice)).toBe("请用 bosun 的 spawn_task 把下面的任务派给另一台机器，不要在当前机器上做：\n执行机：工作站（target: mch_1）\n运行器：Codex（runtime: codex）\n项目：web（project: prj_1）\n任务：");
-  expect(dispatchDraft("修 @a.ts \n", choice)).toStartWith("修 @a.ts\n\n请用 bosun 的 spawn_task 把上面的任务");
+  expect(dispatchDraft("  ", choice)).toBe("请用 Bosun 把下面的任务派给另一台机器，不要在当前机器上做：\n机器：工作站\nAgent：Codex\n项目：web\n任务：");
+  expect(dispatchDraft("修 @a.ts \n", { ...choice, model: { id: "gpt-5", name: "GPT-5" } })).toBe("修 @a.ts\n\n请用 Bosun 把上面的任务派给另一台机器，不要在当前机器上做：\n机器：工作站\nAgent：Codex\n模型：GPT-5\n项目：web");
+});
+
+test("tells machines of one name apart in the message", () => {
+  const twins = dispatchTargets("me", [machine("me"), machine("a", { name: "Mac" }), machine("b", { name: "Mac" })]);
+  expect(twins.map(row => row.told)).toEqual(["Mac（a）", "Mac（b）"]);
 });
