@@ -45,14 +45,17 @@ import {
 import { DiffView } from "./DiffView.tsx";
 import { RuntimeDot, StatusDot } from "./Primitives.tsx";
 
-export function ReasoningRow({ item }: { item: ReasoningItem }) {
-  const [open, setOpen] = useState(false);
+/** `live` thinking is open, so that the person can read along. */
+export function ReasoningRow({ item, live = false }: { item: ReasoningItem; live?: boolean }) {
+  const [chosen, setOpen] = useState<boolean | null>(null);
+  if (!item.text.trim()) return null;
+  const open = chosen ?? live;
   return (
     <div style={{ borderLeft: "2px solid var(--hairline)", paddingLeft: 10 }}>
       <button
         type="button"
         aria-expanded={open}
-        onClick={() => setOpen(v => !v)}
+        onClick={() => setOpen(!open)}
         style={{
           display: "inline-flex",
           alignItems: "center",

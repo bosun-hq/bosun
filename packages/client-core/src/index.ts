@@ -19,6 +19,7 @@ export * from "./models/account-error-text.ts";
 export * from "./models/daemon-text.ts";
 export * from "./models/local-machine-text.ts";
 export * from "./models/thread-messages.ts";
+export { runStage, runStageText, type RunStage } from "./models/run-stage.ts";
 export { groupToolRuns } from "./models/tool-runs.ts";
 export * from "./models/incoming-tasks.ts";
 export * from "./models/project-context.ts";

@@ -8,7 +8,7 @@ let bridge: DesktopBridgeDataSource;
 afterEach(() => bridge.close());
 
 /** The desktop app's side: it keeps threads, and answers actions with a new snapshot. */
-function open(options: { timeline?: Row[]; running?: boolean; online?: boolean; refuse?: (action: Record<string, any>) => { code: string; to?: string } | undefined; sendTakes?: Promise<unknown> } = {}) {
+function open(options: { unsent?: { code: string; error: string }; timeline?: Row[]; running?: boolean; online?: boolean; refuse?: (action: Record<string, any>) => { code: string; to?: string } | undefined; sendTakes?: Promise<unknown> } = {}) {
   const actions: Record<string, any>[] = [];
   const runtimes = [{ id: "claude", displayName: "Claude Code", installed: true, enabled: true, loggedIn: true, healthy: true, models: [] }];
   const machine = (id: string, online: boolean) =>
@@ -39,7 +39,7 @@ function open(options: { timeline?: Row[]; running?: boolean; online?: boolean; 
     }
     if (action.kind === "createThread") {
       threads.push(thread(next, action.machineId, { continues: OLD, pinned: false }));
-      return { threadId: next };
+      return { threadId: next, ...(options.unsent ? { unsent: options.unsent } : {}) };
     }
     if (action.kind === "setThreadMovedTo") row!.movedTo = action.to;
     return {};
@@ -102,15 +102,15 @@ test("the desktop app sends a message again only after a refusal that names the 
 });
 
 test("the desktop app names the thread whose first message failed", async () => {
-  const { actions } = open({ refuse: a => (a.kind === "sendMessage" ? { code: "busy" } : undefined) });
+  const { actions } = open({ unsent: { code: "busy", error: "busy" } });
   const create = { ...input, workspaceMode: "scratch" as const, text: "开始" };
   const failure = await bridge.createThread(create).catch((err: unknown) => err);
   expect(failure).toBeInstanceOf(ThreadCreatedError);
   expect(failure).toMatchObject({ code: "busy", mayHaveArrived: false });
-  expect(actions.map(a => [a.kind, a.text])).toEqual([["createThread", ""], ["sendMessage", "开始"]]);
+  expect(actions.map(a => [a.kind, a.text])).toEqual([["createThread", "开始"]]);
   const file = { id: "a", name: "a", mime: "", kind: "file", bytes: 1, status: "pending" } as const;
   await expect(bridge.createThread({ ...create, attachments: Array(17).fill(file) })).rejects.toMatchObject({ code: "too_many" });
-  expect(actions).toHaveLength(2);
+  expect(actions).toHaveLength(1);
 });
 
 test("a thread list is read once for each snapshot, however many rows ask", async () => {

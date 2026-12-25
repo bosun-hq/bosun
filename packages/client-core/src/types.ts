@@ -238,6 +238,8 @@ export interface ThreadSummary {
   archived?: boolean;
   pinned?: boolean;
   running: boolean;
+  /** The runtime is still starting for the reply that runs. */
+  starting?: boolean;
   lastPreview?: string;
   /** The machine reported work in this session's directory that is not pushed anywhere. */
   localChanges?: boolean;

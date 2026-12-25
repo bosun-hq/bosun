@@ -708,6 +708,21 @@ describe("the first message of a new thread", () => {
     expect(await failure()).not.toBeInstanceOf(ThreadCreatedError);
   });
 
+  test("it leaves together with the thread, and once more only when it certainly got there first", async () => {
+    const w = await createWorld();
+    const phone = await w.connect(w.phone, undefined, { ackMs: 60 });
+    // The machine never answers about the thread, so nothing that waits for the answer could arrive.
+    w.intercept(body => (body.op === "thread_create" ? "silent" : undefined));
+    expect(await codeOf(phone.createThread(draft(w.mini)))).toBe("delivery_unknown");
+    expect(w.ops(w.mini)).toEqual(["thread_create", "send"]);
+
+    let refusals = 1;
+    w.intercept(body => (body.op === "send" && refusals-- > 0 ? { outcome: "rejected", reason: "unknown_thread" } : undefined));
+    const id = await phone.createThread(draft(w.box));
+    expect(w.ops(w.box)).toEqual(["thread_create", "send", "send"]);
+    await until(() => phone.thread(id)!.items.filter(i => i.kind === "user").length === 1);
+  });
+
   test("a file that is too large creates nothing", async () => {
     const w = await createWorld();
     const phone = await w.connect(w.phone);

@@ -745,6 +745,9 @@ pub struct ThreadDetailView {
     pub streaming_text: Option<String>,
     pub streaming_reasoning: Option<String>,
     pub is_running: bool,
+    /// The runtime is still starting, so the run has not begun its work.
+    #[serde(default)]
+    pub is_starting: bool,
     pub queued_messages: Vec<QueuedMessageView>,
     pub context_used_tokens: u64,
     pub context_limit_tokens: u64,

@@ -292,9 +292,17 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
             .unwrap();
 
         let mut resolved_requests: HashSet<String> = HashSet::new();
-        while let Some(Ok(msg)) = ws.next().await {
-            let Message::Text(text) = msg else { continue };
-            let frame: Value = serde_json::from_str(text.as_str()).unwrap();
+        let mut early: Option<Value> = None;
+        let mut held_once = false;
+        loop {
+            let frame = match early.take() {
+                Some(frame) => frame,
+                None => match ws.next().await {
+                    Some(Ok(Message::Text(text))) => serde_json::from_str(text.as_str()).unwrap(),
+                    Some(Ok(_)) => continue,
+                    _ => break,
+                },
+            };
             if frame["t"] != "cmd" {
                 continue;
             }
@@ -546,6 +554,24 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
                 &reply_body,
             )
             .unwrap();
+            // The first message must not wait for the answer about its thread.
+            if op == "thread_create" && body["runtime"] == "claude" && !held_once {
+                held_once = true;
+                let next = async {
+                    loop {
+                        let Some(Ok(Message::Text(text))) = ws.next().await else { continue };
+                        let frame: Value = serde_json::from_str(text.as_str()).unwrap();
+                        if frame["t"] == "cmd" {
+                            return frame;
+                        }
+                    }
+                };
+                early = Some(
+                    tokio::time::timeout(Duration::from_secs(5), next)
+                        .await
+                        .expect("the message comes before the thread is confirmed"),
+                );
+            }
             ws.send(Message::Text(
                 serde_json::to_string(&reply_env).unwrap().into(),
             ))

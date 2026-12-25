@@ -17,6 +17,7 @@ import {
   type WorkspaceMode,
 } from "@bosun/client-core";
 import { AddRepositoryDialog, canAddRepository, canCloneOn } from "../components/AddRepositoryDialog.tsx";
+import { keepFirstMessage, RunStageLine, SendingBubble } from "../components/SendingMessages.tsx";
 import { MobileComposer } from "../components/MobileComposer.tsx";
 import { SegmentedControl } from "../components/Primitives.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
@@ -224,10 +225,12 @@ export function NewThreadScreen({
       ? machineCap
       : permissionMode;
 
+  const [starting, setStarting] = useState<{ text: string; files: number } | null>(null);
   const handleCreate = async (text: string, attachments: PendingAttachment[]) => {
     if (!activeMachine || !effectiveChoice) return;
     if (workspaceMode !== "scratch" && !activeProject) return;
     onCreateState?.("creating");
+    setStarting({ text, files: attachments.length });
     rememberModel(effectiveChoice);
     const id = await source.createThread({
       machineId: activeMachine.id,
@@ -244,6 +247,7 @@ export function NewThreadScreen({
       text,
       attachments,
     }).catch((err: unknown) => {
+      setStarting(null);
       const unsent = onCreatedUnsent ? unsentStart(err, text, attachments) : null;
       if (!unsent) {
         onCreateState?.("failed");
@@ -254,6 +258,7 @@ export function NewThreadScreen({
       return null;
     });
     if (id === null) return;
+    keepFirstMessage(id, text, attachments.length);
     onCreateState?.("done");
     onCreated(id);
   };
@@ -385,12 +390,24 @@ export function NewThreadScreen({
     </>
   );
 
+  // The composer stays mounted underneath, because it gets the text back when this fails.
+  const startingView = starting && (
+    <div className="scroll-body">
+      <div className={desktop ? "timeline timeline--desktop" : "timeline"}>
+        <SendingBubble text={starting.text} files={starting.files} />
+        <RunStageLine text="正在创建会话…" />
+      </div>
+    </div>
+  );
+  const whileStarting = { display: starting ? "none" : "contents" };
+
   // Desktop layout: exact port of `apps/client/src/ui/NewThread.tsx:460-560, 723-770`
   if (desktop) {
     return (
       <>
       {tabs}
-      <div className="bosun-new-thread-desktop" data-testid={project ? "project-start" : "new-thread-screen"}>
+      {startingView}
+      <div className="bosun-new-thread-desktop" {...(starting ? { style: whileStarting } : {})} data-testid={project ? "project-start" : "new-thread-screen"}>
         <div className="bosun-new-thread-desktop__col">
           {home && (
             <button type="button" className="btn btn--ghost btn--sm bosun-new-thread-desktop__back" data-testid="new-thread-back" onClick={onBack}>
@@ -580,6 +597,8 @@ export function NewThreadScreen({
       </header>
       {tabs}
 
+      {startingView}
+      <div style={whileStarting}>
       <div className="scroll-body" style={{ padding: "20px 16px" }}>
         <div style={{ maxWidth: 600, margin: "0 auto", display: "flex", flexDirection: "column", gap: 16 }}>
           <div>
@@ -758,6 +777,7 @@ export function NewThreadScreen({
           ? { onOpenMachineSettings: () => onOpenMachineSettings(activeMachine.id) }
           : {})}
       />
+      </div>
 
       {sheets}
     </div>

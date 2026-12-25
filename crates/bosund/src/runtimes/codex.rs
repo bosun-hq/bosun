@@ -2516,6 +2516,27 @@ impl CodexProcess {
     }
 }
 
+async fn warn_unless_task_mcp_connected(rpc: Arc<CodexRpc>, native_tid: String, thread: String) {
+    let status = rpc
+        .request_with_timeout(
+            "mcpServerStatus/list",
+            json!({
+                "threadId": native_tid,
+                "serverName": crate::task_mcp::TASK_MCP_NAME,
+                "detail": "toolsAndAuthOnly",
+            }),
+            Duration::from_secs(10),
+        )
+        .await;
+    let Ok(status) = status else { return };
+    let entry = &status["data"][0];
+    let runtime_status = entry["runtimeStatus"].as_str().unwrap_or("missing");
+    let tools_error = entry["toolsError"].as_str();
+    if runtime_status != "connected" || tools_error.is_some() {
+        warn!(thread = %thread, runtime_status, ?tools_error, "codex bosun task MCP server did not connect cleanly");
+    }
+}
+
 /// How long a stop waits for a turn that is just starting.
 const START_WAIT: Duration = Duration::from_millis(200);
 
@@ -2569,14 +2590,32 @@ impl CodexAdapter {
     }
 
     /// Asks Codex who pays for the next message, and refuses it if that is not the right account.
-    async fn admit_payer(&self, rpc: &CodexRpc, provider: Option<&str>, config: &Value) -> Result<(), AdapterError> {
+    /// Returns the effective configuration, `Null` when Codex doesn't give it. Both are asked at once,
+    /// because the message waits for them.
+    async fn admit_payer(&self, rpc: &CodexRpc, provider: Option<&str>, cwd: &str) -> Result<Value, AdapterError> {
         let gate = self.hooks.lock().unwrap_or_else(|e| e.into_inner()).billing.clone();
-        let Some(gate) = gate else { return Ok(()) };
-        let account = rpc
-            .request_with_timeout("account/read", json!({ "refreshToken": false }), Duration::from_secs(5))
-            .await
-            .unwrap_or(Value::Null);
-        gate.admit(codex_payer(&account, provider, config))
+        let config = rpc.request_with_timeout(
+            "config/read",
+            json!({ "cwd": cwd, "includeLayers": false }),
+            Duration::from_secs(2),
+        );
+        let account = async {
+            if gate.is_none() {
+                return Value::Null;
+            }
+            rpc.request_with_timeout("account/read", json!({ "refreshToken": false }), Duration::from_secs(5))
+                .await
+                .unwrap_or(Value::Null)
+        };
+        let (config, account) = tokio::join!(config, account);
+        let config = config.unwrap_or_else(|_| {
+            debug!("Codex configuration unavailable");
+            Value::Null
+        });
+        if let Some(gate) = gate {
+            gate.admit(codex_payer(&account, provider, &config))?;
+        }
+        Ok(config)
     }
 
     fn take_attachments(&self) -> Vec<PathBuf> {
@@ -2787,38 +2826,12 @@ impl RuntimeAdapter for CodexAdapter {
             }
 
             if extras.task_mcp.is_some() && config.binary_override.is_none() {
-                if let Ok(mcp_status) = proc
-                    .request_with_timeout(
-                        "mcpServerStatus/list",
-                        json!({
-                            "threadId": native_tid,
-                            "serverName": crate::task_mcp::TASK_MCP_NAME,
-                            "detail": "toolsAndAuthOnly",
-                        }),
-                        Duration::from_secs(3),
-                    )
-                    .await
-                {
-                    let entry = mcp_status
-                        .get("data")
-                        .and_then(Value::as_array)
-                        .and_then(|a| a.first());
-                    let status_str = entry
-                        .and_then(|e| e.get("runtimeStatus"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("missing");
-                    let tools_err = entry
-                        .and_then(|e| e.get("toolsError"))
-                        .and_then(Value::as_str);
-                    if status_str != "connected" || tools_err.is_some() {
-                        tracing::warn!(
-                            thread = %config.thread_id,
-                            runtime_status = status_str,
-                            tools_error = ?tools_err,
-                            "codex bosun task MCP server did not connect cleanly"
-                        );
-                    }
-                }
+                // Only a warning comes from this, so the first message doesn't wait for it.
+                tokio::spawn(warn_unless_task_mcp_connected(
+                    Arc::clone(&proc.rpc),
+                    native_tid.clone(),
+                    config.thread_id.clone(),
+                ));
             }
 
             let mut st = self.state.lock().await;
@@ -2897,19 +2910,8 @@ impl RuntimeAdapter for CodexAdapter {
                 })?;
                 // `turn/start.summary` overrides the effective config, even for a resumed thread.
                 // Preserve provider-specific preferences and fall back to Codex's automatic summary.
-                let config = proc
-                    .request_with_timeout(
-                        "config/read",
-                        json!({ "cwd": cwd_str, "includeLayers": false }),
-                        Duration::from_secs(2),
-                    )
-                    .await
-                    .unwrap_or_else(|_| {
-                        debug!("Codex configuration unavailable");
-                        Value::Null
-                    });
+                let config = self.admit_payer(&proc.rpc, st.provider.as_deref(), &cwd_str).await?;
                 let summary = codex_reasoning_summary(&config);
-                self.admit_payer(&proc.rpc, st.provider.as_deref(), &config).await?;
                 #[cfg(unix)]
                 if let Some(bun) = &proc.bun_path {
                     bun.refresh();
@@ -3125,11 +3127,8 @@ impl RuntimeAdapter for CodexAdapter {
                 }
                 (Arc::clone(&proc.rpc), thread, turn, st.provider.clone(), st.config.as_ref().map(|c| c.cwd.clone()))
             };
-            let config = rpc
-                .request_with_timeout("config/read", json!({ "cwd": cwd, "includeLayers": false }), Duration::from_secs(2))
-                .await
-                .unwrap_or(Value::Null);
-            self.admit_payer(&rpc, provider.as_deref(), &config).await?;
+            let cwd = cwd.map(|cwd| cwd.to_string_lossy().into_owned()).unwrap_or_default();
+            self.admit_payer(&rpc, provider.as_deref(), &cwd).await?;
             let result = rpc.request_with_timeout("turn/steer", json!({
                 "threadId": thread, "expectedTurnId": turn, "clientUserMessageId": item,
                 "input": codex_input(text, attachments),
