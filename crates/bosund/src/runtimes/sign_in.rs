@@ -16,18 +16,27 @@ type FileStamp = Option<(SystemTime, u64)>;
 pub(crate) struct SignIn {
     /// Codex's last answer, or none in it when it did not answer, with the sign-in file as it was then.
     codex: Option<(Option<LoginState>, bool, FileStamp)>,
-    agy_signed_out: bool,
+    /// What proved that Antigravity is signed out.
+    agy_signed_out: Option<AgyProof>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgyProof {
+    /// A session opened or was refused. It can also open with a sign-in that a prompt then refuses.
+    Session,
+    /// A turn ran or was refused, or the quota was read.
+    Use,
 }
 
 /// What a turn told about the sign-in: it needs one, or it ran.
-pub(crate) fn turn_told(shared: &EngineShared, runtime: RuntimeId, failure: Option<&AdapterError>) {
+pub(crate) fn turn_told(shared: &EngineShared, runtime: RuntimeId, by: AgyProof, failure: Option<&AdapterError>) {
     let signed_in = match failure {
         _ if runtime != RuntimeId::Agy => return,
         None => true,
         Some(AdapterError::Failed(_, failure)) if failure.message == crate::runtimes::agy::SIGN_IN => false,
         Some(_) => return,
     };
-    shared.agy_told(signed_in);
+    shared.agy_told(signed_in, by);
 }
 
 pub(crate) fn codex_auth_file() -> PathBuf {
@@ -62,13 +71,17 @@ impl SignIn {
         }
     }
 
-    /// Only for proof: a CLI that did not answer has told nothing.
-    pub(crate) fn agy_told(&mut self, signed_in: bool) -> bool {
-        std::mem::replace(&mut self.agy_signed_out, !signed_in) == signed_in
+    /// Only for proof: a CLI that did not answer has told nothing. Returns whether the sign-in changed.
+    pub(crate) fn agy_told(&mut self, signed_in: bool, by: AgyProof) -> bool {
+        let before = self.agy_signed_out;
+        if before != Some(AgyProof::Use) || by == AgyProof::Use {
+            self.agy_signed_out = (!signed_in).then_some(by);
+        }
+        before.is_some() != self.agy_signed_out.is_some()
     }
 
     pub(crate) fn agy_signed_out(&self) -> bool {
-        self.agy_signed_out
+        self.agy_signed_out.is_some()
     }
 
     pub(crate) fn apply(&self, runtime: &mut DiscoveredRuntime, auth_file: &Path, data_dir: Option<&Path>) {
@@ -97,7 +110,7 @@ impl SignIn {
                 };
             }
             RuntimeId::Agy => {
-                if self.agy_signed_out {
+                if self.agy_signed_out() {
                     summary.login = LoginState::LoggedOut;
                     summary.account_count = Some(0);
                     summary.login_probe_failed = None;
@@ -134,12 +147,21 @@ mod tests {
             state.apply(&mut row, Path::new("/none"), None);
             (row.summary.login, row.summary.quota_groups.is_some())
         };
-        assert!(!state.agy_told(true));
+        assert!(!state.agy_told(true, AgyProof::Session));
         assert_eq!(shown(&state), (LoginState::LoggedIn, true));
-        assert!(state.agy_told(false));
-        assert!(!state.agy_told(false));
+        assert!(state.agy_told(false, AgyProof::Session));
+        assert!(!state.agy_told(false, AgyProof::Session));
         assert_eq!(shown(&state), (LoginState::LoggedOut, false));
-        assert!(state.agy_told(true));
+        assert!(state.agy_told(true, AgyProof::Session));
+        assert_eq!(shown(&state), (LoginState::LoggedIn, true));
+
+        // After a prompt was refused, a session that opens proves nothing.
+        assert!(state.agy_told(false, AgyProof::Use));
+        for signed_in in [true, false, true] {
+            assert!(!state.agy_told(signed_in, AgyProof::Session));
+            assert_eq!(shown(&state), (LoginState::LoggedOut, false));
+        }
+        assert!(state.agy_told(true, AgyProof::Use));
         assert_eq!(shown(&state), (LoginState::LoggedIn, true));
     }
 

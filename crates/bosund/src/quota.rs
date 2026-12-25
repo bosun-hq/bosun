@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 
 use crate::engine::{current_active_accounts, record_live_limits_for_discovery, EngineShared};
 use crate::protocol::{LimitWindowKind, RuntimeId, RuntimeLimitSummary, RuntimeQuotaGroup, RuntimeQuotaWindow};
+use crate::runtimes::agy::AGY_MANUAL_COOLDOWN_SECS;
 
 /// Two sources round the reset of one window differently.
 const SAME_RESET_MS: i64 = 60_000;
@@ -73,6 +74,33 @@ impl QuotaClock {
     }
 }
 
+/// What came of asking an agent for its quota.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Answer {
+    Told,
+    /// It has none to tell, or was not asked.
+    NoQuota,
+    Failed,
+    /// The provider refuses to be asked so often.
+    RateLimited,
+    /// Not asked again so soon after a manual refresh, although there is no good number to show.
+    JustRefreshed,
+}
+
+/// Why `quota_refresh` is rejected (§11.5.1), or none if an agent answered or none has a quota.
+pub(crate) fn refusal(answers: &[Answer]) -> Option<&'static str> {
+    let has = |answer| answers.contains(&answer);
+    if has(Answer::Told) {
+        None
+    } else if has(Answer::Failed) {
+        Some("unavailable")
+    } else if has(Answer::RateLimited) {
+        Some("rate_limited")
+    } else {
+        has(Answer::JustRefreshed).then_some("busy")
+    }
+}
+
 /// Why the last reading of a quota failed (`runtimes[].quotaError`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -98,6 +126,10 @@ impl QuotaErrorReason {
     }
 
     fn saved(text: &str) -> Self {
+        // Earlier versions saved this text when the reading cost tokens.
+        if text.starts_with("usage_turned") {
+            return Self::Stopped;
+        }
         [Self::Network, Self::Timeout, Self::Unreadable, Self::Stopped]
             .into_iter()
             .find(|reason| reason.as_str() == text)
@@ -106,16 +138,20 @@ impl QuotaErrorReason {
 
     /// From an error in the CLI's own words. It never says that the person is signed out.
     pub(crate) fn of_message(message: &str) -> Self {
-        const TIMEOUT: [&str; 4] = ["timed out", "timeout", "deadline exceeded", "etimedout"];
-        const NETWORK: [&str; 10] = [
-            "network", "no such host", "dial tcp", "enotfound", "econn", "enetunreach", "eai_again",
-            "connection refused", "connection reset", "unreachable",
+        const TIMEOUT: [&str; 3] = ["timed out", "timeout", "deadline exceeded"];
+        const NETWORK: [&str; 7] = [
+            "network", "no such host", "dial tcp", "connection refused", "connection reset", "is unreachable",
+            "host unreachable",
         ];
+        // Whole words only: "FileNotFoundError" holds "enotfound".
+        const NETWORK_CODES: [&str; 7] =
+            ["econnrefused", "econnreset", "econnaborted", "enotfound", "enetunreach", "ehostunreach", "eai_again"];
         let message = message.to_ascii_lowercase();
         let has = |words: &[&str]| words.iter().any(|word| message.contains(word));
-        if has(&TIMEOUT) {
+        let mut words = message.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        if has(&TIMEOUT) || message.contains("etimedout") {
             Self::Timeout
-        } else if has(&NETWORK) {
+        } else if has(&NETWORK) || words.any(|word| NETWORK_CODES.contains(&word)) {
             Self::Network
         } else {
             Self::Failed
@@ -124,12 +160,15 @@ impl QuotaErrorReason {
 }
 
 /// Codex and Claude do not say why they gave no quota.
-pub(crate) fn asked(shared: &EngineShared, runtime: RuntimeId, answered: Option<bool>) {
+pub(crate) fn asked(shared: &EngineShared, runtime: RuntimeId, answer: Answer) {
     let store = &shared.usage_store;
-    let saved = if answered == Some(false) {
-        store.record_quota_error(runtime, QuotaErrorReason::Failed.as_str(), Utc::now().timestamp_millis())
-    } else {
-        store.clear_quota_error(runtime)
+    let saved = match answer {
+        Answer::Failed => {
+            store.record_quota_error(runtime, QuotaErrorReason::Failed.as_str(), Utc::now().timestamp_millis())
+        }
+        Answer::Told | Answer::NoQuota => store.clear_quota_error(runtime),
+        // Nothing is wrong with the CLI, and nothing new is known.
+        Answer::RateLimited | Answer::JustRefreshed => Ok(()),
     };
     if let Err(err) = saved {
         tracing::warn!(runtime = %runtime, error = %err, "the state of the quota was not saved");
@@ -157,9 +196,21 @@ pub(crate) fn describe(shared: &EngineShared, inventory: &mut Value) {
             .max();
         // A turn can report the numbers after a failed reading.
         if newest.is_none_or(|newest| newest <= at) {
-            row["quotaError"] = json!({ "reason": QuotaErrorReason::saved(&error).as_str(), "at": at });
+            let reason = QuotaErrorReason::saved(&error);
+            row["quotaError"] = json!({ "reason": reason.as_str(), "at": at });
+            let retry_at = manual_retry_at(shared, runtime).filter(|_| reason != QuotaErrorReason::Stopped);
+            if let Some(retry_at) = retry_at {
+                row["quotaError"]["retryAt"] = json!(retry_at);
+            }
         }
     }
+}
+
+/// When the person can refresh again, while that is still ahead. Only Antigravity waits between refreshes.
+fn manual_retry_at(shared: &EngineShared, runtime: RuntimeId) -> Option<i64> {
+    let last = shared.usage_store.last_manual_refresh_ms(runtime).ok().flatten().filter(|_| runtime == RuntimeId::Agy)?;
+    let now = Utc::now().timestamp_millis();
+    Some(last + AGY_MANUAL_COOLDOWN_SECS * 1_000).filter(|&at| last <= now && now < at)
 }
 
 fn same_reset(a: Option<i64>, b: Option<i64>) -> bool {
@@ -331,6 +382,11 @@ mod tests {
             ("dial tcp 10.0.0.1:443: i/o timeout", Timeout),
             ("context deadline exceeded", Timeout),
             ("panic: index out of range", Failed),
+            ("getaddrinfo ENOTFOUND example.test", Network),
+            ("connect ENETUNREACH 10.0.0.1:443", Network),
+            ("could not reconnect to the agent", Failed),
+            ("FileNotFoundError: settings.json", Failed),
+            ("internal error: entered unreachable code", Failed),
         ] {
             assert_eq!(QuotaErrorReason::of_message(said), reason, "{said}");
         }
@@ -339,6 +395,22 @@ mod tests {
         }
         // An earlier version saved the words of the CLI.
         assert_eq!(QuotaErrorReason::saved("agy usage command exited with Some(1)"), Failed);
+        assert_eq!(QuotaErrorReason::saved("usage_turned on agy 1.5.30"), Stopped);
+    }
+
+    #[test]
+    fn a_refresh_is_refused_only_when_no_agent_answered() {
+        use Answer::*;
+        for (answers, reason) in [
+            (&[NoQuota, NoQuota][..], None),
+            (&[Told, Failed, JustRefreshed], None),
+            (&[NoQuota, Failed, JustRefreshed], Some("unavailable")),
+            (&[NoQuota, RateLimited, JustRefreshed], Some("rate_limited")),
+            (&[NoQuota, JustRefreshed], Some("busy")),
+            (&[], None),
+        ] {
+            assert_eq!(refusal(answers), reason, "{answers:?}");
+        }
     }
 
     #[test]

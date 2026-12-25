@@ -365,6 +365,8 @@ pub struct CodexLiveProbe {
     pub api_key_auth: bool,
     pub account_id: Option<String>,
     pub models: Option<Vec<RuntimeModel>>,
+    /// Codex was asked for its limits, which only a subscription with a known identity is.
+    pub quota_asked: bool,
     pub limits: Vec<RuntimeLimitSummary>,
 }
 
@@ -584,6 +586,7 @@ async fn probe_codex_live_inner(binary: &Path, read_usage: bool) -> CodexLivePro
 
         // 5. account/rateLimits/read (subscription accounts with verified identity only)
         if read_usage && !probe.api_key_auth && probe.account_id.is_some() {
+            probe.quota_asked = true;
             let rl_id = next_id;
             if write_json_line(
                 &mut stdin,
@@ -1522,6 +1525,16 @@ done
             std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
             let probe = probe_codex_live_with_usage(&binary, 10, true).await;
             assert_eq!((probe.limits.len(), probe.account_id.is_some()), (kept, kept == 1), "{second_user}");
+            assert!(probe.quota_asked, "{second_user}");
         }
+        // A provider of the person's own needs no account, and has no limits to ask for.
+        std::fs::write(&binary, r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  [ -n "$id" ] && printf '{"id":%s,"result":{"account":null,"requiresOpenaiAuth":false}}\n' "$id"
+done
+"#).unwrap();
+        let probe = probe_codex_live_with_usage(&binary, 10, true).await;
+        assert_eq!((probe.login, probe.account_id.is_some(), probe.quota_asked), (Some(LoginState::LoggedIn), false, false));
     }
 }

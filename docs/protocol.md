@@ -7272,8 +7272,8 @@ filesystem, command or network confinement for it.
   settings and the place of the file can let an edit run without a
   request, also outside the project. `approval_required` therefore means
   that every request agy sends needs an approval, not that every edit or
-  command sends one. When a call of kind `edit` or `execute` that sent no
-  answerable request is reported `completed`, the Rust writer writes the
+  command sends one. When a call of kind `edit`, `delete`, `move` or `execute` that
+  sent no answerable request is reported `completed`, the Rust writer writes the
   notice `agy_action_not_asked`, once per turn; the action has already
   happened, and nothing is stopped for it. Bosun configures no
   confinement. A client that authorizes the profile consents to this.
@@ -7811,15 +7811,19 @@ The parent machine picks the child thread with the **target as writer** (`thread
   a client says in that runtime's consent statement that questions arrive
   as question cards only for a row that carries it. Older readers ignore
   it.
-- **`runtimes[].quotaError`.** `{ reason, at }` while the writer's last
+- **`runtimes[].quotaError`.** `{ reason, at, retryAt? }` while the writer's last
   reading of that runtime's quota failed. `at` is the time of the failure,
   and every window of the row is older. `reason` is `network`, `timeout`,
   `failed` (the CLI did not start or reported an error of its own),
   `unreadable`, or `stopped` (reading cost tokens, so the writer reads no
-  more with that version). The next good reading removes the field, and so
+  more with that version). `retryAt` is present for as long as the writer
+  answers a refresh by the person without asking the runtime, because they
+  refreshed a moment ago; it asks by itself in between. The next good reading removes the field, and so
   does a window that a turn reports later. It is never on a row with
   `login: "logged_out"`: a CLI that says it needs a sign-in changes `login`
-  at once, also when a turn found out, and no other failure does. A reader
+  at once, also when a turn found out, and no other failure does. After a
+  turn found out, only a turn that runs or a good reading changes it back.
+  A reader
   takes an unknown `reason` as `failed`, marks the windows as cached with
   their `observedAt`, and never shows a missing window as zero. Older
   readers ignore the field.
@@ -8122,8 +8126,9 @@ to the `disc` envelope, the usage version, or the base bucket keys and limits.
 
 **Refreshing quota.** `{ op: "quota_refresh" }` asks the runtimes that §11.5.1 consent allows for their
 quota. The writer answers `accepted` when at least one of them answered, when none has a quota to tell, or after
-12 seconds. It answers `rejected` with `unavailable` when every one failed, and
-`runtimes[].quotaError` or `login` (§11.5) says why. New numbers arrive in the next
+12 seconds. It answers `rejected` when none did: with `unavailable` when one failed, else with `rate_limited` when a
+provider refuses to be asked so often, else with `busy` when the person refreshed a moment ago and there is no good
+number to show. `runtimes[].quotaError` or `login` (§11.5) says why. New numbers arrive in the next
 inventory. A window whose reset has passed is left out of `runtimes[].limits`, and readers skip one that ended since.
 
 #### 11.5.2 Model catalogs and discovered projects (#297, #299)

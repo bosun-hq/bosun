@@ -446,7 +446,7 @@ pub fn parse_agy_usage_output(
         }
     }
 
-    if out_groups.is_empty() && !unparseable.is_empty() {
+    if out_groups.is_empty() {
         return AgyUsageReading::Drift(format!("no readable quota group: {}", unparseable.join("; ")));
     }
     AgyUsageReading::Landed {
@@ -2832,10 +2832,10 @@ exit 0
         let now_ms = 1_734_000_000_000i64;
         let good = parse_agy_usage_output(&sample_agy_usage_json(now_ms / 1000, 0, 0, 0.91, 86_400), Some(0), now_ms);
         apply_agy_usage_reading("1.5.25", good, &usage, now_ms);
-        let unreadable_groups = json!({
+        let reading = |groups: Value| json!({
             "status": "SUCCESS", "num_turns": 0,
             "usage": { "input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 0 },
-            "command": { "name": "usage", "data": { "groups": [{ "name": "Gemini", "buckets": "?" }] } }
+            "command": { "name": "usage", "data": { "groups": groups } }
         });
         let cases = [
             ("echo 'dial tcp: lookup example.test: no such host' >&2; exit 1".to_owned(), Network),
@@ -2843,7 +2843,8 @@ exit 0
             ("echo 'context deadline exceeded' >&2; exit 1".to_owned(), Timeout),
             ("exit 3".to_owned(), Failed),
             ("echo 'Not JSON'".to_owned(), Unreadable),
-            (format!("echo '{unreadable_groups}'"), Unreadable),
+            (format!("echo '{}'", reading(json!([{ "name": "Gemini", "buckets": "?" }]))), Unreadable),
+            (format!("echo '{}'", reading(json!([]))), Unreadable),
         ];
         let mut at = now_ms;
         let check = |outcome: AgyQuotaOutcome, expected: QuotaErrorReason, at: i64| {
