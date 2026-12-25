@@ -3183,6 +3183,11 @@ pub(crate) fn thread_exists(shared: &EngineShared, thread_id: &str) -> bool {
         .is_some()
 }
 
+/// Named as the parent of a task that no thread asked for. No thread has this id.
+pub(crate) const NO_PARENT_THREAD: &str = "thr_root";
+/// Named as the project of a task that asks for none. It runs in its parent's folder, or in one of its own.
+pub(crate) const NO_PROJECT: &str = "prj_default";
+
 pub(crate) struct ChildThreadProvisionInput<'a> {
     pub(crate) account: &'a str,
     pub(crate) list: Option<&'a DeviceList>,
@@ -3257,7 +3262,7 @@ pub(crate) fn provision_child_thread_for_subtask(
     };
 
     let (project_id, cwd, workspace_root, worktree_id) =
-        if !input.project.is_empty() && input.project != "prj_default" {
+        if !input.project.is_empty() && input.project != NO_PROJECT {
             if let Some(proj) = shared.projects.resolve(input.project) {
                 (Some(proj.id), PathBuf::from(proj.path), None, None)
             } else if let Some(ref pm) = parent_meta {
@@ -3341,6 +3346,8 @@ pub(crate) fn provision_child_thread_for_subtask(
         .and_then(|s| parse_model_effort(s).ok());
     let now_ms = Utc::now().timestamp_millis();
     let title = derive_child_thread_title(input.prompt, input.task_id);
+    // Clients list a thread that names a parent only under that parent, so a parent that does not exist hides it.
+    let parent_thread = Some(input.parent_thread).filter(|parent| *parent != NO_PARENT_THREAD);
 
     let mut genesis = build_thread_genesis_record(&ThreadGenesisInput {
         writer: shared.identity.device.clone(),
@@ -3357,15 +3364,18 @@ pub(crate) fn provision_child_thread_for_subtask(
         workspace: None,
         title: Some(title),
         forked_from: None,
-        parent: Some(ThreadParent {
-            thread: input.parent_thread.to_owned(),
+        parent: parent_thread.map(|parent| ThreadParent {
+            thread: parent.to_owned(),
             task: Some(input.task_id.to_owned()),
             attempt: Some(input.attempt_id.to_owned()),
         }),
         created_at: now_ms,
     });
     if let Some(obj) = genesis.data.as_object_mut() {
-        obj.insert("parentThread".into(), json!(input.parent_thread));
+        match parent_thread {
+            Some(parent) => obj.insert("parentThread".into(), json!(parent)),
+            None => obj.insert("attempt".into(), json!(input.attempt_id)),
+        };
         obj.insert("task".into(), json!(input.task_id));
         if !obj.contains_key("effort") {
             obj.insert("effort".into(), Value::Null);
@@ -3388,7 +3398,7 @@ pub(crate) fn provision_child_thread_for_subtask(
                 fast: None,
                 profile,
                 task_id: Some(input.task_id.to_owned()),
-                parent_thread: Some(input.parent_thread.to_owned()),
+                parent_thread: parent_thread.map(str::to_owned),
                 nonce: input.tnonce.map(str::to_owned),
                 runtime_epoch: 0,
                 last_header: Some(genesis.clone()),
@@ -4977,6 +4987,7 @@ impl EngineTurnDispatcher {
                             .current_orchestrator()
                             .and_then(|o| o.get_task(tid))
                             .map(|t| t.root_thread)
+                            .filter(|root| root != NO_PARENT_THREAD)
                     })
                 });
             let cwd = thread_meta
@@ -7270,6 +7281,18 @@ pub(crate) struct EngineSession {
 /// Near the wire limit, older usage goes before recent usage, and all usage before the machine itself.
 fn fit_inventory(inventory: &mut Value, seal: impl Fn(&Value) -> Option<String>) -> Option<String> {
     let mut raw = seal(inventory)?;
+    if raw.len() > MAX_ENVELOPE_BYTES {
+        // The parts of a cost are the first to go. A reader can estimate them.
+        for models in ["/usage/modelBreakdown", "/usage/native/modelBreakdown"] {
+            for rows in ["days", "hours"] {
+                let rows = inventory.pointer_mut(&format!("{models}/{rows}")).and_then(Value::as_array_mut);
+                for row in rows.into_iter().flatten().filter_map(Value::as_object_mut) {
+                    row.remove("costByType");
+                }
+            }
+        }
+        raw = seal(inventory)?;
+    }
     for (parent, key) in [("/usage", "calendar"), ("/usage", "modelBreakdown"), ("/usage", "extended"), ("", "usage")] {
         if raw.len() <= MAX_ENVELOPE_BYTES {
             break;
@@ -10943,6 +10966,7 @@ fn build_discovery_inventory_with_extras(
         "prCheckoutRefusalDetails": true,
         "clientTaskSend": true,
         "taskPolicyPeerReset": true,
+        "ownTaskDecision": cfg.own_task_decision(),
     });
     let map = inv.as_object_mut().unwrap();
     if let Some(ref ports) = extras.development_ports {
@@ -11075,21 +11099,15 @@ async fn handle_local_ipc_request(
                             Err(err) => return LocalIpcResponse::err(err.to_string()),
                         },
                     };
-                    let acct = shared
-                        .local_broker
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .and_then(|b| b.active_account())
-                        .or_else(|| shared.config.lock().unwrap().account_id.clone())
-                        .unwrap_or_else(|| "acc_localunpaired000000000000".to_owned());
+                    // Not the account of the local broker: that stays the first one after the machine joins another.
+                    let acct = shared.current_account_id();
                     let dev = shared.identity.device.clone();
                     let task_id = gen_id("tsk");
                     let attempt_id = format!("{task_id}.a1");
                     let tnonce = b64u(&random_bytes::<16>());
                     let child_thread = thread_id_of(&acct, &dev, &tnonce)
                         .unwrap_or_else(|_| gen_id("thr"));
-                    let parent_tid = parent_thread.unwrap_or_else(|| "thr_root".to_owned());
+                    let parent_tid = parent_thread.unwrap_or_else(|| NO_PARENT_THREAD.to_owned());
                     if !shared.allows_thread_commands(&parent_tid) {
                         return LocalIpcResponse::err("unknown_thread");
                     }
@@ -11097,6 +11115,8 @@ async fn handle_local_ipc_request(
                     if target_machine != dev {
                         return LocalIpcResponse::err("unsupported_target");
                     }
+                    let (clean_model, clean_effort) =
+                        shared.subtask_settings(&parent_tid, &target_machine, rt, clean_model, clean_effort);
                     let parsed_mode = mode
                         .as_deref()
                         .and_then(|s| parse_permission_mode_strict(s).ok())
@@ -11109,7 +11129,7 @@ async fn handle_local_ipc_request(
                         source_account: acct.clone(),
                         source_machine: dev.clone(),
                         target_machine: target_machine.clone(),
-                        project: "prj_default".to_owned(),
+                        project: NO_PROJECT.to_owned(),
                         runtime: rt,
                         mode: parsed_mode,
                         model: clean_model.clone(),
@@ -11150,7 +11170,7 @@ async fn handle_local_ipc_request(
                             parent_thread: &parent_tid,
                             child_thread: &child_thread,
                             tnonce: Some(&tnonce),
-                            project: "prj_default",
+                            project: NO_PROJECT,
                             runtime: rt,
                             mode: parsed_mode,
                             model: clean_model.as_deref(),
@@ -12742,6 +12762,7 @@ pub(crate) mod tests {
         ] {
             assert_eq!(inv[flag], json!(true), "missing discovery flag {flag}");
         }
+        assert_eq!(inv["ownTaskDecision"], "accept");
         // Off until the person or the operator turns it on.
         assert!(inv.get("developmentPortPreviews").is_none());
         assert_eq!(inv["developmentPorts"], json!({ "enabled": false }));
@@ -18513,6 +18534,22 @@ done
             for part in [&sent["usage"], &sent["usage"]["native"]] {
                 let keys = part.as_object().map(|o| o.keys().map(String::as_str).filter(|k| *k != "native").collect::<Vec<_>>());
                 assert_eq!(keys, kept);
+            }
+        }
+
+        // The parts of the costs go before any row does.
+        let rows = json!([{ "model": "m", "costUsd": 1, "costByType": part }]);
+        let models = json!({ "days": rows, "hours": rows });
+        let mut inventory = json!({
+            "name": "n".repeat(MAX_ENVELOPE_BYTES - 50_000),
+            "usage": { "calendar": "c", "modelBreakdown": models, "native": { "modelBreakdown": models } },
+        });
+        let raw = fit_inventory(&mut inventory, |inv| serde_json::to_string(inv).ok()).unwrap();
+        let sent: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(sent["usage"]["calendar"], "c");
+        for part in [&sent["usage"], &sent["usage"]["native"]] {
+            for rows in ["days", "hours"] {
+                assert_eq!(part["modelBreakdown"][rows], json!([{ "model": "m", "costUsd": 1 }]));
             }
         }
     }

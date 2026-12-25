@@ -103,6 +103,17 @@ describe.skipIf(!existsSync(BOSUND))("Rust bosund join", () => {
     // Only the inventory of the daemon tells which programs it can run.
     await waitUntil(() => session.machines()[0]!.runtimes.length > 0, 5_000, "inventory");
 
+    // The daemon's own command line acts for the account that it joined, and the web app gets its question.
+    const spawn = Bun.spawnSync([BOSUND, "task", "spawn", "--runtime", "codex", "--mode", "read_only", "--prompt", "写测试"], { env: env() });
+    expect(JSON.parse(spawn.stdout.toString())).toMatchObject({ ok: true, data: { task: { state: "pending_policy" } } });
+    await waitUntil(() => session.incomingTasks().some(task => task.text === "写测试"), 5_000, "request card");
+
+    // A refused task fails for a script too, and says why.
+    const refused = Bun.spawnSync([BOSUND, "task", "spawn", "--runtime", "codex", "--mode", "full_access", "--prompt", "写测试"], { env: env() });
+    expect(refused.exitCode).toBe(1);
+    expect(JSON.parse(refused.stdout.toString())).toMatchObject({ ok: false, error: "policy_rejected" });
+    expect(refused.stderr.toString()).toContain("--mode");
+
     const again = terminal(["join", "--if-needed"], []);
     expect(await again.proc.exited).toBe(0);
     expect(terminal(["join"], []).proc.exited).resolves.toBe(1);

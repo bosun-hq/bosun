@@ -21,6 +21,12 @@ const PROJECT_SCOPES: readonly ChoiceOption<"all" | "some">[] = [
   { value: "some", label: "只用选中的项目" },
 ];
 
+const OWN_TASKS: Readonly<Record<TaskPolicyDecision, { rule: string; detail: string }>> = {
+  accept: { rule: "直接运行", detail: "Agent 在自己的项目里派任务不会问你，派到别的项目会先问。想每次都问，把默认重新选成“先问我”。" },
+  ask: { rule: "先问我", detail: "这台机器上的 Agent 每次派任务都会先问你，跟随默认。" },
+  reject: { rule: "拒绝", detail: "这台机器上的 Agent 不能在本机派任务，跟随默认。" },
+};
+
 type Row = { key: string; label: string; detail?: string; control: React.ReactNode };
 
 /** One settings section. The phone and the desktop settings each have their own look. */
@@ -125,6 +131,12 @@ function TaskPermissions({ source, machine, phone }: { source: BosunDataSource; 
           onChange={next => next !== (from.decision ?? "default") && edit({ peer: { source: from.id, decision: next } })} />
       ),
     })),
+    ...(machine.ownTaskDecision ? [{
+      key: "own",
+      label: "这台机器自己的任务",
+      detail: OWN_TASKS[machine.ownTaskDecision].detail,
+      control: <span className="badge badge--neutral" data-testid="task-policy-own">{OWN_TASKS[machine.ownTaskDecision].rule}</span>,
+    }] : []),
     {
       key: "cap",
       label: "最高权限",

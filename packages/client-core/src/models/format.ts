@@ -51,6 +51,19 @@ export function formatMoney(usd: number): string {
   return `US$${groupThousands(intPart)}.${fracPart}`;
 }
 
+/** Rounds parts to cents so that they add up to the rounded total. The parts nearest to the next cent go up. */
+export function roundToTotal(parts: readonly number[], total: number): number[] {
+  const cents = parts.map(part => Math.floor(part * 100 + 1e-6));
+  let left = Math.round(total * 100) - cents.reduce((sum, part) => sum + part, 0);
+  const byRest = parts.map((part, i) => i).sort((a, b) => (parts[b]! * 100 - cents[b]!) - (parts[a]! * 100 - cents[a]!));
+  for (const i of byRest) {
+    if (left <= 0) break;
+    cents[i]! += 1;
+    left -= 1;
+  }
+  return cents.map(part => part / 100);
+}
+
 /** Custom relay / source balance format: "$42.80" */
 export function formatBalance(usd: number): string {
   if (!Number.isFinite(usd)) return "$0.00";

@@ -24,6 +24,7 @@ import { isPrivateStagingOtp, isStagingAccountOrigin, randomEmailOtp, stagingDel
 import { stagingOtpState, testerAttemptWindowMs } from "./staging-otp-state.ts";
 import { InProcessActorHost } from "./actor.ts";
 import { normalizeWebOrigins } from "./cors.ts";
+import { oauthPage } from "./oauth-pages.ts";
 
 export type Registration = "closed" | "invite" | "open";
 export type EmailSender = (message: { email: string; otp: string }) => Promise<void>;
@@ -210,7 +211,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
   const UNLINK_FOREVER_MS = 100 * 365 * 24 * 3600_000;
 
   type PendingNativeOAuth =
-    | { kind: "ok"; code: string; state: string; userId: string; email: string; cookie: string; expiresAt: number }
+    | { kind: "ok"; code: string; codeOnly: boolean; state: string; userId: string; email: string; cookie: string; expiresAt: number }
     | { kind: "error"; state: string; error: string; expiresAt: number };
   const pendingNativeOAuth = new Map<string, PendingNativeOAuth>();
   const oauthPolls = new MessageBudget({ perSecond: 40, burst: 80 }, { perSecond: 2, burst: 20 });
@@ -234,6 +235,8 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
       ? drizzleAdapter(drizzle(store.db), { provider: "sqlite", schema: sqliteAuthSchema })
       : pgAuthAdapter(store.db, bootstrapEmail),
     telemetry: { enabled: false },
+    // Where the browser lands when a provider answers an attempt that Better Auth can no longer match.
+    onAPIError: { errorURL: `${options.origin}/v0/auth/oauth/failed` },
     logger: { disabled: true },
     rateLimit: { enabled: options.rateLimit ?? true },
     hooks: {
@@ -1155,38 +1158,55 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
   }
 
   /**
-   * Proves this browser went through `/start` for `state`. Without it, any signed-in browser that opens a `/complete` link would
-   * hand its session to whoever holds the poll secret behind that link.
+   * How an attempt hands its session back. A forwarded `/start` link must never sign the sender in as the person who opened it:
+   * - `app`: released only for the one-time code, which the `bosun:` link hands to the app on this browser's own device.
+   * - a number: the same, but the code goes to the desktop app listening on that loopback port.
+   * - `ask`: older clients collect with the poll secret alone, which anyone may hold, so the person confirms first.
+   * The web client needs none of this: it uses Better Auth's own redirect and keeps the session in the browser that signed in.
    */
+  type OAuthReturn = "ask" | "app" | `${number}`;
   const oauthStartCookieName = (state: string) => `bosun_oauth_${state.slice(0, 16)}`;
-  const oauthStartProof = (state: string) => createHmac("sha256", options.secret).update(`bosun/oauth-start/v1:${state}`).digest("base64url");
-  const oauthStartCookie = (state: string, value: string, maxAge: number) =>
+  const oauthStartProof = (state: string, returns: string) =>
+    createHmac("sha256", options.secret).update(`bosun/oauth-start/v2:${state}:${returns}`).digest("base64url");
+  const oauthCookie = (state: string, value: string, maxAge: number) =>
     `${oauthStartCookieName(state)}=${value}; Path=/v0/auth/oauth; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${url.protocol === "https:" ? "; Secure" : ""}`;
-  function startedHere(req: Request, state: string): boolean {
-    const prefix = oauthStartCookieName(state) + "=";
-    const given = (req.headers.get("Cookie") ?? "").split(";").map(c => c.trim()).find(c => c.startsWith(prefix))?.slice(prefix.length);
-    const expected = Buffer.from(oauthStartProof(state));
-    const actual = Buffer.from(given ?? "");
-    return actual.length === expected.length && timingSafeEqual(actual, expected);
+  function oauthStartCookie(state: string, returns: OAuthReturn): string {
+    return oauthCookie(state, `${returns}.${oauthStartProof(state, returns)}`, 600);
   }
 
-  /** The session is released only after the person confirms, so a forwarded `/start` link cannot sign someone else in silently. */
-  const nativeOAuthConfirmPage = (state: string, email: string) => new Response(
-    `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>确认登录 Bosun</title><style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#fbfaf9;color:#1d1d1c;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px;box-sizing:border-box}main{max-width:360px;text-align:center;background:#fff;border:1px solid rgba(96,32,0,.1);border-radius:16px;padding:32px 24px;box-shadow:0 12px 32px -8px rgba(0,0,0,.08)}h1{font-size:18px;margin:0 0 8px}p{font-size:13px;color:#7a6f6b;margin:0 0 20px;line-height:1.5;overflow-wrap:anywhere}button{font:inherit;font-size:13px;font-weight:500;padding:10px 20px;border-radius:10px;border:1px solid #1d1d1c;background:#1d1d1c;color:#fff;cursor:pointer}button+button{margin-left:8px;background:#fff;color:#1d1d1c;border-color:rgba(96,32,0,.2)}</style></head><body><main><h1>确认登录 Bosun</h1><p>将以 ${escape(email)} 登录刚才发起请求的 Bosun。如果不是你本人在 Bosun 里点的登录，请选择取消。</p><form method="post" action="/v0/auth/oauth/complete"><input type="hidden" name="state" value="${escape(state)}"><button name="decision" value="allow">确认登录</button><button name="decision" value="cancel">取消</button></form></main></body></html>`,
-    // `same-origin`, not `no-referrer`: the latter makes browsers send `Origin: null` with the form, which the POST must refuse.
-    { headers: { ...noStore, "Content-Type": "text/html; charset=utf-8", "Referrer-Policy": "same-origin", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" } },
-  );
+  /**
+   * Proves this browser went through `/start` for `state`, and says how that start wants its result. Without it, any signed-in
+   * browser that opens a `/complete` link would hand its session to whoever holds the poll secret behind that link.
+   */
+  function startedHere(req: Request, state: string): OAuthReturn | null {
+    const prefix = oauthStartCookieName(state) + "=";
+    const given = (req.headers.get("Cookie") ?? "").split(";").map(c => c.trim()).find(c => c.startsWith(prefix))?.slice(prefix.length);
+    const [returns = "", proof = ""] = (given ?? "").split(".");
+    const expected = Buffer.from(oauthStartProof(state, returns));
+    const actual = Buffer.from(proof);
+    return actual.length === expected.length && timingSafeEqual(actual, expected) ? returns as OAuthReturn : null;
+  }
 
-  const nativeOAuthCallbackPage = (deepLink: string, title: string, detail: string) => new Response(
-    `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="0;url=${escape(deepLink)}"><title>${escape(title)}</title><style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#fbfaf9;color:#1d1d1c;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}main{max-width:360px;text-align:center;background:#fff;border:1px solid rgba(96,32,0,.1);border-radius:16px;padding:32px 24px;box-shadow:0 12px 32px -8px rgba(0,0,0,.08)}h1{font-size:18px;margin:0 0 8px}p{font-size:13px;color:#7a6f6b;margin:0 0 20px;line-height:1.5}a{display:inline-block;background:#1d1d1c;color:#fff;text-decoration:none;font-size:13px;font-weight:500;padding:10px 20px;border-radius:10px}</style></head><body><main><h1>${escape(title)}</h1><p>${escape(detail)}</p><a href="${escape(deepLink)}">返回 Bosun</a></main></body></html>`,
-    { headers: { ...noStore, "Content-Type": "text/html; charset=utf-8", "Referrer-Policy": "no-referrer", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'" } },
-  );
+  const oauthSeeOther = (location: string, state: string) => {
+    const headers = new Headers({ ...noStore, Location: location, "Referrer-Policy": "no-referrer" });
+    headers.append("Set-Cookie", oauthCookie(state, "", 0));
+    return new Response(null, { status: 303, headers });
+  };
 
   async function handleNativeOAuthStart(req: Request, clientIp: string): Promise<Response> {
     if (options.rateLimit !== false && !charge(loginRequests, clientIp)) return throttled(2);
-    const reqUrl = new URL(req.url);
-    const provider = reqUrl.searchParams.get("provider");
-    const state = reqUrl.searchParams.get("state") ?? "";
+    const params = new URL(req.url).searchParams;
+    const returns = params.get("return") ?? "ask";
+    if (returns !== "ask" && returns !== "app" && !(/^[1-9]\d{3,4}$/.test(returns) && Number(returns) >= 1024 && Number(returns) <= 65535)) {
+      return reject("invalid", 400);
+    }
+    // On a phone any installed app can listen on a port, and on Android it can also claim `bosun:`, so those starts confirm.
+    // iOS names the app that receives a `bosun:` link before it opens the sheet.
+    const agent = req.headers.get("User-Agent") ?? "";
+    const phone = /iPhone|iPad|Android/.test(agent);
+    const direct = returns === "app" ? !agent.includes("Android") : !phone;
+    const provider = params.get("provider");
+    const state = params.get("state") ?? "";
     if (!/^[A-Za-z0-9_-]{16,128}$/.test(state)) return reject("invalid", 400);
     if (provider !== "github" && provider !== "google") return reject("invalid", 400);
     if ((provider === "github" && !options.github) || (provider === "google" && !options.google)) {
@@ -1209,7 +1229,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
       if (typeof body?.url === "string") target = body.url;
     }
     if (!target) return reject("unavailable", 502);
-    outHeaders.append("Set-Cookie", oauthStartCookie(state, oauthStartProof(state), 600));
+    outHeaders.append("Set-Cookie", oauthStartCookie(state, direct ? returns as OAuthReturn : "ask"));
     outHeaders.set("Location", target);
     return new Response(null, { status: 302, headers: outHeaders });
   }
@@ -1226,51 +1246,53 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     const state = params.get("state") ?? "";
     const err = confirming ? (params.get("decision") === "allow" ? null : "oauth_failed") : params.get("error");
     if (!/^[A-Za-z0-9_-]{16,128}$/.test(state)) return reject("invalid", 400);
-    if (!startedHere(req, state)) {
+    const returns = startedHere(req, state);
+    if (!returns) {
       // Record nothing: this browser has no say over the attempt behind `state`.
-      return nativeOAuthCallbackPage("bosun://auth/callback?error=oauth_failed", "登录未完成", "这个登录请求不是从当前浏览器发起的，请返回 Bosun 重试。");
+      return oauthPage({ result: "failed", title: "登录未完成", detail: "这个登录请求不是从当前浏览器发起的，请返回 Bosun 重试。", link: "bosun://auth/callback?error=oauth_failed", follow: true });
     }
     const nowAt = services.now();
-    if (err) {
-      const safeErr = /^[A-Za-z0-9_-]{1,64}$/.test(err) ? err : "oauth_failed";
+    const fail = (error: string, title: string, detail: string) => {
       prunePendingOAuth(nowAt);
-      pendingNativeOAuth.set(state, { kind: "error", state, error: safeErr, expiresAt: nowAt + NATIVE_OAUTH_TTL_MS });
-      const deepLink = `bosun://auth/callback?state=${encodeURIComponent(state)}&error=${encodeURIComponent(safeErr)}`;
-      return nativeOAuthCallbackPage(deepLink, "登录未完成", "授权未通过或已取消，请返回 Bosun 重试。");
-    }
+      pendingNativeOAuth.set(state, { kind: "error", state, error, expiresAt: nowAt + NATIVE_OAUTH_TTL_MS });
+      const link = `bosun://auth/callback?state=${encodeURIComponent(state)}&error=${encodeURIComponent(error)}`;
+      return returns === "app" ? oauthSeeOther(link, state) : oauthPage({ result: "failed", title, detail, link, follow: true });
+    };
+    if (err) return fail(/^[A-Za-z0-9_-]{1,64}$/.test(err) ? err : "oauth_failed", "登录未完成", "授权未通过或已取消，请返回 Bosun 重试。");
     const session = await loginSession(req.headers);
     const rawCookies = (req.headers.get("Cookie") ?? "").split(";").map(c => c.trim());
     const sessionCookie = rawCookies.find(c => /^(?:__Secure-)?better-auth\.session_token=/.test(c));
-    if (!session || !sessionCookie) {
-      prunePendingOAuth(nowAt);
-      pendingNativeOAuth.set(state, { kind: "error", state, error: "oauth_failed", expiresAt: nowAt + NATIVE_OAUTH_TTL_MS });
-      const deepLink = `bosun://auth/callback?state=${encodeURIComponent(state)}&error=oauth_failed`;
-      return nativeOAuthCallbackPage(deepLink, "登录未完成", "未能读取登录会话，请返回 Bosun 重试。");
-    }
+    if (!session || !sessionCookie) return fail("oauth_failed", "登录未完成", "未能读取登录会话，请返回 Bosun 重试。");
     const bound = await webAccount(session.user.id);
-    if (bound?.disabled) {
-      prunePendingOAuth(nowAt);
-      pendingNativeOAuth.set(state, { kind: "error", state, error: "account_disabled", expiresAt: nowAt + NATIVE_OAUTH_TTL_MS });
-      const deepLink = `bosun://auth/callback?state=${encodeURIComponent(state)}&error=account_disabled`;
-      return nativeOAuthCallbackPage(deepLink, "账号已停用", "此账号已被停用。");
+    if (bound?.disabled) return fail("account_disabled", "账号已停用", "此账号已被停用。");
+    if (!confirming && returns === "ask") {
+      return oauthPage({
+        title: "确认登录 Bosun",
+        detail: "如果这次登录不是你本人发起的，请取消。",
+        confirm: { state, email: session.user.email },
+      });
     }
-    if (!confirming) return nativeOAuthConfirmPage(state, session.user.email);
     prunePendingOAuth(nowAt);
     const code = b64u(crypto.getRandomValues(new Uint8Array(32)));
     pendingNativeOAuth.set(state, {
       kind: "ok",
       code,
+      codeOnly: returns !== "ask",
       state,
       userId: session.user.id,
       email: session.user.email,
       cookie: sessionCookie,
       expiresAt: nowAt + NATIVE_OAUTH_TTL_MS,
     });
-    const deepLink = `bosun://auth/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`;
-    const done = nativeOAuthCallbackPage(deepLink, "登录成功", "正在返回 Bosun 并同步你的工作区。如果没有自动跳转，可直接切回 Bosun 或点击下方按钮。");
-    done.headers.append("Set-Cookie", oauthStartCookie(state, "", 0));
+    const redeem = `code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`;
+    if (returns === "app") return oauthSeeOther(`bosun://auth/callback?${redeem}`, state);
+    if (returns !== "ask") return oauthSeeOther(`http://127.0.0.1:${returns}/oauth/callback?${redeem}`, state);
+    const done = oauthDonePage(`bosun://auth/callback?${redeem}`);
+    done.headers.append("Set-Cookie", oauthCookie(state, "", 0));
     return done;
   }
+
+  const oauthDonePage = (link: string, follow = true) => oauthPage({ result: "done", title: "登录成功", detail: "正在回到 Bosun，这个页面可以关掉了。", link, follow });
 
   function nativeOAuthSessionResponse(entry: Extract<PendingNativeOAuth, { kind: "ok" }>): Response {
     const headers = new Headers(noStore);
@@ -1313,7 +1335,8 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     const state = oauthStateFromPollSecret(parsed.pollSecret);
     if (!state) return reject("invalid", 400);
     const entry = pendingNativeOAuth.get(state);
-    if (!entry) return json({ status: "pending" }, 202);
+    // This attempt was finished without a confirmation, so the poll secret alone must not collect it.
+    if (!entry || (entry.kind === "ok" && entry.codeOnly && entry.expiresAt > services.now())) return json({ status: "pending" }, 202);
     pendingNativeOAuth.delete(state);
     if (entry.expiresAt <= services.now()) return reject("expired", 410);
     if (entry.kind === "error") return reject(entry.error, 400);
@@ -1387,10 +1410,10 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     return json(issued);
   }
 
-  const machinePairLanding = () => new Response(
-    `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>添加 Bosun 机器</title><main><h1>在 Bosun 中打开此链接</h1><p>请使用手机上的 Bosun 应用扫描终端里的二维码完成机器添加，或在终端按回车改用账号登录。</p></main></html>`,
-    { headers: { ...noStore, "Content-Type": "text/html; charset=utf-8", "Referrer-Policy": "no-referrer", "Content-Security-Policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'" } },
-  );
+  const machinePairLanding = () => oauthPage({
+    title: "在 Bosun 中打开此链接",
+    detail: "请使用手机上的 Bosun 应用扫描终端里的二维码完成机器添加，或在终端按回车改用账号登录。",
+  });
 
   let script: Promise<Bun.BuildArtifact> | undefined;
   async function serveClient() {
@@ -1467,8 +1490,26 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
         passkey: true,
       });
     }
-    if (req.method === "GET" && path === "/v0/auth/oauth/start") return handleNativeOAuthStart(req, clientIp);
+    if (req.method === "GET" && path === "/v0/auth/oauth/start") {
+      const started = await handleNativeOAuthStart(req, clientIp);
+      if (started.status < 400 || !req.headers.get("Accept")?.includes("text/html")) return started;
+      // A person is looking at this tab, so say what happened in words.
+      return oauthPage({
+        result: "failed",
+        title: "登录没有开始",
+        detail: started.status === 429 ? "尝试次数太多，请稍等一会儿再试。" : "登录服务暂时没有响应，请返回 Bosun 重试。",
+        link: "bosun://auth/callback?error=oauth_failed",
+        status: started.status,
+      });
+    }
     if ((req.method === "GET" || req.method === "POST") && path === "/v0/auth/oauth/complete") return handleNativeOAuthComplete(req);
+    if (req.method === "GET" && path === "/v0/auth/oauth/failed") {
+      return oauthPage({ result: "failed", title: "登录未完成", detail: "这次授权已经失效，请回到 Bosun 重新登录。" });
+    }
+    if (req.method === "GET" && path === "/v0/auth/oauth/done") {
+      // The desktop app has the code and brings itself to the front, so the link is only there to click.
+      return oauthDonePage("bosun://auth/callback", false);
+    }
     if (req.method === "POST" && path === "/v0/auth/oauth/exchange") return handleNativeOAuthExchange(req, clientIp);
     if (req.method === "POST" && path === "/v0/auth/oauth/poll") return handleNativeOAuthPoll(req, clientIp);
     if (req.method === "GET" && path === "/m/pair") return machinePairLanding();

@@ -841,3 +841,40 @@ describe("records of a project", () => {
     }
   });
 });
+
+test("a task that never ran says so in the user's language, from its state and not from the text for the agent", async () => {
+  const h = await createLiveHarness();
+  const ts = Date.now();
+  h.seal({
+    item: "itm_thread", kind: "thread", status: "completed", ts,
+    data: { title: "主线程", machine: h.machineId, runtime: "codex", runtimeEpoch: 0, mode: "auto_edit", project: null, task: "tsk_own", attempt: "tsk_own.a1" },
+  });
+  const cards: [Record<string, unknown>, Record<string, unknown>][] = [
+    [{ state: "declined", now: "The user declined the task." }, { state: "declined", summary: "这个任务被拒绝了，没有运行。" }],
+    [
+      { state: "not_started", reason: "expired", now: "The task was not started (expired)." },
+      { state: "not_started", summary: "这个请求已经过期，需要重新发起。", canRetry: true },
+    ],
+    [{ state: "not_started", reason: "odd_code", now: "The task was not started (odd_code)." }, { state: "not_started", summary: "任务没有启动（odd_code）。" }],
+  ];
+  cards.forEach(([{ now, ...data }], i) => h.seal({
+    item: `itm_task_${i}`, kind: "task", status: "failed", ts: ts + i + 1,
+    data: { task: `tsk_${i}`, title: "压测", target: { machine: h.machineId, runtime: "codex" }, now, summary: now, result: { summary: now }, ...data },
+  }));
+  const session = h.createSession();
+  try {
+    await session.start();
+    const items = () => session.thread(h.threadId)?.items.filter(i => i.kind === "subtask") ?? [];
+    await h.waitUntil(() => items().length === cards.length);
+    items().forEach((item, i) => {
+      expect(item).toMatchObject(cards[i]![1]);
+      expect(JSON.stringify(item)).not.toContain("The ");
+    });
+    expect(items()[0]).not.toHaveProperty("canRetry");
+    // A task that no thread asked for is listed like any thread.
+    expect(session.threads().find(t => t.id === h.threadId)).toMatchObject({ taskId: "tsk_own" });
+    expect(session.threads().find(t => t.id === h.threadId)!.parentThreadId).toBeUndefined();
+  } finally {
+    session.close();
+  }
+});

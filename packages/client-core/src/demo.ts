@@ -2129,6 +2129,7 @@ export function deriveWebPushCekAndNonce(
     const cacheWrite = Math.round(totalTokens * 0.08);
     const output = Math.round(totalTokens * 0.14);
     const uncachedInput = Math.max(0, totalTokens - cacheRead - cacheWrite - output);
+    const costOf = (share: number) => totalCostUsd * share;
 
     return {
       range: filter.range,
@@ -2143,6 +2144,7 @@ export function deriveWebPushCekAndNonce(
         uncachedInput,
         cacheSavingsUsd: Number((totalCostUsd * 0.41).toFixed(2)),
       },
+      tokenCosts: { uncachedInput: costOf(0.09), cacheRead: costOf(0.17), cacheWrite: costOf(0.1), output: costOf(0.64), other: 0 },
       buckets,
       models,
       limits: filteredLimits,

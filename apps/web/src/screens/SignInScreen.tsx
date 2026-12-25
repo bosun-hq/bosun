@@ -47,7 +47,6 @@ import {
   type DesktopPairingStarted,
   type DeviceKeyStore,
   type FetchLike,
-  type OAuthAttempt,
   type OAuthProvider,
   type OtpRetryCooldownRecord,
   type PendingOtpRecord,
@@ -71,6 +70,8 @@ export interface WebAuthServices {
   fetchImpl?: FetchLike;
   openSocket?: (url: string) => WebSocket;
   allowInsecureLoopback?: boolean;
+  /** Leaves for the provider's page; defaults to `location.assign`. */
+  navigate?: (url: string) => void;
   authTimeoutMs?: number;
 }
 
@@ -104,12 +105,37 @@ type SignInStep = "email" | "otp" | "oauth" | "existing-account";
 const OAUTH_PROVIDER_LABEL: Record<OAuthProvider, string> = { github: "GitHub", google: "Google" };
 const OAUTH_POLL_INTERVAL_MS = 2_000;
 
-/** The attempt as the screen tracks it. On desktop the poll secret stays inside the Rust core. */
+/** The desktop's attempt as the screen tracks it. The poll secret stays inside the Rust core. */
 interface OAuthFlow {
   provider: OAuthProvider;
   expiresAtMs: number;
+}
+
+/** Marks this tab as waiting for the provider to send it back; it holds no secret. */
+const OAUTH_RETURN_KEY = "bosun:oauth-return";
+
+interface OAuthReturn {
+  provider: OAuthProvider;
   relayUrl: string;
-  web?: OAuthAttempt;
+  /** Repeated in the return address, so that going Back does not count as having signed in. */
+  attempt: string;
+  failed: boolean;
+}
+
+/** Reads and clears the marker, so a reload or a second tab never repeats the sign-in. */
+function takeOAuthReturn(): OAuthReturn | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const signin = new URLSearchParams(window.location.search).get("signin");
+    if (signin) window.history.replaceState(window.history.state, "", window.location.origin + window.location.pathname);
+    const failed = signin === "failed";
+    const stored = JSON.parse(window.sessionStorage.getItem(OAUTH_RETURN_KEY) ?? "null") as Omit<OAuthReturn, "failed"> | null;
+    window.sessionStorage.removeItem(OAUTH_RETURN_KEY);
+    if (!stored?.relayUrl || !(stored.provider in OAUTH_PROVIDER_LABEL)) return null;
+    return failed || (signin && signin === stored.attempt) ? { ...stored, failed } : null;
+  } catch {
+    return null;
+  }
 }
 
 /** The Rust core reports `OAuth sign-in failed (<code>): …`; the account service reports the bare code. */
@@ -267,6 +293,9 @@ export function SignInScreen({
     return initialServerUrl;
   });
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [oauthReturn] = useState(() => (desktopBridge ? null : takeOAuthReturn()));
+  const [finishingOAuth, setFinishingOAuth] = useState<OAuthProvider | null>(oauthReturn && !oauthReturn.failed ? oauthReturn.provider : null);
+  const finishingOAuthRef = useRef(false);
   const [email, setEmail] = useState(() => initialPending?.email ?? initialRetryCooldown?.email ?? "");
   const [otp, setOtp] = useState("");
   const [step, setStep] = useState<SignInStep>(() => (initialPending ? "otp" : "email"));
@@ -287,7 +316,9 @@ export function SignInScreen({
   const [desktopPairing, setDesktopPairing] = useState<DesktopPairingStarted | null>(null);
   const desktopPairingToastIdsRef = useRef<Set<string>>(new Set());
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(() =>
+    oauthReturn?.failed ? oauthErrorMessage(new Error("oauth_failed"), oauthReturn.provider) : null,
+  );
   const [busy, setBusy] = useState(false);
   const [workflowPaused, setWorkflowPaused] = useState(false);
   const [reducedMotion, setReducedMotion] = useState<boolean>(() => readReducedMotionPreference());
@@ -295,7 +326,7 @@ export function SignInScreen({
   const emailInputRef = useRef<HTMLInputElement | null>(null);
   const otpInputRef = useRef<HTMLInputElement | null>(null);
   const prevStepRef = useRef<SignInStep>(step);
-  const userInteractedRef = useRef(false);
+  const userInteractedRef = useRef(Boolean(oauthReturn));
   const keyStoreRef = useRef<DeviceKeyStore | null>(null);
   const recoverySyncRef = useRef<RecoverySyncKeyStore | null>(null);
   const authStoreRef = useRef<WebLocalStore | null>(null);
@@ -1287,7 +1318,7 @@ export function SignInScreen({
       setBusy(true);
       try {
         const started = await desktopBridge.startDesktopOAuth(validated.httpOrigin, provider);
-        setOauth({ provider, expiresAtMs: started.expiresAtMs, relayUrl: validated.socketUrl });
+        setOauth({ provider, expiresAtMs: started.expiresAtMs });
         setNowMs(Date.now());
         setStep("oauth");
       } catch (err) {
@@ -1298,20 +1329,83 @@ export function SignInScreen({
       return;
     }
 
-    // Browser: open the provider tab inside this click so popup blockers let it through. The
-    // waiting step keeps a plain link to the same page in case the tab was blocked anyway.
-    const attempt = webClientFor(validated.socketUrl).createOAuthAttempt(provider);
-    try {
-      const shell = mobileShell();
-      if (shell) void shell.openExternal(attempt.startUrl).catch(() => {});
-      else window.open(attempt.startUrl, "_blank", "noopener");
-    } catch {
-      // The fallback link on the waiting step covers this.
+    const shell = mobileShell();
+    if (!shell) {
+      // Browser: this tab goes to the provider and Better Auth sends it back signed in.
+      setBusy(true);
+      try {
+        const home = window.location.origin + window.location.pathname;
+        const attempt = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
+        const target = await webClientFor(validated.socketUrl)
+          .startOAuthRedirect(provider, `${home}?signin=${attempt}`, `${home}?signin=failed`);
+        window.sessionStorage.setItem(OAUTH_RETURN_KEY, JSON.stringify({ provider, relayUrl: validated.socketUrl, attempt }));
+        (authServices?.navigate ?? (url => window.location.assign(url)))(target);
+      } catch (err) {
+        setErrorMsg(oauthErrorMessage(err, provider));
+        setBusy(false);
+      }
+      return;
     }
-    setOauth({ provider, expiresAtMs: attempt.expiresAtMs, relayUrl: validated.socketUrl, web: attempt });
-    setNowMs(Date.now());
-    setStep("oauth");
+
+    // iOS app: the system's authentication sheet runs the sign-in and hands its result to this app only.
+    setBusy(true);
+    try {
+      const client = webClientFor(validated.socketUrl);
+      const attempt = client.createOAuthAttempt(provider);
+      const returned = await shell.signIn(attempt.startUrl);
+      // The person closed the sheet, which needs no message.
+      if (returned === null) return;
+      setFinishingOAuth(provider);
+      await client.redeemOAuthReturn(attempt, returned);
+      await finishWebOAuth(provider, validated.socketUrl);
+    } catch (err) {
+      setErrorMsg(oauthErrorMessage(err, provider));
+    } finally {
+      setFinishingOAuth(null);
+      setBusy(false);
+    }
   };
+
+  /** The session cookie is set, so this continues exactly like a verified email code. */
+  const finishWebOAuth = async (provider: OAuthProvider, relayUrl: string) => {
+    let verifiedEmail: string | null = null;
+    let lookup: AccountLookupResult | null = null;
+    try {
+      const client = webClientFor(relayUrl);
+      verifiedEmail = await client.lookupSessionEmail();
+      if (!verifiedEmail) throw new Error("oauth_failed");
+      setEmail(verifiedEmail);
+      lookup = await client.lookupAccount();
+      await completeVerifiedWebSignIn(client, relayUrl, verifiedEmail, lookup);
+    } catch (err) {
+      if (verifiedEmail) {
+        setVerifiedSessionRetry({ email: verifiedEmail, relayUrl, ...(lookup ? { accountId: lookup.accountId } : {}) });
+        const detail = err instanceof Error && err.message ? err.message : "网络连接中断";
+        setErrorMsg(`${OAUTH_PROVIDER_LABEL[provider]} 已验证，但完成登录失败（${detail}）。请重试完成登录。`);
+      } else {
+        setErrorMsg(oauthErrorMessage(err, provider));
+      }
+    }
+  };
+
+  // Pressing Back on the provider's page can restore this one exactly as it was left.
+  useEffect(() => {
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) setBusy(false);
+    };
+    window.addEventListener("pageshow", onPageShow);
+    return () => window.removeEventListener("pageshow", onPageShow);
+  }, []);
+
+  // Back from the provider in a browser.
+  useEffect(() => {
+    if (!oauthReturn || oauthReturn.failed || finishingOAuthRef.current) return;
+    finishingOAuthRef.current = true;
+    setUrlInput(oauthReturn.relayUrl);
+    void finishWebOAuth(oauthReturn.provider, oauthReturn.relayUrl).finally(() => setFinishingOAuth(null));
+    // Runs once, for the return this screen was opened with.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const handleCancelOAuth = () => {
     if (oauth && desktopBridge) {
@@ -1332,15 +1426,15 @@ export function SignInScreen({
     }
   };
 
-  // While the person is in the provider tab, ask the server every two seconds (and as soon as this
+  // While the person is in the system browser, ask the Rust core every two seconds (and as soon as this
   // window regains focus) whether the attempt has finished.
   useEffect(() => {
-    if (step !== "oauth" || !oauth) return;
+    if (step !== "oauth" || !oauth || !desktopBridge) return;
     const flow = oauth;
     let cancelled = false;
-    let softFailures = 0;
 
     const stopWithError = (message: string) => {
+      void desktopBridge.cancelDesktopOAuth().catch(() => {});
       setOauth(null);
       setStatusMsg(null);
       setErrorMsg(message);
@@ -1352,87 +1446,34 @@ export function SignInScreen({
       const now = Date.now();
       setNowMs(now);
       if (now >= flow.expiresAtMs) {
-        if (desktopBridge) void desktopBridge.cancelDesktopOAuth().catch(() => {});
         stopWithError(`${OAUTH_PROVIDER_LABEL[flow.provider]} 登录请求已过期，请重新发起。`);
         return;
       }
       oauthPollBusyRef.current = true;
-      let sessionEstablished = false;
-      let verifiedEmail = "";
-      let verifiedAccountId: string | null | undefined;
       try {
-        if (desktopBridge) {
-          const outcome = await desktopBridge.pollDesktopOAuth();
-          softFailures = 0;
-          if (cancelled || outcome.kind === "pending") return;
-          if (outcome.kind === "signedIn") {
-            clearAllPendingOtp();
-            setPendingOtp(null);
-            setOauth(null);
-            onDesktopAuthenticated?.(desktopBridge);
-            return;
-          }
-          if (outcome.email) setEmail(outcome.email);
-          enterExistingAccountFallback(
-            {
-              accountId: outcome.accountId,
-              email: outcome.email,
-              sponsorOnline: outcome.sponsorOnline,
-              sponsorReachable: outcome.sponsorReachable,
-              pairV1: outcome.pairV1,
-            },
-            { requestApproval: true },
-          );
-          return;
-        }
-
-        if (!flow.web) return;
-        const client = webClientFor(flow.relayUrl);
-        const result = await client.pollOAuthSignIn(flow.web.pollSecret);
-        softFailures = 0;
-        if (result.status === "pending") return;
-        // The server consumed the attempt and set the session cookie; from here on a failure must
-        // offer "finish signing in" instead of sending the person back through the provider.
-        sessionEstablished = true;
-        // The provider's page covers the app until someone closes it.
-        void mobileShell()?.closeExternal().catch(() => {});
-        verifiedEmail = result.email ?? "";
-        const lookup = await client.lookupAccount();
-        verifiedEmail = lookup.email ?? verifiedEmail;
-        verifiedAccountId = lookup.accountId;
-        if (verifiedEmail) setEmail(verifiedEmail);
-        await completeVerifiedWebSignIn(client, flow.relayUrl, verifiedEmail, lookup);
-      } catch (err) {
-        if (cancelled && !sessionEstablished) return;
-        if (sessionEstablished) {
+        const outcome = await desktopBridge.pollDesktopOAuth();
+        if (cancelled || outcome.kind === "pending") return;
+        if (outcome.kind === "signedIn") {
+          clearAllPendingOtp();
+          setPendingOtp(null);
           setOauth(null);
-          if (verifiedEmail) {
-            setEmail(verifiedEmail);
-            setVerifiedSessionRetry({
-              email: verifiedEmail,
-              relayUrl: flow.relayUrl,
-              ...(verifiedAccountId !== undefined ? { accountId: verifiedAccountId } : {}),
-            });
-          }
-          const detail = err instanceof Error && err.message ? err.message : "网络连接中断";
-          setStatusMsg(null);
-          setErrorMsg(
-            `${OAUTH_PROVIDER_LABEL[flow.provider]} 已验证，但完成登录失败（${detail}）。请重试完成登录。`,
-          );
-          setStep("email");
+          onDesktopAuthenticated?.(desktopBridge);
           return;
         }
-        // The Rust core already reports a dropped connection or a throttled poll as "pending", so any
-        // error it returns ends the attempt. In the browser those two are worth waiting out.
-        const terminal =
-          Boolean(desktopBridge) ||
-          (err instanceof AccountHttpError && err.status !== 429 && err.status >= 400 && err.status < 500);
-        if (!terminal && softFailures < 5) {
-          softFailures += 1;
-          return;
-        }
-        if (desktopBridge) void desktopBridge.cancelDesktopOAuth().catch(() => {});
-        stopWithError(oauthErrorMessage(err, flow.provider));
+        if (outcome.email) setEmail(outcome.email);
+        enterExistingAccountFallback(
+          {
+            accountId: outcome.accountId,
+            email: outcome.email,
+            sponsorOnline: outcome.sponsorOnline,
+            sponsorReachable: outcome.sponsorReachable,
+            pairV1: outcome.pairV1,
+          },
+          { requestApproval: true },
+        );
+      } catch (err) {
+        // The core already reports a dropped connection or a throttled poll as "pending", so any error ends the attempt.
+        if (!cancelled) stopWithError(oauthErrorMessage(err, flow.provider));
       } finally {
         oauthPollBusyRef.current = false;
       }
@@ -1519,7 +1560,9 @@ export function SignInScreen({
         ? "在浏览器里完成登录"
         : step === "existing-account"
           ? "授权这台设备"
-          : "登录 Bosun";
+          : finishingOAuth
+            ? "正在登录"
+            : "登录 Bosun";
   const emailSendLabel = busy
     ? "发送中…"
     : emailSendCooldownSec > 0
@@ -1596,7 +1639,12 @@ export function SignInScreen({
             <section className="bosun-signin__col" key={step}>
               <div className="bosun-signin__heading-group">
                 <h1 className="bosun-signin__title">{headingText}</h1>
-                {step === "email" && (
+                {step === "email" && finishingOAuth && (
+                  <p role="status" className="bosun-signin__subtitle" data-testid="signin-oauth-finishing">
+                    已通过 {OAUTH_PROVIDER_LABEL[finishingOAuth]} 授权，正在打开你的工作区。
+                  </p>
+                )}
+                {step === "email" && !finishingOAuth && (
                   <p className="bosun-signin__subtitle">登录后，会话和审批会同步到你的其他设备。</p>
                 )}
                 {step === "otp" && (
@@ -1658,7 +1706,7 @@ export function SignInScreen({
                 </div>
               )}
 
-              {step === "email" && (
+              {step === "email" && !finishingOAuth && (
                 <div className="bosun-signin__methods">
                   {hasSocial && (
                     <>
@@ -1846,30 +1894,15 @@ export function SignInScreen({
                     </div>
                     <div className="bosun-signin__rule" />
                     <div className="bosun-signin__actions">
-                      {desktopBridge ? (
-                        <button
-                          type="button"
-                          className="bosun-signin__secondary-btn"
-                          data-testid="signin-oauth-reopen-btn"
-                          onClick={() => void handleReopenOAuth()}
-                        >
-                          <ExternalLink size={16} strokeWidth={1.8} aria-hidden="true" />
-                          <span>重新打开浏览器</span>
-                        </button>
-                      ) : (
-                        oauth.web && (
-                          <a
-                            className="bosun-signin__secondary-btn"
-                            data-testid="signin-oauth-reopen-btn"
-                            href={oauth.web.startUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                          >
-                            <ExternalLink size={16} strokeWidth={1.8} aria-hidden="true" />
-                            <span>重新打开授权页</span>
-                          </a>
-                        )
-                      )}
+                      <button
+                        type="button"
+                        className="bosun-signin__secondary-btn"
+                        data-testid="signin-oauth-reopen-btn"
+                        onClick={() => void handleReopenOAuth()}
+                      >
+                        <ExternalLink size={16} strokeWidth={1.8} aria-hidden="true" />
+                        <span>重新打开浏览器</span>
+                      </button>
                       <button
                         type="button"
                         className="bosun-signin__ghost-btn"

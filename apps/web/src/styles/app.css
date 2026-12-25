@@ -6845,6 +6845,17 @@ button.settings-row:hover {
   color: var(--description);
 }
 
+.bosun-usage-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.bosun-usage-sort:hover,
+.bosun-usage-sort--active {
+  color: var(--title);
+}
+
 .bosun-usage-table__namecol {
   min-width: 0;
   flex: 1 1 auto;
@@ -8320,6 +8331,10 @@ button.settings-row:hover {
 .bosun-task-icon--running,
 .bosun-task-icon--done {
   color: var(--success);
+}
+
+.bosun-task-icon--unfinished {
+  color: var(--description);
 }
 
 .bosun-task-icon--needs_you {

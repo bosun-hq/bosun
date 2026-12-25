@@ -649,6 +649,10 @@ function mapSubtaskState(raw: string): SubtaskState {
       return "cancelled";
     case "failed":
       return "failed";
+    case "declined":
+      return "declined";
+    case "not_started":
+      return "not_started";
     default:
       return "running";
   }

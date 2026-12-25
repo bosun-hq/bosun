@@ -57,6 +57,8 @@ export interface OutboxCommand {
 export interface IdentitySettingsStore {
   getSetting(account: string | null, key: string): Promise<unknown>;
   setSetting(account: string | null, key: string, value: unknown): Promise<void>;
+  /** Reads and writes in one step, so that another tab cannot write in between. */
+  updateSetting(account: string | null, key: string, update: (prev: unknown) => unknown): Promise<void>;
   acceptFrame(
     thread: string,
     author: string,
@@ -182,6 +184,10 @@ export class MemoryLocalStore implements WebLocalStore {
     } else {
       this.settings.set(composite, value);
     }
+  }
+
+  async updateSetting(account: string | null, key: string, update: (prev: unknown) => unknown): Promise<void> {
+    await this.setSetting(account, key, update(this.settings.get(settingCompositeKey(account, key)) ?? null));
   }
 
   async acceptFrame(
@@ -437,7 +443,11 @@ function txUpdate<T>(db: IDBDatabase, store: string, key: string, update: (prev:
     const tx = db.transaction(store, "readwrite");
     const objects = tx.objectStore(store);
     const req = objects.get(key);
-    req.onsuccess = () => objects.put(update(req.result as T | undefined), key);
+    req.onsuccess = () => {
+      const next = update(req.result as T | undefined);
+      if (next === null || next === undefined) objects.delete(key);
+      else objects.put(next, key);
+    };
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error ?? new Error("IndexedDB update failed"));
     tx.onabort = () => reject(tx.error ?? new Error("IndexedDB update aborted"));
@@ -490,6 +500,12 @@ export class IndexedDbLocalStore implements WebLocalStore {
     } else {
       await txPut(db, STORES.settings, composite, value);
     }
+  }
+
+  async updateSetting(account: string | null, key: string, update: (prev: unknown) => unknown): Promise<void> {
+    if (this.fallback) return this.fallback.updateSetting(account, key, update);
+    const db = await this.db();
+    await txUpdate<unknown>(db, STORES.settings, settingCompositeKey(account, key), prev => update(prev ?? null));
   }
 
   async acceptFrame(

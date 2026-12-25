@@ -508,6 +508,17 @@ export function buildInfoPlist(opts: PackageOptions, hasIcon: boolean): string {
   <string>${escapePlistXml(opts.version)}</string>
   <key>CFBundleVersion</key>
   <string>${escapePlistXml(opts.buildNumber)}</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>${escapePlistXml(opts.bundleId)}</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>bosun</string>
+      </array>
+    </dict>
+  </array>
   <key>BosunReleaseChannel</key>
   <string>${escapePlistXml(opts.releaseChannel)}</string>
   <key>BosunReleaseLabel</key>

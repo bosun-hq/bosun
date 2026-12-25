@@ -104,11 +104,13 @@ import {
 } from "./models/diff-parser.ts";
 import { formatRelativeTime } from "./models/format.ts";
 import { quotaFailures } from "./models/quota-error.ts";
+import { approvalDetails } from "./models/approval-details.ts";
 import { isRuntimeSignedIn, RUNTIME_REGISTRY, runtimeMeta } from "./models/runtime-visibility.ts";
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { isUsageAllowed, usageHistory } from "./models/usage-history.ts";
 import { followUpReply, parseQuestionAnswer, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
 import { toolRunOf } from "./models/tool-runs.ts";
+import { forgetDiffNotes } from "./diff-note-store.ts";
 import { MemoryLocalStore, type ProjectionBatch, type WebLocalStore } from "./indexeddb-local-store.ts";
 import type {
   BrowserShareSessionRecord,
@@ -172,7 +174,7 @@ import type {
   CloneProjectInput,
   WaitingMessage,
 } from "./types.ts";
-import { daemonReason, daemonText, isRejectionCode, noticeText, rejectionText, type MachineNameOf } from "./models/daemon-text.ts";
+import { daemonReason, daemonText, isRejectionCode, noticeText, rejectionText, unstartedText, type MachineNameOf } from "./models/daemon-text.ts";
 import {
   assertIncomingDecision,
   incomingTaskAttention,
@@ -510,15 +512,14 @@ function parseSubtaskState(raw: unknown): SubtaskState {
     case "running":
     case "done":
     case "failed":
+    case "declined":
+    case "not_started":
     case "cancelled":
     case "paused":
       return raw;
     case "stalled":
     case "cancelling":
       return "running";
-    case "declined":
-    case "not_started":
-      return "failed";
     default:
       return "queued";
   }
@@ -675,6 +676,7 @@ function recordBodyToTimelineItem(
         ...(diffs.length > 0 ? { diffs } : {}),
         ...(hosts.length > 0 ? { hosts } : {}),
         ...(grants.length > 0 ? { grants } : {}),
+        ...approvalDetails(data, nameOf),
         ...(receipt ? { receipt } : {}),
         ts,
       };
@@ -775,14 +777,16 @@ function recordBodyToTimelineItem(
       // The daemon nests the target and the result. Older cards kept them flat.
       const target = objectOf(data.target);
       const targetMachineId = firstText(target.machine, data.target, data.machine);
-      const currentAction = firstText(data.now, data.currentAction)
+      const taskState = parseSubtaskState(data.state ?? body.status);
+      // The machine's own words for this are written for the agent, in English.
+      const unstarted = unstartedText(taskState, data.reason, nameOf);
+      const currentAction = unstarted ?? firstText(data.now, data.currentAction)
         ?? (data.state === "pending_policy" ? "Waiting for target approval" : undefined);
-      const errorDetail = firstText(data.error, data.errorDetail, data.reason);
-      const resultSummary = firstText(objectOf(data.result).summary, data.result, data.resultSummary);
+      const errorDetail = unstarted ?? firstText(data.error, data.errorDetail, data.reason);
+      const resultSummary = unstarted ?? firstText(objectOf(data.result).summary, data.result, data.resultSummary);
       const pendingPrompt = firstText(objectOf(data.pending).question);
       const machineEntry = targetMachineId ? ctx?.machinesMap?.get(targetMachineId) : undefined;
       const taskRuntimeId = normalizeLiveRuntimeId(target.runtime ?? data.runtime);
-      const taskState = parseSubtaskState(data.state ?? body.status);
       const phase = parseSubtaskPhase(data.phase);
       const attemptNumMatch = attemptId?.match(/\.a(\d+)$/);
       const attemptNum = attemptNumMatch ? Number(attemptNumMatch[1]) : undefined;
@@ -816,7 +820,7 @@ function recordBodyToTimelineItem(
         ...(attemptNum !== undefined ? { attempt: attemptNum } : {}),
         ...(attemptId ? { attemptId } : {}),
         ...(typeof data.retryAction === "string" ? { retryActionDigest: data.retryAction } : {}),
-        ...(taskState === "failed" || taskState === "cancelled" ? { canRetry: true } : {}),
+        ...(taskState === "failed" || taskState === "not_started" || taskState === "cancelled" ? { canRetry: true } : {}),
         summary: daemonText(firstText(resultSummary, data.summary, data.text) ?? "", nameOf),
         updatedAt: typeof data.updatedAt === "number" ? data.updatedAt : ts,
         ts,
@@ -931,7 +935,7 @@ function recordBodyToTimelineItem(
  * protocol (`hello`/challenge-auth, `devs_get`, `grants`, `disc`, thread `sub`/`rec`/`frm`,
  * signed `cmd` envelopes, encrypted blob transfer, and `push_register_web`).
  */
-type ThreadIdentity = Pick<ThreadSummary, "role" | "createdAt" | "homeThreadId" | "ticketId" | "parentThreadId" | "continues">;
+type ThreadIdentity = Pick<ThreadSummary, "role" | "createdAt" | "homeThreadId" | "ticketId" | "parentThreadId" | "taskId" | "continues">;
 
 /** The parts of a thread header that never change after the thread was created. */
 function readThreadIdentity(threadId: ThreadId, header: Record<string, unknown>): ThreadIdentity {
@@ -942,6 +946,7 @@ function readThreadIdentity(threadId: ThreadId, header: Record<string, unknown>)
   const continues = other(header.continues);
   return {
     ...(parentThreadId ? { parentThreadId } : {}),
+    ...(typeof header.task === "string" ? { taskId: header.task } : {}),
     ...(homeThreadId ? { homeThreadId } : {}),
     ...(typeof header.ticket === "string" ? { ticketId: header.ticket } : {}),
     ...(continues ? { continues } : {}),
@@ -1378,11 +1383,13 @@ export class WebLiveSession implements BosunDataSource {
   incomingTasks(): IncomingTask[] {
     const out: IncomingTask[] = [];
     const machines = this.machines();
+    const locationOf = (taskId: string) =>
+      [...this.threadsMap.values()].find(({ summary }) => summary.taskId === taskId)?.summary.location;
     for (const [threadId, records] of this.incomingRecords) {
       const location = this.threadsMap.get(threadId)?.summary.location;
       if (!location || location.machineRemoved) continue;
       for (const body of records.values()) {
-        const task = readIncomingTask(body, { threadId, target: location.machineId }, { machines, nameOf: this.machineNameOf });
+        const task = readIncomingTask(body, { threadId, target: location.machineId }, { machines, nameOf: this.machineNameOf, locationOf });
         if (task?.state === "pending") out.push(task);
       }
     }
@@ -2475,6 +2482,7 @@ export class WebLiveSession implements BosunDataSource {
     await this.saveSetting(SETTING_GRANTS_CACHE, kept);
     this.pendingOutboundMeta = this.pendingOutboundMeta.filter(entry => !this.deletedThreads.has(entry.threadId));
     await this.localStore.removeThreads(fresh).catch(() => {});
+    await forgetDiffNotes(this.localStore, this.accountId, fresh).catch(() => {});
     for (const threadId of fresh) this.emit({ type: "thread", threadId });
     this.emit({ type: "threads" });
   }
@@ -2595,6 +2603,7 @@ export class WebLiveSession implements BosunDataSource {
         ...(inv.projectClone ? { supportsProjectClone: true } : {}),
         ...(inv.threadMove === true && this.list.get(opened.envelope.author)?.role === "machine" ? { supportsThreadMove: true } : {}),
         ...(taskPolicy ? { taskPolicy } : {}),
+        ...(inv.ownTaskDecision ? { ownTaskDecision: inv.ownTaskDecision } : {}),
         ...(inv.taskPolicyPeerReset ? { supportsTaskPolicyReset: true } : {}),
         ...(inv.developmentPorts ? { developmentPorts: inv.developmentPorts } : {}),
         ...(discovered.length > 0 ? { discovered } : {}),

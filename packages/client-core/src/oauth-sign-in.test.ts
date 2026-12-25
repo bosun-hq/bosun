@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import { describe, expect, test } from "bun:test";
-import { AccountHttpError, OAUTH_ATTEMPT_TTL_MS, oauthStateFromPollSecret, WebAccountClient } from "./web-account.ts";
+import { AccountHttpError, oauthStateFromPollSecret, WebAccountClient } from "./web-account.ts";
 import { DesktopBridgeDataSource } from "./desktop-bridge.ts";
 
 const b64urlToBytes = (value: string) => new Uint8Array(Buffer.from(value, "base64url"));
 
-describe("browser OAuth sign-in attempt", () => {
+describe("app OAuth sign-in attempt", () => {
   test("state is the server's hash of the poll secret, and the secret never enters the URL", () => {
     // Same formula as `oauthStateFromPollSecret` in apps/api/src/accounts.ts, computed independently.
     const fixed = new Uint8Array(32).map((_, i) => i * 7 + 1);
@@ -14,48 +14,46 @@ describe("browser OAuth sign-in attempt", () => {
     expect(() => oauthStateFromPollSecret(new Uint8Array(31))).toThrow();
 
     const client = new WebAccountClient({ relayUrl: "https://relay.example.test" });
-    const attempt = client.createOAuthAttempt("github", 1_000);
+    const attempt = client.createOAuthAttempt("github");
     const url = new URL(attempt.startUrl);
     expect(url.origin + url.pathname).toBe("https://relay.example.test/v0/auth/oauth/start");
     expect(url.searchParams.get("provider")).toBe("github");
-    expect(attempt.expiresAtMs).toBe(1_000 + OAUTH_ATTEMPT_TTL_MS);
+    expect(url.searchParams.get("return")).toBe("app");
     expect(attempt.pollSecret).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(attempt.startUrl).not.toContain(attempt.pollSecret);
     expect(url.searchParams.get("state")).toBe(oauthStateFromPollSecret(b64urlToBytes(attempt.pollSecret)));
     expect(client.createOAuthAttempt("google").pollSecret).not.toBe(attempt.pollSecret);
   });
 
-  test("poll maps 202 to pending, 200 to ok and server errors to AccountHttpError", async () => {
-    const seen: { url: string; body: string; credentials: RequestCredentials | undefined }[] = [];
-    let next: Response = new Response(JSON.stringify({ status: "pending" }), { status: 202 });
+  test("the returned link is redeemed with the code and the secret, and only for its own attempt", async () => {
+    const seen: { url: string; body: unknown; credentials: RequestCredentials | undefined }[] = [];
+    let next: Response = new Response(JSON.stringify({ status: "ok" }), { status: 200 });
     const client = new WebAccountClient({
       relayUrl: "https://relay.example.test",
       fetchImpl: async (input, init) => {
-        seen.push({ url: String(input), body: String(init?.body ?? ""), credentials: init?.credentials });
+        seen.push({ url: String(input), body: JSON.parse(String(init?.body)), credentials: init?.credentials });
         return next;
       },
     });
-
-    expect(await client.pollOAuthSignIn("secret")).toEqual({ status: "pending" });
-    expect(seen[0]).toEqual({
-      url: "https://relay.example.test/v0/auth/oauth/poll",
-      body: JSON.stringify({ pollSecret: "secret" }),
+    const attempt = client.createOAuthAttempt("github");
+    const state = new URL(attempt.startUrl).searchParams.get("state")!;
+    const link = `bosun://auth/callback?code=c1&state=${state}`;
+    await client.redeemOAuthReturn(attempt, link);
+    expect(seen).toEqual([{
+      url: "https://relay.example.test/v0/auth/oauth/exchange",
+      body: { code: "c1", state, pollSecret: attempt.pollSecret },
       credentials: "include",
-    });
+    }]);
 
-    next = new Response(JSON.stringify({ status: "ok", user: { id: "u1", email: " a@example.test " } }), { status: 200 });
-    expect(await client.pollOAuthSignIn("secret")).toEqual({ status: "ok", email: "a@example.test" });
+    const failure = (url: string) => client.redeemOAuthReturn(attempt, url).catch(err => err) as Promise<AccountHttpError>;
+    expect((await failure(`bosun://auth/callback?state=${state}&error=account_disabled`)).message).toBe("account_disabled");
+    expect((await failure("bosun://auth/callback?code=c1&state=someone-elses")).message).toBe("oauth_failed");
+    expect(seen).toHaveLength(1);
 
-    next = new Response(JSON.stringify({ error: "oauth_failed" }), { status: 400 });
-    const failed = await client.pollOAuthSignIn("secret").catch(err => err);
-    expect(failed).toBeInstanceOf(AccountHttpError);
-    expect((failed as AccountHttpError).status).toBe(400);
-    expect((failed as AccountHttpError).message).toBe("oauth_failed");
-
+    next = new Response(JSON.stringify({ error: "invalid_code" }), { status: 400 });
+    expect(await failure(link)).toMatchObject({ status: 400, message: "invalid_code" });
     next = new Response(JSON.stringify({ error: "throttled" }), { status: 429, headers: { "Retry-After": "2" } });
-    const throttled = (await client.pollOAuthSignIn("secret").catch(err => err)) as AccountHttpError;
-    expect(throttled.status).toBe(429);
-    expect(throttled.retryAfterSeconds).toBe(2);
+    expect(await failure(link)).toMatchObject({ status: 429, retryAfterSeconds: 2 });
   });
 });
 

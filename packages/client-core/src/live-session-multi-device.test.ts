@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createDevice } from "@bosun/identity";
 import { b64u, type RecordBody } from "@bosun/protocol";
-import { MemoryLocalStore } from "./index.ts";
+import { changeDiffNotes, loadDiffNotes, MemoryLocalStore } from "./index.ts";
 import { closeSessions, createAccountHarness, settle, until, type Wire } from "./live-session-account.fixture.ts";
 
 afterEach(closeSessions);
@@ -569,10 +569,15 @@ describe("threads that ended on another device", () => {
     await until(() => h.items(phone).length === 1 && h.items(laptop).length === 1);
     laptop.close();
     await settle();
+    const note = (id: string) => ({ id, path: "a.ts", at: 0, lines: [], text: id });
+    const put = [{ threadId: h.thread, note: note("gone") }, { threadId: "thr_other", note: note("kept") }];
+    await changeDiffNotes(phoneStore, phone.accountId, { put });
 
     h.broadcast(h.deleteThread());
     await until(() => phone.thread(h.thread) === undefined);
     expect(phone.isThreadDeleted(h.thread)).toBe(true);
+    await settle();
+    expect(await loadDiffNotes(phoneStore, phone.accountId)).toEqual([put[1]!]);
     h.publish(h.text("a2", "late"));
     await settle();
     expect(phone.threads()).toEqual([]);

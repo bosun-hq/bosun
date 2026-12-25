@@ -489,6 +489,13 @@ export function ApprovalCard({
           </div>
         )}
 
+        {item.tasks?.map((task, idx) => (
+          <div key={idx} data-testid={`approval-task:${item.id}:${idx}`} style={{ border: "1px solid var(--hairline)", borderRadius: 10, padding: "8px 10px" }}>
+            <div style={{ color: "var(--description)", fontSize: 12 }}>{task.where.join(" · ")}</div>
+            <div style={{ maxHeight: 240, overflowY: "auto", marginTop: 4, color: "var(--title)", fontSize: 13, whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{task.text}</div>
+          </div>
+        ))}
+
         {item.tool && (
           <div
             style={{
@@ -509,7 +516,7 @@ export function ApprovalCard({
               }}
             >
               <span className="mono" style={{ color: "var(--title)", fontWeight: 500 }}>
-                {item.tool.server}.{item.tool.name}
+                {item.tool.server ? `${item.tool.server}.` : ""}{item.tool.name}
               </span>
               {item.tool.writes && <span className="badge badge--warning">写入操作</span>}
             </div>
@@ -519,7 +526,7 @@ export function ApprovalCard({
                   <span className="mono" style={{ color: "var(--description)", minWidth: 96, flexShrink: 0 }}>
                     {k}
                   </span>
-                  <span className="mono" style={{ color: "var(--body)", wordBreak: "break-word" }}>
+                  <span className="mono" style={{ maxHeight: 240, overflowY: "auto", color: "var(--body)", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
                     {v}
                   </span>
                 </div>

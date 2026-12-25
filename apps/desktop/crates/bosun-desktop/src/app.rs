@@ -383,6 +383,18 @@ impl BosunApp {
         })
         .detach();
 
+        // The person finishes a browser sign-in in another app; come back to the front by itself.
+        let engine_for_oauth = engine.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                engine_for_oauth.oauth_returned().await;
+                if this.update(cx, |_, cx| cx.activate(true)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         let keep_awake_active = state.settings.keep_awake_when_running;
         let settings_runtime_machine_id = selected_machine_id.clone();
 

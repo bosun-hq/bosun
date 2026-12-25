@@ -4289,7 +4289,7 @@ fn handle_task_spawn(
     let parent_thread = body
         .get("parentThread")
         .and_then(Value::as_str)
-        .unwrap_or("thr_root")
+        .unwrap_or(crate::engine::NO_PARENT_THREAD)
         .to_owned();
     let (child_thread, child_tnonce) = match body.get("childThread").and_then(Value::as_str) {
         Some(explicit) if !explicit.is_empty() => {
@@ -4322,7 +4322,7 @@ fn handle_task_spawn(
     let project = body
         .get("project")
         .and_then(Value::as_str)
-        .unwrap_or("prj_default")
+        .unwrap_or(crate::engine::NO_PROJECT)
         .to_owned();
     let mode = body
         .get("mode")
@@ -4413,7 +4413,9 @@ fn handle_task_spawn(
         let threads = shared.threads.lock().unwrap();
         let parents = threads.values()
             .filter(|st| st.task_id.as_deref() == Some(task_id.as_str()))
-            .filter_map(|st| st.last_header.as_ref()?.data.get("parent"));
+            .filter_map(|st| st.last_header.as_ref())
+            // The header of a task without a parent thread names the attempt itself.
+            .map(|header| header.data.get("parent").unwrap_or(&header.data));
         check_client_spawn(
             &req,
             &shared.identity.device,

@@ -45,7 +45,7 @@ import {
   type RecoveryVaultSummary,
   type StoredDevice,
 } from "@bosun/identity";
-import { b64u, isRelayLoopback, ProtocolError, relayAuthResponse } from "@bosun/protocol";
+import { b64u, fromB64u, isRelayLoopback, ProtocolError, relayAuthResponse } from "@bosun/protocol";
 import type { WebPushRegistrationPayload } from "./types.ts";
 import { recoverySyncSlotFor, type RecoverySyncKeyStore } from "./web-device-keys.ts";
 
@@ -356,18 +356,13 @@ export interface WebAccountClientOptions {
 
 export type OAuthProvider = "github" | "google";
 
-/** Mirrors the server's `NATIVE_OAUTH_TTL_MS`: an unfinished attempt is dropped after three minutes. */
-export const OAUTH_ATTEMPT_TTL_MS = 180_000;
 
 export interface OAuthAttempt {
   provider: OAuthProvider;
   /** Base64url of 32 random bytes. Keep in memory only; never put it in a URL or storage. */
   pollSecret: string;
   startUrl: string;
-  expiresAtMs: number;
 }
-
-export type OAuthPollResult = { status: "pending" } | { status: "ok"; email?: string };
 
 const OAUTH_STATE_DOMAIN = new TextEncoder().encode("bosun/oauth-state/v1");
 
@@ -456,24 +451,38 @@ export class WebAccountClient {
     }
   }
 
+  /**
+   * Starts a sign-in with Better Auth's own redirect and returns the provider's page. The browser
+   * comes back to `callbackUrl` with the account session set, or to `errorUrl`.
+   */
+  async startOAuthRedirect(provider: OAuthProvider, callbackUrl: string, errorUrl: string): Promise<string> {
+    const started = await this.jsonRequest<{ url?: unknown }>("/api/auth/sign-in/social", {
+      method: "POST",
+      body: JSON.stringify({ provider, callbackURL: callbackUrl, errorCallbackURL: errorUrl, disableRedirect: true }),
+    });
+    // The caller navigates to this, and a custom server chose it: a `javascript:` URL would run in this app's origin.
+    if (typeof started?.url !== "string" || !/^https:\/\//i.test(started.url)) {
+      throw new AccountHttpError("http_error", "oauth_failed", 502);
+    }
+    return started.url;
+  }
+
   oauthStartUrl(provider: "github" | "google", state: string): string {
     return `${this.httpOrigin}/v0/auth/oauth/start?provider=${encodeURIComponent(provider)}&state=${encodeURIComponent(state)}`;
   }
 
   /**
-   * Prepares one browser OAuth sign-in attempt. The random `pollSecret` stays in this tab's memory;
-   * only its hash (`state`) goes into the authorization URL, so a page that sees the URL cannot
-   * collect the session. Open `startUrl` in a new tab, then call `pollOAuthSignIn(pollSecret)`.
+   * Prepares one OAuth sign-in for the iOS app. The random `pollSecret` stays in memory; only its hash (`state`)
+   * goes into the authorization URL. The browser ends on `bosun://auth/callback` with a one-time code, and
+   * `redeemOAuthReturn` needs both the code and the secret.
    */
-  createOAuthAttempt(provider: OAuthProvider, now: number = Date.now()): OAuthAttempt {
+  createOAuthAttempt(provider: OAuthProvider): OAuthAttempt {
     const secret = crypto.getRandomValues(new Uint8Array(32));
     try {
-      const state = oauthStateFromPollSecret(secret);
       return {
         provider,
         pollSecret: b64u(secret),
-        startUrl: this.oauthStartUrl(provider, state),
-        expiresAtMs: now + OAUTH_ATTEMPT_TTL_MS,
+        startUrl: `${this.oauthStartUrl(provider, oauthStateFromPollSecret(secret))}&return=app`,
       };
     } finally {
       secret.fill(0);
@@ -481,44 +490,37 @@ export class WebAccountClient {
   }
 
   /**
-   * Polls `POST /v0/auth/oauth/poll` once. `pending` means the person has not finished in the
-   * provider tab yet. `ok` means the server has set the session cookie on this response; the
-   * attempt is consumed and must not be polled again. Server-side failures throw `AccountHttpError`
-   * (`oauth_failed`, `account_disabled`, `expired`, 429).
+   * Redeems the `bosun://auth/callback` link that ended an attempt. The server sets the session cookie on the
+   * response. Its failures throw `AccountHttpError` (`oauth_failed`, `account_disabled`, `invalid_code`, 429).
    */
-  async pollOAuthSignIn(pollSecret: string, signal?: AbortSignal): Promise<OAuthPollResult> {
-    const response = await this.fetchImpl(`${this.httpOrigin}/v0/auth/oauth/poll`, {
+  async redeemOAuthReturn(attempt: OAuthAttempt, callbackUrl: string, signal?: AbortSignal): Promise<void> {
+    const returned = new URL(callbackUrl).searchParams;
+    const state = oauthStateFromPollSecret(fromB64u(attempt.pollSecret));
+    const code = returned.get("code");
+    if (returned.get("state") !== state || !code) {
+      throw new AccountHttpError("http_error", returned.get("error") || "oauth_failed", 400);
+    }
+    const response = await this.fetchImpl(`${this.httpOrigin}/v0/auth/oauth/exchange`, {
       method: "POST",
       credentials: "include",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ pollSecret }),
+      body: JSON.stringify({ code, state, pollSecret: attempt.pollSecret }),
       ...(signal ? { signal } : {}),
     });
-    if (response.status === 202) return { status: "pending" };
-    if (!response.ok) {
-      let code = "";
-      try {
-        const err = (await response.json()) as { error?: unknown; code?: unknown };
-        code = typeof err.error === "string" ? err.error : typeof err.code === "string" ? err.code : "";
-      } catch {
-        // Ignore non-JSON error responses.
-      }
-      const retryAfterSeconds = parseRetryAfterHeader(response.headers?.get?.("Retry-After") ?? null);
-      throw new AccountHttpError(
-        response.status === 429 ? "rate_limit" : "http_error",
-        code || `请求失败 (${response.status})`,
-        response.status,
-        retryAfterSeconds,
-      );
-    }
-    let email: string | undefined;
+    if (response.ok) return;
+    let failure = "";
     try {
-      const data = (await response.json()) as { user?: { email?: unknown } } | null;
-      if (typeof data?.user?.email === "string" && data.user.email.trim()) email = data.user.email.trim();
+      const err = (await response.json()) as { error?: unknown; code?: unknown };
+      failure = typeof err.error === "string" ? err.error : typeof err.code === "string" ? err.code : "";
     } catch {
-      // The session cookie is what matters; the body is informational.
+      // Ignore non-JSON error responses.
     }
-    return { status: "ok", ...(email ? { email } : {}) };
+    throw new AccountHttpError(
+      response.status === 429 ? "rate_limit" : "http_error",
+      failure || `请求失败 (${response.status})`,
+      response.status,
+      parseRetryAfterHeader(response.headers?.get?.("Retry-After") ?? null),
+    );
   }
 
   passkeySignInUrl(): string {

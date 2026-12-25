@@ -928,7 +928,7 @@ fn build_tool_catalog() -> Value {
         "project": { "type": "string", "description": "Registered project ID on target machine." },
         "runtime": { "type": "string", "enum": ["codex", "claude", "agy"], "description": "Runtime ID to execute this child task." },
         "text": { "type": "string", "description": "Clear instruction for the child agent." },
-        "model": { "type": "string", "description": "Optional model override." },
+        "model": { "type": "string", "description": "Optional model override. Without it, a task on this machine and runtime uses the current model and effort of this thread." },
         "mode": { "type": "string", "enum": ["read_only", "approval_required", "auto", "auto_edit", "full_access"], "description": "Optional permission mode." },
         "effort": { "type": "string", "enum": ["low", "medium", "high", "max", "xhigh"] },
         "isolation": {
@@ -1902,15 +1902,15 @@ pub(crate) struct ResolvedTarget {
 impl<'a> TargetChecks<'a> {
     pub(crate) fn new(shared: &'a EngineShared, orch: &'a Orchestrator, parent_project: Option<String>) -> Self {
         let config = shared.config.lock().unwrap().clone();
-        let local = config.task_policy_default_decision.clone();
+        let local = config.own_task_decision();
         let device_list = shared.terminal_device_list.lock().unwrap().clone();
         let allow_legacy = shared.active_route() == crate::upgrade::DirectRouteTarget::Local;
         Self {
             shared,
             orch,
             parent_project,
-            local_ask: local.as_deref() == Some("ask"),
-            local_reject: local.as_deref() == Some("reject"),
+            local_ask: local == "ask",
+            local_reject: local == "reject",
             expected_key: device_list.account_key_for_publication(allow_legacy).map(str::to_owned),
             device_list,
             peer_inventories: shared.peer_inventories.lock().unwrap().clone(),
@@ -2131,6 +2131,7 @@ async fn handle_spawn_batch(
             }
             Some(_) => return mcp_err("invalid", Some("effort must be a string")),
         };
+        let (model, effort) = shared.subtask_settings(&caller.thread_id, target, runtime, model, effort);
 
         let explicit_mode = match obj.get("mode") {
             None | Some(Value::Null) => None,

@@ -461,6 +461,12 @@ esac
     });
     expect(usage(studio.id).totalCostUsd).toBeGreaterThan(0);
     expect(usage(studio.id).models[0]!.costUsd).toBeCloseTo(usage(studio.id).totalCostUsd, 5);
+    // At the list price of gpt-6-astra, and no cache was written.
+    const costs = usage(studio.id).tokenCosts!;
+    expect(costs.cacheWrite).toBeNull();
+    for (const [part, usd] of [[costs.uncachedInput, 0.008], [costs.cacheRead, 0.0012], [costs.output, 0.005], [costs.other, 0]] as const) {
+      expect(part).toBeCloseTo(usd, 5);
+    }
     expect(usage(studio.id, "24h").totalTokens).toBe(2100);
     expect(usage().consent?.map(c => c.machineId)).toEqual([server.id]);
 

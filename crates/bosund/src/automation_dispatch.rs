@@ -1259,7 +1259,7 @@ pub(crate) async fn handle_automation_command(
             };
             let task_project = orch
                 .task_project(&task.task_id)
-                .filter(|p| !p.trim().is_empty() && p != "prj_default");
+                .filter(|p| !p.trim().is_empty() && p != crate::engine::NO_PROJECT);
             let out_of_scope = body
                 .get("outOfScope")
                 .and_then(Value::as_bool)

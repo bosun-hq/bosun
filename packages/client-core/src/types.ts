@@ -115,6 +115,8 @@ export interface Machine {
   supportsThreadMove?: boolean;
   /** What the machine does with tasks from other machines. */
   taskPolicy?: MachineTaskPolicy;
+  /** What the machine does with tasks that its own threads start in their project. Older ones don't say. */
+  ownTaskDecision?: MachineTaskPolicy["default"]["decision"];
   /** The machine can drop the rule for one machine. Older ones can only change it. */
   supportsTaskPolicyReset?: boolean;
   /** Whether the user's devices may see and open the servers that threads start there. */
@@ -190,6 +192,8 @@ export interface ThreadLocation {
 export interface ThreadSummary {
   id: ThreadId;
   parentThreadId?: ThreadId;
+  /** The task this thread runs. A task that no thread asked for has no parent. */
+  taskId?: string;
   /** `project` marks a session made to be the main chat of its project. */
   role?: "project";
   /** The main chat of the project that the user opened this Thread in. */
@@ -369,6 +373,12 @@ export interface ApprovalScopeSummary {
   targets: ApprovalScopeTarget[];
 }
 
+export interface ApprovalTask {
+  text: string;
+  /** Machine, runtime, model and mode, as far as the request names them. */
+  where: string[];
+}
+
 export interface ApprovalItem {
   kind: "approval";
   id: string;
@@ -395,6 +405,8 @@ export interface ApprovalItem {
     writes: boolean;
     args: [string, string][];
   };
+  /** The subtasks that approving starts or sends text to. */
+  tasks?: ApprovalTask[];
   receipt?: ApprovalReceipt;
   ts: number;
 }
@@ -494,6 +506,10 @@ export type SubtaskState =
   | "running"
   | "done"
   | "failed"
+  /** The user said no before it started. */
+  | "declined"
+  /** It ended before it started, for another reason than the user's no. */
+  | "not_started"
   | "cancelled"
   | "paused";
 
@@ -654,6 +670,16 @@ export interface UsageTokenSplit {
   cacheSavingsUsd: number;
 }
 
+/** What each type of token cost, null where nothing of it has a price. */
+export interface UsageTokenCosts {
+  uncachedInput: number | null;
+  cacheRead: number | null;
+  cacheWrite: number | null;
+  output: number | null;
+  /** The part of the total that no report splits, so that all parts add up to it. */
+  other: number;
+}
+
 export interface QuotaLimitItem {
   id: string;
   machineId: MachineId;
@@ -697,6 +723,8 @@ export interface UsageSnapshot {
   totalCostUsd: number;
   totalTokens: number;
   tokenSplit: UsageTokenSplit;
+  /** Left out by a source that only knows the total. */
+  tokenCosts?: UsageTokenCosts;
   buckets: UsageBucket[];
   models: UsageModelRow[];
   limits: QuotaLimitItem[];

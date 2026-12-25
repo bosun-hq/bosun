@@ -6,6 +6,7 @@ import {
   buildWorkTasks,
   daemonText,
   DesktopBridgeDataSource,
+  incomingTaskAttention,
   incomingTaskBlock,
   MemoryDeviceKeyStore,
   MemoryLocalStore,
@@ -93,6 +94,22 @@ describe("a task from another machine", () => {
   test("is decided once when the machine asks for itself", () => {
     expect(read(request()).onceOnly).toBe(false);
     expect(read(request({ source: "dev_target" })).onceOnly).toBe(true);
+  });
+
+  test("says that it belongs to no project instead of the daemon's name for that", () => {
+    const task = read(request({ project: "prj_default" }));
+    expect(task.location).toMatchObject({ project: "", workspaceMode: "scratch" });
+    expect(task.location.projectId).toBeUndefined();
+    expect(incomingTaskAttention(task).subtitle).toBe("来自“MacBook”，在“工作站”运行，不属于任何项目");
+    expect(incomingTaskAttention(read(request())).subtitle).toBe("来自“MacBook”，在“工作站”的 bosun 运行");
+  });
+
+  test("shows the model of its thread, which only the machine's own task has already", () => {
+    const locationOf = (id: string) => (id === "tsk_1" ? { ...read(request()).location, model: "gpt-6", effort: "high" } : undefined);
+    const at = (source: string) =>
+      readIncomingTask(request({ source }), { threadId: "thr_in", target: "dev_target" }, { machines: MACHINES, nameOf, locationOf })!.location;
+    expect(at("dev_target")).toMatchObject({ model: "gpt-6", effort: "high" });
+    expect(at("dev_source").model).toBe("");
   });
 });
 

@@ -96,6 +96,111 @@ async fn a_task_from_the_command_line_asks_the_user_and_a_no_reaches_the_parent(
 }
 
 #[tokio::test]
+async fn a_task_that_no_thread_asked_for_gets_a_thread_of_its_own() {
+    let f = Fixture::new().await;
+    let spawn = LocalIpcRequest::TaskSpawn {
+        runtime: "codex".into(),
+        prompt: "BUILD-IT".into(),
+        target: None,
+        mode: Some("auto_edit".into()),
+        parent_thread: None,
+        model: None,
+        effort: None,
+    };
+    let asked = handle_local_ipc_request(&f.daemon.shared, &f.daemon.queue_engine, spawn).await;
+    let task = asked.data.unwrap()["task"].clone();
+    let child = task["childThread"].as_str().unwrap().to_owned();
+    let card = f.card(&f.waiting());
+    assert_eq!(card.data["project"], NO_PROJECT);
+
+    let mut f = f.restart().await;
+    wait_for_daemon_thread_ready(&f.daemon, &child).await;
+    let state = f.daemon.shared.threads.lock().unwrap()[&child].clone();
+    let header = state.last_header.unwrap().data;
+    // A client would look for it under its parent.
+    assert_eq!((state.parent_thread, header.get("parent"), header.get("parentThread")), (None, None, None));
+    assert_eq!((&header["task"], &header["attempt"]), (&task["taskId"], &task["attemptId"]));
+    assert_eq!(f.decide("cmd_1", &card, "accept", json!({})).await["state"], "accepted");
+    assert!(f.only_prompt(&child).await.contains("BUILD-IT"));
+
+    // One with a parent still belongs to it.
+    let (entry, _) = f.ask("cmd_a", "codex").await;
+    let state = f.daemon.shared.threads.lock().unwrap()[&entry.child_key.thread].clone();
+    let header = state.last_header.unwrap().data;
+    assert_eq!((state.parent_thread.as_ref(), &header["parentThread"]), (Some(&f.parent), &json!(f.parent)));
+    assert_eq!(header["parent"]["thread"], json!(f.parent));
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_task_without_a_model_takes_the_one_of_its_parent() {
+    let f = Fixture::new().await;
+    if let Some(parent) = f.daemon.shared.threads.lock().unwrap().get_mut(&f.parent) {
+        (parent.model, parent.effort) = (Some("gpt-parent".into()), Some("high".into()));
+    }
+    let cases = [
+        ("codex", None, None, json!("gpt-parent"), json!("high")),
+        ("codex", None, Some("low"), json!("gpt-parent"), json!("low")),
+        ("codex", Some("gpt-own"), None, json!("gpt-own"), Value::Null),
+        ("claude", None, None, Value::Null, Value::Null),
+    ];
+    for (runtime, model, effort, its_model, its_effort) in cases {
+        let spawn = LocalIpcRequest::TaskSpawn {
+            runtime: runtime.into(),
+            prompt: "BUILD-IT".into(),
+            target: None,
+            mode: Some("auto_edit".into()),
+            parent_thread: Some(f.parent.clone()),
+            model: model.map(str::to_owned),
+            effort: effort.map(str::to_owned),
+        };
+        let asked = handle_local_ipc_request(&f.daemon.shared, &f.daemon.queue_engine, spawn).await;
+        let task = asked.data.unwrap()["task"].clone();
+        assert_eq!((&task["model"], &task["effort"]), (&its_model, &its_effort), "{runtime} {model:?} {effort:?}");
+        let child = f.daemon.shared.threads.lock().unwrap()[task["childThread"].as_str().unwrap()].clone();
+        assert_eq!((json!(child.model), json!(child.effort)), (its_model, its_effort));
+    }
+
+    // An agent's own tool shows it on the card before anything starts.
+    let shared = &f.daemon.shared;
+    shared.permissions.set_thread_mode(&f.parent, PermissionMode::ApprovalRequired);
+    let folder = f.tmp.path().join("project");
+    std::fs::create_dir(&folder).unwrap();
+    let project = shared.projects.add_path(&folder, None).unwrap().0.id;
+    let mcp = shared.current_task_mcp().unwrap();
+    let (endpoint, _turn) = mcp.begin_turn(crate::task_mcp::ActiveTurnBinding {
+        thread_id: f.parent.clone(),
+        run_id: "run_1".into(),
+        mode: PermissionMode::ApprovalRequired,
+        runtime_gen: "gen_1".into(),
+        project_id: None,
+        is_child: false,
+        project_chat: false,
+        depth: 0,
+        task_id: None,
+        attempt_id: None,
+    });
+    let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "spawn_task", "arguments": {
+        "target": f.daemon.identity.device, "project": project, "runtime": "codex", "text": "BUILD-IT" } } });
+    let (port, auth) = (mcp.port(), endpoint.auth_header.clone());
+    let called = tokio::spawn(async move { post_task_mcp(port, &auth, &call).await });
+    let card = async {
+        loop {
+            let records = f.daemon.events.read_records(&f.parent, 0, 0, 1024).unwrap();
+            let bodies = records.iter().map(|row| serde_json::from_str::<RecordBody>(&row.payload_json).unwrap());
+            if let Some(card) = bodies.into_iter().find(|body| body.kind == "approval_request") {
+                return card;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let card = tokio::time::timeout(Duration::from_secs(10), card).await.expect("the card");
+    assert_eq!(card.data["action"]["input"]["model"], "gpt-parent", "{}", card.data);
+    called.abort();
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_task_that_waits_without_a_request_ends_at_the_next_start() {
     let f = Fixture::new().await;
     // What earlier versions left behind.

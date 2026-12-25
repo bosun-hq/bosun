@@ -1,17 +1,17 @@
 // Totals of the token history that machines publish (protocol §11.5.1). The merge follows apps/client/src/data/usage-history.ts.
 import { shiftUsageDay, USAGE_CLOCK_SKEW_MS, USAGE_HOUR_MS, USAGE_HOURS, USAGE_RUNTIMES, USAGE_STALE_MS, type UsageRuntime } from "@bosun/identity";
-import { estimateCacheSavingsUsd, estimateUsageBucketUsd } from "@bosun/identity/usage-pricing";
-import type { Machine, RuntimeLabel, UsageBucket, UsageConsentRequest, UsageFilter, UsageModelRow, UsageRange, UsageSnapshot } from "../types.ts";
+import { estimateCacheSavingsUsd, estimateUsageBucketCosts, estimateUsageBucketUsd, type CostByType } from "@bosun/identity/usage-pricing";
+import type { Machine, RuntimeLabel, UsageBucket, UsageConsentRequest, UsageFilter, UsageModelRow, UsageRange, UsageSnapshot, UsageTokenCosts } from "../types.ts";
 import { isRuntimeSignedIn, RUNTIME_REGISTRY, runtimeMeta, VISIBLE_RUNTIMES } from "./runtime-visibility.ts";
 
 const RANGE_LENGTH: Record<UsageRange, number> = { "24h": USAGE_HOURS, "7d": 7, "30d": 30, "90d": 90 };
 
 export type UsageHistory = Pick<UsageSnapshot,
-  "activeRuntimes" | "totalCostUsd" | "totalTokens" | "tokenSplit" | "buckets" | "models" | "consent"> & {
+  "activeRuntimes" | "totalCostUsd" | "totalTokens" | "tokenSplit" | "tokenCosts" | "buckets" | "models" | "consent"> & {
   capabilities: NonNullable<UsageSnapshot["capabilities"]>;
 };
 
-interface ModelTokens { model: string; input: number; output: number; cacheRead: number; cacheWrite: number; costUsd?: number | null }
+interface ModelTokens { model: string; input: number; output: number; cacheRead: number; cacheWrite: number; costUsd?: number | null; costByType?: CostByType }
 
 /** What one machine reports for one runtime in one day or hour, all accounts together. */
 interface Slot { tokens: number; requests: number; unpriced: number; costUsd: number; models: ModelTokens[] }
@@ -33,6 +33,19 @@ export function isUsageAllowed(machine: Machine, runtime: string): boolean {
   const consent = machine.usageConsent;
   return !consent || (consent.decided && consent.allowedRuntimes.includes(runtime));
 }
+
+/** What each type of token cost in one model row. Older daemons do not say it, so their rows are split by list price. */
+function modelCosts(m: ModelTokens): CostByType | null {
+  if (m.costUsd === null) return null;
+  if (m.costByType) return m.costByType;
+  const parts = estimateUsageBucketCosts(m.model, m);
+  if (!parts || m.costUsd === undefined) return parts;
+  const sum = parts.input + parts.cacheRead + parts.cacheWrite + parts.output;
+  return sum > 0 ? scaleCosts(parts, m.costUsd / sum) : null;
+}
+
+const scaleCosts = (c: CostByType, by: number): CostByType =>
+  ({ input: c.input * by, cacheRead: c.cacheRead * by, cacheWrite: c.cacheWrite * by, output: c.output * by });
 
 const selected = (machines: readonly Machine[], filter: UsageFilter) =>
   machines.filter(m => !filter.machineId || m.id === filter.machineId);
@@ -128,6 +141,7 @@ export function usageHistory(machines: readonly Machine[], filter: UsageFilter, 
     [key, { key, label: bucketLabel(key, hourly), byRuntimeCost: {}, byRuntimeTokens: {} }]));
   const models = new Map<string, UsageModelRow>();
   const split = { cacheRead: 0, cacheWrite: 0, output: 0, uncachedInput: 0, cacheSavingsUsd: 0 };
+  const costs: UsageTokenCosts = { uncachedInput: null, cacheRead: null, cacheWrite: null, output: null, other: 0 };
   const seen = new Set<RuntimeLabel>();
   const used = new Set<Report>();
   const excluded = new Set<string>();
@@ -166,6 +180,22 @@ export function usageHistory(machines: readonly Machine[], filter: UsageFilter, 
         savingsKnown = true;
       }
     }
+    // Zeros of requests without a price would look like a known cost.
+    if (slot.unpriced >= slot.requests) return;
+    const priced = slot.models.flatMap(m => {
+      const parts = modelCosts(m);
+      return parts ? [{ m, parts }] : [];
+    });
+    const sum = priced.reduce((s, { parts: p }) => s + p.input + p.cacheRead + p.cacheWrite + p.output, 0);
+    // Estimates can together pass the reported cost.
+    const fit = sum > slot.costUsd ? slot.costUsd / sum : 1;
+    for (const { m, parts } of priced) {
+      const p = scaleCosts(parts, fit);
+      if (m.input > m.cacheRead + m.cacheWrite) costs.uncachedInput = (costs.uncachedInput ?? 0) + p.input;
+      if (m.cacheRead > 0) costs.cacheRead = (costs.cacheRead ?? 0) + p.cacheRead;
+      if (m.cacheWrite > 0) costs.cacheWrite = (costs.cacheWrite ?? 0) + p.cacheWrite;
+      if (m.output > 0) costs.output = (costs.output ?? 0) + p.output;
+    }
   };
 
   for (const rt of relevant) {
@@ -195,6 +225,8 @@ export function usageHistory(machines: readonly Machine[], filter: UsageFilter, 
     }
   }
 
+  const splitCost = (costs.uncachedInput ?? 0) + (costs.cacheRead ?? 0) + (costs.cacheWrite ?? 0) + (costs.output ?? 0);
+  costs.other = Math.max(0, totalCostUsd - splitCost);
   const splitTotal = split.cacheRead + split.cacheWrite + split.output + split.uncachedInput;
   const estimated = [...models.values()].reduce((sum, row) => sum + (row.costUsd ?? 0), 0);
   // Estimates can together pass the reported total.
@@ -233,6 +265,7 @@ export function usageHistory(machines: readonly Machine[], filter: UsageFilter, 
     totalCostUsd,
     totalTokens,
     tokenSplit: split,
+    tokenCosts: costs,
     buckets: reports.length ? [...buckets.values()] : [],
     models: [...models.values()].sort((a, b) => (b.costUsd ?? -1) - (a.costUsd ?? -1) || b.tokens - a.tokens),
     ...(consent.length ? { consent } : {}),

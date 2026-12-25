@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import {
+  effortLabel,
   INCOMING_MODE_TEXT,
   incomingTaskBlock,
   type BosunDataSource,
@@ -60,11 +61,11 @@ function RequestDetails({ decision }: { decision: Decision }) {
   const { task, now, block, error, settled, remember, setRemember, busy } = decision;
   const rows: [string, React.ReactNode][] = [
     ["来自", task.sourceName],
-    ["运行在", `${task.targetName} · ${task.location.runtime}`],
+    ["运行在", [task.targetName, task.location.runtime, task.location.model, task.location.effort && `推理强度${effortLabel(task.location.effort)}`].filter(Boolean).join(" · ")],
     [
       "目录",
       <>
-        {task.location.project}
+        {task.location.project || "不属于任何项目"}
         {task.location.path && <small>{task.location.path}</small>}
       </>,
     ],

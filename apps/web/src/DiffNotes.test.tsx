@@ -1,11 +1,37 @@
 import React from "react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { DemoDataSource, readPullRequest, type DiffLine, type ThreadSnapshot } from "@bosun/client-core";
+import { DemoDataSource, MemoryDeviceKeyStore, MemoryLocalStore, loadDiffNotes, readPullRequest, type DiffLine, type DiffNote, type ThreadSnapshot, type WebLocalStore } from "@bosun/client-core";
+import { App } from "./App.tsx";
 import { ThreadScreen } from "./screens/ThreadScreen.tsx";
 import { DesktopSplitPane } from "./components/DesktopChrome.tsx";
-import { clearDiffNotes, diffNotesOf, moveDiffNotes } from "./state/diff-notes.ts";
+import { clearDiffNotes, diffNotesOf, moveDiffNotes, openDiffNotes, removeDiffNote, saveDiffNote, sendWithDiffNotes } from "./state/diff-notes.ts";
 import { PreferencesProvider } from "./state/preferences.tsx";
+
+const restored = vi.hoisted(() => ({ session: null as unknown }));
+vi.mock("@bosun/client-core", async importOriginal => {
+  const core = await importOriginal<typeof import("@bosun/client-core")>();
+  return {
+    ...core,
+    restoreValidatedWebSession: (...args: Parameters<typeof core.restoreValidatedWebSession>) =>
+      restored.session ? Promise.resolve(restored.session) : core.restoreValidatedWebSession(...args),
+  };
+});
+
+/** The one of Node does not take the events of jsdom. */
+class TestChannel {
+  static all = new Set<TestChannel>();
+  onmessage: (() => void) | null = null;
+  constructor(readonly name: string) {
+    TestChannel.all.add(this);
+  }
+  postMessage() {
+    for (const other of TestChannel.all) if (other !== this && other.name === this.name) setTimeout(() => other.onmessage?.(), 0);
+  }
+  close() {
+    TestChannel.all.delete(this);
+  }
+}
 
 const lines: DiffLine[] = [
   { type: "hunk", text: "@@ -10,2 +10,3 @@" },
@@ -156,4 +182,154 @@ it("asks the agent to fix failed checks, and says when it was asked", async () =
   render(<Screen />);
   expect(row()).toHaveTextContent("让 Agent 修复");
   expect(row()).not.toHaveTextContent("已发给");
+});
+
+describe("notes on this device", () => {
+  const me = "acc_me";
+  const noteOf = (id: string, text = id): DiffNote => ({ id, path: "src/a.ts", at: 3, lines: lines.slice(3, 4), text });
+  const textsOf = (id = threadId) => diffNotesOf(id).map(n => n.text);
+  const stored = async (store: WebLocalStore) => (await loadDiffNotes(store, me)).map(({ note }) => note.text);
+  let store: MemoryLocalStore;
+  let close: () => void;
+  const open = (account = me, at: WebLocalStore = store) => {
+    close = openDiffNotes(account, at);
+  };
+  /** A closed tab leaves nothing but the store. */
+  const reload = async (account = me, at: WebLocalStore = store) => {
+    close();
+    window.sessionStorage.clear();
+    expect(textsOf()).toEqual([]);
+    open(account, at);
+    await new Promise(resolve => setTimeout(resolve, 0));
+  };
+
+  beforeEach(() => {
+    vi.stubGlobal("BroadcastChannel", TestChannel);
+    store = new MemoryLocalStore();
+    open();
+  });
+  afterEach(() => {
+    close();
+    restored.session = null;
+    vi.unstubAllGlobals();
+  });
+
+  it("shows them on their lines after the tab closed, also one that is still being typed", async () => {
+    const { unmount } = render(<Screen />);
+    fireEvent.click(line(openDiff(), 3));
+    write("写到一半");
+    unmount();
+    expect(window.sessionStorage.getItem("bosun.web.diff-notes.v1")).toBeNull();
+    expect(JSON.stringify(window.localStorage)).not.toContain("写到一半");
+
+    await reload();
+    render(<Screen />);
+    openDiff();
+    expect(screen.getByTestId("diff-note")).toHaveTextContent("写到一半");
+    expect(screen.getByTestId("diff-notes")).toHaveTextContent("1 条批注");
+  });
+
+  it("keeps a note above the composer when the diff no longer has its line", async () => {
+    saveDiffNote(threadId, { ...noteOf("a"), lines: [{ type: "add", newLine: 99, text: "gone" }] });
+    await reload();
+    render(<Screen />);
+    openDiff();
+    expect(screen.queryByTestId("diff-note")).not.toBeInTheDocument();
+    expect(screen.getByTestId("diff-notes")).toHaveTextContent("1 条批注");
+  });
+
+  it("erases them when they are deleted or sent, but not before the message is through", async () => {
+    saveDiffNote(threadId, noteOf("a"));
+    saveDiffNote(threadId, noteOf("b"));
+    removeDiffNote(threadId, "a");
+    await expect(sendWithDiffNotes(threadId, "", () => Promise.reject(new Error("断开了")))).rejects.toThrow("断开了");
+    expect(textsOf()).toEqual(["b"]);
+
+    let sent = () => {};
+    const sending = sendWithDiffNotes(threadId, "", () => new Promise(resolve => (sent = resolve)));
+    expect(textsOf()).toEqual([]);
+    expect(await stored(store)).toEqual(["b"]);
+    sent();
+    await sending;
+    await reload();
+    expect(textsOf()).toEqual([]);
+    expect(await stored(store)).toEqual([]);
+  });
+
+  it("does not show them to another account", async () => {
+    saveDiffNote(threadId, noteOf("a"));
+    await reload("acc_other");
+    expect(textsOf()).toEqual([]);
+    await reload();
+    expect(textsOf()).toEqual(["a"]);
+
+    // Without a store of its own, the tab keeps them for one account only.
+    close();
+    close = openDiffNotes(me);
+    saveDiffNote(threadId, noteOf("b"));
+    close();
+    close = openDiffNotes("acc_other");
+    expect(textsOf()).toEqual([]);
+    expect(window.sessionStorage.getItem("bosun.web.diff-notes.v1")).toBeNull();
+  });
+
+  it("does not bring notes back when a message fails after signing out", async () => {
+    saveDiffNote(threadId, noteOf("a"));
+    let fail = (_: Error) => {};
+    const sending = sendWithDiffNotes(threadId, "", () => new Promise((_, reject) => (fail = reject)));
+    clearDiffNotes();
+    fail(new Error("断开了"));
+    await expect(sending).rejects.toThrow();
+    expect(textsOf()).toEqual([]);
+    expect(await stored(store)).toEqual([]);
+  });
+
+  it("keeps the notes of two tabs, and each tab hears of the other", async () => {
+    vi.resetModules();
+    const other = await import("./state/diff-notes.ts");
+    const closeOther = other.openDiffNotes(me, store);
+    saveDiffNote(threadId, noteOf("a"));
+    other.saveDiffNote(threadId, noteOf("b"));
+    expect(await stored(store)).toEqual(["a", "b"]);
+    await waitFor(() => expect(textsOf()).toEqual(["a", "b"]));
+    await waitFor(() => expect(other.diffNotesOf(threadId)).toHaveLength(2));
+
+    await other.sendWithDiffNotes(threadId, "", async () => {});
+    await waitFor(() => expect(textsOf()).toEqual([]));
+    closeOther();
+  });
+
+  it("erases them when the person signs out, also in the other tab", async () => {
+    vi.stubGlobal("innerWidth", 1280);
+    close();
+    const account = source.accountId;
+    restored.session = { ok: true, session: source, dataStore: store };
+    const authServices = {
+      authStore: new MemoryLocalStore(),
+      keyStore: new MemoryDeviceKeyStore(),
+      fetchImpl: async () => new Response("{}"),
+    };
+    const first = render(<App authServices={authServices} />);
+    await screen.findByTestId("sidebar-settings-btn");
+    act(() => saveDiffNote(threadId, noteOf("a")));
+    first.unmount();
+    expect(textsOf()).toEqual([]);
+
+    render(<App authServices={authServices} />);
+    await screen.findByTestId("sidebar-settings-btn");
+    await waitFor(() => expect(textsOf()).toEqual(["a"]));
+    vi.resetModules();
+    const other = await import("./state/diff-notes.ts");
+    const closeOther = other.openDiffNotes(account, store);
+    await waitFor(() => expect(other.diffNotesOf(threadId)).toHaveLength(1));
+
+    fireEvent.click(screen.getByTestId("sidebar-settings-btn"));
+    fireEvent.click(screen.getByTestId("settings-nav:account"));
+    fireEvent.click(screen.getByTestId("switch-signin-btn"));
+    expect(textsOf()).toEqual([]);
+    expect(await loadDiffNotes(store, account)).toEqual([]);
+    await waitFor(() => expect(other.diffNotesOf(threadId)).toEqual([]));
+    await screen.findByText("已退出登录。");
+    closeOther();
+  });
 });

@@ -107,6 +107,7 @@ import {
   type SidebarStatusFilter,
 } from "./sidebar-model.ts";
 import { projectActivity, ProjectRow } from "./ProjectNav.tsx";
+import { subtaskStateLabel } from "./OrchestrationMapView.tsx";
 
 declare global {
   interface Window {
@@ -1908,7 +1909,7 @@ export function DetailsPopover({
                   }}
                 >
                   <span className="truncate" style={{ color: "var(--body)", flex: 1, textAlign: "left" }}>{sub.title}</span>
-                  <span style={{ fontSize: 11, color: "var(--description)", flexShrink: 0 }}>{sub.state}</span>
+                  <span style={{ fontSize: 11, color: "var(--description)", flexShrink: 0 }}>{subtaskStateLabel(sub.state)}</span>
                 </button>
               ))}
             </div>
@@ -2319,7 +2320,7 @@ export function DesktopSplitPane({
                             {sub.title}
                           </span>
                         </span>
-                        <span className="badge badge--neutral">{sub.state}</span>
+                        <span className="badge badge--neutral">{subtaskStateLabel(sub.state)}</span>
                       </div>
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, width: "100%", marginTop: 4 }}>
                         <span className="truncate" style={{ fontSize: 12, color: "var(--description)" }}>
