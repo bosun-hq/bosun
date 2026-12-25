@@ -20,7 +20,9 @@ pub(super) struct Rejected {
 
 impl Rejected {
     pub(super) fn read(info: &Value) -> Option<Self> {
-        if info["status"] != "rejected" {
+        // Extra usage pays for the turn once the window is full.
+        let paid = matches!(info["overageStatus"].as_str(), Some("allowed" | "allowed_warning"));
+        if info["status"] != "rejected" || paid || info["isUsingOverage"] == true {
             return None;
         }
         let bucket = info["rateLimitType"].as_str();
@@ -307,6 +309,8 @@ mod tests {
             "message": LIMIT_REACHED, "window": { "kind": "five_hour", "bucket": "five_hour" },
             "account": "unknown", "resetAt": 1_900_000_000_000_i64 }));
         assert!(Rejected::read(&json!({ "status": "allowed_warning" })).is_none());
+        assert!(Rejected::read(&json!({ "status": "rejected", "overageStatus": "allowed" })).is_none());
+        assert!(Rejected::read(&json!({ "status": "rejected", "overageStatus": "rejected" })).is_some());
     }
 
     #[test]

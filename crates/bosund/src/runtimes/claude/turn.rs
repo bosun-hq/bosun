@@ -125,9 +125,8 @@ impl Turn {
             }
         }
         if message["type"] == "rate_limit_event" {
-            if let Some(rejected) = Rejected::read(&message["rate_limit_info"]) {
-                self.ending.rejected = Some(rejected);
-            }
+            // The last word counts: Claude can go on after a window was full.
+            self.ending.rejected = Rejected::read(&message["rate_limit_info"]);
         }
         if message["type"] == "user" {
             self.tool_results(message);
