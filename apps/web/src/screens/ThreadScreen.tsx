@@ -37,6 +37,7 @@ import { ActiveBrowserShareBanner, ThreadWakeBar } from "../components/Automatio
 import { ChoiceSelect, SearchInput } from "../components/FormControls.tsx";
 import { FileChangesCard, TurnFiles } from "../components/FileChanges.tsx";
 import { AssistantMessage, TaskResult, UserMessage } from "../components/Messages.tsx";
+import { GeneratedImage } from "../components/GeneratedImage.tsx";
 import { ThinkingLine, ThoughtLine, ToolRunRow } from "../components/ToolCalls.tsx";
 import { Notice, Warnings } from "../components/Notices.tsx";
 import { filterToolSteps, settleStops, switchesInPlace, timelineRows, turnAnswers, type TimelineRow } from "../timeline/work.ts";
@@ -99,7 +100,7 @@ function subtaskResultTitle(items: readonly TimelineItem[], result: NonNullable<
 /** How far a row stands from the next one. */
 function rowSpacing({ kind }: TimelineRow): "message" | "work" | "card" {
   if (kind === "user" || kind === "assistant" || kind === "notice" || kind === "warnings" || kind === "thread_result") return "message";
-  return kind === "thought" || kind === "calls" || kind === "files" || kind === "rollup" ? "work" : "card";
+  return kind === "thought" || kind === "calls" || kind === "files" || kind === "rollup" || kind === "drawing" ? "work" : "card";
 }
 
 export function ThreadScreen({
@@ -185,7 +186,11 @@ export function ThreadScreen({
   const [highlightedId, setHighlightedId] = useState<string | null>(focusItemId ?? null);
   const [batchBusy, setBatchBusy] = useState(false);
   const [findQuery, setFindQuery] = useState("");
-  const messageLinks = useMemo(() => (onOpenThread ? { openThread: (id: string) => onOpenThread(id as ThreadId) } : {}), [onOpenThread]);
+  const { path: projectRoot = "", workspaceMode, machineName = "" } = snapshot?.summary.location ?? {};
+  const messageLinks = useMemo(() => ({
+    ...(onOpenThread ? { openThread: (id: string) => onOpenThread(id as ThreadId) } : {}),
+    pictures: { source, threadId, projectRoot, scratch: workspaceMode === "scratch", machine: machineName },
+  }), [onOpenThread, source, threadId, projectRoot, workspaceMode, machineName]);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
@@ -652,6 +657,9 @@ export function ThreadScreen({
         if (item.limit) return <LimitNotice item={item} source={source} thread={summary} />;
         if (item.code === "limit_resumed") return <LimitDivider item={item} />;
         return <Notice item={item} working={summary.running} />;
+
+      case "drawing":
+        return <GeneratedImage row={item} />;
 
       case "warnings":
         return <Warnings row={item} />;

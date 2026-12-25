@@ -21,6 +21,8 @@ export type WorkRow =
   | { kind: "calls"; id: string; calls: ToolCall[]; /** The turn it belongs to still works. */ turn: boolean; /** The agent works in it now. */ trailing: boolean }
   | { kind: "thought"; id: string; parts: ThoughtPart[] }
   | { kind: "files"; id: string; files: FileChange[]; turn: boolean }
+  /** A picture that the agent drew. */
+  | { kind: "drawing"; id: string; step: ToolStep; turn: boolean }
   /** The end of a turn that changed several files. */
   | { kind: "rollup"; id: string; files: ChangedFile[] }
   | WarningsRow;
@@ -44,6 +46,7 @@ const callOf = (step: ToolStep): ToolCall => ({
   ...(step.exitCode === undefined ? {} : { exitCode: step.exitCode }),
   ...(step.output ? { output: step.output } : {}),
   ...(step.outputTruncated ? { outputTruncated: true } : {}),
+  ...(step.attachments ? { attachments: step.attachments } : {}),
 });
 
 function rollupOf(changes: readonly FileChange[]): ChangedFile[] {
@@ -70,7 +73,7 @@ export function filterToolSteps(items: readonly TimelineItem[], show: ToolDispla
   if (show === "all") return items;
   return items.flatMap((item): TimelineItem[] => {
     if (item.kind !== "tool_run") return [item];
-    const steps = item.steps.filter(step => step.diff || (show === "failures" && step.status !== "ok"));
+    const steps = item.steps.filter(step => step.diff || step.generatedImage || (show === "failures" && step.status !== "ok"));
     return steps.length === item.steps.length ? [item] : steps.length ? [{ ...item, steps }] : [];
   });
 }
@@ -191,6 +194,14 @@ export function timelineRows(items: readonly TimelineItem[], working: boolean): 
       return;
     }
     if (item.kind === "tool_run") {
+      const drawing = item.steps.find(step => step.generatedImage);
+      if (drawing) {
+        closeRun();
+        closeChanges();
+        inTurn = index > lastTurn;
+        rows.push({ kind: "drawing", id: item.id, step: drawing, turn: inTurn });
+        return;
+      }
       const edits = item.steps.flatMap(step => step.diff
         ? [{ id: step.id, path: step.diff.path, kind: step.diff.kind, status: step.status, diff: step.diff }]
         : []);

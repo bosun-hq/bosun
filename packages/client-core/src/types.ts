@@ -357,6 +357,9 @@ export interface AttachmentMeta {
   bytes: number;
   kind: "image" | "file";
   mime: string;
+  /** The size of a picture in pixels, when the record says it. */
+  width?: number;
+  height?: number;
   previewUrl?: string;
   pastedText?: boolean;
   textContent?: string;
@@ -459,6 +462,10 @@ export interface ToolStep {
   output?: string;
   /** The record holds only the start of the output. */
   outputTruncated?: boolean;
+  /** Images and other files that a tool returned. */
+  attachments?: AttachmentMeta[];
+  /** The agent drew an image. The timeline shows it as one. */
+  generatedImage?: { prompt?: string };
   diff?: UnifiedFileDiff;
   /** How the row of a command or tool reads. Without it the row shows `title`. */
   call?: ToolCallText;
@@ -1174,6 +1181,12 @@ export interface BosunDataSource {
   /** The files of the thread's project, read from its machine. A `truncated` directory is listed by its own path. */
   listFiles?(threadId: ThreadId, path?: string): Promise<FileNode[]>;
   readFile?(threadId: ThreadId, path: string): Promise<ProjectFile>;
+  /** Reads an image of the project as it is, up to 32 MB. */
+  readProjectImage?(threadId: ThreadId, path: string): Promise<Uint8Array>;
+  /** Reads a file that came with a message or that a tool made. Its error says why there is none. */
+  readAttachment?(threadId: ThreadId, itemId: string, attachmentId: string): Promise<Uint8Array>;
+  /** Saves a file to the downloads of this device. Left out where the browser does it. */
+  saveFile?(name: string, bytes: Uint8Array): Promise<void>;
   setWorkspaceCleanup(machineId: MachineId, after: WorkspaceCleanupAfter): Promise<void>;
   refreshUsage(machineId?: MachineId): Promise<void>;
   /** Lets a machine read the history and quota of these agents, on top of those it may read already. */

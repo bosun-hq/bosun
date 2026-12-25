@@ -833,6 +833,9 @@ pub struct ThreadDetailView {
     pub item_runs: HashMap<String, String>,
     #[serde(skip)]
     pub run_runtimes: HashMap<String, RuntimeId>,
+    /// Where the files of each message and tool are kept, with their keys, by item. They never reach the page.
+    #[serde(skip)]
+    pub attachment_refs: HashMap<String, Vec<serde_json::Value>>,
 }
 
 impl ThreadDetailView {

@@ -173,3 +173,59 @@ button.work-line[aria-expanded="true"]:not([data-thought]) { background: var(--f
 .notice-warnings li { overflow-wrap: anywhere; user-select: text; }
 .notice-warnings small { margin-left: 8px; padding: 1px 6px; border-radius: 6px; background: var(--fill-weak); font-size: 11.5px; color: var(--description); }
 .timeline--phone .notice-line { min-height: 32px; font-size: 15px; color: var(--subtitle); }
+
+/* Pictures of messages and tools */
+.pics { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; max-width: 100%; }
+.msg--user .pics { justify-content: flex-end; }
+.pic { display: block; position: relative; max-width: 100%; overflow: hidden; border: 1px solid var(--hairline); border-radius: 12px; background: var(--fill-weak); }
+.pic[data-large] { border-radius: 16px; }
+.pic > button { display: block; width: 100%; height: 100%; cursor: zoom-in; }
+.pic > button:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
+.pic img { display: block; width: 100%; height: 100%; object-fit: cover; animation: bosun-fade-in 180ms var(--ease-out); }
+.pic[data-large] img,
+.pic--project img { object-fit: contain; }
+.pic--project { width: 440px; height: 200px; margin-block: 4px; }
+.pic-wait { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; width: 100%; height: 100%; padding: 8px 10px; color: var(--description); font-size: 12px; line-height: 16px; text-align: center; }
+.work-files { margin: 0 10px 6px 34px; }
+.work-files .msg-chips { justify-content: flex-start; margin-top: 6px; }
+
+.drawing { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; max-width: 100%; }
+.drawing__none { display: flex; align-items: center; gap: 8px; max-width: 100%; min-height: 48px; padding: 8px 12px; border: 1px solid var(--hairline); border-radius: 12px; background: var(--fill-weak); color: var(--description); font-size: 12px; line-height: 16px; }
+.drawing__caption { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; color: var(--description); font-size: 12px; line-height: 16px; }
+.drawing__caption:hover { color: var(--subtitle); }
+.drawing__details { display: flex; flex-direction: column; gap: 4px; max-width: min(480px, 100%); padding: 8px 10px; border-radius: 8px; background: var(--fill-weak); color: var(--subtitle); font-size: 12px; line-height: 18px; overflow-wrap: anywhere; white-space: pre-wrap; animation: bosun-fade-in 180ms var(--ease-out); }
+.drawing__details p { margin: 0; }
+
+/* It is dark in both themes, as the picture is what matters. */
+.lightbox { position: fixed; inset: 0; z-index: 240; display: flex; flex-direction: column; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); background: rgb(22 22 22 / 0.94); color: #f2efea; outline: none; animation: kit-fade 180ms var(--ease-out); }
+.lightbox button { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 32px; height: 32px; border-radius: 999px; color: inherit; transition: background-color 120ms var(--ease-out); }
+.lightbox button:hover:not(:disabled) { background: rgb(255 255 255 / 0.12); }
+.lightbox button:active:not(:disabled) { background: rgb(255 255 255 / 0.2); }
+.lightbox button:focus-visible { outline: 2px solid rgb(255 255 255 / 0.6); outline-offset: 1px; }
+.lightbox button:disabled:not([aria-busy]) { opacity: 0.3; }
+.lightbox__head { display: flex; align-items: center; gap: 6px; min-height: 48px; padding: 0 12px 0 16px; }
+.lightbox__name { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; font-size: 13px; line-height: 18px; }
+.lightbox__name span { flex-shrink: 0; opacity: 0.65; }
+.lightbox__name strong { font-weight: 600; }
+.lightbox__said { font-size: 12px; opacity: 0.85; white-space: nowrap; }
+.lightbox .lightbox__wide { font-size: 15px; font-weight: 600; }
+.lightbox .lightbox__fit { width: auto; height: 28px; padding: 0 10px; background: rgb(255 255 255 / 0.12); font-size: 12px; }
+.lightbox__body { display: flex; align-items: center; gap: 16px; flex: 1; min-height: 0; padding: 0 16px; }
+.lightbox__body > button { background: rgb(255 255 255 / 0.12); }
+.lightbox__stage { display: flex; align-items: center; justify-content: center; align-self: stretch; flex: 1; min-width: 0; overflow: hidden; touch-action: none; user-select: none; -webkit-user-select: none; }
+.lightbox__stage[data-large] { cursor: grab; }
+.lightbox__stage[data-large]:active { cursor: grabbing; }
+.lightbox__stage img { max-width: 100%; max-height: 100%; border-radius: 8px; }
+.lightbox__foot { padding: 10px 16px 12px; color: rgb(242 239 234 / 0.72); font-size: 12px; line-height: 16px; text-align: center; }
+@media (max-width: 560px) {
+  .lightbox button { width: 44px; height: 44px; }
+  .lightbox__head { gap: 0; padding-right: 4px; }
+  .lightbox__name { flex-direction: column; align-items: flex-start; gap: 0; padding-block: 6px; }
+  .lightbox__name strong { max-width: 100%; }
+  .lightbox .lightbox__wide,
+  .lightbox__body > button { display: none; }
+  .lightbox__body { padding: 0 8px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .lightbox, .pic img, .drawing__details { animation: none; }
+}

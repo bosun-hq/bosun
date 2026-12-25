@@ -46,6 +46,7 @@ import {
   parseRecordFileChanges,
   parseSingleFileChange,
 } from "./models/diff-parser.ts";
+import { attachmentReadError } from "./models/attachment-errors.ts";
 import { assertAttachmentsFit, titleFromMessage } from "./models/first-message.ts";
 import type { LeftCopies } from "./web-session-auth.ts";
 import { readThreadMove } from "./models/thread-chain.ts";
@@ -2846,7 +2847,26 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   }
 
   private async readProjectFile(threadId: ThreadId, path: string, list: boolean) {
-    const { file } = await this.dispatchAction({ kind: "readProjectFile", threadId, path, list });
+    return this.fileOf(await this.dispatchAction({ kind: "readProjectFile", threadId, path, list }));
+  }
+
+  async readProjectImage(threadId: ThreadId, path: string): Promise<Uint8Array> {
+    return this.fileOf(await this.dispatchAction({ kind: "readProjectFile", threadId, path, list: false, whole: true })).bytes;
+  }
+
+  async readAttachment(threadId: ThreadId, itemId: string, attachmentId: string): Promise<Uint8Array> {
+    try {
+      return this.fileOf(await this.dispatchAction({ kind: "readAttachment", threadId, itemId, attachmentId })).bytes;
+    } catch (error) {
+      throw attachmentReadError(error);
+    }
+  }
+
+  async saveFile(name: string, bytes: Uint8Array): Promise<void> {
+    await this.dispatchAction({ kind: "saveFile", name, data: b64u(bytes) });
+  }
+
+  private fileOf({ file }: Record<string, unknown>) {
     const { format, data, truncated } = (file ?? {}) as Record<string, unknown>;
     if (typeof format !== "string" || typeof data !== "string" || typeof truncated !== "boolean") {
       throw new ProtocolError("invalid", "机器返回的文件无法识别");

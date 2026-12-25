@@ -22,10 +22,16 @@ export function readSubtaskResult(itemId: string, text: string): Pick<UserItem, 
   return { md: text.slice(head[0].length), subtaskResult: { taskId: head[1]!, failed: Boolean(head[2]) } };
 }
 
-/** What was sent along with a message. Its content stays on the machine. */
-export function messageAttachments(raw: unknown): Partial<Pick<UserItem, "attachments">> {
+/** Whether a file is a picture that the app draws. */
+const isPicture = (name: string, mime: string) =>
+  mime ? /^image\/(?:png|jpeg|gif|webp)$/.test(mime) : /\.(?:png|jpe?g|gif|webp)$/i.test(name);
+
+const isLength = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) > 0;
+
+/** The files that a record names. `readAttachment` reads their content. */
+export function messageAttachments(raw: unknown): { attachments?: AttachmentMeta[] } {
   const attachments = (Array.isArray(raw) ? raw : []).flatMap((value, index): AttachmentMeta[] => {
-    const { id, name, size, mime } = (value ?? {}) as Record<string, unknown>;
+    const { id, name, size, mime, width, height } = (value ?? {}) as Record<string, unknown>;
     if (typeof name !== "string" || !name) return [];
     const type = typeof mime === "string" ? mime : "";
     return [{
@@ -33,7 +39,9 @@ export function messageAttachments(raw: unknown): Partial<Pick<UserItem, "attach
       name,
       bytes: typeof size === "number" ? size : 0,
       mime: type,
-      kind: type.startsWith("image/") ? "image" : "file",
+      // Without an ID its content cannot be asked for.
+      kind: typeof id === "string" && isPicture(name, type) ? "image" : "file",
+      ...(isLength(width) && isLength(height) ? { width, height } : {}),
     }];
   });
   return attachments.length ? { attachments } : {};

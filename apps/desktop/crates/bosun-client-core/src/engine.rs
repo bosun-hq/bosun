@@ -434,11 +434,19 @@ pub enum ClientAction {
         thread_id: String,
         path: Option<String>,
     },
-    /// Reads one file of a thread's project, or with `list` the files below a directory.
+    /// Reads one file of a thread's project, or with `list` the files below a directory. With `whole`, the file comes
+    /// as it is, up to 32 MB, and not as text.
     ReadProjectFile {
         thread_id: String,
         path: String,
         list: bool,
+        whole: bool,
+    },
+    /// Reads a file that came with a message or that a tool made.
+    ReadAttachment {
+        thread_id: String,
+        item_id: String,
+        attachment_id: String,
     },
     /// Asks a thread's machine to freeze, close or release it because it moves to another machine.
     MoveThread {
@@ -808,6 +816,12 @@ impl std::fmt::Debug for ClientAction {
             Self::ReadProjectFile { thread_id, .. } => f
                 .debug_struct("ReadProjectFile")
                 .field("thread_id", thread_id)
+                .finish(),
+            Self::ReadAttachment { thread_id, item_id, attachment_id } => f
+                .debug_struct("ReadAttachment")
+                .field("thread_id", thread_id)
+                .field("item_id", item_id)
+                .field("attachment_id", attachment_id)
                 .finish(),
             Self::Directory { machine_id, .. } => f
                 .debug_struct("Directory")
@@ -1802,6 +1816,16 @@ fn accept_file_reply(d: &mut EngineData, body: Value) -> Option<Value> {
         let _ = pending.waiter.send(result);
     }
     None
+}
+
+/// What the page may know of the files in a record: not where they are kept, and not their keys.
+fn shown_attachments(data: &Value) -> Vec<Value> {
+    data["attachments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|a| json!({ "id": a["id"], "name": a["name"], "size": a["size"], "mime": a["mime"] }))
+        .collect()
 }
 
 /// Collects the reply to one file read (docs/protocol.md §5.6).
@@ -4422,6 +4446,7 @@ impl ClientEngine {
                         changed_files: vec![],
                         item_runtimes: Default::default(),
                         item_runs: Default::default(),
+                        attachment_refs: Default::default(),
                         run_runtimes: Default::default(),
                     };
 
@@ -4607,8 +4632,12 @@ impl ClientEngine {
                 self.read_workspace(&thread_id, path).await
             }
 
-            ClientAction::ReadProjectFile { thread_id, path, list } => {
-                self.read_project_file(&thread_id, path, list).await
+            ClientAction::ReadProjectFile { thread_id, path, list, whole } => {
+                self.read_project_file(&thread_id, path, list, whole).await
+            }
+
+            ClientAction::ReadAttachment { thread_id, item_id, attachment_id } => {
+                self.read_attachment(&thread_id, &item_id, &attachment_id).await
             }
 
             ClientAction::DecideApproval {
@@ -8613,11 +8642,58 @@ impl ClientEngine {
         Ok(ActionOutcome::Workspace(body))
     }
 
+    /// Fetches a file by the reference in its signed record. The refusal's code says why there is none.
+    async fn read_attachment(
+        &self,
+        thread_id: &str,
+        item_id: &str,
+        attachment_id: &str,
+    ) -> Result<ActionOutcome, EngineError> {
+        let refused = |code: &str| EngineError::CommandRejected(code.to_owned());
+        let entry = {
+            let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .thread_details
+                .get(thread_id)
+                .ok_or_else(|| EngineError::ThreadNotFound(thread_id.to_owned()))?
+                .attachment_refs
+                .get(item_id)
+                .and_then(|files| files.iter().find(|file| file["id"] == attachment_id))
+                .cloned()
+                .ok_or_else(|| refused("attachment_not_synced"))?
+        };
+        if entry["writerLocal"] == true {
+            return Err(refused("attachment_writer_local"));
+        }
+        if !entry["storageId"].is_null() {
+            return Err(refused("unsupported_storage"));
+        }
+        let reference = BlobReference {
+            blob: entry["blob"].as_str().unwrap_or_default().to_owned(),
+            file_key: entry["fileKey"].as_str().unwrap_or_default().to_owned(),
+            size: entry["size"].as_u64().and_then(|size| usize::try_from(size).ok()).unwrap_or(0),
+            storage_id: None,
+        };
+        if !is_blob_id(&reference.blob) {
+            return Err(refused("attachment_corrupted"));
+        }
+        let bytes = self.download_blob(thread_id, &reference).await.map_err(|error| match error {
+            EngineError::ArtifactLoad { code, .. } => refused(match code.as_str() {
+                "not_found" => "attachment_expired",
+                "integrity" | "too_large" => "attachment_corrupted",
+                _ => "attachment_not_synced",
+            }),
+            other => other,
+        })?;
+        Ok(ActionOutcome::ProjectFile { format: "blob".into(), bytes, truncated: false })
+    }
+
     async fn read_project_file(
         &self,
         thread_id: &str,
         path: String,
         list: bool,
+        whole: bool,
     ) -> Result<ActionOutcome, EngineError> {
         let (machine_id, epoch) = {
             let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -8637,6 +8713,8 @@ impl ClientEngine {
         };
         let (op, limit) = if list {
             ("fs.listTree", 4 * 1024 * 1024)
+        } else if whole {
+            ("fs.readBlob", 32 * 1024 * 1024)
         } else {
             ("fs.readFile", 1024 * 1024)
         };
@@ -11624,6 +11702,7 @@ fn restore_verified_state_from_store(
                 changed_files: vec![],
                 item_runtimes: Default::default(),
                 item_runs: Default::default(),
+                attachment_refs: Default::default(),
                 run_runtimes: Default::default(),
             },
         );
@@ -11957,6 +12036,7 @@ fn apply_verified_record_body(
 
     // Some of the kinds below take `data` with them.
     let runtime = data.get("runtime").and_then(Value::as_str).and_then(parse_wire_runtime_id);
+    let attachments = data["attachments"].as_array().cloned();
 
     let machine_name = d
         .state
@@ -12028,6 +12108,7 @@ fn apply_verified_record_body(
                 changed_files: vec![],
                 item_runtimes: Default::default(),
                 item_runs: Default::default(),
+                attachment_refs: Default::default(),
                 run_runtimes: Default::default(),
             },
         );
@@ -12793,6 +12874,9 @@ fn apply_verified_record_body(
             if cut {
                 shown["outputTruncated"] = true.into();
             }
+            if data["attachments"].is_array() {
+                shown["attachments"] = shown_attachments(&data).into();
+            }
             let view = TimelineItemView::ToolCall {
                 id: item_id.clone(),
                 title: command.clone().unwrap_or_else(|| tool.clone()),
@@ -13056,12 +13140,7 @@ fn apply_verified_record_body(
                     id: item_id.clone(),
                     text: text.clone(),
                     attachments: vec![],
-                    files: data["attachments"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|a| serde_json::json!({ "id": a["id"], "name": a["name"], "size": a["size"], "mime": a["mime"] }))
-                        .collect(),
+                    files: shown_attachments(&data),
                     steer: data["delivery"] == "steer",
                     ts_ms: ts,
                 };
@@ -13358,6 +13437,10 @@ fn apply_verified_record_body(
     if let Some(detail) = d.thread_details.get_mut(thread_id) {
         let run = body.get("run").and_then(Value::as_str);
         detail.attribute_record(kind, &item_id, run, runtime);
+        match attachments {
+            Some(files) => detail.attachment_refs.insert(item_id, files),
+            None => detail.attachment_refs.remove(&item_id),
+        };
     }
     recompute_attention(&mut d.state, &d.thread_details);
     sync_selected_if_matches(d, thread_id);

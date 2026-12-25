@@ -226,6 +226,7 @@ import { readProjectContext, readThreadResult, type ProjectContext } from "./mod
 import {
   readProjectTicket, readThreadBrief, withTicket, type ProjectTicket, type ProjectTicketEdit, type ThreadBriefEdit,
 } from "./models/thread-brief.ts";
+import { attachmentReadError } from "./models/attachment-errors.ts";
 import { assertAttachmentsFit, titleFromMessage } from "./models/first-message.ts";
 import { isThreadHandedOver, readThreadMove } from "./models/thread-chain.ts";
 import { keepsLinks, linkCard, linkHalves, mergeThreadLinks, readThreadLinks, type ThreadLink } from "./models/thread-links.ts";
@@ -1171,6 +1172,8 @@ export class WebLiveSession implements BosunDataSource {
   private authRejectedError: ProtocolError | null = null;
   private readonly authWaiters: { resolve: () => void; reject: (err: Error) => void }[] = [];
   private blobs: ThreadBlobTransfers;
+  /** Where the files of each message and tool are kept, with their keys, by thread and item. */
+  private readonly attachmentRefs = new Map<ThreadId, Map<string, Record<string, unknown>[]>>();
   private readonly commandAckTimeoutMs: number;
   private readonly pushAckTimeoutMs: number;
   private readonly mover: ThreadMover;
@@ -3886,6 +3889,13 @@ export class WebLiveSession implements BosunDataSource {
     const upkeep = body.kind === "workspace" || body.kind === "workspace_attachment" || body.kind === "project_context"
       || (body.kind === "notice" && body.data.code === "worktree_cleaned");
     if (!upkeep) snap.summary.updatedAt = Math.max(snap.summary.updatedAt, body.ts);
+    if (Array.isArray(body.data?.attachments)) {
+      const refs = this.attachmentRefs.get(threadId) ?? new Map<string, Record<string, unknown>[]>();
+      this.attachmentRefs.set(threadId, refs);
+      // An older version of the record can come later. It must not take a file away.
+      refs.set(body.item, [...body.data.attachments.filter(file => this.isRecordObject(file)), ...refs.get(body.item) ?? []]
+        .filter((file, index, all) => all.findIndex(other => other.id === file.id) === index));
+    }
     if (body.kind === "task_request" || (body.kind === "thread" && isIncomingTasksHeader(body.data))) {
       const records = this.incomingRecords.get(threadId) ?? new Map<string, RecordBody>();
       this.incomingRecords.set(threadId, records);
@@ -5404,7 +5414,7 @@ export class WebLiveSession implements BosunDataSource {
     return this.directoryCommand(this.onlineMachine(this.writerOf(threadId)).id, { ...body, thread: threadId });
   }
 
-  private async readProjectFile(threadId: ThreadId, op: "fs.listTree" | "fs.readFile", path: string): Promise<VerifiedFileResult> {
+  private async readProjectFile(threadId: ThreadId, op: FileRequest["op"], path: string): Promise<VerifiedFileResult> {
     const machine = this.onlineMachine(this.writerOf(threadId));
     const epoch = this.keyrings.get(threadId)?.current?.fromEpoch;
     if (epoch === undefined) throw new ProtocolError("not_found", rejectionText("not_found"));
@@ -5416,6 +5426,27 @@ export class WebLiveSession implements BosunDataSource {
   async listFiles(threadId: ThreadId, path = ""): Promise<FileNode[]> {
     const { bytes, truncated } = await this.readProjectFile(threadId, "fs.listTree", path);
     return decodeTree(bytes, truncated, path);
+  }
+
+  async readProjectImage(threadId: ThreadId, path: string): Promise<Uint8Array> {
+    return (await this.readProjectFile(threadId, "fs.readBlob", path)).bytes;
+  }
+
+  async readAttachment(threadId: ThreadId, itemId: string, attachmentId: string): Promise<Uint8Array> {
+    try {
+      const file = this.attachmentRefs.get(threadId)?.get(itemId)?.find(ref => ref.id === attachmentId);
+      if (!file) throw new ProtocolError("attachment_not_synced", "");
+      const { size, blob, fileKey, storageId, writerLocal } = file;
+      if (writerLocal === true) throw new ProtocolError("attachment_writer_local", "");
+      if (typeof size !== "number" || typeof blob !== "string" || typeof fileKey !== "string") {
+        throw new ProtocolError("attachment_corrupted", "");
+      }
+      if (storageId === undefined) return await this.blobs.download(threadId, { size, blob, fileKey });
+      if (typeof storageId !== "string") throw new ProtocolError("unsupported_storage", "");
+      return await this.storage.downloadBlob({ size, blob, fileKey, storageId } as BlobReference);
+    } catch (error) {
+      throw attachmentReadError(error);
+    }
   }
 
   async readFile(threadId: ThreadId, path: string): Promise<ProjectFile> {

@@ -21,6 +21,8 @@ export * from "./models/account-error-text.ts";
 export * from "./models/daemon-text.ts";
 export * from "./models/local-machine-text.ts";
 export * from "./models/thread-messages.ts";
+export * from "./models/attachment-errors.ts";
+export * from "./models/media-safety.ts";
 export { runStage, runStageText, type RunStage } from "./models/run-stage.ts";
 export * from "./models/notices.ts";
 export * from "./models/usage-limits.ts";

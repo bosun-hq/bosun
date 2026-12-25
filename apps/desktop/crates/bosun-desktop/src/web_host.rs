@@ -999,6 +999,21 @@ enum DesktopBridgeAction {
         thread_id: String,
         path: String,
         list: bool,
+        #[serde(default)]
+        whole: bool,
+    },
+    ReadAttachment {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        #[serde(rename = "itemId")]
+        item_id: String,
+        #[serde(rename = "attachmentId")]
+        attachment_id: String,
+    },
+    /// Puts a file of a message into the downloads of this computer.
+    SaveFile {
+        name: String,
+        data: String,
     },
     BrowseFolders {
         #[serde(rename = "machineId")]
@@ -1318,6 +1333,39 @@ fn to_pending_attachments(items: Vec<BridgeAttachment>) -> Result<Vec<PendingAtt
             })
         })
         .collect()
+}
+
+fn downloads_dir() -> std::io::Result<PathBuf> {
+    std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join("Downloads"))
+        .ok_or_else(|| std::io::Error::other("no home folder"))
+}
+
+/// Writes a new file into `dir`. The name can come from another device, so only its last part
+/// counts, and a file that is already there stays: the new one gets a number.
+fn save_new_file(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let clean: String = last.chars().filter(|c| !c.is_control() && *c != ':').collect();
+    let clean = clean.trim().trim_start_matches('.');
+    let clean = if clean.is_empty() { "file" } else { clean };
+    let (stem, extension) = match clean.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, format!(".{extension}")),
+        _ => (clean, String::new()),
+    };
+    std::fs::create_dir_all(dir)?;
+    for copy in 0..1000 {
+        let number = if copy == 0 { String::new() } else { format!(" ({copy})") };
+        let path = dir.join(format!("{stem}{number}{extension}"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                std::io::Write::write_all(&mut file, bytes)?;
+                return Ok(path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::other("too many files with this name"))
 }
 
 async fn write_invalid_attachment(
@@ -1663,8 +1711,29 @@ async fn handle_bridge_action(
         DesktopBridgeAction::ReadWorkspace { thread_id, path } => {
             ClientAction::ReadWorkspace { thread_id, path }
         }
-        DesktopBridgeAction::ReadProjectFile { thread_id, path, list } => {
-            ClientAction::ReadProjectFile { thread_id, path, list }
+        DesktopBridgeAction::ReadProjectFile { thread_id, path, list, whole } => {
+            ClientAction::ReadProjectFile { thread_id, path, list, whole }
+        }
+        DesktopBridgeAction::ReadAttachment { thread_id, item_id, attachment_id } => {
+            ClientAction::ReadAttachment { thread_id, item_id, attachment_id }
+        }
+        DesktopBridgeAction::SaveFile { name, data } => {
+            let saved = bosun_crypto::from_b64u(&data)
+                .map_err(std::io::Error::other)
+                .and_then(|bytes| save_new_file(&downloads_dir()?, &name, &bytes));
+            return match saved {
+                Ok(_) => write_json_response(stream, 200, "OK", &json!({ "ok": true })).await,
+                Err(err) => {
+                    tracing::warn!("file not saved: {err}");
+                    write_json_response(
+                        stream,
+                        500,
+                        "Internal Server Error",
+                        &json!({ "ok": false, "error": "file not saved", "code": "save_failed" }),
+                    )
+                    .await
+                }
+            };
         }
         DesktopBridgeAction::BrowseFolders {
             machine_id,
@@ -2366,6 +2435,17 @@ mod tests {
             .and_then(|c| c.parse::<u16>().ok())
             .unwrap_or(0);
         (status, head.to_owned(), body.to_owned())
+    }
+
+    #[test]
+    fn a_saved_file_stays_in_its_folder_and_replaces_nothing() {
+        let dir = tempfile::tempdir().expect("folder");
+        let save = |name: &str| save_new_file(dir.path(), name, name.as_bytes()).expect("saved");
+        assert_eq!(save("a.png"), dir.path().join("a.png"));
+        assert_eq!(save("../../a.png"), dir.path().join("a (1).png"));
+        assert_eq!(save("..\\.."), dir.path().join("file"));
+        assert_eq!(save(".env"), dir.path().join("env"));
+        assert_eq!(std::fs::read(dir.path().join("a.png")).expect("read"), b"a.png");
     }
 
     #[test]

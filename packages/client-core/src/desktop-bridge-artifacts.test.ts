@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { ProtocolError } from "@bosun/protocol";
+import { b64u, ProtocolError } from "@bosun/protocol";
 import { DesktopBridgeDataSource, type BridgeSnapshotPayload } from "./desktop-bridge.ts";
 import type { ArtifactItem, DataEvent } from "./types.ts";
 
@@ -80,6 +80,23 @@ const makeBridge = (initial: BridgeSnapshotPayload, reply: (action: Record<strin
 };
 
 describe("desktop bridge artifacts", () => {
+  test("reads and saves the pictures of messages through the desktop app", async () => {
+    const bytes = new Uint8Array([1, 2, 3]);
+    const { bridge, actions } = makeBridge(snapshot([]), action =>
+      action.attachmentId === "att_gone"
+        ? new Error("no")
+        : { outcome: { file: { format: "blob", data: b64u(bytes), truncated: false } } });
+    expect(await bridge.readAttachment(THREAD, "itm_1", "att_1")).toEqual(bytes);
+    expect(await bridge.readProjectImage(THREAD, "a.png")).toEqual(bytes);
+    await bridge.saveFile("a.png", bytes);
+    expect(actions).toEqual([
+      { kind: "readAttachment", threadId: THREAD, itemId: "itm_1", attachmentId: "att_1" },
+      { kind: "readProjectFile", threadId: THREAD, path: "a.png", list: false, whole: true },
+      { kind: "saveFile", name: "a.png", data: b64u(bytes) },
+    ]);
+    await expect(bridge.readAttachment(THREAD, "itm_1", "att_gone")).rejects.toMatchObject({ code: "attachment_not_synced" });
+  });
+
   test("maps kind, version, size, mime and deletion from the Rust card", () => {
     const { bridge, artifact } = makeBridge(
       snapshot([

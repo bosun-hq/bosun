@@ -99,6 +99,7 @@ import {
   usageToolbarLayout,
   type UsageController,
 } from "./screens/UsageTab.tsx";
+import { clearPictures } from "./state/pictures.ts";
 import { clearRecentFiles } from "./state/recent-files.ts";
 import { clearDiffNotes, moveDiffNotes, openDiffNotes, threadsWithDiffNotes } from "./state/diff-notes.ts";
 import { isShortcut, type ShortcutId } from "./state/shortcuts.ts";
@@ -710,6 +711,7 @@ function BosunShell({
     // Without an account nobody signs out: the drafts wait for the next time the app is used that way.
     if (activeSource?.accountId) clearDrafts();
     clearRecentFiles();
+    clearPictures();
     setActiveThreadId(null);
     setFocusItemId(null);
     setTab("threads");

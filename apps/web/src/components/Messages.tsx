@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import {
-  formatBytes, messageQuote, messageTimeParts, type DraftQuote, type AssistantItem, type SubtaskItem, type ThreadId, type UserItem,
+  messageQuote, messageTimeParts, type DraftQuote, type AssistantItem, type SubtaskItem, type ThreadId, type UserItem,
 } from "@bosun/client-core";
 
 import { copyText, useFlash } from "../markdown/CodeBlock.tsx";
 import { Icon } from "./Icon.tsx";
+import { MessageFiles } from "./Pictures.tsx";
 import { MarkdownBody } from "./MarkdownBody.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { ThinkingLine } from "./ToolCalls.tsx";
@@ -79,13 +80,7 @@ export function UserMessage({ item, last, onQuote }: { item: UserItem; last: boo
       {item.steer && <span className="msg-chip msg-chip--steer">插话</span>}
       {item.md && <div className="user-bubble" ref={text}><MarkdownBody markdown={item.md} /></div>}
       {onQuote && <QuoteSelection itemId={item.id} within={text} onQuote={onQuote} />}
-      {!!item.attachments?.length && (
-        <div className="msg-chips">
-          {item.attachments.map(file => (
-            <span key={file.id} className="msg-chip"><span className="truncate">{file.name}{file.bytes > 0 && ` · ${formatBytes(file.bytes)}`}</span></span>
-          ))}
-        </div>
-      )}
+      {!!item.attachments?.length && <MessageFiles itemId={item.id} files={item.attachments} />}
       <div className="msg-footer">
         <span className="msg-actions" data-shown={last || undefined}>
           <Time ts={item.ts} {...(item.from ? { from: item.from } : {})} />

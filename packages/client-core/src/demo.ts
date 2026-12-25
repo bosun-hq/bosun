@@ -2773,6 +2773,13 @@ export function deriveWebPushCekAndNonce(
     return { text: DEMO_FILE_TEXT[path] ?? `// ${path}\n`, truncated: false };
   }
 
+  async readAttachment(threadId: ThreadId, itemId: string, attachmentId: string): Promise<Uint8Array> {
+    const item = this.getThreadOrThrow(threadId).items.find(entry => entry.id === itemId);
+    const url = item?.kind === "user" ? item.attachments?.find(file => file.id === attachmentId)?.previewUrl : undefined;
+    if (!url) throw new ProtocolError("attachment_not_synced", "还没同步到这台设备");
+    return new Uint8Array(await (await fetch(url)).arrayBuffer());
+  }
+
   async markThreadRead(threadId: ThreadId): Promise<void> {
     const snap = this.threadsMap.get(threadId);
     if (!snap || snap.summary.unread === 0) return;

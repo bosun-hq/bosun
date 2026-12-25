@@ -540,6 +540,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         item_runtimes: Default::default(),
         item_runs: Default::default(),
         run_runtimes: Default::default(),
+        attachment_refs: Default::default(),
     };
 
     let thr2_summary = ThreadSummaryView {
@@ -600,6 +601,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         item_runtimes: Default::default(),
         item_runs: Default::default(),
         run_runtimes: Default::default(),
+        attachment_refs: Default::default(),
     };
 
     let thr3_summary = ThreadSummaryView {
@@ -660,6 +662,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         item_runtimes: Default::default(),
         item_runs: Default::default(),
         run_runtimes: Default::default(),
+        attachment_refs: Default::default(),
     };
 
     let thr4_summary = ThreadSummaryView {
@@ -709,6 +712,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         item_runtimes: Default::default(),
         item_runs: Default::default(),
         run_runtimes: Default::default(),
+        attachment_refs: Default::default(),
     };
 
     let subtasks = vec![
