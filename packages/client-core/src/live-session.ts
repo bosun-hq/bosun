@@ -1859,6 +1859,14 @@ export class WebLiveSession implements BosunDataSource {
     };
   }
 
+  /**
+   * The relay takes nothing but the signed answer on an open socket until it has welcomed the device, and answers
+   * anything else as a failed sign-in.
+   */
+  private get online(): boolean {
+    return this.state === "connected" && this.socket?.readyState === WebSocket.OPEN;
+  }
+
   private sendWire(message: Record<string, unknown>): boolean {
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return false;
     this.socket.send(JSON.stringify(message));
@@ -2816,7 +2824,7 @@ export class WebLiveSession implements BosunDataSource {
    * or reconnected machines reflect their live online/runtime status immediately.
    */
   async refreshMachines(): Promise<void> {
-    if (this.closed || !this.socket || this.socket.readyState !== WebSocket.OPEN) {
+    if (this.closed || !this.online) {
       throw new ProtocolError("disconnected", "未连接中继，暂无法刷新机器列表");
     }
     const after = this.list.head?.seq ?? 0;
@@ -3505,7 +3513,7 @@ export class WebLiveSession implements BosunDataSource {
   }
 
   private async flushPendingMetaForThread(threadId: ThreadId): Promise<void> {
-    if (!this.device || !this.socket || this.socket.readyState !== WebSocket.OPEN) return;
+    if (!this.device || !this.online) return;
     const keyring = this.keyrings.get(threadId);
     if (!keyring) return;
     try {
@@ -4357,7 +4365,7 @@ export class WebLiveSession implements BosunDataSource {
     options?: { persistOutbox?: boolean; ackTimeoutMs?: number },
   ): Promise<{ envelope: CommandEnvelope; result: Record<string, unknown> }> {
     if (!this.device) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
-    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
+    if (!this.online) {
       throw new ProtocolError("offline", rejectionText("offline"));
     }
     const persistOutbox = options?.persistOutbox !== false;

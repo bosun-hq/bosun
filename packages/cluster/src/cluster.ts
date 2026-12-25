@@ -67,6 +67,7 @@ export async function connectCluster(options: ClusterOptions) {
   subscriber.on("message", (channel: string, message: string) => {
     if (bus.receive(channel, message) || channel !== inbox) return;
     const split = message.indexOf("\n");
+    if (split === 0) { actors.granted(message.slice(1)); return; }
     options.peer?.(message.slice(0, split), message.slice(split + 1));
   });
 

@@ -10,19 +10,29 @@ export class LeaseLostError extends CoordinationError {
   }
 }
 
-// KEYS: lock, waiting flag, event counter, locks of the instance. ARGV: token, ttl, account.
+// KEYS: lock, waiting tokens, event counter, locks of the instance. ARGV: token, ttl, account.
+// Running it again with the same token is safe. The lock is free while others wait only after its holder died.
 const acquire = lua(`
-if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2]) then
+local owner = redis.call('GET', KEYS[1])
+if not owner or owner == ARGV[1] then
+  redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+  redis.call('LREM', KEYS[2], 0, ARGV[1])
   redis.call('SADD', KEYS[4], ARGV[3])
   return redis.call('GET', KEYS[3]) or '0'
 end
-redis.call('SET', KEYS[2], '1', 'PX', 1000)
+if not redis.call('LPOS', KEYS[2], ARGV[1]) then redis.call('RPUSH', KEYS[2], ARGV[1]) end
+redis.call('PEXPIRE', KEYS[2], 60000)
 return false`);
+// Hands the lock to the replica that has waited longest. It has ARGV[5] ms to confirm, in case it died.
+// ARGV: token, account, inbox prefix, instance length, confirmation time.
 const release = lua(`
+redis.call('LREM', KEYS[2], 0, ARGV[1])
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return -1 end
-redis.call('DEL', KEYS[1])
-redis.call('SREM', KEYS[4], ARGV[3])
-return redis.call('DEL', KEYS[2])`);
+redis.call('SREM', KEYS[4], ARGV[2])
+local waiting = redis.call('LPOP', KEYS[2])
+if not waiting then return redis.call('DEL', KEYS[1]) end
+redis.call('SET', KEYS[1], waiting, 'PX', ARGV[5])
+return redis.call('PUBLISH', ARGV[3] .. string.sub(waiting, 1, ARGV[4]), '\\n' .. ARGV[2])`);
 const renew = lua(`
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
 return redis.call('PEXPIRE', KEYS[1], ARGV[2])`);
@@ -38,6 +48,7 @@ export interface ActorTimes {
   holdMs: number;
 }
 const SAFETY_MS = 1000;
+const CONFIRM_MS = 1000;
 
 /**
  * Runs the turns of one account one at a time across all replicas, in arrival order within a replica.
@@ -50,6 +61,7 @@ export class AccountActors {
   private readonly queues = new Map<string, Turn[]>();
   private readonly held = new Set<Lease>();
   private readonly context = new AsyncLocalStorage<Lease>();
+  private readonly grants = new Map<string, () => void>();
   private readonly renewal: ReturnType<typeof setInterval>;
 
   constructor(private readonly link: RedisLink, private readonly bus: AccountBus, private readonly instance: string,
@@ -79,6 +91,9 @@ export class AccountActors {
     if (lease && !lease.done && performance.now() > lease.validUntil - SAFETY_MS) throw new LeaseLostError();
   }
 
+  /** Another replica handed the lock of an account to this one. */
+  granted(account: string) { this.grants.get(account)?.(); }
+
   close() { clearInterval(this.renewal); }
 
   private async pump(account: string, queue: Turn[]) {
@@ -90,11 +105,7 @@ export class AccountActors {
         const turn = queue.shift()!;
         await this.context.run(lease, turn.run);
       } while (queue.length && performance.now() < until);
-      const releasing = this.unlock(lease);
-      if (queue.length) {
-        // Let a waiting replica in before this one asks for the lock again.
-        if (await releasing) await Bun.sleep(4 + Math.random() * 4);
-      }
+      await this.unlock(lease);
     }
     this.queues.delete(account);
   }
@@ -107,46 +118,52 @@ export class AccountActors {
   private async lock(account: string, queue: Turn[]): Promise<Lease | undefined> {
     const keys = this.keys(account);
     const token = `${this.instance}:${crypto.randomUUID()}`;
-    for (let delay = 1; ; delay = Math.min(delay * 1.6, 20)) {
+    for (let delay = 5; ; delay = Math.min(delay * 2, 100)) {
       const at = performance.now();
       while (queue.length && queue[0]!.deadline <= at) queue.shift()!.reject(new CoordinationError("account lock timed out"));
-      if (!queue.length) return;
-      let counter: string | null;
-      try { counter = await this.link.script<string | null>(acquire, keys, [token, this.times.ttlMs, account]); }
-      catch {
-        // The command can have taken the lock. Give it back, or let it expire, before the next attempt.
-        void this.link.script(release, keys, [token, "", account]).catch(() => {});
-        await Bun.sleep(50 + Math.random() * 50);
-        continue;
+      if (!queue.length) {
+        void this.release(account, keys, token).catch(() => {});
+        return;
       }
-      if (counter === null) {
-        await Bun.sleep(delay * (0.5 + Math.random()));
-        continue;
-      }
-      const lease = { account, keys, token, validUntil: at + this.times.ttlMs };
-      this.held.add(lease);
+      const granted = Promise.withResolvers<void>();
+      this.grants.set(account, granted.resolve);
       try {
-        // Turns must see everything that earlier turns on other replicas announced.
-        await this.bus.barrier(account, Number(counter));
-        return lease;
+        const counter = await this.link.script<string | null>(acquire, keys, [token, this.times.ttlMs, account]);
+        if (counter === null) {
+          // The message normally wakes it. Asking again covers a lost message and a holder that died.
+          await Promise.race([granted.promise, Bun.sleep(delay * (0.5 + Math.random()))]);
+          continue;
+        }
+        const lease = { account, keys, token, validUntil: at + this.times.ttlMs };
+        this.held.add(lease);
+        try {
+          // Turns must see everything that earlier turns on other replicas announced.
+          await this.bus.barrier(account, Number(counter));
+          return lease;
+        } catch {
+          await this.unlock(lease);
+        }
       } catch {
-        await this.unlock(lease);
+        // The command can have taken the lock. The next attempt with this token finds out.
+        await Bun.sleep(50 + Math.random() * 50);
+      } finally {
+        this.grants.delete(account);
       }
     }
   }
 
-  /** Reports whether another replica was waiting. */
-  private async unlock(lease: Lease): Promise<boolean> {
+  private release(account: string, keys: string[], token: string) {
+    return this.link.script<number>(release, keys, [token, account, this.link.key("p", ""), this.instance.length, CONFIRM_MS]);
+  }
+
+  private async unlock(lease: Lease): Promise<void> {
     lease.done = true;
     this.held.delete(lease);
     try {
-      const result = await this.link.script<number>(release, lease.keys, [lease.token, "", lease.account]);
       // Another replica may have run turns at the same time, so nobody can rely on the order of events.
-      if (result === -1) void this.bus.requestResync(lease.account).catch(() => {});
-      return result === 1;
+      if (await this.release(lease.account, lease.keys, lease.token) === -1) void this.bus.requestResync(lease.account).catch(() => {});
     } catch {
       this.bus.markUndelivered(lease.account);
-      return false;
     }
   }
 

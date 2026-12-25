@@ -307,7 +307,8 @@ export function serveRelay(
     { perSecond: opts.messagesPerSecond ?? 1000, burst: opts.messageBurst ?? 2000 },
     { perSecond: opts.accountMessagesPerSecond ?? 250, burst: opts.accountMessageBurst ?? 500 },
   );
-  const maxPendingMessages = opts.maxPendingMessages ?? 32;
+  // A machine that reconnects sends its whole outbox at once. Below its size the machine would never get past this.
+  const maxPendingMessages = opts.maxPendingMessages ?? 256;
   const maxPendingBytes = opts.maxPendingBytes ?? 4 * MIB;
   const maxSubscriptions = opts.maxSubscriptions ?? 256;
   const helloTimeoutMs = opts.helloTimeoutMs ?? 5000;
@@ -879,7 +880,7 @@ export function serveRelay(
 
   /** The other replica answers after it has put the frame in the recipient's bounded queue, or refused it. */
   function forwardRemoteDirect(ws: WS, target: { instance: string; connection: string }, frame: { account: string; raw: string }, unavailable: () => void) {
-    if (directAnswers.size >= maxPendingMessages * 32) return unavailable();
+    if (directAnswers.size >= 1024) return unavailable();
     const id = crypto.randomUUID();
     const timer = setTimeout(() => {
       directAnswers.delete(id);
@@ -2090,6 +2091,8 @@ export function serveRelay(
           return recoveryRateError(ws, Math.max(ipRetry, (await recoveryLimits.check("handshake", "account", account)) ?? 0), true);
         }
       }
+      // Not a failed sign-in: older web clients can send a command while their signature is still being checked.
+      if (challenge.verifying && msg.t !== "auth") return closeSocket(ws, 1013, "not ready");
       if (challenge.verifying || performance.now() >= ws.data.helloBy) return invalid("unauthorized");
       // Claim the socket before awaiting its account actor or database. The challenge
       // still identifies the only handshake that can admit this connection.

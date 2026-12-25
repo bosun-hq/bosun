@@ -118,6 +118,52 @@ describe.skipIf(!testRedisUrl)("cluster on Redis", () => {
     expect(resyncs).toEqual([]);
   });
 
+  test("a replica gets its turn soon while others keep the account busy", async () => {
+    const prefix = testPrefix();
+    const [quiet, ...busy] = await Promise.all([replica(prefix), replica(prefix), replica(prefix)]);
+    let running = true;
+    const others = busy.map(async ({ cluster }) => {
+      while (running) {
+        await Promise.all(Array.from({ length: 5 }, () => cluster.actors.run("a", () => Bun.sleep(1))));
+        await Bun.sleep(1);
+      }
+    });
+    const waits: number[] = [];
+    for (let i = 0; i < 30; i++) {
+      const at = performance.now();
+      await quiet!.cluster.actors.run("a", () => {});
+      waits.push(performance.now() - at);
+      await Bun.sleep(2);
+    }
+    running = false;
+    await Promise.all(others);
+    // At most one turn of holdMs for each of the others, with room for a slow machine.
+    expect(waits.toSorted((a, b) => a - b)[15]!).toBeLessThan(70);
+    expect(Math.max(...waits)).toBeLessThan(400);
+  });
+
+  test("the lock of a replica that died while it waited passes on", async () => {
+    const prefix = testPrefix();
+    const proxy = await redisProxy();
+    cleanup.push(() => proxy.close());
+    const holder = await replica(prefix), dead = await replica(prefix, { url: proxy.url }), next = await replica(prefix);
+    const hold = Promise.withResolvers<void>(), started = Promise.withResolvers<void>();
+    const turn = holder.cluster.actors.run("a", () => { started.resolve(); return hold.promise; });
+    await started.promise;
+    const lost = dead.cluster.actors.run("a", () => {});
+    lost.catch(() => {});
+    await Bun.sleep(50);
+    proxy.cut();
+    const waiting = next.cluster.actors.run("a", () => performance.now());
+    await Bun.sleep(50);
+    const at = performance.now();
+    hold.resolve();
+    await turn;
+    expect(await waiting - at).toBeLessThan(1500);
+    proxy.heal();
+    await lost;
+  });
+
   test("a turn reports its own failure and the next one runs", async () => {
     const { cluster } = await replica(testPrefix());
     await expect(cluster.actors.run("a", () => { throw new Error("boom"); })).rejects.toThrow("boom");

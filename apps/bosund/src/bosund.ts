@@ -1524,11 +1524,7 @@ export class Bosund {
       }
       this.wakeTasks();
       this.flushOrdinaryReplies();
-      if (!this.opts.identity.list.frozen) {
-        for (const task of this.taskGrants.unsent(this.now())) {
-          if (this.opts.identity.list.isActive(task.target)) this.sendMailbox(task.envelope);
-        }
-      }
+      if (!this.opts.identity.list.frozen) this.flushUnsentTasks();
       this.flushPrivateReplies();
       this.syncThreadClientGrants();
       this.syncT3Grants();
@@ -1781,20 +1777,27 @@ export class Bosund {
     return this.mailboxRetry.send(text, () => this.relay?.sendText(text) ?? false);
   }
 
-  private flushOrdinaryReplies(): void {
-    for (const row of this.opts.store.unsentResults()) {
-      if (this.opts.identity.list.isActive(row.sender)) this.sendMailbox(row.result);
-    }
+  private sendBacklog(texts: Iterable<string>): void {
+    this.mailboxRetry.sendBacklog(texts, text => this.relay?.sendText(text) ?? false);
   }
 
-  private flushMailboxRetries(): void {
-    if (this.stopping || !this.identityReady || !this.drained || !this.relay?.connected || this.opts.identity.list.frozen) return;
+  private flushOrdinaryReplies(): void {
+    this.sendBacklog(this.opts.store.unsentResults()
+      .filter(row => this.opts.identity.list.isActive(row.sender)).map(row => row.result));
+  }
+
+  private flushUnsentTasks(): void {
+    this.sendBacklog(this.taskGrants.unsent(this.now())
+      .filter(task => this.opts.identity.list.isActive(task.target)).map(task => task.envelope));
+  }
+
+  private flushMailboxRetries(): boolean {
+    if (this.stopping || !this.identityReady || !this.drained || !this.relay?.connected || this.opts.identity.list.frozen) return false;
     this.flushOrdinaryReplies();
     this.flushPrivateReplies();
     this.flushTaskAcks();
-    for (const task of this.taskGrants.unsent(this.now())) {
-      if (this.opts.identity.list.isActive(task.target)) this.sendMailbox(task.envelope);
-    }
+    this.flushUnsentTasks();
+    return true;
   }
 
   private sendDirect(text: string, peer: string, expiry?: number): boolean {
@@ -4914,9 +4917,7 @@ export class Bosund {
       this.log(`task acknowledgement flush failed error=${errorName(error)}`);
     }
     if (this.identityReady && !this.opts.identity.list.frozen) {
-      for (const command of this.taskGrants.unsent(this.now())) {
-        if (this.opts.identity.list.isActive(command.target)) this.sendMailbox(command.envelope);
-      }
+      this.flushUnsentTasks();
       for (const revoke of revokes) this.relay?.send({ v: 0, t: "revoke", ...revoke });
     }
   }
@@ -5386,7 +5387,7 @@ export class Bosund {
     else record();
     this.log(`command id=${logId} op=${durable || isFileOperation(op) || isPrReadOperation(op) || isGitHubPreviewOp(op) || PR_MERGE_OPERATIONS.has(op) || CLIENT_OPS.has(op) || FORK_CLIENT_OPS.has(op) || WORKSPACE_CLIENT_OPS.has(op) || SECRET_OPS.has(op) || SCRATCH_DIRECTORY_OPS.has(op) || MACHINE_SETTINGS_NETWORK_OPS.has(op) || TASK_POLICY_CLIENT_OPS.has(op) || op === RECALL_GRANT || op === "task_spawn" || op === "task_cancel" || op === "task_retry" || op === "task_handoff_preview" || op === CAPTURE_REF || op === "read_ref" || op === "project_add" || op === "project_folders" || op === "project_folder_add" || op === "task_ack" || op === "task_peer_send" || op === TERMINAL_POLICY_SET || op === RUNTIME_BILLING_SET || op === RUNTIME_UPDATE_CHECKS_SET || op === "quota_refresh" || op === "runtime_refresh" || op === "usage_history_import" ? op : "unknown"} from=${sender.device} outcome=${result.outcome}${result.reason ? `:${result.reason}` : ""}`);
     if (payload) this.flushPrivateReplies();
-    else this.sendMailbox(sealed);
+    else this.sendBacklog([sealed]);
     return true;
   }
 

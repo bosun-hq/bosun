@@ -5,5 +5,5 @@
     "noEmit": true,
     "types": ["bun"]
   },
-  "include": ["*.ts", "../../scripts/acceptance/*.ts"]
+  "include": ["*.ts", "replicas/*.ts", "../../scripts/acceptance/*.ts"]
 }

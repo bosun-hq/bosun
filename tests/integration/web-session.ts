@@ -18,7 +18,12 @@ export async function waitUntil(predicate: () => boolean, timeoutMs = 4_000, lab
   throw new Error(`Timed out waiting for ${label}`);
 }
 
-export async function createSignedInWebSession(relayPort: number, email: string, sent: Map<string, string>) {
+export async function createSignedInWebSession(relayPort: number, email: string, sent: Map<string, string>,
+  { send = fetch, openSocket }: {
+    /** Sends one request, for example to a chosen replica. */
+    send?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+    openSocket?: (url: string) => WebSocket;
+  } = {}) {
   const webOrigin = "http://localhost:5173";
   const wsUrl = `ws://127.0.0.1:${relayPort}/ws`;
   const cookies = new Map<string, string>();
@@ -28,7 +33,7 @@ export async function createSignedInWebSession(relayPort: number, email: string,
     if (cookies.size > 0 && !headers.has("Cookie")) {
       headers.set("Cookie", [...cookies.entries()].map(([k, v]) => `${k}=${v}`).join("; "));
     }
-    const res = await fetch(input, { ...init, headers });
+    const res = await send(input, { ...init, headers });
     const rawSet = res.headers.getSetCookie?.() ?? (res.headers.get("set-cookie") ? [res.headers.get("set-cookie")!] : []);
     for (const line of rawSet) {
       const pair = line.split(";", 1)[0]?.trim();
@@ -43,6 +48,7 @@ export async function createSignedInWebSession(relayPort: number, email: string,
     relayUrl: wsUrl,
     allowInsecureLoopback: true,
     fetchImpl,
+    ...(openSocket && { openSocket }),
   });
   await accountClient.sendEmailOtp(email);
   const code = sent.get(email);
@@ -71,8 +77,9 @@ export async function createSignedInWebSession(relayPort: number, email: string,
     requireExistingKeys: true,
     fetchImpl,
     initialDeviceEntries: enrolled.list.entries,
+    ...(openSocket && { openSocket }),
   });
   await session.start();
   await session.waitForAuth(5_000);
-  return { session, accountId: enrolled.accountId, wsUrl };
+  return { session, accountId: enrolled.accountId, wsUrl, keyStore, localStore };
 }
