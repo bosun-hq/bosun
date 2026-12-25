@@ -23,7 +23,7 @@ test("a device build names its channel, version and service", () => {
   expect(() => parseIosBuild([...device, "--channel", "staging", "--api-origin", "http://127.0.0.1:1"], {})).toThrow("https://");
   expect(() => parseIosBuild([...args, "--version", "1.2"], {})).toThrow("--version");
   expect(() => parseIosBuild([...args, "--build", "0"], {})).toThrow("--build");
-  expect(() => parseIosBuild([...args, "--test", "id=1"], {})).toThrow("--test");
+  expect(() => parseIosBuild([...args, "--test", "UDID"], {})).toThrow("--test");
   const staging = new URL(defaultStagingRelayUrl).host;
   expect(() => parseIosBuild([...device, "--channel", "production", "--api-origin", `https://${staging}`], {})).toThrow("staging");
 });

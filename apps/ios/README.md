@@ -11,7 +11,7 @@ The app is the shared web UI (`apps/web`) inside a small native shell. The UI is
 | `Sources/ShellNetwork.swift` | HTTPS requests and WebSockets for the page |
 | `Sources/Keychain.swift` | Device keys and session, readable on this device only |
 | `Sources/PushRegistration.swift` | Notification permission and the APNs token |
-| `Tests/` | Unit and screen tests, and the server they talk to |
+| `Tests/` | Tests that run inside the app on a simulator, and the server they talk to |
 
 The page's side of the bridge is `packages/client-core/src/mobile`.
 

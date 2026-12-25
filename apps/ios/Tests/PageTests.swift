@@ -149,6 +149,44 @@ final class PageTests: XCTestCase {
             + #"{"method":"GET","cookie":null,"origin":null,"body":""},"http.error","GET"]"#)
     }
 
+    func testThePageEndsAboveTheKeyboard() async throws {
+        let page = try self.page
+        func height() -> CGFloat { page.webView.frame.height }
+        let full = height()
+        // The page brings up the keyboard only after a tap, so a native field does it here.
+        let field = UITextField()
+        page.view.addSubview(field)
+        defer { field.removeFromSuperview() }
+        XCTAssertTrue(field.becomeFirstResponder())
+        for _ in 0..<300 where height() > full - 200 { try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertLessThan(height(), full - 200)
+
+        let inner = try await evaluate("""
+        for (let i = 0; i < 100 && innerHeight > limit; i++) await new Promise(resolve => setTimeout(resolve, 100));
+        return innerHeight;
+        """, ["limit": full - 200])
+        XCTAssertEqual(try XCTUnwrap(inner as? Double), height(), accuracy: 1)
+
+        field.resignFirstResponder()
+        for _ in 0..<300 where height() < full { try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertEqual(height(), full)
+    }
+
+    func testTheSignInScreenOffersTheServersProviders() async throws {
+        let shown = try await evaluate("""
+        for (let i = 0; i < 600; i++) {
+          if (document.querySelector('[data-testid="signin-oauth-google-btn"]')) return true;
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+        return false;
+        """)
+        let attachment = XCTAttachment(image: try await page.webView.takeSnapshot(configuration: nil))
+        attachment.name = "sign-in"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        XCTAssertEqual(shown as? Bool, true)
+    }
+
     func testThePageGoesOnUnderTheSystemBrowserAndClosesIt() async throws {
         let page = try self.page
         let opened = try await evaluate("""

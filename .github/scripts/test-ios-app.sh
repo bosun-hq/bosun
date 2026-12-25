@@ -11,10 +11,10 @@ device="$(xcrun simctl list devices available --json | jq -r '
     | select(.name | startswith("iPhone")) | {udid, name, runtime: $runtime.key}]
   | sort_by(.runtime | [scan("[0-9]+") | tonumber]) | last | .udid // empty')"
 [[ -n "$device" ]] || { echo "::error::This runner has no iPhone simulator"; exit 1; }
-xcrun simctl boot "$device" || true
-xcrun simctl bootstatus "$device" -b
 # With a hardware keyboard connected the simulator never shows its own.
 defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
+# The first start takes many minutes on a busy runner. The app is built in the meantime.
+xcrun simctl boot "$device" || true
 
 mkdir -p "$out"
 bun apps/ios/Tests/server.ts > "$out/server" &
@@ -24,7 +24,7 @@ until [[ -s "$out/server" ]]; do sleep 0.2; done
 # xcodebuild passes TEST_RUNNER_* to the tests without the prefix.
 status=0
 TEST_RUNNER_BOSUN_TEST_SERVER="$(cat "$out/server")" \
-  bun scripts/build-ios-app.ts simulator --out "$out" --test "id=$device" || status=$?
+  bun scripts/build-ios-app.ts simulator --out "$out" --test "$device" || status=$?
 if [[ -d "$out/Tests.xcresult" ]]; then
   xcrun xcresulttool export attachments --path "$out/Tests.xcresult" --output-path "$out/screenshots" || true
 fi

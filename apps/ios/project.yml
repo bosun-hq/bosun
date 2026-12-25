@@ -59,8 +59,7 @@ targets:
     type: bundle.unit-test
     platform: iOS
     sources:
-      - path: Tests
-        includes: ["PageTests.swift"]
+      - path: Tests/PageTests.swift
     dependencies:
       - target: Bosun
     settings:
@@ -69,24 +68,11 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         TEST_HOST: $(BUILT_PRODUCTS_DIR)/Bosun.app/Bosun
         BUNDLE_LOADER: $(TEST_HOST)
-  BosunUITests:
-    type: bundle.ui-testing
-    platform: iOS
-    sources:
-      - path: Tests
-        includes: ["ScreenTests.swift"]
-    dependencies:
-      - target: Bosun
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.bosun.client.uitests
-        GENERATE_INFOPLIST_FILE: YES
 schemes:
   Bosun:
     build:
       targets:
         Bosun: all
         BosunTests: [test]
-        BosunUITests: [test]
     test:
-      targets: [BosunTests, BosunUITests]
+      targets: [BosunTests]

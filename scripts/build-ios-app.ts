@@ -2,7 +2,7 @@
 /**
  * Builds the iOS app: the shared web UI (`apps/web`) inside the native shell of `apps/ios`.
  *
- *   bun scripts/build-ios-app.ts simulator --out DIR [--api-origin https://...] [--test DESTINATION]
+ *   bun scripts/build-ios-app.ts simulator --out DIR [--api-origin https://...] [--test SIMULATOR_UDID]
  *   bun scripts/build-ios-app.ts device --out DIR --version X.Y.Z --build N --channel production|staging --api-origin https://...
  *
  * Both leave an unsigned `Bosun.app` in DIR. The device build is signed by `scripts/package-ios-release.py`.
@@ -28,7 +28,7 @@ export interface IosBuild {
   version: string;
   build: string;
   apiOrigin?: string;
-  /** An xcodebuild destination on which to run the app's tests after the build. */
+  /** The simulator on which to run the app's tests after the build. It may still be starting. */
   test?: string;
 }
 
@@ -108,6 +108,7 @@ export function buildIosApp(options: IosBuild): string {
     const project = prepareIosProject(work, options.apiOrigin);
     run(["xcodegen", "generate", "--spec", "project.yml"], project);
     const configuration = options.channel === "development" ? "Debug" : "Release";
+    const simulator = options.test ? `id=${options.test}` : "generic/platform=iOS Simulator";
     const xcodebuild = [
       "xcodebuild", "-project", "Bosun.xcodeproj", "-scheme", "Bosun", "-configuration", configuration,
       "-derivedDataPath", join(work, "derived"), ...xcodeSettings(options),
@@ -115,13 +116,14 @@ export function buildIosApp(options: IosBuild): string {
     if (options.sdk === "iphoneos") {
       run([...xcodebuild, "-destination", "generic/platform=iOS", "CODE_SIGNING_ALLOWED=NO", "build"], project);
     } else {
-      run([...xcodebuild, "-destination", options.test ?? "generic/platform=iOS Simulator",
+      run([...xcodebuild, "-destination", simulator,
         options.test ? "build-for-testing" : "build"], project);
     }
     mkdirSync(options.out, { recursive: true });
     const products = join(work, "derived/Build/Products");
     if (options.test) {
-      run([...xcodebuild, "-destination", options.test, "-resultBundlePath", join(options.out, "Tests.xcresult"),
+      run(["xcrun", "simctl", "bootstatus", options.test, "-b"], project);
+      run([...xcodebuild, "-destination", simulator, "-resultBundlePath", join(options.out, "Tests.xcresult"),
         // A test that hangs on a busy machine ends as a failure, not with the job's time limit.
         "-test-timeouts-enabled", "YES", "-default-test-execution-time-allowance", "600", "test-without-building"], project);
     }
