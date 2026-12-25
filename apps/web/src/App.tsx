@@ -2304,7 +2304,8 @@ function BosunShell({
                   source={source}
                   desktop
                   requestedTool={taskCenterRequest}
-              onOpenProjectTool={openProjectTool}
+                  onOpenProjectTool={openProjectTool}
+                  onCreatedUnsent={openUnsent}
                   onOpenThread={openThreadAt}
                   onOpenSubtask={openSubtaskSplit}
                   onOpenMachineSettings={() => openMachineSettings()}

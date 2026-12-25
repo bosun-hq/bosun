@@ -432,6 +432,10 @@ describe("Bosun Mobile Web PWA", () => {
     fireEvent.click(screen.getByTestId("thread-back-btn"));
     fireEvent.click(screen.getByTestId("tab:tasks"));
     fireEvent.click(screen.getByTestId("task-retry:sub_failed_demo"));
+    // Nothing runs again before it was read and confirmed.
+    expect(demo.subtasks().find(s => s.id === "sub_failed_demo")?.state).toBe("failed");
+    expect(screen.getByTestId("subtask-retry-dialog")).toHaveTextContent("校验旧版 CUDA 12.1 回退路径");
+    fireEvent.click(screen.getByTestId("subtask-retry-confirm"));
     await waitFor(() => {
       expect(demo.subtasks().find(s => s.id === "sub_failed_demo")?.state).toBe("running");
     });
@@ -2488,8 +2492,7 @@ describe("Bosun Mobile Web PWA", () => {
     fireEvent.keyDown(searchInput2, { key: "Enter" });
     expect(screen.queryByTestId("command-palette")).not.toBeInTheDocument();
     expect(screen.getByTestId("task-board")).toBeInTheDocument();
-    // Single heading only (no duplicate `任务` title in top bar!)
-    expect(screen.queryByTestId("page-title")).not.toBeInTheDocument();
+    expect(screen.getByTestId("page-title")).toHaveTextContent("任务");
 
     // Open TaskOrchestratorModal -> ZERO native <select>; ChoiceSelect is portaled to document.body & Escape closes ONLY the dropdown!
     fireEvent.click(screen.getByTestId("project-row:remote:github.com/bosun-hq/bosun"));
@@ -2560,7 +2563,7 @@ describe("Bosun Mobile Web PWA", () => {
     });
     const { unmount: unmountZeroTasks } = render(<App initialSource={zeroTasksSource} />);
     fireEvent.click(screen.getByTestId("sidebar-tasks-btn"));
-    expect(screen.queryByTestId("page-title")).not.toBeInTheDocument();
+    expect(screen.getByTestId("page-title")).toHaveTextContent("任务");
     expect(screen.getByTestId("task-board-empty")).toHaveTextContent("还没有已连接的机器");
     fireEvent.click(screen.getByTestId("tasks-connect-machine-btn"));
     expect(screen.getByTestId("connect-machine-guide")).toBeInTheDocument();

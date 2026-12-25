@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from "react";
-import { ArrowLeft, Clock, GitPullRequest, Globe } from "lucide-react";
+import { ArrowLeft, Clock, GitPullRequest, Globe, Plus } from "lucide-react";
 import {
   buildProjectHomes,
   projectSource,
   type BosunDataSource,
   type SubtaskItem,
   type ThreadId,
+  type WorkTaskStatus,
   type WorkTaskTarget,
 } from "@bosun/client-core";
 import {
@@ -14,7 +15,14 @@ import {
   useWakeListReconciler,
   WakeAndWebhookPanel,
 } from "../components/AutomationPanels.tsx";
-import { TaskList } from "../components/TaskList.tsx";
+import { SkeletonRows, useLoadPhase } from "../components/Loading.tsx";
+import { Button } from "../components/kit.tsx";
+import { OrchestrationMapView, TaskViewSwitch, type TaskBoardViewMode } from "../components/OrchestrationMapView.tsx";
+import { orchestrationReadiness, TaskList } from "../components/TaskList.tsx";
+import { TaskOrchestratorModal } from "../components/TaskOrchestratorModal.tsx";
+import { useWorkTasks } from "../components/TaskRow.tsx";
+import { useStoredState } from "../components/useStoredState.ts";
+import type { UnsentStart } from "./NewThreadScreen.tsx";
 
 /** What a project page also shows. The overview offers these only for sessions that belong to no project. */
 export type ProjectTool = "plans" | "schedules" | "browser";
@@ -50,6 +58,8 @@ export function ProjectToolPanel({
   }
 }
 
+const isTaskView = (value: unknown): value is TaskBoardViewMode => value === "list" || value === "map";
+
 function toolsInUse(source: BosunDataSource): ProjectTool[] {
   const used: Record<ProjectTool, boolean> = {
     plans: Boolean(
@@ -68,6 +78,7 @@ export function TasksTab({
   requestedTool,
   onOpenThread,
   onOpenSubtask,
+  onCreatedUnsent,
   onOpenProjectTool,
   onOpenMachineSettings,
   onOpenConnectMachine,
@@ -77,6 +88,7 @@ export function TasksTab({
   requestedTool?: { tool: ProjectTool; seq: number } | null;
   onOpenThread: (threadId: ThreadId, itemId?: string) => void;
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
+  onCreatedUnsent?: (unsent: UnsentStart) => void;
   /** Opens the tool where the session lives: its project, or this page when it has none. */
   onOpenProjectTool: (threadId: ThreadId, tool: ProjectTool) => void;
   onOpenMachineSettings?: () => void;
@@ -88,6 +100,14 @@ export function TasksTab({
   }, [requestedTool?.seq, requestedTool?.tool]);
   useWakeListReconciler(source, source.wakeJobs?.() ?? []);
 
+  const [view, setView] = useStoredState<TaskBoardViewMode>("bosun.web.task-view.v1", "list", isTaskView);
+  const [orchestrating, setOrchestrating] = useState(false);
+  const { ready, reason } = orchestrationReadiness(source);
+  const tasks = useWorkTasks(source);
+  const count = (...statuses: WorkTaskStatus[]) => tasks.filter(task => statuses.includes(task.status)).length;
+  const connection = source.connection();
+  const loading = useLoadPhase(tasks.length === 0 && (connection === "connecting" || connection === "reconnecting" || source.threadsLoading?.() === true));
+
   const homes = buildProjectHomes(source.machines(), source.threads());
   const loose = projectSource(source, homes, null);
   const looseTools = toolsInUse(loose);
@@ -97,15 +117,17 @@ export function TasksTab({
     else onOpenProjectTool(target.threadId, target.type);
   };
 
-  const heading = tool ? `${PROJECT_TOOL_TITLE[tool]} · 无项目会话` : "总览";
+  const heading = tool ? `${PROJECT_TOOL_TITLE[tool]} · 无项目会话` : "任务";
   const back = tool && (
     <button type="button" data-testid="task-center-back" className="btn btn--ghost btn--sm" onClick={() => setTool(null)}>
       <ArrowLeft size={14} strokeWidth={1.8} />
-      <span>返回总览</span>
+      <span>返回任务</span>
     </button>
   );
   const body = tool ? (
     <ProjectToolPanel tool={tool} source={loose} onOpenThread={onOpenThread} />
+  ) : loading !== "idle" ? (
+    <SkeletonRows testId="task-board-loading" label={loading === "slow" ? "仍在读取任务…" : "正在读取任务"} />
   ) : (
     <>
       <TaskList
@@ -133,19 +155,59 @@ export function TasksTab({
   );
 
   if (desktop) {
+    const orchestrator = orchestrating && (
+      <TaskOrchestratorModal
+        source={source}
+        onClose={() => setOrchestrating(false)}
+        onCreated={onOpenThread}
+        {...(onCreatedUnsent ? { onCreatedUnsent } : {})}
+      />
+    );
+    if (view === "map" && !tool) {
+      return (
+        <div className="bosun-task-shell" data-testid="tasks-desktop-root">
+          <OrchestrationMapView
+            source={source}
+            view="map"
+            onViewChange={setView}
+            canOrchestrate={ready}
+            {...(reason ? { orchestrateDisabledReason: reason } : {})}
+            onOrchestrate={() => setOrchestrating(true)}
+            onOpenThread={onOpenThread}
+            {...(onOpenSubtask ? { onOpenSubtask } : {})}
+            {...(onOpenMachineSettings ? { onOpenMachineSettings } : {})}
+            {...(onOpenConnectMachine ? { onOpenConnectMachine } : {})}
+          />
+          {orchestrator}
+        </div>
+      );
+    }
     return (
       <div className="bosun-task-shell" data-testid="tasks-desktop-root">
         <div className="bosun-task-board" data-testid="task-board">
           <div className="scroll-body bosun-task-board__scroll" data-testid="task-board-scroll">
             <div className="bosun-task-board__inner">
-              <div className="bosun-task-page-title-row">
-                <h1 className="bosun-task-page-title">{heading}</h1>
-                {back}
+              <div className="bosun-task-board__header">
+                <div className="bosun-task-page-title-row">
+                  <h1 className="bosun-task-page-title">{heading}</h1>
+                  {back ?? (
+                    <>
+                      <span title={reason}><Button testId="task-board-orchestrate" label="编排任务" variant="primary" leading={<Plus size={14} strokeWidth={2} />} disabled={!ready} onClick={() => setOrchestrating(true)} /></span>
+                      <TaskViewSwitch view={view} onChange={setView} />
+                    </>
+                  )}
+                </div>
+                {!tool && tasks.length > 0 && (
+                  <p className="bosun-task-board__lead" data-testid="task-board-lead">
+                    {count("needs_you", "review")} 个待处理，{count("running")} 个执行中，{count("todo") > 0 && `${count("todo")} 个待做，`}{count("done", "ended")} 个已结束。
+                  </p>
+                )}
               </div>
               {body}
             </div>
           </div>
         </div>
+        {orchestrator}
       </div>
     );
   }

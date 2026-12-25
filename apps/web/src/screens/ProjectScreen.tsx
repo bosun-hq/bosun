@@ -220,6 +220,7 @@ export function ProjectScreen({
           <TaskList
             source={scoped}
             desktop={desktop}
+            compact={beside}
             actions={
               <>
                 {desktop && hasDependencies && (

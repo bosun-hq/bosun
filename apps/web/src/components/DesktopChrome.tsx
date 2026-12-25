@@ -1396,7 +1396,7 @@ export function DesktopTopBar({
             )}
             <strong className="bosun-crumb-page">新线程</strong>
           </div>
-        ) : activeRoute === "tasks" || activeRoute === "new" ? null : (
+        ) : activeRoute === "new" ? null : (
           <span data-testid="page-title" style={{ fontSize: 14, fontWeight: 600, color: "var(--title)" }}>{(activeRoute === "threads" && projectName) || routeTitle}</span>
         )}
         {activeRoute === "threads" && projectTabs}
