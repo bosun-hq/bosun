@@ -3641,6 +3641,16 @@ pub struct PermissionPolicyStore {
 }
 
 impl PermissionPolicyStore {
+    /// The resolved folder with the files that people attached to messages of this thread, if there is one.
+    pub fn attachments_dir(&self, thread: &str) -> Option<PathBuf> {
+        if thread.is_empty() || thread.contains(['/', '\\']) || thread.contains("..") {
+            return None;
+        }
+        let root = fs::canonicalize(self.path.parent()?.join("attachments")).ok()?;
+        let dir = fs::canonicalize(root.join(thread)).ok()?;
+        (dir.parent() == Some(root.as_path())).then_some(dir)
+    }
+
     /// Opens or creates `<bosun_home>/permission-policy.json`.
     pub fn open(
         bosun_home: &Path,

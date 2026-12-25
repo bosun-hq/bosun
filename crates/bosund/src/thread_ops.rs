@@ -6031,6 +6031,21 @@ mod tests {
     // --- 1. ParsedQueueEdit ---
 
     #[test]
+    fn accepts_an_attachment_as_the_clients_send_it() {
+        let case: Value = serde_json::from_str(include_str!(
+            "../../../packages/client-core/src/models/message-attachment.case.json"
+        ))
+        .unwrap();
+        let parsed = parse_attachment_metas(std::slice::from_ref(&case)).unwrap();
+        assert_eq!((parsed[0].id.as_str(), parsed[0].size), ("att_1", 12));
+        for key in ["id", "name", "mime", "size", "blob", "fileKey"] {
+            let mut incomplete = case.clone();
+            incomplete.as_object_mut().unwrap().remove(key);
+            assert!(parse_attachment_metas(&[incomplete]).is_err(), "{key}");
+        }
+    }
+
+    #[test]
     fn queue_edit_parses_real_client_wire_format_and_legacy_format() {
         // Real client wire format: cancel
         let cancel = ParsedQueueEdit::parse(&json!({

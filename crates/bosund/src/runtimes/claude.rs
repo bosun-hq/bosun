@@ -983,12 +983,19 @@ fn build_updated_plan_input(
     Value::Object(obj)
 }
 
+/// Whether an absolute path names a regular file that really is inside `dir`, which is already resolved.
+fn is_file_in(raw_path: &str, dir: &Path) -> bool {
+    let path = Path::new(raw_path);
+    path.is_absolute() && std::fs::canonicalize(path).is_ok_and(|real| real.starts_with(dir) && real.is_file())
+}
+
 fn build_claude_policy_and_binding(
     tool_name: &str,
     input: &Value,
     cwd: &Path,
     project_root: &Path,
     project_id: Option<&str>,
+    attachments: Option<&Path>,
 ) -> (
     ApprovalPolicyAction,
     ApprovalType,
@@ -1125,8 +1132,10 @@ fn build_claude_policy_and_binding(
                         .as_deref()
                         .is_some_and(|p| p.split('/').any(denied_project_component))
             });
-            let outside = cls.as_ref().is_some_and(|c| c.outside_project);
-            let confined_read = !denied
+            // The person gave this conversation the file by attaching it, so reading it needs no question.
+            let attached = matches!(tool_name, "Read" | "Grep") && attachments.is_some_and(|dir| is_file_in(raw_path, dir));
+            let outside = !attached && cls.as_ref().is_some_and(|c| c.outside_project);
+            let confined_read = attached || !denied
                 && !outside
                 && (raw_path.is_empty()
                     || cls
@@ -1670,6 +1679,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
     };
 
     let project_root = ctx.project_root.clone().unwrap_or_else(|| cwd.clone());
+    let attachments = ctx.permissions.attachments_dir(&thread_id);
     let (mut policy_action, approval_type, action, summary, mut detail, exact_key) =
         build_claude_policy_and_binding(
             &tool_name,
@@ -1677,6 +1687,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
             &cwd,
             &project_root,
             ctx.project_id.as_deref(),
+            attachments.as_deref(),
         );
     if approval_type == ApprovalType::FileChange {
         crate::runtimes::protected_paths::guard(&mut policy_action, &ctx, &project_root, Some(claude_config_dir())).await;
@@ -1807,7 +1818,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
             // The rules or the target may have changed while the card waited.
             let refused = answer.as_ref().ok().filter(|res| res.decision.is_approved() && !res.cancelled).and_then(|_| {
                 let (now, _, now_action, ..) = build_claude_policy_and_binding(
-                    &policy_tool, &input, &cwd, &project_root, ctx.project_id.as_deref(),
+                    &policy_tool, &input, &cwd, &project_root, ctx.project_id.as_deref(), attachments.as_deref(),
                 );
                 if policy::decide(&ctx, &thread_id, &runtime_gen, &policy_tool, &input, &now) == RuleEffect::Deny {
                     Some("Bosun policy denies this action.")

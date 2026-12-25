@@ -7929,7 +7929,7 @@ impl ClientEngine {
     }
 
     /// Seals and stores every attachment of one outgoing message and returns the references the
-    /// `send` command carries (`{ name, mime, blob, fileKey, size }`, the shape the TypeScript
+    /// `send` command carries (`{ id, name, mime, blob, fileKey, size }`, the shape the TypeScript
     /// client sends and `bosund` materializes). Fails as a whole: a message is never sent with
     /// some of its attachments missing.
     async fn upload_live_attachments(
@@ -7966,6 +7966,7 @@ impl ClientEngine {
             let bytes = Zeroizing::new(att.bytes.unwrap_or_default());
             let reference = self.upload_thread_blob(thread_id, &bytes).await?;
             let mut entry = json!({
+                "id": att.id,
                 "name": att.filename,
                 "mime": att.mime_type,
                 "blob": reference.blob,
