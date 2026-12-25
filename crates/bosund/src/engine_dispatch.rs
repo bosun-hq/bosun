@@ -3250,17 +3250,16 @@ async fn handle_quota_or_runtime_refresh(
         let wait = tokio::time::timeout(std::time::Duration::from_secs(12), async {
             let mut answers = Vec::new();
             for one in asked {
-                answers.extend(one.await.ok().flatten());
+                answers.extend(one.await.ok());
             }
             answers
         });
         let answers = wait.await.unwrap_or_default();
         shared.discovery_notify.notify_one();
         let session = session.detached(&shared);
-        if answers.is_empty() || answers.contains(&true) {
-            session.send_accepted(&shared, &sender, &cmd_id, "applied", Map::new());
-        } else {
-            session.send_rejected(&shared, &sender, &cmd_id, "unavailable");
+        match crate::quota::refusal(&answers) {
+            Some(reason) => session.send_rejected(&shared, &sender, &cmd_id, reason),
+            None => session.send_accepted(&shared, &sender, &cmd_id, "applied", Map::new()),
         }
         later.done(&session);
     });

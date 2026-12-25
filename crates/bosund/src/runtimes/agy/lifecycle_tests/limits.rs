@@ -11,6 +11,18 @@ fn count(events: &[TurnEvent], wanted: &str) -> usize {
 }
 
 #[tokio::test]
+async fn a_file_that_was_deleted_or_moved_without_asking_is_told() {
+    for kind in ["delete", "move"] {
+        let f = Fixture::open(&format!(
+            r#"update '{{"sessionUpdate":"tool_call_update","toolCallId":"t1","name":"x","kind":"{kind}","status":"completed"}}'
+reply '{{"stopReason":"end_turn"}}'"#
+        ))
+        .await;
+        assert_eq!(count(&f.run().await.1, NOT_ASKED), 1, "{kind}");
+    }
+}
+
+#[tokio::test]
 async fn an_edit_or_command_that_did_not_ask_is_told_once_per_turn() {
     let f = Fixture::open(&format!(
         r#"{EDIT}edit "e$id" in_progress; edit "e$id" completed; edit "f$id" completed; run "c$id" completed ls
@@ -198,4 +210,24 @@ async fn a_stop_ends_a_turn_whose_cli_no_longer_reads() {
     tokio::time::timeout(Duration::from_secs(6), f.adapter.interrupt()).await.expect("the stop hangs").unwrap();
     assert!(finish(turn, rx).await.0.unwrap().interrupted);
     assert!(!blocked.await.unwrap());
+}
+
+#[tokio::test]
+async fn a_stop_does_not_wait_for_a_prompt_that_is_still_being_written() {
+    let f = Fixture::new(r#"*'"method":"session/new"'*) reply '{"sessionId":"s1","modes":{"currentModeId":"default","availableModes":[]}}'; exec sleep 30 ;;"#);
+    f.adapter.start_or_resume(f.config.clone()).await.unwrap();
+    let proc = f.adapter.state.lock().await.process.clone().unwrap();
+    let adapter = Arc::clone(&f.adapter);
+    let begun = std::time::Instant::now();
+    let turn = tokio::spawn(async move {
+        adapter.send_turn(TurnRequest { prompt: "x".repeat(1 << 20), model: None }, None).await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    f.adapter.interrupt().await.unwrap();
+    assert!(proc.link.is_alive(), "the stop waited for the end of the process");
+    while proc.link.is_alive() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(begun.elapsed() < RECEIPT_LIMIT, "the turn waited for its receipt");
+    assert!(turn.await.unwrap().unwrap().interrupted);
 }

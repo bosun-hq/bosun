@@ -48,6 +48,8 @@ export const QUOTA_ERROR_REASONS = ["network", "timeout", "failed", "unreadable"
 export interface RuntimeQuotaError {
   reason: typeof QUOTA_ERROR_REASONS[number];
   at: number;
+  /** The person refreshed a moment ago, and the machine does not ask again for them before this time. */
+  retryAt?: number;
 }
 
 export interface RuntimeSummary {
@@ -138,9 +140,10 @@ export function readRuntimeModels(raw: unknown): RuntimeModel[] | undefined {
 /** A reason that this reader does not know is still a failure. */
 export function readRuntimeQuotaError(raw: unknown): RuntimeQuotaError | undefined {
   const error = object(raw);
-  if (!error || typeof error.reason !== "string" || typeof error.at !== "number" ||
-      !Number.isSafeInteger(error.at) || error.at <= 0 || error.at > 8.64e15) return undefined;
-  return { reason: QUOTA_ERROR_REASONS.find(reason => reason === error.reason) ?? "failed", at: error.at };
+  const isTime = (at: unknown): at is number => typeof at === "number" && Number.isSafeInteger(at) && at > 0 && at <= 8.64e15;
+  if (!error || typeof error.reason !== "string" || !isTime(error.at)) return undefined;
+  return { reason: QUOTA_ERROR_REASONS.find(reason => reason === error.reason) ?? "failed", at: error.at,
+    ...(isTime(error.retryAt) && { retryAt: error.retryAt }) };
 }
 
 /** `at` is the inventory's own timestamp; it bounds how far ahead an update check's time may be (§11.5). */

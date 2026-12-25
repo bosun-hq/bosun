@@ -6,7 +6,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
-/** `asked` answers a question about the quota, or null fails it. `turn` is what the agent reports during a turn.
+/** `asked` answers a question about the quota, or null fails it. For `codex`, "no account" is a provider of the
+ * person's own, and for `claude`, "rate limited" is what the provider answers. `turn` is what the agent reports during a turn.
  * For `agy`, `says` is what a failed `agy usage` writes, and `signedOut` is when `agy acp` asks for a sign-in. */
 export type Numbers = Record<"codex" | "claude" | "agy", { asked: unknown; turn?: object[]; says?: string; signedOut?: "session" | "prompt" | null }>;
 
@@ -23,6 +24,7 @@ async function codex() {
   for await (const { id, method, params } of lines()) {
     const reply = (result: object) => send({ id, result });
     if (method === "initialize") reply({ userAgent: "fake" });
+    else if (method === "account/read" && numbers().asked === "no account") reply({ account: null, requiresOpenaiAuth: false });
     else if (method === "account/read")
       reply({
         account: { type: "chatgpt", email: "fake@example.test", planType: "pro" }, requiresOpenaiAuth: true,
@@ -58,7 +60,9 @@ async function claude() {
         send({ type: "control_response", response: { subtype: "success", request_id: message.request_id, response } });
       if (message.request.subtype === "get_usage") {
         const { asked } = numbers();
-        reply(asked ? { subscription_type: "max", rate_limits_available: true, rate_limits: asked } : {});
+        if (asked === "rate limited")
+          send({ type: "control_response", response: { subtype: "error", request_id: message.request_id, error: "429 rate limited" } });
+        else reply(asked ? { subscription_type: "max", rate_limits_available: true, rate_limits: asked } : {});
       } else
         reply({
           models: [{ value: "default", displayName: "Claude Fake" }],
@@ -100,7 +104,7 @@ async function agy() {
         update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "好了" } });
         reply({ stopReason: "end_turn" });
       }
-    } else if (id !== undefined && method) reply({ sessionId: "agy_1" });
+    } else if (id !== undefined && method) reply({ sessionId: "agy_1", modes: { currentModeId: "default", availableModes: [] } });
   }
 }
 

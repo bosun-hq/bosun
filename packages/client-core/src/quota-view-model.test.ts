@@ -624,6 +624,15 @@ describe("a quota that could not be read again", () => {
     expect(statusReadings([machine], [], NOW).rows[0]).toMatchObject({ period: "上次" });
   });
 
+  test("says when a refresh is possible again, until then", () => {
+    const machine = agy({ quotaGroups: agyGroups(NOW - 5 * MIN), quotaError: { ...failed, retryAt: NOW + MIN } });
+    const said = (now: number) => [
+      quotaFailures([machine], now)[0]!.text, buildPopoverQuotaView([machine], "connected", now).sections[0]!.groups[0]!.staleNote,
+    ];
+    for (const text of said(NOW)) expect(text).toMatch(/刚刚已刷新，.*\d\d:\d\d 后可再试。?$/);
+    for (const text of said(NOW + MIN)) expect(text).not.toContain("刚刚已刷新");
+  });
+
   test("a newer number is not cached", () => {
     const machine = agy({ quotaGroups: agyGroups(NOW), quotaError: failed });
     expect(buildPopoverQuotaView([machine], "connected", NOW).sections[0]!.groups.some(group => group.staleNote || group.quotaError)).toBe(false);
@@ -644,14 +653,17 @@ describe("a quota that could not be read again", () => {
   test("an empty quota page names an offline machine and an agent that was not found", () => {
     const machine = agy({});
     expect(quotaEmptyText([{ ...machine, online: false }])).toBe("暂无额度数据：“Mac mini” 离线，上线后才能读取。");
+    // A machine that may be online is not called offline.
+    expect(quotaEmptyText([{ ...machine, online: false, presenceUnknown: true }])).toBe("暂无额度数据。");
+    expect(quotaEmptyText([{ ...machine, online: false }, { ...machine, presenceUnknown: true }])).toBe("暂无额度数据。");
     expect(quotaEmptyText([machine], "Codex")).toBe("暂无额度数据：“Mac mini” 上没有找到 Codex。");
     expect(quotaEmptyText([{ ...machine, runtimes: [] }])).toBe("暂无额度数据：“Mac mini” 上没有找到可以读取额度的 agent。");
     expect(quotaEmptyText([machine])).toBe("暂无额度数据。");
     expect(quotaEmptyText([])).toBe("暂无额度数据。");
   });
 
-  test("the desktop app passes the reason on", () => {
-    const bridge = new DesktopBridgeDataSource(
+  test("the desktop app passes the reason on, and marks only the numbers from before it", () => {
+    const usageAt = (quotaGroups?: unknown[]) => new DesktopBridgeDataSource(
       { baseUrl: "http://127.0.0.1:41234", token: "tok_q9", client: "bosun-desktop" },
       {
         state: {
@@ -661,7 +673,8 @@ describe("a quota that could not be read again", () => {
             id: "dev_mac", name: "Mac mini", platform: "macOS", online: true, isLocal: true, lastSeenMs: Date.now(),
             runtimes: [{
               id: "agy", displayName: "Antigravity", installed: true, enabled: true, loggedIn: true, healthy: true,
-              quotaError: { reason: "network", at: Date.now() },
+              quotaError: { reason: "network", at: Date.now() - MIN },
+              quotaGroups,
             }],
           }],
           projects: [], threads: [], attention: [], subtasks: [],
@@ -672,9 +685,12 @@ describe("a quota that could not be read again", () => {
         },
         threadDetails: {},
       } as unknown as ConstructorParameters<typeof DesktopBridgeDataSource>[1],
-    );
-    const usage = bridge.usage({ range: "30d", machineId: null, runtime: null });
+    ).usage({ range: "30d", machineId: null, runtime: null });
+    const usage = usageAt();
     expect(usage.limitNotes).toEqual([expect.stringContaining("额度刷新失败：网络连接失败")]);
     expect(usage.limits.map(limit => [limit.remainingPct, limit.cached])).toEqual([[97, true]]);
+    const group = (observedAt: number) => [{ key: "gemini", windows: [{ window: "weekly", remaining: 0.97, resetAt: null, observedAt, limited: false }] }];
+    expect(usageAt(group(Date.now() - 2 * MIN)).limits[0]!.cached).toBe(true);
+    expect(usageAt(group(Date.now())).limits[0]!.cached).toBeUndefined();
   });
 });

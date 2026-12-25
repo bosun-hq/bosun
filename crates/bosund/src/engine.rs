@@ -83,7 +83,7 @@ use crate::protocol::{
 };
 use crate::prs::MachinePreferencesStore;
 use crate::push;
-use crate::quota::QuotaErrorReason;
+use crate::quota::{Answer, QuotaErrorReason};
 use crate::queue::{BoxFuture, DispatchOutcome, QueueEngine, TurnDispatcher};
 use crate::record_size;
 use crate::relay::{LocalIpcHandler, LocalIpcRequest, LocalIpcResponse, LocalPeerServer};
@@ -101,6 +101,7 @@ use crate::direct_lan::{
 use crate::runtimes::discovery::{
     discover_active_runtimes, find_runtime_binary, probe_cli_version, probe_one, DiscoveredRuntime,
 };
+use crate::runtimes::sign_in::AgyProof;
 use crate::runtimes::{
     AdapterError, IdleSupervisor, RuntimeInteractionCtx, RuntimeRegistry, RuntimeSessionConfig,
     RuntimeSessionExtras, SessionLoss, TurnEvent, TurnRequest, TurnResult,
@@ -1644,21 +1645,24 @@ impl EngineShared {
     }
 
     /// The CLI proved that it is signed in, or that it is not.
-    pub(crate) fn agy_told(&self, signed_in: bool) {
-        if signed_in {
+    pub(crate) fn agy_told(&self, signed_in: bool, by: AgyProof) {
+        let (changed, signed_out) = {
+            let mut state = self.runtime_sign_in.lock().unwrap();
+            (state.agy_told(signed_in, by), state.agy_signed_out())
+        };
+        if !signed_out {
             self.agy_probe_state.lock().unwrap().record_verified_login(Utc::now().timestamp_millis());
         }
-        if self.runtime_sign_in.lock().unwrap().agy_told(signed_in) {
+        if changed {
             info!(runtime = "agy", signed_in, "the sign-in changed");
             self.discovery_notify.notify_one();
         }
     }
 
-    pub(crate) async fn ask_agy_sign_in(&self) {
+    /// Whether a session opens, or none if the CLI did not tell.
+    pub(crate) async fn ask_agy_sign_in(&self) -> Option<bool> {
         let _gate = self.agy_probe_gate.lock().await;
-        if let Some(bin) = find_runtime_binary(RuntimeId::Agy, &user_home()) {
-            ask_agy_catalog(self, &bin, None).await;
-        }
+        ask_agy_catalog(self, &find_runtime_binary(RuntimeId::Agy, &user_home())?, None).await
     }
 
     pub(crate) fn apply_sign_in(&self, runtime: &mut DiscoveredRuntime) {
@@ -5245,7 +5249,7 @@ impl EngineTurnDispatcher {
                     }
                 }
                 if let Err(err) = started {
-                    crate::runtimes::sign_in::turn_told(&self.shared, runtime, Some(&err));
+                    crate::runtimes::sign_in::turn_told(&self.shared, runtime, AgyProof::Session, Some(&err));
                     if let Some(mat) = materialized {
                         mat.cleanup();
                     }
@@ -7047,7 +7051,7 @@ impl EngineTurnDispatcher {
             }
             drop(ev_tx);
             if !matches!(&res, Ok(turn) if turn.interrupted) {
-                crate::runtimes::sign_in::turn_told(&self.shared, runtime, res.as_ref().err());
+                crate::runtimes::sign_in::turn_told(&self.shared, runtime, AgyProof::Use, res.as_ref().err());
             }
             let turn_cancel_reason = match &res {
                 Ok(t) if t.interrupted => "interrupted",
@@ -10124,8 +10128,8 @@ fn cached_runtime_version(shared: &EngineShared, runtime: RuntimeId) -> Option<S
     version.filter(|v| !v.is_empty() && v != "0.0.0")
 }
 
-/// Asks one agent for its models and, if allowed, its quota. Returns whether it told its quota, or none if it has none to tell.
-pub(crate) async fn ask_agent(shared: Arc<EngineShared>, runtime: RuntimeId, manual: bool) -> Option<bool> {
+/// Asks one agent for its models and, if allowed, its quota.
+pub(crate) async fn ask_agent(shared: Arc<EngineShared>, runtime: RuntimeId, manual: bool) -> Answer {
     shared.quota_clock.lock().unwrap().asked(runtime, Utc::now().timestamp_millis());
     let answered = match runtime {
         RuntimeId::Agy => ask_agy(Arc::clone(&shared), manual).await,
@@ -10144,7 +10148,7 @@ pub(crate) async fn ask_agent(shared: Arc<EngineShared>, runtime: RuntimeId, man
         .chain(groups.iter().flat_map(|group| &group.windows).filter_map(|window| window.reset_at))
         .collect();
     let now = Utc::now().timestamp_millis();
-    shared.quota_clock.lock().unwrap().answered(runtime, answered.unwrap_or(true), &resets, now);
+    shared.quota_clock.lock().unwrap().answered(runtime, matches!(answered, Answer::Told | Answer::NoQuota), &resets, now);
     answered
 }
 
@@ -10171,12 +10175,12 @@ fn ask_for_due_quotas(shared: &Arc<EngineShared>) {
 
 /// Serializes `agy --version`, the `agy acp` model catalog probe and `agy usage --json` behind
 /// `agy_probe_gate`, so startup, periodic ticks and manual refreshes never spawn competing `agy` processes.
-async fn ask_agy(shared: Arc<EngineShared>, manual: bool) -> Option<bool> {
+async fn ask_agy(shared: Arc<EngineShared>, manual: bool) -> Answer {
     let known_ver = if manual { None } else { cached_runtime_version(&shared, RuntimeId::Agy) };
     let _gate = shared.agy_probe_gate.lock().await;
     let home = user_home();
     let Some(bin) = find_runtime_binary(RuntimeId::Agy, &home) else {
-        return None;
+        return Answer::NoQuota;
     };
     let probed_ver = match known_ver {
         Some(v) => Some(v),
@@ -10191,11 +10195,12 @@ async fn ask_agy(shared: Arc<EngineShared>, manual: bool) -> Option<bool> {
     let Some(ver) = version else {
         warn!(runtime = "agy", "agy --version probe returned no version");
         shared.discovery_notify.notify_one();
-        return None;
+        return Answer::NoQuota;
     };
 
+    let signed_out = shared.runtime_sign_in.lock().unwrap().agy_signed_out();
     let ask_catalog = manual
-        || shared.runtime_sign_in.lock().unwrap().agy_signed_out()
+        || signed_out
         || shared.usage_store.load_models(RuntimeId::Agy, Some(&ver)).ok().flatten().is_none();
     let mut signed_in = None;
     if ask_catalog {
@@ -10203,16 +10208,17 @@ async fn ask_agy(shared: Arc<EngineShared>, manual: bool) -> Option<bool> {
     }
 
     if !shared.config.lock().unwrap().is_usage_allowed(RuntimeId::Agy) {
-        return None;
+        return Answer::NoQuota;
     }
     if signed_in == Some(false) {
-        return Some(false);
+        return Answer::Failed;
     }
-    let outcome = fetch_agy_quota(&bin, &ver, &shared.usage_store, manual, None).await;
-    let answered = !matches!(outcome, AgyQuotaOutcome::ErrorRetainedCache { .. });
+    // The last manual refresh was with the earlier sign-in, so it holds nothing up.
+    let outcome = fetch_agy_quota(&bin, &ver, &shared.usage_store, manual && !signed_out, None).await;
+    let mut answer = Answer::Told;
     match outcome {
         AgyQuotaOutcome::Fresh { .. } => {
-            shared.agy_told(true);
+            shared.agy_told(true, AgyProof::Use);
             info!(runtime = "agy", version = %ver, "cached agy quota groups");
         }
         AgyQuotaOutcome::Cooldown { cached_groups, .. } => {
@@ -10223,12 +10229,17 @@ async fn ask_agy(shared: Arc<EngineShared>, manual: bool) -> Option<bool> {
                 st.last_verified_login_at.get_or_insert(now_ms);
                 st.last_probe_failed = false;
             }
+            let failed = shared.usage_store.load_quota(RuntimeId::Agy).ok().flatten().is_some_and(|q| q.last_error.is_some());
+            if !has_current || failed {
+                answer = Answer::JustRefreshed;
+            }
         }
         AgyQuotaOutcome::ErrorRetainedCache { reason, .. } => {
+            answer = Answer::Failed;
             // The CLI's own words can name the account, so only the kind of failure is logged.
             warn!(runtime = "agy", version = %ver, reason = reason.as_str(), "agy quota probe failed");
             // `agy usage` has no code for a missing sign-in. `agy acp` does.
-            if !ask_catalog && matches!(reason, QuotaErrorReason::Failed | QuotaErrorReason::Unreadable) {
+            if !ask_catalog && !matches!(reason, QuotaErrorReason::Network) {
                 signed_in = ask_agy_catalog(&shared, &bin, Some(&ver)).await;
             }
             if signed_in.is_none() {
@@ -10242,7 +10253,7 @@ async fn ask_agy(shared: Arc<EngineShared>, manual: bool) -> Option<bool> {
         }
     }
     shared.discovery_notify.notify_one();
-    Some(answered)
+    answer
 }
 
 /// Asks `agy acp` for its models. Returns whether the CLI is signed in, or none if it did not tell.
@@ -10253,7 +10264,7 @@ async fn ask_agy_catalog(shared: &EngineShared, bin: &Path, ver: Option<&str>) -
     }
     let signed_in = if res.signed_out { Some(false) } else { res.logged_in.then_some(true) };
     if let Some(signed_in) = signed_in {
-        shared.agy_told(signed_in);
+        shared.agy_told(signed_in, AgyProof::Session);
     }
     let effective_ver = res.version.as_deref().or(ver);
     if let (Some(ver), Some(models)) = (effective_ver, res.models.as_ref().filter(|models| !models.is_empty())) {
@@ -10268,21 +10279,21 @@ async fn ask_agy_catalog(shared: &EngineShared, bin: &Path, ver: Option<&str>) -
 }
 
 /// Codex `codex app-server`: live `model/list` and consent-gated `account/rateLimits/read`.
-async fn ask_codex(shared: Arc<EngineShared>, manual: bool) -> Option<bool> {
+async fn ask_codex(shared: Arc<EngineShared>, manual: bool) -> Answer {
     let known_ver = if manual { None } else { cached_runtime_version(&shared, RuntimeId::Codex) };
     let home = user_home();
     let unreachable =
         || shared.runtime_sign_in.lock().unwrap().codex_unreachable(&crate::runtimes::sign_in::codex_auth_file());
     let Some(bin) = find_runtime_binary(RuntimeId::Codex, &home) else {
         unreachable();
-        return None;
+        return Answer::NoQuota;
     };
     let Some(ver) = (match known_ver {
         Some(v) => Some(v),
         None => probe_cli_version(RuntimeId::Codex, &bin).await,
     }) else {
         unreachable();
-        return None;
+        return Answer::NoQuota;
     };
     let codex_usage_allowed = shared
         .config
@@ -10327,22 +10338,27 @@ async fn ask_codex(shared: Arc<EngineShared>, manual: bool) -> Option<bool> {
     if changed {
         shared.discovery_notify.notify_one();
     }
-    let has_quota = live.login != Some(LoginState::LoggedOut) && !live.api_key_auth;
-    (codex_usage_allowed && has_quota).then_some(!live.limits.is_empty())
+    if !codex_usage_allowed || (live.login.is_some() && !live.quota_asked) {
+        Answer::NoQuota
+    } else if live.limits.is_empty() {
+        Answer::Failed
+    } else {
+        Answer::Told
+    }
 }
 
 /// Claude Code SDK `initialize` model catalog and consent-gated `get_usage` rate limits.
-async fn ask_claude(shared: Arc<EngineShared>, manual: bool) -> Option<bool> {
+async fn ask_claude(shared: Arc<EngineShared>, manual: bool) -> Answer {
     let known_ver = if manual { None } else { cached_runtime_version(&shared, RuntimeId::Claude) };
     let home = user_home();
     let Some(bin) = find_runtime_binary(RuntimeId::Claude, &home) else {
-        return None;
+        return Answer::NoQuota;
     };
     let Some(ver) = (match known_ver {
         Some(v) => Some(v),
         None => probe_cli_version(RuntimeId::Claude, &bin).await,
     }) else {
-        return None;
+        return Answer::NoQuota;
     };
     let claude_usage_allowed = shared
         .config
@@ -10351,19 +10367,24 @@ async fn ask_claude(shared: Arc<EngineShared>, manual: bool) -> Option<bool> {
         .is_usage_allowed(RuntimeId::Claude);
     let mut changed = false;
     let mut models_saved = false;
-    let mut answered = None;
+    let mut answer = Answer::NoQuota;
     // When usage is allowed, `probe_claude_usage` already sends `initialize` and receives
     // `models` in the same Claude CLI process, saving a full redundant CLI startup!
     if claude_usage_allowed {
-        answered = Some(false);
+        answer = Answer::Failed;
         if let Ok((usage_probe, disk_backed)) = probe_local_claude_usage(
             &bin,
             &claude_metadata_path(&home),
             CLAUDE_USAGE_PROBE_TIMEOUT_SECS,
         ).await
         {
-            // Without a plan, there is no quota to tell.
-            answered = usage_probe.plan.is_some().then_some(usage_probe.rate_limits_available && !usage_probe.rate_limited);
+            answer = match &usage_probe {
+                probe if probe.rate_limited => Answer::RateLimited,
+                // Without a plan, there is no quota to tell.
+                probe if probe.plan.is_none() => Answer::NoQuota,
+                probe if probe.rate_limits_available => Answer::Told,
+                _ => Answer::Failed,
+            };
             if let Some(ref models) = usage_probe.models {
                 if !models.is_empty()
                     && shared
@@ -10437,7 +10458,7 @@ async fn ask_claude(shared: Arc<EngineShared>, manual: bool) -> Option<bool> {
     if changed {
         shared.discovery_notify.notify_one();
     }
-    answered
+    answer
 }
 
 pub(crate) fn spawn_background_runtime_probes(shared: Arc<EngineShared>, manual: bool) {

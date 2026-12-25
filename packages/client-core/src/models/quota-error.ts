@@ -1,5 +1,5 @@
 // What the person reads when an agent's quota could not be refreshed.
-import { QUOTA_ERROR_TEXT } from "./quota-error-text.ts";
+import { QUOTA_ERROR_TEXT, retryAtText } from "./quota-error-text.ts";
 import { extractRuntimeQuotaGroups } from "./quota-view-model.ts";
 import { pastClockText } from "./reset-time.ts";
 import { isVisibleRuntime, runtimeById } from "./runtime-visibility.ts";
@@ -23,10 +23,12 @@ export function quotaFailures(machines: readonly Machine[], now: number, only?: 
       if (runtime.login === "logged_out") return [{ text: `${who} 未登录，请在这台机器上重新登录。`, cached: false }];
       if (!runtime.quotaError) return [];
       const why = `${who} 额度刷新失败：${QUOTA_ERROR_TEXT[runtime.quotaError.reason]}`;
+      const retry = retryAtText(runtime.quotaError, now);
+      const later = retry && `${retry}。`;
       const shown = extractRuntimeQuotaGroups(machine, runtime, now).filter(group => group.quotaError).flatMap(group => group.windows);
-      if (!shown.length) return [{ text: `${why}。`, cached: false }];
+      if (!shown.length) return [{ text: `${why}。${later}`, cached: false }];
       const times = shown.flatMap(window => window.observedAt ?? []);
-      return [{ text: `${why}。显示的是${times.length ? ` ${pastClockText(Math.min(...times), now)} 的` : ""}缓存数据。`, cached: true }];
+      return [{ text: `${why}。显示的是${times.length ? ` ${pastClockText(Math.min(...times), now)} 的` : ""}缓存数据。${later}`, cached: true }];
     }));
 }
 
@@ -34,7 +36,7 @@ export function quotaFailures(machines: readonly Machine[], now: number, only?: 
 export function quotaEmptyText(machines: readonly Machine[], only?: RuntimeLabel | null): string {
   const reachable = machines.filter(machine => machine.online && !machine.presenceUnknown);
   const names = (list: readonly Machine[]) => list.map(machine => `“${machine.name}”`).join("、");
-  if (machines.length && !reachable.length) return `暂无额度数据：${names(machines)} 离线，上线后才能读取。`;
+  if (machines.length && machines.every(machine => !machine.online && !machine.presenceUnknown)) return `暂无额度数据：${names(machines)} 离线，上线后才能读取。`;
   const wanted = (id: string) => {
     const meta = runtimeById(id);
     return !!meta?.liveQuota && isVisibleRuntime(id) && (!only || meta.label === only);

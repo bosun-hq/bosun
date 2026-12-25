@@ -133,7 +133,8 @@ describe.skipIf(!existsSync(BOSUND))("quota and context in the web app with a Ru
     expect([popover("Codex"), limitsTab("Codex"), strip("Codex")]).toEqual([[], "", "待允许"]);
 
     await session.allowUsage(machine().id, ["codex"]);
-    await until("the first numbers", () => shown("Codex") === "five_hour 63%, weekly 42%");
+    // The models and the numbers can come in two inventories.
+    await until("the first numbers", () => shown("Codex") === "five_hour 63%, weekly 42%" && modelMenu("codex") !== null);
     expect(popover("Codex").map(([, reset]) => reset)).toEqual([five, week]);
     expect([limitsTab("Codex"), modelMenu("codex"), waiting().includes("codex")]).toEqual(["5 小时窗口 63%, 周额度 42%", 42, false]);
 
@@ -212,12 +213,14 @@ describe.skipIf(!existsSync(BOSUND))("quota and context in the web app with a Ru
     expect(shown("Antigravity")).toContain("weekly 40%");
     expect([limitsTab("Antigravity").split(", ").length, modelMenu("agy")]).toEqual([3, 35]);
     expect([cached(), failures()]).toEqual([[false, false, false], []]);
+    await session.refreshUsage();
 
     // The network fails. The sign-in is not in doubt, and what is left of the last reading is marked.
     set("agy", { asked: null, says: "dial tcp: lookup example.test: no such host" });
     await until("the failed reading", () => agy().quotaError?.reason === "network", 30_000);
     expect([agy().login, shown("Antigravity"), cached()]).toEqual(["logged_in", "Gemini 模型 weekly 72%, Claude & GPT 模型 weekly 40%", [true, true]]);
-    expect(failures()).toHaveLength(1);
+    expect(agy().quotaError!.retryAt).toBeGreaterThan(Date.now());
+    expect(failures()).toEqual([{ text: expect.stringMatching(/刚刚已刷新，.+ 后可再试。$/), cached: true }]);
 
     set("agy", { asked: groups(0.98, at + 5 * HOUR) });
     await until("the next window", () => shown("Antigravity").startsWith("Gemini 模型 five_hour 98%"), 60_000);
@@ -238,6 +241,9 @@ describe.skipIf(!existsSync(BOSUND))("quota and context in the web app with a Ru
     set("agy", { signedOut: "prompt" });
     await send();
     await until("the sign-out", () => agy().login === "logged_out", 5_000);
+    // A session still opens, which proves nothing.
+    await session.refreshUsage().catch(() => {});
+    await session.refreshMachines();
     expect([shown("Antigravity"), limitsTab("Antigravity"), agy().quotaError]).toEqual(["", "", undefined]);
     expect(failures()).toEqual([{ text: expect.stringContaining("未登录"), cached: false }]);
 
@@ -250,7 +256,19 @@ describe.skipIf(!existsSync(BOSUND))("quota and context in the web app with a Ru
     await session.refreshUsage().catch(() => {});
     await until("the sign-in", () => agy().login === "logged_in" && shown("Antigravity") === before);
     expect(failures()).toEqual([]);
-  }, 90_000);
+
+    // With no quota to read, a turn can still be tried, and proves the next sign-in.
+    set("agy", { signedOut: "prompt" });
+    await send();
+    await until("the second sign-out", () => agy().login === "logged_out", 5_000);
+    set("agy", { signedOut: null, asked: null });
+    await send();
+    await until("the second sign-in", () => agy().login === "logged_in", 5_000);
+
+    // A reading that takes too long can be a CLI that waits for a sign-in.
+    set("agy", { signedOut: "session", says: "context deadline exceeded" });
+    await until("the sign-out behind the timeout", () => agy().login === "logged_out", 60_000);
+  }, 150_000);
 
   test("keeps the numbers over a restart", async () => {
     const before = shown("Claude Code");
@@ -260,5 +278,25 @@ describe.skipIf(!existsSync(BOSUND))("quota and context in the web app with a Ru
     await until("the machine to be offline", () => !machine().online);
     await start();
     await until("the saved numbers", () => shown("Claude Code") === before && shown("Codex") === "five_hour 97%");
+  }, 60_000);
+
+  test("an agent without a quota, and one that is asked too often, did not fail", async () => {
+    const errors = () => ["codex", "claude"].map(id => machine().runtimes.find(rt => rt.id === id)!.quotaError?.reason);
+    await until("the failures", () => errors().every(reason => reason === "failed"));
+    const reset = Math.floor(Date.now() / 1000) + HOUR;
+    const claude = { five_hour: { utilization: 10, resets_at: new Date(reset * 1000).toISOString() } };
+    set("codex", { asked: { rateLimits: { limitId: "codex", primary: codexWindow(10, 300, reset), secondary: null } } });
+    set("claude", { asked: claude });
+    await session.refreshUsage();
+    await until("no failures", () => errors().every(reason => !reason));
+
+    set("codex", { asked: "no account" });
+    set("claude", { asked: "rate limited" });
+    set("agy", { signedOut: null, asked: null, says: "" });
+    // Antigravity did fail. The second refresh begins with an inventory that shows what came of the first.
+    await expect(session.refreshUsage()).rejects.toMatchObject({ code: "unavailable" });
+    await session.refreshUsage().catch(() => {});
+    await until("the failure of Antigravity", () => agy().quotaError?.reason === "failed");
+    expect(errors()).toEqual([undefined, undefined]);
   }, 60_000);
 });

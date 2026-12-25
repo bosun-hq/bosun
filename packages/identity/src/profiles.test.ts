@@ -57,6 +57,8 @@ describe("inventory readers", () => {
   test("a row says why its last quota reading failed, except when it is signed out", () => {
     const read = (login: string, quotaError: unknown) => readRuntimeSummaries([{ id: "agy", login, quotaError }])![0]!.quotaError;
     expect(read("logged_in", { reason: "network", at: 5 })).toEqual({ reason: "network", at: 5 });
+    expect(read("logged_in", { reason: "network", at: 5, retryAt: 9 })).toEqual({ reason: "network", at: 5, retryAt: 9 });
+    expect(read("logged_in", { reason: "network", at: 5, retryAt: "9" })).toEqual({ reason: "network", at: 5 });
     // A newer machine can know more reasons.
     expect(read("logged_in", { reason: "solar_flare", at: 5 })).toEqual({ reason: "failed", at: 5 });
     for (const bad of [undefined, null, "network", { reason: "network" }, { reason: "network", at: "5" }]) expect(read("logged_in", bad)).toBeUndefined();
