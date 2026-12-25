@@ -768,7 +768,7 @@ describe("Web direct login, interrupted first-device resume, logout, and cross-o
     }
   });
 
-  test("current Web device reports online, POST /v0/join-announcements handles HTTP 204, and bilateral Web device approval works (decline + approve)", async () => {
+  test("current Web device reports online, POST /v0/join-announcements handles HTTP 204, and an online Web device hands over the keys by itself", async () => {
     const port = allocateLoopbackPort();
     const origin = `http://127.0.0.1:${port}`;
     const auth = testAccountAuth("open");
@@ -855,47 +855,20 @@ describe("Web direct login, interrupted first-device resume, logout, and cross-o
         expect(lookupB.accountId).toBe(enrolledA.accountId);
         expect(lookupB.sponsorOnline).toBe(true);
 
-        // 3. Decline path: Browser B requests approval (HTTP 204 /v0/join-announcements!), Browser A declines.
-        const declinedHandle = await clientB.startSecondaryPairing({
+        // 3. Browser B announces itself (HTTP 204 /v0/join-announcements!), and Browser A answers without a person.
+        const joining = await clientB.startSecondaryPairing({
           accountId: enrolledA.accountId,
           deviceName: "Fresh Web B",
           platform: "web",
           recoverySync: recoverySyncB,
         });
-        expect(declinedHandle.autoCompleting).toBe(true);
-        expect(declinedHandle.sas).toMatch(/^\d{6}$/);
-
-        const prompt1 = await waitUntil(() => liveA.pendingDeviceJoins()[0]);
-        expect(prompt1.device).toBe(declinedHandle.device.device);
-        expect(prompt1.name).toBe("Fresh Web B");
-        expect(prompt1.sas).toBe(declinedHandle.sas);
-
-        await liveA.respondDeviceJoin(prompt1.id, false);
-        await expect(declinedHandle.waitForCompletion()).rejects.toThrow();
-        expect(liveA.pendingDeviceJoins()).toHaveLength(0);
-        expect(liveA.devices().filter(d => d.revokedAt === undefined)).toHaveLength(1);
-
-        // 4. Approve path: Browser B retries, Browser A verifies matching 6-digit SAS and approves!
-        const approvedHandle = await clientB.startSecondaryPairing({
-          accountId: enrolledA.accountId,
-          deviceName: "Fresh Web B",
-          platform: "web",
-          recoverySync: recoverySyncB,
-        });
-        expect(approvedHandle.autoCompleting).toBe(true);
-        expect(approvedHandle.sas).toMatch(/^\d{6}$/);
-
-        const prompt2 = await waitUntil(() => liveA.pendingDeviceJoins()[0]);
-        expect(prompt2.device).toBe(approvedHandle.device.device);
-        expect(prompt2.sas).toBe(approvedHandle.sas);
-
-        await liveA.respondDeviceJoin(prompt2.id, true);
-        const pairResult = await approvedHandle.waitForCompletion();
+        const pairResult = await joining.waitForCompletion();
         expect(pairResult.account).toBe(enrolledA.accountId);
-        expect(pairResult.list.isActive(approvedHandle.device.device)).toBe(true);
+        expect(pairResult.list.isActive(joining.device.device)).toBe(true);
+        await waitUntil(() => liveA.devices().some(d => d.device === joining.device.device));
 
-        // Browser B persists its approved keys and opens a live authenticated session!
-        await saveDeviceKeys(keyStoreB, approvedHandle.device);
+        // Browser B persists its keys and opens a live authenticated session!
+        await saveDeviceKeys(keyStoreB, joining.device);
         await prepareAccountLocalStore(localStoreB, enrolledA.accountId);
         const liveB = new WebLiveSession({
           relayUrl: wsUrl,
@@ -911,7 +884,7 @@ describe("Web direct login, interrupted first-device resume, logout, and cross-o
           await liveB.waitForAuth(10_000);
           const rosterB = liveB.devices().filter(d => d.revokedAt === undefined);
           expect(rosterB.map(d => d.device).sort()).toEqual(
-            [enrolledA.device.device, approvedHandle.device.device].sort(),
+            [enrolledA.device.device, joining.device.device].sort(),
           );
           expect(rosterB.find(d => d.current)?.online).toBe(true);
           expect(rosterB.find(d => d.device === enrolledA.device.device)?.online).toBe(true);

@@ -9,7 +9,7 @@ const read = (file: string) => readFileSync(join(root, file), "utf8");
 
 test("a change runs the jobs that read it", () => {
   expect(selectLanes(["apps/web/src/App.tsx"])).toEqual(["web", "desktop-sync-tests", "ios-app"]);
-  expect(selectLanes(["crates/bosund/src/engine.rs"])).toEqual(["integration-tests", "bosund-rust"]);
+  expect(selectLanes(["crates/bosund/src/engine.rs"])).toEqual(["integration-tests", "desktop-sync-tests", "bosund-rust"]);
   expect(selectLanes(["apps/desktop/Cargo.lock"])).toEqual(["desktop-sync-tests", "desktop-rust"]);
   expect(selectLanes(["apps/ios/project.yml"])).toEqual(["ios-app"]);
   expect(selectLanes(["scripts/package-linux.ts", ".github/workflows/release.yml", "docs/protocol.md"])).toEqual([]);
