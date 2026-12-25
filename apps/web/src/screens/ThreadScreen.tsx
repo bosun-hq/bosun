@@ -1,18 +1,10 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  Archive,
   ArrowDown,
-  ArchiveRestore,
   ArrowLeft,
-  ArrowLeftRight,
-  CheckCheck,
   ChevronLeft,
   ChevronRight,
-  Link2,
-  Lock,
   Paperclip,
-  Pin,
-  PinOff,
   X,
 } from "lucide-react";
 import {
@@ -46,6 +38,7 @@ import { DispatchedTasks, groupDispatched } from "../components/DispatchedTasks.
 import { DiffNotesBar } from "../components/DiffNotesBar.tsx";
 import { MachineOfflineNotice } from "../components/MachineOfflineNotice.tsx";
 import { canMoveThread, EarlierPartLink, isThreadMovedOrMoving, ThreadMoveNotice } from "../components/MoveThread.tsx";
+import { ThreadMobileHeader } from "../components/MobileHeader.tsx";
 import { MobileComposer } from "../components/MobileComposer.tsx";
 import { StatusDot } from "../components/Primitives.tsx";
 import { QueuedBubbles } from "../components/QueuedBubbles.tsx";
@@ -230,7 +223,7 @@ export function ThreadScreen({
     if (!el || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(showNewest);
     observer.observe(el);
-    if (el.firstElementChild) observer.observe(el.firstElementChild);
+    for (const child of el.children) observer.observe(child);
     return () => observer.disconnect();
   }, [threadId, shown]);
 
@@ -332,157 +325,19 @@ export function ThreadScreen({
     summary.location.workspaceMode === "worktree" ? "隔离工作树" :
     summary.location.workspaceMode === "scratch" ? "临时目录" : "主目录";
 
-  return (
-    <div
-      ref={rootRef}
-      tabIndex={secondary ? -1 : undefined}
-      style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, minWidth: 0, outline: "none" }}
-      data-testid={secondary ? "secondary-thread-screen" : "thread-screen"}
-      data-thread-id={threadId}
-      onMouseDown={() => onFocusPane?.()}
-    >
-      {canClosePane && paneId && (
-        <div
-          className={`bosun-pane-header${paneFocused ? " bosun-pane-header--focused" : ""}`}
-          data-testid={`pane-header:${paneId}`}
-        >
-          <span className="status-dot" style={{ background: paneFocused ? "var(--info-fg)" : "var(--border)" }} />
-          <span className="truncate" style={{ flex: 1, fontSize: 12, fontWeight: 600, color: "var(--title)" }}>
-            {summary.title}
-          </span>
-          {availableThreads && availableThreads.length > 1 && onSwitchPaneThread && (
-            <ChoiceSelect
-              compact
-              ariaLabel="切换窗格会话"
-              testId={`pane-thread-select:${paneId}`}
-              value={threadId}
-              options={availableThreads.map(t => ({ value: t.id, label: t.title }))}
-              onChange={onSwitchPaneThread}
-            />
-          )}
-          {onClosePane && (
-            <button
-              type="button"
-              className="bosun-chrome-icon-btn"
-              style={{ width: 22, height: 22 }}
-              aria-label="关闭分屏窗格"
-              data-testid={`pane-close:${paneId}`}
-              onClick={e => {
-                e.stopPropagation();
-                onClosePane();
-              }}
-            >
-              <X size={13} strokeWidth={1.8} />
-            </button>
-          )}
-        </div>
-      )}
-
-      <ActiveBrowserShareBanner
-        shares={(source.browserShares?.() ?? []).filter(s => s.threadId === threadId)}
-        {...(source.revokeBrowserShare
-          ? { onRevoke: sessionId => source.revokeBrowserShare!(sessionId, "user_revoked_from_thread") }
-          : {})}
-      />
-
-      {/* Mobile-only header (`< 900px`); Desktop uses `DesktopTopBar` (`ChromeBar`) above the workspace card */}
+  // On a phone this floats over the messages, so it is part of what scrolls.
+  const top = (
+    <>
       {!desktop && (
-        <header className="top-header" style={{ paddingLeft: showBackButton ? 6 : 16 }}>
-          {showBackButton && (
-            <button
-              type="button"
-              className="btn--icon"
-              data-testid="thread-back-btn"
-              aria-label={parentBreadcrumb ? `返回父会话：${parentBreadcrumb.title}` : "返回对话列表"}
-              onClick={parentBreadcrumb ? parentBreadcrumb.onBackToParent : onBack}
-            >
-              <ArrowLeft size={20} strokeWidth={1.8} />
-            </button>
-          )}
-          <div style={{ flex: 1, minWidth: 0, padding: "6px 0" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-              <h1 className="top-header__title truncate" style={{ fontSize: 15.5 }}>
-                {summary.title}
-              </h1>
-              <Lock
-                size={13}
-                strokeWidth={1.8}
-                aria-label="端到端加密"
-                style={{ color: "var(--success-fg)", flexShrink: 0 }}
-              />
-            </div>
-            <div className="top-header__sub truncate">
-              {summary.location.machineName} · {summary.location.project} ·{" "}
-              <span className="mono">{summary.location.branch}</span> · {workspaceLabel}
-            </div>
-          </div>
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-            {source.markThreadRead && summary.unread > 0 && (
-              <button
-                type="button"
-                className="btn--icon"
-                data-testid="thread-mark-read-btn"
-                aria-label="标为已读"
-                title="标为已读"
-                onClick={() => void source.markThreadRead?.(threadId)}
-              >
-                <CheckCheck size={17} strokeWidth={1.8} />
-              </button>
-            )}
-            {onLinkThread && (
-              <button
-                type="button"
-                className="btn--icon"
-                data-testid="thread-link-btn"
-                aria-label="关联线程"
-                title="关联线程"
-                onClick={onLinkThread}
-              >
-                <Link2 size={17} strokeWidth={1.8} />
-              </button>
-            )}
-            {onMoveThread && canMoveThread(source, summary) && (
-              <button
-                type="button"
-                className="btn--icon"
-                data-testid="thread-move-btn"
-                aria-label="换台机器继续"
-                title="换台机器继续"
-                onClick={() => onMoveThread(threadId)}
-              >
-                <ArrowLeftRight size={17} strokeWidth={1.8} />
-              </button>
-            )}
-            {source.setThreadPinned && !movedOrMoving && (
-              <button
-                type="button"
-                className="btn--icon"
-                data-testid="thread-pin-btn"
-                aria-label={summary.pinned ? "取消置顶" : "置顶对话"}
-                aria-pressed={Boolean(summary.pinned)}
-                title={summary.pinned ? "取消置顶" : "置顶对话"}
-                style={summary.pinned ? { color: "var(--info-fg)" } : undefined}
-                onClick={() => void source.setThreadPinned?.(threadId, !summary.pinned)}
-              >
-                {summary.pinned ? <PinOff size={17} strokeWidth={1.8} /> : <Pin size={17} strokeWidth={1.8} />}
-              </button>
-            )}
-            {source.setThreadArchived && !movedOrMoving && (
-              <button
-                type="button"
-                className="btn--icon"
-                data-testid="thread-archive-btn"
-                aria-label={summary.archived ? "恢复对话" : "归档对话"}
-                aria-pressed={Boolean(summary.archived)}
-                title={summary.archived ? "恢复对话" : "归档对话"}
-                style={summary.archived ? { color: "var(--warning-fg)" } : undefined}
-                onClick={() => void source.setThreadArchived?.(threadId, !summary.archived)}
-              >
-                {summary.archived ? <ArchiveRestore size={17} strokeWidth={1.8} /> : <Archive size={17} strokeWidth={1.8} />}
-              </button>
-            )}
-          </div>
-        </header>
+        <ThreadMobileHeader
+          source={source}
+          summary={summary}
+          workspaceLabel={workspaceLabel}
+          onBack={showBackButton ? (parentBreadcrumb?.onBackToParent ?? onBack) : undefined}
+          backLabel={parentBreadcrumb ? `返回父会话：${parentBreadcrumb.title}` : "返回对话列表"}
+          onMoveThread={onMoveThread}
+          onLinkThread={onLinkThread}
+        />
       )}
 
       {tabs}
@@ -564,10 +419,67 @@ export function ThreadScreen({
           </button>
         </div>
       )}
+    </>
+  );
+
+  return (
+    <div
+      ref={rootRef}
+      tabIndex={secondary ? -1 : undefined}
+      style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, minWidth: 0, outline: "none" }}
+      data-testid={secondary ? "secondary-thread-screen" : "thread-screen"}
+      data-thread-id={threadId}
+      onMouseDown={() => onFocusPane?.()}
+    >
+      {canClosePane && paneId && (
+        <div
+          className={`bosun-pane-header${paneFocused ? " bosun-pane-header--focused" : ""}`}
+          data-testid={`pane-header:${paneId}`}
+        >
+          <span className="status-dot" style={{ background: paneFocused ? "var(--info-fg)" : "var(--border)" }} />
+          <span className="truncate" style={{ flex: 1, fontSize: 12, fontWeight: 600, color: "var(--title)" }}>
+            {summary.title}
+          </span>
+          {availableThreads && availableThreads.length > 1 && onSwitchPaneThread && (
+            <ChoiceSelect
+              compact
+              ariaLabel="切换窗格会话"
+              testId={`pane-thread-select:${paneId}`}
+              value={threadId}
+              options={availableThreads.map(t => ({ value: t.id, label: t.title }))}
+              onChange={onSwitchPaneThread}
+            />
+          )}
+          {onClosePane && (
+            <button
+              type="button"
+              className="bosun-chrome-icon-btn"
+              style={{ width: 22, height: 22 }}
+              aria-label="关闭分屏窗格"
+              data-testid={`pane-close:${paneId}`}
+              onClick={e => {
+                e.stopPropagation();
+                onClosePane();
+              }}
+            >
+              <X size={13} strokeWidth={1.8} />
+            </button>
+          )}
+        </div>
+      )}
+
+      <ActiveBrowserShareBanner
+        shares={(source.browserShares?.() ?? []).filter(s => s.threadId === threadId)}
+        {...(source.revokeBrowserShare
+          ? { onRevoke: sessionId => source.revokeBrowserShare!(sessionId, "user_revoked_from_thread") }
+          : {})}
+      />
+
+      {desktop && top}
 
       <div
         ref={scrollRef}
-        className="scroll-body"
+        className={desktop ? "scroll-body" : "scroll-body bosun-thread-scroll"}
         onScroll={e => {
           const el = e.currentTarget;
           const below = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -585,6 +497,7 @@ export function ThreadScreen({
           requestAnimationFrame(() => follow(el.scrollHeight - el.scrollTop - el.clientHeight < 2));
         }}
       >
+        {!desktop && <div className="bosun-thread-top">{top}</div>}
         <div className={secondary ? "timeline timeline--secondary" : desktop ? "timeline timeline--desktop" : "timeline"}>
           <EarlierPartLink source={source} thread={summary} empty={items.length === 0} {...(onOpenThread ? { onOpenThread } : {})} />
           {visibleItems.map(item => {
@@ -783,6 +696,7 @@ export function ThreadScreen({
         )}
       </div>
 
+      <div className={desktop ? "bosun-thread-bottom bosun-thread-bottom--desktop" : "bosun-thread-bottom"}>
       {/* Understated approval review & exact-matching-scope batch bars immediately above composer (`apps/client/src/ui/ThreadView.tsx`) */}
       {pendingApprovals.length >= 2 && (
         <div className={desktop ? "bosun-approval-dock bosun-approval-dock--desktop" : "bosun-approval-dock"}>
@@ -866,6 +780,7 @@ export function ThreadScreen({
         onOpenMachineSettings={() => onOpenMachineSettings(summary.location.machineId)}
       />
       )}
+      </div>
     </div>
   );
 }

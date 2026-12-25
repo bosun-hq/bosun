@@ -1052,51 +1052,6 @@ a:focus-visible,
   padding: 0 4px;
 }
 
-/* Thread List Rows */
-.attention-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  width: 100%;
-  min-height: 52px;
-  padding: 10px 14px;
-  text-align: left;
-  border-top: 1px solid var(--hairline);
-  transition: background-color 100ms var(--ease-out);
-}
-
-.attention-row:first-child {
-  border-top: none;
-}
-
-.attention-row:hover {
-  background: var(--fill-weak);
-}
-
-.thread-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  width: 100%;
-  min-height: 58px;
-  padding: 12px 14px;
-  text-align: left;
-  border-top: 1px solid var(--hairline);
-  transition: background-color 100ms var(--ease-out);
-}
-
-.thread-row:first-child {
-  border-top: none;
-}
-
-.thread-row:hover {
-  background: var(--fill-weak);
-}
-
-.thread-row--active {
-  background: var(--fill);
-}
-
 /* Timeline */
 .timeline {
   display: flex;
@@ -4154,25 +4109,6 @@ a:focus-visible,
   .bosun-palette__footer-keys {
     gap: 8px;
   }
-}
-
-/* Mobile Thread-List Unified Search Row + Consistent Local/Global Scope Switch */
-.bosun-mobile-search-bar {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.bosun-mobile-search-bar__row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.bosun-mobile-search-input {
-  flex: 1 1 0;
-  min-width: 0;
 }
 
 /* Mobile Global Search View (full-width flat stream, shared SearchInput, approved capsule SegmentedControl, max title legibility at 320/375px) */
@@ -9093,24 +9029,6 @@ pre.bosun-server-preview__frame {
   width: 28px;
 }
 
-.surface-card .bosun-project-row {
-  border-radius: 0;
-}
-
-.surface-card .bosun-project-row + .bosun-project-row {
-  border-top: 1px solid var(--hairline);
-}
-
-.surface-card .bosun-project-row__open {
-  min-height: 48px;
-  padding: 8px 16px;
-}
-
-.surface-card .bosun-project-row__pin {
-  width: 44px;
-  height: 44px;
-}
-
 .bosun-sidebar-group--flat .bosun-sidebar-thread {
   padding-left: 8px;
 }
@@ -12654,4 +12572,540 @@ pre.bosun-server-preview__frame {
   .bosun-ticket__delete {
     margin-right: 0;
   }
+}
+
+/* Phone: the home list, and the header and bottom of a session. */
+.bosun-float {
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  background: var(--surface-medium);
+  box-shadow: var(--shadow-popover);
+  color: var(--title);
+}
+
+.bosun-float--round {
+  flex: 0 0 44px;
+  width: 44px;
+  height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.bosun-home {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.bosun-home__header {
+  flex-shrink: 0;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: calc(8px + var(--safe-top)) 16px 8px;
+}
+
+.bosun-home__header h1 {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 26px;
+  color: var(--title);
+}
+
+.bosun-home__actions {
+  display: inline-flex;
+  padding: 0 4px;
+}
+
+.bosun-home__actions button {
+  width: 44px;
+  height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+}
+
+.bosun-home__chips {
+  flex-shrink: 0;
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 4px 16px;
+}
+
+.bosun-home__chips::-webkit-scrollbar {
+  display: none;
+}
+
+.bosun-home__chips button {
+  position: relative;
+  flex-shrink: 0;
+  max-width: 180px;
+  height: 36px;
+  margin: 4px 0;
+  padding: 0 16px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  background: var(--surface);
+  font-size: 14px;
+  color: var(--body);
+}
+
+.bosun-home__chips button::after {
+  content: "";
+  position: absolute;
+  inset: -4px 0;
+}
+
+.bosun-home__chips button[aria-pressed="true"] {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: var(--primary-foreground);
+}
+
+.bosun-home__scroll {
+  padding: 8px 16px calc(72px + var(--safe-bottom));
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.app-shell--has-dock .bosun-home__scroll {
+  padding-bottom: calc(144px + var(--safe-bottom)) !important;
+}
+
+.bosun-home h2 {
+  margin: 0;
+}
+
+.bosun-home__group {
+  width: 100%;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--description);
+}
+
+.bosun-home__group > svg {
+  margin-left: auto;
+  transform: rotate(-90deg);
+}
+
+.bosun-home__group[aria-expanded="true"] > svg {
+  transform: none;
+}
+
+.bosun-home__rows > * + * {
+  border-top: 1px solid var(--hairline);
+}
+
+.bosun-home-row {
+  width: 100%;
+  min-height: 64px;
+  padding: 12px 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  text-align: left;
+}
+
+.bosun-home-row:active,
+.bosun-home-row--active {
+  background: var(--fill-weak);
+}
+
+.bosun-home-row__main {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bosun-home-row__title,
+.bosun-home-row__sub,
+.bosun-home-row__end {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.bosun-home-row__title {
+  gap: 6px;
+  font-size: 16px;
+  line-height: 22px;
+  color: var(--title);
+}
+
+.bosun-home-row__title > [role="img"] {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: var(--description);
+}
+
+.bosun-home-row__pr {
+  flex-shrink: 0;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--fill);
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--subtitle);
+}
+
+.bosun-home-row__pr--failed {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.bosun-home-row__sub {
+  gap: 6px;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--description);
+}
+
+.bosun-home-row__sub > svg,
+.bosun-home-row__sub > img {
+  flex-shrink: 0;
+}
+
+.bosun-home-row__project {
+  flex: 0 0 auto;
+  max-width: 45%;
+}
+
+.bosun-home-row__sub > .truncate + .bosun-home-row__project::before {
+  content: "· ";
+}
+
+.bosun-home-row__end {
+  flex-shrink: 0;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--description);
+}
+
+.bosun-home-row__end > svg:last-child {
+  color: var(--helper);
+}
+
+.bosun-home-row__unread {
+  display: inline-flex;
+}
+
+.bosun-home__rows .bosun-project-row {
+  border-radius: 0;
+}
+
+.bosun-home__rows .bosun-project-row__open {
+  min-height: 56px;
+  padding: 8px 0;
+  font-size: 16px;
+  color: var(--title);
+}
+
+.bosun-home__rows .bosun-project-row__pin {
+  width: 44px;
+  height: 44px;
+  margin-right: -14px;
+}
+
+/* The list fades out behind the search field and the dock. */
+.bosun-home::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  height: calc(72px + var(--safe-bottom));
+  pointer-events: none;
+  background: linear-gradient(transparent, var(--bg) 40%);
+}
+
+.app-shell--has-dock .bosun-home::after {
+  height: calc(144px + var(--safe-bottom));
+}
+
+.bosun-home__search {
+  position: absolute;
+  left: 24px;
+  right: 24px;
+  bottom: max(12px, var(--safe-bottom));
+  z-index: 30;
+}
+
+/* Above the dock, which is 58px high and sits 10px from the edge. */
+.app-shell--has-dock .bosun-home__search {
+  bottom: calc(max(10px, var(--safe-bottom)) + 66px);
+}
+
+.bosun-home__search .bosun-composite-field {
+  height: 48px;
+  padding: 0 6px 0 18px;
+  border-color: var(--hairline);
+  background: var(--surface-medium);
+  box-shadow: var(--shadow-popover);
+}
+
+.bosun-home__global {
+  position: relative;
+  flex-shrink: 0;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 999px;
+  font-size: 13px;
+  color: var(--description);
+}
+
+.bosun-home__global::after {
+  content: "";
+  position: absolute;
+  inset: -4px 0;
+}
+
+.bosun-mobile-header {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: calc(8px + var(--safe-top)) 12px 8px;
+}
+
+.bosun-mobile-header__center {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  justify-content: center;
+}
+
+/* As wide as the back button, so the title stays in the middle without an action. */
+.bosun-mobile-header__end {
+  flex: 0 0 44px;
+}
+
+.bosun-mobile-header__title {
+  max-width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  margin: 0;
+  padding: 3px 16px;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 20px;
+}
+
+h1.bosun-mobile-header__title > .truncate {
+  max-width: 100%;
+}
+
+.bosun-mobile-header__name,
+.bosun-mobile-header__sub,
+.bosun-mobile-header__state,
+.bosun-mobile-header__project {
+  max-width: 100%;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.bosun-mobile-header__name h1 {
+  margin: 0;
+  font: inherit;
+}
+
+.bosun-mobile-header__name > svg {
+  flex-shrink: 0;
+  color: var(--description);
+}
+
+.bosun-mobile-header__sub {
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 16px;
+  color: var(--description);
+}
+
+.bosun-mobile-header__sub svg,
+.bosun-mobile-header__sub img,
+.bosun-mobile-header__state {
+  flex-shrink: 0;
+}
+
+/* The header stays in place while the messages pass under it. */
+.bosun-thread-top {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  pointer-events: none;
+  background: linear-gradient(var(--bg) calc(100% - 24px), transparent);
+}
+
+.bosun-thread-top > * {
+  pointer-events: auto;
+}
+
+.bosun-thread-top > .bosun-mobile-header {
+  pointer-events: none;
+}
+
+.bosun-thread-top .bosun-float {
+  pointer-events: auto;
+}
+
+.bosun-thread-top .bosun-thread-pr,
+.bosun-thread-top .bosun-find-bar,
+.bosun-thread-top .bosun-mobile-parent-bar {
+  border-bottom: 0;
+}
+
+.bosun-thread-scroll .bosun-to-newest {
+  bottom: 28px;
+}
+
+.bosun-thread-facts {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 14px;
+}
+
+.bosun-thread-facts > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.bosun-thread-facts dt {
+  flex-shrink: 0;
+  color: var(--description);
+}
+
+.bosun-thread-facts dd {
+  min-width: 0;
+  margin: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+  color: var(--title);
+}
+
+.bosun-thread-actions {
+  border-top: 1px solid var(--hairline);
+  padding-top: 8px;
+}
+
+.bosun-thread-actions button {
+  width: 100%;
+  min-height: 48px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 15px;
+  color: var(--title);
+}
+
+.bosun-thread-actions svg {
+  color: var(--description);
+}
+
+.bosun-thread-bottom {
+  position: relative;
+  flex-shrink: 0;
+  background: var(--bg);
+}
+
+.bosun-thread-bottom--desktop {
+  display: contents;
+}
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop)::before {
+  content: "";
+  position: absolute;
+  inset: -20px 0 100%;
+  pointer-events: none;
+  background: linear-gradient(transparent, var(--bg));
+}
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) :is(.bosun-approval-dock, .bosun-wake-dock) {
+  padding-inline: 12px;
+}
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .bosun-wake-strip {
+  border-radius: 16px;
+  background: var(--surface);
+}
+
+.composer-wrap:not(.composer-wrap--desktop) {
+  border-top: 0;
+  padding: 4px 12px calc(10px + var(--safe-bottom));
+}
+
+.composer-box:not(.composer-box--desktop) {
+  border-color: var(--hairline);
+  border-radius: 24px;
+  background: var(--surface-medium);
+  box-shadow: var(--shadow-popover);
+}
+
+.composer-box--focused:not(.composer-box--desktop) {
+  border-color: var(--composer-focus-border);
+  box-shadow: 0 0 0 2px var(--composer-focus-ring);
+}
+
+.composer-box:not(.composer-box--desktop) .composer-input-wrap {
+  padding: 14px 18px 4px;
+}
+
+/* Below 16px, iOS zooms the page when the field gets the focus. */
+.composer-box:not(.composer-box--desktop) .composer-textarea {
+  min-height: 24px;
+  font-size: 16px;
+  line-height: 24px;
+}
+
+.composer-toolbar--mobile {
+  padding: 4px 8px 8px;
+}
+
+.composer-toolbar--mobile :is(.bosun-icon-btn, .bosun-action-slot) {
+  flex: 0 0 40px;
+  width: 40px;
+  height: 40px;
+}
+
+.composer-toolbar--mobile {
+  gap: 0;
+}
+
+.composer-toolbar--mobile :is(.bosun-mode-pill, .bosun-model-pill) {
+  height: 40px;
+}
+
+.composer-toolbar--mobile .bosun-action-slot {
+  margin-left: 4px;
 }

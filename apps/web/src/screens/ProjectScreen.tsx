@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { ArrowLeft, ChevronDown, ListPlus, Network, PanelRightClose, Plus, Split } from "lucide-react";
+import { ChevronDown, ListPlus, Network, PanelRightClose, Plus, Split } from "lucide-react";
 import {
   projectSource,
   type BosunDataSource,
@@ -9,6 +9,7 @@ import {
   type ThreadId,
   type WorkTaskTarget,
 } from "@bosun/client-core";
+import { MobileHeader } from "../components/MobileHeader.tsx";
 import { OrchestrationMapView } from "../components/OrchestrationMapView.tsx";
 import { ProjectContextPanel } from "../components/ProjectContextPanel.tsx";
 import { ProjectMachines } from "../components/ProjectMachines.tsx";
@@ -305,14 +306,11 @@ export function ProjectScreen({
   return (
     <div className={`bosun-project-page${desktop ? "" : " bosun-overview-mobile"}`} data-testid="project-screen">
       {!desktop && (
-        <header className="top-header" style={{ paddingLeft: 6 }}>
-          {onBack && (
-            <button type="button" className="btn--icon" data-testid="project-back-btn" aria-label="返回对话列表" onClick={onBack}>
-              <ArrowLeft size={20} strokeWidth={1.8} />
-            </button>
-          )}
-          <h1 className="top-header__title truncate">{home.name}</h1>
-        </header>
+        <MobileHeader onBack={onBack} backTestId="project-back-btn">
+          <h1 className="bosun-float bosun-mobile-header__title">
+            <span className="truncate">{home.name}</span>
+          </h1>
+        </MobileHeader>
       )}
       {tabs}
       {map || section(view)}

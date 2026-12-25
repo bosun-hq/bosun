@@ -46,6 +46,7 @@ describe("links between threads", () => {
 
   it("removes and adds a link in the dialog", async () => {
     openThread(375, "thr_mobile_tabs");
+    fireEvent.click(screen.getByTestId("thread-more-btn"));
     fireEvent.click(screen.getByTestId("thread-link-btn"));
     const choice = () => screen.getByTestId("link-choice:thr_web_push");
     expect(choice()).toHaveAttribute("aria-pressed", "true");
@@ -63,6 +64,7 @@ describe("links between threads", () => {
   it("says why a link was not saved", async () => {
     openThread(375, "thr_mobile_tabs");
     vi.spyOn(demo, "linkThread").mockRejectedValueOnce(Object.assign(new Error("full"), { code: "too_large" }));
+    fireEvent.click(screen.getByTestId("thread-more-btn"));
     fireEvent.click(screen.getByTestId("thread-link-btn"));
     fireEvent.click(screen.getByTestId("link-choice:thr_web_push"));
     expect(await screen.findByRole("alert")).toHaveTextContent("最多关联 16 个");

@@ -1,29 +1,127 @@
-import React, { useMemo, useState } from "react";
-import {
-  Archive,
-  FolderPlus,
-  MessageSquare,
-  Pin,
-  Plus,
-  ShieldAlert,
-} from "lucide-react";
+import React, { useState } from "react";
+import { ChevronDown, ChevronRight, FolderPlus, MessageSquare, Pin, Plus } from "lucide-react";
 import {
   buildWorkTasks,
   workTaskInput,
   formatRelativeTime,
   type AttentionItem,
   type BosunDataSource,
+  type ProjectHome,
   type ProjectHomes,
+  type RuntimeLabel,
   type ThreadId,
+  type ThreadSummary,
 } from "@bosun/client-core";
 import { projectActivity, ProjectRow } from "../components/ProjectNav.tsx";
 import { SearchInput } from "../components/FormControls.tsx";
-import { EmptyState, SegmentedControl, StatusDot } from "../components/Primitives.tsx";
-import { RuntimeLogo, RuntimeTile } from "../components/RuntimeLogo.tsx";
+import { EmptyState, StatusDot } from "../components/Primitives.tsx";
+import { RuntimeLogo } from "../components/RuntimeLogo.tsx";
+import { TaskStatusIcon } from "../components/TaskStatusIcon.tsx";
+
+/** What the user chose on the list. It outlives the list, which is gone while a session is open. */
+export interface ThreadListView {
+  /** The project whose sessions show. Null shows all. */
+  project: string | null;
+  collapsed: readonly string[];
+}
+
+export const DEFAULT_THREAD_LIST_VIEW: ThreadListView = { project: null, collapsed: [] };
+
+const REQUEST_LABEL: Readonly<Record<AttentionItem["kind"], string>> = {
+  approval: "待审批",
+  question: "待回答",
+  plan: "待确认计划",
+  secret: "待填密钥",
+  task_request: "待接受任务",
+};
+
+/** One row of the list. A session that waits for the user brings the requests it waits with. */
+interface Row {
+  key: string;
+  testId: string;
+  threadId: ThreadId;
+  title: string;
+  preview: string;
+  project: string;
+  runtime: RuntimeLabel;
+  thread?: ThreadSummary;
+  requests: readonly AttentionItem[];
+}
+
+function threadRow(thread: ThreadSummary, requests: readonly AttentionItem[] = []): Row {
+  return {
+    key: thread.id,
+    testId: `thread-row:${thread.id}`,
+    threadId: thread.id,
+    title: thread.title,
+    preview: requests[0]?.title ?? thread.lastPreview ?? "",
+    project: thread.location.project,
+    runtime: thread.location.runtime,
+    thread,
+    requests,
+  };
+}
+
+function ListRow({ row, active, onOpen }: { row: Row; active: boolean; onOpen: () => void }) {
+  const { thread, requests } = row;
+  const waiting = Math.max(requests.length, thread?.waiting.length ?? 0);
+  const kind = requests[0]?.kind ?? thread?.waiting[0];
+  const pr = thread?.pullRequest;
+  return (
+    <button
+      type="button"
+      data-testid={row.testId}
+      className={`bosun-home-row${active ? " bosun-home-row--active" : ""}`}
+      onClick={onOpen}
+    >
+      <span className="bosun-home-row__main">
+        <span className="bosun-home-row__title">
+          <span className="truncate">{row.title}</span>
+          {thread?.pinned && (
+            <span data-testid={`thread-pinned:${thread.id}`} role="img" aria-label="已置顶">
+              <Pin size={12} strokeWidth={1.8} />
+            </span>
+          )}
+          {pr && (
+            <span className={`bosun-home-row__pr tabular${pr.state === "checks_failed" ? " bosun-home-row__pr--failed" : ""}`}>
+              #{pr.number}
+            </span>
+          )}
+        </span>
+        <span className="bosun-home-row__sub">
+          <RuntimeLogo runtime={row.runtime} size={12} />
+          {row.preview && <span className="truncate">{row.preview}</span>}
+          <span className="bosun-home-row__project truncate">{row.project}</span>
+        </span>
+      </span>
+      <span className="bosun-home-row__end">
+        {waiting > 0 && kind ? (
+          <>
+            <StatusDot tone="warning" />
+            <span>{waiting > 1 ? `${waiting} 项待处理` : REQUEST_LABEL[kind]}</span>
+          </>
+        ) : thread?.running ? (
+          <TaskStatusIcon status="running" size={14} />
+        ) : (
+          thread && <span className="tabular">{formatRelativeTime(thread.updatedAt)}</span>
+        )}
+        {thread && thread.unread > 0 && (
+          <span data-testid={`thread-unread:${thread.id}`} className="bosun-home-row__unread">
+            <StatusDot tone="info" />
+            <span className="sr-only">{thread.unread} 未读</span>
+          </span>
+        )}
+        <ChevronRight size={16} strokeWidth={1.8} aria-hidden="true" />
+      </span>
+    </button>
+  );
+}
 
 export function ThreadsTab({
   source,
   homes,
+  view,
+  onViewChange,
   onOpenProject,
   onNewProject,
   activeThreadId,
@@ -33,6 +131,8 @@ export function ThreadsTab({
 }: {
   source: BosunDataSource;
   homes: ProjectHomes;
+  view: ThreadListView;
+  onViewChange: (view: ThreadListView) => void;
   onOpenProject: (key: string) => void;
   onNewProject: () => void;
   activeThreadId: ThreadId | null;
@@ -43,202 +143,157 @@ export function ThreadsTab({
   const [query, setQuery] = useState("");
   const [showArchived, setShowArchived] = useState(false);
 
-  const threads = useMemo(() => source.threads().filter(t => !t.parentThreadId && !homes.ofChat(t.id)), [source, source.threads()]);
-  const attention = source.attentionItems();
   const connection = source.connection();
-  const archivedCount = useMemo(() => threads.filter(t => t.archived).length, [threads]);
-
-  const filteredThreads = useMemo(() => {
-    const needle = query.trim().toLowerCase();
-    const scoped = threads.filter(t => (showArchived ? Boolean(t.archived) : !t.archived));
-    const matched = !needle
-      ? scoped
-      : scoped.filter(t =>
-          t.title.toLowerCase().includes(needle) ||
-          t.location.project.toLowerCase().includes(needle) ||
-          t.location.machineName.toLowerCase().includes(needle) ||
-          t.location.branch.toLowerCase().includes(needle) ||
-          (t.lastPreview ?? "").toLowerCase().includes(needle),
-        );
-    return [...matched].sort((a, b) => {
-      const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
-      if (pinDiff !== 0) return pinDiff;
-      return b.updatedAt - a.updatedAt;
-    });
-  }, [threads, query, showArchived]);
-
+  const connecting = connection === "connecting" || connection === "reconnecting";
+  const threads = source.threads().filter(t => !t.parentThreadId && !homes.ofChat(t.id));
+  const archivedCount = threads.filter(t => t.archived).length;
   const activity = projectActivity(buildWorkTasks(workTaskInput(source)), homes);
+
   const needle = query.trim().toLowerCase();
-  const shownProjects = showArchived ? [] : homes.list.filter(h => h.name.toLowerCase().includes(needle));
-  const sections = [
-    {
-      key: "pinned",
-      name: "置顶",
-      projects: shownProjects.filter(h => h.pinned),
-      items: filteredThreads.filter(t => t.pinned && !showArchived),
-    },
-    { key: "projects", name: "项目", projects: shownProjects.filter(h => !h.pinned), items: [] },
-    { key: "sessions", name: "会话", projects: [], items: filteredThreads.filter(t => !t.pinned || showArchived) },
-  ].filter(s => s.projects.length + s.items.length > 0);
+  const project = showArchived || !view.project ? undefined : homes.byKey.get(view.project);
+  const inProject = (home: ProjectHome | undefined) => !project || home?.key === project.key;
+  const matches = (...texts: (string | undefined)[]) => !needle || texts.some(t => t?.toLowerCase().includes(needle));
+
+  const shown = threads
+    .filter(t => Boolean(t.archived) === showArchived && inProject(homes.ofThread(t.id)))
+    .filter(t => matches(t.title, t.location.project, t.location.machineName, t.location.branch, t.lastPreview))
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+
+  // Everything one session waits with is one row. A task from another machine has no session yet, so it has its own.
+  const requests = new Map<string, AttentionItem[]>();
+  for (const item of showArchived ? [] : source.attentionItems()) {
+    const key = item.kind === "task_request" ? item.id : item.threadId;
+    requests.set(key, [...(requests.get(key) ?? []), item]);
+  }
+  const listed = new Map(shown.map(t => [t.id, t]));
+  const known = new Set(threads.map(t => t.id));
+  const incoming = new Map((source.incomingTasks?.() ?? []).map(t => [t.requestId, t]));
+  const needsYou: Row[] = [];
+  for (const [key, items] of requests) {
+    const first = items[0]!;
+    const thread = listed.get(key);
+    if (thread) {
+      needsYou.push(threadRow(thread, items));
+      continue;
+    }
+    if (known.has(key)) continue;
+    // The main chat of a project, a subtask, or a task to accept: none of them is a row of its own elsewhere.
+    const task = first.kind === "task_request" ? incoming.get(first.itemId) : undefined;
+    const home = task ? homes.ofLocation(task.location) : homes.ofThread(first.threadId);
+    const name = home?.name ?? first.machineName;
+    if (!inProject(home) || !matches(first.threadTitle, name, ...items.map(i => i.title))) continue;
+    needsYou.push({
+      key,
+      testId: `attention-item:${first.itemId}`,
+      threadId: first.threadId,
+      title: first.threadTitle,
+      preview: first.title,
+      project: name,
+      runtime: first.runtime,
+      requests: items,
+    });
+  }
+  const waits = (t: ThreadSummary) => requests.has(t.id);
+
+  const rest = shown.filter(t => !waits(t));
+  const projects = showArchived ? [] : homes.list.filter(h => inProject(h) && matches(h.name));
+  const rows = (list: readonly ThreadSummary[]) => list.map(t => threadRow(t));
+  const groups: { key: string; name: string; projects: readonly ProjectHome[]; rows: readonly Row[] }[] = showArchived
+    ? [{ key: "archived", name: "已归档", projects: [], rows: rows(shown) }]
+    : [
+        { key: "needs_you", name: "等你处理", projects: [], rows: needsYou },
+        { key: "pinned", name: "置顶", projects: projects.filter(h => h.pinned), rows: rows(rest.filter(t => t.pinned)) },
+        { key: "running", name: "进行中", projects: [], rows: rows(rest.filter(t => !t.pinned && t.running)) },
+        { key: "projects", name: "项目", projects: projects.filter(h => !h.pinned), rows: [] },
+        { key: "sessions", name: "最近", projects: [], rows: rows(rest.filter(t => !t.pinned && !t.running)) },
+      ];
+  const filled = groups.filter(g => g.projects.length + g.rows.length > 0);
+
+  const pick = (key: string | null) => {
+    setShowArchived(false);
+    onViewChange({ ...view, project: key });
+  };
+  const toggle = (key: string) =>
+    onViewChange({
+      ...view,
+      collapsed: view.collapsed.includes(key) ? view.collapsed.filter(k => k !== key) : [...view.collapsed, key],
+    });
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }} data-testid="threads-tab">
-      <header className="top-header" style={{ justifyContent: "space-between" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-          <h1 className="top-header__title">对话</h1>
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--description)" }}>
-            <StatusDot
-              tone={connection === "connected" ? "success" : connection === "connecting" || connection === "reconnecting" ? "warning" : "neutral"}
-              pulse={connection === "connecting" || connection === "reconnecting"}
-            />
-            <span>{connection === "connected" ? "已连接" : connection === "connecting" || connection === "reconnecting" ? "连接中" : "离线"}</span>
-          </span>
+    <div className="bosun-home" data-testid="threads-tab">
+      <header className="bosun-home__header">
+        <h1>
+          对话
+          <StatusDot
+            tone={connection === "connected" ? "success" : connecting ? "warning" : "neutral"}
+            pulse={connecting}
+            label={connection === "connected" ? "已连接" : connecting ? "连接中" : "离线"}
+          />
+        </h1>
+        <div className="bosun-float bosun-home__actions">
+          <button type="button" data-testid="new-project-btn" aria-label="新建项目" onClick={onNewProject}>
+            <FolderPlus size={20} strokeWidth={1.8} />
+          </button>
+          <button type="button" data-testid="new-thread-btn" aria-label="新建对话" onClick={onNewThread}>
+            <Plus size={22} strokeWidth={1.8} />
+          </button>
         </div>
-
-        <button
-          type="button"
-          className="btn--icon"
-          style={{ marginLeft: "auto" }}
-          data-testid="new-project-btn"
-          aria-label="新建项目"
-          onClick={onNewProject}
-        >
-          <FolderPlus size={19} strokeWidth={1.8} />
-        </button>
-        <button
-          type="button"
-          className="btn--icon"
-          data-testid="new-thread-btn"
-          aria-label="新建对话"
-          onClick={onNewThread}
-        >
-          <Plus size={20} strokeWidth={1.8} />
-        </button>
       </header>
 
-      <div className="scroll-body" style={{ padding: "12px 16px 24px", display: "flex", flexDirection: "column", gap: 16 }}>
-        {/* Unified Search Row: ONE shared SearchInput + aligned local/global SegmentedControl */}
-        <div className="bosun-mobile-search-bar">
-          <div className="bosun-mobile-search-bar__row">
-            <SearchInput
-              variant="mobile"
-              className="bosun-mobile-search-input"
-              testId="thread-search"
-              clearTestId="thread-search-clear"
-              clearLabel="清空搜索"
-              ariaLabel={showArchived ? "筛选已归档对话" : "筛选当前对话"}
-              placeholder={showArchived ? "筛选已归档" : "筛选当前对话"}
-              value={query}
-              onChange={setQuery}
-            />
-            {onOpenSearch && (
-              <SegmentedControl<"local" | "global">
-                role="tablist"
-                size="sm"
-                touch
-                label="搜索范围"
-                testId="mobile-search-scope"
-                value="local"
-                onChange={next => {
-                  if (next === "global") onOpenSearch();
-                }}
-                items={[
-                  { id: "local", label: "当前", testId: "mobile-search-local" },
-                  { id: "global", label: "全局", testId: "mobile-search-btn", ariaLabel: "打开全局搜索与命令" },
-                ]}
-              />
-            )}
-          </div>
+      {(homes.list.length > 0 || archivedCount > 0 || showArchived) && (
+        <div className="bosun-home__chips" role="group" aria-label="筛选对话">
+          <button type="button" aria-pressed={!project && !showArchived} data-testid="home-filter:all" onClick={() => pick(null)}>
+            全部
+          </button>
+          {homes.list.map(home => (
+            <button
+              key={home.key}
+              type="button"
+              aria-pressed={project?.key === home.key}
+              data-testid={`home-filter:${home.key}`}
+              onClick={() => pick(home.key)}
+            >
+              {(activity.get(home.key)?.needsYou ?? 0) > 0 && <StatusDot tone="warning" />}
+              <span className="truncate">{home.name}</span>
+            </button>
+          ))}
           {(archivedCount > 0 || showArchived) && (
-            <div style={{ display: "flex", alignItems: "center" }}>
-              <button
-                type="button"
-                className={showArchived ? "badge badge--info" : "badge badge--neutral"}
-                data-testid="toggle-archived-threads"
-                aria-pressed={showArchived}
-                onClick={() => setShowArchived(prev => !prev)}
-                style={{
-                  minHeight: 34,
-                  padding: "0 10px",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 5,
-                  cursor: "pointer",
-                }}
-              >
-                <Archive size={13} strokeWidth={1.8} />
-                <span>{showArchived ? "返回活跃对话" : `查看已归档 (${archivedCount})`}</span>
-              </button>
-            </div>
+            <button
+              type="button"
+              aria-pressed={showArchived}
+              data-testid="toggle-archived-threads"
+              onClick={() => setShowArchived(prev => !prev)}
+            >
+              已归档 ({archivedCount})
+            </button>
           )}
         </div>
+      )}
 
-        {/* Attention Queue (等你处理) */}
-        {attention.length > 0 && !query.trim() && !showArchived && (
-          <section data-testid="attention-section">
-            <div className="section-label">
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "var(--warning-fg)", fontWeight: 600 }}>
-                <ShieldAlert size={14} strokeWidth={1.8} />
-                <span>等你处理</span>
-              </span>
-              <span className="tabular" style={{ color: "var(--description)" }}>{attention.length}</span>
-            </div>
-            <div className="surface-card" style={{ overflow: "hidden" }}>
-              {attention.map((item: AttentionItem) => {
-                const kindLabel =
-                  item.kind === "approval" ? "审批" :
-                  item.kind === "question" ? "提问" :
-                  item.kind === "plan" ? "计划" :
-                  item.kind === "task_request" ? "接受任务" : "密钥";
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className="attention-row"
-                    data-testid={`attention-item:${item.itemId}`}
-                    onClick={() => onSelectThread(item.threadId, item.itemId)}
-                  >
-                    <StatusDot tone="warning" pulse />
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                        <span className="truncate" style={{ fontSize: 13.5, fontWeight: 600, color: "var(--title)" }}>
-                          {item.title}
-                        </span>
-                        <span className="badge badge--warning">{kindLabel}</span>
-                      </div>
-                      <div className="truncate" style={{ fontSize: 12, color: "var(--description)", marginTop: 2 }}>
-                        {item.threadTitle} · {item.machineName}
-                      </div>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </section>
-        )}
-
-        {/* Grouped Thread List */}
-        {sections.length === 0 ? (
+      <div className="scroll-body bosun-home__scroll">
+        {filled.length === 0 ? (
           <EmptyState
             icon={<MessageSquare size={24} strokeWidth={1.8} />}
-            message={
-              showArchived
-                ? "没有已归档的对话。"
-                : query.trim()
-                  ? "没有匹配的对话记录。"
-                  : "还没有进行中的对话。"
-            }
+            message={needle ? "没有匹配的对话记录。" : showArchived ? "没有已归档的对话。" : "还没有进行中的对话。"}
             {...(showArchived
               ? { actionLabel: "返回活跃对话", onAction: () => setShowArchived(false) }
               : { actionLabel: "新建对话", onAction: onNewThread })}
           />
         ) : (
-          sections.map(group => (
-              <section key={group.key} data-testid={`thread-section:${group.key}`}>
-                <div className="section-label">
-                  <span>{group.name}</span>
-                </div>
-                  <div className="surface-card" style={{ overflow: "hidden" }}>
+          filled.map(group => {
+            // A search shows what it finds, also in a group that is closed.
+            const open = Boolean(needle) || !view.collapsed.includes(group.key);
+            return (
+              <section key={group.key} data-testid={group.key === "needs_you" ? "attention-section" : `thread-section:${group.key}`}>
+                <h2>
+                  <button type="button" className="bosun-home__group" aria-expanded={open} onClick={() => toggle(group.key)}>
+                    <span>{group.name}</span>
+                    {!open && <span className="tabular">{group.projects.length + group.rows.length}</span>}
+                    <ChevronDown size={16} strokeWidth={1.8} aria-hidden="true" />
+                  </button>
+                </h2>
+                {open && (
+                  <div className="bosun-home__rows">
                     {group.projects.map(home => (
                       <ProjectRow
                         key={home.key}
@@ -248,116 +303,48 @@ export function ThreadsTab({
                         onOpen={() => onOpenProject(home.key)}
                       />
                     ))}
-                    {group.items.map(thread => {
-                      const active = activeThreadId === thread.id;
-                      const dotTone =
-                        thread.waiting.length > 0 ? "warning" :
-                        thread.running ? "success" :
-                        thread.unread > 0 ? "info" : "neutral";
-                      return (
-                        <button
-                          key={thread.id}
-                          type="button"
-                          data-testid={`thread-row:${thread.id}`}
-                          className={`thread-row${active ? " thread-row--active" : ""}`}
-                          onClick={() => onSelectThread(thread.id)}
-                        >
-                          <div style={{ paddingTop: 2 }}>
-                            <RuntimeTile
-                              runtime={thread.location.runtime}
-                              status={
-                                thread.waiting.length > 0
-                                  ? "waiting"
-                                  : thread.running
-                                    ? "running"
-                                    : thread.unread > 0
-                                      ? "new"
-                                      : null
-                              }
-                              size={20}
-                            />
-                          </div>
-                          <div style={{ flex: 1, minWidth: 0 }}>
-                            <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 8 }}>
-                              <span style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0 }}>
-                                {thread.pinned && (
-                                  <span
-                                    data-testid={`thread-pinned:${thread.id}`}
-                                    aria-label="已置顶"
-                                    style={{
-                                      display: "inline-flex",
-                                      alignItems: "center",
-                                      gap: 2,
-                                      fontSize: 11,
-                                      color: "var(--info-fg)",
-                                      fontWeight: 600,
-                                      flexShrink: 0,
-                                    }}
-                                  >
-                                    <Pin size={11} strokeWidth={2} />
-                                    <span>置顶</span>
-                                  </span>
-                                )}
-                                <span className="truncate" style={{ fontSize: 14.5, fontWeight: 600, color: "var(--title)" }}>
-                                  {thread.title}
-                                </span>
-                              </span>
-                              <span className="tabular" style={{ fontSize: 11.5, color: "var(--helper)", flexShrink: 0 }}>
-                                {formatRelativeTime(thread.updatedAt)}
-                              </span>
-                            </div>
-
-                            {thread.lastPreview && (
-                              <div className="truncate" style={{ fontSize: 12.5, color: "var(--description)", marginTop: 2 }}>
-                                {thread.lastPreview}
-                              </div>
-                            )}
-
-                            <div
-                              style={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: 8,
-                                marginTop: 6,
-                                fontSize: 12,
-                                color: "var(--description)",
-                              }}
-                            >
-                              <div style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                                <span style={{ display: "inline-flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
-                                  <RuntimeLogo runtime={thread.location.runtime} size={13} />
-                                  <span>{thread.location.project}</span>
-                                </span>
-                                <span className="mono truncate" style={{ fontSize: 11.5, color: "var(--helper)" }}>
-                                  {thread.location.branch}
-                                </span>
-                              </div>
-                              <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                                {thread.waiting.length > 0 && (
-                                  <span style={{ color: "var(--warning-fg)", fontWeight: 500 }}>
-                                    待处理 {thread.waiting.length}
-                                  </span>
-                                )}
-                                {thread.unread > 0 && (
-                                  <span
-                                    className="tabular"
-                                    data-testid={`thread-unread:${thread.id}`}
-                                    style={{ color: "var(--info-fg)", fontWeight: 600 }}
-                                  >
-                                    {thread.unread} 未读
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-                          </div>
-                        </button>
-                      );
-                    })}
+                    {group.rows.map(row => (
+                      <ListRow
+                        key={row.key}
+                        row={row}
+                        active={row.threadId === activeThreadId}
+                        onOpen={() => onSelectThread(row.threadId, row.requests[0]?.itemId)}
+                      />
+                    ))}
                   </div>
+                )}
               </section>
-          ))
+            );
+          })
         )}
+      </div>
+
+      <div className="bosun-home__search">
+        <SearchInput
+          variant="mobile"
+          testId="thread-search"
+          clearTestId="thread-search-clear"
+          clearLabel="清空搜索"
+          ariaLabel={showArchived ? "筛选已归档对话" : "筛选当前对话"}
+          placeholder="搜索"
+          value={query}
+          onChange={setQuery}
+          {...(onOpenSearch
+            ? {
+                trailing: (
+                  <button
+                    type="button"
+                    className="bosun-home__global"
+                    data-testid="mobile-search-btn"
+                    aria-label="打开全局搜索与命令"
+                    onClick={onOpenSearch}
+                  >
+                    全局
+                  </button>
+                ),
+              }
+            : {})}
+        />
       </div>
     </div>
   );
