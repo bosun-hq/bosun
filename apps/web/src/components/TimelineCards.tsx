@@ -76,11 +76,11 @@ export function ReasoningRow({ item }: { item: ReasoningItem }) {
 }
 
 export function ToolRunCard({ item, notesFor }: { item: ToolRunItem; notesFor?: ThreadId }) {
-  const hasFailure = item.steps.some(s => s.status === "failed");
+  const hasFailure = !item.quiet && item.steps.some(s => s.status === "failed");
   const [groupOpen, setGroupOpen] = useState(hasFailure);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>(() => {
     const init: Record<string, boolean> = {};
-    for (const s of item.steps) {
+    for (const s of item.quiet ? [] : item.steps) {
       if (s.status === "failed") init[s.id] = true;
     }
     return init;
@@ -145,7 +145,7 @@ export function ToolRunCard({ item, notesFor }: { item: ToolRunItem; notesFor?: 
                 >
                   <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
                     <StatusDot
-                      tone={failed ? "danger" : step.status === "running" ? "info" : "success"}
+                      tone={failed ? "danger" : step.status === "running" ? "info" : step.status === "interrupted" ? "neutral" : "success"}
                       pulse={step.status === "running"}
                     />
                     <span className="truncate" style={{ fontSize: 13, color: failed ? "var(--danger)" : "var(--body)" }}>

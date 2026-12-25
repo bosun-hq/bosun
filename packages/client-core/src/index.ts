@@ -15,6 +15,7 @@ export * from "./models/status.ts";
 export * from "./models/approval-batch.ts";
 export * from "./models/daemon-text.ts";
 export * from "./models/thread-messages.ts";
+export { groupToolRuns } from "./models/tool-runs.ts";
 export * from "./models/incoming-tasks.ts";
 export * from "./models/project-context.ts";
 export * from "./models/development-servers.ts";

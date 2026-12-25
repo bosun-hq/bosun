@@ -105,6 +105,7 @@ import {
 import { formatRelativeTime } from "./models/format.ts";
 import { isRuntimeSignedIn, runtimeMeta } from "./models/runtime-visibility.ts";
 import { followUpReply, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
+import { toolRunOf } from "./models/tool-runs.ts";
 import { MemoryLocalStore, type ProjectionBatch, type WebLocalStore } from "./indexeddb-local-store.ts";
 import type {
   BrowserShareSessionRecord,
@@ -614,6 +615,9 @@ function recordBodyToTimelineItem(
         ts,
       };
     }
+    case "command":
+    case "tool_call":
+      return toolRunOf(body, ts);
     case "approval_request": {
       const state = body.status === "waiting"
         ? "pending"

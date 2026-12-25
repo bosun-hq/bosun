@@ -328,6 +328,8 @@ export interface ToolRunItem {
   kind: "tool_run";
   id: string;
   summary: string;
+  /** Commands and tools: a failed one is normal while an agent works, so it does not stand out. */
+  quiet?: true;
   steps: ToolStep[];
   ts: number;
 }

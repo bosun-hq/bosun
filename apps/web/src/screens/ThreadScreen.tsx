@@ -22,6 +22,7 @@ import {
   type UserItem,
   type WorkTaskTarget,
   withoutRepeatedQuestions,
+  groupToolRuns,
   type ThreadSummary,
 } from "@bosun/client-core";
 import { ApprovalBatchBar, ApprovalReviewControl } from "../components/ApprovalControls.tsx";
@@ -227,6 +228,18 @@ export function ThreadScreen({
     return () => observer.disconnect();
   }, [threadId, shown]);
 
+  // What arrives while the thread is on the screen is read.
+  const unread = (snapshot?.summary.unread ?? 0) > 0;
+  useEffect(() => {
+    if (!unread) return;
+    const read = () => {
+      if (document.visibilityState === "visible") void source.markThreadRead?.(threadId);
+    };
+    read();
+    document.addEventListener("visibilitychange", read);
+    return () => document.removeEventListener("visibilitychange", read);
+  }, [source, threadId, unread]);
+
   const mentionFiles = (() => {
     if (!snapshot) return [];
     const set = new Set<string>(snapshot.changedFiles ?? []);
@@ -293,7 +306,7 @@ export function ThreadScreen({
 
   const findNeedle = findQuery.trim().toLowerCase();
   const visibleItems = (() => {
-    const shownItems = withoutRepeatedQuestions(items);
+    const shownItems = groupToolRuns(withoutRepeatedQuestions(items), summary.running);
     if (!findNeedle) return shownItems;
     return shownItems.filter(item => {
       if (item.kind === "user" || item.kind === "assistant") {

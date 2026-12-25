@@ -379,7 +379,7 @@ export function parseRecordFileChanges(
   return [...byPath.values()];
 }
 
-function formatCommandValue(value: unknown): string | undefined {
+export function formatCommandValue(value: unknown): string | undefined {
   if (typeof value === "string" && value.trim()) return value;
   if (Array.isArray(value)) {
     const parts = value.filter((part): part is string => typeof part === "string" && part.length > 0);
