@@ -75,7 +75,7 @@ function RuntimeRows({ source, machine, onOpenUsage }: { source: BosunDataSource
   return (
     <div className="set-runtimes">
       <div className="set-runtimes__head">
-        <h2>已检测运行时<small>{visibleMachineRuntimes(machine).length} 个已就绪</small></h2>
+        <h2>已检测运行时<small>{reachable(machine) ? `${visibleMachineRuntimes(machine).length} 个已就绪` : "机器离线"}</small></h2>
         {updates.length > 0 && <Button label={listed ? "返回列表" : "全部更新"} compact onClick={() => setOnlyUpdates(!listed)} />}
         <span>{checked ? `检查时间：${updateAgo(checked, now)}` : "尚无检查时间"}</span>
         {source.refreshRuntimes && (
@@ -145,6 +145,8 @@ function RuntimeRow({ source, machine, runtime: rt, now, open, onToggle }: {
   const ready = visibleMachineRuntimes(machine).some(row => row.id === rt.id);
   const status = useMemo(() => {
     if (off) return "已停用";
+    // What it said last can have changed since.
+    if (!reachable(machine)) return `机器离线 · 上次${signedIn(rt)}`;
     const left = extractRuntimeQuotaGroups(machine, rt, now).flatMap(group => group.windows).filter(w => w.remaining !== null);
     const tightest = left.sort((a, b) => a.remaining! - b.remaining!)[0];
     return [signedIn(rt), tightest && `${WINDOWS[tightest.window]} 剩余 ${tightest.percentText}`].filter(Boolean).join(" · ");
@@ -163,7 +165,7 @@ function RuntimeRow({ source, machine, runtime: rt, now, open, onToggle }: {
         <RuntimeTile runtime={label} size={32} />
         <span className="set-runtime__text">
           <b>{label}{rt.version && <code>{rt.version}</code>}{runtimeUpdateRow(rt, now)?.newer && <em>可更新</em>}</b>
-          <span><i data-tone={ready ? "ready" : off ? "off" : "warn"} />{status}</span>
+          <span><i data-tone={off || !reachable(machine) ? "off" : ready ? "ready" : "warn"} />{status}</span>
         </span>
         <span className="set-runtime__more">
           {open ? "收起" : !isRuntimeSignedIn(rt) && runtimeSetup(rt.id).signIn.length ? "登录命令" : "详情"}
@@ -202,7 +204,7 @@ export function RuntimeDetail({ machine, runtime: rt, now, onOpenUsage }: {
           : update?.newer && update.docs && <Button label="更新说明" compact onClick={() => openDocs(update.docs!)} />}
       </div>
       <Section title="状态">
-        <p>{[machine.disabledRuntimes?.includes(rt.id) && "已停用", signedIn(rt), rt.accountCount !== null && `${rt.accountCount} 个账号`]
+        <p>{[machine.disabledRuntimes?.includes(rt.id) && "已停用", reachable(machine) ? signedIn(rt) : `机器离线，上次${signedIn(rt)}`, rt.accountCount !== null && `${rt.accountCount} 个账号`]
           .filter(Boolean).join(" · ")}</p>
         {billing && <small>凭据设置 · {billing.mode === "api_key" ? "API 密钥" : "订阅"}</small>}
         {rt.healthy !== undefined && <small>{rt.healthy ? "可用" : "不可用"}</small>}
