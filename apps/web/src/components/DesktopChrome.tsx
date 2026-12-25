@@ -1,17 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
-  Archive,
-  ArrowLeftRight,
-  ArchiveRestore,
   BarChart3,
   Check,
-  CheckCheck,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   Columns2,
-  Copy,
   ExternalLink,
   FileCode2,
   Filter,
@@ -20,19 +15,15 @@ import {
   GitBranch,
   Info,
   Laptop,
-  Link2,
   Layers,
   ListTodo,
   Lock,
   Maximize2,
   Minimize2,
   Monitor,
-  MoreHorizontal,
   PanelBottom,
   PanelLeft,
   PanelRight,
-  Pin,
-  PinOff,
   Plus,
   Search,
   Server,
@@ -78,6 +69,9 @@ import {
 import { DiffView } from "./DiffView.tsx";
 import { WorkspaceChangesSection } from "./WorkspaceChanges.tsx";
 import { ArtifactKindGlyph, ArtifactPreviewPane } from "./ArtifactPreviewPane.tsx";
+import { ThreadMenuButton } from "./ThreadMenu.tsx";
+import { ThreadListState, useLoadPhase } from "./Loading.tsx";
+import { useThreadActions } from "./ThreadActions.tsx";
 import { SearchInput } from "./FormControls.tsx";
 import { SegmentedControl, type SegmentedItem } from "./Primitives.tsx";
 import { RuntimeLogo, RuntimeTile, type TileStatus } from "./RuntimeLogo.tsx";
@@ -158,330 +152,6 @@ function tileStatusOf(thread: ThreadSummary): TileStatus {
 
 export type SidebarGroupBy = SidebarGroupMode;
 export type DesktopRoute = "threads" | "new" | "tasks" | "usage" | "settings";
-
-function formatThreadMarkdown(title: string, snapshot: ThreadSnapshot | undefined): string {
-  if (!snapshot) return `# ${title}`;
-  const lines: string[] = [`# ${title}`, ""];
-  for (const item of snapshot.items) {
-    if (item.kind === "user") {
-      lines.push("## User", "", item.md, "");
-    } else if (item.kind === "assistant") {
-      lines.push("## Assistant", "", item.md, "");
-    }
-  }
-  return lines.join("\n").trim();
-}
-
-// ---- ThreadMenu Popover (`apps/client/src/ui/ThreadMenu.tsx`) ----
-
-export function ThreadMenuButton({
-  thread,
-  snapshot,
-  triggerVariant,
-  controlledOpen,
-  onFindInThread,
-  onTogglePin,
-  onMarkRead,
-  onToggleArchive,
-  onMove,
-  onLink,
-  onOpenProjectSettings,
-  onOpenChange,
-}: {
-  thread: ThreadSummary;
-  snapshot?: ThreadSnapshot | undefined;
-  triggerVariant: "title" | "bar" | "row";
-  controlledOpen?: boolean;
-  onFindInThread?: () => void;
-  onTogglePin?: () => void;
-  onMarkRead?: () => void;
-  onToggleArchive?: () => void;
-  onMove?: () => void;
-  onLink?: () => void;
-  onOpenProjectSettings?: () => void;
-  onOpenChange?: (open: boolean) => void;
-}) {
-  const [internalOpen, setInternalOpen] = useState(false);
-  const open = controlledOpen !== undefined ? controlledOpen : internalOpen;
-  const setOpen = (next: boolean | ((prev: boolean) => boolean)) => {
-    const resolved = typeof next === "function" ? next(open) : next;
-    if (controlledOpen === undefined) setInternalOpen(resolved);
-    onOpenChange?.(resolved);
-  };
-  const [copyOpen, setCopyOpen] = useState(false);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const ref = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!open) setCopyOpen(false);
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
-
-  const copyValue = (key: string, text: string) => {
-    if (!text) return;
-    void navigator.clipboard?.writeText(text).catch(() => {});
-    setCopiedKey(key);
-    setTimeout(() => {
-      setCopiedKey(null);
-      setOpen(false);
-    }, 450);
-  };
-
-  const hasGroup1 = Boolean(onMove || onLink || onFindInThread || (onMarkRead && thread.unread > 0) || onTogglePin || (onToggleArchive && !thread.archived));
-
-  return (
-    <div ref={ref} style={{ position: "relative", minWidth: 0, display: "inline-flex" }}>
-      {triggerVariant === "title" ? (
-        <button
-          type="button"
-          data-testid="chrome-thread-title"
-          className="bosun-crumb-title"
-          aria-expanded={open}
-          aria-haspopup="menu"
-          onClick={() => setOpen(v => !v)}
-        >
-          <span className="truncate">{thread.title}</span>
-          <ChevronDown size={14} strokeWidth={1.8} style={{ color: "var(--description)", flexShrink: 0 }} />
-        </button>
-      ) : (
-        <button
-          type="button"
-          data-testid={triggerVariant === "bar" ? "chrome-thread-menu" : `row-menu:${thread.id}`}
-          aria-label={`${thread.title} 的更多操作`}
-          aria-expanded={open}
-          aria-haspopup="menu"
-          className={triggerVariant === "row" ? "bosun-sidebar-quick-btn" : "bosun-chrome-icon-btn"}
-          onClick={e => {
-            e.stopPropagation();
-            setOpen(v => !v);
-          }}
-        >
-          <MoreHorizontal size={triggerVariant === "row" ? 15 : 16} strokeWidth={1.8} />
-        </button>
-      )}
-
-      {open && (
-        <div
-          role="menu"
-          data-testid="thread-menu-popover"
-          className="bosun-popover-menu"
-          style={{
-            top: "calc(100% + 4px)",
-            ...(triggerVariant === "title" ? { left: 0 } : { right: 0 }),
-          }}
-          onClick={e => e.stopPropagation()}
-        >
-          {onFindInThread && (
-            <button
-              type="button"
-              role="menuitem"
-              className="bosun-popover-item"
-              onClick={() => {
-                setOpen(false);
-                onFindInThread();
-              }}
-            >
-              <Search size={14} strokeWidth={1.8} />
-              <span style={{ flex: 1 }}>在会话中查找</span>
-              <span className="mono" style={{ fontSize: 11, color: "var(--helper)" }}>{shortcutHint("find")}</span>
-            </button>
-          )}
-          {onMarkRead && thread.unread > 0 && (
-            <button
-              type="button"
-              role="menuitem"
-              data-testid="thread-mark-read-btn"
-              className="bosun-popover-item"
-              onClick={() => {
-                setOpen(false);
-                onMarkRead();
-              }}
-            >
-              <CheckCheck size={14} strokeWidth={1.8} />
-              <span>标为已读</span>
-            </button>
-          )}
-          {onTogglePin && (
-            <button
-              type="button"
-              role="menuitem"
-              data-testid="thread-pin-btn"
-              className="bosun-popover-item"
-              onClick={() => {
-                setOpen(false);
-                onTogglePin();
-              }}
-            >
-              {thread.pinned ? <PinOff size={14} strokeWidth={1.8} /> : <Pin size={14} strokeWidth={1.8} />}
-              <span>{thread.pinned ? "取消置顶" : "置顶"}</span>
-            </button>
-          )}
-          {onToggleArchive && !thread.archived && (
-            <button
-              type="button"
-              role="menuitem"
-              data-testid="thread-complete-menu-btn"
-              className="bosun-popover-item"
-              onClick={() => {
-                setOpen(false);
-                onToggleArchive();
-              }}
-            >
-              <Check size={14} strokeWidth={1.8} />
-              <span>搞定</span>
-            </button>
-          )}
-
-          {onLink && (
-            <button
-              type="button"
-              role="menuitem"
-              data-testid="thread-link-btn"
-              className="bosun-popover-item"
-              onClick={() => {
-                setOpen(false);
-                onLink();
-              }}
-            >
-              <Link2 size={14} strokeWidth={1.8} />
-              <span>关联线程</span>
-            </button>
-          )}
-
-          {onMove && (
-            <button
-              type="button"
-              role="menuitem"
-              data-testid="thread-move-btn"
-              className="bosun-popover-item"
-              onClick={() => {
-                setOpen(false);
-                onMove();
-              }}
-            >
-              <ArrowLeftRight size={14} strokeWidth={1.8} />
-              <span>换台机器继续</span>
-            </button>
-          )}
-
-          {hasGroup1 && <div className="bosun-popover-sep" />}
-
-          {/* Copy submenu (`apps/client/src/ui/ThreadMenu.tsx:360-379`) */}
-          <button
-            type="button"
-            role="menuitem"
-            aria-expanded={copyOpen}
-            data-testid="thread-copy-submenu-btn"
-            className="bosun-popover-item"
-            onClick={() => setCopyOpen(v => !v)}
-          >
-            <Copy size={14} strokeWidth={1.8} />
-            <span style={{ flex: 1 }}>复制</span>
-            {copyOpen ? (
-              <ChevronDown size={13} strokeWidth={1.8} style={{ color: "var(--description)" }} />
-            ) : (
-              <ChevronRight size={13} strokeWidth={1.8} style={{ color: "var(--description)" }} />
-            )}
-          </button>
-          {copyOpen && (
-            <div className="bosun-popover-submenu" data-testid="thread-copy-submenu">
-              <button
-                type="button"
-                role="menuitem"
-                data-testid="thread-copy-title-btn"
-                className="bosun-popover-item"
-                onClick={() => copyValue("title", thread.title)}
-              >
-                <span>{copiedKey === "title" ? "已复制标题" : "复制标题"}</span>
-              </button>
-              {thread.location.path && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  data-testid="thread-copy-path-btn"
-                  className="bosun-popover-item"
-                  onClick={() => copyValue("path", thread.location.path)}
-                >
-                  <span>{copiedKey === "path" ? "已复制路径" : "复制工作目录"}</span>
-                </button>
-              )}
-              <button
-                type="button"
-                role="menuitem"
-                data-testid="thread-copy-id-btn"
-                className="bosun-popover-item"
-                onClick={() => copyValue("id", thread.id)}
-              >
-                <span>{copiedKey === "id" ? "已复制 ID" : "复制线程 ID"}</span>
-              </button>
-              {snapshot && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  data-testid="thread-copy-md-btn"
-                  className="bosun-popover-item"
-                  onClick={() => copyValue("md", formatThreadMarkdown(thread.title, snapshot))}
-                >
-                  <span>{copiedKey === "md" ? "已复制 Markdown" : "复制对话 Markdown"}</span>
-                </button>
-              )}
-            </div>
-          )}
-
-          {onOpenProjectSettings && (thread.location.projectId || thread.location.path) && (
-            <button
-              type="button"
-              role="menuitem"
-              data-testid="thread-project-settings-btn"
-              className="bosun-popover-item"
-              onClick={() => {
-                setOpen(false);
-                onOpenProjectSettings();
-              }}
-            >
-              <Folder size={14} strokeWidth={1.8} />
-              <span>项目设置</span>
-            </button>
-          )}
-
-          {onToggleArchive && (
-            <>
-              <div className="bosun-popover-sep" />
-              <button
-                type="button"
-                role="menuitem"
-                data-testid="thread-archive-btn"
-                className="bosun-popover-item"
-                onClick={() => {
-                  setOpen(false);
-                  onToggleArchive();
-                }}
-              >
-                {thread.archived ? <ArchiveRestore size={14} strokeWidth={1.8} /> : <Archive size={14} strokeWidth={1.8} />}
-                <span>{thread.archived ? "取消归档" : "归档"}</span>
-              </button>
-            </>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
 
 // ---- Left Desktop Sidebar (`apps/client/src/ui/Sidebar.tsx`, 280px) ----
 
@@ -599,7 +269,6 @@ export function DesktopSidebar({
   onOpenSubtask,
   onNavigate,
   onOpenMachineSettings,
-  onOpenProjectsSettings,
   onSignIn,
   signInState,
 }: {
@@ -623,12 +292,12 @@ export function DesktopSidebar({
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
   onNavigate: (route: DesktopRoute) => void;
   onOpenMachineSettings: (machineId?: string) => void;
-  onOpenProjectsSettings?: () => void;
   /** Provided ONLY in validated Mac native local-only mode (`apps/client/src/ui/Sidebar.tsx:919-931`). */
   onSignIn?: () => void;
   /** How far a sign-in is that has not finished. */
   signInState?: string;
 }) {
+  const threadActions = useThreadActions();
   const [filterText, setFilterText] = useState("");
   const [statusFilter, setStatusFilter] = useState<SidebarStatusFilter>("all");
   const [groupBy, setGroupBy] = useStoredState<SidebarGroupMode>("bosun.sidebar.groupBy", "project", isSidebarGroupMode);
@@ -776,7 +445,8 @@ export function DesktopSidebar({
       return next;
     });
 
-  const connectionLabel = sidebarConnectionLabel(connection, Boolean(onSignIn));
+  const reconnecting = useLoadPhase(connection === "connecting" || connection === "reconnecting");
+  const connectionLabel = sidebarConnectionLabel(connection, Boolean(onSignIn), reconnecting === "slow");
   const hoveredThread = hoverInfo ? threads.find(t => t.id === hoverInfo.threadId) : undefined;
 
   const renderGroup = (group: SidebarGroup) => {
@@ -983,7 +653,7 @@ export function DesktopSidebar({
                                 title="完成并归档"
                                 onClick={e => {
                                   e.stopPropagation();
-                                  void source.setThreadArchived!(thread.id, true);
+                                  void threadActions?.complete(thread.id);
                                 }}
                               >
                                 <Check size={13} strokeWidth={1.8} />
@@ -991,22 +661,11 @@ export function DesktopSidebar({
                             )}
                             <ThreadMenuButton
                               thread={thread}
-                              snapshot={source.thread(thread.id)}
                               triggerVariant="row"
                               controlledOpen={rowMenuOpen}
                               onOpenChange={open => {
                                 setOpenRowMenuId(cur => (open ? thread.id : cur === thread.id ? null : cur));
                               }}
-                              {...(source.setThreadPinned
-                                ? { onTogglePin: () => void source.setThreadPinned!(thread.id, !thread.pinned) }
-                                : {})}
-                              {...(source.markThreadRead
-                                ? { onMarkRead: () => void source.markThreadRead!(thread.id) }
-                                : {})}
-                              {...(source.setThreadArchived
-                                ? { onToggleArchive: () => void source.setThreadArchived!(thread.id, !thread.archived) }
-                                : {})}
-                              {...(onOpenProjectsSettings ? { onOpenProjectSettings: onOpenProjectsSettings } : {})}
                             />
                           </div>
                         </div>
@@ -1402,6 +1061,8 @@ export function DesktopSidebar({
           </div>
         )}
 
+        {threads.length === 0 && <ThreadListState source={source} />}
+
         {/* Grouped Thread Tree (`Sidebar.tsx:371-469`) */}
         {groups.map(renderGroup)}
 
@@ -1480,18 +1141,11 @@ export function DesktopSidebar({
                     <div className="bosun-sidebar-thread__hover-menu">
                       <ThreadMenuButton
                         thread={thread}
-                        snapshot={source.thread(thread.id)}
                         triggerVariant="row"
                         controlledOpen={rowMenuOpen}
                         onOpenChange={open => {
                           setOpenRowMenuId(cur => (open ? thread.id : cur === thread.id ? null : cur));
                         }}
-                        {...(source.setThreadPinned
-                          ? { onTogglePin: () => void source.setThreadPinned!(thread.id, !thread.pinned) }
-                          : {})}
-                        {...(source.setThreadArchived
-                          ? { onToggleArchive: () => void source.setThreadArchived!(thread.id, !thread.archived) }
-                          : {})}
                       />
                     </div>
                   </div>
@@ -1608,9 +1262,6 @@ export function DesktopTopBar({
   onGoForward,
   onOpenSearch,
   onFindInThread,
-  onTogglePin,
-  onMarkRead,
-  onToggleArchive,
   onMove,
   onLink,
   onToggleDetails,
@@ -1642,9 +1293,6 @@ export function DesktopTopBar({
   onGoForward: () => void;
   onOpenSearch: () => void;
   onFindInThread: () => void;
-  onTogglePin?: () => void;
-  onMarkRead?: () => void;
-  onToggleArchive?: () => void;
   onMove?: () => void;
   onLink?: () => void;
   onToggleDetails: () => void;
@@ -1730,9 +1378,6 @@ export function DesktopTopBar({
               thread={thread}
               triggerVariant="title"
               onFindInThread={onFindInThread}
-              {...(onTogglePin ? { onTogglePin } : {})}
-              {...(onMarkRead ? { onMarkRead } : {})}
-              {...(onToggleArchive ? { onToggleArchive } : {})}
               {...(onMove ? { onMove } : {})}
               {...(onLink ? { onLink } : {})}
             />
@@ -1766,9 +1411,6 @@ export function DesktopTopBar({
               thread={thread}
               triggerVariant="bar"
               onFindInThread={onFindInThread}
-              {...(onTogglePin ? { onTogglePin } : {})}
-              {...(onMarkRead ? { onMarkRead } : {})}
-              {...(onToggleArchive ? { onToggleArchive } : {})}
               {...(onMove ? { onMove } : {})}
               {...(onLink ? { onLink } : {})}
             />

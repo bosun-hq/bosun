@@ -13856,6 +13856,11 @@ pre.bosun-server-preview__frame {
   color: var(--description);
 }
 
+.bosun-thread-actions button[data-danger],
+.bosun-thread-actions button[data-danger] svg {
+  color: var(--danger);
+}
+
 .bosun-thread-bottom {
   position: relative;
   flex-shrink: 0;
