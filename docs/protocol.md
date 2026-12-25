@@ -9697,7 +9697,11 @@ discovery service. See [T3 Connect’s transport design](https://github.com/ping
 #### Endpoints and ownership
 
 Devices MUST configure an HTTPS account origin and a distinct WSS live relay
-origin. Plain HTTP/WS is permitted only on loopback. The account service keeps
+origin. Plain HTTP/WS is permitted only on loopback. A client without a
+configured live relay origin MAY use the `relayOrigin` of its authenticated
+account `welcome` when that is a distinct WSS origin. The relay sees only sealed
+envelopes and their routing fields, which the account service that names it can
+see as well. The account service keeps
 the former combined service's public origin, including the WSS origin used in
 device and recovery challenges, pairing transcripts and invitation locators.
 Their `relay` and `r` wire fields continue to identify that origin. Devices MUST

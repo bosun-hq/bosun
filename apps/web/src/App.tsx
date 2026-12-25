@@ -50,7 +50,6 @@ import {
   DesktopSidebar,
   DesktopStatusBar,
   DesktopTopBar,
-  TerminalDock,
   type DesktopRoute,
 } from "./components/DesktopChrome.tsx";
 import { detailsFitBeside, DetailsPanel } from "./components/DetailsPanel.tsx";
@@ -102,6 +101,8 @@ import { clearRecentFiles } from "./state/recent-files.ts";
 import { clearDiffNotes, moveDiffNotes, openDiffNotes, threadsWithDiffNotes } from "./state/diff-notes.ts";
 import { isShortcut, type ShortcutId } from "./state/shortcuts.ts";
 import { useWindowStatus } from "./state/useWindowStatus.ts";
+import { TerminalDock } from "./components/TerminalPanel.tsx";
+import { Terminals } from "./state/terminals.ts";
 import { hasPanelView, PanelOpenersProvider, RightPanel, type PanelOpeners } from "./components/RightPanel.tsx";
 import {
   activeTab,
@@ -364,7 +365,10 @@ function BosunShell({
   // Desktop-specific workspace chrome states (`apps/client/src/AppShell.tsx` & `apps/client/src/data/split.ts`)
   const [sidebarOpen, setSidebarOpen] = useStoredState("bosun.web.sidebar-open.v1", true, (value): value is boolean => typeof value === "boolean");
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const [terminalOpen, setTerminalOpen] = useState(false);
+  /** The thread whose terminal panel is open under it. It closes once another thread is on screen. */
+  const [terminalThread, setTerminalThread] = useState<ThreadId | null>(null);
+  const threadOnScreen = useRef<ThreadId | null>(null);
+  threadOnScreen.current = null;
   const [panels, setPanels] = useState<Readonly<Record<ThreadId, PanelLayout>>>({});
   const [rightChildFocusSeq, setRightChildFocusSeq] = useState(0);
   const [subtaskNotice, setSubtaskNotice] = useState<{ parentThreadId: ThreadId; message: string } | null>(null);
@@ -511,11 +515,24 @@ function BosunShell({
     setPanels(prev => ({ ...prev, [threadId]: change(prev[threadId] ?? CLOSED_PANEL) }));
   }, []);
 
+  const terminals = useMemo(() => activeSource ? new Terminals(activeSource) : undefined, [activeSource]);
+  useEffect(() => () => terminals?.dispose(), [terminals]);
+  useEffect(() => {
+    if (terminalThread !== null && terminalThread !== threadOnScreen.current) setTerminalThread(null);
+  });
+  /** A thread shows its terminals under it or in the right panel, never in both. */
+  const toggleTerminal = useCallback(() => {
+    const threadId = threadOnScreen.current;
+    if (!threadId) return;
+    changePanel(threadId, panel => closeTab(panel, "terminal"));
+    setTerminalThread(open => (open === threadId ? null : threadId));
+  }, [changePanel]);
+
   // The terminal and the search in the thread belong to the thread, so an expanded panel makes room for them.
   useEffect(() => {
-    if (!terminalOpen && !findOpen) return;
+    if (terminalThread === null && !findOpen) return;
     setPanels(prev => Object.fromEntries(Object.entries(prev).map(([id, panel]) => [id, restoreMain(panel)])));
-  }, [terminalOpen, findOpen]);
+  }, [terminalThread, findOpen]);
 
   const resetTransientUi = useCallback(() => {
     setStartOnMachineId(undefined);
@@ -523,7 +540,7 @@ function BosunShell({
     setPaletteOpen(false);
     setConnectMachineOpen(false);
     setDetailsOpen(false);
-    setTerminalOpen(false);
+    setTerminalThread(null);
     setPanels({});
     setSubtaskNotice(null);
     setMoves([]);
@@ -968,7 +985,7 @@ function BosunShell({
         }
       } else if (pressed("terminal") && inThread) {
         e.preventDefault();
-        setTerminalOpen(v => !v);
+        toggleTerminal();
       } else if (pressed("close-split") && inThread) {
         const allT = activeSource.threads();
         const topT = allT.filter(t => !t.parentThreadId);
@@ -1761,6 +1778,8 @@ function BosunShell({
     const showsNewThread = desktopRoute === "new" || (desktopRoute === "threads" && !effectiveThreadId && !emptyProject);
     const detailsBeside = !beside && !isMultiPane && !splitOpen && detailsFitBeside(mainW);
     const showsDetails = desktopRoute === "threads" && detailsOpen && Boolean(activeSnapshot);
+    threadOnScreen.current = desktopRoute === "threads" && activeSnapshot ? activeSnapshot.summary.id : null;
+    const terminalOpen = terminalThread !== null && terminalThread === threadOnScreen.current;
     const usageStacked = usageToolbarLayout(mainW, sidebarOpen) === "stacked";
     const usageBaseSnap =
       desktopRoute === "usage"
@@ -1865,7 +1884,7 @@ function BosunShell({
             {...(activeLinkAction ? { onLink: activeLinkAction } : {})}
             {...(canMoveThread(source, activeThreadSummary) ? { onMove: () => openMove(activeThreadSummary!.id) } : {})}
             onToggleDetails={() => setDetailsOpen(v => !v)}
-            onToggleTerminal={() => setTerminalOpen(v => !v)}
+            onToggleTerminal={toggleTerminal}
             onToggleSplit={() => effectiveThreadId && changePanel(effectiveThreadId, togglePanel)}
             canAddPane={workspace.canAddPane}
             canAddDesktop={workspace.canAddDesktop}
@@ -2035,7 +2054,7 @@ function BosunShell({
                   onOpenSubtask={openSubtaskSplit}
                   onOpenArtifact={openArtifactPreview}
                   onNewThread={openNewThread}
-                  onToggleTerminal={() => setTerminalOpen(v => !v)}
+                  onToggleTerminal={toggleTerminal}
                   onOpenMachineSettings={openMachineSettings}
                   onOpenUsage={openUsageLimits}
                   onOpenProjectTool={openProjectTool}
@@ -2088,7 +2107,7 @@ function BosunShell({
                             onOpenSubtask={openSubtaskSplit}
                             onOpenArtifact={openArtifactPreview}
                             onNewThread={openNewThread}
-                            onToggleTerminal={() => setTerminalOpen(v => !v)}
+                            onToggleTerminal={toggleTerminal}
                             onOpenMachineSettings={openMachineSettings}
                             onOpenUsage={openUsageLimits}
                             onOpenProjectTool={openProjectTool}
@@ -2160,9 +2179,8 @@ function BosunShell({
                 />
               )}
 
-              {/* Collapsible bottom TerminalDock */}
-              {desktopRoute === "threads" && terminalOpen && activeSnapshot && (
-                <TerminalDock snapshot={activeSnapshot} onClose={() => setTerminalOpen(false)} />
+              {terminalOpen && activeSnapshot && (
+                <TerminalDock key={activeSnapshot.summary.id} terminals={terminals} snapshot={activeSnapshot} onClose={() => setTerminalThread(null)} />
               )}
             </main>
 
@@ -2173,10 +2191,12 @@ function BosunShell({
                 source={source}
                 snapshot={activeSnapshot}
                 subtasks={activeThreadSubtasks}
+                {...(terminals ? { terminals } : {})}
                 layout={panel}
                 onChange={change => {
                   changePanel(activeSnapshot.summary.id, change);
                   const next = activeTab(change(panel));
+                  if (next?.kind === "terminal") setTerminalThread(null);
                   if (next?.kind === "artifact" && !artifactLoadByKey[`${next.threadId}:${next.artifactId}`]) {
                     triggerArtifactPreviewLoad(next.threadId, next.artifactId);
                   }
@@ -2269,7 +2289,7 @@ function BosunShell({
               }
             : {})}
           onToggleSidebar={() => setSidebarOpen(v => !v)}
-          onToggleTerminal={() => setTerminalOpen(v => !v)}
+          onToggleTerminal={toggleTerminal}
           onToggleSplit={() => effectiveThreadId && changePanel(effectiveThreadId, togglePanel)}
           onSetTheme={setTheme}
           onNavigate={navigateDesktop}

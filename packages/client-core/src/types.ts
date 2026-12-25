@@ -5,10 +5,11 @@ import type { IncomingTask, IncomingTaskDecision, IncomingTaskOutcome } from "./
 import type { WorkTaskPullRequest } from "./models/pull-requests.ts";
 import type { DiscoveredProject, NativeImportReport, RuntimeSummary, UsageSummary } from "@bosun/identity";
 import type { MachineTools } from "./machine-tools.ts";
+import type { TerminalTransport } from "./terminal.ts";
 import type { NativeHistoryPort } from "./native-history-consent.ts";
 import type { UserS3StoragePort } from "./s3-storage.ts";
 import type { McpServerSummary } from "./models/mcp-inventory.ts";
-import type { DevelopmentPortsState, FolderNavigation, HandoffPreview, MachineTaskPolicy, PermissionMode, ProjectFolders, RuntimeBillingSnapshot, RuntimeUpdateChecksSnapshot, TaskClientCommand, PermissionCaps, UsageConsentState, UsageSourceReport, WorkspaceAttachmentView, WorkspaceCleanupAfter, WorkspaceView } from "@bosun/protocol";
+import type { DevelopmentPortsState, FolderNavigation, HandoffPreview, MachineTaskPolicy, PermissionMode, ProjectFolders, RuntimeBillingSnapshot, RuntimeUpdateChecksSnapshot, TaskClientCommand, TerminalPolicySnapshot, PermissionCaps, UsageConsentState, UsageSourceReport, WorkspaceAttachmentView, WorkspaceCleanupAfter, WorkspaceView } from "@bosun/protocol";
 import type { TaskPolicyEdit } from "./models/task-policy.ts";
 import type {
   BrowserShareSessionRecord,
@@ -159,6 +160,10 @@ export interface Machine {
   supportsTaskPolicyReset?: boolean;
   /** Whether the user's devices may see and open the servers that threads start there. */
   developmentPorts?: DevelopmentPortsState;
+  /** Names the terminal service that runs there now. Absent when the machine offers no terminals. */
+  terminalInstance?: string;
+  /** Whether the user's devices may open terminals there. */
+  terminalPolicy?: TerminalPolicySnapshot;
   /** Whether the machine looks for new versions of its agents' CLIs. */
   runtimeUpdateChecks?: RuntimeUpdateChecksSnapshot;
   /** How Claude Code and Codex are paid for there: a subscription or an API key. */
@@ -1182,6 +1187,9 @@ export interface BosunDataSource {
   /** Changes one part of the machine's rules for tasks from other machines. Fails when they changed meanwhile. */
   setTaskPolicy?(machineId: MachineId, edit: TaskPolicyEdit): Promise<void>;
   setDevelopmentPorts?(machineId: MachineId, enabled: boolean): Promise<void>;
+  setTerminalsAllowed?(machineId: MachineId, allowed: boolean): Promise<void>;
+  /** Opens terminals on the machine of a thread. */
+  readonly terminals?: TerminalTransport;
   /** False when the service has no way for this client to talk to a machine directly. */
   readonly reachesDevelopmentServers?: boolean;
   developmentServers?(threadId: ThreadId): Promise<DevelopmentServer[]>;

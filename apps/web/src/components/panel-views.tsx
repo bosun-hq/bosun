@@ -11,11 +11,13 @@ import {
   type UnifiedFileDiff,
 } from "@bosun/client-core";
 import type { PanelKind, PanelTab } from "../state/right-panel.ts";
+import type { Terminals } from "../state/terminals.ts";
 import { ArtifactKindGlyph } from "./ArtifactPreviewPane.tsx";
 import { DiffView } from "./DiffView.tsx";
 import { ActionButton } from "./kit.tsx";
 import { subtaskStateLabel } from "./OrchestrationMapView.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
+import { TerminalUnavailable, TerminalView } from "./TerminalPanel.tsx";
 import { WorkspaceChangesSection } from "./WorkspaceChanges.tsx";
 
 /** The thread that the panel stands beside, and what its views can do. */
@@ -29,13 +31,14 @@ export interface PanelContext {
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
   onOpenArtifact?: (threadId: ThreadId, artifactId: string) => void;
   onOpenArtifactExternal?: (threadId: ThreadId, artifactId: string) => Promise<void> | void;
+  terminals?: Terminals;
 }
 
 /**
  * A view fills the panel under its tabs and scrolls by itself. `tab` is a new object each time something asks for the view,
  * so an effect on it runs again when the same file is asked for twice.
  */
-export type PanelViewProps<K extends PanelKind> = PanelContext & { tab: Extract<PanelTab, { kind: K }> };
+export type PanelViewProps<K extends PanelKind> = PanelContext & { tab: Extract<PanelTab, { kind: K }>; onClose: () => void };
 
 /** A view that 打开面板 can open. */
 export interface PanelView<K extends PanelKind = PanelKind> {
@@ -237,10 +240,26 @@ function ArtifactsPanel({ snapshot, openTabs, onOpenArtifact, onOpenArtifactExte
   );
 }
 
+function TerminalTab({ terminals, snapshot, onClose }: PanelViewProps<"terminal">) {
+  const tabs = terminals?.of(snapshot.summary);
+  return tabs
+    ? <TerminalView tabs={tabs} onClose={onClose} />
+    : <div className="terminal terminal--empty"><TerminalUnavailable terminals={terminals} snapshot={snapshot} /></div>;
+}
+
 const view = <K extends PanelKind>(entry: PanelView<K>) => entry as unknown as PanelView;
 
 /** The views of 打开面板, in its order. A new view is one more entry. */
 export const PANEL_VIEWS: readonly PanelView[] = [
+  view({
+    kind: "terminal",
+    label: "终端",
+    icon: "terminal-prompt",
+    shortcut: "t",
+    available: ({ terminals, snapshot }) => terminals?.offered(snapshot.summary) ?? false,
+    open: () => ({ kind: "terminal" }),
+    View: TerminalTab,
+  }),
   view({
     kind: "diff",
     label: "差异",

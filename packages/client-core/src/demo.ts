@@ -1,3 +1,4 @@
+import { createDemoTerminals } from "./demo-terminal.ts";
 import { DemoMachineTools } from "./demo-machine-tools.ts";
 import type { MachineTools } from "./machine-tools.ts";
 import { ed25519Sign, sha256 } from "@bosun/crypto";
@@ -212,6 +213,8 @@ const DEMO_FILE_TEXT: Record<string, string> = {
 `,
 };
 
+const DEMO_TERMINAL_INSTANCE = "ZGVtby10ZXJtaW5hbHMtMQ";
+
 export class DemoDataSource implements BosunDataSource {
   readonly mode = "demo" as const;
   readonly accountId = "acc_demo_bosun_01j9x7m4p2";
@@ -352,6 +355,8 @@ export class DemoDataSource implements BosunDataSource {
         supportsTaskPolicyReset: true,
         taskPolicy: demoTaskPolicy([{ source: "dev_gpu_box_01", decision: "accept" }]),
         developmentPorts: { enabled: false },
+        terminalInstance: DEMO_TERMINAL_INSTANCE,
+        terminalPolicy: { mode: "account", revision: 0, localOverride: null },
         disabledRuntimes: ["grok"],
         projects: [
           { id: "prj_bosun", name: "bosun", path: "/Users/demo/Desktop/project/bosun", remote: "github.com/bosun-hq/bosun", branch: "feat/web-push", dirty: true },
@@ -434,6 +439,8 @@ export class DemoDataSource implements BosunDataSource {
         supportsTaskPolicyReset: true,
         taskPolicy: demoTaskPolicy([{ source: "dev_macbook_pro", decision: "accept" }]),
         developmentPorts: { enabled: true },
+        terminalInstance: DEMO_TERMINAL_INSTANCE,
+        terminalPolicy: { mode: "account", revision: 0, localOverride: null },
         online: true,
         lastSeen: "刚刚",
         lastSeenAt: t - 18_000,
@@ -497,6 +504,8 @@ export class DemoDataSource implements BosunDataSource {
         supportsTaskPolicyReset: true,
         taskPolicy: demoTaskPolicy([]),
         developmentPorts: { enabled: false },
+        terminalInstance: DEMO_TERMINAL_INSTANCE,
+        terminalPolicy: { mode: "account", revision: 0, localOverride: null },
         online: false,
         lastSeen: "18 分钟前",
         lastSeenAt: t - 18 * MINUTE,
@@ -2923,6 +2932,18 @@ export function deriveWebPushCekAndNonce(
   async setDevelopmentPorts(machineId: MachineId, enabled: boolean): Promise<void> {
     const machine = this.machinesList.find(m => m.id === machineId);
     if (machine) machine.developmentPorts = { enabled };
+    this.emit({ type: "machines" });
+  }
+
+  readonly terminals = createDemoTerminals();
+
+  async setTerminalsAllowed(machineId: MachineId, allowed: boolean): Promise<void> {
+    const machine = this.machinesList.find(m => m.id === machineId);
+    if (machine?.terminalPolicy) {
+      machine.terminalPolicy = { ...machine.terminalPolicy, mode: allowed ? "account" : "disabled", revision: machine.terminalPolicy.revision + 1 };
+      if (allowed) machine.terminalInstance = DEMO_TERMINAL_INSTANCE;
+      else delete machine.terminalInstance;
+    }
     this.emit({ type: "machines" });
   }
 
