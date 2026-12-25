@@ -186,7 +186,8 @@ import type {
 import { loginMethodsPort, profileOf, type AccountProfile, type LoginMethodsPort } from "./login-methods.ts";
 import { DeviceRemoval, removalOutcome } from "./device-removal.ts";
 import { MachineChanges, readMachineReport } from "./machine-settings.ts";
-import { daemonReason, daemonText, isRejectionCode, noticeText, rejectionText, unstartedText, type MachineNameOf } from "./models/daemon-text.ts";
+import { noticeItem } from "./models/notices.ts";
+import { daemonReason, daemonText, isRejectionCode, rejectionText, unstartedText, type MachineNameOf } from "./models/daemon-text.ts";
 import {
   assertIncomingDecision,
   incomingTaskAttention,
@@ -944,13 +945,7 @@ function recordBodyToTimelineItem(
     }
     case "notice":
     case "error":
-      return {
-        kind: "notice",
-        id: body.item,
-        tone: body.kind === "error" && data.willRetry !== true ? "danger" : "info",
-        ...noticeText(body.kind, data, nameOf),
-        ts,
-      };
+      return noticeItem(body.kind, body.item, data, ts, nameOf);
     default:
       return null;
   }

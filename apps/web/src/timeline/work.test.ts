@@ -2,7 +2,7 @@ import { expect, test } from "vitest";
 import type { TimelineItem, ToolStep } from "@bosun/client-core";
 
 import { runHeader } from "./tool-run.ts";
-import { timelineRows, turnAnswers } from "./work.ts";
+import { settleStops, timelineRows, turnAnswers } from "./work.ts";
 
 const shell = (id: string, status: ToolStep["status"] = "ok"): TimelineItem => ({
   kind: "tool_run", id, summary: id, quiet: true, ts: 1,
@@ -55,4 +55,22 @@ test("a run says what it did, what it does and what waits", () => {
 test("each turn has one footer, under its last answer", () => {
   const items = [user("u1"), answer("a"), shell("c"), answer("b"), user("u2"), answer("d", "r1"), answer("e", "r2")];
   expect(turnAnswers(items)).toEqual({ owners: new Set(["b", "d", "e"]), tail: "e" });
+});
+
+test("says once that a run was stopped", () => {
+  const stop = { kind: "notice", id: "s", ts: 1, tone: "neutral", title: "已请求停止", body: "", quiet: true, code: "interrupt_requested" };
+  const ask = (id: string) => ({ kind: "user", id, md: "", ts: 1 });
+  const cut = { kind: "assistant", id: "a", md: "x", ts: 1, streaming: false, interrupted: true };
+  const titles = (items: object[], working: boolean) => settleStops(items as never, working).flatMap(item => (item.kind === "notice" ? [item.title] : []));
+  expect(titles([ask("1"), stop], true)).toEqual(["已请求停止"]);
+  expect(titles([ask("1"), cut, stop, { ...stop, id: "s2" }], false)).toEqual([]);
+  expect(titles([ask("1"), stop, { ...stop, id: "s2" }], false)).toEqual(["已停止生成"]);
+  expect(titles([ask("1"), stop, ask("2")], true)).toEqual(["已停止生成"]);
+});
+
+test("folds what the agent warns about by itself", () => {
+  const warn = (id: string, title: string) => ({ kind: "notice", id, ts: 1, tone: "warning", title, body: "", code: "configWarning" });
+  expect(timelineRows([warn("1", "a"), warn("2", "a"), warn("3", "b")] as never, false)).toEqual([
+    { kind: "warnings", id: "warnings:1", config: true, lines: [{ text: "a", count: 2 }, { text: "b", count: 1 }] },
+  ]);
 });

@@ -10,7 +10,7 @@ import {
   incomingTaskBlock,
   MemoryDeviceKeyStore,
   MemoryLocalStore,
-  noticeText,
+  noticeItem,
   projectSource,
   readIncomingTask,
   rejectionText,
@@ -248,19 +248,21 @@ describe("texts from the machine", () => {
     expect(rejectionText("brand_new")).toContain("brand_new");
   });
 
-  test("a notice with a code says something", () => {
-    expect(noticeText("notice", { code: "task_result_delivered" }).title).toContain("子任务");
-    const notRun = (data: object) => noticeText("notice", { code: "task_not_run", text: "The user declined the task.", ...data }).title;
+  test("a notice with a code says something, and one that another row shows says nothing", () => {
+    const notice = (data: object) => noticeItem("notice", "n", data as Record<string, unknown>, 1);
+    const notRun = (data: object) => notice({ code: "task_not_run", text: "The user declined the task.", ...data })!.title;
     expect(notRun({ state: "declined", reason: null })).toBe("这个任务被拒绝了，没有运行。");
     expect(notRun({ state: "not_started", reason: "expired" })).toContain("过期");
     expect(notRun({ state: "cancelled", reason: "withdrawn" })).toContain("取消");
-    expect(noticeText("notice", { code: "interrupt_requested", text: "Interrupt requested" }).title).toBe("已请求停止");
-    expect(noticeText("notice", { code: "agy_action_not_asked", text: "Antigravity edited a file" }).title).toContain("未经询问");
-    expect(noticeText("notice", { code: "agy_silent", text: "Antigravity has reported nothing" }).body).toContain("停止");
-    expect(noticeText("notice", { code: "runtime_auth_retry", text: "Authentication failed. The runtime is retrying." })).toEqual({
-      title: "登录验证失败，运行时正在重试。", body: "",
-    });
-    expect(noticeText("error", { message: "Reconnecting", willRetry: true }).title).toContain("已自动重试");
-    expect(noticeText("error", { message: "boom" })).toEqual({ title: "运行异常", body: "boom" });
+    expect(notice({ code: "interrupt_requested", text: "Interrupt requested" })).toMatchObject({ title: "已请求停止", quiet: true });
+    expect(notice({ code: "settings_changed", model: "opus" })).toBeNull();
+    expect(notice({ code: "task_result_delivered" })).toBeNull();
+    expect(notice({ code: "agy_action_not_asked", text: "Antigravity edited a file" })!.title).toContain("未经询问");
+    expect(notice({ code: "agy_silent", text: "Antigravity has reported nothing" })!.body).toContain("停止");
+    expect(notice({ code: "cursor_quarantined" })!.title).toBe("这个版本的 Cursor CLI 已停用");
+    expect(notice({ code: "runtime_auth_retry", text: "Authentication failed. The runtime is retrying." })).toMatchObject({ tone: "warning" });
+    expect(notice({ code: "constructor", text: "own\u202e words", level: "warning" })).toMatchObject({ tone: "warning", title: "own words" });
+    expect(noticeItem("error", "n", { message: "Reconnecting", willRetry: true }, 1)).toMatchObject({ tone: "neutral", title: "运行时遇到临时错误，已自动重试" });
+    expect(noticeItem("error", "n", { message: "boom" }, 1)).toMatchObject({ tone: "danger", title: "出错了", body: "boom" });
   });
 });

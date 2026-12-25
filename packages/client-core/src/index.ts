@@ -18,6 +18,7 @@ export * from "./models/status.ts";
 export * from "./models/run-usage.ts";
 export * from "./models/approval-batch.ts";
 export * from "./models/daemon-text.ts";
+export * from "./models/notices.ts";
 export * from "./models/thread-messages.ts";
 export * from "./models/incoming-tasks.ts";
 export * from "./models/project-context.ts";

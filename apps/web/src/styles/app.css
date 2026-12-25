@@ -7900,6 +7900,9 @@ button.bosun-details__row:hover {
 }
 
 .bosun-setting-row__control {
+  display: flex;
+  align-items: center;
+  gap: 12px;
   max-width: 100%;
   flex-shrink: 0;
 }
@@ -7952,22 +7955,6 @@ button.bosun-details__row:hover {
 
 .bosun-theme-card__preview--active {
   border: 2px solid var(--primary);
-}
-
-.bosun-theme-card__half {
-  min-width: 0;
-  flex: 1 1 0;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  gap: 6px;
-  padding: 0 12px;
-}
-
-.bosun-theme-card__bar {
-  height: 4px;
-  border-radius: 2px;
-  display: block;
 }
 
 .bosun-theme-card__label {

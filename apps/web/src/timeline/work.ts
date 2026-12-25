@@ -1,4 +1,5 @@
-import type { ReasoningItem, TimelineItem, ToolRunItem, ToolStep, UnifiedFileDiff } from "@bosun/client-core";
+import type { NoticeItem, ReasoningItem, TimelineItem, ToolRunItem, ToolStep, UnifiedFileDiff } from "@bosun/client-core";
+import type { ToolDisplayPreference } from "../state/preferences.tsx";
 import type { ToolCall } from "./tool-run.ts";
 
 /** One thought of the runtime. Several without anything between them are one row. */
@@ -21,7 +22,11 @@ export type WorkRow =
   | { kind: "thought"; id: string; parts: ThoughtPart[] }
   | { kind: "files"; id: string; files: FileChange[]; turn: boolean }
   /** The end of a turn that changed several files. */
-  | { kind: "rollup"; id: string; files: ChangedFile[] };
+  | { kind: "rollup"; id: string; files: ChangedFile[] }
+  | WarningsRow;
+
+/** Warnings of the agent itself that follow each other. A text that repeats is one line. */
+export type WarningsRow = { kind: "warnings"; id: string; config: boolean; lines: { text: string; count: number }[] };
 
 export type TimelineRow = Exclude<TimelineItem, ReasoningItem | ToolRunItem> | WorkRow;
 
@@ -57,8 +62,63 @@ function rollupOf(changes: readonly FileChange[]): ChangedFile[] {
   return [...byPath.values()];
 }
 
+/**
+ * Leaves out the commands and tools that the settings hide: those that went well, or all of them. File changes, approvals,
+ * questions, tasks and errors always stay.
+ */
+export function filterToolSteps(items: readonly TimelineItem[], show: ToolDisplayPreference): readonly TimelineItem[] {
+  if (show === "all") return items;
+  return items.flatMap((item): TimelineItem[] => {
+    if (item.kind !== "tool_run") return [item];
+    const steps = item.steps.filter(step => step.diff || (show === "failures" && step.status !== "ok"));
+    return steps.length === item.steps.length ? [item] : steps.length ? [{ ...item, steps }] : [];
+  });
+}
+
 /** Whether a message starts a turn. One that was sent into a running turn does not. */
 const startsTurn = (item: TimelineItem) => item.kind === "user" && !item.steer;
+
+/** The codes of what an agent warns about on its own. The person has nothing to do about these. */
+const OWN_WARNINGS = new Set(["configWarning", "deprecationNotice", "warning", "guardianWarning"]);
+const isOwnWarning = (item: TimelineItem): item is NoticeItem =>
+  item.kind === "notice" && item.tone === "warning" && !!item.code && OWN_WARNINGS.has(item.code);
+
+function addWarning(rows: TimelineRow[], item: NoticeItem): void {
+  let row = rows.at(-1);
+  if (row?.kind !== "warnings") rows.push(row = { kind: "warnings", id: `warnings:${item.id}`, config: true, lines: [] });
+  if (item.code !== "configWarning") row.config = false;
+  const text = [item.title, item.body].filter(Boolean).join(" · ");
+  const line = row.lines.find(entry => entry.text === text);
+  if (line) line.count++;
+  else row.lines.push({ text, count: 1 });
+}
+
+/**
+ * One word about a stop. While the run winds down it says that it was asked to stop; after that only that it was stopped, on
+ * the answer that broke off if there is one.
+ */
+export function settleStops(items: readonly TimelineItem[], working: boolean): readonly TimelineItem[] {
+  const isStop = (item: TimelineItem) => item.kind === "notice" && item.code === "interrupt_requested";
+  if (!items.some(isStop)) return items;
+  const lastTurn = working ? items.findLastIndex(startsTurn) : items.length;
+  const out: TimelineItem[] = [];
+  let turn: TimelineItem[] = [];
+  const close = (running: boolean) => {
+    const last = turn.findLastIndex(isStop);
+    const cut = turn.some(item => item.kind === "assistant" && item.interrupted);
+    turn.forEach((item, index) => {
+      if (!isStop(item) || (running && index === last)) out.push(item);
+      else if (index === last && !cut) out.push({ ...item, title: "已停止生成" } as NoticeItem);
+    });
+    turn = [];
+  };
+  items.forEach((item, index) => {
+    if (startsTurn(item) && index) close(false);
+    turn.push(item);
+  });
+  close(working && lastTurn >= 0);
+  return out;
+}
 
 /**
  * The rows of a thread. Commands, tools and thoughts that follow each other are one row, and so are file changes. A row has
@@ -135,7 +195,8 @@ export function timelineRows(items: readonly TimelineItem[], working: boolean): 
     closeRun();
     closeChanges();
     if (item.kind === "user") closeTurn(false);
-    rows.push(item);
+    if (isOwnWarning(item)) addWarning(rows, item);
+    else rows.push(item);
   });
   closeRun();
   closeChanges();

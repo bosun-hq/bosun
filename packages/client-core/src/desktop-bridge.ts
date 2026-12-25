@@ -52,7 +52,8 @@ import {
 import { readProjectContext, readThreadResult, type ProjectContext } from "./models/project-context.ts";
 import type { FetchLike } from "./web-account.ts";
 import { parseQuestionPrompts } from "./models/question-prompts.ts";
-import { daemonReason, daemonText, noticeText, rejectionText } from "./models/daemon-text.ts";
+import { noticeItem } from "./models/notices.ts";
+import { daemonReason, daemonText, rejectionText } from "./models/daemon-text.ts";
 import {
   assertIncomingDecision,
   incomingTaskAttention,
@@ -1749,17 +1750,11 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       } else if (kind === "thread_result") {
         items.push({ kind: "thread_result", id, md: String(raw.markdown ?? ""), ts });
       } else if (kind === "notice") {
-        const toneRaw = String(raw.tone ?? "info");
-        const tone = toneRaw === "error" ? "danger" : toneRaw === "warning" ? "warning" : toneRaw === "info" ? "info" : "neutral";
-        items.push({
-          kind: "notice",
-          id,
-          tone,
-          ...noticeText(tone === "danger" ? "error" : "notice", {
-            ...(raw.data && typeof raw.data === "object" ? (raw.data as Record<string, unknown>) : { [tone === "danger" ? "message" : "title"]: raw.text }),
-          }, this.machineNameOf),
-          ts,
-        });
+        const failed = raw.tone === "error";
+        const data = raw.data && typeof raw.data === "object" ? (raw.data as Record<string, unknown>)
+          : { [failed ? "message" : "title"]: raw.text, level: raw.tone };
+        const notice = noticeItem(failed ? "error" : "notice", id, data, ts, this.machineNameOf);
+        if (notice) items.push(notice);
       }
     }
 

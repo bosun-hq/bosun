@@ -117,7 +117,12 @@ export function ModelPicker({
       }
     };
     document.addEventListener("mousedown", onPointerDown);
-    return () => document.removeEventListener("mousedown", onPointerDown);
+    // A menu opened from the keyboard has no mouse press, but it still replaces this one.
+    document.addEventListener("click", onPointerDown, true);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("click", onPointerDown, true);
+    };
   }, [open, isNarrow]);
 
   const activeCatalog = useMemo(() => {

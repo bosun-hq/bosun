@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { shortcutHint } from "../state/shortcuts.ts";
 import {
   Archive,
   ArrowUpRight,
@@ -749,7 +750,7 @@ export function CommandPalette({
               label: "下一个等你处理的事项",
               description: "跳转到最早一条待审批、提问或计划确认项",
               keywords: ["next", "waiting", "attention", "inbox", "等你处理", "待处理"],
-              ...(isMobile ? {} : { shortcut: "⇧⌘A" }),
+              ...(isMobile ? {} : { shortcut: shortcutHint("next-waiting") }),
             },
           ]
         : []),
@@ -758,7 +759,7 @@ export function CommandPalette({
         label: "新建线程",
         description: "打开新线程草稿并保留未发送内容",
         keywords: ["new", "thread", "create", "新线程", "会话"],
-        ...(isMobile ? {} : { shortcut: "⌘N" }),
+        ...(isMobile ? {} : { shortcut: shortcutHint("new-thread") }),
       },
       {
         id: "tasks",
@@ -783,7 +784,7 @@ export function CommandPalette({
         label: "设置",
         description: "管理账号、通知、外观与快捷键",
         keywords: ["settings", "preferences", "prefs", "options"],
-        ...(isMobile ? {} : { shortcut: "⌘," }),
+        ...(isMobile ? {} : { shortcut: shortcutHint("settings") }),
       },
       ...(!isMobile && onToggleSidebar
         ? [
@@ -792,7 +793,7 @@ export function CommandPalette({
               label: sidebarOpen ? "隐藏侧边栏" : "显示侧边栏",
               description: "收起或展开左侧会话导航栏",
               keywords: ["sidebar", "toggle", "侧栏", "侧边栏"],
-              shortcut: "⌘B",
+              shortcut: shortcutHint("sidebar"),
             },
           ]
         : []),
@@ -803,7 +804,7 @@ export function CommandPalette({
               label: splitOpen ? "隐藏右侧面板" : "显示右侧面板",
               description: "切换当前会话的文件变更、子任务与产物分栏",
               keywords: ["split", "panel", "right", "toggle", "右栏", "文件"],
-              shortcut: "⌘\\",
+              shortcut: shortcutHint("split"),
             },
           ]
         : []),
@@ -814,7 +815,7 @@ export function CommandPalette({
               label: terminalOpen ? "关闭终端" : "打开终端",
               description: "展开或收起当前会话底部的命令输出面板",
               keywords: ["terminal", "console", "shell", "toggle", "终端"],
-              shortcut: "⌘J",
+              shortcut: shortcutHint("terminal"),
             },
           ]
         : []),

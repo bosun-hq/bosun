@@ -45,6 +45,16 @@
 .set-method .set-row__text { gap: 2px; }
 .set-method .set-row__text b { line-height: 20px; }
 .set-method .set-row__text > span { line-height: 16px; }
+.set-note { margin: 0; font-size: 12.5px; line-height: 18px; color: var(--description); }
+.set-value { font-size: 14px; line-height: 20px; color: var(--subtitle); }
+.set-keys { font-family: var(--font-mono); font-size: 13px; line-height: 20px; color: var(--subtitle); }
+.set-push-note { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 4px; }
+.set-theme-half { min-width: 0; flex: 1 1 0; display: flex; flex-direction: column; justify-content: center; gap: 6px; padding: 0 12px; background: var(--bg); }
+.set-theme-half[data-theme="light"] { --bg: #fbfaf9; --primary: #1d1d1c; }
+.set-theme-half[data-theme="dark"] { --bg: #1d1d1c; --primary: #fbfaf9; }
+.set-theme-half i { width: 50%; height: 4px; border-radius: 2px; background: var(--helper); opacity: 0.4; }
+.set-theme-half i:first-child { width: 66%; background: var(--primary); opacity: 1; }
+.set-theme-half i:nth-child(2) { width: 100%; opacity: 0.6; }
 .set-info { margin: 0; padding: 10px 14px; border: 1px solid var(--info-border); border-radius: 12px; background: var(--info-bg); font-size: 12px; line-height: 20px; color: var(--info-fg); }
 .kit-modal .set-resend { font-size: 12px; line-height: 16px; color: var(--description); }
 .set-resend button { font-size: 12px; font-weight: 500; color: var(--title); text-decoration: underline; }

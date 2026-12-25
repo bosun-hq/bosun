@@ -650,7 +650,10 @@ export interface NoticeItem {
   tone: "danger" | "warning" | "info" | "neutral";
   title: string;
   body: string;
+  /** One line without a card: something that only happened. */
   quiet?: boolean;
+  /** What the daemon calls it. */
+  code?: string;
   ts: number;
 }
 

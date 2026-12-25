@@ -31,7 +31,10 @@ import { ChoiceSelect, SearchInput } from "../components/FormControls.tsx";
 import { FileChangesCard, TurnFiles } from "../components/FileChanges.tsx";
 import { AssistantMessage, TaskResult, UserMessage } from "../components/Messages.tsx";
 import { ThinkingLine, ThoughtLine, ToolRunRow } from "../components/ToolCalls.tsx";
-import { timelineRows, turnAnswers, type TimelineRow } from "../timeline/work.ts";
+import { Notice, Warnings } from "../components/Notices.tsx";
+import { filterToolSteps, settleStops, timelineRows, turnAnswers, type TimelineRow } from "../timeline/work.ts";
+import { PromptNav } from "../components/PromptNav.tsx";
+import { usePreferences } from "../state/preferences.tsx";
 import { MessageLinksContext } from "../markdown/context.ts";
 import "../styles/timeline.css";
 import type { ProjectTool } from "./TasksTab.tsx";
@@ -53,7 +56,6 @@ import { sendWithDiffNotes } from "../state/diff-notes.ts";
 import {
   ApprovalCard,
   ArtifactCard,
-  NoticeBanner,
   PlanReviewCard,
   QuestionCard,
   SecretCard,
@@ -77,7 +79,7 @@ function subtaskResultTitle(items: readonly TimelineItem[], result: NonNullable<
 
 /** How far a row stands from the next one. */
 function rowSpacing({ kind }: TimelineRow): "message" | "work" | "card" {
-  if (kind === "user" || kind === "assistant" || kind === "notice" || kind === "thread_result") return "message";
+  if (kind === "user" || kind === "assistant" || kind === "notice" || kind === "warnings" || kind === "thread_result") return "message";
   return kind === "thought" || kind === "calls" || kind === "files" || kind === "rollup" ? "work" : "card";
 }
 
@@ -153,6 +155,7 @@ export function ThreadScreen({
   /** Shown under the header, above the messages. */
   tabs?: React.ReactNode;
 }) {
+  const { chat } = usePreferences();
   const snapshot = source.thread(threadId);
   const [highlightedId, setHighlightedId] = useState<string | null>(focusItemId ?? null);
   const [batchBusy, setBatchBusy] = useState(false);
@@ -322,7 +325,7 @@ export function ThreadScreen({
 
   const findNeedle = findQuery.trim().toLowerCase();
   const visibleItems = (() => {
-    const shownItems = withoutRepeatedQuestions(items);
+    const shownItems = settleStops(withoutRepeatedQuestions(items), summary.running);
     if (!findNeedle) return shownItems;
     return shownItems.filter(item => {
       if (item.kind === "user" || item.kind === "assistant") {
@@ -348,7 +351,8 @@ export function ThreadScreen({
     });
   })();
 
-  const rows = timelineRows(visibleItems, summary.running);
+  // A search looks through everything, so it also shows what the settings hide.
+  const rows = timelineRows(findNeedle ? visibleItems : filterToolSteps(visibleItems, chat.toolDisplay), summary.running);
   const answers = turnAnswers(items);
   const lastMessage = items.findLast(item => (item.kind === "user" && !item.subtaskResult) || (item.kind === "assistant" && answers.owners.has(item.id)))?.id;
   const offline = isMachineOffline(machine ?? undefined, source.connection() === "connected");
@@ -490,7 +494,7 @@ export function ThreadScreen({
             footer={answers.owners.has(item.id)}
             open={live || (item.id === answers.tail && summary.running)}
             last={item.id === lastMessage}
-            {...(item.id === answers.tail ? { meta: `${summary.location.machineName} · ${summary.location.runtime}` } : {})}
+            {...(chat.executionLocation && item.id === answers.tail ? { meta: `${summary.location.machineName} · ${summary.location.runtime}` } : {})}
             {...(item.streaming && offline ? { warning: "联系不上，可能还在继续" } : {})}
           />
         );
@@ -581,7 +585,10 @@ export function ThreadScreen({
         );
 
       case "notice":
-        return <NoticeBanner tone={item.tone} title={item.title} body={item.body} />;
+        return <Notice item={item} working={summary.running} />;
+
+      case "warnings":
+        return <Warnings row={item} />;
 
       default:
         return null;
@@ -644,6 +651,10 @@ export function ThreadScreen({
 
       {desktop && top}
 
+      <div className="bosun-thread-view">
+      {desktop && !secondary && (
+        <PromptNav key={threadId} scroller={scrollRef} items={items} active={paneFocused} onJump={jumpToItem} />
+      )}
       <div
         ref={scrollRef}
         className={desktop ? "scroll-body" : "scroll-body bosun-thread-scroll"}
@@ -707,6 +718,7 @@ export function ThreadScreen({
             </button>
           </div>
         )}
+      </div>
       </div>
 
       <div className={desktop ? "bosun-thread-bottom bosun-thread-bottom--desktop" : "bosun-thread-bottom"}>

@@ -8,8 +8,36 @@ import {
 } from "@bosun/client-core";
 
 export type DuringRunPreference = "queue" | "steer";
+/** Which tool rows a thread shows: all of them, those that failed or still run, or none. */
+export type ToolDisplayPreference = "all" | "failures" | "focus";
+/** What a screen reader is told about the open thread. */
+export type AnnouncePreference = "status" | "messages" | "off";
+
+/** Settings of this device that are nothing but a value. */
+export interface ChatPreferences {
+  toolDisplay: ToolDisplayPreference;
+  /** Shows the machine and the agent under an answer. */
+  executionLocation: boolean;
+  announce: AnnouncePreference;
+  /** The window's title says what the agents are doing instead of which thread is open. */
+  statusInTitle: boolean;
+}
+
+export const DEFAULT_CHAT: ChatPreferences = { toolDisplay: "all", executionLocation: true, announce: "status", statusInTitle: false };
+
+function readChat(raw: Partial<ChatPreferences> | undefined): ChatPreferences {
+  const { toolDisplay, executionLocation, announce, statusInTitle } = raw && typeof raw === "object" ? raw : {};
+  return {
+    toolDisplay: toolDisplay === "failures" || toolDisplay === "focus" ? toolDisplay : "all",
+    executionLocation: executionLocation !== false,
+    announce: announce === "messages" || announce === "off" ? announce : "status",
+    statusInTitle: statusInTitle === true,
+  };
+}
 
 export interface UiPreferences {
+  chat: ChatPreferences;
+  setChat: (change: Partial<ChatPreferences>) => void;
   theme: ThemePreference;
   resolvedTheme: "light" | "dark";
   usageChartStyle: UsageChartStyle;
@@ -32,6 +60,7 @@ export interface UiPreferences {
 const STORAGE_KEY = "bosun.web.ui-prefs.v1";
 
 interface StoredPrefs {
+  chat?: Partial<ChatPreferences>;
   theme?: ThemePreference;
   usageChartStyle?: UsageChartStyle;
   sendKey?: SendKeyPreference;
@@ -78,6 +107,8 @@ export function PreferencesProvider({ children }: { children: React.ReactNode })
   );
   const [sendKey, setSendKeyState] = useState<SendKeyPreference>(initial.sendKey ?? "enter");
   const [duringRun, setDuringRunState] = useState<DuringRunPreference>(initial.duringRun ?? "queue");
+  const [chat, setChatState] = useState<ChatPreferences>(() => readChat(initial.chat));
+  const setChat = useCallback((change: Partial<ChatPreferences>) => setChatState(prev => ({ ...prev, ...change })), []);
   const [relayUrl, setRelayUrlState] = useState<string>(initial.relayUrl ?? DEFAULT_RELAY_URL);
   const [notifyShowContentByAccount, setNotifyShowContentByAccount] = useState<Record<string, boolean>>(() => {
     const raw = initial.notifyShowContentByAccount;
@@ -118,6 +149,7 @@ export function PreferencesProvider({ children }: { children: React.ReactNode })
 
   useEffect(() => {
     saveStoredPrefs({
+      chat,
       theme,
       usageChartStyle,
       sendKey,
@@ -126,7 +158,7 @@ export function PreferencesProvider({ children }: { children: React.ReactNode })
       notifyShowContentByAccount,
       mutedByAccount,
     });
-  }, [theme, usageChartStyle, sendKey, duringRun, relayUrl, notifyShowContentByAccount, mutedByAccount]);
+  }, [chat, theme, usageChartStyle, sendKey, duringRun, relayUrl, notifyShowContentByAccount, mutedByAccount]);
 
   const notifyShowContentForAccount = useCallback(
     (accountKey: string): boolean => Boolean(accountKey && notifyShowContentByAccount[accountKey] === true),
@@ -175,6 +207,8 @@ export function PreferencesProvider({ children }: { children: React.ReactNode })
 
   const value = useMemo<UiPreferences>(
     () => ({
+      chat,
+      setChat,
       theme,
       resolvedTheme,
       usageChartStyle,
@@ -193,6 +227,8 @@ export function PreferencesProvider({ children }: { children: React.ReactNode })
       toggleThreadMuted,
     }),
     [
+      chat,
+      setChat,
       theme,
       resolvedTheme,
       usageChartStyle,
