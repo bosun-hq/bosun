@@ -108,8 +108,8 @@ function OwnStorage({ port }: { port: UserS3StoragePort }) {
   const [test, setTest] = useState<S3TestResult>();
   const { busy, error, setError, run } = useAction();
   const external = status.mode === "user_s3" || form === "create";
-  const toggle = (on: boolean) => {
-    if (config) return void run("toggle", switchFailure(on), setExternal(port, on));
+  const toggle = (on: boolean): Promise<boolean> | undefined => {
+    if (config) return run("toggle", switchFailure(on), setExternal(port, on));
     setError(undefined);
     setForm(on ? "create" : undefined);
   };
@@ -150,7 +150,7 @@ function OwnStorage({ port }: { port: UserS3StoragePort }) {
           <Row label="管理配置" last>
             <span className="set-relay">
               <Button testId="storage-status-test" label="测试连接" busyLabel="正在测试…" compact busy={busy === "test"} disabled={busy !== undefined}
-                onClick={() => void run("test", TEST_FAILURE, async () => setTest(await port.testConnection(undefined, setTest)))} />
+                onClick={() => run("test", TEST_FAILURE, async () => setTest(await port.testConnection(undefined, setTest)))} />
               <Button testId="storage-edit" label="编辑" variant="tertiary" compact onClick={() => setForm("edit")} />
               <Button testId="storage-delete" label="删除配置" variant="tertiary" compact disabled={!status.ready} onClick={() => setDeleting(true)} />
             </span>
@@ -165,7 +165,7 @@ function OwnStorage({ port }: { port: UserS3StoragePort }) {
           footer={request => <>
             <Button testId="storage-delete-cancel" label="取消" variant="tertiary" disabled={busy === "delete"} onClick={request} />
             <Button testId="storage-delete-confirm" label="删除配置" busyLabel="正在删除…" variant="danger" busy={busy === "delete"}
-              onClick={() => void run("delete", "删除配置失败，请重试。", () => port.deleteConfig()).then(done => {
+              onClick={() => run("delete", "删除配置失败，请重试。", () => port.deleteConfig()).then(done => {
                 if (!done) return;
                 setDeleting(false);
                 setForm(undefined);
@@ -312,7 +312,7 @@ function PhoneOwnStorage({ port }: { port: UserS3StoragePort }) {
       <div className="settings-row">
         <span className="settings-row__title">{EXTERNAL}</span>
         <Toggle testId="storage-external-toggle" label={EXTERNAL} checked={status.mode === "user_s3"}
-          disabled={busy !== undefined || !config || !status.ready} onChange={on => void run("toggle", switchFailure(on), setExternal(port, on))} />
+          disabled={busy !== undefined || !config || !status.ready} onChange={on => run("toggle", switchFailure(on), setExternal(port, on))} />
       </div>
       {facts.map(([label, value]) => (
         <div key={label} className="settings-row" data-wrap><span className="settings-row__title">{label}</span><span className="settings-row__value">{value}</span></div>
@@ -322,7 +322,7 @@ function PhoneOwnStorage({ port }: { port: UserS3StoragePort }) {
       <Group label="连接测试">
         <div className="settings-test">
           <Button testId="storage-status-test" label="测试连接" busyLabel="正在测试连接…" busy={busy === "test"} disabled={busy !== undefined}
-            onClick={() => void run("test", TEST_FAILURE, async () => setTest(await port.testConnection(undefined, setTest)))} />
+            onClick={() => run("test", TEST_FAILURE, async () => setTest(await port.testConnection(undefined, setTest)))} />
           <TestSteps id="storage-status-test" result={test} />
         </div>
       </Group>

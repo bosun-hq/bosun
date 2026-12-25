@@ -1851,7 +1851,7 @@ function BosunShell({
               setCreatingThread(false);
               setTab("usage");
             }}
-            onSwitchToSignIn={() => void handleSignOut()}
+            onSwitchToSignIn={() => handleSignOut()}
             onOpenConnectMachine={openConnectMachine}
             onOpenThread={id => {
               setDesktopSettings(null);
@@ -2702,7 +2702,7 @@ function BosunShell({
               subpage={settingsSubpage}
               activeThreadId={activeThreadId}
               onNavigate={setSettingsSubpage}
-              onSwitchToSignIn={() => void handleSignOut()}
+              onSwitchToSignIn={() => handleSignOut()}
               onOpenConnectMachine={openConnectMachine}
               onOpenUsage={() => setTab("usage")}
               {...(pushEnvOverride ? { pushEnvOverride } : {})}

@@ -41,13 +41,13 @@ export function NotificationsPage({ source, accountKey, activeThreadId, pushEnv 
       )}
       <Section title="通知" action={(
         <Button testId="web-push-refresh" label="刷新状态" variant="tertiary" compact busy={push.checking} disabled={push.pending}
-          onClick={() => void push.refresh()} />
+          onClick={() => push.refresh()} />
       )}>
         <Row label="桌面通知" detail={pushDetail(push, demo)}>
           {permission === "default" && supported && push.transportSupported && !demo && (
-            <Button testId="notify-permission-btn" label="允许系统通知" compact busy={push.pending} onClick={() => void push.requestPermission()} />
+            <Button testId="notify-permission-btn" label="允许系统通知" compact busy={push.pending} onClick={() => push.requestPermission()} />
           )}
-          <Toggle testId="web-push-toggle" label="审批通知推送" checked={push.enabled} onChange={() => void push.toggle()}
+          <Toggle testId="web-push-toggle" label="审批通知推送" checked={push.enabled} onChange={() => push.toggle()}
             disabled={push.pending || !push.transportSupported || !push.serverSupported || (!push.online && !push.enabled)
               || (!demo && (!supported || permission === "denied"))} />
         </Row>
@@ -59,7 +59,7 @@ export function NotificationsPage({ source, accountKey, activeThreadId, pushEnv 
         {push.errorMessage ? (
           <div className="set-push-note">
             <ErrorLine testId="web-push-error">{push.errorMessage}</ErrorLine>
-            {push.failedAction && <Button testId="web-push-retry" label="重试" compact busy={push.pending} onClick={() => void push.retry()} />}
+            {push.failedAction && <Button testId="web-push-retry" label="重试" compact busy={push.pending} onClick={() => push.retry()} />}
           </div>
         ) : push.statusMessage && <p className="set-note" data-testid="web-push-status">{push.statusMessage}</p>}
       </Section>

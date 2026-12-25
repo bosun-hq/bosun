@@ -25,6 +25,7 @@ import { AddRepositoryDialog, canCloneOn } from "./AddRepositoryDialog.tsx";
 import { ChoiceSelect } from "./FormControls.tsx";
 import { StatusDot } from "./Primitives.tsx";
 import { useModalFocus } from "./useModalFocus.ts";
+import { ActionButton } from "./kit.tsx";
 
 /** Whether this thread can be carried on by another machine. */
 export function canMoveThread(source: BosunDataSource, thread: ThreadSummary | null | undefined): boolean {
@@ -528,7 +529,7 @@ export function ThreadMoveNotice({
       {!running && (
         <div>
           {source.cancelMove && cancelAt !== undefined && wait <= 0 && (
-            <button
+            <ActionButton
               type="button"
               className="btn btn--secondary btn--sm"
               data-testid="thread-move-cancel"
@@ -536,13 +537,13 @@ export function ThreadMoveNotice({
               onClick={() => {
                 setBusy(true);
                 setError(null);
-                source.cancelMove!(threadId)
+                return source.cancelMove!(threadId)
                   .catch((reason: unknown) => setError(moveError(reason)))
                   .finally(() => setBusy(false));
               }}
             >
               {busy ? "正在取消…" : "取消换机器"}
-            </button>
+            </ActionButton>
           )}
           {status?.canFinish && onFinish && (
             <button type="button" className="btn btn--primary btn--sm" data-testid="thread-move-finish" disabled={busy} onClick={onFinish}>

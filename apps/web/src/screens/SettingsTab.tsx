@@ -15,7 +15,7 @@ import {
   type UsageChartStyle,
 } from "@bosun/client-core";
 import { Icon } from "../components/Icon.tsx";
-import { Button, ErrorLine, Spinner, Toggle } from "../components/kit.tsx";
+import { ActionButton, Button, ErrorLine, Spinner, Toggle } from "../components/kit.tsx";
 import { MachinePermissions } from "../components/MachinePermissions.tsx";
 import { RuntimeTile } from "../components/RuntimeLogo.tsx";
 import { AccountPage } from "../settings/AccountPage.tsx";
@@ -210,7 +210,7 @@ export function SettingsTab({
   subpage: SettingsSubpage;
   activeThreadId?: ThreadId | null;
   onNavigate: (next: SettingsSubpage) => void;
-  onSwitchToSignIn: () => void;
+  onSwitchToSignIn: () => unknown;
   onOpenConnectMachine?: () => void;
   onOpenUsage?: () => void;
   pushEnvOverride?: ReturnType<typeof detectWebPushEnvironment>;
@@ -306,10 +306,10 @@ export function SettingsTab({
     return (
       <SettingsPage testId="settings-notifications-page" title="审批提醒" onBack={() => onNavigate({ kind: "root" })}
         trailing={(
-          <button type="button" data-testid="web-push-refresh" aria-label={push.checking ? "检查中…" : "刷新"} disabled={push.checking || push.pending}
-            onClick={() => void push.refresh()}>
+          <ActionButton type="button" data-testid="web-push-refresh" aria-label={push.checking ? "检查中…" : "刷新"} disabled={push.checking || push.pending}
+            onClick={() => push.refresh()}>
             {push.checking ? <Spinner /> : <Icon name="refresh" size={18} />}
-          </button>
+          </ActionButton>
         )}>
         {push.env.needsIosHomeScreenInstall && (
           <p className="set-info" data-testid="ios-pwa-guide">在 Safari 点击分享 → 添加到主屏幕即可接收审批推送</p>
@@ -320,7 +320,7 @@ export function SettingsTab({
             <Toggle testId="web-push-toggle" label="审批通知推送" checked={push.enabled}
               disabled={push.pending || !push.transportSupported || !push.serverSupported || (!push.online && !push.enabled)
                 || (source.mode !== "demo" && (!supported || permission === "denied"))}
-              onChange={() => void push.toggle()} />
+              onChange={() => push.toggle()} />
           </div>
           <div className="settings-row">
             <span className="settings-row__title">在提醒中显示内容</span>
@@ -330,13 +330,13 @@ export function SettingsTab({
           <div className="settings-row">
             <span className="settings-row__title">系统通知</span>
             <span className="settings-row__value" data-testid="web-push-permission">{PERMISSIONS[permission]}</span>
-            {canAsk && <Button testId="notify-permission-btn" label="允许" compact busy={push.pending} onClick={() => void push.requestPermission()} />}
+            {canAsk && <Button testId="notify-permission-btn" label="允许" compact busy={push.pending} onClick={() => push.requestPermission()} />}
           </div>
         </Group>
         {push.errorMessage ? (
           <div className="settings-push-error">
             <ErrorLine testId="web-push-error">{push.errorMessage}</ErrorLine>
-            {push.failedAction && <Button testId="web-push-retry" label="重试" compact busy={push.pending} onClick={() => void push.retry()} />}
+            {push.failedAction && <Button testId="web-push-retry" label="重试" compact busy={push.pending} onClick={() => push.retry()} />}
           </div>
         ) : push.statusMessage && <p className="settings-note" data-testid="web-push-status">{push.statusMessage}</p>}
 

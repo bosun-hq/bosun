@@ -136,7 +136,7 @@ function RemoveProjectDialog({ source, name, entry, onClose }: { source: BosunDa
         <Button testId="project-remove-cancel" label={failure && !failure.retry ? "关闭" : "取消"} variant="tertiary" disabled={busy} onClick={request} />
         {(!failure || failure.retry) && (
           <Button testId="project-remove-confirm" label={!online ? "机器离线" : failure ? "重试移除" : "移除项目"} busyLabel="正在移除…" variant="danger-soft"
-            busy={busy} disabled={!online} onClick={() => void remove()} />
+            busy={busy} disabled={!online} onClick={() => remove()} />
         )}
       </>}>
       <Bullets lines={removeProjectLines(entry.where)} />

@@ -103,7 +103,7 @@ export function PhoneUsageAccess({ machines, tools }: { machines: readonly Machi
           <RuntimeLogo runtime={id} size={24} />
           <span className="settings-runtime"><b>{runtimeMeta(id).label}</b><span>会话历史与登录信息</span></span>
           <Toggle testId={`settings-usage-consent-toggle:${id}`} label={runtimeMeta(id).label} checked={access.allowed(id)}
-            disabled={access.saving || !access.available} onChange={on => void access.set(id, on)} />
+            disabled={access.saving || !access.available} onChange={on => access.set(id, on)} />
         </div>
       ))}
     </Group>
@@ -122,7 +122,7 @@ function UsageAccess({ machines, tools }: { machines: readonly Machine[]; tools:
             <RuntimeTile runtime={id} size={28} />
             <div><b>{runtimeMeta(id).label}</b><span>会话历史与登录信息</span></div>
             <Toggle testId={`settings-usage-consent-toggle:${id}`} label={runtimeMeta(id).label} checked={access.allowed(id)}
-              disabled={access.saving || !access.available} onChange={on => void access.set(id, on)} />
+              disabled={access.saving || !access.available} onChange={on => access.set(id, on)} />
           </div>
         ))}
         {!access.available && <p className="set-note">连接上报用量权限的机器后，可在这里修改。</p>}
@@ -150,7 +150,7 @@ function HistoryImport({ machine, tools, last }: { machine: Machine; tools: Mach
   return (
     <Row label={machine.name} detail={detail} last={last}>
       <Button testId={`usage-import-start:${machine.id}`} label="导入历史用量" busyLabel="导入中…" busy={sending || running} compact
-        disabled={!reachable(machine)} onClick={() => void start()} />
+        disabled={!reachable(machine)} onClick={() => start()} />
     </Row>
   );
 }
@@ -206,14 +206,14 @@ function SourceRow({ machine, tools, report, now }: { machine: Machine; tools: M
         {!removing && (error || report.error) && <ErrorLine>{error || report.error}</ErrorLine>}
       </div>
       {machine.managesUsageSources && <>
-        <Button testId={`usage-source-refresh:${report.id}`} label="刷新" variant="tertiary" compact busy={busy === "refresh"} disabled={off} onClick={() => void run("refresh")} />
+        <Button testId={`usage-source-refresh:${report.id}`} label="刷新" variant="tertiary" compact busy={busy === "refresh"} disabled={off} onClick={() => run("refresh")} />
         <Button testId={`usage-source-remove:${report.id}`} label="移除" variant="tertiary" compact disabled={off} onClick={() => { setError(undefined); setRemoving(true); }} />
       </>}
       {removing && (
         <Modal id="usage-source-remove-dialog" title="移除用量来源？" onClose={() => setRemoving(false)} busy={busy === "remove"}
           footer={request => <>
             <Button testId="usage-source-remove-cancel" label="取消" variant="tertiary" disabled={busy === "remove"} onClick={request} />
-            <Button testId="usage-source-remove-confirm" label="移除" busyLabel="正在移除…" variant="danger" busy={busy === "remove"} disabled={off} onClick={() => void run("remove")} />
+            <Button testId="usage-source-remove-confirm" label="移除" busyLabel="正在移除…" variant="danger" busy={busy === "remove"} disabled={off} onClick={() => run("remove")} />
           </>}>
           <p>{`将从 ${machine.name} 移除 ${report.host} 及已保存的密钥。`}</p>
           {error && <ErrorLine>{error}</ErrorLine>}
@@ -270,7 +270,7 @@ function AddSource({ machine, tools, onClose }: { machine: Machine; tools: Machi
       dirty={key !== "" || url !== "" || header !== "Authorization" || fields !== DEFAULT_FIELDS}
       footer={request => <>
         <Button testId="usage-source-cancel" label="取消" variant="tertiary" disabled={busy} onClick={request} />
-        <Button testId="usage-source-save" label="保存来源" busyLabel="正在保存…" variant="primary" busy={busy} disabled={!ready} onClick={() => void save()} />
+        <Button testId="usage-source-save" label="保存来源" busyLabel="正在保存…" variant="primary" busy={busy} disabled={!ready} onClick={() => save()} />
       </>}>
       <DesktopSegGroup label="来源类型" testId="usage-source-kind" value={kind} onChange={next => { setKind(next); setFailed(false); }}
         options={[{ id: "relay", label: "中转站", disabled: busy }, { id: "http", label: "HTTP JSON", disabled: busy }]} />

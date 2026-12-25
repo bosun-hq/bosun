@@ -73,7 +73,7 @@ function LocalConsent({ port }: { port: NativeHistoryPort }) {
       <Section title="这台 Mac">
         <Row label={TITLE} detail="加密导入这台 Mac 上已有的会话，导入后的原会话不可修改。关闭后不再读取新会话，已导入的会话保留。" last>
           <Toggle testId="native-history-consent-switch" label={TITLE} checked={state.enabled} disabled={state.busy || state.stale}
-            onChange={enabled => void consent.current?.set(enabled)} />
+            onChange={enabled => consent.current?.set(enabled)} />
         </Row>
         {state.failed && <ErrorLine testId="native-history-consent-failed">没有改成功，请重试。</ErrorLine>}
       </Section>

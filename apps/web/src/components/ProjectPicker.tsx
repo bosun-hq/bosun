@@ -6,7 +6,7 @@ import {
 import { isApple, isShortcut, shortcutHint } from "../state/shortcuts.ts";
 import { directoryError } from "./FolderPicker.tsx";
 import { Icon } from "./Icon.tsx";
-import { Button } from "./kit.tsx";
+import { ActionButton, Button } from "./kit.tsx";
 import { BottomSheet, SegmentedControl } from "./Primitives.tsx";
 import "../styles/new-thread.css";
 
@@ -127,7 +127,7 @@ function Palette({ source, machines, selected, onPickNone, onPick, onAdd, onClos
   };
 
   const line = (option: PickerOption, label: string, children: React.ReactNode, { offline = false, small = false, testId = `project:${option.key}` } = {}) => (
-    <button
+    <ActionButton
       key={option.key}
       type="button"
       data-testid={testId}
@@ -141,7 +141,7 @@ function Palette({ source, machines, selected, onPickNone, onPick, onAdd, onClos
       onClick={() => activate(option)}
     >
       {children}
-    </button>
+    </ActionButton>
   );
   const number = (row: PickerRow) => !sheet && row.shortcut && <kbd className="project-picker__number">{isApple() ? "⌘" : "^"}{row.shortcut}</kbd>;
 

@@ -7,6 +7,7 @@ import {
 } from "@bosun/client-core";
 import { handleWindowDragDoubleClick, handleWindowDragMouseDown } from "./DesktopChrome.tsx";
 import { RuntimeRows } from "../settings/RuntimesPage.tsx";
+import { ActionButton } from "./kit.tsx";
 
 /** Coming back from a terminal looks again, but not on every click into the window. */
 const FOCUS_REFRESH_MS = 5_000;
@@ -75,15 +76,15 @@ export function AgentSetupPage({ source, onDone }: { source: BosunDataSource; on
           </div>
         )}
         <div className="bosun-agent-setup__actions">
-          <button
+          <ActionButton
             type="button"
             className={ready ? "btn btn--primary" : "btn btn--secondary"}
             data-testid="agent-setup-start"
             disabled={finishing}
-            onClick={() => void finish()}
+            onClick={() => finish()}
           >
             {ready ? "开始使用" : "跳过"}
-          </button>
+          </ActionButton>
         </div>
       </div>
     </main>

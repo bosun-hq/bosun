@@ -36,7 +36,7 @@ export function ThisComputer({ source, machine }: { source: BosunDataSource; mac
         </div>
         {source.answerLocalMachineOffer && !connecting && (
           <Button testId="settings-local-machine-btn" label={error ? "重试" : otherAccount ? "换到这个账号" : stopped ? "启动" : "接入"} compact
-            disabled={busy !== null} onClick={() => void answer(true)} />
+            disabled={busy !== null} onClick={() => answer(true)} />
         )}
       </header>
       {connecting ? <LocalMachineSteps step={local?.step} /> : error ? <ErrorLine testId="local-machine-error">{error}</ErrorLine> : (

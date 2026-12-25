@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { Loader2, X } from "lucide-react";
 import { accountErrorText, type DesktopBridgeDataSource, type PendingAccount } from "@bosun/client-core";
 import { useKeyHandover, type HandoverState } from "../state/key-handover.ts";
+import { ActionButton } from "./kit.tsx";
 
 export interface AccountHandover {
   account: PendingAccount;
@@ -121,17 +122,16 @@ export function AccountHandoverDialog({
         )}
 
         <div className="bosun-account-dialog__actions">
-          <button
+          <ActionButton
             type="button"
             className="btn btn--ghost btn--sm"
             data-testid="account-handover-forget"
             disabled={leaving}
-            aria-busy={leaving || undefined}
-            onClick={() => void forget()}
+            busy={leaving}
+            onClick={() => forget()}
           >
-            {leaving && <Loader2 size={14} strokeWidth={2} className="bosun-spin" aria-hidden="true" />}
             不登录了
-          </button>
+          </ActionButton>
           {state === "expired" && (
             <button type="button" className="btn btn--primary" data-testid="account-handover-sign-in" onClick={onSignIn}>
               重新登录

@@ -20,6 +20,7 @@ import { SearchInput } from "./FormControls.tsx";
 import { useWorkTasks } from "./TaskRow.tsx";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
 import { useModalFocus } from "./useModalFocus.ts";
+import { ActionButton } from "./kit.tsx";
 
 /** The threads of a project that can be linked. Its main chat already knows them all. */
 export function linkableThreads(source: BosunDataSource, homes: ProjectHomes, home: ProjectHome | undefined): ThreadSummary[] {
@@ -167,12 +168,12 @@ export function LinkThreadsDialog({
                 const on = linked.has(thread.id);
                 return (
                   <li key={thread.id}>
-                    <button
+                    <ActionButton
                       type="button"
                       className="bosun-folders__row"
                       aria-pressed={on}
                       data-testid={`link-choice:${thread.id}`}
-                      onClick={() => void toggle(thread)}
+                      onClick={() => toggle(thread)}
                     >
                       <TaskStatusIcon status={status} size={16} />
                       <span className="bosun-folders__two">
@@ -180,7 +181,7 @@ export function LinkThreadsDialog({
                         <small className="truncate">{WORK_TASK_STATUS_LABEL[status]} · {thread.location.machineName}</small>
                       </span>
                       {on && <Check size={16} strokeWidth={2} aria-hidden="true" />}
-                    </button>
+                    </ActionButton>
                   </li>
                 );
               })}

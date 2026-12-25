@@ -13,6 +13,7 @@ import {
 import { buildSandboxedArtifactSrcDoc } from "./ArtifactPreviewPane.tsx";
 import { useModalFocus } from "./useModalFocus.ts";
 import { usePreferences } from "../state/preferences.tsx";
+import { ActionButton } from "./kit.tsx";
 
 const REFRESH_MS = 5_000;
 
@@ -90,9 +91,9 @@ export function ThreadServers({ source, thread, machine }: { source: BosunDataSo
               <>
                 <span>停止这个服务？</span>
                 <button type="button" className="btn btn--ghost btn--sm" disabled={stopping.busy} onClick={() => setStopping(null)}>取消</button>
-                <button type="button" className="btn btn--danger btn--sm" disabled={stopping.busy} onClick={() => void stop(server)}>
+                <ActionButton type="button" className="btn btn--danger btn--sm" disabled={stopping.busy} onClick={() => stop(server)}>
                   {stopping.busy ? "停止中…" : "停止"}
-                </button>
+                </ActionButton>
               </>
             ) : (
               <>

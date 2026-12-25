@@ -936,7 +936,7 @@ export function MobileComposer({
               />
 
               {onSaveTodo && (saving || (hasContent && attachments.length === 0)) && (
-                <Button testId="save-todo-thread" compact variant="tertiary" label="存为待做" busyLabel="保存中…" busy={saving} disabled={submitDisabled || sending} onClick={() => void saveTodo()} />
+                <Button testId="save-todo-thread" compact variant="tertiary" label="存为待做" busyLabel="保存中…" busy={saving} disabled={submitDisabled || sending} onClick={() => saveTodo()} />
               )}
 
               <ActionSlot

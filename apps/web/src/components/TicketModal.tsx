@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from "react";
 import { X } from "lucide-react";
+import { ActionForm } from "./kit.tsx";
 import { useModalFocus } from "./useModalFocus.ts";
 
 /** The window that a task is written, started or grouped in. */
@@ -16,7 +17,7 @@ export function TicketModal({
   testId: string;
   busy: boolean;
   onClose: () => void;
-  onSubmit: () => void;
+  onSubmit: () => unknown;
   footer: React.ReactNode;
   children: React.ReactNode;
 }) {
@@ -43,7 +44,7 @@ export function TicketModal({
         if (e.target === e.currentTarget) close();
       }}
     >
-      <form
+      <ActionForm
         ref={dialog}
         className="bosun-modal"
         role="dialog"
@@ -51,9 +52,8 @@ export function TicketModal({
         aria-label={title}
         tabIndex={-1}
         onSubmit={e => {
-          e.preventDefault();
           e.stopPropagation();
-          onSubmit();
+          return onSubmit();
         }}
       >
         <header className="bosun-modal__head">
@@ -64,7 +64,7 @@ export function TicketModal({
         </header>
         <div className="bosun-modal__body">{children}</div>
         <footer className="bosun-modal__foot">{footer}</footer>
-      </form>
+      </ActionForm>
     </div>
   );
 }

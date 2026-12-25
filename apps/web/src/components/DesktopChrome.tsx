@@ -114,6 +114,7 @@ import { ProjectGroupEntry, projectActivity, ProjectRow } from "./ProjectNav.tsx
 import { useStoredState } from "./useStoredState.ts";
 import { shortcutHint } from "../state/shortcuts.ts";
 import { subtaskStateLabel } from "./OrchestrationMapView.tsx";
+import { ActionButton } from "./kit.tsx";
 
 declare global {
   interface Window {
@@ -975,7 +976,7 @@ export function DesktopSidebar({
                             data-testid={`row-actions:${thread.id}`}
                           >
                             {source.setThreadArchived && !thread.archived && (
-                              <button
+                              <ActionButton
                                 type="button"
                                 data-testid={`thread-complete:${thread.id}`}
                                 className="bosun-sidebar-quick-btn"
@@ -983,11 +984,11 @@ export function DesktopSidebar({
                                 title="完成并归档"
                                 onClick={e => {
                                   e.stopPropagation();
-                                  void source.setThreadArchived!(thread.id, true);
+                                  return source.setThreadArchived!(thread.id, true);
                                 }}
                               >
                                 <Check size={13} strokeWidth={1.8} />
-                              </button>
+                              </ActionButton>
                             )}
                             <ThreadMenuButton
                               thread={thread}
@@ -2316,16 +2317,16 @@ export function DesktopSplitPane({
                       </span>
                     </button>
                     {onOpenArtifactExternal && (
-                      <button
+                      <ActionButton
                         type="button"
                         data-testid={`split-artifact-external:${art.id}`}
                         className="bosun-chrome-icon-btn"
                         aria-label={`在系统浏览器打开 ${art.title}`}
                         title="在系统浏览器打开"
-                        onClick={() => void onOpenArtifactExternal(snapshot.summary.id, art.id)}
+                        onClick={() => onOpenArtifactExternal(snapshot.summary.id, art.id)}
                       >
                         <ExternalLink size={13} strokeWidth={1.8} />
-                      </button>
+                      </ActionButton>
                     )}
                   </div>
                 );

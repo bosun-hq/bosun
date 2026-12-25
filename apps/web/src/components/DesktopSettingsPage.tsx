@@ -171,7 +171,7 @@ export function DesktopSettingsPage({
   activeThreadId?: ThreadId | null;
   onClose: () => void;
   onOpenUsage: () => void;
-  onSwitchToSignIn: () => void;
+  onSwitchToSignIn: () => unknown;
   onOpenConnectMachine?: () => void;
   onOpenThread?: (id: ThreadId) => void;
   /** A sign-in that has not finished: its state, and the dialog about it. */
