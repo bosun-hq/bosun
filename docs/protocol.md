@@ -2525,7 +2525,12 @@ configuration and withhold the affected capability.
 - **Codex.** For `approval_required` Bosun requests the `read-only`
   command sandbox with `networkAccess: false` and
   `approvalPolicy: "untrusted"`, and launches with built-in web search
-  disabled. These are settings Bosun requests. Which commands are trusted
+  disabled. For `auto_edit` it requests `approvalPolicy: "untrusted"` too,
+  so that the rules of that mode see each command, with the
+  `workspace-write` sandbox, network access, the temporary folders and the
+  existing caches of package managers. When the sandbox stops a command
+  that a person approved, the retry without it is part of that approval.
+  These are settings Bosun requests. Which commands are trusted
   and run without a request under `untrusted` is app-server policy. Bosun
   handles supported app-server approval requests and observes item
   notifications; managed MCP calls use the broker. Artifact tools and the
@@ -2725,14 +2730,17 @@ It still asks about:
   in Bosun's own folder outside its worktrees, wherever that folder is;
 - writes to protected paths, and commands that stop Bosun itself;
 - `git push`, and commands that run as the administrator (`sudo`);
-- commands that delete, move, overwrite or change the owner or permissions
+- commands that write, delete, move, overwrite or change the owner or permissions
   of something outside the project and the temporary folders, that remove
   the project folder or its `.git`, or that format disks or shut down;
 - file edits outside the project and the temporary folders, and Codex
   patches that delete, move or touch hidden files.
 
-A command is judged by its text before it runs. This is a guard against
-mistakes and no sandbox. A person's own ask or deny rule still applies.
+A command is judged by its text before it runs, together with the text of
+the shell scripts it runs or reads in. A script that can't be read, or that
+the same command changes first, asks. Other programs, such as `npm test`,
+`node` or `python`, are not looked into, and a file can change after the
+check. This is a guard against mistakes and no sandbox. A person's own ask or deny rule still applies.
 All modes require
 explicit approval for mutations of protected paths where mutations are
 permitted. For Claude Bash, Bosun gates the whole command before execution.

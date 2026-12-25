@@ -1,6 +1,7 @@
 //! Whole turns against a scripted `codex app-server`: failures, lost sessions, crashes, routing.
 
 use super::*;
+use crate::approvals::{InteractionBroker, PermissionPolicyStore};
 use std::os::unix::fs::PermissionsExt;
 
 /// Answers the handshake, and runs `cases` (shell `case` arms on `$line`, with `$id`) first.
@@ -222,4 +223,51 @@ async fn one_oversized_message_is_dropped_and_the_next_is_read() {
         lines.push(line.clone());
     }
     assert_eq!(lines, [&b""[..], b"{\"ok\":1}", b"\xff", b"tail"]);
+}
+
+/// Codex asks about every command. Only the ones that need a person show a card, and a second try of the same
+/// command without the sandbox belongs to the first answer.
+#[tokio::test]
+async fn automatic_mode_shows_risky_commands_once_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = fake(dir.path(), &format!(
+        r#"*'"method":"turn/start"'*) {START}
+          ask() {{ printf '{{"id":%s,"method":"item/commandExecution/requestApproval","params":{{"threadId":"native-1","turnId":"t1","itemId":"%s","command":"%s","cwd":"%s","reason":%s}}}}\n' "$1" "$2" "$3" "$PWD" "$4"; IFS= read -r answer; printf '%s\n' "$answer" >> answers; }}
+          again='"command failed; retry without sandbox?"'
+          ask 901 a "npm install" null; ask 902 a "npm install" "$again"
+          ask 903 b "git push" null; ask 904 b "git push" "$again"
+          ask 905 b "git push --force" "$again"; ask 906 c "git push" "$again"
+          {DONE};;"#
+    ));
+    config.cwd = dir.path().to_owned();
+    let permissions = Arc::new(PermissionPolicyStore::open(dir.path(), "dev", PermissionMode::FullAccess).unwrap());
+    let broker = Arc::new(InteractionBroker::new("dev", Some(Arc::clone(&permissions))));
+    let adapter = Arc::new(CodexAdapter::new());
+    adapter.set_interaction_ctx(RuntimeInteractionCtx {
+        broker: Arc::clone(&broker),
+        permissions,
+        project_id: None,
+        project_root: Some(dir.path().to_owned()),
+        mode: PermissionMode::AutoEdit,
+    });
+    adapter.start_or_resume(config).await.unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let running = tokio::spawn({
+        let adapter = Arc::clone(&adapter);
+        async move { adapter.send_turn(TurnRequest { prompt: "go".to_owned(), model: None }, Some(tx)).await }
+    });
+    let mut cards = Vec::new();
+    while let Some(event) = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await.expect("the turn must end") {
+        if let TurnEvent::ApprovalRequested { request_id, bind, summary, .. } = event {
+            let choice = if cards.is_empty() { ApprovalChoice::ApproveOnce } else { ApprovalChoice::Decline };
+            cards.push(summary);
+            broker.resolve_approval("thr_1", &request_id, &bind, choice, ApprovalScope::Once, None, None, "phone").unwrap();
+        }
+    }
+    running.await.unwrap().unwrap();
+    assert_eq!(cards, ["git push", "git push --force", "git push"]);
+    let answers: Vec<Value> = std::fs::read_to_string(dir.path().join("answers")).unwrap().lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["result"]["decision"].clone()).collect();
+    assert_eq!(answers, ["accept", "accept", "accept", "accept", "decline", "decline"]);
+    adapter.shutdown().await.unwrap();
 }

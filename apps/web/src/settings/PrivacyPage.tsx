@@ -51,6 +51,10 @@ export function PrivacyPage({ source, relayUrl, phone = false }: { source: Bosun
         </span>
       ),
     },
+    {
+      id: "devices", label: "谁能加入新设备", value: "能登录账号或控制服务器的人",
+      detail: "他们可以加入新设备，并看到同步的对话。有新设备加入时，你已登录的设备会收到提醒，不是你的可以马上移除。",
+    },
     { id: "keys", label: "设备密钥", value: demo ? "演示模式没有密钥" : desktop ? "仅本机，在系统钥匙串里" : "仅本机，在这个浏览器里" },
   ];
   const parts: { title: string; facts: Fact[] }[] = [

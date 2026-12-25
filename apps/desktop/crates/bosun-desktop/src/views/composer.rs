@@ -696,7 +696,7 @@ impl BosunApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         const MODES: [(PermissionMode, &str); 4] = [
-            (PermissionMode::AutoEdit, "直接修改项目内的文件，其他操作先问你"),
+            (PermissionMode::AutoEdit, "直接改文件、跑命令；推送代码、动密钥或项目外的文件先问你"),
             (PermissionMode::ReadOnly, "只能查看，不能修改"),
             (PermissionMode::ApprovalRequired, "修改文件和运行命令前先问你"),
             (PermissionMode::FullAccess, "直接执行，不再询问"),

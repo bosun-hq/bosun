@@ -184,7 +184,13 @@ impl ApprovalRequests {
         }
         let exact_key = self.exact_key(&ctx, &cwd, kind, &action);
         policy_action.exact_action_key = exact_key.clone();
+        let item = params["itemId"].as_str().unwrap_or("").to_owned();
+        let bound = json!([action["command"], action["cwd"], action["additionalPermissions"]]);
+        let again = params["reason"].as_str().is_some_and(|reason| reason.contains("retry without sandbox"))
+            && kind == ApprovalType::Command
+            && self.rpc.approved.lock().unwrap_or_else(|e| e.into_inner()).get(&item) == Some(&bound);
         match self.evaluate(&ctx, &policy_action) {
+            RuleEffect::Ask if again => return self.decide("accept").await,
             RuleEffect::Allow => return self.decide("accept").await,
             RuleEffect::Deny => return self.decide("decline").await,
             RuleEffect::Ask => {}
@@ -219,6 +225,10 @@ impl ApprovalRequests {
         let Asked::Answered(choice) = self.ask(&ctx, &params, card, feedback, std::future::pending()).await else {
             return;
         };
+        let approved = matches!(choice, Some(ApprovalChoice::ApproveOnce | ApprovalChoice::ApproveSession));
+        if approved && kind == ApprovalType::Command && !item.is_empty() {
+            self.rpc.approved.lock().unwrap_or_else(|e| e.into_inner()).insert(item, bound);
+        }
         self.decide(match choice {
             Some(ApprovalChoice::ApproveOnce) => "accept",
             // Bosun remembers the command itself. Name only decisions that Codex offered.

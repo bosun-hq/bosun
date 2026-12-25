@@ -84,7 +84,7 @@ export const PERMISSION_MODE_ORDER: readonly PermissionMode[] = [
 export const PERMISSION_MODE_META: Readonly<Record<PermissionMode, { label: string; shortLabel: string; description: string }>> = {
   read_only: { label: "只读", shortLabel: "只读", description: "只能查看，不能修改" },
   approval_required: { label: "需确认", shortLabel: "需确认", description: "修改文件和运行命令前先问你" },
-  auto_edit: { label: "自动", shortLabel: "自动", description: "直接修改项目内的文件，其他操作先问你" },
+  auto_edit: { label: "自动", shortLabel: "自动", description: "直接改文件、跑命令；推送代码、动密钥或项目外的文件先问你。脚本内部的操作不一定拦得住" },
   full_access: { label: "完全放行", shortLabel: "完全放行", description: "直接执行，不再询问" },
 };
 
@@ -92,7 +92,6 @@ const ANTIGRAVITY: RuntimeId = "agy";
 
 export function modeMenuDescription(mode: PermissionMode, runtime?: RuntimeId | RuntimeLabel): string {
   const isCodex = runtime === "codex" || runtime === "Codex";
-  if (isCodex && mode === "auto_edit") return "直接在项目内修改和运行命令，超出范围先问你";
   if (isCodex && mode === "approval_required") return "除了只读命令，其他操作先问你";
   // It decides itself what it asks for.
   if ((runtime === ANTIGRAVITY || runtime === "Antigravity") && mode === "approval_required") return "它请求批准时先问你";

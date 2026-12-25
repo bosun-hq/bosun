@@ -446,6 +446,7 @@ export function NewThreadScreen({
               {...(onAttachmentsChange ? { onAttachmentsChange } : {})}
               onModelChange={pickModel}
               onModeChange={setPermissionMode}
+              clearsAtOnce
               onSend={handleCreate}
               {...(activeMachine
                 ? { onOpenMachineSettings: () => onOpenMachineSettings(activeMachine.id) }
@@ -761,6 +762,7 @@ export function NewThreadScreen({
         {...(onAttachmentsChange ? { onAttachmentsChange } : {})}
         onModelChange={pickModel}
         onModeChange={setPermissionMode}
+        clearsAtOnce
         onSend={handleCreate}
         {...(activeMachine
           ? { onOpenMachineSettings: () => onOpenMachineSettings(activeMachine.id) }

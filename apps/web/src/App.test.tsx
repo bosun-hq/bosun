@@ -1069,7 +1069,7 @@ describe("Bosun Mobile Web PWA", () => {
       client: "bosun-desktop",
     };
     try {
-      const makeSnapshot = (authState: unknown) => ({
+      const makeSnapshot = (authState: unknown, settings = {}) => ({
         state: {
           connectionState: { kind: "disconnected" },
           authState,
@@ -1079,7 +1079,7 @@ describe("Bosun Mobile Web PWA", () => {
           attention: [],
           subtasks: [],
           usage: { totalTokens: 0, totalCostUsd: 0, activeSessions: 0, daily: [], byRuntime: [], quotas: [] },
-          settings: { relayUrl: "ws://127.0.0.1:41235/ws", accountUrl: "http://127.0.0.1:41235" },
+          settings: { relayUrl: "ws://127.0.0.1:41235/ws", accountUrl: "http://127.0.0.1:41235", ...settings },
           toasts: [],
         },
         devices: [],
@@ -1093,7 +1093,7 @@ describe("Bosun Mobile Web PWA", () => {
             fetchImpl: async url => {
               const s = String(url);
               if (s.endsWith("/api/desktop/state")) {
-                return new Response(JSON.stringify(makeSnapshot({ kind: "signed_out" })), {
+                return new Response(JSON.stringify(makeSnapshot({ kind: "signed_out" }, { earlierSignInUnreadable: true })), {
                   status: 200,
                   headers: { "Content-Type": "application/json" },
                 });
@@ -1107,6 +1107,8 @@ describe("Bosun Mobile Web PWA", () => {
         expect(screen.getByTestId("signin-screen")).toBeInTheDocument();
       });
       expect(screen.queryByTestId("bosun-app-shell")).not.toBeInTheDocument();
+      // An update that can't read the earlier sign-in says so.
+      expect(screen.getByTestId("signin-notice")).toHaveTextContent("请重新登录");
       unmountSignedOut();
 
       // 2. 401 desktop bridge -> SignInScreen (never silent local workspace!)
