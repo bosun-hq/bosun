@@ -511,6 +511,12 @@ fn spawn_mock_local_relay(
                                             "reason": "applied",
                                         })
                                     }
+                                    "machine_usage_consent_set" if body["ifRevision"] == 4 => json!({
+                                        "op": "command_result",
+                                        "replyTo": env.id,
+                                        "outcome": "accepted",
+                                        "disposition": "applied",
+                                    }),
                                     "workspace_cleanup_settings" => {
                                         guard.cleanup_after = body["after"].as_str().unwrap().into();
                                         extra_disc = Some(guard.build_disc_envelope());

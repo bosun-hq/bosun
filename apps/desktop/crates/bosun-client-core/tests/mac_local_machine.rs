@@ -1161,7 +1161,8 @@ async fn existing_cli_paired_mac_reuses_exact_device_id_and_refuses_foreign_or_r
         "cloud-paired local daemon must not open Mac app in LocalOnly mode"
     );
 
-    // Case A: Same account + same relay -> ReusedExisting with exact device_id, zero duplicates!
+    // Case A: Same account + same relay -> this very machine, zero duplicates. It is stopped, and this app has no
+    // daemon to start, which the person is told.
     let mac_engine = ClientEngine::new_live(LiveEngineConfig {
         credentials: Arc::new(MemoryCredentialStore::new()),
         account_id: Some(account_id.clone()),
@@ -1192,13 +1193,7 @@ async fn existing_cli_paired_mac_reuses_exact_device_id_and_refuses_foreign_or_r
     .await
     .expect("machine discovered");
 
-    let outcome = mac_engine.reconcile_local_machine().await.unwrap();
-    assert_eq!(
-        outcome,
-        LocalMachineReconcileOutcome::ReusedExisting {
-            device_id: cli_machine.device.clone()
-        }
-    );
+    assert_eq!(failure(&mac_engine).await, "local_cli_missing");
     let machines = mac_engine.state().machines;
     assert_eq!(machines.len(), 1, "must reuse exact machine with zero duplicates");
     assert_eq!(machines[0].id, cli_machine.device);

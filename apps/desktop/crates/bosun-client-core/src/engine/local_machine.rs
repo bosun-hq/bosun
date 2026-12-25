@@ -345,6 +345,16 @@ impl ClientEngine {
             Found::Ours(id) | Found::Removed(id) => Some(id.clone()),
             _ => None,
         };
+        if let Found::Ours(id) = &found {
+            // Known for certain, also when the daemon does not start.
+            self.mutate(|d| {
+                for m in &mut d.state.machines {
+                    m.is_local = m.id == *id;
+                }
+                d.local_machine_device_id = Some(id.clone());
+                Ok(())
+            })?;
+        }
         // A new daemon ends the work of the old one, so that waits for the next start of the app.
         let replace = outdated && !status.device_id.as_ref().is_some_and(|id| self.has_running_threads(id));
         if matches!(found, Found::Ours(_)) && status.running && !replace {
@@ -361,12 +371,6 @@ impl ClientEngine {
                         Some(_) => LocalMachineOffer::Available,
                         None => LocalMachineOffer::Ask,
                     });
-                    if let Some(device) = &device {
-                        for m in &mut d.state.machines {
-                            m.is_local = m.id == *device;
-                        }
-                        d.local_machine_device_id = Some(device.clone());
-                    }
                     Ok(())
                 })?;
                 return Ok(Outcome::AwaitingConsent);
@@ -403,11 +407,21 @@ impl ClientEngine {
                 self.local_machine_step(LocalMachineStep::Starting);
                 let daemon = target.daemon.clone();
                 let old = status.commit.clone();
-                status = blocking(move || {
+                let started = blocking(move || {
                     daemon.wait(child, |status| status.running && ready(status) && (!replace || status.commit != old))
                 })
-                    .await
-                    .inspect_err(|_| set_running(false))?;
+                .await;
+                status = match started {
+                    Ok(status) => status,
+                    Err(err) => {
+                        set_running(false);
+                        // It may have stopped because this computer turned out to be someone else's.
+                        return match target.classify(&inspect().await?.1) {
+                            Found::Foreign(outcome) => Ok(outcome),
+                            _ => Err(err),
+                        };
+                    }
+                };
             } else {
                 // One that just left an account opens its door again. A daemon of an earlier version does not.
                 self.local_machine_step(LocalMachineStep::Starting);
