@@ -5980,14 +5980,14 @@ a:focus-visible,
   flex-direction: column;
   gap: 2px;
   padding: 6px 8px;
-  max-height: min(240px, 42vh);
+  max-height: clamp(88px, calc(100vh - 395px), 240px);
   overflow-y: auto;
 }
 
 .bosun-model-row {
   width: 100%;
   flex-shrink: 0;
-  min-height: 40px;
+  min-height: 36px;
   padding: 6px 10px;
   border-radius: 8px;
   display: flex;
@@ -6015,16 +6015,18 @@ a:focus-visible,
   font-weight: 500;
   color: var(--title);
   line-height: 20px;
-  white-space: normal;
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .bosun-model-row__desc {
   font-size: 12px;
   line-height: 16px;
   color: var(--description);
-  white-space: normal;
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .bosun-model-row__right {

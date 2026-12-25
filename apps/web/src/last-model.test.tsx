@@ -1,7 +1,10 @@
-import { beforeEach, describe, expect, it } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { DemoDataSource, runtimeCatalogs } from "@bosun/client-core";
 import { App } from "./App.tsx";
+import { ModelPicker } from "./components/ModelPicker.tsx";
+
+afterEach(cleanup);
 import { rememberModel, startingModel } from "./state/last-model.ts";
 
 describe("the model of a new Thread", () => {
@@ -39,5 +42,35 @@ describe("the model of a new Thread", () => {
     window.localStorage.setItem("bosun.web.last-model.v1", "{broken");
     expect(startingModel(catalogs)?.runtimeId).toBe(catalogs[0]!.runtimeId);
     demo.close();
+  });
+});
+
+describe("the model menu of a session", () => {
+  const open = (width: number, model?: string) => {
+    Object.defineProperty(window, "innerWidth", { value: width, writable: true, configurable: true });
+    const demo = new DemoDataSource();
+    const machine = demo.machines().find(m => m.online)!;
+    const onSelect = vi.fn();
+    render(<ModelPicker machine={machine} value={{ runtimeId: "claude", runtime: "Claude Code", ...(model ? { model } : {}) }} inThread onSelect={onSelect} />);
+    fireEvent.click(screen.getByTestId("model-trigger"));
+    demo.close();
+    return { onSelect, catalog: runtimeCatalogs(machine).find(c => c.runtimeId === "claude")! };
+  };
+
+  it("shows the default model and its thinking levels when the session names no model", () => {
+    const { onSelect, catalog } = open(1200);
+    expect(screen.getByTestId(`model-option:${catalog.defaultModel}`)).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(within(screen.getByTestId("model-sheet-effort")).getByTestId("model-effort:high"));
+    expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ model: catalog.defaultModel, effort: "high" }));
+  });
+
+  it("answers the keys it names", () => {
+    const { onSelect, catalog } = open(1200);
+    fireEvent.keyDown(document.body, { key: "ArrowRight" });
+    expect(onSelect).toHaveBeenLastCalledWith(expect.objectContaining({ model: catalog.defaultModel, effort: "high" }));
+    fireEvent.keyDown(document.body, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(screen.getByTestId(`model-option:${catalog.models[1]!.id}`));
+    fireEvent.keyDown(document.body, { key: "™", code: "Digit2", altKey: true });
+    expect(onSelect).toHaveBeenLastCalledWith(expect.objectContaining({ model: catalog.models[1]!.id }));
   });
 });

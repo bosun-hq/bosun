@@ -39,7 +39,7 @@ export interface ModelPickerProps {
  */
 export function ModelPicker({
   machine,
-  value,
+  value: givenValue,
   inThread = false,
   compact = false,
   openRequest = 0,
@@ -56,6 +56,7 @@ export function ModelPicker({
   );
 
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
   const lastOpenReq = useRef(openRequest);
 
   useEffect(() => {
@@ -68,6 +69,14 @@ export function ModelPicker({
   const placement = usePopoverPlacement(rootRef, open && !isNarrow, 440);
 
   const catalogs = useMemo<ModelCatalog[]>(() => runtimeCatalogs(machine), [machine]);
+
+  // A session started without a model runs on its agent's default, so that one is shown with its thinking levels.
+  const value = useMemo<ModelChoice | null>(() => {
+    if (!givenValue || givenValue.model) return givenValue;
+    const catalog = catalogs.find(c => c.runtimeId === givenValue.runtimeId);
+    const model = catalog?.models.find(m => m.id === catalog.defaultModel);
+    return model ? { ...givenValue, model: model.id } : givenValue;
+  }, [givenValue, catalogs]);
 
   // Reset active tab whenever machine or chosen runtime changes so stale tabs never linger
   useEffect(() => {
@@ -91,7 +100,7 @@ export function ModelPicker({
     }
   }, [openRequest, machine, catalogs, value?.runtimeId, onOpenMachineSettings]);
 
-  // Close desktop popover on outside click / Escape / Alt+1..4 shortcuts
+  // Close the desktop popover on an outside click
   useEffect(() => {
     if (!open || isNarrow) return;
     const onPointerDown = (e: MouseEvent) => {
@@ -99,18 +108,8 @@ export function ModelPicker({
         setOpen(false);
       }
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        setOpen(false);
-      }
-    };
     document.addEventListener("mousedown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
+    return () => document.removeEventListener("mousedown", onPointerDown);
   }, [open, isNarrow]);
 
   const activeCatalog = useMemo(() => {
@@ -127,15 +126,8 @@ export function ModelPicker({
     // Exact runtime + model match (`apps/client/src/ui/ModelPicker.tsx:107`):
     // NEVER fall back to default/first model when an explicit model is missing from the catalog,
     // so a vanished thread model never gets a false checkmark or silent model switch on effort/fast click.
-    if (value?.model) {
-      return activeCatalog.models.find(m => m.id === value.model);
-    }
-    if (inThread) return undefined;
-    return (
-      activeCatalog.models.find(m => m.id === activeCatalog.defaultModel) ??
-      activeCatalog.models[0]
-    );
-  }, [activeCatalog, isViewingSelectedRuntime, value?.model, inThread]);
+    return activeCatalog.models.find(m => m.id === value?.model);
+  }, [activeCatalog, isViewingSelectedRuntime, value?.model]);
 
   const currentEffort = useMemo(() => {
     if (!selectedModel?.efforts?.length) return undefined;
@@ -208,6 +200,53 @@ export function ModelPicker({
     );
     void applyChoice(nextChoice, false);
   };
+
+  // The native client's keys: ⌥1 to ⌥4 pick a model, ↑ and ↓ move between them, ← and → change the thinking level.
+  const onKey = (e: KeyboardEvent) => {
+    if (e.isComposing) return;
+    if (e.key === "Escape") {
+      e.stopPropagation();
+      setOpen(false);
+      return;
+    }
+    if (busy || !activeCatalog) return;
+    const digit = /^Digit([1-4])$/.exec(e.code);
+    if (e.altKey && digit) {
+      const model = activeCatalog.models[Number(digit[1]) - 1];
+      if (!model) return;
+      e.preventDefault();
+      handleSelectModel(activeCatalog, model.id);
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      const rows = [...(listRef.current?.querySelectorAll<HTMLElement>("[role=option]") ?? [])];
+      if (rows.length === 0) return;
+      e.preventDefault();
+      const focused = rows.indexOf(document.activeElement as HTMLElement);
+      const from = focused >= 0 ? focused : rows.findIndex(row => row.getAttribute("aria-selected") === "true");
+      const step = e.key === "ArrowDown" ? 1 : -1;
+      const next = from < 0 ? (step > 0 ? 0 : rows.length - 1) : Math.max(0, Math.min(rows.length - 1, from + step));
+      rows[next]!.focus();
+    } else if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && selectedModel?.efforts?.length) {
+      // The tabs and the levels move with the arrow keys themselves.
+      if ((document.activeElement as HTMLElement | null)?.closest("[role=tablist], [role=radiogroup]")) return;
+      e.preventDefault();
+      const at = selectedModel.efforts.findIndex(x => x.id === currentEffort);
+      const next = selectedModel.efforts[at + (e.key === "ArrowRight" ? 1 : -1)];
+      if (next) handleSelectEffort(next.id);
+    }
+  };
+  const onKeyRef = useRef(onKey);
+  onKeyRef.current = onKey;
+  useEffect(() => {
+    if (!open || isNarrow) return;
+    const listen = (e: KeyboardEvent) => onKeyRef.current(e);
+    document.addEventListener("keydown", listen, true);
+    return () => document.removeEventListener("keydown", listen, true);
+  }, [open, isNarrow]);
+
+  // Opens at the selected model instead of the top of a long list.
+  useEffect(() => {
+    if (open) listRef.current?.querySelector("[aria-selected=true]")?.scrollIntoView?.({ block: "nearest" });
+  }, [open, activeCatalog?.runtimeId]);
 
   if (!machine) {
     return null;
@@ -315,6 +354,7 @@ export function ModelPicker({
 
         {/* Model list (scrollable, real machine-specific options only) */}
         <div
+          ref={listRef}
           role="listbox"
           aria-label="模型"
           data-testid="model-list"
@@ -330,6 +370,7 @@ export function ModelPicker({
                   role="option"
                   aria-selected={selected}
                   disabled={busy}
+                  title={m.description}
                   data-testid={`model-option:${m.id}`}
                   className={`bosun-model-row${selected ? " bosun-model-row--selected" : ""}`}
                   onClick={() => handleSelectModel(activeCatalog, m.id)}
