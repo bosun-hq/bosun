@@ -26,6 +26,7 @@ import { ChoiceSelect } from "./FormControls.tsx";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
 import { TicketModal } from "./TicketModal.tsx";
 import { ActionButton } from "./kit.tsx";
+import { machinesInUse } from "../state/machine-roster.ts";
 
 /** Why tickets of this project cannot be written now. */
 export function ticketsBlocked(source: BosunDataSource, home: ProjectHome): string | null {
@@ -65,7 +66,7 @@ export function ticketStart(source: BosunDataSource, home: ProjectHome, choice: 
     .filter(t => t.id === chat?.id || (chat && t.homeThreadId === chat.id)
       || members.some(m => m.machineId === t.location.machineId && m.projectId === t.location.projectId))
     .map(t => t.id));
-  const machine = machines.find(m => m.id === choice.machineId) ?? defaultMachine(members, machines, lastMachineOf(threads, id => own.has(id)));
+  const machine = machines.find(m => m.id === choice.machineId) ?? defaultMachine(members, machinesInUse(source), lastMachineOf(threads, id => own.has(id)));
   if (!machine) return { catalogs: [], reason: "还没有已连接的机器。" };
 
   const catalogs = runtimeCatalogs(machine);
@@ -420,7 +421,7 @@ function StartTicketDialog({
           testId="ticket-machine"
           disabled={busy}
           value={machine?.id ?? ""}
-          options={source.machines().map(m => ({ value: m.id, label: m.online ? m.name : `${m.name}（离线）`, disabled: !m.online }))}
+          options={machinesInUse(source).map(m => ({ value: m.id, label: m.online ? m.name : `${m.name}（离线）`, disabled: !m.online }))}
           onChange={machineId => setChoice({ ...choice, machineId })}
         />
       </div>

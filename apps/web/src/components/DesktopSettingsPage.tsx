@@ -30,6 +30,7 @@ import { localMachinePending, ThisComputer } from "../settings/ThisComputer.tsx"
 import { LoginMethodsPage } from "../settings/LoginMethodsPage.tsx";
 import { isLoopbackBrowserOrigin } from "../screens/SignInScreen.tsx";
 import { Icon } from "./Icon.tsx";
+import { inactiveLabel, oldMachineName, useMachineRoster } from "../state/machine-roster.ts";
 
 export type DesktopSettingsPageId =
   | "account"
@@ -180,7 +181,8 @@ export function DesktopSettingsPage({
 }) {
   const { relayUrl, setRelayUrl, setDuringRun, setChat } = usePreferences();
 
-  const machines = source.machines();
+  const roster = useMachineRoster(source);
+  const machines = roster.active;
   const macInset = isMacDesktopBridge();
 
   const [section, setSection] = useState<DesktopSettingsSection>(initialSection);
@@ -234,12 +236,13 @@ export function DesktopSettingsPage({
 
   const currentPage: DesktopSettingsPageId = PARENT_OF[section] ?? (section as DesktopSettingsPageId);
   const activeMachine: Machine | undefined =
-    (selectedMachineId ? machines.find(m => m.id === selectedMachineId) : undefined) ??
+    // An old machine has only its own page.
+    (selectedMachineId ? (currentPage === "machines" ? roster.all : machines).find(m => m.id === selectedMachineId) : undefined) ??
     machines.find(m => m.isLocal && m.online) ??
     machines.find(m => m.isLocal) ??
     machines[0];
   const loginMethods = currentPage === "account" && showLoginMethods ? source.loginMethods : undefined;
-  const thisComputer = machines.find(m => m.isLocal);
+  const thisComputer = roster.all.find(m => m.isLocal);
   const localPending = localMachinePending(source);
   const compact = windowWidth < 768;
   const pageTitle = NAVIGATION.find(item => item.id === currentPage)?.label ?? "设置";
@@ -251,7 +254,8 @@ export function DesktopSettingsPage({
     !q ||
     matches(item.label) ||
     matches(item.keywords) ||
-    (item.id === "machines" && machines.some(m => matches(m.name)));
+    (item.id === "machines" && (machines.some(m => matches(m.name)) || oldMachines.length > 0));
+  const oldMachines = roster.inactive.filter(entry => !q || matches(`${entry.machine.name} 机器 ${inactiveLabel(entry)}`));
   const nothingListed = Boolean(q) && !NAVIGATION.some(isListed);
 
   const selectNav = (item: NavItem) => {
@@ -360,7 +364,7 @@ export function DesktopSettingsPage({
                           <span className="truncate">{item.label}</span>
                         </button>
 
-                        {showMachineSublist && machines.length > 0 && (
+                        {showMachineSublist && (machines.length > 0 || oldMachines.length > 0) && (
                           <div className="bosun-settings-machine-list">
                             {machines
                               .filter(m => !q || matches(m.name) || matches("机器"))
@@ -411,6 +415,23 @@ export function DesktopSettingsPage({
                                   </button>
                                 );
                               })}
+                            {oldMachines.length > 0 && (
+                              <div className="set-old-machines" data-testid="settings-inactive-machines">
+                                <h3>已停用 / 已合并</h3>
+                                {oldMachines.map(entry => {
+                                  const current = currentPage === "machines" && activeMachine?.id === entry.machine.id;
+                                  return (
+                                    <button key={entry.machine.id} type="button" data-testid={`settings-machine:${entry.machine.id}`}
+                                      aria-current={current ? "page" : undefined}
+                                      className={`bosun-settings-machine-item${current ? " bosun-settings-machine-item--active" : ""}`}
+                                      onClick={() => { setSelectedMachineId(entry.machine.id); setSection("machines"); }}>
+                                      <span className="truncate">{entry.machine.name}</span>
+                                      <small>{inactiveLabel(entry)}</small>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>
@@ -521,13 +542,16 @@ export function DesktopSettingsPage({
               options={NAVIGATION.map(item => ({ value: item.id, label: item.label }))}
               onChange={val => setSection(val)}
             />
-            {currentPage === "machines" && machines.length > 0 && (
+            {currentPage === "machines" && roster.all.length > 0 && (
               <ChoiceSelect
                 ariaLabel="机器"
                 testId="settings-machine-select"
                 align="start"
                 value={activeMachine?.id ?? ""}
-                options={machines.map(m => ({ value: m.id, label: m.name }))}
+                options={[
+                  ...machines.map(m => ({ value: m.id, label: m.name })),
+                  ...roster.inactive.map(entry => ({ value: entry.machine.id, label: oldMachineName(entry) })),
+                ]}
                 onChange={setSelectedMachineId}
               />
             )}

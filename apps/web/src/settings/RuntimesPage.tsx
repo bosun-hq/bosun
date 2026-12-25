@@ -9,6 +9,7 @@ import { Icon } from "../components/Icon.tsx";
 import { RuntimeTile } from "../components/RuntimeLogo.tsx";
 import { useStoredState } from "../components/useStoredState.ts";
 import { MachineTabs, reachable, Row, Section, StateDot, useNow } from "./parts.tsx";
+import { machinesInUse } from "../state/machine-roster.ts";
 import "../styles/settings.css";
 
 const WINDOWS: Record<RuntimeSummary["limits"][number]["window"], string> = {
@@ -25,7 +26,7 @@ export function RuntimesPage({ source, machine, onSelectMachine, onOpenUsage }: 
   onSelectMachine: (id: string) => void;
   onOpenUsage?: (() => void) | undefined;
 }) {
-  const machines = source.machines();
+  const machines = machinesInUse(source);
   return (
     <div className="set-page" data-flush data-testid="settings-runtimes-page">
       <div className="set-intro">

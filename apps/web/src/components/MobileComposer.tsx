@@ -240,6 +240,8 @@ export interface MobileComposerProps {
   onNewThread?: () => void;
   onToggleTerminal?: () => void;
   onOpenMachineSettings?: () => void;
+  /** Lets the machine look again whether its agents are signed in. */
+  onRecheckRuntimes?: (() => Promise<void>) | undefined;
   /** Offers `/dispatch` with these machines. */
   dispatchTo?: readonly DispatchMachine[] | undefined;
   /** A mode that was asked for and waits for the thread to stop. */
@@ -305,6 +307,7 @@ export function MobileComposer({
   onNewThread,
   onToggleTerminal,
   onOpenMachineSettings,
+  onRecheckRuntimes,
   dispatchTo,
   pendingMode,
   notice,
@@ -933,6 +936,7 @@ export function MobileComposer({
                 openRequest={modelOpenReq}
                 onSelect={onModelChange}
                 {...(onOpenMachineSettings ? { onOpenMachineSettings } : {})}
+                onRecheck={onRecheckRuntimes}
               />
 
               {onSaveTodo && (saving || (hasContent && attachments.length === 0)) && (

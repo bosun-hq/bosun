@@ -46,6 +46,7 @@ import { usePreferences } from "../state/preferences.tsx";
 import { MessageLinksContext } from "../markdown/context.ts";
 import { canBrowseFiles } from "../files/paths.ts";
 import { usePanelOpeners } from "../state/panel-openers.ts";
+import { machinesInUse } from "../state/machine-roster.ts";
 import "../styles/timeline.css";
 import type { ProjectTool } from "./TasksTab.tsx";
 import { LinkedThreads } from "../components/ThreadLinks.tsx";
@@ -950,7 +951,7 @@ export function ThreadScreen({
               },
             }
           : {})}
-        dispatchTo={desktop && machine?.runsSubtasks && location.workspaceMode !== "scratch" ? dispatchTargets(machine.id, source.machines()) : undefined}
+        dispatchTo={desktop && machine?.runsSubtasks && location.workspaceMode !== "scratch" ? dispatchTargets(machine.id, machinesInUse(source)) : undefined}
         running={summary.running}
         {...(draft !== undefined ? { draft } : {})}
         {...(onDraftChange ? { onDraftChange } : {})}
@@ -978,6 +979,7 @@ export function ThreadScreen({
         {...(onNewThread ? { onNewThread } : {})}
         {...(onToggleTerminal ? { onToggleTerminal } : {})}
         onOpenMachineSettings={() => onOpenMachineSettings(summary.location.machineId)}
+        onRecheckRuntimes={source.refreshRuntimes ? () => source.refreshRuntimes!(summary.location.machineId) : undefined}
         {...(limits.strip
           ? {
               strip: (

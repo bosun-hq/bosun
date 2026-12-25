@@ -11,6 +11,7 @@ import { DesktopSegGroup } from "../screens/UsageTab.tsx";
 import { usePreferences } from "../state/preferences.tsx";
 import { Group } from "./phone-kit.tsx";
 import { MachineTabs, reachable, Row, Section, useNow } from "./parts.tsx";
+import { machinesInUse } from "../state/machine-roster.ts";
 import "../styles/settings.css";
 
 const CHART_STYLES: readonly { id: UsageChartStyle; label: string }[] = [
@@ -24,7 +25,7 @@ export function UsageSourcesPage({ source, machineId, onSelectMachine }: {
 }) {
   const { usageChartStyle, setUsageChartStyle } = usePreferences();
   const tools = source.machineTools;
-  const all = source.machines();
+  const all = machinesInUse(source);
   const machines = all.filter(machine => machine.usageSources || visibleMachineRuntimes(machine).length > 0);
   const current = machines.find(machine => machine.id === machineId) ?? machines[0];
   const importing = tools ? all.filter(machine => machine.usageImport && machine.usageConsent?.allowedRuntimes.length) : [];

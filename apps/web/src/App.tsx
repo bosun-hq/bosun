@@ -54,7 +54,7 @@ import {
   type DesktopRoute,
 } from "./components/DesktopChrome.tsx";
 import { detailsFitBeside, DetailsPanel } from "./components/DetailsPanel.tsx";
-import type { MapPlace } from "./components/OrchestrationMapView.tsx";
+import { otherTaskView, type MapPlace } from "./components/OrchestrationMapView.tsx";
 import { ArtifactPreviewPane } from "./components/ArtifactPreviewPane.tsx";
 import { ConnectMachineDialog } from "./components/ConnectMachineDialog.tsx";
 import {
@@ -994,6 +994,12 @@ function BosunShell({
       } else if (pressed("find") && inThread) {
         e.preventDefault();
         setFindOpen(true);
+      } else if (pressed("task-view") && !desktopSettings) {
+        const other = otherTaskView();
+        if (other) {
+          e.preventDefault();
+          other.click();
+        }
       } else if (pressed("model") && !desktopSettings) {
         open("model-trigger");
       } else if (pressed("project-picker") && creatingThread && !desktopSettings) {

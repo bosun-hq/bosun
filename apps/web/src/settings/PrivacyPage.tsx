@@ -2,6 +2,7 @@ import React from "react";
 import { getDesktopBridgeConfig, runtimeMeta, type BosunDataSource, type RuntimeId } from "@bosun/client-core";
 import { Group } from "./phone-kit.tsx";
 import { Row, Section, StateDot } from "./parts.tsx";
+import { machinesInUse } from "../state/machine-roster.ts";
 import "../styles/settings.css";
 
 const CONNECTIONS = {
@@ -21,7 +22,7 @@ const hostOf = (url: string) => { try { return new URL(url).host; } catch { retu
 /** What each machine says about the session logs and telemetry of its agents. */
 function agentPrivacy(source: BosunDataSource): { runtime: RuntimeId; facts: Fact[] }[] {
   const found = new Map<RuntimeId, Fact[]>();
-  for (const machine of source.machines()) {
+  for (const machine of machinesInUse(source)) {
     for (const { id, privacy } of machine.runtimes) {
       const said = [
         privacy?.sessionLogUpload !== undefined && `会话日志上传${onOff(privacy.sessionLogUpload)}`,

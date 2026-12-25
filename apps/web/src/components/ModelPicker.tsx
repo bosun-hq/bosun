@@ -5,6 +5,8 @@ import {
   formatModelChoiceLabel,
   modelChoiceParts,
   runtimeCatalogs,
+  runtimeMeta,
+  unreadRuntimes,
   type Machine,
   type ModelCatalog,
   type ModelChoice,
@@ -14,7 +16,7 @@ import { BottomSheet, SegmentedControl } from "./Primitives.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { ThinkingLevel } from "./ThinkingLevel.tsx";
 import { usePopoverPlacement } from "./usePopoverPlacement.ts";
-import { ActionButton } from "./kit.tsx";
+import { ActionButton, Button } from "./kit.tsx";
 
 export interface ModelPickerProps {
   machine: Machine | null | undefined;
@@ -27,6 +29,25 @@ export interface ModelPickerProps {
   openRequest?: number;
   onSelect: (choice: ModelChoice) => void | Promise<void>;
   onOpenMachineSettings?: () => void;
+  /** Lets the machine look again whether its agents are signed in. */
+  onRecheck?: (() => Promise<void>) | undefined;
+}
+
+/** An agent that cannot be offered, because its sign-in could not be read. */
+function UnreadRuntime({ name, reachable, onRecheck }: { name: string; reachable: boolean; onRecheck: () => Promise<void> }) {
+  const [state, setState] = useState<"idle" | "busy" | "failed">("idle");
+  const check = async () => {
+    setState("busy");
+    await onRecheck().then(() => setState("idle"), () => setState("failed"));
+  };
+  return (
+    <div className="bosun-model-unread" data-testid="model-unread">
+      <span>
+        {!reachable ? `机器离线，暂时无法检测 ${name}` : state === "failed" ? `${name} 检测失败，请重试` : `${name} 登录状态暂时无法确认`}
+      </span>
+      <Button testId="model-recheck" label="重新检测" busyLabel="正在检测…" compact busy={state === "busy"} disabled={!reachable} onClick={check} />
+    </div>
+  );
 }
 
 /**
@@ -49,6 +70,7 @@ export function ModelPicker({
   openRequest = 0,
   onSelect,
   onOpenMachineSettings,
+  onRecheck,
 }: ModelPickerProps) {
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState<RuntimeId | null>(null);
@@ -294,7 +316,14 @@ export function ModelPicker({
     return null;
   }
 
+  const unread = onRecheck
+    ? unreadRuntimes(machine).map(({ id }) => (
+      <UnreadRuntime key={id} name={runtimeMeta(id).label} reachable={machine.online && !machine.presenceUnknown} onRecheck={onRecheck} />
+    ))
+    : [];
+
   if (catalogs.length === 0) {
+    if (unread.length > 0) return <div className="bosun-picker-anchor bosun-picker-anchor--model">{unread}</div>;
     return (
       <div
         className={`bosun-picker-anchor bosun-picker-anchor--model${compact ? " bosun-picker-anchor--model-compact" : ""}`}
@@ -451,6 +480,8 @@ export function ModelPicker({
             </div>
           )}
         </div>
+
+        {unread}
 
         {/* The level's place stays the same size, so that the list doesn't move when another model is picked. */}
         {levels.length > 0 && currentEffort ? (

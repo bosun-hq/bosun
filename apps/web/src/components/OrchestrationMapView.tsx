@@ -690,6 +690,9 @@ function tileTop(row: number): number {
   return PAD + row * (TILE_H + ROW_GAP);
 }
 
+/** Presses the view that is not shown now. Nothing where no task view is on the screen. */
+export const otherTaskView = () => document.querySelector<HTMLButtonElement>('[data-testid="task-view-switch"] [aria-checked="false"]');
+
 export function TaskViewSwitch({
   view,
   onChange,

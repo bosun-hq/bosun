@@ -6023,6 +6023,22 @@ button.bosun-details__file:hover {
   padding: 10px 8px;
 }
 
+.bosun-model-unread {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 4px 12px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--description);
+}
+
+.bosun-model-unread > span {
+  flex: 1;
+  min-width: 0;
+}
+
 /* The thinking level: Bosun's own control, drawn by ThinkingLevel.tsx */
 .bosun-think {
   position: relative;

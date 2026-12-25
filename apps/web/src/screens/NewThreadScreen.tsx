@@ -29,6 +29,7 @@ import { ChoiceSheet } from "../components/Sheets.tsx";
 import { linkableThreads, LinkThreadsDialog } from "../components/ThreadLinks.tsx";
 import { rememberModel, startingModel } from "../state/last-model.ts";
 import { usePreferences } from "../state/preferences.tsx";
+import { useMachineRoster } from "../state/machine-roster.ts";
 
 /** The first line of what the user asked for names the Thread. */
 export function threadTitle(text: string, attachments: readonly PendingAttachment[] = []): string {
@@ -114,6 +115,7 @@ export function NewThreadScreen({
   onOpenConnectMachine?: () => void;
 }) {
   const allMachines = source.machines();
+  const { active: usedMachines } = useMachineRoster(source);
   const allThreads = source.threads();
   const allHomes = useMemo(() => buildProjectHomes(allMachines, allThreads), [allMachines, allThreads]);
   const homes = allHomes.list;
@@ -128,12 +130,12 @@ export function NewThreadScreen({
     () =>
       // A project without a directory runs anywhere.
       members.length === 0
-        ? allMachines
-        : allMachines.map(m => ({
+        ? usedMachines
+        : usedMachines.map(m => ({
             ...m,
             projects: m.projects.filter(p => members.some(x => x.machineId === m.id && x.projectId === p.id)),
           })),
-    [allMachines, members],
+    [usedMachines, members],
   );
   const chatId = scope?.chat?.id;
   const lastUsed = useMemo(() => {
@@ -377,7 +379,7 @@ export function NewThreadScreen({
         <ProjectPicker
           source={source}
           desktop={desktop}
-          machines={home && members.length > 0 ? machines : allMachines}
+          machines={home && members.length > 0 ? machines : usedMachines}
           selected={activeMachine && { machineId: activeMachine.id, projectId: scratch ? undefined : activeProject?.id }}
           onPick={(machineId, id) => {
             setKept(null);
@@ -473,6 +475,7 @@ export function NewThreadScreen({
     onSend: handleCreate,
     onSaveTodo: !project && canStart && source.setThreadWorkStatus && onCreatedUnsent ? saveTodo : undefined,
     ...(activeMachine ? { onOpenMachineSettings: () => onOpenMachineSettings(activeMachine.id) } : {}),
+    onRecheckRuntimes: activeMachine && source.refreshRuntimes ? () => source.refreshRuntimes!(activeMachine.id) : undefined,
   };
 
   // The composer stays mounted underneath, because it gets the text back when this fails.

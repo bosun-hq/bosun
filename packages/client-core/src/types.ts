@@ -86,6 +86,8 @@ export interface ProjectInfo {
 export interface Machine {
   id: MachineId;
   name: string;
+  /** Its own name, when the shown one has a tag to tell it from another machine. */
+  rawName?: string;
   os: "macOS" | "Linux";
   /** True when this machine is the verified local Bosun daemon running on the current host. */
   isLocal?: boolean;
