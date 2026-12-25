@@ -520,7 +520,8 @@ describe("signing in is the only step", () => {
       await app.answerLocalMachineOffer(true);
       const machine = await waitFor(() => app.machines().find(m => m.online)?.id);
       const [second] = mac.freezeDaemon();
-      await waitFor(() => mac.daemons().length > 0 && !mac.daemons().includes(second!), 100_000);
+      // One look: between two, the old one ends before the next one is there.
+      await waitFor(() => mac.daemons().some(id => id !== second), 100_000);
       await waitFor(() => app.machines().some(m => m.id === machine && m.online), 30_000);
 
       await mac.stopDaemon();
