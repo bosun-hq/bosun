@@ -125,7 +125,9 @@ pub fn build_claude_args_with_extras(
         args.push(model_effort_str(effort).to_owned());
     }
     // The CLI keeps the person's settings, but a hook of theirs must not answer for Bosun.
-    let mut settings = json!({ "apiKeyHelper": "", "disableAllHooks": true });
+    // In plan mode the CLI must ask Bosun too, and not its own classifier.
+    let mut settings =
+        json!({ "apiKeyHelper": "", "disableAllHooks": true, "useAutoModeDuringPlan": false });
     if let Some(fast) = extras.fast {
         settings["fastMode"] = json!(fast);
     }
@@ -1223,6 +1225,16 @@ pub(crate) async fn handle_claude_control_request<W: AsyncWrite + Unpin>(
     .await;
 }
 
+fn notify_native_secret(events: Option<&mpsc::UnboundedSender<TurnEvent>>) {
+    if let Some(tx) = events {
+        let _ = tx.send(TurnEvent::Notice {
+            level: "warning".to_owned(),
+            code: "native_secret_unsupported".to_owned(),
+            text: "Ask for credentials through Bosun's request_secret tool.".to_owned(),
+        });
+    }
+}
+
 /// `withdrawn` fires when Claude Code no longer waits for the answer.
 #[allow(clippy::too_many_arguments)]
 async fn answer_control_request<W: AsyncWrite + Unpin>(
@@ -1253,6 +1265,17 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
         let reply = json!({
             "type": "control_response",
             "response": { "subtype": "success", "request_id": request_id, "response": answer },
+        });
+        answer_claude(&stdin, events_tx.as_ref(), &reply).await;
+        return;
+    }
+    if subtype == "elicitation" {
+        if is_native_secret_prompt(&request["requested_schema"]) {
+            notify_native_secret(events_tx.as_ref());
+        }
+        let reply = json!({
+            "type": "control_response",
+            "response": { "subtype": "success", "request_id": request_id, "response": { "action": "cancel" } },
         });
         answer_claude(&stdin, events_tx.as_ref(), &reply).await;
         return;
@@ -1308,13 +1331,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                 tool_use_id.as_deref(),
             );
             answer_claude(&stdin, events_tx.as_ref(), &deny).await;
-            if let Some(ref tx) = events_tx {
-                let _ = tx.send(TurnEvent::Notice {
-                    level: "warning".to_owned(),
-                    code: "native_secret_unsupported".to_owned(),
-                    text: "Ask for credentials through Bosun's request_secret tool.".to_owned(),
-                });
-            }
+            notify_native_secret(events_tx.as_ref());
             return;
         }
         let questions = parse_claude_questions(&input);
@@ -1871,6 +1888,14 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
 /// What still fits into one sealed record.
 const MAX_PLAN_BYTES: usize = (crate::protocol::MAX_ENVELOPE_BYTES - 2048) * 3 / 4;
 
+const UNGUARDED: &str = "Claude Code did not accept Bosun's permission check, so the turn was stopped. Update Claude Code and try again.";
+
+/// The reply to `initialize` says that no tool call would ask Bosun first.
+fn is_unguarded(response: &Value) -> bool {
+    response["request_id"].as_str().is_some_and(|id| id.starts_with("ini"))
+        && (response["subtype"] == "error" || response["response"]["hooks_applied"] == false)
+}
+
 fn continue_limit(turn: &turn::Turn) -> Duration {
     if turn.agents.running() { BACKGROUND_LIMIT } else { CONTINUE_LIMIT }
 }
@@ -2078,7 +2103,7 @@ impl ClaudeAdapter {
                 "request_id": new_interaction_id("ini"),
                 "request": {
                     "subtype": "initialize",
-                    "hooks": { "PreToolUse": [{ "hookCallbackIds": ["bosun"] }] },
+                    "hooks": { "PreToolUse": [{ "hookCallbackIds": ["bosun"], "onFailure": "block" }] },
                     "forwardSubagentText": true,
                 },
             });
@@ -2333,6 +2358,13 @@ impl RuntimeAdapter for ClaudeAdapter {
                             let _ = cancel.send(());
                         }
                         continue;
+                    }
+                    Some("control_response") if is_unguarded(&message["response"]) => {
+                        refused = Some(AdapterError::Failed(
+                            RuntimeId::Claude,
+                            RunFailure::generic(FailureClass::RuntimeUnavailable, false, UNGUARDED),
+                        ));
+                        break;
                     }
                     Some("control_response") => {
                         let account = &message["response"]["response"]["account"];

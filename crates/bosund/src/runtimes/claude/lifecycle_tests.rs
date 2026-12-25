@@ -407,3 +407,66 @@ state=stopped
     // Without it the CLI answers the messages that still wait, after the stop.
     assert_eq!(stop["request"], json!({ "subtype": "interrupt", "cancel_queued": true }));
 }
+
+#[tokio::test]
+async fn a_cli_that_does_not_take_the_permission_hook_runs_nothing() {
+    for reply in [
+        r#""subtype":"error","request_id":"'"$id"'","error":"bad hooks""#,
+        r#""subtype":"success","request_id":"'"$id"'","response":{"hooks_applied":false}"#,
+    ] {
+        let f = Fixture::new(&format!(r#"IFS= read -r initialize
+id=$(printf '%s' "$initialize" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+say '{{"type":"control_response","response":{{{reply}}}}}'
+text unguarded
+result u1 unguarded
+cat > /dev/null
+"#), None).await;
+        let (result, events) = f.run().await;
+        let failure = failure(result);
+        assert_eq!((failure.class, failure.retryable), (FailureClass::RuntimeUnavailable, false));
+        assert!(!events.iter().any(|e| matches!(e, TurnEvent::TextDelta { .. })));
+    }
+}
+
+#[tokio::test]
+async fn the_permission_hook_blocks_when_it_cannot_answer() {
+    let f = Fixture::new(r#"IFS= read -r initialize; say "$initialize" >> "$(dirname "$0")/log"
+IFS= read -r prompt
+result u1 ok
+"#, None).await;
+    f.run().await.0.unwrap();
+    let sent: Value = serde_json::from_str(&f.log()).unwrap();
+    assert_eq!(sent["request"]["hooks"], json!({ "PreToolUse": [{ "hookCallbackIds": ["bosun"], "onFailure": "block" }] }));
+}
+
+#[tokio::test]
+async fn an_mcp_question_is_cancelled_and_a_secret_one_is_explained() {
+    for (field, warned) in [(r#""format":"password""#, true), (r#""title":"Name""#, false)] {
+        let f = Fixture::new(&format!(r#"begin
+say '{{"type":"control_request","request_id":"r1","request":{{"subtype":"elicitation","mcp_server_name":"el","message":"Give it","mode":"form","requested_schema":{{"type":"object","properties":{{"k":{{"type":"string",{field}}}}}}}}}}}'
+IFS= read -r answer; say "$answer" >> "$(dirname "$0")/log"
+result u1 ok
+"#), None).await;
+        let (result, events) = f.run().await;
+        result.unwrap();
+        let answer: Value = serde_json::from_str(&f.log()).unwrap();
+        assert_eq!(answer["response"], json!({ "subtype": "success", "request_id": "r1", "response": { "action": "cancel" } }));
+        let notice = events.iter().any(|e| matches!(e, TurnEvent::Notice { code, .. } if code == "native_secret_unsupported"));
+        assert_eq!(notice, warned);
+    }
+}
+
+#[test]
+fn plan_mode_asks_bosun_instead_of_a_classifier() {
+    let config = RuntimeSessionConfig {
+        thread_id: "thr".into(),
+        cwd: "/".into(),
+        mode: PermissionMode::ReadOnly,
+        model: None,
+        binary_override: None,
+        native_session_id: None,
+    };
+    let args = build_claude_args_with_extras(&config, &RuntimeSessionExtras::default(), true);
+    let settings = args.windows(2).find(|w| w[0] == "--settings").unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&settings[1]).unwrap()["useAutoModeDuringPlan"], false);
+}
