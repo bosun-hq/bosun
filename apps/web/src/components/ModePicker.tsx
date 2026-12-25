@@ -43,6 +43,8 @@ export interface ModePickerProps {
   /** Incrementing signal to open the menu programmatically (e.g. `/mode` local command). */
   openRequest?: number;
   compact?: boolean;
+  /** A mode that was asked for and is not in force yet. */
+  pending?: PermissionMode;
   onSelect: (mode: PermissionMode) => void | Promise<void>;
 }
 
@@ -57,6 +59,7 @@ export function ModePicker({
   pendingApprovalCount = 0,
   openRequest = 0,
   compact = false,
+  pending,
   onSelect,
 }: ModePickerProps) {
   const [open, setOpen] = useState(false);
@@ -115,7 +118,7 @@ export function ModePicker({
   }, [open, isNarrow]);
 
   const options = useMemo(() => permissionModesUpTo(ceiling, runtime), [ceiling, runtime]);
-  const shown = strictestMode(value, ceiling);
+  const shown = strictestMode(pending ?? value, ceiling);
 
   const apply = (mode: PermissionMode) => {
     if (busy) return;
@@ -160,7 +163,8 @@ export function ModePicker({
     void apply(mode);
   };
 
-  const pillLabel = PERMISSION_MODE_META[shown].shortLabel;
+  const pillLabel = `${pending ? "待切换 " : ""}${PERMISSION_MODE_META[shown].shortLabel}`;
+  const waitingNotice = pendingApprovalCount > 0 ? `这一轮结束后生效，已在等待的 ${pendingApprovalCount} 条仍需处理` : "将在本轮结束后切换";
 
   const mainMobileOptions = options.filter(m => m !== "full_access");
   const dangerMobileOption = options.find(m => m === "full_access") ?? null;
@@ -241,7 +245,7 @@ export function ModePicker({
         aria-label={`权限模式：${pillLabel}`}
         aria-expanded={open}
         aria-haspopup="menu"
-        title={PERMISSION_MODE_META[shown].label}
+        title={pending ? waitingNotice : PERMISSION_MODE_META[shown].label}
         className={`bosun-mode-pill${compact ? " bosun-mode-pill--compact" : ""}${open ? " bosun-mode-pill--open" : ""}`}
         onClick={() => {
           setFailed(false);
@@ -274,7 +278,10 @@ export function ModePicker({
               这台机器最高允许：{PERMISSION_MODE_META[ceiling].shortLabel}
             </div>
           )}
-          {pendingApprovalCount > 0 && (
+          {pending && (
+            <div className="bosun-mode-popover__foot" style={{ color: "var(--warning-fg)" }} data-testid="mode-waiting">{waitingNotice}</div>
+          )}
+          {!pending && pendingApprovalCount > 0 && (
             <div className="bosun-mode-popover__foot" style={{ color: "var(--warning-fg)" }}>
               切换仅对后续操作生效，已在等待的 {pendingApprovalCount} 条仍需处理
             </div>
