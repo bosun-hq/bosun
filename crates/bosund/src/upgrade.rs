@@ -43,7 +43,9 @@ use crate::identity_ext::{
     parse_checkpoint, parse_command_envelope, parse_device_entry, DeviceList, IdentityError,
     ListCheckpoint, MAX_DIRECT_BYTES, MAX_SAFE_INTEGER,
 };
+use crate::direct_lan::direct_relay_offer;
 use crate::live_frames::Pace;
+use crate::live_relay::{LiveRelay, LiveRelayEvent};
 use crate::local_relay::{
     InProcessRelayClient, LocalAccountUpgradeRequest, LocalRelayBroker, UpgradeAccountFn,
 };
@@ -2702,6 +2704,41 @@ fn is_shutdown(
     *local_rx.borrow() || *external_rx.borrow()
 }
 
+/// Where live messages go when the account service does not pass them on.
+fn live_relay_origin(opts: &RemoteRelayOptions, account: &ParsedRelayUrl, welcome: &RemoteWelcomeInfo) -> Option<String> {
+    let named = welcome.relay_origin.as_deref();
+    let configured = opts.live_relay_url.as_deref().filter(|url| !url.trim().is_empty());
+    let offer = direct_relay_offer(
+        welcome.relay_transport,
+        welcome.min_relay_transport_version,
+        named,
+        &account.origin(),
+        configured.or(named),
+        account.scheme == "ws",
+    );
+    if welcome.relay_transport && offer.is_none() {
+        warn!(named, configured, "no way to the live relay, so terminals and development servers stay on this machine");
+    }
+    offer.map(|offer| offer.audience)
+}
+
+fn is_device_direct(text: &str) -> bool {
+    text.len() <= MAX_DIRECT_BYTES && serde_json::from_str::<Value>(text).is_ok_and(|message| message["t"] == "device_direct")
+}
+
+/// Keeps track of who is there, and passes a live message for another device of this computer on.
+fn observe_direct(bridge: Option<&DeviceDirectBridge>, text: &str) -> Value {
+    let message: Value = serde_json::from_str(text).unwrap_or_default();
+    if let Some(bridge) = bridge {
+        match message["t"].as_str() {
+            Some("presence" | "direct_presence") => bridge.observe_presence(DirectRouteTarget::Remote, &message),
+            Some("device_direct") => drop(bridge.forward_inbound_direct(text, DirectRouteTarget::Remote)),
+            _ => {}
+        }
+    }
+    message
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_remote_session_loop(
     opts: RemoteRelayOptions,
@@ -2761,7 +2798,7 @@ async fn run_remote_session_loop(
                 });
                 if let Some(token) = &opts.shared_token {
                     hello = json!({ "v": PROTOCOL_VERSION, "t": "hello", "device": opts.identity.device, "token": token });
-                } else if opts.live_relay_url.is_some() {
+                } else {
                     hello
                         .as_object_mut()
                         .unwrap()
@@ -2796,7 +2833,7 @@ async fn run_remote_session_loop(
                         }
                         let _ = status_tx.send(RemoteRelayStatus::Connected {
                             generation: session_gen,
-                            welcome: welcome_info,
+                            welcome: welcome_info.clone(),
                         });
                         let _ = session_reset_tx.send(session_gen);
                         let _ = inbound_tx.send(welcome_raw);
@@ -2805,6 +2842,10 @@ async fn run_remote_session_loop(
                         let mut heartbeat = tokio::time::interval(opts.heartbeat_interval);
                         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                         heartbeat.tick().await;
+
+                        let live_origin = live_relay_origin(&opts, &parsed, &welcome_info);
+                        let (live_tx, mut live_rx) = mpsc::unbounded_channel::<LiveRelayEvent>();
+                        let mut live: Option<LiveRelay> = None;
 
                         loop {
                             tokio::select! {
@@ -2841,6 +2882,21 @@ async fn run_remote_session_loop(
                                         break SessionDisconnect::TransportError(err.to_string());
                                     }
                                 }
+                                Some(event) = live_rx.recv() => match event {
+                                    LiveRelayEvent::TokenWanted => {
+                                        let request = json!({ "v": PROTOCOL_VERSION, "t": "relay_token_request" });
+                                        if let Err(err) = ws_tx.send(Message::Text(request.to_string())).await {
+                                            break SessionDisconnect::TransportError(err.to_string());
+                                        }
+                                    }
+                                    LiveRelayEvent::Message(text) => {
+                                        observe_direct(opts.direct_bridge.as_deref(), &text);
+                                        if inbound_tx.send(text).is_err() {
+                                            let _ = ws_tx.send(Message::Close(None)).await;
+                                            break SessionDisconnect::Shutdown;
+                                        }
+                                    }
+                                },
                                 maybe_out = async {
                                     opts.pace.ready().await;
                                     outbound_rx.recv().await
@@ -2856,6 +2912,13 @@ async fn run_remote_session_loop(
                                         warn!("dropping outbound remote relay frame exceeding MAX_ENVELOPE_BYTES");
                                         continue;
                                     }
+                                    // The account service of a split deployment passes on no live messages.
+                                    if live_origin.is_some() && is_device_direct(&out_text) {
+                                        if let Some(live) = &live {
+                                            live.send(out_text);
+                                        }
+                                        continue;
+                                    }
                                     opts.pace.sent();
                                     if let Err(err) = ws_tx.send(Message::Text(out_text)).await {
                                         break SessionDisconnect::TransportError(err.to_string());
@@ -2868,15 +2931,21 @@ async fn run_remote_session_loop(
                                                 warn!("ignoring oversize inbound remote relay frame");
                                                 continue;
                                             }
-                                            if let Some(ref bridge) = opts.direct_bridge {
-                                                if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                                                    let t = val.get("t").and_then(Value::as_str).unwrap_or_default();
-                                                    if matches!(t, "presence" | "direct_presence") {
-                                                        bridge.observe_presence(DirectRouteTarget::Remote, &val);
-                                                    } else if t == "device_direct" {
-                                                        let _ = bridge.forward_inbound_direct(&text, DirectRouteTarget::Remote);
-                                                    }
+                                            let val = observe_direct(opts.direct_bridge.as_deref(), &text);
+                                            match (val["t"].as_str(), &live_origin) {
+                                                // A pass is only given out once every waiting command is delivered.
+                                                (Some("mailbox_end"), Some(origin)) if live.is_none() => {
+                                                    live = Some(LiveRelay::start(
+                                                        origin.clone(), opts.account_id.clone(), opts.identity.clone(), live_tx.clone(),
+                                                    ));
                                                 }
+                                                (Some("relay_token"), _) => {
+                                                    if let Some(live) = &live {
+                                                        live.receive_token(&val);
+                                                    }
+                                                    continue;
+                                                }
+                                                _ => {}
                                             }
                                             if inbound_tx.send(text).is_err() {
                                                 let _ = ws_tx.send(Message::Close(None)).await;

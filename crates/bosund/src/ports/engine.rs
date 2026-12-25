@@ -56,6 +56,7 @@ impl Host for EngineHost {
         let Some(shared) = self.0.upgrade() else { return false };
         let relay = match route {
             Route::Private => return shared.direct_lan.send_to_peer(device, text),
+            Route::Door => return shared.account_door.send_direct(device, text),
             Route::LocalRelay => &shared.relay_tx,
             Route::Relay if shared.direct_bridge.is_remote_connected() => &shared.remote_relay_tx,
             Route::Relay => return false,

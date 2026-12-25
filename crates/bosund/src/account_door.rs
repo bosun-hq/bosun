@@ -17,7 +17,12 @@ const MAX_SENT_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Default)]
 pub(crate) struct AccountDoor {
-    tx: Mutex<Option<mpsc::UnboundedSender<Out>>>,
+    open: Mutex<Option<OpenDoor>>,
+}
+
+struct OpenDoor {
+    tx: mpsc::UnboundedSender<Out>,
+    broker: Arc<LocalRelayBroker>,
 }
 
 enum Out {
@@ -37,7 +42,7 @@ fn kind(raw: &str) -> String {
 
 impl AccountDoor {
     pub(crate) fn close(&self) {
-        *self.tx.lock().unwrap() = None;
+        *self.open.lock().unwrap() = None;
     }
 
     /// `thread` has a new record.
@@ -46,9 +51,22 @@ impl AccountDoor {
     }
 
     fn send(&self, out: impl FnOnce() -> Out) {
-        if let Some(tx) = &*self.tx.lock().unwrap() {
-            let _ = tx.send(out());
+        if let Some(door) = &*self.open.lock().unwrap() {
+            let _ = door.tx.send(out());
         }
+    }
+
+    /// Whether the app `device` is connected here.
+    pub(crate) fn has(&self, device: &str) -> bool {
+        self.open.lock().unwrap().as_ref().is_some_and(|door| door.broker.has_app_at_door(device))
+    }
+
+    /// Hands a live message to the app `device`, if it is connected here.
+    pub(crate) fn send_direct(&self, device: &str, raw: &str) -> bool {
+        let open = self.open.lock().unwrap();
+        open.as_ref().is_some_and(|door| {
+            door.broker.has_app_at_door(device) && door.tx.send(Out::Envelope(raw.to_owned())).is_ok()
+        })
     }
 }
 
@@ -57,7 +75,7 @@ impl EngineShared {
     /// in to the broker with that account.
     pub(crate) fn open_account_door(&self, broker: &Arc<LocalRelayBroker>, client: mpsc::UnboundedSender<String>) {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        *self.account_door.tx.lock().unwrap() = Some(tx);
+        *self.account_door.open.lock().unwrap() = Some(OpenDoor { tx, broker: Arc::clone(broker) });
         let broker = Arc::clone(broker);
         tokio::spawn(async move {
             while let Some(out) = rx.recv().await {
@@ -118,11 +136,14 @@ impl EngineShared {
     }
 }
 
-/// The next command of an app on this computer. Never returns while the door is closed.
-pub(crate) async fn next_command(client: &mut Option<InProcessRelayClient>) -> Value {
+/// The next command or live message of an app on this computer, or news about its connection. Never returns while the
+/// door is closed.
+pub(crate) async fn next_message(client: &mut Option<InProcessRelayClient>) -> Value {
     while let Some(open) = client {
         match open.recv_json().await {
-            Some(Ok(message)) if message["t"] == "cmd" => return message,
+            Some(Ok(message)) if matches!(message["t"].as_str(), Some("cmd" | "device_direct" | "presence" | "error")) => {
+                return message;
+            }
             Some(_) => {}
             None => *client = None,
         }
