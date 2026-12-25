@@ -1,3 +1,4 @@
+import { approvalDetails } from "./models/approval-details.ts";
 import { MAX_BLOB_PLAINTEXT_BYTES } from "@bosun/crypto";
 import {
   LIMIT_WINDOWS,
@@ -1541,6 +1542,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           state,
           ...(hosts.length > 0 ? { hosts } : {}),
           ...(grants.length > 0 ? { grants } : {}),
+          ...(raw.once_only === true ? { onceOnly: true } : {}),
+          ...approvalDetails({ type: rawType, action: raw.action }, this.machineNameOf),
           ...(approvalDiffs.length > 0 ? { diffs: approvalDiffs } : {}),
           ...(decisionId
             ? {

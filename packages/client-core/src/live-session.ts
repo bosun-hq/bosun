@@ -1053,7 +1053,7 @@ export class WebLiveSession implements BosunDataSource {
   private readonly incomingRecords = new Map<ThreadId, Map<string, RecordBody>>();
   /** The full texts of dispatched subtasks, by the machine that sent them and the attempt. */
   /** Approval reasons that name a machine this session does not know yet. */
-  private readonly unnamedReasons: { threadId: ThreadId; itemId: string; raw: string }[] = [];
+  private readonly unnamedApprovals: { threadId: ThreadId; itemId: string; data: Record<string, unknown> }[] = [];
   private readonly threadStreams = new Map<ThreadId, ThreadStreamState>();
   private readonly threadRuns = new Map<ThreadId, ThreadRunState>();
   private readonly threadLatestPos = new Map<ThreadId, ReadPosition>();
@@ -2693,7 +2693,7 @@ export class WebLiveSession implements BosunDataSource {
   }
 
   private renameMachineInThreads(machineId: MachineId, previous: string, next: string): void {
-    this.nameReasons();
+    this.nameApprovals();
     let changed = false;
     for (const [threadId, snap] of this.threadsMap) {
       for (const item of snap.items) {
@@ -4006,24 +4006,31 @@ export class WebLiveSession implements BosunDataSource {
     }
   }
 
-  private noteUnnamedReason(threadId: ThreadId, itemId: string, raw: unknown): void {
-    if (typeof raw !== "string") return;
+  /** The texts of an approval that name machines. */
+  private approvalTexts(data: Record<string, unknown>, nameOf: MachineNameOf): Partial<ApprovalItem> {
+    return { ...(typeof data.reason === "string" ? { reason: daemonText(data.reason, nameOf) } : {}), ...approvalDetails(data, nameOf) };
+  }
+
+  private noteUnnamedApproval(threadId: ThreadId, itemId: string, data: Record<string, unknown>): void {
     let unnamed = false;
-    daemonText(raw, id => {
+    this.approvalTexts(data, id => {
       const name = this.machineNameOf(id);
       unnamed ||= name === undefined;
       return name;
     });
-    if (unnamed) this.unnamedReasons.push({ threadId, itemId, raw });
+    if (unnamed) this.unnamedApprovals.push({ threadId, itemId, data });
   }
 
   /** Machines can arrive after the records that name them. */
-  private nameReasons(): void {
-    for (const { threadId, itemId, raw } of this.unnamedReasons.splice(0)) {
+  private nameApprovals(): void {
+    for (const { threadId, itemId, data } of this.unnamedApprovals.splice(0)) {
       const item = this.threadsMap.get(threadId)?.items.find(i => i.id === itemId);
       if (item?.kind !== "approval") continue;
-      item.reason = daemonText(raw, this.machineNameOf);
-      this.noteUnnamedReason(threadId, itemId, raw);
+      const texts = this.approvalTexts(data, this.machineNameOf);
+      // The reason of a cancelled record is its cancellation code.
+      if (item.state === "cancelled") delete texts.reason;
+      Object.assign(item, texts);
+      this.noteUnnamedApproval(threadId, itemId, data);
     }
   }
 
@@ -4072,7 +4079,7 @@ export class WebLiveSession implements BosunDataSource {
         if (shown) this.placeItem(snap, shown);
         return;
       }
-      if (mapped.kind === "approval") this.noteUnnamedReason(threadId, mapped.id, body.data.reason);
+      if (mapped.kind === "approval") this.noteUnnamedApproval(threadId, mapped.id, body.data);
       const runState = this.runStateOf(threadId);
       if (mapped.kind === "assistant") {
         if (body.status === "running") {

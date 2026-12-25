@@ -871,14 +871,41 @@ describe("records of a project", () => {
   });
 });
 
+test("a subtask card names its machine as soon as the machine is known", async () => {
+  const h = await createLiveHarness();
+  const ts = Date.now();
+  h.seal({ item: "itm_thread", kind: "thread", status: "completed", ts, data: { title: "主线程", machine: h.machineId, runtime: "claude", mode: "auto_edit", project: null } });
+  h.seal({
+    item: "ap", kind: "approval_request", status: "waiting", ts: ts + 1,
+    data: {
+      request: "req", bind: "b", type: "tool", scope: ["once"], reason: "x",
+      action: { server: "bosun", name: "spawn_task", input: { target: h.machineId, runtime: "agy", text: "看一下" } },
+    },
+  });
+  const session = h.createSession();
+  try {
+    await session.start();
+    const card = () => session.thread(h.threadId)?.items.find(i => i.id === "ap");
+    await h.waitUntil(() => card() !== undefined);
+    expect(card()).toMatchObject({ onceOnly: true, tasks: [{ text: "看一下", where: ["未知机器", "Antigravity"] }] });
+    // What a discovery record of the machine does.
+    const inner = session as unknown as { machinesMap: Map<string, object>; renameMachineInThreads(id: string, previous: string, next: string): void };
+    inner.machinesMap.set(h.machineId, { id: h.machineId, name: "书房 Mac" });
+    inner.renameMachineInThreads(h.machineId, h.machineId, "书房 Mac");
+    expect(card()).toMatchObject({ reason: "x", tasks: [{ where: ["书房 Mac", "Antigravity"] }] });
+  } finally {
+    session.close();
+  }
+});
+
 test("what an agent wrote keeps its name after the thread switches to another one, live and after a restart", async () => {
   const h = await createLiveHarness();
   const ts = Date.now();
-  const header = (runtime: string, runtimeEpoch: number) => ({
+  const header = (runtime: string, runtimeEpoch: number): RecordBody => ({
     item: "itm_thread", kind: "thread", status: "completed", ts: ts + runtimeEpoch * 10,
     data: { title: "主线程", machine: h.machineId, runtime, runtimeEpoch, mode: "auto_edit", project: null },
   });
-  const turn = (run: string, runtime: string, at: number) => [
+  const turn = (run: string, runtime: string, at: number): RecordBody[] => [
     { item: run, kind: "run", run, status: "completed", ts: ts + at, data: { runtime } },
     { item: `ans_${run}`, kind: "assistant_message", run, status: "completed", ts: ts + at + 1, data: { markdown: runtime } },
     {
