@@ -7,6 +7,10 @@ export interface MessageLinks {
   openThread?: (threadId: string) => void;
   /** Reads the pictures of the thread's messages and of its project. */
   pictures?: PictureSource;
+  /** Opens a file of the thread's project, by its path from there. Missing where files cannot be shown. */
+  openFile?: (path: string, line?: number) => void;
+  /** Opens what the thread changed, at a file. */
+  openDiff?: (path: string) => void;
 }
 
 /** What the links of a message can open inside the app. */

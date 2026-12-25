@@ -16,7 +16,7 @@ import { NEW_DEVICE_NOTICE_MS } from "./components/AccountDevices.tsx";
 import { App } from "./App.tsx";
 import { MobileComposer } from "./components/MobileComposer.tsx";
 import { MobileDockNav, SegmentedControl } from "./components/Primitives.tsx";
-import { PlanReviewCard } from "./components/TimelineCards.tsx";
+import { PlanReviewCard } from "./components/cards/PlanReviewCard.tsx";
 import { PreferencesProvider } from "./state/preferences.tsx";
 import { useWebPush } from "./state/useWebPush.ts";
 
@@ -137,6 +137,14 @@ describe("Bosun Mobile Web PWA", () => {
     expect(screen.getByTestId("tool-step:st_4")).toHaveTextContent("退出码 1");
     expect(screen.getByTestId("tool-step:st_4")).toHaveTextContent("AssertionError");
 
+    // One request is open and the others are a line each. Opening one folds the other.
+    expect(screen.getAllByTestId(/^approval-card:/)).toHaveLength(1);
+    expect(screen.getAllByTestId(/^approval-queued:/)).toHaveLength(2);
+    fireEvent.click(screen.getByTestId("approval-show:itm_ap_cmd"));
+    expect(screen.getByTestId("approval-card:itm_ap_cmd")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("approval-show:itm_ap_mcp"));
+    expect(screen.getAllByTestId(/^approval-card:/)).toHaveLength(1);
+
     // Consolidated approval card renders structured scopeSummary
     expect(screen.getByTestId("approval-scope:itm_ap_mcp")).toHaveTextContent("合并范围确认");
     expect(screen.getByTestId("approval-scope:itm_ap_mcp")).toHaveTextContent("未受信远程机器：edge-node-03");
@@ -178,12 +186,13 @@ describe("Bosun Mobile Web PWA", () => {
     expect(screen.getByTestId("plan-card:itm_kv_plan1")).toBeInTheDocument();
 
     // Advanced mode choices are tucked away by default behind a compact toggle
-    expect(screen.queryByTestId("plan-mode:auto_edit")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("plan-mode:approval_required")).not.toBeInTheDocument();
     expect(screen.queryByTestId("plan-mode:full_access")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId("plan-mode-toggle:itm_kv_plan1"));
     // Once expanded, Plan Review MUST STILL NOT offer `full_access` above thread ceiling
     expect(screen.queryByTestId("plan-mode:full_access")).not.toBeInTheDocument();
-    expect(screen.getByTestId("plan-mode:auto_edit")).toBeInTheDocument();
+    expect(screen.getByTestId("plan-mode:approval_required")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
 
     // Plan decision fork + inline step editing before 1-confirm continuous execution
     expect(screen.getByTestId("plan-decisions:itm_kv_plan1")).toBeInTheDocument();
@@ -200,6 +209,11 @@ describe("Bosun Mobile Web PWA", () => {
 
     // Trigger a real snapshot refresh on this thread (via answering the question card) and verify
     // unsaved plan step edits and decision choices are NOT wiped by the refresh!
+    for (const tab of within(screen.getByTestId("question-card:itm_kv_q1")).queryAllByRole("tab")) {
+      fireEvent.click(tab);
+      fireEvent.click(screen.getByTestId("question-option:itm_kv_q1:1"));
+    }
+    if (!screen.queryByTestId("question-tab:itm_kv_q1:1")) fireEvent.click(screen.getByTestId("question-option:itm_kv_q1:1"));
     fireEvent.click(screen.getByTestId("question-submit:itm_kv_q1"));
     await waitFor(() => {
       expect(screen.getByText(/已回答/)).toBeInTheDocument();
@@ -232,7 +246,7 @@ describe("Bosun Mobile Web PWA", () => {
     fireEvent.change(reopenedInput, { target: { value: "real_token_123" } });
     fireEvent.click(screen.getByTestId("secret-submit:itm_sec_1"));
     await waitFor(() => {
-      expect(screen.getByText(/HTTP 代理使用/)).toBeInTheDocument();
+      expect(screen.getByText(/代为调用/)).toBeInTheDocument();
     });
     expect(screen.queryByTestId("secret-input:itm_sec_1")).not.toBeInTheDocument();
 
@@ -480,8 +494,7 @@ describe("Bosun Mobile Web PWA", () => {
 
     // Mode choices tucked by default
     expect(screen.queryByTestId("plan-mode:approval_required")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("plan-mode-toggle:itm_plan_guard"));
-    fireEvent.click(screen.getByTestId("plan-mode:approval_required"));
+    // Starting in another mode is a choice of its own, made at the end
 
     // Edit step 0 and select non-default decision
     fireEvent.click(screen.getByTestId("plan-edit-toggle:itm_plan_guard"));
@@ -502,7 +515,8 @@ describe("Bosun Mobile Web PWA", () => {
     expect((screen.getByTestId("plan-step-input:0") as HTMLInputElement).value).toBe("改后的步骤 A（未保存）");
 
     // Submit and confirm exact edited steps, decision choice, and mode override are delivered
-    fireEvent.click(screen.getByTestId("plan-approve:itm_plan_guard"));
+    fireEvent.click(screen.getByTestId("plan-mode-toggle:itm_plan_guard"));
+    fireEvent.click(screen.getByTestId("plan-mode:approval_required"));
     await waitFor(() => {
       expect(submitted).toHaveLength(1);
     });

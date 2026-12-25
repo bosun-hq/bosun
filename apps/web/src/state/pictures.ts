@@ -7,6 +7,8 @@ export interface PictureSource {
   source: BosunDataSource;
   threadId: ThreadId;
   projectRoot: string;
+  /** The folder in the project that relative addresses start from. */
+  folder?: string;
   /** The thread has no project folder. */
   scratch: boolean;
   machine: string;

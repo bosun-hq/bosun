@@ -722,13 +722,17 @@ async fn a_card_for_a_subtask_shows_what_would_run_and_takes_one_approval() {
     let action = json!({ "server": "bosun", "name": "spawn_task", "input": { "target": "dev_1", "runtime": "agy", "text": "Look" } });
     h.write("ap1", "approval_request", "waiting", json!({ "request": "req_1", "bind": "b", "type": "tool", "action": action, "scope": ["once"] }));
     h.write("ap2", "approval_request", "waiting", json!({
-        "request": "req_2", "bind": "b", "type": "command", "command": "make", "action": { "command": "make" }, "scope": ["once", "session"],
+        "request": "req_2", "bind": "b", "type": "command", "command": "make", "action": { "command": "make" }, "scope": ["once", "session", "machine"],
+        "choices": ["approve_once", "approve_session", "decline", "cancel"], "native": { "provider": "codex" },
     }));
     let engine = h.connect("live").await;
     h.shown(&engine, "ap2").await;
     let cards = json!(h.detail(&engine).unwrap().timeline);
     assert_eq!((&cards[0]["once_only"], &cards[0]["action"]), (&json!(true), &action));
     assert_eq!((&cards[1]["once_only"], &cards[1]["action"]), (&json!(false), &Value::Null));
+    assert_eq!((&cards[0]["scopes"], &cards[0]["can_stop_turn"]), (&json!([]), &json!(false)));
+    assert_eq!((&cards[1]["scopes"], &cards[1]["can_stop_turn"]), (&json!(["session", "machine"]), &json!(true)));
+    assert_eq!((cards[0].get("decline_note"), &cards[1]["decline_note"]), (None, &json!("none")));
 }
 
 async fn remove(engine: &ClientEngine, device: &str) -> Result<(), String> {

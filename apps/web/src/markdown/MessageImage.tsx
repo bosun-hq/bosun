@@ -41,7 +41,7 @@ function ProjectPicture({ from, path, name }: { from: PictureSource; path: strin
 export function MessageImage({ src = "", alt = "" }: { src?: string | undefined; alt?: string | undefined }) {
   const { pictures: from } = useContext(MessageLinksContext);
   const { streaming } = useMessageText();
-  const place = from?.source.readProjectImage ? resolveProjectImagePath(src, from.projectRoot, { scratch: from.scratch }) : undefined;
+  const place = from?.source.readProjectImage ? resolveProjectImagePath(src, from.projectRoot, { scratch: from.scratch, ...(from.folder ? { baseDir: from.folder } : {}) }) : undefined;
   if (from && place?.kind === "project" && !streaming) return <ProjectPicture from={from} path={place.relativePath} name={alt || place.name} />;
   const why = place?.kind === "denied" ? place.message : place?.kind === "project" ? "回复完成后读取" : reason(src);
   return (

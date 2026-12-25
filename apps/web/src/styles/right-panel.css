@@ -109,6 +109,24 @@
   padding: 0 12px 12px;
 }
 
+.diff-panel__bar {
+  display: flex;
+  padding-bottom: 10px;
+}
+
+.diff-panel__file {
+  padding: 6px 8px;
+  overflow-wrap: anywhere;
+  border-radius: 8px;
+  background: var(--fill-weak);
+  font-size: 12px;
+  text-align: left;
+}
+
+button.diff-panel__file:hover {
+  background: var(--fill);
+}
+
 .panel-tabs {
   position: relative;
   flex: 0 1 auto;

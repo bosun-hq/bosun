@@ -1,0 +1,14 @@
+import { createContext, useContext } from "react";
+import type { ThreadId } from "@bosun/client-core";
+
+export interface PanelOpeners {
+  /** Opens a project file of the thread, at a line when one is given. */
+  openFile?: (threadId: ThreadId, path: string, line?: number) => void;
+  /** Opens what the thread changed, at a file when one is given. */
+  openDiff?: (threadId: ThreadId, path?: string) => void;
+}
+
+const Openers = createContext<PanelOpeners>({});
+export const PanelOpenersProvider = Openers.Provider;
+/** What can be opened in the right panel from here. An opener is missing where there is no such view, so its button is not drawn. */
+export const usePanelOpeners = (): PanelOpeners => useContext(Openers);

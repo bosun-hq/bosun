@@ -1094,6 +1094,16 @@ a:focus-visible,
 .diff-line--add .diff-gutter { background: var(--diff-add-gutter); color: var(--diff-add-fg); }
 .diff-line--del .diff-gutter { background: var(--diff-del-gutter); color: var(--diff-del-fg); }
 .diff-code { flex: 1; min-width: 0; padding-right: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff-line--add [data-changed] { background: var(--diff-add-emphasis); }
+.diff-line--del [data-changed] { background: var(--diff-del-emphasis); }
+.diff-box__path { flex: 1; min-width: 0; font-weight: 500; color: var(--title); }
+.diff-box__counts { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.diff-box__open { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border-radius: 6px; color: var(--description); }
+.diff-box__open:hover { background: var(--fill); color: var(--title); }
+/* 并排 */
+.diff-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.diff-row > :first-child { border-right: 1px solid var(--fill-strong); }
+.diff-empty { background: repeating-linear-gradient(135deg, transparent 0 4.66px, var(--fill-medium) 4.66px 5.66px); }
 
 /* Notes on diff lines */
 .diff-line--note {
@@ -1263,120 +1273,6 @@ a:focus-visible,
     height: 36px;
     flex-shrink: 0;
   }
-}
-
-/* Interactive Signed Cards — container-aware header adapts to actual card width */
-.action-card {
-  width: 100%;
-  container-type: inline-size;
-  container-name: action-card;
-  background: var(--surface);
-  border: 1px solid var(--hairline);
-  border-radius: 16px;
-  box-shadow: var(--shadow-default);
-  overflow: hidden;
-  transition: border-color 140ms var(--ease-out);
-}
-
-.action-card--attention {
-  border-color: var(--warning-border);
-}
-
-.action-card--highlight {
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
-}
-
-.action-card__head {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  grid-template-areas: "title context status";
-  align-items: center;
-  column-gap: 8px;
-  row-gap: 4px;
-  min-height: 44px;
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--hairline);
-}
-
-.action-card__title-group {
-  grid-area: title;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.action-card__icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.action-card__title {
-  font-size: 13.5px;
-  font-weight: 600;
-  line-height: 20px;
-  color: var(--title);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.action-card__context {
-  grid-area: context;
-  min-width: 0;
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--description);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.action-card__status {
-  grid-area: status;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-  justify-self: end;
-}
-
-@container action-card (max-width: 520px) {
-  .action-card__head {
-    grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-areas:
-      "title status"
-      "context context";
-    align-items: center;
-    row-gap: 4px;
-  }
-
-  .action-card__context {
-    padding-left: 24px;
-    white-space: normal;
-    overflow: visible;
-    text-overflow: clip;
-    overflow-wrap: anywhere;
-  }
-}
-
-.action-card__body {
-  padding: 12px 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.action-card__foot {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 14px;
-  border-top: 1px solid var(--hairline);
-  background: var(--bg);
 }
 
 /* Desktop 1440x900 Shell (`apps/client/src/AppShell.tsx` exact geometry) */
@@ -4982,7 +4878,7 @@ button.bosun-details__row:hover {
   padding: 4px 8px 4px 12px;
   border-radius: 12px;
   border: 1px solid var(--warning-border);
-  background: var(--warning-bg);
+  background: color-mix(in srgb, var(--warning-bg) 55%, var(--surface));
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -4990,19 +4886,18 @@ button.bosun-details__row:hover {
 }
 
 .bosun-review-bar__btn {
-  height: 24px;
-  padding: 0 10px;
-  border-radius: 999px;
-  background: var(--surface);
-  border: 1px solid var(--hairline);
-  color: var(--title);
-  font-size: 12px;
-  font-weight: 500;
   flex-shrink: 0;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: var(--primary);
+  color: var(--primary-foreground);
+  font-size: 13px;
+  font-weight: 500;
 }
 
-.bosun-review-bar__btn:hover {
-  background: var(--fill-weak);
+.bosun-review-bar__btn:disabled {
+  opacity: 0.45;
 }
 
 .bosun-review-modal__list {
