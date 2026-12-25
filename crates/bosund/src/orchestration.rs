@@ -1514,6 +1514,8 @@ impl Orchestrator {
                 "reject" => SpawnPolicyDecision::Reject {
                     reason: "policy_rejected".into(),
                 },
+                // It never grants a runtime that needs its profile accepted (§8.6).
+                "accept" if crate::thread_ops::profile_for_runtime(req.runtime).is_some() => base,
                 "accept" => SpawnPolicyDecision::AutoAccept,
                 _ => SpawnPolicyDecision::AskApproval,
             };
