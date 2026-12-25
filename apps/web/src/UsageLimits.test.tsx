@@ -1,7 +1,8 @@
 import React from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { DemoDataSource, type SubtaskItem, type ThreadSnapshot, type UsagePause } from "@bosun/client-core";
+import { DemoDataSource, type Machine, type SubtaskItem, type ThreadSnapshot, type UsagePause } from "@bosun/client-core";
+import type { RetryAction } from "@bosun/protocol";
 import { ThreadLimitMark, UsageLimitSettings } from "./components/UsageLimits.tsx";
 import { ThreadScreen } from "./screens/ThreadScreen.tsx";
 import { PreferencesProvider } from "./state/preferences.tsx";
@@ -28,13 +29,13 @@ function paused(id: string, extra: Partial<SubtaskItem> = {}): SubtaskItem {
   };
 }
 
-function show(change: Partial<ThreadSnapshot>, pause?: UsagePause) {
+function show(change: Partial<ThreadSnapshot>, pause?: UsagePause, more: Machine[] = []) {
   const snapshot = source.thread(template.id)!;
   const { usagePause: __, ...summary } = snapshot.summary;
   const shown = { ...snapshot, queued: [], items: [], ...change, summary: { ...summary, running: false, waiting: [], ...(pause ? { usagePause: pause } : {}) } };
   vi.spyOn(source, "thread").mockReturnValue(shown);
   vi.spyOn(source, "subtasks").mockReturnValue(shown.items.filter(i => i.kind === "subtask"));
-  const machines = source.machines().map(m => ({ ...m, supportsPauseActions: true }));
+  const machines: Machine[] = source.machines().map((m): Machine => ({ ...m, supportsPauseActions: true })).concat(more);
   vi.spyOn(source, "machines").mockReturnValue(machines);
   const resumeLimit = vi.fn(async () => true);
   Object.assign(source, { resumeLimit });
@@ -129,4 +130,75 @@ it("changes what happens at a limit, and says when that is not possible", async 
   await press("limit-setting:auto");
   expect(save).toHaveBeenCalledWith({ onLimit: "auto" });
   expect(screen.getByRole("alert")).toHaveTextContent("无法更新用量设置，请重试。");
+});
+
+const ACTION = {
+  v: 1 as const, orchestrationVersion: 1 as const, thread: template.id, task: "tsk_1", from: "tsk_1.a1", target: "m_1", project: "prj_web", runtime: "claude" as const,
+  model: "opus", modelSource: "sent" as const, workspace: "shared" as const, base: null, returns: null, text: "A".repeat(43), attachments: [], refs: [], dependencies: [], peers: [], includeResults: false,
+};
+const PREVIEW = { fromAttempt: "tsk_1.a1", pauseId: "pause_1", boundary: { epoch: 0, seq: 1, hash: "A".repeat(43) }, text: "摘要全文", bytes: 12, entries: 2, excerpt: "A".repeat(43) };
+
+function showMoves(moves: SubtaskItem["moves"], extra: Partial<SubtaskItem> = {}) {
+  const attempt = { attemptId: "tsk_1.a1", ...(moves ? { moves } : {}), ...extra };
+  const project = { name: "web", path: "/w", remote: "github.com/acme/web" };
+  const other = (id: string, name: string, prj: string) => ({
+    ...source.machines()[0]!, id, name, online: true, supportsPauseActions: true, runsSubtasks: true, projects: [{ id: prj, ...project }],
+    runtimes: (["claude", "codex"] as const).map(runtime => ({ id: runtime, login: "logged_in" as const, version: "1", limits: [], models: [{ id: `${runtime}-1`, label: runtime, default: true as const }] })),
+  });
+  const moveSubtask = vi.fn(async (command: { op: string }) => (command.op === "task_handoff_preview" ? PREVIEW : undefined));
+  Object.assign(source, { moveSubtask });
+  vi.spyOn(source, "connection").mockReturnValue("connected");
+  show({ items: [paused("tsk_1", attempt)] }, undefined, [other("m_1", "Mac mini", "prj_web"), other("m_2", "dev-vm", "prj_2")] as unknown as Machine[]);
+  return moveSubtask;
+}
+const OFFER = { used: 1, limit: 3, mode: "auto_edit" as const, action: ACTION as unknown as RetryAction };
+
+it("moves a paused subtask to another machine, and its context only once that was read", async () => {
+  const moveSubtask = showMoves({ reassign: OFFER });
+  await press("reassign:tsk_1");
+  const confirm = () => screen.getByTestId("reassign-confirm");
+  expect(confirm()).toBeDisabled();
+  expect(screen.getByTestId("reassign-row:m_1:claude")).toBeDisabled();
+  await press("reassign-row:m_2:codex");
+  expect(screen.getByTestId("reassign-confirmation")).toHaveTextContent("将用掉 1 次重试（已用 1/3）。");
+
+  const height = vi.spyOn(Element.prototype, "scrollHeight", "get").mockReturnValue(900);
+  moveSubtask.mockRejectedValueOnce(new Error("暂时读不到"));
+  await press("reassign-carry");
+  expect(screen.getByTestId("reassign-excerpt-status")).toHaveTextContent("暂时读不到");
+  await press("reassign-excerpt-retry");
+  expect(screen.getByTestId("reassign-excerpt")).toHaveTextContent("摘要全文");
+  expect(confirm()).toBeDisabled();
+  height.mockReturnValue(0);
+  fireEvent.scroll(screen.getByTestId("reassign-excerpt"));
+  await press("reassign-confirm");
+  expect(moveSubtask).toHaveBeenLastCalledWith(expect.objectContaining({
+    op: "task_retry", task: "tsk_1", attempt: "tsk_1.a1", to: { target: "m_2", project: "prj_2", runtime: "codex" }, carry: expect.objectContaining({ pauseId: "pause_1" }),
+  }));
+  expect(screen.queryByTestId("reassign-dialog")).toBeNull();
+});
+
+it("gives up an attempt whose machine is gone, and says why it could not", async () => {
+  const moveSubtask = showMoves({ giveUp: { attempt: "tsk_1.a1", target: "m_gone" } }, { state: "failed" });
+  moveSubtask.mockRejectedValueOnce(new Error("稍后再试"));
+  await press("paused-give-up:tsk_1");
+  await press("give-up-confirm");
+  expect(moveSubtask).toHaveBeenCalledWith(expect.objectContaining({ op: "task_cancel", abandon: { target: "m_gone" } }));
+  expect(screen.getByTestId("paused-note:tsk_1")).toHaveTextContent("稍后再试");
+});
+
+it("goes on with another agent at a pause", async () => {
+  const { machineId } = show({}, PAUSE);
+  const summary = source.thread(template.id)!.summary;
+  const target = source.machines().find(m => m.id === machineId)!.runtimes.find(r => r.id === "codex" && r.id !== summary.location.runtimeId)!;
+  const change = vi.spyOn(source, "setThreadModel").mockResolvedValue();
+  const send = vi.spyOn(source, "sendMessage").mockResolvedValue();
+  await press("strip-switch");
+  expect(screen.getByTestId(`switch-row:${machineId}:${summary.location.runtimeId}`)).toBeDisabled();
+  await press(`switch-row:${machineId}:${target.id}`);
+  expect(screen.getByTestId("paused-switch-dialog")).toHaveTextContent("排队的消息会在新运行时上按顺序处理");
+  await press("paused-switch-confirm");
+  expect(change).toHaveBeenCalledWith(template.id, { runtime: "Codex", runtimeId: "codex" }, "pause_1");
+  await press("carry-on");
+  expect(send).toHaveBeenCalledWith(template.id, "接着做");
 });

@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { pausedGroups, type BosunDataSource, type SubtaskItem, type ThreadId, type TimelineItem, type UsagePause, type WorkTaskTarget } from "@bosun/client-core";
 import { TaskRow, useWorkTasks } from "./TaskRow.tsx";
+import { SubtaskMoveNotes } from "./SubtaskMoves.tsx";
 import { ParentPausedCard, PausedGroupCard, PausedSubtaskCard } from "./UsageLimits.tsx";
 
 const FINISHED_SHOWN = 3;
@@ -85,14 +86,17 @@ export function DispatchedTasks({
               aria-hidden="true"
             />
             {limitCard(task.id) ?? (
-              <TaskRow
-                task={task}
-                showParent={false}
-                source={source}
-                onOpenTarget={onOpenTarget}
-                onOpenThread={onOpenThread}
-                {...(onOpenSubtask ? { onOpenSubtask } : {})}
-              />
+              <>
+                <TaskRow
+                  task={task}
+                  showParent={false}
+                  source={source}
+                  onOpenTarget={onOpenTarget}
+                  onOpenThread={onOpenThread}
+                  {...(onOpenSubtask ? { onOpenSubtask } : {})}
+                />
+                {subtasks.filter(s => s.id === task.id).map(s => <SubtaskMoveNotes key={s.id} task={s} source={source} withReassign />)}
+              </>
             )}
           </div>
         ))}

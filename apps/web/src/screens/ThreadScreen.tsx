@@ -55,6 +55,7 @@ import { canMoveThread, EarlierPartLink, isThreadMovedOrMoving, ThreadMoveNotice
 import { ThreadMobileHeader } from "../components/MobileHeader.tsx";
 import { MobileComposer } from "../components/MobileComposer.tsx";
 import { LimitDivider, LimitNotice, LimitQueueChips, LimitStripBar, useLimitStrip } from "../components/UsageLimits.tsx";
+import { useRuntimeSwitch } from "../components/PausedRuntimeSwitch.tsx";
 import { QueuedBubbles } from "../components/QueuedBubbles.tsx";
 import type { ProjectFiles } from "../components/useProjectFiles.ts";
 import { sendWithDiffNotes } from "../state/diff-notes.ts";
@@ -279,6 +280,7 @@ export function ThreadScreen({
   const { sending, track } = useSendingMessages(threadId, snapshot);
   const preparing = usePreparing(snapshot);
   const limits = useLimitStrip(source, snapshot?.summary, machine, snapshot?.queued.length ?? 0);
+  const runtimeSwitch = useRuntimeSwitch(source, snapshot?.summary, snapshot?.queued.length ?? 0);
 
   if (!snapshot) {
     return (
@@ -816,6 +818,8 @@ export function ThreadScreen({
         {...(attachments !== undefined ? { attachments } : {})}
         {...(onAttachmentsChange ? { onAttachmentsChange } : {})}
         onModelChange={choice => {
+          // The machine changes the runtime of a paused thread only along with the end of the pause.
+          if (summary.usagePause && choice.runtimeId !== summary.location.runtimeId) return runtimeSwitch.ask(choice);
           rememberModel(choice);
           return source.setThreadModel(threadId, choice);
         }}
@@ -843,6 +847,7 @@ export function ThreadScreen({
                   now={limits.now}
                   onOpenUsage={onOpenUsage}
                   onDismiss={limits.dismiss}
+                  onSwitchRuntime={runtimeSwitch.open}
                 />
               ),
             }
@@ -850,8 +855,10 @@ export function ThreadScreen({
         {...(limits.held !== null
           ? { held: { placeholder: limits.held, queue: <LimitQueueChips queued={queued} onRemove={id => source.removeQueued(threadId, id)} /> } }
           : {})}
+        {...(runtimeSwitch.carryOn ? { above: runtimeSwitch.carryOn } : {})}
       />
       )}
+      {runtimeSwitch.dialogs}
       </div>
     </div>
   );

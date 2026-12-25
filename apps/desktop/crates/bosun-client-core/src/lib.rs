@@ -47,7 +47,7 @@ pub use editor::{
 };
 pub use engine::{
     ActionOutcome, ClientAction, ClientEngine, CreateThreadRequest, DirectoryAction, EngineError, LimitResume,
-    SuccessorRequest, TaskChange, ThreadMovePhase,
+    SubtaskMove, SuccessorRequest, TaskChange, ThreadMovePhase,
     LiveEngineConfig, LocalMachineReconcileOutcome, MachineInviteStage, ScheduleWakeInput,
     ShownThreads, ThreadChange, ThreadChanges,
 };

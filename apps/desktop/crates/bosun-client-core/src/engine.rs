@@ -318,6 +318,36 @@ pub struct LimitResume {
     pub end: Option<bool>,
 }
 
+/// A command about the current attempt of a subtask (protocol §8.8), signed as it is. Its thread is the parent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum SubtaskMove {
+    /// Runs it again in another place.
+    TaskRetry {
+        thread: String,
+        task: String,
+        attempt: String,
+        action: String,
+        mode: PermissionMode,
+        origin: String,
+        to: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        carry: Option<Value>,
+    },
+    /// Gives up an attempt whose machine is no longer part of the account.
+    TaskCancel { thread: String, task: String, attempt: String, origin: String, abandon: Value },
+    /// Asks what context would go along.
+    TaskHandoffPreview { thread: String, task: String, attempt: String, origin: String },
+}
+
+impl SubtaskMove {
+    fn thread(&self) -> &str {
+        match self {
+            Self::TaskRetry { thread, .. } | Self::TaskCancel { thread, .. } | Self::TaskHandoffPreview { thread, .. } => thread,
+        }
+    }
+}
+
 /// Every user-initiated command supported by `ClientEngine::dispatch`.
 #[derive(Clone)]
 pub enum ClientAction {
@@ -440,6 +470,8 @@ pub enum ClientAction {
         model: Option<String>,
         effort: Option<String>,
         fast: Option<bool>,
+        /// The usage limit pause that a new runtime ends. Without it a paused thread keeps its runtime.
+        pause_id: Option<String>,
     },
     /// Submits a requested secret. `value` is zeroized immediately after sealing/sending and
     /// is NEVER persisted in `AppState`, `LocalStore`, or logs.
@@ -617,6 +649,7 @@ pub enum ClientAction {
     DeleteAccountCopies,
     /// Changes whether work paused at a usage limit goes on by itself, continues it now, or ends the pause.
     ResumeLimit(LimitResume),
+    MoveSubtask(SubtaskMove),
     /// What the account wants to happen at a usage limit. A field that is absent stays as it is.
     SetUsageLimitChoice { on_limit: Option<String>, subtasks: Option<bool> },
     /// The answer to `SettingsView::account_switch`.
@@ -810,6 +843,7 @@ impl std::fmt::Debug for ClientAction {
                 model,
                 effort,
                 fast,
+                pause_id,
             } => f
                 .debug_struct("SetThreadModel")
                 .field("thread_id", thread_id)
@@ -818,6 +852,7 @@ impl std::fmt::Debug for ClientAction {
                 .field("model", model)
                 .field("effort", effort)
                 .field("fast", fast)
+                .field("pause_id", pause_id)
                 .finish(),
             Self::DeclineSecret {
                 thread_id,
@@ -957,6 +992,7 @@ impl std::fmt::Debug for ClientAction {
                 .field("subtasks", subtasks)
                 .finish(),
             Self::ResumeLimit(resume) => f.debug_tuple("ResumeLimit").field(resume).finish(),
+            Self::MoveSubtask(command) => f.debug_tuple("MoveSubtask").field(command).finish(),
             Self::DeleteAccountCopies => f.write_str("DeleteAccountCopies"),
             Self::FinishAgentSetup => f.write_str("FinishAgentSetup"),
             Self::ForgetPendingAccount => f.write_str("ForgetPendingAccount"),
@@ -1137,6 +1173,8 @@ pub enum ActionOutcome {
     IncomingTaskDecided { remember_skipped: bool },
     /// Whether the paused work goes on right now.
     LimitResumed { goes_on: bool },
+    /// The context that would go along with a subtask, as its machine sent it. Null for any other move.
+    SubtaskMoved { handoff: Value },
     ArtifactOpened(ArtifactSessionInfo),
     /// Verified artifact content for an inline preview: `html` for an `html` artifact, `text`
     /// for `markdown` / `text`.
@@ -5079,6 +5117,7 @@ impl ClientEngine {
                 model,
                 effort,
                 fast,
+                pause_id,
             } => {
                 let (engine_mode, machine_id, current_runtime, verified_header) = {
                     let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -5145,6 +5184,9 @@ impl ClientEngine {
                         }
                         if let Some(f) = fast {
                             body.insert("fast".into(), json!(f));
+                        }
+                        if let Some(pause) = pause_id {
+                            body.insert("pauseId".into(), json!(pause));
                         }
                         self.send_live_command_and_await_ack(&machine_id, &Value::Object(body))
                             .await?;
@@ -6498,6 +6540,17 @@ impl ClientEngine {
                 }
                 let (_, result) = self.send_live_command_within(&resume.machine_id, &payload, false, MOVE_TIMEOUT).await?;
                 Ok(ActionOutcome::LimitResumed { goes_on: result["disposition"] == "dispatched" || result["run"].is_string() })
+            }
+            ClientAction::MoveSubtask(command) => {
+                let machine = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let detail = d.thread_details.get(command.thread());
+                    detail.ok_or_else(|| EngineError::ThreadNotFound(command.thread().to_owned()))?.summary.machine_id.clone()
+                };
+                let payload = serde_json::to_value(&command).map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+                let preview = matches!(command, SubtaskMove::TaskHandoffPreview { .. });
+                let (_, result) = self.send_live_command_and_await_ack_opts(&machine, &payload, !preview).await?;
+                Ok(ActionOutcome::SubtaskMoved { handoff: result["handoff"].clone() })
             }
             ClientAction::DeleteAccountCopies => {
                 self.delete_account_copies()?;
@@ -11783,6 +11836,8 @@ const MACHINE_REPORT_KEYS: &[&str] = &[
     "developmentPorts",
     "ownTaskDecision",
     "taskPolicyPeerReset",
+    "taskOrchestrationV1",
+    "taskProfileChildren",
     "usageImport",
     "workspaceCleanup",
     "workspaceAttach",
@@ -13279,14 +13334,15 @@ fn apply_verified_record_body(
 /// The parts of a task card that say what the user can do with the task next. The clients check them.
 fn task_offers(data: &Value, ts: i64) -> Option<Value> {
     const OFFERS: [&str; 6] = ["limit", "retry", "reassign", "retirement", "giveUp", "abandoned"];
-    const ABOUT: [&str; 6] = ["task", "attempt", "state", "reason", "target", "isolation"];
+    const ABOUT: [&str; 7] = ["task", "attempt", "state", "reason", "target", "isolation", "supersedes"];
     let mut offers: serde_json::Map<String, Value> =
         OFFERS.iter().filter(|key| data[**key].is_object()).map(|key| ((*key).to_owned(), data[*key].clone())).collect();
-    if offers.is_empty() {
+    let unsent = data["contextSent"]["unsent"] == true;
+    if offers.is_empty() && !unsent && data["reason"] != "delivery_unconfirmed" && !data["supersedes"].is_string() {
         return None;
     }
     // Only a move to another place is checked against the text that was sent.
-    let text = offers.contains_key("reassign").then_some("contextSent");
+    let text = (unsent || offers.contains_key("reassign")).then_some("contextSent");
     for key in ABOUT.into_iter().chain(text) {
         if let Some(value) = data.get(key) {
             offers.insert(key.to_owned(), value.clone());

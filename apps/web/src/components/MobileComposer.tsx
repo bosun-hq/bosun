@@ -216,6 +216,8 @@ export interface MobileComposerProps {
   onOpenMachineSettings?: () => void;
   /** Joined to the top edge of the box. */
   strip?: React.ReactNode;
+  /** Shown in the box above the text. */
+  above?: React.ReactNode;
   /** Set while the machine keeps every message for later. What waits is shown in the box. */
   held?: { placeholder: string; queue: React.ReactNode } | undefined;
 }
@@ -266,6 +268,7 @@ export function MobileComposer({
   onToggleTerminal,
   onOpenMachineSettings,
   strip,
+  above,
   held,
 }: MobileComposerProps) {
   const { sendKey, duringRun } = usePreferences();
@@ -767,6 +770,7 @@ export function MobileComposer({
             data-focus-pulse={focusPulse ? "true" : "false"}
           >
             {held?.queue}
+            {above}
             <AttachmentTray
               attachments={attachments}
               state={sending ? "sending" : sendError ? "failed" : "idle"}

@@ -1036,6 +1036,8 @@ enum DesktopBridgeAction {
         model: Option<String>,
         effort: Option<String>,
         fast: Option<bool>,
+        #[serde(default, rename = "pauseId")]
+        pause_id: Option<String>,
     },
     SetRuntimeEnabled {
         #[serde(rename = "machineId")]
@@ -1205,6 +1207,9 @@ enum DesktopBridgeAction {
     SignOut,
     DeleteAccountCopies,
     ResumeLimit(bosun_client_core::LimitResume),
+    MoveSubtask {
+        command: bosun_client_core::SubtaskMove,
+    },
     SetUsageLimitChoice {
         #[serde(default, rename = "onLimit")]
         on_limit: Option<String>,
@@ -1697,6 +1702,7 @@ async fn handle_bridge_action(
             model,
             effort,
             fast,
+            pause_id,
         } => {
             let parsed_runtime = match runtime_id.as_deref() {
                 None => None,
@@ -1721,6 +1727,7 @@ async fn handle_bridge_action(
                 model,
                 effort,
                 fast,
+                pause_id,
             }
         }
         DesktopBridgeAction::SetRuntimeEnabled {
@@ -1887,6 +1894,7 @@ async fn handle_bridge_action(
         DesktopBridgeAction::StartLocalUse => ClientAction::StartLocalUse,
         DesktopBridgeAction::SetUsageLimitChoice { on_limit, subtasks } => ClientAction::SetUsageLimitChoice { on_limit, subtasks },
         DesktopBridgeAction::ResumeLimit(resume) => ClientAction::ResumeLimit(resume),
+        DesktopBridgeAction::MoveSubtask { command } => ClientAction::MoveSubtask(command),
         DesktopBridgeAction::AnswerAccountSwitch { accept } => ClientAction::AnswerAccountSwitch { accept },
         DesktopBridgeAction::DeleteAccountCopies => ClientAction::DeleteAccountCopies,
         DesktopBridgeAction::FinishAgentSetup => ClientAction::FinishAgentSetup,
@@ -1973,6 +1981,7 @@ async fn handle_bridge_action(
                     "count": count,
                     "decisionIds": decision_ids
                 }),
+                ActionOutcome::SubtaskMoved { handoff } => json!({ "kind": "subtaskMoved", "handoff": handoff }),
                 ActionOutcome::LimitResumed { goes_on } => json!({ "kind": "limitResumed", "goesOn": goes_on }),
                 ActionOutcome::IncomingTaskDecided { remember_skipped } => json!({
                     "kind": "incomingTaskDecided",

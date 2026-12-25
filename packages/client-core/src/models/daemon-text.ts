@@ -104,6 +104,8 @@ const REJECTION_TEXT: Readonly<Record<string, string>> = {
   not_limited: "这次暂停已经结束或变过了，请查看最新内容。",
   no_reset_time: "不知道额度什么时候重置，不能排定自动继续。",
   dispatch_unknown: "上次继续是否送达还不清楚，请用「现在重试」确认。",
+  carry_secret: "这个子会话处理过密钥，不能带上下文。",
+  target_not_revoked: "机器还不知道那台机器已经移除，请稍后再试。",
   probe_unknown: "这台机器没能确认额度是否已重置，请稍后重试。",
   runtime_unavailable: "运行时没有安装或没有登录，请在那台机器上检查后重试。",
   runtime_disabled: "这个运行时已停用，请在机器设置中启用。",

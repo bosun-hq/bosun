@@ -95,6 +95,9 @@ import {
   type FolderNavigation,
   type ProjectFolders,
   validateWorkspaceRecordOwner,
+  parseHandoffPreview,
+  type HandoffPreview,
+  type TaskClientCommand,
 } from "@bosun/protocol";
 import {
   compileStaticSiteBundle,
@@ -202,6 +205,7 @@ import { MachineTools } from "./machine-tools.ts";
 import { readThreadWorkspace } from "./models/workspace-chip.ts";
 import { noticeItem } from "./models/notices.ts";
 import { readRetryOffer } from "./models/task-offers.ts";
+import { readSubtaskMoves } from "./models/reassign.ts";
 import { readAttemptPause, readThreadPause, usageLimitNotice } from "./models/usage-limits.ts";
 import { daemonReason, daemonText, isRejectionCode, rejectionText, unstartedText, type MachineNameOf } from "./models/daemon-text.ts";
 import {
@@ -837,6 +841,8 @@ function recordBodyToTimelineItem(
       const taskState = parseSubtaskState(data.state ?? body.status);
       const usagePause = taskState === "paused" ? readAttemptPause(data.limit, attemptId, ts) : undefined;
       const retry = readRetryOffer(data.retry);
+      const parentThreadId = ctx?.threadId ?? (typeof data.parentThread === "string" ? data.parentThread : "");
+      const moves = readSubtaskMoves(data, parentThreadId);
       // The machine's own words for this are written for the agent, in English.
       const unstarted = unstartedText(taskState, data.reason, nameOf);
       const currentAction = unstarted ?? firstText(data.now, data.currentAction)
@@ -855,7 +861,7 @@ function recordBodyToTimelineItem(
       return {
         kind: "subtask",
         id: taskId,
-        parentThreadId: ctx?.threadId ?? (typeof data.parentThread === "string" ? data.parentThread : ""),
+        parentThreadId,
         parentThreadTitle: ctx?.threadTitle ?? "",
         ...(typeof data.childThread === "string" ? { childThreadId: data.childThread } : {}),
         title: typeof data.title === "string" && data.title
@@ -881,6 +887,7 @@ function recordBodyToTimelineItem(
         ...(usagePause ? { usagePause } : {}),
         ...(taskState === "failed" || taskState === "not_started" || taskState === "cancelled" ? { canRetry: retry !== undefined } : {}),
         ...(retry ? { retryOffer: retry } : {}),
+        ...(moves ? { moves } : {}),
         summary: daemonText(firstText(resultSummary, data.summary, data.text) ?? "", nameOf),
         updatedAt: typeof data.updatedAt === "number" ? data.updatedAt : ts,
         ts,
@@ -4897,6 +4904,12 @@ export class WebLiveSession implements BosunDataSource {
     return result.disposition === "dispatched" || result.run !== undefined;
   }
 
+  async moveSubtask(command: TaskClientCommand): Promise<HandoffPreview | undefined> {
+    const { result } = await this.signDispatchAndAwaitAck(this.writerOf(command.thread), { ...command }, command.thread,
+      { persistOutbox: command.op !== "task_handoff_preview" });
+    return command.op === "task_handoff_preview" ? parseHandoffPreview(result.handoff) : undefined;
+  }
+
   async createThread(input: CreateThreadInput, ackTimeoutMs?: number): Promise<ThreadId> {
     assertAttachmentsFit(input.attachments);
     const descriptor = input.id ?? newThread(this.accountId, input.machineId);
@@ -5193,7 +5206,7 @@ export class WebLiveSession implements BosunDataSource {
     this.emit({ type: "threads" });
   }
 
-  async setThreadModel(threadId: ThreadId, choice: ModelChoice): Promise<void> {
+  async setThreadModel(threadId: ThreadId, choice: ModelChoice, pauseId?: string): Promise<void> {
     const writer = this.writerOf(threadId);
     const snap = this.threadsMap.get(threadId);
     const verified = this.verifiedThreadHeaders.get(threadId);
@@ -5218,6 +5231,7 @@ export class WebLiveSession implements BosunDataSource {
         ...(choice.model ? { model: choice.model } : {}),
         ...(choice.effort ? { effort: choice.effort } : {}),
         ...(choice.fast !== undefined ? { fast: choice.fast } : {}),
+        ...(pauseId ? { pauseId } : {}),
       }, threadId);
       return;
     }

@@ -24,7 +24,8 @@ export type MachineReport = Pick<Machine,
   | "taskPolicy" | "ownTaskDecision" | "supportsTaskPolicyReset" | "developmentPorts" | "usageConsent" | "usageImport"
   | "runtimeUpdateChecks" | "runtimeBilling" | "runtimePreferencesRevision" | "labelRevision" | "daemonVersion"
   | "usageSources" | "managesUsageSources" | "nativeImportConsent" | "nativeImport" | "workspaceCleanup" | "workspaceBytes" | "supportsWorkspaceList"
-  | "supportsScratchDirectories" | "supportsProjectRemoval" | "mcpServers" | "modeCaps">;
+  | "supportsScratchDirectories" | "supportsProjectRemoval" | "mcpServers" | "modeCaps"
+  | "runsSubtasks" | "runsSubtaskProfiles">;
 
 /** Reads it from the inventory. Unknown or malformed parts are left out. */
 export function readMachineReport(inventory: Readonly<Record<string, unknown>>): MachineReport {
@@ -57,6 +58,8 @@ export function readMachineReport(inventory: Readonly<Record<string, unknown>>):
     ...(inventory.workspaceAttach === true && { supportsWorkspaceList: true }),
     ...(inventory.scratchDirectoryManagement === true && { supportsScratchDirectories: true }),
     ...(inventory.projectRemoval === true && { supportsProjectRemoval: true }),
+    ...(inventory.taskOrchestrationV1 === true && { runsSubtasks: true }),
+    ...(inventory.taskProfileChildren === true && { runsSubtaskProfiles: true }),
     ...(mcpServers && { mcpServers }),
     ...(modeCaps && { modeCaps }),
   };

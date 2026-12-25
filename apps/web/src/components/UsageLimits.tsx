@@ -29,6 +29,7 @@ import { useNow } from "../settings/parts.tsx";
 import { Icon } from "./Icon.tsx";
 import { Button, Spinner, Toggle, type ButtonVariant } from "./kit.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
+import { SubtaskMoveNotes, useReassign } from "./SubtaskMoves.tsx";
 import "../styles/limits.css";
 
 /** Everything that shows work paused at a usage limit, and what the user can do about it. */
@@ -288,7 +289,8 @@ export function PausedSubtaskCard({ task, source, onOpen }: { task: SubtaskItem;
   const { busy, note, answer } = useLimitAnswer(source, now);
   const { cancelling, failed, cancel } = useCancel(source);
   const pause = task.usagePause;
-  const { look, badge, body } = pausedWords(task, false, now);
+  const reassign = useReassign(source, [task]);
+  const { look, badge, body } = pausedWords(task, reassign.offered, now);
   const waiting = busy !== null || cancelling.size > 0;
 
   const button = (id: string, label: string, what: LimitAnswer, variant: ButtonVariant) =>
@@ -296,23 +298,29 @@ export function PausedSubtaskCard({ task, source, onOpen }: { task: SubtaskItem;
       <Button testId={`${id}:${task.id}`} label={label} variant={variant} busy={busy === id} disabled={waiting}
         onClick={() => void answer(id, task.machineId!, task.childThreadId!, pause, what)} />
     );
+  const move = (label: string, variant: ButtonVariant) =>
+    reassign.offered && <Button testId={`reassign:${task.id}`} label={label} variant={variant} disabled={waiting} onClick={reassign.open} />;
   return (
     <LimitCard task={task} onOpen={onOpen} badge={badge} attention={look === "paused" || look === "long"}
       tone={look === "scheduled" ? "info" : look === "ready" ? "success" : "warning"}>
       <p data-testid={`paused-body:${task.id}`}>{body}</p>
       {note && <p className="limit-note" role="status">{note}</p>}
       {failed[task.id] && <p className="limit-error" role="alert" data-testid={`paused-error:${task.id}`}>{failed[task.id]}</p>}
+      {reassign.failed[task.id] && <p className="limit-error" role="alert">{reassign.failed[task.id]}</p>}
       <div className="limit-card__actions">
+        {look === "long" && move("改派到…", "primary")}
         {look === "paused" && button("resume", "重置后继续", "schedule", "primary")}
-        {look === "long" && pause?.resetAt != null && button("resume", `${resetText(pause.resetAt, now).split(" ")[0]}继续`, "schedule", "primary")}
+        {look === "long" && pause?.resetAt != null && button("resume", `${resetText(pause.resetAt, now).split(" ")[0]}继续`, "schedule", reassign.offered ? "tertiary" : "primary")}
         {look === "ready" && button("continue", "继续", "now", "primary")}
-        {look === "scheduled"
-          ? button("unschedule", "取消自动继续", "unschedule", "secondary")
-          : (
+        {look === "scheduled" && button("unschedule", "取消自动继续", "unschedule", "secondary")}
+        {look !== "long" && move("改派", "tertiary")}
+        {look !== "scheduled" && (
             <Button testId={`cancel:${task.id}`} label="取消" busyLabel="正在取消" variant="tertiary"
               busy={cancelling.has(task.id)} disabled={waiting} onClick={() => void cancel([task.id])} />
           )}
       </div>
+      <SubtaskMoveNotes task={task} source={source} />
+      {reassign.dialog}
     </LimitCard>
   );
 }
@@ -335,6 +343,7 @@ export function PausedGroupCard({ tasks, siblings, source, onOpen }: {
   const reachable = tasks.filter(task => task.childThreadId && task.machineId);
   const running = siblings.filter(task => task.state === "running");
   const paused = siblings.filter(task => task.state === "paused");
+  const reassign = useReassign(source, tasks);
 
   const answerAll = async (what: "schedule" | "unschedule") => {
     setBusy(true);
@@ -359,10 +368,11 @@ export function PausedGroupCard({ tasks, siblings, source, onOpen }: {
         {source.resumeLimit && reachable.length > 0 && (scheduled
           ? <Pill testId="group-unschedule" label="全部取消自动继续" variant="secondary" busy={busy} onClick={() => void answerAll("unschedule")} />
           : resetAt !== null && <Pill testId="group-resume" label="全部重置后继续" variant="primary" busy={busy} onClick={() => void answerAll("schedule")} />)}
+        {reassign.offered && <Pill testId="group-reassign" label="全部改派到…" disabled={busy} onClick={reassign.open} />}
       </header>
       <ul>
         {tasks.map(task => {
-          const error = failed[task.id] ?? (refused.has(task.id) ? "没有发出，请重试。" : undefined);
+          const error = failed[task.id] ?? reassign.failed[task.id] ?? (refused.has(task.id) ? "没有发出，请重试。" : undefined);
           return (
             <li key={task.id}>
               <button type="button" data-testid={`group-row:${task.id}`} disabled={!task.childThreadId} onClick={() => onOpen(task)}>
@@ -385,6 +395,7 @@ export function PausedGroupCard({ tasks, siblings, source, onOpen }: {
         </span>
         <Pill testId="stop-all" label="停止全部" busy={cancelling.size > 0} onClick={() => void cancel([...running, ...paused].map(task => task.id))} />
       </footer>
+      {reassign.dialog}
     </section>
   );
 }

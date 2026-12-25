@@ -585,6 +585,13 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
                         "disposition": "applied",
                     })
                 }
+                "task_handoff_preview" => json!({
+                    "op": "command_result",
+                    "replyTo": env.id,
+                    "outcome": "accepted",
+                    "disposition": "applied",
+                    "handoff": { "fromAttempt": body["attempt"], "text": "what goes along" },
+                }),
                 "limit_resume" => {
                     assert_eq!(body["origin"], "user");
                     assert_eq!((&body["pauseId"], &body["run"]), (&json!("pause_1"), &json!("run_limited")));
@@ -879,6 +886,24 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
     assert_eq!(retried.status, SubtaskStatus::Running);
     assert_eq!(retried.attempt, 2);
 
+    // 3. A move of the subtask goes to the parent's machine as the page wrote it.
+    let about = json!({ "thread": thread_id.clone(), "task": "tsk_live_1", "attempt": "tsk_live_1.a2", "origin": "user" });
+    let moves = [
+        json!({ "op": "task_handoff_preview" }),
+        json!({ "op": "task_cancel", "abandon": { "target": "dev_gone" } }),
+    ]
+    .map(|mut command| {
+        command.as_object_mut().unwrap().extend(about.as_object().unwrap().clone());
+        command
+    });
+    let mut previews = Vec::new();
+    for command in &moves {
+        let action = ClientAction::MoveSubtask(serde_json::from_value(command.clone()).unwrap());
+        let ActionOutcome::SubtaskMoved { handoff } = engine.dispatch(action).await.unwrap() else { panic!("a move") };
+        previews.push(handoff);
+    }
+    assert_eq!((&previews[0]["text"], &previews[1]), (&json!("what goes along"), &Value::Null));
+
     // 3a. A usage limit pauses the thread, and the answer names that pause.
     let thread = engine.state().threads.into_iter().find(|t| t.id == thread_id).unwrap();
     let limit = thread.project.limit.expect("the pause is part of the thread");
@@ -987,6 +1012,10 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
     assert!(op_names.contains(&"task_send"));
     assert!(op_names.contains(&"task_cancel"));
     assert!(op_names.contains(&"task_retry"));
+    for command in &moves {
+        let sent = ops.iter().rfind(|v| v["op"] == command["op"]).expect("the move");
+        assert!(command.as_object().unwrap().iter().all(|(key, value)| &sent[key] == value), "{sent}");
+    }
     assert!(
         !op_names.contains(&"plan_review") && !op_names.contains(&"subtask_reply"),
         "legacy broken ops must never be sent on the wire: {op_names:?}"
@@ -2181,6 +2210,7 @@ async fn live_set_thread_model_routes_same_runtime_vs_cross_runtime_switch_with_
             model: Some("claude-opus-4-6".into()),
             effort: Some("high".into()),
             fast: Some(false),
+            pause_id: None,
         })
         .await
         .expect("same-runtime thread_settings must succeed");
@@ -2194,6 +2224,7 @@ async fn live_set_thread_model_routes_same_runtime_vs_cross_runtime_switch_with_
             model: Some("reject-me".into()),
             effort: Some("high".into()),
             fast: None,
+            pause_id: None,
         })
         .await;
     assert!(rej.is_err(), "rejected runtime switch must fail");
@@ -2216,6 +2247,7 @@ async fn live_set_thread_model_routes_same_runtime_vs_cross_runtime_switch_with_
             model: Some("gpt-5.3-codex".into()),
             effort: None,
             fast: None,
+            pause_id: None,
         })
         .await;
     assert!(no_hdr.is_err(), "missing verified header must reject switch");
@@ -2234,6 +2266,7 @@ async fn live_set_thread_model_routes_same_runtime_vs_cross_runtime_switch_with_
             model: Some("gpt-5.3-codex".into()),
             effort: None,
             fast: None,
+            pause_id: None,
         })
         .await;
     assert!(stale_local.is_err(), "stale expected epoch must fail");
@@ -2249,6 +2282,7 @@ async fn live_set_thread_model_routes_same_runtime_vs_cross_runtime_switch_with_
             model: Some("gpt-5.3-codex".into()),
             effort: Some("high".into()),
             fast: Some(true),
+            pause_id: Some("pause_1".into()),
         })
         .await
         .expect("accepted runtime switch must succeed");
@@ -2290,6 +2324,7 @@ async fn live_set_thread_model_routes_same_runtime_vs_cross_runtime_switch_with_
             model: Some("gemini-2.5-pro".into()),
             effort: None,
             fast: None,
+            pause_id: None,
         })
         .await
         .expect("codex -> agy switch must succeed");
@@ -2307,6 +2342,7 @@ async fn live_set_thread_model_routes_same_runtime_vs_cross_runtime_switch_with_
     assert_eq!(cmds[2]["runtime"], "codex");
     assert_eq!(cmds[2]["model"], "gpt-5.3-codex");
     assert_eq!(cmds[2]["fast"], true);
+    assert_eq!((&cmds[1]["pauseId"], &cmds[2]["pauseId"]), (&Value::Null, &json!("pause_1")));
     assert_eq!(cmds[3]["op"], "thread_runtime_switch");
     assert_eq!(cmds[3]["expectedRuntimeEpoch"], 3);
     assert_eq!(cmds[3]["runtime"], "agy");

@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { ChevronDown, ChevronRight, Loader2, MonitorSmartphone } from "lucide-react";
-import type { BosunDataSource, DeviceRosterItem } from "@bosun/client-core";
+import { removalNote, type BosunDataSource, type DeviceRosterItem } from "@bosun/client-core";
 import { RemoveDialog, useRemovals } from "../settings/device-dialogs.tsx";
 import { useNewDevices } from "../state/new-devices.ts";
 
@@ -111,6 +111,7 @@ export function NewDeviceNotice({ source }: { source: BosunDataSource }) {
         <RemoveDialog
           name={device.name}
           machine={device.role === "machine"}
+          note={removalNote(source.subtasks(), device.device)}
           onClose={() => setAsking(false)}
           onConfirm={() => void remove(device.device)}
         />

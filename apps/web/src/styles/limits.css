@@ -104,3 +104,29 @@ label.limit-setting:hover { background: var(--fill-weak); }
   .limit-strip[data-kind="near"] .limit-strip__text { flex-basis: 120px; }
   .limit-strip__note { flex: 1; }
 }
+
+/* Where a subtask or a thread can go. */
+.move-rows { display: flex; flex-direction: column; gap: 2px; }
+.move-row { display: flex; flex-direction: column; gap: 2px; width: 100%; padding: 8px 10px; border-radius: 10px; font-size: 13px; line-height: 20px; text-align: left; color: var(--title); }
+.move-row:hover:not(:disabled), .move-row[aria-pressed="true"] { background: var(--fill-weak); }
+.move-row:disabled { opacity: 0.55; cursor: default; }
+.move-row small, .move-carry small, .move-carried small { font-size: 12px; line-height: 16px; color: var(--description); }
+.move-row:disabled small { color: var(--warning-fg); }
+.move-carry { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0 10px; border-radius: 10px; font-size: 13px; line-height: 20px; text-align: left; color: var(--subtitle); }
+.move-carry:disabled { opacity: 0.55; cursor: default; }
+.move-carry small { display: block; }
+.move-carry__track { flex-shrink: 0; width: 28px; height: 16px; padding: 2px; border-radius: 999px; background: var(--fill-strong); transition: background-color 140ms var(--ease-out); }
+.move-carry__track::after { content: ""; display: block; width: 12px; height: 12px; border-radius: 999px; background: var(--primary-foreground); transition: transform 140ms var(--ease-out); }
+.move-carry[aria-checked="true"] .move-carry__track { background: var(--primary); }
+.move-carry[aria-checked="true"] .move-carry__track::after { transform: translateX(12px); }
+.move-carried { display: flex; flex-direction: column; gap: 8px; }
+.move-carried p { margin: 0; }
+.move-warning { color: var(--warning-fg); }
+.move-unread { display: flex; align-items: center; gap: 8px; font-size: 12px; line-height: 16px; color: var(--description); }
+.move-excerpt { max-height: 240px; overflow-y: auto; padding: 8px 12px; border-radius: 8px; background: var(--fill-weak); font-size: 12px; line-height: 18px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--body); user-select: text; }
+.move-notes { display: flex; flex-direction: column; gap: 4px; }
+.move-notes__actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.move-line { margin: 0; font-size: 12px; line-height: 20px; color: var(--description); }
+.bosun-dispatched__item > .move-notes { padding: 4px 12px 8px; }
+.limit-chip--button:hover:not(:disabled) { background: var(--fill); }
+.kit-modal:is([data-testid="reassign-dialog"], [data-testid="paused-switch-dialog"], [data-testid="paused-switch-list"], [data-testid="give-up-dialog"]) { max-width: 480px; }
