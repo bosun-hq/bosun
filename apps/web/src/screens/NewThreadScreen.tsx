@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from "react";
-import { ArrowLeft, ChevronDown, ChevronRight, Folder, GitBranch, Laptop, Link2 } from "lucide-react";
+import React, { useEffect, useMemo, useState } from "react";
+import { ArrowLeft, Link2 } from "lucide-react";
 import {
   buildProjectHomes,
   defaultMachine,
@@ -9,6 +9,7 @@ import {
   runtimeCatalogs,
   modeCeiling,
   startingMode,
+  todoTitle,
   type BosunDataSource,
   type Machine,
   type ModelChoice,
@@ -16,13 +17,14 @@ import {
   type PermissionMode,
   type ProjectHome,
   type ThreadId,
-  type WorkspaceMode,
 } from "@bosun/client-core";
 import { AddRepositoryDialog, canAddRepository, canCloneOn } from "../components/AddRepositoryDialog.tsx";
 import { keepFirstMessage, SendingBubble } from "../components/SendingMessages.tsx";
 import { ThinkingLine } from "../components/ToolCalls.tsx";
 import { MobileComposer } from "../components/MobileComposer.tsx";
-import { SegmentedControl } from "../components/Primitives.tsx";
+import { Icon } from "../components/Icon.tsx";
+import { useNewThreadWorkspace, WorkspacePill, WorkspaceSegments } from "../components/NewThreadWorkspace.tsx";
+import { ProjectPicker } from "../components/ProjectPicker.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
 import { linkableThreads, LinkThreadsDialog } from "../components/ThreadLinks.tsx";
 import { rememberModel, startingModel } from "../state/last-model.ts";
@@ -39,7 +41,7 @@ export interface UnsentStart {
   threadId: ThreadId;
   text: string;
   attachments: PendingAttachment[];
-  message: string;
+  message?: string;
 }
 
 /** Reads an error of `createThread`: the thread can be there although its first message or a file failed. */
@@ -59,12 +61,6 @@ interface Destination {
   scratch?: boolean;
 }
 
-const WORKSPACE_OPTIONS: { id: WorkspaceMode; label: string }[] = [
-  { id: "worktree", label: "新工作树" },
-  { id: "main", label: "主目录" },
-  { id: "scratch", label: "临时对话" },
-];
-
 /**
  * Unified NewThread screen matching original `apps/client/src/ui/NewThread.tsx` (desktop centered
  * 600px composer with project/machine & workspace rail directly beneath) and
@@ -83,6 +79,7 @@ export function NewThreadScreen({
   attachments,
   onAttachmentsChange,
   focusRequest = 0,
+  onPlace,
   onBack,
   onCreateState,
   onCreated,
@@ -106,6 +103,8 @@ export function NewThreadScreen({
   attachments?: PendingAttachment[];
   onAttachmentsChange?: React.Dispatch<React.SetStateAction<PendingAttachment[]>>;
   focusRequest?: number;
+  /** The project that the thread will start in, for the bar above the page. */
+  onPlace?: (project: string | null) => void;
   onBack: () => void;
   onCreateState?: (state: "creating" | "failed" | "done") => void;
   onCreated: (threadId: ThreadId) => void;
@@ -162,12 +161,8 @@ export function NewThreadScreen({
     return defaultMachine(members, machines, lastUsed) ?? null;
   }, [machines, members, lastUsed, selectedMachineId, kept]);
   const [projectId, setProjectId] = useState<string>(activeMachine?.projects[0]?.id ?? "");
-  const [pickedWorkspace, setWorkspaceMode] = useState<WorkspaceMode | null>(null);
   /** Nothing to pick: a machine without a repository starts a session outside of one. */
-  const noRepository = Boolean(!scope && activeMachine && activeMachine.projects.length === 0 && !kept?.projectId);
-  const workspaceMode: WorkspaceMode = noRepository
-    ? "scratch"
-    : pickedWorkspace ?? (project ? "main" : kept?.scratch || scope?.members.length === 0 ? "scratch" : "worktree");
+  const noRepository = Boolean(members.length === 0 && activeMachine && activeMachine.projects.length === 0 && !kept?.projectId);
   const { defaultMode } = usePreferences();
   const [pickedMode, setPermissionMode] = useState<PermissionMode>();
   const permissionMode = pickedMode ?? defaultMode;
@@ -186,8 +181,10 @@ export function NewThreadScreen({
   };
 
   const [machineSheetOpen, setMachineSheetOpen] = useState(false);
+  const scratchOffered = !project && Boolean(activeMachine?.supportsScratch);
   const [projectSheetOpen, setProjectSheetOpen] = useState(false);
-  const [adding, setAdding] = useState(false);
+  /** The machine that a repository is added on, or `null` for the dialog to pick one. */
+  const [adding, setAdding] = useState<{ machineId?: string; repository?: string } | null>(null);
   const [linksOpen, setLinksOpen] = useState(false);
   const [pickedLinks, setPickedLinks] = useState<readonly ThreadId[]>([]);
 
@@ -203,6 +200,14 @@ export function NewThreadScreen({
   const activeProject = kept?.projectId
     ? activeMachine?.projects.find(p => p.id === kept.projectId)
     : (activeMachine?.projects.find(p => p.id === projectId) ?? activeMachine?.projects[0]);
+  const workspace = useNewThreadWorkspace({
+    source,
+    machine: activeMachine,
+    project: activeProject,
+    only: noRepository ? "scratch" : project ? "main" : undefined,
+    startsScratch: Boolean(kept?.scratch || scope?.members.length === 0),
+  });
+  const scratch = workspace.current === "scratch";
   // Machines go away and lists change while the user writes. The draft must not end up in another repository.
   const written = Boolean(draft?.trim() || (attachments && attachments.length > 0));
   if (written && activeMachine && (!kept || (!kept.projectId && !kept.scratch && activeProject))) {
@@ -214,18 +219,18 @@ export function NewThreadScreen({
     setKept(null);
   }
   // Never silently downgrade a project workspace request to scratch; require an explicit project or explicit scratch opt-in.
-  const hasTarget = Boolean(activeMachine && (workspaceMode === "scratch" || activeProject));
+  const hasTarget = Boolean(activeMachine && (scratch || activeProject));
   const ownHome = home ?? (picked && picked.members.length === 0 ? picked : undefined)
-    ?? (workspaceMode === "scratch" || project ? undefined : picked ?? homeOf(activeMachine?.id, activeProject?.id));
+    ?? (scratch || project ? undefined : picked ?? homeOf(activeMachine?.id, activeProject?.id));
   const inProject = Boolean(ownHome?.chat && activeMachine?.supportsProjectContext);
   const linkable = inProject && activeMachine?.supportsThreadLinks ? linkableThreads(source, allHomes, ownHome) : [];
   // Another project can be picked after them.
   const links = pickedLinks.filter(id => linkable.some(t => t.id === id));
   const chatUnsupported = Boolean(project && activeMachine && !activeMachine.supportsProjectChat);
   const machineOffline = isMachineOffline(activeMachine ?? undefined, connection === "connected");
-  const canStart = Boolean(activeMachine && effectiveChoice && hasTarget && !chatUnsupported && !machineOffline && !machineGone);
-  const projectGone = Boolean(kept?.projectId && hasProjects && !activeProject && workspaceMode !== "scratch");
-  const missingRepository = Boolean(activeMachine && members.length > 0 && !hasProjects && workspaceMode !== "scratch");
+  const canStart = Boolean(activeMachine && effectiveChoice && hasTarget && workspace.complete && !chatUnsupported && !machineOffline && !machineGone);
+  const projectGone = Boolean(kept?.projectId && hasProjects && !activeProject && !scratch);
+  const missingRepository = Boolean(activeMachine && members.length > 0 && !hasProjects && !scratch);
   const remote = projectRemote(members, allMachines);
 
   const activeRuntimeId = effectiveChoice?.runtimeId ?? "claude";
@@ -234,27 +239,27 @@ export function NewThreadScreen({
   const effectivePermissionMode = startingMode(activeMachine, activeRuntimeId, permissionMode);
 
   const [starting, setStarting] = useState<{ text: string; files: number } | null>(null);
+  /** What the new thread is created with, whatever it is asked to do. */
+  const threadInput = (title: string) => ({
+    machineId: activeMachine!.id,
+    ...(!scratch && activeProject ? { projectId: activeProject.id } : {}),
+    ...workspace.fields(),
+    runtimeId: effectiveChoice!.runtimeId,
+    ...(effectiveChoice!.model ? { model: effectiveChoice!.model } : {}),
+    ...(effectiveChoice!.effort ? { effort: effectiveChoice!.effort } : {}),
+    ...(effectiveChoice!.fast !== undefined ? { fast: effectiveChoice!.fast } : {}),
+    permissionMode: effectivePermissionMode,
+    ...(project ? { role: "project" as const, title: project.name } : {}),
+    ...(inProject ? { home: ownHome!.chat!.id, title } : {}),
+    ...(links.length > 0 ? { links } : {}),
+  });
   const handleCreate = async (text: string, attachments: PendingAttachment[]) => {
-    if (!activeMachine || !effectiveChoice) return;
-    if (workspaceMode !== "scratch" && !activeProject) return;
+    if (!canStart) return;
     onCreateState?.("creating");
     setStarting({ text, files: attachments.length });
-    rememberModel(effectiveChoice);
-    const id = await source.createThread({
-      machineId: activeMachine.id,
-      ...(workspaceMode !== "scratch" && activeProject ? { projectId: activeProject.id } : {}),
-      workspaceMode,
-      runtimeId: effectiveChoice.runtimeId,
-      ...(effectiveChoice.model ? { model: effectiveChoice.model } : {}),
-      ...(effectiveChoice.effort ? { effort: effectiveChoice.effort } : {}),
-      ...(effectiveChoice.fast !== undefined ? { fast: effectiveChoice.fast } : {}),
-      permissionMode: effectivePermissionMode,
-      ...(project ? { role: "project" as const, title: project.name } : {}),
-      ...(inProject ? { home: ownHome!.chat!.id, title: threadTitle(text, attachments) } : {}),
-      ...(links.length > 0 ? { links } : {}),
-      text,
-      attachments,
-    }).catch((err: unknown) => {
+    rememberModel(effectiveChoice!);
+    workspace.remember();
+    const id = await source.createThread({ ...threadInput(threadTitle(text, attachments)), text, attachments }).catch((err: unknown) => {
       setStarting(null);
       const unsent = onCreatedUnsent ? unsentStart(err, text, attachments) : null;
       if (!unsent) {
@@ -271,19 +276,37 @@ export function NewThreadScreen({
     onCreated(id);
   };
 
+  /** Creates the thread without a first message. The text waits in its composer. */
+  const saveTodo = async (text: string) => {
+    if (!canStart) return;
+    const title = todoTitle(text);
+    rememberModel(effectiveChoice!);
+    workspace.remember();
+    const id = await source.createThread({ ...threadInput(title), text: "" }).catch((err: unknown) => {
+      const created = unsentStart(err, text);
+      if (!created) throw new Error("待做任务没有保存成功，请重试。");
+      return created.threadId;
+    });
+    const marked = await Promise.all([source.setThreadTitle?.(id, title), source.setThreadWorkStatus!(id, "todo")]).then(() => true, () => false);
+    onDraftChange?.("");
+    onCreatedUnsent!({ threadId: id, text, attachments: [], ...(marked ? {} : { message: "线程已创建，部分任务信息未同步。请检查标题和待做状态。" }) });
+  };
+
   const desktopTitle = project
     ? `想在 ${project.name} 里推进什么？`
-    : ownHome || (workspaceMode !== "scratch" && activeProject)
+    : ownHome || (!scratch && activeProject)
       ? `要在 ${ownHome?.name ?? activeProject!.name} 里做什么？`
       : "想做什么？";
 
-  const selectable = (home ? activeMachine : allMachines.find(m => m.id === activeMachine?.id))?.projects ?? [];
   const projectName = activeProject?.name ?? (projectGone ? kept?.projectName : missingRepository ? scope?.name : undefined);
+
+  const place = scratch ? null : projectName ?? null;
+  useEffect(() => onPlace?.(place), [onPlace, place]);
 
   const canAdd = Boolean(
     activeMachine?.online &&
       connection === "connected" &&
-      (missingRepository ? remote && canCloneOn(source, activeMachine) : !hasProjects && (noRepository || workspaceMode !== "scratch") && canAddRepository(source)),
+      (missingRepository ? remote && canCloneOn(source, activeMachine) : noRepository && canAddRepository(source)),
   );
   const machineNote = !activeMachine
     ? null
@@ -304,7 +327,7 @@ export function NewThreadScreen({
     <div className="bosun-new-thread__machine-note" data-testid="new-thread-machine-note">
       {machineNote && <span role="status">{machineNote}</span>}
       {canAdd && (
-        <button type="button" className="btn btn--secondary btn--sm" data-testid="new-thread-add-repository" onClick={() => setAdding(true)}>
+        <button type="button" className="btn btn--secondary btn--sm" data-testid="new-thread-add-repository" onClick={() => setAdding({ machineId: activeMachine!.id, ...(missingRepository && remote ? { repository: remote } : {}) })}>
           {missingRepository ? "克隆到这台机器" : "添加仓库"}
         </button>
       )}
@@ -342,7 +365,7 @@ export function NewThreadScreen({
           onSelect={id => {
             setKept(null);
             setSelectedMachineId(id);
-            if (!scope && workspaceMode !== "scratch") setPickedKey(homeOf(activeMachine.id, activeProject?.id)?.key);
+            if (!scope && activeProject) setPickedKey(homeOf(activeMachine.id, activeProject?.id)?.key);
             const next = machines.find(m => m.id === id);
             setProjectId(next?.projects[0]?.id ?? "");
           }}
@@ -350,23 +373,26 @@ export function NewThreadScreen({
         />
       )}
 
-      {activeMachine && selectable.length > 0 && (
-        <ChoiceSheet
-          open={projectSheetOpen}
-          title="选择项目"
-          selected={activeProject?.id ?? ""}
-          choices={selectable.map(p => ({
-            id: p.id,
-            label: p.name,
-            subtitle: p.path || p.branch,
-          }))}
-          onSelect={id => {
+      {projectSheetOpen && (
+        <ProjectPicker
+          source={source}
+          desktop={desktop}
+          machines={home && members.length > 0 ? machines : allMachines}
+          selected={activeMachine && { machineId: activeMachine.id, projectId: scratch ? undefined : activeProject?.id }}
+          onPick={(machineId, id) => {
             setKept(null);
             setProjectId(id);
             // The machine is part of what the user sees and confirms here.
-            setSelectedMachineId(activeMachine.id);
-            if (!home) setPickedKey(homeOf(activeMachine.id, id)?.key);
+            setSelectedMachineId(machineId);
+            workspace.toProject();
+            if (!home) setPickedKey(homeOf(machineId, id)?.key);
           }}
+          onPickNone={scratchOffered ? machineId => {
+            setKept(null);
+            if (machineId) setSelectedMachineId(machineId);
+            workspace.set("scratch");
+          } : undefined}
+          onAdd={!home && connection === "connected" && canAddRepository(source) ? machineId => setAdding(machineId ? { machineId } : {}) : undefined}
           onClose={() => setProjectSheetOpen(false)}
         />
       )}
@@ -381,22 +407,72 @@ export function NewThreadScreen({
         />
       )}
 
-      {adding && activeMachine && (
+      {adding && (
         <AddRepositoryDialog
           source={source}
-          machineId={activeMachine.id}
-          {...(missingRepository && remote ? { repository: remote } : {})}
-          onClose={() => setAdding(false)}
+          {...adding}
+          onClose={() => setAdding(null)}
           onAdded={(machineId, id) => {
             setKept(null);
             setSelectedMachineId(machineId);
             setProjectId(id);
-            setAdding(false);
+            workspace.toProject();
+            if (!home && !adding.repository) setPickedKey(homeOf(machineId, id)?.key);
+            setAdding(null);
           }}
         />
       )}
     </>
   );
+
+  const localTag = activeMachine?.isLocal && <span className="nt-local" data-testid="new-thread-local-machine-tag">本机</span>;
+  const placeLabel = scratch ? "临时对话" : projectName ?? "选择项目";
+  const connectButton = (
+    <button type="button" className="nt-location__part" data-testid="new-thread-machine-btn" onClick={handleOpenConnectMachine}>
+      <span
+        className={`status-dot${connection === "connecting" || connection === "reconnecting" ? " status-dot--pulse" : ""}`}
+        style={{
+          background:
+            connection === "connecting" || connection === "reconnecting"
+              ? "var(--ring)"
+              : connection === "offline" || connection === "needs_recovery"
+                ? "var(--warning)"
+                : "var(--helper)",
+        }}
+      />
+      <Icon name="monitor" size={13} color="var(--description)" />
+      <span>{zeroMachineLabel}</span>
+      <Icon name="chevron-right" size={12} color="var(--helper)" />
+    </button>
+  );
+  const linksButton = linkable.length > 0 && (
+    <button type="button" className="nt-location__part nt-links" data-testid="new-thread-links-btn" onClick={() => setLinksOpen(true)}>
+      <Link2 size={13} strokeWidth={1.8} />
+      <span>{links.length > 0 ? `关联 ${links.length} 个线程` : "关联线程"}</span>
+    </button>
+  );
+  const showsWorkspace = !project && !noRepository && Boolean(activeProject || workspace.current === "scratch");
+  const composerProps = {
+    machine: activeMachine,
+    modelChoice: effectiveChoice,
+    permissionMode: effectivePermissionMode,
+    permissionCeiling: machineCap,
+    desktop,
+    autoFocusOnMount: true,
+    focusRequest,
+    sendsFiles: Boolean(source.sendsFiles),
+    submitLabel: "发送",
+    submitDisabled: !canStart,
+    ...(draft !== undefined ? { draft } : {}),
+    ...(onDraftChange ? { onDraftChange } : {}),
+    ...(attachments !== undefined ? { attachments } : {}),
+    ...(onAttachmentsChange ? { onAttachmentsChange } : {}),
+    onModelChange: pickModel,
+    onModeChange: setPermissionMode,
+    onSend: handleCreate,
+    onSaveTodo: !project && canStart && source.setThreadWorkStatus && onCreatedUnsent ? saveTodo : undefined,
+    ...(activeMachine ? { onOpenMachineSettings: () => onOpenMachineSettings(activeMachine.id) } : {}),
+  };
 
   // The composer stays mounted underneath, because it gets the text back when this fails.
   const startingView = starting && (
@@ -428,158 +504,34 @@ export function NewThreadScreen({
 
           <div className="bosun-new-thread-desktop__composer">
             <MobileComposer
-              machine={activeMachine}
-              modelChoice={effectiveChoice}
-              permissionMode={effectivePermissionMode}
-              permissionCeiling={machineCap}
-              desktop
+              {...composerProps}
               tallInput
-              autoFocusOnMount
-              focusRequest={focusRequest}
               attachIcon="paperclip"
-              sendsFiles={Boolean(source.sendsFiles)}
-              submitLabel="发送"
-              submitDisabled={!canStart}
-              {...(draft !== undefined ? { draft } : {})}
-              {...(onDraftChange ? { onDraftChange } : {})}
-              {...(attachments !== undefined ? { attachments } : {})}
-              {...(onAttachmentsChange ? { onAttachmentsChange } : {})}
-              onModelChange={pickModel}
-              onModeChange={setPermissionMode}
-              onSend={handleCreate}
-              {...(activeMachine
-                ? { onOpenMachineSettings: () => onOpenMachineSettings(activeMachine.id) }
-                : {})}
+              location={hasMachines ? (
+                <div className="nt-location" data-testid="location-pill">
+                  <button type="button" className="nt-location__part" data-testid="new-thread-machine-btn" aria-haspopup="dialog" onClick={() => setMachineSheetOpen(true)}>
+                    <Icon name="monitor" size={13} color="var(--description)" />
+                    <span className="truncate">{activeMachine.name}</span>
+                    {localTag}
+                  </button>
+                  {!project && (
+                    <>
+                      <span aria-hidden="true">/</span>
+                      <button type="button" className="nt-location__part" data-testid={noRepository ? "new-thread-scratch-only" : "new-thread-project-btn"} aria-haspopup="dialog" onClick={() => setProjectSheetOpen(true)}>
+                        <Icon name="folder" size={13} color="var(--description)" />
+                        <span className="truncate">{placeLabel}</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+              ) : connectButton}
             />
           </div>
 
-          {/* Machine / project pills + workspace segmented rail directly under composer card */}
           <div className="bosun-new-thread-desktop__controls">
-            <div className="bosun-new-thread-desktop__row">
-              {hasMachines ? (
-                <>
-                  <button
-                    type="button"
-                    className="bosun-new-thread-pill"
-                    data-testid="new-thread-machine-btn"
-                    onClick={() => setMachineSheetOpen(true)}
-                  >
-                    <span
-                      className="status-dot"
-                      style={{ background: activeMachine.online ? "var(--success)" : "var(--helper)" }}
-                    />
-                    <Laptop size={13} strokeWidth={1.8} />
-                    <span>{activeMachine.name}</span>
-                    {activeMachine.isLocal && (
-                      <span
-                        data-testid="new-thread-local-machine-tag"
-                        style={{
-                          fontSize: 11,
-                          lineHeight: "16px",
-                          padding: "0 5px",
-                          borderRadius: 999,
-                          background: "var(--fill-weak)",
-                          color: "var(--description)",
-                          flexShrink: 0,
-                        }}
-                      >
-                        本机
-                      </span>
-                    )}
-                    <ChevronDown size={12} strokeWidth={1.8} style={{ color: "var(--helper)" }} />
-                  </button>
-
-                  {project ? null : noRepository ? (
-                    <span className="bosun-new-thread-pill bosun-new-thread-pill--static" data-testid="new-thread-scratch-only">
-                      临时对话
-                    </span>
-                  ) : hasProjects || (missingRepository && !home) ? (
-                    <>
-                      {workspaceMode !== "scratch" && projectName && (
-                        <button
-                          type="button"
-                          className="bosun-new-thread-pill"
-                          data-testid="new-thread-project-btn"
-                          onClick={() => setProjectSheetOpen(true)}
-                        >
-                          <Folder size={13} strokeWidth={1.8} />
-                          <span>{projectName}</span>
-                          <ChevronDown size={12} strokeWidth={1.8} style={{ color: "var(--helper)" }} />
-                        </button>
-                      )}
-
-                      <SegmentedControl<WorkspaceMode>
-                        role="radiogroup"
-                        size="xs"
-                        label="工作区"
-                        testId="workspace-mode-segments"
-                        value={workspaceMode}
-                        onChange={setWorkspaceMode}
-                        items={WORKSPACE_OPTIONS.map(opt => ({
-                          id: opt.id,
-                          label: opt.label,
-                          testId: `new-thread-workspace:${opt.id}`,
-                          ...(opt.id === "worktree" ? { leading: <GitBranch size={12} strokeWidth={1.8} /> } : {}),
-                        }))}
-                      />
-                    </>
-                  ) : (
-                    <>
-                      <button
-                        type="button"
-                        aria-pressed={workspaceMode === "scratch"}
-                        data-testid="new-thread-workspace:scratch"
-                        className={`bosun-new-thread-pill${workspaceMode === "scratch" ? " bosun-new-thread-pill--active" : ""}`}
-                        onClick={() =>
-                          setWorkspaceMode(workspaceMode === "scratch" ? "worktree" : "scratch")
-                        }
-                      >
-                        <span>{workspaceMode === "scratch" ? "临时对话" : "使用临时对话"}</span>
-                      </button>
-                      {workspaceMode !== "scratch" && !missingRepository && (
-                        <span
-                          data-testid="new-thread-no-projects-hint"
-                          className="bosun-new-thread-desktop__hint"
-                        >
-                          暂未登记项目
-                        </span>
-                      )}
-                    </>
-                  )}
-
-                  {linkable.length > 0 && (
-                    <button type="button" className="bosun-new-thread-pill" data-testid="new-thread-links-btn" onClick={() => setLinksOpen(true)}>
-                      <Link2 size={13} strokeWidth={1.8} />
-                      <span>{links.length > 0 ? `关联 ${links.length} 个线程` : "关联线程"}</span>
-                    </button>
-                  )}
-                </>
-              ) : (
-                <button
-                  type="button"
-                  className="bosun-new-thread-pill"
-                  data-testid="new-thread-machine-btn"
-                  onClick={handleOpenConnectMachine}
-                >
-                  <span
-                    className={`status-dot${connection === "connecting" || connection === "reconnecting" ? " status-dot--pulse" : ""}`}
-                    style={{
-                      background:
-                        connection === "connecting" || connection === "reconnecting"
-                          ? "var(--ring)"
-                          : connection === "offline" || connection === "needs_recovery"
-                            ? "var(--warning)"
-                            : "var(--helper)",
-                    }}
-                  />
-                  <Laptop size={13} strokeWidth={1.8} />
-                  <span>{zeroMachineLabel}</span>
-                  <ChevronRight size={12} strokeWidth={1.8} style={{ color: "var(--helper)" }} />
-                </button>
-              )}
-            </div>
-
+            {showsWorkspace && <WorkspaceSegments ws={workspace} />}
             {machineHint}
+            {linksButton}
           </div>
         </div>
         {sheets}
@@ -595,176 +547,57 @@ export function NewThreadScreen({
         <button type="button" className="btn--icon" aria-label="返回" onClick={onBack}>
           <ArrowLeft size={20} strokeWidth={1.8} />
         </button>
-        <h1 className="top-header__title truncate">{project ? project.name : home ? `${home.name} · 新线程` : "新建对话"}</h1>
+        <h1 className="top-header__title truncate">{project ? project.name : home ? `${home.name} · 新线程` : "新线程"}</h1>
       </header>
       {tabs}
 
       {startingView}
       <div style={whileStarting}>
-      <div className="scroll-body" style={{ padding: "20px 16px" }}>
-        <div style={{ maxWidth: 600, margin: "0 auto", display: "flex", flexDirection: "column", gap: 16 }}>
-          <div>
-            <h2 style={{ margin: 0, fontSize: 20, fontWeight: 600, color: "var(--title)" }}>
-              {desktopTitle}
+      <div className="scroll-body nt-phone" data-testid="new-thread-body">
+        {!project && !scratch && projectName ? (
+          <>
+            <h2 className="nt-phone__title">
+              <span className="nt-phone__line">
+                在
+                <button type="button" data-testid="new-thread-project-btn" aria-label={`项目：${projectName}`} aria-haspopup="dialog" onClick={() => setProjectSheetOpen(true)}><span>{projectName}</span></button>
+                里
+              </span>
+              做点什么？
             </h2>
-            {contextNote && <p className="bosun-new-thread__context">{contextNote}</p>}
-          </div>
-
-          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-            {hasMachines ? (
-              <>
-                <button
-                  type="button"
-                  className="trigger-pill"
-                  style={{ minHeight: 44, padding: "0 12px" }}
-                  data-testid="new-thread-machine-btn"
-                  onClick={() => setMachineSheetOpen(true)}
-                >
-                  <span
-                    className="status-dot"
-                    style={{ background: activeMachine.online ? "var(--success)" : "var(--helper)" }}
-                  />
-                  <Laptop size={14} strokeWidth={1.8} />
-                  <span>{activeMachine.name}</span>
-                  {activeMachine.isLocal && (
-                    <span
-                      data-testid="new-thread-local-machine-tag"
-                      style={{
-                        fontSize: 11,
-                        lineHeight: "16px",
-                        padding: "0 5px",
-                        borderRadius: 999,
-                        background: "var(--fill-weak)",
-                        color: "var(--description)",
-                        flexShrink: 0,
-                      }}
-                    >
-                      本机
-                    </span>
-                  )}
-                  <ChevronDown size={13} strokeWidth={1.8} />
-                </button>
-
-                {project ? null : noRepository ? (
-                  <span className="trigger-pill trigger-pill--static" style={{ minHeight: 44, padding: "0 12px" }} data-testid="new-thread-scratch-only">
-                    临时对话
-                  </span>
-                ) : hasProjects || (missingRepository && !home) ? (
-                  workspaceMode !== "scratch" && projectName && (
-                    <button
-                      type="button"
-                      className="trigger-pill"
-                      style={{ minHeight: 44, padding: "0 12px" }}
-                      data-testid="new-thread-project-btn"
-                      onClick={() => setProjectSheetOpen(true)}
-                    >
-                      <Folder size={14} strokeWidth={1.8} />
-                      <span>{projectName}</span>
-                      <ChevronDown size={13} strokeWidth={1.8} />
-                    </button>
-                  )
-                ) : (
-                  <button
-                    type="button"
-                    aria-pressed={workspaceMode === "scratch"}
-                    data-testid="new-thread-workspace:scratch"
-                    className={`trigger-pill${workspaceMode === "scratch" ? " trigger-pill--active" : ""}`}
-                    style={{ minHeight: 44, padding: "0 12px" }}
-                    onClick={() =>
-                      setWorkspaceMode(workspaceMode === "scratch" ? "worktree" : "scratch")
-                    }
-                  >
-                    <span>{workspaceMode === "scratch" ? "临时对话" : "使用临时对话"}</span>
-                  </button>
-                )}
-                {linkable.length > 0 && (
-                  <button
-                    type="button"
-                    className="trigger-pill"
-                    style={{ minHeight: 44, padding: "0 12px" }}
-                    data-testid="new-thread-links-btn"
-                    onClick={() => setLinksOpen(true)}
-                  >
-                    <Link2 size={14} strokeWidth={1.8} />
-                    <span>{links.length > 0 ? `关联 ${links.length} 个线程` : "关联线程"}</span>
-                  </button>
-                )}
-              </>
-            ) : (
-              <button
-                type="button"
-                className="trigger-pill"
-                style={{ minHeight: 44, padding: "0 12px" }}
-                data-testid="new-thread-machine-btn"
-                onClick={handleOpenConnectMachine}
-              >
-                <span
-                  className={`status-dot${connection === "connecting" || connection === "reconnecting" ? " status-dot--pulse" : ""}`}
-                  style={{
-                    background:
-                      connection === "connecting" || connection === "reconnecting"
-                        ? "var(--ring)"
-                        : connection === "offline" || connection === "needs_recovery"
-                          ? "var(--warning)"
-                          : "var(--helper)",
-                  }}
-                />
-                <Laptop size={14} strokeWidth={1.8} />
-                <span>{zeroMachineLabel}</span>
-                <ChevronRight size={13} strokeWidth={1.8} />
+          </>
+        ) : (
+          <>
+            <h2 className="nt-phone__title">{project ? desktopTitle : "想做什么？"}</h2>
+            {!project && hasMachines && (
+              <button type="button" className="nt-phone__place" data-testid={noRepository ? "new-thread-scratch-only" : "new-thread-project-btn"} aria-haspopup="dialog" onClick={() => setProjectSheetOpen(true)}>
+                <span className="truncate">{placeLabel}</span>
+                <Icon name="chevron-right" size={14} />
               </button>
             )}
-          </div>
-
-          {machineHint}
-
-          {!project && hasMachines && (hasProjects || (missingRepository && !home)) && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <span style={{ fontSize: 12.5, color: "var(--description)", fontWeight: 500 }}>工作区模式</span>
-              <SegmentedControl
-                label="工作区模式"
-                fullWidth
-                touch
-                testId="workspace-mode-segments"
-                value={workspaceMode}
-                onChange={setWorkspaceMode}
-                items={WORKSPACE_OPTIONS}
-              />
-            </div>
-          )}
-
-          {hasMachines && !hasProjects && !missingRepository && workspaceMode !== "scratch" && (
-            <span
-              data-testid="new-thread-no-projects-hint"
-              style={{ fontSize: 12.5, color: "var(--description)" }}
-            >
-              该机器暂未登记项目
-            </span>
-          )}
-        </div>
+          </>
+        )}
+        {hasMachines ? (
+          <button type="button" className="nt-phone__place" data-testid="new-thread-machine-btn" aria-haspopup="dialog" onClick={() => setMachineSheetOpen(true)}>
+            <i className={`project-picker__dot${activeMachine.online ? " project-picker__dot--on" : ""}`} />
+            <span className="truncate">在 {activeMachine.name} 上运行</span>
+            {localTag}
+            <Icon name="chevron-right" size={14} />
+          </button>
+        ) : connectButton}
+        {contextNote && <p className="bosun-new-thread__context">{contextNote}</p>}
+        {machineHint}
+        {linksButton}
       </div>
 
       <MobileComposer
-        machine={activeMachine}
-        modelChoice={effectiveChoice}
-        permissionMode={effectivePermissionMode}
-        permissionCeiling={machineCap}
-        desktop={false}
-        sendsFiles={Boolean(source.sendsFiles)}
-        autoFocusOnMount
-        focusRequest={focusRequest}
-        submitLabel="发送"
-        submitDisabled={!canStart}
-        {...(draft !== undefined ? { draft } : {})}
-        {...(onDraftChange ? { onDraftChange } : {})}
-        {...(attachments !== undefined ? { attachments } : {})}
-        {...(onAttachmentsChange ? { onAttachmentsChange } : {})}
-        onModelChange={pickModel}
-        onModeChange={setPermissionMode}
-        onSend={handleCreate}
-        {...(activeMachine
-          ? { onOpenMachineSettings: () => onOpenMachineSettings(activeMachine.id) }
-          : {})}
+        {...composerProps}
+        location={hasMachines ? (
+          <div className="nt-phone__where">
+            {!scratch && activeProject?.path && <span data-testid="new-thread-path"><Icon name="folder" size={14} /><code>{activeProject.path}</code></span>}
+            {!scratch && activeProject?.branch && <span data-testid="new-thread-branch"><Icon name="branch" size={14} />{activeProject.branch}</span>}
+            {showsWorkspace && <WorkspacePill ws={workspace} />}
+          </div>
+        ) : undefined}
       />
       </div>
 

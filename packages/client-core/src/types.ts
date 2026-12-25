@@ -974,6 +974,10 @@ export interface CreateThreadInput {
   machineId: MachineId;
   projectId?: string;
   workspaceMode: WorkspaceMode;
+  /** The branch or commit that a new working tree starts from. Without it that is the project's current branch. */
+  base?: string;
+  /** Works in this one of the project's working trees instead of a new one. */
+  worktree?: string;
   runtimeId: RuntimeId;
   model?: string;
   effort?: string;
@@ -1127,6 +1131,8 @@ export interface BosunDataSource {
   setThreadBrief?(threadId: ThreadId, edit: ThreadBriefEdit): Promise<void>;
   /** Adds a ticket (`rev` 0) or changes one. Fails with `conflict` when `rev` is no longer the current one. */
   saveTicket?(chatId: ThreadId, edit: ProjectTicketEdit): Promise<void>;
+  /** Names a thread on every device. */
+  setThreadTitle?(threadId: ThreadId, title: string): Promise<void>;
   /** Says how far a task is, on every device. `null` leaves it to what its thread does. See `setTaskDone`. */
   setThreadWorkStatus?(threadId: ThreadId, status: WorkStatus | null): Promise<void>;
   /** Puts a task into one of the person's own groups, or takes it out. See `setTaskGroup`. */

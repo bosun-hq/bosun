@@ -209,6 +209,12 @@ pub struct CreateThreadRequest {
     pub machine_id: String,
     pub project_id: Option<String>,
     pub workspace_mode: WorkspaceMode,
+    /// The branch or commit that a new working tree starts from.
+    #[serde(default)]
+    pub base: Option<String>,
+    /// Works in this one of the project's working trees instead of a new one.
+    #[serde(default)]
+    pub worktree: Option<String>,
     pub runtime: RuntimeId,
     pub model: Option<String>,
     pub permission_mode: PermissionMode,
@@ -234,6 +240,19 @@ pub struct CreateThreadRequest {
     /// The open tickets of a main chat that this one carries on.
     #[serde(default)]
     pub tickets: Vec<Value>,
+}
+
+impl CreateThreadRequest {
+    /// Where the thread works in its project, as `thread_create` says it.
+    pub fn workspace_fields(&self) -> serde_json::Map<String, Value> {
+        let fields = match (&self.worktree, &self.base) {
+            (Some(worktree), _) => json!({ "workspace": "attach", "worktree": worktree }),
+            _ if self.workspace_mode == WorkspaceMode::MainDir => json!({ "workspace": "shared" }),
+            (_, Some(base)) => json!({ "workspace": "worktree", "base": base }),
+            _ => json!({ "workspace": "worktree" }),
+        };
+        serde_json::from_value(fields).unwrap_or_default()
+    }
 }
 
 /// A change to a task of a project, or to what is known about it.
@@ -4197,13 +4216,7 @@ impl ClientEngine {
                         },
                     );
                     if !is_scratch {
-                        body.insert(
-                            "workspace".into(),
-                            json!(match req.workspace_mode {
-                                WorkspaceMode::MainDir => "shared",
-                                WorkspaceMode::Worktree | WorkspaceMode::Scratch => "worktree",
-                            }),
-                        );
+                        body.extend(req.workspace_fields());
                     }
                     body.insert("runtime".into(), json!(runtime_wire_str(req.runtime)));
                     body.insert(

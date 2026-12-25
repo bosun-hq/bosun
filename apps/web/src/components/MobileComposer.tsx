@@ -40,6 +40,7 @@ import { caretPosition } from "./caretPosition.ts";
 import { ComposerMentionChips, ComposerMenuPopup } from "./ComposerMenu.tsx";
 import { DispatchMenu, useDispatchPicker } from "./DispatchPicker.tsx";
 import { Icon } from "./Icon.tsx";
+import { Button } from "./kit.tsx";
 import { ModePicker } from "./ModePicker.tsx";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { ChoiceSheet } from "./Sheets.tsx";
@@ -193,6 +194,10 @@ export interface MobileComposerProps {
   placeholder?: string;
   /** Accessible label for the round send ActionSlot when starting a new thread (never widens the button). */
   submitLabel?: string;
+  /** Where a new thread will work. The row stands under the card on the desktop and above it on a phone, with the permission mode at its end. */
+  location?: React.ReactNode;
+  /** Keeps the text as a task that is started later. Rejects with what to tell the person. */
+  onSaveTodo?: ((text: string) => Promise<void>) | undefined;
   /** Disables submitting a draft (e.g. when no machine or usable runtime is available). */
   submitDisabled?: boolean;
   /** Optional externally controlled draft text so navigation never drops unsent text. */
@@ -261,6 +266,8 @@ export function MobileComposer({
   running = false,
   placeholder,
   submitLabel,
+  location,
+  onSaveTodo,
   submitDisabled = false,
   draft,
   onDraftChange,
@@ -499,7 +506,20 @@ export function MobileComposer({
     });
 
   const hasContent = text.trim().length > 0 || attachments.length > 0;
-  const canSubmit = hasContent && !sending && !submitDisabled;
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const canSubmit = hasContent && !sending && !saving && !submitDisabled;
+  const saveTodo = async () => {
+    setSaving(true);
+    setSaveError(null);
+    try {
+      await onSaveTodo!(text.trim());
+    } catch (err) {
+      setSaveError(err instanceof Error && err.message ? err.message : "待做任务保存结果未确认，请先查看任务列表。");
+    } finally {
+      setSaving(false);
+    }
+  };
 
   // Exact original `ActionSlot` mode rule (`apps/client/src/ui/Composer.tsx:533-534`)
   const primaryRunningAction: "queue" | "steer" =
@@ -767,12 +787,33 @@ export function MobileComposer({
         ? "临时对话"
         : "主目录";
 
+  const modePicker = (
+    <ModePicker
+      value={permissionMode}
+      ceiling={effectiveCeiling}
+      {...(modelChoice ? { runtime: modelChoice.runtimeId } : {})}
+      pendingApprovalCount={pendingApprovalCount}
+      {...(pendingMode ? { pending: pendingMode } : {})}
+      openRequest={modeOpenReq}
+      compact={!desktop}
+      below={desktop && Boolean(location)}
+      onSelect={onModeChange}
+    />
+  );
+  const locationRow = location && (
+    <div className="nt-row">
+      {location}
+      {modePicker}
+    </div>
+  );
+
   return (
     <div
       className={desktop ? "composer-wrap composer-wrap--desktop" : "composer-wrap"}
       data-testid="mobile-composer"
     >
       <div className="composer-inner">
+        {!desktop && locationRow}
         <div className="composer-box-wrap">
           <ComposerMenuPopup
             mode={menuMode}
@@ -855,16 +896,7 @@ export function MobileComposer({
                 </>
               )}
 
-              <ModePicker
-                value={permissionMode}
-                ceiling={effectiveCeiling}
-                {...(modelChoice ? { runtime: modelChoice.runtimeId } : {})}
-                pendingApprovalCount={pendingApprovalCount}
-                {...(pendingMode ? { pending: pendingMode } : {})}
-                openRequest={modeOpenReq}
-                compact={!desktop}
-                onSelect={onModeChange}
-              />
+              {!location && modePicker}
 
               {(desktop || !machine) && <div className="composer-toolbar__spacer" />}
 
@@ -880,6 +912,10 @@ export function MobileComposer({
                 {...(onOpenMachineSettings ? { onOpenMachineSettings } : {})}
               />
 
+              {onSaveTodo && (saving || (hasContent && attachments.length === 0)) && (
+                <Button testId="save-todo-thread" compact variant="tertiary" label="存为待做" busyLabel="保存中…" busy={saving} disabled={submitDisabled || sending} onClick={() => void saveTodo()} />
+              )}
+
               <ActionSlot
                 mode={actionMode}
                 ready={canSubmit}
@@ -894,6 +930,8 @@ export function MobileComposer({
           </div>
         </div>
 
+        {saveError && <p role="alert" data-testid="composer-save-error" className="bosun-composer-error">{saveError}</p>}
+        {desktop && locationRow}
         {stopError && (
           <p role="alert" data-testid="composer-stop-error" className="bosun-composer-error">没有停下来。{stopError}</p>
         )}

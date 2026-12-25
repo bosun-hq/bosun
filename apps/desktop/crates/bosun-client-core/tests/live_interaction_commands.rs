@@ -436,6 +436,8 @@ async fn live_answers_batch_approvals_and_messages_reach_the_daemon_without_loca
             machine_id: machine_id.device.clone(),
             project_id: None,
             workspace_mode: WorkspaceMode::Scratch,
+            base: None,
+            worktree: None,
             runtime: RuntimeId::Claude,
             model: None,
             permission_mode: PermissionMode::AutoEdit,

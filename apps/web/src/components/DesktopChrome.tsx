@@ -1596,6 +1596,7 @@ export function DesktopTopBar({
   activeRoute,
   thread,
   projectName,
+  newThreadPlace,
   projectTabs,
   detailsOpen,
   terminalOpen,
@@ -1627,6 +1628,8 @@ export function DesktopTopBar({
   thread: ThreadSummary | null;
   /** Set while a project page is open. */
   projectName?: string;
+  /** The new-thread page is open: the project it starts in, or `null` without one. */
+  newThreadPlace?: string | null;
   /** The sections of that project, shown after its name. */
   projectTabs?: React.ReactNode;
   detailsOpen: boolean;
@@ -1733,6 +1736,19 @@ export function DesktopTopBar({
               {...(onMove ? { onMove } : {})}
               {...(onLink ? { onLink } : {})}
             />
+          </div>
+        ) : newThreadPlace !== undefined ? (
+          <div className="bosun-breadcrumb" data-testid="new-thread-crumb">
+            {newThreadPlace && (
+              <>
+                <span className="bosun-breadcrumb__project">
+                  <Folder size={14} strokeWidth={1.8} style={{ color: "var(--description)", flexShrink: 0 }} />
+                  <span className="truncate">{newThreadPlace}</span>
+                </span>
+                <span style={{ color: "var(--helper)", flexShrink: 0 }}>/</span>
+              </>
+            )}
+            <strong className="bosun-crumb-page">新线程</strong>
           </div>
         ) : activeRoute === "tasks" || activeRoute === "new" ? null : (
           <span data-testid="page-title" style={{ fontSize: 14, fontWeight: 600, color: "var(--title)" }}>{(activeRoute === "threads" && projectName) || routeTitle}</span>

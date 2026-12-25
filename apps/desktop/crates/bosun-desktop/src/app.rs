@@ -760,6 +760,8 @@ impl BosunApp {
                 machine_id: self.selected_machine_id.clone(),
                 project_id: self.selected_project_id.clone(),
                 workspace_mode: self.draft_workspace_mode,
+                base: None,
+                worktree: None,
                 runtime: self.draft_runtime,
                 model: Some(self.draft_model.clone()),
                 permission_mode: self.draft_permission_mode,

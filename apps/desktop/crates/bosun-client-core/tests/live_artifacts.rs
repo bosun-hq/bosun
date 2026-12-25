@@ -526,6 +526,8 @@ impl Harness {
                 machine_id: machine_id.device.clone(),
                 project_id: None,
                 workspace_mode: WorkspaceMode::Scratch,
+                base: None,
+                worktree: None,
                 runtime: RuntimeId::Claude,
                 model: None,
                 permission_mode: PermissionMode::AutoEdit,

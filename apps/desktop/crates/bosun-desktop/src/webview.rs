@@ -60,6 +60,7 @@ mod imp {
     /// ⌘. as the page would have got it.
     const PRESS_COMMAND_PERIOD: &str = "(document.activeElement||document.body).dispatchEvent(new KeyboardEvent('keydown',{key:'.',code:'Period',metaKey:true,bubbles:true,cancelable:true}))";
 
+    const KEY_CODE_PERIOD: u16 = 47;
     const RTLD_LAZY: c_int = 0x1;
     const RTLD_GLOBAL: c_int = 0x8;
     const NS_VIEW_WIDTH_SIZABLE: usize = 1 << 1;
@@ -189,7 +190,10 @@ mod imp {
                                 }
                             }
                             // AppKit turns ⌘. into "cancel", which never reaches the page.
-                            if !has_shift && key == "." {
+                            // A Chinese input method types 。 with this key.
+                            let key_code: u16 = msg_send![event, keyCode];
+                            let is_period = key == "." || (!key.is_ascii() && key_code == KEY_CODE_PERIOD);
+                            if !has_shift && is_period {
                                 let script = NSString::from_str(PRESS_COMMAND_PERIOD);
                                 let _: () = msg_send![this, evaluateJavaScript: &*script, completionHandler: NoBlock(std::ptr::null())];
                                 return Bool::YES;
