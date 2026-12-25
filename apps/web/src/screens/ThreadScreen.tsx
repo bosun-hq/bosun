@@ -29,6 +29,7 @@ import { ApprovalBatchBar, ApprovalReviewControl } from "../components/ApprovalC
 import { ActiveBrowserShareBanner, ThreadWakeBar } from "../components/AutomationPanels.tsx";
 import { ChoiceSelect, SearchInput } from "../components/FormControls.tsx";
 import { MarkdownBody } from "../components/MarkdownBody.tsx";
+import { MessageLinksContext } from "../markdown/context.ts";
 import type { ProjectTool } from "./TasksTab.tsx";
 import { LinkedThreads } from "../components/ThreadLinks.tsx";
 import { ThreadPullRequest } from "../components/TaskRow.tsx";
@@ -149,6 +150,7 @@ export function ThreadScreen({
   const [highlightedId, setHighlightedId] = useState<string | null>(focusItemId ?? null);
   const [batchBusy, setBatchBusy] = useState(false);
   const [findQuery, setFindQuery] = useState("");
+  const messageLinks = useMemo(() => (onOpenThread ? { openThread: (id: string) => onOpenThread(id as ThreadId) } : {}), [onOpenThread]);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
@@ -521,6 +523,7 @@ export function ThreadScreen({
         }}
       >
         {!desktop && <div className="bosun-float-top">{top}</div>}
+        <MessageLinksContext.Provider value={messageLinks}>
         <div className={secondary ? "timeline timeline--secondary" : desktop ? "timeline timeline--desktop" : "timeline"}>
           <EarlierPartLink source={source} thread={summary} empty={items.length === 0} {...(onOpenThread ? { onOpenThread } : {})} />
           {visibleItems.map(item => {
@@ -563,7 +566,7 @@ export function ThreadScreen({
               case "assistant":
                 return (
                   <article key={item.id} {...jumpTarget(item.id, "assistant-block")}>
-                    <MarkdownBody markdown={item.md} />
+                    <MarkdownBody markdown={item.md} streaming={!!item.streaming && summary.running} />
                     <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 6, fontSize: 11.5, color: "var(--helper)" }}>
                       {item.streaming && isMachineOffline(machine ?? undefined, source.connection() === "connected") && <span style={{ color: "var(--warning-fg)" }}>联系不上，可能还在继续</span>}
                       {item.streaming && summary.running && (
@@ -709,6 +712,7 @@ export function ThreadScreen({
             onRemove={id => source.removeQueued(threadId, id)}
           />
         </div>
+        </MessageLinksContext.Provider>
         {awayFromNewest && (
           <div className="bosun-to-newest">
             <button type="button" className="btn btn--secondary btn--sm" data-testid="to-newest" onClick={goToNewest}>
