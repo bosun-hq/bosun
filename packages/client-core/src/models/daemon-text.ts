@@ -1,3 +1,5 @@
+import type { SubtaskState } from "../types.ts";
+
 /**
  * The machine writes some texts in English, or as bare codes. This is the one place that turns them into what the
  * user reads. A text that is not known here stays as it is: it can be the agent's own words.
@@ -42,6 +44,7 @@ const REJECTION_TEXT: Readonly<Record<string, string>> = {
   duplicate_active_task: "同一个任务已经在运行。",
   decision_already_resolved: "这个问题已经有了决定。",
   expired: "这个请求已经过期，需要重新发起。",
+  withdrawn: "这个请求已经撤回。",
   // Something is gone
   not_found: "没有找到对应的内容，它可能已经被删除。",
   unknown_thread: "这台机器上没有这个线程，它可能已经被删除。",
@@ -156,6 +159,15 @@ export function daemonText(raw: string, nameOf: MachineNameOf = () => undefined)
 /** Why a task ended: a code the machine sent, or a text. */
 export function daemonReason(raw: string, nameOf?: MachineNameOf): string {
   return isRejectionCode(raw.trim()) ? REJECTION_TEXT[raw.trim()]! : daemonText(raw, nameOf);
+}
+
+/** Why a task ended before it started, or undefined for a task in any other state. */
+export function unstartedText(state: SubtaskState, reason: unknown, nameOf?: MachineNameOf): string | undefined {
+  const why = text(reason);
+  if (state === "declined") return isRejectionCode(why) ? daemonReason(why, nameOf) : "这个任务被拒绝了，没有运行。";
+  if (state !== "not_started") return undefined;
+  if (isRejectionCode(why)) return daemonReason(why, nameOf);
+  return why ? `任务没有启动（${daemonText(why, nameOf)}）。` : "任务没有启动。";
 }
 
 export interface NoticeText {

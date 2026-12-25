@@ -3183,6 +3183,11 @@ pub(crate) fn thread_exists(shared: &EngineShared, thread_id: &str) -> bool {
         .is_some()
 }
 
+/// Named as the parent of a task that no thread asked for. No thread has this id.
+pub(crate) const NO_PARENT_THREAD: &str = "thr_root";
+/// Named as the project of a task that asks for none. It runs in its parent's folder, or in one of its own.
+pub(crate) const NO_PROJECT: &str = "prj_default";
+
 pub(crate) struct ChildThreadProvisionInput<'a> {
     pub(crate) account: &'a str,
     pub(crate) list: Option<&'a DeviceList>,
@@ -3257,7 +3262,7 @@ pub(crate) fn provision_child_thread_for_subtask(
     };
 
     let (project_id, cwd, workspace_root, worktree_id) =
-        if !input.project.is_empty() && input.project != "prj_default" {
+        if !input.project.is_empty() && input.project != NO_PROJECT {
             if let Some(proj) = shared.projects.resolve(input.project) {
                 (Some(proj.id), PathBuf::from(proj.path), None, None)
             } else if let Some(ref pm) = parent_meta {
@@ -3341,6 +3346,8 @@ pub(crate) fn provision_child_thread_for_subtask(
         .and_then(|s| parse_model_effort(s).ok());
     let now_ms = Utc::now().timestamp_millis();
     let title = derive_child_thread_title(input.prompt, input.task_id);
+    // Clients list a thread that names a parent only under that parent, so a parent that does not exist hides it.
+    let parent_thread = Some(input.parent_thread).filter(|parent| *parent != NO_PARENT_THREAD);
 
     let mut genesis = build_thread_genesis_record(&ThreadGenesisInput {
         writer: shared.identity.device.clone(),
@@ -3357,15 +3364,18 @@ pub(crate) fn provision_child_thread_for_subtask(
         workspace: None,
         title: Some(title),
         forked_from: None,
-        parent: Some(ThreadParent {
-            thread: input.parent_thread.to_owned(),
+        parent: parent_thread.map(|parent| ThreadParent {
+            thread: parent.to_owned(),
             task: Some(input.task_id.to_owned()),
             attempt: Some(input.attempt_id.to_owned()),
         }),
         created_at: now_ms,
     });
     if let Some(obj) = genesis.data.as_object_mut() {
-        obj.insert("parentThread".into(), json!(input.parent_thread));
+        match parent_thread {
+            Some(parent) => obj.insert("parentThread".into(), json!(parent)),
+            None => obj.insert("attempt".into(), json!(input.attempt_id)),
+        };
         obj.insert("task".into(), json!(input.task_id));
         if !obj.contains_key("effort") {
             obj.insert("effort".into(), Value::Null);
@@ -3388,7 +3398,7 @@ pub(crate) fn provision_child_thread_for_subtask(
                 fast: None,
                 profile,
                 task_id: Some(input.task_id.to_owned()),
-                parent_thread: Some(input.parent_thread.to_owned()),
+                parent_thread: parent_thread.map(str::to_owned),
                 nonce: input.tnonce.map(str::to_owned),
                 runtime_epoch: 0,
                 last_header: Some(genesis.clone()),
@@ -4977,6 +4987,7 @@ impl EngineTurnDispatcher {
                             .current_orchestrator()
                             .and_then(|o| o.get_task(tid))
                             .map(|t| t.root_thread)
+                            .filter(|root| root != NO_PARENT_THREAD)
                     })
                 });
             let cwd = thread_meta
@@ -11096,7 +11107,7 @@ async fn handle_local_ipc_request(
                     let tnonce = b64u(&random_bytes::<16>());
                     let child_thread = thread_id_of(&acct, &dev, &tnonce)
                         .unwrap_or_else(|_| gen_id("thr"));
-                    let parent_tid = parent_thread.unwrap_or_else(|| "thr_root".to_owned());
+                    let parent_tid = parent_thread.unwrap_or_else(|| NO_PARENT_THREAD.to_owned());
                     if !shared.allows_thread_commands(&parent_tid) {
                         return LocalIpcResponse::err("unknown_thread");
                     }
@@ -11104,6 +11115,8 @@ async fn handle_local_ipc_request(
                     if target_machine != dev {
                         return LocalIpcResponse::err("unsupported_target");
                     }
+                    let (clean_model, clean_effort) =
+                        shared.subtask_settings(&parent_tid, &target_machine, rt, clean_model, clean_effort);
                     let parsed_mode = mode
                         .as_deref()
                         .and_then(|s| parse_permission_mode_strict(s).ok())
@@ -11116,7 +11129,7 @@ async fn handle_local_ipc_request(
                         source_account: acct.clone(),
                         source_machine: dev.clone(),
                         target_machine: target_machine.clone(),
-                        project: "prj_default".to_owned(),
+                        project: NO_PROJECT.to_owned(),
                         runtime: rt,
                         mode: parsed_mode,
                         model: clean_model.clone(),
@@ -11157,7 +11170,7 @@ async fn handle_local_ipc_request(
                             parent_thread: &parent_tid,
                             child_thread: &child_thread,
                             tnonce: Some(&tnonce),
-                            project: "prj_default",
+                            project: NO_PROJECT,
                             runtime: rt,
                             mode: parsed_mode,
                             model: clean_model.as_deref(),

@@ -47,13 +47,21 @@ describe("a task from another machine", () => {
     const decide = vi.spyOn(demo, "decideIncomingTask");
     list();
     const card = within(screen.getByTestId("task-group-needs_you")).getByTestId("incoming-task:req_1");
-    for (const text of ["gpu-box-01", "MacBook Pro · Codex", "/Users/demo/Desktop/project/bosun", "自动执行，不逐项询问", "3 小时后过期"]) {
+    for (const text of ["gpu-box-01", "MacBook Pro · Codex", "/Users/demo/Desktop/project/bosun", "自动修改文件，其他操作可能会询问", "3 小时后过期"]) {
       expect(card.textContent).toContain(text);
     }
     expect(within(card).getByTestId("incoming-text:req_1").textContent).toBe(TEXT);
     fireEvent.click(within(card).getByTestId("incoming-remember:req_1"));
     await act(async () => void fireEvent.click(within(card).getByTestId("incoming-accept:req_1")));
     expect(decide).toHaveBeenCalledWith(task.id, "accept", true);
+  });
+
+  it("names the model, and says when the task belongs to no project", () => {
+    demo.offerIncomingTask({ ...task, location: { ...task.location, project: "", path: "", workspaceMode: "scratch", model: "gpt-6", effort: "high" } });
+    list();
+    const card = screen.getByTestId("incoming-task:req_1");
+    expect(card.textContent).toContain("MacBook Pro · Codex · gpt-6 · 推理强度高");
+    expect(card.textContent).toContain("不属于任何项目");
   });
 
   it("cannot be accepted while part of the text is missing", () => {

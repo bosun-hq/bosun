@@ -49,6 +49,9 @@ export function isIncomingTasksHeader(data: Record<string, unknown>): boolean {
  */
 const PREVIEW_CUT_FROM_BYTES = 1021;
 
+/** What the daemon names as the project of a task that belongs to none. */
+const NO_PROJECT = "prj_default";
+
 interface ParsedRequest {
   record: ReturnType<typeof parseTaskRequest>;
   unsupported: boolean;
@@ -73,7 +76,7 @@ function parse(body: RecordBody): ParsedRequest | undefined {
 export function readIncomingTask(
   body: RecordBody,
   owner: { threadId: ThreadId; target: MachineId },
-  context: { machines: readonly Machine[]; nameOf: MachineNameOf; now?: number },
+  context: { machines: readonly Machine[]; nameOf: MachineNameOf; now?: number; locationOf?: (taskId: string) => ThreadLocation | undefined },
 ): IncomingTask | undefined {
   const parsed = parse(body);
   if (!parsed) return undefined;
@@ -84,6 +87,9 @@ export function readIncomingTask(
   const runtimeId: RuntimeId = data.runtime === "codex" || data.runtime === "agy" ? data.runtime : "claude";
   const runtime: RuntimeLabel = runtimeMeta(runtimeId).label;
   const permissionMode: PermissionMode = data.mode === "auto" ? "auto_edit" : data.mode;
+  const noProject = !project && data.project === NO_PROJECT;
+  // The request names no model. A task of the machine itself already has its thread, which does.
+  const own = data.source === owner.target ? context.locationOf?.(data.task) : undefined;
   const whole = new TextEncoder().encode(data.textPreview).length < PREVIEW_CUT_FROM_BYTES;
   const targetName = target?.name ?? context.nameOf(owner.target) ?? "未知的机器";
   const state: IncomingTaskState =
@@ -106,12 +112,13 @@ export function readIncomingTask(
       machineName: targetName,
       runtimeId,
       runtime,
-      project: project?.name ?? data.project,
-      projectId: data.project,
+      project: noProject ? "" : project?.name ?? data.project,
+      ...(noProject ? {} : { projectId: data.project }),
       path: project?.path ?? "",
       branch: "",
-      workspaceMode: "main",
-      model: "",
+      workspaceMode: noProject ? "scratch" : "main",
+      model: own?.model ?? "",
+      ...(own?.effort ? { effort: own.effort } : {}),
       permissionMode,
     },
     mode: data.mode,
@@ -140,10 +147,14 @@ export function incomingTaskBlock(task: IncomingTask, connected: boolean): { rea
   return undefined;
 }
 
+/**
+ * `auto` promises no silence: in the usual mode Claude Code asks before it runs a command, and Codex before it leaves
+ * its sandbox. Only full access asks nothing, and the target does not say when it is that.
+ */
 export const INCOMING_MODE_TEXT: Readonly<Record<IncomingTask["mode"], string>> = {
   read_only: "只读",
-  approval_required: "每次操作都要批准",
-  auto: "自动执行，不逐项询问",
+  approval_required: "修改文件和运行命令前会先询问",
+  auto: "自动修改文件，其他操作可能会询问",
 };
 
 export const INCOMING_STATE_TEXT: Readonly<Record<Exclude<IncomingTaskState, "pending">, string>> = {
@@ -178,6 +189,8 @@ export function taskDecideCommand(body: RecordBody, decision: IncomingTaskDecisi
 }
 
 export function incomingTaskAttention(task: IncomingTask): AttentionItem {
+  const { project } = task.location;
+  const where = project ? `在“${task.targetName}”的 ${project} 运行` : `在“${task.targetName}”运行，不属于任何项目`;
   return {
     id: task.id,
     threadId: task.threadId,
@@ -188,7 +201,7 @@ export function incomingTaskAttention(task: IncomingTask): AttentionItem {
     kind: "task_request",
     itemId: task.requestId,
     title: incomingTaskTitle(task),
-    subtitle: `来自“${task.sourceName}”，在“${task.targetName}”的 ${task.location.project} 运行`,
+    subtitle: `来自“${task.sourceName}”，${where}`,
     ts: task.ts,
   };
 }

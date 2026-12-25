@@ -12,7 +12,8 @@ function readTask(raw: unknown, nameOf: MachineNameOf): ApprovalTask | null {
     typeof target === "string" ? nameOf(target) ?? "未知机器" : "",
     runtime === "claude" || runtime === "codex" || runtime === "agy" ? runtimeMeta(runtime).label : typeof runtime === "string" ? runtime : "",
     typeof model === "string" ? model : "",
-    typeof mode === "string" ? (Object.hasOwn(PERMISSION_MODE_META, mode) ? PERMISSION_MODE_META[mode as keyof typeof PERMISSION_MODE_META].label : mode) : "",
+    // The daemon has two names for one mode.
+    mode === "auto" ? PERMISSION_MODE_META.auto_edit.label : typeof mode === "string" ? (Object.hasOwn(PERMISSION_MODE_META, mode) ? PERMISSION_MODE_META[mode as keyof typeof PERMISSION_MODE_META].label : mode) : "",
     Array.isArray(attachments) && attachments.length > 0 ? `${attachments.length} 个附件` : "",
     Array.isArray(refs) && refs.length > 0 ? `${refs.length} 处引用` : "",
   ];

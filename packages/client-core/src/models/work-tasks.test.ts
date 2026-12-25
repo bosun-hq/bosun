@@ -205,14 +205,17 @@ describe("buildWorkTasks", () => {
     expect(task({ state: "paused" })).toMatchObject({ status: "running", note: "已暂停" });
     expect(task({ state: "running", machineOnline: false })).toMatchObject({ status: "running" });
     expect(task({ state: "done" }).status).toBe("done");
-    expect(task({ state: "cancelled" }).status).toBe("done");
+    expect(task({ state: "done" }).unfinished).toBeUndefined();
+    expect(task({ state: "cancelled" })).toMatchObject({ status: "done", note: "已取消", unfinished: true });
+    expect(task({ state: "declined" })).toMatchObject({ status: "done", note: "已拒绝", unfinished: true });
+    expect(task({ state: "not_started", errorDetail: "过期了" })).toMatchObject({ status: "needs_you", note: "没有启动", latest: "过期了" });
   });
 
   it("stops asking about a failed subtask once its session moved on, and keeps the failure visible", () => {
     const task = (updatedAt: number) =>
       tasksById({ threads: [thread("root", { updatedAt })], subtasks: [subtask("s", { parentThreadId: "root", state: "failed", updatedAt: 200 })] }).get("s")!;
     expect(task(200)).toMatchObject({ status: "needs_you", note: "失败" });
-    expect(task(300)).toMatchObject({ status: "done", note: "失败" });
+    expect(task(300)).toMatchObject({ status: "done", note: "失败", unfinished: true });
   });
 
   it("treats a pending check as running, and a failed one as waiting for the user until the session moves on", () => {
