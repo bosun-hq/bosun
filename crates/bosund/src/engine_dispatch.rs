@@ -30,7 +30,7 @@ use crate::crypto::{
 };
 use crate::engine::{
     deliver_task_result_to_parent, emit_task_card_if_tracked, end_with_result, gen_id, parse_permission_mode_strict,
-    provision_child_thread_for_subtask, spawn_background_runtime_probes, thread_exists,
+    ask_agent, provision_child_thread_for_subtask, spawn_background_runtime_probes, thread_exists,
     ChildThreadKeyMaterial, ChildThreadProvisionInput, EngineSession, EngineShared,
     IncomingTargetTask, ThreadRuntimeState,
 };
@@ -116,6 +116,9 @@ pub(crate) async fn dispatch_command(
             | "project_threads"
             | "project_context"
             | "project_decision"
+            | "project_links"
+            | "project_link"
+            | "project_recall"
             | "command_result"
     ) || (op == "task_cancel" && !is_client_task_cancellation(body));
     if !is_peer_op && sender.role != DeviceRole::Client {
@@ -168,6 +171,12 @@ pub(crate) async fn dispatch_command(
         "answer" => handle_answer(session, shared, sender, cmd_id, body),
         "interrupt" => handle_interrupt(session, shared, sender, cmd_id, body).await,
         "project_context_set" => crate::project_context::handle_set(session, shared, sender, cmd_id, body),
+        "project_context_edit" => crate::project_context::handle_edit(session, shared, sender, cmd_id, body),
+        "thread_brief_set" => crate::thread_brief::handle_set(session, shared, sender, cmd_id, body),
+        "project_ticket_set" | "project_ticket_close" => {
+            crate::project_tickets::handle(session, shared, sender, cmd_id, body)
+        }
+        "thread_link" => crate::thread_links::handle_link(session, shared, sender, cmd_id, body),
         "thread_settings" => handle_thread_settings(session, shared, sender, cmd_id, body).await,
         "thread_runtime_switch" => {
             handle_thread_runtime_switch(session, shared, sender, cmd_id, body).await
@@ -234,6 +243,14 @@ pub(crate) async fn dispatch_command(
                 Err(code) => session.send_rejected(shared, sender, cmd_id, code),
             }
         }
+        "project_links" | "project_link" => match crate::thread_links::answer_machine(shared, sender, body) {
+            Ok(extra) => session.send_accepted(shared, sender, cmd_id, "applied", extra),
+            Err(code) => session.send_rejected(shared, sender, cmd_id, code),
+        },
+        "project_recall" => match shared.answer_recall(sender, body).await {
+            Ok(extra) => session.send_accepted(shared, sender, cmd_id, "applied", extra),
+            Err(code) => session.send_rejected(shared, sender, cmd_id, code),
+        },
         "capture_ref" => handle_capture_ref(session, shared, sender, cmd_id, body),
 
         // --- Permissions & MCP Ops ---
@@ -262,6 +279,14 @@ pub(crate) async fn dispatch_command(
         MACHINE_DIRECT_SET => {
             handle_machine_direct_set(session, shared, sender, cmd_id, body).await
         }
+        "development_ports_set" => match crate::ports::handle_set(shared, body) {
+            Ok(()) => {
+                let _ = session.publish_discovery(shared, false).await;
+                shared.discovery_notify.notify_one();
+                session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
+            }
+            Err(code) => session.send_rejected(shared, sender, cmd_id, code),
+        },
         CODEX_RESET_CREDIT_DETAILS => {
             handle_codex_reset_credit_details(session, shared, sender, cmd_id, body).await
         }
@@ -828,6 +853,9 @@ fn create_thread(
     if let Some(ref home) = parsed.home {
         data.insert("home".into(), json!(home));
     }
+    if let Some(ref ticket) = parsed.ticket {
+        data.insert("ticket".into(), json!(ticket));
+    }
     if let Some(ref m) = parsed.model {
         data.insert("model".into(), json!(m));
     }
@@ -899,6 +927,15 @@ fn create_thread(
     }
     if let Some(ref context) = parsed.context {
         crate::project_context::save_snapshot(shared, &parsed.thread, context);
+    }
+    if let Some(ref brief) = parsed.brief {
+        crate::thread_brief::save_first(shared, &parsed.thread, brief);
+    }
+    crate::project_tickets::save_moved(shared, &parsed.thread, &parsed.tickets);
+    if !parsed.links.is_empty() {
+        if let Err(reason) = crate::thread_links::save(shared, &parsed.thread, &parsed.links) {
+            warn!(thread = %parsed.thread, reason, "failed to link a new thread");
+        }
     }
 
     match ws_meta {
@@ -1028,6 +1065,9 @@ async fn handle_send(
     let _guard = queue_engine.lock_mutation(thread).await;
     if parsed.not_after.is_some_and(|n| n <= Utc::now().timestamp_millis()) {
         return session.send_rejected(shared, sender, cmd_id, "expired");
+    }
+    if let Some(context) = body.get("context") {
+        crate::project_context::take_from_client(shared, thread, context);
     }
     let limited = shared.limits.is_waiting(thread);
     if limited && parsed.delivery == SendDelivery::Steer {
@@ -2062,6 +2102,7 @@ async fn handle_thread_fork(
     shared.announce_fork(&parsed.thread, &fork);
 
     crate::project_context::copy_snapshot(shared, &parsed.source_thread, &parsed.thread);
+    crate::thread_brief::copy(shared, &parsed.source_thread, &parsed.thread);
 
     if let Some((branch, base_commit)) = fork_ws_meta {
         if !base_commit.is_empty() {
@@ -3190,10 +3231,38 @@ async fn handle_quota_or_runtime_refresh(
     // `agy --version`, `agy acp`, and `agy usage --json` never spawn concurrently.
     let _ = session.publish_discovery(shared, true).await;
     let allow_probe = op == "runtime_refresh" || shared.config.lock().unwrap().has_any_usage_allowed();
-    if !session.disable_background_probes && allow_probe {
-        spawn_background_runtime_probes(Arc::clone(shared), true);
+    if session.disable_background_probes || !allow_probe {
+        return session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
     }
-    session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
+    if op == "runtime_refresh" {
+        spawn_background_runtime_probes(Arc::clone(shared), true);
+        return session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
+    }
+    let shared = Arc::clone(shared);
+    let sender = sender.clone();
+    let cmd_id = cmd_id.to_owned();
+    let session = session.detached(&shared);
+    let later = shared.commands.later(&sender.device, &cmd_id);
+    tokio::spawn(async move {
+        let ask = |runtime| tokio::spawn(ask_agent(Arc::clone(&shared), runtime, true));
+        let asked = RuntimeId::ALL.map(ask);
+        // Clients wait 15 seconds for the answer. A slower agent's numbers still arrive on their own.
+        let wait = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+            let mut answers = Vec::new();
+            for one in asked {
+                answers.extend(one.await.ok());
+            }
+            answers
+        });
+        let answers = wait.await.unwrap_or_default();
+        shared.discovery_notify.notify_one();
+        let session = session.detached(&shared);
+        match crate::quota::refusal(&answers) {
+            Some(reason) => session.send_rejected(&shared, &sender, &cmd_id, reason),
+            None => session.send_accepted(&shared, &sender, &cmd_id, "applied", Map::new()),
+        }
+        later.done(&session);
+    });
 }
 
 fn check_optional_expiry(body: &Value) -> Result<(), &'static str> {
@@ -3477,11 +3546,18 @@ async fn handle_machine_task_policy_set(
             let Some(dec) = peer_obj
                 .get("decision")
                 .and_then(Value::as_str)
-                .filter(|s| matches!(*s, "accept" | "ask" | "reject"))
+                .filter(|s| matches!(*s, "accept" | "ask" | "reject" | "default"))
             else {
                 return session.send_rejected(shared, sender, cmd_id, "invalid");
             };
-            if let Some(existing) = cfg.task_policy_peers.iter_mut().find(|p| p.source == source) {
+            // Only the default rule covers this machine's own tasks.
+            if source == shared.identity.device && dec != "default" {
+                return session.send_rejected(shared, sender, cmd_id, "invalid");
+            }
+            // `default` forgets the machine's own rule.
+            if dec == "default" {
+                cfg.task_policy_peers.retain(|p| p.source != source);
+            } else if let Some(existing) = cfg.task_policy_peers.iter_mut().find(|p| p.source == source) {
                 existing.decision = dec.to_owned();
             } else {
                 cfg.task_policy_peers.push(TaskPolicyPeer {
@@ -3519,7 +3595,11 @@ async fn handle_machine_task_policy_set(
             orch.set_allowed_projects(projs);
         }
         if let Some((source, dec)) = new_peer_policy {
-            orch.set_peer_decision(source, dec);
+            if dec == "default" {
+                orch.clear_peer_decision(&source);
+            } else {
+                orch.set_peer_decision(source, dec);
+            }
         }
     }
 
@@ -3532,8 +3612,6 @@ async fn handle_machine_task_policy_set(
 // ---------------------------------------------------------------------------
 
 const TASK_SPAWN_MAX_TEXT_BYTES: usize = 256 * 1024;
-const TASK_REQUEST_PREVIEW_MAX_BYTES: usize = 1024;
-const TASK_REQUEST_MAX_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
 fn is_wire_task_id(value: &str) -> bool {
     !value.is_empty()
@@ -3551,39 +3629,6 @@ fn is_valid_attempt_for_task(task: &str, attempt: &str) -> bool {
         && attempt.as_bytes()[task.len()] == b'.'
 }
 
-fn task_policy_plan_mode(mode: PermissionMode) -> &'static str {
-    match mode {
-        PermissionMode::ReadOnly => "read_only",
-        PermissionMode::ApprovalRequired => "approval_required",
-        PermissionMode::Auto | PermissionMode::AutoEdit | PermissionMode::FullAccess => "auto",
-    }
-}
-
-fn cut_utf8_bytes(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
-    }
-    let mut cut = max_bytes;
-    while cut > 0 && !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    s[..cut].to_owned()
-}
-
-fn new_request_uuid() -> String {
-    let mut bytes = random_bytes::<16>();
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    format!(
-        "req_{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0], bytes[1], bytes[2], bytes[3],
-        bytes[4], bytes[5],
-        bytes[6], bytes[7],
-        bytes[8], bytes[9],
-        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
-    )
-}
-
 fn strip_ckpt_from_body(body: &Value) -> Value {
     match body.as_object() {
         Some(map) => {
@@ -3595,31 +3640,7 @@ fn strip_ckpt_from_body(body: &Value) -> Value {
     }
 }
 
-fn build_task_request_record(
-    request_id: &str,
-    ts: i64,
-    status: &str,
-    base_data: &Value,
-    extra: Option<Map<String, Value>>,
-) -> RecordBody {
-    let mut data = base_data.as_object().cloned().unwrap_or_default();
-    if let Some(ext) = extra {
-        for (k, v) in ext {
-            data.insert(k, v);
-        }
-    }
-    RecordBody {
-        item: request_id.to_owned(),
-        kind: "task_request".to_owned(),
-        run: None,
-        ts,
-        status: status.to_owned(),
-        data: Value::Object(data),
-        native: None,
-    }
-}
-
-fn target_policy_for_source(
+pub(crate) fn target_policy_for_source(
     cfg: &crate::config::BosunConfig,
     self_device: &str,
     source: &str,
@@ -3737,9 +3758,12 @@ fn launch_admitted_incoming_task(
         created_at: now_ms,
         not_after_ms: None,
     };
-    let record = orch
+    let mut record = orch
         .register_authorized_spawn(spawn_req)
         .map_err(|_| "unavailable")?;
+    if record.state == TaskState::PendingPolicy {
+        record = orch.transition_task(&entry.task, TaskState::Accepted).map_err(|_| "unavailable")?;
+    }
     // An earlier process stopped between accepting the task and queueing it.
     if record.state.is_ended() {
         return Err("daemon_restarted");
@@ -4162,7 +4186,7 @@ fn handle_canonical_task_spawn(
         inbox_thread: None,
         refs: refs.iter().map(|(id, _)| id.clone()).collect(),
         request_card_data: None,
-        expires_at: not_after.min(now_ms + TASK_REQUEST_MAX_TTL_MS),
+        expires_at: not_after.min(now_ms + crate::task_ask::REQUEST_MAX_TTL_MS),
         policy_revision: cfg.task_policy_revision,
         route: session.route,
     };
@@ -4171,52 +4195,9 @@ fn handle_canonical_task_spawn(
         let Ok(inbox_thread) = shared.ensure_incoming_tasks_thread(session) else {
             return session.send_rejected(shared, sender, cmd_id, "unavailable");
         };
-        let req_id = new_request_uuid();
-        let mut card_data = Map::new();
-        card_data.insert("request".into(), json!(req_id));
-        card_data.insert("source".into(), json!(sender.device));
-        card_data.insert("task".into(), json!(task));
-        card_data.insert("attempt".into(), json!(attempt));
-        card_data.insert("spawnDigest".into(), json!(spawn_digest));
-        card_data.insert("project".into(), json!(project));
-        card_data.insert("runtime".into(), json!(runtime.as_str()));
-        card_data.insert("mode".into(), json!(task_policy_plan_mode(effective_mode)));
-        card_data.insert(
-            "textPreview".into(),
-            json!(cut_utf8_bytes(text, TASK_REQUEST_PREVIEW_MAX_BYTES)),
-        );
-        // The person decides on the task as this machine received it, so a preview that may be cut comes
-        // with all of it. A cut inside a character leaves up to three bytes unused.
-        if text.len() + 3 >= TASK_REQUEST_PREVIEW_MAX_BYTES {
-            card_data.insert("text".into(), json!(text));
+        if let Err(reason) = crate::task_ask::offer(shared, inbox_thread, entry) {
+            return session.send_rejected(shared, sender, cmd_id, reason);
         }
-        card_data.insert("expiresAt".into(), json!(entry.expires_at));
-        card_data.insert("policyRevision".into(), json!(cfg.task_policy_revision));
-        if let Some(ref prof) = profile {
-            card_data.insert("profile".into(), json!(prof));
-        }
-        let card_data_val = Value::Object(card_data);
-        let pending_record =
-            build_task_request_record(&req_id, now_ms, "pending", &card_data_val, None);
-        if shared
-            .emit_thread_record(&inbox_thread, &pending_record)
-            .is_err()
-        {
-            return session.send_rejected(shared, sender, cmd_id, "unavailable");
-        }
-        let ack = json!({
-            "op": "task_ack",
-            "task": task,
-            "attempt": attempt,
-            "state": "pending_policy",
-        });
-        entry.state = TaskState::PendingPolicy;
-        entry.request_id = Some(req_id);
-        entry.inbox_thread = Some(inbox_thread);
-        entry.request_card_data = Some(card_data_val);
-        entry.outcome_ack = Some(ack.clone());
-        shared.put_incoming_task(entry);
-        shared.send_task_ack_to_source(session.route, &sender.device, &ack);
         return session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
     }
 
@@ -4277,6 +4258,10 @@ fn handle_task_spawn(
             body,
         );
     }
+    // Another machine asks in the signed form above, which carries what §8.6 checks.
+    if sender.role == DeviceRole::Machine {
+        return session.send_rejected(shared, sender, cmd_id, "invalid");
+    }
     let Some(runtime_str) = body.get("runtime").and_then(Value::as_str) else {
         return session.send_rejected(shared, sender, cmd_id, "invalid");
     };
@@ -4330,6 +4315,10 @@ fn handle_task_spawn(
         .and_then(Value::as_str)
         .unwrap_or(&shared.identity.device)
         .to_owned();
+    // Only an agent's own tools send work to another machine, in the signed form with a key for the child.
+    if target_machine != shared.identity.device {
+        return session.send_rejected(shared, sender, cmd_id, "unsupported_target");
+    }
     let project = body
         .get("project")
         .and_then(Value::as_str)
@@ -4379,19 +4368,13 @@ fn handle_task_spawn(
         .unwrap_or_default();
     let not_after_ms = body.get("notAfter").and_then(Value::as_i64);
 
-    let source_machine = if sender.role == DeviceRole::Machine {
-        sender.device.clone()
-    } else {
-        shared.identity.device.clone()
-    };
-
     let req = TaskSpawnRequest {
         task_id: task_id.clone(),
         attempt_id: attempt_id.clone(),
         parent_thread: parent_thread.clone(),
         child_thread: child_thread.clone(),
         source_account: session.account.clone(),
-        source_machine,
+        source_machine: shared.identity.device.clone(),
         target_machine: target_machine.clone(),
         project: project.clone(),
         runtime,
@@ -4405,9 +4388,20 @@ fn handle_task_spawn(
         not_after_ms,
     };
 
-    if let crate::orchestration::SpawnPolicyDecision::Reject { reason } = orch.evaluate_spawn(&req)
-    {
-        return session.send_rejected(shared, sender, cmd_id, &reason);
+    match orch.evaluate_spawn(&req) {
+        crate::orchestration::SpawnPolicyDecision::Reject { reason } => {
+            return session.send_rejected(shared, sender, cmd_id, &reason);
+        }
+        // A client cannot read or answer a request with other ids.
+        crate::orchestration::SpawnPolicyDecision::AskApproval if !is_valid_attempt_for_task(&task_id, &attempt_id) => {
+            return session.send_rejected(shared, sender, cmd_id, "invalid");
+        }
+        _ => {}
+    }
+
+    let its_task = shared.threads.lock().unwrap().get(&child_thread).and_then(|child| child.task_id.clone());
+    if thread_exists(shared, &child_thread) && its_task.as_ref() != Some(&task_id) {
+        return session.send_rejected(shared, sender, cmd_id, "thread_exists");
     }
 
     let disabled = shared.config.lock().unwrap().runtimes_off();
@@ -4458,7 +4452,14 @@ fn handle_task_spawn(
         }
     }
 
-    match orch.handle_spawn(req) {
+    let spawned = orch.handle_spawn(req.clone());
+    if matches!(spawned, Ok((crate::orchestration::SpawnPolicyDecision::AskApproval, _))) {
+        let inbox = shared.ensure_incoming_tasks_thread(session);
+        if let Err(reason) = crate::task_ask::offer_spawn(shared, &orch, inbox, &req) {
+            return session.send_rejected(shared, sender, cmd_id, reason);
+        }
+    }
+    match spawned {
         Ok((decision, Some(record))) => {
             emit_task_card_if_tracked(shared, &orch, &record);
             let _ = queue_engine;
@@ -4548,7 +4549,7 @@ async fn handle_task_decide(
         Some(_) => return session.send_rejected(shared, sender, cmd_id, "invalid"),
     };
 
-    let Some(mut entry) = shared
+    let Some(entry) = shared
         .incoming_target_tasks
         .lock()
         .unwrap()
@@ -4562,32 +4563,14 @@ async fn handle_task_decide(
     }
 
     let now_ms = Utc::now().timestamp_millis();
-    if entry.expires_at <= now_ms {
-        if entry.state == TaskState::PendingPolicy {
-            if let (Some(ref inbox), Some(ref base_data)) =
-                (&entry.inbox_thread, &entry.request_card_data)
-            {
-                let mut ext = Map::new();
-                ext.insert("reason".into(), json!("expired"));
-                let rec = build_task_request_record(request, now_ms, "cancelled", base_data, Some(ext));
-                let _ = shared.emit_thread_record(inbox, &rec);
-            }
-            let ack = json!({
-                "op": "task_ack",
-                "task": entry.task,
-                "attempt": entry.attempt,
-                "state": "not_started",
-                "reason": "expired",
-            });
-            entry.state = TaskState::NotStarted;
-            entry.outcome_ack = Some(ack.clone());
-            shared.send_task_ack_to_source(entry.route, &entry.source, &ack);
-            shared.put_incoming_task(entry);
+    if entry.expires_at <= now_ms || entry.state == TaskState::PendingPolicy {
+        if let Some(reason) = crate::task_ask::close_if_over(shared, &entry) {
+            return session.send_rejected(shared, sender, cmd_id, reason);
         }
-        return session.send_rejected(shared, sender, cmd_id, "expired");
     }
 
-    if named_profile != entry.profile || (entry.profile.is_some() && remember == Some(true)) {
+    let once_only = entry.profile.is_some() || entry.source == shared.identity.device;
+    if named_profile != entry.profile || (once_only && remember == Some(true)) {
         return session.send_rejected(shared, sender, cmd_id, "invalid");
     }
     if entry.state != TaskState::PendingPolicy || entry.spawn_digest != spawn_digest {
@@ -4598,6 +4581,15 @@ async fn handle_task_decide(
         .require_active(&entry.source, Some(DeviceRole::Machine))
         .is_err()
     {
+        return session.send_rejected(shared, sender, cmd_id, "stale_task");
+    }
+    let Some(mut entry) = crate::task_ask::claim(shared, attempt) else {
+        return session.send_rejected(shared, sender, cmd_id, "stale_task");
+    };
+
+    if let Some(reason) = crate::task_ask::refusal_now(shared, &entry).filter(|_| decision == "accept") {
+        crate::task_ask::close_card(shared, &entry, "cancelled", json!({ "reason": "withdrawn" }));
+        crate::task_ask::end(shared, entry, TaskState::NotStarted, Some(reason));
         return session.send_rejected(shared, sender, cmd_id, "stale_task");
     }
 
@@ -4629,6 +4621,7 @@ async fn handle_task_decide(
                 .sort_by(|a, b| a.source.cmp(&b.source));
             cfg.task_policy_revision += 1;
             let _ = save_config(&shared.paths, &cfg);
+            orch.set_peer_decision(&entry.source, new_dec);
             (cfg.task_policy_revision, false, true)
         } else {
             (current_rev, skipped, false)
@@ -4636,50 +4629,22 @@ async fn handle_task_decide(
     };
 
     if policy_updated {
-        let _ = session.publish_discovery(shared, false).await;
+        shared.discovery_notify.notify_one();
     }
 
-    if let (Some(ref inbox), Some(ref base_data)) = (&entry.inbox_thread, &entry.request_card_data)
-    {
-        let mut ext = Map::new();
-        ext.insert("decision".into(), json!(decision));
-        ext.insert("decidedBy".into(), json!(sender.device));
-        ext.insert("at".into(), json!(now_ms));
-        let settled =
-            build_task_request_record(request, now_ms, "completed", base_data, Some(ext));
-        let _ = shared.emit_thread_record(inbox, &settled);
-    }
+    let decided = json!({ "decision": decision, "decidedBy": sender.device, "at": now_ms });
+    crate::task_ask::close_card(shared, &entry, "completed", decided);
 
     let state_str = if decision == "accept" {
         if let Err(reason) =
             launch_admitted_incoming_task(session, shared, queue_engine, &orch, &mut entry)
         {
-            let ack = json!({
-                "op": "task_ack",
-                "task": entry.task,
-                "attempt": entry.attempt,
-                "state": "not_started",
-                "reason": reason,
-            });
-            entry.state = TaskState::NotStarted;
-            entry.outcome_ack = Some(ack.clone());
-            shared.send_task_ack_to_source(entry.route, &entry.source, &ack);
-            shared.put_incoming_task(entry);
+            crate::task_ask::end(shared, entry, TaskState::NotStarted, Some(reason));
             return session.send_rejected(shared, sender, cmd_id, reason);
         }
         "accepted"
     } else {
-        // Declined: zero child provisioning and zero runtime execution on target!
-        let ack = json!({
-            "op": "task_ack",
-            "task": entry.task,
-            "attempt": entry.attempt,
-            "state": "declined",
-        });
-        entry.state = TaskState::Declined;
-        entry.outcome_ack = Some(ack.clone());
-        shared.send_task_ack_to_source(entry.route, &entry.source, &ack);
-        shared.put_incoming_task(entry);
+        crate::task_ask::end(shared, entry, TaskState::Declined, None);
         "declined"
     };
 
@@ -4742,11 +4707,9 @@ async fn handle_policy_set(
     let Some(if_revision) = obj.get("ifRevision").and_then(Value::as_u64) else {
         return session.send_rejected(shared, sender, cmd_id, "invalid");
     };
-    if source != "default"
-        && session
-            .list
-            .require_active(source, Some(DeviceRole::Machine))
-            .is_err()
+    // Only the default rule covers this machine's own tasks.
+    if source == shared.identity.device
+        || (source != "default" && session.list.require_active(source, Some(DeviceRole::Machine)).is_err())
     {
         return session.send_rejected(shared, sender, cmd_id, "invalid");
     }
@@ -5100,36 +5063,13 @@ async fn handle_task_cancel(
             .unwrap()
             .get(&parsed.attempt)
             .cloned();
-        if let Some(mut entry) = pending_opt {
+        if let Some(entry) = pending_opt {
             if entry.source != sender.device || entry.task != parsed.task {
                 return send_cancel_rejected(session, "denied");
             }
-            if entry.state == TaskState::PendingPolicy {
-                if let (Some(ref inbox), Some(ref req_id), Some(ref base_data)) =
-                    (&entry.inbox_thread, &entry.request_id, &entry.request_card_data)
-                {
-                    let mut ext = Map::new();
-                    ext.insert("reason".into(), json!("withdrawn"));
-                    let withdrawn = build_task_request_record(
-                        req_id,
-                        now_ms,
-                        "cancelled",
-                        base_data,
-                        Some(ext),
-                    );
-                    let _ = shared.emit_thread_record(inbox, &withdrawn);
-                }
-                let ack = json!({
-                    "op": "task_ack",
-                    "task": entry.task,
-                    "attempt": entry.attempt,
-                    "state": "cancelled",
-                });
-                entry.state = TaskState::Cancelled;
-                entry.outcome_ack = Some(ack.clone());
-                shared.send_task_ack_to_source(entry.route, &entry.source, &ack);
-                shared.put_incoming_task(entry);
-                shared.task_wait_notify.notify_waiters();
+            if let Some(entry) = crate::task_ask::claim(shared, &entry.attempt) {
+                crate::task_ask::close_card(shared, &entry, "cancelled", json!({ "reason": "withdrawn" }));
+                crate::task_ask::end(shared, entry, TaskState::Cancelled, None);
                 return session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
             }
         }

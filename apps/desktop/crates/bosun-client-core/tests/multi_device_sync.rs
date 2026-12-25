@@ -937,7 +937,7 @@ async fn a_task_from_another_machine_is_a_request_and_never_a_thread() {
     let text = "改".repeat(500);
     let request = |extra: Value| {
         let mut data = json!({
-            "request": "req_1", "source": h.machine.device, "task": "tsk_1", "attempt": "tsk_1.a1",
+            "request": "req_1", "source": h.laptop.device, "task": "tsk_1", "attempt": "tsk_1.a1",
             "spawnDigest": "A".repeat(43), "project": "prj_1", "runtime": "codex", "mode": "auto",
             "textPreview": "改".repeat(341), "expiresAt": now_ms() + 60_000, "policyRevision": 1,
         });
@@ -947,6 +947,7 @@ async fn a_task_from_another_machine_is_a_request_and_never_a_thread() {
         data
     };
     let pending = request(json!({ "text": text }));
+    let own = request(json!({ "text": text, "source": h.machine.device }));
     let settled = request(json!({ "decision": "accept", "decidedBy": h.laptop.device, "at": 1 }));
     h.append(
         "itm_thread",
@@ -989,6 +990,15 @@ async fn a_task_from_another_machine_is_a_request_and_never_a_thread() {
             "spawnDigest": "A".repeat(43), "decision": "accept", "remember": true,
         })
     );
+
+    // A machine remembers no answer to its own request.
+    h.publish("req_1", "task_request", "pending", own);
+    wait_until(|| engine.state().incoming_tasks[0].record["data"]["source"] == h.machine.device.as_str()).await;
+    engine.dispatch(decide(true)).await.unwrap();
+    let sent = h.relay.lock().unwrap().commands.last().unwrap().clone();
+    let env: CommandEnvelope = serde_json::from_value(sent).unwrap();
+    let body = open_signed_command(&env, &h.desktop.sign_public, &h.machine).unwrap();
+    assert_eq!((&body["decision"], body.get("remember")), (&json!("accept"), None));
 
     h.publish("req_1", "task_request", "completed", settled);
     wait_until(|| engine.state().incoming_tasks[0].record["status"] == "completed").await;

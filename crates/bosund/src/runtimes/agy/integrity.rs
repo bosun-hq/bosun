@@ -117,6 +117,11 @@ impl GrantIntegrity {
         }
     }
 
+    /// Whether an answerable request for the call has arrived in this process.
+    pub(super) fn has_asked(&self, tool: &str) -> bool {
+        self.calls.get(tool).is_some_and(|call| call.tracked)
+    }
+
     pub(super) fn may_grant(&self, tool: &str, id: &Value) -> bool {
         self.calls.get(tool).is_some_and(|call| {
             !self.breached
@@ -136,6 +141,8 @@ impl GrantIntegrity {
         call.outstanding = None;
         let edit = call.card.take().and_then(|(_, edit)| edit);
         if allowed {
+            // The call as it was shown: an update may have carried a field as null, which changes nothing.
+            apply(&mut call.merged, merged);
             call.grant =
                 Some(Grant { fields: exact_fields(merged), edit, consumed: false, accepted: None });
             call.refused_in_window = false;

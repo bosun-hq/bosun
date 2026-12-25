@@ -12,6 +12,7 @@ import {
   type RuntimeLabel,
 } from "@bosun/client-core";
 import { BottomSheet } from "./Primitives.tsx";
+import { usePopoverPlacement } from "./usePopoverPlacement.ts";
 
 export function ModeIcon({
   mode,
@@ -103,7 +104,6 @@ export function ModePicker({
   onSelect,
 }: ModePickerProps) {
   const [open, setOpen] = useState(false);
-  const [openBelow, setOpenBelow] = useState(false);
   const [askingMode, setAskingMode] = useState<PermissionMode | null>(null);
   const [fullAccessConfirmed, setFullAccessConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -122,20 +122,13 @@ export function ModePicker({
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  const computeOpenBelow = () => {
-    if (typeof window === "undefined" || !rootRef.current) return false;
-    const rect = rootRef.current.getBoundingClientRect();
-    const spaceAbove = rect.top;
-    const spaceBelow = window.innerHeight - rect.bottom;
-    return spaceAbove < 340 && spaceBelow > spaceAbove;
-  };
+  const placement = usePopoverPlacement(rootRef, open && !isNarrow, 324);
 
   useEffect(() => {
     if (openRequest > lastOpenReq.current) {
       lastOpenReq.current = openRequest;
       setFailed(false);
       setAskingMode(null);
-      setOpenBelow(computeOpenBelow());
       setOpen(true);
     }
   }, [openRequest]);
@@ -306,11 +299,7 @@ export function ModePicker({
         onClick={() => {
           setFailed(false);
           setAskingMode(null);
-          setOpen(prev => {
-            const next = !prev;
-            if (next) setOpenBelow(computeOpenBelow());
-            return next;
-          });
+          setOpen(prev => !prev);
         }}
       >
         <ModeIcon mode={shown} size={compact ? 14 : 15} color={modeTintColor(shown)} />
@@ -329,7 +318,8 @@ export function ModePicker({
           role="menu"
           aria-label="权限模式"
           data-testid="mode-menu"
-          className={`bosun-mode-popover${openBelow ? " bosun-mode-popover--below" : ""}`}
+          className={`bosun-mode-popover${placement.below ? " bosun-mode-popover--below" : ""}`}
+          style={{ maxHeight: placement.maxHeight }}
         >
           {nativeProfileLocked ? (
             <div data-testid="mode-native-profile-lock" className="bosun-native-lock-box">
@@ -338,7 +328,7 @@ export function ModePicker({
                 <span className="badge badge--info">原生配置</span>
               </div>
               <div className="bosun-mode-row__desc">
-                Antigravity (agy) 使用受控原生配置文件，仅支持「需确认（approval_required）」模式；切换到 Claude 或 Codex 即可默认使用 Auto 自动编辑。
+                Antigravity (agy) 使用受控原生配置文件，仅支持「需确认（approval_required）」模式；哪些操作需要批准由 Antigravity 自己决定，修改文件也可能不经询问。切换到 Claude 或 Codex 即可默认使用 Auto 自动编辑。
               </div>
             </div>
           ) : (
@@ -384,7 +374,7 @@ export function ModePicker({
                 <span className="badge badge--info">原生配置</span>
               </div>
               <div className="bosun-mode-row__desc">
-                Antigravity (agy) 使用受控原生配置文件，仅支持「需确认（approval_required）」模式；切换到 Claude 或 Codex 即可默认使用 Auto 自动编辑。
+                Antigravity (agy) 使用受控原生配置文件，仅支持「需确认（approval_required）」模式；哪些操作需要批准由 Antigravity 自己决定，修改文件也可能不经询问。切换到 Claude 或 Codex 即可默认使用 Auto 自动编辑。
               </div>
             </div>
           ) : askingMode ? (

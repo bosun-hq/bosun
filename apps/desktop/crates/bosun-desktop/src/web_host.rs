@@ -1037,6 +1037,7 @@ enum DesktopBridgeAction {
         machine_id: String,
     },
     ReconcileLocalMachine,
+    DeclineLocalMachine,
     SignOut,
 }
 
@@ -1654,6 +1655,7 @@ async fn handle_bridge_action(
             ClientAction::RefreshRuntimes { machine_id }
         }
         DesktopBridgeAction::ReconcileLocalMachine => ClientAction::ReconcileLocalMachine,
+        DesktopBridgeAction::DeclineLocalMachine => ClientAction::DeclineLocalMachine,
         DesktopBridgeAction::SignOut => ClientAction::SignOut,
     };
 

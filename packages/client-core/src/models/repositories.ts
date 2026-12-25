@@ -14,10 +14,11 @@ export interface CloneAddress {
 /** Reads an address that a machine can clone without asking anything. Null when it is not one. */
 export function parseCloneAddress(input: string): CloneAddress | null {
   const text = input.trim();
-  const scp = /^([\w.-]+)@([\w.-]+):(?!\/)(\S+)$/.exec(text);
+  // The user name can come from the machine's SSH configuration, as the host behind an alias does.
+  const scp = /^(?:([\w.-]+)@)?(\w[\w.-]*):(?![\/:])(\S+\/\S+)$/.exec(text) ?? /^([\w.-]+)@(\w[\w.-]*):(?!\/)(\S+)$/.exec(text);
   let url: URL;
   try {
-    url = new URL(scp ? `ssh://${scp[1]}@${scp[2]}/${scp[3]}` : text);
+    url = new URL(scp ? `ssh://${scp[1] ? `${scp[1]}@` : ""}${scp[2]}/${scp[3]}` : text);
   } catch {
     return null;
   }
@@ -27,7 +28,9 @@ export function parseCloneAddress(input: string): CloneAddress | null {
   const path = url.pathname.replace(/^\/+|\/+$/g, "").replace(/\.git$/, "");
   const name = path.slice(path.lastIndexOf("/") + 1);
   if (!url.hostname || !/^[\w.-]+$/.test(name) || name.startsWith(".")) return null;
-  return { url: url.href, repository: `${url.hostname}/${path}`.toLowerCase(), name };
+  // An alias may stand for a server where a path without a leading slash starts at the home, so it stays as typed.
+  const alias = scp && !scp[2]!.includes(".");
+  return { url: alias ? text : url.href, repository: `${url.hostname}/${path}`.toLowerCase(), name };
 }
 
 /** The addresses to try for a `host/owner/repo` that another machine reported. */

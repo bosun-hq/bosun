@@ -5,6 +5,7 @@ import {
   USAGE_CLOCK_SKEW_MS,
   USAGE_STALE_MS,
   type RuntimeLimitSummary,
+  type RuntimeQuotaError,
   type RuntimeQuotaGroup,
   type RuntimeQuotaWindow,
   type RuntimeSummary,
@@ -14,6 +15,7 @@ import { machineName } from "./machine-name";
 import { pastClockText, resetText } from "./reset-time";
 import { runtimeNames } from "./runtime-labels";
 import { isVisibleRuntime, isVisibleRuntimeLabel, runtimeById, runtimeByLabel, seriesOf, VISIBLE_RUNTIMES } from "./runtime-registry";
+import { cachedQuotaText } from "./quota-error-text";
 import type { ConnectionState, Machine, MachineId, Runtime, ThreadId } from "./types";
 import { canonicalAccountNumbers } from "./usage-history";
 import { visibleRuntimes } from "../models";
@@ -51,6 +53,8 @@ export interface NormalizedQuotaGroup {
   limited: boolean;
   limitedNote?: string;
   staleNote?: string;
+  /** The last reading failed, so these windows are the ones before it. */
+  quotaError?: RuntimeQuotaError;
   scheduledContinues?: { threadId: ThreadId; title: string; resumeAt: number }[];
   emptyState?: "missing" | "recheck_login";
 }
@@ -238,6 +242,18 @@ function computeStaleNote(windows: readonly NormalizedQuotaWindow[], now: number
   return undefined;
 }
 
+/** Marks windows from before a failed reading as cached. */
+function afterFailure<T extends NormalizedQuotaGroup>(group: T, error: RuntimeQuotaError | undefined, now: number): T {
+  const times = group.windows.flatMap(w => w.observedAt ?? []);
+  if (!error || times.some(at => at > error.at)) return group;
+  return {
+    ...group,
+    windows: group.windows.map(w => ({ ...w, stale: true })),
+    quotaError: error,
+    staleNote: cachedQuotaText(error, times.length ? Math.min(...times) : null, now),
+  };
+}
+
 function windowPriority(w: Pick<NormalizedQuotaWindow, "remaining" | "limited">): number {
   return w.limited ? -1 : w.remaining ?? Infinity;
 }
@@ -334,6 +350,15 @@ export function hasCurrentQuotaGroups(runtime: Pick<RuntimeSummary, "login" | "q
  *   4. Percentage-only (`unit === "%"`) entries in `runtime.nativeUsage` (backward compat; never tokens/次)
  */
 export function extractRuntimeQuotaGroups(
+  machine: Pick<Machine, "id" | "name" | "online" | "presenceUnknown" | "machineSettings" | "usage">,
+  runtime: RuntimeSummary,
+  now: number,
+  accountNumberById?: ReadonlyMap<string, { n: number }>,
+): NormalizedQuotaGroup[] {
+  return currentQuotaGroups(machine, runtime, now, accountNumberById).map(group => afterFailure(group, runtime.quotaError, now));
+}
+
+function currentQuotaGroups(
   machine: Pick<Machine, "id" | "name" | "online" | "presenceUnknown" | "machineSettings" | "usage">,
   runtime: RuntimeSummary,
   now: number,
@@ -571,13 +596,13 @@ export function buildPopoverQuotaView(
                 }
                 const windows = sortNormalizedWindows([...merged.values()]);
                 const staleNote = computeStaleNote(windows, now);
-                const { staleNote: _prevStaleNote, ...prevRest } = existing.group;
-                existing.group = {
+                const { staleNote: _prevStaleNote, quotaError: prevError, ...prevRest } = existing.group;
+                existing.group = afterFailure<NormalizedQuotaGroup>({
                   ...prevRest,
                   windows,
                   limited: windows.some(w => w.limited),
                   ...(staleNote && { staleNote }),
-                };
+                }, prevError && group.quotaError, now);
               } else {
                 slot.accountGroups.set(group.accountId, { group, machineIds: new Set([machine.id]) });
               }

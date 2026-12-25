@@ -60,6 +60,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     limits: vec![],
                     quota_groups: vec![],
                     native_usage: vec![],
+                    quota_error: None,
                     login_probe_failed: false,
                     api_key_auth: false,
                     models: vec![
@@ -104,6 +105,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     limits: vec![],
                     quota_groups: vec![],
                     native_usage: vec![],
+                    quota_error: None,
                     login_probe_failed: false,
                     api_key_auth: false,
                     models: vec![
@@ -149,6 +151,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     limits: vec![],
                     quota_groups: vec![],
                     native_usage: vec![],
+                    quota_error: None,
                     login_probe_failed: false,
                     api_key_auth: false,
                     models: vec![ModelOptionView {
@@ -201,6 +204,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     limits: vec![],
                     quota_groups: vec![],
                     native_usage: vec![],
+                    quota_error: None,
                     login_probe_failed: false,
                     api_key_auth: false,
                     models: vec![ModelOptionView {
@@ -233,6 +237,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     limits: vec![],
                     quota_groups: vec![],
                     native_usage: vec![],
+                    quota_error: None,
                     login_probe_failed: false,
                     api_key_auth: false,
                     models: vec![],
@@ -886,6 +891,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             preferred_editor: Some(EditorId::Cursor),
             installed_editors: vec![EditorId::Cursor, EditorId::VsCode, EditorId::Zed],
             local_daemon_running: true,
+            local_machine_offer: None,
             default_workspace_mode: WorkspaceMode::Worktree,
             default_permission_mode: PermissionMode::AutoEdit,
         },

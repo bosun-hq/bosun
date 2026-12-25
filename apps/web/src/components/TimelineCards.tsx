@@ -39,6 +39,7 @@ import {
   type SecretDelivery,
   type SecretItem,
   type SubtaskItem,
+  type ThreadId,
   type ToolRunItem,
 } from "@bosun/client-core";
 import { DiffView } from "./DiffView.tsx";
@@ -74,12 +75,12 @@ export function ReasoningRow({ item }: { item: ReasoningItem }) {
   );
 }
 
-export function ToolRunCard({ item }: { item: ToolRunItem }) {
-  const hasFailure = item.steps.some(s => s.status === "failed");
+export function ToolRunCard({ item, notesFor }: { item: ToolRunItem; notesFor?: ThreadId }) {
+  const hasFailure = !item.quiet && item.steps.some(s => s.status === "failed");
   const [groupOpen, setGroupOpen] = useState(hasFailure);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>(() => {
     const init: Record<string, boolean> = {};
-    for (const s of item.steps) {
+    for (const s of item.quiet ? [] : item.steps) {
       if (s.status === "failed") init[s.id] = true;
     }
     return init;
@@ -144,7 +145,7 @@ export function ToolRunCard({ item }: { item: ToolRunItem }) {
                 >
                   <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
                     <StatusDot
-                      tone={failed ? "danger" : step.status === "running" ? "info" : "success"}
+                      tone={failed ? "danger" : step.status === "running" ? "info" : step.status === "interrupted" ? "neutral" : "success"}
                       pulse={step.status === "running"}
                     />
                     <span className="truncate" style={{ fontSize: 13, color: failed ? "var(--danger)" : "var(--body)" }}>
@@ -166,7 +167,8 @@ export function ToolRunCard({ item }: { item: ToolRunItem }) {
                           borderRadius: 8,
                           background: "var(--bg-medium)",
                           color: "var(--code-fg)",
-                          overflowX: "auto",
+                          whiteSpace: "pre-wrap",
+                          wordBreak: "break-word",
                         }}
                       >
                         {step.code}
@@ -194,7 +196,7 @@ export function ToolRunCard({ item }: { item: ToolRunItem }) {
                         {step.output}
                       </pre>
                     )}
-                    {step.diff && <DiffView diff={step.diff} />}
+                    {step.diff && <DiffView diff={step.diff} {...(notesFor ? { notesFor } : {})} />}
                   </div>
                 )}
               </div>
@@ -670,22 +672,24 @@ export function QuestionCard({
     }
   };
 
+  const waiting = item.state === "waiting";
+  // The agent does not wait for a follow-up, and one click can be the whole reply.
+  const oneClick = item.followUp && item.questions.length === 1 && !item.questions[0]!.multiSelect;
+  const written = Object.values(others).some(text => text.trim());
+  // There, a written answer replaces the option that was suggested.
+  const chosen = (qId: string) => (oneClick && written ? [] : selections[qId] ?? []);
+
   const submit = () => {
     const answer: QuestionAnswer = {};
     for (const q of item.questions) {
       const otherVal = (others[q.id] ?? "").trim();
       answer[q.id] = {
-        selected: selections[q.id] ?? [],
+        selected: chosen(q.id),
         other: otherVal ? otherVal : null,
       };
     }
     return send(answer);
   };
-
-  const waiting = item.state === "waiting";
-  // The agent does not wait for a follow-up, and one click can be the whole reply.
-  const oneClick = item.followUp && item.questions.length === 1 && !item.questions[0]!.multiSelect;
-  const written = Object.values(others).some(text => text.trim());
 
   return (
     <section
@@ -708,7 +712,8 @@ export function QuestionCard({
 
       <div className="action-card__body">
         {item.questions.map(q => {
-          const picked = selections[q.id] ?? [];
+          const picked = waiting ? chosen(q.id) : item.answer?.[q.id]?.selected ?? [];
+          const own = waiting ? null : item.answer?.[q.id]?.other;
           return (
             <div key={q.id} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--title)" }}>
@@ -758,6 +763,7 @@ export function QuestionCard({
                   );
                 })}
               </div>
+              {own && <div style={{ fontSize: 13, color: "var(--subtitle)", whiteSpace: "pre-wrap" }}>回答：{own}</div>}
               {(q.allowOther || item.followUp) && waiting && (
                 <input
                   type="text"

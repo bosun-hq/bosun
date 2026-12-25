@@ -6,11 +6,15 @@ import {
   formatMoney,
   formatPercent,
   formatResetCountdown,
+  quotaEmptyText,
+  quotaObservationDigest,
+  refreshFailureText,
   runtimeMeta,
   type BosunDataSource,
   type MachineId,
   type QuotaLimitItem,
   type RuntimeLabel,
+  type UsageBucket,
   type UsageChartStyle,
   type UsageMetric,
   type UsageRange,
@@ -20,6 +24,7 @@ import {
 import { RuntimeDot, SegmentedControl } from "../components/Primitives.tsx";
 import { RuntimeLogo } from "../components/RuntimeLogo.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
+import { UsageConsentNote } from "../components/UsageConsentNote.tsx";
 import { usePreferences } from "../state/preferences.tsx";
 
 export const ALL_USAGE_RANGES: readonly { id: UsageRange; label: string }[] = [
@@ -43,7 +48,36 @@ export function usageToolbarLayout(availableWidth: number, sidebarOpen: boolean)
   return availableWidth >= USAGE_ROW_MIN_WIDTH + (sidebarOpen ? 0 : USAGE_NAV_EXTRA_WIDTH) ? "row" : "stacked";
 }
 
-export interface UsageController {
+interface UsageRefresh {
+  refreshing: boolean;
+  /** Why the last refresh failed, until newer numbers arrive. */
+  refreshError: string | null;
+  onRefresh: () => Promise<void>;
+}
+
+export function useUsageRefresh(source: BosunDataSource | null | undefined): UsageRefresh {
+  const [refreshing, setRefreshing] = useState(false);
+  const [failure, setFailure] = useState<{ source: BosunDataSource; text: string; digest: string } | null>(null);
+  const readings = () => quotaObservationDigest(source?.machines() ?? [], Date.now());
+  return {
+    refreshing,
+    refreshError: failure && failure.source === source && failure.digest === readings() ? failure.text : null,
+    onRefresh: async () => {
+      if (!source) return;
+      setRefreshing(true);
+      setFailure(null);
+      try {
+        await source.refreshUsage();
+      } catch (error) {
+        setFailure({ source, text: refreshFailureText(error), digest: readings() });
+      } finally {
+        setRefreshing(false);
+      }
+    },
+  };
+}
+
+export interface UsageController extends UsageRefresh {
   tab: UsageViewTab;
   setTab: (tab: UsageViewTab) => void;
   range: UsageRange;
@@ -52,13 +86,28 @@ export interface UsageController {
   setMachineId: (id: MachineId | null) => void;
   runtime: RuntimeLabel | null;
   setRuntime: (rt: RuntimeLabel | null) => void;
-  refreshing: boolean;
-  onRefresh: () => Promise<void>;
   onClose: () => void;
 }
 
-function metricValue(amount: number, metric: UsageMetric): string {
+function metricValue(amount: number | null, metric: UsageMetric): string {
+  if (amount === null) return "—";
   return metric === "cost" ? formatMoney(amount) : compactNumber(amount);
+}
+
+/** The sum over buckets and runtimes, or null when they hold usage but no price for any of it. */
+function metricSum(buckets: readonly UsageBucket[], runtimes: readonly RuntimeLabel[], metric: UsageMetric): number | null {
+  let sum = 0;
+  let priced = false;
+  let used = false;
+  for (const b of buckets) {
+    for (const rt of runtimes) {
+      const value = (metric === "cost" ? b.byRuntimeCost : b.byRuntimeTokens)[rt];
+      sum += value ?? 0;
+      priced ||= value !== undefined;
+      used ||= (b.byRuntimeTokens[rt] ?? 0) > 0;
+    }
+  }
+  return priced || !used ? sum : null;
 }
 
 // ---- Desktop SegGroup & FilterMenu (`apps/client/src/ui/usage/UsageBar.tsx`) ----
@@ -319,11 +368,7 @@ export function UsageBarActions({
         aria-label="刷新"
         title="刷新"
         disabled={controller.refreshing}
-        onClick={() => {
-          void Promise.resolve(controller.onRefresh()).catch(() => {
-            // Avoid unhandled rejections when manual usage refresh fails offline or over HTTP.
-          });
-        }}
+        onClick={() => void controller.onRefresh()}
       >
         <RefreshCw size={15} strokeWidth={1.8} className={controller.refreshing ? "bosun-spin" : undefined} />
       </button>
@@ -383,10 +428,7 @@ function SwimlanesChart({
           <span style={{ fontWeight: 500, color: "var(--title)" }}>{activeBucket.label}</span>
           <span>
             {runtimes
-              .map(rt => {
-                const map = metric === "cost" ? activeBucket.byRuntimeCost : activeBucket.byRuntimeTokens;
-                return `${runtimeMeta(rt).shortLabel} ${metricValue(map[rt] ?? 0, metric)}`;
-              })
+              .map(rt => `${runtimeMeta(rt).shortLabel} ${metricValue(metricSum([activeBucket], [rt], metric), metric)}`)
               .join(" · ")}
           </span>
         </div>
@@ -416,7 +458,7 @@ function SwimlanesChart({
                 </span>
               </div>
               <span className="tabular" style={{ fontSize: 14, fontWeight: 600, color: "var(--title)" }}>
-                {metricValue(rtTotal, metric)}
+                {metricValue(metricSum(buckets, [rt], metric), metric)}
               </span>
             </div>
 
@@ -438,7 +480,7 @@ function SwimlanesChart({
                   <button
                     key={b.key}
                     type="button"
-                    aria-label={`${rt} ${b.label} ${metricValue(val, metric)}`}
+                    aria-label={`${rt} ${b.label} ${metricValue(metricSum([b], [rt], metric), metric)}`}
                     onClick={() => setSelectedIdx(prev => (prev === bIdx ? null : bIdx))}
                     onMouseEnter={() => setSelectedIdx(bIdx)}
                     style={{
@@ -551,7 +593,7 @@ function StackedBarsChart({
                 </span>
               </div>
               <div className="tabular" style={{ fontSize: 14, fontWeight: 600, color: "var(--title)", marginTop: 4 }}>
-                {metricValue(val, metric)}
+                {metricValue(metricSum(buckets, [rt], metric), metric)}
               </div>
               <div className="tabular" style={{ fontSize: 11, color: "var(--description)" }}>
                 {formatPercent(val / grandTotal)}
@@ -565,11 +607,7 @@ function StackedBarsChart({
         <div className="bosun-usage-hover-strip tabular">
           <span style={{ fontWeight: 600, color: "var(--title)" }}>{hovered.label}</span>
           <span>
-            合计{" "}
-            {metricValue(
-              runtimes.reduce((acc, rt) => acc + ((metric === "cost" ? hovered.byRuntimeCost : hovered.byRuntimeTokens)[rt] ?? 0), 0),
-              metric,
-            )}
+            合计 {metricValue(metricSum([hovered], runtimes, metric), metric)}
           </span>
         </div>
       )}
@@ -723,7 +761,7 @@ function CumulativeMatrixChart({
                     return (
                       <span
                         key={b.key}
-                        title={`${rt} · ${b.label}: ${metricValue(v, metric)}`}
+                        title={`${rt} · ${b.label}: ${metricValue(metricSum([b], [rt], metric), metric)}`}
                         style={{
                           flex: "1 1 0",
                           height: 18,
@@ -779,19 +817,19 @@ function DesktopDetailTable({
         const rts = data.activeRuntimes.filter(
           rt => (b.byRuntimeCost[rt] ?? 0) > 0 || (b.byRuntimeTokens[rt] ?? 0) > 0,
         );
-        const cost = rts.reduce((s, rt) => s + (b.byRuntimeCost[rt] ?? 0), 0);
+        const cost = metricSum([b], rts, "cost");
         const tokens = rts.reduce((s, rt) => s + (b.byRuntimeTokens[rt] ?? 0), 0);
-        const val = priced ? cost : tokens;
+        const val = priced ? cost ?? 0 : tokens;
         return {
           key: b.key,
           label: b.label,
           runtimes: rts,
-          cost: Number(cost.toFixed(2)),
+          cost: cost === null ? null : Number(cost.toFixed(2)),
           tokens,
           share: grand > 0 ? val / grand : 0,
         };
       })
-      .filter(r => r.cost > 0 || r.tokens > 0);
+      .filter(r => (r.cost ?? 0) > 0 || r.tokens > 0);
   }, [data, groupMode, priced]);
 
   return (
@@ -857,7 +895,7 @@ function DesktopDetailTable({
               <div className="bosun-usage-table__numcols tabular">
                 {priced && (
                   <span className="bosun-usage-table__cost" style={{ fontWeight: 600, color: "var(--title)" }}>
-                    {formatMoney(r.cost)}
+                    {r.cost === null ? "—" : formatMoney(r.cost)}
                   </span>
                 )}
                 <span className="bosun-usage-table__share" style={{ color: "var(--description)" }}>
@@ -877,7 +915,7 @@ function DesktopDetailTable({
 
 // ---- Desktop LiveQuotaTab (`apps/client/src/ui/usage/LiveQuotaTab.tsx`) ----
 
-function DesktopLimitsView({ limits }: { limits: readonly QuotaLimitItem[] }) {
+function DesktopLimitsView({ limits, emptyText }: { limits: readonly QuotaLimitItem[]; emptyText: string }) {
   const hasPace = limits.some(l => l.kind === "percent" && l.pacePct !== undefined);
 
   const grouped = useMemo(() => {
@@ -905,7 +943,7 @@ function DesktopLimitsView({ limits }: { limits: readonly QuotaLimitItem[] }) {
       )}
 
       {grouped.length === 0 ? (
-        <div style={{ fontSize: 13.5, color: "var(--description)" }}>暂无额度数据。</div>
+        <div style={{ fontSize: 13.5, color: "var(--description)" }}>{emptyText}</div>
       ) : (
         grouped.map(group => (
           <section key={group.runtime} data-testid={`quota-runtime:${group.runtime}`} className="bosun-quota-group">
@@ -970,7 +1008,7 @@ function DesktopLimitsView({ limits }: { limits: readonly QuotaLimitItem[] }) {
                         {lim.machineName}
                       </span>
                       <span style={{ color: isLow ? "var(--warning-fg)" : "var(--description)", fontWeight: isLow ? 600 : 400, flexShrink: 0 }}>
-                        {[balanceText, resetPart].filter(Boolean).join(" · ")}
+                        {[balanceText, lim.cached && "缓存", resetPart].filter(Boolean).join(" · ")}
                       </span>
                     </div>
                     {lim.kind === "percent" && (
@@ -979,7 +1017,7 @@ function DesktopLimitsView({ limits }: { limits: readonly QuotaLimitItem[] }) {
                           className="usage-bar-fill"
                           style={{
                             width: `${Math.max(2, Math.min(100, lim.remainingPct ?? 0))}%`,
-                            background: isLow ? "var(--warning)" : meta.colorVar,
+                            background: isLow ? "var(--warning)" : lim.cached ? "var(--helper)" : meta.colorVar,
                           }}
                         />
                         {lim.pacePct !== undefined && (
@@ -998,6 +1036,25 @@ function DesktopLimitsView({ limits }: { limits: readonly QuotaLimitItem[] }) {
           </section>
         ))
       )}
+    </div>
+  );
+}
+
+/** Why numbers are missing, and the way to let a machine read them. */
+function UsageNotes({ source, data, limits, error }: {
+  source: BosunDataSource;
+  data: UsageSnapshot;
+  limits: boolean;
+  error: string | null;
+}) {
+  const notes = [...((limits && data.limitNotes) || []), ...(data.capabilities?.notes ?? [])];
+  const consent = source.allowUsage ? data.consent ?? [] : [];
+  if (notes.length === 0 && consent.length === 0 && !error) return null;
+  return (
+    <div className="bosun-usage-notes" data-testid="usage-capability-notes">
+      {error && <div role="alert" className="bosun-usage-note" style={{ color: "var(--danger)" }}>{error}</div>}
+      {consent.map(request => <UsageConsentNote key={request.machineId} source={source} request={request} />)}
+      {notes.map(note => <div key={note} className="bosun-usage-note">{note}</div>)}
     </div>
   );
 }
@@ -1024,7 +1081,7 @@ export function UsageTab({
   const [localRange, setLocalRange] = useState<UsageRange>("30d");
   const [localMachineId, setLocalMachineId] = useState<MachineId | null>(null);
   const [localRuntime, setLocalRuntime] = useState<RuntimeLabel | null>(null);
-  const [localRefreshing, setLocalRefreshing] = useState(false);
+  const localRefresh = useUsageRefresh(source);
   const [picker, setPicker] = useState<"machine" | "runtime" | "range" | null>(null);
   const [sourceRev, setSourceRev] = useState(0);
 
@@ -1041,31 +1098,13 @@ export function UsageTab({
   const setMachineId = controller ? controller.setMachineId : setLocalMachineId;
   const runtime = controller ? controller.runtime : localRuntime;
   const setRuntime = controller ? controller.setRuntime : setLocalRuntime;
-  const refreshing = controller ? controller.refreshing : localRefreshing;
-
-  const handleRefresh = async () => {
-    if (controller) {
-      try {
-        await controller.onRefresh();
-      } catch {
-        // Avoid unhandled rejections when manual usage refresh fails offline or over HTTP.
-      }
-      return;
-    }
-    setLocalRefreshing(true);
-    try {
-      await source.refreshUsage();
-    } catch {
-      // Handled via connection/status state without unhandled promise rejections.
-    } finally {
-      setLocalRefreshing(false);
-    }
-  };
+  const { refreshing, refreshError, onRefresh } = controller ?? localRefresh;
 
   void dataVersion;
   void sourceRev;
   const machines = source.machines();
   const data = source.usage({ range, machineId, runtime });
+  const quotaEmpty = quotaEmptyText(machineId ? machines.filter(m => m.id === machineId) : machines, runtime);
   const unfilteredSnapshot =
     runtime !== null || machineId !== null
       ? source.usage({ range, machineId: null, runtime: null })
@@ -1083,6 +1122,9 @@ export function UsageTab({
   };
 
   const metric: UsageMetric = tab === "tokens" ? "tokens" : "cost";
+  const tokensKnown = caps.historyAvailable !== false;
+  const known = tokensKnown && (metric === "tokens" || caps.costAvailable !== false);
+  const headline = !known ? "—" : metric === "cost" ? formatMoney(data.totalCostUsd) : compactNumber(data.totalTokens);
   const machineLabel = machineId ? machines.find(m => m.id === machineId)?.name ?? "机器" : "所有机器";
   const runtimeLabel = runtime ?? "所有运行时";
   const rangeLabel = ALL_USAGE_RANGES.find(r => r.id === range)?.label ?? "30 天";
@@ -1102,10 +1144,10 @@ export function UsageTab({
   const splitTotal = Math.max(1, splitParts.reduce((s, p) => s + p.value, 0));
 
   const renderChart = (style: UsageChartStyle) => {
-    if (data.buckets.length === 0 || data.activeRuntimes.length === 0) {
+    if (!known || data.buckets.length === 0 || data.activeRuntimes.length === 0) {
       return (
         <div data-testid="usage-history-empty" style={{ fontSize: 13.5, color: "var(--description)", padding: "8px 0" }}>
-          暂无历史数据
+          {known || !tokensKnown ? "暂无历史数据" : "暂无费用数据"}
         </div>
       );
     }
@@ -1121,7 +1163,7 @@ export function UsageTab({
     const totalInput = data.tokenSplit.cacheRead + data.tokenSplit.cacheWrite + data.tokenSplit.uncachedInput;
     const factsText = [
       data.sessions > 0 ? `${data.sessions} 个会话` : null,
-      `${data.activeRuntimes.length} 个运行时`,
+      data.activeRuntimes.length > 0 ? `${data.activeRuntimes.length} 个运行时` : null,
     ]
       .filter(Boolean)
       .join(" · ");
@@ -1129,7 +1171,7 @@ export function UsageTab({
     const kpiMetrics: { id: string; label: string; value: string; empty?: boolean; success?: boolean }[] =
       metric === "cost"
         ? [
-            { id: "tokens", label: "总 token", value: compactNumber(data.totalTokens) },
+            { id: "tokens", label: "总 token", value: tokensKnown ? compactNumber(data.totalTokens) : "—", empty: !tokensKnown },
             {
               id: "read",
               label: "缓存读取",
@@ -1202,15 +1244,7 @@ export function UsageTab({
               </div>
             )}
 
-            {caps.notes && caps.notes.length > 0 && (
-              <div className="bosun-usage-notes" data-testid="usage-capability-notes">
-                {caps.notes.map((note, idx) => (
-                  <div key={idx} className="bosun-usage-note">
-                    {note}
-                  </div>
-                ))}
-              </div>
-            )}
+            <UsageNotes source={source} data={data} limits={tab === "limits"} error={refreshError} />
 
             {tab !== "limits" ? (
               <div data-testid={`usage-${metric}`} className="bosun-usage-cost-body">
@@ -1222,7 +1256,7 @@ export function UsageTab({
                       className={`bosun-usage-summary-val tabular${compact ? " bosun-usage-summary-val--compact" : ""}`}
                       data-testid="usage-headline-total"
                     >
-                      {metric === "cost" ? formatMoney(data.totalCostUsd) : compactNumber(data.totalTokens)}
+                      {headline}
                     </div>
                     <span className="bosun-usage-summary-facts tabular">{factsText}</span>
                   </div>
@@ -1293,7 +1327,7 @@ export function UsageTab({
                 <DesktopDetailTable data={data} metric={metric} range={range} />
               </div>
             ) : (
-              <DesktopLimitsView limits={data.limits} />
+              <DesktopLimitsView limits={data.limits} emptyText={quotaEmpty} />
             )}
           </div>
         </div>
@@ -1351,7 +1385,7 @@ export function UsageTab({
             className="btn--icon"
             aria-label="刷新用量"
             disabled={refreshing}
-            onClick={() => void handleRefresh()}
+            onClick={() => void onRefresh()}
           >
             <RefreshCw size={17} strokeWidth={1.8} />
           </button>
@@ -1377,14 +1411,15 @@ export function UsageTab({
 
       <div className="scroll-body">
         <div className="usage-page">
+          <UsageNotes source={source} data={data} limits={tab === "limits"} error={refreshError} />
           {tab !== "limits" ? (
             <>
               <div>
                 <div className="usage-total" data-testid="usage-headline-total">
-                  {metric === "cost" ? formatMoney(data.totalCostUsd) : compactNumber(data.totalTokens)}
+                  {headline}
                 </div>
                 <div className="tabular" style={{ fontSize: 13, color: "var(--description)", marginTop: 4 }}>
-                  {[data.sessions > 0 ? `${data.sessions} 个会话` : null, `${data.activeRuntimes.length} 个已启用运行时`]
+                  {[data.sessions > 0 ? `${data.sessions} 个会话` : null, data.activeRuntimes.length > 0 ? `${data.activeRuntimes.length} 个已启用运行时` : null]
                     .filter(Boolean)
                     .join(" · ")}
                 </div>
@@ -1465,6 +1500,7 @@ export function UsageTab({
                 <div style={{ fontSize: 13, fontWeight: 500, color: "var(--title)", marginBottom: 8 }}>
                   模型排行
                 </div>
+                {data.models.length === 0 && <div style={{ fontSize: 12.5, color: "var(--description)" }}>暂无数据</div>}
                 {data.models.map((row, idx) => {
                   const share = metric === "cost" ? row.shareCost : row.shareTokens;
                   const meta = runtimeMeta(row.runtime);
@@ -1488,7 +1524,7 @@ export function UsageTab({
                         <div className="tabular" style={{ display: "inline-flex", alignItems: "baseline", gap: 10, flexShrink: 0 }}>
                           <span style={{ fontSize: 12, color: "var(--description)" }}>{formatPercent(share)}</span>
                           <span style={{ fontSize: 13.5, fontWeight: 600, color: "var(--title)" }}>
-                            {metric === "cost" ? formatMoney(row.costUsd) : compactNumber(row.tokens)}
+                            {metric === "tokens" ? compactNumber(row.tokens) : row.costUsd === null ? "—" : formatMoney(row.costUsd)}
                           </span>
                         </div>
                       </div>
@@ -1525,6 +1561,9 @@ export function UsageTab({
                 </span>
               </div>
 
+              {data.limits.length === 0 && (
+                <div style={{ fontSize: 13.5, color: "var(--description)" }}>{quotaEmpty}</div>
+              )}
               {data.limits.map(lim => {
                 const isLow = lim.kind === "percent" && (lim.limited || (lim.remainingPct ?? 100) <= 15);
                 const meta = runtimeMeta(lim.runtime);
@@ -1549,6 +1588,7 @@ export function UsageTab({
                         </div>
                         <div className="tabular" style={{ fontSize: 12.5, color: "var(--description)", marginTop: 2 }}>
                           {lim.windowLabel} · {lim.machineName}
+                          {lim.cached ? " · 缓存" : ""}
                           {lim.resetAt ? ` · ${formatResetCountdown(lim.resetAt)}` : ""}
                         </div>
                       </div>
@@ -1578,7 +1618,7 @@ export function UsageTab({
                           className="usage-bar-fill"
                           style={{
                             width: `${Math.max(2, Math.min(100, lim.remainingPct ?? 0))}%`,
-                            background: isLow ? "var(--warning)" : meta.colorVar,
+                            background: isLow ? "var(--warning)" : lim.cached ? "var(--helper)" : meta.colorVar,
                           }}
                         />
                         {lim.pacePct !== undefined && (

@@ -293,19 +293,18 @@ pub fn parse_codex_rate_limits(raw: &Value, observed_at_ms: i64) -> Vec<RuntimeL
         return Vec::new();
     };
 
-    // Prefer account-wide `"codex"` bucket in `rateLimitsByLimitId`, then `rateLimits`, then first bucket.
-    let bucket: Option<&serde_json::Map<String, Value>> =
-        if let Some(by_id) = root.get("rateLimitsByLimitId").and_then(Value::as_object) {
-            by_id
-                .get("codex")
-                .and_then(Value::as_object)
-                .or_else(|| root.get("rateLimits").and_then(Value::as_object))
-                .or_else(|| by_id.values().find_map(Value::as_object))
-        } else if let Some(legacy) = root.get("rateLimits").and_then(Value::as_object) {
-            Some(legacy)
-        } else {
-            Some(root)
-        };
+    // The account's own bucket is `"codex"`. A bucket of one model says nothing about the account.
+    let account_wide = |bucket: &&serde_json::Map<String, Value>| {
+        let id = bucket.get("limitId").or_else(|| bucket.get("limit_id")).and_then(Value::as_str);
+        id.is_none_or(|id| id == "codex")
+    };
+    let by_id = root.get("rateLimitsByLimitId").and_then(Value::as_object);
+    let nested = by_id.is_some() || root.contains_key("rateLimits");
+    let bucket = by_id
+        .and_then(|by_id| by_id.get("codex"))
+        .and_then(Value::as_object)
+        .or_else(|| root.get("rateLimits").and_then(Value::as_object).filter(account_wide))
+        .or_else(|| (!nested).then_some(root).filter(account_wide));
 
     let Some(bucket) = bucket else {
         return Vec::new();
@@ -344,6 +343,19 @@ pub fn parse_codex_rate_limits(raw: &Value, observed_at_ms: i64) -> Vec<RuntimeL
             limited: used_pct >= 100.0,
         });
     }
+    // Codex can stop an account while its windows still have room, for example at a spending limit.
+    let blocked = root.get("ordinaryUsageAllowed") == Some(&Value::Bool(false))
+        || bucket.get("spendControlReached") == Some(&Value::Bool(true))
+        || bucket.get("rateLimitReachedType").is_some_and(Value::is_string);
+    if blocked && !out.iter().any(|limit| limit.limited) {
+        out.push(RuntimeLimitSummary {
+            window: LimitWindowKind::Unknown,
+            remaining: None,
+            reset_at: None,
+            observed_at: Some(observed_at_ms),
+            limited: true,
+        });
+    }
     out
 }
 
@@ -353,6 +365,8 @@ pub struct CodexLiveProbe {
     pub api_key_auth: bool,
     pub account_id: Option<String>,
     pub models: Option<Vec<RuntimeModel>>,
+    /// Codex was asked for its limits, which only a subscription with a known identity is.
+    pub quota_asked: bool,
     pub limits: Vec<RuntimeLimitSummary>,
 }
 
@@ -378,7 +392,8 @@ async fn read_rpc_response(
         let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        if msg.get("id").and_then(Value::as_u64) == Some(expected_id) {
+        // Each side numbers its own requests, so a request can carry the same ID.
+        if msg.get("method").is_none() && msg.get("id").and_then(Value::as_u64) == Some(expected_id) {
             if let Some(err) = msg.get("error") {
                 return Err(format!("rpc error: {err}"));
             }
@@ -571,6 +586,7 @@ async fn probe_codex_live_inner(binary: &Path, read_usage: bool) -> CodexLivePro
 
         // 5. account/rateLimits/read (subscription accounts with verified identity only)
         if read_usage && !probe.api_key_auth && probe.account_id.is_some() {
+            probe.quota_asked = true;
             let rl_id = next_id;
             if write_json_line(
                 &mut stdin,
@@ -948,6 +964,29 @@ pub struct AgyCatalogProbe {
     pub models: Option<Vec<RuntimeModel>>,
 }
 
+/// Reads the answer to `expected_id`. The probe offers the CLI nothing, so its own requests are refused.
+async fn read_acp_response(
+    stdin: &mut ChildStdin,
+    lines: &mut Lines<BufReader<ChildStdout>>,
+    expected_id: u64,
+) -> Result<Value, String> {
+    while let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? {
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+        if msg.get("method").is_some() {
+            if let Some(id) = msg.get("id") {
+                let error = json!({ "code": -32601, "message": "Unsupported ACP request" });
+                write_json_line(stdin, &json!({ "jsonrpc": "2.0", "id": id, "error": error })).await?;
+            }
+        } else if msg["id"].as_u64() == Some(expected_id) {
+            return match msg.get("error").filter(|error| !error.is_null()) {
+                Some(error) => Err(format!("rpc error: {error}")),
+                None => Ok(msg["result"].clone()),
+            };
+        }
+    }
+    Err("eof waiting for rpc response".to_owned())
+}
+
 /// Spawns a short-lived `agy acp` process with `AGY_CLI_DISABLE_AUTO_UPDATE=true`,
 /// runs `initialize` + `session/new` in an empty temp dir (zero turns), reads models,
 /// closes/deletes the temp session, and exits.
@@ -1010,7 +1049,7 @@ async fn probe_agy_catalog_inner(binary: &Path) -> AgyCatalogProbe {
             }),
         )
         .await?;
-        let init_res = read_rpc_response(&mut lines, 1).await?;
+        let init_res = read_acp_response(&mut stdin, &mut lines, 1).await?;
         if init_res.get("protocolVersion").and_then(Value::as_u64) != Some(1) {
             return Ok::<_, String>(probe);
         }
@@ -1019,10 +1058,8 @@ async fn probe_agy_catalog_inner(binary: &Path) -> AgyCatalogProbe {
             .and_then(|a| a.get("version"))
             .and_then(Value::as_str)
             .map(str::to_owned);
-        if let Some(ref v) = reported_ver {
-            if !agy_version_is_supported(v) {
-                return Ok(probe);
-            }
+        if !reported_ver.as_deref().is_some_and(agy_version_is_supported) {
+            return Ok(probe);
         }
         probe.version = reported_ver;
 
@@ -1040,7 +1077,7 @@ async fn probe_agy_catalog_inner(binary: &Path) -> AgyCatalogProbe {
             }),
         )
         .await?;
-        let new_res = match read_rpc_response(&mut lines, 2).await {
+        let new_res = match read_acp_response(&mut stdin, &mut lines, 2).await {
             Err(error) if error.contains("\"code\":-32000") => {
                 probe.signed_out = true;
                 return Ok(probe);
@@ -1084,7 +1121,7 @@ async fn probe_agy_catalog_inner(binary: &Path) -> AgyCatalogProbe {
                 .await;
                 let _ = tokio::time::timeout(
                     Duration::from_secs(2),
-                    read_rpc_response(&mut lines, 3),
+                    read_acp_response(&mut stdin, &mut lines, 3),
                 )
                 .await;
             }
@@ -1309,6 +1346,37 @@ done
         assert!(!limits[1].limited);
     }
 
+    #[test]
+    fn codex_windows_follow_their_length_and_ignore_other_buckets() {
+        let weekly = json!({ "usedPercent": 32, "windowDurationMins": 10080, "resetsAt": 1_800_500_000 });
+        let kinds = |raw: &Value| {
+            parse_codex_rate_limits(raw, 1_799_000_000_000)
+                .into_iter()
+                .map(|limit| (limit.window, limit.remaining, limit.limited))
+                .collect::<Vec<_>>()
+        };
+        // A plan with only a weekly window has it in the first slot.
+        let weekly_first = json!({ "rateLimits": { "limitId": "codex", "primary": weekly, "secondary": null } });
+        assert_eq!(kinds(&weekly_first), [(LimitWindowKind::Weekly, Some(0.6799999999999999), false)]);
+
+        let other = json!({ "limitId": "codex_other", "primary": weekly });
+        assert_eq!(kinds(&json!({ "rateLimits": other })), []);
+        assert_eq!(kinds(&json!({ "rateLimits": other, "rateLimitsByLimitId": { "codex_other": other } })), []);
+    }
+
+    #[test]
+    fn a_codex_account_stopped_with_room_in_its_windows_is_limited() {
+        let read = |raw: Value| parse_codex_rate_limits(&raw, 1_799_000_000_000);
+        let bucket = json!({ "limitId": "codex", "primary": { "usedPercent": 10, "windowDurationMins": 300 } });
+        assert!(read(json!({ "ordinaryUsageAllowed": true, "rateLimits": bucket })).iter().all(|limit| !limit.limited));
+        for (key, value) in [("spendControlReached", json!(true)), ("rateLimitReachedType", json!("rate_limit_reached"))] {
+            let mut stopped = bucket.clone();
+            stopped[key] = value;
+            assert!(read(json!({ "rateLimits": stopped })).iter().any(|limit| limit.limited), "{key}");
+        }
+        assert!(read(json!({ "ordinaryUsageAllowed": false, "rateLimits": bucket })).iter().any(|limit| limit.limited));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn probe_claude_models_omits_bare_so_oauth_catalogs_work() {
@@ -1457,6 +1525,16 @@ done
             std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
             let probe = probe_codex_live_with_usage(&binary, 10, true).await;
             assert_eq!((probe.limits.len(), probe.account_id.is_some()), (kept, kept == 1), "{second_user}");
+            assert!(probe.quota_asked, "{second_user}");
         }
+        // A provider of the person's own needs no account, and has no limits to ask for.
+        std::fs::write(&binary, r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  [ -n "$id" ] && printf '{"id":%s,"result":{"account":null,"requiresOpenaiAuth":false}}\n' "$id"
+done
+"#).unwrap();
+        let probe = probe_codex_live_with_usage(&binary, 10, true).await;
+        assert_eq!((probe.login, probe.account_id.is_some(), probe.quota_asked), (Some(LoginState::LoggedIn), false, false));
     }
 }

@@ -1,7 +1,8 @@
 import type { IncomingTask, IncomingTaskDecision, IncomingTaskOutcome } from "./models/incoming-tasks.ts";
 import type { WorkTaskPullRequest } from "./models/pull-requests.ts";
 import type { DiscoveredProject, RuntimeSummary, UsageSummary } from "@bosun/identity";
-import type { FolderNavigation, PermissionMode, ProjectFolders, WorkspaceCleanupAfter } from "@bosun/protocol";
+import type { DevelopmentPortsState, FolderNavigation, MachineTaskPolicy, PermissionMode, ProjectFolders, UsageConsentState, WorkspaceCleanupAfter } from "@bosun/protocol";
+import type { TaskPolicyEdit } from "./models/task-policy.ts";
 import type {
   BrowserShareSessionRecord,
   ChildDecisionRecord,
@@ -19,8 +20,11 @@ import type {
   WebhookBindingRecord,
   WebhookIngestOutcomeRecord,
 } from "./automation.ts";
+import type { ContextEdit } from "@bosun/protocol";
 import type { ProjectContext, ThreadResult } from "./models/project-context.ts";
+import type { ProjectTicket, ProjectTicketEdit, ThreadBrief, ThreadBriefEdit } from "./models/thread-brief.ts";
 import type { ThreadMoveRecord } from "./models/thread-chain.ts";
+import type { ThreadLink } from "./models/thread-links.ts";
 import type { MoveThreadInput, MoveThreadResult, ThreadMoveStatus } from "./thread-mover.ts";
 
 export type { DiscoveredProject, FolderNavigation, PermissionMode, ProjectFolders, RuntimeSummary, WorkspaceCleanupAfter };
@@ -85,6 +89,9 @@ export interface Machine {
   blockedRuntimes?: RuntimeId[];
   projects: ProjectInfo[];
   usage?: UsageSummary;
+  /** Whose history and quota the machine may read. Older machines say nothing. */
+  usageConsent?: UsageConsentState;
+  usageImport?: "idle" | "running" | "complete" | "failed";
   workspaceCleanup?: WorkspaceCleanupAfter;
   supportsWorktree?: boolean;
   supportsScratch?: boolean;
@@ -92,14 +99,42 @@ export interface Machine {
   supportsProjectChat?: boolean;
   /** The machine gives its Threads the context of their project. */
   supportsProjectContext?: boolean;
+  /** The machine takes edits of the context that waited for it, and a newer context along with a message. */
+  supportsContextEdits?: boolean;
+  /** Threads on this machine can have a brief. */
+  supportsThreadBrief?: boolean;
+  /** A main chat on this machine keeps tickets for later. */
+  supportsProjectTickets?: boolean;
+  /** The machine keeps the links between Threads and tells their agents about them. */
+  supportsThreadLinks?: boolean;
   /** The machine lists its folders and registers one that the user picks. */
   supportsProjectFolders?: boolean;
   /** The machine can clone a repository into one of its folders. */
   supportsProjectClone?: boolean;
   /** The machine can hand a thread over to another machine, and take one over. */
   supportsThreadMove?: boolean;
+  /** What the machine does with tasks from other machines. */
+  taskPolicy?: MachineTaskPolicy;
+  /** The machine can drop the rule for one machine. Older ones can only change it. */
+  supportsTaskPolicyReset?: boolean;
+  /** Whether the user's devices may see and open the servers that threads start there. */
+  developmentPorts?: DevelopmentPortsState;
   /** Directories the machine's agents used lately that are not registered. */
   discovered?: DiscoveredProject[];
+}
+
+/** A server that a thread's agent started and that listens on the machine's own address only. */
+export interface DevelopmentServer {
+  port: number;
+  process?: { name: string; pid: number };
+}
+
+/** What a server answered for one page. Nothing of it ran. */
+export interface DevelopmentServerPage {
+  path: string;
+  status: number;
+  html: boolean;
+  text: string;
 }
 
 export interface ModelOption {
@@ -170,6 +205,18 @@ export interface ThreadSummary {
   createdAt?: number;
   /** On a main chat: what every Thread of the project starts from. */
   projectContext?: ProjectContext;
+  /** On a main chat: edits of its context that its machine may not have saved yet. `shownContext` applies them. */
+  contextEdits?: ContextEdit[];
+  /** What this Thread has to do and why. */
+  brief?: ThreadBrief;
+  /** The version of the brief that the current one replaced. */
+  briefBefore?: ThreadBrief;
+  /** The ticket that this Thread was started from. */
+  ticketId?: string;
+  /** On a main chat: what was written down for later, also what was closed. See `openTickets`. */
+  tickets?: readonly ProjectTicket[];
+  /** The links that this thread recorded itself. `linkedThreads` joins them with those of the other side. */
+  links?: readonly ThreadLink[];
   /** The pull request of the branch this thread works on. */
   pullRequest?: WorkTaskPullRequest;
   /** The closing summary, once the agent called the Thread finished. */
@@ -284,6 +331,8 @@ export interface ToolRunItem {
   kind: "tool_run";
   id: string;
   summary: string;
+  /** Commands and tools: a failed one is normal while an agent works, so it does not stand out. */
+  quiet?: true;
   steps: ToolStep[];
   ts: number;
 }
@@ -573,10 +622,25 @@ export interface UsageBucket {
   byRuntimeTokens: Partial<Record<RuntimeLabel, number>>;
 }
 
+export interface UsageFilter {
+  range: UsageRange;
+  machineId: MachineId | null;
+  runtime: RuntimeLabel | null;
+}
+
+/** A machine that keeps the numbers of these agents back until someone allows them. */
+export interface UsageConsentRequest {
+  machineId: MachineId;
+  machineName: string;
+  online: boolean;
+  runtimes: RuntimeId[];
+}
+
 export interface UsageModelRow {
   model: string;
   runtime: RuntimeLabel;
-  costUsd: number;
+  /** Null for a model without a price. */
+  costUsd: number | null;
   tokens: number;
   shareCost: number;
   shareTokens: number;
@@ -603,6 +667,8 @@ export interface QuotaLimitItem {
   /** Uniform pace reference 0..100 (where expected remaining would be). */
   pacePct?: number;
   limited?: boolean;
+  /** Read before the last, failed refresh. */
+  cached?: boolean;
   resetAt?: number;
   /** For `tokens`: raw numeric count (formatted via compactNumber). */
   tokenCount?: number;
@@ -617,6 +683,10 @@ export interface UsageCapabilities {
   tokenSplitAvailable: boolean;
   cacheWriteAvailable: boolean;
   cacheSavingsAvailable: boolean;
+  /** False when no selected machine reported history, so the totals are unknown rather than zero. */
+  historyAvailable?: boolean;
+  /** False when no request of the selection has a price. */
+  costAvailable?: boolean;
   notes?: string[];
 }
 
@@ -630,7 +700,10 @@ export interface UsageSnapshot {
   buckets: UsageBucket[];
   models: UsageModelRow[];
   limits: QuotaLimitItem[];
+  /** Why quotas are missing or old, one line for each agent on a machine. */
+  limitNotes?: string[];
   capabilities?: UsageCapabilities;
+  consent?: UsageConsentRequest[];
 }
 
 export interface DeviceRosterItem {
@@ -654,6 +727,9 @@ export interface PendingDeviceJoin {
   sas: string;
   expiresAt: number;
 }
+
+/** `ask` until the person has answered; `available` once they said no or starting it failed. */
+export type LocalMachineOffer = "ask" | "available";
 
 export interface MachineInviteCandidate {
   readonly device: string;
@@ -704,6 +780,8 @@ export interface CreateThreadInput {
   title?: string;
   text: string;
   attachments?: PendingAttachment[];
+  /** The Threads it is linked to from the start. */
+  links?: readonly ThreadId[];
   /** The ID to create it under, when it was chosen before. */
   id?: { thread: ThreadId; nonce: string };
   /** The thread on another machine that this one carries on. `package` comes from that machine, unchanged. */
@@ -712,6 +790,12 @@ export interface CreateThreadInput {
   expiresAt?: number;
   /** The project context for a main chat that starts with one. */
   context?: ProjectContext;
+  /** What the Thread has to do. It goes with `home`. A machine that cannot keep one gets it in the first message. */
+  brief?: Pick<ThreadBrief, "text" | "by">;
+  /** The ticket of `home` that this Thread is started from. It is closed once the Thread exists. */
+  ticket?: string;
+  /** The open tickets of a main chat that this one carries on. */
+  tickets?: readonly ProjectTicket[];
 }
 
 export type DataEvent =
@@ -737,16 +821,22 @@ export interface BosunDataSource {
   thread(threadId: ThreadId): ThreadSnapshot | undefined;
   /** Whether the thread was deleted for good, here or on another device. */
   isThreadDeleted?(threadId: ThreadId): boolean;
+  /** Whether messages of the thread are still being fetched, or could not be read on this device. */
+  isThreadIncomplete?(threadId: ThreadId): boolean;
   attentionItems(): AttentionItem[];
   subtasks(): SubtaskItem[];
   /** Tasks that other machines sent and that were not decided when this was read. */
   incomingTasks?(): IncomingTask[];
   /** Signs one decision. With `remember` the target treats every later task of that machine the same way. */
   decideIncomingTask?(id: string, decision: IncomingTaskDecision, remember: boolean): Promise<IncomingTaskOutcome>;
-  usage(filter: { range: UsageRange; machineId: MachineId | null; runtime: RuntimeLabel | null }): UsageSnapshot;
+  usage(filter: UsageFilter): UsageSnapshot;
   devices(): DeviceRosterItem[];
   pendingDeviceJoins?(): PendingDeviceJoin[];
   respondDeviceJoin?(id: string, approve: boolean): Promise<void>;
+  /** Set in the desktop app while this computer could run tasks for the account and does not yet. */
+  localMachineOffer?(): LocalMachineOffer | null;
+  /** `true` installs the background service and adds this computer to the account. */
+  answerLocalMachineOffer?(allow: boolean): Promise<void>;
   inviteMachine?(signal?: AbortSignal): Promise<MachineInviteHandle>;
   refreshMachines?(): Promise<void>;
   subscribe(listener: (event: DataEvent) => void): () => void;
@@ -796,6 +886,19 @@ export interface BosunDataSource {
   cloneProject?(machineId: MachineId, input: CloneProjectInput): Promise<string>;
   /** Replaces the context of a project. Fails when `context.rev` is no longer the current one. */
   setProjectContext?(chatId: ThreadId, context: ProjectContext): Promise<void>;
+  /**
+   * Changes the context from `before`, which the person saw, to `after`, and settles the conflicts in `resolves`. It is
+   * kept until the main chat's machine has saved it, so it also works while that machine is offline.
+   */
+  editProjectContext?(chatId: ThreadId, before: ProjectContext, after: ProjectContext, resolves?: readonly string[]): Promise<void>;
+  /** Replaces the brief of a Thread. Fails with `conflict` when `rev` is no longer the current one. */
+  setThreadBrief?(threadId: ThreadId, edit: ThreadBriefEdit): Promise<void>;
+  /** Adds a ticket (`rev` 0) or changes one. Fails with `conflict` when `rev` is no longer the current one. */
+  saveTicket?(chatId: ThreadId, edit: ProjectTicketEdit): Promise<void>;
+  /** Deletes a ticket that was not started. */
+  deleteTicket?(chatId: ThreadId, ticketId: string): Promise<void>;
+  /** Links two Threads, or removes the link. Resolves once one of their machines, if one is online, recorded it. */
+  linkThread?(threadId: ThreadId, otherId: ThreadId, linked: boolean): Promise<void>;
   /** Carries a thread on in a new thread on another machine, and closes this one for good. */
   moveThread?(threadId: ThreadId, input: MoveThreadInput): Promise<MoveThreadResult>;
   /** What is known about a move of this thread that is not over, or that this device just made. */
@@ -809,8 +912,19 @@ export interface BosunDataSource {
   markThreadRead?(threadId: ThreadId): Promise<void>;
   setThreadPinned?(threadId: ThreadId, pinned: boolean): Promise<void>;
   setThreadArchived?(threadId: ThreadId, archived: boolean): Promise<void>;
+  /** Changes one part of the machine's rules for tasks from other machines. Fails when they changed meanwhile. */
+  setTaskPolicy?(machineId: MachineId, edit: TaskPolicyEdit): Promise<void>;
+  setDevelopmentPorts?(machineId: MachineId, enabled: boolean): Promise<void>;
+  /** False when the service has no way for this client to talk to a machine directly. */
+  readonly reachesDevelopmentServers?: boolean;
+  developmentServers?(threadId: ThreadId): Promise<DevelopmentServer[]>;
+  /** Reads the start page of a server on another computer once. */
+  readDevelopmentServer?(threadId: ThreadId, server: DevelopmentServer): Promise<DevelopmentServerPage>;
+  stopDevelopmentServer?(threadId: ThreadId, server: DevelopmentServer): Promise<void>;
   setWorkspaceCleanup(machineId: MachineId, after: WorkspaceCleanupAfter): Promise<void>;
   refreshUsage(machineId?: MachineId): Promise<void>;
+  /** Lets a machine read the history and quota of these agents, on top of those it may read already. */
+  allowUsage?(machineId: MachineId, runtimes: readonly RuntimeId[]): Promise<void>;
   refreshRuntimes?(machineId: MachineId): Promise<void>;
   getWebPushCapability?(): { supported: boolean; vapidPublicKey?: string };
   getRegisteredWebPush?(): WebPushRegistrationPayload | null;

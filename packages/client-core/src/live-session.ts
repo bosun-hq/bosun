@@ -15,6 +15,7 @@ import {
 import {
   authenticateThreadMeta,
   buildCommand,
+  buildPortMessage,
   DeviceList,
   isDeviceId,
   Keyring,
@@ -22,6 +23,7 @@ import {
   openCommand,
   openDiscovery,
   openGrant,
+  openPortMessage,
   openThreadFrame,
   openThreadHistory,
   openThreadRecord,
@@ -67,6 +69,7 @@ import {
   type ArtifactRecordData,
   type CommandEnvelope,
   type MetaEnvelope,
+  type ContextEdit,
   type MetaState,
   type MetaStreamCursor,
   type MetaUpdate,
@@ -76,6 +79,7 @@ import {
   type UserS3StorageConfig,
   type WorkspaceCleanupAfter,
   type OpenedRecord,
+  readMachineSettings,
   readProjectFolders,
   type FolderNavigation,
   type ProjectFolders,
@@ -86,6 +90,7 @@ import {
   MAX_WEB_SINGLE_ARTIFACT_BYTES,
   MAX_WEB_SITE_ARCHIVE_BYTES,
 } from "./artifact-bundle.ts";
+import { DevelopmentPorts } from "./development-ports.ts";
 import { machineInviteCommand } from "./machine-onboarding.ts";
 import { parseQuestionPrompts } from "./models/question-prompts.ts";
 import {
@@ -98,8 +103,12 @@ import {
   parseRecordFileChanges,
 } from "./models/diff-parser.ts";
 import { formatRelativeTime } from "./models/format.ts";
-import { isRuntimeSignedIn, runtimeMeta } from "./models/runtime-visibility.ts";
-import { followUpReply, readSubtaskResult, settleFollowUps } from "./models/thread-messages.ts";
+import { quotaFailures } from "./models/quota-error.ts";
+import { isRuntimeSignedIn, RUNTIME_REGISTRY, runtimeMeta } from "./models/runtime-visibility.ts";
+import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
+import { isUsageAllowed, usageHistory } from "./models/usage-history.ts";
+import { followUpReply, parseQuestionAnswer, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
+import { toolRunOf } from "./models/tool-runs.ts";
 import { MemoryLocalStore, type ProjectionBatch, type WebLocalStore } from "./indexeddb-local-store.ts";
 import type {
   BrowserShareSessionRecord,
@@ -129,6 +138,8 @@ import type {
   ConnectionState,
   CreateThreadInput,
   DataEvent,
+  DevelopmentServer,
+  DevelopmentServerPage,
   DeviceRosterItem,
   Machine,
   MachineId,
@@ -155,7 +166,7 @@ import type {
   ThreadSummary,
   TimelineItem,
   ToolStep,
-  UsageRange,
+  UsageFilter,
   UsageSnapshot,
   WebPushRegistrationPayload,
   CloneProjectInput,
@@ -173,9 +184,14 @@ import {
   type IncomingTaskOutcome,
 } from "./models/incoming-tasks.ts";
 import { PULL_REQUEST_ITEM, readPullRequest } from "./models/pull-requests.ts";
+import type { TaskPolicyEdit } from "./models/task-policy.ts";
 import { readProjectContext, readThreadResult, type ProjectContext } from "./models/project-context.ts";
+import {
+  readProjectTicket, readThreadBrief, withTicket, type ProjectTicket, type ProjectTicketEdit, type ThreadBriefEdit,
+} from "./models/thread-brief.ts";
 import { assertAttachmentsFit, titleFromMessage } from "./models/first-message.ts";
 import { isThreadHandedOver, readThreadMove } from "./models/thread-chain.ts";
+import { keepsLinks, linkCard, linkHalves, mergeThreadLinks, readThreadLinks, type ThreadLink } from "./models/thread-links.ts";
 import {
   isOutcomeUnknown,
   MOVE_COMMAND_TIMEOUT_MS,
@@ -187,6 +203,7 @@ import {
   type MoveThreadResult,
   type ThreadMoveStatus,
 } from "./thread-mover.ts";
+import { ProjectContextSync } from "./project-context-sync.ts";
 import { isSnapshotPosition, orderSnapshotItems, snapshotItemPosition } from "./snapshot-start.ts";
 import { buildWebPushRegisterMessage, validateRelayUrl, WebAccountClient, type FetchLike } from "./web-account.ts";
 import { loadDeviceKeys, type DeviceKeyStore } from "./web-device-keys.ts";
@@ -396,6 +413,11 @@ function readLocalChanges(data: unknown): boolean | undefined {
   return dirty === true || (typeof unpushed === "number" && unpushed > 0);
 }
 
+/** A copy counts its own versions. `from` names the original's. */
+function withoutRev({ rev: _, ...context }: ProjectContext): Omit<ProjectContext, "rev"> {
+  return context;
+}
+
 function deliveryUnknown(): ProtocolError {
   return new ProtocolError("delivery_unknown", "机器尚未确认，内容可能已经送达。请先查看会话，再决定是否重发。");
 }
@@ -598,6 +620,9 @@ function recordBodyToTimelineItem(
         ts,
       };
     }
+    case "command":
+    case "tool_call":
+      return toolRunOf(body, ts);
     case "approval_request": {
       const state = body.status === "waiting"
         ? "pending"
@@ -737,6 +762,7 @@ function recordBodyToTimelineItem(
         questions,
         state: qState,
         ...(data.delivery === "follow_up" ? { followUp: true as const } : {}),
+        ...(qState === "answered" && data.answer && typeof data.answer === "object" ? { answer: parseQuestionAnswer(data.answer) } : {}),
         ts,
       };
     }
@@ -749,7 +775,8 @@ function recordBodyToTimelineItem(
       // The daemon nests the target and the result. Older cards kept them flat.
       const target = objectOf(data.target);
       const targetMachineId = firstText(target.machine, data.target, data.machine);
-      const currentAction = firstText(data.now, data.currentAction);
+      const currentAction = firstText(data.now, data.currentAction)
+        ?? (data.state === "pending_policy" ? "Waiting for target approval" : undefined);
       const errorDetail = firstText(data.error, data.errorDetail, data.reason);
       const resultSummary = firstText(objectOf(data.result).summary, data.result, data.resultSummary);
       const pendingPrompt = firstText(objectOf(data.pending).question);
@@ -904,7 +931,7 @@ function recordBodyToTimelineItem(
  * protocol (`hello`/challenge-auth, `devs_get`, `grants`, `disc`, thread `sub`/`rec`/`frm`,
  * signed `cmd` envelopes, encrypted blob transfer, and `push_register_web`).
  */
-type ThreadIdentity = Pick<ThreadSummary, "role" | "createdAt" | "homeThreadId" | "parentThreadId" | "continues">;
+type ThreadIdentity = Pick<ThreadSummary, "role" | "createdAt" | "homeThreadId" | "ticketId" | "parentThreadId" | "continues">;
 
 /** The parts of a thread header that never change after the thread was created. */
 function readThreadIdentity(threadId: ThreadId, header: Record<string, unknown>): ThreadIdentity {
@@ -916,6 +943,7 @@ function readThreadIdentity(threadId: ThreadId, header: Record<string, unknown>)
   return {
     ...(parentThreadId ? { parentThreadId } : {}),
     ...(homeThreadId ? { homeThreadId } : {}),
+    ...(typeof header.ticket === "string" ? { ticketId: header.ticket } : {}),
     ...(continues ? { continues } : {}),
     ...(header.role === "project" ? { role: "project" as const } : {}),
     ...(typeof header.createdAt === "number" && Number.isSafeInteger(header.createdAt) ? { createdAt: header.createdAt } : {}),
@@ -945,6 +973,14 @@ export class WebLiveSession implements BosunDataSource {
   private readonly keyrings = new Map<string, Keyring>();
   private readonly openedKeyMaterials = new Map<string, CommittedKey>();
   private readonly onlineDevices = new Set<string>();
+  private separateLiveRelay = false;
+  private readonly ports = new DevelopmentPorts((machineId, id, body) => {
+    try {
+      return Boolean(this.device) && this.sendRawWire(buildPortMessage(this.list, this.device!, machineId, body, id));
+    } catch {
+      return false;
+    }
+  });
   private hasPresenceRoster = false;
   private readonly pendingDeviceJoinsMap = new Map<string, PendingDeviceJoin>();
   private readonly pendingJoinResponders = new Map<string, (approve: boolean) => void>();
@@ -1019,6 +1055,8 @@ export class WebLiveSession implements BosunDataSource {
   /** Threads of removed machines whose history is being collected. It is checked as a whole before any of it shows. */
   private readonly removedWriterReads = new Map<ThreadId, RemovedWriterRead>();
   private readonly snapshotStarts = new Map<ThreadId, SnapshotStart>();
+  /** Threads whose latest records the relay has not sent completely. */
+  private readonly catchingUp = new Set<ThreadId>();
   /** Threads deleted for good on any device. They never come back. */
   private readonly deletedThreads = new Set<ThreadId>();
   private deletionCursor = 0;
@@ -1047,6 +1085,7 @@ export class WebLiveSession implements BosunDataSource {
   private readonly commandAckTimeoutMs: number;
   private readonly pushAckTimeoutMs: number;
   private readonly mover: ThreadMover;
+  private readonly projectContexts: ProjectContextSync;
   private readonly pendingCommands = new Map<
     string,
     {
@@ -1135,6 +1174,15 @@ export class WebLiveSession implements BosunDataSource {
         this.emit({ type: "thread", threadId });
         this.emit({ type: "threads" });
       },
+    }, options.moveRecoveryDelayMs);
+    this.projectContexts = new ProjectContextSync({
+      deviceId: () => this.deviceId ?? "",
+      connected: () => this.state === "connected" && this.devsSynced,
+      chains: () => this.mover.chains(),
+      thread: id => this.threadsMap.get(id)?.summary,
+      machine: id => this.machinesMap.get(id),
+      command: (machineId, body, threadId) => this.signDispatchAndAwaitAck(machineId, body, threadId),
+      publish: (chatId, edits) => this.publishContextEdits(chatId, edits),
     }, options.moveRecoveryDelayMs);
     this.list = DeviceList.verify(options.initialDeviceEntries ?? [], { account: this.accountId });
     this.blobs = new ThreadBlobTransfers(
@@ -1243,6 +1291,7 @@ export class WebLiveSession implements BosunDataSource {
   close(): void {
     this.closed = true;
     this.mover.close();
+    this.projectContexts.close();
     this.settlePendingPush(false);
     this.rejectPendingCommands("会话已关闭");
     if (this.deferredMetaTimer) {
@@ -1316,6 +1365,10 @@ export class WebLiveSession implements BosunDataSource {
     return this.deletedThreads.has(threadId);
   }
 
+  isThreadIncomplete(threadId: ThreadId): boolean {
+    return [this.catchingUp, this.snapshotStarts, this.blockedThreads, this.skippedFrom].some(open => open.has(threadId));
+  }
+
   thread(threadId: ThreadId): ThreadSnapshot | undefined {
     return this.incomingRecords.has(threadId) ? undefined : this.threadsMap.get(threadId);
   }
@@ -1341,7 +1394,7 @@ export class WebLiveSession implements BosunDataSource {
     assertIncomingDecision(task, decision, this.state === "connected");
     const body = this.incomingRecords.get(task.threadId)!.get(task.requestId)!;
     // Not kept for a retry: the user decides about the request as it is now.
-    const { result } = await this.signDispatchAndAwaitAck(task.targetId, taskDecideCommand(body, decision, remember), undefined, {
+    const { result } = await this.signDispatchAndAwaitAck(task.targetId, taskDecideCommand(body, decision, remember && !task.onceOnly), undefined, {
       persistOutbox: false,
     });
     return result.rememberSkipped === true ? { rememberSkipped: true } : {};
@@ -1425,50 +1478,47 @@ export class WebLiveSession implements BosunDataSource {
     return out.sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
-  usage(filter: { range: UsageRange; machineId: MachineId | null; runtime: RuntimeLabel | null }): UsageSnapshot {
+  usage(filter: UsageFilter): UsageSnapshot {
     const machines = this.machines().filter(m => !filter.machineId || m.id === filter.machineId);
-    const activeRuntimes = new Set<RuntimeLabel>();
+    const now = Date.now();
+    const history = usageHistory(machines, filter, now);
+    const activeRuntimes = new Set<RuntimeLabel>(history.activeRuntimes);
     const limits: UsageSnapshot["limits"] = [];
     for (const machine of machines) {
       for (const rt of machine.runtimes) {
         if (!isRuntimeSignedIn(rt) || rt.healthy === false) continue;
         const meta = runtimeMeta(rt.id);
         if (filter.runtime && meta.label !== filter.runtime) continue;
-        activeRuntimes.add(meta.label);
-        for (const win of rt.limits) {
+        if (isUsageAllowed(machine, rt.id)) activeRuntimes.add(meta.label);
+        const groups = extractRuntimeQuotaGroups(machine, rt, now);
+        for (const [group, win] of groups.flatMap(g => g.windows.map(w => [g, w] as const))) {
           if (win.remaining === null && !win.limited) continue;
+          const name = win.window === "five_hour" ? "5 小时窗口" : win.window === "weekly" ? "周额度" : "用量窗口";
           limits.push({
-            id: `${machine.id}:${rt.id}:${win.window}`,
+            id: `${machine.id}:${rt.id}:${group.label ? `${group.key}:` : ""}${win.window}`,
             machineId: machine.id,
             machineName: machine.name,
             runtimeId: rt.id,
             runtime: meta.label,
-            windowLabel: win.window === "five_hour" ? "5 小时窗口" : win.window === "weekly" ? "周额度" : "用量窗口",
+            windowLabel: group.label ? `${group.label} · ${name}` : name,
             kind: "percent",
             remainingPct: win.remaining != null ? Math.round(win.remaining * 100) : 0,
             limited: win.limited,
+            ...(group.quotaError ? { cached: true } : {}),
             ...(win.resetAt !== null ? { resetAt: win.resetAt } : {}),
           });
         }
       }
     }
+    const limitNotes = quotaFailures(machines, now, filter.runtime).map(failure => failure.text);
     return {
+      ...history,
       range: filter.range,
-      sessions: this.threadsMap.size,
-      activeRuntimes: [...activeRuntimes],
-      totalCostUsd: 0,
-      totalTokens: 0,
-      tokenSplit: { cacheRead: 0, cacheWrite: 0, output: 0, uncachedInput: 0, cacheSavingsUsd: 0 },
-      buckets: [],
-      models: [],
-      limits: limits.sort((a, b) => (a.remainingPct ?? 100) - (b.remainingPct ?? 100)),
-      capabilities: {
-        ranges: ["24h", "7d", "30d", "90d"],
-        machineFilter: true,
-        tokenSplitAvailable: false,
-        cacheWriteAvailable: false,
-        cacheSavingsAvailable: false,
-      },
+      ...(limitNotes.length ? { limitNotes } : {}),
+      // The history does not say how many sessions it covers.
+      sessions: 0,
+      activeRuntimes: RUNTIME_REGISTRY.map(r => r.label).filter(label => activeRuntimes.has(label)),
+      limits: limits.sort((a, b) => Number(b.limited) - Number(a.limited) || (a.remainingPct ?? 100) - (b.remainingPct ?? 100)),
     };
   }
 
@@ -1527,7 +1577,10 @@ export class WebLiveSession implements BosunDataSource {
 
   private emit(event: DataEvent): void {
     this.mover.threadsChanged();
-    if (event.type === "threads" || event.type === "machines" || event.type === "connection") this.mover.scheduleRecovery();
+    if (event.type === "threads" || event.type === "machines" || event.type === "connection") {
+      this.mover.scheduleRecovery();
+      this.projectContexts.schedule();
+    }
     for (const listener of this.listeners) {
       try {
         listener(event);
@@ -1723,7 +1776,7 @@ export class WebLiveSession implements BosunDataSource {
         return;
       }
       // An answer to a command has a deadline, so it must not wait behind a long catch-up.
-      const urgent = (msg.t === "cmd" && this.devsSynced) || (msg.t === "error" && typeof msg.id === "string");
+      const urgent = msg.t === "device_direct" || (msg.t === "cmd" && this.devsSynced) || (msg.t === "error" && typeof msg.id === "string");
       if (urgent) {
         void this.handleMessage(msg, data, ws).catch(() => {});
         return;
@@ -1738,6 +1791,7 @@ export class WebLiveSession implements BosunDataSource {
       this.onlineDevices.clear();
       this.hasPresenceRoster = false;
       this.blobs.disconnect();
+      this.ports.disconnected();
       this.followedThreads.clear();
       this.activeMetaSubs.clear();
       this.lastDevsAfter = null;
@@ -1821,8 +1875,21 @@ export class WebLiveSession implements BosunDataSource {
       return;
     }
 
+    if (type === "device_direct" && this.device) {
+      try {
+        this.ports.receive(openPortMessage(msg, this.list, this.device));
+      } catch {
+        // Not a message for the ports, or one that doesn't verify.
+      }
+      return;
+    }
+
     if (type === "error") {
       const code = typeof msg.code === "string" ? msg.code : "error";
+      if (code === "direct_unavailable" && typeof msg.id === "string") {
+        this.ports.undelivered(msg.id);
+        return;
+      }
       if (typeof msg.id === "string") {
         // The relay refused one command and stored nothing. This says nothing about the session itself.
         const refused = this.pendingCommands.get(msg.id);
@@ -1862,6 +1929,7 @@ export class WebLiveSession implements BosunDataSource {
     }
 
     if (type === "welcome") {
+      this.separateLiveRelay = msg.relayTransport === true;
       this.reconnectAttempt = 0;
       this.pushWireTainted = false;
       this.devsSynced = false;
@@ -2118,6 +2186,7 @@ export class WebLiveSession implements BosunDataSource {
     if ((type === "page_end" || type === "sub_end") && typeof msg.thread === "string") {
       if (msg.more !== true) {
         this.refetchingThreads.delete(msg.thread);
+        this.catchingUp.delete(msg.thread);
         await this.finishRemovedWriterRead(msg.thread);
         const snap = this.threadsMap.get(msg.thread);
         if (snap && this.syncThreadStatus(msg.thread, snap)) {
@@ -2391,6 +2460,7 @@ export class WebLiveSession implements BosunDataSource {
         this.threadLatestIncomingPos, this.threadMetaStates, this.threadMetaCursors, this.activeMetaSubs,
         this.incomingRecords, this.itemPositions, this.headerPositions, this.recordTitles, this.skippedFrom, this.deferredMeta,
         this.removedWriterReads, this.snapshotStarts, this.keyrings, this.verifiedThreadHeaders, this.blockedThreads, this.followedThreads,
+        this.catchingUp,
       ]) state.delete(id);
       for (const [key, material] of this.openedKeyMaterials) {
         if (material.scope !== id) continue;
@@ -2494,6 +2564,8 @@ export class WebLiveSession implements BosunDataSource {
       const permissionCap: PermissionMode | undefined = typeof policyCapStr === "string"
         ? normalizeLiveMode(policyCapStr)
         : Object.values(permissionCaps)[0];
+      const settings = readMachineSettings(inv.machineSettings);
+      const taskPolicy = settings?.taskPolicy;
       const usage = readUsageSummary(invAny.usage, inv.at);
       const discovered = readDiscoveredProjects(inv.discovered) ?? [];
       const machine: Machine = {
@@ -2508,14 +2580,23 @@ export class WebLiveSession implements BosunDataSource {
         runtimes,
         ...(disabledRuntimes ? { disabledRuntimes } : {}),
         ...(usage ? { usage } : {}),
+        ...(settings?.usageConsent ? { usageConsent: settings.usageConsent } : {}),
+        ...(inv.usageImport ? { usageImport: inv.usageImport } : {}),
         projects,
         supportsWorktree: true,
         ...(inv.scratchThreads ? { supportsScratch: true } : {}),
         ...(inv.projectChat ? { supportsProjectChat: true } : {}),
         ...(inv.projectContext ? { supportsProjectContext: true } : {}),
+        ...(inv.projectContextEdits ? { supportsContextEdits: true } : {}),
+        ...(inv.threadBrief ? { supportsThreadBrief: true } : {}),
+        ...(inv.projectTickets ? { supportsProjectTickets: true } : {}),
+        ...(inv.threadLinks ? { supportsThreadLinks: true } : {}),
         ...(inv.projectFolders ? { supportsProjectFolders: true } : {}),
         ...(inv.projectClone ? { supportsProjectClone: true } : {}),
         ...(inv.threadMove === true && this.list.get(opened.envelope.author)?.role === "machine" ? { supportsThreadMove: true } : {}),
+        ...(taskPolicy ? { taskPolicy } : {}),
+        ...(inv.taskPolicyPeerReset ? { supportsTaskPolicyReset: true } : {}),
+        ...(inv.developmentPorts ? { developmentPorts: inv.developmentPorts } : {}),
         ...(discovered.length > 0 ? { discovered } : {}),
       };
       const previousName = this.machinesMap.get(machine.id)?.name ?? machine.id;
@@ -3042,6 +3123,7 @@ export class WebLiveSession implements BosunDataSource {
     this.followedThreads.add(threadId);
     this.blockedThreads.delete(threadId);
     if (this.isWriterRemoved(threadId)) return this.followRemovedWriter(threadId);
+    this.catchingUp.add(threadId);
     if (this.isNewThread(threadId) && !this.snapshotStarts.has(threadId)) this.snapshotStarts.set(threadId, {});
     const start = this.snapshotStarts.get(threadId);
     const { epoch, lastAppliedSeq } = this.headOf(threadId).cursor;
@@ -3203,6 +3285,7 @@ export class WebLiveSession implements BosunDataSource {
     const movedTo = ms?.movedTo?.value;
     if (typeof movedTo === "string") snap.summary.movedTo = movedTo;
     else delete snap.summary.movedTo;
+    this.applyContextEditsMeta(snap.summary, ms);
     const readUpTo = ms?.readUpTo?.value as ReadPosition | undefined;
     const latestIn = this.threadLatestIncomingPos.get(threadId);
     if (latestIn) {
@@ -3212,6 +3295,21 @@ export class WebLiveSession implements BosunDataSource {
     } else if (readUpTo) {
       snap.summary.unread = 0;
     }
+  }
+
+  private applyContextEditsMeta(summary: ThreadSummary, meta: MetaState | undefined): void {
+    const edits = Object.entries(meta ?? {}).flatMap(([field, entry]) => {
+      // What a removed device wrote no longer counts.
+      if (!field.startsWith("contextEdits:") || !entry?.value || this.list.get(entry.hlc.dev)?.revokedSeq !== undefined) return [];
+      return entry.value as ContextEdit[];
+    });
+    if (edits.length > 0) summary.contextEdits = edits;
+    else delete summary.contextEdits;
+  }
+
+  private async publishContextEdits(chatId: ThreadId, edits: ContextEdit[] | null): Promise<void> {
+    if (!this.device || !this.hlcClock) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
+    await this.applyAndPublishMeta(chatId, { field: `contextEdits:${this.device.device}`, value: edits, hlc: this.hlcClock.tick() });
   }
 
   private async persistThreadFlags(threadId: ThreadId, snap: ThreadSnapshot): Promise<void> {
@@ -3639,7 +3737,15 @@ export class WebLiveSession implements BosunDataSource {
     const threadId = snap.summary.id;
     this.recordPositionSeen(threadId, pos, body);
     if (body.kind === "snapshot") return;
-    snap.summary.updatedAt = Math.max(snap.summary.updatedAt, body.ts);
+    if (body.kind === "thread_links") {
+      // It says nothing new about the work. What this device just changed may not be in it yet.
+      snap.summary.links = mergeThreadLinks(readThreadLinks(body.data), snap.summary.links ?? []);
+      return;
+    }
+    // Bosun's own upkeep is not something that happened in the thread.
+    const upkeep = body.kind === "workspace" || body.kind === "workspace_attachment" || body.kind === "project_context"
+      || (body.kind === "notice" && body.data.code === "worktree_cleaned");
+    if (!upkeep) snap.summary.updatedAt = Math.max(snap.summary.updatedAt, body.ts);
     if (body.kind === "task_request" || (body.kind === "thread" && isIncomingTasksHeader(body.data))) {
       const records = this.incomingRecords.get(threadId) ?? new Map<string, RecordBody>();
       this.incomingRecords.set(threadId, records);
@@ -3657,6 +3763,13 @@ export class WebLiveSession implements BosunDataSource {
       const context = readProjectContext(body.data);
       // A replay must not put an older version back.
       if (context && context.rev >= (snap.summary.projectContext?.rev ?? 0)) snap.summary.projectContext = context;
+    } else if (body.kind === "thread_brief") {
+      const brief = readThreadBrief(body.data, body.ts);
+      const field = body.item === "itm_brief" ? "brief" : "briefBefore";
+      if (brief && brief.rev >= (snap.summary[field]?.rev ?? 0)) snap.summary[field] = brief;
+    } else if (body.kind === "project_ticket") {
+      const ticket = readProjectTicket(body.data, body.ts);
+      if (ticket) snap.summary.tickets = withTicket(snap.summary.tickets, ticket);
     } else if (body.kind === THREAD_MOVED_KIND) {
       const move = readThreadMove(body.data, body.ts);
       if (move && this.admitItemPosition(threadId, body.item, pos, first)) snap.summary.move = move;
@@ -4342,6 +4455,7 @@ export class WebLiveSession implements BosunDataSource {
         delivery: "new",
         text,
         ...await this.uploadAttachments(target, attachments),
+        ...this.projectContexts.forMessage(target),
       }, target);
     });
   }
@@ -4356,6 +4470,7 @@ export class WebLiveSession implements BosunDataSource {
         ...delivery,
         text,
         ...await this.uploadAttachments(target, attachments),
+        ...this.projectContexts.forMessage(target),
       }, target);
     });
   }
@@ -4368,6 +4483,7 @@ export class WebLiveSession implements BosunDataSource {
         delivery: "queue",
         text,
         ...await this.uploadAttachments(target, attachments),
+        ...this.projectContexts.forMessage(target),
       }, target);
     });
   }
@@ -4434,7 +4550,7 @@ export class WebLiveSession implements BosunDataSource {
       i.kind === "question" && (i.id === itemId || i.requestId === itemId),
     );
     if (item?.followUp) {
-      if (answer) await this.sendMessage(threadId, followUpReply(item, answer));
+      if (answer) await sendFollowUpReply(this, threadId, snap!.summary.running, followUpReply(item, answer));
       return;
     }
     await this.signDispatchAndAwaitAck(this.writerOf(threadId), {
@@ -4614,7 +4730,17 @@ export class WebLiveSession implements BosunDataSource {
     const isScratch = !input.projectId || input.workspaceMode === "scratch";
     // A machine that does not hold the main chat cannot read the project's context, so the Thread takes a copy along.
     const home = input.home ? this.mover.chains().heads.find(t => t.id === input.home) : undefined;
-    const context = input.context ?? (home?.location.machineId !== input.machineId ? home?.projectContext : undefined);
+    const context = input.context
+      ?? (home && home.location.machineId !== input.machineId && (home.projectContext || home.contextEdits)
+        ? this.projectContexts.copyOf(home)
+        : undefined);
+    const target = this.machinesMap.get(input.machineId);
+    const brief = input.home && input.brief?.text.trim() ? input.brief : undefined;
+    const keepsBrief = Boolean(target?.supportsThreadBrief);
+    const tickets = target?.supportsProjectTickets ? input.tickets : undefined;
+    const linkedAt = Date.now();
+    const linked = (input.links ?? []).flatMap(id => this.threads().find(t => t.id === id) ?? []);
+    const recordsLinks = this.machinesMap.get(input.machineId)?.supportsThreadLinks && linked.length > 0;
     const createBody: { op: string; [k: string]: unknown } = {
       op: "thread_create",
       thread: descriptor.thread,
@@ -4629,13 +4755,24 @@ export class WebLiveSession implements BosunDataSource {
       ...(input.role ? { role: input.role } : {}),
       ...(input.home ? { home: input.home } : {}),
       ...((input.role || input.home) && input.title ? { title: input.title } : {}),
-      ...(context ? { context: { goal: context.goal, rules: context.rules, decisions: context.decisions } } : {}),
+      ...(context ? { context: withoutRev(context) } : {}),
+      ...(keepsBrief && brief ? { brief: { text: brief.text, by: brief.by } } : {}),
+      ...(keepsBrief && input.home && input.ticket ? { ticket: input.ticket } : {}),
+      ...(tickets?.length ? { tickets: tickets.map(({ id, title, text, by, createdAt }) => ({ id, title, text, by, createdAt })) } : {}),
+      ...(recordsLinks ? { links: linked.map(t => ({ thread: t.id, at: linkedAt, ...linkCard(t) })) } : {}),
       ...(input.continues ? { continues: input.continues } : {}),
       ...(input.expiresAt ? { expiresAt: input.expiresAt } : {}),
     };
     await this.signDispatchAndAwaitAck(input.machineId, createBody, descriptor.thread, {
       ...(ackTimeoutMs ? { ackTimeoutMs } : {}),
     });
+
+    // The new Thread names the ticket, so this is only for the main chat's agent. A machine that is off reads it later.
+    const closeTicket = () => {
+      if (input.home && input.ticket) void this.closeTicket(input.home, input.ticket, descriptor.thread).catch(() => {});
+    };
+    // Without a brief on the machine, only the first message carries the text. Until it is sent, the ticket is its only copy.
+    if (keepsBrief) closeTicket();
 
     const machine = this.machinesMap.get(input.machineId);
     const projectObj = input.projectId ? machine?.projects.find(p => p.id === input.projectId) : undefined;
@@ -4645,8 +4782,11 @@ export class WebLiveSession implements BosunDataSource {
           id: descriptor.thread,
           ...(input.role ? { role: input.role } : {}),
           ...(input.home ? { homeThreadId: input.home } : {}),
+          ...(recordsLinks ? { links: linked.map(t => ({ thread: t.id, at: linkedAt })) } : {}),
           ...(input.continues ? { continues: input.continues.thread } : {}),
           ...(input.context ? { projectContext: { ...input.context, rev: 0 } } : {}),
+          ...(keepsBrief && brief ? { brief: { rev: 0, text: brief.text, by: brief.by, ts: Date.now() } } : {}),
+          ...(input.home && input.ticket ? { ticketId: input.ticket } : {}),
           title: input.title || titleFromMessage(input.text) || "新会话",
           location: {
             machineId: input.machineId,
@@ -4673,15 +4813,60 @@ export class WebLiveSession implements BosunDataSource {
       });
       this.emit({ type: "threads" });
     }
+    if (!input.continues) {
+      // The other sides keep their half too. The new Thread already has its own, so nothing waits for them.
+      for (const other of linked) void this.linkThread(descriptor.thread, other.id, true).catch(() => {});
+    }
     try {
       await this.followThread(descriptor.thread);
       if (input.text.trim() || input.attachments?.length) {
-        await this.sendMessage(descriptor.thread, input.text, input.attachments);
+        const text = brief && !keepsBrief ? `${input.text}\n\n${brief.text}` : input.text;
+        await this.sendMessage(descriptor.thread, text, input.attachments);
       }
     } catch (err) {
+      const created = this.threadsMap.get(descriptor.thread)?.summary;
+      if (!keepsBrief && created?.ticketId) {
+        delete created.ticketId;
+        this.emit({ type: "threads" });
+      }
       throw new ThreadCreatedError(descriptor.thread, err);
     }
+    if (!keepsBrief) closeTicket();
     return descriptor.thread;
+  }
+
+  async linkThread(threadId: ThreadId, otherId: ThreadId, linked: boolean): Promise<void> {
+    const halves = linkHalves(this.threads(), threadId, otherId, linked, Date.now()).filter(({ on }) => keepsLinks(this, on));
+    if (halves.length === 0) throw new ProtocolError("unsupported", rejectionText("unsupported"));
+    // The list holds copies of threads that moved.
+    const summaries = halves.map(({ on }) => this.threadsMap.get(on.id)!.summary);
+    const before = summaries.map(summary => summary.links ?? []);
+    const show = (links: (i: number) => readonly ThreadLink[]) => {
+      summaries.forEach((summary, i) => (summary.links = links(i)));
+      this.emit({ type: "threads" });
+    };
+    show(i => mergeThreadLinks(before[i]!, halves[i]!.links));
+    const sent = halves.map(({ on, links }) => ({
+      online: this.machinesMap.get(on.location.machineId)?.online,
+      answer: this.signDispatchAndAwaitAck(on.location.machineId, {
+        op: "thread_link",
+        thread: on.id,
+        links: links.map(link => {
+          const other = link.removed ? undefined : this.threads().find(t => t.id === link.thread);
+          return { ...link, ...(other ? linkCard(other) : {}) };
+        }),
+      }, on.id),
+    }));
+    // One half is enough for every device. A machine that is off finds its own in the mailbox.
+    for (const { answer } of sent) answer.catch(() => {});
+    const awaited = sent.filter(half => half.online).map(half => half.answer);
+    if (awaited.length === 0) return;
+    try {
+      await Promise.any(awaited);
+    } catch (err) {
+      show(i => before[i]!);
+      throw (err as AggregateError).errors[0];
+    }
   }
 
   moveThread(threadId: ThreadId, input: MoveThreadInput): Promise<MoveThreadResult> {
@@ -4756,9 +4941,61 @@ export class WebLiveSession implements BosunDataSource {
     // The stored record follows the receipt. Until then this device shows what was just accepted.
     const summary = this.threadsMap.get(chatId)?.summary;
     if (summary && (summary.projectContext?.rev ?? 0) <= rev) {
-      summary.projectContext = { ...context, rev: rev + 1 };
+      const { settled, conflicts } = summary.projectContext ?? {};
+      summary.projectContext = { rev: rev + 1, goal, rules, decisions, ...(settled ? { settled } : {}), ...(conflicts ? { conflicts } : {}) };
       this.emit({ type: "threads" });
     }
+  }
+
+  async editProjectContext(chatId: ThreadId, before: ProjectContext, after: ProjectContext, resolves: readonly string[] = []): Promise<void> {
+    await this.projectContexts.edit(chatId, before, after, resolves);
+  }
+
+  async setThreadBrief(threadId: ThreadId, { rev, text }: ThreadBriefEdit): Promise<void> {
+    await this.signDispatchAndAwaitAck(this.writerOf(threadId), { op: "thread_brief_set", thread: threadId, rev, text }, threadId);
+    // The stored record follows the receipt, as for the project's context.
+    const summary = this.threadsMap.get(threadId)?.summary;
+    if (summary && (summary.brief?.rev ?? 0) <= rev && summary.brief?.text !== text) {
+      if (summary.brief) summary.briefBefore = summary.brief;
+      summary.brief = { rev: rev + 1, text, by: "user", ts: Date.now() };
+      this.emit({ type: "thread", threadId });
+      this.emit({ type: "threads" });
+    }
+  }
+
+  async saveTicket(chatId: ThreadId, { id, rev, title, text }: ProjectTicketEdit): Promise<void> {
+    await this.signDispatchAndAwaitAck(
+      this.writerOf(chatId),
+      { op: "project_ticket_set", thread: chatId, ticket: id, rev, title, text },
+      chatId,
+    );
+    const now = Date.now();
+    const known = this.threads().find(t => t.id === chatId)?.tickets?.find(t => t.id === id);
+    this.showTicket(chatId, {
+      by: "user", createdAt: now, ...known, id, rev: rev + 1, title, text, updatedAt: now, closed: false,
+    });
+  }
+
+  async deleteTicket(chatId: ThreadId, ticketId: string): Promise<void> {
+    await this.closeTicket(chatId, ticketId);
+  }
+
+  private async closeTicket(chatId: ThreadId, ticketId: string, startedAs?: ThreadId): Promise<void> {
+    const chat = this.mover.chains().current(chatId);
+    await this.signDispatchAndAwaitAck(
+      this.writerOf(chat),
+      { op: "project_ticket_close", thread: chat, ticket: ticketId, ...(startedAs ? { startedAs } : {}) },
+      chat,
+    );
+    const known = this.threads().find(t => t.id === chat)?.tickets?.find(t => t.id === ticketId);
+    if (known && !known.closed) this.showTicket(chat, { ...known, rev: known.rev + 1, closed: true });
+  }
+
+  private showTicket(chatId: ThreadId, ticket: ProjectTicket): void {
+    const summary = this.threadsMap.get(chatId)?.summary;
+    if (!summary) return;
+    summary.tickets = withTicket(summary.tickets, ticket);
+    this.emit({ type: "threads" });
   }
 
   async setThreadModel(threadId: ThreadId, choice: ModelChoice): Promise<void> {
@@ -4805,6 +5042,50 @@ export class WebLiveSession implements BosunDataSource {
       thread: threadId,
       mode,
     }, threadId);
+  }
+
+  async setTaskPolicy(machineId: MachineId, edit: TaskPolicyEdit): Promise<void> {
+    const machine = this.onlineMachine(machineId);
+    if (!machine.taskPolicy) throw new ProtocolError("unsupported_op", rejectionText("unsupported_op"));
+    await this.directoryCommand(machineId, {
+      op: "machine_task_policy_set",
+      patch: edit,
+      ifRevision: machine.taskPolicy.revision,
+      expiresAt: Date.now() + DIRECTORY_COMMAND_TTL_MS,
+    });
+  }
+
+  async setDevelopmentPorts(machineId: MachineId, enabled: boolean): Promise<void> {
+    this.onlineMachine(machineId);
+    await this.directoryCommand(machineId, { op: "development_ports_set", enabled });
+  }
+
+  /** A command to an offline machine would wait in its mailbox and could apply long after it was given up on. */
+  private onlineMachine(machineId: MachineId): Machine {
+    const machine = this.machinesMap.get(machineId);
+    if (!machine?.online) throw new ProtocolError("target_offline", rejectionText("target_offline"));
+    return machine;
+  }
+
+  /** A service with a separate live relay (§11.12) forwards nothing here, and this client doesn't know that relay. */
+  get reachesDevelopmentServers(): boolean {
+    return !this.separateLiveRelay;
+  }
+
+  private serversOf(threadId: ThreadId): { machineId: MachineId; threadId: ThreadId } {
+    return { machineId: this.writerOf(threadId), threadId };
+  }
+
+  developmentServers(threadId: ThreadId): Promise<DevelopmentServer[]> {
+    return this.ports.list(this.serversOf(threadId));
+  }
+
+  readDevelopmentServer(threadId: ThreadId, server: DevelopmentServer): Promise<DevelopmentServerPage> {
+    return this.ports.page(this.serversOf(threadId), server);
+  }
+
+  stopDevelopmentServer(threadId: ThreadId, server: DevelopmentServer): Promise<void> {
+    return this.ports.stop(this.serversOf(threadId), server);
   }
 
   async setWorkspaceCleanup(machineId: MachineId, after: WorkspaceCleanupAfter): Promise<void> {
@@ -5012,19 +5293,23 @@ export class WebLiveSession implements BosunDataSource {
     if (targets.length === 0) {
       throw new ProtocolError("offline", "机器离线");
     }
-    let succeeded = 0;
-    let firstError: unknown = null;
-    for (const machine of targets) {
-      try {
-        await this.signDispatchAndAwaitAck(machine.id, { op: "quota_refresh" });
-        succeeded += 1;
-      } catch (err) {
-        if (firstError === null) firstError = err;
-      }
-    }
-    if (succeeded === 0 && firstError !== null) {
-      throw firstError;
-    }
+    // One slow machine must not hold back the others.
+    const results = await Promise.allSettled(
+      targets.map(machine => this.signDispatchAndAwaitAck(machine.id, { op: "quota_refresh" })),
+    );
+    const failed = results.find(result => result.status === "rejected");
+    if (failed && results.every(result => result.status === "rejected")) throw failed.reason;
+  }
+
+  async allowUsage(machineId: MachineId, runtimes: readonly RuntimeId[]): Promise<void> {
+    const consent = this.onlineMachine(machineId).usageConsent;
+    if (!consent) throw new ProtocolError("unsupported_op", rejectionText("unsupported_op"));
+    await this.directoryCommand(machineId, {
+      op: "machine_usage_consent_set",
+      allowedRuntimes: [...new Set([...consent.allowedRuntimes, ...runtimes])],
+      ifRevision: consent.revision,
+      expiresAt: Date.now() + DIRECTORY_COMMAND_TTL_MS,
+    });
   }
 
   async refreshRuntimes(machineId: MachineId): Promise<void> {

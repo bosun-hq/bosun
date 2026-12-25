@@ -2,6 +2,7 @@
 
 use super::integrity::{Breach, GrantIntegrity};
 use super::questions::{self, Questions};
+use super::silence::Silence;
 use super::*;
 use crate::engine::late_tools::Finish;
 use crate::native_children::NativeChildren;
@@ -37,24 +38,35 @@ pub(super) struct Native {
 }
 
 impl Native {
+    /// Every report carries all options, so a model without a thought level has none.
     fn observe(&mut self, options: &Value) {
-        for (id, slot) in
-            [("model", &mut self.model), ("thought_level", &mut self.effort), ("mode", &mut self.mode)]
-        {
-            if let Some(value) = option_value(options, id) {
-                *slot = Some(value.to_owned());
-            }
+        if !options.is_array() {
+            return;
         }
+        if let Some(model) = option_value(options, "model") {
+            self.model = Some(model.to_owned());
+        }
+        self.effort = option_value(options, "thought_level").map(str::to_owned);
     }
 }
 
-pub(super) fn option_value<'a>(options: &'a Value, id: &str) -> Option<&'a str> {
-    options
-        .as_array()?
-        .iter()
-        .find(|o| o["id"] == id || o["category"] == id)?["currentValue"]
-        .as_str()
-        .filter(|s| !s.is_empty())
+fn option<'a>(options: &'a Value, id: &str) -> Option<&'a Value> {
+    let options = options.as_array()?;
+    options.iter().find(|o| o["id"] == id).or_else(|| options.iter().find(|o| o["category"] == id))
+}
+
+fn option_value<'a>(options: &'a Value, id: &str) -> Option<&'a str> {
+    option(options, id)?["currentValue"].as_str().filter(|s| !s.is_empty())
+}
+
+/// Whether an option is set to `value` and offers it, in a flat or a grouped list.
+fn is_set(options: &Value, id: &str, value: &str) -> bool {
+    let offers = |list: &Value| list.as_array().is_some_and(|list| list.iter().any(|o| o["value"] == value));
+    option(options, id).is_some_and(|option| {
+        let groups = option["options"].as_array().into_iter().flatten();
+        option["currentValue"] == value
+            && (offers(&option["options"]) || groups.into_iter().any(|group| offers(&group["options"])))
+    })
 }
 
 /// Why Bosun ended the turn itself.
@@ -111,12 +123,21 @@ pub(super) struct Link {
     pending: StdMutex<HashMap<u64, oneshot::Sender<Reply>>>,
     next_id: AtomicU64,
     prompt_id: AtomicU64,
-    frames: AtomicU64,
+    /// Messages that show that the CLI works on the prompt.
+    receipts: AtomicU64,
+    /// The session a `session/resume` in flight asks for.
+    resuming: StdMutex<Option<String>>,
+    /// The request that opens the session.
+    open_id: AtomicU64,
+    /// Whether the CLI takes images in a prompt.
+    pub images: AtomicBool,
     alive: AtomicBool,
     /// A turn runs and may still be granted something.
     accepting: AtomicBool,
     configuring: AtomicBool,
     events: StdMutex<Option<mpsc::UnboundedSender<TurnEvent>>>,
+    /// The message the last chunk belonged to, by its kind and ID.
+    speaking: StdMutex<Option<(String, String)>>,
     tools: StdMutex<HashMap<String, Value>>,
     started: StdMutex<HashSet<String>>,
     /// Calls that were still running when their turn ended, as last reported.
@@ -131,6 +152,9 @@ pub(super) struct Link {
     questions: StdMutex<Questions>,
     /// Question cards whose request the CLI took back.
     withdrawn: StdMutex<HashSet<String>>,
+    /// Whether this turn already told that an action ran without a request.
+    told_unasked: AtomicBool,
+    silence: StdMutex<Silence>,
     tool_changed: Notify,
     integrity: StdMutex<GrantIntegrity>,
     pub native: StdMutex<Native>,
@@ -151,8 +175,12 @@ impl Link {
         self.alive.load(Ordering::SeqCst)
     }
 
-    pub(super) fn frames(&self) -> u64 {
-        self.frames.load(Ordering::SeqCst)
+    pub(super) fn receipts(&self) -> u64 {
+        self.receipts.load(Ordering::SeqCst)
+    }
+
+    fn received(&self) {
+        self.receipts.fetch_add(1, Ordering::SeqCst);
     }
 
     pub(super) fn halted(&self) -> Option<Halt> {
@@ -183,6 +211,9 @@ impl Link {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         if method == "session/prompt" {
             self.prompt_id.store(id, Ordering::SeqCst);
+        } else if matches!(method, "session/new" | "session/resume") {
+            *guard(&self.resuming) = params["sessionId"].as_str().map(str::to_owned);
+            self.open_id.store(id, Ordering::SeqCst);
         }
         let (tx, rx) = oneshot::channel();
         guard(&self.pending).insert(id, tx);
@@ -196,9 +227,9 @@ impl Link {
     }
 
     pub(super) async fn request(&self, method: &str, params: Value) -> Reply {
-        let rx = self.send(method, params).await?;
-        match tokio::time::timeout(OPEN_LIMIT, rx).await {
-            Ok(reply) => reply.unwrap_or_else(|_| Err(outcome::gone())),
+        let answer = async { self.send(method, params).await?.await.unwrap_or_else(|_| Err(outcome::gone())) };
+        match tokio::time::timeout(OPEN_LIMIT, answer).await {
+            Ok(reply) => reply,
             Err(_) => Err(outcome::failed(
                 crate::thread_ops::FailureClass::TransportError,
                 true,
@@ -215,29 +246,18 @@ impl Link {
         let reply = self.request("session/set_config_option", params).await;
         self.configuring.store(false, Ordering::SeqCst);
         let reply = reply.map_err(|e| outcome::configuration(Some(e), what))?;
-        guard(&self.native).observe(&reply["configOptions"]);
-        if option_value(&reply["configOptions"], id).is_some_and(|now| now != value) {
-            return Err(outcome::configuration(None, what));
+        let options = &reply["configOptions"];
+        guard(&self.native).observe(options);
+        if let Some(mode) = option_value(options, "mode") {
+            self.mode_reported(mode).await;
         }
-        let mut native = guard(&self.native);
-        match id {
-            "model" => native.model = Some(value.to_owned()),
-            _ => native.effort = Some(value.to_owned()),
-        }
-        Ok(())
+        if is_set(options, id, value) { Ok(()) } else { Err(outcome::configuration(None, what)) }
     }
 
-    /// Keeps the CLI in the mode in which it asks. A session can come back in another one.
-    pub(super) async fn pin_mode(&self, opened: &Value) -> Result<(), AdapterError> {
-        let reported = {
-            let mut native = guard(&self.native);
-            native.observe(&opened["configOptions"]);
-            if let Some(mode) = opened.pointer("/modes/currentModeId").and_then(Value::as_str) {
-                native.mode = Some(mode.to_owned());
-            }
-            native.mode.clone()
-        };
-        if reported.is_none_or(|mode| mode == NATIVE_MODE) {
+    /// Keeps the CLI in the mode in which it asks. A session can come back in another one, or in one the
+    /// CLI does not name.
+    pub(super) async fn pin_mode(&self) -> Result<(), AdapterError> {
+        if self.in_native_mode() {
             return Ok(());
         }
         let session = guard(&self.session).clone();
@@ -261,6 +281,10 @@ impl Link {
             _ if confirmed => Ok(()),
             _ => Err(outcome::permission(outcome::MODE)),
         }
+    }
+
+    pub(super) fn in_native_mode(&self) -> bool {
+        guard(&self.native).mode.as_deref() == Some(NATIVE_MODE)
     }
 
     pub(super) fn data_dir(&self) -> Option<PathBuf> {
@@ -295,8 +319,11 @@ impl Link {
 
     pub(super) fn turn_begins(&self, events: mpsc::UnboundedSender<TurnEvent>) {
         *guard(&self.events) = Some(events);
-        *guard(&self.halt) = None;
+        *guard(&self.speaking) = None;
+        guard(&self.halt).take_if(|halt| *halt == Halt::Rules);
         guard(&self.integrity).window_started();
+        self.told_unasked.store(false, Ordering::SeqCst);
+        guard(&self.silence).heard();
         self.accepting.store(true, Ordering::SeqCst);
     }
 
@@ -356,11 +383,12 @@ impl Link {
             }
             *halted = Some(halt);
         }
+        // First, since a CLI that stopped reading holds up what follows.
+        self.signal.notify_one();
         self.cancel_turn().await;
         let (reason, code, text) = halt.notice();
         self.close_cards(reason);
         self.warn(code, text);
-        self.signal.notify_one();
     }
 
     async fn breached(&self, breach: &Breach) {
@@ -389,26 +417,46 @@ impl Link {
         }
     }
 
+    /// Tells the person once per silence that the turn may be stuck, and returns when to look again.
+    pub(super) fn watch_silence(&self) -> tokio::time::Instant {
+        let asking = guard(&self.answers).iter().any(|answer| !answer.is_finished());
+        let working = guard(&self.tools).values().any(|call| ended(call).is_none());
+        let waits = asking || !self.accepting.load(Ordering::SeqCst);
+        let (silent, next) = guard(&self.silence).look(waits, working);
+        if let Some(minutes) = silent {
+            self.warn(
+                "agy_silent",
+                &format!("Antigravity has reported nothing for {minutes} minutes. It may still be working; if the turn is stuck, you can stop it"),
+            );
+        }
+        next
+    }
+
     // ── what the CLI writes ─────────────────────────────────────────────────
 
     async fn receive(self: &Arc<Self>, frame: Value) {
-        self.frames.fetch_add(1, Ordering::SeqCst);
+        if frame["jsonrpc"] != "2.0" {
+            debug!("ignoring a message of agy acp that is not JSON-RPC 2.0");
+            return;
+        }
         let Some(method) = frame["method"].as_str() else {
             self.response(frame);
             return;
         };
         let params = &frame["params"];
-        let foreign = params["sessionId"].as_str().is_some_and(|id| {
-            guard(&self.session).as_deref().is_some_and(|own| own != id)
-        });
-        let id = frame.get("id").filter(|id| !id.is_null()).cloned();
+        let own = self.is_own(params);
+        if own {
+            guard(&self.silence).heard();
+        }
+        // An ID of null still asks for an answer.
+        let id = frame.get("id").cloned();
         match (method, id) {
-            ("session/update", _) if !foreign => self.update(params).await,
-            ("session/request_permission", Some(id)) => self.permission(id, params, foreign).await,
+            ("session/update", _) if own && params["update"].is_object() => self.update(&params["update"]).await,
+            ("session/request_permission", Some(id)) => self.permission(id, params).await,
             ("elicitation/create", Some(id)) if self.relaying => self.question(id, params).await,
-            ("$/cancel_request", None) => self.withdraw_question(&params["requestId"]),
+            ("$/cancel_request", _) => self.withdraw_question(&params["requestId"]),
             (method, Some(id)) if method.to_ascii_lowercase().contains("elicit") => {
-                let running = self.accepting.load(Ordering::SeqCst) && guard(&self.session).as_deref() == params["sessionId"].as_str();
+                let running = own && self.accepting.load(Ordering::SeqCst);
                 if running && method == "elicitation/create" {
                     guard(&self.questions).noticed(params["toolCallId"].as_str(), questions::UNAVAILABLE);
                     self.warn(questions::UNAVAILABLE.0, questions::UNAVAILABLE.1);
@@ -422,6 +470,16 @@ impl Link {
         }
     }
 
+    /// Whether a message names this process's session. While `session/resume` runs it is the one asked for;
+    /// a new session has no ID before its answer.
+    fn is_own(&self, params: &Value) -> bool {
+        let Some(named) = params["sessionId"].as_str().filter(|id| !id.is_empty()) else { return false };
+        match guard(&self.session).as_deref() {
+            Some(own) => own == named,
+            None => guard(&self.resuming).as_deref() == Some(named),
+        }
+    }
+
     async fn reject(&self, id: &Value, code: i64, message: &str) {
         self.write(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })).await;
     }
@@ -431,6 +489,9 @@ impl Link {
         let Some(waiter) = guard(&self.pending).remove(&id) else { return };
         let error = &frame["error"];
         if error.is_null() {
+            if id == self.open_id.load(Ordering::SeqCst) {
+                self.opened(&frame["result"]);
+            }
             if id == self.prompt_id.load(Ordering::SeqCst) {
                 self.accepting.store(false, Ordering::SeqCst);
                 guard(&self.integrity).window_result();
@@ -446,9 +507,29 @@ impl Link {
         }));
     }
 
-    async fn update(&self, params: &Value) {
-        let update = params.get("update").unwrap_or(params);
-        match update["sessionUpdate"].as_str().unwrap_or_default() {
+    /// Runs before any later line is read, so a mode change after the answer is seen as one.
+    fn opened(&self, result: &Value) {
+        let session = guard(&self.resuming).take().or_else(|| result["sessionId"].as_str().map(str::to_owned));
+        let options = &result["configOptions"];
+        let mode = result.pointer("/modes/currentModeId").and_then(Value::as_str);
+        let mut native = guard(&self.native);
+        native.observe(options);
+        if let Some(mode) = mode.or_else(|| option_value(options, "mode")) {
+            native.mode = Some(mode.to_owned());
+        }
+        *guard(&self.session) = session.filter(|id| !id.is_empty());
+    }
+
+    async fn update(&self, update: &Value) {
+        let kind = update["sessionUpdate"].as_str().unwrap_or_default();
+        if matches!(
+            kind,
+            "agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update" | "usage_update" | "plan"
+        ) {
+            self.received();
+        }
+        match kind {
+            "agent_message_chunk" | "agent_thought_chunk" => self.chunk(kind, update),
             "tool_call" | "tool_call_update" => self.tool_update(update).await,
             "current_mode_update" => {
                 if let Some(mode) = update["currentModeId"].as_str() {
@@ -472,14 +553,33 @@ impl Link {
                     });
                 }
             }
-            _ => parse_acp_session_updates(params).into_iter().for_each(|event| self.emit(event)),
+            _ => parse_acp_session_updates(update).into_iter().for_each(|event| self.emit(event)),
         }
     }
 
+    /// A chunk with another message ID than the one before it starts a new message.
+    fn chunk(&self, kind: &str, update: &Value) {
+        let Some(event) = parse_acp_session_updates(update).into_iter().next() else { return };
+        let now = update["messageId"].as_str().map(|id| (kind.to_owned(), id.to_owned()));
+        let before = std::mem::replace(&mut *guard(&self.speaking), now.clone());
+        let next = before.zip(now).is_some_and(|(before, now)| before.0 == now.0 && before.1 != now.1);
+        self.emit(match event {
+            TurnEvent::ReasoningDelta { text } if next => TurnEvent::ReasoningDelta { text: format!("\n\n{text}") },
+            event => {
+                if next {
+                    self.emit(TurnEvent::AssistantMessageCompleted { item_id: None, text: String::new(), phase: None });
+                }
+                event
+            }
+        });
+    }
+
+    /// Before the session is open, a report is only noted: `pin_mode` still has to set the mode.
     async fn mode_reported(&self, mode: &str) {
-        guard(&self.native).mode = Some(mode.to_owned());
+        let before = guard(&self.native).mode.replace(mode.to_owned());
         self.mode_changed.notify_waiters();
-        if mode != NATIVE_MODE && !self.configuring.load(Ordering::SeqCst) {
+        // What a process still says while it is being closed stops nothing: the next open checks the mode again.
+        if mode != NATIVE_MODE && before.as_deref() != Some(mode) && guard(&self.session).is_some() && self.is_alive() {
             self.stop(Halt::Drift).await;
         }
     }
@@ -491,11 +591,14 @@ impl Link {
         let breach = guard(&self.integrity).observe(&call_id, update);
         let late = guard(&self.late).remove(&call_id);
         if let Some(before) = late {
-            self.late_update(&call_id, merge_acp_tool_call(Some(&before), update));
+            let merged = merge_acp_tool_call(Some(&before), update);
+            self.tell_unasked(&call_id, &merged);
+            self.late_update(&call_id, merged);
         } else if !guard(&self.closed).contains(&call_id) {
             if guard(&self.events).is_some() {
                 let merged = self.merge(&call_id, update);
                 self.tool_changed.notify_waiters();
+                self.tell_unasked(&call_id, &merged);
                 if !guard(&self.questions).track(&call_id, &merged, true) {
                     self.show(&call_id, update, &merged);
                 }
@@ -507,6 +610,20 @@ impl Link {
             self.breached(&breach).await;
         } else if let Some(halt) = self.fence().filter(|_| self.accepting.load(Ordering::SeqCst)) {
             self.stop(halt).await;
+        }
+    }
+
+    /// The CLI decides what it asks (§10.5), so the person is told, once per turn, that it did not.
+    fn tell_unasked(&self, call_id: &str, merged: &Value) {
+        if ended(merged) == Some(true)
+            && matches!(merged["kind"].as_str(), Some("edit" | "delete" | "move" | "execute"))
+            && !guard(&self.integrity).has_asked(call_id)
+            && !self.told_unasked.swap(true, Ordering::SeqCst)
+        {
+            self.warn(
+                "agy_action_not_asked",
+                "Antigravity changed files or ran a command without asking for approval. It decides by its own rules which actions ask; Bosun can only show the ones that do not",
+            );
         }
     }
 
@@ -539,6 +656,7 @@ impl Link {
 
     fn show(&self, call_id: &str, update: &Value, merged: &Value) {
         let call_id = call_id.to_owned();
+        *guard(&self.speaking) = None;
         let done = ended(merged);
         let name = merged["name"].as_str().or_else(|| merged["title"].as_str()).unwrap_or("tool").to_owned();
         let first = guard(&self.started).insert(call_id.clone());
@@ -615,7 +733,11 @@ impl Link {
 
     /// Runs in the order of the CLI's output, so the grant check knows of the request before any
     /// later report of the call.
-    async fn permission(self: &Arc<Self>, id: Value, params: &Value, foreign: bool) {
+    async fn permission(self: &Arc<Self>, id: Value, params: &Value) {
+        let foreign = !self.is_own(params);
+        if !foreign {
+            self.received();
+        }
         let tool_call = &params["toolCall"];
         let tool = tool_call["toolCallId"].as_str().filter(|t| !t.is_empty() && !foreign).map(str::to_owned);
         let (Some(tool), Some((allow_once, reject_once))) = (tool, one_time_options(params)) else {
@@ -676,9 +798,12 @@ impl Link {
         guard(&self.answers).push(answer);
     }
 
-    /// `option` selects one of the CLI's one-time choices, with true for the one that allows.
-    async fn answer(&self, tool: &str, id: &Value, merged: &Value, option: Option<(bool, &str)>) {
-        let option = option.filter(|(allow, _)| !allow || guard(&self.integrity).may_grant(tool, id));
+    /// `option` selects one of the CLI's one-time choices, with true for the one that allows. Returns
+    /// whether the call was allowed.
+    async fn answer(&self, tool: &str, id: &Value, merged: &Value, option: Option<(bool, &str)>) -> bool {
+        let option = option.filter(|(allow, _)| {
+            !allow || (self.accepting.load(Ordering::SeqCst) && guard(&self.integrity).may_grant(tool, id))
+        });
         // The grant is known before the CLI can act on it.
         let allowed = option.is_some_and(|(allow, _)| allow);
         guard(&self.integrity).answered(tool, id, allowed, merged);
@@ -692,7 +817,9 @@ impl Link {
             || acp_cancelled_permission_reply(id),
             |(_, option)| acp_allow_once_permission_reply(id, option),
         );
+        guard(&self.silence).heard();
         self.write(&reply).await;
+        allowed
     }
 
     async fn answer_permission(&self, id: Value, tool: String, allow_once: String, reject_once: String) {
@@ -789,8 +916,18 @@ impl Link {
                 ApprovalChoice::Decline => declined,
                 _ => None,
             };
-            self.answer(&tool, &id, &merged, option).await;
-            self.emit(approval_outcome(item_id, request_id, decision.as_str().to_owned(), resolution));
+            // A rule or a stop may have come while the card was open.
+            if decision == ApprovalChoice::ApproveOnce {
+                if let Some(halt) = self.fence() {
+                    self.stop(halt).await;
+                }
+            }
+            let answered = self.answer(&tool, &id, &merged, option).await;
+            self.emit(if answered || decision != ApprovalChoice::ApproveOnce {
+                approval_outcome(item_id, request_id, decision.as_str().to_owned(), resolution)
+            } else {
+                TurnEvent::ApprovalResolved { item_id, request_id, decision: "cancel".to_owned() }
+            });
             return;
         }
     }
@@ -798,7 +935,10 @@ impl Link {
     // ── questions ───────────────────────────────────────────────────────────
 
     async fn question(self: &Arc<Self>, id: Value, params: &Value) {
-        let own = guard(&self.session).as_deref() == params["sessionId"].as_str();
+        let own = self.is_own(params);
+        if own {
+            self.received();
+        }
         let tool = params["toolCallId"].as_str().unwrap_or("");
         let call = guard(&self.tools).get(tool).cloned();
         let accepting = self.accepting.load(Ordering::SeqCst);
@@ -864,6 +1004,7 @@ impl Link {
         });
         self.open_card(Card::Question(request_id.clone(), id.clone()));
         let resolution = answered.await.ok();
+        guard(&self.silence).heard();
         guard(&self.cards).retain(|card| !matches!(card, Card::Question(open, _) if *open == request_id));
         let (declined, result) = match &resolution {
             Some(answer) if answer.decline => (true, json!({ "action": "decline" })),
@@ -1000,11 +1141,15 @@ impl AcpProcess {
             pending: Default::default(),
             next_id: AtomicU64::new(1),
             prompt_id: AtomicU64::new(0),
-            frames: AtomicU64::new(0),
+            receipts: AtomicU64::new(0),
+            resuming: Default::default(),
+            open_id: AtomicU64::new(0),
+            images: AtomicBool::new(false),
             alive: AtomicBool::new(true),
             accepting: AtomicBool::new(false),
             configuring: AtomicBool::new(false),
             events: Default::default(),
+            speaking: Default::default(),
             tools: Default::default(),
             started: Default::default(),
             closed: Default::default(),
@@ -1014,6 +1159,8 @@ impl AcpProcess {
             relaying,
             questions: Default::default(),
             withdrawn: Default::default(),
+            told_unasked: AtomicBool::new(false),
+            silence: Default::default(),
             tool_changed: Notify::new(),
             integrity: Default::default(),
             native: Default::default(),

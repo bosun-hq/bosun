@@ -246,6 +246,8 @@ export function MoveThreadDialog({
   const goes = [
     "对话的内容、名称和置顶",
     ...(thread.role === "project" ? ["项目的目标、规则和决定"] : []),
+    ...(thread.brief?.text ? ["需求文档"] : []),
+    ...(thread.tickets?.some(t => !t.closed) ? ["记下的待做"] : []),
     ...(oldOffline ? [] : [
       inRepo ? "没有推送的提交、没有提交的改动" : "临时目录里的文件",
       "排队的消息",

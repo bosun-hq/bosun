@@ -170,7 +170,7 @@ enum Commands {
         #[arg(short, long)]
         follow: bool,
     },
-    /// 设置本机的项目终端访问 (who may open terminals in this machine's projects).
+    /// Set who may open terminals in this machine's projects.
     Terminal {
         #[command(subcommand)]
         action: TerminalCommand,
@@ -1427,6 +1427,7 @@ async fn cmd_quota(
                 .map(|c| c.quota_groups)
                 .unwrap_or_default();
             AgyQuotaOutcome::ErrorRetainedCache {
+                reason: bosund::quota::QuotaErrorReason::Failed,
                 error: "agy binary not installed".into(),
                 cached_groups: cached,
             }
@@ -1471,6 +1472,7 @@ async fn cmd_quota(
                 AgyQuotaOutcome::ErrorRetainedCache {
                     error,
                     cached_groups,
+                    ..
                 } => {
                     println!(
                         "agy quota error: {error} (retained cached groups: {})",

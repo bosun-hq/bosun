@@ -536,6 +536,25 @@ describe("sending while the connection drops", () => {
     expect(bodies[0]).toMatchObject({ op: "send", delivery: "steer", expectedRun: "run_1" });
     expect(bodies[1]).toMatchObject({ op: "queue_edit", queuedItem: "msg_q", promote: true, expectedRun: "run_1" });
   });
+
+  test("an answer to a follow-up question does not wait for the turn to end", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    h.append({ item: "run_1", kind: "run", status: "running", run: "run_1" });
+    h.append({
+      item: "ask", kind: "question", status: "waiting", run: "run_1",
+      data: { request: "req_1", delivery: "follow_up", questions: [{ id: "q", question: "Which?", options: [{ label: "x" }] }] },
+    });
+    const session = await h.connect(h.phone);
+    await until(() => Boolean(session.thread(h.thread)?.items.some(item => item.kind === "question")));
+    const bodies: Wire[] = [];
+    h.onCommand(envelope => {
+      bodies.push(h.openBody(envelope));
+      h.reply(envelope);
+    });
+    await session.answerQuestion(h.thread, "ask", { q: { selected: ["x"], other: null } });
+    expect(bodies).toMatchObject([{ op: "send", delivery: "steer", expectedRun: "run_1", text: "x" }]);
+  });
 });
 
 describe("threads that ended on another device", () => {

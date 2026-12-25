@@ -11,6 +11,7 @@
 //!   and `notStarted` sliding-window detection.
 
 use chrono::{DateTime, Utc};
+use futures_util::future::OptionFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -31,6 +32,7 @@ use crate::approvals::{
     QuestionDef, QuestionOptionDef,
 };
 use crate::config::user_home;
+use crate::quota::QuotaErrorReason;
 use crate::protocol::{
     LimitWindowKind, ModelEffort, PermissionMode, RuntimeId, RuntimeQuotaGroup, RuntimeQuotaWindow,
 };
@@ -52,8 +54,10 @@ mod link;
 mod outcome;
 mod quarantine;
 pub(crate) mod questions;
+mod silence;
 
 use link::{AcpProcess, AgyHooks, Halt};
+pub(crate) use outcome::SIGN_IN;
 
 pub const AGY_DISABLE_AUTO_UPDATE_ENV: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
 pub const AGY_MINIMUM_VERSION: &str = "1.5.25";
@@ -153,8 +157,19 @@ pub fn parse_semver_triple(v: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
+/// Whether `version` is `x.y.z`, each a number of at most 8 digits without a leading zero. Bosun compares
+/// and stops no other version (protocol §10.5).
+pub(crate) fn is_canonical_version(version: &str) -> bool {
+    version.split('.').count() == 3
+        && version.split('.').all(|part| {
+            (1..=8).contains(&part.len())
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && (part == "0" || !part.starts_with('0'))
+        })
+}
+
 pub fn agy_version_is_supported(version: &str) -> bool {
-    let Some(v) = parse_semver_triple(version) else {
+    let Some(v) = parse_semver_triple(version).filter(|_| is_canonical_version(version)) else {
         return false;
     };
     let min = parse_semver_triple(AGY_MINIMUM_VERSION).unwrap();
@@ -212,6 +227,7 @@ pub enum AgyQuotaOutcome {
         cached_groups: Vec<RuntimeQuotaGroup>,
     },
     ErrorRetainedCache {
+        reason: QuotaErrorReason,
         error: String,
         cached_groups: Vec<RuntimeQuotaGroup>,
     },
@@ -430,6 +446,9 @@ pub fn parse_agy_usage_output(
         }
     }
 
+    if out_groups.is_empty() {
+        return AgyUsageReading::Drift(format!("no readable quota group: {}", unparseable.join("; ")));
+    }
     AgyUsageReading::Landed {
         quota_groups: out_groups,
         unparseable,
@@ -462,11 +481,7 @@ pub async fn fetch_agy_quota(
         let error = format!(
             "agy version {agy_version} is below minimum {AGY_USAGE_MINIMUM_VERSION} for `agy usage --json`"
         );
-        let _ = usage_store.record_quota_error(RuntimeId::Agy, &error, now);
-        return AgyQuotaOutcome::ErrorRetainedCache {
-            error,
-            cached_groups,
-        };
+        return keep_cache(usage_store, QuotaErrorReason::Failed, error, now);
     }
 
     // 2. Zero-turn circuit breaker gate.
@@ -494,48 +509,57 @@ pub async fn fetch_agy_quota(
     }
 
     // 4. Execute official `agy usage --json` with 30s timeout and auto-update disabled.
-    let env = agy_launch_env();
-    let mut cmd = Command::new(binary);
-    cmd.args(["usage", "--json"])
-        .env_clear()
-        .envs(&env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let output = match tokio::time::timeout(
-        Duration::from_secs(AGY_USAGE_TIMEOUT_SECS),
-        cmd.output(),
-    )
-    .await
-    {
-        Ok(Ok(out)) => out,
-        Ok(Err(err)) => {
-            let msg = format!("failed to spawn `agy usage --json`: {err}");
-            let _ = usage_store.record_quota_error(RuntimeId::Agy, &msg, now);
-            return AgyQuotaOutcome::ErrorRetainedCache {
-                error: msg,
-                cached_groups,
-            };
-        }
-        Err(_) => {
-            let msg = format!("`agy usage --json` timed out after {AGY_USAGE_TIMEOUT_SECS}s");
-            let _ = usage_store.record_quota_error(RuntimeId::Agy, &msg, now);
-            return AgyQuotaOutcome::ErrorRetainedCache {
-                error: msg,
-                cached_groups,
-            };
-        }
+    let output = match run_agy_usage(binary, Duration::from_secs(AGY_USAGE_TIMEOUT_SECS)).await {
+        Ok(output) => output,
+        Err((reason, error)) => return keep_cache(usage_store, reason, error, now),
     };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let reading = parse_agy_usage_output(&stdout, output.status.code(), now);
+    let reading = match parse_agy_usage_output(&stdout, output.status.code(), now) {
+        AgyUsageReading::Drift(_) if !output.status.success() => {
+            let told = serde_json::from_str::<Value>(&stdout).ok().and_then(|v| v["error"].as_str().map(str::to_owned));
+            let said = told.unwrap_or_else(|| String::from_utf8_lossy(&output.stderr).trim().to_owned());
+            AgyUsageReading::Failed(if said.is_empty() {
+                format!("agy usage command exited with {:?}", output.status.code())
+            } else {
+                said
+            })
+        }
+        reading => reading,
+    };
     let outcome = apply_agy_usage_reading(agy_version, reading, usage_store, now);
     if manual && matches!(outcome, AgyQuotaOutcome::Fresh { .. } | AgyQuotaOutcome::Turned { .. }) {
         let _ = usage_store.record_manual_refresh_ms(RuntimeId::Agy, now);
     }
     outcome
+}
+
+async fn run_agy_usage(binary: &Path, limit: Duration) -> Result<std::process::Output, (QuotaErrorReason, String)> {
+    let mut cmd = Command::new(binary);
+    cmd.args(["usage", "--json"])
+        .env_clear()
+        .envs(&agy_launch_env())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    match tokio::time::timeout(limit, cmd.output()).await {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(err)) => Err((QuotaErrorReason::Failed, format!("failed to spawn `agy usage --json`: {err}"))),
+        Err(_) => Err((QuotaErrorReason::Timeout, format!("`agy usage --json` timed out after {}s", limit.as_secs()))),
+    }
+}
+
+fn keep_cache(usage_store: &UsageStore, reason: QuotaErrorReason, error: String, at_ms: i64) -> AgyQuotaOutcome {
+    if let Err(err) = usage_store.record_quota_error(RuntimeId::Agy, reason.as_str(), at_ms) {
+        warn!(error = %err, "the failed agy quota reading was not saved");
+    }
+    let cached = usage_store.load_quota(RuntimeId::Agy).ok().flatten();
+    AgyQuotaOutcome::ErrorRetainedCache {
+        reason,
+        error,
+        cached_groups: cached.map(|c| c.quota_groups).unwrap_or_default(),
+    }
 }
 
 /// Applies a parsed `AgyUsageReading` to `UsageStore`, enforcing circuit breaker & cache retention.
@@ -581,7 +605,7 @@ pub fn apply_agy_usage_reading(
             let _ = usage_store.trip_agy_circuit_breaker(agy_version, &counters_json, observed_ms);
             let _ = usage_store.record_quota_error(
                 RuntimeId::Agy,
-                &format!("usage_turned on agy {agy_version}"),
+                QuotaErrorReason::Stopped.as_str(),
                 observed_ms,
             );
             AgyQuotaOutcome::Turned {
@@ -590,13 +614,10 @@ pub fn apply_agy_usage_reading(
                 cached_groups,
             }
         }
-        AgyUsageReading::Failed(error) | AgyUsageReading::Drift(error) => {
-            let _ = usage_store.record_quota_error(RuntimeId::Agy, &error, observed_ms);
-            AgyQuotaOutcome::ErrorRetainedCache {
-                error,
-                cached_groups,
-            }
+        AgyUsageReading::Failed(error) => {
+            keep_cache(usage_store, QuotaErrorReason::of_message(&error), error, observed_ms)
         }
+        AgyUsageReading::Drift(error) => keep_cache(usage_store, QuotaErrorReason::Unreadable, error, observed_ms),
     }
 }
 
@@ -687,7 +708,8 @@ fn merge_acp_tool_call(existing: Option<&Value>, update: &Value) -> Value {
         .unwrap_or_default();
     if let Some(obj) = update.as_object() {
         for (k, v) in obj {
-            if k != "sessionUpdate" {
+            // In ACP version 1 null leaves a field of the call as it was, as leaving it out does.
+            if k != "sessionUpdate" && !v.is_null() {
                 merged.insert(k.clone(), v.clone());
             }
         }
@@ -913,8 +935,35 @@ fn build_acp_policy_and_binding(
     )
 }
 
+/// A link to a resource as Markdown (`messageText` in `adapters/dsh/adapter.ts`).
+fn resource_link(content: &Value) -> Option<String> {
+    let uri = content["uri"].as_str().filter(|_| content["type"] == "resource_link")?;
+    let name = content["title"].as_str().filter(|title| !title.is_empty()).or_else(|| content["name"].as_str())?;
+    let mut link = String::from("[");
+    for c in name.chars() {
+        if matches!(c, '[' | ']' | '\\') {
+            link.push('\\');
+        }
+        link.push(c);
+    }
+    link.push_str("](<");
+    for c in uri.chars() {
+        if c.is_whitespace() || matches!(c, '<' | '>') {
+            for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                link.push_str(&format!("%{byte:02X}"));
+            }
+        } else {
+            link.push(c);
+        }
+    }
+    Some(link + ">)")
+}
+
 fn extract_acp_chunk_text(update: &Value) -> Option<String> {
     if let Some(content) = update.get("content") {
+        if let Some(link) = resource_link(content) {
+            return Some(link);
+        }
         if let Some(t) = content
             .get("text")
             .or_else(|| content.get("thinking"))
@@ -991,8 +1040,7 @@ pub fn parse_acp_session_updates(params: &Value) -> Vec<TurnEvent> {
             }
         }
         "compaction_update" => {
-            let st = update.get("status").and_then(Value::as_str);
-            if matches!(st, None | Some("completed")) {
+            if update["status"] == "completed" {
                 vec![TurnEvent::CompactionCompleted]
             } else {
                 Vec::new()
@@ -1160,6 +1208,8 @@ fn usage_row(result: Option<&Value>, model: Option<&str>, context: Option<(u64, 
 
 /// Time a stopped turn gets to end by itself before its process is ended.
 const FORCE_STOP: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 10_000 });
+/// Time the command loop waits until a stop is written. After it, the stop is still on its way.
+const CANCEL_LIMIT: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 1_000 });
 /// Time the CLI gets to show that it received a prompt.
 const RECEIPT_LIMIT: Duration = Duration::from_millis(if cfg!(test) { 1_500 } else { 60_000 });
 
@@ -1215,18 +1265,21 @@ impl AgyAcpAdapter {
         self.hooks.lock().unwrap_or_else(|e| e.into_inner()).extras.effort
     }
 
-    /// Waits for the prompt's result. There is no limit on a turn that has begun: it may be waiting
-    /// for the person.
-    async fn wait_for_result(
-        &self,
-        proc: &AcpProcess,
-        mut answer: oneshot::Receiver<link::Reply>,
-        frames: u64,
-    ) -> link::Reply {
-        let receipt = tokio::time::Instant::now() + RECEIPT_LIMIT;
+    /// Sends the prompt and waits for its result. There is no limit on a turn that has begun: it may be waiting
+    /// for the person, or for a tool that runs for hours. A long silence only gets a notice.
+    async fn prompt(&self, proc: &AcpProcess, prompt: Value) -> link::Reply {
+        let receipts = proc.link.receipts();
+        let mut sending = Box::pin(proc.link.send("session/prompt", prompt));
+        let mut answer: Option<oneshot::Receiver<link::Reply>> = None;
+        let mut receipt = tokio::time::Instant::now() + RECEIPT_LIMIT;
         let mut received = false;
         let mut limit: Option<tokio::time::Instant> = None;
+        let mut look = tokio::time::Instant::now();
         loop {
+            // The stop may have come before this turn listened to the signal.
+            if limit.is_none() && (self.interrupted.load(Ordering::SeqCst) || proc.link.halted().is_some()) {
+                limit = Some(tokio::time::Instant::now() + FORCE_STOP);
+            }
             let expired = async {
                 match limit {
                     Some(at) => tokio::time::sleep_until(at).await,
@@ -1234,30 +1287,29 @@ impl AgyAcpAdapter {
                 }
             };
             tokio::select! {
-                answer = &mut answer => return answer.unwrap_or_else(|_| Err(outcome::gone())),
+                sent = &mut sending, if answer.is_none() => {
+                    answer = Some(sent?);
+                    receipt = tokio::time::Instant::now() + RECEIPT_LIMIT;
+                }
+                Some(answer) = OptionFuture::from(answer.as_mut()) => {
+                    return answer.unwrap_or_else(|_| Err(outcome::gone()));
+                }
                 () = self.signal.notified() => {
                     if self.closing.load(Ordering::SeqCst) {
                         return Err(outcome::gone());
-                    }
-                    if limit.is_none()
-                        && (self.interrupted.load(Ordering::SeqCst) || proc.link.halted().is_some())
-                    {
-                        limit = Some(tokio::time::Instant::now() + FORCE_STOP);
                     }
                 }
                 () = expired => {
                     proc.shutdown().await;
                     return Err(outcome::gone());
                 }
+                () = tokio::time::sleep_until(look) => look = proc.link.watch_silence(),
                 () = tokio::time::sleep_until(receipt), if !received => {
                     received = true;
-                    if proc.link.frames() == frames {
+                    // Without an answer to wait for, the CLI stopped reading in the middle of the line.
+                    if answer.is_none() || proc.link.receipts() == receipts {
                         proc.shutdown().await;
-                        return Err(outcome::failed(
-                            crate::thread_ops::FailureClass::TransportError,
-                            false,
-                            "Antigravity did not confirm it received the message",
-                        ));
+                        return Err(unconfirmed());
                     }
                 }
             }
@@ -1399,6 +1451,14 @@ impl RuntimeAdapter for AgyAcpAdapter {
                     link.configure("thought_level", effort, "thought level").await?;
                 }
             }
+            // Setting them may have shown another mode. The next message opens the session again.
+            if let Some(failure) = link.halted().and_then(halt_failure) {
+                return Err(failure);
+            }
+            if !link.in_native_mode() {
+                proc.shutdown().await;
+                return Err(outcome::permission(outcome::MODE));
+            }
             let active_model = link.native.lock().unwrap_or_else(|e| e.into_inner()).model.clone();
             if self.interrupted.load(Ordering::SeqCst) {
                 return Ok(TurnResult { text: String::new(), native_session_id: Some(sid), interrupted: true });
@@ -1408,7 +1468,8 @@ impl RuntimeAdapter for AgyAcpAdapter {
             let mut prompt_blocks: Vec<Value> = Vec::new();
             let mut non_image_files: Vec<PathBuf> = Vec::new();
             for path in &attachments {
-                if let Some((b64, mime, _, _)) = crate::tool_images::encode_image_file_base64(path) {
+                let image = link.images.load(Ordering::SeqCst).then(|| crate::tool_images::encode_image_file_base64(path));
+                if let Some((b64, mime, _, _)) = image.flatten() {
                     prompt_blocks.push(json!({
                         "type": "image",
                         "mimeType": mime,
@@ -1476,6 +1537,9 @@ impl RuntimeAdapter for AgyAcpAdapter {
                             flush_thought(&mut active_thought, &forward_outer);
                             accumulated.push_str(text);
                         }
+                        TurnEvent::AssistantMessageCompleted { .. } if !accumulated.is_empty() => {
+                            accumulated.push_str("\n\n");
+                        }
                         TurnEvent::Usage {
                             ref mut model,
                             ref mut native_session_id,
@@ -1507,11 +1571,7 @@ impl RuntimeAdapter for AgyAcpAdapter {
             });
 
             let prompt = json!({ "sessionId": sid, "prompt": prompt_blocks });
-            let frames = link.frames();
-            let res = match link.send("session/prompt", prompt).await {
-                Ok(answer) => self.wait_for_result(&proc, answer, frames).await,
-                Err(error) => Err(error),
-            };
+            let res = self.prompt(&proc, prompt).await;
 
             let stopped = self.interrupted.load(Ordering::SeqCst);
             let reason = match (&res, stopped) {
@@ -1540,11 +1600,8 @@ impl RuntimeAdapter for AgyAcpAdapter {
                     let _ = tx.send(usage);
                 }
             }
-            match link.halted() {
-                Some(Halt::Drift) => return Err(outcome::permission(outcome::DRIFT)),
-                Some(Halt::Quarantine) => return Err(outcome::permission(outcome::QUARANTINED)),
-                Some(Halt::Breach) => return Err(outcome::permission(outcome::UNMEDIATED)),
-                Some(Halt::Rules) | None => {}
+            if let Some(failure) = link.halted().and_then(halt_failure) {
+                return Err(failure);
             }
             let interrupted = stopped
                 || link.halted().is_some()
@@ -1577,11 +1634,15 @@ impl RuntimeAdapter for AgyAcpAdapter {
         Box::pin(async move {
             self.interrupted.store(true, Ordering::SeqCst);
             let proc = self.state.lock().await.process.clone();
+            // First, since a CLI that stopped reading holds up what follows.
+            self.signal.notify_one();
             if let Some(proc) = proc {
-                proc.link.cancel_turn().await;
+                let link = Arc::clone(&proc.link);
+                // A prompt that is still being written holds the input.
+                let cancel = tokio::spawn(async move { link.cancel_turn().await });
+                let _ = tokio::time::timeout(CANCEL_LIMIT, cancel).await;
                 proc.link.close_cards("interrupted");
             }
-            self.signal.notify_one();
             Ok(())
         })
     }
@@ -1602,6 +1663,24 @@ impl RuntimeAdapter for AgyAcpAdapter {
     }
 }
 
+fn unconfirmed() -> AdapterError {
+    outcome::failed(
+        crate::thread_ops::FailureClass::TransportError,
+        false,
+        "Antigravity did not confirm it received the message",
+    )
+}
+
+/// How a turn that Bosun stopped fails. A new rule only cancels it.
+fn halt_failure(halt: Halt) -> Option<AdapterError> {
+    match halt {
+        Halt::Rules => None,
+        Halt::Drift => Some(outcome::permission(outcome::DRIFT)),
+        Halt::Quarantine => Some(outcome::permission(outcome::QUARANTINED)),
+        Halt::Breach => Some(outcome::permission(outcome::UNMEDIATED)),
+    }
+}
+
 /// Opens or resumes the session and brings it into the state a turn needs. `None` when the CLI was told
 /// that its questions are shown, and its version is not one of `relayed`.
 async fn open_session(
@@ -1617,11 +1696,18 @@ async fn open_session(
             json!({
                 "protocolVersion": 1,
                 "clientCapabilities": if relayed.is_some() { json!({ "elicitation": { "form": {} } }) } else { json!({}) },
-                "clientInfo": { "name": "bosund", "version": env!("CARGO_PKG_VERSION") }
+                "clientInfo": { "name": "bosun", "version": env!("CARGO_PKG_VERSION") }
             }),
         )
         .await
         .map_err(|e| outcome::classify(e, false))?;
+    if init["protocolVersion"] != 1 {
+        return Err(outcome::failed(
+            crate::thread_ops::FailureClass::RuntimeUnavailable,
+            false,
+            "Antigravity speaks a version of ACP that Bosun does not support",
+        ));
+    }
     let version = init["agentInfo"]["version"].as_str().map(str::to_owned);
     if let Some(failure) = quarantine::gate(link.data_dir().as_deref(), version.as_deref()) {
         return Err(AdapterError::Failed(RuntimeId::Agy, failure));
@@ -1630,6 +1716,16 @@ async fn open_session(
         return Ok(None);
     }
     *link.version.lock().unwrap_or_else(|e| e.into_inner()) = version;
+    let capabilities = &init["agentCapabilities"];
+    // Every later open continues the session.
+    if !capabilities["sessionCapabilities"]["resume"].is_object() {
+        return Err(outcome::failed(
+            crate::thread_ops::FailureClass::RuntimeUnavailable,
+            false,
+            "Antigravity cannot resume sessions",
+        ));
+    }
+    link.images.store(capabilities["promptCapabilities"]["image"] == true, Ordering::SeqCst);
 
     let mut params = json!({ "cwd": config.cwd, "mcpServers": [] });
     let resume = config.native_session_id.as_deref();
@@ -1641,11 +1737,10 @@ async fn open_session(
     };
     let opened =
         link.request(method, params).await.map_err(|e| outcome::classify(e, resume.is_some()))?;
-    let session = resume.or_else(|| opened["sessionId"].as_str()).filter(|s| !s.is_empty()).ok_or_else(|| {
+    let session = link.session.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or_else(|| {
         AdapterError::Protocol(RuntimeId::Agy, "session/new returned no sessionId".into())
     })?;
-    *link.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(session.to_owned());
-    link.pin_mode(&opened).await?;
+    link.pin_mode().await?;
     if let Some(model) = extract_acp_config_model(&opened) {
         link.native.lock().unwrap_or_else(|e| e.into_inner()).model = Some(model);
     }
@@ -1657,7 +1752,7 @@ async fn open_session(
     if let Some(effort) = effort {
         link.configure("thought_level", model_effort_str(effort), "thought level").await?;
     }
-    Ok(Some(session.to_owned()))
+    Ok(Some(session))
 }
 
 #[cfg(test)]
@@ -1979,19 +2074,19 @@ if [ "$1" = "acp" ]; then
     case "$line" in
       *'"method":"initialize"'*)
         id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"agentInfo":{{"version":"1.5.25"}}}}}}\n' "$id"
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentInfo":{{"name":"agy","version":"1.5.25"}},"agentCapabilities":{{"promptCapabilities":{{"image":true}},"sessionCapabilities":{{"resume":{{}}}}}}}}}}\n' "$id"
         ;;
       *'"method":"session/new"'*)
         id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy_sess_1"}}}}\n' "$id"
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy_sess_1","modes":{{"currentModeId":"default","availableModes":[]}}}}}}\n' "$id"
         ;;
       *'"method":"session/resume"'*)
         id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy_sess_1"}}}}\n' "$id"
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy_sess_1","modes":{{"currentModeId":"default","availableModes":[]}}}}}}\n' "$id"
         ;;
       *'"method":"session/prompt"'*)
         id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"agy-ok"}}}}}}}}\n'
+        printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy_sess_1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"agy-ok"}}}}}}}}\n'
         printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
         ;;
     esac
@@ -2131,17 +2226,17 @@ while IFS= read -r line; do
         *'"elicitation"'*) ;;
         *) echo "expected elicitation capability" >&2; exit 93 ;;
       esac
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"agentInfo":{{"version":"1.5.25"}}}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentInfo":{{"name":"agy","version":"1.5.25"}},"agentCapabilities":{{"promptCapabilities":{{"image":true}},"sessionCapabilities":{{"resume":{{}}}}}}}}}}\n' "$id"
       ;;
     *'"method":"session/new"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy_int_1"}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy_int_1","modes":{{"currentModeId":"default","availableModes":[]}}}}}}\n' "$id"
       ;;
     *'"method":"session/set_config_option"'*)
       case "$line" in
         *'"configId":"model"'*'"value":"gemini-3-pro"'*) saw_model=1 ;;
         *'"configId":"thought_level"'*'"value":"high"'*) saw_thought=1 ;;
       esac
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"configOptions":[{{"id":"model","name":"Model","type":"select","currentValue":"gemini-3-pro","options":[{{"value":"gemini-3-pro","name":"Pro"}}]}},{{"id":"thought_level","name":"Thought level","type":"select","currentValue":"high","options":[{{"value":"high","name":"High"}}]}}]}}}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
       if [ "$saw_model" != "1" ] || [ "$saw_thought" != "1" ]; then
@@ -2153,23 +2248,23 @@ while IFS= read -r line; do
         *) echo "missing attachment path" >&2; exit 95 ;;
       esac
       # 1. Tool call started
-      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"tool_call","toolCallId":"tc_1","name":"run_command","kind":"execute","status":"in_progress","rawInput":{{"CommandLine":"cargo check"}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy_int_1","update":{{"sessionUpdate":"tool_call","toolCallId":"tc_1","title":"run_command","name":"run_command","kind":"execute","status":"in_progress","rawInput":{{"CommandLine":"cargo check"}}}}}}}}\n'
       # 2. Request permission offering allow_always AND allow_once -> MUST pick allow_once!
-      printf '{{"jsonrpc":"2.0","id":701,"method":"session/request_permission","params":{{"sessionId":"agy_int_1","toolCall":{{"toolCallId":"tc_1","name":"run_command","kind":"execute","rawInput":{{"CommandLine":"cargo check"}}}},"options":[{{"kind":"allow_always","optionId":"opt_always"}},{{"kind":"allow_once","optionId":"opt_once"}},{{"kind":"reject_once","optionId":"opt_reject"}}]}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":701,"method":"session/request_permission","params":{{"sessionId":"agy_int_1","toolCall":{{"toolCallId":"tc_1","name":"run_command","kind":"execute","rawInput":{{"CommandLine":"cargo check"}}}},"options":[{{"kind":"allow_always","name":"allow_always","optionId":"opt_always"}},{{"kind":"allow_once","name":"allow_once","optionId":"opt_once"}},{{"kind":"reject_once","name":"reject_once","optionId":"opt_reject"}}]}}}}\n'
       IFS= read -r perm1
       case "$perm1" in
         *'"id":701'*'"optionId":"opt_once"'*) ;;
         *) echo "expected opt_once, got: $perm1" >&2; exit 96 ;;
       esac
       # 3. Request permission offering ONLY allow_always -> MUST reply cancelled!
-      printf '{{"jsonrpc":"2.0","id":702,"method":"session/request_permission","params":{{"sessionId":"agy_int_1","toolCall":{{"toolCallId":"tc_2","name":"run_command","kind":"execute","rawInput":{{"CommandLine":"rm -rf /tmp/x"}}}},"options":[{{"kind":"allow_always","optionId":"opt_always_only"}}]}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":702,"method":"session/request_permission","params":{{"sessionId":"agy_int_1","toolCall":{{"toolCallId":"tc_2","name":"run_command","kind":"execute","rawInput":{{"CommandLine":"rm -rf /tmp/x"}}}},"options":[{{"kind":"allow_always","name":"allow_always","optionId":"opt_always_only"}}]}}}}\n'
       IFS= read -r perm2
       case "$perm2" in
         *'"id":702'*'"outcome":"cancelled"'*) ;;
         *) echo "expected cancelled when only allow_always offered, got: $perm2" >&2; exit 97 ;;
       esac
       # 4. Elicitation form question
-      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"tool_call","toolCallId":"tc_q","name":"ask_question","kind":"other","status":"in_progress"}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy_int_1","update":{{"sessionUpdate":"tool_call","toolCallId":"tc_q","title":"ask_question","name":"ask_question","kind":"other","status":"in_progress"}}}}}}\n'
       printf '{{"jsonrpc":"2.0","id":703,"method":"elicitation/create","params":{{"sessionId":"agy_int_1","toolCallId":"tc_q","mode":"form","message":"Deployment choice","requestedSchema":{{"type":"object","properties":{{"q1":{{"type":"string","title":"Select region","oneOf":[{{"const":"us_east","title":"US East"}},{{"const":"eu_west","title":"EU West"}}]}},"q1_other":{{"type":"string"}}}}}}}}}}\n'
       IFS= read -r q_reply
       case "$q_reply" in
@@ -2177,9 +2272,9 @@ while IFS= read -r line; do
         *) echo "expected accept eu_west, got: $q_reply" >&2; exit 98 ;;
       esac
       # 5. Tool call update with diff + completion + context usage update
-      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"tool_call","toolCallId":"tc_edit","name":"edit_file","kind":"edit","status":"completed","rawInput":{{"Path":"{edit}"}},"content":[{{"type":"diff","path":"{edit}","oldText":"let x = 1;","newText":"let x = 2;"}}]}}}}}}\n'
-      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"usage_update","used":4200,"size":1000000}}}}}}\n'
-      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"agy-interactive-ok"}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy_int_1","update":{{"sessionUpdate":"tool_call","toolCallId":"tc_edit","title":"edit_file","name":"edit_file","kind":"edit","status":"completed","rawInput":{{"Path":"{edit}"}},"content":[{{"type":"diff","path":"{edit}","oldText":"let x = 1;","newText":"let x = 2;"}}]}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy_int_1","update":{{"sessionUpdate":"usage_update","used":4200,"size":1000000}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy_int_1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"agy-interactive-ok"}}}}}}}}\n'
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
       ;;
   esac
@@ -2338,26 +2433,26 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"agentInfo":{"version":"1.5.25"}}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"agy","version":"1.5.25"},"agentCapabilities":{"promptCapabilities":{"image":true},"sessionCapabilities":{"resume":{}}}}}\n' "$id"
       ;;
     *'"method":"session/new"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy_decl_1"}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy_decl_1","modes":{"currentModeId":"default","availableModes":[]}}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
-      printf '{"jsonrpc":"2.0","id":801,"method":"session/request_permission","params":{"sessionId":"agy_decl_1","toolCall":{"toolCallId":"tc_d1","name":"run_command","kind":"execute","rawInput":{"CommandLine":"rm -rf build"}},"options":[{"kind":"allow_once","optionId":"once_1"},{"kind":"reject_once","optionId":"no_1"}]}}\n'
+      printf '{"jsonrpc":"2.0","id":801,"method":"session/request_permission","params":{"sessionId":"agy_decl_1","toolCall":{"toolCallId":"tc_d1","name":"run_command","kind":"execute","rawInput":{"CommandLine":"rm -rf build"}},"options":[{"kind":"allow_once","name":"allow_once","optionId":"once_1"},{"kind":"reject_once","name":"reject_once","optionId":"no_1"}]}}\n'
       IFS= read -r p_reply
       case "$p_reply" in
         *'"id":801'*'"optionId":"no_1"'*) ;;
         *) echo "expected no_1, got: $p_reply" >&2; exit 91 ;;
       esac
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"tc_d2","name":"ask_question","kind":"other","status":"in_progress"}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy_decl_1","update":{"sessionUpdate":"tool_call","toolCallId":"tc_d2","title":"ask_question","name":"ask_question","kind":"other","status":"in_progress"}}}\n'
       printf '{"jsonrpc":"2.0","id":802,"method":"elicitation/create","params":{"sessionId":"agy_decl_1","toolCallId":"tc_d2","mode":"form","message":"Optional","requestedSchema":{"type":"object","properties":{"q1":{"type":"string","title":"Proceed?","oneOf":[{"const":"yes","title":"Yes"}]},"q1_other":{"type":"string"}}}}}\n'
       IFS= read -r q_reply
       case "$q_reply" in
         *'"id":802'*'"action":"decline"'*) ;;
         *) echo "expected decline, got: $q_reply" >&2; exit 92 ;;
       esac
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"declined-cleanly"}}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy_decl_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"declined-cleanly"}}}}\n'
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
       ;;
   esac
@@ -2472,14 +2567,14 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"agy","version":"1.5.30"}}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"agy","version":"1.5.30"},"agentCapabilities":{"promptCapabilities":{"image":true},"sessionCapabilities":{"resume":{}}}}}\n' "$id"
       ;;
     *'"method":"session/new"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy_usage_sess_1","configOptions":[{"id":"model","category":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]}]}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy_usage_sess_1","modes":{"currentModeId":"default","availableModes":[]},"configOptions":[{"id":"model","category":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]}]}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update","used":12000,"size":1000000}}}\n'
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"pong"}}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy_usage_sess_1","update":{"sessionUpdate":"usage_update","used":12000,"size":1000000}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy_usage_sess_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"pong"}}}}\n'
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":12780,"outputTokens":23,"cachedReadTokens":10000,"cachedWriteTokens":0,"thoughtTokens":21,"totalTokens":12803}}}\n' "$id"
       ;;
   esac
@@ -2725,5 +2820,59 @@ exit 0
                 ..
             }
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_failed_reading_keeps_the_last_numbers_and_says_why() {
+        use std::os::unix::fs::PermissionsExt;
+        use QuotaErrorReason::*;
+        let dir = tempfile::tempdir().unwrap();
+        let usage = UsageStore::open_in_memory().unwrap();
+        let now_ms = 1_734_000_000_000i64;
+        let good = parse_agy_usage_output(&sample_agy_usage_json(now_ms / 1000, 0, 0, 0.91, 86_400), Some(0), now_ms);
+        apply_agy_usage_reading("1.5.25", good, &usage, now_ms);
+        let reading = |groups: Value| json!({
+            "status": "SUCCESS", "num_turns": 0,
+            "usage": { "input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 0 },
+            "command": { "name": "usage", "data": { "groups": groups } }
+        });
+        let cases = [
+            ("echo 'dial tcp: lookup example.test: no such host' >&2; exit 1".to_owned(), Network),
+            ("echo '{\"status\":\"ERROR\",\"error\":\"connection refused\"}'; exit 1".to_owned(), Network),
+            ("echo 'context deadline exceeded' >&2; exit 1".to_owned(), Timeout),
+            ("exit 3".to_owned(), Failed),
+            ("echo 'Not JSON'".to_owned(), Unreadable),
+            (format!("echo '{}'", reading(json!([{ "name": "Gemini", "buckets": "?" }]))), Unreadable),
+            (format!("echo '{}'", reading(json!([]))), Unreadable),
+        ];
+        let mut at = now_ms;
+        let check = |outcome: AgyQuotaOutcome, expected: QuotaErrorReason, at: i64| {
+            let AgyQuotaOutcome::ErrorRetainedCache { reason, cached_groups, .. } = outcome else {
+                panic!("{expected:?}: {outcome:?}");
+            };
+            assert_eq!(reason, expected);
+            assert_eq!(cached_groups[0].windows[0].remaining, Some(0.91));
+            let saved = usage.load_quota(RuntimeId::Agy).unwrap().unwrap();
+            assert_eq!((saved.last_error.as_deref(), saved.last_error_at), (Some(expected.as_str()), Some(at)));
+            assert_eq!((saved.observed_at, saved.quota_groups), (now_ms, cached_groups));
+        };
+        for (i, (script, expected)) in cases.into_iter().enumerate() {
+            at += 1_000;
+            let stub = dir.path().join(format!("agy{i}"));
+            std::fs::write(&stub, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            check(fetch_agy_quota(&stub, "1.5.25", &usage, true, Some(at)).await, expected, at);
+        }
+        let silent = dir.path().join("silent");
+        std::fs::write(&silent, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&silent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (reason, _) = run_agy_usage(&silent, Duration::from_millis(200)).await.unwrap_err();
+        assert_eq!(reason, Timeout);
+        check(fetch_agy_quota(Path::new("/nonexistent/agy"), "1.5.25", &usage, true, Some(at + 1)).await, Failed, at + 1);
+
+        let turned = parse_agy_usage_output(&sample_agy_usage_json(at / 1000, 0, 12, 0.8, 3600), Some(0), at + 2);
+        apply_agy_usage_reading("1.5.25", turned, &usage, at + 2);
+        assert_eq!(usage.load_quota(RuntimeId::Agy).unwrap().unwrap().last_error.as_deref(), Some("stopped"));
     }
 }

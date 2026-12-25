@@ -1,6 +1,6 @@
 // StatusBar readings, duration/reset formatting, and responsive density/slot math
 // ported verbatim from `apps/client/src/data/status.ts` (origin/main b57ea271).
-import { runtimeLimitIsCurrent, USAGE_CLOCK_SKEW_MS, USAGE_STALE_MS } from "@bosun/identity";
+import { runtimeLimitIsCurrent, USAGE_CLOCK_SKEW_MS, USAGE_STALE_MS, type RuntimeSummary } from "@bosun/identity";
 import { compactNumber } from "./format.ts";
 import { formatLimitReset } from "./limit-reset.ts";
 import {
@@ -20,7 +20,8 @@ import {
   VISIBLE_RUNTIMES,
   visibleMachineRuntimes,
 } from "./runtime-visibility.ts";
-import type { Machine, MachineId, RuntimeLabel } from "../types.ts";
+import { isUsageAllowed } from "./usage-history.ts";
+import type { Machine, MachineId, RuntimeLabel, ThreadSnapshot } from "../types.ts";
 
 export interface StatusWindow {
   window: QuotaWindowKind;
@@ -52,6 +53,11 @@ export function staleObservation(at: number | null | undefined, now: number): bo
   if (at == null || !Number.isFinite(at) || !Number.isFinite(now)) return true;
   const age = now - at;
   return age > USAGE_STALE_MS || age < -USAGE_CLOCK_SKEW_MS;
+}
+
+/** An old reading, or one from before a failed one. */
+function isCached(runtime: Pick<RuntimeSummary, "quotaError">, at: number, now: number): boolean {
+  return staleObservation(at, now) || (runtime.quotaError !== undefined && at <= runtime.quotaError.at);
 }
 
 export function quotaState(account: StatusAccount): "normal" | "warning" | "limited" | "unknown" {
@@ -161,6 +167,19 @@ export function offlineNote(
   if (offline.length > 1 || !machine) return `${offline.length} 台离线`;
   const away = offlineFor(machine, now);
   return away ? `${machine.name} 离线 ${away}` : `${machine.name} 离线`;
+}
+
+/** How full a thread's context is, or null while its agent has not said. */
+export function threadContext(
+  snapshot: Pick<ThreadSnapshot, "summary" | "contextUsedTokens" | "contextLimitTokens">,
+  machine: Pick<Machine, "runtimes"> | null | undefined,
+): { used: number; size: number } | null {
+  const { contextUsedTokens: used, contextLimitTokens: size } = snapshot;
+  if (used !== undefined && size) return { used, size };
+  const readings = (machine?.runtimes ?? []).flatMap(rt => [...(rt.contextUsages ?? []), ...(rt.contextUsage ? [rt.contextUsage] : [])]);
+  return readings
+    .filter(reading => reading.threadId === snapshot.summary.id && reading.size > 0)
+    .reduce<(typeof readings)[number] | null>((best, reading) => (!best || reading.at > best.at ? reading : best), null);
 }
 
 export type StatusDensity = "full" | "medium" | "numbers";
@@ -397,7 +416,8 @@ export function statusReadings(
         });
       }
       const context = rt.contextUsage;
-      if (context && context.size > 0) {
+      // A share of the context used would read like a share of the quota left.
+      if (!meta.liveQuota && context && context.size > 0) {
         remember({
           ...origin,
           at: context.at,
@@ -413,7 +433,7 @@ export function statusReadings(
           for (const w of group.windows) {
             if (!isWindowCurrent(w, now)) continue;
             const remaining = w.remaining === null ? null : clampShare(w.remaining);
-            const stale = !w.limited && w.observedAt !== undefined && staleObservation(w.observedAt, now);
+            const stale = !w.limited && w.observedAt !== undefined && isCached(rt, w.observedAt, now);
             const period = stale
               ? "上次"
               : w.notStarted
@@ -446,7 +466,7 @@ export function statusReadings(
             if (w.observedAt > now || !runtimeLimitIsCurrent(w, now)) continue;
             sawAccountWindow = true;
             const remaining = w.remaining === null ? null : clampShare(w.remaining);
-            const stale = !w.limited && staleObservation(w.observedAt, now);
+            const stale = !w.limited && isCached(rt, w.observedAt, now);
             const period = stale
               ? "上次"
               : w.limited || w.resetAt != null
@@ -472,7 +492,7 @@ export function statusReadings(
           for (const w of rt.limits) {
             if (!isWindowCurrent(w, now)) continue;
             const remaining = w.remaining === null ? null : clampShare(w.remaining);
-            const stale = !w.limited && w.observedAt !== undefined && staleObservation(w.observedAt, now);
+            const stale = !w.limited && w.observedAt !== undefined && isCached(rt, w.observedAt, now);
             const period = stale
               ? "上次"
               : w.limited || w.resetAt != null
@@ -524,7 +544,9 @@ export function statusReadings(
         }
       }
       // An installed, authenticated runtime whose first refresh is pending still has a route to Retry.
-      if (!rows.has(runtime) && meta.liveQuota) remember({ ...origin, at: 0, value: "—", period: "" });
+      if (!rows.has(runtime) && meta.liveQuota) {
+        remember({ ...origin, at: 0, value: isUsageAllowed(machine, rt.id) ? "—" : "待允许", period: "" });
+      }
     }
   }
 

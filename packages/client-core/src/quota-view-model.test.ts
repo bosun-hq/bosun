@@ -11,13 +11,17 @@ import {
   isLowRemaining,
   LOW_REMAINING,
   parseNativeUsageQuotaGroups,
+  quotaEmptyText,
+  quotaFailures,
   quotaObservationDigest,
   resetIn,
+  runtimeCatalogs,
   runtimeRemaining,
   shortWindowLabel,
   statusDensity,
   statusReadings,
   statusSlots,
+  threadContext,
   type Machine,
   type StatusAccount,
 } from "./index.ts";
@@ -563,5 +567,130 @@ describe("DesktopBridgeDataSource honest quota projection (no invented five_hour
     );
     const err503 = await failingBridge.refreshUsage().then(() => null, e => e);
     expect(err503).toBeInstanceOf(ProtocolError);
+  });
+});
+
+describe("quota of a live machine", () => {
+  const limits = [
+    { window: "five_hour" as const, remaining: 0.9, resetAt: NOW - MIN, observedAt: NOW - 2 * MIN, limited: false },
+    { window: "weekly" as const, remaining: 0.3, resetAt: NOW + DAY, observedAt: NOW - MIN, limited: false },
+  ];
+
+  test("the model menu shows the tightest window that still runs, and counts groups", () => {
+    const pct = (over: Partial<RuntimeSummary>, id: RuntimeSummary["id"] = "codex") => {
+      const [catalog] = runtimeCatalogs(baseMachine({ runtimes: [baseRuntime(id, over)] }), NOW);
+      return [catalog?.remainingPct, catalog?.limited];
+    };
+    expect(pct({ limits })).toEqual([30, undefined]);
+    expect(pct({ limits: limits.slice(0, 1) })).toEqual([null, undefined]);
+    expect(pct({ quotaGroups: agyGroups() }, "agy")).toEqual([22, undefined]);
+    // One group of models at its limit leaves the other usable.
+    const [gemini, other] = agyGroups();
+    const full = (group: RuntimeQuotaGroup) => ({ ...group, windows: group.windows.map(w => ({ ...w, limited: true })) });
+    expect(pct({ quotaGroups: [full(gemini!), other!] }, "agy")).toEqual([68, undefined]);
+    expect(pct({ quotaGroups: [full(gemini!), full(other!)] }, "agy")).toEqual([0, true]);
+  });
+
+  test("a runtime that nobody allowed to read asks for that, and is not missing its numbers", () => {
+    const usageConsent = { decided: false, allowedRuntimes: [], revision: 0 };
+    const machine = baseMachine({ runtimes: [baseRuntime("codex", { contextUsage: { used: 50, size: 100, at: NOW } })], usageConsent });
+    expect(buildPopoverQuotaView([machine], "connected", NOW).sections).toEqual([]);
+    expect(statusReadings([machine], [], NOW).rows.map(row => row.value)).toEqual(["待允许"]);
+    // The context used is not a share of the quota.
+    const allowed = { ...machine, usageConsent: { decided: true, allowedRuntimes: ["codex" as const], revision: 1 } };
+    expect(statusReadings([allowed], [], NOW).rows.map(row => row.value)).toEqual(["—"]);
+  });
+
+  test("a thread's context comes from its machine, and is unknown until its agent says", () => {
+    const contextUsages = [{ threadId: "thr_1", used: 48_000, size: 258_400, at: NOW }];
+    const machine = baseMachine({ runtimes: [baseRuntime("codex", { contextUsages })] });
+    const thread = (id: string) => ({ summary: { id } }) as Parameters<typeof threadContext>[0];
+    expect(threadContext(thread("thr_1"), machine)).toMatchObject({ used: 48_000, size: 258_400 });
+    expect(threadContext(thread("thr_2"), machine)).toBeNull();
+  });
+});
+
+describe("a quota that could not be read again", () => {
+  const failed = { reason: "network", at: NOW - 1 } as const;
+  const agy = (over: Partial<RuntimeSummary>) => baseMachine({ runtimes: [baseRuntime("agy", over)] });
+
+  test("keeps the last numbers, marked as cached with their time and the reason", () => {
+    const machine = agy({ quotaGroups: agyGroups(NOW - 5 * MIN), quotaError: failed });
+    const groups = buildPopoverQuotaView([machine], "connected", NOW).sections[0]!.groups;
+    expect(groups.flatMap(group => group.windows.map(w => [w.percentText, w.stale]))).toEqual([["100%", true], ["22%", true], ["97%", true], ["68%", true]]);
+    expect(groups[0]!.staleNote).toMatch(/^缓存数据，更新于 .+ · 刷新失败：网络连接失败$/);
+    expect(quotaFailures([machine], NOW)).toEqual([{ text: expect.stringMatching(/^“Mac mini”的 Antigravity 额度刷新失败：网络连接失败。显示的是 .+ 的缓存数据。$/), cached: true }]);
+    expect(quotaFailures([machine], NOW, "Codex")).toEqual([]);
+    expect(statusReadings([machine], [], NOW).rows[0]).toMatchObject({ period: "上次" });
+  });
+
+  test("says when a refresh is possible again, until then", () => {
+    const machine = agy({ quotaGroups: agyGroups(NOW - 5 * MIN), quotaError: { ...failed, retryAt: NOW + MIN } });
+    const said = (now: number) => [
+      quotaFailures([machine], now)[0]!.text, buildPopoverQuotaView([machine], "connected", now).sections[0]!.groups[0]!.staleNote,
+    ];
+    for (const text of said(NOW)) expect(text).toMatch(/刚刚已刷新，.*\d\d:\d\d 后可再试。?$/);
+    for (const text of said(NOW + MIN)) expect(text).not.toContain("刚刚已刷新");
+  });
+
+  test("a newer number is not cached", () => {
+    const machine = agy({ quotaGroups: agyGroups(NOW), quotaError: failed });
+    expect(buildPopoverQuotaView([machine], "connected", NOW).sections[0]!.groups.some(group => group.staleNote || group.quotaError)).toBe(false);
+  });
+
+  test("without numbers it says why, and shows no zero", () => {
+    const machine = agy({ quotaError: { reason: "timeout", at: NOW } });
+    expect(quotaFailures([machine], NOW)).toEqual([{ text: "“Mac mini”的 Antigravity 额度刷新失败：读取超时。", cached: false }]);
+    expect(buildPopoverQuotaView([machine], "connected", NOW).sections.flatMap(section => section.groups.flatMap(group => group.windows))).toEqual([]);
+  });
+
+  test("a missing sign-in is named, and a machine that is offline says nothing", () => {
+    const machine = agy({ login: "logged_out" });
+    expect(quotaFailures([machine], NOW)).toEqual([{ text: "“Mac mini”的 Antigravity 未登录，请在这台机器上重新登录。", cached: false }]);
+    expect(quotaFailures([{ ...machine, online: false }], NOW)).toEqual([]);
+  });
+
+  test("an empty quota page names an offline machine and an agent that was not found", () => {
+    const machine = agy({});
+    expect(quotaEmptyText([{ ...machine, online: false }])).toBe("暂无额度数据：“Mac mini” 离线，上线后才能读取。");
+    // A machine that may be online is not called offline.
+    expect(quotaEmptyText([{ ...machine, online: false, presenceUnknown: true }])).toBe("暂无额度数据。");
+    expect(quotaEmptyText([{ ...machine, online: false }, { ...machine, presenceUnknown: true }])).toBe("暂无额度数据。");
+    expect(quotaEmptyText([machine], "Codex")).toBe("暂无额度数据：“Mac mini” 上没有找到 Codex。");
+    expect(quotaEmptyText([{ ...machine, runtimes: [] }])).toBe("暂无额度数据：“Mac mini” 上没有找到可以读取额度的 agent。");
+    expect(quotaEmptyText([machine])).toBe("暂无额度数据。");
+    expect(quotaEmptyText([])).toBe("暂无额度数据。");
+  });
+
+  test("the desktop app passes the reason on, and marks only the numbers from before it", () => {
+    const usageAt = (quotaGroups?: unknown[]) => new DesktopBridgeDataSource(
+      { baseUrl: "http://127.0.0.1:41234", token: "tok_q9", client: "bosun-desktop" },
+      {
+        state: {
+          connectionState: { kind: "connected" },
+          authState: { kind: "local_only" },
+          machines: [{
+            id: "dev_mac", name: "Mac mini", platform: "macOS", online: true, isLocal: true, lastSeenMs: Date.now(),
+            runtimes: [{
+              id: "agy", displayName: "Antigravity", installed: true, enabled: true, loggedIn: true, healthy: true,
+              quotaError: { reason: "network", at: Date.now() - MIN },
+              quotaGroups,
+            }],
+          }],
+          projects: [], threads: [], attention: [], subtasks: [],
+          usage: {
+            totalTokens: 0, totalCostUsd: 0, activeSessions: 0, daily: [], byRuntime: [],
+            quotas: [{ runtime: "agy", window: "weekly", remainingFraction: 0.97 }],
+          },
+        },
+        threadDetails: {},
+      } as unknown as ConstructorParameters<typeof DesktopBridgeDataSource>[1],
+    ).usage({ range: "30d", machineId: null, runtime: null });
+    const usage = usageAt();
+    expect(usage.limitNotes).toEqual([expect.stringContaining("额度刷新失败：网络连接失败")]);
+    expect(usage.limits.map(limit => [limit.remainingPct, limit.cached])).toEqual([[97, true]]);
+    const group = (observedAt: number) => [{ key: "gemini", windows: [{ window: "weekly", remaining: 0.97, resetAt: null, observedAt, limited: false }] }];
+    expect(usageAt(group(Date.now() - 2 * MIN)).limits[0]!.cached).toBe(true);
+    expect(usageAt(group(Date.now())).limits[0]!.cached).toBeUndefined();
   });
 });

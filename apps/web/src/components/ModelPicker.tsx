@@ -12,6 +12,7 @@ import {
 } from "@bosun/client-core";
 import { BottomSheet, SegmentedControl } from "./Primitives.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
+import { usePopoverPlacement } from "./usePopoverPlacement.ts";
 
 export interface ModelPickerProps {
   machine: Machine | null | undefined;
@@ -63,6 +64,8 @@ export function ModelPicker({
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
+
+  const placement = usePopoverPlacement(rootRef, open && !isNarrow, 440);
 
   const catalogs = useMemo<ModelCatalog[]>(() => runtimeCatalogs(machine), [machine]);
 
@@ -473,7 +476,8 @@ export function ModelPicker({
       {/* Desktop anchored popover (`apps/client/src/ui/ModelPicker.tsx`) */}
       {open && !isNarrow && (
         <div
-          className="bosun-model-popover"
+          className={`bosun-model-popover${placement.below ? " bosun-model-popover--below" : ""}`}
+          style={{ maxHeight: placement.maxHeight }}
           role="dialog"
           aria-label="选择模型"
         >
@@ -511,7 +515,7 @@ export function ModelPicker({
                 <div className="bosun-native-lock-box">
                   <div className="bosun-mode-row__title">Antigravity 原生执行配置</div>
                   <div className="bosun-mode-row__desc">
-                    切换到 Antigravity 后将遵循受控原生配置 agy_native_default，需确认模式生效。
+                    切换到 Antigravity 后将遵循受控原生配置 agy_native_default，需确认模式生效。哪些操作需要批准由 Antigravity 自己决定，修改文件也可能不经询问。
                   </div>
                 </div>
               )}
@@ -580,7 +584,7 @@ export function ModelPicker({
               <div className="bosun-native-lock-box">
                 <div className="bosun-mode-row__title">Antigravity 原生执行配置（agy_native_default）</div>
                 <div className="bosun-mode-row__desc">
-                  Antigravity 由原生 CLI 决定何时请求审批，每次询问均需在本设备独立签名批准一次。
+                  Antigravity 由原生 CLI 决定何时请求审批，修改文件也可能不经询问；每次询问均需在本设备独立签名批准一次。
                 </div>
               </div>
             )}

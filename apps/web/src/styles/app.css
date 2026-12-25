@@ -1052,51 +1052,6 @@ a:focus-visible,
   padding: 0 4px;
 }
 
-/* Thread List Rows */
-.attention-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  width: 100%;
-  min-height: 52px;
-  padding: 10px 14px;
-  text-align: left;
-  border-top: 1px solid var(--hairline);
-  transition: background-color 100ms var(--ease-out);
-}
-
-.attention-row:first-child {
-  border-top: none;
-}
-
-.attention-row:hover {
-  background: var(--fill-weak);
-}
-
-.thread-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  width: 100%;
-  min-height: 58px;
-  padding: 12px 14px;
-  text-align: left;
-  border-top: 1px solid var(--hairline);
-  transition: background-color 100ms var(--ease-out);
-}
-
-.thread-row:first-child {
-  border-top: none;
-}
-
-.thread-row:hover {
-  background: var(--fill-weak);
-}
-
-.thread-row--active {
-  background: var(--fill);
-}
-
 /* Timeline */
 .timeline {
   display: flex;
@@ -1308,6 +1263,176 @@ a:focus-visible,
 .diff-code {
   padding: 0 10px 0 6px;
   white-space: pre;
+}
+
+/* Notes on diff lines */
+.diff-line--note {
+  cursor: pointer;
+}
+
+.diff-line--note:hover .diff-gutter,
+.diff-line--picked .diff-gutter {
+  background: var(--fill-strong);
+  color: var(--title);
+}
+
+.diff-line--note:focus-visible {
+  outline: 2px solid var(--focus-ink);
+  outline-offset: -2px;
+}
+
+/* Stays in view while the code scrolls sideways. */
+.diff-note {
+  position: sticky;
+  left: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 10px;
+  border-block: 1px solid var(--hairline);
+  background: var(--surface);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.diff-note--open {
+  /* Leaves room for the button that leads to the newest message. */
+  scroll-margin-bottom: 52px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.diff-note__text {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  color: var(--title);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.diff-note__input {
+  width: 100%;
+  min-height: 52px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--title);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 20px;
+  resize: vertical;
+}
+
+.diff-note__input:focus-visible {
+  outline-offset: -1px;
+}
+
+.diff-note__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--description);
+}
+
+.bosun-thread-pr__row .btn,
+.bosun-notes .btn,
+.diff-note .btn {
+  min-height: 28px;
+  padding: 0 10px;
+  flex-shrink: 0;
+  font-size: 12px;
+}
+
+.bosun-notes {
+  gap: 4px;
+  font-size: 13px;
+  color: var(--description);
+}
+
+.bosun-notes__row,
+.bosun-notes li {
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bosun-notes__row {
+  justify-content: space-between;
+}
+
+.bosun-notes__toggle {
+  min-width: 0;
+  min-height: 32px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--title);
+}
+
+.bosun-notes__hint {
+  color: var(--description);
+}
+
+.bosun-notes ul {
+  max-height: 200px;
+  margin: 0;
+  padding: 0 0 0 20px;
+  list-style: none;
+  overflow-y: auto;
+}
+
+.bosun-notes__at {
+  flex: 0 1 auto;
+  max-width: 45%;
+  font-size: 12px;
+}
+
+.bosun-notes__text {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  color: var(--title);
+}
+
+@media (max-width: 767px) {
+  .diff-line--note {
+    padding-block: 4px;
+  }
+
+  /* Smaller text makes iOS zoom in. */
+  .diff-note__input {
+    font-size: 16px;
+  }
+
+  .bosun-notes__row,
+  .bosun-notes__toggle,
+  .bosun-notes li {
+    min-height: 40px;
+  }
+
+  .bosun-notes .btn,
+  .bosun-thread-pr__row .btn,
+  .diff-note .btn {
+    min-height: 36px;
+  }
+
+  .diff-note__text {
+    padding-block: 8px;
+  }
+
+  .diff-note .bosun-queued-icon-btn,
+  .bosun-notes .bosun-queued-icon-btn {
+    width: 36px;
+    height: 36px;
+    flex-shrink: 0;
+  }
 }
 
 /* Interactive Signed Cards — container-aware header adapts to actual card width */
@@ -3986,25 +4111,6 @@ a:focus-visible,
   }
 }
 
-/* Mobile Thread-List Unified Search Row + Consistent Local/Global Scope Switch */
-.bosun-mobile-search-bar {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.bosun-mobile-search-bar__row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.bosun-mobile-search-input {
-  flex: 1 1 0;
-  min-width: 0;
-}
-
 /* Mobile Global Search View (full-width flat stream, shared SearchInput, approved capsule SegmentedControl, max title legibility at 320/375px) */
 .bosun-msearch {
   position: fixed;
@@ -4814,38 +4920,6 @@ a:focus-visible,
   flex-wrap: wrap;
 }
 
-@media (max-width: 639px) {
-  .bosun-wake-strip {
-    padding: 8px 10px;
-  }
-
-  .bosun-wake-strip__row,
-  .bosun-wake-strip__item {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 6px;
-  }
-
-  .bosun-wake-strip__title {
-    white-space: normal;
-    overflow-wrap: break-word;
-  }
-
-  .bosun-wake-strip__actions,
-  .bosun-wake-strip__item-actions {
-    width: 100%;
-    flex-wrap: wrap;
-    padding-top: 4px;
-    border-top: 1px solid var(--hairline);
-    gap: 6px;
-  }
-
-  .bosun-wake-strip__btn {
-    min-height: 32px;
-    padding: 0 10px;
-  }
-}
-
 .bosun-batch-stack {
   display: flex;
   flex-direction: column;
@@ -5541,7 +5615,7 @@ a:focus-visible,
   display: flex;
   flex-direction: column;
   gap: 2px;
-  overflow: hidden;
+  overflow: hidden auto;
 }
 
 .bosun-mode-popover--below {
@@ -5756,6 +5830,21 @@ a:focus-visible,
   background: var(--popover);
   box-shadow: var(--shadow-modal);
   z-index: 55;
+  display: flex;
+  flex-direction: column;
+}
+
+.bosun-model-popover--below {
+  bottom: auto;
+  top: calc(100% + 8px);
+}
+
+.bosun-model-popover .bosun-model-content {
+  min-height: 0;
+}
+
+.bosun-model-popover .bosun-model-content > :not(.bosun-model-list) {
+  flex-shrink: 0;
 }
 
 .bosun-model-content {
@@ -5865,6 +5954,7 @@ a:focus-visible,
 
 .bosun-model-row {
   width: 100%;
+  flex-shrink: 0;
   min-height: 40px;
   padding: 6px 10px;
   border-radius: 8px;
@@ -6378,11 +6468,28 @@ a:focus-visible,
 }
 
 /* Settings Rows */
-.settings-group {
-  background: var(--surface);
-  border: 1px solid var(--hairline);
-  border-radius: 16px;
-  overflow: hidden;
+.settings-page {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.settings-page__body {
+  max-width: 712px;
+  margin: 0 auto;
+  padding: 8px 16px calc(32px + var(--safe-bottom));
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.settings-page .section-label {
+  min-height: 36px;
+  margin: 0;
+  padding: 0;
+  font-size: 14px;
 }
 
 .settings-row {
@@ -6391,11 +6498,24 @@ a:focus-visible,
   justify-content: space-between;
   gap: 12px;
   width: 100%;
-  min-height: 52px;
-  padding: 10px 14px;
+  min-height: 60px;
+  padding: 10px 0;
   text-align: left;
   border-top: 1px solid var(--hairline);
   transition: background-color 100ms var(--ease-out);
+}
+
+.settings-row__title {
+  font-size: 16px;
+  line-height: 22px;
+  color: var(--title);
+}
+
+.settings-row__sub {
+  margin-top: 2px;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--description);
 }
 
 .settings-row:first-child {
@@ -6551,6 +6671,20 @@ button.settings-row:hover {
   font-size: 13px;
   line-height: 1.5;
   color: var(--description);
+}
+
+.bosun-usage-note--consent {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.bosun-usage-note--consent .btn {
+  flex-shrink: 0;
+}
+
+.usage-page .bosun-usage-notes {
+  margin-bottom: 16px;
 }
 
 .bosun-usage-cost-body {
@@ -7455,6 +7589,11 @@ button.settings-row:hover {
   color: var(--description);
 }
 
+.bosun-task-group__bar {
+  display: flex;
+  align-items: center;
+}
+
 .bosun-task-group__title {
   font-size: 13px;
   font-weight: 500;
@@ -7547,6 +7686,23 @@ button.settings-row:hover {
 .bosun-task-row__latest {
   font-size: 13px;
   color: var(--subtitle);
+}
+
+.bosun-project-search__note {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 12px;
+  font-size: 13px;
+}
+
+.bosun-project-search__snippet {
+  overflow-wrap: anywhere;
+}
+
+.bosun-task-group mark {
+  background: none;
+  color: var(--title);
+  font-weight: 600;
 }
 
 .bosun-task-actions {
@@ -8252,17 +8408,197 @@ button.settings-row:hover {
 .bosun-thread-pr {
   --pr-row: 32px;
   flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  gap: 10px;
   padding: 0 16px;
   border-bottom: 1px solid var(--hairline);
   font-size: 13px;
   color: var(--description);
 }
 
+.bosun-thread-pr__row {
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.bosun-thread-pr__row + .bosun-thread-pr__row {
+  padding-bottom: 4px;
+}
+
+.bosun-thread-pr__sent {
+  flex-shrink: 0;
+}
+
+.bosun-thread-pr__row a {
+  color: var(--title);
+}
+
+.bosun-thread-pr__row a:hover {
+  text-decoration: underline;
+}
+
 .bosun-thread-pr .bosun-pr-row {
   flex-shrink: 0;
+}
+
+.bosun-thread-servers {
+  flex-shrink: 0;
+  max-height: 168px;
+  overflow-y: auto;
+  padding: 4px 16px;
+  border-bottom: 1px solid var(--hairline);
+  font-size: 13px;
+  color: var(--description);
+}
+
+.bosun-thread-servers__row {
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bosun-thread-servers__row a {
+  text-decoration: none;
+}
+
+.bosun-thread-servers__port {
+  color: var(--title);
+}
+
+.bosun-thread-servers__process {
+  flex: 1;
+  min-width: 0;
+}
+
+.bosun-thread-servers__note {
+  padding-bottom: 4px;
+  font-size: 12px;
+}
+
+.bosun-modal.bosun-server-preview {
+  width: 960px;
+}
+
+.bosun-server-preview__note {
+  margin: 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--description);
+}
+
+.bosun-server-preview__frame {
+  width: 100%;
+  height: 60dvh;
+  margin: 0;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  font-size: 13px;
+}
+
+pre.bosun-server-preview__frame {
+  padding: 12px;
+}
+
+/* The line that opens a Thread's brief, in the same place and form */
+.bosun-brief-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  min-height: 32px;
+  text-align: left;
+}
+
+.bosun-brief-bar:hover {
+  background: var(--fill-weak);
+}
+
+.bosun-brief-bar svg,
+.bosun-brief-bar__label {
+  flex-shrink: 0;
+}
+
+.bosun-brief-bar__label {
+  color: var(--title);
+}
+
+.bosun-brief-bar__when {
+  flex-shrink: 0;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+/* The threads linked to this one, under the thread's header */
+.bosun-thread-links {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--hairline);
+  font-size: 13px;
+  color: var(--description);
+}
+
+.bosun-thread-links > span {
+  flex-shrink: 0;
+}
+
+.bosun-thread-links ul {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.bosun-thread-links li {
+  flex-shrink: 0;
+  max-width: min(280px, 100%);
+}
+
+.bosun-thread-links button {
+  max-width: 100%;
+  min-height: 32px;
+  padding: 0 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--title);
+}
+
+.bosun-thread-links button:hover .truncate {
+  text-decoration: underline;
+}
+
+.bosun-thread-links svg,
+.bosun-thread-links small {
+  flex-shrink: 0;
+}
+
+.bosun-thread-links small {
+  font-size: 12px;
+  color: var(--description);
+}
+
+.bosun-link-threads__search {
+  display: flex;
+  padding: 8px 8px 0;
+}
+
+/* What a search result or a request led to */
+.bosun-jumped-to {
+  border-radius: 8px;
+  outline: 2px solid var(--focus);
+  outline-offset: 4px;
 }
 
 .bosun-pr-row:hover .bosun-pr-row__number {
@@ -8373,6 +8709,10 @@ button.settings-row:hover {
   }
 }
 
+.bosun-task-icon--still * {
+  animation: none !important;
+}
+
 .bosun-overview-tools__label {
   font-size: 12px;
   color: var(--description);
@@ -8391,6 +8731,263 @@ button.settings-row:hover {
   flex-direction: column;
   flex: 1 1 auto;
   min-height: 0;
+}
+
+/* The main chat with the project's list beside it. */
+.bosun-project-beside {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+}
+
+.bosun-project-beside__main {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.bosun-project-beside__list {
+  flex: 0 0 clamp(420px, 44%, 640px);
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--hairline);
+}
+
+.bosun-project-beside__head {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 12px 4px 16px;
+}
+
+.bosun-project-beside__actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.bosun-project-beside__list .bosun-project-page__scroll {
+  padding: 8px 12px 32px;
+}
+
+.bosun-task-list {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.bosun-task-list--compact {
+  gap: 12px;
+}
+
+.bosun-task-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 4px;
+}
+
+.bosun-task-search {
+  flex: 1 1 112px;
+  min-width: 0;
+}
+
+.bosun-task-toolbar .bosun-ghost-select {
+  max-width: 140px;
+}
+
+/* The search stays in reach while the list scrolls under it. */
+.bosun-project-beside__list .bosun-task-toolbar {
+  position: sticky;
+  top: -8px;
+  z-index: 2;
+  margin: -8px 0 -4px;
+  padding: 8px 0;
+  background: var(--surface);
+}
+
+.bosun-overview-mobile .bosun-task-search {
+  flex-basis: 60%;
+}
+
+/* Two filters share the line below the search. */
+.bosun-overview-mobile .bosun-task-toolbar:has(> button ~ button) .bosun-task-search {
+  flex-basis: 100%;
+}
+
+.bosun-task-list--compact .bosun-task-group {
+  gap: 2px;
+}
+
+.bosun-task-list--compact .bosun-task-group__bar {
+  height: 32px;
+  padding-right: 4px;
+  border-radius: 8px;
+  background: var(--fill-weak);
+}
+
+.bosun-task-list--compact .bosun-task-group__head {
+  flex: 1 1 auto;
+  height: 100%;
+  border-radius: 8px;
+}
+
+.bosun-task-list--compact button.bosun-task-group__head:hover {
+  background: var(--fill-weak);
+}
+
+.bosun-task-list--compact .bosun-task-group__card {
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  overflow: visible;
+}
+
+.bosun-task-line__row {
+  position: relative;
+  min-width: 0;
+  height: 36px;
+  padding: 0 4px 0 8px;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bosun-task-line__row:hover {
+  background: var(--fill-weak);
+}
+
+.bosun-task-line__open {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.bosun-task-line__code {
+  flex: 0 0 48px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--description);
+}
+
+.bosun-task-line__title {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: 14px;
+  color: var(--title);
+}
+
+.bosun-task-line__note {
+  flex: none;
+  max-width: 30%;
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--description);
+}
+
+.bosun-task-line__asks {
+  flex: none;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.bosun-task-line__pr {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--description);
+  text-decoration: none;
+}
+
+.bosun-task-line__pr:hover {
+  color: var(--title);
+  text-decoration: underline;
+}
+
+.bosun-task-line__offline {
+  flex: none;
+  display: inline-flex;
+  color: var(--description);
+}
+
+.bosun-task-line__when {
+  flex: none;
+  min-width: 48px;
+  text-align: right;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--description);
+}
+
+.bosun-task-line .bosun-ticket__actions {
+  flex: none;
+}
+
+.bosun-task-line .bosun-ticket__actions .btn {
+  height: 28px;
+  min-height: 28px;
+}
+
+.bosun-task-line__expand {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--helper);
+}
+
+.bosun-task-line__expand:hover {
+  background: var(--fill);
+  color: var(--title);
+}
+
+.bosun-task-line__expand[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+/* Lines up with the title. */
+.bosun-task-line__detail {
+  padding: 4px 8px 12px 88px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bosun-task-line__detail p {
+  margin: 0;
+}
+
+.bosun-task-line__detail .bosun-pr-row {
+  height: auto;
+  align-self: flex-start;
+}
+
+.bosun-task-line__latest {
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--subtitle);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .bosun-project-page__scroll {
@@ -8450,24 +9047,6 @@ button.settings-row:hover {
 .bosun-project-row:hover .bosun-project-row__pin,
 .bosun-project-row__pin:focus-visible {
   width: 28px;
-}
-
-.surface-card .bosun-project-row {
-  border-radius: 0;
-}
-
-.surface-card .bosun-project-row + .bosun-project-row {
-  border-top: 1px solid var(--hairline);
-}
-
-.surface-card .bosun-project-row__open {
-  min-height: 48px;
-  padding: 8px 16px;
-}
-
-.surface-card .bosun-project-row__pin {
-  width: 44px;
-  height: 44px;
 }
 
 .bosun-sidebar-group--flat .bosun-sidebar-thread {
@@ -8859,16 +9438,6 @@ button.settings-row:hover {
 
 .bosun-overview-mobile .bosun-task-row__thread {
   --pr-row: 40px;
-}
-
-.bosun-task-filter {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: -8px;
-  padding-left: 8px;
-  font-size: 14px;
-  color: var(--description);
 }
 
 /* A number that asks for attention: the color is only on the dot. */
@@ -11165,6 +11734,12 @@ button.settings-row:hover {
   display: inline-flex;
 }
 
+.bosun-project-context__choice {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 .bosun-project-context__foot {
   display: flex;
   justify-content: flex-end;
@@ -11425,6 +12000,7 @@ button.settings-row:hover {
   }
 
   .bosun-project-machines .btn--sm,
+  .bosun-usage-note--consent .btn--sm,
   .bosun-new-thread__machine-note .btn--sm {
     min-height: 44px;
     padding-inline: 16px;
@@ -11933,4 +12509,742 @@ button.settings-row:hover {
   .bosun-offline__message {
     padding-block: 4px;
   }
+}
+
+/* The brief of a Thread, and tickets for later */
+.bosun-brief {
+  width: 640px;
+}
+
+.bosun-brief__note {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.bosun-brief__note button {
+  flex-shrink: 0;
+  color: var(--title);
+}
+
+.bosun-brief__body {
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+/* Headings stay smaller than the window's title. */
+.bosun-brief__body :is(h1, h2, h3, h4) {
+  margin: 16px 0 6px;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+}
+
+.bosun-brief__body .md-body > :first-child {
+  margin-top: 0;
+}
+
+.bosun-modal textarea.bosun-brief__text {
+  height: 360px;
+  max-height: none;
+}
+
+.bosun-modal textarea.bosun-ticket__text {
+  height: 160px;
+}
+
+/* A document has long lines of prose. */
+.bosun-brief .diff-line {
+  min-width: 0;
+}
+
+.bosun-brief .diff-code {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.bosun-task-row__thread.bosun-ticket {
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+}
+
+.bosun-ticket__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.bosun-ticket__delete {
+  margin-right: auto;
+}
+
+@media (max-width: 767px) {
+  .bosun-modal textarea.bosun-brief__text {
+    height: 45dvh;
+  }
+
+  .bosun-task-row__thread.bosun-ticket {
+    grid-template-columns: 18px minmax(0, 1fr);
+  }
+
+  .bosun-ticket__actions {
+    grid-column: 2;
+    margin-top: 8px;
+    justify-content: flex-end;
+  }
+}
+
+@media (max-width: 639px) {
+  .bosun-ticket__delete {
+    margin-right: 0;
+  }
+}
+
+/* Phone: the home list, and the header and bottom of a session. */
+.bosun-float {
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  background: var(--surface-medium);
+  box-shadow: var(--shadow-popover);
+  color: var(--title);
+}
+
+.bosun-float--round {
+  flex: 0 0 44px;
+  width: 44px;
+  height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.bosun-home {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.bosun-home__header {
+  flex-shrink: 0;
+  min-height: calc(62px + var(--safe-top));
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: calc(8px + var(--safe-top)) 16px 8px;
+}
+
+.bosun-home__header h1 {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 26px;
+  color: var(--title);
+}
+
+.bosun-home__actions {
+  display: inline-flex;
+  padding: 0 4px;
+}
+
+.bosun-home__actions button {
+  width: 44px;
+  height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+}
+
+.bosun-home__chips {
+  flex-shrink: 0;
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 4px 16px;
+}
+
+.bosun-home__chips::-webkit-scrollbar {
+  display: none;
+}
+
+.bosun-home__chips button {
+  position: relative;
+  flex-shrink: 0;
+  max-width: 180px;
+  height: 36px;
+  margin: 4px 0;
+  padding: 0 16px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  background: var(--surface);
+  font-size: 14px;
+  color: var(--body);
+}
+
+.bosun-home__chips button::after {
+  content: "";
+  position: absolute;
+  inset: -4px 0;
+}
+
+.bosun-home__chips button[aria-pressed="true"] {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: var(--primary-foreground);
+}
+
+.bosun-home__scroll {
+  padding: 8px 16px calc(72px + var(--safe-bottom));
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.app-shell--has-dock .bosun-home__scroll {
+  padding-bottom: calc(144px + var(--safe-bottom)) !important;
+}
+
+.bosun-home h2 {
+  margin: 0;
+}
+
+.bosun-home__group {
+  width: 100%;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--description);
+}
+
+.bosun-home__group > svg {
+  margin-left: auto;
+  transform: rotate(-90deg);
+}
+
+.bosun-home__group[aria-expanded="true"] > svg {
+  transform: none;
+}
+
+.bosun-home__rows > * + * {
+  border-top: 1px solid var(--hairline);
+}
+
+.bosun-home-row {
+  width: 100%;
+  min-height: 64px;
+  padding: 12px 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  text-align: left;
+}
+
+.bosun-home-row:active,
+.bosun-home-row--active {
+  background: var(--fill-weak);
+}
+
+.bosun-home-row__main {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bosun-home-row__top,
+.bosun-home-row__title,
+.bosun-home-row__sub,
+.bosun-home-row__state {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.bosun-home-row__top {
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.bosun-home-row__title {
+  gap: 6px;
+  font-size: 16px;
+  line-height: 22px;
+  color: var(--title);
+}
+
+.bosun-home-row__title > [role="img"] {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: var(--description);
+}
+
+.bosun-home-row__pr {
+  flex-shrink: 0;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--fill);
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--subtitle);
+}
+
+.bosun-home-row__pr--failed {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.bosun-home-row__sub {
+  gap: 6px;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--description);
+}
+
+.bosun-home-row__sub > svg,
+.bosun-home-row__sub > img {
+  flex-shrink: 0;
+}
+
+.bosun-home-row__project {
+  flex: 0 0 auto;
+  max-width: 100%;
+  font-weight: 500;
+  color: var(--subtitle);
+}
+
+.bosun-home-row__preview {
+  flex: 1 1 0;
+}
+
+.bosun-home-row__preview::before {
+  content: "· ";
+}
+
+.bosun-home-row__state {
+  flex-shrink: 0;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--description);
+}
+
+.bosun-home-row > svg {
+  flex-shrink: 0;
+  color: var(--helper);
+}
+
+.bosun-home-row__unread {
+  display: inline-flex;
+}
+
+.bosun-home__rows .bosun-project-row {
+  border-radius: 0;
+}
+
+.bosun-home__rows .bosun-project-row__open {
+  min-height: 56px;
+  padding: 8px 0;
+  font-size: 16px;
+  color: var(--title);
+}
+
+.bosun-home__rows .bosun-project-row__pin {
+  width: 44px;
+  height: 44px;
+  margin-right: -14px;
+}
+
+/* The list fades out behind the search field and the dock. */
+.bosun-home::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  height: calc(72px + var(--safe-bottom));
+  pointer-events: none;
+  background: linear-gradient(transparent, var(--bg) 40%);
+}
+
+.app-shell--has-dock .bosun-home::after {
+  height: calc(144px + var(--safe-bottom));
+}
+
+.bosun-home__search {
+  position: absolute;
+  left: 24px;
+  right: 24px;
+  bottom: max(12px, var(--safe-bottom));
+  z-index: 30;
+}
+
+/* Above the dock, which is 58px high and sits 10px from the edge. */
+.app-shell--has-dock .bosun-home__search {
+  bottom: calc(max(10px, var(--safe-bottom)) + 66px);
+}
+
+.bosun-home__search .bosun-composite-field {
+  height: 48px;
+  padding: 0 6px 0 18px;
+  border-color: var(--hairline);
+  background: var(--surface-medium);
+  box-shadow: var(--shadow-popover);
+}
+
+.bosun-home__global {
+  position: relative;
+  flex-shrink: 0;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 999px;
+  font-size: 13px;
+  color: var(--description);
+}
+
+.bosun-home__global::after {
+  content: "";
+  position: absolute;
+  inset: -4px 0;
+}
+
+.bosun-mobile-header {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: calc(8px + var(--safe-top)) 12px 8px;
+}
+
+.bosun-mobile-header__center {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  justify-content: center;
+}
+
+/* As wide as the back button, so the title stays in the middle without an action. */
+.bosun-mobile-header__end {
+  flex: 0 0 44px;
+}
+
+.bosun-mobile-header__title {
+  max-width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  margin: 0;
+  padding: 3px 16px;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 20px;
+}
+
+.bosun-mobile-header__title > .truncate {
+  max-width: 100%;
+}
+
+.bosun-mobile-header__title > h1 {
+  margin: 0;
+  font: inherit;
+}
+
+.bosun-mobile-header__sub.truncate {
+  display: block;
+}
+
+.bosun-mobile-header__name,
+.bosun-mobile-header__sub,
+.bosun-mobile-header__state,
+.bosun-mobile-header__project {
+  max-width: 100%;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.bosun-mobile-header__name h1 {
+  margin: 0;
+  font: inherit;
+}
+
+.bosun-mobile-header__name > svg {
+  flex-shrink: 0;
+  color: var(--description);
+}
+
+.bosun-mobile-header__sub {
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 16px;
+  color: var(--description);
+}
+
+.bosun-mobile-header__sub svg,
+.bosun-mobile-header__sub img,
+.bosun-mobile-header__state {
+  flex-shrink: 0;
+}
+
+/* The header stays in place while the messages pass under it. */
+.bosun-float-top {
+  display: flow-root;
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  pointer-events: none;
+  background: linear-gradient(var(--bg) calc(100% - 24px), transparent);
+}
+
+.bosun-float-top > * {
+  pointer-events: auto;
+}
+
+.bosun-float-top > .bosun-mobile-header {
+  pointer-events: none;
+}
+
+.bosun-float-top .bosun-float {
+  pointer-events: auto;
+}
+
+/* The last row stays clear of the part that fades out. */
+.bosun-float-top > :is(.bosun-thread-pr, .bosun-thread-links, .bosun-thread-servers):last-child {
+  margin-bottom: 20px;
+  border-bottom: 0;
+}
+
+.bosun-float-top .bosun-thread-pr,
+.bosun-float-top .bosun-find-bar,
+.bosun-float-top .bosun-mobile-parent-bar {
+  border-bottom: 0;
+}
+
+.bosun-thread-scroll .bosun-to-newest {
+  bottom: 28px;
+}
+
+.bosun-thread-facts {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 14px;
+}
+
+.bosun-thread-facts > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.bosun-thread-facts dt {
+  flex-shrink: 0;
+  color: var(--description);
+}
+
+.bosun-thread-facts dd {
+  min-width: 0;
+  margin: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+  color: var(--title);
+}
+
+.bosun-thread-actions {
+  border-top: 1px solid var(--hairline);
+  padding-top: 8px;
+}
+
+.bosun-thread-actions button {
+  width: 100%;
+  min-height: 48px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 15px;
+  color: var(--title);
+}
+
+.bosun-thread-actions svg {
+  color: var(--description);
+}
+
+.bosun-thread-bottom {
+  position: relative;
+  flex-shrink: 0;
+  background: var(--bg);
+}
+
+.bosun-thread-bottom--desktop {
+  display: contents;
+}
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop)::before {
+  content: "";
+  position: absolute;
+  inset: -20px 0 100%;
+  pointer-events: none;
+  background: linear-gradient(transparent, var(--bg));
+}
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) :is(.bosun-approval-dock, .bosun-wake-dock) {
+  padding-inline: 12px;
+}
+
+/* Phone: what will run and its buttons share the first line, the time has the line below to itself. */
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .bosun-wake-strip {
+  padding: 10px 10px 10px 14px;
+  border-radius: 20px;
+  background: var(--surface);
+}
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .bosun-wake-strip__row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px 12px;
+}
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) :is(.bosun-wake-strip__main, .bosun-wake-strip__meta) {
+  display: contents;
+}
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .bosun-wake-strip__actions {
+  grid-area: 1 / 2;
+  align-self: start;
+}
+
+/* The badge says the same. */
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .bosun-wake-strip__icon {
+  display: none;
+}
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .bosun-wake-strip__offline-hint {
+  grid-column: 1 / -1;
+  font-size: 12px;
+}
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .bosun-wake-strip__top {
+  grid-area: 2 / 1 / auto / -1;
+}
+
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .bosun-wake-strip__title {
+  grid-area: 1 / 1;
+  align-self: center;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+  color: var(--title);
+}
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .bosun-wake-strip__when {
+  font-weight: 500;
+  color: var(--body);
+}
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) :is(.bosun-wake-strip__tz, .bosun-wake-strip__rel) {
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--description);
+}
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .bosun-wake-strip__btn {
+  position: relative;
+  min-height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: var(--fill);
+  font-size: 13px;
+  color: var(--title);
+}
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .bosun-wake-strip__btn::after {
+  content: "";
+  position: absolute;
+  inset: -6px 0;
+}
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .bosun-wake-strip__btn[aria-expanded] {
+  padding: 0 6px;
+  background: transparent;
+  color: var(--description);
+}
+
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .bosun-wake-strip__list {
+  gap: 10px;
+  padding-top: 10px;
+}
+
+.composer-wrap:not(.composer-wrap--desktop) {
+  border-top: 0;
+  padding: 4px 12px calc(10px + var(--safe-bottom));
+}
+
+.composer-box:not(.composer-box--desktop) {
+  border-color: var(--hairline);
+  border-radius: 24px;
+  background: var(--surface-medium);
+  box-shadow: var(--shadow-popover);
+}
+
+.composer-box--focused:not(.composer-box--desktop) {
+  border-color: var(--composer-focus-border);
+  box-shadow: 0 0 0 2px var(--composer-focus-ring);
+}
+
+.composer-box:not(.composer-box--desktop) .composer-input-wrap {
+  padding: 14px 18px 4px;
+}
+
+/* Below 16px, iOS zooms the page when the field gets the focus. */
+.composer-box:not(.composer-box--desktop) .composer-textarea {
+  min-height: 24px;
+  font-size: 16px;
+  line-height: 24px;
+}
+
+.composer-toolbar--mobile {
+  padding: 4px 8px 8px;
+}
+
+.composer-toolbar--mobile :is(.bosun-icon-btn, .bosun-action-slot) {
+  flex: 0 0 40px;
+  width: 40px;
+  height: 40px;
+}
+
+.composer-toolbar--mobile {
+  gap: 0;
+}
+
+.composer-toolbar--mobile :is(.bosun-mode-pill, .bosun-model-pill) {
+  height: 40px;
+}
+
+.composer-toolbar--mobile .bosun-action-slot {
+  margin-left: 4px;
 }

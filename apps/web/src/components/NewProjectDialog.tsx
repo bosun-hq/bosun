@@ -2,18 +2,17 @@ import React, { useEffect, useRef, useState } from "react";
 import { unsentStart } from "../screens/NewThreadScreen.tsx";
 import { ChevronDown, FileText, Folder, Plus, X } from "lucide-react";
 import {
-  buildModelChoice,
   createPendingAttachmentFromFile,
   defaultMachine,
   EMPTY_PROJECT_CONTEXT,
   runtimeCatalogs,
-  strictestMode,
   type BosunDataSource,
   type PendingAttachment,
   type ProjectHomes,
   type ThreadId,
 } from "@bosun/client-core";
 import { AddRepositoryDialog, canAddRepository } from "./AddRepositoryDialog.tsx";
+import { createProjectChat } from "./createProjectChat.ts";
 import { ChoiceSelect, type ChoiceOption } from "./FormControls.tsx";
 import { useModalFocus } from "./useModalFocus.ts";
 
@@ -96,21 +95,8 @@ export function NewProjectDialog({
     if (blocked || !machine || !catalog || !title || busy) return;
     setBusy(true);
     setError(null);
-    const choice = buildModelChoice(catalog);
-    const cap = machine.permissionCaps?.[choice.runtimeId] ?? machine.permissionCap;
     try {
-      createdId.current ??= await source.createThread({
-        machineId: machine.id,
-        ...(folder ? { projectId: folder.id } : {}),
-        workspaceMode: folder ? "main" : "scratch",
-        runtimeId: choice.runtimeId,
-        ...(choice.model ? { model: choice.model } : {}),
-        ...(choice.effort ? { effort: choice.effort } : {}),
-        permissionMode: choice.runtimeId === "agy" ? "approval_required" : cap ? strictestMode("auto_edit", cap) : "auto_edit",
-        role: "project",
-        title,
-        text: "",
-      });
+      createdId.current ??= await createProjectChat(source, machine, { ...(folder ? { projectId: folder.id } : {}), title });
       const keepsGoal = Boolean(machine.supportsProjectContext && source.setProjectContext);
       if (keepsGoal && goal.trim() && !goalSaved.current) {
         await source.setProjectContext!(createdId.current, { ...EMPTY_PROJECT_CONTEXT, goal: goal.trim() });

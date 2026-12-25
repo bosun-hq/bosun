@@ -19,8 +19,8 @@ n=0
 while IFS= read -r line; do
   id=$(say "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
-    *'"method":"initialize"'*) reply '{{"protocolVersion":1,"agentInfo":{{"version":"1.5.25"}}}}' ;;
-    *'"method":"session/new"'*) reply '{{"sessionId":"s1"}}' ;;
+    *'"method":"initialize"'*) reply '{{"protocolVersion":1,"agentInfo":{{"name":"agy","version":"1.5.25"}},"agentCapabilities":{{"promptCapabilities":{{"image":true}},"sessionCapabilities":{{"resume":{{}}}}}}}}' ;;
+    *'"method":"session/new"'*) reply '{{"sessionId":"s1","modes":{{"currentModeId":"default","availableModes":[]}}}}' ;;
     *'"method":"session/prompt"'*) n=$((n+1)); {turn} ;;
   esac
 done

@@ -1,13 +1,14 @@
-// USD per million tokens at published standard API rates, checked 2026-11-28.
+// USD per million tokens at published standard API rates, checked 2026-12-25.
 // Anthropic: https://platform.claude.com/docs/en/about-claude/pricing
 // OpenAI: https://developers.openai.com/api/docs/pricing
 // Luna: https://developers.openai.com/api/docs/models/gpt-6-luna
-// Fast rates checked 2026-11-28: https://platform.claude.com/docs/en/build-with-claude/fast-mode
-// OpenAI Fast (short context): https://developers.openai.com/api/docs/pricing?latest-pricing=fast
+// Fast rates checked 2026-12-25: https://platform.claude.com/docs/en/build-with-claude/fast-mode
+// OpenAI Fast (short and long context): https://openai.com/api-fast-mode/
 // The estimates cover tokens only and exclude service-tier discounts and tool fees.
-// GPT-6.3 Astra, including long-context Fast rates, checked 2026-12-13:
-// https://developers.openai.com/api/docs/models/gpt-6.3-astra
-export const PRICING_AS_OF = "2026-12-13";
+// Gemini: https://ai.google.dev/gemini-api/docs/pricing and https://cloud.google.com/vertex-ai/generative-ai/pricing
+// Gemini 3.6, 3.7 and 3.8 Flash cost twice as much from 2027-01-01.
+// "codex-auto-review" has no published price.
+export const PRICING_AS_OF = "2026-12-25";
 const SHORT_CACHE_WRITE_MULTIPLIER = 1.25;
 
 export interface PriceTier {
@@ -50,12 +51,14 @@ export const PRICES: Readonly<Record<string, ModelPrice>> = {
   "claude-mythos-5-1": claude(10, 50, 0.25),
   "claude-fable-5": claude(10, 50, 1),
   "claude-mythos-5": claude(10, 50, 1),
+  "claude-opus-5-6": claude(4, 20, 0.2, { fastMultiplier: 2 }),
   "claude-opus-5-5": claude(4, 20, 0.2, { fastMultiplier: 2 }),
   "claude-opus-5": claude(5, 25, 0.5, { fastMultiplier: 2 }),
   "claude-opus-4-8": claude(5, 25, 0.5, { fastMultiplier: 2 }),
   "claude-opus-4-7": claude(5, 25, 0.5),
   "claude-opus-4-6": claude(5, 25, 0.5),
   "claude-opus-4-5": claude(5, 25, 0.5),
+  "claude-sonnet-5-6": claude(2, 10, 0.1),
   "claude-sonnet-5-5": claude(2, 10, 0.1),
   "claude-sonnet-5": claude(2, 10, 0.2),
   "claude-sonnet-4-6": claude(3, 15, 0.3),
@@ -77,46 +80,70 @@ export const PRICES: Readonly<Record<string, ModelPrice>> = {
     input: 8,
     cacheRead: 0.4,
     output: 40,
-    longContext: { thresholdTokens: 272_000, input: 16, cacheRead: 0.8, output: 60 },
+    longContext: { thresholdTokens: 272_000, input: 16, cacheRead: 0.8, output: 60, fastMultiplier: 2 },
   },
   "gpt-6-astra": {
     fastMultiplier: 2,
     input: 10,
     cacheRead: 1,
     output: 50,
-    longContext: { thresholdTokens: 272_000, input: 20, cacheRead: 2, output: 75 },
+    longContext: { thresholdTokens: 272_000, input: 20, cacheRead: 2, output: 75, fastMultiplier: 2 },
   },
   "gpt-6.2-sol": {
     fastMultiplier: 2,
     input: 2,
     cacheRead: 0.1,
     output: 10,
-    longContext: { thresholdTokens: 272_000, input: 4, cacheRead: 0.2, output: 15 },
+    longContext: { thresholdTokens: 272_000, input: 4, cacheRead: 0.2, output: 15, fastMultiplier: 2 },
   },
   "gpt-6.1-sol": {
     fastMultiplier: 2,
     input: 2,
     cacheRead: 0.1,
     output: 10,
-    longContext: { thresholdTokens: 272_000, input: 4, cacheRead: 0.2, output: 15 },
+    longContext: { thresholdTokens: 272_000, input: 4, cacheRead: 0.2, output: 15, fastMultiplier: 2 },
   },
   "gpt-6-sol": {
+    fastMultiplier: 2,
     input: 2,
     cacheRead: 0.2,
     output: 10,
-    longContext: { thresholdTokens: 272_000, input: 4, cacheRead: 0.4, output: 15 },
+    longContext: { thresholdTokens: 272_000, input: 4, cacheRead: 0.4, output: 15, fastMultiplier: 2 },
   },
   "gpt-6.1-terra": {
+    fastMultiplier: 2,
     input: 1,
     cacheRead: 0.05,
     output: 5,
-    longContext: { thresholdTokens: 272_000, input: 2, cacheRead: 0.1, output: 7.5 },
+    longContext: { thresholdTokens: 272_000, input: 2, cacheRead: 0.1, output: 7.5, fastMultiplier: 2 },
   },
   "gpt-6-luna": {
+    fastMultiplier: 2,
     input: 0.1,
     cacheRead: 0.01,
     output: 0.5,
-    longContext: { thresholdTokens: 272_000, input: 0.2, cacheRead: 0.02, output: 0.75 },
+    longContext: { thresholdTokens: 272_000, input: 0.2, cacheRead: 0.02, output: 0.75, fastMultiplier: 2 },
+  },
+  "gpt-5.6-sol": {
+    fastMultiplier: 2,
+    input: 5,
+    cacheRead: 0.5,
+    output: 30,
+    longContext: { thresholdTokens: 272_000, input: 10, cacheRead: 1, output: 45, fastMultiplier: 2 },
+  },
+  "gpt-5.6-terra": {
+    fastMultiplier: 2,
+    input: 2,
+    cacheRead: 0.2,
+    output: 12,
+    longContext: { thresholdTokens: 272_000, input: 4, cacheRead: 0.4, output: 18, fastMultiplier: 2 },
+  },
+  "gpt-5.6-luna": {
+    fastMultiplier: 2,
+    input: 0.2,
+    cacheRead: 0.02,
+    output: 1.2,
+    longContext: { thresholdTokens: 272_000, input: 0.4, cacheRead: 0.04, output: 1.8, fastMultiplier: 2 },
   },
   // Google Gemini (AI Studio Standard tier / Antigravity)
   "gemini-2.5-pro": gemini(1.25, 10, 0.125, {
@@ -131,7 +158,11 @@ export const PRICES: Readonly<Record<string, ModelPrice>> = {
     longContext: { thresholdTokens: 200_000, input: 4, output: 18, cacheRead: 0.4 },
   }),
   "gemini-3-flash": gemini(0.5, 3, 0.05),
+  "gemini-3.1-flash-lite": gemini(0.25, 1.5, 0.025),
+  "gemini-3.5-flash": gemini(1.5, 9, 0.15),
+  "gemini-3.5-flash-lite": gemini(0.3, 2.5, 0.03),
   "gemini-3.6-flash": gemini(0.75, 3.75, 0.075),
+  "gemini-3.7-flash": gemini(0.75, 3.75, 0.075),
   "gemini-3.8-flash": gemini(0.75, 3.75, 0.075),
   "gemini-4-neon": gemini(3, 15, 0.15),
   "gemini-4-carbon": gemini(4, 20, 0.2),

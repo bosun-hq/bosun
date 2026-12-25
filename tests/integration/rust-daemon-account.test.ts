@@ -96,7 +96,9 @@ describe.skipIf(!hasRustDaemon)("Rust daemon in an account", () => {
     const settled = await late.waitFor(thread, body => body.item === item && body.status === "interrupted", "settled reply", 15_000);
     expect(String(settled.data.text).length).toBeGreaterThan(0);
     await daemon.send(client, thread, "after");
-    await late.waitFor(thread, reply("ok: after"), "next reply", 15_000);
+    // The agent is told what it had written, before the message.
+    const next = await late.waitFor(thread, body => body.kind === "assistant_message" && body.status === "completed" && String(body.data.text).endsWith("after"), "next reply", 15_000);
+    expect(String(next.data.text)).toContain("part 0");
     expect(late.alerts).toEqual([]);
   }, 60_000);
 

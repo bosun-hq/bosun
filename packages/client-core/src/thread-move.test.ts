@@ -3,8 +3,8 @@ import {
   accountKey, addEntry, buildCommand, buildDiscovery, buildGrant, commitThreadKey, createAccount, createDevice, DeviceList,
   deviceSigner, genesisEntry, joinRequest, newKey, newThread, openCommand, signThreadDeleted, type DeviceIdentity,
 } from "@bosun/identity";
-import { b64u, buildRecord, compareHlc, genesisHash, type Hlc, type RecordBody } from "@bosun/protocol";
-import { MemoryDeviceKeyStore, MemoryLocalStore, saveDeviceKeys, ThreadCreatedError, ThreadMovedError, WebLiveSession, type MoveThreadInput } from "./index.ts";
+import { b64u, buildRecord, compareHlc, genesisHash, type ContextEdit, type Hlc, type RecordBody } from "@bosun/protocol";
+import { applyContextEdits, linkedThreads, MemoryDeviceKeyStore, MemoryLocalStore, readProjectContext, saveDeviceKeys, shownContext, ThreadCreatedError, ThreadMovedError, WebLiveSession, type MoveThreadInput, type ProjectContext } from "./index.ts";
 
 type Wire = Record<string, unknown>;
 
@@ -22,6 +22,7 @@ interface FakeThread {
   records: Wire[];
   metas: Wire[];
   move?: { state: string; to: string };
+  context?: ProjectContext;
 }
 
 /** Two clients and three machines that follow §7.3, behind a relay with mailboxes. */
@@ -57,7 +58,7 @@ async function createWorld() {
     ) as unknown as Wire & { scope: typeof id };
   const discovery = (m: DeviceIdentity, threadMove = true) => buildDiscovery({
     account: keys.account, author: m, seq: 1, accountKey: account.material,
-    inventory: { at: Date.now(), name: `m${machines.indexOf(m)}`, runtimes: [], projects: [], ...(threadMove ? { threadMove: true } : {}) } as never,
+    inventory: { at: Date.now(), name: `m${machines.indexOf(m)}`, runtimes: [], projects: [], projectContext: true, projectContextEdits: true, threadBrief: true, projectTickets: true, threadLinks: true, ...(threadMove ? { threadMove: true } : {}) } as never,
   }) as unknown as Wire;
 
   class Socket {
@@ -137,6 +138,10 @@ async function createWorld() {
     for (const socket of sockets) socket.push(grant(id, t, socket.device));
     append(id, { item: "itm_thread", kind: "thread", data: { machine: machine.device, runtime: "codex", mode: "auto_edit", project: null, createdAt: Date.now(), ...header } });
   };
+  const saveContext = (id: string, context: ProjectContext) => {
+    threads.get(id)!.context = context;
+    append(id, { item: "itm_context", kind: "project_context", data: { ...context } });
+  };
   const recordMove = (id: string, state: string, to: string) => {
     threads.get(id)!.move = { state, to };
     append(id, { item: "itm_moved", kind: "thread_moved", data: { state, to } });
@@ -154,10 +159,15 @@ async function createWorld() {
         ...(role ? { role } : {}), ...(home ? { home } : {}), ...(title ? { title } : {}),
         ...(continues ? { continues: (continues as Wire).thread } : {}),
       });
-      if (body.context) append(id, { item: "itm_context", kind: "project_context", data: { rev: 1, ...(body.context as Wire) } });
+      if (body.context) saveContext(id, { rev: 1, ...(body.context as Omit<ProjectContext, "rev">) });
       return {};
     }
     if (!t || t.machine !== machine) return rejected("not_found");
+    if (body.op === "thread_link") {
+      const links = (body.links as Wire[]).map(({ thread, at, removed }) => ({ thread, at, ...(removed ? { removed } : {}) }));
+      append(id, { item: "itm_links", kind: "thread_links", data: { links } });
+      return {};
+    }
     const { move } = t;
     if (body.op === "thread_move") {
       if (body.phase === "prepare") {
@@ -168,6 +178,13 @@ async function createWorld() {
       if (move?.state === "moved") return move.to === body.to ? {} : rejected("closed", { to: move.to });
       recordMove(id, body.phase === "commit" ? "moved" : "cancelled", String(body.to));
       return {};
+    }
+    if (body.op === "project_context_edit") {
+      if (move) return rejected(move.state === "moved" ? "closed" : "moving", { to: move.to });
+      const before = readProjectContext(t.context) ?? { rev: 0, goal: "", rules: "", decisions: [] };
+      const after = applyContextEdits(before, body.edits as ContextEdit[]);
+      if (after !== before) saveContext(id, { ...after, rev: before.rev + 1 });
+      return { rev: before.rev + 1 };
     }
     if (body.op === "send") {
       if (move?.state === "moved") return rejected("closed", { to: move.to });
@@ -201,7 +218,7 @@ async function createWorld() {
   open(old, mac, nonce, { title: "修登录" });
 
   return {
-    phone, laptop, mac, mini, box, old, threads, handled, append, open,
+    phone, laptop, mac, mini, box, old, threads, handled, append, open, saveContext,
     newId: (m: DeviceIdentity) => newThread(keys.account, m.device),
     ops: (m: DeviceIdentity) =>
       handled.filter(h => h.machine === m.device && ["thread_move", "thread_create", "send"].includes(String(h.body.op)))
@@ -295,6 +312,28 @@ describe("moving a thread whose machine is online", () => {
     // A Thread opened on a third machine needs a copy, also when the caller still names the old chat's successor.
     const child = await phone.createThread({ machineId: w.box.device, workspaceMode: "scratch", runtimeId: "codex", permissionMode: "auto_edit", home: threadId, title: "t", text: "" });
     expect(w.handled.find(h => h.body.thread === child)!.body).toMatchObject({ home: threadId, context: { goal: "上线" } });
+  });
+
+  test("a Thread takes its brief along, and a main chat its open tickets", async () => {
+    const w = await createWorld();
+    const chat = w.newId(w.mac);
+    w.open(chat.thread, w.mac, chat.nonce, { title: "项目", role: "project" });
+    const ticket = (id: string, state: string) =>
+      w.append(chat.thread, { item: `itm_${id}`, kind: "project_ticket", data: { id, rev: 2, title: id, text: "为什么", state, by: "agent", createdAt: 7 } });
+    ticket("tkt_open", "open");
+    ticket("tkt_done", "closed");
+    // Opened by the main chat's agent, so only its parent names the project.
+    const child = w.newId(w.mac);
+    w.open(child.thread, w.mac, child.nonce, { title: "子线程", parent: { thread: chat.thread } });
+    w.append(child.thread, { item: "itm_brief", kind: "thread_brief", data: { rev: 5, text: "写清楚", by: "agent" } });
+    const phone = await w.connect(w.phone);
+    await until(() => phone.thread(chat.thread)?.summary.tickets?.length === 2 && phone.thread(child.thread)?.summary.brief?.rev === 5);
+
+    await phone.moveThread(child.thread, to(w.mini));
+    await phone.moveThread(chat.thread, to(w.mini));
+    const [first, second] = w.handled.filter(h => h.body.op === "thread_create").map(h => h.body);
+    expect(first).toMatchObject({ home: chat.thread, brief: { text: "写清楚", by: "agent" } });
+    expect(second!.tickets).toEqual([{ id: "tkt_open", title: "tkt_open", text: "为什么", by: "agent", createdAt: 7 }]);
   });
 
   test("two devices at once end up with one new thread", async () => {
@@ -686,4 +725,144 @@ test("deleting the thread that carries on removes the whole chain", async () => 
   await until(() => ids(laptop).join() === threadId);
   w.deleteThread(threadId);
   for (const session of [phone, laptop]) await until(() => ids(session).length === 0);
+});
+
+describe("a project's context while its main chat's machine is away", () => {
+  const saved = { rev: 3, goal: "上线", rules: "", decisions: [{ id: "dec_1", text: "用 Redis", ts: 1 }] };
+  async function project() {
+    const w = await createWorld();
+    const [chat, far] = [w.newId(w.mac), w.newId(w.mini)];
+    w.open(chat.thread, w.mac, chat.nonce, { title: "项目", role: "project" });
+    w.saveContext(chat.thread, saved);
+    w.open(far.thread, w.mini, far.nonce, { title: "压测", home: chat.thread });
+    w.append(far.thread, { item: "itm_context", kind: "project_context", data: { ...saved, rev: 1, from: { chat: chat.thread, earlier: [], rev: 2 } } });
+    const [phone, laptop] = [await w.connect(w.phone), await w.connect(w.laptop)];
+    const view = (session: WebLiveSession) => shownContext(session.threads().find(t => t.role === "project")!);
+    for (const session of [phone, laptop]) await until(() => view(session).context.rev === 3 && Boolean(session.thread(far.thread)));
+    const sent = () => w.handled.filter(h => h.body.op === "send").map(h => h.body.context as ProjectContext | undefined);
+    return { w, chat: chat.thread, far: far.thread, phone, laptop, view, sent };
+  }
+
+  test("a message brings the newest version, and nothing when the Thread has it", async () => {
+    const { w, chat, far, phone, sent } = await project();
+    await phone.sendMessage(far, "一");
+    expect(sent()).toMatchObject([{ goal: "上线", from: { chat, earlier: [], rev: 3 }, edits: [] }]);
+    w.append(far, { item: "itm_context", kind: "project_context", data: { ...saved, rev: 2, from: { chat, earlier: [], rev: 3 } } });
+    await until(() => phone.thread(far)?.summary.projectContext?.from?.rev === 3);
+    await phone.sendMessage(far, "二");
+    expect(sent()[1]).toBeUndefined();
+  });
+
+  test("an edit waits on every device, goes along with messages, and is saved once the machine is back", async () => {
+    const { w, chat, far, phone, laptop, view, sent } = await project();
+    w.setOnline(w.mac, false);
+    await until(() => phone.machines().find(m => m.id === w.mac.device)?.online === false);
+    const before = view(phone).context;
+    await phone.editProjectContext(chat, before, { ...before, goal: "下周上线", decisions: [{ id: "dec_2", text: "用 k6", ts: 2 }] });
+    for (const session of [phone, laptop]) {
+      await until(() => view(session).waiting === 1 && view(session).context.goal === "下周上线");
+      expect(view(session).context.decisions.map(d => d.text)).toEqual(["用 k6"]);
+    }
+    await laptop.sendMessage(far, "先做");
+    expect(sent()[0]!.edits).toMatchObject([{ goal: { from: "上线", to: "下周上线" } }]);
+
+    w.setOnline(w.mac, true);
+    for (const session of [phone, laptop]) await until(() => view(session).waiting === 0 && view(session).context.goal === "下周上线");
+    expect(w.threads.get(chat)!.context).toMatchObject({ goal: "下周上线", decisions: [{ id: "dec_2" }] });
+    // The device takes its list back once it is saved.
+    await until(() => phone.thread(chat)?.summary.contextEdits === undefined && laptop.thread(chat)?.summary.contextEdits === undefined);
+    expect(w.threads.get(chat)!.context!.rev).toBe(4);
+  });
+
+  test("edits of two devices are merged, and the person decides what cannot be", async () => {
+    const { w, chat, phone, laptop, view } = await project();
+    w.setOnline(w.mac, false);
+    await until(() => [phone, laptop].every(s => s.machines().find(m => m.id === w.mac.device)?.online === false));
+    const before = view(phone).context;
+    await Promise.all([
+      phone.editProjectContext(chat, before, { ...before, goal: "手机的目标" }),
+      laptop.editProjectContext(chat, before, { ...before, goal: "电脑的目标", decisions: [...before.decisions, { id: "dec_2", text: "用 k6", ts: 2 }] }),
+    ]);
+    // An agent decided something before the machine went away, and nobody had seen it.
+    const { context } = w.threads.get(chat)!;
+    w.saveContext(chat, { ...context!, rev: 4, decisions: [...context!.decisions, { id: "dec_3", text: "只支持 HTTP/2", ts: 3 }] });
+    w.setOnline(w.mac, true);
+    for (const session of [phone, laptop]) {
+      await until(() => view(session).waiting === 0 && view(session).context.conflicts?.length === 1);
+      expect(view(session).context.decisions.map(d => d.id).sort()).toEqual(["dec_1", "dec_2", "dec_3"]);
+    }
+    const now = view(laptop).context;
+    const other = now.conflicts![0]!;
+    expect([now.goal, other.goal!.to].sort()).toEqual(["手机的目标", "电脑的目标"]);
+    await laptop.editProjectContext(chat, now, { ...now, goal: other.goal!.to }, [other.id]);
+    await until(() => view(phone).context.goal === other.goal!.to && !view(phone).context.conflicts);
+  });
+
+  test("edits follow a main chat that moves while its machine is away", async () => {
+    const { w, chat, far, phone, laptop, view, sent } = await project();
+    w.setOnline(w.mac, false);
+    await until(() => phone.machines().find(m => m.id === w.mac.device)?.online === false);
+    const before = view(phone).context;
+    await phone.editProjectContext(chat, before, { ...before, goal: "下周上线" });
+    const { threadId } = await phone.moveThread(chat, to(w.box));
+    for (const session of [phone, laptop]) await until(() => view(session).waiting === 0 && view(session).context.goal === "下周上线");
+    expect(w.threads.get(threadId)!.context?.goal).toBe("下周上线");
+    await phone.sendMessage(far, "继续");
+    expect(sent()[0]).toMatchObject({ goal: "下周上线", from: { chat: threadId, earlier: [chat] } });
+  });
+});
+
+describe("links between threads", () => {
+  const shows = (session: WebLiveSession, id: string) => linkedThreads(session.threads(), id).map(t => t.id);
+  const pair = async () => {
+    const w = await createWorld();
+    const { thread: other, nonce } = w.newId(w.mini);
+    w.open(other, w.mini, nonce, { title: "查时钟" });
+    const [phone, laptop] = [await w.connect(w.phone), await w.connect(w.laptop)];
+    await until(() => [phone, laptop].every(s => s.threads().length === 2));
+    return { w, other, phone, laptop };
+  };
+
+  test("both machines get their half, and every device shows the link until it is removed", async () => {
+    const { w, other, phone, laptop } = await pair();
+    await phone.linkThread(w.old, other, true);
+    await until(() => w.handled.filter(h => h.body.op === "thread_link").length === 2);
+    expect(w.handled.filter(h => h.body.op === "thread_link").map(h => [h.machine, h.body.thread])).toEqual([
+      [w.mac.device, w.old], [w.mini.device, other]]);
+    expect((w.handled.at(-1)!.body.links as Wire[])[0]).toMatchObject({ thread: w.old, title: "修登录", state: "not_started" });
+    for (const session of [phone, laptop]) {
+      await until(() => shows(session, w.old)[0] === other && shows(session, other)[0] === w.old);
+    }
+    await laptop.linkThread(other, w.old, false);
+    for (const session of [phone, laptop]) await until(() => shows(session, w.old).length + shows(session, other).length === 0);
+  });
+
+  test("one machine is enough, and the other gets its half when it is back", async () => {
+    const { w, other, phone, laptop } = await pair();
+    w.setOnline(w.mini, false);
+    await until(() => phone.machines().some(m => !m.online));
+    await phone.linkThread(w.old, other, true);
+    await until(() => shows(laptop, other)[0] === w.old);
+    w.setOnline(w.mini, true);
+    await until(() => w.handled.some(h => h.machine === w.mini.device && h.body.op === "thread_link"));
+  });
+
+  test("a link that both machines refuse goes away again, with the reason", async () => {
+    const { w, other, phone } = await pair();
+    w.intercept(body => (body.op === "thread_link" ? { outcome: "rejected", reason: "too_large" } : undefined));
+    expect(await codeOf(phone.linkThread(w.old, other, true))).toBe("too_large");
+    expect(shows(phone, w.old)).toEqual([]);
+  });
+
+  test("a link follows a thread that moves, and a new thread starts with its links", async () => {
+    const { w, other, phone, laptop } = await pair();
+    await phone.linkThread(w.old, other, true);
+    const { threadId } = await phone.moveThread(w.old, to(w.box));
+    const created = () => w.handled.filter(h => h.body.op === "thread_create").at(-1)!.body;
+    expect(created().links).toMatchObject([{ thread: other, title: "查时钟" }]);
+    await until(() => shows(laptop, other)[0] === threadId);
+    const next = await phone.createThread({ machineId: w.mac.device, workspaceMode: "scratch", runtimeId: "codex", permissionMode: "auto_edit", text: "", links: [other] });
+    expect(created().links).toMatchObject([{ thread: other }]);
+    await until(() => shows(laptop, other).includes(next));
+  });
 });

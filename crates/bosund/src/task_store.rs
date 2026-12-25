@@ -44,6 +44,20 @@ pub(crate) const DEFERRED_END: &str = "deferred_end";
 
 /// What another machine said last about a project's Threads there, keyed by main chat and machine.
 pub(crate) const PROJECT_THREADS: &str = "project_threads";
+/// Decision of an agent here that its project's machine has not answered yet, keyed by decision.
+pub(crate) const PROJECT_DECISIONS: &str = "project_decisions";
+/// Decision from another machine that a main chat here has received, keyed by decision.
+pub(crate) const PROJECT_DECIDED: &str = "project_decided";
+
+/// Where a thread went on whose rest here was deleted after its move, keyed by thread.
+pub(crate) const MOVED_AWAY: &str = "moved_away";
+
+/// What is known about the Threads that a thread is linked to, keyed by thread.
+pub(crate) const LINKED_THREADS: &str = "linked_threads";
+/// What a thread's native session was told about them.
+pub(crate) const LINKS_SEEN: &str = "links_seen";
+/// The interrupted reply that a thread's native session was told about last.
+pub(crate) const REPLY_RETOLD: &str = "reply_retold";
 
 pub struct TaskStore {
     conn: Mutex<Connection>,

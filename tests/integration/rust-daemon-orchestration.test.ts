@@ -5,9 +5,9 @@ import { renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { sha256 } from "@bosun/crypto";
-import { b64u, commandDigest, parseAnyRetryAction, parseHandoffPreview, parseHandoffText, parseTaskHandoffNotice, parseTaskReassign, reassignAction,
+import { b64u, commandDigest, parseAnyRetryAction, parseHandoffPreview, parseHandoffText, parseTaskHandoffNotice, parseTaskReassign, parseTaskRequest, reassignAction,
   retryActionDigest, type RecordBody } from "@bosun/protocol";
-import { buildGrant } from "@bosun/identity";
+import { buildGrant, threadIdOf } from "@bosun/identity";
 import { TestClient } from "../../apps/bosund/src/testing/e2e.ts";
 import { run } from "./rust-daemon/scripted-codex.ts";
 import { hasRustDaemon, twoMachines, until } from "./rust-daemon/harness.ts";
@@ -16,6 +16,39 @@ let t: Awaited<ReturnType<typeof twoMachines>>;
 afterEach(async () => { await t?.cleanup(); });
 
 describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
+  test("Codex is told once what it wrote before a stop, a restart or a crash", async () => {
+    t = await twoMachines();
+    const { source } = t;
+    source.start();
+    const thread = await source.createThread();
+    const note = "<bosun_interrupted_reply>";
+    const cutOff = async (text: string, stop: () => Promise<unknown>) => {
+      await source.send(thread, run({ write: text }, { hold: "never" }));
+      await source.waitFor(thread, r => r.kind === "assistant_message" && r.data.text === text, `the start of ${text}`);
+      await stop();
+      await source.waitFor(thread, r => r.kind === "assistant_message" && r.data.text === text && r.status === "interrupted", `the end of ${text}`);
+    };
+    const ask = async (text: string) => {
+      await source.send(thread, text);
+      await until(() => source.prompts().at(-1)?.endsWith(text) ?? false, 15_000, text);
+      const prompt = source.prompts().at(-1)!;
+      await source.waitFor(thread, r => r.kind === "assistant_message" && r.data.text === `ok: ${prompt}`, `the answer to ${text}`);
+      return prompt;
+    };
+    const restart = (signal?: "SIGKILL") => async () => { await source.stop(signal); source.start(); };
+    const stops: [string, () => Promise<unknown>][] = [
+      ["stop", () => source.client.call({ op: "interrupt", thread })], ["restart", restart()], ["crash", restart("SIGKILL")],
+    ];
+    for (const [name, stop] of stops) {
+      await cutOff(`1. ${name}`, stop);
+      expect(await ask(`go on after the ${name}`)).toContain(`${note}\n1. ${name}\n</bosun_interrupted_reply>`);
+      if (name === "stop") await restart()();
+      expect(await ask(`and after the ${name}`)).toBe(`and after the ${name}`);
+      expect(source.client.latest(thread, r => r.kind === "user_message" && String(r.data.text).includes(note))).toBeUndefined();
+    }
+    expect(new Set(source.events().filter(e => e.event === "turn").map(e => e.thread)).size).toBe(1);
+  }, 120_000);
+
   test("a stop during a turn is quick, answers nothing and leaves no agent behind", async () => {
     t = await twoMachines();
     const { source } = t;
@@ -616,6 +649,125 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
     }, 60_000);
   });
 
+  /** The signed answer to a request card. */
+  const decide = (machine: typeof t.source, { data }: RecordBody, decision: "accept" | "decline", extra: Record<string, unknown> = {}) =>
+    machine.client.call({ op: "task_decide", task: data.task, attempt: data.attempt, request: data.request, spawnDigest: data.spawnDigest,
+      decision, ...extra }, { resultTimeoutMs: 15_000 });
+  const requestIs = async (machine: typeof t.source, attempt: string, status: RecordBody["status"]) => {
+    let card = await machine.incoming(attempt);
+    for (const end = Date.now() + 15_000; card.status !== status && Date.now() < end; card = await machine.incoming(attempt)) await Bun.sleep(100);
+    expect(card.status).toBe(status);
+    return card;
+  };
+
+  describe("a task that a client starts under the default policy", () => {
+    let source: typeof t.source, parent: string;
+    const start = async () => {
+      t = await twoMachines();
+      ({ source } = t);
+      source.start();
+      parent = await source.createThread();
+    };
+    let count = 0;
+    const spawn = async (prompt: string, state = "pending_policy", extra: Record<string, unknown> = {}) => {
+      const task = `tsk_client_${++count}`, attempt = `${task}.a1`;
+      expect(await source.client.call({ op: "task_spawn", runtime: "codex", taskId: task, attemptId: attempt, parentThread: parent, prompt, ...extra }))
+        .toMatchObject({ outcome: "accepted" });
+      const { data } = await settled(parent, task, state);
+      return { task, attempt, child: data.childThread as string };
+    };
+
+    test("waits for the user, also over a restart, and runs once accepted", async () => {
+      await start();
+      const { task, attempt, child } = await spawn("local work");
+      const card = await source.incoming(attempt);
+      const project = await source.projectId();
+      expect(parseTaskRequest(card, { profiles: true })).toMatchObject({ status: "pending",
+        data: { source: source.device.device, task, attempt, project, runtime: "codex", mode: "auto", textPreview: "local work" } });
+      expect(source.prompts()).toEqual([]);
+
+      await source.stop();
+      source.start();
+      await until(() => source.log().split("remote relay authenticated").length > 2, 10_000, "restart");
+      expect(await decide(source, card, "accept")).toMatchObject({ outcome: "accepted", state: "accepted", attempt });
+      await settled(parent, task, "done");
+      await until(() => results(source).length === 1, 10_000, "result");
+      expect(results(source)).toEqual([`[result of ${task}]\nok: local work`]);
+      expect((await requestIs(source, attempt, "completed")).data).toMatchObject({ decision: "accept", decidedBy: source.client.keys.device });
+      expect(await decide(source, card, "accept")).toMatchObject({ outcome: "rejected", reason: "stale_task" });
+      await source.follow(child);
+      await source.waitFor(child, r => r.kind === "assistant_message" && r.data.text === "ok: local work", "child thread");
+      expect(source.prompts().filter(prompt => prompt === "local work").length).toBe(1);
+    }, 60_000);
+
+    test("ends when the user declines it, cancels it or lets it expire, and the parent is told", async () => {
+      await start();
+      const declined = await spawn("declined");
+      expect(await decide(source, await source.incoming(declined.attempt), "decline")).toMatchObject({ outcome: "accepted", state: "declined" });
+      await settled(parent, declined.task, "declined");
+      await until(() => results(source).length === 1, 10_000, "the decline");
+
+      const cancelled = await spawn("cancelled");
+      const open = await source.incoming(cancelled.attempt);
+      expect(await source.client.call({ op: "task_cancel", thread: parent, task: cancelled.task, attempt: cancelled.attempt, origin: "user" }))
+        .toMatchObject({ outcome: "accepted" });
+      expect((await requestIs(source, cancelled.attempt, "cancelled")).data.reason).toBe("withdrawn");
+      expect(await decide(source, open, "accept")).toMatchObject({ outcome: "rejected", reason: "stale_task" });
+      await settled(parent, cancelled.task, "cancelled");
+      await until(() => results(source).length === 2, 10_000, "the cancel");
+
+      const expired = await spawn("expired", "pending_policy", { notAfter: Date.now() + 1000 });
+      const late = await source.incoming(expired.attempt);
+      expect((await settled(parent, expired.task, "not_started")).data.reason).toBe("expired");
+      expect((await requestIs(source, expired.attempt, "cancelled")).data.reason).toBe("expired");
+      expect(await decide(source, late, "accept")).toMatchObject({ outcome: "rejected", reason: "expired" });
+      await until(() => results(source).length === 3, 10_000, "the expiry");
+      expect(results(source)).toEqual([
+        `[result of ${declined.task}] (failed)\nThe user declined the task.`,
+        `[result of ${cancelled.task}] (failed)\ncancelled`,
+        `[result of ${expired.task}] (failed)\nThe task was not started (expired).`,
+      ]);
+      for (const text of ["declined", "cancelled", "expired"]) expect(source.prompts()).not.toContain(text);
+    }, 60_000);
+
+    test("asks every time, because the machine remembers no answer to itself", async () => {
+      await start();
+      const { task, attempt } = await spawn("first");
+      const card = await source.incoming(attempt);
+      expect(await decide(source, card, "accept", { remember: true })).toMatchObject({ outcome: "rejected", reason: "invalid" });
+      expect(await decide(source, card, "accept")).toMatchObject({ outcome: "accepted", revision: 0 });
+      await settled(parent, task, "done");
+      await spawn("second");
+      expect(source.prompts()).not.toContain("second");
+    }, 60_000);
+
+    test("is shown again when the daemon stopped between the answer and the start", async () => {
+      await start();
+      const { task, attempt } = await spawn("once");
+      const card = await source.incoming(attempt);
+      const db = new Database(join(source.dir, "bosun/tasks.sqlite"));
+      const stored = () => db.query("SELECT kind, id, body FROM orchestration WHERE id IN (?, ?)").all(task, attempt) as Record<string, string>[];
+      const before = stored();
+      expect(before.map(row => row.kind).sort()).toEqual(["incoming", "task"]);
+      expect(await decide(source, card, "decline")).toMatchObject({ outcome: "accepted" });
+      await requestIs(source, attempt, "completed");
+      await source.stop();
+      for (const row of before) db.run("UPDATE orchestration SET body = ? WHERE kind = ? AND id = ?", [row.body!, row.kind!, row.id!]);
+      db.close();
+      source.start();
+      expect(await decide(source, await requestIs(source, attempt, "pending"), "accept")).toMatchObject({ outcome: "accepted" });
+      await until(() => source.prompts().includes("once"), 10_000, "the child");
+      await Bun.sleep(500);
+      expect(source.prompts().filter(prompt => prompt === "once").length).toBe(1);
+    }, 60_000);
+
+    test("is refused when it names another machine, which only an agent's tools can reach", async () => {
+      await start();
+      expect(await source.client.call({ op: "task_spawn", runtime: "codex", parentThread: parent, prompt: "far", targetMachine: t.target.device.device }))
+        .toMatchObject({ outcome: "rejected", reason: "unsupported_target" });
+    }, 60_000);
+  });
+
   test("a child reads the file behind a passage until it changes", async () => {
     t = await twoMachines();
     const { source } = t;
@@ -683,6 +835,84 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       const child = done.data.childThread as string;
       await source.follow(child);
       await source.waitFor(child, r => r.kind === "assistant_message" && r.data.text === "ok: remote work", "child thread");
+    }, 90_000);
+
+    test("a request outlives a restart of the target, and every end of it reaches the parent", async () => {
+      await start({});
+      const offer = async (text: string) => {
+        const before = source.tools("spawn_task").length;
+        await source.send(parent, run({ call: "spawn_task", args: job(text) }, { say: "spawned" }));
+        const ask = await source.waitFor(parent, r => r.kind === "approval_request" && r.status === "waiting", "spawn approval");
+        await source.decide(parent, ask);
+        const { task, attempt } = await spawned(source, "spawn_task", before + 1);
+        await settled(parent, task, "pending_policy");
+        return { task, card: await target.incoming(attempt) };
+      };
+      const accepted = await offer("kept work"), declined = await offer("declined work"), expired = await offer("expired work");
+      await target.stop();
+      const store = new Database(join(target.dir, "bosun/tasks.sqlite"));
+      store.run("UPDATE orchestration SET body = json_set(body, '$.expires_at', 1000) WHERE kind = 'incoming' AND id = ?", [expired.card.data.attempt as string]);
+      store.close();
+      target.start();
+      expect((await settled(parent, expired.task, "not_started")).data.reason).toBe("expired");
+      expect((await requestIs(target, expired.card.data.attempt as string, "cancelled")).data.reason).toBe("expired");
+      expect(await decide(target, declined.card, "decline")).toMatchObject({ outcome: "accepted", state: "declined" });
+      await settled(parent, declined.task, "declined");
+      expect(await decide(target, accepted.card, "accept")).toMatchObject({ outcome: "accepted", state: "accepted" });
+      await settled(parent, accepted.task, "done");
+      expect(target.prompts()).toEqual(["kept work"]);
+      await until(() => results(source).length === 3, 10_000, "results");
+    }, 90_000);
+
+    test("another machine can only ask in the signed form, and never for a thread that is there already", async () => {
+      await start();
+      await source.stop();
+      const machine = new TestClient(source.device, source.port, target.device, target.client.list, true);
+      await machine.connect();
+      try {
+        for (const runtime of ["codex", "agy"]) {
+          expect(await machine.call({ op: "task_spawn", runtime, prompt: "short", taskId: `tsk_${runtime}`, attemptId: `tsk_${runtime}.a1` }))
+            .toMatchObject({ outcome: "rejected", reason: "invalid" });
+        }
+        expect(JSON.parse(target.stored())).toEqual([]);
+
+        const nonce = b64u(crypto.getRandomValues(new Uint8Array(16)));
+        const thread = threadIdOf({ account: target.account, writer: target.device.device, nonce });
+        expect(await target.client.call({ op: "thread_create", thread, nonce, project, runtime: "codex", mode: "full_access" })).toMatchObject({ outcome: "accepted" });
+        await machine.call({ op: "task_spawn", task: "tsk_in", attempt: "tsk_in.a1", parentThread: parent, parentRun: "run_1", target: target.device.device,
+          project, runtime: "codex", mode: "auto_edit", text: "intrude", refs: [], attachments: [], notAfter: Date.now() + 60_000, orchestrationVersion: 1,
+          childKey: { thread, nonce, key: "k1", secret: b64u(new Uint8Array(32)) } });
+        const [entry] = JSON.parse(target.stored());
+        expect(JSON.parse(entry.body).outcome_ack).toMatchObject({ state: "not_started", reason: "thread_exists" });
+        expect(target.prompts()).toEqual([]);
+      } finally { machine.disconnect(); }
+    }, 60_000);
+
+    test("a request the user accepts after the rules changed never starts, and the parent is told", async () => {
+      await start({});
+      await source.send(parent, run({ call: "spawn_task", args: job("remote work") }, { say: "spawned" }));
+      await source.decide(parent, await source.waitFor(parent, r => r.kind === "approval_request" && r.status === "waiting", "spawn approval"));
+      const { task, attempt } = await spawned(source);
+      const request = await target.incoming(attempt);
+      expect(await target.client.call({ op: "machine_task_policy_set", patch: { default: { projects: ["prj_other"] } } })).toMatchObject({ outcome: "accepted" });
+      expect(await decide(target, request, "accept")).toMatchObject({ outcome: "rejected", reason: "stale_task" });
+      expect((await settled(parent, task, "not_started")).data.reason).toBe("policy_changed");
+      await until(() => results(source).length === 1, 10_000, "result");
+      expect(target.prompts()).toEqual([]);
+    }, 90_000);
+
+    test("a cancel of the parent withdraws the request on the target", async () => {
+      await start({});
+      await source.send(parent, run({ call: "spawn_task", args: job("remote work") }, { say: "spawned" }));
+      await source.decide(parent, await source.waitFor(parent, r => r.kind === "approval_request" && r.status === "waiting", "spawn approval"));
+      const { task, attempt } = await spawned(source);
+      const request = await target.incoming(attempt);
+      await settled(parent, task, "pending_policy");
+      expect(await source.client.call({ op: "task_cancel", thread: parent, task, attempt, origin: "user" })).toMatchObject({ outcome: "accepted" });
+      expect((await requestIs(target, attempt, "cancelled")).data.reason).toBe("withdrawn");
+      expect(await decide(target, request, "accept")).toMatchObject({ outcome: "rejected", reason: "stale_task" });
+      await settled(parent, task, "cancelled");
+      expect(target.prompts()).toEqual([]);
     }, 90_000);
 
     test("a target that refuses, or does not know the project, never starts the child", async () => {
@@ -1164,6 +1394,40 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       expect(await list(2)).toEqual({ threads, incomplete: [target.device.device] });
     }, 90_000);
 
+    test("the agents of a project link, search and read its Threads on every machine", async () => {
+      await start();
+      const chat = await source.createThread("full_access", { role: "project", title: "Bosun" });
+      const here = await source.createThread("full_access", { home: chat, title: "Cache" });
+      const there = await target.createThread("full_access", { home: chat, title: "Load test", context: { goal: "Ship", rules: "", decisions: [] } });
+      const outside = await target.createThread("full_access", { title: "Private" });
+      await target.send(outside, "the harbour is Trieste too");
+      await target.waitFor(outside, r => r.kind === "assistant_message", "other project");
+      await target.send(there, run({ call: "finish_thread", args: { summary: "The harbour is Trieste" } }, { say: "done" }));
+      await target.waitFor(there, r => r.kind === "run" && r.status === "completed", "finished Thread");
+
+      await source.send(here, run(
+        { call: "link_thread", args: { to: there } },
+        { call: "bosun_search", args: { query: "harbour is trieste" } },
+        { call: "bosun_thread_read", args: { thread: there, range: { start: 0, limit: 10 } } },
+        { say: "looked" },
+      ));
+      await source.waitFor(here, r => r.kind === "assistant_message" && r.data.text === "looked", "recall");
+      expect(answers(source, "link_thread")[0].error).toBeUndefined();
+      const found = answers(source, "bosun_search")[0].items.filter((item: any) => item.thread !== here);
+      expect(found.some((item: any) => item.thread === there && item.role === "conclusion")).toBe(true);
+      expect(found.every((item: any) => item.thread === there)).toBe(true);
+      expect(answers(source, "bosun_thread_read")[0].items.map((item: any) => item.role)).toContain("conclusion");
+      // Its own next turn starts with the conclusion, and the other side has the link too.
+      await source.send(here, run({ say: "next" }));
+      await until(() => source.prompts().at(-1)!.includes("Conclusion: The harbour is Trieste"), 20_000, "linked Thread");
+      const other = await target.waitFor(there, r => r.kind === "thread_links", "the other half");
+      expect(other.data.links).toMatchObject([{ thread: here }]);
+      await target.stop("SIGKILL");
+      await source.send(here, run({ call: "bosun_search", args: { query: "harbour is trieste" } }, { say: "again" }));
+      await until(() => source.tools("bosun_search").length === 2, 30_000, "search without the machine");
+      expect(answers(source, "bosun_search")[1].incomplete).toEqual([target.device.device]);
+    }, 90_000);
+
     test("a Thread on another machine writes a decision to its main chat", async () => {
       await start();
       const chat = await source.createThread("full_access", { role: "project", title: "Bosun" });
@@ -1179,8 +1443,23 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       await until(() => target.prompts().at(-1)!.includes("- Use k6"), 20_000, "context");
       await source.stop("SIGKILL");
       await target.send(there, decide("Stop at 10k"));
-      await until(() => target.tools("record_decision").length === 2, 20_000, "refusal");
-      expect(answers(target, "record_decision").at(-1).error.error).toBe("remote_main_chat");
+      await until(() => target.tools("record_decision").length === 2, 20_000, "decision that waits");
+      expect(answers(target, "record_decision").at(-1)).toMatchObject({ ok: true, saved: "later" });
+      await target.waitFor(there, r => r.kind === "run" && r.status === "completed", "end of the turn");
+      // The Thread works with it at once, and it survives a restart on either side.
+      await target.stop("SIGKILL");
+      await target.start();
+      await target.send(there, run({ say: "go on" }));
+      await until(() => target.prompts().at(-1)!.includes("- Stop at 10k"), 20_000, "own decision");
+      await source.start();
+      const both = await source.waitFor(chat, r => r.kind === "project_context" && (r.data.decisions as unknown[]).length === 2, "late decision", 40_000);
+      expect(both.data.decisions).toMatchObject([{ text: "Use k6" }, { text: "Stop at 10k", thread: there }]);
+      // Nothing is left to deliver after another restart.
+      await target.stop();
+      await target.start();
+      await target.send(there, run({ say: "and on" }));
+      await target.waitFor(there, r => r.kind === "assistant_message" && JSON.stringify(r.data).includes("and on"), "last turn");
+      expect(source.client.items(chat).findLast(r => r.kind === "project_context")!.data.decisions).toHaveLength(2);
     }, 90_000);
 
     test("a follow-up shows a passage to children on both machines", async () => {

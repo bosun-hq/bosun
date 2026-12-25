@@ -1253,12 +1253,39 @@ The one item, `itm_moved`, in which a writer records that its thread moves to an
   "data": { "state": "moved", "to": "thr_next" } }
 ```
 
+#### `thread_brief`
+
+What a Thread of a project has to do and why, as Markdown. `data` is `{ rev, text, by }`, where `by` is `user` or `agent` and `rev` counts saves. `itm_brief` holds the current version and `itm_brief_before` the one it replaced. The latest record of each counts. An empty `text` means that there is no brief.
+
+```json
+{ "item": "itm_brief", "kind": "thread_brief", "status": "completed",
+  "data": { "rev": 2, "text": "## Goal\nExport as CSV", "by": "agent" } }
+```
+
+#### `project_ticket`
+
+Work written down for later, one item per ticket, in the project's main chat. `data` is `{ id, rev, title, text, state, by, createdAt, thread? }`. `text` is the brief its Thread starts with. `state` is `open` or `closed`; a closed ticket was started or deleted, has an empty `text` and stays closed. `thread` names the Thread that was started from it.
+
+```json
+{ "item": "itm_tkt_1", "kind": "project_ticket", "status": "completed",
+  "data": { "id": "tkt_1", "rev": 1, "title": "Export as PNG", "text": "", "state": "open", "by": "user", "createdAt": 1790000000000 } }
+```
+
+#### `thread_links`
+
+The one item, `itm_links`, with a thread's own half of its links to other threads of its project. `data.links` is a list of at most 64 `{ thread, at, removed? }`, of which at most 16 are not removed. `at` is the UTC millisecond of the last change. Both threads of a link record it. The newest entry of the two halves counts, and with equal times the link exists, so one online machine is enough to add or remove a link. Removed entries stay, so that an older half does not bring a link back. A reader follows threads that moved (§5.17). The latest record counts.
+
+```json
+{ "item": "itm_links", "kind": "thread_links", "status": "completed",
+  "data": { "links": [{ "thread": "thr_other", "at": 1767225600000 }] } }
+```
+
 #### `notice`
 ```json
 { "item": "itm_n1", "kind": "notice", "status": "completed",
   "data": { "level": "info", "code": "server_restarted", "text": "bosund restarted; the run was cancelled." } }
 ```
-Codes include `session_restarted` (§10.2), `worktree_cleaned` (§5.11), `server_restarted`, `context_recovered` (T3 "Recovered context"), `runtime_updated`, `hash_chain_break`, and for §5.7 `usage_limited`, `limit_postponed`, `limit_resume_stopped`, `limit_resumed`, and, for §10.5, `agy_question_unavailable` and `agy_secret_unsupported` (`{ code, level: "warning", text }`, carrying no question content).
+Codes include `session_restarted` (§10.2), `worktree_cleaned` (§5.11), `server_restarted`, `context_recovered` (T3 "Recovered context"), `runtime_updated`, `hash_chain_break`, and for §5.7 `usage_limited`, `limit_postponed`, `limit_resume_stopped`, `limit_resumed`, and, for §10.5, `agy_question_unavailable` and `agy_secret_unsupported` (`{ code, level: "warning", text }`, carrying no question content), `agy_action_not_asked` and `agy_silent`.
 
 The parent writer appends a completed `notice` once per verified native
 receipt of a final subtask outcome (§8.4). The closed data shape is
@@ -1644,8 +1671,13 @@ The closed command registry below excludes live terminal operations (§5.12).
 | `thread_fork` | `thread`, `nonce`, `sourceThread`, `item`, `expectedRuntimeEpoch`, `method` (`context`; `native` reserved), `mode`, `profile`?, `workspace`?, `base`? | Creates `thread` on the source's writer from the cut that `item` resolves to, using the context method. It never writes the source. It uses `thread_create`'s prepared grant and genesis path ([Thread fork](#thread-fork)). |
 | `thread_fork_seed_settle` | `thread`, `item`, `attempt`, `choice` (`resend`\|`without`) | Settles an uncertain fork seed ([Thread fork](#thread-fork)). |
 | `thread_create` | `thread`, `nonce`, `project`, `runtime`, `model`?, `effort`?, `fast`?, `mode`?, `profile`?, `workspace`?, `base`?, `worktree`?, `continues`? with `expiresAt` (§5.17.4) | Creates `thread` on the target machine, which becomes its writer. The client derives `thread` = the `thr_…` id of `{ account, writer: target, nonce }` (§11.3), so the id commits to the writer; the target rejects an id that does not commit to itself (`bad_thread_id`). `project` is a project id **registered on the target machine** (BOS-210), or `null` for an advertised scratch thread (§5.2.1). A client never sends a path. The target first durably **prepares** the thread: thread id, nonce, the `k1` secret and commit, and the command intent, keyed by the command's `(from, id)`. Then it stores its own `k1` grant at the relay, which pins the thread's authority (§11.10). Then it commits the thread row and its header record (`thread`, seq 1 of epoch 0) atomically, before the result is sent. After a crash at any point it resumes from the prepared state with the **same** key and nonce. Grant slots are idempotent, so a lost acknowledgment never creates a second, conflicting key. Conformance covers a lost grant acknowledgment followed by a restart. **Idempotent**: re-creating with the same normalized `project`, `runtime`, `model`, `effort`, `fast`, `mode`, `profile`, `workspace`, requested `base` and `worktree` is `accepted`, subject to the scratch allocation check in §5.2.1. Changed values are rejected with `thread_exists`. Replay compares the original normalized intent stored when the creation was prepared, including `runtime` and `profile`, before any current admission check, so an exact replay returns the original result even after a later switch, adoption or operator change. A thread committed by an earlier writer stored no such intent: its replay compares the runtime recorded for its creation where the writer kept one and otherwise the header's current runtime, and matches only a replay without `profile`. **Profiles** (§§5.3, 10.4, 10.5): `profile` is required for `dsh` and must be `dsh_native_default`, and for `agy` it must be `agy_native_default`, with `mode` absent or `approval_required`; a missing or different profile, or another mode, is `unsupported_setting`. A `profile` for a runtime without one is `invalid`. A profile the writer does not currently execute (§11.5) is `runtime_unavailable`, and so is `agy` when the CLI is not installed, signed out, or reports a version that is unparsable, below the writer's supported minimum or quarantined (§10.5); then an applicable `deny` or `ask` rule refuses `agy` with `unsupported_setting`. These checks precede the project and scratch checks. Unknown project: `unknown_project`. Retired registration: `project_removed` (§5.2.3). A frozen device list (§11.2) refuses it with `fork`. |
+| `project_context_edit` | `thread`, `edits` | Saves changes to a project's context that may have waited for the machine (§5.18). Client op. |
+| `thread_brief_set` | `thread`, `rev`, `text` | Replaces the brief of a Thread of a project (`thread_brief`). `rev` is the version the edit is based on, 0 for the first; another one is `conflict`. Limit 64 KiB as JSON (`too_large`). |
+| `project_ticket_set` | `thread`, `ticket`, `rev`, `title`, `text` | Adds a ticket to a main chat (`rev` 0) or changes an open one. `ticket` is a `tkt_…` id that the client makes. `title` is one line of at most 200 characters. A stale `rev` is `conflict`, a closed ticket `unknown_item`. Limits: 64 KiB for a ticket, 256 KiB for all open ones (`too_large`). |
+| `project_ticket_close` | `thread`, `ticket`, `startedAs`? | Closes a ticket that was deleted, or started as the Thread `startedAs`. Repeating it changes nothing. |
 | `thread_move` | `thread`, `phase` (`prepare`\|`commit`\|`cancel`), `to`, `expiresAt` (`prepare` only) | Hands a thread over to `to`, its continuation on another machine (§5.17). Client op, sensitive. |
-| `send` | `thread`, `text`, `attachments`, `refs`, `delivery` (`new`\|`queue`\|`steer`), `expectedRun`, `notAfter`? | Writes a `user_message` whose id is derived from the command (§5.1). Optional signed `notAfter` bounds admission and pre-dispatch execution (see *Send deadline (`notAfter`, #918)* below and §5.4). Usage-limit handling in §5.4 takes precedence over normal admission rules. `delivery: "new"` while a run is active is rejected with `busy`; queuing is always explicit (`delivery: "queue"`). A `new` that cannot start yet only because the mailbox is still draining, or because older items wait in the queue, waits in FIFO order and keeps `delivery: "new"`. For `steer`, `expectedRun` must equal the active run; otherwise the machine rejects (`stale_run`) and the client offers queue instead. If native delivery is uncertain, the writer preserves it as `waiting/unknown` and returns `indeterminate` (§5.4). Runtime mapping (measured, #60 and #62): Codex `steer` → `turn/steer` with `expectedTurnId` (joins the running turn); Claude `steer` → `priority: "now"` (cuts the current reply short and answers immediately). `queue` is held by bosund (5.4). The `run` record carries `data.steerSemantics` (`same_turn` \| `truncate_reply`) so the UI can say what happens. |
+| `thread_link` | `thread`, `links`: up to 64 `{ thread, at, removed?, title?, state?, summary? }` | Adds or removes links in the half that `thread` keeps (`thread_links`, §3.3). An entry that is not newer than the stored one has no effect. The client sends each thread's machine its half. `title`, `state` (`not_started`\|`in_progress`\|`finished`) and `summary` are what the agent is told until that thread's machine answers. More than 16 links are `too_large`. Client op. |
+| `send` | `thread`, `text`, `attachments`, `refs`, `delivery` (`new`\|`queue`\|`steer`), `expectedRun`, `notAfter`?, `context`? (§5.18) | Writes a `user_message` whose id is derived from the command (§5.1). Optional signed `notAfter` bounds admission and pre-dispatch execution (see *Send deadline (`notAfter`, #918)* below and §5.4). Usage-limit handling in §5.4 takes precedence over normal admission rules. `delivery: "new"` while a run is active is rejected with `busy`; queuing is always explicit (`delivery: "queue"`). A `new` that cannot start yet only because the mailbox is still draining, or because older items wait in the queue, waits in FIFO order and keeps `delivery: "new"`. For `steer`, `expectedRun` must equal the active run; otherwise the machine rejects (`stale_run`) and the client offers queue instead. If native delivery is uncertain, the writer preserves it as `waiting/unknown` and returns `indeterminate` (§5.4). Runtime mapping (measured, #60 and #62): Codex `steer` → `turn/steer` with `expectedTurnId` (joins the running turn); Claude `steer` → `priority: "now"` (cuts the current reply short and answers immediately). `queue` is held by bosund (5.4). The `run` record carries `data.steerSemantics` (`same_turn` \| `truncate_reply`) so the UI can say what happens. |
 | `interrupt` | `thread`, `run`, `force` | Requests a stop. The machine first writes a `notice` (`interrupt_requested`), then the `run` record with `status: "interrupted"` when the runtime confirms (two steps, as Codex acks the RPC before `turn/completed`). After 10 s without confirmation the UI offers `force`. |
 | `queue_edit` | `thread`, `queuedItem`, `text` \| `cancel` \| `promote` \| `retry`, `expectedRun` (for promote) | Edits, cancels, promotes or explicitly retries a queued message. See 5.4. |
 | `approve` | `thread`, `request`, `decision`, `bind`, `scope`, `planHash`?, `mode`?, `feedback`?, `profile`? | See §5.3; `planHash` and canonical `PermissionMode` only for `plan_review`; `feedback` only for plan decline, managed MCP decline (§5.10), or an explicit native Codex offer described below; `profile` only on a subtask approval that names one, where approving requires it (§8.4). |
@@ -1673,6 +1705,7 @@ The closed command registry below excludes live terminal operations (§5.12).
 | `project_add` | `candidate` | Registers a project the machine discovered itself (§11.5.2). Never carries a path. Client op, sensitive. |
 | `project_remove` | `project`, `expiresAt` | Deregisters one project on the addressed machine (§5.2.3). Client op, sensitive. |
 | `machine_direct_set` | `enabled` (boolean) | Enables or disables the selected machine's private listener (§11.13). Client op, sensitive. |
+| `development_ports_set` | `enabled` (boolean) | Turns development ports on or off for the selected machine (§5.8). Client op, sensitive. |
 | `machine_status_get` | `expiresAt` | Checks live contact with a machine and identifies its published inventory (§5.13). Client op, sensitive. |
 | `machine_usage_source_refresh` | `sourceId`, `expiresAt` | Requests a fresh reading for one configured source (§5.13). Client op, sensitive. |
 | `machine_usage_source_remove` | `sourceId`, `expiresAt` | Removes one configured source and its stored credential (§5.13). Client op, sensitive. |
@@ -1724,7 +1757,7 @@ The closed command registry below excludes live terminal operations (§5.12).
 
 `task` is the stable subtask id (`tsk_3`); `attempt` is one spawn of it (`tsk_3.a1`, `tsk_3.a2` after a reassign or retry) and must start with `task` + `.`. Both are required on every task command, including each re-sent `task_cancel`. Act only on the exact bound attempt. Non-current acks are ignored except for proof on an exact retiring attempt (§8.4) and teardown of an exact archived attempt (§8.8). A late cancel for `a1` can never stop `a2`.
 
-**Who may send what.** `thread_create`, `thread_continue_import`, `thread_fork`, `thread_fork_seed_settle`, `scratch_list`, `project_workspaces`, `scratch_remove`, `thread_delete`, `thread_move`, `artifact_reply`, `artifact_delete`, `send`, `interrupt`, `queue_edit`, `approve`, `answer`, `limit_resume`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, `task_handoff_preview`, `secret_*`, `capture_ref`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings`, `project_add`, `project_folders`, `project_folder_add`, `project_clone`, `project_remove`, `machine_direct_set`, `machine_status_get`, `machine_usage_source_refresh`, `machine_usage_source_remove`, `machine_rename`, `machine_task_policy_set`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `mcp_auth_start`, `mcp_auth_callback`, `mcp_tool_setting`, `mcp_tool_classify`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_rule_revoke`, `workspace_cleanup_settings`, `workspace_action`, `session_restart` are **client ops**: the target accepts them only from a client device of the signed device list. A machine is rejected with `not_client`, so a machine's text is never recorded as the user's. Messages from a parent agent travel the task path (`task_spawn` / `task_send`) with `origin: "agent"` (§8.3). Active clients and machines may send `read_ref` subject to the role-specific access checks in §5.5.1. The command has no `origin` field. Live terminal operations use the separate role and terminal policy checks in §5.12. `machine_remove` shares the client role requirement but is verified and applied locally, with no mailbox delivery (§5.13).
+**Who may send what.** `thread_create`, `thread_continue_import`, `thread_fork`, `thread_fork_seed_settle`, `scratch_list`, `project_workspaces`, `scratch_remove`, `thread_delete`, `thread_move`, `thread_link`, `thread_brief_set`, `project_ticket_set`, `project_ticket_close`, `artifact_reply`, `artifact_delete`, `send`, `interrupt`, `queue_edit`, `approve`, `answer`, `limit_resume`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, `task_handoff_preview`, `secret_*`, `capture_ref`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings`, `project_add`, `project_folders`, `project_folder_add`, `project_clone`, `project_remove`, `machine_direct_set`, `development_ports_set`, `machine_status_get`, `machine_usage_source_refresh`, `machine_usage_source_remove`, `machine_rename`, `machine_task_policy_set`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `mcp_auth_start`, `mcp_auth_callback`, `mcp_tool_setting`, `mcp_tool_classify`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_rule_revoke`, `workspace_cleanup_settings`, `workspace_action`, `session_restart` are **client ops**: the target accepts them only from a client device of the signed device list. A machine is rejected with `not_client`, so a machine's text is never recorded as the user's. Messages from a parent agent travel the task path (`task_spawn` / `task_send`) with `origin: "agent"` (§8.3). Active clients and machines may send `read_ref` subject to the role-specific access checks in §5.5.1. The command has no `origin` field. Live terminal operations use the separate role and terminal policy checks in §5.12. `machine_remove` shares the client role requirement but is verified and applied locally, with no mailbox delivery (§5.13).
 
 **Read-only native history.** After ordinary authentication and authorization, the
 writer rejects runtime commands and commands that would mutate an imported thread's
@@ -3553,7 +3586,14 @@ Runtime sources (adapters convert every time to milliseconds once, at the adapte
 ### 5.8 Thread-local development ports (BOS-508)
 
 This contract is tracked in #72. Discovery is opt-in on the paired writer
-with `BOSUN_DEV_PORTS=1`. Scratch threads do not participate (§5.2.1).
+and off by default. A client turns it on for the whole machine with
+`development_ports_set { enabled }`; the choice survives a restart, and
+turning it off closes every open stream and preview. `BOSUN_DEV_PORTS=1`
+turns it on for the operator, and the command then answers `unavailable`.
+The inventory of a writer that takes the command carries
+`developmentPorts: { enabled, locked? }`, where `locked: true` means that
+the environment decides. A writer with a shared relay token can't tell
+clients apart and leaves the field out. Scratch threads do not participate (§5.2.1).
 The initial launch owner is a dedicated Codex
 app-server instance per Bosun thread. Every
 three seconds it refreshes a bounded, in-memory inventory of TCP listeners
@@ -3593,13 +3633,15 @@ outstanding request it signed.
 
 | `op` | Additional fields |
 |---|---|
-| `ports_list` | `thread` |
+| `ports_list` | `thread`, `details?` (literal `true`, only to a writer that publishes `developmentPorts`) |
 | `port_open`, `port_stop` | `thread`, opaque `listener`, `expiresAt` (Unix ms, at most 10 seconds ahead) |
 | `port_reply` | `thread`, `replyTo`, and exactly one of `listeners`, `stream`, `stopped: true`, `preview`, `closed: true`, or `error` (the preview variants are defined in §5.8.1) |
 
 `listeners` contains up to 32 `{listener, port, expiresAt}` entries,
 sorted by port and then handle. A fresh opaque handle binds a concrete
 TCP listener identity to the daemon instance, thread and requesting client.
+With `details: true` an entry may also carry `process: { name, pid }`: the
+file name of its program, for display, and its process id.
 It expires after 10 seconds. The writer consumes open/stop request IDs
 before any side effect and retains them through their expiry. It discards
 duplicate requests in that window and refuses expired or cross-thread
@@ -4489,6 +4531,8 @@ revision are valid and the account's writes are ready.
     `accept`, `ask` or `reject`.
   - `{ peer: { source, decision } }` changes only the decision for one
     other active machine. Initialize a new rule from the current default.
+    To a writer that advertises `taskPolicyPeerReset: true` the decision may
+    also be `default`, which removes that machine's rule.
   - `{ profiles: { source, profiles } }` replaces the subtask profiles
     (§8.6) of the default rule (`source: "default"`) or of one other
     active machine's rule, preserving its other fields; a new peer rule is
@@ -5222,9 +5266,64 @@ The worktree of a moving thread is not cleaned or discarded (`busy`). After the 
 under the rules of §5.11. While it has commits that no other branch contains, only an explicit
 `discard` removes it (`workspace_ineligible`).
 
+### 5.18 A project's context while its main chat's machine is away
+
+The main chat of a project holds the shared context as the record `itm_context` (`project_context`):
+`{ rev, goal, rules, decisions, settled?, conflicts? }`. Only its machine writes it. `project_context_set
+{ thread, rev, goal, rules, decisions }` replaces the content and is rejected with `conflict` when `rev` is
+not the current one. The rest of this section applies to machines that advertise
+`projectContextEdits: true` (§11.5).
+
+**Edits.** A client that cannot save now keeps the change as an edit:
+
+```json
+{ "dev": "dev_mac…/1f2e3d4c", "at": 1795574000123,
+  "goal": { "from": "old text", "to": "new text" }, "rules": { "from": "…", "to": "…" },
+  "decisions": { "dec_1": { "from": "…", "to": "" } }, "added": [{ "id": "dec_2", "text": "…", "ts": 1795574000000 }],
+  "resolves": ["dev_ipad…/9a8b7c6d:1795573000000"] }
+```
+
+- `dev` is the client's device and a name for its session, joined by `/`. `at` grows with each edit of that
+  session and is larger than every `at` the client knows. Everything but `dev` and `at` is optional.
+- The client publishes its unsaved edits as the metadata field `contextEdits:<deviceId>` of the main chat (§6),
+  so that every device shows them. It also sends `project_context_edit { thread, edits }` to the machine,
+  where the mailbox keeps it. When any client sees the machine online with an edit unsaved, it sends all
+  unsaved edits it knows. After 7 days in the mailbox that still brings them.
+- The machine applies edits in the order of `at`, then `dev`. `settled` maps each `dev` to its last applied
+  `at`, and an edit at or below it does nothing. Edits of devices that are not active clients are ignored.
+  The answer carries `thread`, `item` and `rev`. `project_context_edit` is a client op.
+- Each text is replaced only when it still equals `from`. When it already equals `to`, nothing is left to do.
+  Otherwise the change goes to `conflicts` as `{ id: "<dev>:<at>", at, … }`, with the same fields as the edit.
+  An added decision is skipped when its ID exists. A changed decision that is gone is added again with the
+  new text. An edit that would exceed 64 KiB becomes a conflict as a whole. `resolves` removes conflicts.
+- When the main chat moved (§5.17), the edits go to the thread that carries it on. `thread_create` with
+  `continues` takes `settled` and `conflicts` along in `context`.
+- An author publishes `null` once its edits are settled.
+
+**The copy of a Thread.** A Thread whose main chat is on another machine holds a copy in its own `itm_context`.
+Its `rev` counts the copy's changes. `from: { chat, earlier, rev }` names the version it was made from, where
+`earlier` lists the threads that the main chat was before it moved, and `edits` holds unsaved edits.
+
+- A client may add `context` to `send`, and to `thread_create` with `home`: the content with `settled`, `from`
+  and `edits`. It does so when the Thread's record shows an older version. An invalid one is ignored and does
+  not reject a `send`.
+- Within one `chat` the higher `from.rev` is newer. A version whose `earlier` names the other's `chat` is newer.
+  When neither names the other, only the main chat's machine replaces a copy that has a `from`. An older version
+  never replaces a newer one. Unsaved edits of both are joined, until `settled` covers them.
+- `project_context { chat }` between machines answers with `context`, `chat` and `earlier`.
+
+**Decisions of agents.** When the main chat's machine does not answer `project_decision`, the Thread's machine
+stores the decision and sends it again after that machine is back. The command then carries `id`, `ts` and
+`late: true`. The receiver saves an `id` once, also when the person has deleted that decision since. When there
+is no room for a `late` one, it becomes a conflict. Until then, every Thread of the project on the sending
+machine gets the decision with its context.
+A machine that deleted the main chat rejects `project_context` and `project_decision` with `deleted`. When no
+other machine has the chat, the decision is dropped, and the agent's call fails with `deleted`. A machine that
+only deleted what a move left behind still answers `movedTo`. A decision that nobody took is dropped after 7 days.
+
 ## 6. Multi-writer thread state (`meta`)
 
-Fields any client may change: `title`, `pinned`, `archived`, `readUpTo`, `movedTo`, `draft`.
+Fields any client may change: `title`, `pinned`, `archived`, `readUpTo`, `movedTo`, `draft`, `contextEdits`.
 
 ```json
 { "v": 0, "t": "meta", "thread": "thr_8f3k2m", "author": "dev_mac…", "key": "k1", "nonce": "…", "ct": "…", "sig": "…" }
@@ -5248,6 +5347,7 @@ Body: `{ "field": "title", "value": "支付回调偶发 500", "hlc": { "wall": 1
   - `pinned` and `archived` are booleans.
   - `movedTo` is the ID of the thread that carries this one on (§5.17).
   - `draft:<deviceId>` is `{ text, refs, attachments }` with `text` of at most 65,536 UTF-8 bytes, or `null` to clear it. A `draft:` field whose device differs from the envelope `author` is dropped.
+  - `contextEdits:<deviceId>` is a list of at most 256 edits (§5.18) in at most 256 KiB of canonical JSON, or `null`. Like a draft, it must belong to the envelope `author`, and so must each `dev` in it.
   - Unknown fields are ignored (§2).
 - **Convergence.** Two clients that apply the same set of meta envelopes in any order reach the same value for every field. Conformance covers:
   - concurrent title edits from two clients;
@@ -6223,6 +6323,7 @@ Each machine decides what it accepts from each other machine. The policy is loca
   - The target publishes `policy: [{ source, decision }]` in its discovery inventory, without project lists. A target that implements profile subtasks also publishes `taskProfilePolicy` (§11.5).
   - Every change to `profiles`, through `policy_set` or `machine_task_policy_set` (§5.13), moves the same revision.
 - **Admission of `task_spawn`.**
+  - **From another machine.** Only the complete signed form of §8.1 is admitted. Any other body is `invalid`, whatever the policy says. The child thread must be new, or already belong to the same task.
   - **Immediate rejection.** `reject`, or a project or runtime outside the policy, gives `task_ack { state: "not_started", reason: "policy_rejected" | "project_not_allowed" | "runtime_not_allowed" }`. This uses the `requested`/`not_delivered → not_started` edge.
   - **`ask`** gives `pending_policy`. Clients see it on an incoming-task card (below).
   - **`accept`** proceeds.
@@ -6248,6 +6349,7 @@ Each machine decides what it accepts from each other machine. The policy is loca
   - Shape: `{ op: "task_decide", task, attempt, request, spawnDigest, decision: "accept" | "decline", remember?, profile? }`.
   - The target verifies that the card is pending, not expired (`expired` otherwise, checked before anything else, including `remember` and `profile`), and that `spawnDigest` matches the immutable spawn (`stale_task` otherwise).
   - **Profile cards.** On a card with `profile`, the decision must carry `profile` equal to it, for `accept` and `decline`; on a card without one it must be absent; otherwise `invalid`. `remember: true` on a card with a profile is `invalid`: only a signed `profiles` edit permits a profile for later attempts. An accept-once decision on such a card is stored with the card's `policyRevision`, the spawn digest and the profile, never with a later revision, so a policy change since the offer ends it at launch with `policy_changed`.
+  - **Own requests.** A target that asks about a task of its own, started by a client or its command line (§8.1), names itself as `source` on the card. `remember: true` on such a card is `invalid`, and so is a policy rule whose `source` is the target itself. A stored rule of that kind has no effect: only the `default` rule covers the machine's own tasks. A client offers no `remember` when `source` is the target. Deleting the child thread of a waiting own request withdraws the request.
   - In **one durable transaction** it records:
     - the decision for that exact attempt and card;
     - the attempt's transition (`accepted` or `declined`);
@@ -6255,6 +6357,8 @@ Each machine decides what it accepts from each other machine. The policy is loca
   - **`remember: true`.** If the policy revision `R` still equals the card's `policyRevision`, the same transaction updates **only** that source's `decision`, keeping its cap and allowlists, and moves the policy to `R + 1`. The attempt's decision is then recorded with admission revision `R + 1`, so the remember does not invalidate its own decision.
   - **Stale card.** If the revision moved, the transaction applies the decision for this attempt alone, recorded with the current revision `R'`, and returns `rememberSkipped: true`.
   - **Launch check.** Immediately before the native launch, the target rechecks the spawn's `notAfter`. For a profile attempt, at claim and immediately before the start handoff, it also rechecks admission above, the operator setting and the effective cap (`runtime_not_allowed`), and, when the rule's decision for the attempt is `ask`, an accept-once decision naming the profile and the exact spawn digest at the current revision (`policy_changed` otherwise). A revoked deciding client gives `policy_rejected`. These checks never declare an attempt whose start handoff has begun `not_started`; it follows the ordinary launch reconciliation. The child thread records the profile in its header (§3.3) in the transaction that creates it, a reopened child thread whose runtime or profile no longer matches the spawn is not started, and a refusal by the child's own profile gate (§5.3) before handoff ends `not_started` with `runtime_not_allowed`.
+  - **Stale request.** If the target's rules changed so that the attempt may no longer start, an `accept` starts nothing: the card ends `cancelled` with `reason: "withdrawn"`, the command is `rejected: stale_task`, nothing is remembered, and the attempt ends `not_started` with the reason above, or `policy_changed` when its rule, project or cap no longer allows an attempt without a profile. A change that does not concern such an attempt does not end it.
+  - **Interrupted decision.** A target that closed a card and stopped before it stored the decision writes the `pending` card again at its next start. Such an attempt waits for a new decision.
   - **Results (§5.5, closed).**
     - `policy_set`: `accepted: applied` with `{ revision }`.
     - `task_decide`: `accepted: applied` with `{ attempt, state, revision, rememberSkipped? }`.
@@ -7000,15 +7104,25 @@ The tools take closed argument objects:
   `query` is a nonempty string up to 4,096 UTF-8 bytes.
 - `bosun_thread_list { scope?, cursor?, limit? }` lists visible threads.
 
-Scope is `project | machine | account` for all three. Omitted scope uses the
-calling thread's project and workspace, matching both when it has a workspace
-binding. A missing project binding limits default recall to the calling
-thread. Machine scope is the calling writer machine. Account scope is the
+Scope is `project | machine | account` for all three. In a project with a main
+chat, omitted scope covers that chat and all its threads, on every machine.
+Elsewhere it uses the calling thread's project and workspace, matching both when
+it has a workspace binding. A missing project binding limits default recall to
+the calling thread. Machine scope is the calling writer machine. Account scope is the
 calling account. Every scope intersects existing thread access, key access
 and effective policy. Search may include imported native sessions within
 that intersection. List and search use an integer page size of 1–100
 (default 25) and opaque, expiring cursors bound to the caller, session,
-generation, scope, tool and original query.
+generation, scope, tool and original query. A closing summary is an item with the
+role `conclusion`, each search match has its offset in `at`, and a listed thread
+carries its `conclusion`.
+
+For the project scope the caller's machine asks the other online machines with
+the sealed machine op `project_recall { chats, limit, after?, query? }`, or with
+`thread` and `start` to read one. `chats` holds the IDs of the main chat. The
+receiver answers `{ chats, items, next, accessible }` only from threads of that
+project, applies its own user's deny rules and the exclusions below, and rejects a
+client. Machines that did not answer are listed in `incomplete` of the result.
 
 **Broader scope grant.** To enable `machine` or `account`, an active client
 sends the signed and sealed §5.2 `thread_recall_grant` body to the calling
@@ -7157,7 +7271,15 @@ filesystem, command or network confinement for it.
   conformance run, commands agy considered safe, reads inside the
   project, web searches, its planning steps and its own sub-agents ran
   without a request, and calls with the same tool name, kind and input
-  keys asked or not depending on their input. Bosun configures no
+  keys asked or not depending on their input. File edits are no
+  exception: the run saw edits ask, but the CLI's own allow rules, its
+  settings and the place of the file can let an edit run without a
+  request, also outside the project. `approval_required` therefore means
+  that every request agy sends needs an approval, not that every edit or
+  command sends one. When a call of kind `edit`, `delete`, `move` or `execute` that
+  sent no answerable request is reported `completed`, the Rust writer writes the
+  notice `agy_action_not_asked`, once per turn; the action has already
+  happened, and nothing is stopped for it. Bosun configures no
   confinement. A client that authorizes the profile consents to this.
   Bosun's guarantees are limited to: (a) Bosun grants a request agy
   sends only with a client-device-signed approval bound to that exact
@@ -7326,7 +7448,7 @@ filesystem, command or network confinement for it.
   `unsupported_target` for a switch. A `read_only` ceiling refuses the
   profile. agy is not admitted as a subtask in this version (§§8.4, 8.6).
 - **Native mode.** After every open the adapter confirms native mode
-  `default`. When the open reported another mode it sends
+  `default`. When the open reported another mode or none it sends
   `session/set_mode` and requires its result and a matching mode update;
   before every prompt the tracked mode must be `default`. On a mode change
   Bosun did not request it stops granting, sends `session/cancel`,
@@ -7466,7 +7588,13 @@ filesystem, command or network confinement for it.
   `delivery_unknown` and is never replayed automatically. `end_turn`
   completes; `cancelled` is `interrupted` after an interrupt and
   `cancelled` otherwise; the other stop reasons follow the shared ACP
-  mapping in neutral wording. No agy quota error has been captured, so no
+  mapping in neutral wording. A turn has no time limit. When the CLI has
+  reported nothing for its session for 10 minutes, or for 60 while a tool
+  call runs, the Rust writer writes the notice `agy_silent`, once per
+  silence and never while a request or question is open; it stops
+  nothing. A `session/update` or request that does not carry exactly the
+  adapter's session ID is no receipt and changes nothing; such a request
+  is answered as cancelled or unsupported. No agy quota error has been captured, so no
   failure maps to `usage_limit` (§5.7).
 - **Records.** An `execute` call is a `command` with `{ shell }` source and
   no `exitCode`. An `edit` whose diff carries `oldText` is a `file_change`
@@ -7550,7 +7678,7 @@ require the corresponding authenticated recovery socket (§11.10.1).
   Because the cutoff is inside the signed, ordered list, the revoked key can neither backdate nor rewrite anything. The revoking client fills it from the thread heads it has verified; a recovering client that lost every other device has only what the relay serves at that moment (trust on first use, §11.6).
 - **Verification (clients, machines and the relay).** Start from an empty list **pinned to the `accountId` learned out of band** (pairing QR, recovery code), never from the relay. Apply entries in order; reject the whole list at the first failure: `wrong_account`, `seq_conflict`, `prev_mismatch`, `bad_genesis`, `bad_signature`, `bad_proof`, `duplicate_device`, `unknown_device`, `revoked_device`, `key_conflict`, plus the author codes above.
 - **Rollback and fork.** Each device stores the head `{seq, hash}` it verified. A list that is shorter is `rollback`; one whose entry at that seq has another hash is `fork`. A relay head behind the stored one is `rollback` even before fetching.
-- **Checkpoints between devices.** A checkpoint is `{ account, seq, hash }` (closed) of a device's verified head. It travels inside authenticated peer messages: the sealed body of every command (`ckpt`, §5.1) and of every grant (§11.3), and the pairing channel (the inviting client sends its checkpoint; the joining device verifies the relay's list with it as the trusted head). The fork state belongs to the device's list itself, so no code path can skip it. **Incoming** sensitive operations (a grant, `thread_continue_import`, `thread_fork`, `thread_fork_seed_settle`, `scratch_list`, `project_workspaces`, `scratch_remove`, `thread_create` attaching a worktree or carrying `continues`, `thread_delete`, `thread_move`, `approve`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_tool_classify`, `mcp_tool_setting`, `mcp_rule_revoke`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings` carrying `profile`, `answer`, `secret_*`, `task_spawn`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, the client form of `task_cancel`, `project_add`, `project_folders`, `project_folder_add`, `project_clone`, `project_remove`, `machine_status_get`, `machine_rename`, `machine_task_policy_set`, `machine_remove`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `capture_ref`, `read_ref`, and replies to those reads) are applied only after the sender's checkpoint is compared with the local list: equal or behind, the hash at that seq must match; ahead, the receiver fetches the missing entries from the relay and compares again. Entries that do not parse or verify, or repeat entries already held, are discarded and the operation pauses (`list_behind`, nothing frozen), so a relay cannot force a recovery by serving garbage. The list **freezes** only on fork evidence: the peer's authenticated checkpoint disagrees with a verified entry at that seq, or the relay serves a validly signed entry (by the account root or an active client) that conflicts with one held (same seq, or the next seq chained to another predecessor). A frozen list refuses incoming sensitive operations and **building** them (sensitive commands, grants, thread and account keys) with `fork`, keeps its last verified state and shows a warning, until a trusted recovery path (pairing with a trusted device, or the recovery code) yields a new verified list that replaces it. Sensitive commands without `ckpt` are `missing_checkpoint`.
+- **Checkpoints between devices.** A checkpoint is `{ account, seq, hash }` (closed) of a device's verified head. It travels inside authenticated peer messages: the sealed body of every command (`ckpt`, §5.1) and of every grant (§11.3), and the pairing channel (the inviting client sends its checkpoint; the joining device verifies the relay's list with it as the trusted head). The fork state belongs to the device's list itself, so no code path can skip it. **Incoming** sensitive operations (a grant, `thread_continue_import`, `thread_fork`, `thread_fork_seed_settle`, `scratch_list`, `project_workspaces`, `scratch_remove`, `thread_create` attaching a worktree or carrying `continues`, `thread_delete`, `thread_move`, `approve`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_tool_classify`, `mcp_tool_setting`, `mcp_rule_revoke`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings` carrying `profile`, `answer`, `secret_*`, `task_spawn`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, the client form of `task_cancel`, `project_add`, `project_folders`, `project_folder_add`, `project_clone`, `project_remove`, `development_ports_set`, `machine_status_get`, `machine_rename`, `machine_task_policy_set`, `machine_remove`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `capture_ref`, `read_ref`, and replies to those reads) are applied only after the sender's checkpoint is compared with the local list: equal or behind, the hash at that seq must match; ahead, the receiver fetches the missing entries from the relay and compares again. Entries that do not parse or verify, or repeat entries already held, are discarded and the operation pauses (`list_behind`, nothing frozen), so a relay cannot force a recovery by serving garbage. The list **freezes** only on fork evidence: the peer's authenticated checkpoint disagrees with a verified entry at that seq, or the relay serves a validly signed entry (by the account root or an active client) that conflicts with one held (same seq, or the next seq chained to another predecessor). A frozen list refuses incoming sensitive operations and **building** them (sensitive commands, grants, thread and account keys) with `fork`, keeps its last verified state and shows a warning, until a trusted recovery path (pairing with a trusted device, or the recovery code) yields a new verified list that replaces it. Sensitive commands without `ckpt` are `missing_checkpoint`.
 - **Uses (#123 N6).**
   - Records (§3.1): the thread's writer machine, active or within its cutoff.
   - Frames (§4): `delta`, `heartbeat` and unknown kinds from the writer; `typing` from an active client.
@@ -7593,6 +7721,7 @@ The parent machine picks the child thread with the **target as writer** (`thread
 - One record per device, re-published whenever its inventory changes, with `seq` increasing per device. `key` is a committed account key. `ct` = XChaCha20-Poly1305(account key `key`, `nonce`, `JCS(inventory)`, AAD = `JCS(header)`); `sig` = Ed25519 by `author` over `sha256(JCS(header) || ct)`.
 - Inventory: `{ "name", "at", "runtimes"?: [...], "projects"?: [...], "permissionCaps"?: { runtimeId: PermissionCaps } }` (BOS-303 and BOS-210 define the arrays; readers ignore unknown fields). Names, runtimes, projects and permission capabilities are never cleartext.
 - The optional `developmentPortPreviews` advertises §5.8.1 only when its value is the literal boolean `true`. Missing or invalid values have no capability effect.
+- The optional `developmentPorts` (§5.8) and `taskPolicyPeerReset` (§5.13, literal `true`) count only from a machine. An invalid value has no effect.
 - The optional `directLan` advertises support for the private network path and its current endpoints (§11.13).
 - `scratchThreads: true` advertises §5.2.1. Missing or invalid values have no capability effect.
 - `scratchDirectoryManagement: true` advertises §5.2.2 and requires `scratchThreads: true`.
@@ -7686,6 +7815,22 @@ The parent machine picks the child thread with the **target as writer** (`thread
   a client says in that runtime's consent statement that questions arrive
   as question cards only for a row that carries it. Older readers ignore
   it.
+- **`runtimes[].quotaError`.** `{ reason, at, retryAt? }` while the writer's last
+  reading of that runtime's quota failed. `at` is the time of the failure,
+  and every window of the row is older. `reason` is `network`, `timeout`,
+  `failed` (the CLI did not start or reported an error of its own),
+  `unreadable`, or `stopped` (reading cost tokens, so the writer reads no
+  more with that version). `retryAt` is present for as long as the writer
+  answers a refresh by the person without asking the runtime, because they
+  refreshed a moment ago; it asks by itself in between. The next good reading removes the field, and so
+  does a window that a turn reports later. It is never on a row with
+  `login: "logged_out"`: a CLI that says it needs a sign-in changes `login`
+  at once, also when a turn found out, and no other failure does. After a
+  turn found out, only a turn that runs or a good reading changes it back.
+  A reader
+  takes an unknown `reason` as `failed`, marks the windows as cached with
+  their `observedAt`, and never shows a missing window as zero. Older
+  readers ignore the field.
 - **`nativeProfiles`.** The writer's local `config.json` setting is
   `true`, `false` or a list of profile ids; absent means every profile the
   writer implements, and any other value disables every profile. It is
@@ -7838,7 +7983,7 @@ An authenticated active machine may add `usage` to the encrypted discovery inven
 - **Accounts.** For a known local scanner account `acct_…`, derive `"use_" + base32(HMAC-SHA256(account key secret, utf8("bosun/usage-account/v1" + NUL + runtime + NUL + local account id)))[0:26]` using lowercase base32 without padding. These aliases correlate the same local account under the same key. Rotation derives new aliases. A missing native attribution stays `null`; never substitute the currently logged-in account for historical usage.
 - **Bounds.** Include up to 16 account ids per runtime, preferring the current login, then recent valid observations, then accounts found in recent history. If some ids have to be omitted, fold their daily rows into the same runtime and date's `account: null` total and set `foldedAccounts`. Account ids and `(day,runtime,account)` rows are unique. A non-null row account must be in `accounts` for its runtime. These limits bound `days` at 476 rows and `accounts` at 32.
 - **Daily rows.** `from` and `through` bound 14 consecutive calendar dates, inclusive, ending on the scanner's local date at `at` (at most one date from UTC). The scanner uses its pinned local time zone. Input counts all input tokens including cache reads and writes exactly once; output includes reasoning where it is already included in the runtime's output count. All token and request counts are nonnegative safe integers; `requests` is positive and `unpriced <= requests`. `costUsd` is finite and nonnegative (up to 10¹²), the locally estimated US dollar cost of priced requests only. It is zero if all requests in the row are unpriced. Readers flag incomplete prices and may sum distinct machines' local observations, never overwriting one machine's contribution with another's.
-- **Freshness.** Omit `history` before a completed local scan. `history.at` is the completion time in Unix milliseconds. A failed scan does not advance it. Readers indicate missing or stale data (30 minutes since scan) and do not replace it with demo data. Older observations may be displayed as history. Reject an observation or scan time more than five minutes after the signed inventory time. Readers defer displays for implausibly future scan times relative to their own clock.
+- **Freshness.** Omit `history` before a completed local scan. `history.at` is the completion time in Unix milliseconds. A failed scan does not advance it. When the log folder of one agent cannot be read, the writer still publishes the others and reports `usageImport: "failed"` beside `usage`. It scans again shortly after every turn it ran. What it counted from a log stays when the agent deletes, moves or compresses that log. Readers indicate missing or stale data (30 minutes since scan) and do not replace it with demo data. Older observations may be displayed as history. Reject an observation or scan time more than five minutes after the signed inventory time. Readers defer displays for implausibly future scan times relative to their own clock.
 - **Quota.** Each account has at most one observation per normalized window (`five_hour`, `weekly`, `primary`, `secondary`, `unknown`), with `remaining` in [0,1] or `null`, `resetAt` in Unix milliseconds or `null`, a required Unix millisecond `observedAt`, and boolean `limited`. A null ratio needs a known block. With a known reset the reading expires at the reset; without it the reading expires 15 minutes after observation. Current quota stays scoped to its reporting machine and account and is advisory only. Readers may continue to show older writers' runtime quota separately, with unknown account attribution.
 - **Validation.** Readers ignore absent, unsupported or invalid `usage` without discarding the rest of a valid discovery inventory. The relay's existing message size limit continues to apply.
 
@@ -7875,7 +8020,7 @@ rules apply.
 ```json
 {
   "days": [{ "day": "2026-11-25", "runtime": "codex", "account": null,
-    "model": "gpt-6.1-sol", "input": 1000, "output": 50, "cacheRead": 600, "cacheWrite": 0 }],
+    "model": "gpt-6.1-sol", "input": 1000, "output": 50, "cacheRead": 600, "cacheWrite": 0, "costUsd": 0.00136 }],
   "hours": []
 }
 ```
@@ -7887,8 +8032,9 @@ rules apply.
   - Some Codex rollouts identify the provider as `custom` even when the recorded model is public. For that literal header value, require a thread ID and both creator user and workspace IDs. Without a provider override, accept only an unmodified model ID that exactly matches a public Codex catalog entry. Never derive it from a normalized pricing key, a gateway path or a deployment alias. A published label identifies the reported model only and conveys no evidence about the upstream provider.
 - **Counts and accounts.** The writer deduplicates provider usage across native history, imports and live observations. Use the same aliases as the original rows, with at most 16 per runtime. When account rows are folded, sum their model observations under `account: null` per `(bucket,runtime,model)`. `foldedAccounts` applies to both projections. A non-null model account must be listed for that runtime. Counts are nonnegative safe integers and `input + output` must be positive. Inclusive `input` counts each cache read and write once, and `cacheRead + cacheWrite <= input`. Missing cache splits contribute no cache count. Output includes reasoning when the provider counts it.
 - **Order and cap.** Keep up to 1,024 day rows and 256 hour rows. Order each array by descending bucket, then descending `input`, descending `output`, then ascending runtime, account and model in ASCII order, with null account ordered before any alias. Cap per row by keeping the prefix. Omitted rows continue to count in the original totals.
-- **Reader validation.** Reject only the entire model breakdown for any malformed, out-of-order or duplicate `(bucket,runtime,account,model)` row or absent required array. For each row require a matching validated original `(bucket,runtime,account)` row. For each original row require the model sums of input and output to stay within the original input and output respectively. Check each cache split and the combined cache sum against model input and thus the original input bound. If `extended` is invalid, any hour row or day row beyond the original validation bounds rejects the breakdown. Keep valid history and quotas on model validation failure. Sum the selected model observations by `(runtime,model)`. Divide each model's tokens by all tokens in the same selected dates or hours, machines, runtimes and accounts. Shares may total less than 100%. Model rows subdivide totals and carry no prices.
-- **Envelope budget.** First choose the original quota and history projection with the existing full, folded, original-only and omission fallback above, with model rows excluded from that calculation. If there is valid history, compute model buckets against that projection, including account folding and the original-only date restriction when applicable. Try the capped breakdown. If it cannot fit, keep as many ordered day rows as fit after reserving space for the hour rows. If the hour rows alone exceed the remaining room, keep the longest fitting hour prefix and no day rows. Omit the field if neither array can carry a row. This precedes adding the optional MCP catalog. At a conservative 96 ASCII bytes per ID, a compact day row is at most 299 bytes and an hour row 304 bytes, including 16-digit counts and the longest account alias. Including separators and field wrappers, the capped addition is below 386 KiB of plaintext. A 1 MiB envelope permits about 768 KiB of plaintext after base64url and the header reserve, so the writer measures the remaining budget against the actual base projection.
+- **Reader validation.** Reject only the entire model breakdown for any malformed, out-of-order or duplicate `(bucket,runtime,account,model)` row or absent required array. For each row require a matching validated original `(bucket,runtime,account)` row. For each original row require the model sums of input and output to stay within the original input and output respectively. Check each cache split and the combined cache sum against model input and thus the original input bound. If `extended` is invalid, any hour row or day row beyond the original validation bounds rejects the breakdown. Keep valid history and quotas on model validation failure. Sum the selected model observations by `(runtime,model)`. Divide each model's tokens by all tokens in the same selected dates or hours, machines, runtimes and accounts. Shares may total less than 100%. Model rows subdivide totals.
+- **Cost.** `costUsd` is optional and is the row's part of the `costUsd` of its original row, from the same request prices (long prompts, cache lifetime, speed), rounded to six decimals. `null` means that no request of the row has a price. Without the field, as from older writers, a reader can only estimate from the token counts. A reader drops an invalid value (not `null` and not a finite number from 0 to 10¹²) and keeps the row. Older readers ignore the field.
+- **Envelope budget.** First choose the original quota and history projection with the existing full, folded, original-only and omission fallback above, with model rows excluded from that calculation. If there is valid history, compute model buckets against that projection, including account folding and the original-only date restriction when applicable. Try the capped breakdown. If it cannot fit, keep as many ordered day rows as fit after reserving space for the hour rows. If the hour rows alone exceed the remaining room, keep the longest fitting hour prefix and no day rows. Omit the field if neither array can carry a row. This precedes adding the optional MCP catalog. At a conservative 96 ASCII bytes per ID, a compact day row without `costUsd` is at most 299 bytes and an hour row 304 bytes, including 16-digit counts and the longest account alias. `costUsd` adds at most 31 bytes. Including separators and field wrappers, the capped addition is below 420 KiB of plaintext. A 1 MiB envelope permits about 768 KiB of plaintext after base64url and the header reserve, so the writer measures the remaining budget against the actual base projection.
 - **Conformance.** Verify at-boundary and over-boundary subset sums, cache reads and writes counted once, zero cache writes when Codex reports none, fold-by-model, the deterministic row cap and budget cutoff, preservation of valid history after malformed model data, old-reader and mixed-version behavior, rotation replacement, and shares with unattributed tokens.
 
 **Fast-mode premium (#792).** A daily or hourly usage row may include
@@ -7982,6 +8128,13 @@ to the `disc` envelope, the usage version, or the base bucket keys and limits.
   A candidate that fits exactly retains every eligible premium. One that
   exceeds the limit by one byte retains none.
 
+**Refreshing quota.** `{ op: "quota_refresh" }` asks the runtimes that §11.5.1 consent allows for their
+quota. The writer answers `accepted` when at least one of them answered, when none has a quota to tell, or after
+12 seconds. It answers `rejected` when none did: with `unavailable` when one failed, else with `rate_limited` when a
+provider refuses to be asked so often, else with `busy` when the person refreshed a moment ago and there is no good
+number to show. `runtimes[].quotaError` or `login` (§11.5) says why. New numbers arrive in the next
+inventory. A window whose reset has passed is left out of `runtimes[].limits`, and readers skip one that ended since.
+
 #### 11.5.2 Model catalogs and discovered projects (#297, #299)
 
 Both live in the encrypted discovery inventory (§11.5); the relay never reads them, and older readers ignore them. **Malformed optional fields:** a reader validates `models` per runtime and `discovered` as a whole; an invalid `models` array is treated as absent for that runtime (offer only the runtime default), an invalid `discovered` array as absent, and neither invalidates the rest of the inventory — the same rule as the usage extension (§11.5.1).
@@ -8021,7 +8174,8 @@ opened page `folder`, and is then registered as if the person had picked it.
 - `remote` is `https://host/path`, `ssh://[user@]host/path` or `[user@]host:path`, at most 2,048
   bytes. Any user name in an `https` address, a password, a query or a fragment is refused with
   `remote_credentials`, because Git would store it in the project. Other schemes, remote helpers
-  (`ext::`), local paths, whitespace and leading hyphens are `invalid_remote`.
+  (`ext::`), local paths, whitespace and leading hyphens are `invalid_remote`. The host of an SSH
+  address may be a `Host` alias from the machine's SSH configuration.
 - `name` is one visible directory name that is not an excluded project component.
 - Git runs without prompts, hooks, templates or submodules, with SSH in batch mode, and may only
   use `https` and `ssh`, also after a redirect or a rewritten address. It uses the credentials
@@ -8039,8 +8193,34 @@ clone starts are `invalid`, `expired`, `invalid_remote`, `remote_credentials`, `
 `clone_failed`, `not_readable` and `unavailable`. A command that is delivered again after it
 succeeded can answer `exists`.
 
+**SSH aliases.** Wherever a machine derives a repository's identity from a remote, it first replaces
+the host of an SSH address by the `hostname` that `ssh -G -- host` prints, which opens no connection.
+It asks only for a validated name that never starts with a hyphen, for at most 2 seconds, and keeps
+the written host when there is no usable answer. A dotted host name that maps to an IP address or a
+short name also stays as written, because other machines know it by that name. The address in the
+Git configuration does not change.
+
+**Project context edits.** A machine advertising `projectContextEdits: true` accepts `project_context_edit` and
+the `context` of a `send` (§5.18). Only literal boolean `true` from a machine counts.
+
 **Moving threads.** A machine advertising `threadMove: true` accepts `thread_move` and the
 `continues` field of `thread_create` (§5.17). Only literal boolean `true` from a machine counts.
+
+**Briefs and tickets.** A machine advertising `threadBrief: true` accepts `thread_brief_set`, and in a
+`thread_create` that names its main chat in `home` also `brief: { text, by }`, the first version of the
+brief, and `ticket`, the `tkt_…` id it is started from. The header record keeps `ticket`, and clients
+hide a ticket that a Thread names even if the main chat still has it open. A machine advertising
+`projectTickets: true` accepts `project_ticket_set` and `project_ticket_close`, and
+`tickets: [{ id, title, text, by, createdAt }]` in a `thread_create` that continues a main chat.
+
+**Links between threads.** A machine advertising `threadLinks: true` accepts `thread_link` and the
+`links` field of `thread_create`, which has the same entries. Before a turn it asks the account's
+online machines for the linked threads with the machine op `project_links { threads }`, answered with
+`found: { <thread>: { id, title, state, summary? } | { movedTo } | { deleted: true } }`, and gives the
+agent their title, state and conclusion, never messages. It sends them again only after a change. An
+agent links with the tool `link_thread`, and the other half goes to its machine as the machine op
+`project_link { chats, thread, links }`. The receiver accepts it only for a thread of the project
+whose main chat is in `chats`.
 
 **Local folder registration (#738).** A desktop client can register a folder the person selects
 on that computer. Use `project-add.sock` in the existing private local pairing socket directory,

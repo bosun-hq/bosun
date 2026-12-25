@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { QuestionItem, QueuedMessage, TimelineItem } from "../types.ts";
+import type { QuestionItem, QueuedMessage, TimelineItem, UserItem } from "../types.ts";
 import { followUpReply, readSubtaskResult, settleFollowUps, withoutRepeatedQuestions } from "./thread-messages.ts";
 
 const option = (label: string) => ({ label });
@@ -73,4 +73,19 @@ test("only the daemon's own item says whose result a message is", () => {
   });
   expect(readSubtaskResult("itm_task_result_tsk_1.a1", "[result of tsk_1]\n好了").subtaskResult?.failed).toBe(false);
   expect(readSubtaskResult("itm_usr_1", "[result of tsk_1]\n好了")).toEqual({ md: "[result of tsk_1]\n好了" });
+});
+
+test("an answered follow-up question shows which options the reply named", () => {
+  const ask = (reply: string) => {
+    const question = {
+      kind: "question", id: "q", machine: "m", runtime: "Codex", state: "waiting", followUp: true, ts: 1,
+      questions: [{ id: "q0", prompt: "颜色？", options: [{ label: "蓝" }, { label: "红，亮" }, { label: "绿" }], multiSelect: true }],
+    } as QuestionItem;
+    settleFollowUps([question, { kind: "user", id: "u", md: reply, ts: 2 } as UserItem], []);
+    return [question.state, question.answer?.q0?.selected];
+  };
+  expect(ask("蓝")).toEqual(["answered", ["蓝"]]);
+  expect(ask("红，亮")).toEqual(["answered", ["红，亮"]]);
+  expect(ask("蓝，绿")).toEqual(["answered", ["蓝", "绿"]]);
+  expect(ask("都不要，换成蓝")).toEqual(["answered", undefined]);
 });

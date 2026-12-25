@@ -8,7 +8,7 @@ let bridge: DesktopBridgeDataSource;
 afterEach(() => bridge.close());
 
 /** The desktop app's side: it keeps threads, and answers actions with a new snapshot. */
-function open(options: { timeline?: Row[];  online?: boolean; refuse?: (action: Record<string, any>) => { code: string; to?: string } | undefined; sendTakes?: Promise<unknown> } = {}) {
+function open(options: { timeline?: Row[]; running?: boolean; online?: boolean; refuse?: (action: Record<string, any>) => { code: string; to?: string } | undefined; sendTakes?: Promise<unknown> } = {}) {
   const actions: Record<string, any>[] = [];
   const runtimes = [{ id: "claude", displayName: "Claude Code", installed: true, enabled: true, loggedIn: true, healthy: true, models: [] }];
   const machine = (id: string, online: boolean) =>
@@ -27,7 +27,7 @@ function open(options: { timeline?: Row[];  online?: boolean; refuse?: (action: 
       projects: [], threads: threads.map(t => ({ ...t })), attention: [], subtasks: [],
       usage: { totalTokens: 0, totalCostUsd: 0, activeSessions: 0, daily: [], byRuntime: [], quotas: [] },
     },
-    threadDetails: options.timeline ? { [OLD]: { summary: threads[0], timeline: options.timeline } } : {},
+    threadDetails: options.timeline ? { [OLD]: { summary: threads[0], timeline: options.timeline, isRunning: options.running ?? false } } : {},
   });
   let next = "";
   const act = (action: Record<string, any>): Record<string, unknown> => {
@@ -162,4 +162,21 @@ test("an answer to a follow-up question waits for an offline machine like any ot
   expect(bridge.waitingMessages(OLD)).toMatchObject([{ text: "蓝" }]);
   expect(card()).toMatchObject({ state: "answered" });
   expect(bridge.thread(OLD)!.summary.waiting).toEqual([]);
+});
+
+test("an answer to a follow-up question reaches an agent at work at once, and is a new message when it has just finished", async () => {
+  const timeline = [{ kind: "question_card", id: "q", request_id: "q", prompt: "用哪种颜色？", options: [{ label: "蓝" }], answered: false, follow_up: true, ts_ms: 5 }];
+  let refusal: { code: string } | undefined;
+  const { actions } = open({ timeline, running: true, refuse: a => (a.kind === "steer" ? refusal : undefined) });
+  const answer = { q0: { selected: ["蓝"], other: null } };
+  const sent = () => actions.filter(a => ["steer", "sendMessage"].includes(a.kind)).map(a => [a.kind, a.text]);
+  await bridge.answerQuestion(OLD, "q", answer);
+  expect(sent()).toEqual([["steer", "蓝"]]);
+  refusal = { code: "stale_run" };
+  await bridge.answerQuestion(OLD, "q", answer);
+  expect(sent().slice(1)).toEqual([["steer", "蓝"], ["sendMessage", "蓝"]]);
+  // It may have arrived, so it must not go out twice.
+  refusal = { code: "delivery_unknown" };
+  await expect(bridge.answerQuestion(OLD, "q", answer)).rejects.toMatchObject({ code: "delivery_unknown" });
+  expect(sent().slice(3)).toEqual([["steer", "蓝"]]);
 });

@@ -104,6 +104,34 @@ describe("Refused card actions", () => {
     expect(onAnswer).toHaveBeenLastCalledWith("q_follow", { c: { selected: [], other: "绿" } });
   });
 
+  it("sends only the written answer when an option was suggested", () => {
+    const question: QuestionItem = {
+      kind: "question",
+      id: "q_rec",
+      machine: "Workstation",
+      runtime: "Codex",
+      followUp: true,
+      questions: [{ id: "c", header: "", prompt: "用哪种颜色？", multiSelect: false, allowOther: true, options: [{ label: "蓝", recommended: true }] }],
+      state: "waiting",
+      ts: 1,
+    };
+    const onAnswer = vi.fn().mockResolvedValue(undefined);
+    const { rerender } = render(<QuestionCard item={question} onAnswer={onAnswer} />);
+    const picked = () => screen.getByRole("button", { name: /蓝/ }).querySelector("svg");
+    expect(picked()).toBeInTheDocument();
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "绿" } });
+    fireEvent.click(screen.getByRole("button", { name: "提交回答" }));
+    expect(onAnswer).toHaveBeenLastCalledWith("q_rec", { c: { selected: [], other: "绿" } });
+
+    // Without a known answer, the suggestion is not shown as what was picked.
+    for (const state of ["answered", "skipped"] as const) {
+      rerender(<QuestionCard key={state} item={{ ...question, state }} onAnswer={onAnswer} />);
+      expect(picked()).not.toBeInTheDocument();
+    }
+    rerender(<QuestionCard item={{ ...question, state: "answered", answer: { c: { selected: ["蓝"], other: null } } }} onAnswer={onAnswer} />);
+    expect(picked()).toBeInTheDocument();
+  });
+
   it("shows why declining a secret was refused", async () => {
     render(
       <SecretCard

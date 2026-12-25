@@ -504,6 +504,7 @@ export function QuotaDetail({
   now,
   view,
   quotaRefresh,
+  notes,
   onRefresh,
   onRecheckMachine,
   onOpenTask,
@@ -513,6 +514,8 @@ export function QuotaDetail({
   now: number;
   view: PopoverQuotaView;
   quotaRefresh: QuotaRefreshState;
+  /** Why numbers are missing, in place of the empty text. */
+  notes?: React.ReactNode;
   onRefresh: (options?: { manual?: boolean; machineId?: MachineId }) => Promise<boolean>;
   onRecheckMachine?: (machineId: MachineId) => Promise<void>;
   onOpenTask: (threadId: ThreadId) => void;
@@ -567,10 +570,17 @@ export function QuotaDetail({
       </div>
 
       <div data-testid="quota-scroll" className="bosun-quota-detail__scroll">
-        {view.sections.length === 0 && (
+        {notes}
+        {view.sections.length === 0 && !notes && (
           <div className="bosun-quota-detail__empty">
             {connection === "connected" ? "暂无可用运行时额度" : "未连接中继，恢复连接后自动获取额度"}
           </div>
+        )}
+        {quotaRefresh.error && view.sections.some(s => s.groups.length > 0) &&
+          !view.sections.some(s => s.groups.some(g => g.emptyState === "missing")) && (
+          <StatusText tone="danger" testId="quota-refresh-error" className="bosun-status-text--wrap">
+            {quotaRefresh.error}
+          </StatusText>
         )}
         {view.sections.map((section, index) => (
           <div

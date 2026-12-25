@@ -76,7 +76,7 @@ use crate::state::{
     IncomingTaskView, MachineView, ModelOptionView, NoticeTone, PendingAttachment, PendingDeviceJoinView,
     PlanDecision, PlanDecisionForkView, PlanReviewStatus, ProjectView, QuestionOption,
     QuestionAnswer, QuestionReply, QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit,
-    SecretDelivery, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode,
+    LocalMachineOffer, SecretDelivery, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode,
     ThreadBadge, ThreadDetailView, ThreadMoveState, ThreadMoveView, ThreadProjectView,
     ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle,
     UsageSnapshotView, WakeJobView, visible_runtimes,
@@ -465,8 +465,11 @@ pub enum ClientAction {
     StartLocalDaemon,
     /// Reconciles this host's local Bosun daemon against the signed-in account:
     /// reuses an already CLI-paired Mac daemon, refuses foreign/revoked daemons without mutation,
-    /// or auto-provisions & enrolls a fresh Mac via the bundled daemon over `pair.sock`.
+    /// or provisions & enrolls a fresh Mac via the bundled daemon over `pair.sock`.
+    /// Sending it is the person's consent to the background daemon.
     ReconcileLocalMachine,
+    /// The person does not want this computer to run tasks. Nothing is installed or paired.
+    DeclineLocalMachine,
     SwitchToDemo,
     DismissToast {
         toast_id: String,
@@ -822,6 +825,7 @@ impl std::fmt::Debug for ClientAction {
             Self::SignOut => f.write_str("SignOut"),
             Self::StartLocalDaemon => f.write_str("StartLocalDaemon"),
             Self::ReconcileLocalMachine => f.write_str("ReconcileLocalMachine"),
+            Self::DeclineLocalMachine => f.write_str("DeclineLocalMachine"),
             Self::SwitchToDemo => f.write_str("SwitchToDemo"),
             Self::DismissToast { toast_id } => f
                 .debug_struct("DismissToast")
@@ -850,6 +854,8 @@ pub enum LocalMachineReconcileOutcome {
     PreservedLocalOnly { device_id: Option<String> },
     /// No valid standalone TypeScript Bosun CLI (`bosun`) was found to auto-start.
     CliUnavailable,
+    /// The daemon would have to be started or paired, and the person has not agreed to that.
+    AwaitingConsent,
     /// Not currently signed into a cloud account with a verified active device list.
     NotSignedIn,
     /// Skipped (e.g. demo mode, disabled, or another reconciliation already running).
@@ -1006,6 +1012,8 @@ enum EngineMode {
 }
 
 const SETTING_ACCOUNT_PROFILE: &str = "account-profile-v0";
+/// Whether the person lets this computer run a background daemon for the account.
+const SETTING_LOCAL_MACHINE_ALLOWED: &str = "local-machine-allowed-v0";
 const SETTING_SYNC_DEVS: &str = "sync.devs.v0";
 const SETTING_SYNC_GRANTS: &str = "sync.grants.v0";
 const SETTING_SYNC_GRANT_CURSOR: &str = "sync.grant_cursor.v0";
@@ -2223,6 +2231,7 @@ impl ClientEngine {
                 preferred_editor,
                 installed_editors,
                 local_daemon_running: local_status.running,
+                local_machine_offer: None,
                 default_workspace_mode: WorkspaceMode::Worktree,
                 default_permission_mode: PermissionMode::AutoEdit,
             },
@@ -5113,10 +5122,10 @@ impl ClientEngine {
                         "spawnDigest": data["spawnDigest"],
                         "decision": if accept { "accept" } else { "decline" },
                     });
-                    // The target never remembers a decision about a task with its own permission profile.
+                    // The target remembers no decision about its own tasks or one with its own permission profile.
                     if let Some(profile) = data.get("profile") {
                         payload["profile"] = profile.clone();
-                    } else if remember {
+                    } else if remember && data["source"] != task.machine_id.as_str() {
                         payload["remember"] = json!(true);
                     }
                     (task.machine_id.clone(), payload)
@@ -5878,6 +5887,14 @@ impl ClientEngine {
                 Ok(ActionOutcome::LocalMachineReconciled(outcome))
             }
 
+            ClientAction::DeclineLocalMachine => {
+                self.set_local_machine_allowed(false);
+                self.mutate(|d| {
+                    d.state.settings.local_machine_offer = Some(LocalMachineOffer::Available);
+                    Ok(ActionOutcome::Ok)
+                })
+            }
+
             ClientAction::SwitchToDemo => self.mutate(|d| {
                 for (_, h) in d.active_stream_tasks.drain() {
                     h.abort();
@@ -5893,6 +5910,7 @@ impl ClientEngine {
                 d.local_machine_reconciled_key = None;
                 d.local_machine_reconcile_in_flight = false;
                 d.local_machine_last_notice_key = None;
+                d.state.settings.local_machine_offer = None;
                 d.active_run_items.clear();
                 d.wake_jobs_by_machine.clear();
                 d.wake_owner_machine.clear();
@@ -6599,6 +6617,7 @@ impl ClientEngine {
             d.local_machine_reconciled_key = None;
             d.local_machine_reconcile_in_flight = false;
             d.local_machine_last_notice_key = None;
+            d.state.settings.local_machine_offer = None;
             d.active_run_items.clear();
             d.wake_jobs_by_machine.clear();
             d.wake_owner_machine.clear();
@@ -6740,6 +6759,7 @@ impl ClientEngine {
             d.local_machine_reconciled_key = None;
             d.local_machine_reconcile_in_flight = false;
             d.local_machine_last_notice_key = None;
+            d.state.settings.local_machine_offer = None;
             d.active_run_items.clear();
             d.wake_jobs_by_machine.clear();
             d.wake_owner_machine.clear();
@@ -6816,8 +6836,55 @@ impl ClientEngine {
     /// - Preserves native local-only daemons without overwriting local state.
     /// - On a clean fresh Mac, starts the bundled daemon and enrolls it
     ///   over the verified same-UID `0600` Unix socket `pair.sock` (never remote machines).
+    ///
+    /// Calling this is the person's consent to starting and pairing the daemon.
     pub async fn reconcile_local_machine(
         &self,
+    ) -> Result<LocalMachineReconcileOutcome, EngineError> {
+        self.set_local_machine_allowed(true);
+        self.reconcile_local_machine_and_offer(true).await
+    }
+
+    fn set_local_machine_allowed(&self, allowed: bool) {
+        let account = match &self.state().auth_state {
+            AuthState::SignedIn { account_id, .. } => account_id.clone(),
+            _ => return,
+        };
+        persist_account_setting(
+            &self.inner.store,
+            &account,
+            SETTING_LOCAL_MACHINE_ALLOWED,
+            Value::Bool(allowed),
+        );
+    }
+
+    /// With `agreed` false, which is the check after each connection, it starts or pairs the daemon
+    /// only if the person agreed before; otherwise it offers to.
+    async fn reconcile_local_machine_and_offer(
+        &self,
+        agreed: bool,
+    ) -> Result<LocalMachineReconcileOutcome, EngineError> {
+        let result = self.reconcile_local_machine_if_allowed(agreed).await;
+        use LocalMachineReconcileOutcome as Outcome;
+        let offer = match &result {
+            // These leave the offer as it is.
+            Ok(Outcome::AwaitingConsent | Outcome::Skipped | Outcome::NotSignedIn) => return result,
+            Ok(Outcome::CliUnavailable) | Err(_) => Some(LocalMachineOffer::Available),
+            Ok(Outcome::ReusedExisting { .. }) if !self.state().settings.local_daemon_running => {
+                Some(LocalMachineOffer::Available)
+            }
+            Ok(_) => None,
+        };
+        let _ = self.mutate(|d| {
+            d.state.settings.local_machine_offer = offer;
+            Ok(())
+        });
+        result
+    }
+
+    async fn reconcile_local_machine_if_allowed(
+        &self,
+        agreed: bool,
     ) -> Result<LocalMachineReconcileOutcome, EngineError> {
         #[cfg(not(unix))]
         {
@@ -7129,7 +7196,50 @@ impl ClientEngine {
                 }
             };
 
-            if let Some(existing_outcome) = classify_existing(&status, &trusted_list) {
+            let existing = classify_existing(&status, &trusted_list);
+            let known_device = match &existing {
+                Some(LocalMachineReconcileOutcome::ReusedExisting { device_id }) => {
+                    Some(device_id.clone())
+                }
+                _ => None,
+            };
+            // Everything below starts or pairs the daemon, except for a daemon that runs already
+            // or belongs to someone else.
+            if !agreed
+                && (existing.is_none() || (known_device.is_some() && !status.running))
+            {
+                let allowed = self
+                    .inner
+                    .store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .and_then(|store| {
+                        store
+                            .get_setting(Some(&account_id), SETTING_LOCAL_MACHINE_ALLOWED)
+                            .ok()
+                            .flatten()
+                    })
+                    .and_then(|value| value.as_bool());
+                if allowed != Some(true) {
+                    self.mutate(|d| {
+                        d.state.settings.local_daemon_running = status.running;
+                        d.state.settings.local_machine_offer = Some(match allowed {
+                            Some(_) => LocalMachineOffer::Available,
+                            None => LocalMachineOffer::Ask,
+                        });
+                        if let Some(device_id) = known_device {
+                            for m in &mut d.state.machines {
+                                m.is_local = m.id == device_id;
+                            }
+                            d.local_machine_device_id = Some(device_id);
+                        }
+                        Ok(())
+                    })?;
+                    return Ok(LocalMachineReconcileOutcome::AwaitingConsent);
+                }
+            }
+            if let Some(existing_outcome) = existing {
                 return Ok(apply_existing_outcome(existing_outcome, &status, true).await);
             }
 
@@ -9020,7 +9130,7 @@ impl ClientEngine {
         if trigger_local_reconcile {
             let engine = self.clone();
             tokio::spawn(async move {
-                let _ = engine.reconcile_local_machine().await;
+                let _ = engine.reconcile_local_machine_and_offer(false).await;
             });
         }
         self.stop_retired_artifact_sessions();
@@ -9693,6 +9803,7 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
                         limits: raw_limits,
                         quota_groups: raw_quota_groups,
                         native_usage: raw_native_usage,
+                        quota_error: rt.get("quotaError").cloned(),
                         login_probe_failed,
                         api_key_auth,
                         models,

@@ -194,6 +194,20 @@ export function visibleMachineRuntimes(
     .sort((a, b) => runtimeMeta(a.id).rank - runtimeMeta(b.id).rank);
 }
 
+/** The window with the least left that still runs. An agent can count some models on their own, so it is at its limit only when every group is. */
+export function tightestWindow(
+  row: Pick<RuntimeSummary, "limits" | "quotaGroups">,
+  now = Date.now(),
+): { remaining: number; limited: boolean } | null {
+  const groups = [row.limits, ...(row.quotaGroups ?? []).map(group => group.windows)]
+    .map(windows => windows.filter(w => runtimeLimitIsCurrent(w, now) && (w.limited || w.remaining !== null)))
+    .filter(windows => windows.length > 0);
+  if (!groups.length) return null;
+  const open = groups.filter(windows => !windows.some(w => w.limited));
+  if (!open.length) return { remaining: 0, limited: true };
+  return { remaining: Math.min(...open.flat().map(w => w.remaining ?? 0)), limited: false };
+}
+
 export function runtimeCatalogs(
   machine: Pick<Machine, "runtimes" | "disabledRuntimes" | "blockedRuntimes"> | null | undefined,
   now = Date.now(),
@@ -209,8 +223,7 @@ export function runtimeCatalogs(
       ...(m.fast ? { fastOutput: true } : {}),
     }));
     const defaultModel = row.models?.find(m => m.default)?.id ?? models[0]?.id;
-    const activeLimit = row.limits.find(w => runtimeLimitIsCurrent(w, now) && (w.limited || w.remaining !== null));
-    const remainingPct = activeLimit?.remaining != null ? Math.round(activeLimit.remaining * 100) : null;
+    const quota = tightestWindow(row, now);
 
     return {
       runtimeId: row.id,
@@ -220,8 +233,8 @@ export function runtimeCatalogs(
       ...(meta.experimental ? { experimental: true } : {}),
       models,
       ...(defaultModel !== undefined ? { defaultModel } : {}),
-      remainingPct,
-      ...(activeLimit?.limited ? { limited: true } : {}),
+      remainingPct: quota ? Math.round(quota.remaining * 100) : null,
+      ...(quota?.limited ? { limited: true } : {}),
     };
   });
 }

@@ -1,33 +1,43 @@
 import React, { useState } from "react";
 import { ChevronDown, ChevronRight, ListTodo } from "lucide-react";
 import {
+  buildProjectHomes,
   WORK_TASK_STATUS_LABEL,
   WORK_TASK_STATUS_ORDER,
   type BosunDataSource,
   type ProjectHomes,
+  type ProjectTicket,
   type SubtaskItem,
   type ThreadId,
   type WorkTask,
   type WorkTaskStatus,
   type WorkTaskTarget,
 } from "@bosun/client-core";
-import { ChoiceSelect } from "./FormControls.tsx";
+import { ChoiceSelect, SearchInput } from "./FormControls.tsx";
 import { EmptyState } from "./Primitives.tsx";
 import { ChoiceSheet } from "./Sheets.tsx";
+import { TaskLine } from "./TaskLine.tsx";
 import { TaskRow, useWorkTasks } from "./TaskRow.tsx";
+import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
+import { TicketRow, ticketStart } from "./Tickets.tsx";
 import { orchestratableMachines } from "./TaskOrchestratorModal.tsx";
+import { useStoredState } from "./useStoredState.ts";
+import type { UnsentStart } from "../screens/NewThreadScreen.tsx";
 
 const DONE_PAGE = 20;
 
 type StatusFilter = "all" | WorkTaskStatus;
 
-const STATUS_DOT: Readonly<Record<WorkTaskStatus, string>> = {
-  needs_you: "var(--warning)",
-  review: "var(--info-fg)",
-  running: "var(--success)",
-  todo: "var(--description)",
-  done: "var(--fill-strong)",
-};
+const isStatusList = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every(status => typeof status === "string");
+
+/** Whether a task has every word the user typed in its number, title, pull requests or last words. */
+function matches(task: WorkTask, words: readonly string[]): boolean {
+  const text = [task.code, task.threadId, task.title, task.latest, task.parentTitle, ...task.pullRequests.map(pr => `#${pr.number}`)]
+    .join("\n")
+    .toLowerCase();
+  return words.every(word => text.includes(word));
+}
 
 /** Whether tasks can be dispatched now, and if not, why. */
 export function orchestrationReadiness(source: BosunDataSource): { ready: boolean; reason?: string } {
@@ -46,20 +56,22 @@ function StatusGroup({
   status,
   tasks,
   collapsible,
+  open,
+  onToggle,
   children,
 }: {
   status: WorkTaskStatus;
   tasks: readonly WorkTask[];
   collapsible: boolean;
+  open: boolean;
+  onToggle: () => void;
   children: (task: WorkTask) => React.ReactNode;
 }) {
-  const [expanded, setExpanded] = useState(false);
   const [limit, setLimit] = useState(DONE_PAGE);
-  const open = !collapsible || expanded;
   const shown = status === "done" ? tasks.slice(0, limit) : tasks;
   const heading = (
     <>
-      <span className="status-dot" style={{ background: STATUS_DOT[status] }} />
+      <TaskStatusIcon status={status} size={16} still />
       <span className="bosun-task-group__title">{WORK_TASK_STATUS_LABEL[status]}</span>
       <span data-testid={`task-group-${status}-count`} className="bosun-task-group__count tabular">
         {tasks.length}
@@ -69,20 +81,22 @@ function StatusGroup({
 
   return (
     <section data-testid={`task-group-${status}`} className="bosun-task-group">
-      {collapsible ? (
-        <button
-          type="button"
-          data-testid={`task-group-${status}-toggle`}
-          className="bosun-task-group__head"
-          aria-expanded={expanded}
-          onClick={() => setExpanded(v => !v)}
-        >
-          {heading}
-          {expanded ? <ChevronDown size={14} strokeWidth={1.8} /> : <ChevronRight size={14} strokeWidth={1.8} />}
-        </button>
-      ) : (
-        <h2 className="bosun-task-group__head">{heading}</h2>
-      )}
+      <div className="bosun-task-group__bar">
+        {collapsible ? (
+          <button
+            type="button"
+            data-testid={`task-group-${status}-toggle`}
+            className="bosun-task-group__head"
+            aria-expanded={open}
+            onClick={onToggle}
+          >
+            {open ? <ChevronDown size={14} strokeWidth={1.8} /> : <ChevronRight size={14} strokeWidth={1.8} />}
+            {heading}
+          </button>
+        ) : (
+          <h2 className="bosun-task-group__head">{heading}</h2>
+        )}
+      </div>
       {open && (
         <div className="bosun-task-group__card">
           {shown.map(task => (
@@ -104,38 +118,42 @@ function StatusGroup({
   );
 }
 
-interface StatusOption {
-  id: StatusFilter;
+interface FilterOption<T extends string> {
+  id: T;
   label: string;
-  count: number;
+  count?: number;
 }
 
-/** Narrows the list to one state: a menu with a mouse, a sheet on a phone. */
-function StatusSelect({
+/** Narrows the list: a menu with a mouse, a sheet on a phone. */
+function FilterSelect<T extends string>({
   desktop,
+  label,
+  testId,
   value,
   filters,
   onChange,
 }: {
   desktop: boolean;
-  value: StatusFilter;
-  filters: readonly StatusOption[];
-  onChange: (value: StatusFilter) => void;
+  label: string;
+  testId: string;
+  value: T;
+  filters: readonly FilterOption<T>[];
+  onChange: (value: T) => void;
 }) {
   const [open, setOpen] = useState(false);
   const trigger = (
     <>
-      <span>{filters.find(f => f.id === value)!.label}</span>
+      <span className="truncate">{filters.find(f => f.id === value)!.label}</span>
       <ChevronDown size={16} strokeWidth={1.8} aria-hidden="true" />
     </>
   );
   if (desktop) {
     return (
-      <ChoiceSelect<StatusFilter>
-        ariaLabel="线程状态"
-        testId="tasks-filter"
+      <ChoiceSelect<T>
+        ariaLabel={label}
+        testId={testId}
         value={value}
-        options={filters.map(f => ({ value: f.id, label: `${f.label} ${f.count}` }))}
+        options={filters.map(f => ({ value: f.id, label: f.count === undefined ? f.label : `${f.label} ${f.count}` }))}
         onChange={onChange}
         trigger={trigger}
         triggerClassName="bosun-ghost-select"
@@ -146,18 +164,18 @@ function StatusSelect({
     <>
       <button
         type="button"
-        data-testid="tasks-filter-btn"
+        data-testid={`${testId}-btn`}
         className="bosun-ghost-select bosun-ghost-select--touch"
         aria-haspopup="dialog"
         onClick={() => setOpen(true)}
       >
         {trigger}
       </button>
-      <ChoiceSheet<StatusFilter>
+      <ChoiceSheet<T>
         open={open}
-        title="线程状态"
-        testId="tasks-filter"
-        choices={filters.map(f => ({ id: f.id, label: f.label, subtitle: `${f.count} 个` }))}
+        title={label}
+        testId={testId}
+        choices={filters.map(f => ({ id: f.id, label: f.label, ...(f.count === undefined ? {} : { subtitle: `${f.count} 个` }) }))}
         selected={value}
         onSelect={onChange}
         onClose={() => setOpen(false)}
@@ -166,28 +184,44 @@ function StatusSelect({
   );
 }
 
-/** Tasks grouped by state. With `homes` it covers every project and can be narrowed to one. */
+/** Tasks grouped by state, one line each on a wide screen. With `homes` it covers every project and can be narrowed to one. */
 export function TaskList({
   source,
   desktop,
   homes,
+  actions,
+  renderHits,
   onOpenTarget,
   onOpenThread,
   onOpenSubtask,
+  onCreatedUnsent,
   onOpenMachineSettings,
   onOpenConnectMachine,
 }: {
   source: BosunDataSource;
   desktop: boolean;
   homes?: ProjectHomes;
+  /** Buttons beside the search field. */
+  actions?: React.ReactNode;
+  /**
+   * Draws what a search finds inside the threads. `only` has the threads that the filters leave, if any is set, and
+   * `listed` the ones that the list shows already.
+   */
+  renderHits?: (query: string, only: ReadonlySet<ThreadId> | null, listed: ReadonlySet<ThreadId>) => React.ReactNode;
   onOpenTarget: (target: WorkTaskTarget) => void;
   onOpenThread: (threadId: ThreadId, itemId?: string) => void;
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
+  onCreatedUnsent?: (unsent: UnsentStart) => void;
   onOpenMachineSettings?: () => void;
   onOpenConnectMachine?: () => void;
 }) {
   const [projectKey, setProjectKey] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [query, setQuery] = useState("");
+  const [machineFilter, setMachineFilter] = useState("all");
+  const [collapsed, setCollapsed] = useStoredState<string[]>("bosun.web.task-groups.v1", ["done"], isStatusList);
+  const toggle = (group: string) =>
+    setCollapsed(collapsed.includes(group) ? collapsed.filter(g => g !== group) : [...collapsed, group]);
   const tasks = useWorkTasks(source);
 
   const offline = source.connection() !== "connected";
@@ -211,7 +245,12 @@ export function TaskList({
   }
 
   const activeProject = projectKey ? projects.get(projectKey) : undefined;
-  const scoped = activeProject ? tasks.filter(t => projectOf(t).key === activeProject.key) : tasks;
+  const inProject = activeProject ? tasks.filter(t => projectOf(t).key === activeProject.key) : tasks;
+  const machineNames = new Map(inProject.flatMap(t => (t.machineId ? [[t.machineId, t.machineName] as const] : [])));
+  const onMachine = machineNames.has(machineFilter) ? machineFilter : "all";
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const scoped = inProject.filter(t => (onMachine === "all" || t.machineId === onMachine) && matches(t, words));
+  const narrowed = words.length > 0 || onMachine !== "all" || statusFilter !== "all";
   const byStatus = new Map<WorkTaskStatus, WorkTask[]>(WORK_TASK_STATUS_ORDER.map(s => [s, []]));
   for (const task of scoped) byStatus.get(task.status)!.push(task);
   const count = (status: WorkTaskStatus) => byStatus.get(status)!.length;
@@ -219,19 +258,53 @@ export function TaskList({
     s => count(s) > 0 && (statusFilter === "all" || statusFilter === s),
   );
 
-  const filters: StatusOption[] = [
+  const filtered = onMachine !== "all" || statusFilter !== "all";
+  const only = filtered
+    ? new Set(inProject.filter(t =>
+        !t.ticket && (onMachine === "all" || t.machineId === onMachine) && (statusFilter === "all" || t.status === statusFilter),
+      ).map(t => t.threadId))
+    : null;
+  const listed = new Set(visibleStatuses.flatMap(s => byStatus.get(s)!).map(t => t.ticket?.id ?? t.threadId));
+  const hits = words.length > 0 && renderHits?.(query.trim(), only, listed);
+
+  const filters: FilterOption<StatusFilter>[] = [
     { id: "all", label: "全部状态", count: scoped.length },
     ...WORK_TASK_STATUS_ORDER.map(s => ({ id: s, label: WORK_TASK_STATUS_LABEL[s], count: count(s) })),
   ];
 
+  const Row = desktop ? TaskLine : TaskRow;
+  // Tickets of one project share their start, and working it out reads every thread.
+  const chats = tasks.some(t => t.ticket) ? (homes ?? buildProjectHomes(machines, source.threads())) : undefined;
+  const starts = new Map<ThreadId, ReturnType<typeof ticketStart>>();
+  const ticketRow = (task: WorkTask, ticket: ProjectTicket) => {
+    const home = chats?.ofChat(task.threadId);
+    if (!home) return null;
+    const usual = starts.get(task.threadId) ?? ticketStart(source, home);
+    starts.set(task.threadId, usual);
+    return (
+      <TicketRow
+        source={source}
+        home={home}
+        usual={usual}
+        ticket={ticket}
+        code={task.code}
+        line={desktop}
+        {...(homes && !activeProject ? { projectName: task.project.name } : {})}
+        onOpenThread={onOpenThread}
+        {...(onCreatedUnsent ? { onCreatedUnsent } : {})}
+      />
+    );
+  };
+
   return (
-    <>
+    <div className={desktop ? "bosun-task-list bosun-task-list--compact" : "bosun-task-list"}>
       {offline && (
         <div data-testid="task-board-offline" className="bosun-task-board__lead">
           已离线。显示的是上次同步的内容，重新连接后更新。
         </div>
       )}
 
+      {tasks.length === 0 && actions && <div className="bosun-task-toolbar">{actions}</div>}
       {tasks.length === 0 ? (
         <EmptyState
           testId="task-board-empty"
@@ -284,23 +357,46 @@ export function TaskList({
             </div>
           )}
 
-          <div className="bosun-task-filter">
-            <span className="tabular">{filters.find(f => f.id === statusFilter)!.count} 个线程</span>
-            <StatusSelect desktop={desktop} value={statusFilter} filters={filters} onChange={setStatusFilter} />
+          <div className="bosun-task-toolbar">
+            <SearchInput
+              variant={desktop ? "compact" : "mobile"}
+              className="bosun-task-search"
+              testId="tasks-search"
+              clearTestId="tasks-search-clear"
+              clearLabel="清空搜索"
+              ariaLabel="搜索线程"
+              placeholder={renderHits ? "搜索编号、标题和消息" : "搜索编号或标题"}
+              value={query}
+              onChange={setQuery}
+            />
+            <FilterSelect desktop={desktop} label="线程状态" testId="tasks-filter" value={statusFilter} filters={filters} onChange={setStatusFilter} />
+            {machineNames.size > 1 && (
+              <FilterSelect
+                desktop={desktop}
+                label="机器"
+                testId="tasks-machine-filter"
+                value={onMachine}
+                filters={[{ id: "all", label: "全部机器" }, ...[...machineNames].map(([id, label]) => ({ id, label }))]}
+                onChange={setMachineFilter}
+              />
+            )}
+            {actions}
           </div>
 
-          {visibleStatuses.length === 0 && (
-            <EmptyState compact icon={<ListTodo size={24} strokeWidth={1.8} />} message="没有这个状态的线程。" />
+          {visibleStatuses.length === 0 && !hits && (
+            <EmptyState compact icon={<ListTodo size={24} strokeWidth={1.8} />} message="没有符合条件的线程。" />
           )}
           {visibleStatuses.map(status => (
             <StatusGroup
               key={status}
               status={status}
               tasks={byStatus.get(status)!}
-              collapsible={status === "done" && statusFilter === "all"}
+              collapsible={!narrowed && (desktop || status === "done")}
+              open={narrowed || !collapsed.includes(status) || (!desktop && status !== "done")}
+              onToggle={() => toggle(status)}
             >
-              {task => (
-                <TaskRow
+              {task => task.ticket ? ticketRow(task, task.ticket) : (
+                <Row
                   task={task}
                   showProject={Boolean(homes) && !activeProject}
                   source={source}
@@ -311,8 +407,9 @@ export function TaskList({
               )}
             </StatusGroup>
           ))}
+          {hits}
         </>
       )}
-    </>
+    </div>
   );
 }

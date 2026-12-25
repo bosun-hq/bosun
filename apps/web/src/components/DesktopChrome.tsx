@@ -20,6 +20,7 @@ import {
   GitBranch,
   Info,
   Laptop,
+  Link2,
   Layers,
   ListTodo,
   Lock,
@@ -50,9 +51,13 @@ import {
   buildPopoverQuotaView,
   formatBytes,
   formatRelativeTime,
+  isThreadHandedOver,
   PERMISSION_MODE_META,
   runtimeShort,
+  quotaFailures,
   statusReadings,
+  threadContext,
+  usageConsentRequests,
   type ArtifactItem,
   type AttentionItem,
   type BosunDataSource,
@@ -80,6 +85,7 @@ import {
   StatusText,
   useQuotaRefresh,
 } from "./StatusQuotaPopover.tsx";
+import { UsageConsentNote } from "./UsageConsentNote.tsx";
 import {
   buildSidebarGroups,
   DEFAULT_GROUP_LIMIT,
@@ -171,6 +177,7 @@ export function ThreadMenuButton({
   onMarkRead,
   onToggleArchive,
   onMove,
+  onLink,
   onOpenProjectSettings,
   onOpenChange,
 }: {
@@ -183,6 +190,7 @@ export function ThreadMenuButton({
   onMarkRead?: () => void;
   onToggleArchive?: () => void;
   onMove?: () => void;
+  onLink?: () => void;
   onOpenProjectSettings?: () => void;
   onOpenChange?: (open: boolean) => void;
 }) {
@@ -227,7 +235,7 @@ export function ThreadMenuButton({
     }, 450);
   };
 
-  const hasGroup1 = Boolean(onMove || onFindInThread || (onMarkRead && thread.unread > 0) || onTogglePin || (onToggleArchive && !thread.archived));
+  const hasGroup1 = Boolean(onMove || onLink || onFindInThread || (onMarkRead && thread.unread > 0) || onTogglePin || (onToggleArchive && !thread.archived));
 
   return (
     <div ref={ref} style={{ position: "relative", minWidth: 0, display: "inline-flex" }}>
@@ -329,6 +337,22 @@ export function ThreadMenuButton({
             >
               <Check size={14} strokeWidth={1.8} />
               <span>搞定</span>
+            </button>
+          )}
+
+          {onLink && (
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="thread-link-btn"
+              className="bosun-popover-item"
+              onClick={() => {
+                setOpen(false);
+                onLink();
+              }}
+            >
+              <Link2 size={14} strokeWidth={1.8} />
+              <span>关联线程</span>
             </button>
           )}
 
@@ -1557,6 +1581,7 @@ export function DesktopTopBar({
   onMarkRead,
   onToggleArchive,
   onMove,
+  onLink,
   onToggleDetails,
   onToggleTerminal,
   onToggleSplit,
@@ -1588,6 +1613,7 @@ export function DesktopTopBar({
   onMarkRead?: () => void;
   onToggleArchive?: () => void;
   onMove?: () => void;
+  onLink?: () => void;
   onToggleDetails: () => void;
   onToggleTerminal: () => void;
   onToggleSplit: () => void;
@@ -1675,6 +1701,7 @@ export function DesktopTopBar({
               {...(onMarkRead ? { onMarkRead } : {})}
               {...(onToggleArchive ? { onToggleArchive } : {})}
               {...(onMove ? { onMove } : {})}
+              {...(onLink ? { onLink } : {})}
             />
           </div>
         ) : activeRoute === "tasks" || activeRoute === "new" ? null : (
@@ -1697,6 +1724,7 @@ export function DesktopTopBar({
               {...(onMarkRead ? { onMarkRead } : {})}
               {...(onToggleArchive ? { onToggleArchive } : {})}
               {...(onMove ? { onMove } : {})}
+              {...(onLink ? { onLink } : {})}
             />
           )}
           {activeRoute === "threads" && onAddSessionPane && (
@@ -1785,9 +1813,8 @@ export function DetailsPopover({
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
 }) {
   const { summary } = snapshot;
-  const used = snapshot.contextUsedTokens ?? 0;
-  const limit = snapshot.contextLimitTokens ?? 200_000;
-  const pct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+  const context = threadContext(snapshot, machine);
+  const pct = context ? Math.min(100, Math.round((context.used / context.size) * 100)) : 0;
   const filledCells = Math.round((pct / 100) * 40);
 
   return (
@@ -1831,11 +1858,11 @@ export function DetailsPopover({
           </span>
         </div>
 
-        <div style={{ borderTop: "1px solid var(--hairline)", paddingTop: 10 }}>
+        {context && <div data-testid="details-context" style={{ borderTop: "1px solid var(--hairline)", paddingTop: 10 }}>
           <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
             <span style={{ color: "var(--description)" }}>上下文窗口</span>
             <span className="mono tabular" style={{ color: "var(--title)" }}>
-              {Math.round(used / 1000)}k / {Math.round(limit / 1000)}k ({pct}%)
+              {Math.round(context.used / 1000)}k / {Math.round(context.size / 1000)}k ({pct}%)
             </span>
           </div>
           <div className="bosun-context-grid" aria-label={`上下文使用率 ${pct}%`}>
@@ -1846,7 +1873,7 @@ export function DetailsPopover({
               />
             ))}
           </div>
-        </div>
+        </div>}
 
         {(snapshot.changedFiles?.length ?? 0) > 0 && (
           <div style={{ borderTop: "1px solid var(--hairline)", paddingTop: 10 }}>
@@ -2057,6 +2084,7 @@ export function DesktopSplitPane({
     return (snapshot.changedFiles ?? []).filter(p => p && !diffPaths.has(p));
   }, [diffs, snapshot.changedFiles]);
 
+  const canNote = !isThreadHandedOver(snapshot.summary) && !snapshot.summary.location.machineRemoved;
   const totalChangedCount = diffs.length + extraChangedFiles.length;
 
   const artifacts = useMemo<ArtifactItem[]>(
@@ -2243,7 +2271,7 @@ export function DesktopSplitPane({
             totalChangedCount > 0 ? (
               <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 {diffs.map(d => (
-                  <DiffView key={d.path} diff={d} />
+                  <DiffView key={d.path} diff={d} {...(canNote ? { notesFor: snapshot.summary.id } : {})} />
                 ))}
                 {extraChangedFiles.length > 0 && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -2527,6 +2555,13 @@ export function DesktopStatusBar({
     });
   }, [usage, machines, connection, now, machineLabel]);
 
+  const consent = source.allowUsage
+    ? usageConsentRequests(machines.filter(m => m.online), { range: "30d", machineId: null, runtime: null })
+    : [];
+
+  // Groups with numbers say it themselves.
+  const failures = quotaFailures(machines, now).filter(failure => !failure.cached);
+
   const runningThreads = threads.filter(t => t.running && !t.archived);
   const onlineMachines = machines.filter(m => m.online).length;
 
@@ -2653,6 +2688,12 @@ export function DesktopStatusBar({
               now={now}
               view={popoverView}
               quotaRefresh={quotaRefresh}
+              notes={(consent.length > 0 || failures.length > 0) && (
+                <div className="bosun-usage-notes">
+                  {failures.map(({ text }) => <div key={text} className="bosun-usage-note">{text}</div>)}
+                  {consent.map(request => <UsageConsentNote key={request.machineId} source={source} request={request} />)}
+                </div>
+              )}
               onRefresh={refreshQuota}
               {...(source.refreshRuntimes
                 ? { onRecheckMachine: (id: MachineId) => source.refreshRuntimes!(id) }

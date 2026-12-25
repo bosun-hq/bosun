@@ -752,6 +752,21 @@ describe("discovery and reachability", () => {
     expect(open(mac, true)).toBeUndefined();
   });
 
+  test("only a machine advertises its switch for development ports and the reset of a peer's task rule", () => {
+    const list = activeList();
+    const ring = ringOf(account.account, ACCOUNT_KEY);
+    const open = (author: DeviceIdentity, developmentPorts: unknown, taskPolicyPeerReset: unknown = true) => {
+      const envelope = buildDiscovery({ account: account.account, author, seq: 1, accountKey: ACCOUNT_KEY,
+        inventory: { name: "fixture", at: AT, developmentPorts: developmentPorts as { enabled: boolean }, taskPolicyPeerReset: taskPolicyPeerReset as true } });
+      const { inventory } = openDiscovery(envelope, { list, accountKeys: ring });
+      return [inventory.developmentPorts, inventory.taskPolicyPeerReset];
+    };
+    expect(open(mini, { enabled: false })).toEqual([{ enabled: false }, true]);
+    expect(open(mini, { enabled: true, locked: true })).toEqual([{ enabled: true, locked: true }, true]);
+    expect(open(mini, { enabled: "yes" }, 1)).toEqual([undefined, undefined]);
+    expect(open(mac, { enabled: true })).toEqual([undefined, undefined]);
+  });
+
   test("attaching a worktree is advertised only as a literal true beside worktree creation", () => {
     const list = activeList();
     const ring = ringOf(account.account, ACCOUNT_KEY);

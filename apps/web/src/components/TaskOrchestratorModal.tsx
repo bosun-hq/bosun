@@ -834,7 +834,8 @@ export function TaskOrchestratorModal({
             </p>
             <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13, lineHeight: 1.6, color: "var(--subtitle)" }}>
               <li>主控线程固定以「需审批（approval_required）」模式运行。</li>
-              <li>子任务派发与越界操作均需经过验证后执行。</li>
+              <li>子任务派发需经过验证后执行。</li>
+              <li>哪些操作需要批准由 Antigravity 自己决定，修改文件（包括项目以外的文件）也可能不经询问。</li>
             </ul>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
               <button

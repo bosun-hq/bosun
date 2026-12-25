@@ -54,7 +54,8 @@ test("GPT-6.3 Astra uses the whole prompt for its long-context threshold, includ
   const long = { ...base, input: 200_001 };
   expect(measuredRequestCost(model, long, "standard")).toEqual({ cost: 3.317616, premium: 0 });
   expect(measuredRequestCost(model, long, "fast")).toEqual({ cost: 6.635232, premium: 3.317616 });
-  expect(measuredRequestCost("gpt-6.2-astra", long, "fast").cost).toBeNull();
+  expect(measuredRequestCost("gpt-6.2-astra", long, "fast").cost).toBeCloseTo(6.635232, 9);
+  expect(measuredRequestCost("claude-haiku-5-5", long, "fast").cost).toBeNull();
 });
 
 test("tier cost is linear, so summed requests price the same as each request", () => {

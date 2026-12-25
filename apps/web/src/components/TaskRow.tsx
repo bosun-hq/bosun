@@ -1,4 +1,4 @@
-import React, { useMemo, useRef } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import { GitMerge, GitPullRequest } from "lucide-react";
 import {
   buildWorkTasks,
@@ -8,6 +8,7 @@ import {
   pullRequestsOpenedIn,
   workTaskInput,
   type BosunDataSource,
+  type PullRequestFix,
   type SubtaskItem,
   type ThreadId,
   type ThreadSummary,
@@ -15,13 +16,14 @@ import {
   type WorkTaskPullRequest,
   type WorkTaskTarget,
 } from "@bosun/client-core";
+import { useSendText } from "./DiffNotesBar.tsx";
 import { IncomingTaskCard } from "./IncomingTaskCard.tsx";
 import { SharedTaskActions } from "./OrchestrationMapView.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { TaskRequestRow } from "./TaskRequestRow.tsx";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
 
-function PullRequestLink({ pr }: { pr: WorkTaskPullRequest }) {
+export function PullRequestLink({ pr }: { pr: WorkTaskPullRequest }) {
   return (
     <a
       href={pr.url}
@@ -40,12 +42,64 @@ function PullRequestLink({ pr }: { pr: WorkTaskPullRequest }) {
   );
 }
 
-/** The pull request of a thread's branch, under the thread's header. */
-export function ThreadPullRequest({ pr }: { pr: WorkTaskPullRequest }) {
+/** The pull request of a thread's branch, under the thread's header. With `fixIn`, its agent can be asked to fix it. */
+export function ThreadPullRequest({ pr, fixIn }: { pr: WorkTaskPullRequest; fixIn?: { source: BosunDataSource; threadId: ThreadId } }) {
   return (
     <div className="bosun-thread-pr" data-testid="thread-pr">
-      <PullRequestLink pr={pr} />
-      {pr.title && <span className="truncate">{pr.title}</span>}
+      <div className="bosun-thread-pr__row">
+        <PullRequestLink pr={pr} />
+        {pr.title && <span className="truncate">{pr.title}</span>}
+      </div>
+      {fixIn && pr.fixes?.map(fix => <PullRequestFixRow key={fix.key} fix={fix} {...fixIn} />)}
+    </div>
+  );
+}
+
+/** The conversation itself says whether it was sent, so every device knows. */
+function wasSent(source: BosunDataSource, threadId: ThreadId, { key }: PullRequestFix): boolean {
+  const earlier = source.threads().find(t => t.id === threadId)?.earlier ?? [];
+  return [threadId, ...earlier.map(t => t.id)].some(id => {
+    const snapshot = source.thread(id);
+    return (
+      snapshot?.items.some(i => i.kind === "user" && i.md.includes(key)) ||
+      snapshot?.queued.some(q => q.text.includes(key)) ||
+      source.waitingMessages?.(id).some(m => !m.failed && m.text.includes(key))
+    );
+  });
+}
+
+function PullRequestFixRow({ fix, source, threadId }: { fix: PullRequestFix; source: BosunDataSource; threadId: ThreadId }) {
+  const sendText = useSendText(source, threadId);
+  const [state, setState] = useState<"sending" | "sent" | { error: string } | null>(null);
+  const sent = state === "sent" || wasSent(source, threadId, fix);
+
+  const send = async () => {
+    setState("sending");
+    try {
+      await sendText(fix.message);
+      setState("sent");
+    } catch (err) {
+      setState({ error: err instanceof Error && err.message ? err.message : "请稍后重试。" });
+    }
+  };
+
+  return (
+    <div className="bosun-thread-pr__row" data-testid={`thread-pr-fix:${fix.kind}`}>
+      <span className="truncate" title={fix.names.map(({ name }) => name).join("、")}>
+        {fix.kind === "checks" ? "未通过：" : ""}
+        {fix.names.map(({ name, url }, i) => (
+          <React.Fragment key={name}>
+            {i > 0 && "、"}
+            {url ? <a href={url} target="_blank" rel="noreferrer">{name}</a> : name}
+          </React.Fragment>
+        ))}
+        {fix.kind === "review" ? " 要求修改" : ""}
+      </span>
+      {typeof state === "object" && state && <span role="alert" className="truncate" style={{ color: "var(--danger)" }}>发送未完成：{state.error}</span>}
+      {sent && state !== "sending" && <span className="bosun-thread-pr__sent">已发给 Agent</span>}
+      <button type="button" className="btn btn--secondary btn--sm" disabled={state === "sending"} onClick={() => void send()}>
+        {state === "sending" ? "发送中…" : sent ? "再发一次" : fix.kind === "checks" ? "让 Agent 修复" : "让 Agent 修改"}
+      </button>
     </div>
   );
 }
@@ -59,6 +113,73 @@ function PullRequestRow({ pr, rowsBelow, active }: { pr: WorkTaskPullRequest; ro
         aria-hidden="true"
       />
       <PullRequestLink pr={pr} />
+    </>
+  );
+}
+
+/** Opens the session of a task. */
+export function taskOpener(
+  task: WorkTask,
+  onOpenThread: (threadId: ThreadId, itemId?: string) => void,
+  onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void,
+) {
+  const { subtask } = task;
+  return () => {
+    if (!subtask?.childThreadId) onOpenThread(task.threadId);
+    // Without a child session, this explains in the parent why there is nothing to open.
+    if (subtask && onOpenSubtask) onOpenSubtask(subtask.parentThreadId, subtask);
+    else if (subtask?.childThreadId) onOpenThread(task.threadId);
+  };
+}
+
+/** What the user has to know about a task whose machine cannot be reached. */
+export function taskOffline(task: WorkTask, source: BosunDataSource): string | false {
+  const machine = source.machines().find(m => m.id === task.machineId);
+  return isMachineOffline(machine, source.connection() === "connected") && [
+    "机器离线",
+    machine?.lastSeenAt ? `最后同步 ${formatRelativeTime(machine.lastSeenAt)}` : null,
+    source.threads().find(t => t.id === task.threadId)?.localChanges ? "改动还在那台机器上" : null,
+  ].filter(Boolean).join(" · ");
+}
+
+export function taskMeta(task: WorkTask, showProject: boolean, showParent: boolean): string {
+  return [showProject ? task.project.name : null, task.machineName, showParent && task.parentTitle ? `来自 ${task.parentTitle}` : null]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+/** What a task asks the user, and what the user can do about it from the list. */
+export function TaskAsks({
+  task,
+  source,
+  onOpenTarget,
+  onOpenThread,
+  onOpenSubtask,
+}: {
+  task: WorkTask;
+  source: BosunDataSource;
+  onOpenTarget: (target: WorkTaskTarget) => void;
+  onOpenThread: (threadId: ThreadId, itemId?: string) => void;
+  onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
+}) {
+  return (
+    <>
+      {task.requests.length > 0 && (
+        <div className="bosun-task-requests">
+          {task.requests.map(request => (
+            <TaskRequestRow key={request.id} request={request} source={source} onOpenTarget={onOpenTarget} />
+          ))}
+        </div>
+      )}
+      {task.subtask && (
+        <SharedTaskActions
+          task={task.subtask}
+          source={source}
+          answeredInChild={task.requests.length > 0}
+          onOpenThread={onOpenThread}
+          {...(onOpenSubtask ? { onOpenSubtask } : {})}
+        />
+      )}
     </>
   );
 }
@@ -81,29 +202,14 @@ export function TaskRow({
   onOpenThread: (threadId: ThreadId, itemId?: string) => void;
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
 }) {
-  const { subtask } = task;
   if (task.incoming) return <IncomingTaskCard task={task.incoming} source={source} />;
-  const open = () => {
-    if (!subtask?.childThreadId) onOpenThread(task.threadId);
-    // Without a child session, this explains in the parent why there is nothing to open.
-    if (subtask && onOpenSubtask) onOpenSubtask(subtask.parentThreadId, subtask);
-    else if (subtask?.childThreadId) onOpenThread(task.threadId);
-  };
-  const machine = source.machines().find(m => m.id === task.machineId);
-  const offline = isMachineOffline(machine, source.connection() === "connected") && [
-    "机器离线",
-    machine?.lastSeenAt ? `最后同步 ${formatRelativeTime(machine.lastSeenAt)}` : null,
-    source.threads().find(t => t.id === task.threadId)?.localChanges ? "改动还在那台机器上" : null,
-  ].filter(Boolean).join(" · ");
-  const meta = [showProject ? task.project.name : null, task.machineName, showParent && task.parentTitle ? `来自 ${task.parentTitle}` : null]
-    .filter(Boolean)
-    .join(" · ");
+  const offline = taskOffline(task, source);
 
   return (
     <div data-testid={`task-row:${task.id}`} className="bosun-task-row">
       <div className="bosun-task-row__thread">
         <TaskStatusIcon status={task.status} />
-        <button type="button" data-testid={`task-open:${task.id}`} className="bosun-task-row__link" onClick={open}>
+        <button type="button" data-testid={`task-open:${task.id}`} className="bosun-task-row__link" onClick={taskOpener(task, onOpenThread, onOpenSubtask)}>
           <span className="bosun-task-row__top">
             <span className="truncate bosun-task-row__title">{task.title}</span>
             {task.note && (
@@ -125,7 +231,7 @@ export function TaskRow({
           <span className="bosun-task-row__meta-line">
             <RuntimeLogo runtime={task.runtime} size={13} />
             <span data-testid={`task-meta:${task.id}`} className="truncate bosun-task-row__meta">
-              {meta}
+              {[task.code, taskMeta(task, showProject, showParent)].filter(Boolean).join(" · ")}
             </span>
             <span className="tabular bosun-task-row__when">{formatRelativeTime(task.updatedAt)}</span>
           </span>
@@ -140,23 +246,7 @@ export function TaskRow({
         ))}
       </div>
 
-      {task.requests.length > 0 && (
-        <div className="bosun-task-requests">
-          {task.requests.map(request => (
-            <TaskRequestRow key={request.id} request={request} source={source} onOpenTarget={onOpenTarget} />
-          ))}
-        </div>
-      )}
-
-      {subtask && (
-        <SharedTaskActions
-          task={subtask}
-          source={source}
-          answeredInChild={task.requests.length > 0}
-          onOpenThread={onOpenThread}
-          {...(onOpenSubtask ? { onOpenSubtask } : {})}
-        />
-      )}
+      <TaskAsks task={task} source={source} onOpenTarget={onOpenTarget} onOpenThread={onOpenThread} {...(onOpenSubtask ? { onOpenSubtask } : {})} />
     </div>
   );
 }

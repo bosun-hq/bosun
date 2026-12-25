@@ -58,6 +58,12 @@ export function quotaErrorText(code: string | null | undefined): string {
   }
 }
 
+/** The words for a refresh that failed, whatever was thrown. */
+export function refreshFailureText(error: unknown): string {
+  const code = (error as { code?: unknown } | null | undefined)?.code;
+  return quotaErrorText(typeof code === "string" ? code : null);
+}
+
 export interface QuotaGapDisplay {
   text: string;
   loading: boolean;

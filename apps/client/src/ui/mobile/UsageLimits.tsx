@@ -2,6 +2,7 @@
 // depleted or low windows before healthy ones across all machines and providers.
 import { computed, effect, signal, Text, token, View } from "nsh";
 import { canonicalAccountNumbers } from "../../data/usage-history";
+import { quotaFailures } from "../../data/quota-error";
 import { hasMissingLiveQuota, usageQuota } from "../../data/usage-quota";
 import { runtimeColor } from "../charts/fish/color";
 import { RuntimeLogo } from "../RuntimeLogo";
@@ -221,6 +222,9 @@ export function UsageLimits(props: { env: MobileEnv }) {
   };
   const showSkeleton = () => refresh().loading && (refresh().phase === "loading" || refresh().phase === "slow")
     && !readings().length && view().sections.every((s) => s.blocks.length === 0);
+  const failures = () => quotaFailures(
+    store.usageConsent.machinesForUsage().filter(machine => !limits.usageMachine() || machine.id === limits.usageMachine()),
+    now(), limits.usageRuntime()).map(failure => failure.text);
   return (
     <View testID="usage-limits" class="gap-0.5">
       <If when={showSkeleton()}>
@@ -241,6 +245,7 @@ export function UsageLimits(props: { env: MobileEnv }) {
           <Text class="min-w-0 flex-1 text-xs leading-4 text-description">竖线是按时间均匀使用时此刻应剩余的位置。</Text>
         </View>
       </If>
+      <Each of={failures()} key={note => note}>{note => <Text testID="quota-failure" class="text-xs leading-4 text-description">{note()}</Text>}</Each>
       <Each of={rows()} key={r => r.key}>{r => <>
         <If when={r().block}>{block => <BlockView runtime={r().runtime} title={r().title} block={block()} />}</If>
         <If when={r().reading}>{reading => <ReportedLimit runtime={r().runtime} block={reading()} id={r().key} />}</If>

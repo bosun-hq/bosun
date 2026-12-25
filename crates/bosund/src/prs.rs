@@ -11,6 +11,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use crate::ssh_alias::{remote_identity, SshRemote};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, OpenOptions};
@@ -728,7 +729,8 @@ async fn detect_git_repo_and_branch(cwd: &Path) -> Result<(String, String), &'st
     if remote.status_code != Some(0) {
         return Err("not_found");
     }
-    let repo = parse_github_remote(remote.stdout.trim()).ok_or("not_found")?;
+    let url = remote.stdout.trim().to_owned();
+    let repo = tokio::task::spawn_blocking(move || parse_github_remote(&url)).await.ok().flatten().ok_or("not_found")?;
     let branch_out = run_cmd(
         "git",
         &["symbolic-ref", "--short", "HEAD"],
@@ -746,7 +748,12 @@ async fn detect_git_repo_and_branch(cwd: &Path) -> Result<(String, String), &'st
     Ok((repo, branch))
 }
 
+/// The repository of a GitHub address. It may wait for `ssh` to resolve an alias.
 pub(crate) fn parse_github_remote(remote: &str) -> Option<String> {
+    let alias = SshRemote::parse(remote).filter(|ssh| !ssh.host.eq_ignore_ascii_case(GITHUB_HOST));
+    if let Some(repo) = alias.and_then(|_| remote_identity(remote)) {
+        return repo.strip_prefix("github.com/").map(str::to_ascii_lowercase).filter(|repo| is_valid_repo(repo));
+    }
     let stripped = remote
         .strip_prefix("https://github.com/")
         .or_else(|| remote.strip_prefix("ssh://git@github.com/"))

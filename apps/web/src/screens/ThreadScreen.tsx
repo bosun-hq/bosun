@@ -1,17 +1,10 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  Archive,
   ArrowDown,
-  ArchiveRestore,
   ArrowLeft,
-  ArrowLeftRight,
-  CheckCheck,
   ChevronLeft,
   ChevronRight,
-  Lock,
   Paperclip,
-  Pin,
-  PinOff,
   X,
 } from "lucide-react";
 import {
@@ -29,6 +22,7 @@ import {
   type UserItem,
   type WorkTaskTarget,
   withoutRepeatedQuestions,
+  groupToolRuns,
   type ThreadSummary,
 } from "@bosun/client-core";
 import { ApprovalBatchBar, ApprovalReviewControl } from "../components/ApprovalControls.tsx";
@@ -36,14 +30,21 @@ import { ActiveBrowserShareBanner, ThreadWakeBar } from "../components/Automatio
 import { ChoiceSelect, SearchInput } from "../components/FormControls.tsx";
 import { MarkdownBody } from "../components/MarkdownBody.tsx";
 import type { ProjectTool } from "./TasksTab.tsx";
+import { LinkedThreads } from "../components/ThreadLinks.tsx";
 import { ThreadPullRequest } from "../components/TaskRow.tsx";
+import { rememberModel } from "../state/last-model.ts";
+import { ThreadServers } from "../components/ThreadServers.tsx";
+import { ThreadBriefBar } from "../components/ThreadBrief.tsx";
 import { ThreadResultCard } from "../components/ThreadResultCard.tsx";
 import { DispatchedTasks, groupDispatched } from "../components/DispatchedTasks.tsx";
+import { DiffNotesBar } from "../components/DiffNotesBar.tsx";
 import { MachineOfflineNotice } from "../components/MachineOfflineNotice.tsx";
 import { canMoveThread, EarlierPartLink, isThreadMovedOrMoving, ThreadMoveNotice } from "../components/MoveThread.tsx";
+import { ThreadMobileHeader } from "../components/MobileHeader.tsx";
 import { MobileComposer } from "../components/MobileComposer.tsx";
 import { StatusDot } from "../components/Primitives.tsx";
 import { QueuedBubbles } from "../components/QueuedBubbles.tsx";
+import { sendWithDiffNotes } from "../state/diff-notes.ts";
 import {
   ApprovalCard,
   ArtifactCard,
@@ -92,6 +93,7 @@ export function ThreadScreen({
   onOpenMachineSettings,
   onOpenProjectTool,
   onMoveThread,
+  onLinkThread,
   tabs,
 }: {
   source: BosunDataSource;
@@ -126,6 +128,8 @@ export function ThreadScreen({
   onOpenProjectTool?: (threadId: ThreadId, tool: ProjectTool) => void;
   /** Asks for another machine, or goes on with a move that stopped. */
   onMoveThread?: (threadId: ThreadId, resume?: boolean) => void;
+  /** Asks which threads this one is linked to. Absent when it cannot be linked. */
+  onLinkThread?: () => void;
   /** Shown under the header, above the messages. */
   tabs?: React.ReactNode;
 }) {
@@ -181,6 +185,11 @@ export function ThreadScreen({
     }, 2400);
   };
 
+  const jumpTarget = (itemId: string, className = "") => ({
+    id: `timeline-item-${itemId}`,
+    className: `${className}${highlightedId === itemId ? " bosun-jumped-to" : ""}`.trim(),
+  });
+
   useEffect(() => {
     if (focusItemId) {
       jumpToItem(focusItemId);
@@ -216,9 +225,21 @@ export function ThreadScreen({
     if (!el || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(showNewest);
     observer.observe(el);
-    if (el.firstElementChild) observer.observe(el.firstElementChild);
+    for (const child of el.children) observer.observe(child);
     return () => observer.disconnect();
   }, [threadId, shown]);
+
+  // What arrives while the thread is on the screen is read.
+  const unread = (snapshot?.summary.unread ?? 0) > 0;
+  useEffect(() => {
+    if (!unread) return;
+    const read = () => {
+      if (document.visibilityState === "visible") void source.markThreadRead?.(threadId);
+    };
+    read();
+    document.addEventListener("visibilitychange", read);
+    return () => document.removeEventListener("visibilitychange", read);
+  }, [source, threadId, unread]);
 
   const mentionFiles = (() => {
     if (!snapshot) return [];
@@ -245,6 +266,7 @@ export function ThreadScreen({
 
   const { summary, items, queued } = snapshot;
   const movedOrMoving = isThreadMovedOrMoving(source, summary);
+  const canSend = !movedOrMoving && !summary.location.machineRemoved;
   const openTaskThread = (id: ThreadId, itemId?: string) => {
     if (id === threadId && itemId) jumpToItem(itemId);
     else onOpenThread?.(id, itemId);
@@ -285,7 +307,7 @@ export function ThreadScreen({
 
   const findNeedle = findQuery.trim().toLowerCase();
   const visibleItems = (() => {
-    const shownItems = withoutRepeatedQuestions(items);
+    const shownItems = groupToolRuns(withoutRepeatedQuestions(items), summary.running);
     if (!findNeedle) return shownItems;
     return shownItems.filter(item => {
       if (item.kind === "user" || item.kind === "assistant") {
@@ -317,150 +339,30 @@ export function ThreadScreen({
     summary.location.workspaceMode === "worktree" ? "隔离工作树" :
     summary.location.workspaceMode === "scratch" ? "临时目录" : "主目录";
 
-  return (
-    <div
-      ref={rootRef}
-      tabIndex={secondary ? -1 : undefined}
-      style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, minWidth: 0, outline: "none" }}
-      data-testid={secondary ? "secondary-thread-screen" : "thread-screen"}
-      data-thread-id={threadId}
-      onMouseDown={() => onFocusPane?.()}
-    >
-      {canClosePane && paneId && (
-        <div
-          className={`bosun-pane-header${paneFocused ? " bosun-pane-header--focused" : ""}`}
-          data-testid={`pane-header:${paneId}`}
-        >
-          <span className="status-dot" style={{ background: paneFocused ? "var(--info-fg)" : "var(--border)" }} />
-          <span className="truncate" style={{ flex: 1, fontSize: 12, fontWeight: 600, color: "var(--title)" }}>
-            {summary.title}
-          </span>
-          {availableThreads && availableThreads.length > 1 && onSwitchPaneThread && (
-            <ChoiceSelect
-              compact
-              ariaLabel="切换窗格会话"
-              testId={`pane-thread-select:${paneId}`}
-              value={threadId}
-              options={availableThreads.map(t => ({ value: t.id, label: t.title }))}
-              onChange={onSwitchPaneThread}
-            />
-          )}
-          {onClosePane && (
-            <button
-              type="button"
-              className="bosun-chrome-icon-btn"
-              style={{ width: 22, height: 22 }}
-              aria-label="关闭分屏窗格"
-              data-testid={`pane-close:${paneId}`}
-              onClick={e => {
-                e.stopPropagation();
-                onClosePane();
-              }}
-            >
-              <X size={13} strokeWidth={1.8} />
-            </button>
-          )}
-        </div>
-      )}
-
-      <ActiveBrowserShareBanner
-        shares={(source.browserShares?.() ?? []).filter(s => s.threadId === threadId)}
-        {...(source.revokeBrowserShare
-          ? { onRevoke: sessionId => source.revokeBrowserShare!(sessionId, "user_revoked_from_thread") }
-          : {})}
-      />
-
-      {/* Mobile-only header (`< 900px`); Desktop uses `DesktopTopBar` (`ChromeBar`) above the workspace card */}
+  // On a phone this floats over the messages, so it is part of what scrolls.
+  const top = (
+    <>
       {!desktop && (
-        <header className="top-header" style={{ paddingLeft: showBackButton ? 6 : 16 }}>
-          {showBackButton && (
-            <button
-              type="button"
-              className="btn--icon"
-              data-testid="thread-back-btn"
-              aria-label={parentBreadcrumb ? `返回父会话：${parentBreadcrumb.title}` : "返回对话列表"}
-              onClick={parentBreadcrumb ? parentBreadcrumb.onBackToParent : onBack}
-            >
-              <ArrowLeft size={20} strokeWidth={1.8} />
-            </button>
-          )}
-          <div style={{ flex: 1, minWidth: 0, padding: "6px 0" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-              <h1 className="top-header__title truncate" style={{ fontSize: 15.5 }}>
-                {summary.title}
-              </h1>
-              <Lock
-                size={13}
-                strokeWidth={1.8}
-                aria-label="端到端加密"
-                style={{ color: "var(--success-fg)", flexShrink: 0 }}
-              />
-            </div>
-            <div className="top-header__sub truncate">
-              {summary.location.machineName} · {summary.location.project} ·{" "}
-              <span className="mono">{summary.location.branch}</span> · {workspaceLabel}
-            </div>
-          </div>
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-            {source.markThreadRead && summary.unread > 0 && (
-              <button
-                type="button"
-                className="btn--icon"
-                data-testid="thread-mark-read-btn"
-                aria-label="标为已读"
-                title="标为已读"
-                onClick={() => void source.markThreadRead?.(threadId)}
-              >
-                <CheckCheck size={17} strokeWidth={1.8} />
-              </button>
-            )}
-            {onMoveThread && canMoveThread(source, summary) && (
-              <button
-                type="button"
-                className="btn--icon"
-                data-testid="thread-move-btn"
-                aria-label="换台机器继续"
-                title="换台机器继续"
-                onClick={() => onMoveThread(threadId)}
-              >
-                <ArrowLeftRight size={17} strokeWidth={1.8} />
-              </button>
-            )}
-            {source.setThreadPinned && !movedOrMoving && (
-              <button
-                type="button"
-                className="btn--icon"
-                data-testid="thread-pin-btn"
-                aria-label={summary.pinned ? "取消置顶" : "置顶对话"}
-                aria-pressed={Boolean(summary.pinned)}
-                title={summary.pinned ? "取消置顶" : "置顶对话"}
-                style={summary.pinned ? { color: "var(--info-fg)" } : undefined}
-                onClick={() => void source.setThreadPinned?.(threadId, !summary.pinned)}
-              >
-                {summary.pinned ? <PinOff size={17} strokeWidth={1.8} /> : <Pin size={17} strokeWidth={1.8} />}
-              </button>
-            )}
-            {source.setThreadArchived && !movedOrMoving && (
-              <button
-                type="button"
-                className="btn--icon"
-                data-testid="thread-archive-btn"
-                aria-label={summary.archived ? "恢复对话" : "归档对话"}
-                aria-pressed={Boolean(summary.archived)}
-                title={summary.archived ? "恢复对话" : "归档对话"}
-                style={summary.archived ? { color: "var(--warning-fg)" } : undefined}
-                onClick={() => void source.setThreadArchived?.(threadId, !summary.archived)}
-              >
-                {summary.archived ? <ArchiveRestore size={17} strokeWidth={1.8} /> : <Archive size={17} strokeWidth={1.8} />}
-              </button>
-            )}
-          </div>
-        </header>
+        <ThreadMobileHeader
+          source={source}
+          summary={summary}
+          workspaceLabel={workspaceLabel}
+          onBack={showBackButton ? (parentBreadcrumb?.onBackToParent ?? onBack) : undefined}
+          backLabel={parentBreadcrumb ? `返回父会话：${parentBreadcrumb.title}` : "返回对话列表"}
+          onMoveThread={onMoveThread}
+          onLinkThread={onLinkThread}
+        />
       )}
 
       {tabs}
 
-      {summary.pullRequest && <ThreadPullRequest pr={summary.pullRequest} />}
+      <ThreadBriefBar key={threadId} source={source} threadId={threadId} />
+
+      {summary.pullRequest && (
+        <ThreadPullRequest pr={summary.pullRequest} {...(canSend ? { fixIn: { source, threadId } } : {})} />
+      )}
+      <ThreadServers source={source} thread={summary} machine={machine} />
+      <LinkedThreads source={source} threadId={threadId} {...(onOpenThread ? { onOpenThread } : {})} />
 
       {!desktop && parentBreadcrumb && (
         <div className="bosun-mobile-parent-bar" data-testid="mobile-subtask-parent-bar">
@@ -531,10 +433,67 @@ export function ThreadScreen({
           </button>
         </div>
       )}
+    </>
+  );
+
+  return (
+    <div
+      ref={rootRef}
+      tabIndex={secondary ? -1 : undefined}
+      style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, minWidth: 0, outline: "none" }}
+      data-testid={secondary ? "secondary-thread-screen" : "thread-screen"}
+      data-thread-id={threadId}
+      onMouseDown={() => onFocusPane?.()}
+    >
+      {canClosePane && paneId && (
+        <div
+          className={`bosun-pane-header${paneFocused ? " bosun-pane-header--focused" : ""}`}
+          data-testid={`pane-header:${paneId}`}
+        >
+          <span className="status-dot" style={{ background: paneFocused ? "var(--info-fg)" : "var(--border)" }} />
+          <span className="truncate" style={{ flex: 1, fontSize: 12, fontWeight: 600, color: "var(--title)" }}>
+            {summary.title}
+          </span>
+          {availableThreads && availableThreads.length > 1 && onSwitchPaneThread && (
+            <ChoiceSelect
+              compact
+              ariaLabel="切换窗格会话"
+              testId={`pane-thread-select:${paneId}`}
+              value={threadId}
+              options={availableThreads.map(t => ({ value: t.id, label: t.title }))}
+              onChange={onSwitchPaneThread}
+            />
+          )}
+          {onClosePane && (
+            <button
+              type="button"
+              className="bosun-chrome-icon-btn"
+              style={{ width: 22, height: 22 }}
+              aria-label="关闭分屏窗格"
+              data-testid={`pane-close:${paneId}`}
+              onClick={e => {
+                e.stopPropagation();
+                onClosePane();
+              }}
+            >
+              <X size={13} strokeWidth={1.8} />
+            </button>
+          )}
+        </div>
+      )}
+
+      <ActiveBrowserShareBanner
+        shares={(source.browserShares?.() ?? []).filter(s => s.threadId === threadId)}
+        {...(source.revokeBrowserShare
+          ? { onRevoke: sessionId => source.revokeBrowserShare!(sessionId, "user_revoked_from_thread") }
+          : {})}
+      />
+
+      {desktop && top}
 
       <div
         ref={scrollRef}
-        className="scroll-body"
+        className={desktop ? "scroll-body" : "scroll-body bosun-thread-scroll"}
         onScroll={e => {
           const el = e.currentTarget;
           const below = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -552,13 +511,14 @@ export function ThreadScreen({
           requestAnimationFrame(() => follow(el.scrollHeight - el.scrollTop - el.clientHeight < 2));
         }}
       >
+        {!desktop && <div className="bosun-float-top">{top}</div>}
         <div className={secondary ? "timeline timeline--secondary" : desktop ? "timeline timeline--desktop" : "timeline"}>
           <EarlierPartLink source={source} thread={summary} empty={items.length === 0} {...(onOpenThread ? { onOpenThread } : {})} />
           {visibleItems.map(item => {
             switch (item.kind) {
               case "user":
                 return (
-                  <div key={item.id} style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
+                  <div key={item.id} {...jumpTarget(item.id)} style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
                     <div className="user-bubble">
                       {item.subtaskResult && (
                         <div style={{ fontSize: 12, color: "var(--description)", fontWeight: 500, marginBottom: 4 }}>
@@ -593,7 +553,7 @@ export function ThreadScreen({
 
               case "assistant":
                 return (
-                  <article key={item.id} className="assistant-block">
+                  <article key={item.id} {...jumpTarget(item.id, "assistant-block")}>
                     <MarkdownBody markdown={item.md} />
                     <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 6, fontSize: 11.5, color: "var(--helper)" }}>
                       {item.streaming && isMachineOffline(machine ?? undefined, source.connection() === "connected") && <span style={{ color: "var(--warning-fg)" }}>联系不上，可能还在继续</span>}
@@ -618,7 +578,7 @@ export function ThreadScreen({
                 return <ReasoningRow key={item.id} item={item} />;
 
               case "tool_run":
-                return <ToolRunCard key={item.id} item={item} />;
+                return <ToolRunCard key={item.id} item={item} {...(canSend ? { notesFor: threadId } : {})} />;
 
               case "approval":
                 return (
@@ -694,7 +654,11 @@ export function ThreadScreen({
                 );
 
               case "thread_result":
-                return <ThreadResultCard key={item.id} md={item.md} ts={item.ts} />;
+                return (
+                  <div key={item.id} {...jumpTarget(item.id)}>
+                    <ThreadResultCard md={item.md} ts={item.ts} />
+                  </div>
+                );
 
               case "notice":
                 return <NoticeBanner key={item.id} tone={item.tone} title={item.title} body={item.body} />;
@@ -746,6 +710,7 @@ export function ThreadScreen({
         )}
       </div>
 
+      <div className={desktop ? "bosun-thread-bottom bosun-thread-bottom--desktop" : "bosun-thread-bottom"}>
       {/* Understated approval review & exact-matching-scope batch bars immediately above composer (`apps/client/src/ui/ThreadView.tsx`) */}
       {pendingApprovals.length >= 2 && (
         <div className={desktop ? "bosun-approval-dock bosun-approval-dock--desktop" : "bosun-approval-dock"}>
@@ -777,6 +742,8 @@ export function ThreadScreen({
       />
 
       <MachineOfflineNotice source={source} threadId={threadId} {...(onMoveThread ? { onMove: () => onMoveThread(threadId) } : {})} />
+
+      {canSend && <DiffNotesBar key={threadId} source={source} threadId={threadId} desktop={desktop} />}
 
       {movedOrMoving ? (
         <ThreadMoveNotice
@@ -813,20 +780,24 @@ export function ThreadScreen({
         {...(onDraftChange ? { onDraftChange } : {})}
         {...(attachments !== undefined ? { attachments } : {})}
         {...(onAttachmentsChange ? { onAttachmentsChange } : {})}
-        onModelChange={choice => source.setThreadModel(threadId, choice)}
+        onModelChange={choice => {
+          rememberModel(choice);
+          return source.setThreadModel(threadId, choice);
+        }}
         onModeChange={mode => source.setThreadPermissionMode(threadId, mode)}
         onSend={(text, attachments) => {
           goToNewest();
-          return source.sendMessage(threadId, text, attachments);
+          return sendWithDiffNotes(threadId, text, full => source.sendMessage(threadId, full, attachments));
         }}
-        onSteer={(text, attachments) => source.steer(threadId, text, attachments)}
-        onQueue={(text, attachments) => source.queueMessage(threadId, text, attachments)}
+        onSteer={(text, attachments) => sendWithDiffNotes(threadId, text, full => source.steer(threadId, full, attachments))}
+        onQueue={(text, attachments) => sendWithDiffNotes(threadId, text, full => source.queueMessage(threadId, full, attachments))}
         onInterrupt={() => source.interrupt(threadId)}
         {...(onNewThread ? { onNewThread } : {})}
         {...(onToggleTerminal ? { onToggleTerminal } : {})}
         onOpenMachineSettings={() => onOpenMachineSettings(summary.location.machineId)}
       />
       )}
+      </div>
     </div>
   );
 }

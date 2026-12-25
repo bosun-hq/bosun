@@ -89,6 +89,13 @@ test("a focused admission rechecks the parent after the inbox refresh and before
   expect(sent).toBe(0);
   state = "pending_policy";
   changeParent = false;
+  expect(adapter.snapshot()[0]!.canRemember).toBe(true);
   expect(await adapter.decide(input)).toBe("confirmed");
+  expect(sent).toBe(1);
+  // A machine remembers no answer to its own request.
+  pending.request = { ...pending.request, source: vm.device };
+  await adapter.refresh(thread.thread);
+  expect(adapter.snapshot()[0]).toMatchObject({ availability: "ready", canRemember: false });
+  expect(await adapter.decide({ request: pending.request, decision: "accept", remember: true })).toBe("not_sent");
   expect(sent).toBe(1);
 });

@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import {
   DemoDataSource,
   DesktopBridgeDataSource,
+  quotaErrorText,
   type BosunDataSource,
   type ConnectionState,
   type DataEvent,
@@ -109,6 +110,60 @@ afterEach(() => {
 });
 
 describe("Desktop StatusBar runtime usage popover (verbatim origin/main parity)", () => {
+  it("says that a machine keeps its numbers back, and lets the person allow them", async () => {
+    const consent = { decided: false, allowedRuntimes: [] as string[], revision: 0 };
+    const machine = {
+      id: "m_mac", name: "MacBook Pro", os: "macOS", online: true, lastSeen: "刚刚", lastSeenAt: NOW, projects: [],
+      runtimes: [{ id: "codex", version: "0.177.4", login: "logged_in", healthy: true, accountCount: 1, limits: [] }],
+      usageConsent: consent,
+    } as unknown as Machine;
+    const source = makeStubSource({ machines: [machine] });
+    source.allowUsage = vi.fn(async () => {
+      source.setMachines([{ ...machine, usageConsent: { decided: true, allowedRuntimes: ["codex"], revision: 1 } }]);
+    });
+    const bar = () => (
+      <DesktopStatusBar source={source} mainWidth={1100} now={() => NOW} onJumpToAttention={() => {}} onOpenUsage={() => {}} onOpenTasks={() => {}} onOpenMachineSettings={() => {}} />
+    );
+    const { rerender } = render(bar());
+    expect(screen.getByTestId("quota:Codex")).toHaveTextContent("待允许");
+    fireEvent.click(screen.getByTestId("status-quota"));
+    const note = screen.getByTestId("usage-consent:m_mac");
+    expect(note).toHaveTextContent("还没有允许读取 Codex");
+    expect(screen.queryByTestId("quota-retry:Codex")).toBeNull();
+    await act(async () => { fireEvent.click(within(note).getByRole("button", { name: "允许" })); });
+    expect(source.allowUsage).toHaveBeenCalledWith("m_mac", ["codex"]);
+    rerender(bar());
+    expect(screen.queryByTestId("usage-consent:m_mac")).toBeNull();
+  });
+
+  it("marks numbers from before a failed reading, says that the refresh failed, and names a missing sign-in", async () => {
+    const observedAt = NOW - 5 * MIN;
+    const agy = {
+      id: "agy", version: "1.6.4", login: "logged_in", healthy: true, accountCount: 1, limits: [],
+      quotaGroups: [{ key: "gemini", label: "Gemini 模型", windows: [{ window: "weekly", remaining: 0.97, resetAt: NOW + DAY, observedAt, limited: false }] }],
+      quotaError: { reason: "network", at: NOW - MIN },
+    };
+    const machine = {
+      id: "m_mac", name: "MacBook Pro", os: "macOS", online: true, lastSeen: "刚刚", lastSeenAt: NOW, projects: [], runtimes: [agy],
+    } as unknown as Machine;
+    const source = makeStubSource({ machines: [machine], refreshUsage: async () => { throw new ProtocolError("unavailable", "no quota"); } });
+    const bar = () => (
+      <DesktopStatusBar source={source} mainWidth={1100} now={() => NOW} onJumpToAttention={() => {}} onOpenUsage={() => {}} onOpenTasks={() => {}} onOpenMachineSettings={() => {}} />
+    );
+    const { rerender } = render(bar());
+    fireEvent.click(screen.getByTestId("status-quota"));
+    const details = screen.getByTestId("quota-details");
+    expect(details).toHaveTextContent("97%");
+    expect(details).toHaveTextContent(/缓存数据，更新于 .+ · 刷新失败：网络连接失败/);
+    fireEvent.click(screen.getByTestId("quota-popover-refresh"));
+    expect(await screen.findByTestId("quota-refresh-error")).toHaveTextContent(quotaErrorText("unavailable"));
+
+    source.setMachines([{ ...machine, runtimes: [{ ...agy, login: "logged_out", quotaGroups: undefined, quotaError: undefined }] } as unknown as Machine]);
+    rerender(bar());
+    expect(details).toHaveTextContent("Antigravity 未登录，请在这台机器上重新登录");
+    expect(details).not.toHaveTextContent("97%");
+  });
+
   it("renders multi-window limits, structured quotaGroups, notStarted, urgent ordering, exact labels and strip readings", () => {
     const source = makeStubSource({
       machines: [
@@ -612,6 +667,7 @@ describe("Desktop StatusBar runtime usage popover (verbatim origin/main parity)"
         expect(desktopRefresh).toHaveBeenCalledTimes(1);
         expect(desktopRefreshBtn).not.toBeDisabled();
       });
+      expect(within(screen.getByTestId("usage-capability-notes")).getByRole("alert")).toHaveTextContent(quotaErrorText("disconnected"));
       unmountDesktop();
       demoDesktop.close();
 
