@@ -27,7 +27,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{Notify, broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
@@ -1848,6 +1848,8 @@ struct EngineInner {
     artifact_host: ArtifactHost,
     /// Browser launcher used for OAuth sign-in (`open_in_system_browser` unless overridden).
     oauth_browser_opener: Mutex<BrowserOpener>,
+    /// Signalled when the browser brings an OAuth sign-in back to this machine.
+    oauth_returned: Arc<Notify>,
     tx: broadcast::Sender<AppState>,
     watch_tx: watch::Sender<AppState>,
 }
@@ -1948,6 +1950,7 @@ impl ClientEngine {
             credentials: Arc::new(MemoryCredentialStore::new()),
             artifact_host: ArtifactHost::new(),
             oauth_browser_opener: Mutex::new(Arc::new(open_in_system_browser) as BrowserOpener),
+                oauth_returned: Arc::default(),
             tx,
             watch_tx,
         };
@@ -2346,6 +2349,7 @@ impl ClientEngine {
                 credentials: config.credentials,
                 artifact_host: ArtifactHost::new(),
             oauth_browser_opener: Mutex::new(Arc::new(open_in_system_browser) as BrowserOpener),
+                oauth_returned: Arc::default(),
                 tx,
                 watch_tx,
             }),
@@ -2901,6 +2905,12 @@ impl ClientEngine {
             .unwrap_or_else(|e| e.into_inner()) = Arc::new(opener);
     }
 
+    /// Waits until the browser brings an OAuth sign-in back, so the host can show its window again.
+    pub fn oauth_returned(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let returned = self.inner.oauth_returned.clone();
+        async move { returned.notified().await }
+    }
+
     /// Test hook: makes the pending OAuth attempt (if any) count as expired right now.
     #[doc(hidden)]
     pub fn expire_pending_oauth_sign_in_for_tests(&self) {
@@ -2996,9 +3006,13 @@ impl ClientEngine {
         let poll_secret = Zeroizing::new(b64u(&secret));
         let state = oauth_state_from_poll_secret(&secret);
         secret.zeroize();
-        let returns = OAuthReturnListener::bind(state.clone(), client.oauth_done_url()?.into())
-            .await
-            .ok();
+        let returns = OAuthReturnListener::bind(
+            state.clone(),
+            client.oauth_done_url()?.into(),
+            self.inner.oauth_returned.clone(),
+        )
+        .await
+        .ok();
         let return_port = returns.as_ref().map(OAuthReturnListener::port);
         let start_url = String::from(client.oauth_start_url(provider, &state, return_port)?);
         validate_browser_url(&start_url)?;

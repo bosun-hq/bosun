@@ -19,7 +19,7 @@ The page's side of the bridge is `packages/client-core/src/mobile`.
 
 - The bridge answers only the main frame of the app's own page. Artifact previews and other frames get no answer.
 - The page has no network access of its own. The shell sends its requests, over HTTPS and WSS only, and keeps the session cookie out of the page's reach.
-- Other links open in the system browser. GitHub and Google sign-in run there too, and the page polls for the result.
+- GitHub and Google sign-in run in the system's authentication sheet (`ASWebAuthenticationSession`), which returns the service's `bosun:` link to the page. Other links open in the system browser.
 - Messages stay encrypted end to end. The shell passes them through and holds no message keys except as Keychain entries of the page.
 - Live Activities of the earlier native app are not part of this app.
 

@@ -110,13 +110,12 @@ export class MobileShell {
     return this.call<MobileShellInfo>("app.start");
   }
 
-  /** Opens a page in the system's in-app browser. The app's own page never leaves the package. */
-  async openExternal(url: string): Promise<void> {
-    await this.call("browser.open", { url });
-  }
-
-  async closeExternal(): Promise<void> {
-    await this.call("browser.close");
+  /**
+   * Runs a sign-in in the system's authentication sheet, which the page cannot read. Returns the `bosun:` link that
+   * the account service ended it with, or null when the person closed the sheet.
+   */
+  signIn(url: string): Promise<string | null> {
+    return this.call<string | null>("auth.signIn", { url });
   }
 
   /** Hands a file to the system share sheet, which can also save or open it. */

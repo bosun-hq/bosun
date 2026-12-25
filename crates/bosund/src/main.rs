@@ -424,7 +424,7 @@ enum TaskCommand {
         prompt: String,
         #[arg(long)]
         target: Option<String>,
-        #[arg(long, default_value = "auto")]
+        #[arg(long, default_value = "auto", value_parser = ["read_only", "approval_required", "auto_edit", "auto", "full_access"])]
         mode: String,
         #[arg(long)]
         parent: Option<String>,
@@ -1629,6 +1629,12 @@ async fn cmd_task(
             };
             let resp = send_local_ipc(&paths.local_socket, &req).await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
+            if !resp.ok {
+                if resp.error.as_deref() == Some("policy_rejected") {
+                    eprintln!("The task permissions of this machine do not allow this task. Try another --mode, or change them in Bosun under the machine's permissions.");
+                }
+                std::process::exit(1);
+            }
         }
         TaskCommand::Send {
             thread,

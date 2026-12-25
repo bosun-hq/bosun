@@ -119,12 +119,10 @@ final class ShellBridge: NSObject, WKScriptMessageHandler {
             network.sendSocket(try parameters.get("socket"), try parameters.get("data"))
         case "ws.close":
             network.closeSocket(try parameters.get("socket"), code: try parameters.get("code"), reason: try parameters.get("reason"))
-        case "browser.open":
+        case "auth.signIn":
             let url = try parameters.url("url")
             guard url.scheme == "https" else { throw Failure.invalidParameters }
-            page.openBrowser(url)
-        case "browser.close":
-            page.closeBrowser()
+            return try await page.signIn(url)?.absoluteString
         case "share.file":
             try share(parameters.get("name"), parameters.data("data"))
         case "push.state":

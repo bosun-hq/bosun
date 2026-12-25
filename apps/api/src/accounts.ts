@@ -1249,14 +1249,14 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     const returns = startedHere(req, state);
     if (!returns) {
       // Record nothing: this browser has no say over the attempt behind `state`.
-      return oauthPage({ title: "登录未完成", detail: "这个登录请求不是从当前浏览器发起的，请返回 Bosun 重试。", link: "bosun://auth/callback?error=oauth_failed", follow: true });
+      return oauthPage({ result: "failed", title: "登录未完成", detail: "这个登录请求不是从当前浏览器发起的，请返回 Bosun 重试。", link: "bosun://auth/callback?error=oauth_failed", follow: true });
     }
     const nowAt = services.now();
     const fail = (error: string, title: string, detail: string) => {
       prunePendingOAuth(nowAt);
       pendingNativeOAuth.set(state, { kind: "error", state, error, expiresAt: nowAt + NATIVE_OAUTH_TTL_MS });
       const link = `bosun://auth/callback?state=${encodeURIComponent(state)}&error=${encodeURIComponent(error)}`;
-      return returns === "app" ? oauthSeeOther(link, state) : oauthPage({ title, detail, link, follow: true });
+      return returns === "app" ? oauthSeeOther(link, state) : oauthPage({ result: "failed", title, detail, link, follow: true });
     };
     if (err) return fail(/^[A-Za-z0-9_-]{1,64}$/.test(err) ? err : "oauth_failed", "登录未完成", "授权未通过或已取消，请返回 Bosun 重试。");
     const session = await loginSession(req.headers);
@@ -1268,7 +1268,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     if (!confirming && returns === "ask") {
       return oauthPage({
         title: "确认登录 Bosun",
-        detail: "如果不是你本人刚才在 Bosun 里点的登录，请选择取消。",
+        detail: "如果这次登录不是你本人发起的，请取消。",
         confirm: { state, email: session.user.email },
       });
     }
@@ -1292,7 +1292,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     return done;
   }
 
-  const oauthDonePage = (link: string) => oauthPage({ title: "登录成功", detail: "正在回到 Bosun。这个页面可以关掉了。", link, follow: true });
+  const oauthDonePage = (link: string, follow = true) => oauthPage({ result: "done", title: "登录成功", detail: "正在回到 Bosun，这个页面可以关掉了。", link, follow });
 
   function nativeOAuthSessionResponse(entry: Extract<PendingNativeOAuth, { kind: "ok" }>): Response {
     const headers = new Headers(noStore);
@@ -1495,6 +1495,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
       if (started.status < 400 || !req.headers.get("Accept")?.includes("text/html")) return started;
       // A person is looking at this tab, so say what happened in words.
       return oauthPage({
+        result: "failed",
         title: "登录没有开始",
         detail: started.status === 429 ? "尝试次数太多，请稍等一会儿再试。" : "登录服务暂时没有响应，请返回 Bosun 重试。",
         link: "bosun://auth/callback?error=oauth_failed",
@@ -1503,9 +1504,12 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     }
     if ((req.method === "GET" || req.method === "POST") && path === "/v0/auth/oauth/complete") return handleNativeOAuthComplete(req);
     if (req.method === "GET" && path === "/v0/auth/oauth/failed") {
-      return oauthPage({ title: "登录未完成", detail: "这次授权已经失效，请回到 Bosun 重新登录。" });
+      return oauthPage({ result: "failed", title: "登录未完成", detail: "这次授权已经失效，请回到 Bosun 重新登录。" });
     }
-    if (req.method === "GET" && path === "/v0/auth/oauth/done") return oauthDonePage("bosun://auth/callback");
+    if (req.method === "GET" && path === "/v0/auth/oauth/done") {
+      // The desktop app has the code and brings itself to the front, so the link is only there to click.
+      return oauthDonePage("bosun://auth/callback", false);
+    }
     if (req.method === "POST" && path === "/v0/auth/oauth/exchange") return handleNativeOAuthExchange(req, clientIp);
     if (req.method === "POST" && path === "/v0/auth/oauth/poll") return handleNativeOAuthPoll(req, clientIp);
     if (req.method === "GET" && path === "/m/pair") return machinePairLanding();

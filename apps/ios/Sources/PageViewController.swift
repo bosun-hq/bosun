@@ -1,4 +1,4 @@
-import SafariServices
+import AuthenticationServices
 import UIKit
 import WebKit
 
@@ -16,7 +16,7 @@ final class PageViewController: UIViewController {
     private lazy var bridge = ShellBridge(page: self)
     private var launchLink: URL?
     private var hiddenSince: Date?
-    private weak var browser: SFSafariViewController?
+    private var signInSession: ASWebAuthenticationSession?
 
     init(launchLink: URL? = nil) {
         self.launchLink = launchLink
@@ -95,21 +95,29 @@ final class PageViewController: UIViewController {
         view.window?.overrideUserInterfaceStyle = style
     }
 
-    /// Shows a page in the system's own browser view. The app cannot read it, which identity providers require.
-    func openBrowser(_ url: URL) {
-        closeBrowser()
-        let browser = SFSafariViewController(url: ShellNetwork.destination(url))
-        browser.dismissButtonStyle = .close
-        // The page stays in the window under a sheet. iOS would soon suspend it otherwise, and it has to go on asking
-        // whether the person has signed in.
-        browser.modalPresentationStyle = .pageSheet
-        self.browser = browser
-        present(browser, animated: true)
-    }
-
-    func closeBrowser() {
-        browser?.dismiss(animated: true)
-        browser = nil
+    /// Runs a sign-in in the system's own authentication sheet, which the app cannot read, as identity providers
+    /// require. iOS hands the service's `bosun:` link to this session only and closes the sheet. Returns that link,
+    /// or nothing when the person closed the sheet.
+    func signIn(_ url: URL) async throws -> URL? {
+        guard signInSession == nil else { throw ASWebAuthenticationSessionError(.presentationContextInvalid) }
+        defer { signInSession = nil }
+        return try await withCheckedThrowingContinuation { continuation in
+            let session = ASWebAuthenticationSession(url: ShellNetwork.destination(url), callbackURLScheme: "bosun") { @Sendable link, error in
+                if let link {
+                    continuation.resume(returning: link)
+                } else if (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin {
+                    continuation.resume(returning: nil)
+                } else {
+                    continuation.resume(throwing: error ?? ASWebAuthenticationSessionError(.canceledLogin))
+                }
+            }
+            session.presentationContextProvider = self
+            // With Safari's cookies the person is often signed in to the provider already. iOS asks once before it
+            // shares them, and nothing can answer that question in a test.
+            session.prefersEphemeralWebBrowserSession = ShellNetwork.usesTestServer
+            signInSession = session
+            session.start()
+        }
     }
 
     func share(_ file: URL, done: @escaping () -> Void) {
@@ -121,6 +129,12 @@ final class PageViewController: UIViewController {
     private func openOutside(_ url: URL?) {
         guard let url, ["https", "http", "mailto"].contains(url.scheme) else { return }
         UIApplication.shared.open(url)
+    }
+}
+
+extension PageViewController: ASWebAuthenticationPresentationContextProviding {
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        view.window ?? ASPresentationAnchor()
     }
 }
 

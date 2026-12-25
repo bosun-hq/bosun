@@ -1,4 +1,3 @@
-import SafariServices
 import WebKit
 import XCTest
 @testable import Bosun
@@ -187,25 +186,15 @@ final class PageTests: XCTestCase {
         XCTAssertEqual(shown as? Bool, true)
     }
 
-    func testThePageGoesOnUnderTheSystemBrowserAndClosesIt() async throws {
-        let page = try self.page
-        let opened = try await evaluate("""
-        window.ticks = 0;
-        window.ticking = setInterval(() => window.ticks++, 500);
-        return (await call("browser.open", { url: "https://api.example.test/v0/auth/oauth/start" })).ok;
+    func testSignInReturnsTheLinkOfTheAuthenticationSheet() async throws {
+        let link = try await evaluate("""
+        return (await call("auth.signIn", { url: "https://api.example.test/v0/auth/oauth/start?state=abc&return=app" })).result;
         """)
-        XCTAssertEqual(opened as? Bool, true)
-        XCTAssertTrue(page.presentedViewController is SFSafariViewController)
-
-        // iOS suspends a page that it takes out of the window, after a few seconds.
-        try await Task.sleep(for: .seconds(20))
-        let ticks = try await evaluate("clearInterval(ticking); return ticks;")
-        XCTAssertGreaterThan(try XCTUnwrap(ticks as? Int), 20)
-
-        let closed = try await evaluate("return (await call(\"browser.close\")).ok;")
-        XCTAssertEqual(closed as? Bool, true)
-        for _ in 0..<100 where page.presentedViewController != nil { try await Task.sleep(for: .milliseconds(100)) }
-        XCTAssertNil(page.presentedViewController)
+        XCTAssertEqual(link as? String, "bosun://auth/callback?code=test&state=abc")
+        let plain = try await evaluate("""
+        return (await call("auth.signIn", { url: "http://api.example.test/v0/auth/oauth/start" })).ok;
+        """)
+        XCTAssertEqual(plain as? Bool, false)
     }
 
     func testSocketsSendNoOriginAndReportHowTheyClosed() async throws {

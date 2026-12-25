@@ -1044,7 +1044,11 @@ async fn oauth_sign_in_redeems_the_code_the_browser_brings_to_this_machine() {
     let outcome = engine.dispatch(ClientAction::PollOAuthSignIn).await.expect("still pending");
     assert!(matches!(outcome, ActionOutcome::OAuthPending));
 
+    let returned = engine.oauth_returned();
     let done = visit(oauth_state.clone()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), returned)
+        .await
+        .expect("the host hears about the return");
     assert_eq!(done.status(), 303);
     assert_eq!(
         done.headers()["location"].to_str().unwrap(),
