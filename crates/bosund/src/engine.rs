@@ -83,6 +83,7 @@ use crate::protocol::{
 };
 use crate::prs::MachinePreferencesStore;
 use crate::push;
+use crate::quota::QuotaErrorReason;
 use crate::queue::{BoxFuture, DispatchOutcome, QueueEngine, TurnDispatcher};
 use crate::record_size;
 use crate::relay::{LocalIpcHandler, LocalIpcRequest, LocalIpcResponse, LocalPeerServer};
@@ -1393,6 +1394,11 @@ impl AgyProbeState {
         self.last_good_version.clone()
     }
 
+    fn record_failure(&mut self) {
+        self.last_probe_failed = true;
+        self.last_probe_failed_at = Some(Utc::now().timestamp_millis());
+    }
+
     fn record_verified_login(&mut self, at: i64) {
         self.last_verified_login_at = Some(at);
         self.last_probe_failed = false;
@@ -1425,7 +1431,7 @@ pub(crate) fn reconcile_agy_discovery_summary(
         }
     }
 
-    if rt.summary.build_state.is_some() || rt.summary.login == LoginState::LoggedOut {
+    if rt.summary.build_state.is_some() {
         rt.summary.quota_groups = None;
         return;
     }
@@ -1633,6 +1639,24 @@ impl EngineShared {
             if self.runtime_updates.check(&runtimes, self.project_folders()).await {
                 self.discovery_notify.notify_one();
             }
+        }
+    }
+
+    /// The CLI proved that it is signed in, or that it is not.
+    pub(crate) fn agy_told(&self, signed_in: bool) {
+        if signed_in {
+            self.agy_probe_state.lock().unwrap().record_verified_login(Utc::now().timestamp_millis());
+        }
+        if self.runtime_sign_in.lock().unwrap().agy_told(signed_in) {
+            info!(runtime = "agy", signed_in, "the sign-in changed");
+            self.discovery_notify.notify_one();
+        }
+    }
+
+    pub(crate) async fn ask_agy_sign_in(&self) {
+        let _gate = self.agy_probe_gate.lock().await;
+        if let Some(bin) = find_runtime_binary(RuntimeId::Agy, &user_home()) {
+            ask_agy_catalog(self, &bin, None).await;
         }
     }
 
@@ -5201,6 +5225,7 @@ impl EngineTurnDispatcher {
                     }
                 }
                 if let Err(err) = started {
+                    crate::runtimes::sign_in::turn_told(&self.shared, runtime, Some(&err));
                     if let Some(mat) = materialized {
                         mat.cleanup();
                     }
@@ -6991,6 +7016,9 @@ impl EngineTurnDispatcher {
                 };
             }
             drop(ev_tx);
+            if !matches!(&res, Ok(turn) if turn.interrupted) {
+                crate::runtimes::sign_in::turn_told(&self.shared, runtime, res.as_ref().err());
+            }
             let turn_cancel_reason = match &res {
                 Ok(t) if t.interrupted => "interrupted",
                 Err(_) => "turn_failed",
@@ -7483,6 +7511,7 @@ impl EngineSession {
             shared.native_imports.note_account(&self.account, &secret);
         }
         crate::context_usage::describe(shared, &mut inventory);
+        crate::quota::describe(shared, &mut inventory);
         shared.use_account_ids(self.route, &mut inventory);
 
         self.last_disc_seq += 1;
@@ -10073,6 +10102,10 @@ pub(crate) async fn ask_agent(shared: Arc<EngineShared>, runtime: RuntimeId, man
         RuntimeId::Codex => ask_codex(Arc::clone(&shared), manual).await,
         RuntimeId::Claude => ask_claude(Arc::clone(&shared), manual).await,
     };
+    // `ask_agy` saves its own errors, with their reason.
+    if runtime != RuntimeId::Agy {
+        crate::quota::asked(&shared, runtime, answered);
+    }
     let limits = shared.usage_store.load_bound_limits(runtime).unwrap_or_default().limits;
     let groups = shared.usage_store.load_quota(runtime).ok().flatten().map(|cached| cached.quota_groups).unwrap_or_default();
     let resets: Vec<i64> = limits
@@ -10087,8 +10120,12 @@ pub(crate) async fn ask_agent(shared: Arc<EngineShared>, runtime: RuntimeId, man
 
 /// Short intervals between these checks catch a wake from sleep, a window's reset and a new sign-in.
 fn ask_for_due_quotas(shared: &Arc<EngineShared>) {
-    let allowed = shared.config.lock().unwrap().usage_allowed_runtimes();
-    for runtime in allowed {
+    let mut runtimes = shared.config.lock().unwrap().usage_allowed_runtimes();
+    // Nothing else tells that the person signed in again.
+    if shared.runtime_sign_in.lock().unwrap().agy_signed_out() && !runtimes.contains(&RuntimeId::Agy) {
+        runtimes.push(RuntimeId::Agy);
+    }
+    for runtime in runtimes {
         let due = {
             let clock = shared.quota_clock.lock().unwrap();
             clock.due(runtime, Utc::now().timestamp_millis())
@@ -10127,53 +10164,26 @@ async fn ask_agy(shared: Arc<EngineShared>, manual: bool) -> Option<bool> {
         return None;
     };
 
-    let mut catalog_verified = false;
-    let need_models = manual
-        || shared
-            .usage_store
-            .load_models(RuntimeId::Agy, Some(&ver))
-            .ok()
-            .flatten()
-            .is_none();
-    if need_models {
-        let res = probe_agy_catalog(&bin, AGY_CATALOG_PROBE_TIMEOUT_SECS).await;
-        let effective_ver = res.version.as_deref().unwrap_or(&ver);
-        if shared.runtime_sign_in.lock().unwrap().agy_answered(&res) {
-            shared.discovery_notify.notify_one();
-        }
-        if let Some(ref reported) = res.version {
-            shared.agy_probe_state.lock().unwrap().last_good_version = Some(reported.clone());
-        }
-        if res.logged_in {
-            catalog_verified = true;
-            let ok_at = Utc::now().timestamp_millis();
-            shared.agy_probe_state.lock().unwrap().record_verified_login(ok_at);
-        }
-        if let Some(ref models) = res.models {
-            if !models.is_empty()
-                && shared
-                    .usage_store
-                    .save_models(RuntimeId::Agy, effective_ver, models)
-                    .is_ok()
-            {
-                info!(runtime = "agy", version = %effective_ver, count = models.len(), "cached agy model catalog");
-                shared.discovery_notify.notify_one();
-            }
-        } else if catalog_verified {
-            shared.discovery_notify.notify_one();
-        }
+    let ask_catalog = manual
+        || shared.runtime_sign_in.lock().unwrap().agy_signed_out()
+        || shared.usage_store.load_models(RuntimeId::Agy, Some(&ver)).ok().flatten().is_none();
+    let mut signed_in = None;
+    if ask_catalog {
+        signed_in = ask_agy_catalog(&shared, &bin, Some(&ver)).await;
     }
 
     if !shared.config.lock().unwrap().is_usage_allowed(RuntimeId::Agy) {
         return None;
     }
+    if signed_in == Some(false) {
+        return Some(false);
+    }
     let outcome = fetch_agy_quota(&bin, &ver, &shared.usage_store, manual, None).await;
     let answered = !matches!(outcome, AgyQuotaOutcome::ErrorRetainedCache { .. });
     match outcome {
-        AgyQuotaOutcome::Fresh { observed_at, .. } => {
-            shared.agy_probe_state.lock().unwrap().record_verified_login(observed_at);
+        AgyQuotaOutcome::Fresh { .. } => {
+            shared.agy_told(true);
             info!(runtime = "agy", version = %ver, "cached agy quota groups");
-            shared.discovery_notify.notify_one();
         }
         AgyQuotaOutcome::Cooldown { cached_groups, .. } => {
             let now_ms = Utc::now().timestamp_millis();
@@ -10184,27 +10194,47 @@ async fn ask_agy(shared: Arc<EngineShared>, manual: bool) -> Option<bool> {
                 st.last_probe_failed = false;
             }
         }
-        AgyQuotaOutcome::ErrorRetainedCache { error, .. } => {
-            warn!(runtime = "agy", version = %ver, error = %error, "agy quota probe failed");
-            if !catalog_verified {
-                let fail_at = Utc::now().timestamp_millis();
-                let mut st = shared.agy_probe_state.lock().unwrap();
-                st.last_probe_failed = true;
-                st.last_probe_failed_at = Some(fail_at);
-                shared.discovery_notify.notify_one();
+        AgyQuotaOutcome::ErrorRetainedCache { reason, .. } => {
+            // The CLI's own words can name the account, so only the kind of failure is logged.
+            warn!(runtime = "agy", version = %ver, reason = reason.as_str(), "agy quota probe failed");
+            // `agy usage` has no code for a missing sign-in. `agy acp` does.
+            if !ask_catalog && matches!(reason, QuotaErrorReason::Failed | QuotaErrorReason::Unreadable) {
+                signed_in = ask_agy_catalog(&shared, &bin, Some(&ver)).await;
+            }
+            if signed_in.is_none() {
+                shared.agy_probe_state.lock().unwrap().record_failure();
             }
         }
         AgyQuotaOutcome::Turned { .. } | AgyQuotaOutcome::CircuitBreakerTripped { .. } => {
-            if !catalog_verified {
-                let fail_at = Utc::now().timestamp_millis();
-                let mut st = shared.agy_probe_state.lock().unwrap();
-                st.last_probe_failed = true;
-                st.last_probe_failed_at = Some(fail_at);
-                shared.discovery_notify.notify_one();
+            if signed_in.is_none() {
+                shared.agy_probe_state.lock().unwrap().record_failure();
             }
         }
     }
+    shared.discovery_notify.notify_one();
     Some(answered)
+}
+
+/// Asks `agy acp` for its models. Returns whether the CLI is signed in, or none if it did not tell.
+async fn ask_agy_catalog(shared: &EngineShared, bin: &Path, ver: Option<&str>) -> Option<bool> {
+    let res = probe_agy_catalog(bin, AGY_CATALOG_PROBE_TIMEOUT_SECS).await;
+    if let Some(ref reported) = res.version {
+        shared.agy_probe_state.lock().unwrap().last_good_version = Some(reported.clone());
+    }
+    let signed_in = if res.signed_out { Some(false) } else { res.logged_in.then_some(true) };
+    if let Some(signed_in) = signed_in {
+        shared.agy_told(signed_in);
+    }
+    let effective_ver = res.version.as_deref().or(ver);
+    if let (Some(ver), Some(models)) = (effective_ver, res.models.as_ref().filter(|models| !models.is_empty())) {
+        if shared.usage_store.save_models(RuntimeId::Agy, ver, models).is_ok() {
+            info!(runtime = "agy", version = %ver, count = models.len(), "cached agy model catalog");
+        }
+    }
+    if signed_in == Some(true) {
+        shared.discovery_notify.notify_one();
+    }
+    signed_in
 }
 
 /// Codex `codex app-server`: live `model/list` and consent-gated `account/rateLimits/read`.
@@ -22001,6 +22031,11 @@ done
             rt_recovered.summary.quota_groups.as_ref().unwrap()[0].windows[0].remaining,
             Some(0.91)
         );
+
+        // A row that was published as signed out follows the proof too.
+        rt_recovered.summary.login = LoginState::LoggedOut;
+        reconcile_agy_discovery_summary(&mut rt_recovered, Some(&recovered_quota), None, &recovered_state, now_ms);
+        assert_eq!(rt_recovered.summary.login, LoginState::LoggedIn);
 
         // 5. Outdated build_state stays blocked and never emits quota_groups.
         let mut rt_outdated = mk_agy(Some("1.5.0"), false);

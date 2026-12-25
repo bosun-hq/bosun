@@ -12,6 +12,7 @@ pub(super) const DRIFT: &str = "Antigravity left its approval mode; the turn was
 pub(super) const UNMEDIATED: &str =
     "Antigravity reported an action that did not match Bosun's answer to its request";
 pub(super) const QUARANTINED: &str = "This Antigravity version was stopped on this writer";
+pub(crate) const SIGN_IN: &str = "Antigravity requires sign-in";
 pub(super) const MODE: &str = "Antigravity did not confirm its approval mode";
 
 pub(super) fn failed(class: FailureClass, retryable: bool, message: impl Into<String>) -> AdapterError {
@@ -60,7 +61,7 @@ pub(super) fn classify(error: AdapterError, resuming: bool) -> AdapterError {
         Some(-32700) => failed(TransportError, true, "Antigravity could not parse the request"),
         Some(-32600 | -32602) => failed(ValidationError, false, "Antigravity rejected the request"),
         Some(-32601) => failed(RuntimeUnavailable, false, "Antigravity does not support this request"),
-        Some(-32000) => failed(RuntimeUnavailable, false, "Antigravity requires sign-in"),
+        Some(-32000) => failed(RuntimeUnavailable, false, SIGN_IN),
         Some(-32002) => failed(ValidationError, false, "Antigravity could not find the requested resource"),
         _ => provider(message, data),
     }

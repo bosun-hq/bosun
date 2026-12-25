@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use chrono::Utc;
+use serde_json::{json, Value};
 
 use crate::engine::{current_active_accounts, record_live_limits_for_discovery, EngineShared};
 use crate::protocol::{LimitWindowKind, RuntimeId, RuntimeLimitSummary, RuntimeQuotaGroup, RuntimeQuotaWindow};
@@ -69,6 +70,95 @@ impl QuotaClock {
 
     pub(crate) fn asking(&self, runtime: RuntimeId) -> bool {
         self.0.get(&runtime).is_some_and(|entry| entry.asking)
+    }
+}
+
+/// Why the last reading of a quota failed (`runtimes[].quotaError`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaErrorReason {
+    Network,
+    Timeout,
+    /// The agent's CLI did not start, or reported an error of its own.
+    Failed,
+    Unreadable,
+    /// Reading the quota cost tokens, so it is no longer read.
+    Stopped,
+}
+
+impl QuotaErrorReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Network => "network",
+            Self::Timeout => "timeout",
+            Self::Failed => "failed",
+            Self::Unreadable => "unreadable",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    fn saved(text: &str) -> Self {
+        [Self::Network, Self::Timeout, Self::Unreadable, Self::Stopped]
+            .into_iter()
+            .find(|reason| reason.as_str() == text)
+            .unwrap_or(Self::Failed)
+    }
+
+    /// From an error in the CLI's own words. It never says that the person is signed out.
+    pub(crate) fn of_message(message: &str) -> Self {
+        const TIMEOUT: [&str; 4] = ["timed out", "timeout", "deadline exceeded", "etimedout"];
+        const NETWORK: [&str; 10] = [
+            "network", "no such host", "dial tcp", "enotfound", "econn", "enetunreach", "eai_again",
+            "connection refused", "connection reset", "unreachable",
+        ];
+        let message = message.to_ascii_lowercase();
+        let has = |words: &[&str]| words.iter().any(|word| message.contains(word));
+        if has(&TIMEOUT) {
+            Self::Timeout
+        } else if has(&NETWORK) {
+            Self::Network
+        } else {
+            Self::Failed
+        }
+    }
+}
+
+/// Codex and Claude do not say why they gave no quota.
+pub(crate) fn asked(shared: &EngineShared, runtime: RuntimeId, answered: Option<bool>) {
+    let store = &shared.usage_store;
+    let saved = if answered == Some(false) {
+        store.record_quota_error(runtime, QuotaErrorReason::Failed.as_str(), Utc::now().timestamp_millis())
+    } else {
+        store.clear_quota_error(runtime)
+    };
+    if let Err(err) = saved {
+        tracing::warn!(runtime = %runtime, error = %err, "the state of the quota was not saved");
+    }
+    shared.discovery_notify.notify_one();
+}
+
+/// Tells clients that the numbers of an agent are older than its last, failed reading, and why it failed.
+pub(crate) fn describe(shared: &EngineShared, inventory: &mut Value) {
+    for row in inventory["runtimes"].as_array_mut().into_iter().flatten() {
+        let Some(runtime) = row["id"].as_str().and_then(|id| id.parse::<RuntimeId>().ok()) else { continue };
+        if row["login"] == "logged_out"
+            || row.get("buildState").is_some()
+            || !shared.config.lock().unwrap().is_usage_allowed(runtime)
+        {
+            continue;
+        }
+        let Ok(Some(known)) = shared.usage_store.load_quota(runtime) else { continue };
+        let (Some(error), Some(at)) = (known.last_error, known.last_error_at) else { continue };
+        let windows = |value: &Value| value.as_array().cloned().unwrap_or_default();
+        let newest = windows(&row["limits"])
+            .into_iter()
+            .chain(windows(&row["quotaGroups"]).iter().flat_map(|group| windows(&group["windows"])))
+            .filter_map(|window| window["observedAt"].as_i64())
+            .max();
+        // A turn can report the numbers after a failed reading.
+        if newest.is_none_or(|newest| newest <= at) {
+            row["quotaError"] = json!({ "reason": QuotaErrorReason::saved(&error).as_str(), "at": at });
+        }
     }
 }
 
@@ -230,6 +320,25 @@ mod tests {
         limits.remove(0);
         merge_report(&mut limits, limit(LimitWindowKind::Primary, Some(0.5), None, false), NOW);
         assert_eq!(limits.iter().map(|l| (l.window, l.remaining)).collect::<Vec<_>>(), [(LimitWindowKind::Weekly, Some(0.5))]);
+    }
+
+    #[test]
+    fn a_failure_is_named_from_the_words_of_the_cli() {
+        use QuotaErrorReason::*;
+        for (said, reason) in [
+            ("Get \"https://example.test\": dial tcp: lookup example.test: no such host", Network),
+            ("connect ECONNREFUSED 127.0.0.1:443", Network),
+            ("dial tcp 10.0.0.1:443: i/o timeout", Timeout),
+            ("context deadline exceeded", Timeout),
+            ("panic: index out of range", Failed),
+        ] {
+            assert_eq!(QuotaErrorReason::of_message(said), reason, "{said}");
+        }
+        for reason in [Network, Timeout, Failed, Unreadable, Stopped] {
+            assert_eq!(QuotaErrorReason::saved(reason.as_str()), reason);
+        }
+        // An earlier version saved the words of the CLI.
+        assert_eq!(QuotaErrorReason::saved("agy usage command exited with Some(1)"), Failed);
     }
 
     #[test]
