@@ -4,6 +4,8 @@ use crate::runtimes::SessionLoss;
 use crate::thread_ops::RunFailure;
 use std::os::unix::fs::PermissionsExt;
 
+mod acp;
+
 /// A scripted `agy acp`. The test's part runs once per prompt, with its request ID in `$id`.
 const HELPERS: &str = r#"#!/bin/sh
 say() { printf '%s\n' "$1"; }
@@ -13,12 +15,12 @@ fail() { say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":$1}"; }
 update() { say "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":$1}}"; }
 text() { update "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"$1\"}}"; }
 run() { update "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$1\",\"name\":\"run_command\",\"kind\":\"execute\",\"status\":\"$2\",\"rawInput\":{\"CommandLine\":\"$3\"}}"; }
-ask() { say "{\"jsonrpc\":\"2.0\",\"id\":$1,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"toolCall\":{\"toolCallId\":\"$2\",\"name\":\"run_command\",\"kind\":\"execute\",\"rawInput\":{\"CommandLine\":\"$3\"}},\"options\":[{\"kind\":\"allow_always\",\"optionId\":\"always\"},{\"kind\":\"allow_once\",\"optionId\":\"yes\"},{\"kind\":\"reject_once\",\"optionId\":\"no\"}]}}"; }
+ask() { say "{\"jsonrpc\":\"2.0\",\"id\":$1,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"toolCall\":{\"toolCallId\":\"$2\",\"name\":\"run_command\",\"kind\":\"execute\",\"rawInput\":{\"CommandLine\":\"$3\"}},\"options\":[{\"kind\":\"allow_always\",\"name\":\"allow_always\",\"optionId\":\"always\"},{\"kind\":\"allow_once\",\"name\":\"allow_once\",\"optionId\":\"yes\"},{\"kind\":\"reject_once\",\"name\":\"reject_once\",\"optionId\":\"no\"}]}}"; }
 mode=default
 while IFS= read -r line; do
   id=$(say "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
-    *'"method":"initialize"'*) reply '{"protocolVersion":1,"agentInfo":{"version":"1.5.25"}}' ;;
+    *'"method":"initialize"'*) reply '{"protocolVersion":1,"agentInfo":{"name":"agy","version":"1.5.25"},"agentCapabilities":{"promptCapabilities":{"image":true},"sessionCapabilities":{"resume":{}}}}' ;;
     *'"method":"session/set_mode"'*) log "$line"; reply '{}'; update '{"sessionUpdate":"current_mode_update","currentModeId":"default"}' ;;
 "#;
 
@@ -213,17 +215,21 @@ async fn how_a_turn_ended_is_told_apart() {
 
 #[tokio::test]
 async fn a_session_the_cli_no_longer_has_is_lost() {
-    let f = Fixture::new(r#"*'"method":"session/resume"'*) log "$line"; fail '{"code":-32602,"message":"Session not found: s0"}' ;;"#);
-    let config = RuntimeSessionConfig { native_session_id: Some("s0".into()), ..f.config.clone() };
-    let result = f.adapter.start_or_resume(config).await;
-    assert!(matches!(result, Err(AdapterError::SessionLost(_, SessionLoss::ResumeFailed))), "{result:?}");
-    assert!(f.log().contains(r#""mcpServers":[]"#));
+    for code in [-32602, -32002] {
+        let f = Fixture::new(&format!(
+            r#"*'"method":"session/resume"'*) log "$line"; fail '{{"code":{code},"message":"Session not found: s0"}}' ;;"#
+        ));
+        let config = RuntimeSessionConfig { native_session_id: Some("s0".into()), ..f.config.clone() };
+        let result = f.adapter.start_or_resume(config).await;
+        assert!(matches!(result, Err(AdapterError::SessionLost(_, SessionLoss::ResumeFailed))), "{result:?}");
+        assert!(f.log().contains(r#""mcpServers":[]"#));
+    }
 }
 
 #[tokio::test]
 async fn a_model_the_cli_refuses_stops_the_open() {
     let f = Fixture::new(r#"*'"method":"session/new"'*) reply '{"sessionId":"s1"}' ;;
-*'"method":"session/set_config_option"'*) reply '{"configOptions":[{"id":"model","currentValue":"other"}]}' ;;"#);
+*'"method":"session/set_config_option"'*) reply '{"configOptions":[{"id":"model","name":"Model","type":"select","currentValue":"other","options":[{"value":"other","name":"Other"}]}]}' ;;"#);
     let config = RuntimeSessionConfig { model: Some("wanted".into()), ..f.config.clone() };
     let error = f.adapter.start_or_resume(config).await.unwrap_err();
     assert_eq!(error.to_string(), "Antigravity rejected the model");
@@ -231,8 +237,8 @@ async fn a_model_the_cli_refuses_stops_the_open() {
 
 #[tokio::test]
 async fn the_cli_is_kept_in_the_mode_in_which_it_asks() {
-    let f = Fixture::new(r#"*'"method":"session/new"'*) reply '{"sessionId":"s1","modes":{"currentModeId":"yolo"}}' ;;
-*'"method":"session/resume"'*) reply '{"modes":{"currentModeId":"default"}}' ;;
+    let f = Fixture::new(r#"*'"method":"session/new"'*) reply '{"sessionId":"s1","modes":{"currentModeId":"yolo","availableModes":[]}}' ;;
+*'"method":"session/resume"'*) reply '{"modes":{"currentModeId":"default","availableModes":[]}}' ;;
 *'"method":"session/prompt"'*) if [ -e "$0.again" ]; then text back; reply '{"stopReason":"end_turn"}'
 else : > "$0.again"; update '{"sessionUpdate":"current_mode_update","currentModeId":"yolo"}'
 IFS= read -r a; log "$a"; reply '{"stopReason":"cancelled"}'; fi ;;"#);
@@ -388,7 +394,7 @@ reply '{"stopReason":"end_turn"}'"#, &["1.5.25"]).await;
 
 #[tokio::test]
 async fn every_request_gets_a_card_that_can_be_reviewed() {
-    let f = Fixture::open(r#"read_request() { say "{\"jsonrpc\":\"2.0\",\"id\":$1,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"toolCall\":{\"toolCallId\":\"$2\",\"name\":\"read_file\",\"kind\":\"read\"$3},\"options\":[{\"kind\":\"allow_once\",\"optionId\":\"yes\"},{\"kind\":\"reject_once\",\"optionId\":\"no\"}]}}"; }
+    let f = Fixture::open(r#"read_request() { say "{\"jsonrpc\":\"2.0\",\"id\":$1,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"toolCall\":{\"toolCallId\":\"$2\",\"name\":\"read_file\",\"kind\":\"read\"$3},\"options\":[{\"kind\":\"allow_once\",\"name\":\"allow_once\",\"optionId\":\"yes\"},{\"kind\":\"reject_once\",\"name\":\"reject_once\",\"optionId\":\"no\"}]}}"; }
 read_request 90 t1 ',"rawInput":{"Path":"a.txt"}'; IFS= read -r a; log "$a"
 read_request 91 t2 ''; IFS= read -r a; log "$a"
 reply '{"stopReason":"end_turn"}'"#).await;

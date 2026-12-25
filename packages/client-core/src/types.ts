@@ -1,7 +1,7 @@
 import type { IncomingTask, IncomingTaskDecision, IncomingTaskOutcome } from "./models/incoming-tasks.ts";
 import type { WorkTaskPullRequest } from "./models/pull-requests.ts";
 import type { DiscoveredProject, RuntimeSummary, UsageSummary } from "@bosun/identity";
-import type { DevelopmentPortsState, FolderNavigation, MachineTaskPolicy, PermissionMode, ProjectFolders, WorkspaceCleanupAfter } from "@bosun/protocol";
+import type { DevelopmentPortsState, FolderNavigation, MachineTaskPolicy, PermissionMode, ProjectFolders, UsageConsentState, WorkspaceCleanupAfter } from "@bosun/protocol";
 import type { TaskPolicyEdit } from "./models/task-policy.ts";
 import type {
   BrowserShareSessionRecord,
@@ -89,6 +89,9 @@ export interface Machine {
   blockedRuntimes?: RuntimeId[];
   projects: ProjectInfo[];
   usage?: UsageSummary;
+  /** Whose history and quota the machine may read. Older machines say nothing. */
+  usageConsent?: UsageConsentState;
+  usageImport?: "idle" | "running" | "complete" | "failed";
   workspaceCleanup?: WorkspaceCleanupAfter;
   supportsWorktree?: boolean;
   supportsScratch?: boolean;
@@ -328,6 +331,8 @@ export interface ToolRunItem {
   kind: "tool_run";
   id: string;
   summary: string;
+  /** Commands and tools: a failed one is normal while an agent works, so it does not stand out. */
+  quiet?: true;
   steps: ToolStep[];
   ts: number;
 }
@@ -617,10 +622,25 @@ export interface UsageBucket {
   byRuntimeTokens: Partial<Record<RuntimeLabel, number>>;
 }
 
+export interface UsageFilter {
+  range: UsageRange;
+  machineId: MachineId | null;
+  runtime: RuntimeLabel | null;
+}
+
+/** A machine that keeps the numbers of these agents back until someone allows them. */
+export interface UsageConsentRequest {
+  machineId: MachineId;
+  machineName: string;
+  online: boolean;
+  runtimes: RuntimeId[];
+}
+
 export interface UsageModelRow {
   model: string;
   runtime: RuntimeLabel;
-  costUsd: number;
+  /** Null for a model without a price. */
+  costUsd: number | null;
   tokens: number;
   shareCost: number;
   shareTokens: number;
@@ -661,6 +681,10 @@ export interface UsageCapabilities {
   tokenSplitAvailable: boolean;
   cacheWriteAvailable: boolean;
   cacheSavingsAvailable: boolean;
+  /** False when no selected machine reported history, so the totals are unknown rather than zero. */
+  historyAvailable?: boolean;
+  /** False when no request of the selection has a price. */
+  costAvailable?: boolean;
   notes?: string[];
 }
 
@@ -675,6 +699,7 @@ export interface UsageSnapshot {
   models: UsageModelRow[];
   limits: QuotaLimitItem[];
   capabilities?: UsageCapabilities;
+  consent?: UsageConsentRequest[];
 }
 
 export interface DeviceRosterItem {
@@ -797,7 +822,7 @@ export interface BosunDataSource {
   incomingTasks?(): IncomingTask[];
   /** Signs one decision. With `remember` the target treats every later task of that machine the same way. */
   decideIncomingTask?(id: string, decision: IncomingTaskDecision, remember: boolean): Promise<IncomingTaskOutcome>;
-  usage(filter: { range: UsageRange; machineId: MachineId | null; runtime: RuntimeLabel | null }): UsageSnapshot;
+  usage(filter: UsageFilter): UsageSnapshot;
   devices(): DeviceRosterItem[];
   pendingDeviceJoins?(): PendingDeviceJoin[];
   respondDeviceJoin?(id: string, approve: boolean): Promise<void>;
@@ -887,6 +912,8 @@ export interface BosunDataSource {
   stopDevelopmentServer?(threadId: ThreadId, server: DevelopmentServer): Promise<void>;
   setWorkspaceCleanup(machineId: MachineId, after: WorkspaceCleanupAfter): Promise<void>;
   refreshUsage(machineId?: MachineId): Promise<void>;
+  /** Lets a machine read the history and quota of these agents, on top of those it may read already. */
+  allowUsage?(machineId: MachineId, runtimes: readonly RuntimeId[]): Promise<void>;
   refreshRuntimes?(machineId: MachineId): Promise<void>;
   getWebPushCapability?(): { supported: boolean; vapidPublicKey?: string };
   getRegisteredWebPush?(): WebPushRegistrationPayload | null;

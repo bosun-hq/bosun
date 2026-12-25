@@ -424,4 +424,88 @@ esac
     expect(session.thread(old)?.summary.move?.to).toBe(moved.threadId);
     expect(listed()).not.toContain(old);
   }, 60_000);
+
+  test("shows the token history of a computer once its owner allows it", async () => {
+    // Two turns as Codex 0.177.4 writes them: each request is in the file twice.
+    const now = Date.now();
+    for (const on of [studio, server]) {
+      const dir = join(on.home, ".codex/sessions", new Date(now).toISOString().slice(0, 10).replaceAll("-", "/"));
+      mkdirSync(dir, { recursive: true });
+      const id = `01a2ab68-7623-7df3-9ae5-${on.name === "studio" ? "a" : "b"}5766a38659c`;
+      const count = (n: number) => ({
+        input_tokens: 1000 * n, cached_input_tokens: 600 * n, cache_write_input_tokens: 0, output_tokens: 50 * n, reasoning_output_tokens: 10 * n, total_tokens: 1050 * n,
+      });
+      const lines = [
+        { type: "session_meta", payload: { account_scoped: true, session_id: id, id, cwd: on.repo, originator: "codex_exec", cli_version: "0.177.4", source: "exec", model_provider: "openai" } },
+        ...[1, 2].flatMap(n => [
+          { type: "turn_context", payload: { turn_id: `turn-${n}`, cwd: on.repo, model: "gpt-6-astra", summary: "none" } },
+          { type: "token_usage_record", payload: { thread_id: id, turn_id: `turn-${n}`, session_id: id, response_id: `resp_${n}`, model: "gpt-6-astra", usage: count(1), turn_token_usage: count(1), thread_token_usage: count(n) } },
+          { type: "event_msg", payload: { type: "token_count", info: { total_token_usage: count(n), last_token_usage: count(1), last_usage_includes_reasoning: true, model_context_window: 258400 }, rate_limits: null } },
+        ]),
+      ];
+      writeFileSync(join(dir, `rollout-2026-12-25T04-14-39-${id}.jsonl`),
+        lines.map((line, i) => JSON.stringify({ timestamp: new Date(now - 60_000 + i * 1000).toISOString(), ordinal: i, ...line })).join("\n") + "\n");
+    }
+    const usage = (machineId: string | null = null, range: "24h" | "7d" = "7d") => session.usage({ range, machineId, runtime: "Codex" });
+
+    expect(usage(studio.id)).toMatchObject({ totalTokens: 0, capabilities: { historyAvailable: false } });
+    expect(usage().consent?.map(c => `${c.machineId} ${c.runtimes}`).sort()).toEqual([studio, server].map(c => `${c.id} codex`).sort());
+
+    await session.allowUsage(studio.id, ["codex"]);
+    await until("the history of the studio", () => usage(studio.id).totalTokens > 0, 30_000);
+    expect(usage(studio.id)).toMatchObject({
+      totalTokens: 2100,
+      tokenSplit: { cacheRead: 1200, uncachedInput: 800, output: 100 },
+      models: [{ model: "gpt-6-astra", runtime: "Codex", tokens: 2100, shareTokens: 1 }],
+      capabilities: { historyAvailable: true, costAvailable: true },
+    });
+    expect(usage(studio.id).totalCostUsd).toBeGreaterThan(0);
+    expect(usage(studio.id, "24h").totalTokens).toBe(2100);
+    expect(usage().consent?.map(c => c.machineId)).toEqual([server.id]);
+
+    await session.allowUsage(server.id, ["codex"]);
+    await until("the history of both", () => usage().totalTokens === 4200, 30_000);
+    expect(usage().consent).toBeUndefined();
+  }, 90_000);
+
+  test("counts each turn of every agent soon after it ends, exactly as its log says", async () => {
+    const script = (name: string, file: string, ...args: string[]) =>
+      writeFileSync(join(server.home, "bin", name), `#!/bin/sh\nexec ${process.execPath} ${join(import.meta.dir, file)} ${args.join(" ")} "$@"\n`, { mode: 0o755 });
+    script("claude", "rust-daemon/scripted-claude.ts", server.home);
+    script("agy", "scripted-agy.fixture.ts");
+    await session.refreshRuntimes(server.id);
+    await until("three agents", () => server.machine()?.runtimes.filter(r => r.login === "logged_in").length === 3);
+    await session.allowUsage(server.id, ["codex", "claude", "agy"]);
+    await until("the first report", () => server.machine()?.usage?.history && server.machine()?.usageImport === "complete", 30_000);
+    // The page after a reload reads the same inventory.
+    const usage = (runtime: "Codex" | "Claude Code" | "Antigravity") => session.usage({ range: "24h", machineId: server.id, runtime });
+
+    for (const { runtimeId, runtime, turn, model } of [
+      { runtimeId: "codex", runtime: "Codex", turn: { cacheRead: 600, cacheWrite: 0, uncachedInput: 400, output: 50 }, model: "gpt-6.2-sol" },
+      { runtimeId: "claude", runtime: "Claude Code", turn: { cacheRead: 300, cacheWrite: 200, uncachedInput: 100, output: 40 }, model: "claude-opus-5-5" },
+      { runtimeId: "agy", runtime: "Antigravity", turn: { cacheRead: 200, cacheWrite: 0, uncachedInput: 300, output: 30 }, model: "gemini-4-neon" },
+    ] as const) {
+      const before = usage(runtime);
+      const total = turn.cacheRead + turn.cacheWrite + turn.uncachedInput + turn.output;
+      const thread = await session.createThread({ ...base(server), runtimeId, workspaceMode: "scratch", title: runtime, text: "记用量 1" });
+      for (const n of [1, 2]) {
+        if (n > 1) await session.sendMessage(thread, `记用量 ${n}`, []);
+        await until(`a reply of ${runtime}`, () => text(thread).includes(`记用量 ${n}`));
+        await until(`turn ${n} of ${runtime} in the usage`, () => usage(runtime).totalTokens === before.totalTokens + n * total, 10_000);
+      }
+      const { tokenSplit, models, totalCostUsd } = usage(runtime);
+      for (const [kind, tokens] of Object.entries(turn))
+        expect([kind, tokenSplit[kind as keyof typeof turn] - before.tokenSplit[kind as keyof typeof turn]]).toEqual([kind, 2 * tokens]);
+      expect(models.find(row => row.model === model)).toMatchObject({ runtime, tokens: 2 * total });
+      expect(totalCostUsd).toBeGreaterThan(before.totalCostUsd);
+    }
+
+    // A new daemon counts nothing twice.
+    const all = () => session.usage({ range: "7d", machineId: server.id, runtime: null });
+    const [totalTokens, at] = [all().totalTokens, server.machine()!.usage!.history!.at];
+    await server.stop();
+    await server.start();
+    await until("the report of the new daemon", () => server.machine()!.usage!.history!.at > at, 30_000);
+    expect(all().totalTokens).toBe(totalTokens);
+  }, 120_000);
 });

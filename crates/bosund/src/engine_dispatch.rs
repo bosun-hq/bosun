@@ -30,7 +30,7 @@ use crate::crypto::{
 };
 use crate::engine::{
     deliver_task_result_to_parent, emit_task_card_if_tracked, end_with_result, gen_id, parse_permission_mode_strict,
-    provision_child_thread_for_subtask, spawn_background_runtime_probes, thread_exists,
+    ask_agent, provision_child_thread_for_subtask, spawn_background_runtime_probes, thread_exists,
     ChildThreadKeyMaterial, ChildThreadProvisionInput, EngineSession, EngineShared,
     IncomingTargetTask, ThreadRuntimeState,
 };
@@ -3231,10 +3231,39 @@ async fn handle_quota_or_runtime_refresh(
     // `agy --version`, `agy acp`, and `agy usage --json` never spawn concurrently.
     let _ = session.publish_discovery(shared, true).await;
     let allow_probe = op == "runtime_refresh" || shared.config.lock().unwrap().has_any_usage_allowed();
-    if !session.disable_background_probes && allow_probe {
-        spawn_background_runtime_probes(Arc::clone(shared), true);
+    if session.disable_background_probes || !allow_probe {
+        return session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
     }
-    session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
+    if op == "runtime_refresh" {
+        spawn_background_runtime_probes(Arc::clone(shared), true);
+        return session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
+    }
+    let shared = Arc::clone(shared);
+    let sender = sender.clone();
+    let cmd_id = cmd_id.to_owned();
+    let session = session.detached(&shared);
+    let later = shared.commands.later(&sender.device, &cmd_id);
+    tokio::spawn(async move {
+        let ask = |runtime| tokio::spawn(ask_agent(Arc::clone(&shared), runtime, true));
+        let asked = RuntimeId::ALL.map(ask);
+        // Clients wait 15 seconds for the answer. A slower agent's numbers still arrive on their own.
+        let wait = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+            let mut answers = Vec::new();
+            for one in asked {
+                answers.extend(one.await.ok().flatten());
+            }
+            answers
+        });
+        let answers = wait.await.unwrap_or_default();
+        shared.discovery_notify.notify_one();
+        let session = session.detached(&shared);
+        if answers.is_empty() || answers.contains(&true) {
+            session.send_accepted(&shared, &sender, &cmd_id, "applied", Map::new());
+        } else {
+            session.send_rejected(&shared, &sender, &cmd_id, "unavailable");
+        }
+        later.done(&session);
+    });
 }
 
 fn check_optional_expiry(body: &Value) -> Result<(), &'static str> {

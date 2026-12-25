@@ -6673,6 +6673,20 @@ button.settings-row:hover {
   color: var(--description);
 }
 
+.bosun-usage-note--consent {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.bosun-usage-note--consent .btn {
+  flex-shrink: 0;
+}
+
+.usage-page .bosun-usage-notes {
+  margin-bottom: 16px;
+}
+
 .bosun-usage-cost-body {
   display: flex;
   flex-direction: column;
@@ -11976,6 +11990,7 @@ pre.bosun-server-preview__frame {
   }
 
   .bosun-project-machines .btn--sm,
+  .bosun-usage-note--consent .btn--sm,
   .bosun-new-thread__machine-note .btn--sm {
     min-height: 44px;
     padding-inline: 16px;

@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { Pencil, Plus, Trash2 } from "lucide-react";
 import {
   applyContextEdit,
+  defaultMachine,
   EMPTY_PROJECT_CONTEXT,
   formatRelativeTime,
   isContextTooLarge,
@@ -14,6 +15,7 @@ import {
   type ProjectHome,
   type ThreadId,
 } from "@bosun/client-core";
+import { createProjectChat } from "./createProjectChat.ts";
 
 interface Draft {
   /** What the user saw when they started to edit. */
@@ -39,19 +41,52 @@ export function ProjectContextPanel({
   onOpenChat: () => void;
 }) {
   const { chat } = home;
-  if (!chat) {
-    return (
-      <div className="bosun-project-context" data-testid="project-context">
-        <p className="bosun-project-context__note">在对话里发出第一条消息后，就可以填写项目的目标和规则。</p>
-        <button type="button" className="btn btn--secondary" onClick={onOpenChat}>
-          去对话
-        </button>
-      </div>
-    );
-  }
+  if (!chat) return <NoContextYet source={source} home={home} onOpenChat={onOpenChat} />;
   // The chat gets a new ID when it moves to another machine. What was typed belongs to the project.
   const draftId = chat.earlier?.[0]?.id ?? chat.id;
   return <ContextForm key={draftId} source={source} draftId={draftId} chatId={chat.id} {...shownContext(chat)} onOpenThread={onOpenThread} />;
+}
+
+/** The main chat holds the context, so a project without one starts it here, still without a message. */
+function NoContextYet({ source, home, onOpenChat }: { source: BosunDataSource; home: ProjectHome; onOpenChat: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const machines = source.machines().filter(m =>
+    m.online && m.supportsProjectChat && m.supportsProjectContext && home.members.some(x => x.machineId === m.id));
+  const machine = source.connection() === "connected" ? defaultMachine([], machines) : null;
+
+  const start = async () => {
+    if (!machine || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const projectId = home.members.find(x => x.machineId === machine.id)!.projectId;
+      await createProjectChat(source, machine, { projectId, title: home.name });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "没能开始，请重试。");
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="bosun-project-context" data-testid="project-context">
+      <p className="bosun-project-context__note">
+        {machine
+          ? "写下项目的目标和规则，之后在这个项目里新开的线程都会带上。已有的线程不会带上。"
+          : "项目的机器上线后，就可以填写目标和规则。"}
+      </p>
+      {machine ? (
+        <button type="button" className="btn btn--primary" data-testid="project-context-start" disabled={busy} onClick={() => void start()}>
+          {busy ? "正在准备…" : "填写目标和规则"}
+        </button>
+      ) : (
+        <button type="button" className="btn btn--secondary" onClick={onOpenChat}>
+          去对话
+        </button>
+      )}
+      {error && <p role="alert" style={{ color: "var(--danger)" }}>{error}</p>}
+    </div>
+  );
 }
 
 function ContextForm({

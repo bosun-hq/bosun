@@ -80,6 +80,10 @@ impl Subagents {
         self.any_background
     }
 
+    pub(super) fn running(&self) -> bool {
+        !self.background.is_empty()
+    }
+
     fn put(&mut self, item: &str, kind: &'static str, status: &str, mut data: Map<String, Value>, native: Value) -> TurnEvent {
         if kind == "subagent" {
             let now = chrono::Utc::now().timestamp_millis();
@@ -274,6 +278,7 @@ impl Subagents {
                 self.patch(&item, status, data)
             }
             "task_notification" => {
+                self.background.remove(task);
                 let item = self.tasks.get(task)?.clone();
                 let status = match message["status"].as_str() {
                     Some("completed") => "completed",

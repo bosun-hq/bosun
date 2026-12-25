@@ -153,8 +153,19 @@ pub fn parse_semver_triple(v: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
+/// Whether `version` is `x.y.z`, each a number of at most 8 digits without a leading zero. Bosun compares
+/// and stops no other version (protocol §10.5).
+pub(crate) fn is_canonical_version(version: &str) -> bool {
+    version.split('.').count() == 3
+        && version.split('.').all(|part| {
+            (1..=8).contains(&part.len())
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && (part == "0" || !part.starts_with('0'))
+        })
+}
+
 pub fn agy_version_is_supported(version: &str) -> bool {
-    let Some(v) = parse_semver_triple(version) else {
+    let Some(v) = parse_semver_triple(version).filter(|_| is_canonical_version(version)) else {
         return false;
     };
     let min = parse_semver_triple(AGY_MINIMUM_VERSION).unwrap();
@@ -687,7 +698,8 @@ fn merge_acp_tool_call(existing: Option<&Value>, update: &Value) -> Value {
         .unwrap_or_default();
     if let Some(obj) = update.as_object() {
         for (k, v) in obj {
-            if k != "sessionUpdate" {
+            // In ACP version 1 null leaves a field of the call as it was, as leaving it out does.
+            if k != "sessionUpdate" && !v.is_null() {
                 merged.insert(k.clone(), v.clone());
             }
         }
@@ -913,8 +925,35 @@ fn build_acp_policy_and_binding(
     )
 }
 
+/// A link to a resource as Markdown (`messageText` in `adapters/dsh/adapter.ts`).
+fn resource_link(content: &Value) -> Option<String> {
+    let uri = content["uri"].as_str().filter(|_| content["type"] == "resource_link")?;
+    let name = content["title"].as_str().filter(|title| !title.is_empty()).or_else(|| content["name"].as_str())?;
+    let mut link = String::from("[");
+    for c in name.chars() {
+        if matches!(c, '[' | ']' | '\\') {
+            link.push('\\');
+        }
+        link.push(c);
+    }
+    link.push_str("](<");
+    for c in uri.chars() {
+        if c.is_whitespace() || matches!(c, '<' | '>') {
+            for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                link.push_str(&format!("%{byte:02X}"));
+            }
+        } else {
+            link.push(c);
+        }
+    }
+    Some(link + ">)")
+}
+
 fn extract_acp_chunk_text(update: &Value) -> Option<String> {
     if let Some(content) = update.get("content") {
+        if let Some(link) = resource_link(content) {
+            return Some(link);
+        }
         if let Some(t) = content
             .get("text")
             .or_else(|| content.get("thinking"))
@@ -991,8 +1030,7 @@ pub fn parse_acp_session_updates(params: &Value) -> Vec<TurnEvent> {
             }
         }
         "compaction_update" => {
-            let st = update.get("status").and_then(Value::as_str);
-            if matches!(st, None | Some("completed")) {
+            if update["status"] == "completed" {
                 vec![TurnEvent::CompactionCompleted]
             } else {
                 Vec::new()
@@ -1221,7 +1259,7 @@ impl AgyAcpAdapter {
         &self,
         proc: &AcpProcess,
         mut answer: oneshot::Receiver<link::Reply>,
-        frames: u64,
+        receipts: u64,
     ) -> link::Reply {
         let receipt = tokio::time::Instant::now() + RECEIPT_LIMIT;
         let mut received = false;
@@ -1251,13 +1289,9 @@ impl AgyAcpAdapter {
                 }
                 () = tokio::time::sleep_until(receipt), if !received => {
                     received = true;
-                    if proc.link.frames() == frames {
+                    if proc.link.receipts() == receipts {
                         proc.shutdown().await;
-                        return Err(outcome::failed(
-                            crate::thread_ops::FailureClass::TransportError,
-                            false,
-                            "Antigravity did not confirm it received the message",
-                        ));
+                        return Err(unconfirmed());
                     }
                 }
             }
@@ -1399,6 +1433,14 @@ impl RuntimeAdapter for AgyAcpAdapter {
                     link.configure("thought_level", effort, "thought level").await?;
                 }
             }
+            // Setting them may have shown another mode. The next message opens the session again.
+            if let Some(failure) = link.halted().and_then(halt_failure) {
+                return Err(failure);
+            }
+            if !link.in_native_mode() {
+                proc.shutdown().await;
+                return Err(outcome::permission(outcome::MODE));
+            }
             let active_model = link.native.lock().unwrap_or_else(|e| e.into_inner()).model.clone();
             if self.interrupted.load(Ordering::SeqCst) {
                 return Ok(TurnResult { text: String::new(), native_session_id: Some(sid), interrupted: true });
@@ -1408,7 +1450,8 @@ impl RuntimeAdapter for AgyAcpAdapter {
             let mut prompt_blocks: Vec<Value> = Vec::new();
             let mut non_image_files: Vec<PathBuf> = Vec::new();
             for path in &attachments {
-                if let Some((b64, mime, _, _)) = crate::tool_images::encode_image_file_base64(path) {
+                let image = link.images.load(Ordering::SeqCst).then(|| crate::tool_images::encode_image_file_base64(path));
+                if let Some((b64, mime, _, _)) = image.flatten() {
                     prompt_blocks.push(json!({
                         "type": "image",
                         "mimeType": mime,
@@ -1476,6 +1519,9 @@ impl RuntimeAdapter for AgyAcpAdapter {
                             flush_thought(&mut active_thought, &forward_outer);
                             accumulated.push_str(text);
                         }
+                        TurnEvent::AssistantMessageCompleted { .. } if !accumulated.is_empty() => {
+                            accumulated.push_str("\n\n");
+                        }
                         TurnEvent::Usage {
                             ref mut model,
                             ref mut native_session_id,
@@ -1507,10 +1553,15 @@ impl RuntimeAdapter for AgyAcpAdapter {
             });
 
             let prompt = json!({ "sessionId": sid, "prompt": prompt_blocks });
-            let frames = link.frames();
-            let res = match link.send("session/prompt", prompt).await {
-                Ok(answer) => self.wait_for_result(&proc, answer, frames).await,
-                Err(error) => Err(error),
+            let receipts = link.receipts();
+            let res = match tokio::time::timeout(RECEIPT_LIMIT, link.send("session/prompt", prompt)).await {
+                Ok(Ok(answer)) => self.wait_for_result(&proc, answer, receipts).await,
+                Ok(Err(error)) => Err(error),
+                // The CLI stopped reading in the middle of the line.
+                Err(_) => {
+                    proc.shutdown().await;
+                    Err(unconfirmed())
+                }
             };
 
             let stopped = self.interrupted.load(Ordering::SeqCst);
@@ -1540,11 +1591,8 @@ impl RuntimeAdapter for AgyAcpAdapter {
                     let _ = tx.send(usage);
                 }
             }
-            match link.halted() {
-                Some(Halt::Drift) => return Err(outcome::permission(outcome::DRIFT)),
-                Some(Halt::Quarantine) => return Err(outcome::permission(outcome::QUARANTINED)),
-                Some(Halt::Breach) => return Err(outcome::permission(outcome::UNMEDIATED)),
-                Some(Halt::Rules) | None => {}
+            if let Some(failure) = link.halted().and_then(halt_failure) {
+                return Err(failure);
             }
             let interrupted = stopped
                 || link.halted().is_some()
@@ -1602,6 +1650,24 @@ impl RuntimeAdapter for AgyAcpAdapter {
     }
 }
 
+fn unconfirmed() -> AdapterError {
+    outcome::failed(
+        crate::thread_ops::FailureClass::TransportError,
+        false,
+        "Antigravity did not confirm it received the message",
+    )
+}
+
+/// How a turn that Bosun stopped fails. A new rule only cancels it.
+fn halt_failure(halt: Halt) -> Option<AdapterError> {
+    match halt {
+        Halt::Rules => None,
+        Halt::Drift => Some(outcome::permission(outcome::DRIFT)),
+        Halt::Quarantine => Some(outcome::permission(outcome::QUARANTINED)),
+        Halt::Breach => Some(outcome::permission(outcome::UNMEDIATED)),
+    }
+}
+
 /// Opens or resumes the session and brings it into the state a turn needs. `None` when the CLI was told
 /// that its questions are shown, and its version is not one of `relayed`.
 async fn open_session(
@@ -1617,11 +1683,18 @@ async fn open_session(
             json!({
                 "protocolVersion": 1,
                 "clientCapabilities": if relayed.is_some() { json!({ "elicitation": { "form": {} } }) } else { json!({}) },
-                "clientInfo": { "name": "bosund", "version": env!("CARGO_PKG_VERSION") }
+                "clientInfo": { "name": "bosun", "version": env!("CARGO_PKG_VERSION") }
             }),
         )
         .await
         .map_err(|e| outcome::classify(e, false))?;
+    if init["protocolVersion"] != 1 {
+        return Err(outcome::failed(
+            crate::thread_ops::FailureClass::RuntimeUnavailable,
+            false,
+            "Antigravity speaks a version of ACP that Bosun does not support",
+        ));
+    }
     let version = init["agentInfo"]["version"].as_str().map(str::to_owned);
     if let Some(failure) = quarantine::gate(link.data_dir().as_deref(), version.as_deref()) {
         return Err(AdapterError::Failed(RuntimeId::Agy, failure));
@@ -1630,6 +1703,16 @@ async fn open_session(
         return Ok(None);
     }
     *link.version.lock().unwrap_or_else(|e| e.into_inner()) = version;
+    let capabilities = &init["agentCapabilities"];
+    // Every later open continues the session.
+    if !capabilities["sessionCapabilities"]["resume"].is_object() {
+        return Err(outcome::failed(
+            crate::thread_ops::FailureClass::RuntimeUnavailable,
+            false,
+            "Antigravity cannot resume sessions",
+        ));
+    }
+    link.images.store(capabilities["promptCapabilities"]["image"] == true, Ordering::SeqCst);
 
     let mut params = json!({ "cwd": config.cwd, "mcpServers": [] });
     let resume = config.native_session_id.as_deref();
@@ -1641,11 +1724,10 @@ async fn open_session(
     };
     let opened =
         link.request(method, params).await.map_err(|e| outcome::classify(e, resume.is_some()))?;
-    let session = resume.or_else(|| opened["sessionId"].as_str()).filter(|s| !s.is_empty()).ok_or_else(|| {
+    let session = link.session.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or_else(|| {
         AdapterError::Protocol(RuntimeId::Agy, "session/new returned no sessionId".into())
     })?;
-    *link.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(session.to_owned());
-    link.pin_mode(&opened).await?;
+    link.pin_mode().await?;
     if let Some(model) = extract_acp_config_model(&opened) {
         link.native.lock().unwrap_or_else(|e| e.into_inner()).model = Some(model);
     }
@@ -1657,7 +1739,7 @@ async fn open_session(
     if let Some(effort) = effort {
         link.configure("thought_level", model_effort_str(effort), "thought level").await?;
     }
-    Ok(Some(session.to_owned()))
+    Ok(Some(session))
 }
 
 #[cfg(test)]
@@ -1979,7 +2061,7 @@ if [ "$1" = "acp" ]; then
     case "$line" in
       *'"method":"initialize"'*)
         id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"agentInfo":{{"version":"1.5.25"}}}}}}\n' "$id"
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentInfo":{{"name":"agy","version":"1.5.25"}},"agentCapabilities":{{"promptCapabilities":{{"image":true}},"sessionCapabilities":{{"resume":{{}}}}}}}}}}\n' "$id"
         ;;
       *'"method":"session/new"'*)
         id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
@@ -1991,7 +2073,7 @@ if [ "$1" = "acp" ]; then
         ;;
       *'"method":"session/prompt"'*)
         id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"agy-ok"}}}}}}}}\n'
+        printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy_sess_1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"agy-ok"}}}}}}}}\n'
         printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
         ;;
     esac
@@ -2131,7 +2213,7 @@ while IFS= read -r line; do
         *'"elicitation"'*) ;;
         *) echo "expected elicitation capability" >&2; exit 93 ;;
       esac
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"agentInfo":{{"version":"1.5.25"}}}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentInfo":{{"name":"agy","version":"1.5.25"}},"agentCapabilities":{{"promptCapabilities":{{"image":true}},"sessionCapabilities":{{"resume":{{}}}}}}}}}}\n' "$id"
       ;;
     *'"method":"session/new"'*)
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy_int_1"}}}}\n' "$id"
@@ -2141,7 +2223,7 @@ while IFS= read -r line; do
         *'"configId":"model"'*'"value":"gemini-3-pro"'*) saw_model=1 ;;
         *'"configId":"thought_level"'*'"value":"high"'*) saw_thought=1 ;;
       esac
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"configOptions":[{{"id":"model","name":"Model","type":"select","currentValue":"gemini-3-pro","options":[{{"value":"gemini-3-pro","name":"Pro"}}]}},{{"id":"thought_level","name":"Thought level","type":"select","currentValue":"high","options":[{{"value":"high","name":"High"}}]}}]}}}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
       if [ "$saw_model" != "1" ] || [ "$saw_thought" != "1" ]; then
@@ -2153,23 +2235,23 @@ while IFS= read -r line; do
         *) echo "missing attachment path" >&2; exit 95 ;;
       esac
       # 1. Tool call started
-      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"tool_call","toolCallId":"tc_1","name":"run_command","kind":"execute","status":"in_progress","rawInput":{{"CommandLine":"cargo check"}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy_int_1","update":{{"sessionUpdate":"tool_call","toolCallId":"tc_1","title":"run_command","name":"run_command","kind":"execute","status":"in_progress","rawInput":{{"CommandLine":"cargo check"}}}}}}}}\n'
       # 2. Request permission offering allow_always AND allow_once -> MUST pick allow_once!
-      printf '{{"jsonrpc":"2.0","id":701,"method":"session/request_permission","params":{{"sessionId":"agy_int_1","toolCall":{{"toolCallId":"tc_1","name":"run_command","kind":"execute","rawInput":{{"CommandLine":"cargo check"}}}},"options":[{{"kind":"allow_always","optionId":"opt_always"}},{{"kind":"allow_once","optionId":"opt_once"}},{{"kind":"reject_once","optionId":"opt_reject"}}]}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":701,"method":"session/request_permission","params":{{"sessionId":"agy_int_1","toolCall":{{"toolCallId":"tc_1","name":"run_command","kind":"execute","rawInput":{{"CommandLine":"cargo check"}}}},"options":[{{"kind":"allow_always","name":"allow_always","optionId":"opt_always"}},{{"kind":"allow_once","name":"allow_once","optionId":"opt_once"}},{{"kind":"reject_once","name":"reject_once","optionId":"opt_reject"}}]}}}}\n'
       IFS= read -r perm1
       case "$perm1" in
         *'"id":701'*'"optionId":"opt_once"'*) ;;
         *) echo "expected opt_once, got: $perm1" >&2; exit 96 ;;
       esac
       # 3. Request permission offering ONLY allow_always -> MUST reply cancelled!
-      printf '{{"jsonrpc":"2.0","id":702,"method":"session/request_permission","params":{{"sessionId":"agy_int_1","toolCall":{{"toolCallId":"tc_2","name":"run_command","kind":"execute","rawInput":{{"CommandLine":"rm -rf /tmp/x"}}}},"options":[{{"kind":"allow_always","optionId":"opt_always_only"}}]}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":702,"method":"session/request_permission","params":{{"sessionId":"agy_int_1","toolCall":{{"toolCallId":"tc_2","name":"run_command","kind":"execute","rawInput":{{"CommandLine":"rm -rf /tmp/x"}}}},"options":[{{"kind":"allow_always","name":"allow_always","optionId":"opt_always_only"}}]}}}}\n'
       IFS= read -r perm2
       case "$perm2" in
         *'"id":702'*'"outcome":"cancelled"'*) ;;
         *) echo "expected cancelled when only allow_always offered, got: $perm2" >&2; exit 97 ;;
       esac
       # 4. Elicitation form question
-      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"tool_call","toolCallId":"tc_q","name":"ask_question","kind":"other","status":"in_progress"}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy_int_1","update":{{"sessionUpdate":"tool_call","toolCallId":"tc_q","title":"ask_question","name":"ask_question","kind":"other","status":"in_progress"}}}}}}\n'
       printf '{{"jsonrpc":"2.0","id":703,"method":"elicitation/create","params":{{"sessionId":"agy_int_1","toolCallId":"tc_q","mode":"form","message":"Deployment choice","requestedSchema":{{"type":"object","properties":{{"q1":{{"type":"string","title":"Select region","oneOf":[{{"const":"us_east","title":"US East"}},{{"const":"eu_west","title":"EU West"}}]}},"q1_other":{{"type":"string"}}}}}}}}}}\n'
       IFS= read -r q_reply
       case "$q_reply" in
@@ -2177,9 +2259,9 @@ while IFS= read -r line; do
         *) echo "expected accept eu_west, got: $q_reply" >&2; exit 98 ;;
       esac
       # 5. Tool call update with diff + completion + context usage update
-      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"tool_call","toolCallId":"tc_edit","name":"edit_file","kind":"edit","status":"completed","rawInput":{{"Path":"{edit}"}},"content":[{{"type":"diff","path":"{edit}","oldText":"let x = 1;","newText":"let x = 2;"}}]}}}}}}\n'
-      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"usage_update","used":4200,"size":1000000}}}}}}\n'
-      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"agy-interactive-ok"}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy_int_1","update":{{"sessionUpdate":"tool_call","toolCallId":"tc_edit","title":"edit_file","name":"edit_file","kind":"edit","status":"completed","rawInput":{{"Path":"{edit}"}},"content":[{{"type":"diff","path":"{edit}","oldText":"let x = 1;","newText":"let x = 2;"}}]}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy_int_1","update":{{"sessionUpdate":"usage_update","used":4200,"size":1000000}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy_int_1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"agy-interactive-ok"}}}}}}}}\n'
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
       ;;
   esac
@@ -2338,26 +2420,26 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"agentInfo":{"version":"1.5.25"}}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"agy","version":"1.5.25"},"agentCapabilities":{"promptCapabilities":{"image":true},"sessionCapabilities":{"resume":{}}}}}\n' "$id"
       ;;
     *'"method":"session/new"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy_decl_1"}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
-      printf '{"jsonrpc":"2.0","id":801,"method":"session/request_permission","params":{"sessionId":"agy_decl_1","toolCall":{"toolCallId":"tc_d1","name":"run_command","kind":"execute","rawInput":{"CommandLine":"rm -rf build"}},"options":[{"kind":"allow_once","optionId":"once_1"},{"kind":"reject_once","optionId":"no_1"}]}}\n'
+      printf '{"jsonrpc":"2.0","id":801,"method":"session/request_permission","params":{"sessionId":"agy_decl_1","toolCall":{"toolCallId":"tc_d1","name":"run_command","kind":"execute","rawInput":{"CommandLine":"rm -rf build"}},"options":[{"kind":"allow_once","name":"allow_once","optionId":"once_1"},{"kind":"reject_once","name":"reject_once","optionId":"no_1"}]}}\n'
       IFS= read -r p_reply
       case "$p_reply" in
         *'"id":801'*'"optionId":"no_1"'*) ;;
         *) echo "expected no_1, got: $p_reply" >&2; exit 91 ;;
       esac
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"tc_d2","name":"ask_question","kind":"other","status":"in_progress"}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy_decl_1","update":{"sessionUpdate":"tool_call","toolCallId":"tc_d2","title":"ask_question","name":"ask_question","kind":"other","status":"in_progress"}}}\n'
       printf '{"jsonrpc":"2.0","id":802,"method":"elicitation/create","params":{"sessionId":"agy_decl_1","toolCallId":"tc_d2","mode":"form","message":"Optional","requestedSchema":{"type":"object","properties":{"q1":{"type":"string","title":"Proceed?","oneOf":[{"const":"yes","title":"Yes"}]},"q1_other":{"type":"string"}}}}}\n'
       IFS= read -r q_reply
       case "$q_reply" in
         *'"id":802'*'"action":"decline"'*) ;;
         *) echo "expected decline, got: $q_reply" >&2; exit 92 ;;
       esac
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"declined-cleanly"}}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy_decl_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"declined-cleanly"}}}}\n'
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
       ;;
   esac
@@ -2472,7 +2554,7 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"agy","version":"1.5.30"}}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"agy","version":"1.5.30"},"agentCapabilities":{"promptCapabilities":{"image":true},"sessionCapabilities":{"resume":{}}}}}\n' "$id"
       ;;
     *'"method":"session/new"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy_usage_sess_1","configOptions":[{"id":"model","category":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]}]}}\n' "$id"

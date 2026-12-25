@@ -20,6 +20,7 @@ import {
 import { RuntimeDot, SegmentedControl } from "../components/Primitives.tsx";
 import { RuntimeLogo } from "../components/RuntimeLogo.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
+import { UsageConsentNote } from "../components/UsageConsentNote.tsx";
 import { usePreferences } from "../state/preferences.tsx";
 
 export const ALL_USAGE_RANGES: readonly { id: UsageRange; label: string }[] = [
@@ -791,7 +792,7 @@ function DesktopDetailTable({
           share: grand > 0 ? val / grand : 0,
         };
       })
-      .filter(r => r.cost > 0 || r.tokens > 0);
+      .filter(r => (r.cost ?? 0) > 0 || r.tokens > 0);
   }, [data, groupMode, priced]);
 
   return (
@@ -857,7 +858,7 @@ function DesktopDetailTable({
               <div className="bosun-usage-table__numcols tabular">
                 {priced && (
                   <span className="bosun-usage-table__cost" style={{ fontWeight: 600, color: "var(--title)" }}>
-                    {formatMoney(r.cost)}
+                    {r.cost === null ? "—" : formatMoney(r.cost)}
                   </span>
                 )}
                 <span className="bosun-usage-table__share" style={{ color: "var(--description)" }}>
@@ -1002,6 +1003,19 @@ function DesktopLimitsView({ limits }: { limits: readonly QuotaLimitItem[] }) {
   );
 }
 
+/** Why numbers are missing, and the way to let a machine read them. */
+function UsageNotes({ source, data }: { source: BosunDataSource; data: UsageSnapshot }) {
+  const notes = data.capabilities?.notes ?? [];
+  const consent = source.allowUsage ? data.consent ?? [] : [];
+  if (notes.length === 0 && consent.length === 0) return null;
+  return (
+    <div className="bosun-usage-notes" data-testid="usage-capability-notes">
+      {consent.map(request => <UsageConsentNote key={request.machineId} source={source} request={request} />)}
+      {notes.map(note => <div key={note} className="bosun-usage-note">{note}</div>)}
+    </div>
+  );
+}
+
 // ---- Main UsageTab (Desktop UsageView + Mobile UsageScreen, ONE shared component) ----
 
 export function UsageTab({
@@ -1083,6 +1097,9 @@ export function UsageTab({
   };
 
   const metric: UsageMetric = tab === "tokens" ? "tokens" : "cost";
+  const tokensKnown = caps.historyAvailable !== false;
+  const known = tokensKnown && (metric === "tokens" || caps.costAvailable !== false);
+  const headline = !known ? "—" : metric === "cost" ? formatMoney(data.totalCostUsd) : compactNumber(data.totalTokens);
   const machineLabel = machineId ? machines.find(m => m.id === machineId)?.name ?? "机器" : "所有机器";
   const runtimeLabel = runtime ?? "所有运行时";
   const rangeLabel = ALL_USAGE_RANGES.find(r => r.id === range)?.label ?? "30 天";
@@ -1102,10 +1119,10 @@ export function UsageTab({
   const splitTotal = Math.max(1, splitParts.reduce((s, p) => s + p.value, 0));
 
   const renderChart = (style: UsageChartStyle) => {
-    if (data.buckets.length === 0 || data.activeRuntimes.length === 0) {
+    if (!known || data.buckets.length === 0 || data.activeRuntimes.length === 0) {
       return (
         <div data-testid="usage-history-empty" style={{ fontSize: 13.5, color: "var(--description)", padding: "8px 0" }}>
-          暂无历史数据
+          {known || !tokensKnown ? "暂无历史数据" : "暂无费用数据"}
         </div>
       );
     }
@@ -1121,7 +1138,7 @@ export function UsageTab({
     const totalInput = data.tokenSplit.cacheRead + data.tokenSplit.cacheWrite + data.tokenSplit.uncachedInput;
     const factsText = [
       data.sessions > 0 ? `${data.sessions} 个会话` : null,
-      `${data.activeRuntimes.length} 个运行时`,
+      data.activeRuntimes.length > 0 ? `${data.activeRuntimes.length} 个运行时` : null,
     ]
       .filter(Boolean)
       .join(" · ");
@@ -1129,7 +1146,7 @@ export function UsageTab({
     const kpiMetrics: { id: string; label: string; value: string; empty?: boolean; success?: boolean }[] =
       metric === "cost"
         ? [
-            { id: "tokens", label: "总 token", value: compactNumber(data.totalTokens) },
+            { id: "tokens", label: "总 token", value: tokensKnown ? compactNumber(data.totalTokens) : "—", empty: !tokensKnown },
             {
               id: "read",
               label: "缓存读取",
@@ -1202,15 +1219,7 @@ export function UsageTab({
               </div>
             )}
 
-            {caps.notes && caps.notes.length > 0 && (
-              <div className="bosun-usage-notes" data-testid="usage-capability-notes">
-                {caps.notes.map((note, idx) => (
-                  <div key={idx} className="bosun-usage-note">
-                    {note}
-                  </div>
-                ))}
-              </div>
-            )}
+            <UsageNotes source={source} data={data} />
 
             {tab !== "limits" ? (
               <div data-testid={`usage-${metric}`} className="bosun-usage-cost-body">
@@ -1222,7 +1231,7 @@ export function UsageTab({
                       className={`bosun-usage-summary-val tabular${compact ? " bosun-usage-summary-val--compact" : ""}`}
                       data-testid="usage-headline-total"
                     >
-                      {metric === "cost" ? formatMoney(data.totalCostUsd) : compactNumber(data.totalTokens)}
+                      {headline}
                     </div>
                     <span className="bosun-usage-summary-facts tabular">{factsText}</span>
                   </div>
@@ -1377,14 +1386,15 @@ export function UsageTab({
 
       <div className="scroll-body">
         <div className="usage-page">
+          <UsageNotes source={source} data={data} />
           {tab !== "limits" ? (
             <>
               <div>
                 <div className="usage-total" data-testid="usage-headline-total">
-                  {metric === "cost" ? formatMoney(data.totalCostUsd) : compactNumber(data.totalTokens)}
+                  {headline}
                 </div>
                 <div className="tabular" style={{ fontSize: 13, color: "var(--description)", marginTop: 4 }}>
-                  {[data.sessions > 0 ? `${data.sessions} 个会话` : null, `${data.activeRuntimes.length} 个已启用运行时`]
+                  {[data.sessions > 0 ? `${data.sessions} 个会话` : null, data.activeRuntimes.length > 0 ? `${data.activeRuntimes.length} 个已启用运行时` : null]
                     .filter(Boolean)
                     .join(" · ")}
                 </div>
@@ -1465,6 +1475,7 @@ export function UsageTab({
                 <div style={{ fontSize: 13, fontWeight: 500, color: "var(--title)", marginBottom: 8 }}>
                   模型排行
                 </div>
+                {data.models.length === 0 && <div style={{ fontSize: 12.5, color: "var(--description)" }}>暂无数据</div>}
                 {data.models.map((row, idx) => {
                   const share = metric === "cost" ? row.shareCost : row.shareTokens;
                   const meta = runtimeMeta(row.runtime);
@@ -1488,7 +1499,7 @@ export function UsageTab({
                         <div className="tabular" style={{ display: "inline-flex", alignItems: "baseline", gap: 10, flexShrink: 0 }}>
                           <span style={{ fontSize: 12, color: "var(--description)" }}>{formatPercent(share)}</span>
                           <span style={{ fontSize: 13.5, fontWeight: 600, color: "var(--title)" }}>
-                            {metric === "cost" ? formatMoney(row.costUsd) : compactNumber(row.tokens)}
+                            {metric === "tokens" ? compactNumber(row.tokens) : row.costUsd === null ? "—" : formatMoney(row.costUsd)}
                           </span>
                         </div>
                       </div>
@@ -1525,6 +1536,9 @@ export function UsageTab({
                 </span>
               </div>
 
+              {data.limits.length === 0 && (
+                <div style={{ fontSize: 13.5, color: "var(--description)" }}>暂无额度数据。</div>
+              )}
               {data.limits.map(lim => {
                 const isLow = lim.kind === "percent" && (lim.limited || (lim.remainingPct ?? 100) <= 15);
                 const meta = runtimeMeta(lim.runtime);

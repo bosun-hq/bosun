@@ -15,6 +15,7 @@ import {
 import {
   detectWebPushEnvironment,
   runtimeMeta,
+  tightestWindow,
   visibleMachineRuntimes,
   type BosunDataSource,
   type Machine,
@@ -150,13 +151,13 @@ export function MachineScreen({
           ) : (
             runtimes.map(rt => {
               const meta = runtimeMeta(rt.id);
-              const activeWin = rt.limits.find(w => w.remaining !== null || w.limited);
+              const activeWin = tightestWindow(rt);
               const statusText = activeWin
                 ? activeWin.limited
                   ? "已达上限"
-                  : `剩余 ${Math.round((activeWin.remaining ?? 0) * 100)}%`
+                  : `剩余 ${Math.round(activeWin.remaining * 100)}%`
                 : "已就绪";
-              const low = activeWin?.limited || (activeWin?.remaining != null && activeWin.remaining <= 0.15);
+              const low = activeWin !== null && (activeWin.limited || activeWin.remaining <= 0.15);
               return (
                 <div
                   key={rt.id}

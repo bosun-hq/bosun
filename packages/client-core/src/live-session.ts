@@ -103,8 +103,11 @@ import {
   parseRecordFileChanges,
 } from "./models/diff-parser.ts";
 import { formatRelativeTime } from "./models/format.ts";
-import { isRuntimeSignedIn, runtimeMeta } from "./models/runtime-visibility.ts";
+import { isRuntimeSignedIn, RUNTIME_REGISTRY, runtimeMeta } from "./models/runtime-visibility.ts";
+import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
+import { isUsageAllowed, usageHistory } from "./models/usage-history.ts";
 import { followUpReply, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
+import { toolRunOf } from "./models/tool-runs.ts";
 import { MemoryLocalStore, type ProjectionBatch, type WebLocalStore } from "./indexeddb-local-store.ts";
 import type {
   BrowserShareSessionRecord,
@@ -162,7 +165,7 @@ import type {
   ThreadSummary,
   TimelineItem,
   ToolStep,
-  UsageRange,
+  UsageFilter,
   UsageSnapshot,
   WebPushRegistrationPayload,
   CloneProjectInput,
@@ -614,6 +617,9 @@ function recordBodyToTimelineItem(
         ts,
       };
     }
+    case "command":
+    case "tool_call":
+      return toolRunOf(body, ts);
     case "approval_request": {
       const state = body.status === "waiting"
         ? "pending"
@@ -1470,25 +1476,29 @@ export class WebLiveSession implements BosunDataSource {
     return out.sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
-  usage(filter: { range: UsageRange; machineId: MachineId | null; runtime: RuntimeLabel | null }): UsageSnapshot {
+  usage(filter: UsageFilter): UsageSnapshot {
     const machines = this.machines().filter(m => !filter.machineId || m.id === filter.machineId);
-    const activeRuntimes = new Set<RuntimeLabel>();
+    const now = Date.now();
+    const history = usageHistory(machines, filter, now);
+    const activeRuntimes = new Set<RuntimeLabel>(history.activeRuntimes);
     const limits: UsageSnapshot["limits"] = [];
     for (const machine of machines) {
       for (const rt of machine.runtimes) {
         if (!isRuntimeSignedIn(rt) || rt.healthy === false) continue;
         const meta = runtimeMeta(rt.id);
         if (filter.runtime && meta.label !== filter.runtime) continue;
-        activeRuntimes.add(meta.label);
-        for (const win of rt.limits) {
+        if (isUsageAllowed(machine, rt.id)) activeRuntimes.add(meta.label);
+        const groups = extractRuntimeQuotaGroups(machine, rt, now);
+        for (const [group, win] of groups.flatMap(g => g.windows.map(w => [g, w] as const))) {
           if (win.remaining === null && !win.limited) continue;
+          const name = win.window === "five_hour" ? "5 小时窗口" : win.window === "weekly" ? "周额度" : "用量窗口";
           limits.push({
-            id: `${machine.id}:${rt.id}:${win.window}`,
+            id: `${machine.id}:${rt.id}:${group.label ? `${group.key}:` : ""}${win.window}`,
             machineId: machine.id,
             machineName: machine.name,
             runtimeId: rt.id,
             runtime: meta.label,
-            windowLabel: win.window === "five_hour" ? "5 小时窗口" : win.window === "weekly" ? "周额度" : "用量窗口",
+            windowLabel: group.label ? `${group.label} · ${name}` : name,
             kind: "percent",
             remainingPct: win.remaining != null ? Math.round(win.remaining * 100) : 0,
             limited: win.limited,
@@ -1498,22 +1508,12 @@ export class WebLiveSession implements BosunDataSource {
       }
     }
     return {
+      ...history,
       range: filter.range,
-      sessions: this.threadsMap.size,
-      activeRuntimes: [...activeRuntimes],
-      totalCostUsd: 0,
-      totalTokens: 0,
-      tokenSplit: { cacheRead: 0, cacheWrite: 0, output: 0, uncachedInput: 0, cacheSavingsUsd: 0 },
-      buckets: [],
-      models: [],
-      limits: limits.sort((a, b) => (a.remainingPct ?? 100) - (b.remainingPct ?? 100)),
-      capabilities: {
-        ranges: ["24h", "7d", "30d", "90d"],
-        machineFilter: true,
-        tokenSplitAvailable: false,
-        cacheWriteAvailable: false,
-        cacheSavingsAvailable: false,
-      },
+      // The history does not say how many sessions it covers.
+      sessions: 0,
+      activeRuntimes: RUNTIME_REGISTRY.map(r => r.label).filter(label => activeRuntimes.has(label)),
+      limits: limits.sort((a, b) => Number(b.limited) - Number(a.limited) || (a.remainingPct ?? 100) - (b.remainingPct ?? 100)),
     };
   }
 
@@ -2560,7 +2560,8 @@ export class WebLiveSession implements BosunDataSource {
       const permissionCap: PermissionMode | undefined = typeof policyCapStr === "string"
         ? normalizeLiveMode(policyCapStr)
         : Object.values(permissionCaps)[0];
-      const taskPolicy = readMachineSettings(inv.machineSettings)?.taskPolicy;
+      const settings = readMachineSettings(inv.machineSettings);
+      const taskPolicy = settings?.taskPolicy;
       const usage = readUsageSummary(invAny.usage, inv.at);
       const discovered = readDiscoveredProjects(inv.discovered) ?? [];
       const machine: Machine = {
@@ -2575,6 +2576,8 @@ export class WebLiveSession implements BosunDataSource {
         runtimes,
         ...(disabledRuntimes ? { disabledRuntimes } : {}),
         ...(usage ? { usage } : {}),
+        ...(settings?.usageConsent ? { usageConsent: settings.usageConsent } : {}),
+        ...(inv.usageImport ? { usageImport: inv.usageImport } : {}),
         projects,
         supportsWorktree: true,
         ...(inv.scratchThreads ? { supportsScratch: true } : {}),
@@ -5273,19 +5276,23 @@ export class WebLiveSession implements BosunDataSource {
     if (targets.length === 0) {
       throw new ProtocolError("offline", "机器离线");
     }
-    let succeeded = 0;
-    let firstError: unknown = null;
-    for (const machine of targets) {
-      try {
-        await this.signDispatchAndAwaitAck(machine.id, { op: "quota_refresh" });
-        succeeded += 1;
-      } catch (err) {
-        if (firstError === null) firstError = err;
-      }
-    }
-    if (succeeded === 0 && firstError !== null) {
-      throw firstError;
-    }
+    // One slow machine must not hold back the others.
+    const results = await Promise.allSettled(
+      targets.map(machine => this.signDispatchAndAwaitAck(machine.id, { op: "quota_refresh" })),
+    );
+    const failed = results.find(result => result.status === "rejected");
+    if (failed && results.every(result => result.status === "rejected")) throw failed.reason;
+  }
+
+  async allowUsage(machineId: MachineId, runtimes: readonly RuntimeId[]): Promise<void> {
+    const consent = this.onlineMachine(machineId).usageConsent;
+    if (!consent) throw new ProtocolError("unsupported_op", rejectionText("unsupported_op"));
+    await this.directoryCommand(machineId, {
+      op: "machine_usage_consent_set",
+      allowedRuntimes: [...new Set([...consent.allowedRuntimes, ...runtimes])],
+      ifRevision: consent.revision,
+      expiresAt: Date.now() + DIRECTORY_COMMAND_TTL_MS,
+    });
   }
 
   async refreshRuntimes(machineId: MachineId): Promise<void> {

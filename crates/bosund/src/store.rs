@@ -1741,6 +1741,10 @@ impl UsageStore {
                zone_key     TEXT NOT NULL,
                summary_json TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS usage_request_owner (
+               request BLOB PRIMARY KEY,
+               file    INTEGER NOT NULL
+             ) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS recorded_turn_usage (
                id                    INTEGER PRIMARY KEY AUTOINCREMENT,
                runtime               TEXT NOT NULL,
@@ -2054,27 +2058,41 @@ impl UsageStore {
         Ok(self.load_bound_limits(runtime)?.limits)
     }
 
-    /// Loads cached `(mtime_ns, size)` metadata for all usage log files matching `zone_key`.
-    pub fn load_usage_file_cache_meta(
-        &self,
-        zone_key: &str,
-    ) -> Result<HashMap<String, (i64, u64)>, StoreError> {
+    /// Loads cached `(zone_key, mtime_ns, size)` metadata for all usage log files.
+    pub fn load_usage_file_cache_meta(&self) -> Result<HashMap<String, (String, i64, u64)>, StoreError> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT path, mtime_ns, size FROM usage_file_cache WHERE zone_key = ?1",
-        )?;
-        let rows = stmt.query_map(params![zone_key], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)? as u64,
-            ))
+        let mut stmt = conn.prepare("SELECT path, zone_key, mtime_ns, size FROM usage_file_cache")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, (r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)? as u64)))
         })?;
-        let mut out = HashMap::new();
-        for row in rows.flatten() {
-            out.insert(row.0, (row.1, row.2));
+        Ok(rows.flatten().collect())
+    }
+
+    /// Says for each request whether `file` is the one that counts it. The first file to name a
+    /// request keeps it, also across restarts, until that file is no longer one of `known`.
+    pub fn claim_usage_requests(
+        &self,
+        file: i64,
+        requests: &[[u8; 16]],
+        known: &HashSet<i64>,
+    ) -> Result<Vec<bool>, StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut owned = Vec::with_capacity(requests.len());
+        {
+            let mut find = tx.prepare_cached("SELECT file FROM usage_request_owner WHERE request = ?1")?;
+            let mut take = tx.prepare_cached("INSERT OR REPLACE INTO usage_request_owner VALUES (?1, ?2)")?;
+            for request in requests {
+                let owner: Option<i64> = find.query_row([request.as_slice()], |r| r.get(0)).optional()?;
+                let is_ours = owner.is_none_or(|owner| owner == file || !known.contains(&owner));
+                if is_ours && owner != Some(file) {
+                    take.execute(params![request.as_slice(), file])?;
+                }
+                owned.push(is_ours);
+            }
         }
-        Ok(out)
+        tx.commit()?;
+        Ok(owned)
     }
 
     /// Upserts a batch of compact per-file usage summaries in a single SQLite transaction.
@@ -2114,59 +2132,36 @@ impl UsageStore {
         Ok(())
     }
 
-    /// Streams all cached per-file summaries for `zone_key` directly from SQLite without holding
-    /// the full JSON map in RAM.
-    pub fn for_each_usage_file_cache<F>(
-        &self,
-        zone_key: &str,
-        mut on_row: F,
-    ) -> Result<(), StoreError>
+    /// Streams all cached per-file summaries with their path and zone key directly from SQLite
+    /// without holding the full JSON map in RAM.
+    pub fn for_each_usage_file_cache<F>(&self, mut on_row: F) -> Result<(), StoreError>
     where
-        F: FnMut(&str, RuntimeId, &str),
+        F: FnMut(&str, &str, RuntimeId, &str),
     {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT path, runtime, summary_json FROM usage_file_cache WHERE zone_key = ?1",
-        )?;
-        let mut rows = stmt.query(params![zone_key])?;
+        let mut stmt = conn.prepare("SELECT path, zone_key, runtime, summary_json FROM usage_file_cache")?;
+        let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let path: String = row.get(0)?;
-            let rt_str: String = row.get(1)?;
-            let summary_json: String = row.get(2)?;
+            let zone_key: String = row.get(1)?;
+            let rt_str: String = row.get(2)?;
+            let summary_json: String = row.get(3)?;
             if let Ok(rt) = rt_str.parse::<RuntimeId>() {
-                on_row(&path, rt, &summary_json);
+                on_row(&path, &zone_key, rt, &summary_json);
             }
         }
         Ok(())
     }
 
-    /// Removes cached entries for deleted/rotated log files belonging to `enabled_runtimes`.
-    pub fn prune_usage_file_cache(
-        &self,
-        active_paths: &HashSet<String>,
-        enabled_runtimes: &[RuntimeId],
-    ) -> Result<(), StoreError> {
-        let mut conn = self.conn.lock().unwrap();
-        let stale: Vec<String> = {
-            let mut stmt = conn.prepare("SELECT path, runtime FROM usage_file_cache")?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            let mut out = Vec::new();
-            for row in rows.flatten() {
-                if let Ok(rt) = row.1.parse::<RuntimeId>() {
-                    if enabled_runtimes.contains(&rt) && !active_paths.contains(&row.0) {
-                        out.push(row.0);
-                    }
-                }
-            }
-            out
-        };
-        if stale.is_empty() {
+    pub fn remove_usage_file_cache(&self, paths: &[String]) -> Result<(), StoreError> {
+        if paths.is_empty() {
             return Ok(());
         }
+        let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare("DELETE FROM usage_file_cache WHERE path = ?1")?;
-            for path in &stale {
+            for path in paths {
                 stmt.execute(params![path])?;
             }
         }

@@ -109,6 +109,32 @@ afterEach(() => {
 });
 
 describe("Desktop StatusBar runtime usage popover (verbatim origin/main parity)", () => {
+  it("says that a machine keeps its numbers back, and lets the person allow them", async () => {
+    const consent = { decided: false, allowedRuntimes: [] as string[], revision: 0 };
+    const machine = {
+      id: "m_mac", name: "MacBook Pro", os: "macOS", online: true, lastSeen: "刚刚", lastSeenAt: NOW, projects: [],
+      runtimes: [{ id: "codex", version: "0.177.4", login: "logged_in", healthy: true, accountCount: 1, limits: [] }],
+      usageConsent: consent,
+    } as unknown as Machine;
+    const source = makeStubSource({ machines: [machine] });
+    source.allowUsage = vi.fn(async () => {
+      source.setMachines([{ ...machine, usageConsent: { decided: true, allowedRuntimes: ["codex"], revision: 1 } }]);
+    });
+    const bar = () => (
+      <DesktopStatusBar source={source} mainWidth={1100} now={() => NOW} onJumpToAttention={() => {}} onOpenUsage={() => {}} onOpenTasks={() => {}} onOpenMachineSettings={() => {}} />
+    );
+    const { rerender } = render(bar());
+    expect(screen.getByTestId("quota:Codex")).toHaveTextContent("待允许");
+    fireEvent.click(screen.getByTestId("status-quota"));
+    const note = screen.getByTestId("usage-consent:m_mac");
+    expect(note).toHaveTextContent("还没有允许读取 Codex");
+    expect(screen.queryByTestId("quota-retry:Codex")).toBeNull();
+    await act(async () => { fireEvent.click(within(note).getByRole("button", { name: "允许" })); });
+    expect(source.allowUsage).toHaveBeenCalledWith("m_mac", ["codex"]);
+    rerender(bar());
+    expect(screen.queryByTestId("usage-consent:m_mac")).toBeNull();
+  });
+
   it("renders multi-window limits, structured quotaGroups, notStarted, urgent ordering, exact labels and strip readings", () => {
     const source = makeStubSource({
       machines: [

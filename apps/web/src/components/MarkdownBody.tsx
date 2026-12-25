@@ -79,12 +79,36 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
   );
 }
 
+interface MarkdownNode {
+  type: string;
+  value?: string;
+  children?: MarkdownNode[];
+}
+
+/** Shows a line break as one. Agents write lists with one entry per line, which Markdown would run together. */
+function remarkLineBreaks() {
+  const visit = (node: MarkdownNode) => {
+    if (!node.children) return;
+    node.children = node.children.flatMap(child => {
+      if (child.type !== "text" || !child.value?.includes("\n")) {
+        visit(child);
+        return [child];
+      }
+      return child.value.split(/[ \t]*\n/).flatMap((value, i): MarkdownNode[] => {
+        const text = value ? [{ type: "text", value }] : [];
+        return i === 0 ? text : [{ type: "break" }, ...text];
+      });
+    });
+  };
+  return visit;
+}
+
 /** Parsing is slow, and the app draws every message again whenever anything changes. */
 export const MarkdownBody = React.memo(function MarkdownBody({ markdown }: { markdown: string }) {
   return (
     <div className="md-body">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkCjkFriendly]}
+        remarkPlugins={[remarkGfm, remarkCjkFriendly, remarkLineBreaks]}
         components={{
           code(props) {
             const { className, children } = props;
