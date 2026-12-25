@@ -2905,6 +2905,38 @@ a:focus-visible,
   color: var(--title);
 }
 
+.bosun-workspace-changes {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--description);
+}
+
+.bosun-workspace-changes__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--title);
+  font-weight: 500;
+}
+
+.bosun-workspace-changes__file {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--fill-weak);
+  font-size: 12px;
+  text-align: left;
+}
+
 .bosun-split-subtask-row {
   width: 100%;
   padding: 10px 12px;

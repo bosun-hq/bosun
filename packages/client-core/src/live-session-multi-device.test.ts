@@ -262,6 +262,34 @@ describe("what a device shows after a restart", () => {
     expect(restarted.waitingMessages(h.thread)).toEqual([]);
   });
 
+  test("the changes in a thread's folder are read from its machine, and a folder without Git is no error", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    const session = await h.connect(h.phone, new MemoryLocalStore());
+    await until(() => session.connection() === "connected" && Boolean(session.thread(h.thread)));
+    h.announce({ workspaceChanges: true });
+    await until(() => session.machines().some(m => m.id === h.machine.device && m.online && m.supportsWorkspaceChanges === true));
+    const asked: Wire[] = [];
+    let reply: Wire = { entries: [{ status: "??", path: "out.txt" }], truncated: false };
+    h.onCommand(envelope => {
+      const { ckpt: _, ...body } = h.openBody(envelope);
+      asked.push(body);
+      h.reply(envelope, reply);
+    });
+    const file = { path: "out.txt", kind: "add" as const };
+    expect(await session.workspaceChanges(h.thread)).toEqual({ git: true, files: [file], truncated: false });
+    reply = { diff: "--- /dev/null\n+++ b/out.txt\n@@ -0,0 +1,1 @@\n+one\n", truncated: false };
+    expect(await session.workspaceDiff(h.thread, file)).toMatchObject({ path: "out.txt", added: 1, binary: false });
+    reply = { outcome: "rejected", reason: "not_a_repo" };
+    expect(await session.workspaceChanges(h.thread)).toEqual({ git: false, files: [], truncated: false });
+    reply = { outcome: "rejected", reason: "denied" };
+    await expect(session.workspaceDiff(h.thread, file)).rejects.toMatchObject({ code: "denied" });
+    expect(asked.slice(0, 2)).toEqual([
+      { op: "git.status", thread: h.thread },
+      { op: "git.diff", thread: h.thread, path: "out.txt", base: "HEAD" },
+    ]);
+  });
+
   test("directory commands carry handles and an expiry, and are not sent again after a reconnect", async () => {
     const h = await createAccountHarness();
     const store = new MemoryLocalStore();

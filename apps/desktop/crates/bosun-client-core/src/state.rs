@@ -139,6 +139,9 @@ pub struct MachineView {
     pub supports_project_folders: bool,
     #[serde(default)]
     pub supports_project_clone: bool,
+    /// The daemon lists the uncommitted changes in the folder of a thread.
+    #[serde(default)]
+    pub supports_workspace_changes: bool,
     /// The daemon hands threads over to other machines, and takes them over.
     #[serde(default)]
     pub supports_thread_move: bool,

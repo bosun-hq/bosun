@@ -1721,6 +1721,8 @@ The closed command registry below excludes live terminal operations (§5.12).
 | `fs.listTree` | `thread`, `epoch`, `path` | Lists the thread project's directory, bounded by depth and count (§5.6). |
 | `fs.readFile` | `thread`, `epoch`, `path` | Returns a capped text preview or a binary classification (§5.6). |
 | `fs.readBlob` | `thread`, `epoch`, `path` | Returns the complete file as private frames with a verified terminal digest (§5.6). |
+| `git.status` | `thread` | Lists the uncommitted changes in the folder the thread works in (§5.6.4). |
+| `git.diff` | `thread`, `path`?, `base`?, `staged`? | Returns a bounded diff of those changes, or of one file (§5.6.4). |
 | `pr.diff` | `thread`, `repo`, `number`, `expectedHeadSha` | Returns a private, bounded unified diff for this thread's tracked GitHub PR (§5.6.1). |
 | `pr.checkout` | `thread`, `repo`, `number`, `expectedHeadSha`, `origin: "user"`, `expiresAt`, optional `refusalDetails: true` | Checks out the confirmed GitHub PR revision in the writer's registered thread checkout (§5.6.3). |
 | `github.preview` | `thread`, `kind`, `repo`, `number`, `expiresAt` | Opens a private GitHub preview snapshot for a registered project (§5.6.2). |
@@ -3527,6 +3529,33 @@ under a newly confirmed command. Readers must fall back to generic copy for
 a future token within the syntax above. Reject a malformed value, any other
 extra field, and `detail` on a success, indeterminate result, refusal with
 another reason, or reply to a request without the opt-in.
+
+#### 5.6.4 Uncommitted changes in a thread's folder
+
+`file_change` records (§3.3) hold only what a runtime's edit tool reported. A file that a shell command
+wrote has none, and a `command` record does not say which files it changed. A client asks for the
+state of the folder instead, and only while the person looks at it.
+
+**Meaning.** The answer is Git's view of the thread's worktree or project folder at that moment. It does not say who
+changed a file: it can hold changes of the person, of another thread in the same folder, or from before the
+thread. A client MUST say so and MUST NOT mix it with the thread's own edits. Committed changes are not in it.
+
+**Requests.** Only a client device can send them, to the thread's writer. They change nothing and are never
+kept for a later retry.
+
+- `git.status { thread }` answers with `branch`, `dirty`, `entries: [{ status, path }]`, `porcelain` and
+  `truncated`. `status` is the two-letter code of `git status --porcelain=v1`. Each new file has its own entry, and a
+  rename is a deletion and a new file. At most 500 entries are sent.
+- `git.diff { thread, path?, base?, staged? }` answers with `diff`, `staged`, `bytes` and `truncated`. `base` names a
+  commit; without it the diff is against the index. A `path` that Git neither tracks nor ignores comes as an added
+  file. A binary file has Git's line `Binary files … differ` and no content. The diff is cut at 256 KiB.
+
+**What stays out.** Paths are relative to the thread's folder, and nothing outside it is listed when it is only a
+part of a repository. Ignored files are not listed. Names on the denylist of §5.6 are left out of both answers, and a
+`path` that names one is refused with `denied`. A `path` is taken literally, never as a pattern.
+
+**Refusals.** `not_a_repo` when the folder does not use Git, `invalid_path`, `denied`, `invalid_base`, and
+`unavailable` when Git took longer than five seconds.
 
 ### 5.7 Usage limits and auto-resume
 
@@ -8225,6 +8254,10 @@ agent their title, state and conclusion, never messages. It sends them again onl
 agent links with the tool `link_thread`, and the other half goes to its machine as the machine op
 `project_link { chats, thread, links }`. The receiver accepts it only for a thread of the project
 whose main chat is in `chats`.
+
+**Uncommitted changes.** A machine advertising `workspaceChanges: true` answers `git.status` and `git.diff`
+as in §5.6.4. Older machines know both ops but do not leave out the names of §5.6, so a client MUST NOT
+ask them. Only literal boolean `true` from a machine counts.
 
 **Local folder registration (#738).** A desktop client can register a folder the person selects
 on that computer. Use `project-add.sock` in the existing private local pairing socket directory,

@@ -274,6 +274,11 @@ pub enum ClientAction {
         machine_id: String,
         action: DirectoryAction,
     },
+    /// Lists the uncommitted changes in a thread's folder. With `path`, reads the diff of that file.
+    ReadWorkspace {
+        thread_id: String,
+        path: Option<String>,
+    },
     /// Asks a thread's machine to freeze, close or release it because it moves to another machine.
     MoveThread {
         thread_id: String,
@@ -582,6 +587,10 @@ impl std::fmt::Debug for ClientAction {
                 .finish(),
             Self::SetProjectContext { thread_id, .. } => f
                 .debug_struct("SetProjectContext")
+                .field("thread_id", thread_id)
+                .finish(),
+            Self::ReadWorkspace { thread_id, .. } => f
+                .debug_struct("ReadWorkspace")
                 .field("thread_id", thread_id)
                 .finish(),
             Self::Directory { machine_id, .. } => f
@@ -907,6 +916,8 @@ pub enum ActionOutcome {
     ThreadCreated { thread_id: String },
     /// One page of folders, as the machine sent it.
     Folders(Value),
+    /// The uncommitted changes in a thread's folder, or the diff of one file, as the machine sent it.
+    Workspace(Value),
     ProjectRegistered { project_id: String },
     /// What the old machine answered to a move, as it sent it. Null when it had nothing to add.
     ThreadMove(Value),
@@ -4067,6 +4078,10 @@ impl ClientEngine {
 
             ClientAction::Directory { machine_id, action } => {
                 self.directory_command(&machine_id, action).await
+            }
+
+            ClientAction::ReadWorkspace { thread_id, path } => {
+                self.read_workspace(&thread_id, path).await
             }
 
             ClientAction::DecideApproval {
@@ -8353,6 +8368,35 @@ impl ClientEngine {
             .ok_or_else(|| EngineError::CommandRejected("daemon ACK missing project".into()))
     }
 
+    /// Never kept for a later retry: it shows the folder as it is now.
+    async fn read_workspace(
+        &self,
+        thread_id: &str,
+        path: Option<String>,
+    ) -> Result<ActionOutcome, EngineError> {
+        let (mode, machine_id) = {
+            let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let detail = guard
+                .thread_details
+                .get(thread_id)
+                .ok_or_else(|| EngineError::ThreadNotFound(thread_id.to_owned()))?;
+            (guard.mode, detail.summary.machine_id.clone())
+        };
+        if mode != EngineMode::Live {
+            return Err(EngineError::CommandRejected("unsupported".into()));
+        }
+        let payload = match path {
+            Some(path) => {
+                json!({ "op": "git.diff", "thread": thread_id, "path": path, "base": "HEAD" })
+            }
+            None => json!({ "op": "git.status", "thread": thread_id }),
+        };
+        let (_, body) = self
+            .send_live_command_within(&machine_id, &payload, false, COMMAND_ACK_TIMEOUT)
+            .await?;
+        Ok(ActionOutcome::Workspace(body))
+    }
+
     async fn send_live_command_and_await_ack_opts(
         &self,
         target_machine_id: &str,
@@ -9865,6 +9909,8 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
         supports_project_folders: inventory.get("projectFolders").and_then(Value::as_bool)
             == Some(true),
         supports_project_clone: inventory.get("projectClone").and_then(Value::as_bool)
+            == Some(true),
+        supports_workspace_changes: inventory.get("workspaceChanges").and_then(Value::as_bool)
             == Some(true),
         supports_thread_move: inventory.get("threadMove").and_then(Value::as_bool) == Some(true),
         discovered: inventory.get("discovered").cloned(),

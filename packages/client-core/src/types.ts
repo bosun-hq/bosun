@@ -107,6 +107,8 @@ export interface Machine {
   supportsProjectTickets?: boolean;
   /** The machine keeps the links between Threads and tells their agents about them. */
   supportsThreadLinks?: boolean;
+  /** The machine lists the uncommitted changes in the folder of a thread. */
+  supportsWorkspaceChanges?: boolean;
   /** The machine lists its folders and registers one that the user picks. */
   supportsProjectFolders?: boolean;
   /** The machine can clone a repository into one of its folders. */
@@ -284,6 +286,26 @@ export interface UnifiedFileDiff {
   added: number;
   removed: number;
   lines: DiffLine[];
+}
+
+/** A file that differs from the last commit in the folder a thread works in, whoever changed it. */
+export interface WorkspaceChange {
+  path: string;
+  kind: UnifiedFileDiff["kind"];
+}
+
+export interface WorkspaceChanges {
+  /** False when the folder does not use Git, so nothing can be compared. */
+  git: boolean;
+  files: WorkspaceChange[];
+  /** There are more files than these. */
+  truncated: boolean;
+}
+
+export interface WorkspaceFileDiff extends UnifiedFileDiff {
+  binary: boolean;
+  /** Only the start of the diff is here. */
+  truncated: boolean;
 }
 
 export interface UserItem {
@@ -949,6 +971,9 @@ export interface BosunDataSource {
   /** Reads the start page of a server on another computer once. */
   readDevelopmentServer?(threadId: ThreadId, server: DevelopmentServer): Promise<DevelopmentServerPage>;
   stopDevelopmentServer?(threadId: ThreadId, server: DevelopmentServer): Promise<void>;
+  /** The uncommitted changes in the thread's folder, read from the machine now. */
+  workspaceChanges?(threadId: ThreadId): Promise<WorkspaceChanges>;
+  workspaceDiff?(threadId: ThreadId, file: WorkspaceChange): Promise<WorkspaceFileDiff>;
   setWorkspaceCleanup(machineId: MachineId, after: WorkspaceCleanupAfter): Promise<void>;
   refreshUsage(machineId?: MachineId): Promise<void>;
   /** Lets a machine read the history and quota of these agents, on top of those it may read already. */

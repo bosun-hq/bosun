@@ -112,6 +112,7 @@ import { followUpReply, parseQuestionAnswer, readSubtaskResult, sendFollowUpRepl
 import { toolRunOf } from "./models/tool-runs.ts";
 import { forgetDiffNotes } from "./diff-note-store.ts";
 import { MemoryLocalStore, type ProjectionBatch, type WebLocalStore } from "./indexeddb-local-store.ts";
+import { readWorkspaceChanges, readWorkspaceDiff } from "./models/workspace-changes.ts";
 import type {
   BrowserShareSessionRecord,
   ChildDecisionRecord,
@@ -173,6 +174,9 @@ import type {
   WebPushRegistrationPayload,
   CloneProjectInput,
   WaitingMessage,
+  WorkspaceChange,
+  WorkspaceChanges,
+  WorkspaceFileDiff,
 } from "./types.ts";
 import { daemonReason, daemonText, isRejectionCode, noticeText, rejectionText, unstartedText, type MachineNameOf } from "./models/daemon-text.ts";
 import {
@@ -2599,6 +2603,7 @@ export class WebLiveSession implements BosunDataSource {
         ...(inv.threadBrief ? { supportsThreadBrief: true } : {}),
         ...(inv.projectTickets ? { supportsProjectTickets: true } : {}),
         ...(inv.threadLinks ? { supportsThreadLinks: true } : {}),
+        ...(inv.workspaceChanges ? { supportsWorkspaceChanges: true } : {}),
         ...(inv.projectFolders ? { supportsProjectFolders: true } : {}),
         ...(inv.projectClone ? { supportsProjectClone: true } : {}),
         ...(inv.threadMove === true && this.list.get(opened.envelope.author)?.role === "machine" ? { supportsThreadMove: true } : {}),
@@ -5095,6 +5100,23 @@ export class WebLiveSession implements BosunDataSource {
 
   stopDevelopmentServer(threadId: ThreadId, server: DevelopmentServer): Promise<void> {
     return this.ports.stop(this.serversOf(threadId), server);
+  }
+
+  async workspaceChanges(threadId: ThreadId): Promise<WorkspaceChanges> {
+    try {
+      return readWorkspaceChanges(await this.readWorkspace(threadId, { op: "git.status" }));
+    } catch (err) {
+      if (err instanceof ProtocolError && err.code === "not_a_repo") return { git: false, files: [], truncated: false };
+      throw err;
+    }
+  }
+
+  async workspaceDiff(threadId: ThreadId, file: WorkspaceChange): Promise<WorkspaceFileDiff> {
+    return readWorkspaceDiff(await this.readWorkspace(threadId, { op: "git.diff", path: file.path, base: "HEAD" }), file);
+  }
+
+  private readWorkspace(threadId: ThreadId, body: { op: string; [k: string]: unknown }): Promise<Record<string, unknown>> {
+    return this.directoryCommand(this.onlineMachine(this.writerOf(threadId)).id, { ...body, thread: threadId });
   }
 
   async setWorkspaceCleanup(machineId: MachineId, after: WorkspaceCleanupAfter): Promise<void> {

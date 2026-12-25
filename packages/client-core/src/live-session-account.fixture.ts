@@ -2,8 +2,10 @@
 import { expect } from "bun:test";
 import { sealBlob } from "@bosun/crypto";
 import {
+  accountKey,
   addEntry,
   buildCommand,
+  buildDiscovery,
   buildGrant,
   commitThreadKey,
   createAccount,
@@ -297,6 +299,17 @@ export async function createAccountHarness() {
       prev = fromB64u(String(records.pop()!.raw.prev));
       seq -= 1;
       h.append(body);
+    },
+    /** The machine says what it is and can do, to devices that are connected. */
+    announce(inventory: Wire) {
+      const account = accountKey({ list, author: phone, at: Date.now(), signer: deviceSigner(phone) });
+      list.append(account.entry);
+      broadcast(account.entry as unknown as Wire);
+      for (const grant of account.grants) broadcast(grant as unknown as Wire);
+      broadcast(buildDiscovery({
+        account: keys.account, author: machine, seq: 1, accountKey: account.material,
+        inventory: { at: Date.now(), name: "machine", runtimes: [], projects: [], ...inventory } as never,
+      }) as unknown as Wire);
     },
     /** Adds a device and grants it nothing. The entry is returned, not delivered. */
     addDevice(device: DeviceIdentity) {

@@ -10948,6 +10948,7 @@ fn build_discovery_inventory_with_extras(
         "threadBrief": true,
         "projectTickets": true,
         "threadLinks": true,
+        "workspaceChanges": true,
         "scratchDirectoryManagement": true,
         "projectRemoval": true,
         "sendNotAfter": true,
@@ -12746,6 +12747,7 @@ pub(crate) mod tests {
             "threadBrief",
             "projectTickets",
             "threadLinks",
+            "workspaceChanges",
             "scratchDirectoryManagement",
             "projectRemoval",
             "sendNotAfter",
@@ -16106,6 +16108,17 @@ done
             assert_eq!(body["outcome"], "rejected");
             assert_eq!(body["reason"], if epoch.is_some() { "not_found" } else { "invalid" });
         }
+
+        // The same thread's uncommitted files, without those of the shared project folder.
+        let status = json!({ "op": "git.status", "thread": thread, "ckpt": ckpt });
+        let status = call_client_cmd(&mut client, &bundle, &daemon, "cmd_wt_status", status).await;
+        assert_eq!(status["outcome"], "accepted", "{status}");
+        assert_eq!(status["entries"], json!([
+            { "status": "??", "path": "目录/image.bin" }, { "status": "??", "path": "目录/notes.txt" },
+        ]));
+        let diff = json!({ "op": "git.diff", "thread": thread, "path": "目录/notes.txt", "base": "HEAD", "ckpt": ckpt });
+        let diff = call_client_cmd(&mut client, &bundle, &daemon, "cmd_wt_diff", diff).await;
+        assert!(diff["diff"].as_str().unwrap().contains("@@ -0,0 +1,5000 @@\n+worktree only\n"));
 
         daemon.shutdown().await;
     }
