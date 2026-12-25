@@ -148,7 +148,7 @@ describe("the editor in the details", () => {
 
   it("opens a file from the file list with the modifier key, and the shown one with its button", async () => {
     const at = setup();
-    render(<FilePanel source={at.source} snapshot={at.snapshot} subtasks={[]} openTabs={[]} tab={{ kind: "files", threadId: at.snapshot.summary.id, path: "README.md", line: 2 }} />);
+    render(<FilePanel source={at.source} snapshot={at.snapshot} subtasks={[]} openTabs={[]} onClose={() => {}} tab={{ kind: "files", threadId: at.snapshot.summary.id, path: "README.md", line: 2 }} />);
     fireEvent.click(await screen.findByTestId("file-open-editor"));
     await waitFor(() => expect(at.port.openLocally).toHaveBeenLastCalledWith({ machineId: at.machine.id, editor: "vscode", root: at.root, path: `${at.root}/README.md`, line: 2 }));
     at.port.openLocally.mockRejectedValueOnce(failure("bosund_unavailable"));
