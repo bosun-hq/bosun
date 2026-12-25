@@ -217,6 +217,8 @@ describe("texts from the machine", () => {
   test("a notice with a code says something", () => {
     expect(noticeText("notice", { code: "task_result_delivered" }).title).toContain("子任务");
     expect(noticeText("notice", { code: "interrupt_requested", text: "Interrupt requested" }).title).toBe("已请求停止");
+    expect(noticeText("notice", { code: "agy_action_not_asked", text: "Antigravity edited a file" }).title).toContain("未经询问");
+    expect(noticeText("notice", { code: "agy_silent", text: "Antigravity has reported nothing" }).body).toContain("停止");
     expect(noticeText("notice", { code: "runtime_auth_retry", text: "Authentication failed. The runtime is retrying." })).toEqual({
       title: "登录验证失败，运行时正在重试。", body: "",
     });

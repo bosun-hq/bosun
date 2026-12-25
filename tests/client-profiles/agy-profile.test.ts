@@ -101,7 +101,7 @@ describe("consent", () => {
   test("the sheet says what Antigravity does on its own, what is approved, what Bosun's check can find, the absence of a sandbox, where data goes, and that it is experimental", () => {
     const lines = agyStatement("Mac mini");
     expect(lines).toEqual([
-      "Antigravity 自己决定哪些操作需要你批准，Bosun 不检查它不经询问就运行的操作。例如它认为安全的命令、读取项目里的文件、网页搜索、它的规划步骤和它自己的子智能体，都可能不经询问就运行。",
+      "Antigravity 自己决定哪些操作需要你批准，Bosun 不检查它不经询问就运行的操作。例如修改文件（包括项目以外的文件）、它认为安全的命令、读取项目里的文件、网页搜索、它的规划步骤和它自己的子智能体，都可能不经询问就运行。",
       "它询问时，每个操作都需要你在自己的设备上签名批准，一次只对一个操作有效。Bosun 会显示你要批准的内容。",
       "如果 Antigravity 报告某个操作与你批准的不一致，或者某个它询问过的操作没有得到批准就完成了、被拒绝后到回合结束时仍被报告为运行中，Bosun 会停用这个版本。Bosun 只能依据 Antigravity 的报告判断，发现时操作可能已经发生。",
       "Bosun 不为它设置沙箱或其他限制。它在 Mac mini 上以你账号的全部权限运行。",

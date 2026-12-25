@@ -328,7 +328,7 @@ export function ModePicker({
                 <span className="badge badge--info">原生配置</span>
               </div>
               <div className="bosun-mode-row__desc">
-                Antigravity (agy) 使用受控原生配置文件，仅支持「需确认（approval_required）」模式；切换到 Claude 或 Codex 即可默认使用 Auto 自动编辑。
+                Antigravity (agy) 使用受控原生配置文件，仅支持「需确认（approval_required）」模式；哪些操作需要批准由 Antigravity 自己决定，修改文件也可能不经询问。切换到 Claude 或 Codex 即可默认使用 Auto 自动编辑。
               </div>
             </div>
           ) : (
@@ -374,7 +374,7 @@ export function ModePicker({
                 <span className="badge badge--info">原生配置</span>
               </div>
               <div className="bosun-mode-row__desc">
-                Antigravity (agy) 使用受控原生配置文件，仅支持「需确认（approval_required）」模式；切换到 Claude 或 Codex 即可默认使用 Auto 自动编辑。
+                Antigravity (agy) 使用受控原生配置文件，仅支持「需确认（approval_required）」模式；哪些操作需要批准由 Antigravity 自己决定，修改文件也可能不经询问。切换到 Claude 或 Codex 即可默认使用 Auto 自动编辑。
               </div>
             </div>
           ) : askingMode ? (
