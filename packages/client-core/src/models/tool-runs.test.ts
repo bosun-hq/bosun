@@ -1,8 +1,7 @@
 import { expect, test } from "bun:test";
 import type { RecordBody } from "@bosun/protocol";
 
-import type { TimelineItem } from "../types.ts";
-import { groupToolRuns, toolRunOf } from "./tool-runs.ts";
+import { toolRunOf } from "./tool-runs.ts";
 
 const record = (item: string, kind: string, data: Record<string, unknown>, status = "completed") =>
   toolRunOf({ item, kind, status, run: "run_1", ts: 1, data } as RecordBody, 1);
@@ -23,19 +22,33 @@ test("a command shows what ran, its output and how it ended", () => {
 
 test("the tools of other servers are shown, and Bosun's own have their own cards", () => {
   expect(record("a", "tool_call", { server: "docs", name: "find", input: { q: 1 }, output: { hits: 2 } })).toMatchObject({
-    summary: "docs · find", steps: [{ kind: "mcp", code: '{"q":1}' }],
+    summary: "docs.find", steps: [{ kind: "mcp", code: '{"q":1}' }],
   });
   expect(record("a", "tool_call", { server: "bosun", name: "spawn_task" })).toBeNull();
   expect(record("a", "command", { command: "ls", subagent: "itm_s" })).toBeNull();
 });
 
-test("commands that follow each other share a card, and empty thinking does not part them", () => {
-  const thinking = (text: string): TimelineItem => ({ kind: "reasoning", id: "r", summary: "思考过程", text, durationMs: 0, ts: 1 });
-  const items = [command("a", "ls"), thinking(" "), command("b", "pwd", "running"), thinking("计划"), command("c", "id")];
-  const shown = groupToolRuns(items, true);
-  expect(shown.map(i => i.kind)).toEqual(["tool_run", "reasoning", "tool_run"]);
-  expect(shown[0]).toMatchObject({ id: "a", summary: "执行了 2 步", steps: [{ status: "ok" }, { status: "running" }] });
-  expect(groupToolRuns(items, false)[0]).toMatchObject({ steps: [{ status: "ok" }, { status: "interrupted" }] });
-  // The items themselves stay as they are.
-  expect(items[0]).toEqual(command("a", "ls"));
+test("a command that found nothing did not fail, and one that ended with an error did", () => {
+  const search = (command: string, more = {}) => record("a", "command", {
+    command, exitCode: 1, outputBytes: 0, commandActions: [{ type: "search", query: "TODO", command }], ...more,
+  }, "failed")!.steps[0]!;
+  expect(search("rg TODO src")).toMatchObject({ status: "ok", call: { noMatches: true, description: "搜索「TODO」" } });
+  expect(search("rg TODO src | head").status).toBe("failed");
+  expect(search("rg TODO src", { output: "bad pattern" }).status).toBe("failed");
+  expect(command("a", "make", "completed", { exitCode: 2 }).steps[0]!.status).toBe("failed");
+});
+
+test("a built-in tool is a verb and its target, and the row opens to no raw arguments", () => {
+  const read = record("a", "tool_call", { server: "claude", name: "Read", input: { file_path: "/p/src/sign.py" } })!.steps[0]!;
+  expect(read).toMatchObject({ kind: "read", call: { kind: "read", verb: "读取", target: "sign.py", path: "/p/src/sign.py" } });
+  expect(read.code).toBeUndefined();
+  expect(record("a", "tool_call", { server: "docs", name: "find", input: { q: "x" } })!.steps[0]!.call).toMatchObject({ kind: "mcp", summary: "docs.find", after: " · q: x" });
+});
+
+test("a browser step never shows what was typed or what the page said", () => {
+  const step = record("a", "tool_call", {
+    server: "Claude_Browser", name: "preview_fill", input: { selector: "input[name=password]", value: "hunter2" }, output: "typed hunter2",
+  })!.steps[0]!;
+  expect(step.call).toMatchObject({ kind: "step", app: "browser" });
+  expect(JSON.stringify(step)).not.toContain("hunter2");
 });

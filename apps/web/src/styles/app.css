@@ -1073,103 +1073,26 @@ a:focus-visible,
 .timeline {
   display: flex;
   flex-direction: column;
-  gap: 16px;
-  padding: 16px 16px 24px;
+  padding: 16px 20px 24px;
   max-width: 780px;
   margin: 0 auto;
   width: 100%;
 }
 
-.user-bubble {
-  align-self: flex-end;
-  max-width: min(88%, 560px);
-  padding: 10px 14px;
-  border-radius: 16px 16px 4px 16px;
-  background: var(--fill);
-  color: var(--title);
-  border: 1px solid var(--hairline);
-  word-break: break-word;
-}
-
-.assistant-block {
-  width: 100%;
-  color: var(--body);
-  word-break: break-word;
-}
-
-/* Diff Viewer strictly using --diff-* tokens */
-.diff-box {
-  border-radius: 10px;
-  border: 1px solid var(--hairline);
-  overflow: hidden;
-  background: var(--surface);
-  font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.5;
-}
-
-.diff-box__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 10px;
-  background: var(--bg-medium);
-  border-bottom: 1px solid var(--hairline);
-  font-size: 12px;
-}
-
-.diff-scroll {
-  overflow-x: auto;
-}
-
-.diff-line {
-  display: flex;
-  min-width: max-content;
-  border-left: 3px solid transparent;
-}
-
-.diff-line--add {
-  background: var(--diff-add);
-  border-left-color: var(--diff-add-bar);
-  color: var(--diff-add-fg);
-}
-
-.diff-line--del {
-  background: var(--diff-del);
-  border-left-color: var(--diff-del-bar);
-  color: var(--diff-del-fg);
-}
-
-.diff-line--hunk {
-  background: var(--fill-weak);
-  color: var(--description);
-  padding: 2px 10px;
-}
-
-.diff-gutter {
-  display: inline-block;
-  width: 34px;
-  padding: 0 6px;
-  text-align: right;
-  color: var(--diff-gutter);
-  user-select: none;
-  flex-shrink: 0;
-  font-variant-numeric: tabular-nums;
-}
-
-.diff-line--add .diff-gutter {
-  background: var(--diff-add-gutter);
-}
-
-.diff-line--del .diff-gutter {
-  background: var(--diff-del-gutter);
-}
-
-.diff-code {
-  padding: 0 10px 0 6px;
-  white-space: pre;
-}
+/* Diffs */
+.diff-box { overflow: hidden; border: 1px solid var(--hairline); border-radius: 10px; background: var(--surface); color: var(--code-fg); font-family: var(--font-mono); font-size: 13px; line-height: 22px; }
+.diff-box__head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 34px; padding: 6px 10px; background: var(--fill-weak); font-size: 12px; line-height: 16px; }
+.diff-scroll { padding: 6px 0; }
+.diff-box[data-bare] .diff-scroll { max-height: 288px; overflow-y: auto; overscroll-behavior: contain; }
+.diff-line { display: flex; min-width: 0; min-height: 22px; border-left: 4px solid transparent; }
+.diff-line--add { background: var(--diff-add); border-left-color: var(--diff-add-bar); }
+.diff-line--del { background: var(--diff-del); border-left: 4px dashed var(--diff-del-bar); }
+.diff-line--hunk { padding: 0 10px; background: var(--fill-weak); color: var(--description); overflow-wrap: anywhere; }
+.diff-gutter { flex-shrink: 0; width: 36px; padding-right: 8px; color: var(--diff-gutter); text-align: right; font-variant-numeric: tabular-nums; user-select: none; }
+.diff-gutter--sign { width: 16px; padding: 0; text-align: center; }
+.diff-line--add .diff-gutter { background: var(--diff-add-gutter); color: var(--diff-add-fg); }
+.diff-line--del .diff-gutter { background: var(--diff-del-gutter); color: var(--diff-del-fg); }
+.diff-code { flex: 1; min-width: 0; padding-right: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* Notes on diff lines */
 .diff-line--note {
@@ -3148,7 +3071,7 @@ button.bosun-details__row:hover {
 }
 
 .timeline--secondary {
-  padding: 14px 16px 18px;
+  padding: 14px 12px 18px;
 }
 
 /* Bottom StatusBar (`apps/client/src/ui/StatusBar.tsx`, h-8) */

@@ -71,8 +71,7 @@ const Screen = () => (
   </PreferencesProvider>
 );
 const openDiff = () => {
-  fireEvent.click(within(screen.getByTestId("tool-run:itm_edit")).getAllByRole("button")[0]!);
-  fireEvent.click(within(screen.getByTestId("tool-step:s1")).getAllByRole("button")[0]!);
+  fireEvent.click(screen.getByTestId("file-row:s1"));
   return screen.getByTestId("diff:src/a.ts");
 };
 const line = (diff: HTMLElement, index: number) => diff.querySelector(`[data-note-line="${index}"]`)!;

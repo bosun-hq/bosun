@@ -108,7 +108,7 @@ import { approvalDetails } from "./models/approval-details.ts";
 import { isRuntimeSignedIn, RUNTIME_REGISTRY, runtimeMeta } from "./models/runtime-visibility.ts";
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { isUsageAllowed, usageHistory } from "./models/usage-history.ts";
-import { followUpReply, parseQuestionAnswer, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
+import { followUpReply, messageAttachments, parseQuestionAnswer, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
 import { toolRunOf } from "./models/tool-runs.ts";
 import { forgetDiffNotes } from "./diff-note-store.ts";
 import { MemoryLocalStore, type ProjectionBatch, type WebLocalStore } from "./indexeddb-local-store.ts";
@@ -574,6 +574,8 @@ function recordBodyToTimelineItem(
           body.item,
           typeof data.text === "string" ? data.text : typeof data.markdown === "string" ? data.markdown : "",
         ),
+        ...(data.delivery === "steer" ? { steer: true } : {}),
+        ...messageAttachments(data.attachments),
         ts,
       };
     case "assistant_message":
@@ -593,6 +595,7 @@ function recordBodyToTimelineItem(
         summary: "思考过程",
         text: typeof data.text === "string" ? data.text : "",
         durationMs: typeof data.durationMs === "number" ? data.durationMs : 0,
+        ...(body.status === "running" ? { streaming: true } : {}),
         ts,
       };
     case "file_change": {
@@ -4353,6 +4356,7 @@ export class WebLiveSession implements BosunDataSource {
         const existing = snap.items.find(i => i.kind === "reasoning" && i.id === itemId);
         if (existing && existing.kind === "reasoning") {
           existing.text = assembled;
+          existing.streaming = true;
           existing.durationMs = Math.max(0, Date.now() - streamState.reasoning.startedAt);
         } else {
           snap.items.push({
@@ -4361,6 +4365,7 @@ export class WebLiveSession implements BosunDataSource {
             summary: "正在思考…",
             text: assembled,
             durationMs: 0,
+            streaming: true,
             ts: at,
           });
         }

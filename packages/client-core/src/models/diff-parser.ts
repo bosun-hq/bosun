@@ -338,11 +338,18 @@ export function parseSingleFileChange(
   const rawAdditions = nonNegativeInt(obj.additions ?? obj.added);
   const rawDeletions = nonNegativeInt(obj.deletions ?? obj.removed);
 
+  const target = obj.movePath ?? obj.moved_to;
+  const movedTo = typeof target === "string" ? normalizeDiffPath(target, options?.projectPath) : "";
+  const more = {
+    ...(movedTo && movedTo !== path ? { movedTo } : {}),
+    ...(obj.diffTruncated === true || obj.truncated === true ? { truncated: true } : {}),
+  };
+
   const structuredLines = parsePreStructuredLines(obj.lines);
   if (structuredLines) {
     const added = rawAdditions ?? structuredLines.filter(l => l.type === "add").length;
     const removed = rawDeletions ?? structuredLines.filter(l => l.type === "del").length;
-    return { path, kind, added, removed, lines: structuredLines };
+    return { path, kind, added, removed, lines: structuredLines, ...more };
   }
 
   const diffText = typeof obj.diff === "string" ? obj.diff : "";
@@ -356,6 +363,7 @@ export function parseSingleFileChange(
     added,
     removed,
     lines: parsed.lines,
+    ...more,
   };
 }
 

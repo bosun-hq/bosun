@@ -60,7 +60,8 @@ import {
 import { quotaFailures } from "./models/quota-error.ts";
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
-import { followUpReply, readSubtaskResult, sendFollowUpReply } from "./models/thread-messages.ts";
+import { followUpReply, messageAttachments, readSubtaskResult, sendFollowUpReply } from "./models/thread-messages.ts";
+import { formatDuration, toolRunOf } from "./models/tool-runs.ts";
 import type {
   ApprovalDecision,
   ApprovalItem,
@@ -1360,6 +1361,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           ...readSubtaskResult(id, String(raw.text ?? "")),
           ts,
           from: "这台设备",
+          ...(raw.steer ? { steer: true } : {}),
+          ...messageAttachments(raw.files),
         });
       } else if (kind === "assistant_message") {
         items.push({
@@ -1377,8 +1380,12 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           summary: String(raw.summary ?? "思考过程"),
           text: String(raw.text ?? ""),
           durationMs: Number(raw.duration_ms ?? raw.durationMs ?? 0),
+          ...(raw.streaming ? { streaming: true } : {}),
           ts,
         });
+      } else if (kind === "tool_call" && raw.record && typeof raw.record === "object") {
+        const run = toolRunOf({ ...(raw.record as Pick<RecordBody, "kind" | "status" | "data">), item: id }, ts);
+        if (run) items.push(run);
       } else if (kind === "tool_call") {
         const statusRaw = String(raw.status ?? "completed").toLowerCase();
         const status = statusRaw === "failed" || statusRaw === "error"
@@ -1400,7 +1407,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
               title: String(raw.title ?? raw.tool ?? "执行"),
               ...(typeof raw.command === "string" ? { code: raw.command } : {}),
               ...(typeof raw.output === "string" ? { output: raw.output } : {}),
-              duration: ms > 0 ? `${(ms / 1000).toFixed(1)}s` : "0.1s",
+              duration: formatDuration(ms),
             },
           ],
         });
@@ -1443,7 +1450,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
                 ? raw.summary
                 : `${verbOf(diffObj.kind)} ${diffObj.path}`,
               code: diffObj.path,
-              duration: "0.2s",
+              duration: "",
               diff: diffObj,
             })),
           });

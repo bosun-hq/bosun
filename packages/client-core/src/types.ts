@@ -288,6 +288,10 @@ export interface UnifiedFileDiff {
   added: number;
   removed: number;
   lines: DiffLine[];
+  /** The new path of a file that was renamed. */
+  movedTo?: string;
+  /** The machine recorded only the start of the diff, so the counts are not the whole. */
+  truncated?: boolean;
 }
 
 /** A file that differs from the last commit in the folder a thread works in, whoever changed it. */
@@ -337,7 +341,10 @@ export interface ReasoningItem {
   id: string;
   summary: string;
   text: string;
+  /** 0 when the machine did not say. */
   durationMs: number;
+  /** The text still arrives. */
+  streaming?: boolean;
   ts: number;
 }
 
@@ -352,7 +359,37 @@ export interface ToolStep {
   duration: string;
   exitCode?: number;
   output?: string;
+  /** The record holds only the start of the output. */
+  outputTruncated?: boolean;
   diff?: UnifiedFileDiff;
+  /** How the row of a command or tool reads. Without it the row shows `title`. */
+  call?: ToolCallText;
+}
+
+/** What a command or tool did, for counting a run of them: "读取 3 个文件、运行 2 个命令". */
+export type ToolCallKind =
+  | "read" | "edit" | "shell" | "search" | "list" | "web" | "agent" | "todo" | "mcp" | "step" | "other";
+
+/** The words of one command or tool. Everything that comes from the agent or a page is one plain, cut line. */
+export interface ToolCallText {
+  kind: ToolCallKind;
+  /** The app a browser or computer step drives. */
+  app?: "browser" | "computer";
+  /** The whole line of a tool without a verb: "docs.find", or what a step did. */
+  summary: string;
+  /** A built-in tool reads as a verb and its target: "读取" and "README.md". */
+  verb?: string;
+  target?: string;
+  /** What the agent said a command does. */
+  description?: string;
+  /** Short arguments behind the line: " · q: 1". */
+  after?: string;
+  /** Arguments as rows, for the opened row. */
+  args?: [string, string][];
+  /** The full path of the file a tool worked on. */
+  path?: string;
+  /** A search that ran well and found nothing. */
+  noMatches?: true;
 }
 
 export interface ToolRunItem {
