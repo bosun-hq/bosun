@@ -42,6 +42,13 @@ impl LocalRelayBroker {
         self.state.lock().unwrap().conns.get(&conn_id).is_some_and(|conn| conn.at_door)
     }
 
+    pub(crate) fn has_app_at_door(&self, device: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        state.conns.values().any(|conn| {
+            conn.at_door && conn.external && !conn.closed && conn.mailbox_ready && conn.device.as_deref() == Some(device)
+        })
+    }
+
     pub(super) fn on_door(&self, conn_id: u64, t: &str, msg: &Value, raw: &str) {
         let from_machine = {
             let state = self.state.lock().unwrap();
@@ -55,6 +62,10 @@ impl LocalRelayBroker {
             "sub" => self.on_door_sub(conn_id, msg),
             "unsub" => self.on_door_unsub(conn_id, msg),
             "cmd" => self.on_door_cmd(conn_id, msg, raw, from_machine),
+            // Between an app and this machine only. The relay carries what is for others.
+            "device_direct" if from_machine || msg["cmd"]["to"] == self.daemon.device.as_str() => {
+                self.on_device_direct(conn_id, msg, raw);
+            }
             "grant" if from_machine => self.on_grant(conn_id, msg, raw),
             "disc" if from_machine => self.on_disc(conn_id, msg, raw),
             "frm" if from_machine => self.on_frm(conn_id, msg, raw),

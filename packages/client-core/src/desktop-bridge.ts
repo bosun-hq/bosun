@@ -148,6 +148,8 @@ import type {
   WorkspaceFileDiff,
 } from "./types.ts";
 import type { EditorHost, EditorPort } from "./editors.ts";
+import { DesktopDirect, type DesktopDirectEvent } from "./desktop-direct.ts";
+import type { TerminalTransport } from "./terminal.ts";
 import type { NativeHistoryPort, NativeHistoryStatus } from "./native-history-consent.ts";
 import { loginMethodsOf, loginMethodsPort, profileOf, type AccountProfile, type LoginMethodsPort } from "./login-methods.ts";
 
@@ -164,6 +166,8 @@ export interface DesktopBridgeConfig {
   readonly nativeHistory?: boolean;
   /** The host can find editors on this computer and open projects in them. */
   readonly editors?: boolean;
+  /** The host passes live messages to machines and back. Older ones cannot, so they offer no terminals. */
+  readonly directMessages?: boolean;
   /** Of the app. The build is missing outside a bundle. */
   readonly version?: string;
   readonly build?: string | null;
@@ -928,6 +932,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   private readonly lifetime = new AbortController();
   // The engine holds the keys and sends the commands. The order of the steps is the same as in the browser.
   private readonly mover: ThreadMover;
+  private readonly direct: DesktopDirect | undefined;
+  readonly developmentServers?: BosunDataSource["developmentServers"];
+  readonly readDevelopmentServer?: BosunDataSource["readDevelopmentServer"];
+  readonly stopDevelopmentServer?: BosunDataSource["stopDevelopmentServer"];
   private readonly settings = new DesktopAccountSettings(action => this.dispatchAction(action));
 
   constructor(
@@ -962,6 +970,17 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         this.emit({ type: "threads" });
       },
     });
+    if (config.directMessages) {
+      const direct = this.direct = new DesktopDirect({
+        dispatch: action => this.dispatchAction(action),
+        connection: () => this.connection(),
+        machine: id => this.machines().find(machine => machine.id === id),
+        thread: id => this.index().threads.get(id),
+      });
+      this.developmentServers = async id => direct.ports.list(direct.serversOf(id));
+      this.readDevelopmentServer = async (id, server) => direct.ports.page(direct.serversOf(id), server);
+      this.stopDevelopmentServer = async (id, server) => direct.ports.stop(direct.serversOf(id), server);
+    }
     if (initialSnapshot) {
       this.applySnapshot(initialSnapshot);
     } else {
@@ -972,6 +991,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   /** Where this device keeps settings of the signed-in account. The demo and a local-only app have no account to keep them for. */
   get accountSettings(): AccountSettingsStore | undefined {
     return this.config.accountSettings && this.accountId && !this.isDemo() ? this.settings : undefined;
+  }
+
+  get terminals(): TerminalTransport | undefined {
+    return this.isDemo() ? undefined : this.direct?.terminals;
   }
 
   private historyAccount = "";
@@ -1085,7 +1108,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           if (frames.length === 0) continue;
           for (const frame of frames) {
             const data = frame.split("\n").filter(line => line.startsWith("data:")).map(line => line.slice(5)).join("\n");
-            if (data) this.applyChanges(JSON.parse(data) as BridgeChanges);
+            if (!data) continue;
+            const message = JSON.parse(data) as BridgeChanges | { direct: DesktopDirectEvent[] };
+            if ("direct" in message) this.direct?.receive(message.direct);
+            else this.applyChanges(message);
           }
         }
       } catch {
@@ -1094,6 +1120,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       } finally {
         this.looked = undefined;
         ctrl.abort();
+        // What machines sent in between is gone.
+        this.direct?.disconnected();
       }
     }
   }
@@ -1184,6 +1212,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     for (const id of Object.keys(payload.threadDetails ?? {})) {
       this.emit({ type: "thread", threadId: id });
     }
+    this.direct?.stateChanged();
   }
 
   private emit(event: DataEvent): void {
@@ -3415,6 +3444,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
 
   close(): void {
     this.mover.close();
+    this.direct?.stop();
     this.closed = true;
     this.lifetime.abort();
     this.abortController?.abort();

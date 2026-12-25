@@ -442,7 +442,7 @@ pub(crate) async fn handle_device_direct_message(
     session: &EngineSession,
     shared: &Arc<EngineShared>,
     msg: &Value,
-    source: DirectRouteTarget,
+    route: crate::ports::Route,
 ) {
     let raw = match serde_json::to_string(msg) {
         Ok(s) => s,
@@ -455,13 +455,18 @@ pub(crate) async fn handle_device_direct_message(
 
     // If addressed to a different device, forward across the local <-> remote bridge.
     if to_device.is_some_and(|t| t != shared.identity.device) {
+        let source = match route {
+            crate::ports::Route::LocalRelay => DirectRouteTarget::Local,
+            crate::ports::Route::Relay | crate::ports::Route::Private => DirectRouteTarget::Remote,
+            crate::ports::Route::Door => return,
+        };
         let _ = shared.direct_bridge.forward_inbound_direct(&raw, source);
         return;
     }
 
     // Keep TerminalManager's DeviceList view synced with the latest verified list.
     shared.sync_terminal_device_list(&session.list);
-    if crate::ports::receive(shared, msg, source.into()) {
+    if crate::ports::receive(shared, msg, route) {
         return;
     }
     let resolver = EngineTerminalCwdResolver {

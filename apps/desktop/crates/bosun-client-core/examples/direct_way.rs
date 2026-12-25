@@ -3,7 +3,8 @@
 //! Arguments: relay URL, account, signing seed, box secret, store directory, directory of the daemon's sockets.
 //! Every line of input is `{"thread", "text"?, "until"}`: the client sends the text, if there is one, and waits until
 //! the newest reply of the thread ends with `until`. It prints `{"sentAt", "shown": [[time, reply], …]}` with every state of the
-//! newest reply on the way.
+//! newest reply on the way. `{"direct": [{"to", "id", "body"}, …]}` sends live messages, and `{"direct": …}` comes out for
+//! each that a machine sends.
 
 use std::io::BufRead;
 use std::path::Path;
@@ -45,6 +46,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
     engine.dispatch(ClientAction::ConnectLiveRelay { relay_url: relay_url.clone() }).await?;
     let mut changes = engine.subscribe_watch();
+    let mut direct = engine.subscribe_direct();
+    tokio::spawn(async move {
+        while let Ok(event) = direct.recv().await {
+            println!("{}", json!({ "direct": event }));
+        }
+    });
     let (lines_tx, mut lines) = tokio::sync::mpsc::unbounded_channel();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
@@ -52,7 +59,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     while let Some(line) = lines.recv().await {
-        let request: Value = serde_json::from_str(&line)?;
+        let mut request: Value = serde_json::from_str(&line)?;
+        if request["direct"].is_array() {
+            changes.wait_for(|state| state.machines.iter().any(|machine| machine.online)).await?;
+            for id in engine.send_direct(serde_json::from_value(request["direct"].take())?).await {
+                println!("{}", json!({ "direct": { "undelivered": id } }));
+            }
+            continue;
+        }
         let (thread, until) = (request["thread"].as_str().unwrap(), request["until"].as_str().unwrap());
         let newest = || {
             let details = engine.all_thread_details();

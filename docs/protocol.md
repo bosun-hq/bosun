@@ -9697,7 +9697,7 @@ discovery service. See [T3 Connect’s transport design](https://github.com/ping
 #### Endpoints and ownership
 
 Devices MUST configure an HTTPS account origin and a distinct WSS live relay
-origin. Plain HTTP/WS is permitted only on loopback. A client without a
+origin. Plain HTTP/WS is permitted only on loopback. A device without a
 configured live relay origin MAY use the `relayOrigin` of its authenticated
 account `welcome` when that is a distinct WSS origin. The relay sees only sealed
 envelopes and their routing fields, which the account service that names it can
@@ -10509,6 +10509,7 @@ A desktop app running on the same host as its bundled `bosund` MAY operate witho
 - **The user's account on the socket**: `local_status_result` carries `accountPath: true` once `bosund` serves the threads of its `pairedAccount` here. A client MUST NOT sign in with that account without it. `bosund` accepts every device that the account's device list has, and disconnects one that is removed. It closes these sessions when the machine leaves the account. The rules of this way are:
   - `bosund` serves `devs`, `grants` and `discs` with what it holds. Positions are its own, so `grants` returns everything for the device, and `grants_end.next` repeats the `after` of the request.
   - `cmd` is accepted for this machine only. `sub` serves the sealed envelopes that this machine writes for the account, byte for byte those that go to the relay, and then every new one and the live frames. With `recent: true` a backlog of 200 records or more is left out, because the relay sends it anyway.
+  - `device_direct` (§5.8, §5.12) goes between an app and this machine only, so terminals and development servers of this computer work without the relay too.
   - Everything else is answered with the error `unavailable` and belongs to the relay.
   - A client that has both ways sends a command for this machine to the socket. It sends it to the relay as well if the socket closes before the command was `queued`. The lists, ends and presence of the relay count while the relay is connected.
   - `bosund` MAY drop the oldest sealed envelopes that the relay has confirmed. A client then has them from its own store or from the relay.
