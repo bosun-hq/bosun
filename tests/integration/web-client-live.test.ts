@@ -18,7 +18,7 @@ import {
   openCommand,
   type PushDelivery,
 } from "@bosun/identity";
-import { b64u, buildRecord, genesisHash, relayAuthResponse } from "@bosun/protocol";
+import { b64u, buildRecord, genesisHash, parseRetryAction, relayAuthResponse, retryActionDigest } from "@bosun/protocol";
 import { sha256 } from "@bosun/crypto";
 import {
   MemoryDeviceKeyStore,
@@ -558,6 +558,13 @@ describe("Live Loopback E2E: Mobile Web PWA (@bosun/client-core) <-> Account Rel
       machineWs.send(recPlanOk.envelope);
       await machineWs.take("appended");
 
+      // The machine says what running the subtask again would do, and the client asks for exactly that.
+      const retryAction = {
+        v: 1, orchestrationVersion: 1, thread: threadId, task: "tsk_live_web_1", from: "tsk_live_web_1.a1",
+        target: machineDevice.device, project: "prj_live", runtime: "codex", model: "gpt-5.5", modelSource: "default",
+        workspace: "shared", base: null, returns: null, text: b64u(sha256(new TextEncoder().encode("Run cache eviction benchmark"))),
+        attachments: [], refs: [], dependencies: [], peers: [], includeResults: false,
+      };
       const recTask = buildRecord({
         thread: threadId,
         epoch: 0,
@@ -578,6 +585,7 @@ describe("Live Loopback E2E: Mobile Web PWA (@bosun/client-core) <-> Account Rel
             mode: "auto_edit",
             state: "waiting_input",
             title: "Run cache eviction benchmark",
+            retry: { used: 0, limit: 3, mode: "auto_edit", action: retryAction },
           },
         },
       });
@@ -694,8 +702,8 @@ describe("Live Loopback E2E: Mobile Web PWA (@bosun/client-core) <-> Account Rel
         attempt: "tsk_live_web_1.a1",
         mode: "auto_edit",
         origin: "user",
+        action: retryActionDigest(parseRetryAction(retryAction)),
       });
-      expect(typeof retryTaskCmd.action).toBe("string");
 
       // 6d. Auto thread creation (`thread_create` with project: null, mode: "auto_edit" + follow-up `send`)!
       const createPromise = webSession.createThread({
