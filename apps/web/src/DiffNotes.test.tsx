@@ -332,4 +332,64 @@ describe("notes on this device", () => {
     await screen.findByText("已退出登录。");
     closeOther();
   });
+
+  it("keeps them when the desktop app quits, and shows them only while the account is signed in", async () => {
+    vi.stubGlobal("innerWidth", 1280);
+    close();
+    let kept: unknown = null;
+    /** One run of the desktop app. The port, and so the browser storage, is new each time. */
+    const run = (port: number, accountSettings: boolean) => {
+      const signedIn = { kind: "signed_in", account_id: me, device_id: "dev_me", email: "me@example.test" };
+      const stateOf = (authState: unknown) => ({
+        state: {
+          connectionState: { kind: "disconnected" }, authState, machines: [], projects: [], threads: [], attention: [], subtasks: [],
+          usage: { totalTokens: 0, totalCostUsd: 0, activeSessions: 0, daily: [], byRuntime: [], quotas: [] },
+        },
+        devices: [], threadDetails: {},
+      });
+      let events: ReadableStreamDefaultController<Uint8Array>;
+      const fetchImpl = async (url: string | URL | Request, init?: RequestInit) => {
+        if (String(url).endsWith("/state")) return Response.json(stateOf(signedIn));
+        if (String(url).endsWith("/events")) return new Response(new ReadableStream<Uint8Array>({ start: controller => void (events = controller) }));
+        const action = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        if (action.kind === "accountSetting") return Response.json({ ok: true, outcome: { value: kept } });
+        if (action.kind === "replaceAccountSetting") {
+          expect(action.previous).toEqual(kept);
+          kept = action.value;
+          return Response.json({ ok: true, outcome: { replaced: true } });
+        }
+        return Response.json({ ok: true, outcome: {} });
+      };
+      window.sessionStorage.clear();
+      window.__BOSUN_DESKTOP_BRIDGE__ = { baseUrl: `http://127.0.0.1:${port}`, token: "t", client: "bosun-desktop", accountSettings };
+      const { unmount } = render(<App authServices={{ fetchImpl }} />);
+      const signOutElsewhere = () =>
+        events.enqueue(new TextEncoder().encode(`event: state\ndata: ${JSON.stringify(stateOf({ kind: "signed_out" }))}\n\n`));
+      return { quit: unmount, signOutElsewhere };
+    };
+    try {
+      const first = run(41001, true);
+      await screen.findByTestId("bosun-app-shell");
+      act(() => saveDiffNote(threadId, noteOf("a")));
+      await waitFor(() => expect(JSON.stringify(kept)).toContain('"a"'));
+      expect(window.sessionStorage.getItem("bosun.web.diff-notes.v1")).toBeNull();
+      first.quit();
+
+      const second = run(41002, true);
+      await screen.findByTestId("bosun-app-shell");
+      await waitFor(() => expect(textsOf()).toEqual(["a"]));
+      act(() => second.signOutElsewhere());
+      await waitFor(() => expect(textsOf()).toEqual([]));
+      second.quit();
+
+      // An older app cannot keep them, so they stay in the tab as before.
+      const older = run(41003, false);
+      await screen.findByTestId("bosun-app-shell");
+      act(() => saveDiffNote(threadId, noteOf("b")));
+      expect(window.sessionStorage.getItem("bosun.web.diff-notes.v1")).toContain('"b"');
+      older.quit();
+    } finally {
+      delete window.__BOSUN_DESKTOP_BRIDGE__;
+    }
+  });
 });

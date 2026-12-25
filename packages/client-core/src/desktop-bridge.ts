@@ -19,6 +19,8 @@ import {
   type RecordBody,
 } from "@bosun/protocol";
 import type { ScheduleWakeInput, WakeJobRecord } from "./automation.ts";
+import { DesktopAccountSettings } from "./desktop-account-settings.ts";
+import type { AccountSettingsStore } from "./indexeddb-local-store.ts";
 import { formatClock } from "./models/format.ts";
 import {
   collectAuthoritativeFileDiffs,
@@ -106,6 +108,8 @@ export interface DesktopBridgeConfig {
   readonly token: string;
   readonly client: "bosun-desktop";
   readonly artifactExternalBrowser?: boolean;
+  /** The host can keep account settings. Older ones cannot. */
+  readonly accountSettings?: boolean;
 }
 
 declare global {
@@ -752,6 +756,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   private closed = false;
   // The engine holds the keys and sends the commands. The order of the steps is the same as in the browser.
   private readonly mover: ThreadMover;
+  private readonly settings = new DesktopAccountSettings(action => this.dispatchAction(action));
 
   constructor(
     config: DesktopBridgeConfig,
@@ -790,6 +795,11 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     } else {
       void this.bootstrap();
     }
+  }
+
+  /** Where this device keeps settings of the signed-in account. The demo and a local-only app have no account to keep them for. */
+  get accountSettings(): AccountSettingsStore | undefined {
+    return this.config.accountSettings && this.accountId && !this.isDemo() ? this.settings : undefined;
   }
 
   authStateKind(): DesktopAuthStateKind {

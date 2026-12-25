@@ -54,11 +54,14 @@ export interface OutboxCommand {
   lastError?: string;
 }
 
-export interface IdentitySettingsStore {
+export interface AccountSettingsStore {
   getSetting(account: string | null, key: string): Promise<unknown>;
   setSetting(account: string | null, key: string, value: unknown): Promise<void>;
   /** Reads and writes in one step, so that another tab cannot write in between. */
   updateSetting(account: string | null, key: string, update: (prev: unknown) => unknown): Promise<void>;
+}
+
+export interface IdentitySettingsStore extends AccountSettingsStore {
   acceptFrame(
     thread: string,
     author: string,

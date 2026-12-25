@@ -663,6 +663,42 @@ impl LocalStore {
         Ok(())
     }
 
+    /// Writes `value`, or erases the setting with `Null`, only if the stored value still equals
+    /// `previous` (`Null` when there is none). Returns whether it did.
+    pub fn replace_account_setting(
+        &mut self,
+        account: &str,
+        key: &str,
+        previous: &Value,
+        value: Value,
+    ) -> Result<bool, LocalStoreError> {
+        let (scope, owner) = setting_scope(Some(account))?;
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stored: Option<Value> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE scope=?1 AND owner=?2 AND key=?3",
+                params![scope, owner, key],
+                |row| projection::json_col(row, 0),
+            )
+            .optional()?;
+        if stored.unwrap_or(Value::Null) != *previous {
+            return Ok(false);
+        }
+        match thread_deletion::scrub_setting(&tx, account, key, value)? {
+            None | Some(Value::Null) => tx.execute(
+                "DELETE FROM settings WHERE scope=?1 AND owner=?2 AND key=?3",
+                params![scope, owner, key],
+            )?,
+            Some(kept) => tx.execute(
+                "INSERT INTO settings VALUES (?1,?2,?3,?4)
+                 ON CONFLICT(scope,owner,key) DO UPDATE SET value=excluded.value",
+                params![scope, owner, key, kept.to_string()],
+            )?,
+        };
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub fn get_artifact_storage(
         &mut self,
         account: &str,

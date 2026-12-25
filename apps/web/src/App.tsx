@@ -515,10 +515,17 @@ function BosunShell({
   }, [activeIdentityKey, workspace.clearDrafts]);
 
   // A rejected session keeps its notes, like its history. Only signing out erases them.
-  const accountStore = auth.status === "authenticated" ? auth.dataStore : undefined;
+  const accountStore =
+    activeSource instanceof DesktopBridgeDataSource
+      ? activeSource.accountSettings
+      : auth.status === "authenticated"
+        ? auth.dataStore
+        : undefined;
+  // The desktop app can sign in or out while its source stays the same.
+  const notesAccount = activeSource?.accountId ?? "";
   useEffect(
-    () => (activeSource ? openDiffNotes(activeSource.accountId ?? "", accountStore) : undefined),
-    [activeSource, accountStore],
+    () => (activeSource ? openDiffNotes(notesAccount, accountStore) : undefined),
+    [activeSource, notesAccount, accountStore],
   );
 
   // A thread that moved has no composer any more, whoever moved it. What was typed for it belongs to its successor.
