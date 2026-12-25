@@ -545,6 +545,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         ],
         item_runtimes: Default::default(),
         item_runs: Default::default(),
+        turns: Default::default(),
         run_runtimes: Default::default(),
         attachment_refs: Default::default(),
     };
@@ -606,6 +607,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         changed_files: vec!["apps/web/src/components/Composer.tsx".into()],
         item_runtimes: Default::default(),
         item_runs: Default::default(),
+        turns: Default::default(),
         run_runtimes: Default::default(),
         attachment_refs: Default::default(),
     };
@@ -667,6 +669,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         changed_files: vec![],
         item_runtimes: Default::default(),
         item_runs: Default::default(),
+        turns: Default::default(),
         run_runtimes: Default::default(),
         attachment_refs: Default::default(),
     };
@@ -705,6 +708,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             text: "Archived legacy NSH WebView teardown checklist (archived-only sentinel token: nsh_retired_marker).".into(),
             ts_ms: DEMO_BASE_TS - 86_400_000,
             data: None,
+            compaction: None,
         }],
         streaming_text: None,
         streaming_reasoning: None,
@@ -717,6 +721,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         changed_files: vec![],
         item_runtimes: Default::default(),
         item_runs: Default::default(),
+        turns: Default::default(),
         run_runtimes: Default::default(),
         attachment_refs: Default::default(),
     };

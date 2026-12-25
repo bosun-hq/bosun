@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import {
-  messageQuote, messageTimeParts, type DraftQuote, type AssistantItem, type SubtaskItem, type ThreadId, type UserItem,
+  FORK_COPY, messageQuote, messageTimeParts, type DraftQuote, type AssistantItem, type SubtaskItem, type ThreadId, type UserItem,
 } from "@bosun/client-core";
 
 import { copyText, useFlash } from "../markdown/CodeBlock.tsx";
@@ -35,6 +35,21 @@ function QuoteAction({ item, onQuote }: { item: { id: string; md: string }; onQu
       <Icon name="quote" size={13} />
     </button>
   );
+}
+
+/** Starts a new thread from the message. `restart` writes it anew, which only the message that began a turn offers. */
+export type OnFork = (itemId: string, restart: boolean) => void;
+
+function ForkActions({ itemId, onFork, restarts }: { itemId: string; onFork: OnFork; restarts?: boolean }) {
+  const action = (restart: boolean) => {
+    const label = restart ? FORK_COPY.restart : FORK_COPY.fork;
+    return (
+      <button type="button" className="msg-action" aria-label={label} title={label} data-testid={`msg-${restart ? "restart" : "fork"}:${itemId}`} onClick={() => onFork(itemId, restart)}>
+        <Icon name={restart ? "refresh" : "branch"} size={13} />
+      </button>
+    );
+  };
+  return <>{action(false)}{restarts && action(true)}</>;
 }
 
 /** Offers to quote the text that is selected in one message. */
@@ -73,7 +88,7 @@ const Time = ({ ts, from }: { ts: number; from?: string }) => {
 };
 
 /** What the user said, on the right. `last`: the newest message keeps its actions in view. */
-export function UserMessage({ item, last, onQuote }: { item: UserItem; last: boolean; onQuote?: OnQuote | undefined }) {
+export function UserMessage({ item, last, onQuote, onFork }: { item: UserItem; last: boolean; onQuote?: OnQuote | undefined; onFork?: OnFork | undefined }) {
   const text = useRef<HTMLDivElement>(null);
   return (
     <div className="msg msg--user">
@@ -86,6 +101,7 @@ export function UserMessage({ item, last, onQuote }: { item: UserItem; last: boo
           <Time ts={item.ts} {...(item.from ? { from: item.from } : {})} />
           {item.md && <CopyAction md={item.md} />}
           {onQuote && item.md.trim() && <QuoteAction item={item} onQuote={onQuote} />}
+          {onFork && <ForkActions itemId={item.id} onFork={onFork} restarts />}
         </span>
       </div>
     </div>
@@ -96,7 +112,7 @@ export function UserMessage({ item, last, onQuote }: { item: UserItem; last: boo
  * What the agent said. Only the answer that ends a turn has a footer (`footer`); while the turn goes on (`open`) its line is
  * reserved, so nothing moves when it ends.
  */
-export function AssistantMessage({ item, live, footer, open, last, meta, warning, onQuote }: {
+export function AssistantMessage({ item, live, footer, open, last, meta, warning, onQuote, onFork }: {
   item: AssistantItem;
   /** The text still arrives. */
   live: boolean;
@@ -107,6 +123,7 @@ export function AssistantMessage({ item, live, footer, open, last, meta, warning
   meta?: string;
   warning?: ReactNode;
   onQuote?: OnQuote | undefined;
+  onFork?: OnFork | undefined;
 }) {
   const text = useRef<HTMLDivElement>(null);
   const empty = !item.md.trim();
@@ -124,6 +141,7 @@ export function AssistantMessage({ item, live, footer, open, last, meta, warning
             <span className="msg-actions" data-shown={last || undefined}>
               {item.md && <CopyAction md={item.md} />}
               {onQuote && item.md.trim() && <QuoteAction item={item} onQuote={onQuote} />}
+              {onFork && <ForkActions itemId={item.id} onFork={onFork} />}
               <Time ts={item.ts} />
             </span>
           )}

@@ -28,7 +28,8 @@ import type {
   WebhookBindingRecord,
   WebhookIngestOutcomeRecord,
 } from "./automation.ts";
-import type { ContextEdit } from "@bosun/protocol";
+import type { ContextEdit, ForkedFrom, ForkSeedChoice } from "@bosun/protocol";
+import type { ForkNotice } from "./models/thread-fork.ts";
 import type { ProjectContext, ThreadResult } from "./models/project-context.ts";
 import type { RunUsage } from "./models/run-usage.ts";
 import type { FileNode, ProjectFile } from "./models/project-files.ts";
@@ -152,6 +153,8 @@ export interface Machine {
   supportsProjectClone?: boolean;
   /** The machine can hand a thread over to another machine, and take one over. */
   supportsThreadMove?: boolean;
+  /** The machine can start a new thread from a message of one of its threads. */
+  supportsFork?: boolean;
   /** What the machine does with tasks from other machines. */
   taskPolicy?: MachineTaskPolicy;
   /** What the machine does with tasks that its own threads start in their project. Older ones don't say. */
@@ -291,6 +294,8 @@ export interface ThreadSummary {
   title: string;
   location: ThreadLocation;
   runtimeEpoch?: number;
+  /** The message of another thread that this one goes on from, as its machine wrote it. */
+  forkedFrom?: ForkedFrom;
   updatedAt: number;
   badge: ThreadBadge;
   unread: number;
@@ -341,6 +346,14 @@ export interface LimitResumeInput {
   enabled: boolean;
   now?: boolean;
   end?: boolean;
+}
+
+export interface ForkThreadInput {
+  threadId: ThreadId;
+  /** The message to go on from. */
+  item: string;
+  mode: PermissionMode;
+  workspace: "shared" | "worktree";
 }
 
 /** What the account wants to happen at a usage limit. */
@@ -433,6 +446,9 @@ export interface UserItem {
   from?: string;
   /** Set when the message is the outcome of a subtask, not something the user wrote. */
   subtaskResult?: { taskId: string; failed: boolean };
+  run?: string;
+  /** The person wrote it, and its run began with it. */
+  opensTurn?: true;
 }
 
 export interface AssistantItem {
@@ -780,8 +796,11 @@ export interface NoticeItem {
   body: string;
   /** One line without a card: something that only happened. */
   quiet?: boolean;
+  /** It still goes on. */
+  busy?: boolean;
   /** What the daemon calls it. */
   code?: string;
+  fork?: ForkNotice;
   /** The usage limit that stopped a run. */
   limit?: { run: string; account: string; window: UsageLimitWindow; resetAt: number | null; message?: string };
   ts: number;
@@ -1206,6 +1225,10 @@ export interface BosunDataSource {
 
   /** Throws `ThreadCreatedError` when the thread was created and only its first message failed. */
   createThread(input: CreateThreadInput): Promise<ThreadId>;
+  /** Starts a new thread from a message of another one. Asking again after no answer goes on with the same request. */
+  forkThread?(input: ForkThreadInput): Promise<ThreadId>;
+  /** What to do when nobody can tell whether the first turn of a fork got the excerpt. */
+  settleFork?(threadId: ThreadId, item: string, attempt: string, choice: ForkSeedChoice): Promise<void>;
   /** Opens the home folder of a machine, or moves on from a page it returned. A page expires after a few minutes. */
   browseFolders?(machineId: MachineId, navigation?: FolderNavigation): Promise<ProjectFolders>;
   /** Registers the folder a page shows. Returns its project ID, also when it was registered before. */

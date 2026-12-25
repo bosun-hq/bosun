@@ -66,6 +66,7 @@ import type {
   UsageFilter,
   UsageSnapshot,
   WaitingMessage,
+  ForkThreadInput,
   WebPushRegistrationPayload,
 } from "./types.ts";
 import { demoLoginMethods, profileOf, type AccountProfile, type LoginMethodsPort } from "./login-methods.ts";
@@ -77,6 +78,8 @@ import { parseCloneAddress } from "./models/repositories.ts";
 import { applyTaskPolicyEdit, type TaskPolicyEdit } from "./models/task-policy.ts";
 import { isThreadHandedOver } from "./models/thread-chain.ts";
 import { linkHalves, mergeThreadLinks } from "./models/thread-links.ts";
+import { forkPoints } from "./models/thread-fork.ts";
+import { noticeItem } from "./models/notices.ts";
 import {
   ThreadMover,
   type MoveJob,
@@ -106,6 +109,18 @@ const DEMO_FOLDERS: Readonly<Record<string, readonly string[]>> = {
   Documents: ["notes"],
   work: ["bosun-site", "design-tokens", "playground"],
 };
+
+/** Every message of the person that is not a steer begins a turn. */
+function markTurns(items: TimelineItem[]): void {
+  let run: string | undefined;
+  for (const item of items) {
+    if (item.kind === "user" && !item.steer) {
+      run = `run_${item.id}`;
+      if (!item.subtaskResult) item.opensTurn = true;
+    }
+    if (run && (item.kind === "user" || item.kind === "assistant")) item.run = run;
+  }
+}
 
 function makeDemoBuckets(range: UsageRange, now: number, machineFilter: MachineId | null, runtimeFilter: RuntimeLabel | null): UsageBucket[] {
   const machineScale = machineFilter === "dev_macbook_pro" ? 0.64 : machineFilter === "dev_gpu_box_01" ? 0.36 : 1;
@@ -354,6 +369,7 @@ export class DemoDataSource implements BosunDataSource {
         supportsProjectContext: true,
         supportsContextEdits: true,
         supportsThreadBrief: true,
+        supportsFork: true,
         supportsProjectTickets: true,
         supportsThreadLinks: true,
         supportsProjectFolders: true,
@@ -458,6 +474,7 @@ export class DemoDataSource implements BosunDataSource {
         supportsProjectContext: true,
         supportsContextEdits: true,
         supportsThreadBrief: true,
+        supportsFork: true,
         supportsProjectTickets: true,
         supportsThreadLinks: true,
         supportsProjectFolders: true,
@@ -523,6 +540,7 @@ export class DemoDataSource implements BosunDataSource {
         supportsProjectContext: true,
         supportsContextEdits: true,
         supportsThreadBrief: true,
+        supportsFork: true,
         supportsProjectTickets: true,
         supportsThreadLinks: true,
         supportsProjectFolders: true,
@@ -593,6 +611,7 @@ export class DemoDataSource implements BosunDataSource {
     this.seedThreads(t);
     this.seedAutomation(t);
     this.seedProjectChat(t);
+    for (const { items } of this.threadsMap.values()) markTurns(items);
     this.machineTools = new DemoMachineTools({
       machines: () => this.machinesList,
       threads: () => [...this.threadsMap.values()].map(snap => snap.summary),
@@ -1909,6 +1928,7 @@ export function deriveWebPushCekAndNonce(
   }
 
   private recomputeSummary(snap: ThreadSnapshot): void {
+    markTurns(snap.items);
     const waiting = new Set<ThreadSummary["waiting"][number]>();
     for (const item of snap.items) {
       if (item.kind === "approval" && item.state === "pending") waiting.add("approval");
@@ -2782,6 +2802,38 @@ export function deriveWebPushCekAndNonce(
     if (input.text.trim() || input.attachments?.length) {
       await this.sendMessage(id, input.text.trim() || "（附件）", input.attachments);
     }
+    return id;
+  }
+
+  async forkThread({ threadId, item, mode, workspace }: ForkThreadInput): Promise<ThreadId> {
+    const source = this.getThreadOrThrow(threadId);
+    const point = forkPoints(source.items, source.summary.running).get(item);
+    if (!point) throw new ProtocolError("unknown_item", "找不到这条消息");
+    await this.pretendToWork();
+    const { location } = source.summary;
+    const id = await this.createThread({
+      machineId: location.machineId,
+      ...(location.projectId ? { projectId: location.projectId } : {}),
+      workspaceMode: workspace === "worktree" ? "worktree" : "main",
+      runtimeId: location.runtimeId,
+      ...(location.model ? { model: location.model } : {}),
+      ...(location.effort ? { effort: location.effort } : {}),
+      permissionMode: mode,
+      text: "",
+      title: "新会话",
+    });
+    const fork = this.getThreadOrThrow(id);
+    const runs = [...new Set(source.items.flatMap(entry => ((entry.kind === "user" || entry.kind === "assistant") && entry.run) || []))];
+    const through = runs[point.kept - 1] ?? null;
+    fork.summary.forkedFrom = { sourceThread: threadId, anchor: item, through, method: "context", seed: through ? "excerpt" : "none" };
+    const changesNotCopied = workspace === "worktree";
+    const origin = fork.summary.forkedFrom;
+    fork.items.push({
+      ...noticeItem("notice", "itm_thread_forked", { code: "thread_forked", ...origin, changesNotCopied }, this.now())!,
+      fork: { code: "thread_forked", origin, changesNotCopied },
+    });
+    this.recomputeSummary(fork);
+    this.emit({ type: "threads" });
     return id;
   }
 

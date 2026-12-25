@@ -30,6 +30,11 @@ function store(key: string, value: unknown): void {
   }
 }
 
+/** What the last thread of a project started with. */
+export const rememberedWorkspace = (key: string) => stored(WORKSPACES_KEY, readRememberedWorkspaces)[key];
+export const keepWorkspace = (key: string, choice: WorkspaceMode) =>
+  store(WORKSPACES_KEY, rememberWorkspace(stored(WORKSPACES_KEY, readRememberedWorkspaces), key, choice));
+
 /** The directory a new thread will work in. Each project keeps its own choice while the page is open. */
 export function useNewThreadWorkspace({ source, machine, project, only, startsScratch }: {
   source: BosunDataSource;
@@ -51,7 +56,7 @@ export function useNewThreadWorkspace({ source, machine, project, only, startsSc
 
   // The project says what was there when it was added; the listing is read when the page opens.
   const dirty = listing.listing?.checkout.dirty ?? project?.dirty;
-  const fallback = defaultWorkspace(project && dirty !== undefined ? { ...project, dirty } : project, machine, key ? stored(WORKSPACES_KEY, readRememberedWorkspaces)[key] : undefined);
+  const fallback = defaultWorkspace(project && dirty !== undefined ? { ...project, dirty } : project, machine, key ? rememberedWorkspace(key) : undefined);
   const chosen = key ? picked[key] : undefined;
   const valid = chosen && workspaceOffered(chosen, machine) ? chosen : undefined;
   const current: WorkspaceChoice = only ?? ((scratch ?? startsScratch) ? "scratch" : valid ?? fallback.choice);

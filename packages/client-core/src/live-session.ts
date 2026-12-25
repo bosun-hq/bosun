@@ -61,6 +61,8 @@ import {
   buildMeta,
   compareReadPosition,
   EMPTY_META_CURSOR,
+  type ForkSeedChoice,
+  readForkedFrom,
   equalMetaCursor,
   extendMetaCursor,
   isTerminalEnvelopeId,
@@ -197,6 +199,7 @@ import type {
   ThreadSummary,
   TimelineItem,
   ToolStep,
+  ForkThreadInput,
   LimitResumeInput,
   UsageFilter,
   UsageLimitChoice,
@@ -214,7 +217,9 @@ import { DeviceRemoval, removalOutcome } from "./device-removal.ts";
 import { MachineChanges, reachableMachine, readMachineReport } from "./machine-settings.ts";
 import { MachineTools } from "./machine-tools.ts";
 import { readThreadWorkspace } from "./models/workspace-chip.ts";
-import { noticeItem } from "./models/notices.ts";
+import { compactionItem, noticeItem } from "./models/notices.ts";
+import { opensTurn } from "./models/thread-fork.ts";
+import { commandFailure } from "./models/command-failure.ts";
 import { readRetryOffer } from "./models/task-offers.ts";
 import { readSubtaskMoves } from "./models/reassign.ts";
 import { readAttemptPause, readThreadPause, usageLimitNotice } from "./models/usage-limits.ts";
@@ -283,6 +288,8 @@ export interface WebLiveSessionOptions {
 const SETTING_WAITING_MESSAGES = "waiting_messages.v0";
 /** Stands in until the conversation's own title or its first message has been read. */
 const UNREAD_TITLE = "正在读取的会话";
+/** A thread that nobody has written to yet. */
+const EMPTY_TITLE = "新会话";
 const SETTING_DEVS_CACHE = "sync.devs.v0";
 const SETTING_DEVICE_PROFILE_REV = "device_profile_rev.v0";
 const SETTING_GRANTS_CACHE = "sync.grants.v0";
@@ -639,6 +646,8 @@ function recordBodyToTimelineItem(
           typeof data.text === "string" ? data.text : typeof data.markdown === "string" ? data.markdown : "",
         ),
         ...(data.delivery === "steer" ? { steer: true } : {}),
+        ...(typeof body.run === "string" ? { run: body.run } : {}),
+        ...(opensTurn(body.item, body.status, data) ? { opensTurn: true as const } : {}),
         ...messageAttachments(data.attachments),
         ts,
       };
@@ -996,6 +1005,8 @@ function recordBodyToTimelineItem(
     case "notice":
     case "error":
       return noticeItem(body.kind, body.item, data, ts, nameOf);
+    case "compaction":
+      return compactionItem(body.item, body.status, data, ts);
     default:
       return null;
   }
@@ -4037,6 +4048,8 @@ export class WebLiveSession implements BosunDataSource {
       snap.summary.title = d.title;
     }
     Object.assign(snap.summary, readThreadIdentity(threadId, d));
+    const forkedFrom = readForkedFrom(body, threadId, writerId);
+    if (forkedFrom) snap.summary.forkedFrom = forkedFrom;
     let nextRuntimeId = prevRuntimeId;
     if (typeof d.runtime === "string") {
       const rtId = normalizeLiveRuntimeId(d.runtime);
@@ -4177,8 +4190,8 @@ export class WebLiveSession implements BosunDataSource {
       }
       if (this.projectQueuedMessage(snap, body)) return;
       const text = (body.data as Record<string, unknown> | undefined)?.text;
-      if (snap.summary.title === UNREAD_TITLE && typeof text === "string") {
-        snap.summary.title = titleFromMessage(text) || UNREAD_TITLE;
+      if ((snap.summary.title === UNREAD_TITLE || snap.summary.title === EMPTY_TITLE) && typeof text === "string") {
+        snap.summary.title = titleFromMessage(text) || snap.summary.title;
       }
     }
     if (body.kind === "workspace" || body.kind === "workspace_attachment") {
@@ -5081,7 +5094,7 @@ export class WebLiveSession implements BosunDataSource {
           ...(input.context ? { projectContext: { ...input.context, rev: 0 } } : {}),
           ...(keepsBrief && brief ? { brief: { rev: 0, text: brief.text, by: brief.by, ts: Date.now() } } : {}),
           ...(input.home && input.ticket ? { ticketId: input.ticket } : {}),
-          title: input.title || titleFromMessage(input.text) || "新会话",
+          title: input.title || titleFromMessage(input.text) || EMPTY_TITLE,
           location: {
             machineId: input.machineId,
             machineName: machine?.name ?? input.machineId,
@@ -5139,6 +5152,62 @@ export class WebLiveSession implements BosunDataSource {
     }
     if (!keepsBrief) closeTicket();
     return descriptor.thread;
+  }
+
+  /** Forks whose answer never came, by what they start from. */
+  private readonly unansweredForks = new Map<string, ReturnType<typeof newThread>>();
+
+  async forkThread({ threadId, item, mode, workspace }: ForkThreadInput): Promise<ThreadId> {
+    const source = this.threadsMap.get(threadId);
+    const verified = this.verifiedThreadHeaders.get(threadId);
+    const writer = this.writerOf(threadId);
+    if (!source || !verified || verified.writer !== writer) throw new ProtocolError("closed", rejectionText("closed"));
+    const key = `${threadId}\n${item}`;
+    const descriptor = this.unansweredForks.get(key) ?? newThread(this.accountId, writer);
+    this.unansweredForks.set(key, descriptor);
+    try {
+      await this.signDispatchAndAwaitAck(writer, {
+        op: "thread_fork",
+        thread: descriptor.thread,
+        nonce: descriptor.nonce,
+        sourceThread: threadId,
+        item,
+        expectedRuntimeEpoch: verified.runtimeEpoch,
+        method: "context",
+        mode,
+        ...(verified.runtimeId === "agy" ? { profile: "agy_native_default" } : {}),
+        workspace,
+      }, descriptor.thread);
+    } catch (err) {
+      if (commandFailure(err).kind !== "unknown") this.unansweredForks.delete(key);
+      throw err;
+    }
+    this.unansweredForks.delete(key);
+    if (!this.threadsMap.has(descriptor.thread)) {
+      const place = source.summary.location;
+      const fork = this.emptySnapshot(descriptor.thread, writer);
+      fork.summary.title = EMPTY_TITLE;
+      fork.summary.updatedAt = Date.now();
+      fork.summary.location = {
+        ...place,
+        branch: workspace === "worktree" ? `bosun/${descriptor.thread}` : this.machinesMap.get(writer)?.projects.find(p => p.id === place.projectId)?.branch ?? "main",
+        workspaceMode: workspace === "worktree" ? "worktree" : "main",
+        permissionMode: mode,
+      };
+      this.threadsMap.set(descriptor.thread, fork);
+    } else if (this.threadsMap.get(descriptor.thread)!.summary.title === UNREAD_TITLE) {
+      this.threadsMap.get(descriptor.thread)!.summary.title = EMPTY_TITLE;
+    }
+    this.emit({ type: "threads" });
+    if (!this.activeMetaSubs.has(descriptor.thread) || this.blockedThreads.has(descriptor.thread)) {
+      // The thread is there, whether or not this device can read it yet.
+      await this.followThread(descriptor.thread).catch(() => {});
+    }
+    return descriptor.thread;
+  }
+
+  async settleFork(threadId: ThreadId, item: string, attempt: string, choice: ForkSeedChoice): Promise<void> {
+    await this.signDispatchAndAwaitAck(this.writerOf(threadId), { op: "thread_fork_seed_settle", thread: threadId, item, attempt, choice }, threadId);
   }
 
   async linkThread(threadId: ThreadId, otherId: ThreadId, linked: boolean): Promise<void> {
