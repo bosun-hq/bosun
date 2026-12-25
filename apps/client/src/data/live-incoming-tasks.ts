@@ -32,8 +32,9 @@ export class LiveIncomingTasks implements IncomingTaskSource {
   snapshot(): IncomingTaskEntry[] {
     return [...this.byThread.values()].flatMap(batch => batch.map(entry => {
       const authorized = entry.state === "pending" && !entry.request.unsupportedProfile && this.authorized(entry.request);
-      // A decision on a request that names a profile is never remembered (§8.6).
-      return { ...entry, canRemember: authorized && entry.request.profile === undefined, availability: !authorized ? "forbidden" :
+      // A decision on a request that names a profile, or on one of the machine itself, is never remembered (§8.6).
+      const { profile, source, target } = entry.request;
+      return { ...entry, canRemember: authorized && profile === undefined && source !== target, availability: !authorized ? "forbidden" :
         this.ready(entry.request) ? "ready" : "offline" };
     }));
   }

@@ -3550,6 +3550,10 @@ async fn handle_machine_task_policy_set(
             else {
                 return session.send_rejected(shared, sender, cmd_id, "invalid");
             };
+            // Only the default rule covers this machine's own tasks.
+            if source == shared.identity.device && dec != "default" {
+                return session.send_rejected(shared, sender, cmd_id, "invalid");
+            }
             // `default` forgets the machine's own rule.
             if dec == "default" {
                 cfg.task_policy_peers.retain(|p| p.source != source);
@@ -3636,7 +3640,7 @@ fn strip_ckpt_from_body(body: &Value) -> Value {
     }
 }
 
-fn target_policy_for_source(
+pub(crate) fn target_policy_for_source(
     cfg: &crate::config::BosunConfig,
     self_device: &str,
     source: &str,
@@ -4254,6 +4258,10 @@ fn handle_task_spawn(
             body,
         );
     }
+    // Another machine asks in the signed form above, which carries what §8.6 checks.
+    if sender.role == DeviceRole::Machine {
+        return session.send_rejected(shared, sender, cmd_id, "invalid");
+    }
     let Some(runtime_str) = body.get("runtime").and_then(Value::as_str) else {
         return session.send_rejected(shared, sender, cmd_id, "invalid");
     };
@@ -4360,19 +4368,13 @@ fn handle_task_spawn(
         .unwrap_or_default();
     let not_after_ms = body.get("notAfter").and_then(Value::as_i64);
 
-    let source_machine = if sender.role == DeviceRole::Machine {
-        sender.device.clone()
-    } else {
-        shared.identity.device.clone()
-    };
-
     let req = TaskSpawnRequest {
         task_id: task_id.clone(),
         attempt_id: attempt_id.clone(),
         parent_thread: parent_thread.clone(),
         child_thread: child_thread.clone(),
         source_account: session.account.clone(),
-        source_machine,
+        source_machine: shared.identity.device.clone(),
         target_machine: target_machine.clone(),
         project: project.clone(),
         runtime,
@@ -4395,6 +4397,11 @@ fn handle_task_spawn(
             return session.send_rejected(shared, sender, cmd_id, "invalid");
         }
         _ => {}
+    }
+
+    let its_task = shared.threads.lock().unwrap().get(&child_thread).and_then(|child| child.task_id.clone());
+    if thread_exists(shared, &child_thread) && its_task.as_ref() != Some(&task_id) {
+        return session.send_rejected(shared, sender, cmd_id, "thread_exists");
     }
 
     let disabled = shared.config.lock().unwrap().runtimes_off();
@@ -4562,7 +4569,8 @@ async fn handle_task_decide(
         }
     }
 
-    if named_profile != entry.profile || (entry.profile.is_some() && remember == Some(true)) {
+    let once_only = entry.profile.is_some() || entry.source == shared.identity.device;
+    if named_profile != entry.profile || (once_only && remember == Some(true)) {
         return session.send_rejected(shared, sender, cmd_id, "invalid");
     }
     if entry.state != TaskState::PendingPolicy || entry.spawn_digest != spawn_digest {
@@ -4578,6 +4586,12 @@ async fn handle_task_decide(
     let Some(mut entry) = crate::task_ask::claim(shared, attempt) else {
         return session.send_rejected(shared, sender, cmd_id, "stale_task");
     };
+
+    if let Some(reason) = crate::task_ask::refusal_now(shared, &entry).filter(|_| decision == "accept") {
+        crate::task_ask::close_card(shared, &entry, "cancelled", json!({ "reason": "withdrawn" }));
+        crate::task_ask::end(shared, entry, TaskState::NotStarted, Some(reason));
+        return session.send_rejected(shared, sender, cmd_id, "stale_task");
+    }
 
     // Optional standing peer policy update (`remember: true`, non-profile only).
     let (revision, remember_skipped, policy_updated) = {
@@ -4693,11 +4707,9 @@ async fn handle_policy_set(
     let Some(if_revision) = obj.get("ifRevision").and_then(Value::as_u64) else {
         return session.send_rejected(shared, sender, cmd_id, "invalid");
     };
-    if source != "default"
-        && session
-            .list
-            .require_active(source, Some(DeviceRole::Machine))
-            .is_err()
+    // Only the default rule covers this machine's own tasks.
+    if source == shared.identity.device
+        || (source != "default" && session.list.require_active(source, Some(DeviceRole::Machine)).is_err())
     {
         return session.send_rejected(shared, sender, cmd_id, "invalid");
     }

@@ -7,7 +7,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { sha256 } from "@bosun/crypto";
 import { b64u, commandDigest, parseAnyRetryAction, parseHandoffPreview, parseHandoffText, parseTaskHandoffNotice, parseTaskReassign, parseTaskRequest, reassignAction,
   retryActionDigest, type RecordBody } from "@bosun/protocol";
-import { buildGrant } from "@bosun/identity";
+import { buildGrant, threadIdOf } from "@bosun/identity";
 import { TestClient } from "../../apps/bosund/src/testing/e2e.ts";
 import { run } from "./rust-daemon/scripted-codex.ts";
 import { hasRustDaemon, twoMachines, until } from "./rust-daemon/harness.ts";
@@ -730,11 +730,35 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       for (const text of ["declined", "cancelled", "expired"]) expect(source.prompts()).not.toContain(text);
     }, 60_000);
 
-    test("starts without a question once the user said to remember it", async () => {
+    test("asks every time, because the machine remembers no answer to itself", async () => {
       await start();
-      const { attempt } = await spawn("first");
-      expect(await decide(source, await source.incoming(attempt), "accept", { remember: true })).toMatchObject({ outcome: "accepted", revision: 1 });
-      await spawn("second", "done");
+      const { task, attempt } = await spawn("first");
+      const card = await source.incoming(attempt);
+      expect(await decide(source, card, "accept", { remember: true })).toMatchObject({ outcome: "rejected", reason: "invalid" });
+      expect(await decide(source, card, "accept")).toMatchObject({ outcome: "accepted", revision: 0 });
+      await settled(parent, task, "done");
+      await spawn("second");
+      expect(source.prompts()).not.toContain("second");
+    }, 60_000);
+
+    test("is shown again when the daemon stopped between the answer and the start", async () => {
+      await start();
+      const { task, attempt } = await spawn("once");
+      const card = await source.incoming(attempt);
+      const db = new Database(join(source.dir, "bosun/tasks.sqlite"));
+      const stored = () => db.query("SELECT kind, id, body FROM orchestration WHERE id IN (?, ?)").all(task, attempt) as Record<string, string>[];
+      const before = stored();
+      expect(before.map(row => row.kind).sort()).toEqual(["incoming", "task"]);
+      expect(await decide(source, card, "decline")).toMatchObject({ outcome: "accepted" });
+      await requestIs(source, attempt, "completed");
+      await source.stop();
+      for (const row of before) db.run("UPDATE orchestration SET body = ? WHERE kind = ? AND id = ?", [row.body!, row.kind!, row.id!]);
+      db.close();
+      source.start();
+      expect(await decide(source, await requestIs(source, attempt, "pending"), "accept")).toMatchObject({ outcome: "accepted" });
+      await until(() => source.prompts().includes("once"), 10_000, "the child");
+      await Bun.sleep(500);
+      expect(source.prompts().filter(prompt => prompt === "once").length).toBe(1);
     }, 60_000);
 
     test("is refused when it names another machine, which only an agent's tools can reach", async () => {
@@ -838,6 +862,43 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       await settled(parent, accepted.task, "done");
       expect(target.prompts()).toEqual(["kept work"]);
       await until(() => results(source).length === 3, 10_000, "results");
+    }, 90_000);
+
+    test("another machine can only ask in the signed form, and never for a thread that is there already", async () => {
+      await start();
+      await source.stop();
+      const machine = new TestClient(source.device, source.port, target.device, target.client.list, true);
+      await machine.connect();
+      try {
+        for (const runtime of ["codex", "agy"]) {
+          expect(await machine.call({ op: "task_spawn", runtime, prompt: "short", taskId: `tsk_${runtime}`, attemptId: `tsk_${runtime}.a1` }))
+            .toMatchObject({ outcome: "rejected", reason: "invalid" });
+        }
+        expect(JSON.parse(target.stored())).toEqual([]);
+
+        const nonce = b64u(crypto.getRandomValues(new Uint8Array(16)));
+        const thread = threadIdOf({ account: target.account, writer: target.device.device, nonce });
+        expect(await target.client.call({ op: "thread_create", thread, nonce, project, runtime: "codex", mode: "full_access" })).toMatchObject({ outcome: "accepted" });
+        await machine.call({ op: "task_spawn", task: "tsk_in", attempt: "tsk_in.a1", parentThread: parent, parentRun: "run_1", target: target.device.device,
+          project, runtime: "codex", mode: "auto_edit", text: "intrude", refs: [], attachments: [], notAfter: Date.now() + 60_000, orchestrationVersion: 1,
+          childKey: { thread, nonce, key: "k1", secret: b64u(new Uint8Array(32)) } });
+        const [entry] = JSON.parse(target.stored());
+        expect(JSON.parse(entry.body).outcome_ack).toMatchObject({ state: "not_started", reason: "thread_exists" });
+        expect(target.prompts()).toEqual([]);
+      } finally { machine.disconnect(); }
+    }, 60_000);
+
+    test("a request the user accepts after the rules changed never starts, and the parent is told", async () => {
+      await start({});
+      await source.send(parent, run({ call: "spawn_task", args: job("remote work") }, { say: "spawned" }));
+      await source.decide(parent, await source.waitFor(parent, r => r.kind === "approval_request" && r.status === "waiting", "spawn approval"));
+      const { task, attempt } = await spawned(source);
+      const request = await target.incoming(attempt);
+      expect(await target.client.call({ op: "machine_task_policy_set", patch: { default: { projects: ["prj_other"] } } })).toMatchObject({ outcome: "accepted" });
+      expect(await decide(target, request, "accept")).toMatchObject({ outcome: "rejected", reason: "stale_task" });
+      expect((await settled(parent, task, "not_started")).data.reason).toBe("policy_changed");
+      await until(() => results(source).length === 1, 10_000, "result");
+      expect(target.prompts()).toEqual([]);
     }, 90_000);
 
     test("a cancel of the parent withdraws the request on the target", async () => {

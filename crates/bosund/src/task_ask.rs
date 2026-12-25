@@ -4,6 +4,7 @@ use chrono::Utc;
 use serde_json::{json, Map, Value};
 
 use crate::crypto::command_digest;
+use crate::engine_dispatch::target_policy_for_source;
 use crate::engine::{
     deliver_task_result_to_parent, emit_task_card_if_tracked, end_with_result, ChildThreadKeyMaterial, EngineShared,
     IncomingTargetTask,
@@ -214,14 +215,41 @@ fn end_own(shared: &EngineShared, entry: &IncomingTargetTask, state: TaskState, 
     }
 }
 
-/// Why the request can no longer be decided: it expired, its sender was removed, or the task was cancelled.
+/// Why the task may not start any more, though the user accepts it: the rules changed since it was offered.
+pub(crate) fn refusal_now(shared: &EngineShared, entry: &IncomingTargetTask) -> Option<&'static str> {
+    let own = is_own(shared, entry);
+    let cfg = shared.config.lock().unwrap().clone();
+    let has_profile = entry.profile.is_some();
+    if cfg.runtimes_off().iter().any(|off| off == entry.runtime.as_str()) {
+        return Some("runtime_not_allowed");
+    }
+    let cap = PermissionMode::strictest(cfg.task_approval_cap.unwrap_or(PermissionMode::Auto), shared.permissions.mode_cap());
+    if PermissionMode::strictest(entry.effective_mode, cap) != entry.effective_mode {
+        return Some(if has_profile { "runtime_not_allowed" } else { "policy_changed" });
+    }
+    let rule = match own {
+        true => cfg.effective_task_policy_decision(),
+        false => target_policy_for_source(&cfg, &shared.identity.device, &entry.source),
+    };
+    let project = shown_project(shared, entry);
+    let refused = !cfg.allow_child_spawn.unwrap_or(true)
+        || rule == "reject"
+        || (!own && shared.projects.resolve(&entry.project).is_none())
+        || cfg.task_policy_projects.is_some_and(|allowed| !allowed.contains(&project))
+        || (has_profile && cfg.task_policy_revision != entry.policy_revision);
+    refused.then_some("policy_changed")
+}
+
+/// Why the request can no longer be decided: it expired, its sender was removed, the task was cancelled, or
+/// the thread it would run in was deleted.
 fn is_over(shared: &EngineShared, entry: &IncomingTargetTask) -> Option<&'static str> {
     if entry.expires_at <= Utc::now().timestamp_millis() {
         return Some("expired");
     }
     if is_own(shared, entry) {
         let orch = shared.current_orchestrator()?;
-        return waiting_record(&orch, entry).is_none().then_some("stale_task");
+        let is_deleted = shared.events.is_retired(&entry.child_key.thread).unwrap_or(false);
+        return (is_deleted || waiting_record(&orch, entry).is_none()).then_some("stale_task");
     }
     let devices = shared.terminal_device_list.lock().unwrap();
     devices.get(&entry.source).is_some_and(|source| source.revoked_seq.is_some()).then_some("stale_task")
@@ -256,12 +284,33 @@ pub(crate) fn close_all_over(shared: &EngineShared) {
     }
 }
 
+/// Shows the requests in `inbox` as waiting again whose decision was not carried out before the last stop.
+pub(crate) fn reopen_cards(shared: &EngineShared, inbox: &str) {
+    // Held until the card is written, so that no decision closes it in between.
+    let tasks = shared.incoming_target_tasks.lock().unwrap();
+    let waiting = tasks.values().filter(|entry| entry.state == TaskState::PendingPolicy);
+    for entry in waiting.filter(|entry| entry.inbox_thread.as_deref() == Some(inbox)) {
+        let (Some(request), Some(card)) = (&entry.request_id, &entry.request_card_data) else {
+            continue;
+        };
+        let latest = shared.events.latest_record_of_item(inbox, request).ok().flatten();
+        let shown = latest.and_then(|raw| serde_json::from_str::<RecordBody>(&raw).ok());
+        if shown.is_some_and(|shown| shown.status != "pending") {
+            let _ = shared.emit_thread_record(inbox, &card_record(request, "pending", card.clone()));
+        }
+    }
+}
+
 /// Ends the tasks of this machine that wait for a decision without a request to decide on.
 pub(crate) fn end_unasked(shared: &EngineShared, orch: &Orchestrator) -> Vec<SubtaskRecord> {
+    let is_asked = |attempt: &str| {
+        let tasks = shared.incoming_target_tasks.lock().unwrap();
+        tasks.get(attempt).is_some_and(|entry| entry.state == TaskState::PendingPolicy)
+    };
     let unasked = orch.list_tasks().into_iter().filter(|task| {
         task.state == TaskState::PendingPolicy
             && task.target_machine == shared.identity.device
-            && !shared.incoming_target_tasks.lock().unwrap().contains_key(&task.attempt_id)
+            && !is_asked(&task.attempt_id)
     });
     unasked.filter_map(|task| orch.fail(&task.task_id, TaskState::NotStarted, "daemon_restarted")).collect()
 }
