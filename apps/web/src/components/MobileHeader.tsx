@@ -192,7 +192,7 @@ export function ThreadMobileHeader({
               <span className="truncate">{location.project}</span>
             </span>
             <RuntimeLogo runtime={location.runtime} size={12} />
-            <Lock size={12} strokeWidth={1.8} aria-label="内容已加密" />
+            <Lock size={12} strokeWidth={1.8} aria-label="端到端加密" />
           </span>
         </button>
       </MobileHeader>

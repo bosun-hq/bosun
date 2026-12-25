@@ -189,6 +189,8 @@ export interface DesktopBridgeConfig {
   readonly storage?: boolean;
   /** The host passes live messages to machines and back. Older ones cannot, so they offer no terminals. */
   readonly directMessages?: boolean;
+  /** The host can keep this computer awake. */
+  readonly keepAwake?: boolean;
   /** The host can show the system's folder chooser. */
   readonly folderChooser?: boolean;
   /** Of the app. The build is missing outside a bundle. */
@@ -1674,7 +1676,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     const state = mapSubtaskState(sub.status);
     const usagePause = state === "paused"
       ? readAttemptPause(sub.offers?.limit, sub.attemptId ?? undefined, Number(sub.offers?.ts ?? sub.updatedAtMs)) : undefined;
-    const retryOffer = readRetryOffer(sub.offers?.retry);
+    const retryOffer = readRetryOffer(sub.offers);
     const moves = sub.offers ? readSubtaskMoves(sub.offers, sub.threadId) : undefined;
     return {
       kind: "subtask",
@@ -3129,6 +3131,14 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   async addFolder(machineId: MachineId, folder: string): Promise<string> {
     const outcome = await this.dispatchAction({ kind: "addFolder", machineId, folder });
     return String(outcome.projectId);
+  }
+
+  get keepAwake(): ((on: boolean) => Promise<void>) | undefined {
+    if (!this.config.keepAwake || this.isDemo()) return undefined;
+    return async on => {
+      const { failed } = await this.dispatchAction({ kind: "setKeepAwake", on });
+      if (failed) throw new ProtocolError("unavailable", "无法启用防休眠");
+    };
   }
 
   get chooseLocalFolder(): ((machineId: MachineId) => Promise<string | undefined>) | undefined {

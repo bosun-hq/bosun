@@ -1,5 +1,6 @@
 import {
   buildProjectIndex,
+  type AttentionItem,
   subtaskWorkStatus,
   type ConnectionState,
   type LogicalProject,
@@ -27,7 +28,7 @@ export const DEFAULT_GROUP_LIMIT = 5;
 
 export const TASK_STATUS_LABEL: Readonly<Record<TaskStatus, string>> = {
   waiting: "等你处理",
-  running: "进行中",
+  running: "运行中",
   review: "待验收",
   todo: "待做",
   idle: "",
@@ -46,7 +47,7 @@ export const GROUP_MODE_LABEL: Readonly<Record<SidebarGroupMode, string>> = {
 export const STATUS_FILTER_LABEL: Readonly<Record<SidebarStatusFilter, string>> = {
   all: "全部",
   attention: "待处理",
-  running: "进行中",
+  running: "运行中",
   todo: "待做",
 };
 
@@ -55,9 +56,9 @@ export const STATUS_SECTION_ORDER: readonly TaskStatus[] = ["waiting", "review",
 export const STATUS_SECTION_TITLE: Readonly<Record<TaskStatus, string>> = {
   waiting: "等你处理",
   review: "待验收",
-  running: "进行中",
+  running: "运行中",
   todo: "待做",
-  idle: "已结束",
+  idle: "其他",
 };
 
 // Exact non-ticket prefix guard ported from `apps/client/src/data/sidebar-tasks.ts`.
@@ -501,7 +502,7 @@ export function sidebarConnectionLabel(connection: ConnectionState, isNativeLoca
   if (slow && (connection === "connecting" || connection === "reconnecting")) return "正在等待中继连接…";
   switch (connection) {
     case "connected":
-      return "内容已加密";
+      return "端到端加密";
     case "connecting":
       return "正在连接…";
     case "reconnecting":
@@ -514,3 +515,56 @@ export function sidebarConnectionLabel(connection: ConnectionState, isNativeLoca
 }
 
 export { statusDensity, statusSlots, type StatusDensity } from "@bosun/client-core";
+
+const WAITING_WORDS: Readonly<Record<Exclude<AttentionItem["kind"], "task_request">, string>> = {
+  approval: "批准",
+  question: "回答",
+  plan: "确认计划",
+  secret: "填写密钥",
+};
+const URGENCY: readonly AttentionItem["kind"][] = ["approval", "question", "plan", "secret"];
+
+/** What the user is waited for with, as one or two words. */
+export const waitingWord = (item: AttentionItem, sourceName?: string): string =>
+  item.kind === "task_request" ? `来自 ${sourceName ?? "其他机器"}` : WAITING_WORDS[item.kind];
+
+export interface WaitingRow {
+  key: string;
+  /** The request that a click goes to. */
+  item: AttentionItem;
+  title: string;
+  ticket: string | null;
+  detail: string;
+}
+
+/** 等你处理: one row for each session that waits, with what it waits for first and how often. */
+export function waitingRows(
+  items: readonly AttentionItem[],
+  threads: readonly ThreadSummary[],
+  sourceNameOf: (id: string) => string | undefined,
+): WaitingRow[] {
+  const byId = new Map(threads.map(t => [t.id, t]));
+  const groups = new Map<string, AttentionItem[]>();
+  for (const item of items) {
+    // A task from another machine has no session here yet, and a subtask on another machine is its own row.
+    const own = item.kind !== "task_request" && byId.get(item.threadId)?.location.machineId === item.machineId;
+    const key = own ? item.threadId : item.id;
+    groups.set(key, [...(groups.get(key) ?? []), item]);
+  }
+  return [...groups].map(([key, group]) => {
+    const item = [...group].sort((a, b) => URGENCY.indexOf(a.kind) - URGENCY.indexOf(b.kind) || a.ts - b.ts)[0]!;
+    const thread = byId.get(item.threadId);
+    const parent = thread?.parentThreadId ? byId.get(thread.parentThreadId) : undefined;
+    const own = key === item.threadId && thread !== undefined;
+    const ticket = own ? threadTicket(thread) : null;
+    const away = own ? parent !== undefined && parent.location.machineId !== item.machineId : thread !== undefined;
+    const word = waitingWord(item, sourceNameOf(item.id));
+    return {
+      key,
+      item,
+      ticket,
+      title: taskDisplayTitle(own ? thread.title : item.title, ticket),
+      detail: [away && item.machineName, word, group.length > 1 && String(group.length)].filter(Boolean).join(" · "),
+    };
+  });
+}

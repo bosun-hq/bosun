@@ -266,7 +266,7 @@ export function SubtaskCard({ work, task, siblings, source, shownBeside = false,
       )}
       {confirming && (
         <SubtaskRetryDialog
-          task={task} available={canRetry && task.machineOnline !== false} onClose={() => setConfirming(false)}
+          source={source} task={task} available={canRetry && task.machineOnline !== false} onClose={() => setConfirming(false)}
           onConfirm={() => { setConfirming(false); void run("retry", () => source.retrySubtask!(id)); }}
         />
       )}

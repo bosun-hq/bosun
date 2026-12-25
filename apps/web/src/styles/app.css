@@ -1335,7 +1335,7 @@ a:focus-visible,
   min-width: 0;
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   padding: 0 10px;
   border-radius: 8px;
   background: var(--fill);
@@ -2951,6 +2951,122 @@ button.bosun-details__file:hover {
   }
 }
 
+.bosun-hover-icon {
+  margin-top: 2px;
+}
+
+/* The running and machine lists of the status bar */
+.status-list {
+  padding: 6px;
+}
+
+.status-list__scroll {
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.status-list hr {
+  margin: 4px 8px;
+  border: 0;
+  border-top: 1px solid var(--hairline);
+}
+
+.status-list__row,
+.status-list__line,
+.status-list__more {
+  width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  color: var(--body);
+}
+
+.status-list__row {
+  min-height: 48px;
+}
+
+.status-list__line,
+.status-list__more {
+  min-height: 28px;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.status-list__more {
+  margin-top: 4px;
+  justify-content: center;
+  color: var(--subtitle);
+}
+
+button.status-list__row:hover,
+button.status-list__line:hover,
+.status-list__more:hover {
+  background: var(--fill-weak);
+}
+
+.status-list .status-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+}
+
+.status-list__text,
+.status-list__name {
+  min-width: 0;
+  flex: 1;
+}
+
+.status-list__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  line-height: 20px;
+}
+
+.status-list__title {
+  min-width: 0;
+  flex: 1;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--title);
+}
+
+.status-list__meta {
+  max-width: 44%;
+  flex: none;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--description);
+}
+
+.status-list__step {
+  display: block;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--description);
+}
+
+.status-list__empty {
+  margin: 0;
+  padding: 8px;
+  font-size: 12px;
+  color: var(--description);
+}
+
+.status-list__awake {
+  margin-top: 4px;
+}
+
+.status-list__awake small {
+  display: block;
+  font-size: 12px;
+  color: var(--description);
+}
+
 /* Verbatim `origin/main` `QuotaDetail`, `QuotaGroupBlock`, `QuotaWindowRow`, `SmallButton`, quiet `IconButton` */
 .bosun-quota-detail {
   padding: 14px;
@@ -3238,18 +3354,6 @@ button.bosun-details__file:hover {
 .bosun-quota-small-btn--surface {
   background: var(--surface);
   color: var(--title);
-}
-
-.bosun-status-popover {
-  position: absolute;
-  bottom: calc(100% + 6px);
-  width: 264px;
-  padding: 12px;
-  border-radius: 14px;
-  border: 1px solid var(--hairline);
-  background: var(--popover);
-  box-shadow: var(--shadow-popover);
-  z-index: 45;
 }
 
 /* Shared Popover Menu */
@@ -5146,25 +5250,6 @@ button.bosun-details__file:hover {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-}
-
-.bosun-new-thread-pill {
-  height: 28px;
-  padding: 0 10px;
-  border-radius: 8px;
-  border: 1px solid var(--hairline);
-  background: var(--bg);
-  color: var(--subtitle);
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12.5px;
-  font-weight: 500;
-}
-
-.bosun-new-thread-pill:hover {
-  background: var(--fill-weak);
-  color: var(--title);
 }
 
 .bosun-workspace-rail {
@@ -7640,6 +7725,34 @@ button.bosun-details__file:hover {
   font-size: 13px;
   line-height: 19px;
   color: var(--body);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.bosun-retry-part {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.bosun-retry-part .bosun-retry-task {
+  width: 100%;
+}
+
+.bosun-retry-part h3 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+  color: var(--subtitle);
+}
+
+.bosun-retry-warnings p {
+  margin: 0;
+  font-size: 14px;
+  line-height: 22px;
+  color: var(--warning-fg);
 }
 
 .bosun-task-row > .bosun-ticket__actions {

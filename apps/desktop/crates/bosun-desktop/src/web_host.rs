@@ -619,6 +619,8 @@ async fn serve_html_entry(
         "editors": true,
         "storage": true,
         "directMessages": true,
+        // Only macOS has a way to do it.
+        "keepAwake": cfg!(target_os = "macos"),
         "folderChooser": ctx.folder_chooser.load(Ordering::Acquire),
         "version": env!("CARGO_PKG_VERSION"),
         "build": bundle_build(),
@@ -1349,6 +1351,10 @@ enum DesktopBridgeAction {
         account_id: String,
         device: String,
         enabled: bool,
+    },
+    /// Whether this computer stays awake while an agent works on it. The page keeps the choice.
+    SetKeepAwake {
+        on: bool,
     },
     /// Shows the system's folder chooser and adds the picked folder to this computer.
     ChooseLocalFolder {
@@ -2130,6 +2136,11 @@ async fn handle_bridge_action(
         DesktopBridgeAction::NativeHistory => return write_native_history(stream, None).await,
         DesktopBridgeAction::SetNativeHistory { account_id, device, enabled } => {
             return write_native_history(stream, Some((account_id, device, enabled))).await;
+        }
+        DesktopBridgeAction::SetKeepAwake { on } => {
+            let kept = ctx.engine.set_keep_awake_when_running(on);
+            let outcome = json!({ "kind": "keepAwake", "failed": kept.is_err() });
+            return write_json_response(stream, 200, "OK", &json!({ "ok": true, "outcome": outcome })).await;
         }
         DesktopBridgeAction::ChooseLocalFolder { machine_id } => {
             return choose_local_folder(stream, ctx, &machine_id).await;

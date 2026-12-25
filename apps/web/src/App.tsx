@@ -2305,7 +2305,8 @@ function BosunShell({
             onOpenTasks={() => navigateDesktop("tasks")}
             onOpenMachineSettings={openMachineSettings}
             onOpenConnectMachine={openConnectMachine}
-            onOpenThread={id => openThread(id)}
+            onOpenThread={(id, itemId) => openThread(id, itemId)}
+            activeThreadId={desktopRoute === "threads" ? chosenThreadId : null}
           />
         </div>
 

@@ -3487,6 +3487,13 @@ impl ClientEngine {
             .unwrap_or_else(|e| e.into_inner()) = Arc::new(opener);
     }
 
+    /// Keeps this computer from going to sleep while an agent works, or lets it.
+    pub fn set_keep_awake_when_running(&self, on: bool) -> Result<bool, power::PowerError> {
+        let mut d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+        d.state.settings.keep_awake_when_running = on;
+        sync_keep_awake(&d)
+    }
+
     /// Waits until the browser brings an OAuth sign-in back, so the host can show its window again.
     pub fn oauth_returned(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
         let returned = self.inner.oauth_returned.clone();
@@ -10805,7 +10812,7 @@ fn drain_verified_records(d: &mut EngineData, store_mutex: &Mutex<Option<LocalSt
         applied_any = true;
     }
     if applied_any {
-        sync_keep_awake(d);
+        let _ = sync_keep_awake(d);
     }
 }
 
@@ -10890,10 +10897,10 @@ fn searchable_text(data: &Value) -> String {
 
 /// Holds the system keep-awake assertion only while some thread has an active run (and the
 /// setting allows it), so a finished live run never leaves the machine awake indefinitely.
-fn sync_keep_awake(d: &EngineData) {
+fn sync_keep_awake(d: &EngineData) -> Result<bool, power::PowerError> {
     let want = d.state.settings.keep_awake_when_running
         && d.thread_details.values().any(|t| t.is_running);
-    let _ = power::set_keep_awake(want);
+    power::set_keep_awake(want)
 }
 
 fn is_incoming_unread_record(body: &Value) -> bool {
@@ -13883,8 +13890,8 @@ fn task_offers(data: &Value, ts: i64) -> Option<Value> {
     if offers.is_empty() && !unsent && data["reason"] != "delivery_unconfirmed" && !data["supersedes"].is_string() {
         return None;
     }
-    // Only a move to another place is checked against the text that was sent.
-    let text = (unsent || offers.contains_key("reassign")).then_some("contextSent");
+    // Both show the text that was sent, and check it.
+    let text = (unsent || offers.contains_key("reassign") || offers.contains_key("retry")).then_some("contextSent");
     for key in ABOUT.into_iter().chain(text) {
         if let Some(value) = data.get(key) {
             offers.insert(key.to_owned(), value.clone());

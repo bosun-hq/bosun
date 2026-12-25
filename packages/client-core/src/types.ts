@@ -1280,6 +1280,8 @@ export interface BosunDataSource {
   browseFolders?(machineId: MachineId, navigation?: FolderNavigation): Promise<ProjectFolders>;
   /** Registers the folder a page shows. Returns its project ID, also when it was registered before. */
   addFolder?(machineId: MachineId, folder: string): Promise<string>;
+  /** Keeps this computer awake while an agent works on it, or lets it sleep. Fails when the system refuses. */
+  readonly keepAwake?: ((on: boolean) => Promise<void>) | undefined;
   /**
    * Shows the system's folder chooser of this computer and registers what the person picks. `machineId` is this computer.
    * Returns `undefined` when they pick nothing.

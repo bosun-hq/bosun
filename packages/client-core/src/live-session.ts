@@ -870,7 +870,7 @@ function recordBodyToTimelineItem(
       const targetMachineId = firstText(target.machine, data.target, data.machine);
       const taskState = parseSubtaskState(data.state ?? body.status);
       const usagePause = taskState === "paused" ? readAttemptPause(data.limit, attemptId, ts) : undefined;
-      const retry = readRetryOffer(data.retry);
+      const retry = readRetryOffer(data);
       const parentThreadId = ctx?.threadId ?? (typeof data.parentThread === "string" ? data.parentThread : "");
       const moves = readSubtaskMoves(data, parentThreadId);
       // The machine's own words for this are written for the agent, in English.

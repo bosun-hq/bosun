@@ -199,6 +199,7 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
 
       {confirming && (
         <SubtaskRetryDialog
+          source={source}
           task={task}
           available={canRetry && !targetOffline}
           onClose={() => setConfirming(false)}
