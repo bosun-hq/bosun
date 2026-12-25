@@ -18,6 +18,7 @@ export * from "./models/usage-heatmap.ts";
 export * from "./models/status.ts";
 export * from "./models/run-usage.ts";
 export * from "./models/approval-batch.ts";
+export { offeredScopes } from "./models/approval-offers.ts";
 export * from "./models/account-error-text.ts";
 export * from "./models/daemon-text.ts";
 export * from "./models/local-machine-text.ts";

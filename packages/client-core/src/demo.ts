@@ -1276,6 +1276,8 @@ export function deriveWebPushCekAndNonce(
           cwd: "/Users/demo/Desktop/project/bosun",
           command: "bun test apps/push/src/webpush.test.ts packages/identity/src/push.test.ts",
           commandComplete: true,
+          scopes: ["session", "project", "machine"],
+          canStopTurn: true,
           reason: "验证 RFC 8291 Appendix A 向量与 Web Push 注册结构测试全部通过",
           state: "pending",
           ts: t - 3 * MINUTE,
@@ -2456,7 +2458,7 @@ export function deriveWebPushCekAndNonce(
       ...(feedback ? { feedback } : {}),
     };
 
-    item.state = decision === "decline" ? "declined" : "approved";
+    item.state = decision === "cancel" ? "cancelled" : decision === "decline" ? "declined" : "approved";
     item.receipt = receipt;
     snap.summary.updatedAt = at;
     this.recomputeSummary(snap);

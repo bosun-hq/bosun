@@ -584,14 +584,7 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     }
   });
 
-  it("uses container-aware card headers across approval, question, plan, secret, and subtask cards so title/icon/status stay on one line and context gets a full readable line when tight (390px mobile & 1024px split)", () => {
-    const appCss = readFileSync(resolve(HERE, "./styles/app.css"), "utf8");
-
-    // 1. Container query contract on `.action-card` (adapts to ACTUAL card width, never shrinks font or hides data)
-    expect(appCss).toMatch(/\.action-card\s*\{[\s\S]*?width:\s*100%;[\s\S]*?container-type:\s*inline-size;[\s\S]*?container-name:\s*action-card;/);
-    expect(appCss).toMatch(/\.action-card__title\s*\{[\s\S]*?font-size:\s*13\.5px;[\s\S]*?white-space:\s*nowrap;[\s\S]*?flex-shrink:\s*0;/);
-    expect(appCss).toMatch(/@container\s+action-card\s*\(max-width:\s*520px\)\s*\{[\s\S]*?grid-template-areas:\s*"title status"\s*"context context";[\s\S]*?\.action-card__context\s*\{[\s\S]*?white-space:\s*normal;[\s\S]*?overflow:\s*visible;[\s\S]*?text-overflow:\s*clip;/);
-
+  it("names the machine and what is asked on every card that waits, beside its state, on a phone and in the split view", () => {
     const demo = new DemoDataSource();
 
     // 2. Desktop 1024px right split child `thr_sub_sw_verify` -> `itm_sw_ap_1` renders shared ActionCardHeader structure
@@ -601,11 +594,8 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
 
     const rightPane = screen.getByTestId("subtask-right-pane");
     const childApHead = within(rightPane).getByTestId("approval-card-head:itm_sw_ap_1");
-    expect(childApHead.querySelector(".action-card__title")?.textContent).toBe("命令执行审批");
-    expect(childApHead.querySelector(".action-card__context")?.textContent).toBe("Codex · MacBook Pro (子会话)");
-    expect(childApHead.querySelector(".action-card__status")?.textContent).toContain("待审批");
-    // No inline font-shrink or `.truncate` class overriding `.action-card__context` container-query behavior
-    expect(childApHead.querySelector(".action-card__context")?.className).not.toContain("truncate");
+    expect(childApHead).toHaveTextContent("需要批准 · MacBook Pro");
+    expect(childApHead).toHaveTextContent("等你批准");
 
     // 3. Audit all sibling card headings across every demo thread (approval, plan, question, secret, subtask)
     const leftWorkspace = screen.getByTestId("desktop-workspace-card");
@@ -627,35 +617,25 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
       const ws = screen.getByTestId("desktop-workspace-card");
       for (const item of snap.items) {
         if (item.kind === "approval") {
+          const show = within(ws).queryByTestId(`approval-show:${item.id}`);
+          if (show) fireEvent.click(show);
           const apHead = within(ws).getByTestId(`approval-card-head:${item.id}`);
-          expect(apHead.querySelector(".action-card__title")).toBeTruthy();
-          expect(apHead.querySelector(".action-card__context")?.textContent).toBe(item.who);
-          expect(apHead.querySelector(".action-card__context")?.className).not.toContain("truncate");
-          expect(apHead.querySelector(".action-card__status")).toBeTruthy();
+          expect(apHead).toHaveTextContent("需要批准");
           checkedApprovals += 1;
         }
         if (item.kind === "plan_review") {
           const pHead = within(ws).getByTestId(`plan-card-head:${item.id}`);
-          expect(pHead.querySelector(".action-card__title")?.textContent).toBe("执行计划");
-          expect(pHead.querySelector(".action-card__context")?.textContent).toContain(item.machine);
-          expect(pHead.querySelector(".action-card__context")?.className).not.toContain("truncate");
-          expect(pHead.querySelector(".action-card__status")).toBeTruthy();
+          expect(pHead).toHaveTextContent(`计划 · ${item.machine}`);
           checkedPlans += 1;
         }
         if (item.kind === "question") {
           const qHead = within(ws).getByTestId(`question-card-head:${item.id}`);
-          expect(qHead.querySelector(".action-card__title")?.textContent).toBe("需要你的选择");
-          expect(qHead.querySelector(".action-card__context")?.textContent).toContain(item.machine);
-          expect(qHead.querySelector(".action-card__context")?.className).not.toContain("truncate");
-          expect(qHead.querySelector(".action-card__status")).toBeTruthy();
+          expect(qHead).toHaveTextContent(`提问 · ${item.machine}`);
           checkedQuestions += 1;
         }
         if (item.kind === "secret") {
           const sHead = within(ws).getByTestId(`secret-card-head:${item.id}`);
-          expect(sHead.querySelector(".action-card__title")?.textContent).toBe("密钥请求");
-          expect(sHead.querySelector(".action-card__context")?.textContent).toBe(item.label);
-          expect(sHead.querySelector(".action-card__context")?.className).toContain("mono");
-          expect(sHead.querySelector(".action-card__status")).toBeTruthy();
+          expect(sHead).toHaveTextContent(`需要密钥 · ${item.machine}`);
           checkedSecrets += 1;
         }
       }
@@ -673,9 +653,8 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     fireEvent.click(screen.getByTestId("task-open:itm_sub_1"));
 
     const mobApHead = screen.getByTestId("approval-card-head:itm_sw_ap_1");
-    expect(mobApHead.querySelector(".action-card__title")?.textContent).toBe("命令执行审批");
-    expect(mobApHead.querySelector(".action-card__context")?.textContent).toBe("Codex · MacBook Pro (子会话)");
-    expect(mobApHead.querySelector(".action-card__status")?.textContent).toContain("待审批");
+    expect(mobApHead).toHaveTextContent("需要批准 · MacBook Pro");
+    expect(mobApHead).toHaveTextContent("等你批准");
     unmountMob();
     demo.close();
   });

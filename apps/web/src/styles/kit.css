@@ -115,3 +115,5 @@ button[aria-busy="true"]:disabled { opacity: 1; }
 .kit-copy:hover { background: var(--fill); }
 .kit-copy[data-result="failed"] { color: var(--danger); }
 a.kit-btn { text-decoration: none; }
+.kit-menu__label small { display: block; font-size: 12px; line-height: 16px; color: var(--description); white-space: normal; }
+.kit-menu__item:has(small) { height: auto; min-height: 36px; padding-block: 6px; }

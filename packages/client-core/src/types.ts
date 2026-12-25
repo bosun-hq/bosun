@@ -514,7 +514,11 @@ export interface ToolRunItem {
 
 export type ApprovalType = "command" | "file_change" | "network" | "tool" | "permissions";
 export type ApprovalState = "pending" | "approved" | "declined" | "cancelled";
-export type ApprovalDecision = "approve_once" | "approve_session" | "decline";
+/** `cancel` declines the request and stops the turn. */
+export type ApprovalDecision = "approve_once" | "approve_session" | "approve_project" | "approve_machine" | "decline" | "cancel";
+
+/** How far an approval can be remembered, for exactly the action it is about. */
+export type ApprovalScopeName = "session" | "project" | "machine";
 
 export interface ApprovalReceipt {
   decision: ApprovalDecision;
@@ -522,6 +526,8 @@ export interface ApprovalReceipt {
   at: number;
   signaturePreview: string;
   feedback?: string;
+  /** The rule that the machine keeps for it. */
+  rule?: string;
 }
 
 export interface ApprovalScopeTarget {
@@ -566,6 +572,12 @@ export interface ApprovalItem {
   reason: string;
   state: ApprovalState;
   onceOnly?: boolean;
+  /** The scopes that the machine offers besides this one time. */
+  scopes?: readonly ApprovalScopeName[];
+  /** The machine can stop the whole turn instead of only declining. */
+  canStopTurn?: true;
+  /** Whether a declined request takes words: not at all, or as the next message. Without it they go with the answer. */
+  declineNote?: "none" | "next_turn";
   mediated?: boolean;
   scopeSummary?: ApprovalScopeSummary;
   diffs?: UnifiedFileDiff[];
@@ -587,6 +599,8 @@ export interface ApprovalItem {
 export interface QuestionOption {
   label: string;
   description?: string;
+  /** Text or code that shows what the option leads to. */
+  preview?: string;
   recommended?: boolean;
 }
 
@@ -634,6 +648,8 @@ export interface PlanReviewItem {
   machine: string;
   runtime: RuntimeLabel;
   title: string;
+  /** The plan as the agent wrote it. The steps are only what could be read from it. */
+  markdown?: string;
   steps: string[];
   /** Optional decision forks shown only when explicit user choice is needed before execution. */
   decisions?: PlanDecisionFork[];
