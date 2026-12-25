@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, Eye, Pencil, Shield, ShieldOff, X } from "lucide-react";
+import { Check } from "lucide-react";
 import {
   MODE_RANK,
   modeConfirmationCopy,
@@ -11,29 +11,19 @@ import {
   type RuntimeId,
   type RuntimeLabel,
 } from "@bosun/client-core";
+import { Icon } from "./Icon.tsx";
 import { BottomSheet } from "./Primitives.tsx";
 import { usePopoverPlacement } from "./usePopoverPlacement.ts";
 
-export function ModeIcon({
-  mode,
-  size = 15,
-  color,
-}: {
-  mode: PermissionMode;
-  size?: number;
-  color?: string;
-}) {
-  const style = { color, flexShrink: 0 } as const;
-  switch (mode) {
-    case "read_only":
-      return <Eye size={size} strokeWidth={1.8} style={style} />;
-    case "approval_required":
-      return <Shield size={size} strokeWidth={1.8} style={style} />;
-    case "auto_edit":
-      return <Pencil size={size} strokeWidth={1.8} style={style} />;
-    case "full_access":
-      return <ShieldOff size={size} strokeWidth={1.8} style={style} />;
-  }
+const MODE_ICON: Record<PermissionMode, string> = {
+  read_only: "eye",
+  approval_required: "shield",
+  auto_edit: "edit",
+  full_access: "shield-off",
+};
+
+export function ModeIcon({ mode, size = 15, color }: { mode: PermissionMode; size?: number; color?: string }) {
+  return <Icon name={MODE_ICON[mode]} size={size} {...(color ? { color } : {})} />;
 }
 
 export function modeTintColor(mode: PermissionMode): string {
@@ -59,40 +49,9 @@ export interface ModePickerProps {
 }
 
 /**
- * Desktop (`>= 600px`) uses the compact GPUI-style rounded permission popover
- * (`apps/desktop/crates/bosun-desktop/src/views/composer.rs:705-809`):
- * Auto first with default marker, then read-only planning, strict approval, full access (filtered by policy cap),
- * short label + concise muted description, no leading row icons, right-side centered check, subtle active fill,
- * and proper CJK wrapping so neither text nor checkmark overflows.
- *
- * Mobile (`< 600px`) preserves the bottom sheet (`apps/client/src/ui/mobile/ModeSheet.tsx`).
+ * The pill and its menu, strictest mode first. The menu lists only the modes up to the machine's limit.
+ * Below 600px the menu is a bottom sheet.
  */
-const DESKTOP_MODE_ORDER: readonly PermissionMode[] = [
-  "auto_edit",
-  "read_only",
-  "approval_required",
-  "full_access",
-];
-
-const DESKTOP_MODE_COPY: Record<PermissionMode, { title: string; desc: string }> = {
-  auto_edit: {
-    title: "Auto 自动编辑（默认）",
-    desc: "工作区内自动编辑并连续执行授权子任务，跨边界与高风险仍需确认",
-  },
-  read_only: {
-    title: "只读规划",
-    desc: "仅读取文件与搜索，不允许改动",
-  },
-  approval_required: {
-    title: "严格审批",
-    desc: "每次命令、修改与子任务派发均需设备签名",
-  },
-  full_access: {
-    title: "完全访问",
-    desc: "由运行时在沙箱策略下自主执行（高权限，请谨慎开启）",
-  },
-};
-
 export function ModePicker({
   value,
   ceiling = "full_access",
@@ -160,10 +119,6 @@ export function ModePicker({
     () => permissionModesUpTo(effectiveCeiling),
     [effectiveCeiling],
   );
-  const desktopOptions = useMemo(
-    () => DESKTOP_MODE_ORDER.filter(m => options.includes(m)),
-    [options],
-  );
   const shown: PermissionMode = nativeProfileLocked
     ? "approval_required"
     : strictestMode(value, effectiveCeiling);
@@ -220,7 +175,6 @@ export function ModePicker({
 
   const renderDesktopMenuRow = (mode: PermissionMode) => {
     const active = shown === mode;
-    const copy = DESKTOP_MODE_COPY[mode];
     return (
       <button
         key={mode}
@@ -232,16 +186,17 @@ export function ModePicker({
         className={`bosun-mode-row${active ? " bosun-mode-row--active" : ""}`}
         onClick={() => choose(mode)}
       >
+        <span className="bosun-mode-row__icon">
+          <ModeIcon mode={mode} size={16} color={mode === "full_access" ? "var(--danger)" : "var(--subtitle)"} />
+        </span>
         <span className="bosun-mode-row__body">
-          <span className="bosun-mode-row__title">
-            {copy.title}
-          </span>
+          <span className="bosun-mode-row__title">{PERMISSION_MODE_META[mode].label}</span>
           <span className="bosun-mode-row__desc" data-testid={`mode-desc:${mode}`}>
-            {copy.desc}
+            {modeMenuDescription(mode, runtime)}
           </span>
         </span>
         <span className="bosun-mode-row__check" aria-hidden={!active}>
-          {active && <Check size={14} strokeWidth={2} style={{ color: "var(--title)" }} />}
+          {active && <Icon name="check" size={16} color="var(--title)" />}
         </span>
       </button>
     );
@@ -309,7 +264,7 @@ export function ModePicker({
         >
           {pillLabel}
         </span>
-        <ChevronDown size={compact ? 11 : 13} strokeWidth={1.8} style={{ color: "var(--subtitle)", flexShrink: 0 }} />
+        <Icon name="chevron-down" size={compact ? 11 : 14} color="var(--subtitle)" />
       </button>
 
       {/* Desktop anchored upward popover (`apps/client/src/ui/ModePicker.tsx`) */}
@@ -333,7 +288,7 @@ export function ModePicker({
             </div>
           ) : (
             <>
-              {desktopOptions.map(renderDesktopMenuRow)}
+              {options.map(renderDesktopMenuRow)}
               {MODE_RANK[effectiveCeiling] < MODE_RANK.full_access && (
                 <div className="bosun-mode-popover__foot">
                   当前机器/运行时策略上限：{PERMISSION_MODE_META[effectiveCeiling].shortLabel}
@@ -446,23 +401,11 @@ export function ModePicker({
             aria-modal="true"
             aria-label="切换到完全放行"
             data-testid="mode-full-dialog"
-            className="bosun-dialog"
+            className="bosun-dialog bosun-mode-dialog"
             onClick={e => e.stopPropagation()}
           >
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600, color: "var(--title)" }}>
-                切换到完全放行
-              </h3>
-              <button
-                type="button"
-                className="bosun-icon-btn"
-                aria-label="关闭"
-                onClick={() => { if (!busy) setAskingMode(null); }}
-              >
-                <X size={15} strokeWidth={1.8} />
-              </button>
-            </div>
-            <p style={{ margin: 0, fontSize: 14, lineHeight: 1.6, color: "var(--body)" }}>
+            <h3 className="bosun-mode-dialog__title">切换到完全放行</h3>
+            <p className="bosun-mode-dialog__text">
               {modeConfirmationCopy("full_access", runtime)}
             </p>
             {failed && (
@@ -473,7 +416,7 @@ export function ModePicker({
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
               <button
                 type="button"
-                className="btn btn--ghost btn--sm"
+                className="btn btn--ghost btn--kit"
                 data-testid="mode-full-cancel"
                 disabled={busy}
                 onClick={() => setAskingMode(null)}
@@ -482,7 +425,7 @@ export function ModePicker({
               </button>
               <button
                 type="button"
-                className="btn btn--danger btn--sm"
+                className="btn btn--danger btn--kit"
                 data-testid="mode-full-confirm"
                 disabled={busy}
                 onClick={() => void apply("full_access")}

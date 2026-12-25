@@ -11,6 +11,7 @@ import {
 } from "@bosun/identity";
 import {
   b64u,
+  fromB64u,
   ProtocolError,
   readProjectFolders,
   WORKSPACE_CLEANUP_DELAYS,
@@ -34,6 +35,7 @@ import {
 import { assertAttachmentsFit, titleFromMessage } from "./models/first-message.ts";
 import { readThreadMove } from "./models/thread-chain.ts";
 import { readWorkspaceChanges, readWorkspaceDiff } from "./models/workspace-changes.ts";
+import { decodeTree, projectFile, type FileNode, type ProjectFile } from "./models/project-files.ts";
 import {
   ThreadCreatedError,
   threadMovedError,
@@ -2495,6 +2497,25 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   async workspaceDiff(threadId: ThreadId, file: WorkspaceChange): Promise<WorkspaceFileDiff> {
     const outcome = await this.dispatchAction({ kind: "readWorkspace", threadId, path: file.path });
     return readWorkspaceDiff(outcome.workspace, file);
+  }
+
+  private async readProjectFile(threadId: ThreadId, path: string, list: boolean) {
+    const { file } = await this.dispatchAction({ kind: "readProjectFile", threadId, path, list });
+    const { format, data, truncated } = (file ?? {}) as Record<string, unknown>;
+    if (typeof format !== "string" || typeof data !== "string" || typeof truncated !== "boolean") {
+      throw new ProtocolError("invalid", "机器返回的文件无法识别");
+    }
+    return { format, bytes: fromB64u(data), truncated };
+  }
+
+  async listFiles(threadId: ThreadId, path = ""): Promise<FileNode[]> {
+    const { bytes, truncated } = await this.readProjectFile(threadId, path, true);
+    return decodeTree(bytes, truncated, path);
+  }
+
+  async readFile(threadId: ThreadId, path: string): Promise<ProjectFile> {
+    const { format, bytes, truncated } = await this.readProjectFile(threadId, path, false);
+    return projectFile(format, bytes, truncated);
   }
 
   async addFolder(machineId: MachineId, folder: string): Promise<string> {

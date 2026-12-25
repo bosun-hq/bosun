@@ -61,6 +61,8 @@ struct RelayState {
     deletions: Vec<Value>,
     /// Replaces fields of the machine's answer.
     reply: Value,
+    /// Sent before `reply`.
+    reply_frames: Vec<Value>,
 }
 
 /// One account with this desktop, a laptop and a writer machine, behind a relay that replays its log on `sub`.
@@ -474,6 +476,12 @@ async fn serve(
                                 for (key, value) in relay.reply.as_object().into_iter().flatten() {
                                     reply[key] = value.clone();
                                 }
+                                for (seq, frame) in relay.reply_frames.iter().enumerate() {
+                                    let mut frame = frame.clone();
+                                    frame["replyTo"] = json!(env.id);
+                                    let frame = build_signed_command(&machine, &desktop.device, &desktop.box_public, &format!("frm_{seq}_{}", env.id), &frame).unwrap();
+                                    out.push(serde_json::to_string(&frame).unwrap());
+                                }
                                 let reply = build_signed_command(&machine, &desktop.device, &desktop.box_public, &format!("res_{}", env.id), &reply).unwrap();
                                 out.push(serde_json::to_string(&reply).unwrap());
                             }
@@ -720,6 +728,52 @@ async fn a_thread_shows_the_changes_in_its_folder_as_the_machine_reads_them() {
         body.as_object_mut().unwrap().remove("ckpt");
         assert_eq!(body, asked);
     }
+}
+
+#[tokio::test]
+async fn a_project_file_is_put_together_from_its_frames_and_checked() {
+    let h = Harness::new().await;
+    let engine = h.connect().await;
+    let content = "line\n".repeat(20_000).into_bytes();
+    let frames: Vec<Value> = content
+        .chunks(65_536)
+        .enumerate()
+        .map(|(seq, part)| json!({ "op": "result_frame", "seq": seq, "data": bosun_crypto::b64u(part) }))
+        .collect();
+    let answer = |sha256: String| {
+        json!({
+            "blob": { "format": "utf8", "count": 2, "bytes": content.len(), "sha256": sha256 },
+            "file": { "truncated": false },
+        })
+    };
+    let read = || engine.dispatch(ClientAction::ReadProjectFile {
+        thread_id: h.thread.clone(),
+        path: "src/a.txt".into(),
+        list: false,
+    });
+    {
+        let mut relay = h.relay.lock().unwrap();
+        relay.reply = answer(bosun_crypto::b64u(&bosun_crypto::sha256(&content)));
+        // The order in which frames arrive does not matter.
+        relay.reply_frames = frames.into_iter().rev().map(Value::from).collect();
+    }
+    let outcome = read().await;
+    let Ok(ActionOutcome::ProjectFile { format, bytes, truncated }) = outcome else { panic!("{outcome:?}") };
+    assert_eq!((format.as_str(), bytes == content, truncated), ("utf8", true, false));
+    let sent = h.relay.lock().unwrap().commands.last().unwrap().clone();
+    let env: CommandEnvelope = serde_json::from_value(sent).unwrap();
+    let body = open_signed_command(&env, &h.desktop.sign_public, &h.machine).unwrap();
+    assert_eq!((&body["op"], &body["epoch"], &body["path"]), (&json!("fs.readFile"), &json!(0), &json!("src/a.txt")));
+
+    h.relay.lock().unwrap().reply = answer(bosun_crypto::b64u(&[0; 32]));
+    assert!(read().await.is_err());
+    {
+        let mut relay = h.relay.lock().unwrap();
+        relay.reply_frames.clear();
+        relay.reply = json!({ "outcome": "rejected", "reason": "denied" });
+    }
+    let refused = read().await;
+    assert!(matches!(&refused, Err(EngineError::CommandRejected(code)) if code == "denied"), "{refused:?}");
 }
 
 #[tokio::test]

@@ -2335,6 +2335,11 @@ impl Keyring {
             .map(|e| (e.key_id.as_str(), &e.secret))
     }
 
+    /// The epoch from which the thread's newest key is used. File reads name it.
+    pub fn thread_epoch(&self, thread: &str) -> Option<u64> {
+        self.scopes.get(thread)?.last().map(|e| e.from_epoch)
+    }
+
     /// Returns the authorized writer device id recorded for `thread` from its grants, if known.
     pub fn thread_writer(&self, thread: &str) -> Option<&str> {
         self.scopes

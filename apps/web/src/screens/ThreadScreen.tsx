@@ -44,6 +44,7 @@ import { ThreadMobileHeader } from "../components/MobileHeader.tsx";
 import { MobileComposer } from "../components/MobileComposer.tsx";
 import { StatusDot } from "../components/Primitives.tsx";
 import { QueuedBubbles } from "../components/QueuedBubbles.tsx";
+import type { ProjectFiles } from "../components/useProjectFiles.ts";
 import { sendWithDiffNotes } from "../state/diff-notes.ts";
 import {
   ApprovalCard,
@@ -252,21 +253,6 @@ export function ThreadScreen({
     return () => document.removeEventListener("visibilitychange", read);
   }, [source, threadId, unread]);
 
-  const mentionFiles = (() => {
-    if (!snapshot) return [];
-    const set = new Set<string>(snapshot.changedFiles ?? []);
-    for (const item of snapshot.items) {
-      if (item.kind === "approval" && item.diffs) {
-        for (const d of item.diffs) set.add(d.path);
-      } else if (item.kind === "tool_run") {
-        for (const step of item.steps) {
-          if (step.diff?.path) set.add(step.diff.path);
-        }
-      }
-    }
-    return [...set];
-  })();
-
   if (!snapshot) {
     return (
       <div style={{ padding: 24, color: "var(--description)" }}>
@@ -277,6 +263,17 @@ export function ThreadScreen({
 
   const { summary, items, queued } = snapshot;
   const movedOrMoving = isThreadMovedOrMoving(source, summary);
+  const { location } = summary;
+  const projectFiles: ProjectFiles | undefined =
+    source.listFiles && location.projectId && location.workspaceMode !== "scratch"
+      ? {
+          scope: `${location.machineId}:${location.projectId}`,
+          machineName: location.machineName,
+          machineOnline: machine?.online ?? true,
+          connection: source.connection(),
+          list: path => source.listFiles!(threadId, path),
+        }
+      : undefined;
   const canSend = !movedOrMoving && !summary.location.machineRemoved;
   const openTaskThread = (id: ThreadId, itemId?: string) => {
     if (id === threadId && itemId) jumpToItem(itemId);
@@ -776,7 +773,8 @@ export function ThreadScreen({
         nativeProfileLocked={isNativeProfileLocked}
         inThread
         desktop={desktop}
-        mentionFiles={mentionFiles}
+        files={projectFiles}
+        subtask={Boolean(summary.parentThreadId)}
         sendsFiles={Boolean(source.sendsFiles)}
         pendingApprovalCount={pendingApprovals.length}
         meta={{

@@ -634,26 +634,21 @@ describe("Bosun Mobile Web PWA", () => {
     fireEvent.click(screen.getByTestId("toggle-split"));
     expect(screen.getByTestId("desktop-split-pane")).toBeInTheDocument();
 
-    // Desktop ModePicker trigger keeps "自动编辑", while popover uses compact GPUI style:
-    // Auto first with default marker, no leading row icons, right-side centered check, pending/cap notices intact.
+    // The permission menu lists the modes from strictest to widest, each with its icon, and marks the one in use.
     expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动编辑");
     fireEvent.click(screen.getByTestId("mode-trigger"));
     const modeMenu = screen.getByTestId("mode-menu");
     const menuItems = within(modeMenu).getAllByRole("menuitemradio");
     expect(menuItems.map(el => el.getAttribute("data-testid"))).toEqual([
-      "mode-option:auto_edit",
       "mode-option:read_only",
       "mode-option:approval_required",
+      "mode-option:auto_edit",
       "mode-option:full_access",
     ]);
-    expect(within(modeMenu).getByTestId("mode-option:auto_edit")).toHaveTextContent("Auto 自动编辑（默认）");
-    expect(within(modeMenu).getByTestId("mode-option:read_only")).toHaveTextContent("只读规划");
-    expect(within(modeMenu).getByTestId("mode-option:approval_required")).toHaveTextContent("严格审批");
-    expect(within(modeMenu).getByTestId("mode-option:full_access")).toHaveTextContent("完全访问");
-    // No leading icons on desktop rows: active row has only the 1 right-side check SVG; inactive rows have 0 SVGs
-    expect(within(modeMenu).getByTestId("mode-option:auto_edit").querySelectorAll("svg")).toHaveLength(1);
-    expect(within(modeMenu).getByTestId("mode-option:read_only").querySelectorAll("svg")).toHaveLength(0);
-    expect(within(modeMenu).getByTestId("mode-option:approval_required").querySelectorAll("svg")).toHaveLength(0);
+    for (const [mode, label] of [["read_only", "只读"], ["approval_required", "需审批"], ["auto_edit", "自动编辑"], ["full_access", "完全放行"]]) {
+      expect(within(modeMenu).getByTestId(`mode-option:${mode}`)).toHaveTextContent(label!);
+    }
+    expect(within(modeMenu).getByTestId("mode-option:auto_edit")).toHaveAttribute("aria-checked", "true");
     // Pending approval notice preserved in active thread
     expect(modeMenu).toHaveTextContent("切换仅对后续操作生效");
     // Full access confirmation dialog still required before enabling full_access
@@ -668,9 +663,9 @@ describe("Bosun Mobile Web PWA", () => {
     fireEvent.click(screen.getByTestId("mode-trigger"));
     const draftMenu = screen.getByTestId("mode-menu");
     expect(within(draftMenu).getAllByRole("menuitemradio").map(el => el.getAttribute("data-testid"))).toEqual([
-      "mode-option:auto_edit",
       "mode-option:read_only",
       "mode-option:approval_required",
+      "mode-option:auto_edit",
       "mode-option:full_access",
     ]);
     fireEvent.click(screen.getByTestId("mode-trigger"));
@@ -689,9 +684,9 @@ describe("Bosun Mobile Web PWA", () => {
     fireEvent.click(screen.getByTestId("mode-trigger"));
     const gpuMenu = screen.getByTestId("mode-menu");
     expect(within(gpuMenu).getAllByRole("menuitemradio").map(el => el.getAttribute("data-testid"))).toEqual([
-      "mode-option:auto_edit",
       "mode-option:read_only",
       "mode-option:approval_required",
+      "mode-option:auto_edit",
       "mode-option:full_access",
     ]);
     fireEvent.click(screen.getByTestId("mode-trigger"));
@@ -800,13 +795,13 @@ describe("Bosun Mobile Web PWA", () => {
     expect(selectedCalls).toHaveLength(1);
     expect(selectedCalls[0]).toMatchObject({ runtimeId: "claude", model: "claude-opus-4-6" });
 
-    // Desktop ModePicker respects machine permissionCeiling="auto_edit": Auto first, full_access hidden, cap notice visible
+    // Desktop ModePicker respects machine permissionCeiling="auto_edit": full_access hidden, cap notice visible
     fireEvent.click(screen.getByTestId("mode-trigger"));
     const cappedMenu = screen.getByTestId("mode-menu");
     expect(within(cappedMenu).getAllByRole("menuitemradio").map(el => el.getAttribute("data-testid"))).toEqual([
-      "mode-option:auto_edit",
       "mode-option:read_only",
       "mode-option:approval_required",
+      "mode-option:auto_edit",
     ]);
     expect(within(cappedMenu).queryByTestId("mode-option:full_access")).not.toBeInTheDocument();
     expect(cappedMenu).toHaveTextContent("当前机器/运行时策略上限");
@@ -2250,7 +2245,7 @@ describe("Bosun Mobile Web PWA", () => {
     const input = screen.getByTestId("composer-input") as HTMLTextAreaElement;
     fireEvent.change(input, { target: { value: "你好" } });
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(await screen.findByRole("alert")).toHaveTextContent("发送未完成：bad_thread_id");
+    expect(await screen.findByRole("alert")).toHaveTextContent("消息发送失败。bad_thread_id");
     expect(input.value).toBe("你好");
   });
 

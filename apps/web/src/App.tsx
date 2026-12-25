@@ -85,6 +85,7 @@ import {
   usageToolbarLayout,
   type UsageController,
 } from "./screens/UsageTab.tsx";
+import { clearRecentFiles } from "./state/recent-files.ts";
 import { clearDiffNotes, moveDiffNotes, openDiffNotes, threadsWithDiffNotes } from "./state/diff-notes.ts";
 import { PreferencesProvider, usePreferences } from "./state/preferences.tsx";
 import { useWorkspaceLayout } from "./state/workspace-layout.tsx";
@@ -628,6 +629,7 @@ function BosunShell({
     const current = auth.status === "authenticated" ? auth : null;
     resetTransientUi();
     clearDiffNotes();
+    clearRecentFiles();
     setActiveThreadId(null);
     setFocusItemId(null);
     setTab("threads");

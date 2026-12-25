@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bosun_crypto::{
     BlobReference, account_from_entropy, b64u, ed25519_sign, from_b64u_fixed, genesis_hash,
     blob_ciphertext_bytes, is_blob_id, open_blob, random_bytes, recovery_code_of, seal_blob,
@@ -285,6 +286,12 @@ pub enum ClientAction {
     ReadWorkspace {
         thread_id: String,
         path: Option<String>,
+    },
+    /// Reads one file of a thread's project, or with `list` the files below a directory.
+    ReadProjectFile {
+        thread_id: String,
+        path: String,
+        list: bool,
     },
     /// Asks a thread's machine to freeze, close or release it because it moves to another machine.
     MoveThread {
@@ -614,6 +621,10 @@ impl std::fmt::Debug for ClientAction {
                 .finish(),
             Self::ReadWorkspace { thread_id, .. } => f
                 .debug_struct("ReadWorkspace")
+                .field("thread_id", thread_id)
+                .finish(),
+            Self::ReadProjectFile { thread_id, .. } => f
+                .debug_struct("ReadProjectFile")
                 .field("thread_id", thread_id)
                 .finish(),
             Self::Directory { machine_id, .. } => f
@@ -961,6 +972,8 @@ pub enum ActionOutcome {
     Folders(Value),
     /// The uncommitted changes in a thread's folder, or the diff of one file, as the machine sent it.
     Workspace(Value),
+    /// A file, or a list of files as canonical JSON. A binary file has no bytes.
+    ProjectFile { format: String, bytes: Vec<u8>, truncated: bool },
     ProjectRegistered { project_id: String },
     /// What the old machine answered to a move, as it sent it. Null when it had nothing to add.
     ThreadMove(Value),
@@ -1542,6 +1555,72 @@ struct PendingCommand {
     /// same id after a reconnect, and the relay drops the copy it already has.
     resend: Option<Value>,
     created: std::time::Instant,
+    /// Set for a file read, whose content arrives in frames beside the result.
+    file: Option<FileReply>,
+}
+
+const FILE_FRAME_BYTES: usize = 65_536;
+
+/// Hands a reply to the file read that waits for it. Gives back a reply to any other command.
+fn accept_file_reply(d: &mut EngineData, body: Value) -> Option<Value> {
+    let Some(reply_to) = body["replyTo"].as_str().map(str::to_owned) else {
+        return Some(body);
+    };
+    let Some(file) = d.pending_cmd_acks.get_mut(&reply_to).and_then(|p| p.file.as_mut()) else {
+        return Some(body);
+    };
+    if let Some(result) = file.accept(body)
+        && let Some(pending) = d.pending_cmd_acks.remove(&reply_to)
+    {
+        let _ = pending.waiter.send(result);
+    }
+    None
+}
+
+/// Collects the reply to one file read (docs/protocol.md §5.6).
+#[derive(Default)]
+struct FileReply {
+    limit: usize,
+    frames: BTreeMap<usize, Vec<u8>>,
+    result: Option<Value>,
+}
+
+impl FileReply {
+    /// `None` while parts are missing, then the result with its verified content in `file.data`.
+    fn accept(&mut self, body: Value) -> Option<Result<Value, CommandFailure>> {
+        let invalid = || Some(Err(CommandFailure::Rejected("invalid".into())));
+        if body["op"] == "result_frame" {
+            let (Some(seq), Some(data)) = (body["seq"].as_u64(), body["data"].as_str()) else {
+                return None;
+            };
+            let seq = usize::try_from(seq).ok().filter(|seq| *seq < self.limit / FILE_FRAME_BYTES)?;
+            let data = URL_SAFE_NO_PAD.decode(data).ok().filter(|d| d.len() <= FILE_FRAME_BYTES)?;
+            self.frames.entry(seq).or_insert(data);
+        } else if body["outcome"] == "accepted" {
+            self.result = Some(body);
+        } else {
+            return Some(Err(rejection(&body)));
+        }
+        let result = self.result.as_ref()?;
+        let (Some(count), Some(size)) = (result["blob"]["count"].as_u64(), result["blob"]["bytes"].as_u64()) else {
+            return invalid();
+        };
+        if size > self.limit as u64 || count != size.div_ceil(FILE_FRAME_BYTES as u64) {
+            return invalid();
+        }
+        if (self.frames.len() as u64) < count {
+            return None;
+        }
+        let content: Vec<u8> = std::mem::take(&mut self.frames).into_values().flatten().collect();
+        if content.len() as u64 != size
+            || result["blob"]["sha256"].as_str() != Some(b64u(&sha256(&content)).as_str())
+        {
+            return invalid();
+        }
+        let mut result = self.result.take()?;
+        result["file"]["data"] = json!(b64u(&content));
+        Some(Ok(result))
+    }
 }
 
 enum CommandFailure {
@@ -4137,6 +4216,10 @@ impl ClientEngine {
 
             ClientAction::ReadWorkspace { thread_id, path } => {
                 self.read_workspace(&thread_id, path).await
+            }
+
+            ClientAction::ReadProjectFile { thread_id, path, list } => {
+                self.read_project_file(&thread_id, path, list).await
             }
 
             ClientAction::DecideApproval {
@@ -8476,6 +8559,54 @@ impl ClientEngine {
         Ok(ActionOutcome::Workspace(body))
     }
 
+    async fn read_project_file(
+        &self,
+        thread_id: &str,
+        path: String,
+        list: bool,
+    ) -> Result<ActionOutcome, EngineError> {
+        let (machine_id, epoch) = {
+            let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let detail = guard
+                .thread_details
+                .get(thread_id)
+                .ok_or_else(|| EngineError::ThreadNotFound(thread_id.to_owned()))?;
+            if guard.mode != EngineMode::Live {
+                return Err(EngineError::CommandRejected("unsupported".into()));
+            }
+            let epoch = guard
+                .keyring
+                .as_ref()
+                .and_then(|keys| keys.thread_epoch(thread_id))
+                .ok_or_else(|| EngineError::CommandRejected("not_found".into()))?;
+            (detail.summary.machine_id.clone(), epoch)
+        };
+        let (op, limit) = if list {
+            ("fs.listTree", 4 * 1024 * 1024)
+        } else {
+            ("fs.readFile", 1024 * 1024)
+        };
+        let payload = json!({ "op": op, "thread": thread_id, "epoch": epoch, "path": path });
+        let (_, body) = self
+            .send_live_command_expecting(
+                &machine_id,
+                &payload,
+                false,
+                COMMAND_ACK_TIMEOUT,
+                Some(FileReply { limit, ..Default::default() }),
+            )
+            .await?;
+        let bytes = body["file"]["data"]
+            .as_str()
+            .and_then(|data| URL_SAFE_NO_PAD.decode(data).ok())
+            .unwrap_or_default();
+        Ok(ActionOutcome::ProjectFile {
+            format: body["blob"]["format"].as_str().unwrap_or_default().to_owned(),
+            bytes,
+            truncated: body["file"]["truncated"] == true,
+        })
+    }
+
     async fn send_live_command_and_await_ack_opts(
         &self,
         target_machine_id: &str,
@@ -8497,6 +8628,18 @@ impl ClientEngine {
         payload: &Value,
         persist_outbox: bool,
         ack_timeout: Duration,
+    ) -> Result<(String, Value), EngineError> {
+        self.send_live_command_expecting(target_machine_id, payload, persist_outbox, ack_timeout, None)
+            .await
+    }
+
+    async fn send_live_command_expecting(
+        &self,
+        target_machine_id: &str,
+        payload: &Value,
+        persist_outbox: bool,
+        ack_timeout: Duration,
+        file: Option<FileReply>,
     ) -> Result<(String, Value), EngineError> {
         let cmd_id = format!("cmd_{}", b64u(&bosun_crypto::random_bytes::<18>()));
         let (tx, rx) = oneshot::channel::<Result<Value, CommandFailure>>();
@@ -8523,6 +8666,7 @@ impl ClientEngine {
                     waiter: tx,
                     resend: None,
                     created: std::time::Instant::now(),
+                    file,
                 },
             );
             (guard.identity.clone(), box_pk, relay_handle, checkpoint)
@@ -9083,9 +9227,10 @@ impl ClientEngine {
                                     .map(|info| info.sign),
                                 None => d.machine_sign_pks.get(&env.from).copied(),
                             };
-                            if let Some(sender_sign_pk) = sender_sign_pk
-                                && let Ok(body) =
-                                    open_signed_command(&env, &sender_sign_pk, &d.identity)
+                            let body = sender_sign_pk
+                                .and_then(|pk| open_signed_command(&env, &pk, &d.identity).ok())
+                                .and_then(|body| accept_file_reply(d, body));
+                            if let Some(body) = body
                                 && body.get("op").and_then(Value::as_str) == Some("command_result")
                                 && let Some(reply_to) =
                                     body.get("replyTo").and_then(Value::as_str)

@@ -1,6 +1,6 @@
 // One account with its devices, behind a relay in memory, for tests of `WebLiveSession`.
 import { expect } from "bun:test";
-import { sealBlob } from "@bosun/crypto";
+import { sealBlob, sha256 } from "@bosun/crypto";
 import {
   accountKey,
   addEntry,
@@ -28,6 +28,7 @@ import {
   fromB64u,
   buildFrame,
   buildMeta,
+  resultCommandId,
   buildRecord,
   genesisHash,
   SnapshotProjection,
@@ -37,6 +38,7 @@ import {
   type OpenedRecord,
   type RecordBody,
 } from "@bosun/protocol";
+import { resultFrameId, type FileOperation } from "./file-results.ts";
 import { MemoryDeviceKeyStore, MemoryLocalStore, saveDeviceKeys, WebLiveSession } from "./index.ts";
 
 export type Wire = Record<string, unknown>;
@@ -334,6 +336,25 @@ export async function createAccountHarness() {
       }) as unknown as Wire;
       mailbox.set(String(result.id), result);
       for (const socket of sockets) if (socket.device.device === envelope.from) socket.push(result);
+    },
+    /** Answers a file read the way the machine does: the content in frames, then the result. */
+    replyFile(envelope: Wire, format: "tree" | "utf8", content: Uint8Array, digest = b64u(sha256(content))) {
+      const request = this.openBody(envelope);
+      const command = { from: String(envelope.from), to: String(envelope.to), id: String(envelope.id) };
+      const send = (id: string, body: Wire) => {
+        const reply = buildCommand({ list, from: machine, to: command.from, id, body: { replyTo: command.id, ...body } as never });
+        for (const socket of sockets) if (socket.device.device === command.from) socket.push(reply as unknown as Wire);
+      };
+      const count = Math.ceil(content.length / 65_536);
+      for (let seq = 0; seq < count; seq++) {
+        send(resultFrameId(command, request.op as FileOperation, seq), {
+          op: "result_frame", seq, data: b64u(content.subarray(seq * 65_536, (seq + 1) * 65_536)),
+        });
+      }
+      send(resultCommandId(command), {
+        op: "command_result", outcome: "accepted", disposition: "applied", thread: request.thread, at: Date.now(),
+        blob: { format, count, bytes: content.length, sha256: digest }, file: { truncated: false },
+      });
     },
     openBody: (envelope: Wire) => openCommand(envelope, { list, me: machine }).body as Wire,
     drop() {
