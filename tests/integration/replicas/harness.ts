@@ -22,6 +22,20 @@ export async function until(check: () => unknown, ms = 10_000, what = "condition
   }
 }
 
+const ports = new Set<number>();
+
+/** A port that no other replica of this run was given. The system can offer a freed one again at once. */
+function freePort(): number {
+  for (;;) {
+    const probe = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+    const { port } = probe;
+    probe.stop(true);
+    if (ports.has(port)) continue;
+    ports.add(port);
+    return port;
+  }
+}
+
 /** Email, GitHub and Web Push as the API processes see them. */
 function startProviders() {
   const codes = new Map<string, string>();
@@ -126,9 +140,7 @@ export async function startReplicas({ apis = 2, relays = 2, databaseRoundTripMs 
     const name = `${service}-${++created}`;
     const logs: string[] = [];
     // The process has to know its port before it listens: the balancer checks it from the start.
-    const probe = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-    const { port } = probe;
-    probe.stop(true);
+    const port = freePort();
     const child = Bun.spawn([
       Bun.which("bun")!, "--no-env-file", ...(service === "api" ? ["--preload", join(import.meta.dir, "providers.preload.ts")] : []),
       join(source ?? root, `apps/${service}/src/main.ts`),

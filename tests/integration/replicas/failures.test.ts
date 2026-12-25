@@ -30,7 +30,8 @@ describe.skipIf(!canRunReplicas)("failures of a replica, Redis or PostgreSQL", (
     const moved = performance.now() - at;
     await Bun.sleep(1000);
     expect(await traffic.finish()).toBeGreaterThan(3);
-    expect(both.row()?.online).toBe(true);
+    // A replica that died in the middle of a turn makes both sides connect again a few seconds later.
+    await until(() => both.row()?.online, 10_000, "the machine online");
     expect(moved).toBeLessThan(5000);
   }, 60_000);
 
