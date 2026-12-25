@@ -3,6 +3,7 @@ import { Loader2 } from "lucide-react";
 import {
   buildFileMenuEntries,
   buildLocalCommands,
+  dispatchDraft,
   clearCommandTrigger,
   collectDirectoryPaths,
   composerPlaceholder,
@@ -20,6 +21,7 @@ import {
   removeMentionToken,
   runtimeCatalogs,
   modeCeiling,
+  type DispatchMachine,
   type FileMenuEntry,
   type FilteredCommand,
   type LocalCommandId,
@@ -36,11 +38,14 @@ import { recentFiles, recordRecentFile } from "../state/recent-files.ts";
 import { AttachmentTray } from "./AttachmentTray.tsx";
 import { caretPosition } from "./caretPosition.ts";
 import { ComposerMentionChips, ComposerMenuPopup } from "./ComposerMenu.tsx";
+import { DispatchMenu, useDispatchPicker } from "./DispatchPicker.tsx";
 import { Icon } from "./Icon.tsx";
 import { ModePicker } from "./ModePicker.tsx";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { ChoiceSheet } from "./Sheets.tsx";
 import { useProjectFiles, type ProjectFiles } from "./useProjectFiles.ts";
+
+import "../styles/composer.css";
 
 type ActionMode = "send" | "steer" | "queue" | "stop";
 
@@ -171,6 +176,9 @@ export interface MobileComposerProps {
     machineName: string;
     machineOnline: boolean;
     projectName: string;
+    projectPath?: string | undefined;
+    /** The directory the thread works in, instead of the branch alone. */
+    workspace?: React.ReactNode;
     branch?: string;
     workspaceMode?: WorkspaceMode;
   };
@@ -214,6 +222,12 @@ export interface MobileComposerProps {
   onNewThread?: () => void;
   onToggleTerminal?: () => void;
   onOpenMachineSettings?: () => void;
+  /** Offers `/dispatch` with these machines. */
+  dispatchTo?: readonly DispatchMachine[] | undefined;
+  /** A mode that was asked for and waits for the thread to stop. */
+  pendingMode?: PermissionMode | undefined;
+  /** Something that went wrong with the settings below the text. */
+  notice?: string | undefined;
   /** Joined to the top edge of the box. */
   strip?: React.ReactNode;
   /** Shown in the box above the text. */
@@ -267,6 +281,9 @@ export function MobileComposer({
   onNewThread,
   onToggleTerminal,
   onOpenMachineSettings,
+  dispatchTo,
+  pendingMode,
+  notice,
   strip,
   above,
   held,
@@ -391,8 +408,9 @@ export function MobileComposer({
         canNew: Boolean(onNewThread),
         stopState: inThread ? (running ? "running" : "idle") : "omit",
         canTerminal: desktop && Boolean(onToggleTerminal),
+        canDispatch: dispatchTo !== undefined,
       }),
-    [hasVisibleRuntimes, onNewThread, inThread, running, desktop, onToggleTerminal],
+    [hasVisibleRuntimes, onNewThread, inThread, running, desktop, onToggleTerminal, dispatchTo !== undefined],
   );
 
   const canMentionFiles = files !== undefined;
@@ -532,6 +550,9 @@ export function MobileComposer({
       case "terminal":
         onToggleTerminal?.();
         break;
+      case "dispatch":
+        dispatchPicker.open();
+        break;
     }
   };
 
@@ -547,6 +568,12 @@ export function MobileComposer({
       autoResize(el);
     });
   };
+
+  // Edits in front of the instruction keep the `@` names where they are.
+  const dispatchPicker = useDispatchPicker(dispatchTo ?? [], choice => {
+    const next = dispatchDraft(text, choice);
+    commitDraft({ text: next, cursor: next.length, tokens: mentions });
+  });
 
   const acceptCommand = (entry: FilteredCommand) => {
     if (entry.command.disabled || activeTrigger?.kind !== "command") return;
@@ -684,7 +711,7 @@ export function MobileComposer({
   // - `sendKey === "enter"`: Enter = primary, Shift+Enter = newline, Mod+Enter / Mod+Shift+Enter = alternate (queue <-> steer)
   // - `sendKey === "mod+enter"`: Enter = newline, Mod+Enter = primary, Mod+Shift+Enter = alternate
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing) return;
+    if (e.nativeEvent.isComposing || dispatchPicker.onKey(e)) return;
 
     if (menuMode) {
       if (e.key === "Escape") {
@@ -760,6 +787,7 @@ export function MobileComposer({
             onUp={openParentDirectory}
             position={menuPosition}
           />
+          <DispatchMenu picker={dispatchPicker} width={boxRef.current?.offsetWidth} />
 
           {strip}
           <div
@@ -832,12 +860,15 @@ export function MobileComposer({
                 ceiling={effectiveCeiling}
                 {...(modelChoice ? { runtime: modelChoice.runtimeId } : {})}
                 pendingApprovalCount={pendingApprovalCount}
+                {...(pendingMode ? { pending: pendingMode } : {})}
                 openRequest={modeOpenReq}
                 compact={!desktop}
                 onSelect={onModeChange}
               />
 
               {(desktop || !machine) && <div className="composer-toolbar__spacer" />}
+
+              {notice && <span className="composer-toolbar__notice" role="status">{notice}</span>}
 
               <ModelPicker
                 machine={machine}
@@ -882,11 +913,13 @@ export function MobileComposer({
               />
               <span>{meta.machineName}</span>
             </span>
-            <span className="bosun-composer-meta__item">
-              <Icon name="folder" size={13} />
-              <span className="truncate">{meta.projectName}</span>
-            </span>
-            {meta.branch && (
+            {meta.workspaceMode !== "scratch" && (
+              <span className="bosun-composer-meta__item" title={meta.projectPath || undefined}>
+                <Icon name="folder" size={13} />
+                <span className="truncate">{meta.projectName}</span>
+              </span>
+            )}
+            {meta.workspace ?? (meta.branch && (
               <span className="bosun-composer-meta__item">
                 <Icon name="branch" size={13} />
                 <span className="truncate">{meta.branch}</span>
@@ -894,7 +927,7 @@ export function MobileComposer({
                   <span className="bosun-composer-meta__mode">· {workspaceModeLabel}</span>
                 )}
               </span>
-            )}
+            ))}
           </div>
         )}
       </div>

@@ -1,0 +1,45 @@
+.composer-blocked { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 8px; }
+.composer-blocked > p { flex: 1 1 240px; margin: 0; font-size: 14px; line-height: 20px; color: var(--title); }
+.composer-blocked > p[data-tone="danger"] { color: var(--danger); }
+.composer-blocked > p[role="alert"] { flex-basis: 100%; font-size: 12px; line-height: 16px; }
+
+.composer-toolbar__notice { flex: 0 1 auto; min-width: 0; margin-right: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; line-height: 16px; color: var(--warning-fg); }
+
+.ws-chip { position: relative; display: inline-flex; min-width: 0; max-width: 100%; }
+.ws-chip__button { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; padding: 0 4px; border-radius: 999px; font-size: 12px; line-height: 16px; color: var(--description); }
+.ws-chip__button:hover { background: var(--fill-weak); }
+.ws-chip__button:active { background: var(--fill); }
+.ws-chip__button > small { flex-shrink: 0; font-size: 12px; color: var(--helper); }
+.ws-chip__button > small[data-warning] { color: var(--warning-fg); }
+.ws-popover { position: absolute; bottom: calc(100% + 8px); left: 0; z-index: 52; width: min(320px, calc(100vw - 32px)); padding: 12px; overflow-y: auto; border: 1px solid var(--hairline); border-radius: 16px; background: var(--popover); box-shadow: var(--shadow-popover); }
+.ws-popover--below { top: calc(100% + 8px); bottom: auto; }
+
+.ws-section { padding-top: 8px; }
+.ws-details { display: flex; flex-direction: column; gap: 6px; font-size: 12px; line-height: 20px; color: var(--description); }
+.ws-details p { margin: 0; }
+.ws-details__head { display: flex; align-items: center; gap: 8px; }
+.ws-details__head > strong { flex: 1; min-width: 0; font-size: 14px; font-weight: 500; line-height: 20px; color: var(--title); }
+.ws-details .ws-details__note, .ws-details .ws-details__blocker { color: var(--subtitle); }
+.ws-details__blocker { display: flex; align-items: flex-start; gap: 8px; }
+.ws-details__blocker > svg { flex-shrink: 0; margin-top: 4px; }
+.ws-details__threads { display: flex; flex-direction: column; gap: 2px; }
+.ws-details__threads > button { display: flex; align-items: center; gap: 8px; min-height: 24px; padding: 0 4px; border-radius: 6px; font-size: 12px; line-height: 16px; color: var(--title); text-align: left; }
+.ws-details__threads > button:hover:enabled { background: var(--fill-weak); }
+.ws-details__threads > button > span { flex: 1; min-width: 0; }
+.ws-details__threads > button > i { flex-shrink: 0; width: 6px; height: 6px; border-radius: 50%; background: var(--success); }
+.ws-details__threads > button > small { flex-shrink: 0; font-size: 12px; color: var(--description); }
+.ws-details__actions { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 4px; }
+
+.dispatch-menu__title { margin: 0; padding: 6px 8px 2px; font-size: 12px; font-weight: 500; line-height: 16px; color: var(--description); }
+.bosun-composer-menu__path.dispatch-menu__path { gap: 6px; margin: 0; padding: 0 4px 4px; }
+.bosun-composer-menu__path.dispatch-menu__path span { font-family: inherit; }
+.dispatch-menu__empty { margin: 0; padding: 10px 8px; font-size: 12px; line-height: 16px; color: var(--description); }
+.dispatch-menu__list { max-height: 320px; padding-top: 2px; }
+.dispatch-menu__foot { margin: 0; padding: 6px 8px 4px; font-size: 12px; line-height: 16px; color: var(--description); }
+.dispatch-row { display: flex; flex-shrink: 0; align-items: center; gap: 8px; width: 100%; min-height: 36px; padding: 6px 8px; border-radius: 8px; text-align: left; }
+.dispatch-row[data-active] { background: var(--fill-weak); }
+.dispatch-row > svg { flex-shrink: 0; }
+.dispatch-row > svg:first-child { margin: 0 2px; }
+.dispatch-row > span { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; font-size: 14px; line-height: 20px; color: var(--title); }
+.dispatch-row small { font-size: 12px; line-height: 16px; color: var(--description); }
+.dispatch-row:disabled > span, .dispatch-row:disabled small { color: var(--helper); }

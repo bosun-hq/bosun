@@ -63,6 +63,7 @@ export class DemoMachineTools extends MachineTools {
     for (const machine of host.machines()) {
       Object.assign(machine, {
         supportsProjectRemoval: true, supportsScratchDirectories: true, supportsWorkspaceList: true, managesUsageSources: true,
+        runsSubtasks: true, runsSubtaskProfiles: true,
         workspaceBytes: machine === laptop ? 1_288_490_188 : 356_515_840,
         usageImport: "idle", usageSources: [], nativeImportConsent: false,
         mcpServers: machine === laptop ? mcpServers() : [],

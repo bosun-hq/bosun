@@ -8,6 +8,8 @@ import {
   X,
 } from "lucide-react";
 import {
+  dispatchTargets,
+  workspaceKind,
   daemonText,
   formatBytes,
   isMachineOffline,
@@ -56,6 +58,9 @@ import { ThreadMobileHeader } from "../components/MobileHeader.tsx";
 import { MobileComposer } from "../components/MobileComposer.tsx";
 import { LimitDivider, LimitNotice, LimitQueueChips, LimitStripBar, useLimitStrip } from "../components/UsageLimits.tsx";
 import { useRuntimeSwitch } from "../components/PausedRuntimeSwitch.tsx";
+import { DisabledRuntimeNotice } from "../components/DisabledRuntimeNotice.tsx";
+import { MissingWorktreeBar, WorkspaceChip } from "../components/WorkspaceChip.tsx";
+import { useModeRequest } from "../components/useModeRequest.ts";
 import { QueuedBubbles } from "../components/QueuedBubbles.tsx";
 import type { ProjectFiles } from "../components/useProjectFiles.ts";
 import { sendWithDiffNotes } from "../state/diff-notes.ts";
@@ -281,6 +286,9 @@ export function ThreadScreen({
   const preparing = usePreparing(snapshot);
   const limits = useLimitStrip(source, snapshot?.summary, machine, snapshot?.queued.length ?? 0);
   const runtimeSwitch = useRuntimeSwitch(source, snapshot?.summary, snapshot?.queued.length ?? 0);
+  const modeRequest = useModeRequest(source, snapshot?.summary);
+  /** The thread whose machine could not get at the working tree of someone else the last time. */
+  const [unreachable, setUnreachable] = useState<ThreadId>();
 
   if (!snapshot) {
     return (
@@ -300,10 +308,23 @@ export function ThreadScreen({
           machineName: location.machineName,
           machineOnline: machine?.online ?? true,
           connection: source.connection(),
-          list: path => source.listFiles!(threadId, path),
+          list: path => noteAccess(source.listFiles!(threadId, path)),
         }
       : undefined;
-  const canSend = !movedOrMoving && !summary.location.machineRemoved;
+  const noteAccess = async <T,>(work: Promise<T>): Promise<T> => {
+    try {
+      const result = await work;
+      setUnreachable(undefined);
+      return result;
+    } catch (error) {
+      const code = (error as { code?: unknown } | null)?.code;
+      if (summary.attachment && (code === "unavailable" || code === "not_readable")) setUnreachable(threadId);
+      throw error;
+    }
+  };
+  const missingWorktree = summary.attachment?.state === "missing";
+  const runtimeDisabled = machine?.disabledRuntimes?.includes(location.runtimeId) ?? false;
+  const canSend = !movedOrMoving && !location.machineRemoved && !missingWorktree && !runtimeDisabled;
   const openTaskThread = (id: ThreadId, itemId?: string) => {
     if (id === threadId && itemId) jumpToItem(itemId);
     else onOpenThread?.(id, itemId);
@@ -793,11 +814,17 @@ export function ThreadScreen({
         <div className="composer-wrap" role="note" style={{ color: "var(--description)", textAlign: "center" }}>
           运行这个会话的机器已被移除，历史仍可查看，但不能继续发送消息。
         </div>
+      ) : missingWorktree ? (
+        <MissingWorktreeBar desktop={desktop} onNewThread={onNewThread} />
+      ) : runtimeDisabled ? (
+        <DisabledRuntimeNotice source={source} machine={machine!} runtimeId={location.runtimeId} runtime={location.runtime} desktop={desktop} />
       ) : (
       <MobileComposer
         machine={machine}
         modelChoice={currentModelChoice}
-        permissionMode={summary.location.permissionMode}
+        permissionMode={modeRequest.mode ?? location.permissionMode}
+        pendingMode={modeRequest.pending}
+        notice={modeRequest.failed ? "无法切换模式，当前模式未改变" : undefined}
         permissionCeiling={machineCap}
         inThread
         desktop={desktop}
@@ -805,13 +832,33 @@ export function ThreadScreen({
         subtask={Boolean(summary.parentThreadId)}
         sendsFiles={Boolean(source.sendsFiles)}
         pendingApprovalCount={pendingApprovals.length}
-        meta={{
-          machineName: summary.location.machineName,
-          machineOnline: machine?.online ?? true,
-          projectName: summary.location.project,
-          branch: summary.location.branch,
-          workspaceMode: summary.location.workspaceMode,
-        }}
+        {...(chat.executionLocation
+          ? {
+              meta: {
+                machineName: location.machineName,
+                machineOnline: machine?.online ?? true,
+                projectName: location.project,
+                projectPath: machine?.projects.find(p => p.id === location.projectId)?.path,
+                branch: location.branch,
+                workspaceMode: location.workspaceMode,
+                ...(workspaceKind(summary)
+                  ? {
+                      workspace: (
+                        <WorkspaceChip
+                          key={threadId}
+                          source={source}
+                          thread={summary}
+                          unreachable={unreachable === threadId}
+                          onRetry={() => noteAccess(source.listFiles!(threadId)).then(() => {}, () => {})}
+                          onOpenThread={onOpenThread && (id => onOpenThread(id))}
+                        />
+                      ),
+                    }
+                  : {}),
+              },
+            }
+          : {})}
+        dispatchTo={desktop && machine?.runsSubtasks && location.workspaceMode !== "scratch" ? dispatchTargets(machine.id, source.machines()) : undefined}
         running={summary.running}
         {...(draft !== undefined ? { draft } : {})}
         {...(onDraftChange ? { onDraftChange } : {})}
@@ -823,7 +870,7 @@ export function ThreadScreen({
           rememberModel(choice);
           return source.setThreadModel(threadId, choice);
         }}
-        onModeChange={mode => source.setThreadPermissionMode(threadId, mode)}
+        onModeChange={modeRequest.send}
         clearsAtOnce
         onSend={(text, attachments) => {
           goToNewest();

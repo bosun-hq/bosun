@@ -19,12 +19,11 @@ import {
 } from "@bosun/protocol";
 import type { Machine, MachineId, ProjectInfo, RuntimeId, SubtaskItem } from "../types.ts";
 import type { MachineNameOf } from "./daemon-text.ts";
+import { SUBTASK_RUNTIMES } from "./dispatch-targets.ts";
 import { runtimeBlock } from "./runtime-setup.ts";
 import { PERMISSION_MODE_META, runtimeById, visibleMachineRuntimes } from "./runtime-visibility.ts";
 
 /** Moving a subtask that is paused or whose machine is gone to another place (`docs/protocol.md` §8.8). */
-
-const SUBTASK_RUNTIMES: ReadonlySet<RuntimeId> = new Set(["claude", "codex", "agy"]);
 
 /** `unsent`: nothing of the attempt ever ran, so there is nothing to stop or to take along. */
 export type ReassignOffer = TaskReassign & { unsent?: true };
@@ -115,7 +114,7 @@ function destinationProject(machines: readonly Machine[], from: { target: string
 /** Every machine and agent the subtask could move to. */
 export function reassignRows(offer: ReassignOffer, machines: readonly Machine[]): ReassignRow[] {
   const base = offer.action;
-  return machines.flatMap(machine => machine.runtimes.filter(({ id }) => SUBTASK_RUNTIMES.has(id)).map(runtime => {
+  return machines.flatMap(machine => machine.runtimes.filter(({ id }) => SUBTASK_RUNTIMES.includes(id)).map(runtime => {
     const project = destinationProject(machines, base, machine);
     const row = {
       key: `${machine.id}:${runtime.id}`, machineId: machine.id, machine: machine.name, runtime: runtimeById(runtime.id)?.label ?? runtime.id,

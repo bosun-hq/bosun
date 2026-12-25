@@ -5,6 +5,7 @@ import {
   formatMoney,
   PULL_REQUEST_STATE_LABEL,
   threadContext,
+  workspaceKind,
   reportedThreadUsage, threadUsage,
   type ArtifactItem,
   type BosunDataSource,
@@ -18,6 +19,7 @@ import {
 import { Icon } from "./Icon.tsx";
 import { subtaskStateLabel } from "./OrchestrationMapView.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
+import { WorkspaceSection } from "./WorkspaceChip.tsx";
 
 /** The card, its distance to the edge and the gap to the thread. */
 export const DETAILS_RESERVE = 340 + 12 + 12;
@@ -153,7 +155,8 @@ export function DetailsPanel({ source, snapshot, machine, subtasks, beside, onCl
         </button>
         <div className="bosun-details__facts">
           <div><RuntimeLogo runtime={location.runtime} size={14} /><span>{location.runtime} · {location.model || "默认模型"}</span></div>
-          {location.branch && <div><Icon name="branch" size={14} /><span>{location.branch}</span></div>}
+          {location.branch && !workspaceKind(summary) && <div><Icon name="branch" size={14} /><span>{location.branch}</span></div>}
+          <WorkspaceSection key={summary.id} source={source} thread={summary} onOpenThread={onOpenThread} />
         </div>
 
         <Section>
