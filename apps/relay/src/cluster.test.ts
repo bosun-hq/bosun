@@ -192,6 +192,22 @@ describe.skipIf(!testRedisUrl)("live relay replicas", () => {
     expect(again.welcome.t).toBe("welcome");
   });
 
+  test("the account message limit counts what other replicas admitted", async () => {
+    const f = fixture();
+    const limits = { accountMessagesPerSecond: 40 };
+    const [a, b] = [await f.relay({ limits }), await f.relay({ limits })];
+    const phone = await f.connect(a, f.phone);
+    const machine = await f.connect(b, f.machine);
+    // Each device alone stays below the limit. Together they send 60 a second.
+    const refused = () => [phone, machine].flatMap(({ inbox }) => inbox.filter(message => message.code === "busy")).length;
+    for (let i = 0; i < 180 && !refused(); i++) {
+      phone.send(f.frame(f.phone, f.machine));
+      machine.send(f.frame(f.machine, f.phone));
+      await Bun.sleep(33);
+    }
+    expect(refused()).toBeGreaterThan(0);
+  }, 20_000);
+
   test("a frame for an old generation or from a replaced sender is refused", async () => {
     const f = fixture();
     const relay = await f.relay();

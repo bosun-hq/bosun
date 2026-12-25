@@ -1,6 +1,6 @@
 import { ed25519Verify, relayTransportAuthDigest, verifyRelayAccessToken } from "@bosun/crypto";
 import { isAccountId, isDeviceId, parseCommandEnvelope } from "@bosun/identity";
-import { connectCluster, type AccountView, type BusEvent, type Cluster, type ClusterOptions, type Entry } from "@bosun/cluster";
+import { connectCluster, SharedUsage, type AccountView, type BusEvent, type Cluster, type ClusterOptions, type Entry } from "@bosun/cluster";
 import { b64u, DIRECT_FLOW_READY, fromB64u, isDirectId, isRelayLoopback, isTerminalEnvelopeId, MAX_DIRECT_BYTES, MessageBudget, RateWindow } from "@bosun/protocol";
 import { createServer } from "node:http";
 import { isIP } from "node:net";
@@ -100,6 +100,7 @@ export async function startLiveRelay(options: Options) {
   // Other replicas may have removed this one's routes, so none of them can be used.
   let fenced = false;
   let cluster: Cluster | undefined;
+  let usage: SharedUsage | undefined;
   const claims = new Map<string, Socket>();
   const remoteFrames = new Map<string, RemoteFrame>();
   const remoteBytes = new Map<string, number>();
@@ -496,6 +497,7 @@ export async function startLiveRelay(options: Options) {
     }
     const bytes = Buffer.byteLength(raw);
     const permitted = budget.take(current?.account, at, bytes);
+    if (permitted && current) usage?.add(current.account, bytes);
     if (!permitted) {
       const session = ws.data;
       if (!session.refusal || session.refusal.until <= at) session.refusal = { until: at + 1000, count: 0 };
@@ -612,6 +614,7 @@ export async function startLiveRelay(options: Options) {
     const { prefix = "bosun:relay:", ...rest } = options.cluster;
     cluster = await connectCluster({ ...rest, prefix, peer: onPeer, membership: onMembership,
       handler: { event: onAccountEvent, resync: onResync } });
+    usage = new SharedUsage(cluster.link, (account, messages, bytes) => budget.charge(account, performance.now(), messages, bytes));
   }
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -637,6 +640,7 @@ export async function startLiveRelay(options: Options) {
   const timer = setInterval(() => {
     const at = performance.now();
     budget.prune(at);
+    void usage?.exchange();
     for (const ws of connections) {
       const state = ws.data;
       sync(ws);
