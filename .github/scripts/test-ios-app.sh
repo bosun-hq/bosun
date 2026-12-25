@@ -12,6 +12,8 @@ if ! command -v xcodegen >/dev/null; then
   echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  $tools/xcodegen.zip" | shasum -a 256 -c
   unzip -q "$tools/xcodegen.zip" -d "$tools"
   export PATH="$tools/xcodegen/bin:$PATH"
+  # The later steps of the job build the app too.
+  echo "$tools/xcodegen/bin" >> "$GITHUB_PATH"
 fi
 xcodegen --version
 xcodebuild -version
