@@ -767,6 +767,17 @@ describe("discovery and reachability", () => {
     expect(open(mac, { enabled: true })).toEqual([undefined, undefined]);
   });
 
+  test("only a machine says what it does with its own tasks, in a known word", () => {
+    const list = activeList();
+    const ring = ringOf(account.account, ACCOUNT_KEY);
+    const open = (author: DeviceIdentity, ownTaskDecision: unknown) => {
+      const envelope = buildDiscovery({ account: account.account, author, seq: 1, accountKey: ACCOUNT_KEY,
+        inventory: { name: "fixture", at: AT, ownTaskDecision: ownTaskDecision as "ask" } });
+      return openDiscovery(envelope, { list, accountKeys: ring }).inventory.ownTaskDecision;
+    };
+    expect([open(mini, "accept"), open(mini, "ask"), open(mini, "maybe"), open(mac, "ask")]).toEqual(["accept", "ask", undefined, undefined]);
+  });
+
   test("attaching a worktree is advertised only as a literal true beside worktree creation", () => {
     const list = activeList();
     const ring = ringOf(account.account, ACCOUNT_KEY);

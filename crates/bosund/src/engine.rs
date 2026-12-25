@@ -10943,6 +10943,7 @@ fn build_discovery_inventory_with_extras(
         "prCheckoutRefusalDetails": true,
         "clientTaskSend": true,
         "taskPolicyPeerReset": true,
+        "ownTaskDecision": cfg.own_task_decision(),
     });
     let map = inv.as_object_mut().unwrap();
     if let Some(ref ports) = extras.development_ports {
@@ -11075,14 +11076,8 @@ async fn handle_local_ipc_request(
                             Err(err) => return LocalIpcResponse::err(err.to_string()),
                         },
                     };
-                    let acct = shared
-                        .local_broker
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .and_then(|b| b.active_account())
-                        .or_else(|| shared.config.lock().unwrap().account_id.clone())
-                        .unwrap_or_else(|| "acc_localunpaired000000000000".to_owned());
+                    // Not the account of the local broker: that stays the first one after the machine joins another.
+                    let acct = shared.current_account_id();
                     let dev = shared.identity.device.clone();
                     let task_id = gen_id("tsk");
                     let attempt_id = format!("{task_id}.a1");
@@ -12742,6 +12737,7 @@ pub(crate) mod tests {
         ] {
             assert_eq!(inv[flag], json!(true), "missing discovery flag {flag}");
         }
+        assert_eq!(inv["ownTaskDecision"], "accept");
         // Off until the person or the operator turns it on.
         assert!(inv.get("developmentPortPreviews").is_none());
         assert_eq!(inv["developmentPorts"], json!({ "enabled": false }));

@@ -61,6 +61,8 @@ export interface Inventory {
   developmentPorts?: DevelopmentPortsState;
   /** §5.13: this machine takes `decision: "default"` for a peer, which removes its rule. */
   taskPolicyPeerReset?: true;
+  /** §5.13: what this machine does with tasks that its own threads start in their project. */
+  ownTaskDecision?: "accept" | "ask" | "reject";
   taskOrchestrationV1?: true;
   /** §8.8: this machine, as a parent writer, applies `task_retry` and publishes `retry` on ended task cards. */
   taskUserRetry?: true;
@@ -218,6 +220,7 @@ export function openDiscovery(raw: unknown, ctx: { list: DeviceList; accountKeys
   if (author.role !== "machine" || inventory.projectChat !== true) delete inventory.projectChat;
   if (author.role !== "machine" || inventory.projectContext !== true) delete inventory.projectContext;
   if (author.role !== "machine" || inventory.taskPolicyPeerReset !== true) delete inventory.taskPolicyPeerReset;
+  if (author.role !== "machine" || !["accept", "ask", "reject"].includes(inventory.ownTaskDecision as string)) delete inventory.ownTaskDecision;
   if (inventory.developmentPorts !== undefined) {
     const ports = author.role === "machine" ? readDevelopmentPorts(inventory.developmentPorts) : undefined;
     if (ports) inventory.developmentPorts = ports;

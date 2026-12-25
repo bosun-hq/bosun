@@ -115,6 +115,8 @@ export interface Machine {
   supportsThreadMove?: boolean;
   /** What the machine does with tasks from other machines. */
   taskPolicy?: MachineTaskPolicy;
+  /** What the machine does with tasks that its own threads start in their project. Older ones don't say. */
+  ownTaskDecision?: MachineTaskPolicy["default"]["decision"];
   /** The machine can drop the rule for one machine. Older ones can only change it. */
   supportsTaskPolicyReset?: boolean;
   /** Whether the user's devices may see and open the servers that threads start there. */
@@ -369,6 +371,12 @@ export interface ApprovalScopeSummary {
   targets: ApprovalScopeTarget[];
 }
 
+export interface ApprovalTask {
+  text: string;
+  /** Machine, runtime, model and mode, as far as the request names them. */
+  where: string[];
+}
+
 export interface ApprovalItem {
   kind: "approval";
   id: string;
@@ -395,6 +403,8 @@ export interface ApprovalItem {
     writes: boolean;
     args: [string, string][];
   };
+  /** The subtasks that approving starts or sends text to. */
+  tasks?: ApprovalTask[];
   receipt?: ApprovalReceipt;
   ts: number;
 }

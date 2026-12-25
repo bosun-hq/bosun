@@ -42,6 +42,15 @@ it("says that a request nobody answered was cancelled, not declined", () => {
   }
 });
 
+it("shows what a subtask approval starts, and the input of a tool", () => {
+  const task = { text: "修好登录\n再跑测试", where: ["工作站", "Codex"] };
+  const card = render(<ApprovalCard item={{ ...approval, type: "tool", tasks: [task] }} onApprove={vi.fn()} />);
+  expect(screen.getByTestId("approval-task:apr_1:0")).toHaveTextContent("工作站 · Codex修好登录 再跑测试");
+  const tool = { server: "github", name: "create_issue", writes: false, args: [["title", "坏了"]] as [string, string][] };
+  card.rerender(<ApprovalCard item={{ ...approval, type: "tool", tool }} onApprove={vi.fn()} />);
+  expect(screen.getByTestId("approval-card:apr_1")).toHaveTextContent("github.create_issuetitle坏了");
+});
+
 describe("Refused card actions", () => {
   it("keeps the typed decline reason and shows why it was refused", async () => {
     const onApprove = vi.fn().mockRejectedValue(new Error("feedback_unsupported"));
