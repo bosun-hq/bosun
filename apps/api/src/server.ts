@@ -96,7 +96,7 @@ export interface RelayOptions {
 }
 
 /** One subscription of one socket to one thread. `epoch`/`after` = last record sent to it. */
-interface MetaResume { id: string; cursor: MetaStreamCursor; reject: boolean; compact: boolean; awaiting?: MetaStreamCursor }
+interface MetaResume { id: string; cursor: MetaStreamCursor; reject: boolean; compact: boolean; awaiting?: MetaStreamCursor; acked?: true }
 interface Sub { epoch: number; after: number; live: boolean; meta: boolean; resume?: MetaResume }
 interface Authentication {
   account: string;
@@ -736,11 +736,23 @@ export function serveRelay(
     return true;
   }
 
-  async function sendMetaPage(ws: WS, account: string, thread: string, resume: MetaResume): Promise<void> {
+  /**
+   * Sends the next metadata page, or makes the subscription live if the client has acknowledged everything. `records` is
+   * the head up to which this turn sent the records. A thread that is being written to would never catch up if records
+   * that came during the acknowledgement needed another one.
+   */
+  async function sendMetaPage(ws: WS, account: string, thread: string, sub: Sub, resume: MetaResume,
+    records: { epoch: number; seq: number; hash: Uint8Array } | undefined): Promise<void> {
     const after = resume.cursor;
     const [checkpoint, head, page] = await Promise.all([store.metadata.checkpoint(account, thread),
       store.metadata.head(account, thread), store.metadata.page(account, thread, after.seq)]);
     if (resetBehindBase(ws, thread, resume, checkpoint)) return;
+    if (resume.acked && equalMetaCursor(after, head)) {
+      const marker = { v: 0, t: "meta_live", thread, id: resume.id, records: headInfo(records), meta: after };
+      if (must(ws, JSON.stringify(marker)) !== "dropped") sub.live = true;
+      return;
+    }
+    delete resume.acked;
     let next = after, bytes = 0, count = 0;
     for (const row of page) {
       bytes += Buffer.byteLength(row.envelope, "utf8");
@@ -1077,69 +1089,78 @@ export function serveRelay(
    * Backpressure: the cursor advances only past records Bun accepted. On -1 the page is cut short (its
    * `page_end` says how many records it carried) and paging resumes after the buffer drains; a drop (0)
    * closes the socket, and the client re-subscribes from its last applied seq.
+   *
+   * `start` belongs to the same turn as the first page. Every turn waits for the other turns of the account.
    */
-  async function catchUp(ws: WS, thread: string, sub: Sub) {
-    const current = () => canRead(ws) && ws.data.subs.get(thread) === sub;
+  async function catchUp(ws: WS, thread: string, start: () => Promise<Sub | void>) {
     const key = threadActor(ws, thread);
     const account = ws.data.account;
-    for (let first = true; ; first = false) {
-      if (!first) {
+    let sub: Sub | undefined;
+    for (;;) {
+      if (sub) {
         await Bun.sleep(0);
-        if (!current()) return;
+        if (!canRead(ws) || ws.data.subs.get(thread) !== sub) return;
         await opts.catchUpPause?.(thread);
         await waitDrain(ws);
       }
       const done = await actors.run(key, async () => {
-        if (!current()) return true;
-        const { deleted, head: stored } = await readThread(account, thread);
-        if (deleted && account) {
-          unwatchThread(ws, thread);
-          sendDeletedThread(ws, deleted, await listOf(account));
-          return true;
-        }
-        // A client may follow a verified thread grant before the writer commits genesis.
-        const writer = stored?.writer ?? (account ? await store.threadGrantWriter(account, thread) : undefined);
-        if (account && !writer) {
-          unwatchThread(ws, thread);
-          send(ws, { v: 0, t: "error", code: "wrong_account", thread });
-          return true;
-        }
-        const list = account && writer ? await listOf(account) : undefined;
-        const revokedWriter = writer !== undefined && list?.get(writer)?.revokedSeq !== undefined;
-        let head: { epoch: number; seq: number; hash: Uint8Array } | undefined = stored;
-        if (revokedWriter && stored) {
-          const cutoff = list?.cutoff(stored.writer, thread);
-          const hash = cutoff && account ? await store.recordHashAt(thread, cutoff.epoch, cutoff.seq, account) : undefined;
-          head = cutoff && hash && b64u(hash) === cutoff.hash ? { ...cutoff, hash } : undefined;
-        }
-        const { epoch, after } = sub;
-        const limit = head && epoch === head.epoch ? Math.min(pageSize, Math.max(0, head.seq - after)) : pageSize;
-        const page = head && epoch <= head.epoch && limit ? await store.page(thread, epoch, after, limit, account) : [];
-        let sent = 0, pressure = false;
-        for (const r of page) {
-          const st = must(ws, r.envelope);
-          if (st === "dropped") return true;
-          sub.after = r.seq; sent++;
-          if (st === "pressure") { pressure = true; break; }
-        }
-        const atHead = !head || sub.epoch > head.epoch || (sub.epoch === head.epoch && sub.after >= head.seq);
-        // A short page that was sent completely means the epoch is closed: continue in e+1 from 0.
-        if (!atHead && !pressure && sent < pageSize) { sub.epoch += 1; sub.after = 0; }
-        const end = { v: 0, t: "page_end", thread, epoch, after, count: sent, more: !atHead, head: headInfo(head) };
-        if (must(ws, JSON.stringify(end)) === "dropped") return true;
-        if (!atHead) return false;
-        if (revokedWriter) {
-          unwatchThread(ws, thread);
-          return true;
-        }
-        if (sub.resume && account) await sendMetaPage(ws, account, thread, sub.resume);
-        else {
-          sub.live = true;
-          if (sub.meta) for (const m of await store.metaFor(thread, ws.data.account ?? null)) if (must(ws, m) === "dropped") return true;
-        }
-        return true;
+        sub ??= await start() || undefined;
+        if (!sub) return true;
+        return sendRecordPage(sub);
       });
       if (done) return;
+    }
+
+    async function sendRecordPage(sub: Sub): Promise<boolean> {
+      const current = () => canRead(ws) && ws.data.subs.get(thread) === sub;
+      if (!current()) return true;
+      const { deleted, head: stored } = await readThread(account, thread);
+      if (deleted && account) {
+        unwatchThread(ws, thread);
+        sendDeletedThread(ws, deleted, await listOf(account));
+        return true;
+      }
+      // A client may follow a verified thread grant before the writer commits genesis.
+      const writer = stored?.writer ?? (account ? await store.threadGrantWriter(account, thread) : undefined);
+      if (account && !writer) {
+        unwatchThread(ws, thread);
+        send(ws, { v: 0, t: "error", code: "wrong_account", thread });
+        return true;
+      }
+      const list = account && writer ? await listOf(account) : undefined;
+      const revokedWriter = writer !== undefined && list?.get(writer)?.revokedSeq !== undefined;
+      let head: { epoch: number; seq: number; hash: Uint8Array } | undefined = stored;
+      if (revokedWriter && stored) {
+        const cutoff = list?.cutoff(stored.writer, thread);
+        const hash = cutoff && account ? await store.recordHashAt(thread, cutoff.epoch, cutoff.seq, account) : undefined;
+        head = cutoff && hash && b64u(hash) === cutoff.hash ? { ...cutoff, hash } : undefined;
+      }
+      const { epoch, after } = sub;
+      const limit = head && epoch === head.epoch ? Math.min(pageSize, Math.max(0, head.seq - after)) : pageSize;
+      const page = head && epoch <= head.epoch && limit ? await store.page(thread, epoch, after, limit, account) : [];
+      let sent = 0, pressure = false;
+      for (const r of page) {
+        const st = must(ws, r.envelope);
+        if (st === "dropped") return true;
+        sub.after = r.seq; sent++;
+        if (st === "pressure") { pressure = true; break; }
+      }
+      const atHead = !head || sub.epoch > head.epoch || (sub.epoch === head.epoch && sub.after >= head.seq);
+      // A short page that was sent completely means the epoch is closed: continue in e+1 from 0.
+      if (!atHead && !pressure && sent < pageSize) { sub.epoch += 1; sub.after = 0; }
+      const end = { v: 0, t: "page_end", thread, epoch, after, count: sent, more: !atHead, head: headInfo(head) };
+      if (must(ws, JSON.stringify(end)) === "dropped") return true;
+      if (!atHead) return false;
+      if (revokedWriter) {
+        unwatchThread(ws, thread);
+        return true;
+      }
+      if (sub.resume && account) await sendMetaPage(ws, account, thread, sub, sub.resume, head);
+      else {
+        sub.live = true;
+        if (sub.meta) for (const m of await store.metaFor(thread, ws.data.account ?? null)) if (must(ws, m) === "dropped") return true;
+      }
+      return true;
     }
   }
 
@@ -1150,8 +1171,7 @@ export function serveRelay(
       return send(ws, { v: 0, t: "error", code: "invalid", thread });
     }
     if (!canSubscribe(ws, { request: "sub", thread })) return;
-    const sub = await actors.run(threadActor(ws, thread), () => prepareSub(ws, msg, thread));
-    if (sub) return catchUp(ws, thread, sub);
+    return catchUp(ws, thread, () => prepareSub(ws, msg, thread));
   }
 
   async function prepareSub(ws: WS, msg: Record<string, unknown>, thread: string) {
@@ -1213,7 +1233,7 @@ export function serveRelay(
     let next;
     try { next = parseMetaStreamCursor(msg.next); }
     catch { return send(ws, { v: 0, t: "error", code: "invalid", thread }); }
-    const catchRecords = await actors.run(threadActor(ws, thread), async () => {
+    await catchUp(ws, thread, async () => {
       if (!canRead(ws)) return;
       const { deleted, head } = await readThread(account, thread);
       if (deleted) return send(ws, { v: 0, t: "error", code: "thread_deleted", thread });
@@ -1225,21 +1245,14 @@ export function serveRelay(
       }
       delete resume.awaiting;
       resume.cursor = next;
+      resume.acked = true;
       if (head && (await listOf(account)).get(head.writer)?.revokedSeq !== undefined) {
         unwatchThread(ws, thread);
         return;
       }
       if (head && (head.epoch !== sub.epoch || head.seq !== sub.after)) return sub;
-      const [checkpoint, metaHead] = await Promise.all([store.metadata.checkpoint(account, thread), store.metadata.head(account, thread)]);
-      if (resetBehindBase(ws, thread, resume, checkpoint)) return;
-      if (!equalMetaCursor(next, metaHead)) {
-        await sendMetaPage(ws, account, thread, resume);
-        return;
-      }
-      const marker = { v: 0, t: "meta_live", thread, id, records: headInfo(head), meta: next };
-      if (must(ws, JSON.stringify(marker)) !== "dropped") sub.live = true;
+      await sendMetaPage(ws, account, thread, sub, resume, head);
     });
-    if (catchRecords) await catchUp(ws, thread, catchRecords);
   }
 
   async function onMeta(ws: WS, msg: Record<string, unknown>, raw: string) {

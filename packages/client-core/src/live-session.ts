@@ -5026,7 +5026,9 @@ export class WebLiveSession implements BosunDataSource {
       for (const other of linked) void this.linkThread(descriptor.thread, other.id, true).catch(() => {});
     }
     try {
-      const following = this.followThread(descriptor.thread);
+      // Its key usually comes before the answer. Following it a second time would start the catch-up again.
+      const followed = this.activeMetaSubs.has(descriptor.thread) && !this.blockedThreads.has(descriptor.thread);
+      const following = followed ? Promise.resolve() : this.followThread(descriptor.thread);
       if (early) {
         // The message is on its way whether or not this device can read the thread yet.
         following.catch(() => {});
