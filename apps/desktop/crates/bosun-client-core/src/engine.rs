@@ -595,6 +595,8 @@ pub enum ClientAction {
     SignOut,
     /// Deletes what this app still keeps of an account that took this device out.
     DeleteAccountCopies,
+    /// The answer to `SettingsView::account_switch`.
+    AnswerAccountSwitch { accept: bool },
     StartLocalDaemon,
     /// Reconciles this host's local Bosun daemon against the signed-in account:
     /// reuses an already CLI-paired Mac daemon, refuses foreign/revoked daemons without mutation,
@@ -921,6 +923,10 @@ impl std::fmt::Debug for ClientAction {
                 .field("machine_id", machine_id)
                 .finish(),
             Self::StartLocalUse => f.write_str("StartLocalUse"),
+            Self::AnswerAccountSwitch { accept } => f
+                .debug_struct("AnswerAccountSwitch")
+                .field("accept", accept)
+                .finish(),
             Self::DeleteAccountCopies => f.write_str("DeleteAccountCopies"),
             Self::FinishAgentSetup => f.write_str("FinishAgentSetup"),
             Self::ForgetPendingAccount => f.write_str("ForgetPendingAccount"),
@@ -2043,6 +2049,8 @@ struct EngineData {
     snapshots: snapshots::Snapshots,
     /// Authenticated HTTP account session retained solely for completing pending device approval.
     pending_account_session: Option<PendingAccountSession>,
+    /// Tells the sign-in that waits whether this computer may leave the account that refused it.
+    switch_answer: Option<oneshot::Sender<bool>>,
     device_profiles: device_profiles::DeviceProfiles,
     /// The single in-progress browser OAuth sign-in, if any.
     pending_oauth: Option<PendingOAuthSignIn>,
@@ -2219,6 +2227,7 @@ impl ClientEngine {
                 snapshots: Default::default(),
                 device_profiles: Default::default(),
                 pending_account_session: None,
+                switch_answer: None,
                 pending_oauth: None,
                 login_methods_session: None,
                 active_pairing_join: None,
@@ -2540,6 +2549,7 @@ impl ClientEngine {
                 local_daemon_running: local_status.running,
                 local_machine_offer: None,
                 agent_setup_done: first_run.agent_setup_done,
+                account_switch: None,
                 pending_account: first_run.pending_account,
                 default_workspace_mode: WorkspaceMode::Worktree,
                 default_permission_mode: PermissionMode::AutoEdit,
@@ -2612,6 +2622,7 @@ impl ClientEngine {
             snapshots: Default::default(),
             device_profiles: Default::default(),
             pending_account_session: None,
+            switch_answer: None,
             pending_oauth: None,
             login_methods_session: None,
             active_pairing_join: None,
@@ -2833,6 +2844,11 @@ impl ClientEngine {
         let profile = client.get_account(&session.session_cookie).await?;
         let now_ms = Utc::now().timestamp_millis().max(0) as u64;
         let login_identity = session.email.trim().to_ascii_lowercase();
+        let next = profile.as_ref().map(|existing| existing.account_id.as_str());
+        if let Err(err) = self.agree_to_switch(next, &session.email).await {
+            let _ = client.sign_out(&session.session_cookie).await;
+            return Err(err);
+        }
 
         // 1. Inspect any resumable first-device stage in protected credentials BEFORE remote mutation.
         let mut staged_journal: Option<StagedFirstDeviceJournal> =
@@ -6109,6 +6125,7 @@ impl ClientEngine {
                 let now_ms = Utc::now().timestamp_millis().max(0) as u64;
                 let fresh_device = create_device(DeviceRole::Client);
                 let trimmed_account = account_id.trim();
+                self.agree_to_switch(Some(trimmed_account), email.as_deref().unwrap_or_default()).await?;
                 let prior_self = load_self_devices(
                     self.inner.credentials.as_ref(),
                     &ws_url,
@@ -6445,6 +6462,10 @@ impl ClientEngine {
                 Ok(ActionOutcome::Ok)
             }
 
+            ClientAction::AnswerAccountSwitch { accept } => {
+                self.answer_switch(accept);
+                Ok(ActionOutcome::Ok)
+            }
             ClientAction::DeleteAccountCopies => {
                 self.delete_account_copies()?;
                 Ok(ActionOutcome::Ok)
@@ -7150,7 +7171,6 @@ impl ClientEngine {
     ) -> Result<(), EngineError> {
         // Bind SQLCipher store BEFORE writing active device keys so an AccountMismatch never
         // overwrites Keychain credentials for another account.
-        self.make_room_for(account_id)?;
         {
             let mut store_guard = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(store) = store_guard.as_mut() {

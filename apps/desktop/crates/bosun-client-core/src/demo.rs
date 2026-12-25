@@ -929,6 +929,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             local_machine_offer: None,
             agent_setup_done: true,
             pending_account: None,
+            account_switch: None,
             default_workspace_mode: WorkspaceMode::Worktree,
             default_permission_mode: PermissionMode::AutoEdit,
         },

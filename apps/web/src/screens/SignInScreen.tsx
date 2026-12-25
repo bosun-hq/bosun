@@ -61,6 +61,7 @@ import {
 import { ProtocolError } from "@bosun/protocol";
 import { SPONSOR_POLL_INTERVAL_MS } from "../components/AccountApproval.tsx";
 import { Bullets, Button, Modal } from "../components/kit.tsx";
+import { AccountSwitchDialog } from "../components/AccountSwitchDialog.tsx";
 import { LeftCopiesNotice } from "../components/LeftCopiesNotice.tsx";
 import { SignInPoster } from "../components/SignInPoster.tsx";
 import { mobileShell } from "../mobile/shell.ts";
@@ -524,7 +525,7 @@ export function SignInScreen({
   useEffect(() => {
     if (!desktopBridge || !desktopPairing) return;
     const checkBridgeState = () => {
-      if (desktopBridge.authStateKind() === "signed_in") {
+      if (desktopBridge.authStateKind() === "signed_in" && !desktopBridge.accountRefusal()) {
         setDesktopPairing(null);
         setStatusMsg(null);
         setErrorMsg(null);
@@ -1804,6 +1805,7 @@ export function SignInScreen({
                   <Bullets lines={["这个账号留在这台电脑上的会话副本会被删除", "在这台电脑上运行过的会话都还在"]} />
                 </Modal>
               )}
+              {desktopBridge && <AccountSwitchDialog bridge={desktopBridge} />}
               {leftCopies && (
                 <LeftCopiesNotice copies={leftCopies} browser={!desktopBridge} busy={busy} />
               )}

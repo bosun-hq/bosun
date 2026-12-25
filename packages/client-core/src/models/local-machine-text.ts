@@ -8,6 +8,7 @@ const LOCAL_MACHINE_ERROR: Readonly<Record<string, readonly [problem: string, fi
   local_removed: ["这台电脑之前被移出了账号。", "要重新接入，请先在终端运行 bosun sign-out，再回来重试。"],
   local_pair_failed: ["后台服务已经启动，但没能加入你的账号。", "请重试。"],
   local_in_use: ["这台电脑上的 Bosun 已经在用别的登录。", "请登录原来的账号继续使用。"],
+  switch_declined: ["没有换账号。", "原来账号的会话副本还在这台电脑上。"],
   account_unreachable: ["连不上 Bosun 服务器。", "请检查网络，再试一次。"],
 };
 

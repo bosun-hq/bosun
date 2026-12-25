@@ -5,6 +5,7 @@
 //! this computer is used in another way.
 
 use super::*;
+use crate::state::AccountSwitchView;
 use std::path::Path;
 
 const SETTING_LEAVING: &str = "leaving-account-v0";
@@ -80,6 +81,21 @@ fn leave(_: &str, _: Option<&Path>, _: Option<&Path>, _: Option<&Path>) -> Resul
     Ok(Left::NotIn)
 }
 
+struct SwitchQuestion<'a>(&'a ClientEngine);
+
+impl Drop for SwitchQuestion<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.mutate(|d| {
+            // A later question has its own answer to wait for.
+            if d.switch_answer.as_ref().is_none_or(|answer| answer.is_closed()) {
+                d.switch_answer = None;
+                d.state.settings.account_switch = None;
+            }
+            Ok(())
+        });
+    }
+}
+
 impl ClientEngine {
     fn leaving_account(&self) -> Option<String> {
         let guard = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -97,19 +113,41 @@ impl ClientEngine {
         self.sign_out_live()
     }
 
-    /// Before signing in to `account_id`: the copies of another account, which refused this app, are the person's to delete.
-    pub(super) fn make_room_for(&self, account_id: &str) -> Result<(), EngineError> {
-        let state = self.state();
-        match state.auth_state {
-            AuthState::SignedIn { account_id: old, .. } if state.account_refusal.is_some() && old != account_id => {
-                if !state.threads.is_empty() {
-                    return Err(EngineError::InvalidInput(
-                        "这台电脑上还留着另一个账号的会话副本。请先删除副本，再登录这个账号。".into(),
-                    ));
-                }
-                self.delete_account_copies()
+    /// Before signing in to another account than the one that refused this app: waits until the person agrees
+    /// that this computer leaves the old one, or fails. Nothing is deleted before that.
+    pub(super) async fn agree_to_switch(&self, next: Option<&str>, next_email: &str) -> Result<(), EngineError> {
+        let answer = {
+            let state = self.state();
+            let AuthState::SignedIn { account_id, email, .. } = &state.auth_state else {
+                return Ok(());
+            };
+            if state.account_refusal.is_none() || next == Some(account_id.as_str()) {
+                return Ok(());
             }
-            _ => Ok(()),
+            let (tx, answer) = oneshot::channel();
+            self.mutate(|d| {
+                d.switch_answer = Some(tx);
+                d.state.settings.account_switch = Some(AccountSwitchView {
+                    from: email.clone(),
+                    to: next_email.to_owned(),
+                    threads: state.threads.len(),
+                });
+                Ok(())
+            })?;
+            answer
+        };
+        // The window may give up on the request, and then nobody waits any more.
+        let _question = SwitchQuestion(self);
+        if answer.await != Ok(true) {
+            return Err(EngineError::LocalMachine { code: "switch_declined".into() });
+        }
+        self.sign_out_here().await
+    }
+
+    pub(super) fn answer_switch(&self, accept: bool) {
+        let answer = self.inner.data.lock().unwrap_or_else(|e| e.into_inner()).switch_answer.take();
+        if let Some(answer) = answer {
+            let _ = answer.send(accept);
         }
     }
 

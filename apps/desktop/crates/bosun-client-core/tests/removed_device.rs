@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use bosun_client_core::{AuthState, ClientAction, ClientEngine, ConnectionState, LiveEngineConfig, MemoryCredentialStore};
+use bosun_client_core::{
+    ActionOutcome, AuthState, ClientAction, ClientEngine, ConnectionState, EngineError, LiveEngineConfig, MemoryCredentialStore,
+};
 use bosun_protocol::{DeviceRole, create_device, create_local_identity_bundle};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
@@ -36,6 +38,14 @@ async fn relay(device: String, welcomes: usize, reason: &'static str) -> (String
 }
 
 async fn refused(welcomes: usize, reason: &'static str) {
+    let (engine, _dir) = refused_app(welcomes, reason).await;
+    engine.dispatch(ClientAction::DeleteAccountCopies).await.unwrap();
+    let state = engine.state();
+    assert_eq!(state.auth_state, AuthState::SignedOut);
+    assert_eq!(state.account_refusal, None);
+}
+
+async fn refused_app(welcomes: usize, reason: &'static str) -> (ClientEngine, tempfile::TempDir) {
     let client = create_device(DeviceRole::Client);
     let machine = create_device(DeviceRole::Machine);
     let account = create_local_identity_bundle(&machine, Some(client.clone()), 1_765_000_000_000).unwrap().account;
@@ -68,11 +78,7 @@ async fn refused(welcomes: usize, reason: &'static str) {
     assert_eq!(tries.load(Ordering::SeqCst), 1);
     // Nothing is deleted until the person asks for it.
     assert!(matches!(state.auth_state, AuthState::SignedIn { .. }));
-
-    engine.dispatch(ClientAction::DeleteAccountCopies).await.unwrap();
-    let state = engine.state();
-    assert_eq!(state.auth_state, AuthState::SignedOut);
-    assert_eq!(state.account_refusal, None);
+    (engine, dir)
 }
 
 #[tokio::test]
@@ -88,4 +94,58 @@ async fn an_app_that_was_removed_while_it_was_away_does_not_try_again() {
 #[tokio::test]
 async fn a_closed_account_is_told_apart_from_a_removed_device() {
     refused(0, "disabled").await;
+}
+
+/// Signs in to another account. Its server does not answer, so this gets no further than the question.
+fn sign_in_elsewhere(engine: &ClientEngine) -> tokio::task::JoinHandle<Result<ActionOutcome, EngineError>> {
+    let engine = engine.clone();
+    tokio::spawn(async move {
+        engine
+            .dispatch(ClientAction::RecoverAccountWithCode {
+                service_url: "http://127.0.0.1:9".into(),
+                account_id: format!("acc_{}", "b".repeat(26)),
+                recovery_code: "unused".to_owned().into(),
+                email: Some("new@example.test".into()),
+            })
+            .await
+    })
+}
+
+async fn question(engine: &ClientEngine) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while engine.state().settings.account_switch.is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the app asks");
+    assert_eq!(engine.state().settings.account_switch.unwrap().to, "new@example.test");
+}
+
+#[tokio::test]
+async fn another_account_takes_over_after_one_confirmation() {
+    let (engine, _dir) = refused_app(0, "revoked").await;
+
+    let declined = sign_in_elsewhere(&engine);
+    question(&engine).await;
+    engine.dispatch(ClientAction::AnswerAccountSwitch { accept: false }).await.unwrap();
+    let err = declined.await.unwrap().unwrap_err();
+    assert!(matches!(err, EngineError::LocalMachine { ref code } if code == "switch_declined"), "{err:?}");
+    let state = engine.state();
+    assert!(matches!(state.auth_state, AuthState::SignedIn { .. }) && state.settings.account_switch.is_none());
+
+    // The window was closed before the person answered.
+    let gone = sign_in_elsewhere(&engine);
+    question(&engine).await;
+    gone.abort();
+    assert!(gone.await.is_err());
+    assert_eq!(engine.state().settings.account_switch, None);
+
+    let accepted = sign_in_elsewhere(&engine);
+    question(&engine).await;
+    engine.dispatch(ClientAction::AnswerAccountSwitch { accept: true }).await.unwrap();
+    assert!(accepted.await.unwrap().is_err());
+    let state = engine.state();
+    assert_eq!(state.auth_state, AuthState::SignedOut);
+    assert_eq!((state.account_refusal, state.settings.account_switch), (None, None));
 }

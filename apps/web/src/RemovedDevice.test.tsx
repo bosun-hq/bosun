@@ -39,6 +39,18 @@ it("leads a desktop app that was removed to the sign-in page, and deletes its co
   bridge.close();
 });
 
+it("moves the computer to another account after one confirmation", async () => {
+  const { bridge, calls, report } = removedApp();
+  await screen.findByTestId("signin-left-copies");
+  act(() => report({ switching: { from: "user@example.test", to: "new@example.test", threads: 2 } }));
+  const dialog = await screen.findByTestId("signin-switch-dialog");
+  expect(dialog).toHaveTextContent("2 个会话副本会被删除");
+  fireEvent.click(screen.getByTestId("signin-switch-confirm"));
+  await waitFor(() => expect(screen.queryByTestId("signin-switch-dialog")).not.toBeInTheDocument());
+  expect(calls.at(-1)).toMatchObject({ kind: "answerAccountSwitch", accept: true });
+  bridge.close();
+});
+
 it("says that using this computer without the account deletes the copies", async () => {
   const { bridge, calls } = removedApp();
   await screen.findByTestId("signin-left-copies");

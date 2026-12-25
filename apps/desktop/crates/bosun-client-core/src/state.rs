@@ -985,8 +985,21 @@ pub struct SettingsView {
     /// The account of a sign-in that waits for an approval from a device that is signed in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_account: Option<PendingAccountView>,
+    /// A sign-in to another account waits until the person agrees that this computer leaves the old one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_switch: Option<AccountSwitchView>,
     pub default_workspace_mode: WorkspaceMode,
     pub default_permission_mode: PermissionMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSwitchView {
+    /// The email addresses of both accounts.
+    pub from: String,
+    pub to: String,
+    /// How many conversations of the old account this computer still keeps.
+    pub threads: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

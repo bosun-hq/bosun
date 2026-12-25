@@ -19,6 +19,7 @@ export function firstRunBridge(start: { signsIn?: "needs_approval"; localError?:
     sponsor: false,
     localError: start.localError,
     refusal: undefined as string | undefined,
+    switching: undefined as { from: string; to: string; threads: number } | undefined,
     threads: [] as Record<string, unknown>[],
     toasts: [] as { id: string; tone: string; title: string; detail?: string }[],
     runtimes: [
@@ -47,6 +48,7 @@ export function firstRunBridge(start: { signsIn?: "needs_approval"; localError?:
         relayUrl: "ws://127.0.0.1:41237/ws",
         accountUrl: "http://127.0.0.1:41237",
         agentSetupDone: core.setupDone,
+        ...(core.switching ? { accountSwitch: core.switching } : {}),
         ...(core.pending ? { pendingAccount: core.pending } : {}),
         ...(core.offer ? { localMachineOffer: core.offer } : {}),
       },
@@ -63,6 +65,9 @@ export function firstRunBridge(start: { signsIn?: "needs_approval"; localError?:
         core.auth = { kind: "signed_out" };
         core.refusal = undefined;
         core.threads = [];
+        return { kind: "ok" };
+      case "answerAccountSwitch":
+        core.switching = undefined;
         return { kind: "ok" };
       case "startLocalUse":
         if (core.localError) return refuse({ code: core.localError });

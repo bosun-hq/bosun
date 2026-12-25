@@ -768,7 +768,10 @@ function BosunShell({
   }, [getAuthStore, authServices]);
   const signedOut = auth.status === "unauthenticated";
   useEffect(() => {
-    if (signedOut && (!initialSource || desktopBridgeRef.current)) void refreshLeftCopies();
+    if (!signedOut) return;
+    const desktop = desktopBridgeRef.current;
+    if (!initialSource || desktop) void refreshLeftCopies();
+    return desktop?.subscribe(event => { if (event.type === "threads") void refreshLeftCopies(); });
   }, [signedOut, initialSource, refreshLeftCopies]);
 
   // Subscribe to active source data updates AND runtime auth rejections (`4401`/`4403`/`revoked`/`disabled`).

@@ -383,6 +383,13 @@ interface RustThreadDetail {
   changedFiles?: string[];
 }
 
+/** A sign-in to another account waits until the person agrees that this computer leaves the old one. */
+export interface AccountSwitch {
+  from: string;
+  to: string;
+  threads: number;
+}
+
 interface RustAppState {
   connectionState: unknown;
   authState: unknown;
@@ -441,6 +448,7 @@ interface RustAppState {
     localMachine?: LocalMachineInfo;
     agentSetupDone?: boolean;
     pendingAccount?: PendingAccount | null;
+    accountSwitch?: AccountSwitch;
   };
   removedMachineIds?: string[];
   deletedThreadIds?: string[];
@@ -3078,6 +3086,14 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     const threads = this.accountRefusal() ? this.snapshot?.state.threads.length ?? 0 : 0;
     if (threads === 0) return undefined;
     return { threads, remove: async () => void (await this.dispatchAction({ kind: "deleteAccountCopies" })) };
+  }
+
+  accountSwitch(): AccountSwitch | undefined {
+    return this.snapshot?.state.settings?.accountSwitch;
+  }
+
+  async answerAccountSwitch(accept: boolean): Promise<void> {
+    await this.dispatchAction({ kind: "answerAccountSwitch", accept });
   }
 
   async signOutDesktop(): Promise<void> {
