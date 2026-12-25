@@ -109,6 +109,7 @@ export function ThreadScreen({
   focusItemId,
   showBackButton,
   desktop = false,
+  detailsShown = false,
   secondary = false,
   focusSeq = 0,
   findOpen = false,
@@ -146,6 +147,8 @@ export function ThreadScreen({
   focusItemId?: string | null;
   showBackButton: boolean;
   desktop?: boolean;
+  /** The details of this thread are open, and list its servers. */
+  detailsShown?: boolean;
   secondary?: boolean;
   focusSeq?: number;
   findOpen?: boolean;
@@ -481,7 +484,7 @@ export function ThreadScreen({
       {summary.pullRequest && (
         <ThreadPullRequest pr={summary.pullRequest} {...(canSend ? { fixIn: { source, threadId } } : {})} />
       )}
-      <ThreadServers source={source} thread={summary} machine={machine} />
+      {!detailsShown && <ThreadServers source={source} thread={summary} machine={machine} />}
       <LinkedThreads source={source} threadId={threadId} {...(onOpenThread ? { onOpenThread } : {})} />
 
       {!desktop && parentBreadcrumb && (

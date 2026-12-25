@@ -143,6 +143,7 @@ import type {
   WorkspaceChanges,
   WorkspaceFileDiff,
 } from "./types.ts";
+import type { EditorHost, EditorPort } from "./editors.ts";
 import type { NativeHistoryPort, NativeHistoryStatus } from "./native-history-consent.ts";
 import { loginMethodsOf, loginMethodsPort, profileOf, type AccountProfile, type LoginMethodsPort } from "./login-methods.ts";
 
@@ -157,6 +158,8 @@ export interface DesktopBridgeConfig {
   readonly machineInvites?: boolean;
   /** The host can ask the daemon on this computer about sessions to import. */
   readonly nativeHistory?: boolean;
+  /** The host can find editors on this computer and open projects in them. */
+  readonly editors?: boolean;
   /** Of the app. The build is missing outside a bundle. */
   readonly version?: string;
   readonly build?: string | null;
@@ -976,6 +979,17 @@ export class DesktopBridgeDataSource implements BosunDataSource {
 
   get nativeHistory(): NativeHistoryPort | undefined {
     return this.config.nativeHistory && this.accountId && !this.isDemo() ? this.history : undefined;
+  }
+
+  private readonly editorPort: EditorPort = {
+    discover: async () => (await this.dispatchAction({ kind: "editors" })).host as EditorHost,
+    openLocally: async request => void (await this.dispatchAction({ kind: "openLocally", request })),
+    openRemote: async url => void (await this.dispatchAction({ kind: "openRemoteEditor", url })),
+    saveCommand: async command => void (await this.dispatchAction({ kind: "saveCustomEditor", command })),
+  };
+
+  get editors(): EditorPort | undefined {
+    return this.config.editors && !this.isDemo() ? this.editorPort : undefined;
   }
 
   /** Absent when the host is too old, or when no account is signed in that a machine could join. */

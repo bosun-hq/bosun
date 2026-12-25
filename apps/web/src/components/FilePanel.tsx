@@ -1,12 +1,13 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { formatBytes, type BosunDataSource, type ThreadId } from "@bosun/client-core";
+import { useEditors } from "../editors/editors.ts";
 import { changedFiles, findFiles, visibleRows, type FileMark } from "../files/paths.ts";
 import { saveBlob } from "../files/save.ts";
 import { isMarkdown, previewKind, useFilePreview } from "../files/useFilePreview.ts";
 import { countLines, highlightCode, languageOfPath, runsByLine, type CodeRun } from "../markdown/code-highlight.ts";
 import { useFlash } from "../markdown/CodeBlock.tsx";
 import { MessageLinksContext, type MessageLinks } from "../markdown/context.ts";
-import { isShortcut, shortcutHint } from "../state/shortcuts.ts";
+import { isApple, isShortcut, shortcutHint } from "../state/shortcuts.ts";
 import { usePicture, type Picture } from "../state/pictures.ts";
 import { Icon } from "./Icon.tsx";
 import { ActionButton, Button, Spinner } from "./kit.tsx";
@@ -72,11 +73,15 @@ interface PreviewProps {
   asked: Asked;
   machineName: string;
   reachable: boolean;
+  /** Opens it in an editor of this computer. */
+  onEdit: (() => Promise<void>) | undefined;
   onClose: () => void;
 }
 
 /** The head over a file. Its download is the whole file, also when only the start of it is shown. */
-function Head({ path, badge, save, onClose }: { path: string; badge?: string; save?: () => Promise<boolean>; onClose: () => void }) {
+function Head({ path, badge, save, onEdit, onClose }: {
+  path: string; badge?: string; save?: () => Promise<boolean>; onEdit: PreviewProps["onEdit"]; onClose: () => void;
+}) {
   const [said, say] = useFlash<string>();
   return (
     <div className="file-preview__head">
@@ -86,6 +91,11 @@ function Head({ path, badge, save, onClose }: { path: string; badge?: string; sa
       </span>
       {badge && <span className="file-preview__badge" data-testid="file-preview-badge">{badge}</span>}
       <span className="file-preview__said" role="status">{said}</span>
+      {onEdit && (
+        <ActionButton className="bosun-chrome-icon-btn" data-testid="file-open-editor" aria-label="在编辑器中打开" title="在编辑器中打开" onClick={onEdit}>
+          <Icon name="edit" size={14} />
+        </ActionButton>
+      )}
       {save && (
         <ActionButton
           className="bosun-chrome-icon-btn"
@@ -116,14 +126,14 @@ function Failed({ message, retry, again }: { message: string; retry: boolean; ag
   );
 }
 
-function ImagePreview({ source, threadId, asked: { path }, onClose }: PreviewProps) {
+function ImagePreview({ source, threadId, asked: { path }, onEdit, onClose }: PreviewProps) {
   const box = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState<Picture>();
   const state = usePicture(box, `${threadId}\nproject\n${path}`, path, () => source.readProjectImage!(threadId, path));
   const picture = state.phase === "ready" ? state.picture : undefined;
   return (
     <>
-      <Head path={path} onClose={onClose} {...(picture ? { badge: `${picture.width}×${picture.height}`, save: () => saveBlob(source, nameOf(path), picture.blob) } : {})} />
+      <Head path={path} onEdit={onEdit} onClose={onClose} {...(picture ? { badge: `${picture.width}×${picture.height}`, save: () => saveBlob(source, nameOf(path), picture.blob) } : {})} />
       <div ref={box} className="file-preview__body">
         {state.phase === "loading" && <Loading />}
         {state.phase === "error" && <Failed {...state} />}
@@ -148,7 +158,7 @@ function PdfView({ blob, name }: { blob: Blob; name: string }) {
   return url ? <iframe className="file-preview__pdf" title={name} src={url} /> : null;
 }
 
-function TextPreview({ source, threadId, asked, machineName, reachable, onClose }: PreviewProps) {
+function TextPreview({ source, threadId, asked, machineName, reachable, onEdit, onClose }: PreviewProps) {
   const { path } = asked;
   const state = useFilePreview({ source, threadId, path, asked, machineName, reachable });
   const content = state.phase === "ready" ? state.content : undefined;
@@ -163,7 +173,7 @@ function TextPreview({ source, threadId, asked, machineName, reachable, onClose 
   const binary = content && !content.blob && content.text === undefined;
   return (
     <>
-      <Head path={path} onClose={onClose} {...(state.phase === "ready" ? { badge: state.badge } : {})} {...(save && !binary ? { save } : {})} />
+      <Head path={path} onEdit={onEdit} onClose={onClose} {...(state.phase === "ready" ? { badge: state.badge } : {})} {...(save && !binary ? { save } : {})} />
       <div className="file-preview__body" data-testid="file-preview">
         {state.phase === "loading" && <Loading />}
         {state.phase === "error" && <Failed {...state} />}
@@ -215,6 +225,9 @@ export function FilePanel({ source, snapshot, tab }: PanelViewProps<"files">) {
   const [asked, setAsked] = useState<Asked>();
   const [query, setQuery] = useState<string>();
   const search = useRef<HTMLInputElement>(null);
+  const editors = useEditors(source);
+  const [editError, setEditError] = useState<string>();
+  useEffect(() => setEditError(undefined), [asked]);
   const marks = changedFiles(snapshot);
 
   useEffect(() => {
@@ -250,10 +263,20 @@ export function FilePanel({ source, snapshot, tab }: PanelViewProps<"files">) {
     });
   };
   const searching = query?.trim() ? findFiles(files.tree, query, files.subtrees) : undefined;
-  const preview = asked && { source, threadId, asked, machineName: location.machineName, reachable, onClose: () => setAsked(undefined) };
+  const edit = editors && machine && ((file: Asked) => {
+    setEditError(undefined);
+    return editors.open({ machine, root: location.path, file }).catch((err: Error) => setEditError(err.message));
+  });
+  /** With ⌘ or Ctrl, a file opens in the editor instead. */
+  const pick = (event: React.MouseEvent, path: string) => {
+    if (edit && (isApple() ? event.metaKey : event.ctrlKey)) void edit({ path });
+    else setAsked({ path });
+  };
+  const preview = asked && { source, threadId, asked, machineName: location.machineName, reachable, onEdit: edit && (() => edit(asked)), onClose: () => setAsked(undefined) };
 
   return (
     <div className="files-panel" data-testid="files-panel" data-preview={asked ? true : undefined}>
+      {editError && <p className="files-panel__failure" role="alert">{editError}</p>}
       <div className="files-panel__tree">
         {query !== undefined && (
           <div className="files-panel__search">
@@ -304,7 +327,7 @@ export function FilePanel({ source, snapshot, tab }: PanelViewProps<"files">) {
                   title={node.path}
                   style={indent}
                   {...(folder ? { "aria-expanded": open.has(node.path) } : {})}
-                  onClick={() => folder ? toggle(node.path, cut) : setAsked({ path: node.path })}
+                  onClick={event => folder ? toggle(node.path, cut) : pick(event, node.path)}
                 >
                   <Icon name={folder ? "folder" : "file"} size={14} />
                   <span className="truncate">{node.name}</span>
@@ -327,7 +350,7 @@ export function FilePanel({ source, snapshot, tab }: PanelViewProps<"files">) {
               data-testid={`file-match:${path}`}
               data-selected={asked?.path === path || undefined}
               title={path}
-              onClick={() => setAsked({ path })}
+              onClick={event => pick(event, path)}
             >
               {path}
             </button>

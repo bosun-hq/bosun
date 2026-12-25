@@ -19,7 +19,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bosun_client_core::bosun_protocol::{PermissionMode, RuntimeId, WorkspaceMode};
-use bosun_client_core::editor::native_history;
+use bosun_client_core::editor::{
+    EditorError, LocalOpenRequest, discover_editors, native_history, open_remote_editor, open_via_local_daemon, save_custom_editor,
+};
 use bosun_client_core::{
     ActionOutcome, ApprovalDecision, ClientAction, ClientEngine, CreateThreadRequest, DirectoryAction,
     EngineError, PendingAttachment, PlanDecision, QuestionAnswer, QuestionReply, RelayError,
@@ -592,6 +594,7 @@ async fn serve_html_entry(
         // Without this the page says that the app cannot invite machines.
         "machineInvites": true,
         "nativeHistory": true,
+        "editors": true,
         "version": env!("CARGO_PKG_VERSION"),
         "build": bundle_build(),
     }))
@@ -1256,6 +1259,17 @@ enum DesktopBridgeAction {
         account_id: String,
         device: String,
         enabled: bool,
+    },
+    /// The editors on this computer, and the daemon that opens files in them.
+    Editors,
+    OpenLocally {
+        request: LocalOpenRequest,
+    },
+    OpenRemoteEditor {
+        url: String,
+    },
+    SaveCustomEditor {
+        command: Vec<String>,
     },
 }
 
@@ -2007,6 +2021,18 @@ async fn handle_bridge_action(
         DesktopBridgeAction::SetNativeHistory { account_id, device, enabled } => {
             return write_native_history(stream, Some((account_id, device, enabled))).await;
         }
+        DesktopBridgeAction::Editors => {
+            return write_editor_outcome(stream, || Ok(json!({ "kind": "editors", "host": discover_editors() }))).await;
+        }
+        DesktopBridgeAction::OpenLocally { request } => {
+            return write_editor_outcome(stream, move || open_via_local_daemon(&request).map(|()| Value::Null)).await;
+        }
+        DesktopBridgeAction::OpenRemoteEditor { url } => {
+            return write_editor_outcome(stream, move || open_remote_editor(&url).map(|()| Value::Null)).await;
+        }
+        DesktopBridgeAction::SaveCustomEditor { command } => {
+            return write_editor_outcome(stream, move || save_custom_editor(&command).map(|()| Value::Null)).await;
+        }
     };
 
     let signs_in = matches!(
@@ -2256,6 +2282,26 @@ async fn write_native_history(
         _ => {
             let body = json!({ "ok": false, "error": "the daemon on this computer did not answer" });
             write_json_response(stream, 503, "Service Unavailable", &body).await
+        }
+    }
+}
+
+/// Editors are found on disk and asked over sockets, which would hold up the other requests.
+async fn write_editor_outcome(
+    stream: &mut TcpStream,
+    ask: impl FnOnce() -> Result<Value, EditorError> + Send + 'static,
+) -> Result<(), std::io::Error> {
+    let answer = tokio::task::spawn_blocking(ask).await.unwrap_or_else(|err| Err(EditorError::Io(err.to_string())));
+    match answer {
+        Ok(outcome) => write_json_response(stream, 200, "OK", &json!({ "ok": true, "outcome": outcome })).await,
+        Err(err) => {
+            let code = match err {
+                EditorError::DaemonUnavailable => "bosund_unavailable",
+                EditorError::WrongMachine => "editor_wrong_machine",
+                EditorError::PathUnavailable => "editor_path_unavailable",
+                _ => "editor_failed",
+            };
+            write_json_response(stream, 422, "Unprocessable Content", &json!({ "ok": false, "code": code, "error": err.to_string() })).await
         }
     }
 }
