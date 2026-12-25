@@ -7,7 +7,9 @@ import {
   ChevronDown,
   ChevronLeft,
   Ellipsis,
+  FileDiff,
   Folder,
+  FolderOpen,
   Link2,
   Lock,
   Pencil,
@@ -16,6 +18,8 @@ import {
   Trash2,
 } from "lucide-react";
 import { isMachineOffline, type BosunDataSource, type ThreadSummary } from "@bosun/client-core";
+import { canBrowseFiles } from "../files/paths.ts";
+import { usePanelOpeners } from "../state/panel-openers.ts";
 import { canMoveThread, isThreadMovedOrMoving } from "./MoveThread.tsx";
 import { useThreadActions } from "./ThreadActions.tsx";
 import { BottomSheet, StatusDot } from "./Primitives.tsx";
@@ -80,7 +84,20 @@ export function ThreadMobileHeader({
   const state = threadState(source, summary);
   const fixed = isThreadMovedOrMoving(source, summary);
   const threadActions = useThreadActions();
+  const { openFile, openDiff } = usePanelOpeners();
   const actions = [
+    openFile && canBrowseFiles(source, summary) && {
+      id: "thread-files-btn",
+      label: "文件",
+      icon: FolderOpen,
+      run: () => openFile(id),
+    },
+    openDiff && {
+      id: "thread-diff-btn",
+      label: "改动",
+      icon: FileDiff,
+      run: () => openDiff(id),
+    },
     source.markThreadRead && summary.unread > 0 && {
       id: "thread-mark-read-btn",
       label: "标为已读",

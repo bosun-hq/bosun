@@ -107,10 +107,10 @@ import { OpeningThreads } from "./components/Loading.tsx";
 import { useDefaultThread, useMissingThread } from "./state/default-thread.ts";
 import { isShortcut, type ShortcutId } from "./state/shortcuts.ts";
 import { useWindowStatus } from "./state/useWindowStatus.ts";
-import { PrPage } from "./components/pr-panel/PrPage.tsx";
+import { PhoneTabPage, type PhoneTab } from "./components/PhonePage.tsx";
 import { TerminalDock } from "./components/TerminalPanel.tsx";
 import { Terminals } from "./state/terminals.ts";
-import { hasPanelView, PanelOpenersProvider, RightPanel, type PanelOpeners } from "./components/RightPanel.tsx";
+import { PanelOpenersProvider, RightPanel, type PanelOpeners } from "./components/RightPanel.tsx";
 import {
   activeTab,
   CLOSED_PANEL,
@@ -380,7 +380,9 @@ function BosunShell({
   const threadOnScreen = useRef<ThreadId | null>(null);
   threadOnScreen.current = null;
   const [panels, setPanels] = useState<Readonly<Record<ThreadId, PanelLayout>>>({});
-  const [gitHubPage, setGitHubPage] = useState<{ threadId: ThreadId; target: github.GitHubTarget } | null>(null);
+  /** The pages over a thread on a phone, the last on top. */
+  const [phonePages, setPhonePages] = useState<readonly PhoneTab[]>([]);
+  useEffect(() => setPhonePages([]), [activeThreadId]);
   const [rightChildFocusSeq, setRightChildFocusSeq] = useState(0);
   const [subtaskNotice, setSubtaskNotice] = useState<{ parentThreadId: ThreadId; message: string } | null>(null);
   const [mobileReturnParentId, setMobileReturnParentId] = useState<ThreadId | null>(null);
@@ -1621,20 +1623,14 @@ function BosunShell({
     if (!isDesktop) setActiveThreadId(null);
   };
 
-  const openGitHub: Pick<PanelOpeners, "openGitHub"> = source.githubPreviews
-    ? { openGitHub: (threadId, target, inThread = threadId) => (isDesktop ? openInPanel(inThread, { ...target, threadId }) : setGitHubPage({ threadId, target })) }
-    : {};
-  const panelOpeners: PanelOpeners = isDesktop
-    ? {
-        ...openGitHub,
-        ...(hasPanelView("files")
-          ? { openFile: (threadId, path, line) => openInPanel(threadId, { kind: "files", threadId, path, ...(line !== undefined ? { line } : {}) }) }
-          : {}),
-        openServer: (threadId, port) => openInPanel(threadId, { kind: "browser", threadId, port }),
-        openDiff: (threadId, path) => openInPanel(threadId, { kind: "diff", threadId, ...(path ? { path } : {}) }),
-      }
-    : openGitHub;
-  const gitHubThread = !isDesktop && gitHubPage ? source.thread(gitHubPage.threadId) : undefined;
+  const showTab = (threadId: ThreadId, tab: PhoneTab) => (isDesktop ? openInPanel(threadId, tab) : setPhonePages(pages => [...pages, tab]));
+  const panelOpeners: PanelOpeners = {
+    ...(source.githubPreviews ? { openGitHub: (threadId, target, inThread = threadId) => showTab(inThread, { ...target, threadId }) } : {}),
+    openFile: (threadId, path, line) => showTab(threadId, { kind: "files", threadId, ...(path ? { path } : {}), ...(line !== undefined ? { line } : {}) }),
+    openDiff: (threadId, path) => showTab(threadId, { kind: "diff", threadId, ...(path ? { path } : {}) }),
+    ...(isDesktop ? { openServer: (threadId, port) => openInPanel(threadId, { kind: "browser", threadId, port }) } : {}),
+  };
+  const phonePage = isDesktop ? undefined : phonePages.at(-1);
 
   const withThreadActions = (shell: React.ReactNode) => (
     <PanelOpenersProvider value={panelOpeners}>
@@ -1657,7 +1653,7 @@ function BosunShell({
       }}
     >
       {shell}
-      {gitHubThread && <PrPage source={source} snapshot={gitHubThread} target={gitHubPage!.target} onClose={() => setGitHubPage(null)} />}
+      {phonePage && <PhoneTabPage source={source} tab={phonePage} onClose={() => setPhonePages(pages => pages.slice(0, -1))} />}
     </ThreadActionsProvider>
     </PanelOpenersProvider>
   );

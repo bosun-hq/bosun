@@ -2,8 +2,8 @@ import { createContext, useContext } from "react";
 import type { github, ThreadId } from "@bosun/client-core";
 
 export interface PanelOpeners {
-  /** Opens a project file of the thread, at a line when one is given. */
-  openFile?: (threadId: ThreadId, path: string, line?: number) => void;
+  /** Opens a project file of the thread, at a line when one is given. Without a path it opens the list of files. */
+  openFile?: (threadId: ThreadId, path?: string, line?: number) => void;
   /** Opens what the thread changed, at a file when one is given. */
   openDiff?: (threadId: ThreadId, path?: string) => void;
   /** Opens the page of a server that the thread runs. */

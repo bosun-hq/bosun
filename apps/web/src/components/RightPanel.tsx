@@ -28,7 +28,6 @@ import "../styles/right-panel.css";
 export { PanelOpenersProvider, usePanelOpeners, type PanelOpeners } from "../state/panel-openers.ts";
 
 const viewOf = (kind: PanelTab["kind"]): PanelView | undefined => PANEL_VIEWS.find(entry => entry.kind === kind);
-export const hasPanelView = (kind: PanelTab["kind"]): boolean => viewOf(kind) !== undefined;
 
 const isEditing = (target: EventTarget | null) =>
   target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));

@@ -249,7 +249,3 @@
   .pr-code__filter > input { font-size: 16px; }
 }
 
-.pr-page { position: fixed; inset: 0; z-index: 75; display: flex; flex-direction: column; padding-top: env(safe-area-inset-top); background: var(--surface); outline: none; }
-.pr-page__bar { flex: none; min-height: 52px; display: grid; grid-template-columns: 44px 1fr 44px; align-items: center; padding: 0 8px; border-bottom: 1px solid var(--hairline); text-align: center; font-size: 16px; color: var(--title); }
-.pr-page__back { width: 44px; height: 44px; display: inline-flex; align-items: center; justify-content: center; border-radius: 999px; color: var(--title); }
-.pr-page .pr-foot { padding-bottom: calc(4px + env(safe-area-inset-bottom)); }
