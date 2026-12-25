@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, RefreshCw, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Check, ChevronDown, RefreshCw, X } from "lucide-react";
 import {
   compactNumber,
   formatBalance,
@@ -9,6 +9,7 @@ import {
   quotaEmptyText,
   quotaObservationDigest,
   refreshFailureText,
+  roundToTotal,
   runtimeMeta,
   type BosunDataSource,
   type MachineId,
@@ -786,6 +787,55 @@ function CumulativeMatrixChart({
 
 type DetailGroupMode = "model" | "day";
 
+type UsageSortKey = "label" | "cost" | "tokens";
+interface UsageSort { by: UsageSortKey; desc: boolean }
+
+/** Rows without a price stay last in both directions. Equal rows keep one order, whatever order they came in. */
+function sortUsageRows<T extends { key: string; label: string; cost: number | null; tokens: number }>(
+  rows: readonly T[], { by, desc }: UsageSort,
+): T[] {
+  const sign = desc ? -1 : 1;
+  const compare = (a: T, b: T): number => {
+    if (by === "tokens") return sign * (a.tokens - b.tokens);
+    if (by === "label") return sign * a.label.localeCompare(b.label, "en", { numeric: true });
+    if (a.cost === null || b.cost === null) return Number(a.cost === null) - Number(b.cost === null);
+    return sign * (a.cost - b.cost);
+  };
+  return [...rows].sort((a, b) => compare(a, b) || b.tokens - a.tokens || (a.key < b.key ? -1 : 1));
+}
+
+const MOBILE_SORTS: readonly { id: UsageSortKey; label: string }[] = [
+  { id: "cost", label: "费用" },
+  { id: "tokens", label: "token" },
+  { id: "label", label: "名称" },
+];
+
+function SortHeader({ by, sort, onSort, className, children }: {
+  by: UsageSortKey;
+  sort: UsageSort;
+  onSort: (next: UsageSort) => void;
+  className?: string;
+  children: string;
+}) {
+  const active = sort.by === by;
+  const Arrow = sort.desc ? ArrowDown : ArrowUp;
+  return (
+    <span className={className}>
+      <button
+        type="button"
+        data-testid={`usage-sort:${by}`}
+        className={`bosun-usage-sort${active ? " bosun-usage-sort--active" : ""}`}
+        aria-label={`按${children}排序${active ? (sort.desc ? "，当前降序" : "，当前升序") : ""}`}
+        // Numbers start with the largest, names with A.
+        onClick={() => onSort({ by, desc: active ? !sort.desc : by !== "label" })}
+      >
+        {children}
+        {active && <Arrow size={11} strokeWidth={2} />}
+      </button>
+    </span>
+  );
+}
+
 function DesktopDetailTable({
   data,
   metric,
@@ -796,23 +846,27 @@ function DesktopDetailTable({
   range: UsageRange;
 }) {
   const [groupMode, setGroupMode] = useState<DetailGroupMode>("model");
+  const [chosenSort, setChosenSort] = useState<UsageSort | null>(null);
   const priced = metric === "cost";
+  // Days come newest first. The token view has no cost column to sort by.
+  const sort: UsageSort = chosenSort && (priced || chosenSort.by !== "cost")
+    ? chosenSort
+    : { by: groupMode === "day" ? "label" : metric, desc: true };
   const timeLabel = range === "24h" ? "小时" : "天";
 
   const rows = useMemo(() => {
     if (groupMode === "model") {
-      return data.models.map(m => ({
+      return sortUsageRows(data.models.map(m => ({
         key: `${m.runtime}:${m.model}`,
         label: m.model,
         runtimes: [m.runtime] as RuntimeLabel[],
         cost: m.costUsd,
         tokens: m.tokens,
         share: priced ? m.shareCost : m.shareTokens,
-      }));
+      })), { by: sort.by, desc: sort.desc });
     }
     const grand = priced ? data.totalCostUsd : data.totalTokens;
-    return [...data.buckets]
-      .reverse()
+    const byTime = data.buckets
       .map(b => {
         const rts = data.activeRuntimes.filter(
           rt => (b.byRuntimeCost[rt] ?? 0) > 0 || (b.byRuntimeTokens[rt] ?? 0) > 0,
@@ -824,13 +878,16 @@ function DesktopDetailTable({
           key: b.key,
           label: b.label,
           runtimes: rts,
-          cost: cost === null ? null : Number(cost.toFixed(2)),
+          cost,
           tokens,
           share: grand > 0 ? val / grand : 0,
         };
       })
       .filter(r => (r.cost ?? 0) > 0 || r.tokens > 0);
-  }, [data, groupMode, priced]);
+    // The label of a day leaves out the year, so the time comes from the order of the buckets.
+    if (sort.by === "label") return sort.desc ? byTime.reverse() : byTime;
+    return sortUsageRows(byTime, { by: sort.by, desc: sort.desc });
+  }, [data, groupMode, priced, sort.by, sort.desc]);
 
   return (
     <section data-testid="usage-detail" className="bosun-usage-detail">
@@ -844,7 +901,10 @@ function DesktopDetailTable({
             { id: "model", label: "模型", testId: "usage-detail:model" },
             { id: "day", label: timeLabel, testId: "usage-detail:day" },
           ]}
-          onChange={setGroupMode}
+          onChange={mode => {
+            setGroupMode(mode);
+            setChosenSort(null);
+          }}
         />
       </div>
 
@@ -852,12 +912,12 @@ function DesktopDetailTable({
         <div className="bosun-usage-table__row bosun-usage-table__row--head">
           <div className="bosun-usage-table__namecol">
             <span className="bosun-usage-table__rank">#</span>
-            <span>{groupMode === "model" ? "模型" : timeLabel}</span>
+            <SortHeader by="label" sort={sort} onSort={setChosenSort}>{groupMode === "model" ? "模型" : timeLabel}</SortHeader>
           </div>
           <div className="bosun-usage-table__numcols">
-            {priced && <span className="bosun-usage-table__cost">费用</span>}
+            {priced && <SortHeader by="cost" sort={sort} onSort={setChosenSort} className="bosun-usage-table__cost">费用</SortHeader>}
             <span className="bosun-usage-table__share">占比</span>
-            <span className="bosun-usage-table__token">token</span>
+            <SortHeader by="tokens" sort={sort} onSort={setChosenSort} className="bosun-usage-table__token">token</SortHeader>
           </div>
         </div>
 
@@ -899,7 +959,7 @@ function DesktopDetailTable({
                   </span>
                 )}
                 <span className="bosun-usage-table__share" style={{ color: "var(--description)" }}>
-                  {formatPercent(r.share)}
+                  {priced && r.cost === null ? "—" : formatPercent(r.share)}
                 </span>
                 <span className="bosun-usage-table__token" style={{ color: "var(--subtitle)" }}>
                   {compactNumber(r.tokens)}
@@ -1082,7 +1142,8 @@ export function UsageTab({
   const [localMachineId, setLocalMachineId] = useState<MachineId | null>(null);
   const [localRuntime, setLocalRuntime] = useState<RuntimeLabel | null>(null);
   const localRefresh = useUsageRefresh(source);
-  const [picker, setPicker] = useState<"machine" | "runtime" | "range" | null>(null);
+  const [picker, setPicker] = useState<"machine" | "runtime" | "range" | "sort" | null>(null);
+  const [mobileSort, setMobileSort] = useState<UsageSortKey | null>(null);
   const [sourceRev, setSourceRev] = useState(0);
 
   // Subscribe directly so UsageTab reacts to source data events (refresh/bootstrap) even when rendered standalone
@@ -1131,17 +1192,32 @@ export function UsageTab({
 
   const splitParts = useMemo(() => {
     if (!caps.tokenSplitAvailable) return [];
-    const list = [
-      { key: "output", label: "输出", value: data.tokenSplit.output, color: "var(--title)" },
-      { key: "uncached", label: "未缓存输入", value: data.tokenSplit.uncachedInput, color: "var(--subtitle)" },
-      { key: "cacheRead", label: "缓存读取", value: data.tokenSplit.cacheRead, color: "var(--description)" },
+    const { tokenSplit: tokens, tokenCosts: costs } = data;
+    const list: { key: string; label: string; tokens: number; cost: number | null; color: string }[] = [
+      { key: "output", label: "输出", tokens: tokens.output, cost: costs?.output ?? null, color: "var(--title)" },
+      { key: "uncached", label: "未缓存输入", tokens: tokens.uncachedInput, cost: costs?.uncachedInput ?? null, color: "var(--subtitle)" },
+      { key: "cacheRead", label: "缓存读取", tokens: tokens.cacheRead, cost: costs?.cacheRead ?? null, color: "var(--description)" },
       ...(caps.cacheWriteAvailable
-        ? [{ key: "cacheWrite", label: "缓存写入", value: data.tokenSplit.cacheWrite, color: "var(--helper)" }]
+        ? [{ key: "cacheWrite", label: "缓存写入", tokens: tokens.cacheWrite, cost: costs?.cacheWrite ?? null, color: "var(--helper)" }]
         : []),
-    ].filter(p => p.value > 0);
-    return list;
-  }, [caps.tokenSplitAvailable, caps.cacheWriteAvailable, data.tokenSplit]);
-  const splitTotal = Math.max(1, splitParts.reduce((s, p) => s + p.value, 0));
+    ].filter(p => p.tokens > 0);
+    if (metric === "tokens") return list.map(p => ({ ...p, value: p.tokens, text: compactNumber(p.tokens) }));
+    if (costs && costs.other >= 0.005) list.push({ key: "other", label: "未分类", tokens: 0, cost: costs.other, color: "var(--fill-strong)" });
+    const cents = roundToTotal(list.map(p => p.cost ?? 0), data.totalCostUsd);
+    return list.map((p, i) => ({
+      ...p,
+      value: p.cost ?? 0,
+      // Less than a cent keeps its own text.
+      text: p.cost === null ? "—" : formatMoney(cents[i] || Math.min(p.cost, 0.009)),
+    }));
+  }, [caps.tokenSplitAvailable, caps.cacheWriteAvailable, data, metric]);
+  const splitTotal = splitParts.reduce((s, p) => s + p.value, 0);
+  const splitBar = splitParts.filter(p => p.value > 0);
+  const mobileSortBy = mobileSort ?? metric;
+  const mobileRows = sortUsageRows(
+    data.models.map(row => ({ ...row, key: `${row.runtime}:${row.model}`, label: row.model, cost: row.costUsd })),
+    { by: mobileSortBy, desc: mobileSortBy !== "label" },
+  );
 
   const renderChart = (style: UsageChartStyle) => {
     if (!known || data.buckets.length === 0 || data.activeRuntimes.length === 0) {
@@ -1297,7 +1373,7 @@ export function UsageTab({
                   ) : (
                     <>
                       <div className="bosun-usage-ratio-track">
-                        {splitParts.map(part => (
+                        {splitBar.map(part => (
                           <span
                             key={part.key}
                             style={{
@@ -1310,11 +1386,11 @@ export function UsageTab({
                       </div>
                       <div className="bosun-usage-ratio-legend">
                         {splitParts.map(part => (
-                          <div key={part.key} className="bosun-usage-ratio-item">
+                          <div key={part.key} data-testid={`token-type:${part.key}`} className="bosun-usage-ratio-item">
                             <span className="bosun-usage-ratio-swatch" style={{ background: part.color }} />
                             <span style={{ color: "var(--description)" }}>{part.label}</span>
                             <span className="tabular" style={{ color: "var(--title)", fontWeight: 500 }}>
-                              {compactNumber(part.value)}
+                              {part.text}
                             </span>
                           </div>
                         ))}
@@ -1468,7 +1544,7 @@ export function UsageTab({
                         background: "var(--fill-weak)",
                       }}
                     >
-                      {splitParts.map(part => (
+                      {splitBar.map(part => (
                         <span
                           key={part.key}
                           style={{
@@ -1481,11 +1557,11 @@ export function UsageTab({
                     </div>
                     <div style={{ display: "flex", flexWrap: "wrap", gap: "8px 16px", marginTop: 10 }}>
                       {splitParts.map(part => (
-                        <div key={part.key} style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12 }}>
+                        <div key={part.key} data-testid={`token-type:${part.key}`} style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12 }}>
                           <span style={{ width: 6, height: 6, borderRadius: 999, background: part.color }} />
                           <span style={{ color: "var(--description)" }}>{part.label}</span>
                           <span className="tabular" style={{ color: "var(--title)", fontWeight: 500 }}>
-                            {compactNumber(part.value)}
+                            {part.text}
                           </span>
                         </div>
                       ))}
@@ -1497,16 +1573,30 @@ export function UsageTab({
               <div className="usage-divider" />
 
               <div>
-                <div style={{ fontSize: 13, fontWeight: 500, color: "var(--title)", marginBottom: 8 }}>
-                  模型排行
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
+                  <span style={{ fontSize: 13, fontWeight: 500, color: "var(--title)" }}>模型排行</span>
+                  {data.models.length > 1 && (
+                    <button
+                      type="button"
+                      className="trigger-pill"
+                      style={{ minHeight: 36 }}
+                      data-testid="usage-sort"
+                      onClick={() => setPicker("sort")}
+                    >
+                      <span>按{MOBILE_SORTS.find(o => o.id === mobileSortBy)!.label}</span>
+                      <ChevronDown size={12} strokeWidth={1.8} />
+                    </button>
+                  )}
                 </div>
                 {data.models.length === 0 && <div style={{ fontSize: 12.5, color: "var(--description)" }}>暂无数据</div>}
-                {data.models.map((row, idx) => {
+                {mobileRows.map((row, idx) => {
                   const share = metric === "cost" ? row.shareCost : row.shareTokens;
+                  const unpriced = metric === "cost" && row.costUsd === null;
                   const meta = runtimeMeta(row.runtime);
                   return (
                     <div
-                      key={`${row.runtime}:${row.model}`}
+                      key={row.key}
+                      data-testid={`usage-model:${row.key}`}
                       style={{
                         padding: "10px 0",
                         borderTop: idx > 0 ? "1px solid var(--hairline)" : "none",
@@ -1522,9 +1612,9 @@ export function UsageTab({
                           </span>
                         </div>
                         <div className="tabular" style={{ display: "inline-flex", alignItems: "baseline", gap: 10, flexShrink: 0 }}>
-                          <span style={{ fontSize: 12, color: "var(--description)" }}>{formatPercent(share)}</span>
+                          {!unpriced && <span style={{ fontSize: 12, color: "var(--description)" }}>{formatPercent(share)}</span>}
                           <span style={{ fontSize: 13.5, fontWeight: 600, color: "var(--title)" }}>
-                            {metric === "tokens" ? compactNumber(row.tokens) : row.costUsd === null ? "—" : formatMoney(row.costUsd)}
+                            {metricValue(metric === "cost" ? row.costUsd : row.tokens, metric)}
                           </span>
                         </div>
                       </div>
@@ -1541,7 +1631,7 @@ export function UsageTab({
                         <div
                           style={{
                             height: "100%",
-                            width: `${Math.max(3, Math.round(share * 100))}%`,
+                            width: unpriced ? 0 : `${Math.max(3, Math.round(share * 100))}%`,
                             background: meta.colorVar,
                           }}
                         />
@@ -1659,6 +1749,15 @@ export function UsageTab({
           ...availableRuntimesForMenu.map(rt => ({ id: rt, label: rt })),
         ]}
         onSelect={id => setRuntime(id === "__all__" ? null : (id as RuntimeLabel))}
+        onClose={() => setPicker(null)}
+      />
+
+      <ChoiceSheet
+        open={picker === "sort"}
+        title="模型排序"
+        selected={mobileSortBy}
+        choices={MOBILE_SORTS}
+        onSelect={setMobileSort}
         onClose={() => setPicker(null)}
       />
 

@@ -250,6 +250,29 @@ export function requestCost(model: string, tokens: RequestTokens): number | null
   return tierCost(model, isLongContext(model, tokens), tokens);
 }
 
+/** What each type of token cost, in USD. */
+export interface CostByType {
+  /** Uncached input. */
+  input: number;
+  cacheRead: number;
+  cacheWrite: number;
+  output: number;
+}
+
+/** The parts of `estimateUsageBucketUsd` for inclusive input, or null when the model is not priced. */
+export function estimateUsageBucketCosts(
+  model: string, bucket: { input: number; output: number; cacheRead: number; cacheWrite: number },
+): CostByType | null {
+  const none = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  const uncached = Math.max(0, bucket.input - bucket.cacheRead - bucket.cacheWrite);
+  const input = estimateUsageBucketUsd(model, { ...none, input: uncached });
+  const cacheRead = estimateUsageBucketUsd(model, { ...none, cacheRead: bucket.cacheRead });
+  const cacheWrite = estimateUsageBucketUsd(model, { ...none, cacheWrite: bucket.cacheWrite });
+  const output = estimateUsageBucketUsd(model, { ...none, output: bucket.output });
+  if (input === null || cacheRead === null || cacheWrite === null || output === null) return null;
+  return { input, cacheRead, cacheWrite, output };
+}
+
 /**
  * API-equivalent USD at standard short-context rates. Verified model buckets retain inclusive
  * input and the cache counts, but omit per-request prompt size, speed and cache TTL.

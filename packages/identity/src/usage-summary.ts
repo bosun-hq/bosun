@@ -1,5 +1,6 @@
 // Optional, encrypted usage projection in a signed machine discovery record (§11.5).
 import { isPublicClaudeModelId } from "@bosun/protocol";
+import type { CostByType } from "./usage-pricing.ts";
 import { LIMIT_WINDOWS, type RuntimeLimitSummary } from "./runtime-inventory.ts";
 
 export const USAGE_QUOTA_RUNTIMES = ["claude", "codex"] as const;
@@ -46,6 +47,8 @@ export interface UsageModelBucket {
   cacheWrite: number;
   /** The row's part of the cost of its bucket, null without a price. Older writers leave it out. */
   costUsd?: number | null;
+  /** The parts of `costUsd`. Left out by older writers, and where they are not known for all of it. */
+  costByType?: CostByType;
 }
 
 export interface UsageModelBreakdown {
@@ -226,6 +229,18 @@ function readExtension(
   return { from, days, hourFrom, hourThrough, hours, ...(hoursIncomplete && { hoursIncomplete }) };
 }
 
+const isUsd = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1e12;
+
+/** The parts of a row's cost, or undefined when they are broken or do not add up to it. */
+function readCostByType(value: unknown, costUsd: number): CostByType | undefined {
+  const { input, cacheRead, cacheWrite, output } = object(value) ?? {};
+  if (!isUsd(input) || !isUsd(cacheRead) || !isUsd(cacheWrite) || !isUsd(output)) return undefined;
+  // Every number is rounded to six decimals.
+  if (Math.abs(input + cacheRead + cacheWrite + output - costUsd) > 1e-5) return undefined;
+  return { input, cacheRead, cacheWrite, output };
+}
+
 function readModelBuckets<Key extends "day" | "hour", Start extends string | number>(
   input: unknown, key: Key, limit: number, totals: readonly (UsageSummaryBucket & Record<Key, Start>)[],
 ): (UsageModelBucket & Record<Key, Start>)[] | undefined {
@@ -253,11 +268,11 @@ function readModelBuckets<Key extends "day" | "hour", Start extends string | num
     balance.input -= input;
     balance.output -= output;
     const { costUsd } = row;
-    const validCost = costUsd === null ||
-      typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd >= 0 && costUsd <= 1e12;
+    const validCost = costUsd === null || isUsd(costUsd);
+    const costByType = isUsd(costUsd) ? readCostByType(row.costByType, costUsd) : undefined;
     const parsed = {
       ...{ [key]: start } as Record<Key, Start>, runtime, account, model, input, output, cacheRead, cacheWrite,
-      ...(validCost && { costUsd }),
+      ...(validCost && { costUsd }), ...(costByType && { costByType }),
     };
     if (prior && (parsed[key] > prior[key] || (parsed[key] === prior[key] && compareUsageModelBuckets(prior, parsed) >= 0))) return undefined;
     outputRows.push(parsed);

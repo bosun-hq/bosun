@@ -75,7 +75,7 @@ const USAGE_SCAN_WORKERS: usize = 4;
 /// Bounded file batch size for low-RSS streaming SQLite-cached scans.
 const USAGE_SCAN_BATCH_SIZE: usize = 64;
 /// Cached files are read again when this or the price table changes.
-const USAGE_CACHE_SCHEMA_VERSION: &str = "v4";
+const USAGE_CACHE_SCHEMA_VERSION: &str = "v5";
 /// Older versions did not record which requests a file counts.
 const USAGE_CACHE_FIRST_WITH_CLAIMS: u32 = 3;
 const USAGE_CLAIM_BATCH: usize = 512;
@@ -759,9 +759,48 @@ pub enum RequestSpeed {
     Fast,
 }
 
+/// What each type of token cost, in USD.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CostByType {
+    /// Uncached input.
+    pub input: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+    pub output: f64,
+}
+
+impl CostByType {
+    fn total(&self) -> f64 {
+        self.input + self.cache_read + self.cache_write + self.output
+    }
+
+    fn map(self, f: impl Fn(f64) -> f64) -> Self {
+        Self {
+            input: f(self.input),
+            cache_read: f(self.cache_read),
+            cache_write: f(self.cache_write),
+            output: f(self.output),
+        }
+    }
+
+    fn add(&mut self, other: Self) {
+        self.input += other.input;
+        self.cache_read += other.cache_read;
+        self.cache_write += other.cache_write;
+        self.output += other.output;
+    }
+}
+
+fn rounded_usd(usd: f64) -> f64 {
+    (usd * 1e6).round() / 1e6
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeasuredCost {
     pub cost_usd: Option<f64>,
+    /// The parts of `cost_usd`, all zero without a price.
+    pub by_type: CostByType,
     pub fast_extra_usd: Option<f64>,
 }
 
@@ -778,24 +817,31 @@ pub fn is_long_context(model: &str, tokens: &RequestTokens) -> bool {
     prompt > long.threshold_tokens
 }
 
-/// Estimated USD for token counts billed in one tier, or `None` when the model is unpriced.
-pub fn tier_cost(model: &str, long: bool, tokens: &RequestTokens) -> Option<f64> {
+/// Estimated USD of each type of token, billed in one tier, or `None` when the model is unpriced.
+pub fn tier_cost_by_type(model: &str, long: bool, tokens: &RequestTokens) -> Option<CostByType> {
     let price = price_for(model)?;
     let tier = match (long, price.long_context) {
         (true, Some(lc)) => lc.tier,
         _ => price.tier,
     };
-    let per_token = (tokens.input as f64) * tier.input
-        + (tokens.cache_read as f64) * tier.cache_read
-        + (tokens.cache_write_5m as f64) * tier.input * price.cache_write_multiplier
-        + (tokens.cache_write_1h as f64) * tier.input * 2.0
-        + (tokens.output as f64) * tier.output;
     let multiplier = if tokens.fast {
         tier.fast_multiplier.unwrap_or(1.0)
     } else {
         1.0
     };
-    Some((per_token * multiplier) / 1_000_000.0)
+    let per_token = CostByType {
+        input: (tokens.input as f64) * tier.input,
+        cache_read: (tokens.cache_read as f64) * tier.cache_read,
+        cache_write: (tokens.cache_write_5m as f64) * tier.input * price.cache_write_multiplier
+            + (tokens.cache_write_1h as f64) * tier.input * 2.0,
+        output: (tokens.output as f64) * tier.output,
+    };
+    Some(per_token.map(|usd| (usd * multiplier) / 1_000_000.0))
+}
+
+/// Estimated USD for token counts billed in one tier, or `None` when the model is unpriced.
+pub fn tier_cost(model: &str, long: bool, tokens: &RequestTokens) -> Option<f64> {
+    tier_cost_by_type(model, long, tokens).map(|cost| cost.total())
 }
 
 /// Estimated USD for one request, or `None` when the model is unpriced.
@@ -814,15 +860,18 @@ pub fn measured_request_cost(
         fast: false,
         ..*tokens
     };
-    let Some(standard) = tier_cost(model, long, &standard_tokens) else {
+    let Some(by_type) = tier_cost_by_type(model, long, &standard_tokens) else {
         return MeasuredCost {
             cost_usd: None,
+            by_type: CostByType::default(),
             fast_extra_usd: None,
         };
     };
+    let standard = by_type.total();
     if speed != Some(RequestSpeed::Fast) {
         return MeasuredCost {
             cost_usd: Some(standard),
+            by_type,
             fast_extra_usd: if speed == Some(RequestSpeed::Standard) {
                 Some(0.0)
             } else {
@@ -841,12 +890,14 @@ pub fn measured_request_cost(
     let Some(mult) = multiplier else {
         return MeasuredCost {
             cost_usd: None,
+            by_type: CostByType::default(),
             fast_extra_usd: None,
         };
     };
     let cost = standard * mult;
     MeasuredCost {
         cost_usd: Some(cost),
+        by_type: by_type.map(|usd| usd * mult),
         fast_extra_usd: Some((cost - standard).max(0.0)),
     }
 }
@@ -2375,6 +2426,8 @@ pub struct CodexFileContext {
     pub has_usage: bool,
     pub first_count: Option<CodexFirstCount>,
     pub pending_speed: Option<CodexPendingSpeed>,
+    /// The last record is a request of another session, so its `token_count` is one too.
+    pub copied: Option<CodexTotals>,
 }
 
 /// A `token_count` that is the first usage of its file, until the next usage shows what it is.
@@ -2550,6 +2603,9 @@ pub fn parse_codex_line(line: &str, ctx: &mut CodexFileContext) -> ParsedLine {
     };
     if let (Some(rt), Some(ct)) = (&record_thread, &ctx.thread) {
         if rt != ct {
+            // A fork can copy the whole history of its parent. The copied counts name no session,
+            // and have the time of the fork, so nothing else shows that the parent has them.
+            ctx.copied = parse_codex_totals(payload.usage.as_ref());
             return ParsedLine::default();
         }
     }
@@ -2626,6 +2682,14 @@ pub fn parse_codex_line(line: &str, ctx: &mut CodexFileContext) -> ParsedLine {
     let Some(total) = total else {
         return result;
     };
+    if let Some(copied) = ctx.copied.take() {
+        if !usage_record && last.is_some_and(|l| l.same_counts(copied)) {
+            // The own requests of the fork add to this total.
+            ctx.total = Some(total);
+            ctx.record = Some(false);
+            return result;
+        }
+    }
 
     let previous = ctx.total;
     let switching = previous.is_some() && ctx.record.is_some_and(|r| r != usage_record);
@@ -3994,6 +4058,9 @@ pub struct UsageRow {
     pub reasoning: u64,
     pub requests: u64,
     pub cost_usd: f64,
+    /// All zero in a row that an older version cached.
+    #[serde(default)]
+    pub cost_by_type: CostByType,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fast_extra_usd: Option<f64>,
     pub unpriced_requests: u64,
@@ -4015,6 +4082,9 @@ pub struct UsageHourRow {
     pub reasoning: u64,
     pub requests: u64,
     pub cost_usd: f64,
+    /// All zero in a row that an older version cached.
+    #[serde(default)]
+    pub cost_by_type: CostByType,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fast_extra_usd: Option<f64>,
     pub unpriced_requests: u64,
@@ -4128,6 +4198,9 @@ pub struct UsageModelDayBucket {
     /// The row's part of `costUsd` of its bucket. `null` when none of its requests has a price.
     #[serde(default)]
     pub cost_usd: Option<f64>,
+    /// The parts of `cost_usd`, left out when they are not known for all of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_by_type: Option<CostByType>,
 }
 
 /// Exact wire type for `inventory.usage.modelBreakdown.hours[*]`.
@@ -4144,6 +4217,8 @@ pub struct UsageModelHourBucket {
     pub cache_write: u64,
     #[serde(default)]
     pub cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_by_type: Option<CostByType>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4477,6 +4552,7 @@ pub fn build_local_usage_history(
                 reasoning: 0,
                 requests: 0,
                 cost_usd: 0.0,
+                cost_by_type: CostByType::default(),
                 fast_extra_usd: None,
                 unpriced_requests: 0,
             });
@@ -4487,6 +4563,7 @@ pub fn build_local_usage_history(
             entry.reasoning = entry.reasoning.saturating_add(ev.reasoning);
             entry.requests = entry.requests.saturating_add(1);
             entry.cost_usd += cost;
+            entry.cost_by_type.add(measured.by_type);
             if let Some(prem) = measured.fast_extra_usd {
                 entry.fast_extra_usd = Some(entry.fast_extra_usd.unwrap_or(0.0) + prem);
             }
@@ -4527,6 +4604,7 @@ pub fn build_local_usage_history(
                     reasoning: 0,
                     requests: 0,
                     cost_usd: 0.0,
+                    cost_by_type: CostByType::default(),
                     fast_extra_usd: None,
                     unpriced_requests: 0,
                 });
@@ -4537,6 +4615,7 @@ pub fn build_local_usage_history(
                 entry.reasoning = entry.reasoning.saturating_add(ev.reasoning);
                 entry.requests = entry.requests.saturating_add(1);
                 entry.cost_usd += cost;
+                entry.cost_by_type.add(measured.by_type);
                 if let Some(prem) = measured.fast_extra_usd {
                     entry.fast_extra_usd = Some(entry.fast_extra_usd.unwrap_or(0.0) + prem);
                 }
@@ -5059,6 +5138,7 @@ fn roll_up_model_days(
             cache_read: 0,
             cache_write: 0,
             cost_usd: None,
+            cost_by_type: None,
         });
         sum.input = sum.input.saturating_add(inclusive_in);
         sum.output = sum.output.saturating_add(row.output);
@@ -5066,12 +5146,18 @@ fn roll_up_model_days(
         sum.cache_write = sum.cache_write.saturating_add(row.cache_write);
         if row.unpriced_requests < row.requests {
             sum.cost_usd = Some(sum.cost_usd.unwrap_or(0.0) + row.cost_usd);
+            sum.cost_by_type.get_or_insert_default().add(row.cost_by_type);
         }
     }
     buckets
         .into_values()
         .map(|mut row| {
-            row.cost_usd = row.cost_usd.map(|cost| (cost * 1e6).round() / 1e6);
+            // Rows of a log that is gone can come from a version that did not keep the parts.
+            row.cost_by_type = row
+                .cost_by_type
+                .filter(|parts| (parts.total() - row.cost_usd.unwrap_or(0.0)).abs() < 1e-6)
+                .map(|parts| parts.map(rounded_usd));
+            row.cost_usd = row.cost_usd.map(rounded_usd);
             row
         })
         .collect()
@@ -5110,6 +5196,7 @@ fn roll_up_model_hours(
             cache_read: 0,
             cache_write: 0,
             cost_usd: None,
+            cost_by_type: None,
         });
         sum.input = sum.input.saturating_add(inclusive_in);
         sum.output = sum.output.saturating_add(row.output);
@@ -5117,12 +5204,18 @@ fn roll_up_model_hours(
         sum.cache_write = sum.cache_write.saturating_add(row.cache_write);
         if row.unpriced_requests < row.requests {
             sum.cost_usd = Some(sum.cost_usd.unwrap_or(0.0) + row.cost_usd);
+            sum.cost_by_type.get_or_insert_default().add(row.cost_by_type);
         }
     }
     buckets
         .into_values()
         .map(|mut row| {
-            row.cost_usd = row.cost_usd.map(|cost| (cost * 1e6).round() / 1e6);
+            // Rows of a log that is gone can come from a version that did not keep the parts.
+            row.cost_by_type = row
+                .cost_by_type
+                .filter(|parts| (parts.total() - row.cost_usd.unwrap_or(0.0)).abs() < 1e-6)
+                .map(|parts| parts.map(rounded_usd));
+            row.cost_usd = row.cost_usd.map(rounded_usd);
             row
         })
         .collect()
@@ -5830,6 +5923,7 @@ impl<'a> CompactFileUsageAccumulator<'a> {
                 reasoning: 0,
                 requests: 0,
                 cost_usd: 0.0,
+                cost_by_type: CostByType::default(),
                 fast_extra_usd: None,
                 unpriced_requests: 0,
             });
@@ -5840,6 +5934,7 @@ impl<'a> CompactFileUsageAccumulator<'a> {
             slot.reasoning = slot.reasoning.saturating_add(ev.reasoning);
             slot.requests = slot.requests.saturating_add(1);
             slot.cost_usd += cost;
+            slot.cost_by_type.add(measured.by_type);
             if let Some(prem) = measured.fast_extra_usd {
                 slot.fast_extra_usd = Some(slot.fast_extra_usd.unwrap_or(0.0) + prem);
             }
@@ -5877,6 +5972,7 @@ impl<'a> CompactFileUsageAccumulator<'a> {
                         reasoning: 0,
                         requests: 0,
                         cost_usd: 0.0,
+                        cost_by_type: CostByType::default(),
                         fast_extra_usd: None,
                         unpriced_requests: 0,
                     });
@@ -5887,6 +5983,7 @@ impl<'a> CompactFileUsageAccumulator<'a> {
                     slot.reasoning = slot.reasoning.saturating_add(ev.reasoning);
                     slot.requests = slot.requests.saturating_add(1);
                     slot.cost_usd += cost;
+                    slot.cost_by_type.add(measured.by_type);
                     if let Some(prem) = measured.fast_extra_usd {
                         slot.fast_extra_usd = Some(slot.fast_extra_usd.unwrap_or(0.0) + prem);
                     }
@@ -6019,6 +6116,7 @@ fn summarize_parsed_file_compact(
                 reasoning: 0,
                 requests: 0,
                 cost_usd: 0.0,
+                cost_by_type: CostByType::default(),
                 fast_extra_usd: None,
                 unpriced_requests: 0,
             });
@@ -6029,6 +6127,7 @@ fn summarize_parsed_file_compact(
             slot.reasoning = slot.reasoning.saturating_add(ev.reasoning);
             slot.requests = slot.requests.saturating_add(1);
             slot.cost_usd += cost;
+            slot.cost_by_type.add(measured.by_type);
             if let Some(prem) = measured.fast_extra_usd {
                 slot.fast_extra_usd = Some(slot.fast_extra_usd.unwrap_or(0.0) + prem);
             }
@@ -6066,6 +6165,7 @@ fn summarize_parsed_file_compact(
                         reasoning: 0,
                         requests: 0,
                         cost_usd: 0.0,
+                        cost_by_type: CostByType::default(),
                         fast_extra_usd: None,
                         unpriced_requests: 0,
                     });
@@ -6076,6 +6176,7 @@ fn summarize_parsed_file_compact(
                     slot.reasoning = slot.reasoning.saturating_add(ev.reasoning);
                     slot.requests = slot.requests.saturating_add(1);
                     slot.cost_usd += cost;
+                    slot.cost_by_type.add(measured.by_type);
                     if let Some(prem) = measured.fast_extra_usd {
                         slot.fast_extra_usd = Some(slot.fast_extra_usd.unwrap_or(0.0) + prem);
                     }
@@ -6143,6 +6244,7 @@ fn merge_usage_row_into(
         reasoning: 0,
         requests: 0,
         cost_usd: 0.0,
+        cost_by_type: CostByType::default(),
         fast_extra_usd: None,
         unpriced_requests: 0,
     });
@@ -6153,6 +6255,7 @@ fn merge_usage_row_into(
     slot.reasoning = slot.reasoning.saturating_add(row.reasoning);
     slot.requests = slot.requests.saturating_add(row.requests);
     slot.cost_usd += row.cost_usd;
+    slot.cost_by_type.add(row.cost_by_type);
     if let Some(prem) = row.fast_extra_usd {
         slot.fast_extra_usd = Some(slot.fast_extra_usd.unwrap_or(0.0) + prem);
     }
@@ -6186,6 +6289,7 @@ fn merge_usage_hour_row_into(
         reasoning: 0,
         requests: 0,
         cost_usd: 0.0,
+        cost_by_type: CostByType::default(),
         fast_extra_usd: None,
         unpriced_requests: 0,
     });
@@ -6196,6 +6300,7 @@ fn merge_usage_hour_row_into(
     slot.reasoning = slot.reasoning.saturating_add(row.reasoning);
     slot.requests = slot.requests.saturating_add(row.requests);
     slot.cost_usd += row.cost_usd;
+    slot.cost_by_type.add(row.cost_by_type);
     if let Some(prem) = row.fast_extra_usd {
         slot.fast_extra_usd = Some(slot.fast_extra_usd.unwrap_or(0.0) + prem);
     }
@@ -10361,6 +10466,65 @@ echo '{{"type":"control_response","response":{{"request_id":"bosun_usage_get","s
         assert_eq!(codex_counted(meta(), &recorded), (4_000, 77, 2));
     }
 
+    /// The shape comes from Codex 0.177.4: a fork of a thread with `history_mode: legacy` writes
+    /// the whole history of its parent into its own file, with the time of the fork.
+    #[test]
+    fn a_forked_codex_session_does_not_count_the_requests_it_copies() {
+        let tokens = |(input, output): (u64, u64)| json!({ "input_tokens": input, "cached_input_tokens": 0, "output_tokens": output });
+        let meta = |id: &str, parent: Option<&str>| json!({ "type": "session_meta", "payload": {
+            "id": id, "forked_from_id": parent, "model_provider": "openai", "history_mode": "legacy",
+        } });
+        let turn = |id: &str| json!({ "type": "turn_context", "payload": { "model": "gpt-6.2-sol", "turn_id": id } });
+        let at = |minute: u32, second: u32| format!("2026-12-13T10:{minute:02}:{second:02}Z");
+        let count = |ts: String, total, last| json!({
+            "type": "event_msg", "timestamp": ts,
+            "payload": { "type": "token_count", "info": { "total_token_usage": tokens(total), "last_token_usage": tokens(last) } },
+        });
+        let record = |ts: String, thread: &str, turn: &str, total, last| json!({
+            "type": "token_usage_record", "timestamp": ts,
+            "payload": { "thread_id": thread, "turn_id": turn, "thread_token_usage": tokens(total), "usage": tokens(last) },
+        });
+        // Two requests, and a compaction that only the records count in the total.
+        let history = |time: &dyn Fn(u32) -> String| vec![
+            turn("t1"),
+            record(time(1), "parent", "t1", (1_000, 50), (1_000, 50)),
+            count(time(2), (1_000, 50), (1_000, 50)),
+            turn("t2"),
+            record(time(3), "parent", "t2", (3_000, 110), (2_000, 60)),
+            count(time(4), (3_000, 110), (2_000, 60)),
+            record(time(5), "parent", "t3", (6_000, 180), (3_000, 70)),
+            count(time(6), (3_000, 110), (0, 0)),
+        ];
+        let original = [vec![meta("parent", None)], history(&|second| at(10, second))].concat();
+        let copied = [vec![meta("fork", Some("parent")), meta("parent", None)], history(&|_| at(20, 0))].concat();
+        // The same numbers as the last copied request, so only the thread tells them apart.
+        let own = [
+            turn("t4"),
+            record(at(20, 9), "fork", "t4", (9_000, 250), (3_000, 70)),
+            count(at(20, 10), (6_000, 180), (3_000, 70)),
+            turn("t5"),
+            record(at(20, 11), "fork", "t5", (13_000, 340), (4_000, 90)),
+            count(at(20, 12), (10_000, 270), (4_000, 90)),
+        ];
+        let used = [copied.clone(), own.to_vec()].concat();
+        // A Codex that writes no records can go on with the fork.
+        let older = [copied.clone(), vec![turn("t4"), count(at(20, 10), (3_500, 120), (500, 10))]].concat();
+        let parent_sum = (6_000 + 180, 3);
+        for (fork, sum) in [(&copied, parent_sum), (&used, (parent_sum.0 + 7_160, 5)), (&older, (parent_sum.0 + 510, 4))] {
+            // The names decide the order of reading.
+            for names in [["1", "2"], ["2", "1"]] {
+                let dir = tempdir().unwrap();
+                let roots = scan_roots(dir.path());
+                for (name, lines) in names.into_iter().zip([&original, fork]) {
+                    let text: Vec<String> = lines.iter().map(Value::to_string).collect();
+                    fs::write(dir.path().join(format!("sessions/rollout-{name}.jsonl")), text.join("\n")).unwrap();
+                }
+                assert_eq!(counted(&roots, DayZone::Utc, &UsageStore::open_in_memory().unwrap()).0, sum, "{names:?}");
+                assert_eq!(UsageHistoryScanner::new().scan(&roots, None).0.len() as u64, sum.1);
+            }
+        }
+    }
+
     #[test]
     fn the_largest_copy_of_a_message_wins_in_any_order() {
         let small = |session: &str| [claude_message("m1", session, 8), claude_message("only", session, 1)].join("\n");
@@ -10476,6 +10640,19 @@ echo '{{"type":"control_response","response":{{"request_id":"bosun_usage_get","s
         assert!((of("claude-opus-5-5").unwrap() - 8.000601).abs() < 1e-6);
         assert!((of("gpt-6.2-sol").unwrap() - (299_600.0 * 4.0 + 400.0 * 0.2 + 30.0 * 15.0) / 1e6).abs() < 1e-6);
         assert_eq!(of("claude-opus-9"), None);
+        // Each type at its own price, and together the cost of the row.
+        let parts = |model: &str| models.days.iter().find(|row| row.model == model).unwrap().cost_by_type;
+        let opus = parts("claude-opus-5-5").unwrap();
+        assert!((opus.cache_write - 8.0).abs() < 1e-6 && (opus.input - 0.0004).abs() < 1e-6, "{opus:?}");
+        let sol = parts("gpt-6.2-sol").unwrap();
+        assert!((sol.input - 1.1984).abs() < 1e-6 && (sol.output - 0.00045).abs() < 1e-6, "{sol:?}");
+        assert_eq!((sol.cache_write, parts("claude-opus-9")), (0.0, None));
+        for (cost, parts) in models.days.iter().map(|row| (row.cost_usd, row.cost_by_type))
+            .chain(models.hours.iter().map(|row| (row.cost_usd, row.cost_by_type)))
+        {
+            assert_eq!(cost.is_some(), parts.is_some());
+            assert!((cost.unwrap_or(0.0) - parts.unwrap_or_default().total()).abs() < 3e-6);
+        }
         assert!(wire["modelBreakdown"]["days"].as_array().unwrap().iter().any(|row| row["costUsd"].is_null()));
         let total: f64 = usage.history.unwrap().days.iter().map(|day| day.cost_usd).sum();
         for rows in [
