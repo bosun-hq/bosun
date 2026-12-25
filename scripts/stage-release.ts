@@ -72,7 +72,7 @@ export function releaseNotes(tag: string, head: string, repository: string, cwd 
   ].join("\n");
 }
 
-async function reachableDistributionDirectory(value: string, tag: string): Promise<URL> {
+async function reachableDistributionDirectory(value: string, tag: string, repository: string): Promise<URL> {
   const base = releaseDirectory(value);
   const pathname = base.pathname.replace(/\/+$/, "");
   const segment = decodeURIComponent(pathname.split("/").at(-1) ?? "");
@@ -81,13 +81,26 @@ async function reachableDistributionDirectory(value: string, tag: string): Promi
   }
   base.pathname = `${pathname}/`;
   const url = new URL(`${tag}/`, base);
-  const response = await fetch(url, {
+  let probe = url;
+  if (base.hostname === "github.com") {
+    const root = `https://github.com/${repository}/releases`;
+    if (base.href !== `${root}/download/`) {
+      throw new Error(`Expected the current repository's GitHub Releases URL: ${root}/download/`);
+    }
+    // GitHub serves individual assets but has no index at /download/<tag>/.
+    // The public tag page exists before the approved files are uploaded.
+    probe = new URL(`${root}/tag/${tag}`);
+  }
+  const response = await fetch(probe, {
     method: "HEAD",
     credentials: "omit",
     redirect: "error",
     signal: AbortSignal.timeout(10_000),
   }).catch(() => null);
-  if (!response?.ok) throw new Error("The distribution directory must answer an unauthenticated HTTPS HEAD request with a 2xx status.");
+  if (!response?.ok) {
+    const target = probe === url ? "distribution directory" : "GitHub tag page";
+    throw new Error(`The ${target} must answer an unauthenticated HTTPS HEAD request with a 2xx status.`);
+  }
   return url;
 }
 
@@ -97,7 +110,7 @@ export async function stageRelease(
 ): Promise<void> {
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) throw new Error("Expected GitHub owner/repo.");
   const head = checkReleaseTag(tag);
-  const distribution = await reachableDistributionDirectory(distributionBaseUrl, tag);
+  const distribution = await reachableDistributionDirectory(distributionBaseUrl, tag, repository);
   const version = clientVersion;
   const macosZip = `bosun-client-${version}-macos-arm64.zip`;
   const clientAssets = [

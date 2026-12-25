@@ -290,9 +290,9 @@ test("the workflow assembles a fixture using its reachable distribution director
     const run = (...args: string[]) => Bun.spawnSync([process.execPath, "scripts/stage-release.ts", ...args], { cwd: root });
     await Bun.write(join(root, "assemble.ts"), `
       import { stageRelease } from "./scripts/stage-release";
-      const [url, output, status] = process.argv.slice(2);
+      const [url, output, status, expectedProbe] = process.argv.slice(2);
       globalThis.fetch = async (directory, options) => {
-        if (directory.href !== "https://downloads.example.test/bosun/v1.2.3/" ||
+        if (directory.href !== expectedProbe ||
             options.method !== "HEAD" || options.credentials !== "omit" ||
             options.headers || options.redirect !== "error") throw new Error("Unexpected distribution request.");
         return new Response(null, { status: Number(status) });
@@ -301,8 +301,8 @@ test("the workflow assembles a fixture using its reachable distribution director
     `);
     const distributionBase = "https://downloads.example.test/bosun";
     const distribution = `${distributionBase}/v1.2.3`;
-    const assemble = (output: string, status = "200", url = distributionBase) =>
-      Bun.spawnSync([process.execPath, "assemble.ts", url, output, status], { cwd: root });
+    const assemble = (output: string, status = "200", url = distributionBase, probe = `${distribution}/`) =>
+      Bun.spawnSync([process.execPath, "assemble.ts", url, output, status, probe], { cwd: root });
     gitHere("update-ref", "refs/remotes/origin/main", "HEAD~1");
     expect(run("check", "v1.2.3").stderr.toString()).toContain("origin/main release line");
     gitHere("update-ref", "refs/remotes/origin/main", head);
@@ -361,6 +361,27 @@ test("the workflow assembles a fixture using its reachable distribution director
       const [sum, name] = line.split("  ");
       expect(sum).toBe(await sha256(join(output, name!)));
     }
+
+    const releases = "https://github.com/bosun-hq/bosun/releases";
+    const githubBase = `${releases}/download/`;
+    const tagPage = `${releases}/tag/v1.2.3`;
+    for (const invalid of [releases, "https://github.com/other/bosun/releases/download/"]) {
+      expect(assemble("wrong-repo", "200", invalid, tagPage).stderr.toString())
+        .toContain("current repository's GitHub Releases URL");
+    }
+    for (const status of ["302", "404"]) {
+      expect(assemble("no-tag", status, githubBase, tagPage).stderr.toString()).toContain("unauthenticated HTTPS HEAD");
+      expect(await Bun.file(join(root, "no-tag", "SHA256SUMS")).exists()).toBe(false);
+    }
+    const github = assemble("github", "200", githubBase, tagPage);
+    expect(github.stderr.toString()).toBe("");
+    expect(github.exitCode).toBe(0);
+    const githubFormula = await Bun.file(join(root, "github", "bosun.rb")).text();
+    const githubCask = await Bun.file(join(root, "github", "bosun-desktop.rb")).text();
+    for (const platform of ["darwin-arm64", "linux-x64"]) {
+      expect(githubFormula).toContain(`url "${githubBase}v1.2.3/bosun-1.2.3-${platform}.tar.gz"`);
+    }
+    expect(githubCask).toContain(`url "${githubBase}v1.2.3/${zip}"`);
 
     rmSync(join(root, "input", files[0]!));
     expect(assemble("missing").exitCode).toBe(1);
