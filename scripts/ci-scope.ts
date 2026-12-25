@@ -15,6 +15,8 @@ export const lanes = {
   "web": ["apps/web", "packages"],
   "daemon-tests": ["apps/bosund", "apps/api", "apps/client", "packages"],
   "api-tests": ["apps/api", "apps/relay", "apps/client", "packages"],
+  // Several API and relay processes on real PostgreSQL, PgBouncer and Redis servers.
+  "replica-tests": ["apps/api", "apps/relay", "apps/bosund", "packages", "tests/integration/replicas", "tests/integration/web-session.ts"],
   // These two start daemons, relays and clients together. The second also needs the desktop client and the built page.
   "integration-tests": [
     "tests/integration", "apps/bosund", "apps/api", "apps/client", "packages", "crates/bosund", "scripts/acceptance",
@@ -59,6 +61,7 @@ const desktopSync = /^tests\/integration\/desktop-(mobile-sync|rust-relay)-live\
 export function laneOfTest(file: string): Lane | "test" {
   if (file.startsWith("apps/bosund/")) return "daemon-tests";
   if (within(file, ["apps/api", "apps/relay"])) return "api-tests";
+  if (within(file, ["packages/cluster", "tests/integration/replicas"])) return "replica-tests";
   if (desktopSync.test(file)) return "desktop-sync-tests";
   if (file.startsWith("tests/integration/")) return "integration-tests";
   return "test";

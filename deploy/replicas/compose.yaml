@@ -1,0 +1,117 @@
+# Two API and two relay replicas behind nginx, on one PostgreSQL (through PgBouncer) and one Redis.
+# See README.md for the first start, updates and what to change for production.
+name: bosun
+
+x-service: &service
+  user: "65532:65532"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  restart: unless-stopped
+  healthcheck:
+    # Readiness, not liveness: a replica that is cut off from Redis or PostgreSQL recovers by itself.
+    test: [CMD, /usr/local/bin/bun, --no-env-file, -e, "fetch('http://127.0.0.1:3000/health/ready').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+    interval: 2s
+    timeout: 3s
+    retries: 3
+    start_period: 60s
+
+services:
+  api:
+    <<: *service
+    image: ${BOSUN_API_IMAGE:?Set BOSUN_API_IMAGE}
+    deploy:
+      replicas: 2
+    environment:
+      BOSUN_API_ORIGIN: ${BOSUN_API_ORIGIN:-http://127.0.0.1:8080}
+      BOSUN_WEB_ORIGINS: ${BOSUN_WEB_ORIGINS:-}
+      BOSUN_API_REGISTRATION: ${BOSUN_API_REGISTRATION:-invite}
+      BOSUN_TRUSTED_IP_HEADER: X-Real-IP
+      BETTER_AUTH_SECRET_FILE: /run/secrets/auth-secret
+      BOSUN_API_DATABASE_URL_FILE: /run/secrets/database-url
+      BOSUN_API_PG_POOL_MODE: transaction
+      BOSUN_API_REDIS_URL_FILE: /run/secrets/redis-url
+      BOSUN_API_SHUTDOWN_DELAY_SECONDS: "5"
+      BOSUN_API_RELAY_TRANSPORT: "1"
+      BOSUN_LIVE_RELAY_ORIGIN: ${BOSUN_LIVE_RELAY_ORIGIN:-ws://127.0.0.1:8081}
+      BOSUN_API_SIGNING_KID: replicas
+      BOSUN_API_SIGNING_KEY_FILE: /run/secrets/signing-key
+    volumes: ["./secrets:/run/secrets:ro"]
+    # Longer than the shutdown delay and the time a replica takes to finish its work.
+    stop_grace_period: 30s
+    depends_on:
+      redis: { condition: service_healthy }
+      pgbouncer: { condition: service_started }
+
+  relay:
+    <<: *service
+    image: ${BOSUN_RELAY_IMAGE:?Set BOSUN_RELAY_IMAGE}
+    deploy:
+      replicas: 2
+    environment:
+      BOSUN_API_ORIGIN: ${BOSUN_API_ORIGIN:-http://127.0.0.1:8080}
+      BOSUN_LIVE_RELAY_ORIGIN: ${BOSUN_LIVE_RELAY_ORIGIN:-ws://127.0.0.1:8081}
+      BOSUN_TRUSTED_IP_HEADER: X-Real-IP
+      BOSUN_RELAY_PUBLIC_KEYS_FILE: /run/secrets/relay-public-keys.json
+      BOSUN_RELAY_REDIS_URL_FILE: /run/secrets/redis-url
+      BOSUN_RELAY_SHUTDOWN_DELAY_SECONDS: "5"
+    volumes: ["./secrets:/run/secrets:ro"]
+    stop_grace_period: 30s
+    depends_on:
+      redis: { condition: service_healthy }
+
+  proxy:
+    image: nginx:1.29-alpine
+    ports: ["127.0.0.1:8080:8080", "127.0.0.1:8081:8081"]
+    volumes: ["./nginx.conf:/etc/nginx/nginx.conf:ro"]
+    restart: unless-stopped
+    depends_on: [api, relay]
+
+  redis:
+    image: redis:7.4-alpine
+    # An evicted key would look like a replica that is gone, so Redis has to refuse writes instead.
+    command: [redis-server, --appendonly, "yes", --maxmemory, 256mb, --maxmemory-policy, noeviction, --requirepass, "${REDIS_PASSWORD:?Run ./prepare.sh}"]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+    volumes: [redis:/data]
+    restart: unless-stopped
+
+  pgbouncer:
+    # 1.26.2
+    image: edoburu/pgbouncer@sha256:60da975e9d47dd4785df5f855ee803dd54a185cc9509a6c81497b18756cabc08
+    environment:
+      DB_HOST: postgres
+      DB_NAME: bosun
+      DB_USER: bosun
+      DB_PASSWORD: ${POSTGRES_PASSWORD:?Run ./prepare.sh}
+      AUTH_TYPE: scram-sha-256
+      POOL_MODE: transaction
+      # Each API replica also keeps one transaction open for its lease.
+      DEFAULT_POOL_SIZE: 40
+      MAX_CLIENT_CONN: 400
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: bosun
+      POSTGRES_USER: bosun
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    healthcheck:
+      test: [CMD, pg_isready, -U, bosun]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    volumes: [postgres:/var/lib/postgresql/data]
+    restart: unless-stopped
+
+volumes:
+  postgres:
+  redis:

@@ -116,6 +116,8 @@ export async function startReplicas({ apis = 2, relays = 2 } = {}) {
     relay: { BOSUN_RELAY_REDIS_URL_FILE: file("redis-url", redis.url), BOSUN_RELAY_REDIS_PREFIX: prefix + "relay:", BOSUN_RELAY_SHUTDOWN_DELAY_SECONDS: "1" },
   };
   const running = new Map<string, Replica>();
+  // A test run that ends early must not leave processes behind.
+  process.on("exit", () => { for (const replica of running.values()) replica.process.kill("SIGKILL"); });
   let created = 0;
 
   async function start(service: Service, { source, env = {}, waitReady = true }: StartOptions = {}): Promise<Replica> {
@@ -125,7 +127,7 @@ export async function startReplicas({ apis = 2, relays = 2 } = {}) {
     const probe = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
     const { port } = probe;
     probe.stop(true);
-    const process = Bun.spawn([
+    const child = Bun.spawn([
       Bun.which("bun")!, "--no-env-file", ...(service === "api" ? ["--preload", join(import.meta.dir, "providers.preload.ts")] : []),
       join(source ?? root, `apps/${service}/src/main.ts`),
     ], { cwd: dir, env: { ...environment[service], ...(source === undefined && shared[service]), PORT: String(port), ...env }, stdout: "pipe", stderr: "pipe" });
@@ -133,14 +135,14 @@ export async function startReplicas({ apis = 2, relays = 2 } = {}) {
       const decoder = new TextDecoder();
       for await (const chunk of stream) logs.push(...decoder.decode(chunk, { stream: true }).split("\n").filter(Boolean));
     };
-    const read = Promise.all([collect(process.stdout), collect(process.stderr)]);
-    const replica: Replica = { name, port, process, logs, exited: process.exited.then(async code => { await read; return code; }) };
+    const read = Promise.all([collect(child.stdout), collect(child.stderr)]);
+    const replica: Replica = { name, port, process: child, logs, exited: child.exited.then(async code => { await read; return code; }) };
     running.set(name, replica);
     void replica.exited.then(() => running.delete(name));
     await balancers[service].add(name, port);
     if (waitReady) {
       await until(() => {
-        if (process.exitCode !== null || process.signalCode !== null) throw new Error(`${name} ended: ${logs.join("\n")}`);
+        if (child.exitCode !== null || child.signalCode !== null) throw new Error(`${name} ended: ${logs.join("\n")}`);
         return balancers[service].ready().includes(name);
       }, 20_000, `${name}: ${logs.join("\n")}`);
     }
