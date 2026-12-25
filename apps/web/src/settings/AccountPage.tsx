@@ -6,7 +6,7 @@ import {
 import { Bullets, Button, ErrorLine, Field, Modal, MoreMenu, TextButton, type MenuEntry } from "../components/kit.tsx";
 import { Icon } from "../components/Icon.tsx";
 import { BottomSheet } from "../components/Primitives.tsx";
-import { OldDevices, splitDevices } from "../components/AccountDevices.tsx";
+import { OldDevices, splitDevices, UNNAMED } from "../components/AccountDevices.tsx";
 import { Section, StateDot } from "./parts.tsx";
 import { Group, ValueRow } from "./phone-kit.tsx";
 import { RemoveDialog, RenameDialog, useRemovals } from "./device-dialogs.tsx";
@@ -55,7 +55,8 @@ export function AccountPage({ source, onSignOut, onAddDevice, onOpenLoginMethods
   const groups = [
     { id: "clients", title: "客户端", items: shown.filter(d => d.role === "client") },
     { id: "machines", title: "机器", items: shown.filter(d => d.role === "machine") },
-    { id: "removed", title: "已移除", items: devices.filter(d => d.revokedAt !== undefined) },
+    // What a removed device wrote is no longer taken, its name included.
+    { id: "removed", title: "已移除", items: devices.filter(d => d.revokedAt !== undefined).map(d => (d.name === UNNAMED ? { ...d, name: "已移除的设备" } : d)) },
   ].filter(group => group.items.length > 0);
 
   const deviceRow = (device: DeviceRosterItem) => (

@@ -2118,6 +2118,10 @@ async fn handle_bridge_action(
             write_json_response(stream, 200, "OK", &val).await
         }
         Err(err) => {
+            let (err, code_used) = match err {
+                EngineError::SignInUnfinished(reason) => (*reason, true),
+                err => (err, false),
+            };
             let mut body = json!({ "ok": false, "error": err.to_string() });
             match &err {
                 EngineError::CommandRejected(reason) => body["code"] = json!(reason),
@@ -2137,6 +2141,9 @@ async fn handle_bridge_action(
             }
             if signs_in && let Some((code, status)) = err.sign_in_failure() {
                 body["account"] = json!({ "code": code, "status": status });
+            }
+            if code_used {
+                body["codeUsed"] = json!(true);
             }
             write_json_response(stream, 400, "Bad Request", &body)
             .await

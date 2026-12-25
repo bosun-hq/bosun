@@ -863,7 +863,7 @@ fn build_acp_policy_and_binding(
                     || c.lexical
                         .as_deref()
                         .is_some_and(|p| p.split('/').any(denied_project_component))
-            });
+            }) || crate::runtimes::risky_command::is_credential_file(&project_root.join(raw_path));
             let outside = cls.as_ref().is_some_and(|c| c.outside_project);
             let confined_read = !denied
                 && !outside

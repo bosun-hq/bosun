@@ -6,6 +6,8 @@ use bosun_protocol::CutoffItem;
 
 /// Another device usually finishes the key change of its own removal within this time.
 const HELP_AFTER: Duration = Duration::from_secs(10);
+/// The connection of a computer that just signed in takes a moment.
+const RETRIES: u32 = 15;
 const RETRY_UP_TO: Duration = Duration::from_secs(10 * 60);
 
 fn refused(code: &str) -> EngineError {
@@ -112,6 +114,30 @@ impl ClientEngine {
             Err(error) if !removed => Err(known_refusal(error)),
             _ => Ok(ActionOutcome::Ok),
         }
+    }
+
+    /// Takes the earlier entries of this computer off the account, so that it is listed once. What does not work now
+    /// is tried at the next sign-in.
+    pub(super) async fn replace_own_devices(&self, relay: &str, account: &str, own: &str) {
+        let creds = self.inner.credentials.as_ref();
+        let earlier = load_self_devices(creds, relay, account);
+        add_self_device(creds, relay, account, own);
+        for device in earlier.iter().filter(|id| *id != own) {
+            for _ in 0..RETRIES {
+                match self.remove_device(device).await {
+                    // It never was in this account, or is not a device that can be removed.
+                    Ok(_) => break,
+                    Err(EngineError::CommandRejected(code)) if code == "unknown_device" => break,
+                    Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
+                }
+            }
+        }
+        let still_there: Vec<String> = {
+            let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let active = |id: &String| d.device_list.as_ref().is_none_or(|list| list.is_active(id));
+            earlier.into_iter().filter(|id| id != own && active(id)).chain([own.to_owned()]).collect()
+        };
+        set_self_devices(creds, relay, account, &still_there);
     }
 
     /// Finishes the key change of a removal that was cut short, on this device or another.

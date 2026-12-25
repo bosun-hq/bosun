@@ -2,12 +2,13 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bosun_client_core::bosun_protocol::{PermissionMode, RuntimeId, WorkspaceMode};
 use bosun_client_core::{
     AppState, AuthState, ClientEngine, CredentialStore, EncryptedFileCredentialStore, EngineError,
-    LiveEngineConfig, MachineView, OsCredentialStore, RuntimeStatusView, ThemeMode,
-    default_data_directory, normalize_service_endpoints, visible_runtimes,
+    LiveEngineConfig, LocalStoreError, MachineView, OsCredentialStore, RuntimeStatusView, ThemeMode,
+    default_data_directory, normalize_service_endpoints, profiles::{open_existing_profile, open_readable_profile}, visible_runtimes,
 };
 
 /// Top-level route displayed in the Bosun Desktop window.
@@ -253,6 +254,8 @@ pub struct LaunchConfig {
     pub ui_mode: Option<UiShellMode>,
     pub web_dist_dir: Option<PathBuf>,
     pub print_web_url: bool,
+    /// Give the daemon of this computer the keys to answer sign-ins with, and stop. No window opens.
+    pub hand_over: bool,
 }
 
 impl Default for LaunchConfig {
@@ -272,6 +275,7 @@ impl Default for LaunchConfig {
             ui_mode: None,
             web_dist_dir: None,
             print_web_url: false,
+            hand_over: false,
         }
     }
 }
@@ -328,6 +332,7 @@ impl LaunchConfig {
                 "--offline" => cfg.offline = true,
                 "--skip-onboarding" => cfg.skip_onboarding = true,
                 "--print-web-url" => cfg.print_web_url = true,
+                "--hand-over" => cfg.hand_over = true,
                 "--ui" => {
                     if let Some(val) = iter.next() {
                         cfg.ui_mode = UiShellMode::parse(&val);
@@ -460,7 +465,14 @@ impl LaunchConfig {
 /// - Uses the real OS credential store (`OsCredentialStore`), or `EncryptedFileCredentialStore`
 ///   when `--credential-key-file` is explicitly provided for isolated profiles.
 /// - Never falls back silently to in-memory storage or wipes user data on store/credential/account
-///   errors.
+///   errors. Data that this build can't read stays where it is, and the person signs in again.
+const BUSY_TIME: Duration = Duration::from_secs(3);
+
+/// What `--hand-over` does. The daemon runs it, and tries again later when it fails.
+pub fn hand_over(config: &LaunchConfig) -> bool {
+    init_desktop_engine(config).is_ok_and(|(engine, _)| engine.lend_identity_and_wait())
+}
+
 pub fn init_desktop_engine(config: &LaunchConfig) -> Result<(ClientEngine, bool), EngineError> {
     if config.demo {
         return Ok((ClientEngine::new_demo(), false));
@@ -486,19 +498,31 @@ pub fn init_desktop_engine(config: &LaunchConfig) -> Result<(ClientEngine, bool)
         }
         None => (default_live.relay_url, default_live.account_url),
     };
-    let live_cfg = LiveEngineConfig {
+    let live = |data_dir, credentials| LiveEngineConfig {
         data_dir: Some(data_dir),
         credentials,
-        relay_url,
-        account_url,
+        relay_url: relay_url.clone(),
+        account_url: account_url.clone(),
         account_id: config.account_id.clone(),
         email: config.email.clone(),
         device_identity: None,
         dev_token: None,
         ..LiveEngineConfig::default()
     };
-
-    let engine = ClientEngine::new_live(live_cfg)?;
+    let engine = if config.hand_over {
+        open_existing_profile(&data_dir, credentials, live)?
+    } else {
+        // The app may be giving its keys to the daemon just now, without a window. That takes a moment.
+        let started = Instant::now();
+        loop {
+            match open_readable_profile(&data_dir, Arc::clone(&credentials), live) {
+                Err(EngineError::Store(LocalStoreError::Busy)) if started.elapsed() < BUSY_TIME => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                opened => break opened?,
+            }
+        }
+    };
     let st = engine.state();
     let should_auto_connect = !config.offline
         && matches!(st.auth_state, AuthState::SignedIn { .. })

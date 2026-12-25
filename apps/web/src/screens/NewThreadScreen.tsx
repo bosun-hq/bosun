@@ -469,6 +469,7 @@ export function NewThreadScreen({
     ...(onAttachmentsChange ? { onAttachmentsChange } : {}),
     onModelChange: pickModel,
     onModeChange: setPermissionMode,
+    clearsAtOnce: true,
     onSend: handleCreate,
     onSaveTodo: !project && canStart && source.setThreadWorkStatus && onCreatedUnsent ? saveTodo : undefined,
     ...(activeMachine ? { onOpenMachineSettings: () => onOpenMachineSettings(activeMachine.id) } : {}),

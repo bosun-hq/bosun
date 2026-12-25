@@ -1043,6 +1043,9 @@ pub struct SettingsView {
     /// The computer that this app runs on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_machine: Option<LocalMachineView>,
+    /// This version of the app can't read the sign-in of an earlier one, so the person signs in again.
+    #[serde(default)]
+    pub earlier_sign_in_unreadable: bool,
     /// The person has seen the page with the agents of this computer.
     #[serde(default)]
     pub agent_setup_done: bool,

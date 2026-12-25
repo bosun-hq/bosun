@@ -949,6 +949,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             local_daemon_running: true,
             local_machine_offer: None,
             local_machine: None,
+            earlier_sign_in_unreadable: false,
             agent_setup_done: true,
             pending_account: None,
             account_switch: None,

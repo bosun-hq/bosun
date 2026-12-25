@@ -221,9 +221,14 @@ impl ClientEngine {
     }
 
     pub(super) fn set_local_machine_allowed(&self, allowed: bool) {
-        if let AuthState::SignedIn { account_id, .. } = &self.state().auth_state {
-            persist_account_setting(&self.inner.store, account_id, SETTING_LOCAL_MACHINE_ALLOWED, Value::Bool(allowed));
-        }
+        let AuthState::SignedIn { account_id, .. } = &self.state().auth_state else {
+            return;
+        };
+        let store = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(store) = store.as_ref() else { return };
+        let mut accounts = local_machine_accounts(store);
+        accounts.insert(account_id.clone(), Value::Bool(allowed));
+        let _ = store.set_setting(None, SETTING_LOCAL_MACHINE_ALLOWED, Value::Object(accounts));
     }
 
     pub(super) fn local_machine_allowed(&self) -> Option<bool> {
@@ -231,7 +236,11 @@ impl ClientEngine {
             return None;
         };
         let store = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
-        store.as_ref()?.get_setting(Some(account_id), SETTING_LOCAL_MACHINE_ALLOWED).ok()??.as_bool()
+        let store = store.as_ref()?;
+        local_machine_accounts(store).get(account_id).and_then(Value::as_bool).or_else(|| {
+            // Where builds before the first release of this setting kept it.
+            store.get_setting(Some(account_id), SETTING_LOCAL_MACHINE_ALLOWED).ok()??.as_bool()
+        })
     }
 
     /// With `agreed` false, which is the check after each connection, it starts or enrolls the daemon only if the
@@ -363,6 +372,8 @@ impl ClientEngine {
         if !agreed {
             let allowed = self.local_machine_allowed();
             if let Found::Removed(device_id) = found {
+                // Someone took this computer out of the account. It comes back only when it is asked to.
+                self.set_local_machine_allowed(false);
                 return Ok(Outcome::RefusedRevoked { device_id });
             }
             if allowed != Some(true) {
@@ -480,6 +491,14 @@ impl ClientEngine {
     pub(super) fn has_running_threads(&self, device: &str) -> bool {
         let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
         d.thread_details.values().any(|t| t.is_running && t.summary.machine_id == device)
+    }
+}
+
+/// What was answered for each account. It belongs to the computer, so signing out does not forget it.
+fn local_machine_accounts(store: &LocalStore) -> serde_json::Map<String, Value> {
+    match store.get_setting(None, SETTING_LOCAL_MACHINE_ALLOWED) {
+        Ok(Some(Value::Object(accounts))) => accounts,
+        _ => serde_json::Map::new(),
     }
 }
 

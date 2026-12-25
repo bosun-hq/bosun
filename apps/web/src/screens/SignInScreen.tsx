@@ -43,6 +43,7 @@ import {
   savePersistedWebSession,
   subscribePendingOtpCrossTab,
   updatePendingOtpCooldown,
+  SignInUnfinishedError,
   validateRelayUrl,
   WebAccountClient,
   WebDeviceKeys,
@@ -1046,10 +1047,9 @@ export function SignInScreen({
     }
   };
 
-  const handleVerifyOtp = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const verifyOtp = async (code: string) => {
     const trimmedEmail = email.trim();
-    const trimmedOtp = otp.trim();
+    const trimmedOtp = code.trim();
     if (!trimmedEmail || !trimmedOtp) return;
     const validated = validatedServerOrError();
     if (!validated) return;
@@ -1124,12 +1124,24 @@ export function SignInScreen({
         setStep("email");
         const detail = accountErrorText(err, "请稍后再试").replace(/。$/, "");
         setErrorMsg(`邮箱已验证，但完成登录失败（${detail}）。请重试完成登录，或重新发送验证码。`);
+      } else if (err instanceof SignInUnfinishedError) {
+        setOtp("");
+        setStep("email");
+        const detail = err.code === "switch_declined" ? "没有换账号" : accountErrorText(err, "请稍后再试").replace(/。$/, "");
+        setErrorMsg(`验证码是对的，但登录没有完成：${detail}。请重新发送验证码。`);
       } else {
         setErrorMsg(accountErrorText(err, "登录验证失败，请重试。"));
       }
     } finally {
       setBusy(false);
     }
+  };
+
+  /** The sixth digit submits by itself. */
+  const enterOtp = (digits: string) => {
+    setOtp(digits);
+    setErrorMsg(null);
+    if (digits.length === 6 && digits !== otp && !busy) void verifyOtp(digits);
   };
 
   const resetToEmailStep = () => {
@@ -1710,7 +1722,12 @@ export function SignInScreen({
               )}
 
               {step === "otp" && (
-                <form noValidate onSubmit={handleVerifyOtp} className="bosun-signin__form">
+                <form
+                  noValidate
+                  onSubmit={e => {
+                    e.preventDefault();
+                    void verifyOtp(otp);
+                  }} className="bosun-signin__form">
                   <div className="bosun-signin__otp" data-invalid={errorMsg ? "true" : undefined}>
                     <label className="sr-only" htmlFor="signin-otp-input">
                       6 位验证码
@@ -1733,16 +1750,14 @@ export function SignInScreen({
                       data-testid="signin-otp-input"
                       value={otp}
                       onChange={e => {
-                        setOtp(sanitizeOtpInput(e.target.value));
-                        if (errorMsg) setErrorMsg(null);
+                        enterOtp(sanitizeOtpInput(e.target.value));
                       }}
                       onPaste={e => {
                         const pasted = e.clipboardData?.getData("text") ?? "";
                         const digits = sanitizeOtpInput(pasted);
                         if (digits) {
                           e.preventDefault();
-                          setOtp(digits);
-                          if (errorMsg) setErrorMsg(null);
+                          enterOtp(digits);
                         }
                       }}
                     />

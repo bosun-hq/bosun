@@ -4,7 +4,7 @@ import { removalNote, type BosunDataSource, type DeviceRosterItem } from "@bosun
 import { RemoveDialog, useRemovals } from "../settings/device-dialogs.tsx";
 import { useNewDevices } from "../state/new-devices.ts";
 
-const UNNAMED = "未命名设备";
+export const UNNAMED = "未命名设备";
 
 /**
  * Splits what the account lists into the devices a person knows, and leftovers of earlier sign-ins:

@@ -630,7 +630,8 @@ async fn native_sign_in_fails_closed_before_bind_resumes_after_drop_and_cleans_g
         })
         .await
         .expect_err("storage error must fail closed before remote bind");
-    assert!(matches!(err, EngineError::Credential(CredentialError::Locked)));
+    assert!(matches!(err, EngineError::SignInUnfinished(reason)
+        if matches!(*reason, EngineError::Credential(CredentialError::Locked))));
     assert_eq!(
         server_state.lock().unwrap().post_accounts_calls,
         0,
@@ -648,7 +649,7 @@ async fn native_sign_in_fails_closed_before_bind_resumes_after_drop_and_cleans_g
         })
         .await
         .expect_err("WS drop after POST /v0/accounts must surface error");
-    assert!(matches!(drop_err, EngineError::Relay(_)));
+    assert!(matches!(drop_err, EngineError::SignInUnfinished(reason) if matches!(*reason, EngineError::Relay(_))));
     let bound_account_id = server_state
         .lock()
         .unwrap()

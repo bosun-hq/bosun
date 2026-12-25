@@ -163,6 +163,9 @@ pub enum EngineError {
     /// A machine invite could not start, or no longer takes this step. `code` is machine-readable.
     #[error("Machine invite failed ({code})")]
     MachineInvite { code: String },
+    /// The one-time code was right and is used up, but the sign-in did not finish.
+    #[error("{0}")]
+    SignInUnfinished(Box<EngineError>),
     /// This computer could not be used or joined. `code` is machine-readable.
     #[error("Local machine unavailable ({code})")]
     LocalMachine { code: String },
@@ -2632,6 +2635,7 @@ impl ClientEngine {
                 local_daemon_running: local_status.running,
                 local_machine_offer: None,
                 local_machine: Some(local_machine::this_computer()),
+                earlier_sign_in_unreadable: false,
                 agent_setup_done: first_run.agent_setup_done,
                 account_switch: None,
                 usage_limit: None,
@@ -3215,7 +3219,17 @@ impl ClientEngine {
                         }
                         // The account removed this device meanwhile, so it needs new keys.
                         Err(_) if kept && self.account_device(&ws_url, &existing.account_id).is_none() => continue,
+                        // This computer's copy of the recovery key does not open the account now, for example
+                        // after the key was changed. A device that is online hands the keys over instead.
+                        Err(err @ RelayError::AuthFailed(_)) => {
+                            tracing::warn!(%err, "the kept recovery key does not open the account");
+                        }
+                        Err(err @ RelayError::Crypto(_)) if err.to_string().contains("missing_key") => {
+                            tracing::warn!(%err, "the kept recovery key does not open the account");
+                        }
+                        // The records of the account do not check out, or there is no connection.
                         Err(err) => {
+                            tracing::warn!(%err, "signing in with the kept recovery key stopped");
                             let _ = client.sign_out(&session.session_cookie).await;
                             return Err(EngineError::Relay(err));
                         }
@@ -6177,6 +6191,7 @@ impl ClientEngine {
                 let session = client.verify_email_otp(email.trim(), otp.trim()).await?;
                 self.complete_account_sign_in(&client, session, http_origin, ws_url)
                     .await
+                    .map_err(|err| EngineError::SignInUnfinished(Box::new(err)))
             }
 
             ClientAction::FetchAuthProviders { service_url } => {
@@ -6417,12 +6432,7 @@ impl ClientEngine {
                                 });
                                 return;
                             }
-                            add_self_device(
-                                engine.inner.credentials.as_ref(),
-                                &bg_ws_url,
-                                &bg_account,
-                                &active_dev_id,
-                            );
+                            engine.replace_own_devices(&bg_ws_url, &bg_account, &active_dev_id).await;
                         }
                         Err(err) => {
                             engine.handover_failed(&bg_ws_url, &bg_account, &bg_device, &err);
@@ -8892,6 +8902,7 @@ impl ClientEngine {
         let mut outbound: Vec<(RelayHandle, OutboundSyncAction)> = Vec::new();
         let mut hydrate_local_wakes: Option<String> = None;
         let mut trigger_local_reconcile = false;
+        let mut lend_identity = false;
         let mut finish_removal = None;
         let _ = self.mutate(|d| {
             if !d.relay_handle.as_ref().is_some_and(|current| current.is_same(from)) {
@@ -9339,6 +9350,8 @@ impl ClientEngine {
                             if d.local_direct_daemon_device.as_deref() == Some(device.as_str()) {
                                 hydrate_local_wakes = Some(device.clone());
                             }
+                            // It may have started again, without the keys to answer sign-ins with.
+                            lend_identity |= d.local_machine_device_id.as_deref() == Some(device.as_str());
                         } else {
                             d.online_devices.remove(&device);
                         }
@@ -9428,6 +9441,9 @@ impl ClientEngine {
         }
         if let Some(delay) = finish_removal {
             self.finish_removal_in(delay);
+        }
+        if lend_identity {
+            self.lend_identity();
         }
         if trigger_local_reconcile {
             let engine = self.clone();
@@ -11040,6 +11056,9 @@ fn apply_verified_meta_update(
 }
 
 /// The `title` metadata value, or the title from the thread's record when there is none.
+/// Stands in until the thread's own title or its first message has been read.
+const UNREAD_TITLE: &str = "正在读取的会话";
+
 /// Title of a thread that was never named. Every client derives the same one from the first message.
 fn title_from_message(text: &str) -> String {
     text.trim().chars().take(48).collect()
@@ -11051,12 +11070,12 @@ fn title_unnamed_thread(d: &mut EngineData, thread_id: &str, first_message: &str
         return;
     }
     if let Some(detail) = d.thread_details.get_mut(thread_id)
-        && detail.summary.title == thread_id
+        && detail.summary.title == UNREAD_TITLE
     {
         detail.summary.title = title.clone();
     }
     if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id)
-        && sum.title == thread_id
+        && sum.title == UNREAD_TITLE
     {
         sum.title = title;
     }
@@ -11490,7 +11509,7 @@ fn restore_verified_state_from_store(
             .get("title")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&tid)
+            .unwrap_or(UNREAD_TITLE)
             .to_owned();
         let machine_name = d
             .state
@@ -11964,7 +11983,7 @@ fn apply_verified_record_body(
                 .get("title")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or(thread_id)
+                .unwrap_or(UNREAD_TITLE)
                 .to_owned(),
             machine_id: writer_id.to_owned(),
             machine_name: machine_name.clone(),

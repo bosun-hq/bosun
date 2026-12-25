@@ -137,7 +137,7 @@ export function LocalMachineModal({
               <LocalMachineSteps step={step} />
             ) : otherAccount ? (
               <p style={{ margin: "4px 0 0", fontSize: 12.5, lineHeight: 1.6, color: "var(--description)" }}>
-                这台电脑现在在另一个账号里，一台电脑同时只能在一个账号里。换过来后它会退出原来的账号；原来的会话不会带到这个账号，也不会从这台电脑上删除。
+                这台电脑现在在另一个账号里，一台电脑同时只能在一个账号里。换过来后它会退出原来的账号；原来的会话不会带到这个账号，也不会从这台电脑上删除。原来的账号里还会列出这台电脑，显示离线，不用了可以在那个账号的“账号与设备”里移除。
               </p>
             ) : (
               <>

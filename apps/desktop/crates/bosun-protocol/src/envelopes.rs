@@ -7,7 +7,7 @@ use bosun_crypto::{
     signing_digest_jcs, xchacha20poly1305_open, xchacha20poly1305_seal,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::identity::{
     DeviceIdentity, DeviceList, IdentityError, Keyring, MAX_CT_BYTES, MAX_RECORD_CT_BYTES,
@@ -573,28 +573,19 @@ pub fn relay_auth_digest(
     challenge: &RelayAuthChallenge,
     mode: RelayAuthMode,
 ) -> Result<[u8; 32], CryptoError> {
-    #[derive(Serialize)]
-    struct AuthStatement<'a> {
-        v: u8,
-        t: &'static str,
-        relay: &'a str,
-        account: &'a str,
-        device: &'a str,
-        mode: &'static str,
-        nonce: &'a str,
-        at: i64,
-    }
-    let bytes = canonical_bytes(&AuthStatement {
-        v: PROTOCOL_VERSION,
-        t: "relay_auth",
-        relay: &challenge.relay,
-        account,
-        device,
-        mode: mode.as_str(),
-        nonce: &challenge.nonce,
-        at: challenge.at,
-    })?;
-    Ok(sha256_parts(&[&bytes]))
+    let RelayAuthChallenge { nonce, relay, at } = challenge;
+    let v = PROTOCOL_VERSION;
+    // The root key of the account signs a statement of its own, which names no device.
+    let statement = match mode {
+        RelayAuthMode::Device => json!({
+            "v": v, "t": "relay_auth", "relay": relay, "account": account, "device": device,
+            "mode": mode.as_str(), "nonce": nonce, "at": at,
+        }),
+        RelayAuthMode::Recovery => json!({
+            "v": v, "t": "relay_recovery_auth", "relay": relay, "account": account, "nonce": nonce, "at": at,
+        }),
+    };
+    Ok(sha256_parts(&[&canonical_bytes(&statement)?]))
 }
 
 pub fn relay_auth_response(
@@ -610,4 +601,24 @@ pub fn relay_auth_response(
         t: "auth".to_owned(),
         sig: b64u(&sig),
     })
+}
+
+#[cfg(test)]
+mod relay_auth_tests {
+    use super::*;
+
+    /// `relay-auth.test.ts` reads the same file, and the server checks what is in it.
+    #[test]
+    fn the_statement_is_the_one_the_server_checks() {
+        let cases = include_str!("../../../../../packages/protocol/src/relay-auth.cases.json");
+        let cases: Vec<Value> = serde_json::from_str(cases).unwrap();
+        assert_eq!(cases.len(), 2);
+        for case in cases {
+            let mode = if case["mode"] == "recovery" { RelayAuthMode::Recovery } else { RelayAuthMode::Device };
+            let challenge = serde_json::from_value(case["challenge"].clone()).unwrap();
+            let text = |key: &str| case[key].as_str().unwrap().to_owned();
+            let digest = relay_auth_digest(&text("account"), &text("device"), &challenge, mode).unwrap();
+            assert_eq!(b64u(&digest), text("digest"), "{}", case["mode"]);
+        }
+    }
 }

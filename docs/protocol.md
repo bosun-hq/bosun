@@ -2525,7 +2525,12 @@ configuration and withhold the affected capability.
 - **Codex.** For `approval_required` Bosun requests the `read-only`
   command sandbox with `networkAccess: false` and
   `approvalPolicy: "untrusted"`, and launches with built-in web search
-  disabled. These are settings Bosun requests. Which commands are trusted
+  disabled. For `auto_edit` it requests `approvalPolicy: "untrusted"` too,
+  so that the rules of that mode see each command, with the
+  `workspace-write` sandbox, network access, the temporary folders and the
+  existing caches of package managers. When the sandbox stops a command
+  that a person approved, the retry without it is part of that approval.
+  These are settings Bosun requests. Which commands are trusted
   and run without a request under `untrusted` is app-server policy. Bosun
   handles supported app-server approval requests and observes item
   notifications; managed MCP calls use the broker. Artifact tools and the
@@ -2725,14 +2730,17 @@ It still asks about:
   in Bosun's own folder outside its worktrees, wherever that folder is;
 - writes to protected paths, and commands that stop Bosun itself;
 - `git push`, and commands that run as the administrator (`sudo`);
-- commands that delete, move, overwrite or change the owner or permissions
+- commands that write, delete, move, overwrite or change the owner or permissions
   of something outside the project and the temporary folders, that remove
   the project folder or its `.git`, or that format disks or shut down;
 - file edits outside the project and the temporary folders, and Codex
   patches that delete, move or touch hidden files.
 
-A command is judged by its text before it runs. This is a guard against
-mistakes and no sandbox. A person's own ask or deny rule still applies.
+A command is judged by its text before it runs, together with the text of
+the shell scripts it runs or reads in. A script that can't be read, or that
+the same command changes first, asks. Other programs, such as `npm test`,
+`node` or `python`, are not looked into, and a file can change after the
+check. This is a guard against mistakes and no sandbox. A person's own ask or deny rule still applies.
 All modes require
 explicit approval for mutations of protected paths where mutations are
 permitted. For Claude Bash, Bosun gates the whole command before execution.
@@ -8943,7 +8951,7 @@ Inside the channel it then requires that `device` and `role` of the `join_reques
 
 **One entry per device.** A client keeps its device keys on the computer when it signs out, in the OS credential store or wrapped as in the threat model's web section, one per relay and account. The next sign-in to that account uses them again. Grants, thread keys, history and the session are cleared as in §11.9.1. If the device was removed meanwhile, the client drops the kept keys and joins with new ones.
 
-**The stand-in.** After the app has verified that the daemon of this computer is in its account, it sends over the local socket (§11.15.2) `{ v: 0, t: "local_handover_key", daemonInstanceId, account, relay, key, ckpt }`, where `key` is the exported identity of the app's own client device and `ckpt` its checkpoint. The daemon answers `local_handover_key_ok`, or refuses with `wrong_account` if it is not in that account on that relay, and with `invalid` for a machine key. It keeps the identity in memory only and MUST NOT write it to disk or pass it to a runtime. The app sends it again at each of its starts, so after a restart of the daemon no stand-in is there until the app was open once. The daemon opens a device socket with this identity only while the app has none, and does nothing on it but follow the rules above. It drops the identity when the machine leaves the account, or when the relay refuses the identity as revoked. This is an exception to §11.15.1, which holds for the local-only identity.
+**The stand-in.** After the app has verified that the daemon of this computer is in its account, it sends over the local socket (§11.15.2) `{ v: 0, t: "local_handover_key", daemonInstanceId, account, relay, key, ckpt }`, where `key` is the exported identity of the app's own client device and `ckpt` its checkpoint. The daemon answers `local_handover_key_ok`, or refuses with `wrong_account` if it is not in that account on that relay, and with `invalid` for a machine key. It keeps the identity in memory only and MUST NOT write it to disk or pass it to a runtime. The app sends it again at each of its starts, and whenever the daemon comes back online while the app is open. A daemon that has started without it, as after a restart of the computer, runs the app it came with as `bosun-desktop --hand-over`: that opens no window, reads the identity from the app's own credential store, sends it as above and stops. It never makes the credential store ask the person, and the daemon gives up after 5 tries. The daemon opens a device socket with this identity only while the app has none, and does nothing on it but follow the rules above. It drops the identity when the machine leaves the account, or when the relay refuses the identity as revoked. This is an exception to §11.15.1, which holds for the local-only identity.
 
 **Trust.** Whoever can sign in to the account can add a device and read the conversations. So can whoever controls the account service or the relay: it can announce a device of its own, and since nobody compares digits it can also stand in the middle of a handover. Encryption still keeps content and keys out of the server's storage, its backups and its logs, and from anyone who only listens. Three things limit an unwanted device: every device that gets in is an entry in the signed list, which cannot be hidden or taken back; every client shows a notice about it with a button that removes it; and removal rotates the keys (§11.9), so that the device reads nothing written afterwards. People who need more use a machine invitation or `code` mode, which do not depend on the server.
 

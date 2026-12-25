@@ -1511,6 +1511,7 @@ impl BosunApp {
             SubtaskStatus::Queued => (theme.helper, "排队中"),
             SubtaskStatus::Running => (theme.success, "执行中"),
             SubtaskStatus::WaitingInput => (theme.warning, "等待回复"),
+            SubtaskStatus::Paused => (theme.helper, "已暂停"),
             SubtaskStatus::Completed => (theme.success, "已完成"),
             SubtaskStatus::Cancelled => (theme.helper, "已取消"),
             SubtaskStatus::Failed => (theme.danger, "失败"),

@@ -419,7 +419,7 @@ function BosunShell({
           const authKind = ds.authStateKind();
           if (authKind === "signed_out") {
             nativeBridgeSourceRef.current = null;
-            setAuth({ status: "unauthenticated", notice: null, canRetryRestore: false });
+            setAuth({ status: "unauthenticated", notice: ds.signInNotice(), canRetryRestore: false });
             return;
           }
           const refusal = ds.accountRefusal();

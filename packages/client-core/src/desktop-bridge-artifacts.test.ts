@@ -280,16 +280,23 @@ test("answers and approvals keep the agent that made them, and a subtask card sh
       action: { server: "bosun", name: "spawn_task", input: { target: "dev_x", runtime: "agy", text: "看一下" } },
     }),
     approval("ap2", { approval_type: "command", command: "make", once_only: false }),
+    // Reading names a path, as an edit does.
+    approval("ap3", {
+      approval_type: "tool", tool: "Read", path: "/etc/x", changes: [{ path: "/etc/x", kind: "update", diff: "" }],
+      action: { server: "claude", name: "Read", input: { file_path: "/etc/x" } },
+    }),
   ]);
   (initial as unknown as { threadDetails: Record<string, object> }).threadDetails[THREAD] = {
     ...initial.threadDetails![THREAD], itemRuntimes: { a1: "codex", ap1: "codex" },
   };
   const bridge = makeBridge(initial, () => ({})).bridge;
-  const [a1, a2, ap1, ap2] = bridge.thread(THREAD)!.items;
+  const [a1, a2, ap1, ap2, ap3] = bridge.thread(THREAD)!.items;
   expect(a1).toMatchObject({ runtime: "Codex" });
   expect(a2).toMatchObject({ runtime: "Claude Code" });
   expect(ap1).toMatchObject({ who: "Codex · Mac Studio", onceOnly: true, tasks: [{ text: "看一下", where: ["未知机器", "Antigravity"] }] });
   expect(ap2).toMatchObject({ who: "Claude Code · Mac Studio" });
   expect(ap2).not.toHaveProperty("onceOnly");
+  expect(ap3).toMatchObject({ type: "tool", tool: { server: "claude", name: "Read" } });
+  expect(ap3).not.toHaveProperty("diffs");
   bridge.close();
 });

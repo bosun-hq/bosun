@@ -170,6 +170,8 @@ export interface MobileComposerProps {
   permissionCeiling?: PermissionMode;
   /** True inside an existing thread (runtime switch shows handover confirmation). */
   inThread?: boolean;
+  /** False while the thread has no message, so that there is nothing to hand to another runtime. */
+  started?: boolean;
   /** True on desktop workspace layout (>= 900px). */
   desktop?: boolean;
   /** Optional metadata shown in the quiet row beneath the desktop composer card. */
@@ -258,6 +260,7 @@ export function MobileComposer({
   permissionMode,
   permissionCeiling,
   inThread = false,
+  started = true,
   desktop = false,
   meta,
   files,
@@ -905,7 +908,7 @@ export function MobileComposer({
               <ModelPicker
                 machine={machine}
                 value={modelChoice}
-                inThread={inThread}
+                inThread={inThread && started}
                 compact={!desktop}
                 openRequest={modelOpenReq}
                 onSelect={onModelChange}

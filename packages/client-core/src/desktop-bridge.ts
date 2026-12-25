@@ -465,6 +465,7 @@ interface RustAppState {
     accountUrl?: string;
     localMachineOffer?: LocalMachineOffer;
     localMachine?: LocalMachineInfo;
+    earlierSignInUnreadable?: boolean;
     agentSetupDone?: boolean;
     pendingAccount?: PendingAccount | null;
     accountSwitch?: AccountSwitch;
@@ -877,6 +878,9 @@ function refusalText({ code, error }: { code?: string; error?: string }): string
   return localMachineErrorText(code) ?? (code && code !== "delivery_unknown" ? rejectionText(code) : undefined) ?? (error || undefined);
 }
 
+/** The one-time code was right and is used up, but the sign-in did not finish. */
+export class SignInUnfinishedError extends ProtocolError {}
+
 export class DesktopBridgeDataSource implements BosunDataSource {
   readonly mode = "live" as const;
   readonly clientKind = "bosun-desktop" as const;
@@ -1179,6 +1183,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       code?: string;
       to?: string;
       account?: { code?: string; status?: number | null };
+      codeUsed?: boolean;
       outcome?: Record<string, unknown>;
       snapshot?: BridgeSnapshotPayload;
       look?: number;
@@ -1190,6 +1195,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         code?: string;
         to?: string;
         account?: { code?: string; status?: number | null };
+        codeUsed?: boolean;
         outcome?: Record<string, unknown>;
         snapshot?: BridgeSnapshotPayload;
         look?: number;
@@ -1200,6 +1206,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     if (!resp.ok || data?.ok === false) {
       const moved = threadMovedError({ reason: data?.code, to: data?.to });
       if (moved) throw moved;
+      if (data?.codeUsed) throw new SignInUnfinishedError(data.account?.code ?? data.code ?? "internal", data.error ?? "");
       if (data?.account?.code) {
         throw new AccountHttpError(data.account.code, data.error ?? data.account.code, data.account.status ?? 0);
       }
@@ -1694,7 +1701,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         }
         const rawType = String(raw.approval_type ?? raw.type ?? raw.tool ?? "").toLowerCase();
         const approvalType: ApprovalItem["type"] =
-          rawType === "file_change" || rawType.includes("file") || approvalDiffs.length > 0
+          rawType === "file_change" || (raw.approval_type == null && (rawType.includes("file") || approvalDiffs.length > 0))
             ? "file_change"
             : rawType === "network"
               ? "network"
@@ -1703,6 +1710,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
               : rawType === "tool"
                 ? "tool"
                 : "command";
+        // Reading a file names a path as well, and changes nothing.
+        if (approvalType === "tool") approvalDiffs = [];
         const command = approvalType === "permissions" ? formatApprovalCommand({ type: rawType }, []) : formatApprovalCommand(raw, approvalDiffs);
         const grants = approvalGrants(raw.grants);
         const hosts = Array.isArray(raw.hosts) ? raw.hosts.filter((h): h is string => typeof h === "string" && h.length > 0) : [];
@@ -3117,6 +3126,13 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   async reconnect(): Promise<void> {
     if (this._authStateKind !== "signed_in" || !this.relayUrl || this.connection() === "connected") return;
     await this.connectDesktopRelay(this.relayUrl);
+  }
+
+  /** What the sign-in page says to someone who was signed in before the app was updated. */
+  signInNotice(): string | null {
+    return this.snapshot?.state.settings?.earlierSignInUnreadable
+      ? "这个版本读不到之前的登录信息，请重新登录。原来的数据没有删除，对话会从账号和这台电脑上取回。"
+      : null;
   }
 
   /** Why the server takes this device no more. The app has stopped connecting by then. */

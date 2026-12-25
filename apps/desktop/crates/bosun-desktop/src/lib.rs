@@ -8,6 +8,7 @@ pub mod components;
 pub mod config;
 mod page_storage;
 pub mod runtime_bridge;
+pub mod startup_problem;
 #[cfg(feature = "gui")]
 pub mod theme;
 #[cfg(feature = "gui")]
@@ -23,7 +24,7 @@ pub use app::{
 };
 pub use config::{
     AppView, LaunchConfig, SettingsPage, ShortcutIntent, ShortcutOutcome, UiShellMode,
-    init_desktop_engine,
+    hand_over, init_desktop_engine,
 };
 pub use runtime_bridge::RuntimeBridge;
 #[cfg(feature = "gui")]

@@ -143,25 +143,37 @@ pub fn codex_policy(mode: PermissionMode) -> (&'static str, &'static str) {
     }
 }
 
+/// The folders where package managers keep downloads. Installing packages fails if they can't write there.
+fn package_caches(home: &Path) -> Vec<String> {
+    [
+        ".npm", ".cache", ".pnpm-store", ".yarn", ".bun/install/cache", ".cargo/registry", ".cargo/git", ".gradle", ".m2",
+        "go/pkg", ".local/share/pnpm", "Library/pnpm", "Library/Caches",
+    ]
+    .iter()
+    .map(|folder| home.join(folder))
+    .filter(|folder| folder.is_dir())
+    .map(|folder| folder.to_string_lossy().into_owned())
+    .collect()
+}
+
 /// Maps Bosun `PermissionMode` to Codex app-server v2 `turn/start` `(approvalPolicy, sandboxPolicy)`.
 pub fn codex_turn_policies(mode: PermissionMode, cwd: &str) -> (&'static str, Value) {
     match mode {
         PermissionMode::ReadOnly => ("never", json!({ "type": "readOnly" })),
         PermissionMode::ApprovalRequired => ("untrusted", json!({ "type": "readOnly" })),
         PermissionMode::Auto | PermissionMode::AutoEdit => {
-            let roots = if cwd.is_empty() {
-                json!([])
-            } else {
-                json!([cwd])
-            };
+            let project = (!cwd.is_empty()).then(|| cwd.to_owned());
+            let roots: Vec<String> = project.into_iter().chain(package_caches(&crate::config::user_home())).collect();
             (
-                "on-request",
+                // Codex asks Bosun about each command, and Bosun's own rules decide which ones a person sees.
+                // With `on-request` it would run whatever the sandbox allows, and nobody would know.
+                "untrusted",
                 json!({
                     "type": "workspaceWrite",
                     "writableRoots": roots,
-                    "networkAccess": false,
-                    "excludeTmpdirEnvVar": true,
-                    "excludeSlashTmp": true,
+                    "networkAccess": true,
+                    "excludeTmpdirEnvVar": false,
+                    "excludeSlashTmp": false,
                 }),
             )
         }
@@ -1751,6 +1763,8 @@ struct CodexRpc {
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, AdapterError>>>>,
     next_id: AtomicU64,
     alive: AtomicBool,
+    /// The commands a person approved, by item. Codex asks a second time when its sandbox got in the way.
+    approved: StdMutex<HashMap<String, Value>>,
 }
 
 impl CodexRpc {
@@ -1928,6 +1942,7 @@ impl CodexProcess {
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             alive: AtomicBool::new(true),
+            approved: StdMutex::default(),
         });
         let active_turn_tx: Arc<Mutex<Option<mpsc::UnboundedSender<TurnEvent>>>> =
             Arc::new(Mutex::new(None));
@@ -3647,19 +3662,24 @@ done
             codex_turn_policies(PermissionMode::ApprovalRequired, "/work/repo"),
             ("untrusted", json!({ "type": "readOnly" }))
         );
+        let (asks, mut sandbox) = codex_turn_policies(PermissionMode::AutoEdit, "/work/repo");
+        let roots = sandbox.as_object_mut().unwrap().remove("writableRoots").unwrap();
+        assert_eq!(roots[0], "/work/repo");
         assert_eq!(
-            codex_turn_policies(PermissionMode::AutoEdit, "/work/repo"),
+            (asks, sandbox),
             (
-                "on-request",
+                "untrusted",
                 json!({
                     "type": "workspaceWrite",
-                    "writableRoots": ["/work/repo"],
-                    "networkAccess": false,
-                    "excludeTmpdirEnvVar": true,
-                    "excludeSlashTmp": true
+                    "networkAccess": true,
+                    "excludeTmpdirEnvVar": false,
+                    "excludeSlashTmp": false
                 })
             )
         );
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".cargo/registry")).unwrap();
+        assert_eq!(package_caches(home.path()), [home.path().join(".cargo/registry").to_string_lossy()]);
         assert_eq!(
             codex_turn_policies(PermissionMode::FullAccess, "/work/repo"),
             ("never", json!({ "type": "dangerFullAccess" }))
@@ -3761,7 +3781,7 @@ while IFS= read -r line; do
         printf '{{"method":"item/agentMessage/delta","params":{{"delta":"full-ok"}}}}\n'
         printf '{{"method":"turn/completed","params":{{"threadId":"codex_thr_mode","turn":{{"status":"completed"}}}}}}\n'
       else
-        case "$line" in *'"approvalPolicy":"on-request"'*'"type":"workspaceWrite"'*) ;; *) echo "turn2 missing auto_edit policy: $line" >&2; exit 84 ;; esac
+        case "$line" in *'"approvalPolicy":"untrusted"'*'"type":"workspaceWrite"'*) ;; *) echo "turn2 missing auto_edit policy: $line" >&2; exit 84 ;; esac
         printf '{{"id":%s,"result":{{"turn":{{"id":"t2"}}}}}}\n' "$id"
         printf '{{"id":603,"method":"item/fileChange/requestApproval","params":{{"itemId":"f2","changes":[{{"path":"b.txt","kind":"update","diff":"+y"}}]}}}}\n'
         IFS= read -r r3
