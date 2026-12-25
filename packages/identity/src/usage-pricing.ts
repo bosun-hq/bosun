@@ -7,8 +7,7 @@
 // The estimates cover tokens only and exclude service-tier discounts and tool fees.
 // Gemini: https://ai.google.dev/gemini-api/docs/pricing and https://cloud.google.com/vertex-ai/generative-ai/pricing
 // Gemini 3.6, 3.7 and 3.8 Flash cost twice as much from 2027-01-01.
-// Codex auto-review runs on GPT-5.6 Luna since 2026-07-30:
-// https://community.openai.com/t/announcing-a-major-price-drop-for-5-6-terra-and-luna-and-fast-mode-for-5-6-sol/1388484
+// "codex-auto-review" has no published price.
 export const PRICING_AS_OF = "2026-12-25";
 const SHORT_CACHE_WRITE_MULTIPLIER = 1.25;
 
@@ -140,13 +139,6 @@ export const PRICES: Readonly<Record<string, ModelPrice>> = {
     longContext: { thresholdTokens: 272_000, input: 4, cacheRead: 0.4, output: 18, fastMultiplier: 2 },
   },
   "gpt-5.6-luna": {
-    fastMultiplier: 2,
-    input: 0.2,
-    cacheRead: 0.02,
-    output: 1.2,
-    longContext: { thresholdTokens: 272_000, input: 0.4, cacheRead: 0.04, output: 1.8, fastMultiplier: 2 },
-  },
-  "codex-auto-review": {
     fastMultiplier: 2,
     input: 0.2,
     cacheRead: 0.02,

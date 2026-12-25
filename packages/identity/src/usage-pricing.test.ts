@@ -28,7 +28,7 @@ describe("usage-pricing", () => {
 
   test.each([
     ["claude-opus-5-6", 4, 0.2, 20], ["claude-sonnet-5-6", 2, 0.1, 10], ["claude-haiku-5-5", 0.1, 0.01, 0.5],
-    ["codex-auto-review", 0.2, 0.02, 1.2], ["gpt-5.6-luna", 0.2, 0.02, 1.2], ["gpt-5.6-terra", 2, 0.2, 12], ["gpt-5.6-sol", 5, 0.5, 30],
+    ["gpt-5.6-luna", 0.2, 0.02, 1.2], ["gpt-5.6-terra", 2, 0.2, 12], ["gpt-5.6-sol", 5, 0.5, 30],
     ["gemini-3.7-flash", 0.75, 0.075, 3.75], ["gemini-3.5-flash", 1.5, 0.15, 9], ["gemini-3.5-flash-lite", 0.3, 0.03, 2.5],
     ["gemini-3.1-flash-lite", 0.25, 0.025, 1.5],
   ] as const)("%s has its published price", (model, input, cacheRead, output) => {

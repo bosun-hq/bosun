@@ -524,8 +524,6 @@ const PRICES: &[(&str, ModelPrice)] = &[
     ("gpt-5.6-sol", codex_price(5.0, 0.5, 30.0, Some(2.0), 10.0, 1.0, 45.0, Some(2.0))),
     ("gpt-5.6-terra", codex_price(2.0, 0.2, 12.0, Some(2.0), 4.0, 0.4, 18.0, Some(2.0))),
     ("gpt-5.6-luna", codex_price(0.2, 0.02, 1.2, Some(2.0), 0.4, 0.04, 1.8, Some(2.0))),
-    // Runs on GPT-5.6 Luna.
-    ("codex-auto-review", codex_price(0.2, 0.02, 1.2, Some(2.0), 0.4, 0.04, 1.8, Some(2.0))),
     // Google Gemini (AI Studio Standard tier / Antigravity)
     (
         "gemini-2.5-pro",
@@ -8723,7 +8721,6 @@ mod tests {
         for (model, usd) in [
             ("claude-opus-5-6", 2.42),
             ("claude-sonnet-5-6", 1.21),
-            ("codex-auto-review", 0.142),
             ("gpt-5.6-sol", 3.55),
             ("gemini-3.7-flash-preview", 0.4575),
             ("gemini-3.5-flash-lite", 0.283),

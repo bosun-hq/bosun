@@ -283,13 +283,13 @@ test("按 token 类型 and the cache notes say 部分 when the model buckets lea
 test("按 token 类型: an unpriced model's tokens count but not its cost, and usage without a breakdown says nothing", () => {
   const mixed = usageViewFor("cost", input("model", false, typed([
     { model: "claude-opus-5-5", inputTokens: 1_000_000, outputTokens: 0, estimatedCostUsd: 1, cacheReadTokens: 600_000, cacheWriteTokens: 0 },
-    { model: "codex-mini", inputTokens: 200_000, outputTokens: 0, estimatedCostUsd: null, cacheReadTokens: 100_000, cacheWriteTokens: 0 },
+    { model: "codex-auto-review", inputTokens: 200_000, outputTokens: 0, estimatedCostUsd: null, cacheReadTokens: 100_000, cacheWriteTokens: 0 },
   ]))).tokenTypes!;
   expect(mixed.find((l) => l.key === "cacheRead")).toMatchObject({ tokens: "700k", cost: "US$0.12", partial: true });
   expect(mixed.find((l) => l.key === "input")).toMatchObject({ partial: true });
   // Only the unpriced model has this type: no cost, not a zero.
   const onlyUnpriced = usageViewFor("cost", input("model", false, typed([
-    { model: "codex-mini", inputTokens: 200_000, outputTokens: 0, estimatedCostUsd: null, cacheReadTokens: 0, cacheWriteTokens: 0 },
+    { model: "codex-auto-review", inputTokens: 200_000, outputTokens: 0, estimatedCostUsd: null, cacheReadTokens: 0, cacheWriteTokens: 0 },
   ]))).tokenTypes!;
   expect(onlyUnpriced).toEqual([{ key: "input", label: "未缓存的输入", tokens: "200k", cost: "—", costMuted: true, partial: false, bar: 1 }]);
   // No model rows, or rows from a writer without cache counts: the card has no data.
