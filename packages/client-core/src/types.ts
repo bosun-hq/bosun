@@ -294,6 +294,8 @@ export interface ThreadSummary {
   group?: string;
   /** On a main chat: what the person decided about its tickets, by ticket id. */
   ticketMarks?: Readonly<Record<string, TicketMark>>;
+  /** What devices of the account have typed here and not sent, where that is synced. */
+  drafts?: readonly SyncedDraft[];
   /** The links that this thread recorded itself. `linkedThreads` joins them with those of the other side. */
   links?: readonly ThreadLink[];
   /** Set while the thread waits for the reset of a usage limit. Its machine holds what is sent to it. */
@@ -1030,6 +1032,13 @@ export interface UsageSnapshot {
   consent?: UsageConsentRequest[];
 }
 
+/** A text that waits in the input box of a device. */
+export interface SyncedDraft {
+  device: string;
+  text: string;
+  at: number;
+}
+
 export interface DeviceRosterItem {
   device: string;
   name: string;
@@ -1281,6 +1290,8 @@ export interface BosunDataSource {
   setThreadGroup?(threadId: ThreadId, group: string | null): Promise<void>;
   /** The same two for a ticket, which has no thread yet. */
   setTicketMark?(chatId: ThreadId, ticketId: string, mark: TicketMark): Promise<void>;
+  /** Shows the account's other devices what is typed here and not sent. `null` takes it back. */
+  publishDraft?(threadId: ThreadId, text: string | null): Promise<void>;
   /** Deletes a ticket that was not started. */
   deleteTicket?(chatId: ThreadId, ticketId: string): Promise<void>;
   /** Links two Threads, or removes the link. Resolves once one of their machines, if one is online, recorded it. */

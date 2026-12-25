@@ -1,12 +1,13 @@
 // A table of a message: sorted by a press on a column's head, numbers to the right in even figures, signed numbers in the
 // colours of rise and fall, and the first column fixed while the others scroll sideways.
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { tableCsv } from "./table-csv.ts";
 import { useMessageText } from "./context.ts";
 import { FormulaView } from "./formula.tsx";
 import type { Span } from "./inline.ts";
 import { MessageLink } from "./MessageLink.tsx";
 import { splitMath } from "./math.ts";
-import { LIMITS, nextSort, sortOrder, type TableData } from "./spec.ts";
+import { LIMITS, nextSort, sortOrder, toCsv, type TableData } from "./spec.ts";
 
 /** A longer table that arrives complete shows its first rows until it is opened. */
 export const TABLE_COLLAPSE_AFTER = 15;
@@ -56,8 +57,10 @@ export function DataTable({ table }: { table: TableData }) {
     else if (sign && "-−–".includes(sign)) names.push("is-down");
     return names.join(" ") || undefined;
   };
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => { tableCsv.set(box.current!, () => toCsv(table)); }, [table]);
   return (
-    <div className="md-table">
+    <div className="md-table" ref={box}>
       <div className="md-table__scroll">
         <table style={{ gridTemplateColumns: `fit-content(220px) repeat(${Math.max(1, table.head.length - 1)}, auto)` }}>
           <thead>

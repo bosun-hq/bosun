@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import {
   addQuote,
+  withQuotes,
   type DraftQuote,
   dispatchTargets,
   workspaceKind,
@@ -76,7 +77,8 @@ import { QueuedBubbles } from "../components/QueuedBubbles.tsx";
 import type { ProjectFiles } from "../components/useProjectFiles.ts";
 import { sendWithDiffNotes } from "../state/diff-notes.ts";
 import { sendKept } from "../state/drafts.ts";
-import { DraftRecovery } from "../components/ComposerDrafts.tsx";
+import { useDraftElsewhere, usePublishedDraft } from "../state/draft-sync.ts";
+import { DraftElsewhere, DraftRecovery } from "../components/ComposerDrafts.tsx";
 import { ArtifactCard } from "../components/TimelineCards.tsx";
 import { ApprovalCard, type FullAccess } from "../components/cards/ApprovalCard.tsx";
 import { PlanReviewCard } from "../components/cards/PlanReviewCard.tsx";
@@ -335,6 +337,9 @@ export function ThreadScreen({
   const [focusOnQuote, setFocusOnQuote] = useState(0);
   const quotes = keptQuotes ?? ownQuotes;
   const setQuotes = onQuotesChange ?? setOwnQuotes;
+  const written = withQuotes(quotes, draft ?? "");
+  usePublishedDraft(source, threadId, written, chat.syncDrafts && draft !== undefined);
+  const elsewhere = useDraftElsewhere(source, snapshot?.summary, chat.syncDrafts);
   /** The subtask that the next message goes to. */
   const [replyTo, setReplyTo] = useState<string>();
   const preparing = usePreparing(snapshot);
@@ -629,6 +634,7 @@ export function ThreadScreen({
           return (
             <TaskResult
               item={item}
+              phone={!desktop}
               md={said.text}
               {...(said.original ? { original: said.original } : {})}
               title={subtaskResultTitle(items, item.subtaskResult)}
@@ -637,13 +643,14 @@ export function ThreadScreen({
             />
           );
         }
-        return <UserMessage item={item} last={item.id === lastMessage} onQuote={quote} onFork={forkFrom(item.id)} />;
+        return <UserMessage item={item} phone={!desktop} last={item.id === lastMessage} onQuote={quote} onFork={forkFrom(item.id)} />;
 
       case "assistant": {
         const live = !!item.streaming && summary.running;
         return (
           <AssistantMessage
             item={item}
+            phone={!desktop}
             live={live}
             footer={answers.owners.has(item.id)}
             open={live || (item.id === answers.tail && summary.running)}
@@ -1027,7 +1034,21 @@ export function ThreadScreen({
         quotes={quotes}
         onQuotesChange={setQuotes}
         focusRequest={focusOnQuote}
-        drafts={<DraftRecovery key={threadId} snapshot={snapshot} />}
+        drafts={
+          <>
+            <DraftRecovery key={threadId} snapshot={snapshot} />
+            {elsewhere && elsewhere.text !== written && (
+              <DraftElsewhere
+                device={elsewhere.name} text={elsewhere.text} onDismiss={elsewhere.settle}
+                onTake={onDraftChange && (() => {
+                  onDraftChange([draft, elsewhere.text].filter(text => text?.trim()).join("\n\n"));
+                  elsewhere.settle();
+                  setFocusOnQuote(n => n + 1);
+                })}
+              />
+            )}
+          </>
+        }
         onModelChange={choice => {
           // The machine changes the runtime of a paused thread only along with the end of the pause.
           if (summary.usagePause && choice.runtimeId !== summary.location.runtimeId) return runtimeSwitch.ask(choice);

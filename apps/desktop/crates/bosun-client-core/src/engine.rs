@@ -280,6 +280,8 @@ pub enum TaskChange {
     /// Adds a ticket (`rev` 0) or changes one.
     SaveTicket { ticket: String, rev: u64, title: String, text: String },
     CloseTicket { ticket: String },
+    /// What is typed on this device and not sent. `None` takes it back.
+    Draft { text: Option<String> },
     SaveBrief { rev: u64, text: String },
 }
 
@@ -8711,6 +8713,11 @@ impl ClientEngine {
                 let mark = json!({ "done": done, "group": group(name) });
                 return self.set_thread_meta(thread_id, &format!("{TICKET_MARK}{ticket}"), mark).await;
             }
+            TaskChange::Draft { text } => {
+                let device = self.inner.data.lock().unwrap_or_else(|e| e.into_inner()).identity.device.clone();
+                let draft = text.map(|text| json!({ "text": text, "refs": [], "attachments": [] }));
+                return self.set_thread_meta(thread_id, &format!("{DRAFT}{device}"), json!(draft)).await;
+            }
             TaskChange::SaveTicket { ticket, rev, title, text } => {
                 json!({ "op": "project_ticket_set", "thread": thread_id, "ticket": ticket, "rev": rev, "title": title, "text": text })
             }
@@ -11277,11 +11284,18 @@ fn persist_meta_cursor(d: &EngineData, store_mutex: &Mutex<Option<LocalStore>>, 
 /// The person's decision about a ticket is a field of the main chat, named after the ticket.
 const TICKET_MARK: &str = "ticketMark:";
 
+/// What a device has typed is a field of the thread, named after the device.
+const DRAFT: &str = "draft:";
+
 /// The synced fields about a task, with the time each was set.
 fn task_fields_of(ms: &MetaState) -> Map<String, Value> {
     ms.fields
         .iter()
-        .filter(|(name, _)| matches!(name.as_str(), "workStatus" | "group" | "ticket") || name.starts_with(TICKET_MARK))
+        .filter(|(name, (_, hlc))| {
+            matches!(name.as_str(), "workStatus" | "group" | "ticket")
+                || name.starts_with(TICKET_MARK)
+                || name.strip_prefix(DRAFT).is_some_and(|device| device == hlc.dev)
+        })
         .filter(|(name, (value, _))| !value.is_null() || *name == "ticket")
         .map(|(name, (value, hlc))| (name.clone(), json!({ "value": value, "at": hlc.wall })))
         .collect()

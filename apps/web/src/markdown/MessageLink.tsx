@@ -10,11 +10,11 @@ export function MessageLink({ href = "", children }: { href?: string | undefined
   const external = externalLinkUrl(href);
   if (external) {
     const onClick = openGitHub && ((event: MouseEvent) => { if (isPlainPress(event) && openGitHub(external)) event.preventDefault(); });
-    return <a className="md-link" href={external} title={external} target="_blank" rel="noopener noreferrer" onClick={onClick}>{children}</a>;
+    return <a className="md-link" data-href={external} href={external} title={external} target="_blank" rel="noopener noreferrer" onClick={onClick}>{children}</a>;
   }
   const thread = /^bosun:\/\/thread\/([\w-]+)(?:\/|$)/.exec(href)?.[1];
-  if (thread && openThread) return <button type="button" className="md-link" onClick={() => openThread(thread)}>{children}</button>;
+  if (thread && openThread) return <button type="button" className="md-link" data-href={href} onClick={() => openThread(thread)}>{children}</button>;
   const file = openFile && pictures && linkedFile(href, pictures.projectRoot, pictures.folder);
-  if (file) return <button type="button" className="md-link" title={href} onClick={() => openFile(file.path, file.line)}>{children}</button>;
-  return <span className="md-link md-link--inert" title={href}>{children}</span>;
+  if (file) return <button type="button" className="md-link" data-href={href} title={href} onClick={() => openFile(file.path, file.line)}>{children}</button>;
+  return <span className="md-link md-link--inert" data-href={href} title={href}>{children}</span>;
 }

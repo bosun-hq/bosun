@@ -53,6 +53,7 @@ export * from "./models/pull-requests.ts";
 export { CommandRejection } from "./command-rejection.ts";
 export * as github from "./github/index.ts";
 export type { GitHubPreviewSource } from "./github/previews.ts";
+export { clearPublishedDrafts, draftElsewhere } from "./models/synced-drafts.ts";
 export * from "./models/task-marks.ts";
 export * from "./models/work-tasks.ts";
 export * from "./models/composer-menu.ts";

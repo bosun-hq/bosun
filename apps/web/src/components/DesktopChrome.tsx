@@ -52,7 +52,7 @@ import {
   type ThreadSnapshot,
   type ThreadSummary,
 } from "@bosun/client-core";
-import { ThreadMenuButton } from "./ThreadMenu.tsx";
+import { ThreadMenuButton, ThreadRowShell } from "./ThreadMenu.tsx";
 import { ThreadListState, useLoadPhase } from "./Loading.tsx";
 import { useThreadActions } from "./ThreadActions.tsx";
 import { SearchInput } from "./FormControls.tsx";
@@ -523,16 +523,13 @@ export function DesktopSidebar({
 
                     return (
                       <div key={thread.id}>
-                        <div
+                        <ThreadRowShell
+                          thread={thread}
                           className={`bosun-sidebar-thread-shell${selected ? " bosun-sidebar-thread-shell--active" : ""}${rowMenuOpen ? " bosun-sidebar-thread-shell--menu-open" : ""}`}
                           data-testid={`thread-row-shell:${thread.id}`}
                           onMouseEnter={e => scheduleHover(thread.id, e.currentTarget)}
                           onMouseLeave={cancelHover}
-                          onContextMenu={e => {
-                            e.preventDefault();
-                            cancelHover();
-                            setOpenRowMenuId(thread.id);
-                          }}
+                          onContextMenu={cancelHover}
                         >
                           <div
                             className={`bosun-sidebar-thread${selected ? " bosun-sidebar-thread--active" : ""}`}
@@ -652,7 +649,7 @@ export function DesktopSidebar({
                               }}
                             />
                           </div>
-                        </div>
+                        </ThreadRowShell>
 
                         {childTasks.map(sub => {
                           const subStatus: TileStatus =
@@ -1088,13 +1085,10 @@ export function DesktopSidebar({
                 const display = taskDisplayTitle(thread.title, ticket);
                 const rowMenuOpen = openRowMenuId === thread.id;
                 return (
-                  <div
+                  <ThreadRowShell
                     key={thread.id}
+                    thread={thread}
                     className={`bosun-sidebar-thread-shell${selected ? " bosun-sidebar-thread-shell--active" : ""}${rowMenuOpen ? " bosun-sidebar-thread-shell--menu-open" : ""}`}
-                    onContextMenu={e => {
-                      e.preventDefault();
-                      setOpenRowMenuId(thread.id);
-                    }}
                   >
                     <div
                       role="button"
@@ -1132,7 +1126,7 @@ export function DesktopSidebar({
                         }}
                       />
                     </div>
-                  </div>
+                  </ThreadRowShell>
                 );
               })}
           </div>

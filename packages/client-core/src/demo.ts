@@ -2978,7 +2978,14 @@ export function deriveWebPushCekAndNonce(
     this.mark(chatId, "ticketMarks", { ...this.getThreadOrThrow(chatId).summary.ticketMarks, [ticketId]: mark });
   }
 
-  private mark<K extends "title" | "workStatus" | "ticketKey" | "group" | "ticketMarks">(threadId: ThreadId, field: K, value: ThreadSummary[K] | undefined): void {
+  async publishDraft(threadId: ThreadId, text: string | null): Promise<void> {
+    const own = this.devicesList.find(device => device.current)?.device;
+    if (!own) return;
+    const others = this.getThreadOrThrow(threadId).summary.drafts?.filter(draft => draft.device !== own) ?? [];
+    this.mark(threadId, "drafts", [...others, ...(text?.trim() ? [{ device: own, text, at: this.now() }] : [])]);
+  }
+
+  private mark<K extends "title" | "workStatus" | "ticketKey" | "group" | "ticketMarks" | "drafts">(threadId: ThreadId, field: K, value: ThreadSummary[K] | undefined): void {
     const { summary } = this.getThreadOrThrow(threadId);
     if (value === undefined) delete summary[field];
     else summary[field] = value;

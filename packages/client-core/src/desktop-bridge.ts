@@ -1,4 +1,5 @@
 import { approvalDetails } from "./models/approval-details.ts";
+import { draftValue, isPublished } from "./models/synced-drafts.ts";
 import { taskMetaOf } from "./models/task-marks.ts";
 import { readProjectTicket, readThreadBrief, type ProjectTicketEdit, type ThreadBriefEdit } from "./models/thread-brief.ts";
 import { answerChildApproval } from "./child-approval.ts";
@@ -3031,6 +3032,13 @@ export class DesktopBridgeDataSource implements BosunDataSource {
 
   async setThreadGroup(threadId: ThreadId, name: string | null): Promise<void> {
     await this.changeTask(threadId, { type: "group", name });
+  }
+
+  async publishDraft(threadId: ThreadId, text: string | null): Promise<void> {
+    const own = this.devices().find(device => device.current)?.device;
+    const value = draftValue(text);
+    if (!own || isPublished(this.thread(threadId)?.summary, own, value)) return;
+    await this.changeTask(threadId, { type: "draft", text: value?.text ?? null });
   }
 
   async setTicketMark(chatId: ThreadId, ticketId: string, { done, group }: TicketMark): Promise<void> {

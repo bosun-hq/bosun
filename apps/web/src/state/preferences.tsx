@@ -28,12 +28,14 @@ export interface ChatPreferences {
   statusInTitle: boolean;
   /** Says above the composer that 90% of a usage limit is used. */
   remindLimit: boolean;
+  /** Shows what is typed here and not sent on the account's other devices. */
+  syncDrafts: boolean;
 }
 
-export const DEFAULT_CHAT: ChatPreferences = { subtaskReplies: "child", toolDisplay: "all", executionLocation: true, announce: "status", statusInTitle: false, remindLimit: true };
+export const DEFAULT_CHAT: ChatPreferences = { subtaskReplies: "child", toolDisplay: "all", executionLocation: true, announce: "status", statusInTitle: false, remindLimit: true, syncDrafts: false };
 
 function readChat(raw: Partial<ChatPreferences> | undefined): ChatPreferences {
-  const { subtaskReplies, toolDisplay, executionLocation, announce, statusInTitle, remindLimit } = raw && typeof raw === "object" ? raw : {};
+  const { subtaskReplies, toolDisplay, executionLocation, announce, statusInTitle, remindLimit, syncDrafts } = raw && typeof raw === "object" ? raw : {};
   return {
     subtaskReplies: subtaskReplies === "parent" ? "parent" : "child",
     toolDisplay: toolDisplay === "failures" || toolDisplay === "focus" ? toolDisplay : "all",
@@ -41,6 +43,7 @@ function readChat(raw: Partial<ChatPreferences> | undefined): ChatPreferences {
     announce: announce === "messages" || announce === "off" ? announce : "status",
     statusInTitle: statusInTitle === true,
     remindLimit: remindLimit !== false,
+    syncDrafts: syncDrafts === true,
   };
 }
 

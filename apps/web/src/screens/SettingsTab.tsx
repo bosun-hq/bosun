@@ -21,7 +21,7 @@ import { MachinePermissions } from "../components/MachinePermissions.tsx";
 import { RuntimeTile } from "../components/RuntimeLogo.tsx";
 import { AccountPage } from "../settings/AccountPage.tsx";
 import { UsageLimitSettings } from "../components/UsageLimits.tsx";
-import { SUBTASK_REPLIES, TOOL_DISPLAYS } from "../settings/ChatPage.tsx";
+import { DRAFT_SYNC_NOTE, SUBTASK_REPLIES, TOOL_DISPLAYS } from "../settings/ChatPage.tsx";
 import { PERMISSIONS } from "../settings/NotificationsPage.tsx";
 import { LoginMethodsPage } from "../settings/LoginMethodsPage.tsx";
 import { CLEANUP_CHOICES } from "../settings/MachinePage.tsx";
@@ -392,6 +392,13 @@ export function SettingsTab({
   if (subpage.kind === "chat") {
     return (
       <SettingsPage testId="settings-chat-page" title="聊天" onBack={() => onNavigate({ kind: "root" })}>
+        <Group label="输入框">
+          <div className="settings-row">
+            <span className="settings-row__title">跨设备同步草稿</span>
+            <Toggle testId="settings-sync-drafts" label="跨设备同步草稿" checked={chat.syncDrafts} onChange={syncDrafts => setChat({ syncDrafts })} />
+          </div>
+        </Group>
+        <p className="settings-note">{DRAFT_SYNC_NOTE}</p>
         <Group label="回复生成中再发消息">
           <PickerRow testId="settings-during-run" label="默认行为" value={duringRun} choices={DURING_RUN} onChange={setDuringRun} />
           <PickerRow testId="settings-subtask-replies" label="回复子任务发给" value={chat.subtaskReplies} choices={SUBTASK_REPLIES}

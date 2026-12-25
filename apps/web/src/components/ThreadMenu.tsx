@@ -1,8 +1,8 @@
-import React, { useRef, useState } from "react";
+import React, { useRef, useState, type HTMLAttributes } from "react";
 import { forkMachine, forkPoints, threadMarkdown, type ThreadSummary } from "@bosun/client-core";
 import { ChevronDown, MoreHorizontal } from "lucide-react";
 import { shortcutHint } from "../state/shortcuts.ts";
-import { Menu, type MenuEntry, type MenuItems } from "./Menu.tsx";
+import { Menu, useContextMenu, type MenuEntry, type MenuItems } from "./Menu.tsx";
 import { useThreadActions } from "./ThreadActions.tsx";
 import { threadTaskStatus } from "./sidebar-model.ts";
 import "../styles/thread-menu.css";
@@ -131,4 +131,16 @@ export function useThreadMenu({ thread, onFindInThread, onMove, onLink }: {
         && { id: "thread-delete-btn", label: "删除线程", icon: "trash", danger: true, onSelect: () => actions!.remove(thread) },
     ];
   };
+}
+
+/** A sidebar row of a thread. A right-click opens the menu of its "…" button at the pointer. */
+export function ThreadRowShell({ thread, className = "", children, ...rest }: { thread: ThreadSummary } & HTMLAttributes<HTMLDivElement>) {
+  const items = useThreadMenu({ thread });
+  const { on, open, menu } = useContextMenu({ label: `${thread.title} 的更多操作`, testId: "thread-menu-popover", width: 236, items });
+  return (
+    <div {...rest} {...on} className={`${className}${open ? " bosun-sidebar-thread-shell--menu-open" : ""}`} onContextMenu={event => { rest.onContextMenu?.(event); on.onContextMenu!(event); }}>
+      {children}
+      {menu}
+    </div>
+  );
 }

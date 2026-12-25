@@ -83,3 +83,15 @@ export function DraftRecovery({ snapshot }: { snapshot: ThreadSnapshot }) {
     </div>
   );
 }
+
+/** What another device of the account has typed here and not sent. */
+export function DraftElsewhere({ device, text, onTake, onDismiss }: { device: string; text: string; onTake?: (() => void) | undefined; onDismiss: () => void }) {
+  return (
+    <div data-testid="synced-draft" className="synced-draft">
+      <span className="synced-draft__device">草稿 · {device}</span>
+      <span className="synced-draft__text" title={text}>{text}</span>
+      {onTake && <Button testId="synced-draft-take" compact variant="tertiary" label="放进输入框" onClick={onTake} />}
+      <button type="button" className="bosun-chip__remove" aria-label={`不再显示 ${device} 的草稿`} onClick={onDismiss}><Icon name="x" size={12} /></button>
+    </div>
+  );
+}
