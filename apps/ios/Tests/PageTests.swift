@@ -109,6 +109,7 @@ final class PageTests: XCTestCase {
         XCTAssertEqual(file("/"), "index.html")
         XCTAssertEqual(file("/thread/abc"), "index.html")
         XCTAssertEqual(file("/icons/icon-192.png"), "icon-192.png")
+        XCTAssertEqual(assets.file(for: PageAssets.artifactFrame)?.lastPathComponent, "artifact-frame.html")
         XCTAssertNil(file("/../Info.plist"))
         XCTAssertNil(file("/%2e%2e/Info.plist"))
         XCTAssertNil(assets.file(for: URL(string: "bosun-app://elsewhere/index.html")!))

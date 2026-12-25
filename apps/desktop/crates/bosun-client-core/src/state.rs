@@ -546,6 +546,9 @@ pub enum TimelineItemView {
         /// It went into the turn that was already running.
         #[serde(default)]
         steer: bool,
+        /// The artifact it was sent from, as `artifact` and `version`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<serde_json::Value>,
         ts_ms: i64,
     },
     AssistantMessage {
@@ -745,6 +748,9 @@ pub enum TimelineItemView {
         /// The artifact was deleted; only its title and kind remain.
         #[serde(default)]
         deleted: bool,
+        /// Its page may send messages to the thread.
+        #[serde(default)]
+        replies: bool,
         ts_ms: i64,
     },
     Notice {

@@ -17,6 +17,16 @@ final class PageAssets: NSObject, WKURLSchemeHandler {
         "base-uri 'self'", "object-src 'none'",
     ].joined(separator: "; ")
 
+    /// The page of an artifact is written into this empty one. It has no origin, reaches no network and opens no other frame.
+    /// Keep this like `ARTIFACT_PAGE_CSP` in `apps/web/src/artifact/page.ts`.
+    static let artifactFrame = start.appendingPathComponent("artifact-frame.html")
+    private static let artifactFramePolicy = [
+        "sandbox allow-scripts allow-forms allow-modals allow-downloads", "default-src 'none'",
+        "script-src 'unsafe-inline' 'unsafe-eval' data: blob:", "style-src 'unsafe-inline'", "img-src data: blob:",
+        "font-src data:", "media-src data: blob:", "worker-src blob:", "connect-src data: blob:", "object-src 'none'",
+        "frame-src 'none'", "form-action 'none'", "base-uri 'none'", "frame-ancestors 'self'",
+    ].joined(separator: "; ")
+
     private let root: URL
 
     init(root: URL = Bundle.main.resourceURL!.appendingPathComponent("web", isDirectory: true)) {
@@ -48,7 +58,7 @@ final class PageAssets: NSObject, WKURLSchemeHandler {
         let response = HTTPURLResponse(url: url, statusCode: body == nil ? 404 : 200, httpVersion: "HTTP/1.1", headerFields: [
             "Content-Type": Self.contentType(body == nil ? "text/plain" : type ?? "application/octet-stream"),
             "Content-Length": String(body?.count ?? 0),
-            "Content-Security-Policy": Self.policy,
+            "Content-Security-Policy": url == Self.artifactFrame ? Self.artifactFramePolicy : Self.policy,
             "X-Content-Type-Options": "nosniff",
             "Referrer-Policy": "no-referrer",
             "Cache-Control": "no-store",

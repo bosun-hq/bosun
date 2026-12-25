@@ -14,6 +14,8 @@
 .msg-chips { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; max-width: 100%; }
 .msg-chip { display: inline-flex; align-items: center; height: 26px; min-width: 0; max-width: 100%; padding: 0 10px; border-radius: 999px; background: var(--fill-weak); color: var(--subtitle); font-size: 12px; line-height: 16px; }
 .msg-chip--steer { color: var(--info-fg); }
+.msg-chip--artifact > span:not(.truncate) { flex-shrink: 0; white-space: pre; }
+button.msg-chip--artifact:hover { background: var(--fill); }
 
 .msg-footer { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; height: 24px; font-size: 12px; line-height: 16px; color: var(--helper); }
 .msg-meta { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

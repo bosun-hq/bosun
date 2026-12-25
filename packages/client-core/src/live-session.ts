@@ -76,6 +76,7 @@ import {
   mergeMeta,
   metaEnvelopeDigest,
   parseArtifactRecord,
+  readMessageVia,
   parseMetaStreamCursor,
   ProtocolError,
   relayAuthResponse,
@@ -138,6 +139,14 @@ import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { followUpReply, messageAttachments, parseQuestionAnswer, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
 import { answerChildApproval } from "./child-approval.ts";
 import { checkThreadDeleted, threadDeleteCommand } from "./models/thread-actions.ts";
+import {
+  artifactDeleteCommand,
+  artifactReplyCommand,
+  checkArtifactDeleted,
+  readArtifactReplyReceipt,
+  type ArtifactReply,
+  type ArtifactReplyReceipt,
+} from "./models/artifact-actions.ts";
 import { draftField, draftValue, isPublished } from "./models/synced-drafts.ts";
 import { applyTaskMeta, type TaskMetaBody } from "./models/task-marks.ts";
 import { usageCalendar } from "./models/usage-history.ts";
@@ -649,7 +658,8 @@ function recordBodyToTimelineItem(
   const projectPath = ctx?.projectPath || undefined;
   const nameOf: MachineNameOf = id => ctx?.machinesMap?.get(id)?.name;
   switch (body.kind) {
-    case "user_message":
+    case "user_message": {
+      const via = readMessageVia(data.via);
       return {
         kind: "user",
         id: body.item,
@@ -658,11 +668,13 @@ function recordBodyToTimelineItem(
           typeof data.text === "string" ? data.text : typeof data.markdown === "string" ? data.markdown : "",
         ),
         ...(data.delivery === "steer" ? { steer: true } : {}),
+        ...(via ? { via: { artifact: via.artifact, version: via.version } } : {}),
         ...(typeof body.run === "string" ? { run: body.run } : {}),
         ...(opensTurn(body.item, body.status, data) ? { opensTurn: true as const } : {}),
         ...messageAttachments(data.attachments),
         ts,
       };
+    }
     case "assistant_message":
       return {
         kind: "assistant",
@@ -1007,6 +1019,7 @@ function recordBodyToTimelineItem(
         ...(d.files !== undefined ? { files: d.files } : {}),
         mime,
         state: "active",
+        ...(d.replies ? { replies: true } : {}),
         ts: d.updatedAt,
       };
     }
@@ -5994,6 +6007,18 @@ export class WebLiveSession implements BosunDataSource {
         this.artifactPreviewLoads.delete(artKey);
       }
     }
+  }
+
+  async replyArtifact(threadId: ThreadId, reply: ArtifactReply): Promise<ArtifactReplyReceipt> {
+    const machine = this.writerOf(threadId);
+    reachableMachine(this.machinesMap.get(machine));
+    return readArtifactReplyReceipt(await this.directoryCommand(machine, { ...artifactReplyCommand(threadId, reply) }), threadId);
+  }
+
+  async deleteArtifact(threadId: ThreadId, artifactId: string): Promise<void> {
+    const machine = this.writerOf(threadId);
+    reachableMachine(this.machinesMap.get(machine));
+    checkArtifactDeleted(await this.directoryCommand(machine, { ...artifactDeleteCommand(threadId, artifactId) }), threadId);
   }
 
   async refreshUsage(machineId?: MachineId): Promise<void> {

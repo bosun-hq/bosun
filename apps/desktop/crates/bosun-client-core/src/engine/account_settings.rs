@@ -7,6 +7,10 @@ use super::*;
 const DIFF_NOTES: &str = "diff_notes.v0";
 /// What was typed and not sent yet.
 const DRAFTS: &str = "drafts.v0";
+/// Which artifacts keep something on this device. What each page keeps is under the same key with its id behind a colon.
+const ARTIFACT_STORAGE: &str = "artifact_storage.v0";
+/// Pages may keep 5 MiB of text each. JSON needs a little more.
+const MAX_ARTIFACT_STORAGE_BYTES: usize = 6 * 1024 * 1024;
 const MAX_VALUE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ENTRIES: usize = 2_000;
 const MAX_ID_BYTES: usize = 256;
@@ -67,6 +71,14 @@ struct StoredDraft {
 
 #[derive(Deserialize)]
 #[allow(dead_code)]
+struct KeptArtifact {
+    id: String,
+    at: u64,
+    bytes: u64,
+}
+
+#[derive(Deserialize)]
+#[allow(dead_code)]
 struct Quote {
     id: String,
     label: String,
@@ -77,15 +89,29 @@ fn invalid(reason: &str) -> EngineError {
     EngineError::InvalidInput(reason.to_owned())
 }
 
+fn is_page_storage(key: &str) -> bool {
+    key.strip_prefix(ARTIFACT_STORAGE)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .is_some_and(crate::live_records::is_artifact_id)
+}
+
 /// The store also holds keys, cursors and proofs of the account, and the page must not reach those.
 fn check_key(key: &str) -> Result<(), EngineError> {
-    if matches!(key, DIFF_NOTES | DRAFTS) { Ok(()) } else { Err(invalid("unsupported account setting")) }
+    if matches!(key, DIFF_NOTES | DRAFTS | ARTIFACT_STORAGE) || is_page_storage(key) { Ok(()) } else { Err(invalid("unsupported account setting")) }
 }
 
 /// The errors never repeat the value, because it holds private code and messages.
 fn check_value(key: &str, value: &Value) -> Result<(), EngineError> {
     if value.is_null() {
         return Ok(());
+    }
+    if is_page_storage(key) {
+        let is_text = value.as_object().is_some_and(|values| values.values().all(Value::is_string));
+        return if is_text && value.to_string().len() <= MAX_ARTIFACT_STORAGE_BYTES {
+            Ok(())
+        } else {
+            Err(invalid("malformed artifact storage"))
+        };
     }
     let is_id = |id: &String| !id.is_empty() && id.len() <= MAX_ID_BYTES;
     let count = if key == DRAFTS {
@@ -94,6 +120,12 @@ fn check_value(key: &str, value: &Value) -> Result<(), EngineError> {
             return Err(invalid("malformed drafts"));
         }
         drafts.len()
+    } else if key == ARTIFACT_STORAGE {
+        let kept = Vec::<KeptArtifact>::deserialize(value).map_err(|_| invalid("malformed artifact storage"))?;
+        if !kept.iter().all(|entry| is_id(&entry.id)) {
+            return Err(invalid("malformed artifact storage"));
+        }
+        kept.len()
     } else {
         let notes = Vec::<StoredNote>::deserialize(value).map_err(|_| invalid("malformed diff notes"))?;
         if !notes.iter().all(|entry| is_id(&entry.thread_id) && is_id(&entry.note.id)) {
@@ -238,6 +270,19 @@ mod tests {
         refused(DIFF_NOTES, json!([entry("thr_a", "note_1", &"x".repeat(MAX_VALUE_BYTES))]));
         refused(DIFF_NOTES, Value::Array(vec![entry("thr_a", "note_1", "x"); MAX_ENTRIES + 1]));
         assert_eq!(engine.account_setting(ACCOUNT, DIFF_NOTES).unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn what_an_artifact_page_keeps_is_text_under_its_own_id() {
+        let directory = tempfile::tempdir().unwrap();
+        let engine = open(directory.path(), &Arc::new(MemoryCredentialStore::new()));
+        let write = |key: &str, value: Value| engine.replace_account_setting(ACCOUNT, key, &Value::Null, value);
+        assert!(write("artifact_storage.v0:art_vote", json!({ "choice": "a" })).unwrap());
+        assert_eq!(engine.account_setting(ACCOUNT, "artifact_storage.v0:art_vote").unwrap(), json!({ "choice": "a" }));
+        assert!(write(ARTIFACT_STORAGE, json!([{ "id": "art_vote", "at": 1, "bytes": 14 }])).unwrap());
+        assert!(write("artifact_storage.v0:../keys", json!({})).is_err());
+        assert!(write("artifact_storage.v0:art_other", json!({ "choice": 1 })).is_err());
+        assert!(write("artifact_storage.v0:art_other", json!({ "x": "y".repeat(MAX_ARTIFACT_STORAGE_BYTES) })).is_err());
     }
 
     #[test]

@@ -6,7 +6,7 @@ import {
   type DevelopmentServerPage,
   type Machine,
 } from "@bosun/client-core";
-import { buildSandboxedArtifactSrcDoc } from "./ArtifactPreviewPane.tsx";
+import { buildStaticPage } from "../artifact/static-page.ts";
 import { usePreferences } from "../state/preferences.tsx";
 
 const REFRESH_MS = 5_000;
@@ -99,7 +99,7 @@ export function useServerPage({ source, threadId, server }: Omit<ServerPageProps
 export function ServerPage({ machine, server, read: { page, error } }: ServerPageProps & { read: ReadServerPage }) {
   const { resolvedTheme: theme } = usePreferences();
   const shown = useMemo(() => page && (page.html ? hasStaticContent(page.text) : Boolean(page.text.trim())), [page]);
-  const srcDoc = useMemo(() => (page?.html ? buildSandboxedArtifactSrcDoc(page.text, { theme }) : ""), [page, theme]);
+  const srcDoc = useMemo(() => (page?.html ? buildStaticPage(page.text, { theme }) : ""), [page, theme]);
   return (
     <>
       <p className="bosun-server-preview__note">

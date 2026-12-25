@@ -1,0 +1,25 @@
+.artifact-head { display: flex; align-items: center; gap: 8px; flex-shrink: 0; min-height: 52px; padding: 8px 14px; border-bottom: 1px solid var(--hairline); }
+.artifact-head--mobile { gap: 4px; padding: 6px 8px; background: var(--bg); }
+.artifact-head__text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.artifact-head__text b { color: var(--title); font-size: 14px; font-weight: 500; line-height: 20px; }
+.artifact-head__text small { color: var(--description); font-size: 12px; line-height: 16px; }
+.artifact-head__tools { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+
+.artifact-tool { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 28px; height: 28px; border-radius: 8px; color: var(--subtitle); transition: background-color 120ms var(--ease-out); }
+.artifact-tool:hover:not(:disabled), .artifact-tool[aria-expanded="true"] { background: var(--fill-weak); }
+.artifact-tool:active:not(:disabled), .artifact-tool[aria-pressed="true"] { background: var(--fill); }
+.artifact-tool[aria-busy="true"] > svg { display: none; }
+.artifact-tool--touch { width: 40px; height: 40px; border-radius: 10px; }
+
+.artifact-banner { display: flex; align-items: center; gap: 8px; flex-shrink: 0; padding: 8px 14px; border-bottom: 1px solid var(--hairline); background: var(--fill-weak); color: var(--body); font-size: 12px; line-height: 16px; animation: bosun-fade-in 180ms var(--ease-out); }
+.artifact-banner > span:not(.kit-spinner) { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.artifact-banner > button { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 22px; height: 22px; margin: -3px -4px -3px 0; border-radius: 6px; color: var(--description); }
+.artifact-banner > button:hover { background: var(--fill); }
+.artifact-banner__dot { flex-shrink: 0; width: 6px; height: 6px; border-radius: 999px; background: var(--success); }
+.artifact-banner[data-tone="danger"] { color: var(--danger); }
+.artifact-banner[data-tone="danger"] .artifact-banner__dot { background: var(--danger); }
+.artifact-banner[data-tone="warning"] { border-color: var(--warning-border); background: var(--warning-bg); color: var(--warning-fg); }
+.bosun-artifact-pane--mobile .artifact-banner > button { width: 40px; height: 40px; margin: -12px -10px -12px 0; }
+
+.artifact-source { flex: 1; min-height: 0; overflow: auto; }
+.artifact-markdown { padding: 16px; color: var(--body); font-size: 14px; line-height: 24px; }

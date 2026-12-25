@@ -101,6 +101,7 @@ import {
 import { clearPictures } from "./state/pictures.ts";
 import { clearFilePreviews } from "./files/useFilePreview.ts";
 import { clearRecentFiles } from "./state/recent-files.ts";
+import { openArtifactStorage } from "./state/artifact-storage.ts";
 import { clearDiffNotes, moveDiffNotes, openDiffNotes, threadsWithDiffNotes } from "./state/diff-notes.ts";
 import { OpeningThreads } from "./components/Loading.tsx";
 import { useDefaultThread, useMissingThread } from "./state/default-thread.ts";
@@ -610,6 +611,11 @@ function BosunShell({
   const notesAccount = activeSource?.accountId ?? "";
   useEffect(
     () => (activeSource ? openDiffNotes(notesAccount, accountStore) : undefined),
+    [activeSource, notesAccount, accountStore],
+  );
+  // Before an open artifact asks what its page kept.
+  useLayoutEffect(
+    () => (activeSource ? openArtifactStorage(notesAccount, accountStore) : undefined),
     [activeSource, notesAccount, accountStore],
   );
 
@@ -2426,6 +2432,8 @@ function BosunShell({
                   mobile
                   loading={artifactLoadByKey[`${mobileArtifact.threadId}:${mobileArtifact.artifactId}`]?.loading ?? false}
                   loadError={artifactLoadByKey[`${mobileArtifact.threadId}:${mobileArtifact.artifactId}`]?.error ?? null}
+                  source={source}
+                  threadId={mobileArtifact.threadId}
                   {...(source.loadArtifactPreview
                     ? {
                         onRetryLoad: () =>
