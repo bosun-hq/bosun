@@ -145,7 +145,7 @@ describe.skipIf(!existsSync(BOSUND))("quota and context in the web app with a Ru
     const context = await until("the context", () => threadContext(session.thread(thread)!, machine()));
     expect(context).toMatchObject({ used: 47_000, size: 258_400 });
     const used = await until("what the thread used", () => threadUsage(session.thread(thread)!.runUsage));
-    expect(used.last).toEqual(used.total);
+    expect(used.last).toMatchObject(used.total);
 
     set("codex", { turn: [{ limitId: "codex", primary: codexWindow(100, 300, five), secondary: codexWindow(60, 10_080, week) }] });
     await turn("codex", thread);

@@ -257,7 +257,7 @@ impl Places {
             let project = self.projects.iter().find(|known| known.id == *project);
             return Place { cwd: project.map(|_| real), project, candidate: None };
         }
-        if files::validate_project_path(&real, &user_home(), &self.bosun_home).is_err() {
+        if !files::may_show_folder(&real, &user_home(), &self.bosun_home) {
             return Place::default();
         }
         let project = closest(&self.projects, &real, |known| &known.path);

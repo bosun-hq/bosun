@@ -159,11 +159,11 @@ export class DemoMachineTools extends MachineTools {
   }
 
   private workspaces(machine: Machine, project: string): ProjectWorkspaces {
-    const branch = machine.projects.find(entry => entry.id === project)?.branch ?? "main";
+    const { branch = "main", dirty = false } = machine.projects.find(entry => entry.id === project) ?? {};
     const here = this.host.threads().filter(thread => thread.location.machineId === machine.id && thread.location.projectId === project);
     const at = this.host.now() - HOUR;
     return {
-      checkout: { branch: `refs/heads/${branch}`, head: HEAD, dirty: false, threads: [], threadCount: 0 },
+      checkout: { branch: `refs/heads/${branch}`, head: HEAD, dirty, threads: [], threadCount: 0 },
       worktrees: here.flatMap(({ id, workspace }) => !workspace || workspace.state === "cleaned" ? [] : [{
         worktree: workspace.id, source: "managed" as const, owner: id, branch: `refs/heads/${workspace.branch}`, head: HEAD, dirty: workspace.dirty ?? false,
         threads: [id], threadCount: 1, locked: false, state: workspace.state, pinned: workspace.pinned, attachedCount: 0, lastUsedAt: at,

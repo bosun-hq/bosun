@@ -448,7 +448,8 @@ esac
     }
     const usage = (machineId: string | null = null, range: "24h" | "7d" = "7d") => session.usage({ range, machineId, runtime: "Codex" });
 
-    await session.refreshUsage();
+    // These agents have no quota to tell, which says nothing about their history.
+    await session.refreshUsage().catch(() => {});
     await until("the history of the studio", () => usage(studio.id).totalTokens > 0, 30_000);
     expect(usage(studio.id)).toMatchObject({
       totalTokens: 2100,
@@ -467,7 +468,13 @@ esac
     expect(usage(studio.id, "24h").totalTokens).toBe(2100);
     await until("the history of both", () => usage().totalTokens === 4200, 30_000);
     expect(usage().consent).toBeUndefined();
-  }, 90_000);
+
+    await session.allowUsage(studio.id, ["codex"], false);
+    await until("the history without the studio", () => usage().totalTokens === 2100, 30_000);
+    expect(usage(studio.id).totalTokens).toBe(0);
+    await session.allowUsage(studio.id, ["codex"], true);
+    await until("the history of both again", () => usage().totalTokens === 4200, 30_000);
+  }, 120_000);
 
   test("counts each turn of every agent soon after it ends, exactly as its log says", async () => {
     const script = (name: string, file: string, ...args: string[]) =>
