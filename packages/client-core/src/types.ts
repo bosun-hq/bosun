@@ -1246,13 +1246,13 @@ export interface BosunDataSource {
   setDevelopmentPorts?(machineId: MachineId, enabled: boolean): Promise<void>;
   setTerminalsAllowed?(machineId: MachineId, allowed: boolean): Promise<void>;
   /** Opens terminals on the machine of a thread. */
-  readonly terminals?: TerminalTransport;
+  readonly terminals?: TerminalTransport | undefined;
   /** False when the service has no way for this client to talk to a machine directly. */
   readonly reachesDevelopmentServers?: boolean;
-  developmentServers?(threadId: ThreadId): Promise<DevelopmentServer[]>;
+  readonly developmentServers?: ((threadId: ThreadId) => Promise<DevelopmentServer[]>) | undefined;
   /** Reads the start page of a server on another computer once. */
-  readDevelopmentServer?(threadId: ThreadId, server: DevelopmentServer): Promise<DevelopmentServerPage>;
-  stopDevelopmentServer?(threadId: ThreadId, server: DevelopmentServer): Promise<void>;
+  readonly readDevelopmentServer?: ((threadId: ThreadId, server: DevelopmentServer) => Promise<DevelopmentServerPage>) | undefined;
+  readonly stopDevelopmentServer?: ((threadId: ThreadId, server: DevelopmentServer) => Promise<void>) | undefined;
   /** The uncommitted changes in the thread's folder, read from the machine now. */
   workspaceChanges?(threadId: ThreadId): Promise<WorkspaceChanges>;
   workspaceDiff?(threadId: ThreadId, file: WorkspaceChange): Promise<WorkspaceFileDiff>;

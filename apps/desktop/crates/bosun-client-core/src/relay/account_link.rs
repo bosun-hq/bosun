@@ -439,6 +439,19 @@ impl Link {
                 }
                 self.to_relay(RelayOutbound::Raw(command));
             }
+            // Nothing keeps a live message, so one without a way comes back at once.
+            RelayOutbound::Raw(packet) if packet["t"] == "device_direct" => {
+                let to = text(&packet["cmd"], "to");
+                if self.is_this_computer(to) && self.to_socket(RelayOutbound::Raw(packet.clone())) {
+                    return Some(());
+                }
+                if alone {
+                    let id = Some(text(&packet["cmd"], "id").to_owned());
+                    let error = RelayWireMessage::Error { code: "direct_unavailable".into(), message: String::new(), id };
+                    return self.emit(RelayEvent::Message(error)).await;
+                }
+                self.to_relay(RelayOutbound::Raw(packet));
+            }
             RelayOutbound::Ack { v, id, from } => {
                 let key = format!("{} {id}", from.as_deref().unwrap_or_default());
                 let ack = RelayOutbound::Ack { v, id, from };

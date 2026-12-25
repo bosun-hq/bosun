@@ -91,6 +91,7 @@ mod account_rows;
 mod account_settings;
 mod device_profiles;
 mod device_removal;
+mod direct;
 mod ended_threads;
 mod follow_ups;
 mod local_machine;
@@ -102,6 +103,7 @@ mod machine_invite;
 mod snapshots;
 mod thread_changes;
 
+pub use direct::{DirectEvent, DirectRequest};
 pub use machine_invite::MachineInviteStage;
 pub use thread_changes::{ShownThreads, ThreadChange, ThreadChanges};
 
@@ -2264,6 +2266,7 @@ struct EngineInner {
     oauth_returned: Arc<Notify>,
     tx: broadcast::Sender<AppState>,
     watch_tx: watch::Sender<AppState>,
+    direct: broadcast::Sender<DirectEvent>,
     /// Held while this device removes another or changes the account key after a removal.
     device_removal: Arc<tokio::sync::Mutex<()>>,
     /// Held while this computer is taken out of an account.
@@ -2289,6 +2292,7 @@ impl ClientEngine {
 
         let inner = EngineInner {
             leaving: Default::default(),
+            direct: broadcast::Sender::new(DIRECT_EVENTS),
             data: Mutex::new(EngineData {
                 mode: EngineMode::Demo,
                 state: world.state,
@@ -2787,6 +2791,7 @@ impl ClientEngine {
         Ok(Self {
             inner: Arc::new(EngineInner {
                 leaving: Default::default(),
+            direct: broadcast::Sender::new(DIRECT_EVENTS),
                 data: Mutex::new(engine_data),
                 store: Mutex::new(Some(store)),
                 credentials: config.credentials,
@@ -8992,6 +8997,11 @@ impl ClientEngine {
     /// `from` is the connection that the event came from. One that was replaced, for example by a sign-in to
     /// another server, can still report that it failed. That says nothing about the connection in use.
     fn handle_relay_event(&self, from: &RelayHandle, event: RelayEvent) {
+        if let RelayEvent::Message(message) = &event
+            && self.take_direct(from, message)
+        {
+            return;
+        }
         let mut outbound: Vec<(RelayHandle, OutboundSyncAction)> = Vec::new();
         let mut hydrate_local_wakes: Option<String> = None;
         let mut trigger_local_reconcile = false;
@@ -11932,6 +11942,9 @@ fn read_thread_identity(summary: &mut ThreadSummaryView, header: &Value) {
     }
 }
 
+/// Live messages that wait for a window. One that is further behind misses the oldest.
+const DIRECT_EVENTS: usize = 1024;
+
 /// What a user may change or list on a machine from its settings, each a signed command of its own.
 const MACHINE_OPS: &[&str] = &[
     "machine_runtime_set",
@@ -11940,6 +11953,7 @@ const MACHINE_OPS: &[&str] = &[
     "machine_task_policy_set",
     "runtime_update_checks_set",
     "development_ports_set",
+    "terminal_policy_set",
     "machine_usage_source_add",
     "machine_usage_source_refresh",
     "machine_usage_source_remove",
@@ -11963,6 +11977,8 @@ const MACHINE_REPORT_KEYS: &[&str] = &[
     "runtimeUpdateChecks",
     "runtimeBilling",
     "developmentPorts",
+    "terminalInstance",
+    "terminalPolicy",
     "ownTaskDecision",
     "taskPolicyPeerReset",
     "taskOrchestrationV1",
