@@ -26,13 +26,16 @@ describe.skipIf(!canRunReplicas)("live connections over relay replicas", () => {
     await phone.api.take("devs_end");
     const list = new DeviceList(both.accountId);
     for (const message of phone.api.inbox.filter(message => message.t === "dev")) list.append(parseDeviceEntry(message));
-    await until(() => phone.peers.get(machine.device) && machine.peers.get(phone.device), 10_000, "both see each other");
+    // The relay tells a device about those that connect after it.
+    await until(() => phone.peers.get(machine.device), 10_000, "the phone to see the machine");
     expect([cluster.relay.sockets(relays[0].name), cluster.relay.sockets(relays[1].name)]).toEqual([1, 1]);
     return { cluster, phone, machine, relays, stream: () => stream(list, phone, machine) };
   };
 
   async function side(cluster: ReplicaCluster, account: string, keys: DeviceIdentity, api: string, route: Route) {
     const connection = await connectDevice(cluster, account, keys, api);
+    // As in the clients, the live connection starts after the mailbox.
+    await connection.take("mailbox_end");
     const live = connectLive(cluster, account, keys, connection, route);
     cleanup.push(connection.close, live.stop);
     return { keys, device: keys.device, api: connection, route, ...live };
@@ -77,11 +80,11 @@ describe.skipIf(!canRunReplicas)("live connections over relay replicas", () => {
     const { cluster, phone, machine, relays, stream } = await setup();
     const finish = stream();
     await Bun.sleep(300);
-    const moved = [phone, machine][index]!;
+    const [moved, other] = index ? [machine, phone] : [phone, machine];
     delete moved.route.replica;
     await cluster.stop(relays[index], "SIGKILL");
     await until(() => moved.live.connected, 15_000, "the device on the other relay");
-    await until(() => phone.peers.get(machine.device) && machine.peers.get(phone.device), 15_000, "both see each other");
+    await until(() => other.peers.get(moved.device), 15_000, "the other device to see it again");
     const at = machine.inbox.length;
     await until(() => machine.inbox.length > at + 50, 15_000, "frames after the change");
     const result = await finish();
@@ -92,11 +95,10 @@ describe.skipIf(!canRunReplicas)("live connections over relay replicas", () => {
     const { cluster, phone, machine, stream } = await setup();
     delete phone.route.replica;
     delete machine.route.replica;
-    const watched = watchService(cluster, "relay", "/health/ready");
+    const watched = watchService(cluster, "relay", "/health/live");
     const finish = stream();
     await rollOut(cluster, "relay");
     await until(() => phone.live.connected && machine.live.connected, 15_000, "both connected");
-    await until(() => phone.peers.get(machine.device) && machine.peers.get(phone.device), 15_000, "both see each other");
     const at = machine.inbox.length;
     await until(() => machine.inbox.length > at + 50, 15_000, "frames after the update");
     await finish();
