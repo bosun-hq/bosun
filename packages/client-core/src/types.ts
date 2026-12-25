@@ -825,12 +825,51 @@ export interface UsageBucket {
   label: string;
   byRuntimeCost: Partial<Record<RuntimeLabel, number>>;
   byRuntimeTokens: Partial<Record<RuntimeLabel, number>>;
+  /** The whole day, or the hour with its end. */
+  title?: string;
+  byRuntimeRequests?: Partial<Record<RuntimeLabel, number>>;
+  /** The requests among them that have no price. */
+  byRuntimeUnpriced?: Partial<Record<RuntimeLabel, number>>;
+  /** No machine reported this time, which is not the same as no usage. */
+  missing?: true;
 }
 
 export interface UsageFilter {
   range: UsageRange;
   machineId: MachineId | null;
   runtime: RuntimeLabel | null;
+  account?: string | null;
+}
+
+export interface UsageMachineRow {
+  machineId: MachineId;
+  name: string;
+  runtimes: RuntimeLabel[];
+  /** Null when nothing of it has a price. */
+  costUsd: number | null;
+  tokens: number;
+  /** Part of it has no price. */
+  partial: boolean;
+}
+
+/** One day of the calendar. */
+export interface UsageCalendarDay {
+  day: string;
+  tokens: number;
+  requests: number;
+  costUsd: number;
+  unpriced: number;
+  /** Not every machine reported it in full. */
+  partial: boolean;
+}
+
+/** A machine without a quota to show for one of its agents. */
+export interface QuotaGap {
+  machineId: MachineId;
+  machineName: string;
+  runtime: RuntimeLabel;
+  /** `login_unknown`: the machine could not read whether the agent is signed in. */
+  state: "logged_out" | "login_unknown" | "no_figures";
 }
 
 /** A machine that keeps the numbers of these agents back until someone allows them. */
@@ -884,6 +923,12 @@ export interface QuotaLimitItem {
   limited?: boolean;
   /** Read before the last, failed refresh. */
   cached?: boolean;
+  /** The window starts with the next message. */
+  notStarted?: boolean;
+  /** Set when the reading is old or has no time: when it was taken. */
+  staleText?: string;
+  account?: string;
+  accountLabel?: string;
   resetAt?: number;
   /** For `tokens`: raw numeric count (formatted via compactNumber). */
   tokenCount?: number;
@@ -919,6 +964,16 @@ export interface UsageSnapshot {
   limits: QuotaLimitItem[];
   /** Why quotas are missing or old, one line for each agent on a machine. */
   limitNotes?: string[];
+  limitGaps?: QuotaGap[];
+  requests?: number;
+  requestsByRuntime?: Partial<Record<RuntimeLabel, number>>;
+  /** What fast mode added to the cost, for the agents that say so. */
+  fastExtraByRuntime?: Partial<Record<RuntimeLabel, number>>;
+  machineRows?: UsageMachineRow[];
+  /** Token counts that agents and usage addresses report on their own. */
+  tokenReadings?: { runtime: string; blocks: { title: string; lines: { label: string; value: string }[] }[] }[];
+  /** The accounts to choose from, whatever the filter says. */
+  accounts?: { id: string; label: string }[];
   capabilities?: UsageCapabilities;
   consent?: UsageConsentRequest[];
 }
@@ -1062,6 +1117,8 @@ export interface BosunDataSource {
   /** Signs one decision. With `remember` the target treats every later task of that machine the same way. */
   decideIncomingTask?(id: string, decision: IncomingTaskDecision, remember: boolean): Promise<IncomingTaskOutcome>;
   usage(filter: UsageFilter): UsageSnapshot;
+  /** The days of the last year with usage. Empty when no machine reports them. */
+  usageCalendar?(filter: Omit<UsageFilter, "range">): UsageCalendarDay[];
   devices(): DeviceRosterItem[];
   /** What this client knows about the person who signed in. */
   account?(): AccountProfile;

@@ -130,6 +130,7 @@ import { followUpReply, messageAttachments, parseQuestionAnswer, readSubtaskResu
 import { answerChildApproval } from "./child-approval.ts";
 import { checkThreadDeleted, threadDeleteCommand } from "./models/thread-actions.ts";
 import { applyTaskMeta, type TaskMetaBody } from "./models/task-marks.ts";
+import { usageCalendar } from "./models/usage-history.ts";
 import { usageSnapshot } from "./models/usage-snapshot.ts";
 import { toolRunOf } from "./models/tool-runs.ts";
 import { forgetDiffNotes } from "./diff-note-store.ts";
@@ -198,6 +199,7 @@ import type {
   LimitResumeInput,
   UsageFilter,
   UsageLimitChoice,
+  UsageCalendarDay,
   UsageSnapshot,
   WebPushRegistrationPayload,
   CloneProjectInput,
@@ -1629,6 +1631,10 @@ export class WebLiveSession implements BosunDataSource {
 
   usage(filter: UsageFilter): UsageSnapshot {
     return usageSnapshot(this.machines(), filter, Date.now());
+  }
+
+  usageCalendar(filter: Omit<UsageFilter, "range">): UsageCalendarDay[] {
+    return usageCalendar(this.machines(), filter, Date.now());
   }
 
   private profile: AccountProfile | undefined;
@@ -3364,7 +3370,9 @@ export class WebLiveSession implements BosunDataSource {
   }
 
   private syncThreadStatus(threadId: ThreadId, snap: ThreadSnapshot): boolean {
-    const nextRunning = !snap.summary.location.machineRemoved && this.computeThreadRunning(threadId);
+    // Records on their way tell of runs that ended long ago, so the thread keeps its state until the last one is here.
+    const nextRunning = !snap.summary.location.machineRemoved
+      && (this.catchingUp.has(threadId) ? snap.summary.running : this.computeThreadRunning(threadId));
     const nextBadge: ThreadBadge = snap.summary.waiting.length > 0
       ? "waiting_approval"
       : nextRunning
@@ -5108,7 +5116,9 @@ export class WebLiveSession implements BosunDataSource {
       for (const other of linked) void this.linkThread(descriptor.thread, other.id, true).catch(() => {});
     }
     try {
-      const following = this.followThread(descriptor.thread);
+      // Its key usually comes before the answer. Following it a second time would start the catch-up again.
+      const followed = this.activeMetaSubs.has(descriptor.thread) && !this.blockedThreads.has(descriptor.thread);
+      const following = followed ? Promise.resolve() : this.followThread(descriptor.thread);
       if (early) {
         // The message is on its way whether or not this device can read the thread yet.
         following.catch(() => {});

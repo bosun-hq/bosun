@@ -660,10 +660,10 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
     return card;
   };
 
-  describe("a task that a client starts under the default policy", () => {
+  describe("a task that a client starts on a machine that asks first", () => {
     let source: typeof t.source, parent: string;
     const start = async () => {
-      t = await twoMachines();
+      t = await twoMachines({ source: { taskPolicyDefaultDecision: "ask" } });
       ({ source } = t);
       source.start();
       parent = await source.createThread();
@@ -768,6 +768,17 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
     }, 60_000);
   });
 
+  test("a task that a client starts runs at once when nobody has set the machine to ask", async () => {
+    t = await twoMachines();
+    const { source } = t;
+    source.start();
+    const parentThread = await source.createThread();
+    expect(await source.client.call({ op: "task_spawn", runtime: "codex", taskId: "tsk_direct", attemptId: "tsk_direct.a1", parentThread, prompt: "direct work" }))
+      .toMatchObject({ outcome: "accepted" });
+    await settled(parentThread, "tsk_direct", "done");
+    expect(source.prompts()).toContain("direct work");
+  }, 60_000);
+
   test("a child reads the file behind a passage until it changes", async () => {
     t = await twoMachines();
     const { source } = t;
@@ -832,6 +843,16 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       const child = done.data.childThread as string;
       await source.follow(child);
       await source.waitFor(child, r => r.kind === "assistant_message" && r.data.text === "ok: remote work", "child thread");
+    }, 90_000);
+
+    test("a machine that ran a task goes on taking tasks after another device signs in", async () => {
+      await start();
+      for (const text of ["before", "after"]) {
+        await source.send(parent, run({ call: "spawn_task", args: job(text) }, { say: `spawned ${text}` }));
+        await until(() => target.prompts().includes(text), 15_000, text);
+        await until(() => results(source).some(result => result.includes(`ok: ${text}`)), 15_000, `the result of ${text}`);
+        if (text === "before") await target.addClient();
+      }
     }, 90_000);
 
     test("a request outlives a restart of the target, and every end of it reaches the parent", async () => {

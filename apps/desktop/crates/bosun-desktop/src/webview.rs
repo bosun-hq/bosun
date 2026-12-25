@@ -109,6 +109,55 @@ mod imp {
         }
     }
 
+    unsafe fn press_command_period_in(web_view: *mut AnyObject) {
+        unsafe {
+            let script = NSString::from_str(PRESS_COMMAND_PERIOD);
+            let _: () = msg_send![web_view, evaluateJavaScript: &*script, completionHandler: NoBlock(std::ptr::null())];
+        }
+    }
+
+    unsafe fn find_web_view(view: *mut AnyObject) -> *mut AnyObject {
+        unsafe {
+            if view.is_null() {
+                return view;
+            }
+            let is_web_view: Bool = msg_send![view, isKindOfClass: bosun_webview_class()];
+            if is_web_view.as_bool() {
+                return view;
+            }
+            let children: *mut AnyObject = msg_send![view, subviews];
+            let count: usize = msg_send![children, count];
+            for index in 0..count {
+                let child: *mut AnyObject = msg_send![children, objectAtIndex: index];
+                let found = find_web_view(child);
+                if !found.is_null() {
+                    return found;
+                }
+            }
+            std::ptr::null_mut()
+        }
+    }
+
+    /// For the menu item: AppKit matches a menu's keys also while an input method is on.
+    pub fn press_command_period() {
+        unsafe {
+            let Some(app_cls) = AnyClass::get(c"NSApplication") else { return };
+            let shared_app: *mut AnyObject = msg_send![app_cls, sharedApplication];
+            if shared_app.is_null() {
+                return;
+            }
+            let window: *mut AnyObject = msg_send![shared_app, mainWindow];
+            if window.is_null() {
+                return;
+            }
+            let content: *mut AnyObject = msg_send![window, contentView];
+            let web_view = find_web_view(content);
+            if !web_view.is_null() {
+                press_command_period_in(web_view);
+            }
+        }
+    }
+
     pub fn dispatch_edit_action(action: EditAction) -> bool {
         unsafe {
             let Some(app_cls) = AnyClass::get(c"NSApplication") else {
@@ -190,12 +239,12 @@ mod imp {
                                 }
                             }
                             // AppKit turns ⌘. into "cancel", which never reaches the page.
-                            // A Chinese input method types 。 with this key.
+                            // A Chinese input method types 。 with this key, or nothing.
                             let key_code: u16 = msg_send![event, keyCode];
-                            let is_period = key == "." || (!key.is_ascii() && key_code == KEY_CODE_PERIOD);
+                            let is_period = key == "."
+                                || (key_code == KEY_CODE_PERIOD && !key.bytes().any(|b| b.is_ascii_graphic()));
                             if !has_shift && is_period {
-                                let script = NSString::from_str(PRESS_COMMAND_PERIOD);
-                                let _: () = msg_send![this, evaluateJavaScript: &*script, completionHandler: NoBlock(std::ptr::null())];
+                                press_command_period_in(this);
                                 return Bool::YES;
                             }
                             let edit_action = match (has_shift, key.to_ascii_lowercase().as_str()) {
@@ -576,6 +625,8 @@ mod imp {
         false
     }
 
+    pub fn press_command_period() {}
+
     pub struct DesktopWebView;
 
     impl DesktopWebView {
@@ -589,7 +640,7 @@ mod imp {
     }
 }
 
-pub use imp::{DesktopWebView, dispatch_edit_action, ensure_webkit_loaded};
+pub use imp::{DesktopWebView, dispatch_edit_action, ensure_webkit_loaded, press_command_period};
 
 pub fn attach_desktop_webview(
     window: &mut Window,
@@ -603,8 +654,8 @@ pub fn attach_desktop_webview(
 mod tests {
     use super::*;
     use crate::app::{
-        CopyAction, CutAction, PasteAction, QuitAppAction, RedoAction, SelectAllAction, UndoAction,
-        macos_global_key_bindings,
+        CopyAction, CutAction, PasteAction, QuitAppAction, RedoAction, SelectAllAction, SwitchModelAction,
+        UndoAction, macos_global_key_bindings,
     };
     use gpui::{Action, Keystroke};
     use objc2::runtime::{AnyClass, Bool};
@@ -629,6 +680,7 @@ mod tests {
             ("cmd-c", CopyAction.name()),
             ("cmd-v", PasteAction.name()),
             ("cmd-a", SelectAllAction.name()),
+            ("cmd-.", SwitchModelAction.name()),
         ];
         assert_eq!(bindings.len(), expected.len());
         for (binding, (spec, action_name)) in bindings.iter().zip(expected.iter()) {

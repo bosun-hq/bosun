@@ -171,11 +171,11 @@ impl ClientEngine {
 
     /// The same, and it ends only when the computer is there for the account, or with the reason why not.
     pub(super) async fn connect_local_machine(&self) -> Result<Outcome, EngineError> {
-        // The app may be looking at the daemon by itself just now.
+        // The app may be looking at the daemon by itself just now, or still be connecting after the sign-in.
         let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
         let outcome = loop {
             match self.reconcile_local_machine().await? {
-                Outcome::Skipped if tokio::time::Instant::now() < deadline => {
+                Outcome::Skipped | Outcome::NotSignedIn if tokio::time::Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
                 outcome => break outcome,
@@ -363,6 +363,10 @@ impl ClientEngine {
                 d.local_machine_device_id = Some(id.clone());
                 Ok(())
             })?;
+            // It joined through an earlier version or the command line, which left no answer. That is a yes.
+            if self.local_machine_allowed().is_none() {
+                self.set_local_machine_allowed(true);
+            }
         }
         // A new daemon ends the work of the old one, so that waits for the next start of the app.
         let replace = outdated && !status.device_id.as_ref().is_some_and(|id| self.has_running_threads(id));

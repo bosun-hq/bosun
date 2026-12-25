@@ -3256,6 +3256,7 @@ async fn handle_quota_or_runtime_refresh(
         spawn_background_runtime_probes(Arc::clone(shared), true);
         return session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
     }
+    crate::engine::count_usage_soon(shared);
     let shared = Arc::clone(shared);
     let sender = sender.clone();
     let cmd_id = cmd_id.to_owned();
@@ -4017,13 +4018,8 @@ fn handle_canonical_task_spawn(
     };
 
     // Idempotent replay or conflict check on `attempt`.
-    if let Some(existing) = shared
-        .incoming_target_tasks
-        .lock()
-        .unwrap()
-        .get(attempt)
-        .cloned()
-    {
+    let known = shared.incoming_target_tasks.lock().unwrap().get(attempt).cloned();
+    if let Some(existing) = known {
         if existing.source == sender.device
             && existing.task == task
             && (existing.workspace != workspace || existing.base != base)

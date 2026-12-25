@@ -45,6 +45,7 @@ actions!(
         CopyAction,
         PasteAction,
         SelectAllAction,
+        SwitchModelAction,
     ]
 );
 
@@ -72,6 +73,7 @@ pub(crate) fn macos_global_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-c", CopyAction, None),
         KeyBinding::new("cmd-v", PasteAction, None),
         KeyBinding::new("cmd-a", SelectAllAction, None),
+        KeyBinding::new("cmd-.", SwitchModelAction, None),
     ]
 }
 

@@ -99,6 +99,8 @@ import {
 import { clearPictures } from "./state/pictures.ts";
 import { clearRecentFiles } from "./state/recent-files.ts";
 import { clearDiffNotes, moveDiffNotes, openDiffNotes, threadsWithDiffNotes } from "./state/diff-notes.ts";
+import { OpeningThreads } from "./components/Loading.tsx";
+import { useDefaultThread } from "./state/default-thread.ts";
 import { isShortcut, type ShortcutId } from "./state/shortcuts.ts";
 import { useWindowStatus } from "./state/useWindowStatus.ts";
 import { TerminalDock } from "./components/TerminalPanel.tsx";
@@ -360,6 +362,7 @@ function BosunShell({
   const [usageRange, setUsageRange] = useState<UsageRange>("30d");
   const [usageMachineId, setUsageMachineId] = useState<MachineId | null>(null);
   const [usageRuntime, setUsageRuntime] = useState<RuntimeLabel | null>(null);
+  const [usageAccount, setUsageAccount] = useState<string | null>(null);
   const usageRefresh = useUsageRefresh("source" in auth ? auth.source : null);
 
   // Desktop-specific workspace chrome states (`apps/client/src/AppShell.tsx` & `apps/client/src/data/split.ts`)
@@ -510,6 +513,7 @@ function BosunShell({
     : "";
   const workspaceAccountKey = activeIdentityKey || (isNativeLocal ? "native_local" : "anon");
   const workspace = useWorkspaceLayout(workspaceAccountKey);
+  const defaultThread = useDefaultThread(auth.status === "authenticated" ? auth.source : null);
 
   const changePanel = useCallback((threadId: ThreadId, change: (panel: PanelLayout) => PanelLayout) => {
     setPanels(prev => ({ ...prev, [threadId]: change(prev[threadId] ?? CLOSED_PANEL) }));
@@ -1736,8 +1740,7 @@ function BosunShell({
 
     const threads = source.threads();
     const topLevelThreads = threads.filter(t => !t.parentThreadId);
-    const defaultThreadId =
-      topLevelThreads.find(t => !t.archived)?.id ?? topLevelThreads[0]?.id ?? threads[0]?.id ?? null;
+    const defaultThreadId = defaultThread.id;
     const activeDesktop = workspace.activeDesktop;
     const focusedPane = workspace.focusedPane;
     const isMultiPane = activeDesktop.panes.length > 1;
@@ -1775,7 +1778,7 @@ function BosunShell({
     // Details of the chat take the place of the list.
     const fitsBeside = Boolean(openHome?.chat) && !isMultiPane && !splitOpen && mainW >= PROJECT_BESIDE_MIN_WIDTH;
     const beside = fitsBeside && !besideHidden;
-    const showsNewThread = desktopRoute === "new" || (desktopRoute === "threads" && !effectiveThreadId && !emptyProject);
+    const showsNewThread = desktopRoute === "new" || (desktopRoute === "threads" && !effectiveThreadId && !emptyProject && !defaultThread.waiting);
     const detailsBeside = !beside && !isMultiPane && !splitOpen && detailsFitBeside(mainW);
     const showsDetails = desktopRoute === "threads" && detailsOpen && Boolean(activeSnapshot);
     threadOnScreen.current = desktopRoute === "threads" && activeSnapshot ? activeSnapshot.summary.id : null;
@@ -1798,6 +1801,8 @@ function BosunShell({
       setMachineId: setUsageMachineId,
       runtime: usageRuntime,
       setRuntime: setUsageRuntime,
+      account: usageBaseSnap?.accounts?.some(entry => entry.id === usageAccount) ? usageAccount : null,
+      setAccount: setUsageAccount,
       ...usageRefresh,
       onClose: () => {
         setCreatingThread(false);
@@ -1909,6 +1914,7 @@ function BosunShell({
                       controller={usageController}
                       machineFilterSupported={usageCaps.machineFilter}
                       availableRuntimes={usageAvailableRuntimes}
+                      accounts={usageBaseSnap?.accounts ?? []}
                     />
                   ),
                   usageActions: (
@@ -2013,6 +2019,8 @@ function BosunShell({
               )}
 
               {desktopRoute === "threads" && emptyProject && renderProjectStart(emptyProject)}
+
+              {desktopRoute === "threads" && !effectiveThreadId && !emptyProject && defaultThread.waiting && <OpeningThreads />}
 
               {showsNewThread && (
                 <NewThreadScreen
@@ -2161,6 +2169,7 @@ function BosunShell({
                   availableWidth={mainW}
                   sidebarOpen={sidebarOpen}
                   dataVersion={tick}
+                  onOpenUsageSettings={() => setDesktopSettings({ section: "usage-sources" })}
                 />
               )}
 

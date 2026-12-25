@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { readUsageSummary, shiftUsageDay, USAGE_HOUR_MS, type UsageRuntime, type UsageSummary } from "@bosun/identity";
 import { roundToTotal } from "./models/format.ts";
-import { usageConsentRequests, usageHistory } from "./models/usage-history.ts";
+import { usageAccounts, usageCalendar, usageConsentRequests, usageHistory } from "./models/usage-history.ts";
+import { usageHeatmap } from "./models/usage-heatmap.ts";
+import { usageSnapshot } from "./models/usage-snapshot.ts";
 import type { Machine, UsageFilter } from "./types.ts";
 
 const DAY = "2026-12-25";
@@ -71,6 +73,44 @@ describe("usage history of the machines", () => {
   test("adds the accounts of one machine", () => {
     const usage = report([{ input: 10, output: 0, account: `use_${"a".repeat(26)}` }, { input: 5, output: 0, account: `use_${"b".repeat(26)}` }, { input: 1, output: 0 }]);
     expect(usageHistory([machine("mac", { usage })], ALL, NOW).totalTokens).toBe(16);
+  });
+
+  test("filters by one account, on every machine that uses it", () => {
+    const [a, b] = [`use_${"a".repeat(26)}`, `use_${"b".repeat(26)}`];
+    const machines = [
+      machine("mac", { usage: report([{ input: 10, output: 0, account: a }, { input: 5, output: 0, account: b }], { source: SOURCE_A }) }),
+      machine("box", { usage: report([{ input: 3, output: 0, account: a }], { source: SOURCE_B }) }),
+    ];
+    expect(usageAccounts(machines)).toEqual([{ id: a, label: "账号 1" }, { id: b, label: "账号 2" }]);
+    const only = usageHistory(machines, { ...ALL, account: a }, NOW);
+    expect(only.totalTokens).toBe(13);
+    expect(only.machineRows?.map(row => [row.machineId, row.tokens])).toEqual([["mac", 10], ["box", 3]]);
+  });
+
+  test("draws a year of days, with levels by rank", () => {
+    const machines = [machine("mac", { usage: report([1, 2, 3, 1_000_000].map((input, i) => ({ input, output: 0, day: shiftUsageDay(DAY, -i * 20) }))) })];
+    const days = usageCalendar(machines, { machineId: null, runtime: null }, NOW).filter(day => day.tokens > 0);
+    expect(days.map(day => day.tokens)).toEqual([1_000_000, 3, 2, 1]);
+    const weeks = usageHeatmap(days, DAY, "tokens");
+    expect(weeks).toHaveLength(53);
+    const drawn = weeks.flatMap(week => week.days).filter(day => day !== null);
+    // One huge day does not make the others look alike.
+    expect(drawn.map(day => day.level)).toEqual([4, 3, 2, 1]);
+    expect(drawn.at(-1)).toMatchObject({ day: DAY, label: `${DAY} · 1 token` });
+    // The 25th is a Friday, so the last week ends two days after it.
+    expect(weeks.at(-1)!.start).toBe("2026-12-21");
+    expect(usageHeatmap([], DAY, "tokens")).toEqual([]);
+  });
+
+  test("names the machines whose quota is missing, and why", () => {
+    const rt = machine("x").runtimes[0]!;
+    const gaps = (over: Partial<Machine>) => usageSnapshot([machine("mac", over)], ALL, NOW).limitGaps?.map(gap => gap.state);
+    expect(gaps({})).toEqual(["no_figures"]);
+    expect(gaps({ runtimes: [{ ...rt, login: "unknown" }] })).toEqual(["login_unknown"]);
+    expect(gaps({ online: false })).toBeUndefined();
+    expect(gaps({ runtimes: [{ ...rt, login: "logged_out" }] })).toBeUndefined();
+    expect(gaps({ disabledRuntimes: ["codex"] })).toBeUndefined();
+    expect(gaps({ usageConsent: { decided: true, allowedRuntimes: [], revision: 1 } })).toBeUndefined();
   });
 
   test("counts the same logs once, by the newest report, and keeps days only the older one has", () => {

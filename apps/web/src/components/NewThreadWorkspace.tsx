@@ -49,7 +49,9 @@ export function useNewThreadWorkspace({ source, machine, project, only, startsSc
   const lists = Boolean(machine?.supportsWorkspaceList && machine.online && !only);
   const listing = useProjectListing(source, lists && machine && project ? { machineId: machine.id, projectId: project.id } : null);
 
-  const fallback = defaultWorkspace(project, machine, key ? stored(WORKSPACES_KEY, readRememberedWorkspaces)[key] : undefined);
+  // The project says what was there when it was added; the listing is read when the page opens.
+  const dirty = listing.listing?.checkout.dirty ?? project?.dirty;
+  const fallback = defaultWorkspace(project && dirty !== undefined ? { ...project, dirty } : project, machine, key ? stored(WORKSPACES_KEY, readRememberedWorkspaces)[key] : undefined);
   const chosen = key ? picked[key] : undefined;
   const valid = chosen && workspaceOffered(chosen, machine) ? chosen : undefined;
   const current: WorkspaceChoice = only ?? ((scratch ?? startsScratch) ? "scratch" : valid ?? fallback.choice);

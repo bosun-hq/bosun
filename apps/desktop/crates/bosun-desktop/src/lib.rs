@@ -20,7 +20,7 @@ pub mod window_place;
 
 #[cfg(feature = "gui")]
 pub use app::{
-    BosunApp, CopyAction, CutAction, PasteAction, QuitAppAction, RedoAction, SelectAllAction,
+    BosunApp, CopyAction, CutAction, PasteAction, QuitAppAction, RedoAction, SelectAllAction, SwitchModelAction,
     UndoAction, bind_global_keys,
 };
 pub use config::{

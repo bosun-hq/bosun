@@ -2126,6 +2126,28 @@ test("metadata checkpoint reset follows a new writer epoch after an outstanding 
   expect(reader.inbox.findLast(msg => msg.t === "page_end")).toMatchObject({ epoch: 1, more: false });
 });
 
+test("a record that comes during the metadata ACK does not keep a reader from going live", async () => {
+  const f = await metadataFixture();
+  const { m, r, keys, thread } = f;
+  const reader = await f.connect();
+  f.subscribe(reader, "reader", EMPTY_META_CURSOR);
+  const page = await reader.next(msg => msg.t === "meta_page_end");
+  const head = (await r.store.head(thread, keys.account))!;
+  const append = buildRecord({
+    thread, epoch: head.epoch, seq: head.seq + 1, prev: head.hash,
+    writer: { deviceId: f.mini.device, signingSeed: f.mini.sign.seed },
+    threadKey: { id: f.key.key, key: f.key.secret },
+    body: { item: "during", kind: "assistant_message", status: "completed", ts: 10_000, data: { text: "hello" } },
+  });
+  m.send(append.envelope);
+  await m.next(msg => msg.t === "appended");
+
+  f.ack(reader, "reader", page.next);
+  expect(await reader.next(msg => msg.t === "rec" && msg.seq === head.seq + 1)).toMatchObject({ epoch: head.epoch });
+  const next = await reader.next(msg => msg.t === "meta_live" || msg.t === "meta_page_end");
+  expect(next).toMatchObject({ t: "meta_live", records: { epoch: head.epoch, seq: head.seq + 1 }, meta: page.next });
+});
+
 test("metadata pruning resets every stale replay leg and preserves exact retained receipts", async () => {
   const recordsGate = Promise.withResolvers<void>();
   const f = await metadataFixture({ pageSize: 1, catchUpPause: () => recordsGate.promise, metaLimits: { threadRows: 19 } });
