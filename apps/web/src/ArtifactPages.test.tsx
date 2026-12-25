@@ -197,6 +197,22 @@ describe("the pane around it", () => {
     demo.close();
   });
 
+  it("stops a page that opens itself again and again, until it is loaded again", () => {
+    render(<ArtifactPreviewPane item={item} onClose={() => {}} />);
+    const frame = () => screen.queryByTestId("artifact-preview-iframe") as HTMLIFrameElement | null;
+    const first = frame();
+    fromPage({ type: "bosun.frameReady" });
+    expect(frame()).toBe(first);
+    for (let i = 0; i < 5; i++) { fromPage({ type: "bosun.frameReady" }); fromPage({ type: "bosun.frameReady" }); }
+    expect(frame()).not.toBeNull();
+    expect(frame()).not.toBe(first);
+    for (let i = 0; i < 2 && frame(); i++) fromPage({ type: "bosun.frameReady" });
+    expect(frame()).toBeNull();
+    expect(screen.getByText(/已停止运行/)).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("artifact-refresh"));
+    expect(frame()).not.toBeNull();
+  });
+
   it("draws Markdown, and says when a page needs the network", () => {
     const { rerender } = render(<ArtifactPreviewPane item={{ ...item, artifactKind: "markdown", previewHtml: undefined!, previewText: "# 标题" }} onClose={() => {}} />);
     expect(screen.getByRole("heading", { name: "标题" })).toBeInTheDocument();

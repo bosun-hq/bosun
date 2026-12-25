@@ -24,12 +24,26 @@ interface ArtifactFrameProps extends ArtifactFrameEvents {
   reply?: ((reply: ArtifactReply) => Promise<ArtifactReplyReceipt>) | undefined;
 }
 
+/** A page that starts over more often than this is caught in a loop. */
+const MAX_STARTS = 5;
+const START_WINDOW_MS = 60_000;
+
 const newPass = () => Array.from(crypto.getRandomValues(new Uint32Array(4)), part => part.toString(36)).join("-");
 
 /** The running page of an HTML artifact or a site, apart from the app. It goes on while the theme changes. */
 export function ArtifactFrame(props: ArtifactFrameProps) {
   const [run, setRun] = useState(0);
-  return <RunningPage key={run} {...props} onStartOver={() => setRun(run + 1)} />;
+  const [stopped, setStopped] = useState(false);
+  const starts = useRef<number[]>([]);
+  if (stopped) return null;
+  const startOver = () => {
+    const now = Date.now();
+    starts.current = [...starts.current.filter(at => now - at < START_WINDOW_MS), now];
+    if (starts.current.length <= MAX_STARTS) return setRun(run + 1);
+    setStopped(true);
+    props.onNotice("这个产物一直在重新打开自己，已停止运行。点“重新加载”可以再试。");
+  };
+  return <RunningPage key={run} {...props} onStartOver={startOver} />;
 }
 
 function RunningPage({ item, html, theme, reply, onStartOver, ...events }: ArtifactFrameProps & { onStartOver: () => void }) {
