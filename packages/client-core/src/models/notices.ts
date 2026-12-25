@@ -125,6 +125,13 @@ const ERRORS: Record<string, string> = {
   usage_limit: "已达到用量上限",
 };
 
+/** How a turn fails that Bosun stopped with a notice of its own. */
+const STOPPED_BY_BOSUN: ReadonlySet<string> = new Set([
+  "Antigravity left its approval mode; the turn was stopped",
+  "Antigravity reported an action that did not match Bosun's answer to its request",
+  "This Antigravity version was stopped on this writer",
+]);
+
 const LIMIT = 500;
 
 /** A runtime's own words as one line of plain text, without characters that could disguise it. */
@@ -147,6 +154,8 @@ export function noticeItem(kind: "notice" | "error", id: string, data: Data, ts:
   if (data.willRetry === true) return item({ tone: "neutral", title: "运行时遇到临时错误，已自动重试", body: words });
   const known = failure ? undefined : shownByCode(code, data, nameOf);
   if (known !== undefined) return item(known);
+  // The notice of the stop says it already.
+  if (kind === "error" && STOPPED_BY_BOSUN.has(text(data.message))) return null;
   if (kind === "error") return item(card("danger", (Object.hasOwn(ERRORS, failure) && ERRORS[failure]) || own || "出错了", words));
   if (!own && !words) return null;
   const level = text(data.level);

@@ -31,6 +31,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
+use crate::page_storage::PageStorage;
 use crate::runtime_bridge::RuntimeBridge;
 
 const MAX_HEADER_BYTES: usize = 32 * 1024;
@@ -194,6 +195,15 @@ pub struct DesktopWebHost {
 impl DesktopWebHost {
     /// Starts the loopback HTTP + SSE server on `bridge`'s background Tokio runtime.
     pub fn start(bridge: &RuntimeBridge, web_dist: PathBuf) -> Result<Self, std::io::Error> {
+        Self::start_with_data(bridge, web_dist, None)
+    }
+
+    /// Keeps what the page stores in `data_dir`, or for this run only.
+    pub fn start_with_data(
+        bridge: &RuntimeBridge,
+        web_dist: PathBuf,
+        data_dir: Option<PathBuf>,
+    ) -> Result<Self, std::io::Error> {
         let canonical_dist = std::fs::canonicalize(&web_dist)?;
         if !canonical_dist.join("index.html").is_file() {
             return Err(std::io::Error::new(
@@ -218,6 +228,7 @@ impl DesktopWebHost {
                 page_access: Arc::clone(&page_access),
                 web_dist: canonical_dist.clone(),
                 engine,
+                page_storage: PageStorage::open(data_dir),
             });
             tokio::spawn(accept_loop(listener, ctx, shutdown_rx));
             Ok::<SocketAddr, std::io::Error>(local_addr)
@@ -279,6 +290,7 @@ struct HostContext {
     page_access: Arc<PageAccess>,
     web_dist: PathBuf,
     engine: ClientEngine,
+    page_storage: PageStorage,
 }
 
 async fn accept_loop(
@@ -479,6 +491,13 @@ async fn handle_connection(mut stream: TcpStream, ctx: Arc<HostContext>) -> Resu
             ("POST", "/api/desktop/action") => {
                 handle_bridge_action(&mut stream, &req.body, &ctx).await?;
             }
+            ("POST", "/api/desktop/page-storage") => match ctx.page_storage.save(&req.body) {
+                Ok(saved) => write_json_response(&mut stream, 200, "OK", &json!({ "saved": saved })).await?,
+                Err(err) => {
+                    tracing::warn!("page storage not saved: {err}");
+                    write_json_response(&mut stream, 500, "Internal Server Error", &json!({ "error": "not saved" })).await?;
+                }
+            },
             _ => {
                 write_json_response(
                     &mut stream,
@@ -575,7 +594,8 @@ async fn serve_html_entry(
         ""
     };
     let inject = format!(
-        "<script nonce=\"{nonce}\">{tidy_url}window.__BOSUN_DESKTOP_BRIDGE__=Object.freeze({bridge_json});</script>"
+        "<script nonce=\"{nonce}\">{tidy_url}window.__BOSUN_DESKTOP_BRIDGE__=Object.freeze({bridge_json});{}</script>",
+        ctx.page_storage.script()
     );
     let html = String::from_utf8_lossy(&bytes);
     // An inline classic script in <head> runs before the app's deferred module scripts, so the
