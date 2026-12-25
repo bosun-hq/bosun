@@ -265,9 +265,9 @@ export function DesktopSettingsPage({
   };
 
   const handleResetChat = () => {
-    const { toolDisplay, executionLocation, announce } = DEFAULT_CHAT;
+    const { subtaskReplies, toolDisplay, executionLocation, announce } = DEFAULT_CHAT;
     setDuringRun("queue");
-    setChat({ toolDisplay, executionLocation, announce });
+    setChat({ subtaskReplies, toolDisplay, executionLocation, announce });
   };
 
   const isDesktopBridge = isMacDesktopBridge();

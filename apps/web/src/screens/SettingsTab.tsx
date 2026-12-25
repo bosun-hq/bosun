@@ -20,7 +20,7 @@ import { MachinePermissions } from "../components/MachinePermissions.tsx";
 import { RuntimeTile } from "../components/RuntimeLogo.tsx";
 import { AccountPage } from "../settings/AccountPage.tsx";
 import { UsageLimitSettings } from "../components/UsageLimits.tsx";
-import { TOOL_DISPLAYS } from "../settings/ChatPage.tsx";
+import { SUBTASK_REPLIES, TOOL_DISPLAYS } from "../settings/ChatPage.tsx";
 import { PERMISSIONS } from "../settings/NotificationsPage.tsx";
 import { LoginMethodsPage } from "../settings/LoginMethodsPage.tsx";
 import { CLEANUP_CHOICES } from "../settings/MachinePage.tsx";
@@ -391,6 +391,8 @@ export function SettingsTab({
       <SettingsPage testId="settings-chat-page" title="聊天" onBack={() => onNavigate({ kind: "root" })}>
         <Group label="回复生成中再发消息">
           <PickerRow testId="settings-during-run" label="默认行为" value={duringRun} choices={DURING_RUN} onChange={setDuringRun} />
+          <PickerRow testId="settings-subtask-replies" label="回复子任务发给" value={chat.subtaskReplies} choices={SUBTASK_REPLIES}
+            onChange={subtaskReplies => setChat({ subtaskReplies })} />
         </Group>
         <Group label="活动">
           <PickerRow testId="settings-tool-display" label="聊天中的工具调用" value={chat.toolDisplay} choices={TOOL_DISPLAYS}

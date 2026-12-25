@@ -1208,6 +1208,7 @@ a:focus-visible,
 }
 
 .bosun-notes__toggle {
+  margin-right: auto;
   min-width: 0;
   min-height: 32px;
   display: inline-flex;
