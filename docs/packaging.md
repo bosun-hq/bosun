@@ -232,6 +232,17 @@ The client's `apps/client/nsh.json` grants what the platform lets the app do; tw
   need either a grant per host (each one widens what a press can reach) or a machine-side fetch through the daemon (a protocol change); neither
   is in place, and `network.hosts` was deliberately not widened for this.
 
+## Build a macOS test candidate
+
+Push a tag named `rc/MAJOR.MINOR.PATCH-rc.N`, with the version from `apps/bosund/package.json`, to build the new desktop app on GitHub:
+
+```sh
+git tag -a rc/0.1.4-rc.9 -m 'Bosun 0.1.4-rc.9'
+git push origin rc/0.1.4-rc.9
+```
+
+The **macOS release candidate** run uploads the app for Apple Silicon with the Rust daemon inside, the daemon as a separate archive, and `SHA256SUMS`. It needs no secrets. The files are ad hoc signed and not notarized, so macOS blocks a copy downloaded with a browser until you allow it. Do not replace an installed Bosun with this app: it has the same bundle ID, but its signature does not match the one that the Keychain items trust. The run does not create a GitHub release.
+
 ## Tag release candidates
 
 Use a protected, immutable release tag `vMAJOR.MINOR.PATCH` on the first-parent history of `main`. Before tagging, set the same version in `apps/client/nsh.json` and `apps/bosund/package.json`, increment the client's build number, and refresh and commit the Bun lockfile if it changes.
