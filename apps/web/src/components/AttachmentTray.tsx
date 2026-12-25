@@ -15,13 +15,13 @@ const STATUS: Record<SendState, (size: string) => string> = {
 function AttachmentChip({ attachment, state, onRemove }: { attachment: PendingAttachment; state: SendState; onRemove: () => void }) {
   const { name, bytes, kind, previewUrl } = attachment;
   const tile = attachmentTile(name);
-  const status = STATUS[state](formatFileSize(bytes));
+  const status = attachment.lost ? "已丢失，请重新添加" : STATUS[state](formatFileSize(bytes));
   return (
     <div
       role="group"
       data-testid={`attachment-chip:${name}`}
       aria-label={`${name}，${status}`}
-      className={`bosun-attachment${state === "failed" ? " bosun-attachment--failed" : ""}`}
+      className={`bosun-attachment${state === "failed" || attachment.lost ? " bosun-attachment--failed" : ""}`}
     >
       {kind === "image" && previewUrl ? (
         <img className="bosun-attachment__thumb" src={previewUrl} alt="" />

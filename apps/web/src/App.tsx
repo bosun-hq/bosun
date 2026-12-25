@@ -25,9 +25,12 @@ import {
   WebDeviceKeys,
   WebRecoverySyncStore,
   successorOf,
+  lostAttachment,
   type ArtifactItem,
   type BosunDataSource,
   type DeviceKeyStore,
+  type DraftQuote,
+  type StoredDraft,
   type MachineId,
   type PendingAttachment,
   type RecoverySyncKeyStore,
@@ -100,7 +103,8 @@ import { clearDiffNotes, moveDiffNotes, openDiffNotes, threadsWithDiffNotes } fr
 import { isShortcut, type ShortcutId } from "./state/shortcuts.ts";
 import { useWindowStatus } from "./state/useWindowStatus.ts";
 import { PreferencesProvider, usePreferences } from "./state/preferences.tsx";
-import { useWorkspaceLayout } from "./state/workspace-layout.tsx";
+import { browserDraftStore, clearDrafts, keepDrafts, openDrafts, type Draft } from "./state/drafts.ts";
+import { joinDrafts, paneDraftKey, useWorkspaceLayout, type PaneDraftState } from "./state/workspace-layout.tsx";
 import { mobileLinkRoute } from "@bosun/client-core/mobile";
 import { attachMobilePush, mobilePushFor, mobileShell } from "./mobile/shell.ts";
 
@@ -323,7 +327,7 @@ function BosunShell({
   const [newThreadAttachments, setNewThreadAttachments] = useState<PendingAttachment[]>([]);
   /** What was typed on a project's own pages: `start:` its first message, `thread:` a new Thread in it. */
   const [newThreadPlace, setNewThreadPlace] = useState<string | null>(null);
-  const [projectDrafts, setProjectDrafts] = useState<Readonly<Record<string, ProjectDraft>>>({});
+  const [projectDrafts, setProjectDrafts] = useState<Readonly<Record<string, PaneDraftState>>>({});
   /** The project whose main chat is being created, or could not be created completely. */
   const [projectStart, setProjectStart] = useState<{ key: string; failed: boolean } | null>(null);
   const [inAppBanners, setInAppBanners] = useState<LocalNotificationBanner[]>([]);
@@ -565,6 +569,43 @@ function BosunShell({
     [activeSource, notesAccount, accountStore],
   );
 
+  const latestWorkspace = useRef(workspace);
+  latestWorkspace.current = workspace;
+  useEffect(() => {
+    if (!activeSource) return;
+    // The desktop app keeps its page's own storage, also without an account.
+    const store = accountStore
+      ?? browserDraftStore(activeSource instanceof DesktopBridgeDataSource ? window.localStorage : window.sessionStorage);
+    return openDrafts(notesAccount, store, entries => {
+      const { layout, focusedPane, updatePaneDraft } = latestWorkspace.current;
+      const panes = new Set(["right-split", ...layout.desktops.flatMap(d => d.panes.map(p => p.id))]);
+      return entries.map(entry => {
+        const draft = restoredDraft(entry);
+        const at = entry.id.indexOf("::");
+        if (at > 0 && entry.threadId) {
+          const paneId = panes.has(entry.id.slice(0, at)) ? entry.id.slice(0, at) : focusedPane.id;
+          updatePaneDraft(paneId, entry.threadId, cur => joinDrafts(draft, cur));
+          const id = paneDraftKey(paneId, entry.threadId);
+          return id === entry.id ? entry : { ...entry, id };
+        }
+        if (entry.id === NEW_THREAD_DRAFT) {
+          setNewThreadDraft(cur => joinDrafts(draft, { ...NO_DRAFT, text: cur }).text);
+          setNewThreadAttachments(cur => [...draft.attachments, ...cur]);
+        } else {
+          setProjectDrafts(prev => ({ ...prev, [entry.id]: joinDrafts(draft, prev[entry.id] ?? NO_DRAFT) }));
+        }
+        return entry;
+      });
+    });
+  }, [activeSource, notesAccount, accountStore]);
+  useEffect(() =>
+    keepDrafts({
+      ...Object.fromEntries(Object.entries(workspace.paneDrafts).map(([key, draft]) =>
+        [key, keptDraft(draft, key.slice(key.indexOf("::") + 2))])),
+      ...Object.fromEntries(Object.entries(projectDrafts).map(([key, draft]) => [key, keptDraft(draft)])),
+      [NEW_THREAD_DRAFT]: keptDraft({ ...NO_DRAFT, text: newThreadDraft, attachments: newThreadAttachments }),
+    }));
+
   // A thread that moved has no composer any more, whoever moved it. What was typed for it belongs to its successor.
   useEffect(() => {
     if (!activeSource) return;
@@ -665,6 +706,8 @@ function BosunShell({
     const current = auth.status === "authenticated" ? auth : null;
     resetTransientUi();
     clearDiffNotes();
+    // Without an account nobody signs out: the drafts wait for the next time the app is used that way.
+    if (activeSource?.accountId) clearDrafts();
     clearRecentFiles();
     setActiveThreadId(null);
     setFocusItemId(null);
@@ -770,7 +813,7 @@ function BosunShell({
     }
     nativeBridgeSourceRef.current = null;
     setAuth({ status: "unauthenticated", notice: "已退出登录。", canRetryRestore: false });
-  }, [auth, initialSource, resetTransientUi, getAuthStore, getKeyStore, getRecoverySync, authServices]);
+  }, [auth, activeSource, initialSource, resetTransientUi, getAuthStore, getKeyStore, getRecoverySync, authServices]);
 
   const [leftCopies, setLeftCopies] = useState<LeftCopies | null>(null);
   const refreshLeftCopies = useCallback(async () => {
@@ -1135,7 +1178,7 @@ function BosunShell({
   const newThreadProject = newThreadProjectKey ? homes.byKey.get(newThreadProjectKey) : undefined;
 
   const draftProps = (draftKey: string) => {
-    const change = (next: (cur: ProjectDraft) => ProjectDraft) =>
+    const change = (next: (cur: PaneDraftState) => PaneDraftState) =>
       setProjectDrafts(prev => ({ ...prev, [draftKey]: next(prev[draftKey] ?? NO_DRAFT) }));
     const { text, attachments } = projectDrafts[draftKey] ?? NO_DRAFT;
     return {
@@ -1144,6 +1187,18 @@ function BosunShell({
       attachments,
       onAttachmentsChange: (next: React.SetStateAction<PendingAttachment[]>) =>
         change(cur => ({ ...cur, attachments: typeof next === "function" ? next(cur.attachments) : next })),
+    };
+  };
+
+  const paneDraftProps = (paneId: string, threadId: ThreadId) => {
+    const { text, attachments, quotes } = workspace.getPaneDraft(paneId, threadId);
+    return {
+      draft: text,
+      onDraftChange: (next: string) => workspace.setPaneDraftText(paneId, threadId, next),
+      attachments,
+      onAttachmentsChange: (next: React.SetStateAction<PendingAttachment[]>) => workspace.setPaneDraftAttachments(paneId, threadId, next),
+      quotes,
+      onQuotesChange: (next: React.SetStateAction<DraftQuote[]>) => workspace.setPaneDraftQuotes(paneId, threadId, next),
     };
   };
 
@@ -1157,9 +1212,7 @@ function BosunShell({
     if (projectStart?.key === home.key && !projectStart.failed) return;
     if (written && (written.text.trim() || written.attachments.length > 0)) {
       const paneId = workspace.focusedPane.id;
-      const present = workspace.getPaneDraft(paneId, chatId).text;
-      workspace.setPaneDraftText(paneId, chatId, [present, written.text].filter(t => t.trim()).join("\n\n"));
-      workspace.setPaneDraftAttachments(paneId, chatId, prev => [...prev, ...written.attachments]);
+      workspace.updatePaneDraft(paneId, chatId, cur => joinDrafts(cur, written));
       setProjectDrafts(({ [draftKey]: _, ...rest }) => rest);
       setSubtaskNotice({
         parentThreadId: chatId,
@@ -2138,10 +2191,7 @@ function BosunShell({
                   desktop
                   findOpen={findOpen}
                   activeRightArtifactId={activeRightArtifactId}
-                  draft={workspace.getPaneDraft(focusedPane.id, effectiveThreadId).text}
-                  onDraftChange={next => workspace.setPaneDraftText(focusedPane.id, effectiveThreadId, next)}
-                  attachments={workspace.getPaneDraft(focusedPane.id, effectiveThreadId).attachments}
-                  onAttachmentsChange={updater => workspace.setPaneDraftAttachments(focusedPane.id, effectiveThreadId, updater)}
+                  {...paneDraftProps(focusedPane.id, effectiveThreadId)}
                   onCloseFind={() => setFindOpen(false)}
                   onBack={() => setActiveThreadId(null)}
                   onOpenThread={openThreadAt}
@@ -2187,10 +2237,7 @@ function BosunShell({
                             desktop
                             findOpen={findOpen && paneFocused}
                             activeRightArtifactId={paneFocused ? activeRightArtifactId : null}
-                            draft={workspace.getPaneDraft(pane.id, paneThreadId).text}
-                            onDraftChange={next => workspace.setPaneDraftText(pane.id, paneThreadId, next)}
-                            attachments={workspace.getPaneDraft(pane.id, paneThreadId).attachments}
-                            onAttachmentsChange={updater => workspace.setPaneDraftAttachments(pane.id, paneThreadId, updater)}
+                            {...paneDraftProps(pane.id, paneThreadId)}
                             paneId={pane.id}
                             paneFocused={paneFocused}
                             canClosePane
@@ -2333,10 +2380,7 @@ function BosunShell({
                     secondary
                     focusSeq={rightChildFocusSeq}
                     activeRightArtifactId={activeRightArtifactId}
-                    draft={workspace.getPaneDraft("right-split", child.threadId).text}
-                    onDraftChange={next => workspace.setPaneDraftText("right-split", child.threadId, next)}
-                    attachments={workspace.getPaneDraft("right-split", child.threadId).attachments}
-                    onAttachmentsChange={updater => workspace.setPaneDraftAttachments("right-split", child.threadId, updater)}
+                    {...paneDraftProps("right-split", child.threadId)}
                     onBack={() => closeRightChildTabFor(activeSnapshot.summary.id, child.threadId)}
                     onOpenThread={id => openThread(id)}
                     onOpenSubtask={openSubtaskSplit}
@@ -2581,12 +2625,7 @@ function BosunShell({
                         },
                       }
                     : {})}
-                  draft={workspace.getPaneDraft(workspace.focusedPane.id, activeThreadId).text}
-                  onDraftChange={next => workspace.setPaneDraftText(workspace.focusedPane.id, activeThreadId, next)}
-                  attachments={workspace.getPaneDraft(workspace.focusedPane.id, activeThreadId).attachments}
-                  onAttachmentsChange={updater =>
-                    workspace.setPaneDraftAttachments(workspace.focusedPane.id, activeThreadId, updater)
-                  }
+                  {...paneDraftProps(workspace.focusedPane.id, activeThreadId)}
                   onBack={() => {
                     if (mobileReturnParentId && mobileReturnParentId !== activeThreadId) {
                       const parentId = mobileReturnParentId;
@@ -2741,15 +2780,23 @@ function BosunShell({
   );
 }
 
-interface ProjectDraft {
-  text: string;
-  attachments: PendingAttachment[];
-}
-
 /** Room for a readable chat and the list beside it. */
 const PROJECT_BESIDE_MIN_WIDTH = 960;
 
-const NO_DRAFT: ProjectDraft = { text: "", attachments: [] };
+const NO_DRAFT: PaneDraftState = { text: "", attachments: [], quotes: [] };
+const NEW_THREAD_DRAFT = "new";
+
+const keptDraft = ({ text, attachments, quotes }: PaneDraftState, threadId?: ThreadId): Draft => ({
+  ...(threadId ? { threadId } : {}),
+  text,
+  quotes,
+  files: attachments.map(a => a.name),
+});
+const restoredDraft = (entry: StoredDraft): PaneDraftState => ({
+  text: entry.text,
+  attachments: (entry.files ?? []).map(lostAttachment),
+  quotes: entry.quotes ?? [],
+});
 
 const hasChat = (home: ProjectHome): home is ProjectHome & { chat: ThreadSummary } => home.chat !== undefined;
 

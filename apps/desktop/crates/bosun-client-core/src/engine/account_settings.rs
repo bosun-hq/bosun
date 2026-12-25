@@ -5,8 +5,10 @@ use super::*;
 
 /// Notes on diff lines that no message has taken yet. The TypeScript client names the key.
 const DIFF_NOTES: &str = "diff_notes.v0";
+/// What was typed and not sent yet.
+const DRAFTS: &str = "drafts.v0";
 const MAX_VALUE_BYTES: usize = 4 * 1024 * 1024;
-const MAX_NOTES: usize = 2_000;
+const MAX_ENTRIES: usize = 2_000;
 const MAX_ID_BYTES: usize = 256;
 
 #[derive(Deserialize)]
@@ -47,27 +49,60 @@ enum NoteLineKind {
     Hunk,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+struct StoredDraft {
+    id: String,
+    thread_id: Option<String>,
+    text: String,
+    #[serde(default)]
+    quotes: Vec<Quote>,
+    #[serde(default)]
+    files: Vec<String>,
+    at: u64,
+    #[serde(default)]
+    sent: bool,
+}
+
+#[derive(Deserialize)]
+#[allow(dead_code)]
+struct Quote {
+    id: String,
+    label: String,
+    text: String,
+}
+
 fn invalid(reason: &str) -> EngineError {
     EngineError::InvalidInput(reason.to_owned())
 }
 
 /// The store also holds keys, cursors and proofs of the account, and the page must not reach those.
 fn check_key(key: &str) -> Result<(), EngineError> {
-    if key == DIFF_NOTES { Ok(()) } else { Err(invalid("unsupported account setting")) }
+    if matches!(key, DIFF_NOTES | DRAFTS) { Ok(()) } else { Err(invalid("unsupported account setting")) }
 }
 
-/// The errors never repeat the value, because it quotes private code.
-fn check_value(value: &Value) -> Result<(), EngineError> {
+/// The errors never repeat the value, because it holds private code and messages.
+fn check_value(key: &str, value: &Value) -> Result<(), EngineError> {
     if value.is_null() {
         return Ok(());
     }
-    let notes = Vec::<StoredNote>::deserialize(value).map_err(|_| invalid("malformed diff notes"))?;
-    let is_id = |id: &str| !id.is_empty() && id.len() <= MAX_ID_BYTES;
-    if !notes.iter().all(|entry| is_id(&entry.thread_id) && is_id(&entry.note.id)) {
-        return Err(invalid("malformed diff notes"));
-    }
-    if notes.len() > MAX_NOTES || value.to_string().len() > MAX_VALUE_BYTES {
-        return Err(invalid("too many diff notes"));
+    let is_id = |id: &String| !id.is_empty() && id.len() <= MAX_ID_BYTES;
+    let count = if key == DRAFTS {
+        let drafts = Vec::<StoredDraft>::deserialize(value).map_err(|_| invalid("malformed drafts"))?;
+        if !drafts.iter().all(|draft| is_id(&draft.id) && draft.thread_id.iter().all(is_id)) {
+            return Err(invalid("malformed drafts"));
+        }
+        drafts.len()
+    } else {
+        let notes = Vec::<StoredNote>::deserialize(value).map_err(|_| invalid("malformed diff notes"))?;
+        if !notes.iter().all(|entry| is_id(&entry.thread_id) && is_id(&entry.note.id)) {
+            return Err(invalid("malformed diff notes"));
+        }
+        notes.len()
+    };
+    if count > MAX_ENTRIES || value.to_string().len() > MAX_VALUE_BYTES {
+        return Err(invalid("account setting is too large"));
     }
     Ok(())
 }
@@ -89,7 +124,7 @@ impl ClientEngine {
         value: Value,
     ) -> Result<bool, EngineError> {
         check_key(key)?;
-        check_value(&value)?;
+        check_value(key, &value)?;
         self.with_account_store(account, |store| store.replace_account_setting(account, key, previous, value))
     }
 
@@ -201,7 +236,23 @@ mod tests {
         assert!(!refused(DIFF_NOTES, json!([wrong_line])).contains("private words"));
 
         refused(DIFF_NOTES, json!([entry("thr_a", "note_1", &"x".repeat(MAX_VALUE_BYTES))]));
-        refused(DIFF_NOTES, Value::Array(vec![entry("thr_a", "note_1", "x"); MAX_NOTES + 1]));
+        refused(DIFF_NOTES, Value::Array(vec![entry("thr_a", "note_1", "x"); MAX_ENTRIES + 1]));
         assert_eq!(engine.account_setting(ACCOUNT, DIFF_NOTES).unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn drafts_are_kept_in_their_own_shape() {
+        let directory = tempfile::tempdir().unwrap();
+        let engine = open(directory.path(), &Arc::new(MemoryCredentialStore::new()));
+        let drafts = json!([
+            { "id": "new", "text": "half a thought", "at": 1 },
+            { "id": "pane_1::thr_a", "threadId": "thr_a", "text": "", "at": 2, "files": ["a.png"], "sent": true,
+              "quotes": [{ "id": "msg:1", "label": "a", "text": "a" }] },
+        ]);
+        let write = |value: Value| engine.replace_account_setting(ACCOUNT, DRAFTS, &Value::Null, value);
+        assert!(write(json!([{ "id": "", "text": "x", "at": 1 }])).is_err());
+        assert!(!write(json!([{ "id": "new", "text": ["private words"], "at": 1 }])).unwrap_err().to_string().contains("private"));
+        assert!(write(drafts.clone()).unwrap());
+        assert_eq!(engine.account_setting(ACCOUNT, DRAFTS).unwrap(), drafts);
     }
 }

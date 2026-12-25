@@ -367,6 +367,8 @@ export interface PendingAttachment extends AttachmentMeta {
   progress?: number;
   error?: string;
   blob?: Blob;
+  /** The file itself is gone, so it has to be added again. */
+  lost?: true;
 }
 
 export interface DiffLine {

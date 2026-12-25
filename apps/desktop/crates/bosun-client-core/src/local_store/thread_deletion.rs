@@ -189,10 +189,10 @@ pub(crate) fn scrub_setting(
             Ok(Some(value))
         };
     }
-    let thread_field = if key == "diff_notes.v0" { "threadId" } else { "thread" };
+    let thread_field = if matches!(key, "diff_notes.v0" | "drafts.v0") { "threadId" } else { "thread" };
     let many = if key.starts_with("commands.first-message.v1.") {
         value.get_mut("entries").and_then(Value::as_array_mut)
-    } else if matches!(key, "github.preview.v0" | "github.preview.v1" | "diff_notes.v0") {
+    } else if matches!(key, "github.preview.v0" | "github.preview.v1" | "diff_notes.v0" | "drafts.v0") {
         value.as_array_mut()
     } else {
         None
@@ -231,7 +231,7 @@ fn scrub_account_settings(db: &Connection, account: &str) -> rusqlite::Result<()
     let mut query = db.prepare(
         "SELECT key, value FROM settings WHERE scope='account' AND owner=?1 AND
          (key GLOB 'composer.draft.*' OR key GLOB 'meta.*' OR key GLOB 'commands.first-message.v1.*'
-          OR key GLOB 'commands.import-continuation.v1.*' OR key IN ('github.preview.v0', 'github.preview.v1', 'diff_notes.v0'))",
+          OR key GLOB 'commands.import-continuation.v1.*' OR key IN ('github.preview.v0', 'github.preview.v1', 'diff_notes.v0', 'drafts.v0'))",
     )?;
     let settings = query
         .query_map([account], |row| {
@@ -266,13 +266,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn diff_notes_go_with_their_deleted_thread_and_cannot_come_back() {
+    fn notes_and_drafts_go_with_their_deleted_thread_and_cannot_come_back() {
+        for key in ["diff_notes.v0", "drafts.v0"] {
+            go_with_their_deleted_thread(key);
+        }
+    }
+
+    fn go_with_their_deleted_thread(key: &str) {
         let mut store = LocalStore::open_in_memory().unwrap();
         let account = "acc_notes";
         let entry = |thread: &str| json!({ "threadId": thread, "note": { "id": thread } });
         let both = json!([entry("thr_gone"), entry("thr_kept")]);
         let write = |store: &mut LocalStore, previous, value| {
-            store.replace_account_setting(account, "diff_notes.v0", &previous, value).unwrap()
+            store.replace_account_setting(account, key, &previous, value).unwrap()
         };
         assert!(write(&mut store, json!(null), both.clone()));
         store
@@ -289,7 +295,7 @@ mod tests {
             )
             .unwrap();
         let kept = json!([entry("thr_kept")]);
-        let read = |store: &LocalStore| store.get_setting(Some(account), "diff_notes.v0").unwrap();
+        let read = |store: &LocalStore| store.get_setting(Some(account), key).unwrap();
         assert_eq!(read(&store), Some(kept.clone()));
 
         // A window that has not heard of the deletion writes its notes again.
