@@ -780,7 +780,7 @@ export function MobileComposer({
                     {attachIcon === "paperclip" ? (
                       <Paperclip size={15} strokeWidth={1.8} />
                     ) : (
-                      <Plus size={desktop ? 17 : 18} strokeWidth={1.8} />
+                      <Plus size={desktop ? 17 : 20} strokeWidth={1.8} />
                     )}
                   </button>
                 </>

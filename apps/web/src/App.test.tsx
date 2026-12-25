@@ -527,13 +527,15 @@ describe("Bosun Mobile Web PWA", () => {
       expect(demo.thread("thr_kv_cache")?.summary.unread).toBe(0);
     });
 
-    // Pin thr_kv_cache from ThreadScreen header
+    // Pin thr_kv_cache from the menu of the ThreadScreen header
+    fireEvent.click(screen.getByTestId("thread-more-btn"));
     fireEvent.click(screen.getByTestId("thread-pin-btn"));
     await waitFor(() => {
       expect(demo.thread("thr_kv_cache")?.summary.pinned).toBe(true);
     });
 
     // Archive thr_kv_cache and return to ThreadsTab -> hidden from active list, visible in Archived filter!
+    fireEvent.click(screen.getByTestId("thread-more-btn"));
     fireEvent.click(screen.getByTestId("thread-archive-btn"));
     await waitFor(() => {
       expect(demo.thread("thr_kv_cache")?.summary.archived).toBe(true);
@@ -550,7 +552,9 @@ describe("Bosun Mobile Web PWA", () => {
 
     // Open and restore thr_kv_cache, unpin it, and return to active threads
     fireEvent.click(screen.getByTestId("thread-row:thr_kv_cache"));
+    fireEvent.click(screen.getByTestId("thread-more-btn"));
     fireEvent.click(screen.getByTestId("thread-archive-btn"));
+    fireEvent.click(screen.getByTestId("thread-more-btn"));
     fireEvent.click(screen.getByTestId("thread-pin-btn"));
     await waitFor(() => {
       expect(demo.thread("thr_kv_cache")?.summary.archived).toBe(false);
@@ -562,6 +566,39 @@ describe("Bosun Mobile Web PWA", () => {
     expect(screen.queryByTestId("thread-pinned:thr_kv_cache")).not.toBeInTheDocument();
     expect(screen.queryByTestId("thread-unread:thr_kv_cache")).not.toBeInTheDocument();
 
+    demo.close();
+  });
+
+  it("groups the phone list by state, filters it by project, and keeps both choices while a session is open", () => {
+    setMobileViewport();
+    const demo = new DemoDataSource();
+    render(<App initialSource={demo} />);
+    const needsYou = screen.getByTestId("attention-section");
+
+    // A session that waits is one row, however many requests it has, and it is in no other group.
+    expect(within(needsYou).getAllByTestId("thread-row:thr_web_push")).toHaveLength(1);
+    expect(screen.getAllByTestId("thread-row:thr_web_push")).toHaveLength(1);
+    expect(screen.getByTestId("thread-row:thr_web_push")).toHaveTextContent("3 项待处理");
+    expect(screen.getByTestId("thread-row:thr_secret_sync")).toHaveTextContent("待填密钥");
+    // Every session names its project.
+    expect(screen.getByTestId("thread-row:thr_kv_cache")).toHaveTextContent("inference-engine");
+
+    const filter = screen.getAllByTestId(/^home-filter:/).find(b => b.textContent === "inference-engine")!;
+    fireEvent.click(filter);
+    expect(screen.queryByTestId("thread-row:thr_web_push")).not.toBeInTheDocument();
+    const group = within(screen.getByTestId("attention-section")).getByRole("button", { name: "等你处理" });
+    expect(group).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(screen.getByTestId("thread-row:thr_kv_cache"));
+    fireEvent.click(screen.getByTestId("thread-back-btn"));
+    expect(screen.queryByTestId("thread-row:thr_web_push")).not.toBeInTheDocument();
+
+    fireEvent.click(within(screen.getByTestId("attention-section")).getByRole("button", { name: "等你处理" }));
+    expect(screen.queryByTestId("thread-row:thr_kv_cache")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("home-filter:all"));
+    expect(screen.queryByTestId("thread-row:thr_web_push")).not.toBeInTheDocument();
+    // A search also finds what is in a closed group.
+    fireEvent.change(screen.getByTestId("thread-search"), { target: { value: "KV" } });
+    expect(screen.getByTestId("thread-row:thr_kv_cache")).toBeInTheDocument();
     demo.close();
   });
 
@@ -2958,8 +2995,7 @@ describe("Bosun Mobile Web PWA", () => {
       expect(screen.getByTestId("tab:threads")).toHaveAttribute("aria-current", "page");
       expect(screen.getByTestId("tab-badge:threads")).toBeInTheDocument();
 
-      // Unified mobile local/global search scope switch uses shared SegmentedControl (`当前` / `全局`, zero duplicate inputs)
-      expect(screen.getByTestId("mobile-search-scope:indicator")).toHaveAttribute("data-gliding-indicator", "true");
+      // One search field, which filters the list and leads to the global search
       expect(screen.getByTestId("threads-tab").querySelectorAll('input[role="searchbox"]').length).toBe(1);
 
       // Opening global search hides floating dock cleanly; cancelling restores dock!

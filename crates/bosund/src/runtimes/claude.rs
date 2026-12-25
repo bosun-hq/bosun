@@ -4,9 +4,10 @@
 
 mod outcome;
 mod policy;
+mod steer;
 mod subagents;
 #[cfg(unix)]
-mod terminal;
+pub(crate) mod terminal;
 mod turn;
 
 use serde_json::{json, Map, Value};
@@ -30,13 +31,14 @@ use crate::approvals::{
 };
 use crate::config::user_home;
 use crate::protocol::{LimitWindowKind, PermissionMode, RuntimeId};
+use crate::prs::RuntimeBillingMode;
+use crate::runtimes::billing::{claude_payer, BillingGate, Payer};
 use crate::runtimes::agent_group::{AgentGroup, AgentGroupGuard};
 use crate::runtimes::discovery::find_runtime_binary;
 use crate::runtimes::codex::read_json_line;
 use crate::thread_ops::{FailureClass, RunFailure};
 use crate::runtimes::{
-    build_unified_diff, ensure_loopback_no_proxy, format_attachment_prompt_suffix,
-    is_native_secret_prompt, merge_extra_env, model_effort_str, new_interaction_id,
+    build_unified_diff, ensure_loopback_no_proxy, is_native_secret_prompt, merge_extra_env, model_effort_str, new_interaction_id,
     parse_shell_command_segments, scrubbed_base_env, unified_diff_hunk, AdapterError,
     AdapterFuture, RuntimeAdapter, RuntimeInteractionCtx, RuntimeSessionConfig,
     RuntimeSessionExtras, TurnEvent, TurnRequest, TurnResult,
@@ -48,9 +50,15 @@ fn claude_config_dir() -> PathBuf {
     std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| user_home().join(".claude"))
 }
 
+/// The key that the operator gave this daemon. Claude Code gets it only after a person chose to pay with it.
+pub(crate) fn api_key() -> Option<String> {
+    std::env::var("ANTHROPIC_API_KEY").ok().filter(|key| !key.trim().is_empty())
+}
+
 /// Scrubbed launch environment for `claude`, matching `apps/bosund/src/adapters/claude/launch.ts`.
 pub fn claude_launch_env() -> HashMap<String, String> {
     let mut env = scrubbed_base_env();
+    env.remove("CLAUDE_CODE_PROJECT_DIR_NAME");
     env.insert("CLAUDE_CODE_ENTRYPOINT".to_owned(), "bosun".to_owned());
     env.insert("DISABLE_TELEMETRY".to_owned(), "1".to_owned());
     env.insert("DISABLE_ERROR_REPORTING".to_owned(), "1".to_owned());
@@ -272,6 +280,11 @@ fn tool_result_text(content: &Value) -> String {
     parts.join("\n")
 }
 
+/// The file a tool was given names the image in its result.
+pub(crate) fn image_name(input: &Value) -> Option<&str> {
+    ["file_path", "path", "filename"].iter().find_map(|key| input[key].as_str())
+}
+
 /// What the engine records for a result: text, or the blocks when they hold an image to attach.
 fn tool_output(name: &str, content: Value, structured: &Value) -> Value {
     if classify_claude_tool(name) == "command" {
@@ -280,6 +293,13 @@ fn tool_output(name: &str, content: Value, structured: &Value) -> Value {
             .strip_prefix("Exit code ")
             .and_then(|rest| rest.split('\n').next()?.trim().parse::<i64>().ok());
         let mut output = json!({ "output": text });
+        let holds_image = |text: &str| text.contains("data:image/");
+        if content.as_str().is_some_and(holds_image)
+            || content.as_array().into_iter().flatten()
+                .any(|b| b["type"] == "image" || b["text"].as_str().is_some_and(holds_image))
+        {
+            output["images"] = content;
+        }
         if let Some(code) = exit_code {
             output["exitCode"] = json!(code);
         }
@@ -292,7 +312,9 @@ fn tool_output(name: &str, content: Value, structured: &Value) -> Value {
         .as_array()
         .is_some_and(|blocks| !blocks.is_empty() && blocks.iter().all(|b| b["type"] == "text"));
     if only_text && !name.starts_with("mcp__bosun__") {
-        json!(tool_result_text(&content))
+        // Images written into the text are still in it: the engine attaches them.
+        let blocks = content.as_array().into_iter().flatten();
+        json!(blocks.filter_map(|b| b["text"].as_str()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n"))
     } else {
         content
     }
@@ -862,6 +884,24 @@ fn build_claude_control_deny(
     })
 }
 
+fn report_declined(events: Option<&mpsc::UnboundedSender<TurnEvent>>, tool_use_id: &Value) {
+    if let (Some(tx), Some(id)) = (events, tool_use_id.as_str()) {
+        let _ = tx.send(TurnEvent::ToolCallDeclined { call_id: id.to_owned() });
+    }
+}
+
+async fn answer_claude<W: AsyncWrite + Unpin>(
+    stdin: &Arc<Mutex<W>>,
+    events: Option<&mpsc::UnboundedSender<TurnEvent>>,
+    reply: &Value,
+) {
+    let answer = &reply["response"]["response"];
+    if answer["behavior"] == "deny" {
+        report_declined(events, &answer["toolUseID"]);
+    }
+    write_claude_stdin(stdin, reply).await;
+}
+
 async fn write_claude_stdin<W: AsyncWrite + Unpin>(stdin: &Arc<Mutex<W>>, payload: &Value) {
     let mut guard = stdin.lock().await;
     let _ = guard.write_all(format!("{payload}\n").as_bytes()).await;
@@ -1207,11 +1247,14 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
             ),
             None => json!({}),
         };
+        if answer["hookSpecificOutput"]["permissionDecision"] == "deny" {
+            report_declined(events_tx.as_ref(), &request["input"]["tool_use_id"]);
+        }
         let reply = json!({
             "type": "control_response",
             "response": { "subtype": "success", "request_id": request_id, "response": answer },
         });
-        write_claude_stdin(&stdin, &reply).await;
+        answer_claude(&stdin, events_tx.as_ref(), &reply).await;
         return;
     }
     if subtype != "can_use_tool" {
@@ -1223,7 +1266,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                 "error": format!("Unsupported control request subtype: {subtype}"),
             }
         });
-        write_claude_stdin(&stdin, &ack).await;
+        answer_claude(&stdin, events_tx.as_ref(), &ack).await;
         return;
     }
 
@@ -1250,7 +1293,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
             && crate::task_mcp::is_bosun_task_tool(split_name)
         {
             let allow = build_claude_control_allow(&request_id, input, tool_use_id.as_deref());
-            write_claude_stdin(&stdin, &allow).await;
+            answer_claude(&stdin, events_tx.as_ref(), &allow).await;
             return;
         }
     }
@@ -1264,7 +1307,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                 false,
                 tool_use_id.as_deref(),
             );
-            write_claude_stdin(&stdin, &deny).await;
+            answer_claude(&stdin, events_tx.as_ref(), &deny).await;
             if let Some(ref tx) = events_tx {
                 let _ = tx.send(TurnEvent::Notice {
                     level: "warning".to_owned(),
@@ -1282,7 +1325,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                 false,
                 tool_use_id.as_deref(),
             );
-            write_claude_stdin(&stdin, &deny).await;
+            answer_claude(&stdin, events_tx.as_ref(), &deny).await;
             return;
         };
         let q_req_id = new_interaction_id("qst");
@@ -1313,7 +1356,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
             Ok(()) = withdrawn => {
                 ctx.broker.cancel_question(&question_thread, &q_req_id);
                 if let Some(ref tx) = events_tx {
-                    let _ = tx.send(TurnEvent::QuestionResolved { item_id, request_id: q_req_id, declined: true });
+                    let _ = tx.send(TurnEvent::QuestionResolved { item_id, request_id: q_req_id, declined: true, resolution: None });
                 }
                 return;
             }
@@ -1325,17 +1368,19 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                         item_id,
                         request_id: q_req_id,
                         declined: false,
+                        resolution: Some(res.clone()),
                     });
                 }
                 let updated = build_claude_question_updated_input(&input, &questions, &res.answer);
                 build_claude_control_allow(&request_id, updated, tool_use_id.as_deref())
             }
-            _ => {
+            answer => {
                 if let Some(ref tx) = events_tx {
                     let _ = tx.send(TurnEvent::QuestionResolved {
                         item_id,
                         request_id: q_req_id,
                         declined: true,
+                        resolution: answer.ok(),
                     });
                 }
                 build_claude_control_deny(
@@ -1346,7 +1391,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                 )
             }
         };
-        write_claude_stdin(&stdin, &reply).await;
+        answer_claude(&stdin, events_tx.as_ref(), &reply).await;
         return;
     }
 
@@ -1359,7 +1404,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                 false,
                 tool_use_id.as_deref(),
             );
-            write_claude_stdin(&stdin, &deny).await;
+            answer_claude(&stdin, events_tx.as_ref(), &deny).await;
             return;
         };
         let markdown = match extract_plan_markdown(&input) {
@@ -1378,7 +1423,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                     });
                 }
                 let deny = build_claude_control_deny(&request_id, text, false, tool_use_id.as_deref());
-                write_claude_stdin(&stdin, &deny).await;
+                answer_claude(&stdin, events_tx.as_ref(), &deny).await;
                 return;
             }
         };
@@ -1520,13 +1565,23 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                         decision: decision_str.to_owned(),
                     });
                 }
-                let msg = res
-                    .feedback
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("The user declined the plan and requested changes.");
-                build_claude_control_deny(&request_id, msg, cancelled, tool_use_id.as_deref())
+                let msg = match res.feedback.as_deref().filter(|s| !cancelled && !s.trim().is_empty()) {
+                    Some(feedback) => {
+                        if let Some(ref tx) = events_tx {
+                            let _ = tx.send(TurnEvent::Item {
+                                item: new_interaction_id("itm"),
+                                kind: "user_message".to_owned(),
+                                status: "completed".to_owned(),
+                                data: json!({ "text": feedback, "origin": "user", "from": res.by, "delivery": "steer" }),
+                                native: None,
+                                images: Vec::new(),
+                            });
+                        }
+                        format!("The user declined the plan and asked for changes: {feedback}")
+                    }
+                    None => "The user declined the plan. Keep planning.".to_owned(),
+                };
+                build_claude_control_deny(&request_id, &msg, cancelled, tool_use_id.as_deref())
             }
             Err(_) => {
                 if let Some(ref tx) = events_tx {
@@ -1544,7 +1599,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                 )
             }
         };
-        write_claude_stdin(&stdin, &reply).await;
+        answer_claude(&stdin, events_tx.as_ref(), &reply).await;
         return;
     }
 
@@ -1569,7 +1624,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
             } else {
                 build_claude_control_allow(&request_id, input, tool_use_id.as_deref())
             };
-            write_claude_stdin(&stdin, &reply).await;
+            answer_claude(&stdin, events_tx.as_ref(), &reply).await;
             return;
         }
     }
@@ -1589,12 +1644,12 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                 tool_use_id.as_deref(),
             )
         };
-        write_claude_stdin(&stdin, &reply).await;
+        answer_claude(&stdin, events_tx.as_ref(), &reply).await;
         return;
     };
 
     let project_root = ctx.project_root.clone().unwrap_or_else(|| cwd.clone());
-    let (policy_action, approval_type, action, summary, mut detail, exact_key) =
+    let (mut policy_action, approval_type, action, summary, mut detail, exact_key) =
         build_claude_policy_and_binding(
             &tool_name,
             &input,
@@ -1603,6 +1658,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
             ctx.project_id.as_deref(),
         );
     if approval_type == ApprovalType::FileChange {
+        crate::runtimes::protected_paths::guard(&mut policy_action, &ctx, &project_root, Some(claude_config_dir())).await;
         if let Err(reason) = policy::file_options(&tool_name, &input) {
             // The card could not show exactly what would happen, so nobody may allow it.
             if let Some(ref tx) = events_tx {
@@ -1618,7 +1674,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                 false,
                 tool_use_id.as_deref(),
             );
-            write_claude_stdin(&stdin, &deny).await;
+            answer_claude(&stdin, events_tx.as_ref(), &deny).await;
             return;
         }
     }
@@ -1632,7 +1688,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
     match policy::decide(&ctx, &thread_id, &runtime_gen, &tool_name, &input, &policy_action) {
         RuleEffect::Allow if !plan_check => {
             let allow = build_claude_control_allow(&request_id, input, tool_use_id.as_deref());
-            write_claude_stdin(&stdin, &allow).await;
+            answer_claude(&stdin, events_tx.as_ref(), &allow).await;
         }
         RuleEffect::Deny => {
             let deny = build_claude_control_deny(
@@ -1641,7 +1697,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                 false,
                 tool_use_id.as_deref(),
             );
-            write_claude_stdin(&stdin, &deny).await;
+            answer_claude(&stdin, events_tx.as_ref(), &deny).await;
         }
         RuleEffect::Ask | RuleEffect::Allow => {
             let apr_id = new_interaction_id("apr");
@@ -1807,7 +1863,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                     )
                 }
             };
-            write_claude_stdin(&stdin, &reply).await;
+            answer_claude(&stdin, events_tx.as_ref(), &reply).await;
         }
     }
 }
@@ -1875,6 +1931,8 @@ const FORCE_STOP: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 
 const EXIT_LIMIT: Duration = Duration::from_secs(10);
 /// After background work ended, the CLI may start another turn to report it.
 const CONTINUE_LIMIT: Duration = Duration::from_millis(500);
+/// How long the CLI may take to say which account it uses.
+const ACCOUNT_LIMIT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct ClaudeHooks {
@@ -1882,6 +1940,9 @@ struct ClaudeHooks {
     extras: RuntimeSessionExtras,
     mode_override: Option<PermissionMode>,
     attachments: Vec<PathBuf>,
+    billing: Option<Arc<BillingGate>>,
+    /// The account the running process said it uses.
+    payer: Option<Payer>,
 }
 
 struct ClaudeState {
@@ -1900,6 +1961,7 @@ pub struct ClaudeAdapter {
     alive: Arc<AtomicBool>,
     interrupt_flag: Arc<AtomicBool>,
     closing: AtomicBool,
+    unanswered: steer::Unanswered,
     /// Wakes the running turn after `interrupt_flag` or `closing` changed.
     signal: Notify,
 }
@@ -1918,6 +1980,7 @@ impl ClaudeAdapter {
             alive: Arc::new(AtomicBool::new(false)),
             interrupt_flag: Arc::new(AtomicBool::new(false)),
             closing: AtomicBool::new(false),
+            unanswered: steer::Unanswered::default(),
             signal: Notify::new(),
         }
     }
@@ -1934,6 +1997,12 @@ impl ClaudeAdapter {
     fn snapshot_hooks(&self) -> (Option<RuntimeInteractionCtx>, RuntimeSessionExtras, Option<PermissionMode>) {
         let g = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
         (g.interaction_ctx.clone(), g.extras.clone(), g.mode_override)
+    }
+
+    fn chosen_billing(&self) -> Option<(Arc<BillingGate>, RuntimeBillingMode)> {
+        let gate = self.hooks.lock().unwrap_or_else(|e| e.into_inner()).billing.clone()?;
+        let mode = gate.chosen()?;
+        Some((gate, mode))
     }
 
     fn take_attachments(&self) -> Vec<PathBuf> {
@@ -1961,7 +2030,10 @@ impl ClaudeAdapter {
             effective_cfg.mode = mode;
         }
         let args = build_claude_args_with_extras(&effective_cfg, &extras, interaction_ctx.is_some());
-        let env = claude_launch_env_with_extra(&extras.extra_env);
+        let mut env = claude_launch_env_with_extra(&extras.extra_env);
+        if self.chosen_billing().is_some_and(|(_, mode)| mode == RuntimeBillingMode::ApiKey) {
+            env.extend(api_key().map(|key| ("ANTHROPIC_API_KEY".to_owned(), key)));
+        }
 
         let mut cmd = Command::new(&binary);
         cmd.args(&args)
@@ -1977,7 +2049,7 @@ impl ClaudeAdapter {
         let mut child = cmd
             .spawn()
             .map_err(|e| AdapterError::Io(RuntimeId::Claude, e))?;
-        let group = self.group.track(&child);
+        let group = self.group.track(&child, &env);
         let stdin = child
             .stdin
             .take()
@@ -1990,6 +2062,7 @@ impl ClaudeAdapter {
         let stdin = Arc::new(Mutex::new(stdin));
         *self.active_stdin.lock().await = Some(Arc::clone(&stdin));
         self.closing.store(false, Ordering::SeqCst);
+        self.hooks.lock().unwrap_or_else(|e| e.into_inner()).payer = None;
         if interaction_ctx.is_some() {
             // Every tool call asks Bosun first, also the ones Claude Code would allow itself.
             let initialize = json!({
@@ -2021,6 +2094,7 @@ impl ClaudeAdapter {
         stdin: &mut Option<Arc<Mutex<ChildStdin>>>,
         control_tasks: &mut tokio::task::JoinSet<()>,
     ) {
+        self.unanswered.close();
         control_tasks.shutdown().await;
         *self.active_stdin.lock().await = None;
         *stdin = None;
@@ -2050,6 +2124,10 @@ impl RuntimeAdapter for ClaudeAdapter {
         let mut g = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
         g.mode_override = Some(ctx.mode);
         g.interaction_ctx = Some(ctx);
+    }
+
+    fn set_billing_gate(&self, gate: Arc<BillingGate>) {
+        self.hooks.lock().unwrap_or_else(|e| e.into_inner()).billing = Some(gate);
     }
 
     fn set_session_extras(&self, extras: RuntimeSessionExtras) {
@@ -2130,49 +2208,19 @@ impl RuntimeAdapter for ClaudeAdapter {
                 .unwrap_or(PermissionMode::AutoEdit);
 
             let attachments = self.take_attachments();
-            let mut image_blocks: Vec<Value> = Vec::new();
-            let mut non_image_files: Vec<PathBuf> = Vec::new();
-            for path in &attachments {
-                if let Some((b64, mime, _, _)) = crate::tool_images::encode_image_file_base64(path) {
-                    image_blocks.push(json!({
-                        "type": "image",
-                        "source": {
-                            "type": "base64",
-                            "media_type": mime,
-                            "data": b64,
-                        }
-                    }));
-                } else {
-                    non_image_files.push(path.clone());
-                }
-            }
-            let prompt_text = match format_attachment_prompt_suffix(&non_image_files) {
-                Some(suffix) if !req.prompt.is_empty() => format!("{}\n\n{suffix}", req.prompt),
-                Some(suffix) => suffix,
-                None => req.prompt,
-            };
+            let user_msg = steer::user_message(req.prompt, &attachments, false);
 
             let ClaudeProcess { mut group, mut child, stdin: stdin_arc, stdout, runtime_gen } =
                 st.process.take().unwrap();
 
-            let user_content = if image_blocks.is_empty() {
-                Value::String(prompt_text)
-            } else {
-                let mut blocks = image_blocks;
-                if !prompt_text.is_empty() {
-                    blocks.push(json!({ "type": "text", "text": prompt_text }));
-                }
-                Value::Array(blocks)
-            };
-            let user_msg = json!({
-                "type": "user",
-                "message": {
-                    "role": "user",
-                    "content": user_content
-                }
-            });
-            // A CLI that refuses to start says why on its output, so a failed write is no answer.
-            write_claude_stdin(&stdin_arc, &user_msg).await;
+            // With a chosen way to pay, the message waits until the CLI has said which account it uses.
+            let mut held = self.chosen_billing().map(|(gate, _)| (gate, user_msg.clone()));
+            let mut refused = None;
+            if held.is_none() {
+                // A CLI that refuses to start says why on its output, so a failed write is no answer.
+                write_claude_stdin(&stdin_arc, &user_msg).await;
+                self.unanswered.open(&user_msg);
+            }
 
             let mut turn = turn::Turn::new(events_tx.clone(), cwd.clone(), st.session_id.clone());
             let mut stdin = Some(stdin_arc);
@@ -2192,7 +2240,7 @@ impl RuntimeAdapter for ClaudeAdapter {
                 }
             });
             let mut answered = false;
-            let mut limit: Option<tokio::time::Instant> = None;
+            let mut limit = held.is_some().then(|| tokio::time::Instant::now() + ACCOUNT_LIMIT);
             let mut may_continue = false;
             loop {
                 let expired = async {
@@ -2208,11 +2256,18 @@ impl RuntimeAdapter for ClaudeAdapter {
                             break;
                         }
                         if self.interrupt_flag.load(Ordering::SeqCst) {
+                            if held.is_some() {
+                                break;
+                            }
                             limit = Some(tokio::time::Instant::now() + FORCE_STOP);
                         }
                         continue;
                     }
                     () = expired => {
+                        if may_continue && self.unanswered.waits() {
+                            limit = None;
+                            continue;
+                        }
                         if !std::mem::take(&mut may_continue) {
                             break;
                         }
@@ -2257,10 +2312,38 @@ impl RuntimeAdapter for ClaudeAdapter {
                         }
                         continue;
                     }
-                    Some("control_response" | "keep_alive") => continue,
+                    Some("control_response") => {
+                        let account = &message["response"]["response"]["account"];
+                        if !account.is_object() {
+                            continue;
+                        }
+                        self.hooks.lock().unwrap_or_else(|e| e.into_inner()).payer = claude_payer(account);
+                        let Some((gate, user_msg)) = held.take() else { continue };
+                        limit = None;
+                        if let Err(err) = gate.admit(claude_payer(account)) {
+                            refused = Some(err);
+                            break;
+                        }
+                        if let Some(stdin) = &stdin {
+                            write_claude_stdin(stdin, &user_msg).await;
+                            self.unanswered.open(&user_msg);
+                        }
+                        continue;
+                    }
+                    Some("keep_alive") => continue,
                     _ => {}
                 }
                 if turn.handle(&message) {
+                    self.unanswered.answered(&message);
+                    if message["is_error"] == true || self.interrupt_flag.load(Ordering::SeqCst) {
+                        self.unanswered.close();
+                    }
+                    if self.unanswered.waits() {
+                        // It answered an earlier message. The next one has a result of its own.
+                        turn.ending.result = None;
+                        limit = None;
+                        continue;
+                    }
                     answered = true;
                     may_continue = turn.agents.may_continue() && turn.ending.is_clean();
                     if !may_continue {
@@ -2284,8 +2367,15 @@ impl RuntimeAdapter for ClaudeAdapter {
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             self.alive.store(false, Ordering::SeqCst);
+            let interrupted = self.interrupt_flag.load(Ordering::SeqCst);
+            if let Some((gate, _)) = held.filter(|_| !interrupted && !turn.auth_failed) {
+                refused = gate.admit(None).err();
+            }
+            if let Some(err) = refused {
+                return Err(err);
+            }
             let result = turn.session.clone();
-            let settled = turn.settle(self.interrupt_flag.load(Ordering::SeqCst));
+            let settled = turn.settle(interrupted);
             st.session_id = match settled {
                 Err(AdapterError::SessionLost(..)) => None,
                 _ => result,
@@ -2294,9 +2384,41 @@ impl RuntimeAdapter for ClaudeAdapter {
         })
     }
 
+    fn can_steer(&self) -> bool {
+        true
+    }
+
+    fn steer<'a>(
+        &'a self,
+        _item: &'a str,
+        text: String,
+        attachments: Vec<PathBuf>,
+    ) -> AdapterFuture<'a, Result<(), AdapterError>> {
+        Box::pin(async move {
+            let ended = || AdapterError::Unavailable(RuntimeId::Claude, "turn ended".into());
+            if !self.unanswered.is_open() {
+                return Err(ended());
+            }
+            if let Some((gate, _)) = self.chosen_billing() {
+                let payer = self.hooks.lock().unwrap_or_else(|e| e.into_inner()).payer.clone();
+                gate.admit(payer)?;
+            }
+            let message = steer::user_message(text, &attachments, true);
+            let stdin = self.active_stdin.lock().await.clone().ok_or_else(ended)?;
+            // Under the lock, so that a stop is never followed by a message it did not stop.
+            let mut stdin = stdin.lock().await;
+            if !self.unanswered.add(&message) {
+                return Err(ended());
+            }
+            let written = stdin.write_all(format!("{message}\n").as_bytes()).await;
+            written.and(stdin.flush().await).map_err(|_| ended())
+        })
+    }
+
     fn interrupt<'a>(&'a self) -> AdapterFuture<'a, Result<(), AdapterError>> {
         Box::pin(async move {
             self.interrupt_flag.store(true, Ordering::SeqCst);
+            self.unanswered.close();
             let stdin_opt = self.active_stdin.lock().await.clone();
             if let Some(stdin) = stdin_opt {
                 let control = json!({

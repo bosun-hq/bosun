@@ -1182,6 +1182,10 @@ impl Orchestrator {
             .insert(source_machine.into(), decision.into());
     }
 
+    pub fn clear_peer_decision(&self, source_machine: &str) {
+        self.peer_decisions.lock().unwrap().remove(source_machine);
+    }
+
     pub fn set_disabled_runtimes(&self, runtimes: impl IntoIterator<Item = RuntimeId>) {
         *self.disabled_runtimes.lock().unwrap() = runtimes.into_iter().collect();
     }

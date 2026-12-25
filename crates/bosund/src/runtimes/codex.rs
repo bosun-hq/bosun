@@ -3,6 +3,9 @@
 //! `effort`/`serviceTier`/attachments support, and interactive approvals & questions.
 
 mod approvals;
+#[cfg(unix)]
+mod bun_path;
+mod child_transcript;
 pub(super) mod failure;
 mod turn_items;
 
@@ -30,7 +33,9 @@ use crate::crypto::{b64u, hmac_sha256, random_bytes};
 use crate::protocol::{PermissionMode, RuntimeId};
 use crate::thread_ops::{FailureClass, RunFailure};
 use crate::runtimes::catalog::parse_codex_rate_limits;
+use crate::native_children::NativeChildren;
 use crate::runtimes::agent_group::{AgentGroup, AgentGroupGuard};
+use crate::runtimes::billing::{codex_payer, BillingGate};
 use crate::runtimes::discovery::find_runtime_binary;
 use crate::runtimes::{
     ensure_loopback_no_proxy, format_attachment_prompt_suffix, is_image_attachment,
@@ -162,6 +167,18 @@ pub fn codex_turn_policies(mode: PermissionMode, cwd: &str) -> (&'static str, Va
         }
         PermissionMode::FullAccess => ("never", json!({ "type": "dangerFullAccess" })),
     }
+}
+
+/// One user message: the text, with the paths of its files, and its images.
+fn codex_input(text: String, attachments: Vec<PathBuf>) -> Vec<Value> {
+    let (images, files): (Vec<_>, Vec<_>) = attachments.into_iter().partition(|path| is_image_attachment(path));
+    let text = match format_attachment_prompt_suffix(&files) {
+        Some(suffix) if text.is_empty() => suffix,
+        Some(suffix) => format!("{text}\n{suffix}"),
+        None => text,
+    };
+    let images = images.iter().map(|path| json!({ "type": "localImage", "path": path.to_string_lossy() }));
+    std::iter::once(json!({ "type": "text", "text": text })).chain(images).collect()
 }
 
 fn codex_reasoning_summary(config: &Value) -> &'static str {
@@ -1028,6 +1045,8 @@ struct CodexHooks {
     extras: RuntimeSessionExtras,
     mode_override: Option<PermissionMode>,
     attachments: Vec<PathBuf>,
+    billing: Option<Arc<BillingGate>>,
+    children: Option<Arc<NativeChildren>>,
 }
 
 pub(super) fn codex_approval_outcome(
@@ -1300,7 +1319,7 @@ async fn handle_codex_server_request(
     rpc: Arc<CodexRpc>,
     active_turn_tx: Arc<Mutex<Option<mpsc::UnboundedSender<TurnEvent>>>>,
     hooks: Arc<StdMutex<CodexHooks>>,
-    patches: Arc<Mutex<HashMap<String, Value>>>,
+    patches: Arc<approvals::Patches>,
     req_turn_gen: u64,
     turn_gen: Arc<AtomicU64>,
     task_mcp_registration: Arc<StdMutex<Option<Arc<TaskMcpRegistration>>>>,
@@ -1441,17 +1460,19 @@ async fn handle_codex_server_request(
                             item_id,
                             request_id: q_req_id,
                             declined: false,
+                            resolution: Some(res.clone()),
                         });
                     }
                     let result = build_codex_question_answers(&questions, &res.answer);
                     json!({ "id": req_id, "result": result })
                 }
-                _ => {
+                answer => {
                     if let Some(ref tx) = events_tx {
                         let _ = tx.send(TurnEvent::QuestionResolved {
                             item_id,
                             request_id: q_req_id,
                             declined: true,
+                            resolution: answer,
                         });
                     }
                     json!({ "id": req_id, "result": { "answers": {} } })
@@ -1818,7 +1839,7 @@ fn patch_key(params: &Value, item: &str) -> String {
 }
 
 /// Keeps the patch of each running file change for its `item/fileChange/requestApproval`.
-async fn track_patch(patches: &Mutex<HashMap<String, Value>>, method: &str, params: &Value) {
+fn track_patch(patches: &approvals::Patches, method: &str, params: &Value) {
     let (item, changes) = match method {
         "item/started" if params["item"]["type"] == "fileChange" => (&params["item"]["id"], params["item"].get("changes")),
         "item/fileChange/patchUpdated" => (&params["itemId"], params.get("changes")),
@@ -1828,15 +1849,13 @@ async fn track_patch(patches: &Mutex<HashMap<String, Value>>, method: &str, para
     let Some(item) = item.as_str() else {
         return;
     };
-    let key = patch_key(params, item);
-    let mut patches = patches.lock().await;
-    match changes {
-        Some(changes) => patches.insert(key, changes.clone()),
-        None => patches.remove(&key),
-    };
+    patches.set(&patch_key(params, item), changes.cloned());
 }
 
 struct CodexProcess {
+    /// Removed once the app-server is gone.
+    #[cfg(unix)]
+    bun_path: Option<bun_path::BunPath>,
     group: AgentGroupGuard,
     child: Child,
     rpc: Arc<CodexRpc>,
@@ -1873,6 +1892,12 @@ impl CodexProcess {
         let env = codex_launch_env_with_extra(&extra_env);
         let mut args = build_codex_app_server_args();
         let path = env.get("PATH").map_or("", String::as_str);
+        #[cfg(unix)]
+        let bun_path = bun_path::BunPath::new(cwd, path, &user_home());
+        #[cfg(unix)]
+        let with_bun = bun_path.as_ref().map(bun_path::BunPath::search_path);
+        #[cfg(unix)]
+        let path = with_bun.as_deref().unwrap_or(path);
         args.extend(codex_shell_path_args(path));
         let mut cmd = Command::new(binary);
         cmd.args(&args)
@@ -1888,7 +1913,7 @@ impl CodexProcess {
         let mut child = cmd
             .spawn()
             .map_err(|e| AdapterError::Io(RuntimeId::Codex, e))?;
-        let group = group.track(&child);
+        let group = group.track(&child, &env);
         let stdin = child
             .stdin
             .take()
@@ -1917,7 +1942,7 @@ impl CodexProcess {
         let reader_new_thread = Arc::clone(&new_thread);
         let turn_error = Arc::new(StdMutex::new(None::<Value>));
         let reader_turn_error = Arc::clone(&turn_error);
-        let patches: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+        let patches = Arc::new(approvals::Patches::default());
         let runtime_gen = new_interaction_id("gen");
         let task_mcp_registration = Arc::new(StdMutex::new(None));
         let reader_task_mcp_registration = Arc::clone(&task_mcp_registration);
@@ -1936,13 +1961,14 @@ impl CodexProcess {
             let mut line = Vec::new();
             let mut routing = TurnRouting::default();
             let mut warnings: HashSet<String> = HashSet::new();
-            let mut subagents = turn_items::Subagents::default();
+            let mut subagents = child_transcript::Children::default();
             let mut usage = turn_items::UsageMeter::default();
             // `thread/compacted` can stand in for a compaction item, or repeat it.
             let (mut compacted, mut compaction_noted) = (false, false);
             let mut open_requests: HashMap<String, oneshot::Sender<()>> = HashMap::new();
             let mut saw_v2_event = false;
             let mut reasoning_started_at_ms: HashMap<String, i64> = HashMap::new();
+            let mut ended_reasoning: HashSet<String> = HashSet::new();
             let mut started_tool_items: HashSet<String> = HashSet::new();
             let mut native_turn_id: Option<String> = None;
             let mut task_calls: HashMap<String, Value> = HashMap::new();
@@ -2000,9 +2026,12 @@ impl CodexProcess {
                     reader_native_thread_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let foreign = params["threadId"].as_str().zip(own_thread.as_deref())
                     .is_some_and(|(thread, own)| thread != own);
+                if let Some(own) = &own_thread {
+                    subagents.bind(own, reader_hooks.lock().unwrap_or_else(|e| e.into_inner()).children.clone());
+                }
                 if frame.get("id").is_none() {
                     // Also the patches of subagents: their approvals name only the item.
-                    track_patch(&reader_patches, &method, &params).await;
+                    track_patch(&reader_patches, &method, &params);
                     // A subagent runs in a thread of its own on the same connection. Its turns and
                     // messages must not end or enter this thread's turn.
                     if method == "thread/tokenUsage/updated"
@@ -2012,10 +2041,11 @@ impl CodexProcess {
                         usage.observe(&params["tokenUsage"]);
                     }
                     if foreign {
-                        let event = own_thread.as_deref()
-                            .and_then(|own| subagents.foreign(own, &method, &params));
-                        if let (Some(event), Some(tx)) = (event, reader_turn.lock().await.as_ref()) {
-                            let _ = tx.send(event);
+                        if let Some(event) = subagents.foreign(&method, &params) {
+                            match reader_turn.lock().await.as_ref() {
+                                Some(tx) => drop(tx.send(event)),
+                                None => subagents.write_card(event),
+                            }
                         }
                         continue;
                     }
@@ -2050,6 +2080,7 @@ impl CodexProcess {
                         }
                         (compacted, compaction_noted) = (false, false);
                         reasoning_started_at_ms.clear();
+                        ended_reasoning.clear();
                         started_tool_items.clear();
                         native_turn_id = params
                             .pointer("/turn/id")
@@ -2234,16 +2265,27 @@ impl CodexProcess {
                 {
                     continue;
                 }
+                // A late delta must not open the finished item again.
+                if method.starts_with("item/reasoning/")
+                    && params["itemId"].as_str().is_some_and(|id| ended_reasoning.contains(id))
+                {
+                    continue;
+                }
                 let mut events = parse_codex_notifications(&method, &params);
                 let own = own_thread.as_deref().unwrap_or_default();
                 match method.as_str() {
                     "item/started" | "item/completed" => {
                         let completed = method == "item/completed";
-                        if let Some(cards) = subagents.item(own, &params, completed) {
+                        if let Some(cards) = subagents.item(&params, completed) {
                             events = cards;
                         }
                         if completed && params["item"]["type"] == "agentMessage" {
                             events.extend(turn_items::follow_up_questions(own, &params, &runtime_gen));
+                        }
+                        if let Some(call_id) = codex_item_id(&params, &params["item"])
+                            .filter(|_| completed && params["item"]["status"] == "declined")
+                        {
+                            events.insert(0, TurnEvent::ToolCallDeclined { call_id });
                         }
                         compacted |= completed && params["item"]["type"] == "contextCompaction";
                     }
@@ -2251,7 +2293,7 @@ impl CodexProcess {
                         if let Some(call_id) = params["itemId"].as_str() {
                             events.push(TurnEvent::FileChangeUpdated {
                                 call_id: call_id.to_owned(),
-                                changes: params["changes"].clone(),
+                                changes: codex_file_changes(&params),
                             });
                         }
                     }
@@ -2270,7 +2312,7 @@ impl CodexProcess {
                             events.insert(0, record);
                         }
                         if matches!(params["turn"]["status"].as_str(), Some("interrupted" | "cancelled")) {
-                            events.splice(0..0, subagents.interrupted(own));
+                            events.splice(0..0, subagents.interrupted());
                         }
                     }
                     _ => {}
@@ -2292,6 +2334,7 @@ impl CodexProcess {
                             duration_ms,
                             ..
                         } => {
+                            ended_reasoning.insert(item_id.clone());
                             if let Some(start) = reasoning_started_at_ms.remove(item_id) {
                                 if duration_ms.is_none() {
                                     if let Some(end) = params
@@ -2398,6 +2441,8 @@ impl CodexProcess {
         });
 
         Ok(Self {
+            #[cfg(unix)]
+            bun_path,
             group,
             child,
             rpc,
@@ -2482,6 +2527,8 @@ struct CodexState {
     thread_id: Option<String>,
     active_turn_id: Option<String>,
     config: Option<RuntimeSessionConfig>,
+    /// The model provider that Codex uses for this thread.
+    provider: Option<String>,
 }
 
 /// Official `codex app-server` JSON-RPC 2.0 adapter with idle release + `thread/resume`,
@@ -2501,6 +2548,7 @@ impl CodexAdapter {
                 thread_id: None,
                 active_turn_id: None,
                 config: None,
+                provider: None,
             }),
             hooks: Arc::new(StdMutex::new(CodexHooks::default())),
         }
@@ -2518,6 +2566,17 @@ impl CodexAdapter {
     fn snapshot_extras_and_mode(&self) -> (RuntimeSessionExtras, Option<PermissionMode>) {
         let g = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
         (g.extras.clone(), g.mode_override)
+    }
+
+    /// Asks Codex who pays for the next message, and refuses it if that is not the right account.
+    async fn admit_payer(&self, rpc: &CodexRpc, provider: Option<&str>, config: &Value) -> Result<(), AdapterError> {
+        let gate = self.hooks.lock().unwrap_or_else(|e| e.into_inner()).billing.clone();
+        let Some(gate) = gate else { return Ok(()) };
+        let account = rpc
+            .request_with_timeout("account/read", json!({ "refreshToken": false }), Duration::from_secs(5))
+            .await
+            .unwrap_or(Value::Null);
+        gate.admit(codex_payer(&account, provider, config))
     }
 
     fn take_attachments(&self) -> Vec<PathBuf> {
@@ -2554,6 +2613,14 @@ impl RuntimeAdapter for CodexAdapter {
         let mut g = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
         g.mode_override = Some(ctx.mode);
         g.interaction_ctx = Some(ctx);
+    }
+
+    fn set_native_children(&self, children: Arc<NativeChildren>) {
+        self.hooks.lock().unwrap_or_else(|e| e.into_inner()).children = Some(children);
+    }
+
+    fn set_billing_gate(&self, gate: Arc<BillingGate>) {
+        self.hooks.lock().unwrap_or_else(|e| e.into_inner()).billing = Some(gate);
     }
 
     fn set_session_extras(&self, extras: RuntimeSessionExtras) {
@@ -2634,7 +2701,10 @@ impl RuntimeAdapter for CodexAdapter {
                 }
             }
 
-            let native_tid = if let Some(ref existing) = config.native_session_id {
+            let provider = |res: &Value| {
+                res["modelProvider"].as_str().or_else(|| res["thread"]["modelProvider"].as_str()).map(str::to_owned)
+            };
+            let (native_tid, provider) = if let Some(ref existing) = config.native_session_id {
                 let mut params = json!({
                     "threadId": existing,
                     "cwd": config.cwd,
@@ -2657,11 +2727,12 @@ impl RuntimeAdapter for CodexAdapter {
                         return Err(err);
                     }
                 };
-                res["thread"]["id"]
+                let id = res["thread"]["id"]
                     .as_str()
                     .or_else(|| res["threadId"].as_str())
                     .unwrap_or(existing)
-                    .to_owned()
+                    .to_owned();
+                (id, provider(&res))
             } else {
                 let mut params = json!({
                     "cwd": config.cwd,
@@ -2688,7 +2759,7 @@ impl RuntimeAdapter for CodexAdapter {
                         return Err(err);
                     }
                 };
-                res["thread"]["id"]
+                let id = res["thread"]["id"]
                     .as_str()
                     .or_else(|| res["threadId"].as_str())
                     .ok_or_else(|| {
@@ -2697,7 +2768,8 @@ impl RuntimeAdapter for CodexAdapter {
                             "thread/start returned no thread id".into(),
                         )
                     })?
-                    .to_owned()
+                    .to_owned();
+                (id, provider(&res))
             };
 
             *proc
@@ -2753,6 +2825,7 @@ impl RuntimeAdapter for CodexAdapter {
             st.process = Some(proc);
             st.thread_id = Some(native_tid.clone());
             st.config = Some(config);
+            st.provider = provider;
             Ok(native_tid)
         })
     }
@@ -2796,28 +2869,7 @@ impl RuntimeAdapter for CodexAdapter {
 
             let (extras, mode_override) = self.snapshot_extras_and_mode();
             let attachments = self.take_attachments();
-            let mut image_paths = Vec::new();
-            let mut file_paths = Vec::new();
-            for path in attachments {
-                if is_image_attachment(&path) {
-                    image_paths.push(path);
-                } else {
-                    file_paths.push(path);
-                }
-            }
-            let prompt_text = match format_attachment_prompt_suffix(&file_paths) {
-                Some(suffix) if !req.prompt.is_empty() => format!("{}\n{suffix}", req.prompt),
-                Some(suffix) => suffix,
-                None => req.prompt,
-            };
-
-            let mut input_blocks = vec![json!({ "type": "text", "text": prompt_text })];
-            for img in image_paths {
-                input_blocks.push(json!({
-                    "type": "localImage",
-                    "path": img.to_string_lossy(),
-                }));
-            }
+            let input_blocks = codex_input(req.prompt, attachments);
 
             let (tap_tx, mut tap_rx) = mpsc::unbounded_channel::<TurnEvent>();
             let (native_tid, bosun_tid, proc_interrupt_flag, interrupted, rpc, turn_error) = {
@@ -2845,20 +2897,23 @@ impl RuntimeAdapter for CodexAdapter {
                 })?;
                 // `turn/start.summary` overrides the effective config, even for a resumed thread.
                 // Preserve provider-specific preferences and fall back to Codex's automatic summary.
-                let summary = match proc
+                let config = proc
                     .request_with_timeout(
                         "config/read",
                         json!({ "cwd": cwd_str, "includeLayers": false }),
                         Duration::from_secs(2),
                     )
                     .await
-                {
-                    Ok(config) => codex_reasoning_summary(&config),
-                    Err(_) => {
-                        debug!("Codex reasoning summary config unavailable");
-                        "auto"
-                    }
-                };
+                    .unwrap_or_else(|_| {
+                        debug!("Codex configuration unavailable");
+                        Value::Null
+                    });
+                let summary = codex_reasoning_summary(&config);
+                self.admit_payer(&proc.rpc, st.provider.as_deref(), &config).await?;
+                #[cfg(unix)]
+                if let Some(bun) = &proc.bun_path {
+                    bun.refresh();
+                }
                 proc.interrupt_requested.store(false, Ordering::SeqCst);
                 proc.turn_gen.fetch_add(1, Ordering::SeqCst);
                 proc.dispatches.fetch_add(1, Ordering::SeqCst);
@@ -2946,6 +3001,14 @@ impl RuntimeAdapter for CodexAdapter {
                         let process = self.state.lock().await.process.take();
                         if let Some(process) = process {
                             let _ = process.shutdown().await;
+                        }
+                        // Codex never says so itself, and what it wrote so far would stay unfinished.
+                        if let Some(outer) = &events_tx {
+                            let _ = outer.send(TurnEvent::Completed {
+                                text: accumulated.clone(),
+                                native_session_id: Some(native_tid.clone()),
+                                interrupted: true,
+                            });
                         }
                         break;
                     }
@@ -3038,30 +3101,53 @@ impl RuntimeAdapter for CodexAdapter {
         })
     }
 
-    fn steer_text<'a>(
+    fn can_steer(&self) -> bool {
+        true
+    }
+
+    fn steer<'a>(
         &'a self,
         item: &'a str,
-        text: &'a str,
-    ) -> Option<AdapterFuture<'a, Result<(), AdapterError>>> {
-        Some(Box::pin(async move {
-            let st = self.state.lock().await;
-            let (Some(proc), Some(tid), Some(turn)) = (
-                st.process.as_ref(), st.thread_id.as_ref(), st.active_turn_id.as_ref(),
-            ) else {
-                return Err(AdapterError::Unavailable(RuntimeId::Codex, "no active turn".into()));
+        text: String,
+        attachments: Vec<PathBuf>,
+    ) -> AdapterFuture<'a, Result<(), AdapterError>> {
+        Box::pin(async move {
+            // A stop must not wait for the answer, so the lock is not held during the request.
+            let (rpc, thread, turn, provider, cwd) = {
+                let st = self.state.lock().await;
+                let (Some(proc), Some(thread), Some(turn)) =
+                    (st.process.as_ref(), st.thread_id.clone(), st.active_turn_id.clone())
+                else {
+                    return Err(AdapterError::Unavailable(RuntimeId::Codex, "no active turn".into()));
+                };
+                if proc.interrupt_requested.load(Ordering::SeqCst) || proc.active_turn_tx.lock().await.is_none() {
+                    return Err(AdapterError::Unavailable(RuntimeId::Codex, "turn ended".into()));
+                }
+                (Arc::clone(&proc.rpc), thread, turn, st.provider.clone(), st.config.as_ref().map(|c| c.cwd.clone()))
             };
-            if proc.interrupt_requested.load(Ordering::SeqCst) || proc.active_turn_tx.lock().await.is_none() {
-                return Err(AdapterError::Unavailable(RuntimeId::Codex, "turn ended".into()));
-            }
-            let result = proc.request("turn/steer", json!({
-                "threadId": tid, "expectedTurnId": turn, "clientUserMessageId": item,
-                "input": [{ "type": "text", "text": text }],
-            })).await?;
+            let config = rpc
+                .request_with_timeout("config/read", json!({ "cwd": cwd, "includeLayers": false }), Duration::from_secs(2))
+                .await
+                .unwrap_or(Value::Null);
+            self.admit_payer(&rpc, provider.as_deref(), &config).await?;
+            let result = rpc.request_with_timeout("turn/steer", json!({
+                "threadId": thread, "expectedTurnId": turn, "clientUserMessageId": item,
+                "input": codex_input(text, attachments),
+            }), Duration::from_secs(30)).await.map_err(|e| match e {
+                // The turn ended meanwhile, or it takes no messages.
+                AdapterError::Rpc { code, ref data, .. }
+                    if code == Some(-32600) || !data["codexErrorInfo"]["activeTurnNotSteerable"].is_null()
+                        || data["codexErrorInfo"] == "activeTurnNotSteerable" =>
+                {
+                    AdapterError::Unavailable(RuntimeId::Codex, "turn ended".into())
+                }
+                e => e,
+            })?;
             if result["turnId"].as_str() != Some(turn.as_str()) {
                 return Err(AdapterError::Protocol(RuntimeId::Codex, "steer turn mismatch".into()));
             }
             Ok(())
-        }))
+        })
     }
 
     fn interrupt<'a>(&'a self) -> AdapterFuture<'a, Result<(), AdapterError>> {

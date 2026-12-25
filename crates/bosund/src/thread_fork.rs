@@ -16,7 +16,7 @@ use crate::files;
 use crate::protocol::RecordBody;
 use crate::run_progress::is_terminal;
 use crate::runtime_handoff;
-use crate::runtimes::{AdapterError, RuntimeRegistry};
+use crate::runtimes::AdapterError;
 use crate::store::EventStore;
 use crate::thread_ops::{ForkSeedChoice, ForkedFrom, ParsedThreadFork, ParsedThreadForkSeedSettle};
 
@@ -199,7 +199,7 @@ pub(crate) fn admit(
     if source.runtime_epoch != command.expected_runtime_epoch {
         return Err("stale_runtime");
     }
-    if shared.config.lock().unwrap().disabled_runtimes.iter().any(|name| name == source.runtime.as_str()) {
+    if shared.config.lock().unwrap().runtimes_off().iter().any(|name| name == source.runtime.as_str()) {
         return Err("runtime_unavailable");
     }
     let mode = canonical_permission_mode(command.mode);
@@ -344,7 +344,7 @@ impl EngineShared {
         self.events.forget_native_session(thread)?;
         if let Some((adapter, _)) = self.supervisor.get_adapter(thread).await {
             let _ = adapter.shutdown().await;
-            self.supervisor.register(thread, RuntimeRegistry::create_adapter(adapter.runtime_id()), None).await;
+            self.supervisor.register(thread, self.create_runtime_adapter(thread, adapter.runtime_id()), None).await;
         }
         Ok(())
     }

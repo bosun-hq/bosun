@@ -5,7 +5,8 @@
 
 use chrono::Utc;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -19,6 +20,7 @@ use tracing::warn;
 use crate::service::{
     atomic_write_private, create_private_dir, sha256_bytes_hex, try_private_file_lock, FileLockGuard,
 };
+use crate::ssh_alias::{alias_target, remote_identity};
 
 const PROJECTS_FILE_NAME: &str = "projects.json";
 const MAX_PROJECT_NAME_LEN: usize = 120;
@@ -74,6 +76,24 @@ struct ProjectsFile {
     /// `pickedHistoryRoots` and `retirement`, kept across a rewrite.
     #[serde(flatten)]
     extra: Map<String, Value>,
+}
+
+impl ProjectsFile {
+    /// Whether an id belongs to a project that was removed. Its threads stay closed, so no folder may take it.
+    fn retired(&self, id: &str) -> bool {
+        let retirement = self.extra.get("retirement").unwrap_or(&Value::Null);
+        let listed = |rows: &Value, name: fn(&Value) -> &Value| {
+            rows.as_array().is_some_and(|rows| rows.iter().any(|row| name(row) == id))
+        };
+        listed(&retirement["reserved"], |row| row) || listed(&retirement["entries"], |row| &row["project"])
+    }
+
+    fn retire(&mut self, id: &str) {
+        let retirement = self.extra.entry("retirement").or_insert_with(|| json!({ "reserved": [], "entries": [] }));
+        if let Some(reserved) = retirement["reserved"].as_array_mut() {
+            reserved.push(json!(id));
+        }
+    }
 }
 
 impl Default for ProjectsFile {
@@ -146,14 +166,15 @@ fn slug_from_path(path: &Path) -> String {
     }
 }
 
-fn compute_project_id(canonical_path: &Path, existing: &[ProjectEntry]) -> String {
+fn compute_project_id(canonical_path: &Path, doc: &ProjectsFile) -> String {
+    let taken = |id: &str| doc.projects.iter().any(|e| e.id == id) || doc.retired(id);
     let slug = slug_from_path(canonical_path);
     let path_str = canonical_path.to_string_lossy();
     let hash = &sha256_bytes_hex(path_str.as_bytes())[..8];
     let base = format!("prj_{slug}_{hash}");
     debug_assert!(is_valid_project_id(&base));
 
-    if !existing.iter().any(|e| e.id == base) {
+    if !taken(&base) {
         return base;
     }
     for n in 2usize.. {
@@ -165,7 +186,7 @@ fn compute_project_id(canonical_path: &Path, existing: &[ProjectEntry]) -> Strin
             &base
         };
         let candidate = format!("{prefix}{suffix}");
-        if !existing.iter().any(|e| e.id == candidate) {
+        if !taken(&candidate) {
             return candidate;
         }
     }
@@ -342,22 +363,25 @@ fn run_git_once(
     timeout: Duration,
     ignore_global_config: bool,
 ) -> Result<String, (Option<i32>, String)> {
-    use std::os::fd::AsRawFd;
-
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(dir)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .env("GIT_OPTIONAL_LOCKS", "0");
     if ignore_global_config {
         cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1");
     }
+    run_bounded(cmd, timeout)
+}
 
+/// The output of a command, or its exit code and its messages.
+#[cfg(unix)]
+pub(crate) fn run_bounded(mut cmd: Command, timeout: Duration) -> Result<String, (Option<i32>, String)> {
+    use std::os::fd::AsRawFd;
+
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|_| (None, String::new()))?;
     let mut stdout = child.stdout.take().ok_or((None, String::new()))?;
     let mut stderr = child.stderr.take().ok_or((None, String::new()))?;
@@ -518,7 +542,7 @@ fn run_git_with_timeout(dir: &Path, args: &[&str], _timeout: Duration) -> Option
 fn probe_git_remote(dir: &Path) -> Option<String> {
     if let Some(raw) = run_git_with_timeout(dir, &["remote", "get-url", "origin"], GIT_PROBE_TIMEOUT)
     {
-        if let Some(norm) = normalize_git_remote(&raw) {
+        if let Some(norm) = remote_identity(&raw) {
             return Some(norm);
         }
     }
@@ -528,7 +552,7 @@ fn probe_git_remote(dir: &Path) -> Option<String> {
         return None;
     }
     let raw = run_git_with_timeout(dir, &["remote", "get-url", "--", first], GIT_PROBE_TIMEOUT)?;
-    normalize_git_remote(&raw)
+    remote_identity(&raw)
 }
 
 fn probe_git_dirty(dir: &Path) -> Option<bool> {
@@ -653,16 +677,16 @@ impl ProjectRegistry {
         let remote = probe_git_remote(&canonical);
         let dirty = probe_git_dirty(&canonical);
 
-        self.change(|entries| {
-            if let Some(existing) = registered(entries) {
+        self.change(|doc| {
+            if let Some(existing) = registered(&doc.projects) {
                 return Ok(((existing, true), false));
             }
             let id = match id {
-                Some(id) if entries.iter().any(|e| e.id == id) => {
+                Some(id) if doc.projects.iter().any(|e| e.id == id) || doc.retired(id) => {
                     return Err("project id is unavailable for this directory".into());
                 }
                 Some(id) => id.to_owned(),
-                None => compute_project_id(&canonical, entries),
+                None => compute_project_id(&canonical, doc),
             };
             let raw_name = canonical
                 .file_name()
@@ -678,18 +702,49 @@ impl ProjectRegistry {
                 added_at: Utc::now().timestamp_millis(),
                 extra: Map::new(),
             };
-            entries.push(entry.clone());
+            doc.projects.push(entry.clone());
             Ok(((entry, false), true))
+        })
+    }
+
+    /// Gives projects that were registered under an SSH alias the name of the real host. Returns whether one changed.
+    pub(crate) fn resolve_aliases(&self) -> Result<bool, String> {
+        let mut aliases: HashMap<String, bool> = HashMap::new();
+        let mut found: HashMap<String, String> = HashMap::new();
+        for entry in self.list() {
+            let Some((host, _)) = entry.remote.as_deref().and_then(|remote| remote.split_once('/')) else { continue };
+            // The entry doesn't tell whether its address is an SSH one, so Git is asked again.
+            if !*aliases.entry(host.to_owned()).or_insert_with(|| alias_target(host).is_some()) {
+                continue;
+            }
+            let remote = probe_git_remote(Path::new(&entry.path));
+            if let Some(remote) = remote.filter(|remote| Some(remote) != entry.remote.as_ref()) {
+                found.insert(entry.id, remote);
+            }
+        }
+        if found.is_empty() {
+            return Ok(false);
+        }
+        self.change(|doc| {
+            for entry in &mut doc.projects {
+                if let Some(remote) = found.remove(&entry.id) {
+                    entry.remote = Some(remote);
+                }
+            }
+            Ok((true, true))
         })
     }
 
     /// Removes the registered project with `id`, persisting atomically (`0600`).
     /// Returns `Ok(true)` if an entry was removed, `Ok(false)` if not found.
     pub fn remove(&self, id: &str) -> Result<bool, String> {
-        self.change(|entries| {
-            let before = entries.len();
-            entries.retain(|e| e.id != id);
-            let removed = entries.len() != before;
+        self.change(|doc| {
+            let before = doc.projects.len();
+            doc.projects.retain(|e| e.id != id);
+            let removed = doc.projects.len() != before;
+            if removed {
+                doc.retire(id);
+            }
             Ok((removed, removed))
         })
     }
@@ -702,12 +757,12 @@ impl ProjectRegistry {
     /// other's project. `edit` returns its result and whether the list changed.
     fn change<T>(
         &self,
-        edit: impl FnOnce(&mut Vec<ProjectEntry>) -> Result<(T, bool), String>,
+        edit: impl FnOnce(&mut ProjectsFile) -> Result<(T, bool), String>,
     ) -> Result<T, String> {
         create_private_dir(&self.bosun_home).map_err(|e| e.to_string())?;
         let _lock = self.write_lock()?;
         let mut doc = read_projects_file(&self.file_path)?;
-        let (result, changed) = edit(&mut doc.projects)?;
+        let (result, changed) = edit(&mut doc)?;
         if changed {
             let mut json = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
             json.push('\n');
@@ -886,6 +941,21 @@ mod tests {
     }
 
     #[test]
+    fn only_an_alias_is_looked_up_again() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("app");
+        fs::create_dir_all(&repo).unwrap();
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", "git@github.com:acme/app.git"]] {
+            assert!(Command::new("git").args(args).current_dir(&repo).status().unwrap().success());
+        }
+        let registry = ProjectRegistry::load(&dir.path().join(".bosun"));
+        let (entry, _) = registry.add_path(&repo, None).unwrap();
+        assert_eq!(entry.remote.as_deref(), Some("github.com/acme/app"));
+        assert_eq!(registry.resolve_aliases(), Ok(false));
+        assert_eq!(registry.list(), [entry]);
+    }
+
+    #[test]
     fn loads_ts_written_projects_json_with_null_added_at_and_extra_fields() {
         let dir = tempdir().unwrap();
         let bosun_home = dir.path().join(".bosun");
@@ -948,6 +1018,17 @@ mod tests {
         assert_eq!(cli.list().len(), 2);
         assert!(cli.remove("prj_mine").unwrap());
         assert_eq!(daemon.resolve("prj_mine"), None);
+
+        // Its threads stay closed: neither the operator nor a new registration gets the id again.
+        assert_eq!(
+            cli.add_path_as(&b, None, Some("prj_mine")).unwrap_err(),
+            "project id is unavailable for this directory"
+        );
+        let (own, _) = cli.add_path(&a, None).unwrap();
+        assert!(cli.remove(&own.id).unwrap());
+        let (again, _) = daemon.add_path(&a, None).unwrap();
+        assert_eq!(again.id, format!("{}-2", own.id));
+        assert!(cli.remove(&again.id).unwrap());
 
         assert_eq!(
             cli.add_path_as(&a, None, Some("nope")).unwrap_err(),

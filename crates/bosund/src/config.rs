@@ -4,6 +4,7 @@
 //! 5-minute default idle subprocess release (`idle_release_secs = 300`).
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -54,6 +55,20 @@ pub struct BosunPaths {
 }
 
 impl BosunPaths {
+    /// The token of a development relay, when `BOSUN_SHARED_TOKEN_RELAY=1` allows one. The file keeps it out of
+    /// service units.
+    pub(crate) fn development_relay_token(&self) -> Result<Option<String>, &'static str> {
+        if std::env::var("BOSUN_SHARED_TOKEN_RELAY").as_deref() != Ok("1") {
+            return Ok(None);
+        }
+        let given = std::env::var("BOSUN_RELAY_TOKEN").ok().filter(|token| !token.is_empty());
+        let saved = || fs::read_to_string(self.home.join("relay-token")).ok().map(|token| token.trim().to_owned());
+        match given.or_else(saved).filter(|token| !token.is_empty()) {
+            Some(token) => Ok(Some(token)),
+            None => Err("relay token missing: set BOSUN_RELAY_TOKEN or write BOSUN_HOME/relay-token"),
+        }
+    }
+
     pub fn from_env() -> Self {
         let home = bosun_home();
         Self::new(home)
@@ -166,14 +181,24 @@ pub struct BosunConfig {
     pub allow_child_spawn: Option<bool>,
     #[serde(default = "default_idle_release_secs")]
     pub idle_release_secs: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub runtime_update_checks: Option<bool>,
+    /// The operator's switch (protocol §5.16.1): anything but `true` turns the checks off here.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub runtime_update_checks: Option<Value>,
+    /// 0 in files of versions that wrote `runtimeUpdateChecks: false` by themselves.
+    #[serde(default)]
+    pub defaults_revision: u32,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub label_revision: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub runtime_preferences_revision: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_runtimes: Vec<String>,
+    /// The operator's `true`, `false` or list of profile ids. Read at startup only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_profiles: Option<serde_json::Value>,
+    /// Anything but `true` keeps Antigravity's questions from becoming cards. Read at startup only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_questions: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_consent: Option<UsageConsentConfig>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
@@ -184,6 +209,16 @@ pub struct BosunConfig {
     pub task_policy_projects: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task_policy_peers: Vec<TaskPolicyPeer>,
+    /// The person's devices may see and open the servers that threads start here (protocol §5.8).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub development_ports: bool,
+}
+
+const DEFAULTS_REVISION: u32 = 1;
+
+/// Keeps an explicit `null` apart from a missing key.
+fn present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(value).map(Some)
 }
 
 const fn default_idle_release_secs() -> u64 {
@@ -209,15 +244,23 @@ impl BosunConfig {
             allow_child_spawn: Some(true),
             idle_release_secs: DEFAULT_IDLE_RELEASE_SECS,
             runtime_update_checks: None,
+            defaults_revision: DEFAULTS_REVISION,
             label_revision: 0,
             runtime_preferences_revision: 0,
             disabled_runtimes: Vec::new(),
+            native_profiles: None,
+            agy_questions: None,
             usage_consent: None,
             task_policy_revision: 0,
             task_policy_default_decision: None,
             task_policy_projects: None,
             task_policy_peers: Vec::new(),
+            development_ports: false,
         }
+    }
+
+    pub fn update_checks_off(&self) -> bool {
+        self.runtime_update_checks.as_ref().is_some_and(|value| *value != Value::Bool(true))
     }
 
     pub fn usage_consent_state(&self) -> UsageConsentConfig {
@@ -228,6 +271,33 @@ impl BosunConfig {
                 allowed_runtimes: Vec::new(),
                 revision: 0,
             })
+    }
+
+    /// Whether the operator allows native execution profiles, which only Antigravity needs. A setting
+    /// that cannot be read turns them off.
+    pub fn native_profile_allowed(&self) -> bool {
+        match &self.native_profiles {
+            None => true,
+            Some(serde_json::Value::Array(ids)) => {
+                ids.iter().all(serde_json::Value::is_string)
+                    && ids.iter().any(|id| id == crate::thread_ops::AGY_NATIVE_PROFILE_ID)
+            }
+            Some(setting) => setting == true,
+        }
+    }
+
+    pub fn agy_questions_allowed(&self) -> bool {
+        self.agy_questions.as_ref().is_none_or(|setting| *setting == true)
+    }
+
+    /// The runtimes that start nothing on this machine: turned off by a person, or without the
+    /// execution profile they need.
+    pub fn runtimes_off(&self) -> Vec<String> {
+        let mut off = self.disabled_runtimes.clone();
+        if !self.native_profile_allowed() && !off.iter().any(|name| name == RuntimeId::Agy.as_str()) {
+            off.push(RuntimeId::Agy.as_str().to_owned());
+        }
+        off
     }
 
     pub fn is_usage_allowed(&self, rt: RuntimeId) -> bool {
@@ -296,6 +366,10 @@ pub fn load_or_create_config(
         let cfg = read_config(paths)?.ok_or_else(|| {
             ConfigError::Invalid(format!("missing config at {}", paths.config.display()))
         })?;
+        // Saved now, so that a switch the operator sets from here on counts.
+        if cfg.defaults_revision != DEFAULTS_REVISION {
+            save_config(paths, &BosunConfig { defaults_revision: DEFAULTS_REVISION, ..cfg.clone() })?;
+        }
         return Ok(cfg);
     }
     let cfg = BosunConfig::default_for_device(identity.device.clone(), false);
@@ -311,10 +385,14 @@ pub fn read_config(paths: &BosunPaths) -> Result<Option<BosunConfig>, ConfigErro
         path: paths.config.clone(),
         source,
     })?;
-    let cfg: BosunConfig = serde_json::from_str(&raw).map_err(|source| ConfigError::Json {
-        path: paths.config.clone(),
-        source,
-    })?;
+    let json = |source| ConfigError::Json { path: paths.config.clone(), source };
+    let raw: Value = serde_json::from_str(&raw).map_err(json)?;
+    // Only this daemon writes `idleReleaseSecs`: a `false` beside it was a default, not the operator's.
+    let own_default = raw.get("idleReleaseSecs").is_some() && raw["runtimeUpdateChecks"] == Value::Bool(false);
+    let mut cfg: BosunConfig = serde_json::from_value(raw).map_err(json)?;
+    if own_default && cfg.defaults_revision == 0 {
+        cfg.runtime_update_checks = None;
+    }
     cfg.validate()?;
     Ok(Some(cfg))
 }
@@ -455,6 +533,34 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn the_operator_can_turn_native_profiles_off() {
+        let mut cfg = BosunConfig::default_for_device("dev_x", false);
+        for (setting, off) in [
+            ("null", false), ("true", false), (r#"["agy_native_default"]"#, false),
+            ("false", true), ("[]", true), (r#"["agy_native_default", 1]"#, true), (r#""yes""#, true),
+        ] {
+            cfg.native_profiles = Some(serde_json::from_str(setting).unwrap()).filter(|v: &serde_json::Value| !v.is_null());
+            assert_eq!(cfg.runtimes_off(), if off { vec!["agy"] } else { vec![] }, "{setting}");
+        }
+        assert_eq!(serde_json::to_value(&cfg).unwrap()["nativeProfiles"], "yes");
+        cfg.disabled_runtimes = vec!["agy".to_owned()];
+        assert_eq!(cfg.runtimes_off(), ["agy"]);
+    }
+
+    #[test]
+    fn the_operator_can_turn_agy_questions_off() {
+        let mut saved = serde_json::to_value(BosunConfig::default_for_device("dev_x", false)).unwrap();
+        for (setting, allowed) in [(None, true), (Some("true"), true), (Some("false"), false), (Some(r#""yes""#), false)] {
+            if let Some(setting) = setting {
+                saved["agyQuestions"] = serde_json::from_str(setting).unwrap();
+            }
+            let cfg: BosunConfig = serde_json::from_value(saved.clone()).unwrap();
+            assert_eq!(cfg.agy_questions_allowed(), allowed, "{setting:?}");
+            assert_eq!(serde_json::to_value(&cfg).unwrap()["agyQuestions"], saved["agyQuestions"]);
+        }
+    }
+
+    #[test]
     fn config_and_identity_roundtrip_with_trusted_auto_accept() {
         let dir = tempdir().unwrap();
         let paths = BosunPaths::new(dir.path());
@@ -497,9 +603,44 @@ mod tests {
         fs::write(&paths.config, ts_json).unwrap();
 
         let cfg = read_config(&paths).unwrap().unwrap();
+        assert!(!cfg.update_checks_off());
         assert_eq!(cfg.machine_name, "studio-mac");
         assert_eq!(cfg.relay.as_deref(), Some("wss://relay.bosun.test"));
         assert!(!cfg.trusted_auto_accept);
         assert_eq!(cfg.idle_release_secs, DEFAULT_IDLE_RELEASE_SECS);
+    }
+
+    #[test]
+    fn the_update_check_switch_is_the_operators_and_not_an_earlier_default() {
+        let dir = tempdir().unwrap();
+        let paths = BosunPaths::new(dir.path());
+        let id = load_or_create_identity(&paths).unwrap();
+        load_or_create_config(&paths, &id).unwrap();
+        let written: Value = serde_json::from_str(&fs::read_to_string(&paths.config).unwrap()).unwrap();
+        let with = |value: Value, earlier: bool, typescript: bool| {
+            let mut file = written.clone();
+            file["runtimeUpdateChecks"] = value;
+            if earlier {
+                file.as_object_mut().unwrap().remove("defaultsRevision");
+            }
+            if typescript {
+                file.as_object_mut().unwrap().remove("idleReleaseSecs");
+            }
+            fs::write(&paths.config, file.to_string()).unwrap();
+            load_or_create_config(&paths, &id).unwrap().update_checks_off()
+        };
+        assert!(with(false.into(), false, false));
+        assert!(with("yes".into(), false, false));
+        assert!(with(Value::Null, false, false));
+        assert!(!with(true.into(), false, false));
+        assert!(with(false.into(), true, true));
+        // The default of an earlier version is dropped once; the same value set afterwards counts.
+        assert!(!with(false.into(), true, false));
+        let raw = fs::read_to_string(&paths.config).unwrap();
+        assert!(!raw.contains("runtimeUpdateChecks"), "{raw}");
+        let mut file: Value = serde_json::from_str(&raw).unwrap();
+        file["runtimeUpdateChecks"] = false.into();
+        fs::write(&paths.config, file.to_string()).unwrap();
+        assert!(load_or_create_config(&paths, &id).unwrap().update_checks_off());
     }
 }

@@ -18,12 +18,12 @@ use tracing::{error, warn};
 use crate::command_ledger::{Admission, CommandLedger};
 use crate::crypto::{command_digest, open_command, random_bytes, user_message_item_id, DeviceRole};
 use crate::engine::{EngineSession, EngineShared};
-use crate::engine_dispatch::{self, publish_message};
+use crate::engine_dispatch;
 use crate::files::is_file_op;
 use crate::local_relay::LocalRelayBroker;
 use crate::identity_ext::{parse_checkpoint, parse_command_envelope, DeviceInfo};
-use crate::protocol::RecordBody;
 use crate::queue::QueueEngine;
+use crate::repeats;
 use crate::secrets::is_secret_op;
 use crate::upgrade::DirectRouteTarget;
 
@@ -127,6 +127,18 @@ impl Commands {
         acknowledge(session, sender, id);
     }
 
+    /// What a command noted about its work, to go on after a crash.
+    pub(crate) fn progress(&self, sender: &str, id: &str) -> Option<String> {
+        self.ledger.progress(sender, id).unwrap_or_else(|err| {
+            error!(command = id, error = %err, "failed to read the progress of a command");
+            None
+        })
+    }
+
+    pub(crate) fn save_progress(&self, sender: &str, id: &str, progress: &str) -> Result<(), crate::store::StoreError> {
+        self.ledger.save_progress(sender, id, progress)
+    }
+
     pub(crate) fn maintain(&self) {
         self.ledger.prune(Utc::now().timestamp_millis());
         let _ = self.ledger.checkpoint_truncate();
@@ -158,7 +170,7 @@ fn is_read(op: &str) -> bool {
             op,
             "pr.read" | "pr.detail" | "pr.diff" | "pr.checks" | "pr.mergeTarget"
                 | "github.preview" | "github.previewPage"
-                | "read_ref" | "project_threads" | "project_folders" | "project_workspaces" | "scratch_list"
+                | "read_ref" | "project_threads" | "project_context" | "project_links" | "project_recall" | "project_folders" | "project_workspaces" | "scratch_list"
                 | "task_handoff_preview"
         )
 }
@@ -176,7 +188,9 @@ fn lane_keys<'a>(op: &str, body: &'a Value) -> Option<Vec<&'a str>> {
                 | "thread_runtime_switch" | "send" | "queue_edit" | "approve" | "answer" | "interrupt"
                 | "session_restart" | "limit_resume" | "artifact_reply" | "artifact_delete" | "capture_ref"
                 | "permission_mode_set" | "pr.merge" | "pr.checkout" | "thread_move" | "project_context_set"
-                | "thread_continue_import"
+                | "project_context_edit"
+                | "thread_brief_set" | "project_ticket_set" | "project_ticket_close"
+                | "thread_continue_import" | "thread_link"
         );
     let mut keys: Vec<&str> = ["thread", "sourceThread"].iter().filter_map(|key| body[*key].as_str()).collect();
     // A lane that waits for itself never moves.
@@ -339,7 +353,8 @@ async fn apply(
         match admission {
             Ok(Admission::New) => {}
             Ok(Admission::Done(result)) => {
-                if let Some(result) = result {
+                let repeat = op != "pr.checkout" || shared.may_repeat_checkout(&sender.device, id, body);
+                if let Some(result) = result.filter(|_| repeat) {
                     session.send_raw_envelope(shared, result);
                 }
                 return acknowledge(session, &sender.device, id);
@@ -349,7 +364,7 @@ async fn apply(
                 return acknowledge(session, &sender.device, id);
             }
             Ok(Admission::Interrupted) => {
-                if settle_interrupted(session, shared, queue, sender, id, op, body) {
+                if settle_interrupted(session, shared, queue, sender, id, op, body).await {
                     return acknowledge(session, &sender.device, id);
                 }
             }
@@ -376,7 +391,7 @@ async fn apply(
 }
 
 /// A command that was running when the daemon stopped. Returns false if it can run again.
-fn settle_interrupted(
+async fn settle_interrupted(
     session: &EngineSession,
     shared: &EngineShared,
     queue: &Arc<QueueEngine>,
@@ -388,7 +403,8 @@ fn settle_interrupted(
     let mut extra = Map::new();
     match op {
         // These recognize work they already did.
-        "thread_create" | "thread_delete" | "thread_move" | "project_clone" | "task_spawn" | "task_ack" | "task_cancel" => return false,
+        "thread_create" | "thread_delete" | "thread_move" | "project_clone" | "task_send" | "task_ack" | "task_cancel"
+            | "pr.checkout" => return false,
         op if is_secret_op(op) => return false,
         "send" => {
             let thread = body["thread"].as_str().unwrap_or_default();
@@ -397,31 +413,38 @@ fn settle_interrupted(
             };
             extra.insert("item".into(), json!(item));
             extra.insert("thread".into(), json!(thread));
-            let record = shared.events.latest_record_of_item(thread, &item).ok().flatten();
-            let status = record.and_then(|json| serde_json::from_str::<RecordBody>(&json).ok()).map(|body| body.status);
-            let row = queue.list(thread).ok().and_then(|(_, rows)| {
-                rows.into_iter().find_map(|row| {
-                    let payload: Value = serde_json::from_str(&row.payload_json).ok()?;
-                    (payload["item"] == item.as_str()).then_some((row, payload))
-                })
-            });
-            match (row, status) {
-                (None, None) => return false,
-                (Some((row, payload)), status) if !row.held => {
-                    if status.is_none() {
-                        let _ = publish_message(shared, thread, &payload, row.queue_seq, "pending", None);
-                    }
-                    queue.wake_pump(thread);
-                    session.send_accepted(shared, sender, id, "queued", extra);
-                    return true;
+            let run = body["expectedRun"].as_str();
+            let answer = match repeats::answer(shared, queue, thread, &item, run).await {
+                // Queued by a version that did not mark its messages.
+                None => match repeats::status_of(shared, thread, &item).as_deref() {
+                    None => return false,
+                    Some("waiting") => Err("delivery_unknown"),
+                    Some(_) => Ok("dispatched"),
+                },
+                Some(answer) => answer,
+            };
+            // Otherwise the runtime may or may not have taken a message handed to a running turn.
+            if let Ok(disposition) = answer {
+                if disposition == "applied" {
+                    extra.insert("run".into(), json!(run));
                 }
-                (None, Some(status)) if status != "waiting" => {
-                    session.send_accepted(shared, sender, id, "dispatched", extra);
-                    return true;
-                }
-                // A message handed to a running turn: the runtime may or may not have taken it.
-                _ => {}
+                session.send_accepted(shared, sender, id, disposition, extra);
+                return true;
             }
+        }
+        "task_spawn" => {
+            let task = body["taskId"].as_str().map_or_else(|| repeats::task_id(&sender.device, id), str::to_owned);
+            let known = shared.current_orchestrator().and_then(|orch| orch.get_task(&task)).filter(|task| {
+                // The canonical form of the command is recognized by its handler.
+                let is_own = sender.role == DeviceRole::Client || task.source_machine == sender.device;
+                is_own && body.get("task").is_none() && body["attemptId"].as_str().is_none_or(|attempt| attempt == task.attempt_id)
+            });
+            let Some(task) = known else {
+                return false;
+            };
+            extra.insert("task".into(), json!(task));
+            session.send_accepted(shared, sender, id, "applied", extra);
+            return true;
         }
         // Another machine repeats a command until it has an answer, and its commands can run again.
         _ if sender.role == DeviceRole::Machine => return false,

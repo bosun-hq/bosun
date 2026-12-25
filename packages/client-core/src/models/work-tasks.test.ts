@@ -247,6 +247,7 @@ describe("buildWorkTasks", () => {
   it("finds the pull requests a session opened, not the ones it mentions", () => {
     const step = (code: string, output: string) => ({ id: code, kind: "shell", status: "ok", title: "", code, duration: "", output });
     const snapshot = {
+      summary: {},
       items: [{
         kind: "tool_run", id: "t", summary: "", ts: 1,
         steps: [

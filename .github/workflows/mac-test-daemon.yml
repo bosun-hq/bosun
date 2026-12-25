@@ -1,0 +1,38 @@
+name: macOS test daemon
+
+# Only on this test branch: builds the Rust daemon that the Mac test uses. Do not merge.
+on:
+  push:
+    branches: ["claude/project-thread-z047zh"]
+
+permissions:
+  contents: read
+
+jobs:
+  daemon:
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.3
+      - run: bun install --frozen-lockfile
+      - run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          echo 'RUSTUP_TOOLCHAIN=1.100.0' >> "$GITHUB_ENV"
+      - run: |
+          set -euo pipefail
+          mkdir -p dist
+          BOSUN_BUILD_COMMIT="$(git rev-parse HEAD)" bun scripts/build-bosund.ts darwin-arm64 dist/bosun
+          tar -czf dist/bosun-darwin-arm64.tar.gz -C dist bosun
+          cd dist && shasum -a 256 bosun bosun-darwin-arm64.tar.gz > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bosun-daemon-test-macos-arm64
+          path: |
+            dist/bosun-darwin-arm64.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error

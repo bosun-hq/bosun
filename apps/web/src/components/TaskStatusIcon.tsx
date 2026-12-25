@@ -1,17 +1,15 @@
 import React from "react";
 import { WORK_TASK_STATUS_LABEL, type WorkTaskStatus } from "@bosun/client-core";
 
-/** The round status mark of a task. It moves only while the task is running. */
-export function TaskStatusIcon({ status, size = 18 }: { status: WorkTaskStatus; size?: number }) {
+/** The round status mark of a task. It moves only while the task is running, and never in a `still` group heading. */
+export function TaskStatusIcon({ status, size = 18, still = false }: { status: WorkTaskStatus; size?: number; still?: boolean }) {
   return (
     <svg
-      className={`bosun-task-icon bosun-task-icon--${status}`}
-      data-testid={`task-icon:${status}`}
+      className={`bosun-task-icon bosun-task-icon--${status}${still ? " bosun-task-icon--still" : ""}`}
+      {...(still ? { "aria-hidden": true } : { "data-testid": `task-icon:${status}`, role: "img", "aria-label": WORK_TASK_STATUS_LABEL[status] })}
       width={size}
       height={size}
       viewBox="0 0 18 18"
-      role="img"
-      aria-label={WORK_TASK_STATUS_LABEL[status]}
     >
       <circle className="bosun-task-icon__ring" cx="9" cy="9" r="7.5" strokeWidth="1.75" pathLength="98" />
       {/* A circle stroked as wide as its own diameter reads as a pie, so its dash length is the filled share. */}

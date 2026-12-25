@@ -19,6 +19,7 @@ use thiserror::Error;
 use crate::config::BosunPaths;
 use crate::crypto::{base32_encode, random_bytes};
 use crate::project_context::SeenContext;
+use crate::thread_brief::SeenBrief;
 use crate::protocol::{
     QueueAck, QueueItem, QueueStatus, QueueVia, RuntimeId, RuntimeLimitSummary, RuntimeModel,
     RuntimeQuotaGroup,
@@ -175,10 +176,30 @@ impl EventStore {
                session   TEXT NOT NULL,
                source    TEXT NOT NULL,
                rev       INTEGER NOT NULL
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS thread_brief_seen (
+               thread_id TEXT PRIMARY KEY REFERENCES threads(thread_id) ON DELETE CASCADE,
+               session   TEXT NOT NULL,
+               rev       INTEGER NOT NULL
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS parked_sessions (
+               thread_id         TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+               runtime           TEXT NOT NULL,
+               native_session_id TEXT NOT NULL,
+               session_payer     TEXT,
+               epoch             INTEGER NOT NULL,
+               seq               INTEGER NOT NULL,
+               PRIMARY KEY (thread_id, runtime)
              ) WITHOUT ROWID;",
         )?;
         conn.execute_batch(crate::account_store::SCHEMA)?;
         conn.execute_batch(crate::s3_deletes::SCHEMA)?;
+        let has_payer = conn.prepare("PRAGMA table_info(threads)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .any(|name| name.is_ok_and(|name| name == "session_payer"));
+        if !has_payer {
+            conn.execute("ALTER TABLE threads ADD COLUMN session_payer TEXT", [])?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -278,12 +299,24 @@ impl EventStore {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
 
+        // The session of the runtime that the thread leaves knows everything up to its last turn.
+        tx.execute(
+            "INSERT OR REPLACE INTO parked_sessions
+             SELECT t.thread_id, t.runtime, t.native_session_id, t.session_payer, r.epoch, r.seq
+             FROM threads t JOIN records r ON r.thread_id = t.thread_id
+             WHERE t.thread_id = ?1 AND t.runtime <> ?2 AND t.native_session_id IS NOT NULL
+               AND json_extract(r.payload_json, '$.kind') = 'run'
+             ORDER BY r.epoch DESC, r.seq DESC LIMIT 1",
+            params![thread_id, runtime.as_str()],
+        )?;
         tx.execute(
             "INSERT INTO threads (thread_id, runtime, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?3)
              ON CONFLICT(thread_id) DO UPDATE SET
                native_session_id = CASE WHEN threads.runtime = excluded.runtime
                                         THEN threads.native_session_id ELSE NULL END,
+               session_payer = CASE WHEN threads.runtime = excluded.runtime
+                                    THEN threads.session_payer ELSE NULL END,
                runtime = excluded.runtime,
                updated_at = excluded.updated_at",
             params![thread_id, runtime.as_str(), ts],
@@ -434,11 +467,34 @@ impl EventStore {
 
     /// Forgets the native session, so the next turn starts a new one.
     pub fn clear_native_session(&self, thread_id: &str) -> Result<(), StoreError> {
-        self.conn.lock().unwrap().execute(
-            "UPDATE threads SET native_session_id = NULL, updated_at = ?2 WHERE thread_id = ?1",
+        let conn = self.conn.lock().unwrap();
+        conn.execute(DROP_PARKED, [thread_id])?;
+        conn.execute(
+            "UPDATE threads SET native_session_id = NULL, session_payer = NULL, updated_at = ?2 WHERE thread_id = ?1",
             params![thread_id, now_ms()],
         )?;
         Ok(())
+    }
+
+    /// The session that `runtime` had in this thread before a switch, and the items changed since.
+    pub(crate) fn parked_session(
+        &self,
+        thread: &str,
+        runtime: RuntimeId,
+    ) -> Result<Option<(String, std::collections::HashSet<String>)>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let parked = conn.query_row(
+            "SELECT native_session_id, session_payer, epoch, seq FROM parked_sessions WHERE thread_id = ?1 AND runtime = ?2",
+            params![thread, runtime.as_str()],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?)),
+        ).optional()?;
+        let Some((native, payer, epoch, seq)) = parked else { return Ok(None) };
+        conn.execute("UPDATE threads SET session_payer = ?2 WHERE thread_id = ?1", params![thread, payer])?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT json_extract(payload_json,'$.item') FROM records WHERE thread_id = ?1 AND (epoch,seq) > (?2,?3)",
+        )?;
+        let since = stmt.query_map(params![thread, epoch, seq], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(Some((native, since)))
     }
 
     pub fn head(&self, thread_id: &str) -> Result<Option<ThreadHead>, StoreError> {
@@ -674,6 +730,34 @@ impl EventStore {
             .optional()?)
     }
 
+    pub(crate) fn latest_record_of_kind(&self, thread_id: &str, kind: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT payload_json FROM records
+                 WHERE thread_id = ?1 AND json_extract(payload_json, '$.kind') = ?2
+                 ORDER BY epoch DESC, seq DESC LIMIT 1",
+                params![thread_id, kind],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Every stored record of `kind`, oldest first.
+    pub(crate) fn records_of_kind(&self, thread_id: &str, kind: &str) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        // `instr` skips parsing large bodies that cannot match.
+        let mut found = conn.prepare(
+            "SELECT payload_json FROM records
+             WHERE thread_id = ?1 AND instr(payload_json, ?2) > 0 AND json_extract(payload_json, '$.kind') = ?2
+             ORDER BY epoch, seq",
+        )?;
+        let rows = found.query_map(params![thread_id, kind], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Returns the status of the newest stored record of `kind`, across epochs.
     pub(crate) fn latest_status_of_kind(
         &self,
@@ -719,6 +803,31 @@ impl EventStore {
                 "INSERT OR REPLACE INTO project_context_seen (thread_id, session, source, rev)
                  VALUES (?1, ?2, ?3, ?4)",
                 params![thread_id, seen.session, seen.source, seen.rev],
+            )?,
+        };
+        Ok(())
+    }
+
+    pub(crate) fn seen_thread_brief(&self, thread_id: &str) -> Result<Option<SeenBrief>, StoreError> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT session, rev FROM thread_brief_seen WHERE thread_id = ?1",
+                params![thread_id],
+                |r| Ok(SeenBrief { session: r.get(0)?, rev: r.get(1)? }),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn set_seen_thread_brief(&self, thread_id: &str, seen: Option<&SeenBrief>) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        match seen {
+            None => conn.execute("DELETE FROM thread_brief_seen WHERE thread_id = ?1", params![thread_id])?,
+            Some(seen) => conn.execute(
+                "INSERT OR REPLACE INTO thread_brief_seen (thread_id, session, rev) VALUES (?1, ?2, ?3)",
+                params![thread_id, seen.session, seen.rev],
             )?,
         };
         Ok(())
@@ -870,7 +979,7 @@ impl QueueStore {
         payload_json: &str,
         via: QueueVia,
     ) -> Result<QueueAck, StoreError> {
-        self.enqueue_with_hold(thread_id, payload_json, via, false)
+        self.enqueue_with_hold(thread_id, payload_json, via, false, None)
     }
 
     pub(crate) fn enqueue_with_hold(
@@ -879,6 +988,7 @@ impl QueueStore {
         payload_json: &str,
         via: QueueVia,
         held: bool,
+        dedup_key: Option<&str>,
     ) -> Result<QueueAck, StoreError> {
         let ts = now_ms();
         let id = gen_queue_id();
@@ -890,9 +1000,9 @@ impl QueueStore {
 
         tx.execute(
             "INSERT INTO message_queue
-               (id, thread_id, queue_seq, sort_order, payload_json, status, via, held, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?8, ?7, ?7)",
-            params![id, thread_id, seq as i64, sort_order, payload_json, via.as_str(), ts, held],
+               (id, thread_id, queue_seq, sort_order, payload_json, status, via, held, dedup_key, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?8, ?9, ?7, ?7)",
+            params![id, thread_id, seq as i64, sort_order, payload_json, via.as_str(), ts, held, dedup_key],
         )?;
 
         let depth: i64 = tx.query_row(
@@ -920,6 +1030,7 @@ impl QueueStore {
         thread_id: &str,
         payload_json: &str,
         via: QueueVia,
+        dedup_key: Option<&str>,
     ) -> Result<QueueAck, StoreError> {
         let ts = now_ms();
         let id = gen_queue_id();
@@ -936,9 +1047,9 @@ impl QueueStore {
 
         tx.execute(
             "INSERT INTO message_queue
-               (id, thread_id, queue_seq, sort_order, payload_json, status, via, held, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, 0, ?7, ?7)",
-            params![id, thread_id, seq as i64, sort_order, payload_json, via.as_str(), ts],
+               (id, thread_id, queue_seq, sort_order, payload_json, status, via, held, dedup_key, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, 0, ?8, ?7, ?7)",
+            params![id, thread_id, seq as i64, sort_order, payload_json, via.as_str(), ts, dedup_key],
         )?;
 
         let depth: i64 = tx.query_row(
@@ -1380,6 +1491,13 @@ impl QueueStore {
              WHERE status = 'delivering'",
             params![ts],
         )?;
+        // The process may have stopped before it published the message, so its turn publishes it.
+        tx.execute(
+            "UPDATE message_queue
+             SET payload_json = json_remove(json_set(payload_json, '$.signedQueue', json('true')), '$.run')
+             WHERE status = 'queued' AND json_extract(payload_json, '$.signedQueue') = 0",
+            [],
+        )?;
         let threads = {
             let mut stmt = tx.prepare(
                 "SELECT DISTINCT thread_id FROM message_queue
@@ -1417,6 +1535,23 @@ impl QueueStore {
             .query_map(params![thread_id], Self::map_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok((rev, items))
+    }
+
+    /// Finds the message `item`, also after it ran or was cancelled.
+    pub(crate) fn find_message(&self, thread_id: &str, item: &str) -> Result<Option<QueueItem>, StoreError> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT id, thread_id, queue_seq, sort_order, payload_json, status, via, held, created_at, updated_at
+                 FROM message_queue
+                 WHERE dedup_key = ?2
+                    OR (thread_id = ?1 AND status IN ('queued', 'delivering') AND json_extract(payload_json, '$.item') = ?2)",
+                params![thread_id, item],
+                Self::map_row,
+            )
+            .optional()?)
     }
 
     pub fn depth(&self, thread_id: &str) -> Result<usize, StoreError> {
@@ -2171,6 +2306,10 @@ impl DaemonStores {
 }
 
 /// Records fit for a history prefix, in writer order, before one position in the log.
+/// Forgets the session kept for the runtime that the thread uses now.
+pub(crate) const DROP_PARKED: &str = "DELETE FROM parked_sessions WHERE thread_id = ?1
+    AND runtime = (SELECT runtime FROM threads WHERE thread_id = ?1)";
+
 fn history_before(
     conn: &Connection,
     thread: &str,

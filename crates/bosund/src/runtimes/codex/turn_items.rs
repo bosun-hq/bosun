@@ -5,6 +5,7 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
 use crate::approvals::compute_question_bind;
+use crate::protocol::RecordBody;
 use crate::runtimes::TurnEvent;
 
 fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -42,6 +43,31 @@ fn is_live(status: &str) -> bool {
 }
 
 impl Subagents {
+    pub(super) fn knows(&self, child: &str) -> bool {
+        self.children.contains_key(child)
+    }
+
+    pub(super) fn field(&self, child: &str, name: &str) -> Option<String> {
+        self.children.get(child)?.data.get(name)?.as_str().map(str::to_owned)
+    }
+
+    /// Names the thread that shows the transcript, in every later version of the card.
+    pub(super) fn link(&mut self, child: &str, thread: &str) {
+        if let Some(child) = self.children.get_mut(child) {
+            child.data.insert("childThread".to_owned(), json!(thread));
+        }
+    }
+
+    /// Takes up a card that an earlier app-server process of the same thread left.
+    pub(super) fn recall(&mut self, own: &str, child: &str, saved: RecordBody) {
+        let native = saved.native.unwrap_or(Value::Null);
+        let status = ["pending", "running", "completed", "failed", "cancelled", "interrupted"].into_iter()
+            .find(|status| *status == saved.status);
+        if let (Some(status), Value::Object(data), true) = (status, saved.data, native["thread"] == own) {
+            self.children.insert(child.to_owned(), Child { status, data, native });
+        }
+    }
+
     /// Takes over the item kinds about subagents. `None` for every other item.
     pub(super) fn item(&mut self, own: &str, params: &Value, completed: bool) -> Option<Vec<TurnEvent>> {
         let item = &params["item"];
@@ -209,6 +235,7 @@ impl Subagents {
             status: status.to_owned(),
             data: Value::Object(data),
             native: Some(native),
+            images: Vec::new(),
         }
     }
 }
@@ -289,6 +316,7 @@ impl UsageMeter {
             status: "completed".to_owned(),
             data: usage,
             native: Some(json!({ "provider": "codex", "thread": own, "turn": turn })),
+            images: Vec::new(),
         })
     }
 }
@@ -319,6 +347,7 @@ pub(super) fn follow_up_questions(own: &str, params: &Value, runtime_gen: &str) 
             data: json!({ "request": request, "questions": questions, "answer": null,
                 "runtimeGen": runtime_gen, "delivery": "follow_up", "bind": bind }),
             native: Some(native(own, params, item)),
+            images: Vec::new(),
         })
     }).collect()
 }

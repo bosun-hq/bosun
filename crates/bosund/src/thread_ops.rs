@@ -785,6 +785,18 @@ pub struct ParsedThreadCreate {
     pub home: Option<String>,
     /// The project's context, for when the main chat is on another machine.
     pub context: Option<crate::project_context::ProjectContext>,
+    /// The document that says what this Thread has to do.
+    #[serde(default)]
+    pub brief: Option<crate::thread_brief::Brief>,
+    /// The ticket that this Thread was started from.
+    #[serde(default)]
+    pub ticket: Option<String>,
+    /// The open tickets of a main chat that moves here.
+    #[serde(default)]
+    pub tickets: Vec<crate::project_tickets::Ticket>,
+    /// The Threads it is linked to from the start.
+    #[serde(default)]
+    pub(crate) links: Vec<crate::thread_links::LinkChange>,
 }
 
 /// The longest `continues.history`, in bytes.
@@ -856,8 +868,32 @@ impl ParsedThreadCreate {
         }
         let context = match map.get("context").filter(|v| !v.is_null()) {
             None => None,
-            Some(_) if home.is_none() => return Err(ThreadOpError::invalid("context requires home")),
+            // A main chat brings it along from the machine it was on.
+            Some(_) if home.is_none() && !(project_chat && map.contains_key("continues")) => {
+                return Err(ThreadOpError::invalid("context requires home"));
+            }
             Some(value) => Some(crate::project_context::ProjectContext::parse_snapshot(value)?),
+        };
+        let brief = match map.get("brief").filter(|v| !v.is_null()) {
+            None => None,
+            Some(_) if home.is_none() => return Err(ThreadOpError::invalid("brief requires home")),
+            Some(value) => Some(crate::thread_brief::Brief::parse_first(value)?),
+        };
+        let ticket = match map.get("ticket").filter(|v| !v.is_null()).map(Value::as_str) {
+            None => None,
+            Some(Some(id)) if home.is_some() && crate::project_tickets::is_ticket_id(id) => Some(id.to_owned()),
+            Some(_) => return Err(ThreadOpError::invalid("ticket must be a tkt_ id and requires home")),
+        };
+        let tickets = match map.get("tickets").filter(|v| !v.is_null()) {
+            None => Vec::new(),
+            Some(value) if project_chat && map.contains_key("continues") => crate::project_tickets::parse_moved(value)?,
+            Some(_) => return Err(ThreadOpError::invalid("tickets belong to a main chat that moves")),
+        };
+
+        let links = match map.get("links").filter(|v| !v.is_null()) {
+            None => Vec::new(),
+            Some(_) if project_chat => return Err(ThreadOpError::invalid("a main chat has no links")),
+            Some(value) => crate::thread_links::parse_changes(value, &thread)?,
         };
 
         let scratch = matches!(map.get("project"), Some(Value::Null));
@@ -865,6 +901,7 @@ impl ParsedThreadCreate {
             let mut allowed = vec![
                 "op", "thread", "nonce", "project", "runtime", "model", "effort", "fast", "mode",
                 "ckpt", "profile", "role", "continues", "expiresAt", "home", "context",
+                "brief", "ticket", "tickets", "links",
             ];
             if project_chat || home.is_some() {
                 allowed.push("title");
@@ -969,6 +1006,10 @@ impl ParsedThreadCreate {
             expires_at,
             home,
             context,
+            brief,
+            ticket,
+            tickets,
+            links,
         })
     }
 
@@ -3691,9 +3732,25 @@ pub struct RunFailure {
     pub account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reset_at: Option<Option<i64>>,
+    /// Names this failure in the `error` record, for a client that translates it.
+    #[serde(skip)]
+    pub code: Option<&'static str>,
 }
 
 impl RunFailure {
+    pub fn with_code(self, code: &'static str) -> Self {
+        Self { code: Some(code), ..self }
+    }
+
+    /// The data of the `error` record that shows this failure in the thread.
+    pub fn error_data(&self) -> Value {
+        let mut data = json!({ "class": self.class.as_str(), "retryable": self.retryable, "message": self.message });
+        if let Some(code) = self.code {
+            data["code"] = json!(code);
+        }
+        data
+    }
+
     pub fn generic(class: FailureClass, retryable: bool, message: impl Into<String>) -> Self {
         Self {
             class,
@@ -3702,6 +3759,7 @@ impl RunFailure {
             window: None,
             account: None,
             reset_at: None,
+            code: None,
         }
     }
 
@@ -3719,6 +3777,7 @@ impl RunFailure {
             window: Some(window),
             account: Some(account.into()),
             reset_at: Some(reset_at),
+            code: None,
         }
     }
 
@@ -5663,7 +5722,8 @@ pub fn materialize_attachments(
 
         let mut filename =
             sanitize_attachment_filename(idx, att.name.as_deref(), att.mime.as_deref());
-        if !used_names.insert(filename.clone()) {
+        // Another message of the running turn can have a file of this name.
+        if !used_names.insert(filename.clone()) || dir.join(&filename).exists() {
             filename = format!("{}-{filename}", b64u(&random_bytes::<4>()));
             used_names.insert(filename.clone());
         }
@@ -5796,7 +5856,8 @@ pub(crate) async fn materialize_attachments_with_scope(
 
         let mut filename =
             sanitize_attachment_filename(idx, att.name.as_deref(), att.mime.as_deref());
-        if !used_names.insert(filename.clone()) {
+        // Another message of the running turn can have a file of this name.
+        if !used_names.insert(filename.clone()) || dir.join(&filename).exists() {
             filename = format!("{}-{filename}", b64u(&random_bytes::<4>()));
             used_names.insert(filename.clone());
         }

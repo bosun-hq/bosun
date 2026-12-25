@@ -12,6 +12,7 @@ import {
 } from "@bosun/client-core";
 import { BottomSheet, SegmentedControl } from "./Primitives.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
+import { usePopoverPlacement } from "./usePopoverPlacement.ts";
 
 export interface ModelPickerProps {
   machine: Machine | null | undefined;
@@ -63,6 +64,8 @@ export function ModelPicker({
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
+
+  const placement = usePopoverPlacement(rootRef, open && !isNarrow, 440);
 
   const catalogs = useMemo<ModelCatalog[]>(() => runtimeCatalogs(machine), [machine]);
 
@@ -473,7 +476,8 @@ export function ModelPicker({
       {/* Desktop anchored popover (`apps/client/src/ui/ModelPicker.tsx`) */}
       {open && !isNarrow && (
         <div
-          className="bosun-model-popover"
+          className={`bosun-model-popover${placement.below ? " bosun-model-popover--below" : ""}`}
+          style={{ maxHeight: placement.maxHeight }}
           role="dialog"
           aria-label="选择模型"
         >

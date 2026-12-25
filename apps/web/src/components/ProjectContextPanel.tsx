@@ -4,7 +4,10 @@ import {
   applyContextEdit,
   EMPTY_PROJECT_CONTEXT,
   formatRelativeTime,
+  isContextTooLarge,
+  shownContext,
   type BosunDataSource,
+  type ContextConflict,
   type ProjectContext,
   type ProjectContextEdit,
   type ProjectDecision,
@@ -12,12 +15,12 @@ import {
   type ThreadId,
 } from "@bosun/client-core";
 
-const MAX_BYTES = 64 * 1024;
-
 interface Draft {
   /** What the user saw when they started to edit. */
   base: ProjectContext;
   edit: ProjectContextEdit;
+  /** Conflicts that the edit settles. */
+  resolves: readonly string[];
 }
 
 // Kept while the app is open, so that looking something up in another Thread does not lose what was typed.
@@ -48,7 +51,7 @@ export function ProjectContextPanel({
   }
   // The chat gets a new ID when it moves to another machine. What was typed belongs to the project.
   const draftId = chat.earlier?.[0]?.id ?? chat.id;
-  return <ContextForm key={draftId} source={source} draftId={draftId} chatId={chat.id} context={chat.projectContext ?? EMPTY_PROJECT_CONTEXT} onOpenThread={onOpenThread} />;
+  return <ContextForm key={draftId} source={source} draftId={draftId} chatId={chat.id} {...shownContext(chat)} onOpenThread={onOpenThread} />;
 }
 
 function ContextForm({
@@ -56,13 +59,17 @@ function ContextForm({
   draftId,
   chatId,
   context,
+  waiting,
   onOpenThread,
 }: {
   source: BosunDataSource;
   draftId: ThreadId;
   /** Where to save. */
   chatId: ThreadId;
+  /** With the edits that still wait for the machine. */
   context: ProjectContext;
+  /** How many of them there are. */
+  waiting: number;
   onOpenThread: (threadId: ThreadId) => void;
 }) {
   const [draft, setDraft] = useState<Draft | null>(() => drafts.get(draftId) ?? null);
@@ -71,8 +78,8 @@ function ContextForm({
   const [error, setError] = useState<string | null>(null);
 
   const edit = draft?.edit ?? {};
-  const update = (next: ProjectContextEdit | null) => {
-    const value = next && { base: draft?.base ?? context, edit: next };
+  const update = (next: ProjectContextEdit | null, resolves = draft?.resolves ?? []) => {
+    const value = next && { base: draft?.base ?? context, edit: next, resolves };
     if (value) drafts.set(draftId, value);
     else drafts.delete(draftId);
     setDraft(value);
@@ -84,23 +91,29 @@ function ContextForm({
   };
 
   const machine = source.machines().find(m => m.id === source.threads().find(t => t.id === chatId)?.location.machineId);
+  const offline = !machine?.online || source.connection() !== "connected";
+  const canWait = Boolean(source.editProjectContext && machine?.supportsContextEdits);
   const blocked = !source.setProjectContext || !machine?.supportsProjectContext
     ? `${machine?.name ?? "这台机器"} 上的 Bosun 版本还不支持项目上下文，请先升级。`
-    : !machine.online || source.connection() !== "connected"
+    : offline && !canWait
       ? `${machine.name} 离线，重新连接后可以修改。`
       : null;
+  const machineName = machine?.name ?? "这台机器";
 
   const merged = applyContextEdit(context, edit, draft?.base);
   const same = (a: ProjectContext, b: ProjectContext) =>
     JSON.stringify([a.goal, a.rules, a.decisions]) === JSON.stringify([b.goal, b.rules, b.decisions]);
-  const dirty = !same(merged, applyContextEdit(context, {}));
-  const tooLong = new TextEncoder().encode(JSON.stringify(merged)).length > MAX_BYTES;
+  const resolves = draft?.resolves ?? [];
+  const dirty = resolves.length > 0 || !same(merged, applyContextEdit(context, {}));
+  const tooLong = isContextTooLarge(merged);
 
   const save = async () => {
     setBusy(true);
     setError(null);
     try {
-      await source.setProjectContext!(chatId, merged);
+      // Edits that wait come first, so another one has to line up behind them.
+      if (canWait && (offline || waiting > 0 || resolves.length > 0)) await source.editProjectContext!(chatId, context, merged, resolves);
+      else await source.setProjectContext!(chatId, merged);
       reset();
     } catch (err) {
       const conflict = (err as { code?: unknown })?.code === "conflict";
@@ -134,6 +147,35 @@ function ContextForm({
       )}
     </label>
   );
+
+  const keepSaved = async (conflict: ContextConflict) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await source.editProjectContext!(chatId, context, context, [conflict.id]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "保存失败，请重试。");
+    } finally {
+      setBusy(false);
+    }
+  };
+  /** Puts the other version into the form. Nothing is decided before it is saved. */
+  const takeConflict = (conflict: ContextConflict) => {
+    const known = new Set(context.decisions.map(d => d.id));
+    const decisions = Object.entries(conflict.decisions ?? {});
+    update({
+      ...edit,
+      ...(conflict.goal ? { goal: conflict.goal.to } : {}),
+      ...(conflict.rules ? { rules: conflict.rules.to } : {}),
+      decisions: { ...edit.decisions, ...Object.fromEntries(decisions.filter(([id]) => known.has(id)).map(([id, c]) => [id, c.to])) },
+      added: [
+        ...(edit.added ?? []),
+        ...decisions.filter(([id, c]) => !known.has(id) && c.to).map(([id, c]) => ({ id, text: c.to, ts: conflict.at })),
+        ...(conflict.added ?? []),
+      ],
+    }, [...resolves, conflict.id]);
+  };
+  const conflicts = (context.conflicts ?? []).filter(c => !resolves.includes(c.id));
 
   const current = new Map(context.decisions.map(d => [d.id, d.text]));
   // An added decision that already reached the project is edited like any other.
@@ -196,6 +238,14 @@ function ContextForm({
       }}
     >
       <p className="bosun-project-context__note">项目里的每个线程开始时都会读到这些内容。</p>
+      {waiting > 0 && (
+        <p className="bosun-new-project__caption" role="status" data-testid="project-context-waiting">
+          {offline ? `有修改等 ${machineName} 上线后保存。在线机器上的线程收到你的下一条消息时就会用上。` : `正在保存到 ${machineName}…`}
+        </p>
+      )}
+      {conflicts.map(conflict => (
+        <ConflictNote key={conflict.id} conflict={conflict} disabled={busy || !canWait} onTake={() => takeConflict(conflict)} onDrop={() => void keepSaved(conflict)} />
+      ))}
       {field("goal", "目标", "把首页接口的响应时间降到 200 毫秒以内")}
       {field("rules", "规则", "改数据库结构前先问我")}
 
@@ -279,10 +329,49 @@ function ContextForm({
             aria-busy={busy || undefined}
             disabled={busy || tooLong || !dirty}
           >
-            {busy ? "正在保存…" : "保存"}
+            {busy ? "正在保存…" : offline ? "上线后保存" : "保存"}
           </button>
         </div>
       )}
     </form>
+  );
+}
+
+/** A change that was not saved because the same text had changed elsewhere. */
+function ConflictNote({ conflict, disabled, onTake, onDrop }: {
+  conflict: ContextConflict;
+  disabled: boolean;
+  onTake: () => void;
+  onDrop: () => void;
+}) {
+  const parts: [string, string][] = [
+    ...(conflict.goal ? [["目标", conflict.goal.to] as [string, string]] : []),
+    ...(conflict.rules ? [["规则", conflict.rules.to] as [string, string]] : []),
+    ...Object.values(conflict.decisions ?? {}).map((c): [string, string] => (c.to ? ["决定", c.to] : ["删除决定", c.from])),
+    ...(conflict.added ?? []).map((d): [string, string] => ["决定", d.text]),
+  ];
+  return (
+    <section className="bosun-form-field" role="group" aria-label="没有保存的修改" data-testid={`project-context-conflict:${conflict.id}`}>
+      <span className="bosun-form-field__label">没有保存的修改</span>
+      <span className="bosun-project-context__note">同一处在别处也改过，或者内容超过了 64 KB。请选一份。</span>
+      <ul className="bosun-project-context__decisions">
+        {parts.map(([label, text], i) => (
+          <li key={i}>
+            <div className="bosun-project-context__decision">
+              <span className="bosun-project-context__note">{label}</span>
+              <p>{text || "（清空）"}</p>
+            </div>
+          </li>
+        ))}
+      </ul>
+      <div className="bosun-project-context__choice">
+        <button type="button" className="bosun-pill-btn" disabled={disabled} onClick={onDrop}>
+          保留现在的
+        </button>
+        <button type="button" className="bosun-pill-btn" disabled={disabled} onClick={onTake}>
+          改用这一份
+        </button>
+      </div>
+    </section>
   );
 }

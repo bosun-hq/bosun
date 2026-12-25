@@ -1,4 +1,15 @@
-import type { QuestionAnswer, QuestionItem, QueuedMessage, TimelineItem, UserItem, WaitingMessage } from "../types.ts";
+import { ProtocolError } from "@bosun/protocol";
+
+import type {
+  BosunDataSource,
+  QuestionAnswer,
+  QuestionItem,
+  QueuedMessage,
+  ThreadId,
+  TimelineItem,
+  UserItem,
+  WaitingMessage,
+} from "../types.ts";
 
 /**
  * The outcome of a subtask reaches its parent as a message, written for the agent. This reads it back, so the user sees
@@ -36,6 +47,26 @@ export function followUpReply(item: Pick<QuestionItem, "questions">, answer: Que
   });
   if (item.questions.length === 1) return replies[0]?.reply ?? "";
   return replies.map(r => `${r.prompt}\n${r.reply}`).join("\n\n");
+}
+
+/** Refusals after which the message is certain to be neither with the agent nor in its queue. */
+const NOT_STEERED = new Set(["stale_run", "runtime_error", "runtime_unavailable"]);
+
+/** Sends the answer to a follow-up question. An agent at work gets it at once: it may be waiting for just that. */
+export async function sendFollowUpReply(
+  source: Pick<BosunDataSource, "sendMessage" | "steer">,
+  threadId: ThreadId,
+  running: boolean,
+  text: string,
+): Promise<void> {
+  if (running) {
+    try {
+      return await source.steer(threadId, text);
+    } catch (err) {
+      if (!(err instanceof ProtocolError && NOT_STEERED.has(err.code))) throw err;
+    }
+  }
+  await source.sendMessage(threadId, text);
 }
 
 /** Leaves out a message that only repeats the question card after it. Some agents send both. */

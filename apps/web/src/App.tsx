@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { BarChart3, Columns2, ListTodo, MessageSquare, Plus, Settings, X } from "lucide-react";
+import { BarChart3, Columns2, ListTodo, MessageSquare, PanelRightOpen, Plus, Settings, X } from "lucide-react";
 import {
   buildProjectHomes,
   buildWorkTasks,
@@ -67,12 +67,14 @@ import {
   type WebAuthServices,
 } from "./screens/SignInScreen.tsx";
 import { TasksTab, type ProjectTool } from "./screens/TasksTab.tsx";
+import { useStoredState } from "./components/useStoredState.ts";
 import { ProjectScreen, ProjectTabs, type ProjectView } from "./screens/ProjectScreen.tsx";
 import { IncomingTaskDialog } from "./components/IncomingTaskCard.tsx";
 import { canMoveThread, isThreadMovedOrMoving, MoveThreadDialog } from "./components/MoveThread.tsx";
+import { linkChoices, ThreadLinksDialog } from "./components/ThreadLinks.tsx";
 import { NewProjectDialog } from "./components/NewProjectDialog.tsx";
 import { ThreadScreen } from "./screens/ThreadScreen.tsx";
-import { ThreadsTab } from "./screens/ThreadsTab.tsx";
+import { DEFAULT_THREAD_LIST_VIEW, ThreadsTab, type ThreadListView } from "./screens/ThreadsTab.tsx";
 import {
   usageAvailableWidth,
   UsageBarActions,
@@ -81,6 +83,7 @@ import {
   usageToolbarLayout,
   type UsageController,
 } from "./screens/UsageTab.tsx";
+import { clearDiffNotes, moveDiffNotes, threadsWithDiffNotes } from "./state/diff-notes.ts";
 import { PreferencesProvider, usePreferences } from "./state/preferences.tsx";
 import { useWorkspaceLayout } from "./state/workspace-layout.tsx";
 
@@ -274,14 +277,18 @@ function BosunShell({
   const [tab, setTab] = useState<MainTab>(initialDeepLink.tab);
   const [activeThreadId, setActiveThreadId] = useState<ThreadId | null>(initialDeepLink.threadId);
   const [focusItemId, setFocusItemId] = useState<string | null>(initialDeepLink.itemId);
+  const [threadListView, setThreadListView] = useState<ThreadListView>(DEFAULT_THREAD_LIST_VIEW);
   const [creatingThread, setCreatingThread] = useState(false);
   const [newThreadProjectKey, setNewThreadProjectKey] = useState<string>();
   /** An open project that has no main chat yet. With one, the open thread says which project it is. */
   const [emptyProjectKey, setEmptyProjectKey] = useState<string | null>(null);
   const [projectView, setProjectView] = useState<{ key: string; view: ProjectView } | null>(null);
+  /** The user wants the main chat on its own, also where the list fits beside it. */
+  const [besideHidden, setBesideHidden] = useStoredState("bosun.web.project-list-hidden.v1", false, (v): v is boolean => typeof v === "boolean");
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [incomingTaskId, setIncomingTaskId] = useState<string | null>(null);
   /** The moves on this device that still run or have something to say. The first one that is not away shows. */
+  const [linkingId, setLinkingId] = useState<ThreadId | null>(null);
   const [moves, setMoves] = useState<readonly { threadId: ThreadId; resume: boolean; away: boolean }[]>([]);
   const [newThreadFocusSeq, setNewThreadFocusSeq] = useState(0);
   const [newThreadDraft, setNewThreadDraft] = useState("");
@@ -466,7 +473,9 @@ function BosunShell({
     setNewThreadAttachments([]);
     setProjectDrafts({});
     setProjectStart(null);
+    setThreadListView(DEFAULT_THREAD_LIST_VIEW);
     workspace.clearDrafts();
+    clearDiffNotes();
     setInAppBanners([]);
     seenAttentionIdsRef.current = null;
     setSettingsSubpage({ kind: "root" });
@@ -476,11 +485,14 @@ function BosunShell({
   const prevIdentityKeyRef = useRef<string>(activeIdentityKey);
   useEffect(() => {
     if (prevIdentityKeyRef.current !== activeIdentityKey) {
+      // Signing in after a reload is no change of account.
+      if (prevIdentityKeyRef.current) clearDiffNotes();
       prevIdentityKeyRef.current = activeIdentityKey;
       setNewThreadDraft("");
       setNewThreadAttachments([]);
       setProjectDrafts({});
       setProjectStart(null);
+      setThreadListView(DEFAULT_THREAD_LIST_VIEW);
       setConnectMachineOpen(false);
       workspace.clearDrafts();
       setRightSplitByParent({});
@@ -499,8 +511,8 @@ function BosunShell({
   useEffect(() => {
     if (!activeSource) return;
     const next = new Map<ThreadId, ThreadId>();
-    for (const key of Object.keys(workspace.paneDrafts)) {
-      const from = key.slice(key.indexOf("::") + 2);
+    const written = Object.keys(workspace.paneDrafts).map(key => key.slice(key.indexOf("::") + 2));
+    for (const from of new Set([...written, ...threadsWithDiffNotes()])) {
       const seen = new Set([from]);
       let last = from;
       for (;;) {
@@ -512,7 +524,10 @@ function BosunShell({
       }
       if (last !== from) next.set(from, last);
     }
-    if (next.size > 0) workspace.moveDrafts(next);
+    if (next.size > 0) {
+      workspace.moveDrafts(next);
+      moveDiffNotes(next);
+    }
   });
 
   // Real local incoming alert feed: surfaces newly arrived attention items (respecting per-account thread mute
@@ -1063,9 +1078,12 @@ function BosunShell({
     home: ProjectHome,
     renderChat: (tabs: React.ReactNode) => React.ReactNode,
     tabsInPage = !isDesktop,
+    beside = false,
   ) => (
     <ProjectScreen
       tabsInPage={tabsInPage}
+      beside={beside}
+      onHideBeside={() => setBesideHidden(true)}
       key={home.key}
       source={source}
       homes={homes}
@@ -1134,6 +1152,8 @@ function BosunShell({
   );
   const openMove = (threadId: ThreadId, resume = false) =>
     setMoves(prev => [...prev.filter(m => m.threadId !== threadId), { threadId, resume, away: false }]);
+  const linkAction = (thread: ThreadSummary | null | undefined) =>
+    linkChoices(source, homes, thread).length > 0 ? () => setLinkingId(thread!.id) : undefined;
   afterMoveRef.current = (from, to, follow) => {
     setMoves(prev => prev.filter(m => m.threadId !== from));
     if (follow) {
@@ -1172,6 +1192,7 @@ function BosunShell({
           onMoved={(to, follow) => afterMoveRef.current(threadId, to, follow)}
         />
       ))}
+      {linkingId && <ThreadLinksDialog source={source} homes={homes} threadId={linkingId} onClose={() => setLinkingId(null)} />}
     </React.Fragment>
   );
 
@@ -1619,6 +1640,7 @@ function BosunShell({
         : null;
     const activeSnapshot = effectiveThreadId ? source.thread(effectiveThreadId) ?? null : null;
     const activeThreadSummary = activeSnapshot?.summary ?? null;
+    const activeLinkAction = linkAction(activeThreadSummary);
     const activeMovedAway = activeThreadSummary !== null && isThreadMovedOrMoving(source, activeThreadSummary);
     // The earlier part of a thread that moved belongs to the row of the thread that carries on.
     const listedThreadId = threads.find(t => t.earlier?.some(e => e.id === effectiveThreadId))?.id ?? effectiveThreadId;
@@ -1631,6 +1653,9 @@ function BosunShell({
     const desktopRoute: DesktopRoute = creatingThread ? "new" : tab === "settings" ? "threads" : tab;
 
     const mainW = usageAvailableWidth(windowWidth, sidebarOpen, true, 280);
+    // Details of the chat take the place of the list.
+    const fitsBeside = Boolean(openHome?.chat) && !isMultiPane && !splitOpen && mainW >= PROJECT_BESIDE_MIN_WIDTH;
+    const beside = fitsBeside && !besideHidden;
     const usageStacked = usageToolbarLayout(mainW, sidebarOpen) === "stacked";
     const usageBaseSnap =
       desktopRoute === "usage"
@@ -1708,15 +1733,29 @@ function BosunShell({
             activeRoute={desktopRoute}
             thread={activeThreadSummary}
             {...(openHome ? { projectName: openHome.name } : {})}
-            {...(openHome && !isMultiPane
+            {...(openHome && !isMultiPane && !beside
               ? {
                   projectTabs: (
+                    <>
                     <ProjectTabs
                       view={viewOf(openHome)}
                       narrow={windowWidth < 1200}
                       touch={false}
                       onViewChange={view => setProjectView({ key: openHome.key, view })}
                     />
+                    {fitsBeside && (
+                      <button
+                        type="button"
+                        className="bosun-chrome-icon-btn"
+                        data-testid="project-beside-show"
+                        aria-label="在对话右侧显示列表"
+                        title="在对话右侧显示列表"
+                        onClick={() => setBesideHidden(false)}
+                      >
+                        <PanelRightOpen size={16} strokeWidth={1.8} />
+                      </button>
+                    )}
+                    </>
                   ),
                 }
               : {})}
@@ -1730,6 +1769,7 @@ function BosunShell({
             onGoForward={goForward}
             onOpenSearch={() => setPaletteOpen(true)}
             onFindInThread={() => setFindOpen(true)}
+            {...(activeLinkAction ? { onLink: activeLinkAction } : {})}
             {...(canMoveThread(source, activeThreadSummary) ? { onMove: () => openMove(activeThreadSummary!.id) } : {})}
             {...(activeThreadSummary && source.setThreadPinned && !activeMovedAway
               ? { onTogglePin: () => void source.setThreadPinned!(activeThreadSummary.id, !activeThreadSummary.pinned) }
@@ -1918,7 +1958,7 @@ function BosunShell({
                   onMoveThread={openMove}
                 />
                 );
-                return openHome ? renderProject(openHome, chat) : chat();
+                return openHome ? renderProject(openHome, chat, false, beside) : chat();
               })()}
 
               {desktopRoute === "threads" && !emptyProject && isMultiPane && (
@@ -2206,6 +2246,8 @@ function BosunShell({
                 <ThreadsTab
                   source={source}
                   homes={homes}
+                  view={threadListView}
+                  onViewChange={setThreadListView}
                   activeThreadId={activeThreadId}
                   onSelectThread={openThread}
                   onOpenProject={key => openProject(key)}
@@ -2317,6 +2359,7 @@ function BosunShell({
                 )}
                 {(() => {
                 const mobileHome = homes.ofChat(activeThreadId);
+                const mobileLinkAction = linkAction(source.thread(activeThreadId)?.summary);
                 const chat = (tabs?: React.ReactNode) => (
                 <ThreadScreen
                   tabs={tabs}
@@ -2361,6 +2404,7 @@ function BosunShell({
                   onOpenArtifact={openArtifactPreview}
                   onOpenMachineSettings={openMachineSettings}
                   onOpenProjectTool={openProjectTool}
+                  {...(mobileLinkAction ? { onLinkThread: mobileLinkAction } : {})}
                   onMoveThread={openMove}
                 />
                 );
@@ -2503,6 +2547,9 @@ interface ProjectDraft {
   text: string;
   attachments: PendingAttachment[];
 }
+
+/** Room for a readable chat and the list beside it. */
+const PROJECT_BESIDE_MIN_WIDTH = 960;
 
 const NO_DRAFT: ProjectDraft = { text: "", attachments: [] };
 

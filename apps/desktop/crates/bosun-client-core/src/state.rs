@@ -304,6 +304,8 @@ pub enum ApprovalStatus {
     ApprovedOnce,
     ApprovedSession,
     Denied,
+    /// It ended without an answer, such as when the run was stopped.
+    Cancelled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

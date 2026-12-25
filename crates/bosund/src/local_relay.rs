@@ -1717,6 +1717,15 @@ impl LocalRelayBroker {
         Self::state_value_db(&db, "local_attached_account").filter(|s| is_account_id(s))
     }
 
+    /// Works for this account unless the machine already belongs to one.
+    pub(crate) fn use_account(&self, account: &str) -> Result<(), rusqlite::Error> {
+        if self.active_account().is_none() && is_account_id(account) {
+            let set = "INSERT OR IGNORE INTO local_relay_state (k, v) VALUES ('local_attached_account', ?1)";
+            self.db.lock().unwrap().execute(set, params![account])?;
+        }
+        Ok(())
+    }
+
     pub fn pair_relay(&self) -> Option<String> {
         let db = self.db.lock().unwrap();
         Self::state_value_db(&db, "pair_relay").filter(|s| !s.trim().is_empty())

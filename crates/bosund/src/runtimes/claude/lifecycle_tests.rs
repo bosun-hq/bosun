@@ -105,6 +105,8 @@ result u1 ok
     let answer: Value = serde_json::from_str(&f.log()).unwrap();
     assert_eq!(answer["response"]["response"]["behavior"], "deny");
     assert_eq!(answer["response"]["response"]["message"], "The user declined this action and said: Use the docs instead");
+    let declined = std::iter::from_fn(|| rx.try_recv().ok()).any(|e| matches!(e, TurnEvent::ToolCallDeclined { .. }));
+    assert!(declined);
 }
 
 #[tokio::test]
@@ -253,4 +255,86 @@ result u1 Done
         _ => None,
     }).collect();
     assert_eq!(shown, ["thought hmm", "Hel", "lo", "docs:find", "\"found\"", "Done"]);
+}
+
+#[tokio::test]
+async fn a_chosen_way_to_pay_is_proven_before_the_prompt_is_sent() {
+    let script = |source: &str| format!(r#"IFS= read -r _initialize
+say '{{"type":"control_response","response":{{"subtype":"success","request_id":"i","response":{{"account":{{{source}}}}}}}}}'
+IFS= read -r prompt || exit 0
+say "$prompt" >> "$(dirname "$0")/log"
+say '{{"type":"system","subtype":"init","session_id":"s1","model":"m"}}'
+result u1 ok
+"#);
+    for (source, allowed) in [
+        (r#""tokenSource":"claude.ai","subscriptionType":"max""#, true),
+        (r#""tokenSource":"none","apiKeySource":"ANTHROPIC_API_KEY""#, false),
+        (r#""tokenSource":"none""#, false),
+    ] {
+        let f = Fixture::new(&script(source), None).await;
+        let prefs = crate::prs::MachinePreferencesStore::open(f.dir.path()).unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        prefs.handle_runtime_billing_set(&json!({ "op": "runtime_billing_set", "runtime": "claude",
+            "mode": "subscription", "ifRevision": 0, "expiresAt": now + 60_000 }), now).unwrap();
+        f.adapter.set_billing_gate(Arc::new(BillingGate {
+            prefs: Arc::new(prefs),
+            events: Arc::new(crate::store::EventStore::open_in_memory().unwrap()),
+            thread: "thr".into(),
+            runtime: RuntimeId::Claude,
+        }));
+        let (result, _) = f.run().await;
+        assert_eq!(!f.log().is_empty(), allowed, "{source}");
+        if allowed {
+            result.unwrap();
+        } else {
+            assert_eq!(failure(result).code, Some("billing_unverified"));
+        }
+    }
+}
+
+/// `$steered` is the second message. The first result names the first message, as the CLI does.
+const STEERED: &str = r#"
+id() { printf '%s' "$1" | sed 's/.*"uuid":"\([^"]*\)".*/\1/'; }
+answer() { say "{\"type\":\"result\",\"subtype\":\"success\",\"uuid\":\"$1\",\"session_id\":\"s1\",\"is_error\":false,\"result\":\"$2\",\"terminal_reason\":\"aborted_streaming\",\"user_message_uuids\":[\"$(id "$3")\"],\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}"; }
+begin
+text partial
+IFS= read -r steered; say "$steered" >> "$(dirname "$0")/log"
+"#;
+
+async fn until_text(rx: &mut mpsc::UnboundedReceiver<TurnEvent>) {
+    while !matches!(rx.recv().await.unwrap(), TurnEvent::TextDelta { .. }) {}
+}
+
+#[tokio::test]
+async fn a_message_joins_the_running_turn() {
+    let f = Fixture::new(&format!("{STEERED}answer u1 '' \"$prompt\"\nsleep 0.2\ntext second\nanswer u2 second \"$steered\"\ncat > /dev/null\n"), None).await;
+    let (turn, mut rx) = f.start();
+    until_text(&mut rx).await;
+    f.adapter.steer("itm", "also this".into(), Vec::new()).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(8), turn).await.unwrap().unwrap().unwrap();
+    assert_eq!((result.text.as_str(), result.interrupted), ("second", false));
+    let sent: Value = serde_json::from_str(&f.log()).unwrap();
+    assert_eq!((&sent["message"]["content"], &sent["priority"]), (&json!("also this"), &json!("now")));
+    let late = f.adapter.steer("itm", "too late".into(), Vec::new()).await;
+    assert!(matches!(late, Err(AdapterError::Unavailable(..))), "{late:?}");
+}
+
+#[tokio::test]
+async fn a_message_the_cli_never_answers_fails_the_turn() {
+    let f = Fixture::new(&format!("{STEERED}answer u1 '' \"$prompt\"\n"), None).await;
+    let (turn, mut rx) = f.start();
+    until_text(&mut rx).await;
+    f.adapter.steer("itm", "also this".into(), Vec::new()).await.unwrap();
+    assert_eq!(failure(turn.await.unwrap()).class, FailureClass::TransportError);
+}
+
+#[tokio::test]
+async fn a_stopped_turn_takes_no_more_messages() {
+    let f = Fixture::new("begin\ntext partial\nexec sleep 60\n", None).await;
+    let (turn, mut rx) = f.start();
+    until_text(&mut rx).await;
+    f.adapter.interrupt().await.unwrap();
+    let refused = f.adapter.steer("itm", "also this".into(), Vec::new()).await;
+    assert!(matches!(refused, Err(AdapterError::Unavailable(..))), "{refused:?}");
+    assert!(turn.await.unwrap().unwrap().interrupted);
 }

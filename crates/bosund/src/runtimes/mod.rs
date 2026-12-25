@@ -2,11 +2,15 @@
 //! and 5-minute idle subprocess supervisor (`IdleSupervisor`).
 
 mod agent_group;
+pub(crate) mod approval_display;
 pub mod agy;
+pub(crate) mod billing;
+mod protected_paths;
 pub mod catalog;
 pub mod claude;
 pub mod codex;
 pub mod discovery;
+mod effort_caps;
 pub(crate) mod sign_in;
 
 use serde::{Deserialize, Serialize};
@@ -27,6 +31,7 @@ use crate::config::DEFAULT_IDLE_RELEASE_SECS;
 use crate::crypto::{base32_encode, random_bytes};
 use crate::protocol::{LimitWindowKind, ModelEffort, PermissionMode, RuntimeId};
 use crate::thread_ops::{FailureClass, RunFailure};
+use crate::tool_images::ExtractedImage;
 
 pub type AdapterFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -167,6 +172,10 @@ pub enum TurnEvent {
         call_id: String,
         message: String,
     },
+    /// Bosun or the person refused this call. Its completion follows.
+    ToolCallDeclined {
+        call_id: String,
+    },
     PlanUpdated {
         text: Option<String>,
         steps: Vec<Value>,
@@ -185,6 +194,9 @@ pub enum TurnEvent {
         status: String,
         data: Value,
         native: Option<Value>,
+        /// The engine seals them and adds them to `data` as attachments.
+        #[serde(skip)]
+        images: Vec<ExtractedImage>,
     },
     ApprovalRequested {
         item_id: String,
@@ -213,6 +225,8 @@ pub enum TurnEvent {
         item_id: String,
         request_id: String,
         declined: bool,
+        /// What the person answered. `None` when the runtime withdrew the question.
+        resolution: Option<crate::approvals::QuestionResolution>,
     },
     ContextUsageUpdate {
         used: u64,
@@ -321,6 +335,12 @@ pub trait RuntimeAdapter: Send + Sync {
     /// Attaches an interactive approval/question broker and permission policy store.
     fn set_interaction_ctx(&self, _ctx: RuntimeInteractionCtx) {}
 
+    /// Where the adapter shows what native subagents do in threads of their own.
+    fn set_native_children(&self, _children: Arc<crate::native_children::NativeChildren>) {}
+
+    /// Decides before each message whether the account that would pay for it is the right one.
+    fn set_billing_gate(&self, _gate: Arc<billing::BillingGate>) {}
+
     /// Configures per-session effort, fast tier, and extra subprocess environment variables.
     fn set_session_extras(&self, _extras: RuntimeSessionExtras) {}
 
@@ -343,14 +363,19 @@ pub trait RuntimeAdapter: Send + Sync {
         events_tx: Option<mpsc::UnboundedSender<TurnEvent>>,
     ) -> AdapterFuture<'a, Result<TurnResult, AdapterError>>;
 
-    /// Some runtimes can inject text into the current turn without interrupting it.
-    /// None retains the existing interrupt-and-dispatch behavior of other runtimes.
-    fn steer_text<'a>(
+    /// Whether a message can join the running turn. The others end the turn and start a new one.
+    fn can_steer(&self) -> bool {
+        false
+    }
+
+    /// Adds a message to the running turn, if [`Self::can_steer`].
+    fn steer<'a>(
         &'a self,
         _item: &'a str,
-        _text: &'a str,
-    ) -> Option<AdapterFuture<'a, Result<(), AdapterError>>> {
-        None
+        _text: String,
+        _attachments: Vec<PathBuf>,
+    ) -> AdapterFuture<'a, Result<(), AdapterError>> {
+        Box::pin(async { Err(AdapterError::Rejected(self.runtime_id(), "cannot steer".into())) })
     }
 
     /// Interrupts or steers an active turn.
@@ -372,11 +397,12 @@ impl RuntimeRegistry {
         id.parse::<RuntimeId>().is_ok()
     }
 
-    pub fn create_adapter(runtime: RuntimeId) -> Arc<dyn RuntimeAdapter> {
+    /// `agy_questions`: whether the operator lets questions of Antigravity become cards.
+    pub fn create_adapter(runtime: RuntimeId, agy_questions: bool) -> Arc<dyn RuntimeAdapter> {
         match runtime {
             RuntimeId::Claude => Arc::new(claude::ClaudeAdapter::new()),
             RuntimeId::Codex => Arc::new(codex::CodexAdapter::new()),
-            RuntimeId::Agy => Arc::new(agy::AgyAcpAdapter::new()),
+            RuntimeId::Agy => Arc::new(agy::AgyAcpAdapter::new(agy_questions)),
         }
     }
 }

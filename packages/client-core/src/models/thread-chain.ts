@@ -1,4 +1,5 @@
 import type { ThreadId, ThreadSummary } from "../types.ts";
+import { carriedNotes } from "./thread-brief.ts";
 
 /** What the machine that writes a thread last said about moving it. */
 export interface ThreadMoveRecord {
@@ -113,10 +114,13 @@ export function buildThreadChains(
     const context = thread.projectContext ?? (thread.role === "project"
       ? earlier.findLast(t => t.projectContext)?.projectContext
       : undefined);
+    const edits = [...earlier, thread].flatMap(t => t.contextEdits ?? []);
     heads.push({
       ...thread,
       earlier,
+      ...(edits.length > 0 ? { contextEdits: edits } : {}),
       ...(context ? { projectContext: thread.projectContext ?? { ...context, rev: 0 } } : {}),
+      ...carriedNotes(thread, earlier),
     });
   }
   return {

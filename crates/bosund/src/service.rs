@@ -702,6 +702,34 @@ pub fn read_process_uid(pid: u32) -> Option<u32> {
     String::from_utf8_lossy(&out.stdout).trim().parse::<u32>().ok()
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn parent_pid(pid: u32) -> Option<u32> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is a valid zeroed `proc_bsdinfo` struct with exact byte size `size`.
+    let rc = unsafe {
+        libc::proc_pidinfo(
+            libc::c_int::try_from(pid).ok()?,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast::<libc::c_void>(),
+            size,
+        )
+    };
+    (rc == size).then_some(info.pbi_ppid)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn parent_pid(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat[stat.rfind(')')? + 1..].split_whitespace().nth(1)?.parse().ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn parent_pid(_pid: u32) -> Option<u32> {
+    None
+}
+
 #[cfg(target_os = "linux")]
 pub fn read_process_uid(pid: u32) -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
@@ -1222,12 +1250,13 @@ pub fn parse_launchctl_print(stdout: &str) -> (String, Option<u32>) {
     for line in stdout.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("state = ") {
-            if let Some(tok) = rest.split_whitespace().next() {
+            // The job's own state comes first, before those of its endpoints.
+            if let Some(tok) = rest.split_whitespace().next().filter(|_| state.is_empty()) {
                 state = tok.to_owned();
             }
         } else if let Some(rest) = trimmed.strip_prefix("pid = ") {
             if let Ok(parsed) = rest.trim().parse::<u32>() {
-                if parsed > 0 {
+                if parsed > 0 && pid.is_none() {
                     pid = Some(parsed);
                 }
             }
@@ -1677,6 +1706,9 @@ gui/501/dev.bosun.bosund.staging = {
     path = /Users/me/Library/LaunchAgents/dev.bosun.bosund.staging.plist
     state = running
     pid = 4242
+    endpoints = {
+        state = active
+    }
 }
 "#;
         let (state, pid) = parse_launchctl_print(print_sample);

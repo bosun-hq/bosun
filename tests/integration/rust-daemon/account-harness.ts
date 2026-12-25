@@ -9,7 +9,7 @@ import {
 } from "@bosun/identity";
 import { b64u, relayAuthResponse } from "@bosun/protocol";
 import { accountStorage } from "./account-storage.ts";
-import { type Fixture, fixture, relayUrl, TestClient, until } from "../../../apps/bosund/src/testing/e2e.ts";
+import { type Fixture, fixture, relayUrl, TestClient, TOKEN, until } from "../../../apps/bosund/src/testing/e2e.ts";
 
 export const RUST_BOSUND = process.env.BOSUND_RUST_BIN ?? join(import.meta.dir, "../../../crates/bosund/target/debug/bosund");
 export const hasRustDaemon = existsSync(RUST_BOSUND);
@@ -73,6 +73,7 @@ export class Daemon {
   readonly dir: string;
   projectId = "";
   storage: Awaited<ReturnType<typeof accountStorage>> | undefined;
+  extraEnv: Record<string, string> = {};
 
   /** `received`: what the relay got from every device. */
   private constructor(readonly fx: Fixture, readonly received: string[]) {
@@ -80,6 +81,7 @@ export class Daemon {
     this.home = join(this.dir, "bosun");
     this.project = join(this.dir, "work");
     for (const path of [this.project, this.home, join(this.dir, "bin"), join(this.dir, ".codex")]) mkdirSync(path, { recursive: true });
+    chmodSync(this.home, 0o700);
     const git = (...args: string[]) => Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@example.test", ...args], { cwd: this.project });
     git("init", "-q", "-b", "main");
     writeFileSync(join(this.project, "README.md"), "# work\n");
@@ -93,12 +95,13 @@ export class Daemon {
     writeFileSync(join(this.home, "identity"), JSON.stringify(exportDevice(fx.machine)), { mode: 0o600 });
   }
 
-  static async create({ paired = true, push, storage: withStorage = false }: {
-    paired?: boolean; push?: NonNullable<Parameters<typeof fixture>[0]>["push"]; storage?: boolean;
+  /** `sharedToken`: a development relay that knows no device signatures. */
+  static async create({ paired = true, sharedToken = false, push, storage: withStorage = false }: {
+    paired?: boolean; sharedToken?: boolean; push?: NonNullable<Parameters<typeof fixture>[0]>["push"]; storage?: boolean;
   } = {}): Promise<Daemon> {
     const received: string[] = [];
     const storage = withStorage ? await accountStorage() : undefined;
-    const daemon = new Daemon(await fixture({ signedRelay: true, activatedAccountKey: true, deletionFixture: true, ...(push && { push }),
+    const daemon = new Daemon(await fixture({ activatedAccountKey: true, ...(!sharedToken && { signedRelay: true, deletionFixture: true }), ...(push && { push }),
       ...(storage && { port: storage.port, blobs: storage.blobs, metaPrune: true }),
       observeFrame: (direction, text) => { if (direction === "received") received.push(text); } }), received);
     if (storage) daemon.storage = storage;
@@ -107,7 +110,8 @@ export class Daemon {
     writeFileSync(join(home, "config.json"), JSON.stringify({
       version: 1, machineName: "rust", device: { id: fx.machine.device, placeholder: false }, ...(paired && { accountId: fx.account, relay }),
     }), { mode: 0o600 });
-    if (paired) {
+    if (sharedToken) writeFileSync(join(home, "relay-token"), TOKEN + "\n", { mode: 0o600 });
+    else if (paired) {
       // What pairing with an account leaves behind.
       const state = new Database(join(home, "local-relay.db"));
       state.run("CREATE TABLE local_relay_state (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
@@ -125,9 +129,9 @@ export class Daemon {
   get logFile() { return join(this.dir, "daemon.log"); }
   get sockets() { return join(this.home, "run"); }
 
-  env() {
-    return { HOME: this.dir, BOSUN_HOME: this.home, PATH: `${join(this.dir, "bin")}:/usr/bin:/bin`, BOSUN_LOCAL_SOCKET_DIR: this.sockets,
-      BOSUN_ALLOW_UNSIGNED_LOCAL_PEER: "1", RUST_LOG: process.env.RUST_LOG ?? "bosund=debug" };
+  env(): Record<string, string> {
+    return { ...(existsSync(join(this.home, "relay-token")) && { BOSUN_SHARED_TOKEN_RELAY: "1" }), HOME: this.dir, BOSUN_HOME: this.home, PATH: `${join(this.dir, "bin")}:/usr/bin:/bin`, BOSUN_LOCAL_SOCKET_DIR: this.sockets,
+      BOSUN_ALLOW_UNSIGNED_LOCAL_PEER: "1", RUST_LOG: process.env.RUST_LOG ?? "bosund=debug", ...this.extraEnv };
   }
   start() {
     this.proc = Bun.spawn(["sh", "-c", `exec ${RUST_BOSUND} run >> ${this.logFile} 2>&1`], { env: this.env(), stdio: ["ignore", "ignore", "ignore"] });

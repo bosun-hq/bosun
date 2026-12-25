@@ -21,8 +21,7 @@ pub(crate) struct Repeated {
 }
 
 impl Repeated {
-    /// `next_idx` is the index of the item's next delta. `run` is given for replies that also get records.
-    #[allow(clippy::too_many_arguments)]
+    /// `run` is given for replies that also get records.
     pub(crate) fn update(
         &mut self,
         shared: &EngineShared,
@@ -30,7 +29,6 @@ impl Repeated {
         item: &str,
         part: &str,
         text: &str,
-        next_idx: u64,
         run: Option<&str>,
     ) {
         if text.is_empty() || text.len() > MAX_SNAPSHOT_BYTES {
@@ -42,7 +40,6 @@ impl Repeated {
             let mut extra = Map::new();
             extra.insert("item".into(), json!(item));
             extra.insert("part".into(), json!(part));
-            extra.insert("through".into(), json!(next_idx - 1));
             extra.insert("text".into(), json!(text));
             shared.emit_thread_frame(thread, "delta_snapshot", extra);
         }

@@ -1,3 +1,5 @@
+import { readContextEdits, type ContextEdit } from "@bosun/protocol";
+import { readConflict, type ContextConflict, type ContextOrigin } from "./context-edits.ts";
 import type { ThreadId } from "../types.ts";
 
 /** Something the project settled on, which every later Thread has to know. */
@@ -16,6 +18,13 @@ export interface ProjectContext {
   goal: string;
   rules: string;
   decisions: readonly ProjectDecision[];
+  /** The last edit saved here of each session that edited while the machine was away. */
+  settled?: Readonly<Record<string, number>>;
+  /** Changes that wait for the person's decision. */
+  conflicts?: readonly ContextConflict[];
+  /** Only in the copy of a Thread on another machine. */
+  from?: ContextOrigin;
+  edits?: readonly ContextEdit[];
 }
 
 /** How a Thread ended, in its agent's words. */
@@ -41,14 +50,41 @@ function readDecision(value: unknown): ProjectDecision | null {
   };
 }
 
+function readSettled(raw: unknown): Record<string, number> {
+  if (!isObject(raw)) return {};
+  return Object.fromEntries(Object.entries(raw).filter((e): e is [string, number] => Number.isSafeInteger(e[1])));
+}
+
+function readOrigin(raw: unknown): ContextOrigin | undefined {
+  if (!isObject(raw) || typeof raw.chat !== "string" || typeof raw.rev !== "number") return undefined;
+  const earlier = Array.isArray(raw.earlier) ? raw.earlier.filter((id): id is string => typeof id === "string") : [];
+  return { chat: raw.chat, earlier, rev: raw.rev };
+}
+
+function readCopiedEdits(raw: unknown): ContextEdit[] {
+  try {
+    return readContextEdits(raw ?? []);
+  } catch {
+    return [];
+  }
+}
+
 export function readProjectContext(data: unknown): ProjectContext | undefined {
   if (!isObject(data) || typeof data.rev !== "number" || !Number.isSafeInteger(data.rev) || data.rev < 0) return undefined;
   const decisions = Array.isArray(data.decisions) ? data.decisions : [];
+  const settled = readSettled(data.settled);
+  const conflicts = Array.isArray(data.conflicts) ? data.conflicts.flatMap(c => readConflict(c) ?? []) : [];
+  const from = readOrigin(data.from);
+  const edits = readCopiedEdits(data.edits);
   return {
     rev: data.rev,
     goal: text(data.goal),
     rules: text(data.rules),
     decisions: decisions.flatMap(d => readDecision(d) ?? []),
+    ...(Object.keys(settled).length > 0 ? { settled } : {}),
+    ...(conflicts.length > 0 ? { conflicts } : {}),
+    ...(from ? { from } : {}),
+    ...(edits.length > 0 ? { edits } : {}),
   };
 }
 

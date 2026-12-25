@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -267,4 +268,18 @@ fn artifact_commands_ask_the_running_daemon() {
     assert_eq!(String::from_utf8_lossy(&list.stdout), "No artifacts.\n");
     let push = home.run(&["artifact", "push", "a.md", "--thread", thread]);
     assert_eq!((push.code, push.err.as_str()), (Some(1), "bosun: not_found: Thread is not available on this machine.\n"));
+}
+
+#[test]
+fn a_state_directory_that_others_can_read_stops_every_command() {
+    let home = Home::new();
+    fs::create_dir(home.state()).unwrap();
+    fs::set_permissions(home.state(), fs::Permissions::from_mode(0o755)).unwrap();
+    for args in [&["daemon"][..], &["status"], &["project", "list"], &["identity", "show"]] {
+        let refused = home.run(args);
+        assert_eq!((refused.code, refused.out.as_str()), (Some(1), ""), "{args:?}");
+        assert!(refused.err.starts_with("bosun: unsafe BOSUN_HOME directory: use a real directory"), "{}", refused.err);
+    }
+    assert_eq!(fs::metadata(home.state()).unwrap().permissions().mode() & 0o777, 0o755);
+    assert_eq!(fs::read_dir(home.state()).unwrap().count(), 0);
 }

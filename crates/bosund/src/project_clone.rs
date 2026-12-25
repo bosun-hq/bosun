@@ -20,6 +20,7 @@ use crate::files::{
 use crate::identity_ext::DeviceInfo;
 use crate::projects::{normalize_git_remote, ProjectRegistry};
 use crate::service::{create_private_dir, uuid_v4};
+use crate::ssh_alias::{is_ssh_host, SshRemote};
 use crate::workspace_bundle::git_command;
 
 const CLONE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -74,7 +75,8 @@ pub fn parse_clone(
     })
 }
 
-/// Accepts `https://host/path`, `ssh://[user@]host/path` and `[user@]host:path`.
+/// Accepts `https://host/path`, `ssh://[user@]host/path` and `[user@]host:path`. The host of an SSH address may be an
+/// alias of the machine's SSH configuration.
 fn check_remote(remote: &str) -> Result<(), Reason> {
     if remote.len() > MAX_REMOTE_BYTES
         || remote.starts_with('-')
@@ -115,8 +117,16 @@ fn check_remote(remote: &str) -> Result<(), Reason> {
         || user.is_some_and(|user| !plain(user, b".-_+"))
         || path.is_empty()
         || path.starts_with(['-', ':'])
-        || normalize_git_remote(remote).is_none()
     {
+        return Err("invalid_remote");
+    }
+    // An alias of the SSH configuration may have a name that no host can have, such as `my_work`.
+    let named = match SshRemote::parse(remote) {
+        Some(ssh) if !is_ssh_host(ssh.host) => None,
+        Some(ssh) => normalize_git_remote(&ssh.with_host("host")),
+        None => normalize_git_remote(remote),
+    };
+    if named.is_none() {
         return Err("invalid_remote");
     }
     Ok(())

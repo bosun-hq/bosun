@@ -5,15 +5,17 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use super::{classify_claude_tool, file_change_input, split_claude_tool_name, tool_result_text};
+use super::{classify_claude_tool, file_change_input, image_name, split_claude_tool_name, tool_result_text};
 use crate::runtimes::{new_interaction_id, TurnEvent};
-use crate::tool_images::strip_data_image_uris;
+use crate::tool_images::{extract_tool_images, strip_data_image_uris, ExtractedImage};
 
 const PROMPT_LIMIT: usize = 2048;
 const RESULT_LIMIT: usize = 16 * 1024;
 const OUTPUT_LIMIT: usize = 64 * 1024;
 /// Later records of one subagent are dropped; its card keeps updating.
 const INNER_LIMIT: usize = 500;
+/// Later shell commands of one turn have no progress of their own.
+const COMMAND_LIMIT: usize = 64;
 
 fn clip(text: &str, limit: usize) -> &str {
     let mut end = text.len().min(limit);
@@ -21,6 +23,13 @@ fn clip(text: &str, limit: usize) -> &str {
         end -= 1;
     }
     &text[..end]
+}
+
+fn with_images(mut event: TurnEvent, found: Vec<ExtractedImage>) -> TurnEvent {
+    if let TurnEvent::Item { images, .. } = &mut event {
+        *images = found;
+    }
+    event
 }
 
 fn is_final(status: &str) -> bool {
@@ -46,6 +55,23 @@ pub(super) struct Subagents {
     /// Background work the CLI still waits for.
     background: HashSet<String>,
     any_background: bool,
+    /// Shell commands and monitors by native task: their name, and their progress once in the background.
+    commands: HashMap<String, Command>,
+}
+
+struct Command {
+    name: &'static str,
+    /// The progress item and when it began.
+    shown: Option<(String, i64)>,
+    ended: bool,
+}
+
+fn command_name(task_type: Option<&str>, monitor: bool) -> Option<&'static str> {
+    match task_type? {
+        "monitor_mcp" | "monitor_ws" => Some("Monitor"),
+        "local_bash" => Some(if monitor { "Monitor" } else { "Background command" }),
+        _ => None,
+    }
 }
 
 impl Subagents {
@@ -71,6 +97,7 @@ impl Subagents {
             status: status.to_owned(),
             data: Value::Object(data),
             native: Some(native),
+            images: Vec::new(),
         }
     }
 
@@ -110,6 +137,70 @@ impl Subagents {
         }
         let Value::Object(data) = data else { unreachable!() };
         Some(self.put(&item, "subagent", "running", data, json!({ "provider": "claude", "item": call })))
+    }
+
+    /// The progress of shell commands and monitors that run in the background.
+    pub(super) fn commands(&mut self, message: &Value, monitor: bool) -> Vec<TurnEvent> {
+        let task = message["task_id"].as_str().unwrap_or("");
+        match message["subtype"].as_str() {
+            Some("background_tasks_changed") => message["tasks"].as_array().into_iter().flatten()
+                .filter(|t| t["ambient"] != true)
+                .filter_map(|t| {
+                    let task = t["task_id"].as_str().filter(|id| !id.is_empty())?;
+                    if !self.commands.contains_key(task) {
+                        self.know(task, command_name(t["task_type"].as_str(), false)?);
+                    }
+                    self.command(task, None)
+                })
+                .collect(),
+            Some("task_started") => {
+                if let Some(name) = command_name(message["task_type"].as_str(), monitor) {
+                    self.know(task, name);
+                }
+                if message["is_backgrounded"] == true { self.command(task, None) } else { None }.into_iter().collect()
+            }
+            Some("task_updated") => {
+                let patch = &message["patch"];
+                let moved = if patch["is_backgrounded"] == true { self.command(task, None) } else { None };
+                let ended = matches!(patch["status"].as_str(), Some("completed" | "failed" | "killed"))
+                    .then(|| patch["end_time"].as_i64().unwrap_or_else(|| chrono::Utc::now().timestamp_millis()))
+                    .and_then(|at| self.command(task, Some(at)));
+                moved.into_iter().chain(ended).collect()
+            }
+            Some("task_notification") if matches!(message["status"].as_str(), Some("completed" | "failed" | "stopped")) =>
+                self.command(task, Some(chrono::Utc::now().timestamp_millis())).into_iter().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn know(&mut self, task: &str, name: &'static str) {
+        if !task.is_empty() && self.commands.len() < COMMAND_LIMIT {
+            self.commands.entry(task.to_owned()).or_insert(Command { name, shown: None, ended: false });
+        }
+    }
+
+    /// Shows that a command runs in the background, or that it ended.
+    fn command(&mut self, task: &str, ended_at: Option<i64>) -> Option<TurnEvent> {
+        let command = self.commands.get_mut(task).filter(|command| !command.ended)?;
+        let mut data = json!({ "type": "background", "name": command.name });
+        let (item, status) = match (&command.shown, ended_at) {
+            (Some((item, began)), Some(at)) => {
+                data["startedAt"] = json!(began);
+                data["endedAt"] = json!(at.max(*began));
+                (item.clone(), "completed")
+            }
+            (None, None) => {
+                let (item, now) = (new_interaction_id("itm"), chrono::Utc::now().timestamp_millis());
+                data["startedAt"] = json!(now);
+                command.shown = Some((item.clone(), now));
+                (item, "running")
+            }
+            _ => return None,
+        };
+        command.ended = ended_at.is_some();
+        Some(TurnEvent::Item {
+            item, kind: "run_progress".to_owned(), status: status.to_owned(), data, native: None, images: Vec::new(),
+        })
     }
 
     /// `system` messages about background tasks.
@@ -217,7 +308,11 @@ impl Subagents {
                 "outputTruncated": text.len() > OUTPUT_LIMIT }),
             _ => json!({ "output": clip(&text, OUTPUT_LIMIT), "outputTruncated": text.len() > OUTPUT_LIMIT }),
         };
-        self.patch(&item, Some(if failed { "failed" } else { "completed" }), data)
+        let images = match kind {
+            "subagent" | "file_change" => Vec::new(),
+            _ => extract_tool_images(&block["content"], self.records[&item].data.get("input").and_then(image_name)).0,
+        };
+        self.patch(&item, Some(if failed { "failed" } else { "completed" }), data).map(|event| with_images(event, images))
     }
 
     /// A message of a subagent's own transcript: tagged records, never part of the thread's reply.
@@ -240,9 +335,13 @@ impl Subagents {
         }
         for block in blocks {
             let turn = json!({ "provider": "claude", "turn": message["message"]["id"] });
+            let mut images = Vec::new();
             let (kind, status, data, native) = match block["type"].as_str() {
-                Some("text") => ("assistant_message", "completed",
-                    json!({ "text": strip_data_image_uris(block["text"].as_str().unwrap_or("")) }), turn),
+                Some("text") => {
+                    let (found, text) = extract_tool_images(&block["text"], None);
+                    images = found;
+                    ("assistant_message", "completed", json!({ "text": text.as_str().unwrap_or("") }), turn)
+                }
                 Some("thinking") => {
                     let text = block["thinking"].as_str().filter(|t| !t.trim().is_empty()).map(strip_data_image_uris);
                     ("reasoning", "completed", json!({ "summary": [], "text": text }), turn)
@@ -270,7 +369,13 @@ impl Subagents {
                         }
                     }
                 }
-                _ => continue,
+                _ => {
+                    images = extract_tool_images(block, None).0;
+                    if images.is_empty() {
+                        continue;
+                    }
+                    ("assistant_message", "completed", json!({ "text": "" }), turn)
+                }
             };
             let count = self.inner.entry(owner.clone()).or_default();
             if *count >= INNER_LIMIT {
@@ -283,7 +388,7 @@ impl Subagents {
             }
             let Value::Object(mut data) = data else { unreachable!() };
             data.insert("subagent".to_owned(), json!(owner));
-            events.push(self.put(&item, kind, status, data, native));
+            events.push(with_images(self.put(&item, kind, status, data, native), images));
         }
         events
     }
@@ -334,6 +439,24 @@ mod tests {
     }
 
     #[test]
+    fn a_command_shows_progress_only_in_the_background() {
+        let mut agents = Subagents::default();
+        let started = |id: &str, background: bool| json!({ "subtype": "task_started", "task_id": id,
+            "task_type": "local_bash", "is_backgrounded": background });
+        let done = |id: &str| json!({ "subtype": "task_notification", "task_id": id, "status": "completed" });
+        assert!(agents.commands(&started("fg", false), false).is_empty());
+        assert!(agents.commands(&done("fg"), false).is_empty());
+        let running = agents.commands(&started("bg", true), true);
+        let (item, kind, status, data) = view(&running[0]);
+        assert_eq!((kind, status, &data["name"]), ("run_progress", "running", &json!("Monitor")));
+        let listed = json!({ "subtype": "background_tasks_changed", "tasks": [{ "task_id": "bg", "task_type": "local_bash" }] });
+        assert!(agents.commands(&listed, false).is_empty());
+        let ended = agents.commands(&done("bg"), false);
+        assert_eq!((view(&ended[0]).0, view(&ended[0]).2), (item, "completed"));
+        assert!(agents.commands(&done("bg"), false).is_empty());
+    }
+
+    #[test]
     fn a_subagents_own_work_is_tagged_with_its_card() {
         let mut agents = Subagents::default();
         let card = view(&agents.spawn("tu_a", "Agent", &json!({}), None).unwrap()).0.to_owned();
@@ -348,5 +471,29 @@ mod tests {
         let done = agents.inner(&inner("user", json!([{ "type": "tool_result", "tool_use_id": "tu_b", "content": "a.txt" }])), Path::new("/p"));
         assert_eq!((view(&done[0]).2, &view(&done[0]).3["output"]), ("completed", &json!("a.txt")));
         assert_eq!(view(&agents.close("interrupted")[0]).2, "interrupted");
+    }
+
+    #[test]
+    fn images_of_a_subagents_work_come_with_its_records() {
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let mut agents = Subagents::default();
+        agents.spawn("tu_a", "Agent", &json!({}), None).unwrap();
+        let inner = |kind: &str, content: Value| json!({ "type": kind, "parent_tool_use_id": "tu_a", "message": { "id": "m", "content": content } });
+        let names = |event: &TurnEvent| {
+            let TurnEvent::Item { images, .. } = event else { panic!("{event:?}") };
+            images.iter().map(|image| image.name.clone()).collect::<Vec<_>>()
+        };
+        let events = agents.inner(&inner("assistant", json!([
+            { "type": "text", "text": format!("See data:image/png;base64,{PNG}") },
+            { "type": "tool_use", "id": "tu_r", "name": "Read", "input": { "file_path": "/p/shots/home.png" } },
+            { "type": "tool_use", "id": "tu_b", "name": "Bash", "input": { "command": "shot" } } ])), Path::new("/p"));
+        assert_eq!(names(&events[1]).len(), 1);
+        assert_eq!(view(&events[1]).3["text"], "See [image]");
+        let image = json!([{ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": PNG } }]);
+        for (call, failed, expected) in [("tu_r", false, "home.png"), ("tu_b", true, "image-1.png")] {
+            let done = agents.inner(&inner("user", json!([{ "type": "tool_result", "tool_use_id": call,
+                "content": image, "is_error": failed }])), Path::new("/p"));
+            assert_eq!((view(&done[0]).3["output"].as_str(), names(&done[0])), (Some("[image]"), vec![expected.to_owned()]));
+        }
     }
 }

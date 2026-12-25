@@ -136,6 +136,13 @@ impl EngineShared {
         })
     }
 
+    async fn require_not_archived(&self, thread: &str) -> Result<()> {
+        if self.thread_is_archived(thread).await {
+            return fail("thread_archived", "Archived threads cannot publish artifacts.");
+        }
+        Ok(())
+    }
+
     async fn store_artifact_blob(&self, thread: &str, plaintext: &[u8]) -> Result<BlobReference> {
         let unavailable = || ArtifactError {
             code: "unavailable",
@@ -170,6 +177,7 @@ impl EngineShared {
 
     pub(crate) async fn publish_artifact(&self, thread: &str, request: PublishRequest) -> Result<Value> {
         let context = self.artifact_thread(thread, "publish")?;
+        self.require_not_archived(thread).await?;
         if let Some(id) = &request.id {
             if !is_artifact_id(id) {
                 return fail("invalid", "Artifact id must match art_<token>.");
@@ -184,6 +192,7 @@ impl EngineShared {
         let blob = self.store_artifact_blob(thread, &packed.bytes).await?;
 
         // The thread can have changed during the upload.
+        self.require_not_archived(thread).await?;
         let run = self.artifact_thread(thread, "publish")?.run;
         let _commit = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
         let previous = id.as_deref().map(|id| self.check_artifact(thread, id)).transpose()?;

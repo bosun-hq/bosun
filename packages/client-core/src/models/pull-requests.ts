@@ -7,8 +7,20 @@ export interface WorkTaskPullRequest {
   repo: string;
   number: number;
   url: string;
+  title?: string;
   /** Absent when nothing has reported on the pull request yet. */
   state?: PullRequestState;
+  /** What the agent can be asked to fix. Only on an open pull request. */
+  fixes?: PullRequestFix[];
+}
+
+export interface PullRequestFix {
+  kind: "checks" | "review";
+  /** The failed checks, or who asks for changes. */
+  names: { name: string; url?: string }[];
+  /** A sentence of `message` that no other failure and no other review has. */
+  key: string;
+  message: string;
 }
 
 export const PULL_REQUEST_STATE_LABEL: Readonly<Record<PullRequestState, string>> = {
@@ -27,9 +39,93 @@ function parseUrl(text: string | undefined): WorkTaskPullRequest | null {
   return match ? { repo: match[1]!, number: Number(match[2]), url: match[0] } : null;
 }
 
-/** Pull requests this session opened itself. Ones it only mentions are not its own, so they are left out. */
+/** The record in which a thread's machine keeps the pull request of its branch. */
+export const PULL_REQUEST_ITEM = "itm_pr_snapshot";
+
+const FAILED_CHECK = /^(ACTION_REQUIRED|CANCELLED|ERROR|FAILURE|STALE|STARTUP_FAILURE|TIMED_OUT)$/;
+const PASSED_CHECK = /^(SUCCESS|NEUTRAL|SKIPPED)$/;
+
+/** Names come from GitHub, so they must not end the code span they are shown in. */
+const plain = (name: unknown): string =>
+  typeof name === "string" ? name.replace(/[`\s]+/g, " ").trim().slice(0, 200) : "";
+
+function fixesOf(pr: WorkTaskPullRequest, snapshot: Record<string, unknown>): PullRequestFix[] {
+  const { state, headSha, checks, reviews, reviewDecision } = snapshot;
+  if (state !== "OPEN" || typeof headSha !== "string" || !headSha) return [];
+  const entries = (list: unknown) => (Array.isArray(list) ? (list as (Record<string, unknown> | null)[]) : []);
+  const intro = `拉取请求 [${pr.repo}#${pr.number}](${pr.url})`;
+  const fixes: PullRequestFix[] = [];
+
+  const failed = new Map<string, { name: string; url?: string }>();
+  for (const check of entries(checks)) {
+    const name = plain(check?.name);
+    if (!name || !FAILED_CHECK.test(String(check?.state))) continue;
+    const url = typeof check?.url === "string" && /^https:\/\/[^\s<>]+$/.test(check.url) ? check.url : undefined;
+    if (!failed.has(name)) failed.set(name, { name, ...(url ? { url } : {}) });
+  }
+  if (failed.size > 0) {
+    const names = [...failed.values()].sort((a, b) => (a.name < b.name ? -1 : 1));
+    const key = `#${pr.number} 的提交 \`${headSha}\` 有 ${names.length} 项检查没有通过：${names.map(({ name }) => `\`${name}\``).join("、")}。`;
+    const logs = names.flatMap(({ name, url }) => (url ? [`- \`${name}\`：${url}`] : []));
+    fixes.push({
+      kind: "checks",
+      names,
+      key,
+      message: [
+        intro,
+        key,
+        ...(logs.length > 0 ? [logs.join("\n")] : []),
+        `请先用 \`gh\` 读失败检查的日志（例如 \`gh pr checks ${pr.number}\`、\`gh run view <run> --log-failed\`），找到原因，修好后推送到这个分支。`,
+      ].join("\n\n"),
+    });
+  }
+
+  const asking = entries(reviews).filter(review => review?.state === "CHANGES_REQUESTED" && plain(review.author));
+  if (asking.length > 0 && reviewDecision !== "APPROVED") {
+    const by = asking.map(review => ({ name: plain(review!.author), at: plain(review!.submittedAt) })).sort((a, b) => (a.name < b.name ? -1 : 1));
+    // The same review stays after a push, so it is known by its time and not by the commit.
+    const key = `#${pr.number} 的评审要求修改：${by.map(({ name, at }) => `\`${name}\`${at ? `（${at}）` : ""}`).join("、")}。`;
+    fixes.push({
+      kind: "review",
+      names: by.map(({ name }) => ({ name })),
+      key,
+      message: [
+        intro,
+        key,
+        `现在的提交是 \`${headSha}\`。请用 \`gh\` 读评审意见（例如 \`gh pr view ${pr.number} --comments\`、\`gh api repos/${pr.repo}/pulls/${pr.number}/comments\`），按意见修改后推送到这个分支。`,
+      ].join("\n\n"),
+    });
+  }
+  return fixes;
+}
+
+/** Undefined when the branch has no pull request. */
+export function readPullRequest(data: Record<string, unknown>): WorkTaskPullRequest | undefined {
+  const snapshot = (data.snapshot ?? {}) as Record<string, unknown>;
+  const { url, title, state, checks } = snapshot;
+  const pr = typeof url === "string" ? parseUrl(url) : null;
+  if (!pr) return undefined;
+  const results = Array.isArray(checks) ? checks.map(check => String(check?.state)) : [];
+  const shown: PullRequestState | undefined =
+    state === "MERGED" ? "merged"
+    : state === "CLOSED" ? "closed"
+    : results.length === 0 ? undefined
+    : results.some(result => FAILED_CHECK.test(result)) ? "checks_failed"
+    : results.every(result => PASSED_CHECK.test(result)) ? "checks_passed"
+    : "checks_running";
+  const fixes = fixesOf(pr, snapshot);
+  return {
+    ...pr,
+    ...(typeof title === "string" && title ? { title } : {}),
+    ...(shown ? { state: shown } : {}),
+    ...(fixes.length > 0 ? { fixes } : {}),
+  };
+}
+
+/** Pull requests of this session: its branch's, and those it opened itself. Ones it only mentions are left out. */
 export function pullRequestsOpenedIn(snapshot: ThreadSnapshot): WorkTaskPullRequest[] {
   const found = new Map<string, WorkTaskPullRequest>();
+  const own = snapshot.summary.pullRequest;
   for (const item of snapshot.items) {
     if (item.kind !== "tool_run") continue;
     for (const step of item.steps) {
@@ -37,6 +133,11 @@ export function pullRequestsOpenedIn(snapshot: ThreadSnapshot): WorkTaskPullRequ
       const pr = parseUrl(step.output);
       if (pr) found.set(pr.url, pr);
     }
+  }
+  // The machine reads this one from GitHub, so it also has a state.
+  if (own) {
+    for (const url of found.keys()) if (url.toLowerCase() === own.url.toLowerCase()) found.delete(url);
+    found.set(own.url, own);
   }
   return [...found.values()];
 }

@@ -39,6 +39,7 @@ import {
   type SecretDelivery,
   type SecretItem,
   type SubtaskItem,
+  type ThreadId,
   type ToolRunItem,
 } from "@bosun/client-core";
 import { DiffView } from "./DiffView.tsx";
@@ -74,7 +75,7 @@ export function ReasoningRow({ item }: { item: ReasoningItem }) {
   );
 }
 
-export function ToolRunCard({ item }: { item: ToolRunItem }) {
+export function ToolRunCard({ item, notesFor }: { item: ToolRunItem; notesFor?: ThreadId }) {
   const hasFailure = item.steps.some(s => s.status === "failed");
   const [groupOpen, setGroupOpen] = useState(hasFailure);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>(() => {
@@ -194,7 +195,7 @@ export function ToolRunCard({ item }: { item: ToolRunItem }) {
                         {step.output}
                       </pre>
                     )}
-                    {step.diff && <DiffView diff={step.diff} />}
+                    {step.diff && <DiffView diff={step.diff} {...(notesFor ? { notesFor } : {})} />}
                   </div>
                 )}
               </div>
@@ -357,6 +358,8 @@ export function ApprovalCard({
             <span className="badge badge--warning">待审批</span>
           ) : item.state === "approved" ? (
             <span className="badge badge--success">已批准</span>
+          ) : item.state === "cancelled" ? (
+            <span className="badge badge--neutral">已取消</span>
           ) : (
             <span className="badge badge--danger">已拒绝</span>
           )
@@ -1316,7 +1319,9 @@ export function SecretCard({
                 ? "已加密送达"
                 : item.state === "deleted"
                   ? "已删除"
-                  : "已拒绝"}
+                  : item.state === "cancelled"
+                    ? "已取消"
+                    : "已拒绝"}
           </span>
         }
       />

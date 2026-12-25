@@ -238,6 +238,19 @@ describe("Bug 2: WebLiveSession authoritative run lifecycle (no premature runnin
       await h.waitUntil(() => session.thread(h.threadId)?.items.some(i => i.id === "err_retry_1") === true);
       expect(session.thread(h.threadId)?.summary.running).toBe(true);
 
+      // The status of the branch's pull request belongs to the thread and is not a message.
+      const pullRequest = (snapshot: unknown, ts: number) => h.pushLive(h.seal({
+        item: "itm_pr_snapshot", kind: "notice", status: "completed", ts,
+        data: { code: "pr_snapshot", snapshot, syncError: null },
+      }));
+      const url = "https://github.com/acme/app/pull/7";
+      pullRequest({ url, title: "Lock rows", state: "OPEN", checks: [{ state: "SUCCESS" }, { state: "FAILURE" }] }, now + 3);
+      await h.waitUntil(() => session.thread(h.threadId)?.summary.pullRequest !== undefined);
+      expect(session.thread(h.threadId)?.summary.pullRequest).toEqual({ repo: "acme/app", number: 7, url, title: "Lock rows", state: "checks_failed" });
+      expect(session.thread(h.threadId)?.items.some(i => i.id === "itm_pr_snapshot")).toBe(false);
+      pullRequest(null, now + 3);
+      await h.waitUntil(() => session.thread(h.threadId)?.summary.pullRequest === undefined);
+
       // 3. File change + approval waiting -> running stays true while waiting badge surfaces!
       const fcRunning = h.seal({
         item: "codex:fc_1",

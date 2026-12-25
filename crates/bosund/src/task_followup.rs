@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use tokio::sync::watch;
 
 use crate::approvals::sha256_b64u;
-use crate::crypto::{canonicalize_value, user_message_item_id, DeviceRole};
+use crate::crypto::{canonicalize_value, DeviceRole};
 use crate::engine::EngineShared;
 use crate::engine_dispatch::{publish_message, steer_message};
 use crate::orchestration::SubtaskRecord;
@@ -87,10 +87,12 @@ async fn deliver(
     let running = shared.threads.lock().unwrap().get(thread).is_some_and(|st| st.active_run.is_some());
     let waits = running || shared.limits.is_waiting(thread) || queue.depth(thread).unwrap_or(0) > 0;
     payload["signedQueue"] = json!(waits);
-    let ack = queue
+    let stored = queue
         .store()
-        .enqueue(thread, &payload.to_string(), QueueVia::Agent)
-        .map_err(|_| "unavailable")?;
+        .enqueue_idempotent(thread, &payload.to_string(), QueueVia::Agent, &message.item, None);
+    let Ok((ack, true)) = stored else {
+        return Err("unavailable");
+    };
     let status = if waits { "pending" } else { "completed" };
     if publish_message(shared, thread, &payload, ack.queue_seq, status, None).is_err() {
         let _ = queue.remove(thread, &ack.id);
@@ -245,6 +247,12 @@ pub(crate) async fn receive(
     if !is_client && task.source_machine != sender {
         return Err("denied");
     }
+    let item = crate::repeats::message_item(shared, sender, command)?;
+    let expected = body["expectedRun"].as_str();
+    if let Some(answer) = crate::repeats::answer(shared, queue, &task.child_thread, &item, expected).await {
+        let run = expected.filter(|_| answer == Ok("applied")).map(str::to_owned);
+        return Ok((task.child_thread, answer?, run));
+    }
     if body["attempt"].as_str().is_some_and(|attempt| attempt != task.attempt_id)
         || body["thread"].as_str().is_some_and(|thread| thread != task.child_thread && thread != task.root_thread)
         || body["parentThread"].as_str().is_some_and(|thread| thread != task.root_thread)
@@ -261,7 +269,7 @@ pub(crate) async fn receive(
     if !takes_follow_ups(task.state) && task.state != TaskState::Accepted {
         return Err("closed");
     }
-    if shared.config.lock().unwrap().disabled_runtimes.iter().any(|rt| rt == task.runtime.as_str()) {
+    if shared.config.lock().unwrap().runtimes_off().iter().any(|rt| rt == task.runtime.as_str()) {
         return Err("runtime_unavailable");
     }
     if steer && task.state == TaskState::Paused {
@@ -287,7 +295,7 @@ pub(crate) async fn receive(
     let message = FollowUp {
         text,
         refs: &refs,
-        item: user_message_item_id(sender, &shared.identity.device, command).map_err(|_| "invalid")?,
+        item,
         from: if is_client { sender } else { &task.root_thread },
         origin: if is_client { "user" } else { "agent" },
         steer: run.as_deref(),

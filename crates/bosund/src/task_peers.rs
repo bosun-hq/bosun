@@ -15,6 +15,7 @@ use tracing::error;
 use crate::engine::{emit_task_card_if_tracked, EngineShared};
 use crate::orchestration::{Orchestrator, SubtaskRecord};
 use crate::protocol::{PeerMessage, QueueVia, TaskState};
+use crate::repeats;
 use crate::task_followup;
 use crate::task_mcp::ActiveTurnBinding;
 
@@ -79,6 +80,7 @@ fn post(
     from: &SubtaskRecord,
     to: &str,
     text: &str,
+    id: String,
 ) -> Result<PeerMessage, Refusal> {
     check_text(text)?;
     if !accepts_messages(from) {
@@ -96,7 +98,7 @@ fn post(
         return Err("queue_full");
     }
     let message = PeerMessage {
-        message_id: format!("pmsg_{}", crate::service::uuid_v4()),
+        message_id: id,
         root_thread: from.root_thread.clone(),
         from_task: from.task_id.clone(),
         from_thread: from.child_thread.clone(),
@@ -206,7 +208,7 @@ pub(crate) async fn send_tool(shared: &EngineShared, caller: &ActiveTurnBinding,
     }
     check_text(text)?;
     if parent_here {
-        let message = post(shared, &orch, &from, to, text)?;
+        let message = post(shared, &orch, &from, to, text, format!("pmsg_{}", crate::service::uuid_v4()))?;
         return Ok(json!({
             "id": message.message_id,
             "from": from.task_id,
@@ -250,7 +252,7 @@ pub(crate) async fn send_tool(shared: &EngineShared, caller: &ActiveTurnBinding,
 }
 
 /// Handles `task_peer_send` from the machine where `from` runs.
-pub(crate) fn receive(shared: &EngineShared, sender: &str, body: &Value) -> Result<PeerMessage, Refusal> {
+pub(crate) fn receive(shared: &EngineShared, sender: &str, command: &str, body: &Value) -> Result<PeerMessage, Refusal> {
     let field = |key: &str| body[key].as_str().ok_or("invalid");
     let (task, attempt, to, text) = (field("task")?, field("attempt")?, field("to")?, field("message")?);
     let orch = shared.current_orchestrator().ok_or("unavailable")?;
@@ -258,10 +260,15 @@ pub(crate) fn receive(shared: &EngineShared, sender: &str, body: &Value) -> Resu
         .get_task(task)
         .filter(|from| from.target_machine == sender && from.source_machine == shared.identity.device)
         .ok_or("denied")?;
+    let id = format!("p{}", repeats::message_item(shared, sender, command)?);
+    // Repeated by a sender that never saw the answer. `deliver_waiting` brings it to the recipient.
+    if let Some(message) = orch.list_peer_messages(to).into_iter().find(|message| message.message_id == id) {
+        return Ok(message);
+    }
     if from.attempt_id != attempt {
         return Err("stale_attempt");
     }
-    post(shared, &orch, &from, to, text)
+    post(shared, &orch, &from, to, text, id)
 }
 
 pub(crate) async fn read_inbox_tool(

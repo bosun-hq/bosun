@@ -113,6 +113,11 @@ impl Turn {
             return false;
         }
         if message["type"] == "system" {
+            let monitor = message["tool_use_id"].as_str().and_then(|call| self.tools.get(call))
+                .is_some_and(|(name, _)| name == "Monitor");
+            for event in self.agents.commands(message, monitor) {
+                self.send(event);
+            }
             if let Some(event) = self.agents.system(message) {
                 self.send(event);
             }
@@ -184,7 +189,16 @@ impl Turn {
                 }
                 ClaudeStreamLine::Compaction => {
                     self.end_thinking();
-                    self.send(TurnEvent::CompactionCompleted);
+                    let sizes = &message["compact_metadata"];
+                    self.send(TurnEvent::Item {
+                        item: new_interaction_id("itm"),
+                        kind: "compaction".to_owned(),
+                        status: "completed".to_owned(),
+                        data: json!({ "beforeTokens": sizes["pre_tokens"], "afterTokens": sizes["post_tokens"],
+                            "trigger": sizes["trigger"] }),
+                        native: None,
+                        images: Vec::new(),
+                    });
                 }
                 ClaudeStreamLine::ToolUse { call_id, name, input } => self.tool_use(call_id, name, input),
                 ClaudeStreamLine::RateLimit { window, remaining, reset_at, limited } => {
@@ -412,6 +426,7 @@ impl Turn {
                 status: "completed".to_owned(),
                 data,
                 native: Some(json!({ "provider": "claude", "thread": self.session })),
+                images: Vec::new(),
             });
         }
         if !clean && !interrupted {

@@ -1,12 +1,12 @@
 // The web app's data source against two real Rust daemons, through a real relay.
 // Build one first with `cargo build` in crates/bosund, or name it in BOSUND_RUST_BIN.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { testAccountAuth } from "../../apps/api/src/access-fixture.ts";
 import { startRelay } from "../../apps/api/src/server.ts";
-import type { WebLiveSession } from "../../packages/client-core/src/index.ts";
+import { linkedThreads, newTicketId, openTickets, shownContext, type WebLiveSession } from "../../packages/client-core/src/index.ts";
 import { startLocalBlobStore } from "../../scripts/local-blob-store.ts";
 import { createSignedInWebSession, waitUntil } from "./web-session.ts";
 
@@ -155,15 +155,158 @@ describe.skipIf(!existsSync(BOSUND))("projects in the web app with Rust daemons"
     await session.setProjectContext(chat, context);
     await until("the saved context", () => session.thread(chat)?.summary.projectContext?.rev === 1);
     await expect(session.setProjectContext(chat, { ...context, goal: "过期的修改" })).rejects.toThrow();
+    const threads: string[] = [];
     for (const on of [studio, server]) {
       const thread = await session.createThread({ ...inRepo(on), home: chat, title: "加锁", text: "开始做" });
+      threads.push(thread);
       await until("a reply", () => text(thread).includes("开始做"));
       const prompt = readFileSync(join(on.home, ".codex/fake-codex.log"), "utf8").split("\n").find(line => line.includes("开始做"));
       for (const shared of [context.goal, context.rules, "用乐观锁"]) expect(prompt).toContain(shared);
       expect(session.thread(thread)?.summary).toMatchObject({ homeThreadId: chat, title: "加锁" });
     }
     expect(session.thread(chat)?.summary.projectContext?.goal).toBe(context.goal);
-  }, 60_000);
+
+    const prompts = (on: Computer, ask: string) =>
+      readFileSync(join(on.home, ".codex/fake-codex.log"), "utf8").split("\n").filter(line => line.includes(ask));
+    const askBoth = async (ask: string) => {
+      for (const [i, on] of [studio, server].entries()) {
+        await session.sendMessage(threads[i]!, ask, []);
+        await until("a reply", () => text(threads[i]!).includes(ask));
+        await until("an idle thread", () => session.thread(threads[i]!)?.summary.running === false);
+        expect(prompts(on, ask).some(line => line.includes(rules))).toBe(true);
+      }
+    };
+    let rules = "先写测试";
+    await session.setProjectContext(chat, { ...context, rev: 1, rules });
+    await askBoth("按新规则做");
+
+    // Threads follow the main chat to another computer.
+    const { machineId, runtimeId, permissionMode } = base(server);
+    const { threadId: moved } = await session.moveThread(chat, { machineId, runtimeId, permissionMode });
+    await until("the context there", () => session.thread(moved)?.summary.projectContext);
+    rules = "接口不变";
+    await session.setProjectContext(moved, { ...session.thread(moved)!.summary.projectContext!, rules });
+    await askBoth("搬家以后");
+  }, 90_000);
+
+  test("changes a project's context while the computer of its main chat is off", async () => {
+    const chat = await session.createThread({ ...base(studio), workspaceMode: "scratch", role: "project", title: "离线", text: "" });
+    await session.setProjectContext(chat, { rev: 0, goal: "旧目标", rules: "", decisions: [] });
+    await until("the saved context", () => session.thread(chat)?.summary.projectContext?.rev === 1);
+    const thread = await session.createThread({ ...inRepo(server), home: chat, title: "离线继续", text: "离线前" });
+    await until("a reply", () => text(thread).includes("离线前"));
+    await studio.stop();
+    await until("the computer to be offline", () => studio.machine()?.online === false);
+
+    const shown = () => shownContext(session.threads().find(t => t.id === chat)!);
+    const before = shown().context;
+    await session.editProjectContext(chat, before, { ...before, goal: "离线写的目标", decisions: [{ id: "dec_off", text: "离线写的决定", ts: Date.now() }] });
+    expect(shown()).toMatchObject({ waiting: 1, context: { goal: "离线写的目标" } });
+    await session.sendMessage(thread, "离线时问", []);
+    await until("a reply", () => text(thread).includes("离线时问"));
+    const prompt = readFileSync(join(server.home, ".codex/fake-codex.log"), "utf8").split("\n").find(line => line.includes("离线时问"));
+    for (const shared of ["离线写的目标", "离线写的决定"]) expect(prompt).toContain(shared);
+
+    await studio.start();
+    await until("the edit to be saved", () => shown().waiting === 0, 30_000);
+    expect(session.thread(chat)?.summary.projectContext).toMatchObject({ rev: 2, goal: "离线写的目标", decisions: [{ id: "dec_off" }] });
+    await until("the list to be taken back", () => !session.thread(chat)?.summary.contextEdits);
+  }, 90_000);
+
+  test("keeps tickets for later, and gives each Thread its brief on whichever computer it runs", async () => {
+    expect([studio, server].map(c => [c.machine()?.supportsThreadBrief, c.machine()?.supportsProjectTickets])).toEqual([[true, true], [true, true]]);
+    const prompt = (on: Computer, ask: string) =>
+      readFileSync(join(on.home, ".codex/fake-codex.log"), "utf8").split("\n").findLast(line => line.includes(ask));
+    const chat = await session.createThread({ ...base(studio), workspaceMode: "scratch", role: "project", title: "导出", text: "" });
+    const tickets = (id: string) => openTickets(session.threads().find(t => t.id === id), session.threads()).map(t => t.title).sort();
+
+    // Written on this device, stored by the main chat's computer.
+    const [later, dropped, kept] = [newTicketId(), newTicketId(), newTicketId()];
+    await session.saveTicket(chat, { id: later, rev: 0, title: "导出表格", text: "财务每月要用" });
+    await session.saveTicket(chat, { id: dropped, rev: 0, title: "不做了", text: "" });
+    await session.saveTicket(chat, { id: kept, rev: 0, title: "导出图片", text: "" });
+    await session.saveTicket(chat, { id: later, rev: 1, title: "导出 CSV", text: "财务每月要用 CSV" });
+    await expect(session.saveTicket(chat, { id: later, rev: 1, title: "过期的修改", text: "" })).rejects.toMatchObject({ code: "conflict" });
+    await session.deleteTicket(chat, dropped);
+    expect(tickets(chat)).toEqual(["导出 CSV", "导出图片"]);
+
+    // Started on the other computer.
+    const thread = await session.createThread({
+      ...inRepo(server), home: chat, ticket: later, title: "导出 CSV", brief: { text: "财务每月要用 CSV", by: "user" }, text: "开始导出",
+    });
+    expect(tickets(chat)).toEqual(["导出图片"]);
+    await until("a reply", () => text(thread).includes("开始导出"));
+    expect(prompt(server, "开始导出")).toContain("财务每月要用 CSV");
+    await until("the stored brief", () => session.thread(thread)?.summary.brief?.rev === 1);
+    expect(session.thread(thread)?.summary).toMatchObject({ ticketId: later, brief: { by: "user", text: "财务每月要用 CSV" } });
+    await until("the closed ticket", () => session.thread(chat)?.summary.tickets?.find(t => t.id === later)?.closed);
+
+    // A new version reaches the agent before its next turn, and only once.
+    await until("an idle thread", () => session.thread(thread)?.summary.running === false);
+    await session.setThreadBrief(thread, { rev: 1, text: "改成导出 Excel" });
+    await expect(session.setThreadBrief(thread, { rev: 1, text: "过期的修改" })).rejects.toMatchObject({ code: "conflict" });
+    for (const [ask, told] of [["第二轮", true], ["第三轮", false]] as const) {
+      await session.sendMessage(thread, ask, []);
+      await until("a reply", () => text(thread).includes(ask));
+      await until("an idle thread", () => session.thread(thread)?.summary.running === false);
+      expect(prompt(server, ask)!.includes("改成导出 Excel")).toBe(told);
+    }
+    await until("the version before", () => session.thread(thread)?.summary.briefBefore);
+    expect(session.thread(thread)?.summary.briefBefore?.text).toBe("财务每月要用 CSV");
+
+    // Both go along to another computer.
+    const { machineId, projectId, runtimeId, permissionMode } = inRepo(studio);
+    const moved = await session.moveThread(thread, { machineId, projectId, runtimeId, permissionMode });
+    await until("the brief there", () => session.thread(moved.threadId)?.summary.brief?.rev === 1);
+    await session.sendMessage(moved.threadId, "搬家后继续导出", []);
+    await until("a reply there", () => text(moved.threadId).includes("搬家后继续导出"));
+    expect(prompt(studio, "搬家后继续导出")).toContain("改成导出 Excel");
+
+    const { threadId: newChat } = await session.moveThread(chat, { ...base(server) });
+    await until("the tickets there", () => session.thread(newChat)?.summary.tickets?.some(t => t.rev === 1));
+    expect(tickets(newChat)).toEqual(["导出图片"]);
+    await session.saveTicket(newChat, { id: kept, rev: 1, title: "导出 PNG", text: "" });
+    expect(tickets(newChat)).toEqual(["导出 PNG"]);
+  }, 90_000);
+
+  test("links Threads on two computers, tells their agents, and follows a move", async () => {
+    expect([studio, server].map(c => c.machine()?.supportsThreadLinks)).toEqual([true, true]);
+    const chat = await session.createThread({ ...base(studio), workspaceMode: "scratch", role: "project", title: "搜索", text: "" });
+    const open = async (on: Computer, title: string, links: string[] = []) => {
+      const id = await session.createThread({ ...inRepo(on), home: chat, title, text: `${title}开始`, links });
+      await until("a reply", () => text(id).includes(`${title}开始`));
+      await until("an idle thread", () => session.thread(id)?.summary.running === false);
+      return id;
+    };
+    const links = (id: string) => linkedThreads(session.threads(), id).map(t => t.id);
+    const prompts = (on: Computer, ask: string) =>
+      readFileSync(join(on.home, ".codex/fake-codex.log"), "utf8").split("\n").filter(line => line.includes(ask)).join("\n");
+    const prompt = async (on: Computer, id: string, ask: string) => {
+      await session.sendMessage(id, ask, []);
+      await until("a reply", () => text(id).includes(ask));
+      await until("an idle thread", () => session.thread(id)?.summary.running === false);
+      return prompts(on, ask);
+    };
+    const index = await open(studio, "建索引");
+    const ranking = await open(server, "调排序");
+    await session.linkThread(index, ranking, true);
+    expect([links(index), links(ranking)]).toEqual([[ranking], [index]]);
+    await until("both halves", () => [index, ranking].every(id => session.thread(id)?.summary.links?.length));
+    expect(await prompt(studio, index, "看看关联")).toContain("调排序");
+    expect(await prompt(server, ranking, "看看另一边")).toContain("建索引");
+    const third = await open(studio, "写文档", [ranking]);
+    // Its first turn already had it, and the next one does not repeat it.
+    expect(prompts(studio, "写文档开始")).toContain("调排序");
+    expect(await prompt(studio, third, "从头就关联")).not.toContain("调排序");
+
+    const { machineId, projectId, runtimeId, permissionMode } = inRepo(server);
+    const { threadId: moved } = await session.moveThread(index, { machineId, projectId, runtimeId, permissionMode });
+    await until("the link of the Thread that moved", () => links(ranking).includes(moved) && links(moved).includes(ranking));
+    expect(await prompt(server, moved, "搬家后还在")).toContain("调排序");
+    await session.linkThread(ranking, moved, false);
+    await until("the link to go", () => !links(moved).includes(ranking));
+    expect(links(ranking)).toEqual([third]);
+  }, 120_000);
 
   test("approves a command", async () => {
     const thread = await session.createThread({ ...base(studio), workspaceMode: "scratch", text: "需要审批" });
@@ -172,6 +315,71 @@ describe.skipIf(!existsSync(BOSUND))("projects in the web app with Rust daemons"
     await until("the command's result", () => text(thread).includes("命令已运行"));
     expect(session.attentionItems().filter(a => a.threadId === thread)).toEqual([]);
   }, 40_000);
+
+  test("clones over an SSH alias as the same project that other computers know", async () => {
+    // Stands in for `ssh` with `Host github-work` in its config: it names the real host, and serves the repository.
+    const ssh = join(server.home, "bin/ssh");
+    writeFileSync(ssh, `#!/bin/sh
+case " $* " in
+  *" -G "*) case "$*" in *github-work) echo "hostname github.com";; *) echo "hostname none.invalid";; esac;;
+  *) exec git-upload-pack '${origin}';;
+esac
+`);
+    chmodSync(ssh, 0o755);
+    const { folder } = await session.browseFolders(server.id);
+    const id = await session.cloneProject(server.id, { folder, remote: "git@github-work:team/app.git", name: "aliased" });
+    const project = await until("the clone", () => server.machine()?.projects.find(p => p.id === id));
+    expect(project.remote).toBe("github.com/team/app");
+    const path = join(server.home, "aliased");
+    expect(git(path, "remote", "get-url", "origin")).toBe("git@github-work:team/app.git");
+
+    // The same for a repository that is already there.
+    const other = join(server.home, "other");
+    git(root, "clone", "-q", origin, other);
+    git(other, "remote", "set-url", "origin", "git@github-work:team/other.git");
+    const added = Bun.spawnSync([BOSUND, "project", "add", other], { env: server.env });
+    expect(added.exitCode).toBe(0);
+    expect(readFileSync(join(server.home, ".bosun/projects.json"), "utf8")).toContain('"github.com/team/other"');
+    for (const at of [path, other]) expect(Bun.spawnSync([BOSUND, "project", "remove", at], { env: server.env }).exitCode).toBe(0);
+  }, 60_000);
+
+  test("lists, reads and stops the web servers of a Thread once the machine allows it", async () => {
+    expect(studio.machine()!.developmentPorts).toEqual({ enabled: false });
+    const id = await session.createThread({ ...inRepo(studio), text: "启动网页" });
+    await until("the reply", () => text(id).includes("启动网页"));
+    await expect(session.developmentServers(id)).rejects.toThrow();
+
+    await session.setDevelopmentPorts(studio.id, true);
+    await until("the setting", () => studio.machine()?.developmentPorts?.enabled);
+    let servers = await session.developmentServers(id);
+    for (const end = Date.now() + 15_000; servers.length === 0 && Date.now() < end; await Bun.sleep(300)) servers = await session.developmentServers(id);
+    expect(servers).toEqual([{ port: expect.any(Number), process: { name: expect.stringContaining("bun"), pid: expect.any(Number) } }]);
+    expect(await session.readDevelopmentServer(id, servers[0]!)).toEqual({ path: "/zh", status: 200, html: true, text: "<title>x</title><h1>开发中的网页</h1>" });
+    if (process.platform === "linux") {
+      await session.stopDevelopmentServer(id, servers[0]!);
+      await until("the server to end", () => !existsSync(`/proc/${servers[0]!.process!.pid}`));
+    }
+
+    await session.setDevelopmentPorts(studio.id, false);
+    await until("the setting", () => studio.machine()?.developmentPorts?.enabled === false);
+    await expect(session.developmentServers(id)).rejects.toThrow();
+  }, 60_000);
+
+  test("changes what a computer allows other computers, and forgets a rule", async () => {
+    const policy = () => server.machine()!.taskPolicy!;
+    expect(server.machine()!.supportsTaskPolicyReset).toBe(true);
+    const before = policy().default.decision;
+    const peer = (decision: "accept" | "default") => session.setTaskPolicy(server.id, { peer: { source: studio.id, decision } });
+    await peer("accept");
+    await until("the rule", () => policy().peers.some(p => p.source === studio.id && p.decision === "accept"));
+    await session.setTaskPolicy(server.id, { cap: "read_only" });
+    await until("the cap", () => policy().cap === "read_only");
+    await session.setTaskPolicy(server.id, { default: { projects: [server.project()] } });
+    await until("the projects", () => Array.isArray(policy().default.projects));
+    await peer("default");
+    await until("the rule to go", () => policy().peers.length === 0);
+    expect(policy().default.decision).toBe(before);
+  }, 60_000);
 
   test("moves a Thread with its unfinished work to another computer", async () => {
     const old = await session.createThread({ ...inRepo(studio), text: "先看看代码" });
@@ -203,6 +411,8 @@ describe.skipIf(!existsSync(BOSUND))("projects in the web app with Rust daemons"
     await until("the first reply", () => text(old).includes("开始"));
     await studio.stop();
     await until("the computer to be offline", () => studio.machine()?.online === false);
+    await expect(session.setTaskPolicy(studio.id, { cap: "read_only" })).rejects.toThrow("不在线");
+    await expect(session.setDevelopmentPorts(studio.id, true)).rejects.toThrow("不在线");
     const { machineId, projectId, runtimeId, permissionMode } = inRepo(server);
     const moved = await session.moveThread(old, { machineId, projectId, runtimeId, permissionMode });
     expect(moved.offline).toBe(true);
