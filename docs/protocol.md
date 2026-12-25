@@ -6869,7 +6869,7 @@ The live relay's connection and send-buffer limits are defined in §11.13.
 | --- | --- |
 | HTTP `400 upgrade failed` on `GET /ws` | The WebSocket upgrade was missing or invalid. Check the endpoint and send a valid WebSocket upgrade before retrying. |
 | HTTP `503` on `GET /ws` | The relay rejected the upgrade before opening a socket because it is draining or at its total connection limit. Retry with backoff. |
-| HTTP `503` on `GET /health` | The relay is draining admitted writes and is no longer ready for new WebSocket work. |
+| HTTP `503` on `GET /health` or `GET /health/ready` | The process is draining admitted writes, or cannot reach a store it needs, and is not ready for new WebSocket work. `GET /health/live` still returns `200`. |
 | `1013 relay connection limit` | The total connection limit was reached between checking the upgrade and opening the socket. Drop redundant connections and retry with backoff. |
 | `1013 token connection limit` | The token's connections are at capacity. Drop redundant connections or wait for a slot before reconnecting with backoff. |
 | `1013 message rate limit` | Slow message transmission, back off before reconnecting, and avoid repeating the burst. |
@@ -6879,6 +6879,8 @@ The live relay's connection and send-buffer limits are defined in §11.13.
 | `1001 heartbeat timeout` | The peer stopped responding or the send buffer stalled. Reconnect with backoff and resume. |
 | `1011 relay operation failed` | Reconnect with backoff. Check durable state before retrying work whose acknowledgement was lost. |
 | `1012 service restart` | Reconnect with backoff after the relay restarts and resume. |
+| `1012 resync` | This replica may have missed an event of another one. Reconnect with backoff and resume from the last applied position. |
+| `1013 not ready` | A message arrived before the handshake finished. Wait for `welcome`, then reconnect with backoff and send again. |
 | `4401 unauthorized` | Authentication failed before `welcome`. Correct `hello` or the token before retrying. |
 
 Treat other `1xxx` closes as retryable with backoff when the client still wants
@@ -9245,10 +9247,11 @@ transaction. In the single-process account deployment, serialization holds
 because one authoritative process owns the per-account actor lock
 (`acc:<account>`), the per-account database transaction lock (plus the
 PostgreSQL serving lease in PostgreSQL mode), and the independent checkpoint
-witness. Multi-process active-active account workers do not inherit that
-guarantee unless all workers serialize commits, aborts, `dev` appends and
-witness updates through one shared linearizable authority; if a topology cannot
-provide that order, omit `recoveryRotationV1` and `recoveryRotationAbortV1` and
+witness. Account service replicas ([high availability](high-availability.md))
+MUST serialize commits, aborts and `dev` appends through the per-account lock
+they share and the per-account database transaction lock, and MUST use one
+checkpoint witness on a local disk that all of them share. If a topology cannot
+provide that, omit `recoveryRotationV1` and `recoveryRotationAbortV1` and
 refuse both routes with 404. Socket closure and fanout follow commit. On
 ordinary `dev` append, including from device and recovery sockets, reject
 `recovery_rotate` with `recovery_rotate_only` before writing or fanout. List
@@ -9612,7 +9615,9 @@ application frame types are `challenge`, `welcome`, `relay_refreshed`,
 `device_direct`, `direct_presence` and `error`, plus `direct_flow_ready` and
 `forwarded` on the negotiated §11.13 path.
 
-Both services MUST expose their own `GET /health`. Local aggregate process
+Both services MUST expose their own `GET /health`, which reports readiness, as
+does `GET /health/ready`. `GET /health/live` MUST return `200` as long as the
+process can answer, also while it drains or cannot reach a store. Local aggregate process
 metrics MAY be scraped privately. Metric names, labels and values MUST NOT
 contain account or device IDs. Neither service sends telemetry.
 
@@ -9774,9 +9779,15 @@ peers it MUST return `direct_unavailable` with the envelope ID. Overload and
 admission receipts follow §11.13. There is no recipient delivery receipt,
 relay replay, buffering for offline peers or fallback to a durable mailbox.
 
-The deployment MUST run one relay replica for a given relay origin. Atomic
-replacement and ordered route-loss notices depend on all routes sharing one
-in-memory registry. The relay MUST emit `{v:0,t:"direct_presence",device,online}`
+A relay origin MAY be served by several replicas behind a load balancer without
+session affinity ([high availability](high-availability.md)). Atomic replacement
+and ordered route-loss notices depend on all routes sharing one registry, so
+these replicas MUST share it. Each admitted route MUST get a higher generation
+than every earlier route of its device, and a route that has been replaced MUST
+NOT become current again. A replica that can no longer confirm its membership
+MUST close its routes with `1012` and report that it is not ready. The routes of
+a replica that ended without closing them MUST expire. A relay without a shared
+registry MUST be the only one for its origin. The relay MUST emit `{v:0,t:"direct_presence",device,online}`
 to the opposite role in the same account when a route goes online or offline.
 It MUST enqueue the old route's offline notice before allowing replacement data
 to reach peers. It MUST close a socket with `1013` if its required notice cannot
@@ -9888,8 +9899,8 @@ challenges MAY expire and be restarted by the user.
 
 ### 11.13 Live transport limits and private WebSockets (#561)
 
-One relay process serves the configured relay origin. It has no database,
-director, offline queue, tunnel or WebRTC transport. Bosun follows Orca's
+One relay process, or several that share a registry (§11.12), serve the
+configured relay origin. The relay has no database, director, offline queue, tunnel or WebRTC transport. Bosun follows Orca's
 choice of outbound WebSockets for relay traffic and a private WebSocket for
 LAN or Tailscale, while retaining Bosun's own device signatures and account
 authorization. See [Orca's remote connection guide](https://github.com/stablyai/orca/blob/7030f25385059a1e03d797f3d7a86b3ae846e0fc/docs/site/content/docs/remote-servers.mdx)
@@ -9932,7 +9943,10 @@ The relay MUST meter incoming messages and their exact UTF-8 application bytes
 by verified account, across reconnects. One account's egress reservations MUST fit within
 the smaller of the product of the socket and account caps and one eighth of
 the process buffer budget.
-Denied frames MUST NOT consume another account's allowance. Existing
+Denied frames MUST NOT consume another account's allowance. Replicas
+MUST share each account's connection count and usage. They MAY learn of each
+other's usage with a delay of up to one second. The process limits apply to each
+replica. Existing
 process-wide message admission still applies. Expiring rate buckets MUST be
 bounded relative to the configured connection limit. Presence MUST fan out
 only within the affected account. These limits reserve capacity for other

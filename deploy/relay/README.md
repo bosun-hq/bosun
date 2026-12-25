@@ -1,6 +1,6 @@
 # Bosun live relay
 
-The image runs the stateless Bosun WebSocket relay as UID/GID `65532` with a read-only root filesystem and a single TCP port, `3000`. The relay forwards end-to-end encrypted traffic and requires no database or persistent container storage.
+The image runs the stateless Bosun WebSocket relay as UID/GID `65532` with a read-only root filesystem and a single TCP port, `3000`. The relay forwards end-to-end encrypted traffic and requires no database or persistent container storage. Run one replica, or several with a shared Redis as described in [Running several replicas](../../docs/high-availability.md).
 
 The `latest` tag tracks the last stable release that passed the registry smoke test. Prereleases have their own version tags. Use a version tag or digest for repeatable deployments.
 
@@ -91,7 +91,7 @@ systemctl --user daemon-reload
 systemctl --user start bosun-relay.service
 ```
 
-Check readiness with `curl --fail http://127.0.0.1:3000/health`. When a key file is replaced on disk, recreate the container so its bind mount points to the new file. On SIGTERM the relay drains its connections and closes active WebSockets with code `1012` and a `going_away:<retry-ms>` reason so clients can reconnect after the suggested delay.
+Check readiness with `curl --fail http://127.0.0.1:3000/health/ready`. `/health/live` answers as long as the process runs. When a key file is replaced on disk, recreate the container so its bind mount points to the new file. On SIGTERM the relay drains its connections and closes active WebSockets with code `1012` and a `going_away:<retry-ms>` reason so clients can reconnect after the suggested delay.
 
 ## Publish the images
 
