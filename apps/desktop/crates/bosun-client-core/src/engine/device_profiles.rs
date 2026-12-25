@@ -1,7 +1,6 @@
 //! Names of the account's clients (`docs/protocol.md` §6.1.1). Each client writes its own, encrypted under
 //! the account key, so the relay never sees them.
 
-use bosun_crypto::{base32_encode, canonical_bytes, from_b64u, from_b64u_fixed, hkdf_sha256, hmac_sha256, xchacha20poly1305_open, xchacha20poly1305_seal};
 use bosun_protocol::{require_account_settings_write_key, verify_account_setting_envelope};
 
 use super::*;
@@ -119,6 +118,11 @@ fn take(d: &mut EngineData, raw: Value) {
     };
     if let Some(row) = open(&raw, &envelope.author, &envelope.key, envelope.rev, secret) {
         d.device_profiles.insert(envelope.author, row);
+        return;
+    }
+    d.account_choices.take(&raw, &envelope.author, &envelope.key, secret);
+    if d.device_profiles.read {
+        d.state.settings.usage_limit = Some(d.account_choices.view(list));
     }
 }
 
@@ -134,6 +138,7 @@ pub(super) fn settle(
     if !d.device_profiles.read || d.local_device_revoked {
         return;
     }
+    d.state.settings.usage_limit = d.device_list.as_ref().map(|list| d.account_choices.view(list));
     let (Some(list), Some(keyring), Some(rh)) =
         (d.device_list.as_ref(), d.keyring.as_ref(), d.relay_handle.clone())
     else {
@@ -166,43 +171,11 @@ pub(super) fn settle(
     take(d, raw);
 }
 
-fn slot(secret: &[u8; 32], key: &str) -> Option<String> {
-    let slot_key = hkdf_sha256(secret, b"bosun/acct-slot/v0", key.as_bytes(), 32).ok()?;
-    Some(format!("slt_{}", &base32_encode(&hmac_sha256(&slot_key, FIELD.as_bytes()))[..26]))
-}
-
-fn header_of(raw: &Value) -> Option<Value> {
-    let mut header = raw.as_object()?.clone();
-    header.remove("ct");
-    header.remove("sig");
-    Some(Value::Object(header))
-}
-
 /// The caller has verified the envelope.
 fn open(raw: &Value, author: &str, key: &str, rev: u64, secret: &[u8; 32]) -> Option<Row> {
-    if raw["slot"].as_str()? != slot(secret, key)? {
-        return None;
-    }
-    let plaintext = xchacha20poly1305_open(
-        secret,
-        &from_b64u_fixed::<24>(raw["nonce"].as_str()?).ok()?,
-        &from_b64u(raw["ct"].as_str()?).ok()?,
-        &canonical_bytes(&header_of(raw)?).ok()?,
-    )
-    .ok()?;
-    let body: Value = serde_json::from_slice(&plaintext).ok()?;
-    let (fields, clock) = (body.as_object()?, body["hlc"].as_object()?);
-    if canonical_bytes(&body).ok()? != plaintext
-        || fields.len() != 3
-        || body["field"] != FIELD
-        || clock.len() != 3
-        || body["hlc"]["dev"] != author
-    {
-        return None;
-    }
-    let at = (body["hlc"]["wall"].as_u64()?, body["hlc"]["n"].as_u64()?);
-    let profile = Profile::deserialize(&body["value"]).ok().filter(Profile::is_valid)?;
-    Some(Row { key: key.to_owned(), rev, at, profile })
+    let edit = account_rows::open(raw, author, key, FIELD, secret)?;
+    let profile = Profile::deserialize(&edit.value).ok().filter(Profile::is_valid)?;
+    Some(Row { key: key.to_owned(), rev, at: edit.at, profile })
 }
 
 fn seal(
@@ -217,30 +190,8 @@ fn seal(
     if !profile.is_valid() {
         return None;
     }
-    let nonce = random_bytes::<24>();
-    let mut envelope = json!({
-        "v": 0, "t": "acct", "account": list.account(), "key": key, "slot": slot(secret, key)?,
-        "author": author.device, "rev": rev, "nonce": b64u(&nonce),
-    });
-    let body = json!({
-        "field": FIELD,
-        "value": profile,
-        "hlc": { "wall": now, "n": 0, "dev": author.device },
-    });
-    let ct = xchacha20poly1305_seal(
-        secret,
-        &nonce,
-        &canonical_bytes(&body).ok()?,
-        &canonical_bytes(&envelope).ok()?,
-    )
-    .ok()?;
-    let digest = bosun_crypto::signing_digest(&envelope, Some(&ct)).ok()?;
-    let sig = bosun_crypto::ed25519_sign(&author.sign_seed, &digest);
-    envelope["ct"] = json!(b64u(&ct));
-    envelope["sig"] = json!(b64u(&sig));
-    // A removed device, among others, must not send this.
-    verify_account_setting_envelope(list, &envelope).ok()?;
-    Some(envelope)
+    let edit = account_rows::Edit { value: json!(profile), at: (now, 0) };
+    account_rows::seal(list, author, FIELD, &edit, (key, secret), rev)
 }
 
 #[cfg(test)]

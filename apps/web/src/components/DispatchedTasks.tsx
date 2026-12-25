@@ -1,6 +1,7 @@
 import React, { useState } from "react";
-import type { BosunDataSource, SubtaskItem, ThreadId, TimelineItem, WorkTaskTarget } from "@bosun/client-core";
+import { pausedGroups, type BosunDataSource, type SubtaskItem, type ThreadId, type TimelineItem, type UsagePause, type WorkTaskTarget } from "@bosun/client-core";
 import { TaskRow, useWorkTasks } from "./TaskRow.tsx";
+import { ParentPausedCard, PausedGroupCard, PausedSubtaskCard } from "./UsageLimits.tsx";
 
 const FINISHED_SHOWN = 3;
 
@@ -29,12 +30,18 @@ export function groupDispatched(items: readonly TimelineItem[]): Map<string, Sub
 /** The tasks a message started, hanging from it, with their live state. */
 export function DispatchedTasks({
   subtasks,
+  items,
+  pause,
   source,
   onOpenTarget,
   onOpenThread,
   onOpenSubtask,
 }: {
   subtasks: readonly SubtaskItem[];
+  /** Everything in the thread. */
+  items: readonly TimelineItem[];
+  /** Set while the thread itself waits for a usage limit. */
+  pause?: UsagePause | undefined;
   source: BosunDataSource;
   onOpenTarget: (target: WorkTaskTarget) => void;
   onOpenThread: (threadId: ThreadId, itemId?: string) => void;
@@ -42,9 +49,30 @@ export function DispatchedTasks({
 }) {
   const [showAll, setShowAll] = useState(false);
   const byId = new Map(useWorkTasks(source).map(t => [t.id, t]));
-  const tasks = subtasks.flatMap(s => byId.get(s.id) ?? []);
+  // What one reset frees is answered in one place, where the first of it was started.
+  const groups = pausedGroups(items);
+  const groupOf = (id: string) => groups.find(group => group.some(task => task.id === id));
+  const tasks = subtasks.flatMap(s => (groupOf(s.id)?.[0]!.id ?? s.id) === s.id ? byId.get(s.id) ?? [] : []);
   const finished = tasks.filter(t => t.status === "done" || t.status === "ended");
   const folded = showAll || finished.length <= FINISHED_SHOWN ? new Set() : new Set(finished.slice(FINISHED_SHOWN));
+
+  if (tasks.length === 0) return null;
+  const open = (task: SubtaskItem) => {
+    if (onOpenSubtask) onOpenSubtask(task.parentThreadId, task);
+    else if (task.childThreadId) onOpenThread(task.childThreadId);
+  };
+  const limitCard = (id: string) => {
+    const task = subtasks.find(s => s.id === id);
+    if (task?.state === "paused") {
+      const group = groupOf(id);
+      return group
+        ? <PausedGroupCard tasks={group} siblings={items.filter(i => i.kind === "subtask")} source={source} onOpen={open} />
+        : <PausedSubtaskCard task={task} source={source} onOpen={open} />;
+    }
+    if (!pause || task?.state !== "done") return null;
+    const delivered = items.some(i => i.kind === "user" && i.subtaskResult?.taskId === id);
+    return <ParentPausedCard task={task} pause={pause} delivered={delivered} onOpen={open} />;
+  };
 
   return (
     <div className="bosun-dispatched" data-testid="dispatched-tasks">
@@ -56,14 +84,16 @@ export function DispatchedTasks({
               className={`bosun-dispatched__line${task.status === "running" ? " bosun-pr-connector--active" : ""}`}
               aria-hidden="true"
             />
-            <TaskRow
-              task={task}
-              showParent={false}
-              source={source}
-              onOpenTarget={onOpenTarget}
-              onOpenThread={onOpenThread}
-              {...(onOpenSubtask ? { onOpenSubtask } : {})}
-            />
+            {limitCard(task.id) ?? (
+              <TaskRow
+                task={task}
+                showParent={false}
+                source={source}
+                onOpenTarget={onOpenTarget}
+                onOpenThread={onOpenThread}
+                {...(onOpenSubtask ? { onOpenSubtask } : {})}
+              />
+            )}
           </div>
         ))}
       {folded.size > 0 && (

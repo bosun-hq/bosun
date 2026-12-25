@@ -23,6 +23,7 @@ export * from "./models/local-machine-text.ts";
 export * from "./models/thread-messages.ts";
 export { runStage, runStageText, type RunStage } from "./models/run-stage.ts";
 export * from "./models/notices.ts";
+export * from "./models/usage-limits.ts";
 export * from "./models/incoming-tasks.ts";
 export * from "./models/project-context.ts";
 export * from "./models/development-servers.ts";

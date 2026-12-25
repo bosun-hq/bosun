@@ -86,6 +86,8 @@ use crate::state::{
     UsageSnapshotView, WakeJobView, visible_runtimes,
 };
 
+mod account_choices;
+mod account_rows;
 mod account_settings;
 mod device_profiles;
 mod device_removal;
@@ -296,6 +298,24 @@ pub struct ScheduleWakeInput {
     pub permission_mode: Option<PermissionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+}
+
+/// The fields of a `limit_resume` command (protocol §5.2). A subtask is addressed by its own thread and `attempt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LimitResume {
+    pub machine_id: String,
+    pub thread: String,
+    pub pause_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<String>,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<bool>,
 }
 
 /// Every user-initiated command supported by `ClientEngine::dispatch`.
@@ -595,6 +615,10 @@ pub enum ClientAction {
     SignOut,
     /// Deletes what this app still keeps of an account that took this device out.
     DeleteAccountCopies,
+    /// Changes whether work paused at a usage limit goes on by itself, continues it now, or ends the pause.
+    ResumeLimit(LimitResume),
+    /// What the account wants to happen at a usage limit. A field that is absent stays as it is.
+    SetUsageLimitChoice { on_limit: Option<String>, subtasks: Option<bool> },
     /// The answer to `SettingsView::account_switch`.
     AnswerAccountSwitch { accept: bool },
     StartLocalDaemon,
@@ -927,6 +951,12 @@ impl std::fmt::Debug for ClientAction {
                 .debug_struct("AnswerAccountSwitch")
                 .field("accept", accept)
                 .finish(),
+            Self::SetUsageLimitChoice { on_limit, subtasks } => f
+                .debug_struct("SetUsageLimitChoice")
+                .field("on_limit", on_limit)
+                .field("subtasks", subtasks)
+                .finish(),
+            Self::ResumeLimit(resume) => f.debug_tuple("ResumeLimit").field(resume).finish(),
             Self::DeleteAccountCopies => f.write_str("DeleteAccountCopies"),
             Self::FinishAgentSetup => f.write_str("FinishAgentSetup"),
             Self::ForgetPendingAccount => f.write_str("ForgetPendingAccount"),
@@ -1105,6 +1135,8 @@ pub enum ActionOutcome {
     ApprovalBatchSigned { count: usize, decision_ids: Vec<String> },
     /// `remember_skipped`: the target's rules changed meanwhile, so the decision counts for this task only.
     IncomingTaskDecided { remember_skipped: bool },
+    /// Whether the paused work goes on right now.
+    LimitResumed { goes_on: bool },
     ArtifactOpened(ArtifactSessionInfo),
     /// Verified artifact content for an inline preview: `html` for an `html` artifact, `text`
     /// for `markdown` / `text`.
@@ -2044,6 +2076,7 @@ struct EngineData {
     /// Tells the sign-in that waits whether this computer may leave the account that refused it.
     switch_answer: Option<oneshot::Sender<bool>>,
     device_profiles: device_profiles::DeviceProfiles,
+    account_choices: account_choices::AccountChoices,
     /// The single in-progress browser OAuth sign-in, if any.
     pending_oauth: Option<PendingOAuthSignIn>,
     /// The HTTP session that changes sign-in methods. Lives in memory only.
@@ -2218,6 +2251,7 @@ impl ClientEngine {
                 ended: Default::default(),
                 snapshots: Default::default(),
                 device_profiles: Default::default(),
+                account_choices: Default::default(),
                 pending_account_session: None,
                 switch_answer: None,
                 pending_oauth: None,
@@ -2543,6 +2577,7 @@ impl ClientEngine {
                 local_machine: Some(local_machine::this_computer()),
                 agent_setup_done: first_run.agent_setup_done,
                 account_switch: None,
+                usage_limit: None,
                 pending_account: first_run.pending_account,
                 default_workspace_mode: WorkspaceMode::Worktree,
                 default_permission_mode: PermissionMode::AutoEdit,
@@ -2613,6 +2648,7 @@ impl ClientEngine {
             ended: Default::default(),
             snapshots: Default::default(),
             device_profiles: Default::default(),
+            account_choices: Default::default(),
             pending_account_session: None,
             switch_answer: None,
             pending_oauth: None,
@@ -5636,16 +5672,16 @@ impl ClientEngine {
                         .attempt_id
                         .clone()
                         .unwrap_or_else(|| format!("{subtask_id}.a{}", sub.attempt));
-                    let mode = canonical_permission_mode(
-                        sub.permission_mode.unwrap_or(PermissionMode::AutoEdit),
-                    );
-                    let digest = sub.retry_action_digest.clone().unwrap_or_else(|| {
-                        let pre = format!(
-                            "retry:{subtask_id}:{aid}:{}",
-                            permission_mode_wire_str(mode)
-                        );
-                        b64u(&sha256(pre.as_bytes()))
-                    });
+                    // The machine compares the digest with the action that it put on the card.
+                    let retry = sub.offers.as_ref().map(|offers| &offers["retry"]).filter(|retry| retry["action"].is_object());
+                    if d.mode == EngineMode::Live && retry.is_none() {
+                        return Err(EngineError::CommandRejected("already_closed".into()));
+                    }
+                    let digest = retry
+                        .map(|retry| bosun_crypto::canonical_bytes(&retry["action"]).map(|bytes| b64u(&sha256(&bytes))))
+                        .transpose()
+                        .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+                    let mode = retry.and_then(|retry| retry["mode"].as_str()).unwrap_or("auto_edit").to_owned();
                     (d.mode, mid, aid, digest, mode, sub.machine_online)
                 };
                 if engine_mode == EngineMode::Live {
@@ -5660,7 +5696,7 @@ impl ClientEngine {
                             "task": subtask_id,
                             "attempt": attempt_id,
                             "action": action_digest,
-                            "mode": permission_mode_wire_str(task_mode),
+                            "mode": task_mode,
                             "origin": "user",
                         }),
                     )
@@ -6449,6 +6485,20 @@ impl ClientEngine {
                 self.answer_switch(accept);
                 Ok(ActionOutcome::Ok)
             }
+            ClientAction::SetUsageLimitChoice { on_limit, subtasks } => {
+                self.set_usage_limit_choice(on_limit.as_deref(), subtasks).await?;
+                Ok(ActionOutcome::Ok)
+            }
+            ClientAction::ResumeLimit(resume) => {
+                let mut payload = serde_json::to_value(&resume).map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+                payload["op"] = json!("limit_resume");
+                payload["origin"] = json!("user");
+                if let Some(fields) = payload.as_object_mut() {
+                    fields.remove("machineId");
+                }
+                let (_, result) = self.send_live_command_within(&resume.machine_id, &payload, false, MOVE_TIMEOUT).await?;
+                Ok(ActionOutcome::LimitResumed { goes_on: result["disposition"] == "dispatched" || result["run"].is_string() })
+            }
             ClientAction::DeleteAccountCopies => {
                 self.delete_account_copies()?;
                 Ok(ActionOutcome::Ok)
@@ -6658,6 +6708,8 @@ impl ClientEngine {
             d.ended = Default::default();
             d.snapshots = Default::default();
             d.device_profiles = Default::default();
+            d.account_choices = Default::default();
+            d.state.settings.usage_limit = None;
             d.state.removed_machine_ids.clear();
             d.state.deleted_thread_ids.clear();
             d.last_grants_after = None;
@@ -10045,6 +10097,7 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
         supports_project_clone: inventory.get("projectClone").and_then(Value::as_bool)
             == Some(true),
         supports_thread_brief: inventory.get("threadBrief").and_then(Value::as_bool) == Some(true),
+        supports_pause_actions: inventory.get("pauseActions").and_then(Value::as_bool) == Some(true),
         supports_project_tickets: inventory.get("projectTickets").and_then(Value::as_bool) == Some(true),
         supports_workspace_changes: inventory.get("workspaceChanges").and_then(Value::as_bool)
             == Some(true),
@@ -11921,6 +11974,15 @@ fn apply_verified_record_body(
                 keep_brief(if current { &mut project.brief } else { &mut project.brief_before }, brief.clone());
             });
         }
+        "limit" => {
+            let limit = json!({ "run": body["run"], "status": status, "data": data, "ts": ts });
+            update_thread_summary(d, thread_id, |summary| {
+                let newer = summary.project.limit.as_ref().and_then(|limit| limit["ts"].as_i64()).is_none_or(|old| old <= ts);
+                if newer {
+                    summary.project.limit = Some(limit.clone());
+                }
+            });
+        }
         "project_ticket" => {
             if data["id"].is_string() && data["rev"].is_u64() {
                 let mut ticket = data.clone();
@@ -12365,6 +12427,7 @@ fn apply_verified_record_body(
                 .unwrap_or(1);
             let task_status = match data.get("state").and_then(Value::as_str).unwrap_or(status) {
                 "running" | "stalled" | "cancelling" => SubtaskStatus::Running,
+                "paused" => SubtaskStatus::Paused,
                 "waiting_input" | "waiting_approval" => SubtaskStatus::WaitingInput,
                 "done" | "completed" => SubtaskStatus::Completed,
                 "cancelled" => SubtaskStatus::Cancelled,
@@ -12478,13 +12541,10 @@ fn apply_verified_record_body(
                     .map(str::to_owned),
                 attempt: attempt_num,
                 attempt_id,
-                retry_action_digest: data
-                    .get("retryAction")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
                 permission_mode: task_mode,
-                can_retry: matches!(task_status, SubtaskStatus::Failed | SubtaskStatus::Cancelled),
+                can_retry: data["retry"]["action"].is_object(),
                 latest_output: latest_output.clone(),
+                offers: task_offers(&data, ts),
                 updated_at_ms: ts,
             };
             if let Some(existing) = d.state.subtasks.iter_mut().find(|s| s.id == task_id) {
@@ -13092,6 +13152,22 @@ fn apply_verified_record_body(
             // A run that waits for an approval is still the run that a steer has to name.
             let running = matches!(status, "running" | "pending" | "waiting");
             let interrupted = matches!(status, "interrupted" | "cancelled");
+            if data["failure"]["class"] == "usage_limit"
+                && let Some(detail) = d.thread_details.get_mut(thread_id)
+            {
+                // The row of a run that stopped at a usage limit. The clients read the record itself.
+                let view = TimelineItemView::Notice {
+                    id: format!("{item_id}:limit"),
+                    tone: NoticeTone::Info,
+                    text: String::new(),
+                    ts_ms: data["endedAt"].as_i64().unwrap_or(ts),
+                    data: Some(json!({ "code": "usage_limited", "item": item_id, "status": status, "failure": data["failure"] })),
+                };
+                match detail.timeline.iter_mut().find(|item| item.id() == view.id()) {
+                    Some(slot) => *slot = view,
+                    None => detail.timeline.push(view),
+                }
+            }
             if running {
                 d.active_run_items.insert(
                     thread_id.to_owned(),
@@ -13198,6 +13274,26 @@ fn apply_verified_record_body(
     }
     recompute_attention(&mut d.state, &d.thread_details);
     sync_selected_if_matches(d, thread_id);
+}
+
+/// The parts of a task card that say what the user can do with the task next. The clients check them.
+fn task_offers(data: &Value, ts: i64) -> Option<Value> {
+    const OFFERS: [&str; 6] = ["limit", "retry", "reassign", "retirement", "giveUp", "abandoned"];
+    const ABOUT: [&str; 6] = ["task", "attempt", "state", "reason", "target", "isolation"];
+    let mut offers: serde_json::Map<String, Value> =
+        OFFERS.iter().filter(|key| data[**key].is_object()).map(|key| ((*key).to_owned(), data[*key].clone())).collect();
+    if offers.is_empty() {
+        return None;
+    }
+    // Only a move to another place is checked against the text that was sent.
+    let text = offers.contains_key("reassign").then_some("contextSent");
+    for key in ABOUT.into_iter().chain(text) {
+        if let Some(value) = data.get(key) {
+            offers.insert(key.to_owned(), value.clone());
+        }
+    }
+    offers.insert("ts".to_owned(), json!(ts));
+    Some(Value::Object(offers))
 }
 
 fn extract_scalar_quota_fallback(

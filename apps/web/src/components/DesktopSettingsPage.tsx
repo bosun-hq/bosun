@@ -639,7 +639,7 @@ export function DesktopSettingsPage({
             {section === "mcp" && <McpPage source={source} machineId={activeMachine?.id} onSelectMachine={setSelectedMachineId} />}
 
             {currentPage === "general" && <GeneralPage />}
-            {section === "chat" && <ChatPage />}
+            {section === "chat" && <ChatPage source={source} />}
             {section === "notifications" && (
               <NotificationsPage source={source} accountKey={accountKey} activeThreadId={activeThreadId} pushEnv={pushEnvOverride} />
             )}

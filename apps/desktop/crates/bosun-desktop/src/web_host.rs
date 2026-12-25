@@ -1204,6 +1204,13 @@ enum DesktopBridgeAction {
     DeclineLocalMachine,
     SignOut,
     DeleteAccountCopies,
+    ResumeLimit(bosun_client_core::LimitResume),
+    SetUsageLimitChoice {
+        #[serde(default, rename = "onLimit")]
+        on_limit: Option<String>,
+        #[serde(default)]
+        subtasks: Option<bool>,
+    },
     AnswerAccountSwitch {
         accept: bool,
     },
@@ -1878,6 +1885,8 @@ async fn handle_bridge_action(
             ClientAction::RefreshRuntimes { machine_id }
         }
         DesktopBridgeAction::StartLocalUse => ClientAction::StartLocalUse,
+        DesktopBridgeAction::SetUsageLimitChoice { on_limit, subtasks } => ClientAction::SetUsageLimitChoice { on_limit, subtasks },
+        DesktopBridgeAction::ResumeLimit(resume) => ClientAction::ResumeLimit(resume),
         DesktopBridgeAction::AnswerAccountSwitch { accept } => ClientAction::AnswerAccountSwitch { accept },
         DesktopBridgeAction::DeleteAccountCopies => ClientAction::DeleteAccountCopies,
         DesktopBridgeAction::FinishAgentSetup => ClientAction::FinishAgentSetup,
@@ -1964,6 +1973,7 @@ async fn handle_bridge_action(
                     "count": count,
                     "decisionIds": decision_ids
                 }),
+                ActionOutcome::LimitResumed { goes_on } => json!({ "kind": "limitResumed", "goesOn": goes_on }),
                 ActionOutcome::IncomingTaskDecided { remember_skipped } => json!({
                     "kind": "incomingTaskDecided",
                     "rememberSkipped": remember_skipped,

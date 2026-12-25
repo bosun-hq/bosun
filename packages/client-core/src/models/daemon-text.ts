@@ -64,6 +64,7 @@ const REJECTION_TEXT: Readonly<Record<string, string>> = {
   unknown_task: "没有找到这个任务，它可能已经结束。",
   unknown_subtask: "没有找到这个子任务，它可能已经结束。",
   unknown_project: "这台机器上没有这个项目目录，请先在那台机器上添加仓库。",
+  not_a_repo: "找不到这个项目的文件夹，或者它已经不是 Git 仓库。请在那台机器上检查这个文件夹。",
   unknown_target: "没有找到要派发的机器，它可能已经从账号中移除。",
   // Permission
   choice_not_offered: "这个请求不能这样处理，请换一个选项。",
@@ -99,6 +100,11 @@ const REJECTION_TEXT: Readonly<Record<string, string>> = {
   queue_full: "排队的任务太多了，请等一些完成后再试。",
   // Runtime
   usage_limit: "这个运行时的额度用完了，请稍后再试或换一个运行时。",
+  limited: "这个线程正在等额度重置，消息可以先排队。",
+  not_limited: "这次暂停已经结束或变过了，请查看最新内容。",
+  no_reset_time: "不知道额度什么时候重置，不能排定自动继续。",
+  dispatch_unknown: "上次继续是否送达还不清楚，请用「现在重试」确认。",
+  probe_unknown: "这台机器没能确认额度是否已重置，请稍后重试。",
   runtime_unavailable: "运行时没有安装或没有登录，请在那台机器上检查后重试。",
   runtime_disabled: "这个运行时已停用，请在机器设置中启用。",
   runtime_error: "运行时出错了，请重试。",

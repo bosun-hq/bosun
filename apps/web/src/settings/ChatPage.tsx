@@ -1,6 +1,8 @@
 import React from "react";
+import type { BosunDataSource } from "@bosun/client-core";
 import { ChoiceSelect } from "../components/FormControls.tsx";
 import { Toggle } from "../components/kit.tsx";
+import { UsageLimitSettings } from "../components/UsageLimits.tsx";
 import { DesktopSegGroup } from "../screens/UsageTab.tsx";
 import { usePreferences, type AnnouncePreference, type ToolDisplayPreference } from "../state/preferences.tsx";
 import { shortcutHint } from "../state/shortcuts.ts";
@@ -14,7 +16,7 @@ const ANNOUNCEMENTS: readonly { value: AnnouncePreference; label: string }[] = [
 ];
 
 /** 对话与通知 › 对话 */
-export function ChatPage() {
+export function ChatPage({ source }: { source: BosunDataSource }) {
   const { sendKey, duringRun, setDuringRun, chat, setChat } = usePreferences();
   return (
     <div data-testid="settings-chat-page" className="bosun-settings-body">
@@ -40,6 +42,9 @@ export function ChatPage() {
           <ChoiceSelect ariaLabel="播报" testId="chat-setting:announceReplies" value={chat.announce}
             options={ANNOUNCEMENTS} onChange={announce => setChat({ announce })} />
         </Row>
+      </Section>
+      <Section title="达到用量上限时">
+        <UsageLimitSettings source={source} />
       </Section>
     </div>
   );

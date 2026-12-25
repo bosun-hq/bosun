@@ -39,8 +39,7 @@ const BY_CODE: Record<string, Shown | ((data: Data, nameOf?: MachineNameOf) => S
   hash_chain_break: card("danger", "记录链校验失败"),
   snapshot_too_large: line("快照超过大小限制，完整历史仍可查看", "warning"),
   runtime_unavailable: card("danger", "原会话已不可用", "无法接着暂停的会话继续。"),
-  usage_limited: line("已达到用量上限，这一轮已暂停", "warning"),
-  limit_resumed: line("用量已重置，已自动继续"),
+  limit_resumed: line("已接着原会话继续"),
   limit_ended: data => (data.reason === "runtime_switched" ? null : line("这一轮不再续跑")),
   task_not_run: (data, nameOf) => {
     if (data.state === "cancelled") return line("这个任务已取消，没有运行。");
@@ -73,6 +72,8 @@ const BY_CODE: Record<string, Shown | ((data: Data, nameOf?: MachineNameOf) => S
   // The settings themselves, the task's own card or the project's pages show these.
   settings_changed: null,
   task_result_delivered: null,
+  // The run that it stopped says it, with the reason.
+  usage_limited: null,
   limit_postponed: null,
   limit_resume_stopped: null,
   import_project_changed: null,

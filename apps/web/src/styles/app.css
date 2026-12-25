@@ -5139,6 +5139,11 @@ button.bosun-details__row:hover {
   padding: 4px 24px 16px;
 }
 
+/* As wide as the messages above it. */
+.bosun-thread-bottom--desktop .composer-inner {
+  max-width: 760px;
+}
+
 .composer-inner {
   width: 100%;
   max-width: 808px;

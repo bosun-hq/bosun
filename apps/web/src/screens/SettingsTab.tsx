@@ -19,6 +19,7 @@ import { Button, ErrorLine, Spinner, Toggle } from "../components/kit.tsx";
 import { MachinePermissions } from "../components/MachinePermissions.tsx";
 import { RuntimeTile } from "../components/RuntimeLogo.tsx";
 import { AccountPage } from "../settings/AccountPage.tsx";
+import { UsageLimitSettings } from "../components/UsageLimits.tsx";
 import { TOOL_DISPLAYS } from "../settings/ChatPage.tsx";
 import { PERMISSIONS } from "../settings/NotificationsPage.tsx";
 import { LoginMethodsPage } from "../settings/LoginMethodsPage.tsx";
@@ -375,6 +376,9 @@ export function SettingsTab({
             <Toggle testId="settings-execution-location" label="显示执行位置" checked={chat.executionLocation}
               onChange={executionLocation => setChat({ executionLocation })} />
           </div>
+        </Group>
+        <Group label="达到用量上限时">
+          <UsageLimitSettings source={source} />
         </Group>
         <Group label="键盘">
           <PickerRow testId="settings-send-key" label="发送快捷键" value={sendKey} choices={SEND_KEYS} onChange={setSendKey} />

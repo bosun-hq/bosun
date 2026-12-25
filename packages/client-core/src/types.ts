@@ -1,3 +1,4 @@
+import type { RetryOffer } from "./models/task-offers.ts";
 import type { AccountProfile, LoginMethodsPort } from "./login-methods.ts";
 import type { IncomingTask, IncomingTaskDecision, IncomingTaskOutcome } from "./models/incoming-tasks.ts";
 import type { WorkTaskPullRequest } from "./models/pull-requests.ts";
@@ -130,6 +131,8 @@ export interface Machine {
   supportsContextEdits?: boolean;
   /** Threads on this machine can have a brief. */
   supportsThreadBrief?: boolean;
+  /** Can end a pause at a usage limit, switch the runtime at one, and reassign paused subtasks. */
+  supportsPauseActions?: boolean;
   /** A main chat on this machine keeps tickets for later. */
   supportsProjectTickets?: boolean;
   /** The machine keeps the links between Threads and tells their agents about them. */
@@ -264,6 +267,8 @@ export interface ThreadSummary {
   ticketMarks?: Readonly<Record<string, TicketMark>>;
   /** The links that this thread recorded itself. `linkedThreads` joins them with those of the other side. */
   links?: readonly ThreadLink[];
+  /** Set while the thread waits for the reset of a usage limit. Its machine holds what is sent to it. */
+  usagePause?: UsagePause;
   /** The pull request of the branch this thread works on. */
   pullRequest?: WorkTaskPullRequest;
   /** The closing summary, once the agent called the Thread finished. */
@@ -288,6 +293,45 @@ export interface ThreadSummary {
   attachment?: WorkspaceAttachmentView;
   /** The machine reported work in this session's directory that is not pushed anywhere. */
   localChanges?: boolean;
+}
+
+export type UsageLimitWindow = "five_hour" | "weekly" | "primary" | "secondary" | "unknown";
+
+/** Work that stopped at a usage limit and can go on in the same session. */
+export interface UsagePause {
+  pauseId: string;
+  /** What stopped: a run of a thread, or the attempt of a subtask. */
+  run?: string;
+  attempt?: string;
+  /** The local id of the account, never a login. */
+  account: string;
+  window: UsageLimitWindow;
+  resetAt: number | null;
+  autoResume: boolean;
+  resumeAt: number | null;
+  /** How often the account was still limited when the work should have gone on. */
+  postponed: number;
+  since: number;
+  /** Nobody can tell whether the last continue arrived. */
+  deliveryUnknown?: true;
+}
+
+/** Schedules the continue of a pause, takes it back, continues now, or ends the pause. */
+export interface LimitResumeInput {
+  machineId: MachineId;
+  threadId: ThreadId;
+  pauseId: string;
+  run?: string;
+  attempt?: string;
+  enabled: boolean;
+  now?: boolean;
+  end?: boolean;
+}
+
+/** What the account wants to happen at a usage limit. */
+export interface UsageLimitChoice {
+  onLimit: "ask" | "auto";
+  subtasks: boolean;
 }
 
 /** A message that waits in the mailbox of an offline machine. */
@@ -655,8 +699,11 @@ export interface SubtaskItem {
   resultSummary?: string;
   attempt?: number;
   attemptId?: string;
-  retryActionDigest?: string;
+  /** False once it ended and its machine offers no further attempt. */
   canRetry?: boolean;
+  retryOffer?: RetryOffer;
+  /** Set while the attempt waits for the reset of a usage limit. */
+  usagePause?: UsagePause;
   summary: string;
   pendingPrompt?: string;
   updatedAt: number;
@@ -694,6 +741,8 @@ export interface NoticeItem {
   quiet?: boolean;
   /** What the daemon calls it. */
   code?: string;
+  /** The usage limit that stopped a run. */
+  limit?: { run: string; account: string; window: UsageLimitWindow; resetAt: number | null; message?: string };
   ts: number;
 }
 
@@ -1041,6 +1090,11 @@ export interface BosunDataSource {
   approveSubtask(subtaskId: string, decision: "approve_once" | "decline"): Promise<void>;
   cancelSubtask(subtaskId: string): Promise<void>;
   retrySubtask?(subtaskId: string): Promise<void>;
+  /** Resolves with whether the work goes on right now. */
+  resumeLimit?(input: LimitResumeInput): Promise<boolean>;
+  /** Absent while the settings of the account are not known. */
+  usageLimitChoice?(): UsageLimitChoice | undefined;
+  setUsageLimitChoice?(change: Partial<UsageLimitChoice>): Promise<void>;
   openArtifactExternal?(threadId: ThreadId, artifactId: string): Promise<void>;
   loadArtifactPreview?(threadId: ThreadId, artifactId: string): Promise<void>;
 

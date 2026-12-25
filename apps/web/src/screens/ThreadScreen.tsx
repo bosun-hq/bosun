@@ -54,6 +54,7 @@ import { MachineOfflineNotice } from "../components/MachineOfflineNotice.tsx";
 import { canMoveThread, EarlierPartLink, isThreadMovedOrMoving, ThreadMoveNotice } from "../components/MoveThread.tsx";
 import { ThreadMobileHeader } from "../components/MobileHeader.tsx";
 import { MobileComposer } from "../components/MobileComposer.tsx";
+import { LimitDivider, LimitNotice, LimitQueueChips, LimitStripBar, useLimitStrip } from "../components/UsageLimits.tsx";
 import { QueuedBubbles } from "../components/QueuedBubbles.tsx";
 import type { ProjectFiles } from "../components/useProjectFiles.ts";
 import { sendWithDiffNotes } from "../state/diff-notes.ts";
@@ -121,6 +122,7 @@ export function ThreadScreen({
   onNewThread,
   onToggleTerminal,
   onOpenMachineSettings,
+  onOpenUsage,
   onOpenProjectTool,
   onMoveThread,
   onLinkThread,
@@ -155,6 +157,7 @@ export function ThreadScreen({
   onNewThread?: () => void;
   onToggleTerminal?: () => void;
   onOpenMachineSettings: (machineId: string) => void;
+  onOpenUsage?: () => void;
   onOpenProjectTool?: (threadId: ThreadId, tool: ProjectTool) => void;
   /** Asks for another machine, or goes on with a move that stopped. */
   onMoveThread?: (threadId: ThreadId, resume?: boolean) => void;
@@ -275,6 +278,7 @@ export function ThreadScreen({
 
   const { sending, track } = useSendingMessages(threadId, snapshot);
   const preparing = usePreparing(snapshot);
+  const limits = useLimitStrip(source, snapshot?.summary, machine, snapshot?.queued.length ?? 0);
 
   if (!snapshot) {
     return (
@@ -568,6 +572,8 @@ export function ThreadScreen({
         return (
           <DispatchedTasks
             subtasks={group}
+            items={items}
+            pause={summary.usagePause}
             source={source}
             onOpenTarget={openTaskTarget}
             onOpenThread={openTaskThread}
@@ -596,6 +602,8 @@ export function ThreadScreen({
         );
 
       case "notice":
+        if (item.limit) return <LimitNotice item={item} source={source} thread={summary} />;
+        if (item.code === "limit_resumed") return <LimitDivider item={item} />;
         return <Notice item={item} working={summary.running} />;
 
       case "warnings":
@@ -711,7 +719,7 @@ export function ThreadScreen({
 
           {/* Queued messages render as right-aligned dashed bubbles at the end of the timeline (`apps/client/src/ui/QueuedBubbles.tsx`) */}
           <QueuedBubbles
-            items={queued}
+            items={limits.held === null ? queued : []}
             running={summary.running}
             onPromote={async item => {
               if (source.promoteQueued) return source.promoteQueued(threadId, item.id);
@@ -823,6 +831,25 @@ export function ThreadScreen({
         {...(onNewThread ? { onNewThread } : {})}
         {...(onToggleTerminal ? { onToggleTerminal } : {})}
         onOpenMachineSettings={() => onOpenMachineSettings(summary.location.machineId)}
+        {...(limits.strip
+          ? {
+              strip: (
+                <LimitStripBar
+                  key={threadId}
+                  strip={limits.strip}
+                  source={source}
+                  thread={summary}
+                  machine={machine}
+                  now={limits.now}
+                  onOpenUsage={onOpenUsage}
+                  onDismiss={limits.dismiss}
+                />
+              ),
+            }
+          : {})}
+        {...(limits.held !== null
+          ? { held: { placeholder: limits.held, queue: <LimitQueueChips queued={queued} onRemove={id => source.removeQueued(threadId, id)} /> } }
+          : {})}
       />
       )}
       </div>

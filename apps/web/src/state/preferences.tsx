@@ -22,17 +22,20 @@ export interface ChatPreferences {
   announce: AnnouncePreference;
   /** The window's title says what the agents are doing instead of which thread is open. */
   statusInTitle: boolean;
+  /** Says above the composer that 90% of a usage limit is used. */
+  remindLimit: boolean;
 }
 
-export const DEFAULT_CHAT: ChatPreferences = { toolDisplay: "all", executionLocation: true, announce: "status", statusInTitle: false };
+export const DEFAULT_CHAT: ChatPreferences = { toolDisplay: "all", executionLocation: true, announce: "status", statusInTitle: false, remindLimit: true };
 
 function readChat(raw: Partial<ChatPreferences> | undefined): ChatPreferences {
-  const { toolDisplay, executionLocation, announce, statusInTitle } = raw && typeof raw === "object" ? raw : {};
+  const { toolDisplay, executionLocation, announce, statusInTitle, remindLimit } = raw && typeof raw === "object" ? raw : {};
   return {
     toolDisplay: toolDisplay === "failures" || toolDisplay === "focus" ? toolDisplay : "all",
     executionLocation: executionLocation !== false,
     announce: announce === "messages" || announce === "off" ? announce : "status",
     statusInTitle: statusInTitle === true,
+    remindLimit: remindLimit !== false,
   };
 }
 

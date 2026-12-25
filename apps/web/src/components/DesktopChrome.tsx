@@ -88,6 +88,7 @@ import {
   StatusText,
   useQuotaRefresh,
 } from "./StatusQuotaPopover.tsx";
+import { ThreadLimitMark } from "./UsageLimits.tsx";
 import { UsageConsentNote } from "./UsageConsentNote.tsx";
 import {
   buildSidebarGroups,
@@ -959,6 +960,7 @@ export function DesktopSidebar({
                                 </div>
                               )}
                             </div>
+                            <ThreadLimitMark thread={thread} subtasks={threadSubs} />
                             {detailText && (
                               <span
                                 className="bosun-sidebar-thread__detail truncate"

@@ -4,11 +4,12 @@ use std::time::Duration;
 
 use bosun_client_core::{
     ActionOutcome, ApprovalDecision, QuestionAnswer, QuestionReply, AttentionKind, BackoffSchedule, ClientAction, ClientEngine, ConnectionState,
-    CreateThreadRequest, SuccessorRequest, EngineError, LiveEngineConfig, PlanDecision, PlanReviewStatus,
+    CreateThreadRequest, SuccessorRequest, EngineError, LimitResume, LiveEngineConfig, PlanDecision, PlanReviewStatus,
     RelayClient, RelayClientConfig, RelayEvent, RelayWireMessage, SubtaskStatus, TimelineItemView,
     build_signed_command, open_signed_command,
 };
 use bosun_crypto::{
+    canonical_bytes,
     b64u, ed25519_verify, from_b64u_fixed, genesis_hash, random_bytes, sha256, thread_id_of,
 };
 use bosun_protocol::{
@@ -21,6 +22,16 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+/// What the daemon offers on the card of a subtask that can run again.
+fn retry_action() -> Value {
+    json!({
+        "v": 1, "orchestrationVersion": 1, "thread": "thr_parent", "task": "tsk_live_1", "from": "tsk_live_1.a1",
+        "target": "dev_target", "project": "prj_web", "runtime": "codex", "model": "default", "modelSource": "default",
+        "workspace": "shared", "base": null, "returns": null, "text": "DPl8qRmpjuqvmQqergYerDdQolwrBhOH6hfqg5PZ29E",
+        "attachments": [], "refs": [], "dependencies": [], "peers": [], "includeResults": false,
+    })
+}
 
 async fn accept_and_authenticate<S>(
     ws: &mut tokio_tungstenite::WebSocketStream<S>,
@@ -439,6 +450,40 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
                                     "mode": "auto_edit",
                                     "state": "waiting_input",
                                     "title": "Verify eviction ordering",
+                                    "retry": { "used": 0, "limit": 3, "mode": "auto_edit", "action": retry_action() },
+                                }),
+                                native: None,
+                            },
+                            RecordBody {
+                                item: "itm_run_1".into(),
+                                kind: "run".into(),
+                                run: Some("run_limited".into()),
+                                ts: 1006,
+                                status: "failed".into(),
+                                data: json!({ "failure": {
+                                    "class": "usage_limit",
+                                    "retryable": true,
+                                    "message": "resets 6pm",
+                                    "account": "acct_1",
+                                    "window": { "kind": "five_hour" },
+                                    "resetAt": 9_000,
+                                } }),
+                                native: None,
+                            },
+                            RecordBody {
+                                item: "itm_limit".into(),
+                                kind: "limit".into(),
+                                run: Some("run_limited".into()),
+                                ts: 1007,
+                                status: "waiting".into(),
+                                data: json!({
+                                    "pauseId": "pause_1",
+                                    "account": "acct_1",
+                                    "window": { "kind": "five_hour" },
+                                    "resetAt": 9_000,
+                                    "resumeAt": null,
+                                    "autoResume": false,
+                                    "postponed": 0,
                                 }),
                                 native: None,
                             },
@@ -529,13 +574,25 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
                 }
                 "task_retry" => {
                     assert_eq!(body["origin"], "user");
-                    assert!(body.get("action").and_then(Value::as_str).is_some());
+                    // The daemon compares this with the action that it put on the card.
+                    let action = canonical_bytes(&retry_action()).unwrap();
+                    assert_eq!(body["action"], b64u(&sha256(&action)));
                     assert_eq!(body["mode"], "auto_edit");
                     json!({
                         "op": "command_result",
                         "replyTo": env.id,
                         "outcome": "accepted",
                         "disposition": "applied",
+                    })
+                }
+                "limit_resume" => {
+                    assert_eq!(body["origin"], "user");
+                    assert_eq!((&body["pauseId"], &body["run"]), (&json!("pause_1"), &json!("run_limited")));
+                    json!({
+                        "op": "command_result",
+                        "replyTo": env.id,
+                        "outcome": "accepted",
+                        "disposition": if body["now"] == true { "dispatched" } else { "applied" },
                     })
                 }
                 other => json!({
@@ -821,6 +878,33 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
         .unwrap();
     assert_eq!(retried.status, SubtaskStatus::Running);
     assert_eq!(retried.attempt, 2);
+
+    // 3a. A usage limit pauses the thread, and the answer names that pause.
+    let thread = engine.state().threads.into_iter().find(|t| t.id == thread_id).unwrap();
+    let limit = thread.project.limit.expect("the pause is part of the thread");
+    assert_eq!((&limit["status"], &limit["data"]["pauseId"]), (&json!("waiting"), &json!("pause_1")));
+    let detail = engine.all_thread_details().remove(&thread_id).unwrap();
+    assert!(
+        detail.timeline.iter().any(|item| matches!(
+            item,
+            TimelineItemView::Notice { id, .. } if id == "itm_run_1:limit" || id == "run_limited:limit"
+        )),
+        "the run says why it stopped"
+    );
+    let answer = |now: bool| LimitResume {
+        machine_id: machine_id.device.clone(),
+        thread: thread_id.clone(),
+        pause_id: "pause_1".into(),
+        run: Some("run_limited".into()),
+        attempt: None,
+        enabled: true,
+        now: now.then_some(true),
+        end: None,
+    };
+    for now in [false, true] {
+        let outcome = engine.dispatch(ClientAction::ResumeLimit(answer(now))).await.unwrap();
+        assert!(matches!(outcome, ActionOutcome::LimitResumed { goes_on } if goes_on == now), "{outcome:?}");
+    }
 
     // 4. Antigravity (agy) thread creation keeps the chosen mode and sends its profile
     let agy_created = engine
