@@ -2723,6 +2723,7 @@ It still asks about:
 - anything that names credentials (`~/.ssh`, `~/.gnupg`, `~/.aws`, `.env`
   files, key files, sign-in files of the runtimes and the like);
 - writes to protected paths, and commands that stop Bosun itself;
+- `git push`, and commands that run as the administrator (`sudo`);
 - commands that delete, move, overwrite or change the owner or permissions
   of something outside the project and the temporary folders, that remove
   the project folder or its `.git`, or that format disks or shut down;
@@ -6099,7 +6100,7 @@ A mode is never widened (hard rule 4).
 
 **Approval of delegated actions.**
 - **`read_only` caller.** `spawn_task`, `retry_task` and `send_to_task` are refused with `read_only`. `list_targets`, `task_status`, `read_ref` and `cancel_task` of the caller's own tasks are allowed. Reporting with `submit_task_result` is allowed for the authenticated structured child in every mode.
-- **`auto_edit` caller.** Calls proceed without approval, for every runtime, project, machine and number of subtasks, within the inherited ceiling and the target's accept policy. Two things still ask: the person's own `ask` policy for tasks on this machine, and a retry of a task that the person declined.
+- **`auto_edit` caller.** Calls proceed without approval, for every runtime, project, machine and number of subtasks, within the inherited ceiling and the target's accept policy. Three things still ask: a subtask of a runtime that runs only under a profile, the person's own `ask` policy for tasks on this machine, and a retry of a task that the person declined.
 - **`approval_required` caller.** Each `spawn_task`, `retry_task` or `send_to_task` raises an `approval_request` in the parent thread with `type: "tool"`. Its `action` is `{ server: "bosun", name, input }`, where `input` is the **fully resolved action** as it will be sent:
   - `target`, `attempt`, `project`, `runtime`, `model`;
   - the effective `mode`;

@@ -1,7 +1,8 @@
 //! The few shell commands that ask a person even in `auto_edit`: those that reach credentials, hooks,
-//! the agent's own settings or Bosun, and those that clearly destroy something outside the project.
-//! Everything else runs without a question. This reads the command's text, so it is a safety net for
-//! honest mistakes and not a sandbox.
+//! the agent's own settings or Bosun, those that clearly destroy something outside the project, and
+//! those that publish commits or run as the administrator. Everything else, installing packages
+//! included, runs without a question. This reads the command's text, so it is a safety net for honest
+//! mistakes and not a sandbox.
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -21,9 +22,11 @@ const SETTINGS: &[&str] = &[".claude", ".codex", ".bosun", ".bosunrc", "bosun.to
 
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ash", "ksh", "fish"];
 
+const AS_ADMINISTRATOR: &[&str] = &["sudo", "doas", "su"];
+
 /// Commands that only start another one, and words of the shell's own grammar.
 const WRAPPERS: &[&str] = &[
-    "sudo", "doas", "env", "nohup", "nice", "ionice", "timeout", "time", "command", "builtin", "exec", "stdbuf",
+    "env", "nohup", "nice", "ionice", "timeout", "time", "command", "builtin", "exec", "stdbuf",
     "setsid", "xargs", "caffeinate", "if", "then", "else", "elif", "do", "while", "until", "!", "{",
 ];
 
@@ -108,6 +111,9 @@ impl<'a> Scan<'a> {
                 continue;
             }
             let wrapper = base(first).to_owned();
+            if AS_ADMINISTRATOR.contains(&wrapper.as_str()) {
+                return true;
+            }
             if !WRAPPERS.contains(&wrapper.as_str()) {
                 break;
             }
@@ -181,7 +187,7 @@ impl<'a> Scan<'a> {
                 let elsewhere = args.windows(2).any(|w| w[0] == "-C" && self.is_outside_or_unknown(&w[1]))
                     || self.cwd.as_ref().is_none_or(|cwd| self.is_outside(cwd));
                 let hooks = args.iter().any(|a| a.to_ascii_lowercase().contains("core.hookspath")) && !has(&["--get"]);
-                hooks || has(&["credential"]) || (elsewhere && (has(&["clean"]) || (has(&["reset"]) && has(&["--hard"]))))
+                hooks || git_subcommand(args) == Some("push") || has(&["credential"]) || (elsewhere && (has(&["clean"]) || (has(&["reset"]) && has(&["--hard"]))))
             }
             "diskutil" => args.first().is_some_and(|a| {
                 let a = a.to_ascii_lowercase();
@@ -297,6 +303,19 @@ impl<'a> Scan<'a> {
 
 fn base(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
+}
+
+/// The subcommand after the options of `git` itself.
+fn git_subcommand(args: &[String]) -> Option<&str> {
+    let mut rest = args.iter().map(String::as_str);
+    while let Some(arg) = rest.next() {
+        match arg {
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => drop(rest.next()),
+            arg if arg.starts_with('-') => {}
+            arg => return Some(arg),
+        }
+    }
+    None
 }
 
 fn assignment(word: &str) -> Option<(&str, &str)> {
@@ -498,12 +517,12 @@ mod tests {
         let other = outside.path().display();
 
         for free in [
-            "make && npm test", "npm install left-pad", "git push origin main", "git commit -m \"rm the .env notes; done\"",
+            "make && npm test", "npm install left-pad", "git stash push", "git commit -m \"rm the .env notes; done\"",
             "curl -s https://example.com | jq .", "rm -rf node_modules dist", "rm -rf ./src/*", "rm -rf /tmp/build",
             "D=$(mktemp -d) && rm -rf \"$D\"", "find . -name '*.log' -delete", "python3 -c 'print(1)'", "bash -c 'rm -rf build'",
             "cat src/hooks/useThing.ts", "echo x > src/a.txt", "echo x > /dev/null 2>&1", "sed -i s/a/b/ src/hooks/a.ts",
             "cat <<'EOF' > README.md\nrm -rf / is dangerous\nEOF", "cat .env.example", "git log --oneline | head",
-            "for f in a b; do rm \"src/x\"; done", "cat .claude/settings.json", "sudo -n true", "ls ~", "cd src && rm -rf gen",
+            "for f in a b; do rm \"src/x\"; done", "cat .claude/settings.json", "ls ~", "cd src && rm -rf gen",
             "mv src/a src/b", "chmod +x run.sh", "echo $((1 << 3))", "kill 123", "xargs rm < list.txt",
         ] {
             assert!(!needs_person(free, &place), "{free}");
@@ -511,7 +530,8 @@ mod tests {
         for asks in [
             "rm -rf ~".to_owned(), "rm -rf /".into(), "rm -rf /*".into(), "rm -rf $HOME/Documents".into(), "rm -rf \"$UNSET\"/x".into(),
             format!("rm -rf {other}"), "rm -rf ../elsewhere".into(), "rm -rf link/notes".into(), "rm -rf .".into(), "rm -rf .git".into(),
-            "sudo rm -rf /usr/local".into(), "bash -lc \"rm -rf ~/x\"".into(), "cd ~ && rm -rf x".into(), "true; (cd / && rm -rf usr)".into(),
+            "sudo rm -rf /usr/local".into(), "sudo -n true".into(), "make && sudo make install".into(),
+            "git push origin main".into(), "git -C . -c a=b push".into(), "bash -c 'git push --force'".into(), "bash -lc \"rm -rf ~/x\"".into(), "cd ~ && rm -rf x".into(), "true; (cd / && rm -rf usr)".into(),
             format!("find {other} -name x -delete"), "find ~ -exec rm {} ;".into(), format!("echo x > {other}/notes"),
             "bash <<EOF\nrm -rf ~/x\nEOF".into(), "echo \"$(rm -rf ~/x)\"".into(), "mv ~/Documents .".into(), "dd if=/dev/zero of=/dev/disk2".into(),
             "chmod -R 777 /etc".into(), "mkfs.ext4 /dev/sda1".into(), "diskutil eraseDisk JHFS+ x disk2".into(), "shutdown -h now".into(),
