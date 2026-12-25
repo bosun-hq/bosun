@@ -937,7 +937,7 @@ async fn a_task_from_another_machine_is_a_request_and_never_a_thread() {
     let text = "改".repeat(500);
     let request = |extra: Value| {
         let mut data = json!({
-            "request": "req_1", "source": h.machine.device, "task": "tsk_1", "attempt": "tsk_1.a1",
+            "request": "req_1", "source": h.laptop.device, "task": "tsk_1", "attempt": "tsk_1.a1",
             "spawnDigest": "A".repeat(43), "project": "prj_1", "runtime": "codex", "mode": "auto",
             "textPreview": "改".repeat(341), "expiresAt": now_ms() + 60_000, "policyRevision": 1,
         });
