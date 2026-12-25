@@ -13119,6 +13119,8 @@ pub(crate) mod tests {
     async fn encrypted_client_rpc_parity_ops_and_closed_replies_roundtrip() {
         let tmp = tempdir().unwrap();
         let daemon = start_test_daemon(tmp.path()).await;
+        // The task below must still be there when it is cancelled.
+        daemon.shared.config.lock().unwrap().task_policy_default_decision = Some("ask".into());
         let (mut client, bundle, _list) = bootstrap_and_auth_client(&daemon).await;
 
         client

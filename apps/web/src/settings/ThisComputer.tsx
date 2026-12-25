@@ -3,7 +3,7 @@ import type { BosunDataSource, Machine } from "@bosun/client-core";
 import { Button, ErrorLine } from "../components/kit.tsx";
 import { Icon } from "../components/Icon.tsx";
 import { LocalMachineSteps, useLocalMachineAnswer } from "../components/LocalMachineModal.tsx";
-import { StateDot } from "./parts.tsx";
+import { Row, StateDot } from "./parts.tsx";
 import "../styles/settings.css";
 
 const PLATFORMS: Readonly<Record<string, string>> = { macos: "macOS", linux: "Linux" };
@@ -49,5 +49,19 @@ export function ThisComputer({ source, machine }: { source: BosunDataSource; mac
         </p>
       )}
     </section>
+  );
+}
+
+/** For this computer when it is offline: its background service is stopped or gives no answer. */
+export function RestartService({ source }: { source: BosunDataSource }) {
+  const { busy, error, answer } = useLocalMachineAnswer(allow => source.answerLocalMachineOffer!(allow));
+  if (!source.answerLocalMachineOffer) return null;
+  return (
+    <div className="set-divided">
+      <Row last label="后台服务没有响应" detail="重启后这台电脑会重新上线。正在进行的回复可能会中断，会话和任务都不会丢。"
+        note={error && <ErrorLine testId="settings-restart-service-error">{error}</ErrorLine>}>
+        <Button testId="settings-restart-service" label={error ? "重试" : "重启服务"} busyLabel="正在重启…" busy={busy !== null} compact onClick={() => answer(true)} />
+      </Row>
+    </div>
   );
 }

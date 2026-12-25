@@ -311,7 +311,13 @@ describe("signing in is the only step", () => {
     };
     /** What an update does to a build with another signature: the data of the app stays, and can't be read. */
     const makeUnreadable = () => writeFileSync(join(root, "app", "client.sqlite"), crypto.getRandomValues(new Uint8Array(8192)));
-    return { openApp, signInApp, restart, stopDaemon, makeUnreadable };
+    /** A daemon that is there and does nothing any more. */
+    const freezeDaemon = () => {
+      const ids = daemons();
+      ids.forEach(id => process.kill(id, "SIGSTOP"));
+      return ids;
+    };
+    return { openApp, signInApp, restart, stopDaemon, freezeDaemon, daemons, makeUnreadable };
   };
 
   test.skipIf(!existsSync(PROBE_BIN) || !existsSync(BOSUND_BIN))(
@@ -496,5 +502,31 @@ describe("signing in is the only step", () => {
       expect(app.devices().filter(d => d.revokedAt === undefined)).toHaveLength(3);
     },
     120_000,
+  );
+
+  test.skipIf(!existsSync(PROBE_BIN) || !existsSync(BOSUND_BIN))(
+    "a daemon that gives no answer is replaced, on request and by itself; one that was stopped is left alone",
+    async () => {
+      const mac = computer();
+      const { app } = await mac.openApp();
+      await app.startLocalUse();
+      const local = await waitFor(() => app.machines().find(m => m.online)?.id);
+      const [first] = mac.freezeDaemon();
+      await app.answerLocalMachineOffer(true);
+      expect(mac.daemons()).not.toContain(first);
+      await waitFor(() => app.machines().some(m => m.id === local && m.online), 30_000);
+
+      await mac.signInApp(app, "handover-frozen@example.test");
+      await app.answerLocalMachineOffer(true);
+      const machine = await waitFor(() => app.machines().find(m => m.online)?.id);
+      const [second] = mac.freezeDaemon();
+      await waitFor(() => mac.daemons().length > 0 && !mac.daemons().includes(second!), 100_000);
+      await waitFor(() => app.machines().some(m => m.id === machine && m.online), 30_000);
+
+      await mac.stopDaemon();
+      await Bun.sleep(35_000);
+      expect(mac.daemons()).toEqual([]);
+    },
+    300_000,
   );
 });

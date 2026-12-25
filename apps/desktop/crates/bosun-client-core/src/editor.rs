@@ -138,6 +138,9 @@ pub struct LocalDaemonStatus {
     #[serde(default)]
     pub commit: Option<String>,
     pub socket_path: Option<PathBuf>,
+    /// It is there and gives no answer.
+    #[serde(default)]
+    pub silent: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -712,8 +715,9 @@ pub fn inspect_local_daemon(
             let sock_path = sock_dir.join("local-relay.sock");
             if let Ok(mut client) = LocalPairClient::connect_path(&sock_path, LOCAL_RELAY_MAX_BYTES) {
                 let probe = json!({ "v": 0, "t": "local_status" }).to_string();
+                status.silent = true;
                 if client.send_line(&probe).is_ok()
-                    && let Ok(Some(reply_line)) = client.recv_line(Duration::from_secs(2))
+                    && let Ok(Some(reply_line)) = client.recv_line(Duration::from_secs(2)).inspect(|_| status.silent = false)
                     && let Ok(val) = serde_json::from_str::<Value>(&reply_line)
                     && val.get("t").and_then(Value::as_str) == Some("local_status_result")
                 {
@@ -1207,6 +1211,33 @@ fn socket_option<T>(stream: &UnixStream, level: libc::c_int, name: libc::c_int) 
         return None;
     }
     Some(unsafe { value.assume_init() })
+}
+
+/// Ends the daemon of `home` that gives no answer: as usual first, and by force when that does nothing. The
+/// process that holds its socket is the one that its pid file names, so no other process can be meant.
+#[cfg(unix)]
+pub(crate) fn stop_silent_daemon(home: Option<&Path>) -> Result<(), EditorError> {
+    let home = home.map(Path::to_path_buf).or_else(daemon_state_home).ok_or(EditorError::DaemonUnavailable)?;
+    let pid = || {
+        let record: Value = serde_json::from_str(&read_owner_file(&home.join("bosund.pid"), 8192)?).ok()?;
+        let pid = libc::pid_t::try_from(record["pid"].as_u64()?).ok().filter(|pid| *pid > 1)?;
+        connect_editor_socket(&home, pid).map(|_| pid)
+    };
+    let known = pid().ok_or(EditorError::DaemonUnavailable)?;
+    for (signal, wait) in [(libc::SIGTERM, 25), (libc::SIGKILL, 5)] {
+        if unsafe { libc::kill(known, signal) } != 0 {
+            break;
+        }
+        let deadline = Instant::now() + Duration::from_secs(wait);
+        while Instant::now() < deadline {
+            // The service manager may have started the next one already.
+            if pid() != Some(known) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    if pid() == Some(known) { Err(EditorError::DaemonUnavailable) } else { Ok(()) }
 }
 
 #[cfg(unix)]

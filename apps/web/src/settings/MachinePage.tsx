@@ -5,6 +5,7 @@ import { Button, ErrorLine } from "../components/kit.tsx";
 import { Icon } from "../components/Icon.tsx";
 import { MachinePermissions } from "../components/MachinePermissions.tsx";
 import { RemoveDialog, RenameDialog, useRemovals } from "./device-dialogs.tsx";
+import { RestartService } from "./ThisComputer.tsx";
 import { Row, Section, StateDot } from "./parts.tsx";
 import "../styles/settings.css";
 
@@ -40,6 +41,7 @@ export function MachinePage({ source, machine }: { source: BosunDataSource; mach
         <Button testId="settings-machine-rename" label="重命名" variant="tertiary" compact disabled={!reachable} onClick={() => setDialog("rename")} />
       )}
     </header>
+    {machine.isLocal && !machine.online && !machine.presenceUnknown && <RestartService source={source} />}
     <WorkspaceCleanup key={machine.id} source={source} machine={machine} />
     <MachinePermissions source={source} machine={machine} />
     {source.removeDevice && (
