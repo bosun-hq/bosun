@@ -866,6 +866,7 @@ describe("Shared Web Login UX, Skeleton Session Check & Pending OTP Cooldown", (
       subscribe: () => () => {},
       authStateKind: () => "signed_out",
       accountSwitch: () => undefined,
+      earlierSignInLocked: () => false,
       accountRefusal: () => undefined,
       desktopAuthProviders: async () => ({ email: true, github: true, google: true }),
       startDesktopOAuth: async (_url: string, provider: string) => {
