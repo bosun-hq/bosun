@@ -61,7 +61,9 @@ use crate::local_store::{
 #[cfg(unix)]
 use crate::pairing::run_local_machine_pair_sponsor;
 use crate::oauth_return::OAuthReturnListener;
-use crate::pairing::{run_pair_joiner_ws, run_pair_sponsor_ws};
+use crate::pairing::{
+    JoinRequestError, finish_pair_joiner_ws, open_pair_joiner_ws, run_pair_sponsor_ws,
+};
 use crate::power;
 #[cfg(unix)]
 use crate::relay::{prepare_local_direct_relay, spawn_local_unix_relay};
@@ -151,6 +153,39 @@ pub enum EngineError {
     MachineInvite { code: String },
     #[error("Editor/daemon error: {0}")]
     Editor(#[from] EditorError),
+}
+
+impl EngineError {
+    /// What a failed sign-in step can be told by: the account service's own code where it sent one,
+    /// with its HTTP status, or a code for what went wrong on the way to it.
+    pub fn sign_in_failure(&self) -> Option<(String, Option<u16>)> {
+        let own = |code: &str| Some((code.to_owned(), None));
+        match self {
+            Self::AccountHttp(AccountHttpError::HttpStatus { status, message }) => {
+                let code = if *status == 429 {
+                    Some("rate_limit".to_owned())
+                } else {
+                    serde_json::from_str::<Value>(message).ok().and_then(|body| {
+                        ["code", "error", "message"]
+                            .iter()
+                            .find_map(|key| body.get(key)?.as_str().map(str::to_owned))
+                    })
+                };
+                Some((code.unwrap_or_else(|| "http_error".into()), Some(*status)))
+            }
+            Self::AccountHttp(AccountHttpError::Transport(_)) => own("offline"),
+            Self::AccountHttp(AccountHttpError::InvalidUrl(_)) => own("invalid_server"),
+            Self::AccountHttp(_) => own("bad_response"),
+            Self::OAuthSignIn { code, .. } => own(code),
+            Self::Relay(RelayError::Transport(_) | RelayError::Closed) => own("offline"),
+            Self::Relay(RelayError::InvalidUrl(_)) => own("invalid_server"),
+            Self::Relay(RelayError::Protocol(code)) => own(code),
+            Self::Relay(RelayError::AuthFailed(_) | RelayError::Crypto(_)) => {
+                own("verification_failed")
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -470,6 +505,8 @@ pub enum ClientAction {
         email: Option<String>,
     },
     CancelDevicePairing,
+    /// Asks the account service whether a device that can approve this one is there.
+    CheckDeviceSponsors,
     RespondDeviceJoin {
         id: String,
         approve: bool,
@@ -850,6 +887,7 @@ impl std::fmt::Debug for ClientAction {
                 .field("email", email)
                 .finish(),
             Self::CancelDevicePairing => f.write_str("CancelDevicePairing"),
+            Self::CheckDeviceSponsors => f.write_str("CheckDeviceSponsors"),
             Self::RespondDeviceJoin { id, approve } => f
                 .debug_struct("RespondDeviceJoin")
                 .field("id", id)
@@ -990,6 +1028,11 @@ pub enum ActionOutcome {
         sponsor_reachable: bool,
         pair_v1: bool,
         has_passphrase_vault: bool,
+    },
+    DeviceSponsors {
+        online: bool,
+        reachable: bool,
+        pair_v1: bool,
     },
     PairingStarted {
         pairing_id: String,
@@ -5826,7 +5869,7 @@ impl ClientEngine {
                 .to_owned();
 
                 let (sas_tx, sas_rx) = oneshot::channel();
-                let (cancel_tx, cancel_rx) = oneshot::channel();
+                let (cancel_tx, mut cancel_rx) = oneshot::channel();
                 let engine = self.clone();
                 let bg_http_origin = http_origin.clone();
                 let bg_ws_url = ws_url.clone();
@@ -5836,7 +5879,7 @@ impl ClientEngine {
                 let bg_device = fresh_device.clone();
 
                 let handle = tokio::spawn(async move {
-                    let res = run_pair_joiner_ws(
+                    let session = match open_pair_joiner_ws(
                         &bg_http_origin,
                         &bg_ws_url,
                         bg_cookie.as_str(),
@@ -5844,7 +5887,24 @@ impl ClientEngine {
                         &bg_device,
                         &device_name,
                         &platform,
-                        sas_tx,
+                        &mut cancel_rx,
+                    )
+                    .await
+                    {
+                        Ok(session) => session,
+                        Err(err) => {
+                            let _ = sas_tx.send(Err(err));
+                            return;
+                        }
+                    };
+                    let _ = sas_tx.send(Ok(session.prompt.clone()));
+                    let res = finish_pair_joiner_ws(
+                        session,
+                        &bg_ws_url,
+                        &bg_account,
+                        &bg_device,
+                        &device_name,
+                        &platform,
                         cancel_rx,
                     )
                     .await;
@@ -5862,20 +5922,22 @@ impl ClientEngine {
                             {
                                 let _ = c.sign_out(&old.session_cookie).await;
                             }
-                            if let Err(err) = engine.finalize_live_sign_in(
+                            if engine.finalize_live_sign_in(
                                 &bg_account,
                                 &bg_email,
                                 &bg_http_origin,
                                 &bg_ws_url,
                                 bg_device,
                                 &verified_entries,
-                            ) {
+                            )
+                            .is_err()
+                            {
                                 let _ = engine.mutate(|d| {
                                     push_toast(
                                         &mut d.state,
                                         NoticeTone::Error,
                                         "新设备初始化失败".into(),
-                                        Some(err.to_string()),
+                                        Some("请退出 Bosun 再打开，然后重新登录。".into()),
                                     );
                                     Ok(())
                                 });
@@ -5889,22 +5951,31 @@ impl ClientEngine {
                             );
                         }
                         Err(err) => {
-                            let msg = err.to_string();
+                            let (title, detail) = match &err {
+                                RelayError::Protocol(code) if code == "cancelled" => (None, None),
+                                RelayError::Protocol(code) if code == "declined" => {
+                                    (Some("已登录设备拒绝了此次登录请求"), None)
+                                }
+                                RelayError::Protocol(code) if code == "expired" => {
+                                    (Some("设备批准请求已过期，请重新发起"), None)
+                                }
+                                RelayError::Transport(_) | RelayError::Closed => (
+                                    Some("设备批准未完成"),
+                                    Some("和另一台设备的连接断开了，请重新请求批准。"),
+                                ),
+                                _ => (
+                                    Some("设备批准未完成"),
+                                    Some("没能核对另一台设备的批准，请重新请求。"),
+                                ),
+                            };
                             let _ = engine.mutate(|d| {
                                 d.active_pairing_join = None;
-                                if !msg.contains("cancelled") {
-                                    let title = if msg.contains("declined") {
-                                        "已登录设备拒绝了此次登录请求"
-                                    } else if msg.contains("expired") {
-                                        "设备批准请求已过期，请重新发起"
-                                    } else {
-                                        "设备批准未完成"
-                                    };
+                                if let Some(title) = title {
                                     push_toast(
                                         &mut d.state,
                                         NoticeTone::Error,
                                         title.into(),
-                                        Some(msg.clone()),
+                                        detail.map(str::to_owned),
                                     );
                                 }
                                 Ok(())
@@ -5928,10 +5999,13 @@ impl ClientEngine {
                         expires_at_ms: prompt.expires_at_ms,
                         auto_completing: prompt.auto_completing,
                     }),
-                    Ok(Err(msg)) => {
+                    Ok(Err(err)) => {
                         let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
                         guard.active_pairing_join = None;
-                        Err(EngineError::InvalidInput(msg))
+                        Err(match err {
+                            JoinRequestError::Account(err) => EngineError::AccountHttp(err),
+                            JoinRequestError::Relay(err) => EngineError::Relay(err),
+                        })
                     }
                     Err(_) => {
                         let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -5952,6 +6026,34 @@ impl ClientEngine {
                     active.handle.abort();
                 }
                 Ok(ActionOutcome::Ok)
+            }
+
+            ClientAction::CheckDeviceSponsors => {
+                let (http_origin, account_id, session_cookie) = {
+                    let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(pending) = guard.pending_account_session.as_ref() else {
+                        return Err(EngineError::InvalidInput(
+                            "登录会话已过期，请重新登录。".into(),
+                        ));
+                    };
+                    (
+                        pending.http_origin.clone(),
+                        pending.account_id.clone(),
+                        pending.session_cookie.clone(),
+                    )
+                };
+                let profile = AccountHttpClient::new(&http_origin)?
+                    .get_account(&session_cookie)
+                    .await?
+                    .filter(|profile| profile.account_id == account_id)
+                    .ok_or_else(|| {
+                        EngineError::InvalidInput("登录会话已变更，请重新登录。".into())
+                    })?;
+                Ok(ActionOutcome::DeviceSponsors {
+                    online: profile.sponsor_online,
+                    reachable: profile.sponsor_reachable,
+                    pair_v1: profile.pair_v1,
+                })
             }
 
             ClientAction::RespondDeviceJoin { id, approve } => {

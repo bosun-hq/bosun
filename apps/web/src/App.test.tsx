@@ -1307,6 +1307,7 @@ describe("Bosun Mobile Web PWA", () => {
   it("supports desktop bridge existing-account approval request and avoids dead-end buttons when no sponsor is online", async () => {
     setDesktopViewport();
     const calls: string[] = [];
+    const later = { online: false, gone: false };
     const makeBridge = (sponsorOnline: boolean) =>
       new DesktopBridgeDataSource(
         { baseUrl: "http://127.0.0.1:41236", token: "tok_pair", client: "bosun-desktop" },
@@ -1351,7 +1352,27 @@ describe("Bosun Mobile Web PWA", () => {
                 { status: 200 },
               );
             }
+            if (body.kind === "checkDeviceSponsors") {
+              return new Response(
+                JSON.stringify({
+                  ok: true,
+                  outcome: { kind: "deviceSponsors", sponsorOnline: later.online, sponsorReachable: later.online, pairV1: true },
+                }),
+                { status: 200 },
+              );
+            }
             if (body.kind === "startDevicePairing") {
+              if (later.gone) {
+                later.gone = false;
+                return new Response(
+                  JSON.stringify({
+                    ok: false,
+                    error: 'Account HTTP error: Account service returned HTTP 409: {"error":"no_sponsor"}',
+                    account: { code: "no_sponsor", status: 409 },
+                  }),
+                  { status: 400 },
+                );
+              }
               return new Response(
                 JSON.stringify({
                   ok: true,
@@ -1399,9 +1420,27 @@ describe("Bosun Mobile Web PWA", () => {
     fireEvent.click(screen.getByTestId("signin-verify-otp-btn"));
     await waitFor(() => expect(screen.getByTestId("signin-no-online-sponsor")).toBeInTheDocument());
     expect(screen.queryByTestId("signin-pair-start-btn")).not.toBeInTheDocument();
+    expect(screen.getByTestId("signin-no-online-sponsor")).toHaveTextContent("网页版");
+
+    // 3. Asking again finds nobody: a quiet line, no error
+    fireEvent.click(screen.getByTestId("signin-recheck-btn"));
+    await waitFor(() => expect(screen.getByTestId("signin-status")).toHaveTextContent("还是没有检测到"));
+    expect(screen.queryByTestId("signin-error")).not.toBeInTheDocument();
+
+    // 4. A device that leaves between the check and the request: back to the same quiet card
+    later.online = true;
+    later.gone = true;
+    fireEvent.click(screen.getByTestId("signin-recheck-btn"));
+    await waitFor(() => expect(later.gone).toBe(false));
+    await waitFor(() => expect(screen.getByTestId("signin-no-online-sponsor")).toBeInTheDocument());
+    expect(screen.getByTestId("signin-status")).toHaveTextContent("还是没有检测到");
+    expect(document.body.textContent).not.toMatch(/HTTP|no_sponsor/);
+
+    // 5. It is back: the card notices without a click and asks for approval
+    await waitFor(() => expect(screen.getByTestId("signin-pair-sas")).toHaveTextContent("654321"), { timeout: 8_000 });
     unmountOffline();
     bridgeOffline.close();
-  });
+  }, 15_000);
 
   it("renders desktop Usage, Settings, Tasks (list/map + TaskOrchestratorModal), and responsive 960px/900px StatusBar cleanly", async () => {
     Object.defineProperty(window, "innerWidth", { value: 960, writable: true, configurable: true });

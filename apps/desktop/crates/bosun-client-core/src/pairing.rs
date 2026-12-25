@@ -3,7 +3,7 @@
 //!
 //! Supports BOTH directions:
 //! - Sponsor (`run_pair_sponsor_ws`): online Mac approves a joining fresh Web/client device.
-//! - Joiner (`run_pair_joiner_ws`): fresh Mac requests approval from an online Web/client sponsor.
+//! - Joiner (`open_pair_joiner_ws`, `finish_pair_joiner_ws`): fresh Mac requests approval from an online Web/client sponsor.
 
 use std::collections::BTreeMap;
 #[cfg(unix)]
@@ -28,7 +28,7 @@ use tokio::sync::oneshot;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use url::Url;
 
-use crate::account_http::AccountHttpClient;
+use crate::account_http::{AccountHttpClient, AccountHttpError};
 #[cfg(unix)]
 use crate::editor;
 use crate::relay::{
@@ -142,6 +142,8 @@ fn is_safe_display_name(s: &str) -> bool {
         })
 }
 
+const PAIR_MESSAGE_TIMEOUT: &str = "Timed out waiting for pairing message";
+
 struct RendezvousWs {
     ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
     rv_b64: String,
@@ -158,13 +160,11 @@ impl RendezvousWs {
         loop {
             let now = tokio::time::Instant::now();
             if now >= deadline {
-                return Err(RelayError::Transport(
-                    "Timed out waiting for pairing message".into(),
-                ));
+                return Err(RelayError::Transport(PAIR_MESSAGE_TIMEOUT.into()));
             }
             let frame = tokio::time::timeout(deadline - now, self.ws.next())
                 .await
-                .map_err(|_| RelayError::Transport("Timed out waiting for pairing message".into()))?;
+                .map_err(|_| RelayError::Transport(PAIR_MESSAGE_TIMEOUT.into()))?;
             match frame {
                 Some(Ok(Message::Text(txt))) => {
                     let val: Value = serde_json::from_str(txt.as_str())
@@ -682,10 +682,26 @@ pub async fn run_pair_sponsor_ws(
     Ok(final_list.entries().to_vec())
 }
 
-/// Runs the Joiner side of §11.8 SAS pairing (`proto: 1` single-step) so a fresh Mac can securely
-/// join an existing account approved by an online Web/client sponsor.
+/// Why an approval request ended before there were digits to compare.
+#[derive(Debug, thiserror::Error)]
+pub enum JoinRequestError {
+    #[error(transparent)]
+    Account(#[from] AccountHttpError),
+    #[error(transparent)]
+    Relay(#[from] RelayError),
+}
+
+/// A signed-in device answered, and both sides can show the same digits.
+pub struct JoinerSession {
+    link: RendezvousWs,
+    channel: PairChannel,
+    pub prompt: JoinerSasPrompt,
+}
+
+/// Starts the Joiner side of §11.8 SAS pairing (`proto: 1` single-step), with which a fresh Mac joins
+/// an existing account: announces it and agrees on the digits with the device that answers.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_pair_joiner_ws(
+pub async fn open_pair_joiner_ws(
     http_origin: &str,
     ws_url: &str,
     session_cookie: &str,
@@ -693,109 +709,100 @@ pub async fn run_pair_joiner_ws(
     device: &DeviceIdentity,
     device_name: &str,
     platform: &str,
-    sas_tx: oneshot::Sender<Result<JoinerSasPrompt, String>>,
-    mut cancel_rx: oneshot::Receiver<()>,
-) -> Result<Vec<Value>, RelayError> {
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> Result<JoinerSession, JoinRequestError> {
     let rv = random_bytes::<16>();
     let rv_b64 = b64u(&rv);
-    let connect_timeout = Duration::from_secs(20);
-
-    let mut link = match RendezvousWs::connect(ws_url, "pair_open", &rv_b64, connect_timeout).await {
-        Ok(l) => l,
-        Err(err) => {
-            let _ = sas_tx.send(Err(err.to_string()));
-            return Err(err);
-        }
-    };
-    let expires_at_ms = link.expires_at_ms;
-
-    // Announce join to online sponsors via authenticated HTTP POST /v0/join-announcements (HTTP 204).
-    let http_client = AccountHttpClient::new(http_origin)
-        .map_err(|e| RelayError::Transport(e.to_string()))?;
-    let announce = json!({
-        "v": 0,
-        "t": "join_announce",
-        "rv": rv_b64,
-        "device": device.device,
-        "role": "client",
-        "expiresAt": expires_at_ms,
-    });
-    if let Err(err) = http_client.announce_join(session_cookie, &announce).await {
-        link.close().await;
-        let _ = sas_tx.send(Err(err.to_string()));
-        return Err(RelayError::Transport(err.to_string()));
-    }
-
-    // Wait for sponsor peer to join the rendezvous room (cancellable).
-    let wait_peer_res = tokio::select! {
-        _ = &mut cancel_rx => Err(RelayError::Protocol("cancelled".into())),
-        res = link.wait_for_peer(Duration::from_secs(60)) => res,
-    };
-    if let Err(err) = wait_peer_res {
-        link.close().await;
-        let _ = sas_tx.send(Err(err.to_string()));
-        return Err(err);
-    }
-
-    let ci = pairing_context_sas(ws_url, &rv, account_id, &device.device, link.proto)?;
-    let sid = pairing_session_id(&rv);
-    let mut cpace = start_cpace(CPaceRole::Initiator, &[], &ci, &sid)
-        .map_err(|e| RelayError::Crypto(e.to_string()))?;
-
-    // Initiator handshake: send commitment -> receive sponsor share -> derive ISK & SAS -> send share.
-    let commit = pair_share_commitment(cpace.share());
-    if let Err(err) = link.send_bytes(&commit).await {
-        link.close().await;
-        let _ = sas_tx.send(Err(err.to_string()));
-        return Err(err);
-    }
-    let sponsor_share = match link.receive_bytes(Duration::from_secs(20)).await {
-        Ok(s) => s,
-        Err(err) => {
-            link.close().await;
-            let _ = sas_tx.send(Err(err.to_string()));
-            return Err(err);
-        }
-    };
-    let isk = match cpace.finish(&sponsor_share, &[]) {
-        Ok(k) => k,
-        Err(err) => {
-            link.close().await;
-            let _ = sas_tx.send(Err(err.to_string()));
-            return Err(RelayError::Crypto(err.to_string()));
-        }
-    };
-    if let Err(err) = link.send_bytes(cpace.share()).await {
-        link.close().await;
-        let _ = sas_tx.send(Err(err.to_string()));
-        return Err(err);
-    }
-
-    let sas = pair_sas(isk.as_slice());
-    let mut channel = PairChannel::new(isk.as_slice(), PairChannelRole::Joiner)
-        .map_err(|e| RelayError::Crypto(e.to_string()))?;
-
-    if link.proto == 1 {
-        let preview = json!({
-            "t": "join_preview",
+    let mut link =
+        RendezvousWs::connect(ws_url, "pair_open", &rv_b64, Duration::from_secs(20)).await?;
+    let opened = async {
+        // Announce join to online sponsors via authenticated HTTP POST /v0/join-announcements (HTTP 204).
+        let announce = json!({
+            "v": 0,
+            "t": "join_announce",
+            "rv": rv_b64,
             "device": device.device,
             "role": "client",
-            "name": device_name,
-            "platform": platform,
+            "expiresAt": link.expires_at_ms,
         });
-        if let Err(err) = link.send_encrypted(&mut channel, &preview).await {
+        AccountHttpClient::new(http_origin)?
+            .announce_join(session_cookie, &announce)
+            .await?;
+
+        // Wait for sponsor peer to join the rendezvous room (cancellable).
+        tokio::select! {
+            _ = &mut *cancel_rx => return Err(RelayError::Protocol("cancelled".into()).into()),
+            res = link.wait_for_peer(Duration::from_secs(60)) => res.map_err(|err| match err {
+                RelayError::Transport(message) if message == PAIR_MESSAGE_TIMEOUT => {
+                    RelayError::Protocol("no_answer".into())
+                }
+                err => err,
+            })?,
+        }
+
+        let ci = pairing_context_sas(ws_url, &rv, account_id, &device.device, link.proto)?;
+        let sid = pairing_session_id(&rv);
+        let mut cpace = start_cpace(CPaceRole::Initiator, &[], &ci, &sid)
+            .map_err(|e| RelayError::Crypto(e.to_string()))?;
+
+        // Initiator handshake: send commitment -> receive sponsor share -> derive ISK & SAS -> send share.
+        link.send_bytes(&pair_share_commitment(cpace.share())).await?;
+        let sponsor_share = link.receive_bytes(Duration::from_secs(20)).await?;
+        let isk = cpace
+            .finish(&sponsor_share, &[])
+            .map_err(|e| RelayError::Crypto(e.to_string()))?;
+        link.send_bytes(cpace.share()).await?;
+
+        let sas = pair_sas(isk.as_slice());
+        let mut channel = PairChannel::new(isk.as_slice(), PairChannelRole::Joiner)
+            .map_err(|e| RelayError::Crypto(e.to_string()))?;
+        if link.proto == 1 {
+            let preview = json!({
+                "t": "join_preview",
+                "device": device.device,
+                "role": "client",
+                "name": device_name,
+                "platform": platform,
+            });
+            link.send_encrypted(&mut channel, &preview).await?;
+        }
+        Ok((sas, channel))
+    }
+    .await;
+    match opened {
+        Ok((sas, channel)) => Ok(JoinerSession {
+            prompt: JoinerSasPrompt {
+                pairing_id: rv_b64,
+                sas,
+                expires_at_ms: link.expires_at_ms,
+                auto_completing: link.proto == 1,
+            },
+            link,
+            channel,
+        }),
+        Err(err) => {
             link.close().await;
-            let _ = sas_tx.send(Err(err.to_string()));
-            return Err(err);
+            Err(err)
         }
     }
+}
 
-    let _ = sas_tx.send(Ok(JoinerSasPrompt {
-        pairing_id: rv_b64.clone(),
-        sas,
-        expires_at_ms,
-        auto_completing: link.proto == 1,
-    }));
+/// Finishes what [`open_pair_joiner_ws`] started: waits for the approval, then checks that this device is
+/// in the account's signed device list and can read its key.
+pub async fn finish_pair_joiner_ws(
+    session: JoinerSession,
+    ws_url: &str,
+    account_id: &str,
+    device: &DeviceIdentity,
+    device_name: &str,
+    platform: &str,
+    mut cancel_rx: oneshot::Receiver<()>,
+) -> Result<Vec<Value>, RelayError> {
+    let JoinerSession {
+        mut link,
+        mut channel,
+        prompt: JoinerSasPrompt { expires_at_ms, .. },
+    } = session;
 
     // Wait for sponsor approval (`pair_offer`) or cancellation.
     let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
@@ -806,7 +813,12 @@ pub async fn run_pair_joiner_ws(
             link.close().await;
             return Err(RelayError::Protocol("cancelled".into()));
         }
-        res = link.receive_encrypted(&mut channel, remaining) => res?,
+        res = link.receive_encrypted(&mut channel, remaining) => res.map_err(|err| match err {
+            RelayError::Transport(message) if message == PAIR_MESSAGE_TIMEOUT => {
+                RelayError::Protocol("expired".into())
+            }
+            err => err,
+        })?,
     };
 
     if offer.get("t").and_then(Value::as_str) != Some("pair_offer")

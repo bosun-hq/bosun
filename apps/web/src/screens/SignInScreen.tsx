@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import {
   AccountHttpError,
+  accountErrorText,
   clearActiveOtpRetryCooldown,
   clearActivePendingOtp,
   clearAllPendingOtp,
@@ -21,6 +22,7 @@ import {
   DEFAULT_RELAY_URL,
   DesktopBridgeDataSource,
   IndexedDbLocalStore,
+  isNoSponsorError,
   loadDeviceKeys,
   loadOtpRetryCooldown,
   loadPendingOtp,
@@ -138,8 +140,9 @@ function takeOAuthReturn(): OAuthReturn | null {
   }
 }
 
-/** The Rust core reports `OAuth sign-in failed (<code>): …`; the account service reports the bare code. */
+/** The Rust core and the return link carry the code; the account service's web answers have it as the message. */
 function oauthErrorCode(err: unknown): string {
+  if (err instanceof AccountHttpError && err.code !== "http_error") return err.code;
   const raw = err instanceof Error ? err.message : "";
   const fromCore = /^OAuth sign-in failed \(([A-Za-z0-9_-]+)\)/.exec(raw);
   if (fromCore?.[1]) return fromCore[1];
@@ -169,8 +172,11 @@ function oauthErrorMessage(err: unknown, provider: OAuthProvider): string {
   }
   if (err instanceof AccountHttpError && err.status === 429) return "请求太频繁，请稍等几秒再试。";
   if (/browser/i.test(raw)) return `没能打开浏览器，请检查服务器地址后重试。`;
-  return `${label} 登录失败，请重试。${raw ? `（${raw}）` : ""}`;
+  return accountErrorText(err, `${label} 登录失败，请重试。`);
 }
+
+const SPONSOR_POLL_INTERVAL_MS = 5_000;
+const NO_SPONSOR_STATUS = "还是没有检测到在线的设备。";
 
 const STALE_RECOVERY_CODES = new Set([
   "invalid_recovery",
@@ -540,7 +546,7 @@ export function SignInScreen({
       setErrorMsg(null);
       return validated;
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "服务地址无效");
+      setErrorMsg(accountErrorText(err, "服务地址无效"));
       return null;
     }
   };
@@ -772,7 +778,7 @@ export function SignInScreen({
         setNowMs(nowAt);
         setErrorMsg(`发送过于频繁，请 ${waitSec} 秒后再重新发送验证码。`);
       } else {
-        setErrorMsg(err instanceof Error ? err.message : "验证码发送失败，请检查网络或服务地址设置。");
+        setErrorMsg(accountErrorText(err, "验证码发送失败，请检查网络或服务地址设置。"));
       }
     } finally {
       setBusy(false);
@@ -820,7 +826,7 @@ export function SignInScreen({
         setErrorMsg(`操作过于频繁，请 ${waitSec} 秒后再重新发送。`);
       } else {
         // Delivery/network failure: do NOT lock out resend; keep button actionable with inline error.
-        setErrorMsg(err instanceof Error ? err.message : "重新发送失败，请稍后重试。");
+        setErrorMsg(accountErrorText(err, "重新发送失败，请稍后重试。"));
       }
     } finally {
       setBusy(false);
@@ -1009,7 +1015,7 @@ export function SignInScreen({
         setVerifiedSessionRetry(null);
         setErrorMsg("登录会话已过期，请重新发送验证码登录。");
       } else {
-        setErrorMsg(err instanceof Error ? err.message : "完成登录失败，请稍后重试或重新发送验证码。");
+        setErrorMsg(accountErrorText(err, "完成登录失败，请稍后重试或重新发送验证码。"));
       }
     } finally {
       setBusy(false);
@@ -1096,14 +1102,22 @@ export function SignInScreen({
           ...(verifiedAccountIdForRetry !== undefined ? { accountId: verifiedAccountIdForRetry } : {}),
         });
         setStep("email");
-        const detail = err instanceof Error && err.message ? err.message : "网络连接中断";
+        const detail = accountErrorText(err, "请稍后再试").replace(/。$/, "");
         setErrorMsg(`邮箱已验证，但完成登录失败（${detail}）。请重试完成登录，或重新发送验证码。`);
       } else {
-        setErrorMsg(err instanceof Error ? err.message : "登录验证失败，请重试。");
+        setErrorMsg(accountErrorText(err, "登录验证失败，请重试。"));
       }
     } finally {
       setBusy(false);
     }
+  };
+
+  /** The device that was there is gone: back to waiting for one. */
+  const noteNoSponsor = (err: unknown): boolean => {
+    if (!isNoSponsorError(err)) return false;
+    setExistingCtx(ctx => ctx && { ...ctx, sponsorOnline: false, sponsorReachable: false });
+    setStatusMsg(NO_SPONSOR_STATUS);
+    return true;
   };
 
   const handleStartPairing = async () => {
@@ -1125,7 +1139,7 @@ export function SignInScreen({
         setDesktopPairing(started);
       } catch (err) {
         setDesktopPairing(null);
-        setErrorMsg(err instanceof Error ? err.message : "未能联系到已登录设备，请确认另一台设备保持在线后重试。");
+        if (!noteNoSponsor(err)) setErrorMsg(accountErrorText(err, "未能联系到已登录设备，请确认另一台设备保持在线后重试。"));
       } finally {
         setBusy(false);
       }
@@ -1166,22 +1180,16 @@ export function SignInScreen({
             setPairingHandle(prev => (prev === handle ? null : prev));
             const code = err instanceof ProtocolError ? err.code : "";
             if (code === "cancelled") return;
-            const message =
-              code === "declined"
-                ? "已登录设备拒绝了此次登录请求。"
-                : code === "expired"
-                  ? "设备批准请求已过期，请重新发起。"
-                  : err instanceof Error
-                    ? err.message
-                    : "设备批准失败，请重试。";
             setStatusMsg(null);
-            setErrorMsg(message);
+            setErrorMsg(accountErrorText(err, "设备批准失败，请重试。"));
           });
       } else {
         setBusy(false);
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "未能联系到已登录设备，请确认另一台设备保持在线后重试。");
+      if (!noteNoSponsor(err)) {
+        setErrorMsg(accountErrorText(err, "未能联系到已登录设备，请确认另一台设备保持在线后重试。"));
+      }
       setBusy(false);
     }
   };
@@ -1227,7 +1235,7 @@ export function SignInScreen({
       });
     } catch (err) {
       setPairingHandle(null);
-      setErrorMsg(err instanceof Error ? err.message : "设备批准失败，请重试。");
+      setErrorMsg(accountErrorText(err, "设备批准失败，请重试。"));
     } finally {
       setBusy(false);
     }
@@ -1380,7 +1388,7 @@ export function SignInScreen({
     } catch (err) {
       if (verifiedEmail) {
         setVerifiedSessionRetry({ email: verifiedEmail, relayUrl, ...(lookup ? { accountId: lookup.accountId } : {}) });
-        const detail = err instanceof Error && err.message ? err.message : "网络连接中断";
+        const detail = accountErrorText(err, "请稍后再试").replace(/。$/, "");
         setErrorMsg(`${OAUTH_PROVIDER_LABEL[provider]} 已验证，但完成登录失败（${detail}）。请重试完成登录。`);
       } else {
         setErrorMsg(oauthErrorMessage(err, provider));
@@ -1505,43 +1513,88 @@ export function SignInScreen({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [step, existingCtx, busy, pairingHandle, desktopPairing]);
 
+  /** Whether a device that can approve this one is there now. Throws when this sign-in no longer holds. */
+  const lookupSponsors = async (ctx: ExistingAccountContext): Promise<ExistingAccountContext> => {
+    if (desktopBridge) return { ...ctx, ...(await desktopBridge.checkDesktopSponsors()) };
+    const validated = validateRelayUrl(urlInput, allowLoopback);
+    const lookup = await new WebAccountClient({
+      relayUrl: validated.socketUrl,
+      allowInsecureLoopback: allowLoopback,
+      ...(authServices?.fetchImpl ? { fetchImpl: authServices.fetchImpl } : {}),
+      ...(authServices?.openSocket ? { openSocket: authServices.openSocket } : {}),
+    }).lookupAccount();
+    if (!lookup.accountId || lookup.accountId !== ctx.accountId) {
+      throw new ProtocolError("account_changed", "登录会话已变更，请重新登录。");
+    }
+    return {
+      ...ctx,
+      sponsorOnline: lookup.sponsorOnline,
+      sponsorReachable: lookup.sponsorReachable,
+      pairV1: lookup.pairV1,
+    };
+  };
+
+  const applySponsors = (next: ExistingAccountContext): boolean => {
+    const found = next.sponsorReachable || next.sponsorOnline;
+    if (found) {
+      autoPairRef.current = true;
+      setStatusMsg(null);
+      setExistingCtx(next);
+    }
+    return found;
+  };
+
   const handleRecheckDevices = async () => {
     if (!existingCtx || busy) return;
-    if (desktopBridge) {
-      // The Rust core has no separate lookup: asking again is the check.
-      await handleStartPairing();
-      return;
-    }
-    const client = clientOrError();
-    if (!client) return;
     setBusy(true);
     setErrorMsg(null);
     setStatusMsg(null);
     try {
-      const lookup = await client.lookupAccount();
-      if (!lookup.accountId || lookup.accountId !== existingCtx.accountId) {
-        setErrorMsg("登录会话已变更，请重新登录。");
-        return;
-      }
-      const next: ExistingAccountContext = {
-        ...existingCtx,
-        sponsorOnline: lookup.sponsorOnline,
-        sponsorReachable: lookup.sponsorReachable,
-        pairV1: lookup.pairV1,
-      };
-      autoPairRef.current = next.sponsorReachable || next.sponsorOnline;
-      setExistingCtx(next);
-      if (!autoPairRef.current) setStatusMsg("还是没有检测到在线的设备。");
+      if (!applySponsors(await lookupSponsors(existingCtx))) setStatusMsg(NO_SPONSOR_STATUS);
     } catch (err) {
-      if (err instanceof AccountHttpError && err.status === 401) {
-        setErrorMsg("登录会话已过期，请重新登录。");
-      } else {
-        setErrorMsg(err instanceof Error ? err.message : "检查失败，请稍后重试。");
-      }
+      setErrorMsg(accountErrorText(err, "检查失败，请稍后重试。"));
     } finally {
       setBusy(false);
     }
   };
+
+  // While no device can approve this one, look again on its own: opening Bosun elsewhere is then enough.
+  const waitingForSponsor =
+    step === "existing-account" &&
+    Boolean(existingCtx) &&
+    !existingCtx?.sponsorOnline &&
+    !existingCtx?.sponsorReachable &&
+    !pairingHandle &&
+    !desktopPairing;
+  useEffect(() => {
+    if (!waitingForSponsor || busy || !existingCtx) return;
+    let cancelled = false;
+    let asking = false;
+    const id = window.setInterval(() => {
+      // Also while hidden: the person is in the other window, opening Bosun there.
+      if (asking) return;
+      asking = true;
+      lookupSponsors(existingCtx)
+        .then(next => {
+          if (!cancelled && applySponsors(next)) setErrorMsg(null);
+        })
+        .catch(err => {
+          // A dropped connection stays quiet here; the button reports it.
+          if (!cancelled && err instanceof AccountHttpError && err.status === 401) {
+            setErrorMsg(accountErrorText(err, "登录会话已过期，请重新登录。"));
+          }
+        })
+        .finally(() => {
+          asking = false;
+        });
+    }, SPONSOR_POLL_INTERVAL_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+    // The timer uses the handlers of the render that started it; the server cannot change on this step.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [waitingForSponsor, busy, existingCtx]);
 
   const customServerActive = !isDefaultServerUrl(urlInput);
   const serverLabel = (() => {
@@ -2010,7 +2063,10 @@ export function SignInScreen({
                         <div className="bosun-signin__device-text">
                           <span className="bosun-signin__device-title">没有在线的已登录设备</span>
                           <span className="bosun-signin__device-sub">
-                            在另一台已登录 Bosun 的手机或电脑上打开应用并保持联网，然后回到这里。
+                            {desktopBridge || mobileShell() || !/^https?:$/.test(window.location.protocol)
+                              ? "在登录过的浏览器里打开 Bosun 网页版"
+                              : `在登录过的浏览器里打开 ${window.location.host}`}
+                            ，或打开已登录的手机、电脑应用，并保持打开。检测到后会自动发出请求，在那边批准就行。
                           </span>
                         </div>
                       </div>
@@ -2036,7 +2092,8 @@ export function SignInScreen({
                   )}
                   {messages}
                   <p className="bosun-signin__note">
-                    这个账号的记录是端到端加密的，新设备要由已登录的设备批准才能解密。
+                    这个账号的记录是端到端加密的，新设备要由已登录的设备批准一次才能解密。
+                    {desktopBridge ? "批准之后，再选择要不要接入这台电脑、使用上面的智能体。" : ""}
                     {activeSas ? "数字对不上就不要批准。" : ""}
                   </p>
                 </div>

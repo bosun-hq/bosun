@@ -976,6 +976,7 @@ enum DesktopBridgeAction {
         email: Option<String>,
     },
     CancelDevicePairing,
+    CheckDeviceSponsors,
     RespondDeviceJoin {
         id: String,
         approve: bool,
@@ -1635,6 +1636,7 @@ async fn handle_bridge_action(
             email,
         },
         DesktopBridgeAction::CancelDevicePairing => ClientAction::CancelDevicePairing,
+        DesktopBridgeAction::CheckDeviceSponsors => ClientAction::CheckDeviceSponsors,
         DesktopBridgeAction::RespondDeviceJoin { id, approve } => {
             ClientAction::RespondDeviceJoin { id, approve }
         }
@@ -1731,6 +1733,17 @@ async fn handle_bridge_action(
         }
     };
 
+    let signs_in = matches!(
+        client_action,
+        ClientAction::SendEmailOtp { .. }
+            | ClientAction::SignInEmailOtp { .. }
+            | ClientAction::StartOAuthSignIn { .. }
+            | ClientAction::PollOAuthSignIn
+            | ClientAction::ReopenOAuthSignIn
+            | ClientAction::RecoverAccountWithCode { .. }
+            | ClientAction::StartDevicePairing { .. }
+            | ClientAction::CheckDeviceSponsors
+    );
     match ctx.engine.dispatch(client_action).await {
         Ok(outcome) => {
             let outcome_json = match outcome {
@@ -1800,6 +1813,16 @@ async fn handle_bridge_action(
                     "sponsorReachable": sponsor_reachable,
                     "pairV1": pair_v1,
                     "hasPassphraseVault": has_passphrase_vault,
+                }),
+                ActionOutcome::DeviceSponsors {
+                    online,
+                    reachable,
+                    pair_v1,
+                } => json!({
+                    "kind": "deviceSponsors",
+                    "sponsorOnline": online,
+                    "sponsorReachable": reachable,
+                    "pairV1": pair_v1,
                 }),
                 ActionOutcome::PairingStarted {
                     pairing_id,
@@ -1892,6 +1915,9 @@ async fn handle_bridge_action(
                 EngineError::SubtaskNotFound(_) => body["code"] = json!("unknown_subtask"),
                 EngineError::RequestNotFound(_) => body["code"] = json!("stale_request"),
                 _ => {}
+            }
+            if signs_in && let Some((code, status)) = err.sign_in_failure() {
+                body["account"] = json!({ "code": code, "status": status });
             }
             write_json_response(stream, 400, "Bad Request", &body)
             .await
@@ -3299,7 +3325,14 @@ mod tests {
                 assert_eq!(resp["ok"], false);
                 let error = resp["error"].as_str().unwrap_or_default();
                 assert!(error.contains(code), "{provider}: {error}");
+                assert_eq!(resp["account"], json!({ "code": code, "status": null }));
             }
+            let (_, resp) = act(
+                json!({ "kind": "sendEmailOtp", "serviceUrl": service_url, "email": "a@example.test" }),
+                true,
+            )
+            .await;
+            assert_eq!(resp["account"], json!({ "code": "not_found", "status": 404 }));
             assert!(opened.lock().unwrap().is_empty());
 
             let (status, resp) = act(

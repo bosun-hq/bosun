@@ -44,7 +44,7 @@ import {
   type ThreadMoveStatus,
 } from "./thread-mover.ts";
 import { readProjectContext, readThreadResult, type ProjectContext } from "./models/project-context.ts";
-import type { FetchLike } from "./web-account.ts";
+import { AccountHttpError, type FetchLike } from "./web-account.ts";
 import { parseQuestionPrompts } from "./models/question-prompts.ts";
 import { daemonReason, daemonText, noticeText, rejectionText } from "./models/daemon-text.ts";
 import {
@@ -1004,6 +1004,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       error?: string;
       code?: string;
       to?: string;
+      account?: { code?: string; status?: number | null };
       outcome?: Record<string, unknown>;
       snapshot?: BridgeSnapshotPayload;
     } | null = null;
@@ -1013,6 +1014,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         error?: string;
         code?: string;
         to?: string;
+        account?: { code?: string; status?: number | null };
         outcome?: Record<string, unknown>;
         snapshot?: BridgeSnapshotPayload;
       };
@@ -1022,6 +1024,9 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     if (!resp.ok || data?.ok === false) {
       const moved = threadMovedError({ reason: data?.code, to: data?.to });
       if (moved) throw moved;
+      if (data?.account?.code) {
+        throw new AccountHttpError(data.account.code, data.error ?? data.account.code, data.account.status ?? 0);
+      }
       const code = resp.status === 401 || resp.status === 403 ? "unauthorized" : (data?.code ?? "internal");
       const refusal = data?.code && code !== "delivery_unknown" ? rejectionText(data.code) : undefined;
       throw new ProtocolError(code, refusal ?? (data?.error || `这台电脑上的 Bosun 没有完成操作（${resp.status}），请重试。`));
@@ -2677,6 +2682,16 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       sas: String(outcome.sas ?? ""),
       expiresAt: typeof outcome.expiresAt === "number" ? outcome.expiresAt : Date.now() + 5 * 60_000,
       autoCompleting: outcome.autoCompleting === true,
+    };
+  }
+
+  /** Asks whether a device that can approve this one is there. */
+  async checkDesktopSponsors(): Promise<{ sponsorOnline: boolean; sponsorReachable: boolean; pairV1: boolean }> {
+    const outcome = await this.dispatchAction({ kind: "checkDeviceSponsors" });
+    return {
+      sponsorOnline: outcome.sponsorOnline === true,
+      sponsorReachable: outcome.sponsorReachable === true,
+      pairV1: outcome.pairV1 === true,
     };
   }
 
