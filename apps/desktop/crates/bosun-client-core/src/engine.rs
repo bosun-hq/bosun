@@ -80,7 +80,7 @@ use crate::state::{
     IncomingTaskView, MachineView, ModelOptionView, NoticeTone, PendingAttachment, PendingDeviceJoinView,
     PlanDecision, PlanDecisionForkView, PlanReviewStatus, ProjectView, QuestionOption,
     QuestionAnswer, QuestionReply, QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit,
-    LocalMachineOffer, SecretDelivery, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode,
+    LocalMachineOffer, PendingAccountView, SecretDelivery, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode,
     ThreadBadge, ThreadDetailView, ThreadMoveState, ThreadMoveView, ThreadProjectView,
     ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle,
     UsageSnapshotView, WakeJobView, visible_runtimes,
@@ -90,6 +90,7 @@ mod account_settings;
 mod device_profiles;
 mod ended_threads;
 mod follow_ups;
+mod local_use;
 mod machine_invite;
 mod snapshots;
 
@@ -153,6 +154,9 @@ pub enum EngineError {
     /// A machine invite could not start, or no longer takes this step. `code` is machine-readable.
     #[error("Machine invite failed ({code})")]
     MachineInvite { code: String },
+    /// This computer could not be used or joined. `code` is machine-readable.
+    #[error("Local machine unavailable ({code})")]
+    LocalMachine { code: String },
     #[error("Editor/daemon error: {0}")]
     Editor(#[from] EditorError),
 }
@@ -476,6 +480,12 @@ pub enum ClientAction {
     RefreshRuntimes {
         machine_id: String,
     },
+    /// Use this computer without an account.
+    StartLocalUse,
+    /// The person is done with the page that lists the agents of this computer.
+    FinishAgentSetup,
+    /// Give up a sign-in that waits for an approval from another device.
+    ForgetPendingAccount,
     SendEmailOtp {
         service_url: String,
         email: String,
@@ -848,6 +858,9 @@ impl std::fmt::Debug for ClientAction {
                 .debug_struct("RefreshRuntimes")
                 .field("machine_id", machine_id)
                 .finish(),
+            Self::StartLocalUse => f.write_str("StartLocalUse"),
+            Self::FinishAgentSetup => f.write_str("FinishAgentSetup"),
+            Self::ForgetPendingAccount => f.write_str("ForgetPendingAccount"),
             Self::SendEmailOtp { service_url, email } => f
                 .debug_struct("SendEmailOtp")
                 .field("service_url", service_url)
@@ -2385,8 +2398,10 @@ impl ClientEngine {
         // Only enter `LocalOnly` when a local daemon is explicitly running in local-only mode
         // (`local_mode == true && !paired`). A Mac already paired via CLI (`paired == true`) or a
         // clean first run starts at `SignedOut` so the user signs in cleanly and reuses/enrolls.
-        let can_enter_local_only =
-            local_status.running && local_status.local_mode && !local_status.paired;
+        // A computer that was used without an account before goes straight back to that.
+        let first_run = local_use::FirstRun::load(&store)?;
+        let can_enter_local_only = !local_status.paired
+            && (first_run.local_use || (local_status.running && local_status.local_mode));
 
         let auth_state = match (effective_account_id.clone(), effective_email.clone()) {
             (Some(account_id), Some(email)) => AuthState::SignedIn {
@@ -2435,6 +2450,8 @@ impl ClientEngine {
                 installed_editors,
                 local_daemon_running: local_status.running,
                 local_machine_offer: None,
+                agent_setup_done: first_run.agent_setup_done,
+                pending_account: first_run.pending_account,
                 default_workspace_mode: WorkspaceMode::Worktree,
                 default_permission_mode: PermissionMode::AutoEdit,
             },
@@ -3015,6 +3032,12 @@ impl ClientEngine {
                 {
                     let _ = old_client.sign_out(&old.session_cookie).await;
                 }
+                self.set_pending_account(Some(PendingAccountView {
+                    account_id: existing.account_id.clone(),
+                    email: session.email.clone(),
+                    service_url: http_origin.clone(),
+                    active: true,
+                }))?;
                 return Ok(ActionOutcome::EnrollmentRequired {
                     account_id: existing.account_id,
                     email: session.email,
@@ -5639,21 +5662,41 @@ impl ClientEngine {
                 machine_id,
                 runtime,
                 enabled,
-            } => self.mutate(|d| {
-                let machine = d
-                    .state
-                    .machines
-                    .iter_mut()
-                    .find(|m| m.id == machine_id)
-                    .ok_or_else(|| EngineError::MachineNotFound(machine_id.clone()))?;
-                let rt = machine
-                    .runtimes
-                    .iter_mut()
-                    .find(|r| r.id == runtime)
-                    .ok_or_else(|| EngineError::RuntimeUnavailable(runtime, machine_id.clone()))?;
-                rt.enabled = enabled;
-                Ok(ActionOutcome::Ok)
-            }),
+            } => {
+                // The daemon keeps the choice, so that every client and a restart follow it.
+                let live = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    d.mode == EngineMode::Live
+                };
+                if live {
+                    self.resolve_target_machines(Some(&machine_id))?;
+                    self.send_live_command_and_await_ack_opts(
+                        &machine_id,
+                        &json!({
+                            "op": "machine_runtime_set",
+                            "runtime": runtime,
+                            "enabled": enabled,
+                        }),
+                        false,
+                    )
+                    .await?;
+                }
+                self.mutate(|d| {
+                    let machine = d
+                        .state
+                        .machines
+                        .iter_mut()
+                        .find(|m| m.id == machine_id)
+                        .ok_or_else(|| EngineError::MachineNotFound(machine_id.clone()))?;
+                    let rt = machine
+                        .runtimes
+                        .iter_mut()
+                        .find(|r| r.id == runtime)
+                        .ok_or_else(|| EngineError::RuntimeUnavailable(runtime, machine_id.clone()))?;
+                    rt.enabled = enabled;
+                    Ok(ActionOutcome::Ok)
+                })
+            }
 
             ClientAction::CompleteOnboarding => self.mutate(|d| {
                 d.state.onboarding_completed = true;
@@ -5817,6 +5860,21 @@ impl ClientEngine {
             ClientAction::RefreshRuntimes { machine_id } => {
                 self.refresh_usage_or_runtimes_live(Some(machine_id), "runtime_refresh")
                     .await?;
+                Ok(ActionOutcome::Ok)
+            }
+
+            ClientAction::StartLocalUse => {
+                self.start_local_use().await?;
+                Ok(ActionOutcome::Ok)
+            }
+
+            ClientAction::FinishAgentSetup => {
+                self.finish_agent_setup()?;
+                Ok(ActionOutcome::Ok)
+            }
+
+            ClientAction::ForgetPendingAccount => {
+                self.forget_pending_account().await?;
                 Ok(ActionOutcome::Ok)
             }
 
@@ -6167,7 +6225,12 @@ impl ClientEngine {
                 };
                 let profile = AccountHttpClient::new(&http_origin)?
                     .get_account(&session_cookie)
-                    .await?
+                    .await
+                    .inspect_err(|err| {
+                        if matches!(err, AccountHttpError::HttpStatus { status: 401, .. }) {
+                            self.expire_pending_account();
+                        }
+                    })?
                     .filter(|profile| profile.account_id == account_id)
                     .ok_or_else(|| {
                         EngineError::InvalidInput("登录会话已变更，请重新登录。".into())
@@ -6951,12 +7014,17 @@ impl ClientEngine {
             DeviceList::new(account_id).ok()
         };
 
+        self.forget_local_use();
+        self.set_pending_account(None)?;
         self.mutate(|d| {
             for (_, h) in d.active_stream_tasks.drain() {
                 h.abort();
             }
             if let Some(old) = d.relay_handle.take() {
                 old.close();
+            }
+            if matches!(d.state.auth_state, AuthState::LocalOnly) {
+                local_use::clear_local_workspace(d);
             }
             d.mode = EngineMode::Live;
             d.local_direct_account_id = None;

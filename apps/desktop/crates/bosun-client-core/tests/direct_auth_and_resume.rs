@@ -1303,9 +1303,10 @@ async fn a_join_request_nobody_can_approve_says_so_and_a_later_check_finds_the_d
     }));
     let (http_origin, ws_url, server_handle) = start_mock_account_relay(server_state.clone()).await;
     let temp_dir = tempfile::tempdir().expect("temp data dir");
+    let credentials = Arc::new(MemoryCredentialStore::new());
     let engine = ClientEngine::new_live(LiveEngineConfig {
         data_dir: Some(temp_dir.path().to_path_buf()),
-        credentials: Arc::new(MemoryCredentialStore::new()),
+        credentials: credentials.clone(),
         relay_url: ws_url,
         account_url: http_origin.clone(),
         ..LiveEngineConfig::default()
@@ -1324,10 +1325,13 @@ async fn a_join_request_nobody_can_approve_says_so_and_a_later_check_finds_the_d
         .await
         .unwrap();
     assert!(matches!(outcome, ActionOutcome::EnrollmentRequired { sponsor_online: false, .. }));
+    let pending = engine.state().settings.pending_account.expect("the app shows who waits");
+    assert_eq!(pending.account_id, "acc_joined_elsewhere");
+    assert!(pending.active);
 
     let err = engine
         .dispatch(ClientAction::StartDevicePairing {
-            service_url: http_origin,
+            service_url: http_origin.clone(),
             account_id: "acc_joined_elsewhere".into(),
             email: None,
         })
@@ -1346,7 +1350,34 @@ async fn a_join_request_nobody_can_approve_says_so_and_a_later_check_finds_the_d
     server_state.lock().unwrap().session_expired = true;
     let expired = check().await.unwrap_err();
     assert_eq!(expired.sign_in_failure(), Some(("unauthorized".to_owned(), Some(401))));
+    let pending = engine.state().settings.pending_account.expect("the account stays shown");
+    assert!(!pending.active, "only a new sign-in helps now");
+    assert!(matches!(check().await, Err(EngineError::InvalidInput(_))));
+
+    server_state.lock().unwrap().session_expired = false;
+    let sign_in = || ClientAction::SignInEmailOtp {
+        account_url: http_origin.clone(),
+        email: "mac-test@example.test".into(),
+        otp: "123456".into(),
+    };
+    engine.dispatch(sign_in()).await.unwrap();
     server_handle.abort();
     let unreachable = check().await.unwrap_err();
     assert_eq!(unreachable.sign_in_failure(), Some(("offline".to_owned(), None)));
+    assert!(engine.state().settings.pending_account.unwrap().active, "a lost connection ends nothing");
+
+    let restart = |engine: ClientEngine| {
+        drop(engine);
+        ClientEngine::new_live(LiveEngineConfig {
+            data_dir: Some(temp_dir.path().to_path_buf()),
+            credentials: credentials.clone(),
+            ..LiveEngineConfig::default()
+        })
+        .unwrap()
+    };
+    let engine = restart(engine);
+    let pending = engine.state().settings.pending_account.expect("the account outlives a restart");
+    assert!(!pending.active, "its session does not");
+    engine.dispatch(ClientAction::ForgetPendingAccount).await.unwrap();
+    assert!(restart(engine).state().settings.pending_account.is_none());
 }

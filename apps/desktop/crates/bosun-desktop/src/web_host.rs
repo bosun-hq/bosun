@@ -1065,6 +1065,9 @@ enum DesktopBridgeAction {
         #[serde(rename = "machineId")]
         machine_id: String,
     },
+    StartLocalUse,
+    FinishAgentSetup,
+    ForgetPendingAccount,
     ReconcileLocalMachine,
     DeclineLocalMachine,
     SignOut,
@@ -1713,6 +1716,9 @@ async fn handle_bridge_action(
         DesktopBridgeAction::RefreshRuntimes { machine_id } => {
             ClientAction::RefreshRuntimes { machine_id }
         }
+        DesktopBridgeAction::StartLocalUse => ClientAction::StartLocalUse,
+        DesktopBridgeAction::FinishAgentSetup => ClientAction::FinishAgentSetup,
+        DesktopBridgeAction::ForgetPendingAccount => ClientAction::ForgetPendingAccount,
         DesktopBridgeAction::ReconcileLocalMachine => ClientAction::ReconcileLocalMachine,
         DesktopBridgeAction::DeclineLocalMachine => ClientAction::DeclineLocalMachine,
         DesktopBridgeAction::SignOut => ClientAction::SignOut,
@@ -1919,7 +1925,7 @@ async fn handle_bridge_action(
                     body["code"] = json!(code);
                     body["to"] = json!(to);
                 }
-                EngineError::MachineInvite { code } => body["code"] = json!(code),
+                EngineError::MachineInvite { code } | EngineError::LocalMachine { code } => body["code"] = json!(code),
                 EngineError::DeliveryUnknown => body["code"] = json!("delivery_unknown"),
                 EngineError::Relay(RelayError::Closed) => body["code"] = json!("offline"),
                 EngineError::DeviceRevoked(_) => body["code"] = json!("device_revoked"),

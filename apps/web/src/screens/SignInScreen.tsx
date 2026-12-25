@@ -23,6 +23,7 @@ import {
   DesktopBridgeDataSource,
   IndexedDbLocalStore,
   isNoSponsorError,
+  localMachineErrorText,
   loadDeviceKeys,
   loadOtpRetryCooldown,
   loadPendingOtp,
@@ -57,6 +58,7 @@ import {
   type WebLocalStore,
 } from "@bosun/client-core";
 import { ProtocolError } from "@bosun/protocol";
+import { SPONSOR_POLL_INTERVAL_MS } from "../components/AccountApproval.tsx";
 import { SignInPoster } from "../components/SignInPoster.tsx";
 import { mobileShell } from "../mobile/shell.ts";
 import { usePreferences } from "../state/preferences.tsx";
@@ -175,7 +177,6 @@ function oauthErrorMessage(err: unknown, provider: OAuthProvider): string {
   return accountErrorText(err, `${label} 登录失败，请重试。`);
 }
 
-const SPONSOR_POLL_INTERVAL_MS = 5_000;
 const NO_SPONSOR_STATUS = "还是没有检测到在线的设备。";
 
 const STALE_RECOVERY_CODES = new Set([
@@ -256,6 +257,7 @@ export function SignInScreen({
   onAuthenticated,
   onDesktopAuthenticated,
   onReturnToNativeLocal,
+  onUseLocally,
 }: {
   notice?: string | null;
   canRetryRestore?: boolean;
@@ -270,6 +272,8 @@ export function SignInScreen({
   onDesktopAuthenticated?: (bridge: DesktopBridgeDataSource) => void;
   /** ONLY provided when an already-validated packaged Mac native local bridge opened sign-in. Never set on standalone Web. */
   onReturnToNativeLocal?: () => void;
+  /** Works on this computer without an account, or while a sign-in waits for another device. Desktop only. */
+  onUseLocally?: () => Promise<void>;
 }) {
   const { relayUrl, setRelayUrl, resolvedTheme, setTheme } = usePreferences();
   const initialServerUrl = desktopBridge?.relayUrl || relayUrl || DEFAULT_RELAY_URL;
@@ -326,6 +330,7 @@ export function SignInScreen({
     oauthReturn?.failed ? oauthErrorMessage(new Error("oauth_failed"), oauthReturn.provider) : null,
   );
   const [busy, setBusy] = useState(false);
+  const [startingLocal, setStartingLocal] = useState(false);
   const [workflowPaused, setWorkflowPaused] = useState(false);
   const [reducedMotion, setReducedMotion] = useState<boolean>(() => readReducedMotionPreference());
 
@@ -953,6 +958,34 @@ export function SignInScreen({
     );
   };
 
+  const handleUseLocally = async () => {
+    if (!onUseLocally || busy) return;
+    setBusy(true);
+    setStartingLocal(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      await onUseLocally();
+    } catch (err) {
+      setErrorMsg(localMachineErrorText((err as { code?: string }).code) ?? "没能在这台电脑上启动，请重试。");
+      setBusy(false);
+      setStartingLocal(false);
+    }
+  };
+
+  /** The approval can wait: the person goes on with this computer, unless it cannot be used without the account. */
+  const enterLocalOrFallback = async (ctx: ExistingAccountContext) => {
+    if (onUseLocally) {
+      try {
+        await onUseLocally();
+        return;
+      } catch {
+        // The approval is the only way in then.
+      }
+    }
+    enterExistingAccountFallback(ctx, { requestApproval: true });
+  };
+
   const handleRetryVerifiedSession = async () => {
     if (!verifiedSessionRetry || desktopBridge || busy) return;
     const validated = validatedServerOrError();
@@ -1059,16 +1092,13 @@ export function SignInScreen({
           onDesktopAuthenticated?.(desktopBridge);
           return;
         }
-        enterExistingAccountFallback(
-          {
-            accountId: outcome.accountId,
-            email: outcome.email || trimmedEmail,
-            sponsorOnline: outcome.sponsorOnline,
-            sponsorReachable: outcome.sponsorReachable,
-            pairV1: outcome.pairV1,
-          },
-          { requestApproval: true },
-        );
+        await enterLocalOrFallback({
+          accountId: outcome.accountId,
+          email: outcome.email || trimmedEmail,
+          sponsorOnline: outcome.sponsorOnline,
+          sponsorReachable: outcome.sponsorReachable,
+          pairV1: outcome.pairV1,
+        });
         return;
       }
 
@@ -1469,16 +1499,13 @@ export function SignInScreen({
           return;
         }
         if (outcome.email) setEmail(outcome.email);
-        enterExistingAccountFallback(
-          {
-            accountId: outcome.accountId,
-            email: outcome.email,
-            sponsorOnline: outcome.sponsorOnline,
-            sponsorReachable: outcome.sponsorReachable,
-            pairV1: outcome.pairV1,
-          },
-          { requestApproval: true },
-        );
+        await enterLocalOrFallback({
+          accountId: outcome.accountId,
+          email: outcome.email,
+          sponsorOnline: outcome.sponsorOnline,
+          sponsorReachable: outcome.sponsorReachable,
+          pairV1: outcome.pairV1,
+        });
       } catch (err) {
         // The core already reports a dropped connection or a throttled poll as "pending", so any error ends the attempt.
         if (!cancelled) stopWithError(oauthErrorMessage(err, flow.provider));
@@ -1852,6 +1879,18 @@ export function SignInScreen({
                       ? "第一次登录会自动创建账号。几种方式按邮箱对应同一个账号。"
                       : "第一次登录会自动创建账号，无需密码。"}
                   </p>
+                  {onUseLocally && !onReturnToNativeLocal && (
+                    <button
+                      type="button"
+                      className="bosun-signin__link-btn bosun-signin__link-btn--row"
+                      data-testid="signin-use-locally-btn"
+                      aria-busy={startingLocal || undefined}
+                      disabled={busy}
+                      onClick={() => void handleUseLocally()}
+                    >
+                      {startingLocal ? "正在启动…" : "先在本机使用"}
+                    </button>
+                  )}
                 </div>
               )}
 
