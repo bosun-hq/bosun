@@ -5110,10 +5110,10 @@ impl ClientEngine {
                         "spawnDigest": data["spawnDigest"],
                         "decision": if accept { "accept" } else { "decline" },
                     });
-                    // The target never remembers a decision about a task with its own permission profile.
+                    // The target remembers no decision about its own tasks or one with its own permission profile.
                     if let Some(profile) = data.get("profile") {
                         payload["profile"] = profile.clone();
-                    } else if remember {
+                    } else if remember && data["source"] != task.machine_id.as_str() {
                         payload["remember"] = json!(true);
                     }
                     (task.machine_id.clone(), payload)

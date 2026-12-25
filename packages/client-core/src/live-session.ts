@@ -773,7 +773,8 @@ function recordBodyToTimelineItem(
       // The daemon nests the target and the result. Older cards kept them flat.
       const target = objectOf(data.target);
       const targetMachineId = firstText(target.machine, data.target, data.machine);
-      const currentAction = firstText(data.now, data.currentAction);
+      const currentAction = firstText(data.now, data.currentAction)
+        ?? (data.state === "pending_policy" ? "Waiting for target approval" : undefined);
       const errorDetail = firstText(data.error, data.errorDetail, data.reason);
       const resultSummary = firstText(objectOf(data.result).summary, data.result, data.resultSummary);
       const pendingPrompt = firstText(objectOf(data.pending).question);
@@ -1394,7 +1395,7 @@ export class WebLiveSession implements BosunDataSource {
     assertIncomingDecision(task, decision, this.state === "connected");
     const body = this.incomingRecords.get(task.threadId)!.get(task.requestId)!;
     // Not kept for a retry: the user decides about the request as it is now.
-    const { result } = await this.signDispatchAndAwaitAck(task.targetId, taskDecideCommand(body, decision, remember), undefined, {
+    const { result } = await this.signDispatchAndAwaitAck(task.targetId, taskDecideCommand(body, decision, remember && !task.onceOnly), undefined, {
       persistOutbox: false,
     });
     return result.rememberSkipped === true ? { rememberSkipped: true } : {};

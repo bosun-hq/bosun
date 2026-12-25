@@ -59,6 +59,7 @@ const REJECTION_TEXT: Readonly<Record<string, string>> = {
   wrong_account: "那台机器属于另一个账号。",
   wrong_target_machine: "这个线程在另一台机器上，请刷新后重试。",
   policy_rejected: "目标机器的接单规则不允许这个任务。",
+  policy_changed: "目标机器的接单规则改过了，任务没有启动，需要重新派发。",
   child_spawn_denied: "这个线程不能再派发子任务。",
   project_not_allowed: "目标机器不接受发往这个项目的任务。",
   runtime_not_allowed: "目标机器不允许用这个运行时执行任务。",
