@@ -69,6 +69,21 @@ it("shows a decision as one line that opens to who made it and about what", () =
   expect(screen.getByTestId("approval-receipt:ap")).toHaveTextContent("策略拒绝了");
 });
 
+it("takes back an approval that the machine remembers, and says when it could not", async () => {
+  const onRevoke = vi.fn().mockRejectedValueOnce(new Error("机器离线")).mockResolvedValue(undefined);
+  const once = { decision: "approve_once", by: "iPhone", at: 1, signaturePreview: "" } as const;
+  const { rerender } = render(<ApprovalCard item={approval({ state: "approved", receipt: once })} onApprove={vi.fn()} onRevoke={onRevoke} />);
+  expect(screen.queryByTestId("revoke:ap")).not.toBeInTheDocument();
+  rerender(<ApprovalCard item={approval({ state: "approved", receipt: { ...once, rule: "exact_1" } })} onApprove={vi.fn()} onRevoke={onRevoke} />);
+  fireEvent.click(screen.getByTestId("revoke:ap"));
+  expect(await screen.findByText("没能撤销")).toBeInTheDocument();
+  fireEvent.click(screen.getByTestId("revoke:ap"));
+  expect(await screen.findByTestId("revoked:ap")).toHaveTextContent("已撤销");
+  expect(onRevoke).toHaveBeenLastCalledWith("exact_1");
+  expect(screen.queryByTestId("revoke:ap")).not.toBeInTheDocument();
+  expect(screen.queryByText("没能撤销")).not.toBeInTheDocument();
+});
+
 it("answers several questions one at a time, from the keyboard", () => {
   const onAnswer = vi.fn(async () => {});
   const ask = (id: string, multiSelect: boolean) => ({ id, header: id, prompt: `${id}？`, multiSelect, allowOther: true, options: [{ label: "甲" }, { label: "乙" }] });

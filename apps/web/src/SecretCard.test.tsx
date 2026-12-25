@@ -1,6 +1,6 @@
 import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { SecretItem } from "@bosun/client-core";
 import { SecretCard } from "./components/cards/SecretCard.tsx";
 
@@ -99,5 +99,36 @@ describe("SecretCard", () => {
     expect(screen.getByTestId("secret-input:sec_1")).toHaveAttribute("type", "text");
     rerender(<SecretCard item={secretItem({ url: "https://npmjs.com@evil.example" })} {...actions} />);
     expect(screen.getByTestId("secret-url:sec_1")).toHaveTextContent("地址无法确认，不提供链接");
+  });
+
+  it("counts down to the end of the request and of the value, without waiting for the machine to say so", () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    try {
+      const { rerender } = render(<SecretCard item={secretItem({ expiresAt: 1_060_000 })} onProvide={vi.fn()} onDecline={vi.fn()} />);
+      expect(screen.getByTestId("secret-input:sec_1")).toBeInTheDocument();
+      act(() => vi.advanceTimersByTime(60_000));
+      expect(screen.queryByTestId("secret-input:sec_1")).not.toBeInTheDocument();
+      expect(screen.getByTestId("secret-card:sec_1")).toHaveTextContent("已过期");
+      expect(screen.getByTestId("secret-card:sec_1")).toHaveTextContent("请求已过期。请让智能体重新请求。");
+      rerender(<SecretCard item={secretItem({ state: "saved", deliveredMode: "file", expiresAt: 1_060_000, deleteAt: 1_120_000 })} onProvide={vi.fn()} onDecline={vi.fn()} />);
+      expect(screen.getByTestId("secret-until:sec_1")).toHaveTextContent(/^于 \d\d:\d\d 删除$/);
+      act(() => vi.advanceTimersByTime(60_000));
+      expect(screen.getByTestId("secret-card:sec_1")).toHaveTextContent("已交付的密钥已到期。");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("has the machine delete a value that it still holds", async () => {
+    const onDelete = vi.fn().mockRejectedValueOnce(new Error("机器离线")).mockResolvedValue(undefined);
+    const card = (item: Partial<SecretItem>) => <SecretCard item={secretItem({ state: "saved", ...item })} onProvide={vi.fn()} onDecline={vi.fn()} onDelete={onDelete} />;
+    const { rerender } = render(card({ deliveredMode: "runtime_login", login: { runtime: "Codex" } }));
+    expect(screen.queryByTestId("secret-delete:sec_1")).not.toBeInTheDocument();
+    rerender(card({ deliveredMode: "file" }));
+    fireEvent.click(screen.getByTestId("secret-delete:sec_1"));
+    expect(await screen.findByTestId("secret-delete-error:sec_1")).toHaveTextContent("机器离线");
+    fireEvent.click(screen.getByTestId("secret-delete:sec_1"));
+    await waitFor(() => expect(screen.queryByTestId("secret-delete-error:sec_1")).not.toBeInTheDocument());
+    expect(onDelete).toHaveBeenLastCalledWith("sec_1");
   });
 });

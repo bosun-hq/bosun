@@ -647,6 +647,9 @@ pub enum TimelineItemView {
         changes: Vec<FileChangeEntryView>,
         status: ApprovalStatus,
         decision_id: Option<String>,
+        /// What the machine recorded about the decision. The clients check it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolution: Option<serde_json::Value>,
         ts_ms: i64,
     },
     QuestionCard {
@@ -715,6 +718,15 @@ pub enum TimelineItemView {
         /// Delivery the machine recorded once the secret was provided.
         #[serde(default)]
         delivered_mode: Option<SecretDelivery>,
+        /// Until when the machine waits for it.
+        #[serde(default)]
+        expires_at: Option<u64>,
+        /// When the machine deletes what was provided.
+        #[serde(default)]
+        delete_at: Option<u64>,
+        /// The machine's code for why the request ended without an answer.
+        #[serde(default)]
+        cancel_reason: Option<String>,
         ts_ms: i64,
     },
     SubtaskCard {

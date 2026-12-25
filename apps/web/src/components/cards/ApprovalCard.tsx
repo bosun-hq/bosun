@@ -82,10 +82,29 @@ const TONES: Record<string, { tone: string; icon: string }> = {
   cancelled: { tone: "cancelled", icon: "shield-minus" },
 };
 
+/** The remembered approvals that were taken back from here. Their records stay as they were. */
+const revoked = new Set<string>();
+
 /** A request that was decided: one line, with the exact action under it. */
-function ApprovalReceipt({ item, highlighted }: { item: ApprovalItem; highlighted?: boolean | undefined }) {
+function ApprovalReceipt({ item, highlighted, onRevoke }: Pick<ApprovalCardProps, "item" | "onRevoke"> & { highlighted?: boolean | undefined }) {
   const [open, setOpen] = useState(false);
+  const toggle = () => setOpen(!open);
+  const [revoking, setRevoking] = useState(false);
+  const [failed, setFailed] = useState(false);
   const { receipt } = item;
+  // It appears where the decision was just made.
+  const settled = useSettled(`${item.id}|${item.state}`);
+  const revoke = async () => {
+    setRevoking(true);
+    setFailed(false);
+    try {
+      await onRevoke!(receipt!.rule!);
+      revoked.add(receipt!.rule!);
+    } catch {
+      setFailed(true);
+    }
+    setRevoking(false);
+  };
   const policy = receipt?.by === "策略";
   const verb = item.state === "approved" ? "批准" : "拒绝";
   const lead = item.state === "cancelled" ? "" : policy ? `策略${verb}了` : receipt ? `你${verb}了` : `已${verb}`;
@@ -94,20 +113,27 @@ function ApprovalReceipt({ item, highlighted }: { item: ApprovalItem; highlighte
   const { tone, icon } = TONES[item.state] ?? TONES.cancelled!;
   return (
     <div id={`timeline-item-${item.id}`} className="ask-receipt" data-testid={`approval-receipt:${item.id}`} data-tone={tone} data-highlight={highlighted || undefined}>
-      <button type="button" className="ask-receipt__line" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <Icon name={icon} size={14} />
-        <span className="ask-receipt__say">
-          {lead}
-          <span className="ask-receipt__chip"><span className="truncate">{askedFor(item)}</span></span>
-          {trail}
-        </span>
-        {receipt && <time>{formatClock(receipt.at)}</time>}
-        <Icon name="chevron-right" size={14} className="ask-receipt__arrow" />
-      </button>
+      <div className="ask-receipt__line">
+        <button type="button" className="ask-receipt__what" aria-expanded={open} onClick={toggle}>
+          <Icon name={icon} size={14} />
+          <span className="ask-receipt__say">
+            {lead}
+            <span className="ask-receipt__chip"><span className="truncate">{askedFor(item)}</span></span>
+            {trail}
+          </span>
+        </button>
+        {receipt?.rule && onRevoke && (revoked.has(receipt.rule) ? <small data-testid={`revoked:${item.id}`}>已撤销</small>
+          : <Button testId={`revoke:${item.id}`} label="撤销" busyLabel="正在撤销…" variant="tertiary" compact busy={revoking} disabled={!settled} onClick={revoke} />)}
+        {failed && <small className="ask-receipt__failed" role="alert">没能撤销</small>}
+        <button type="button" className="ask-receipt__when" tabIndex={-1} aria-hidden="true" onClick={toggle}>
+          {receipt && <time>{formatClock(receipt.at)}</time>}
+          <Icon name="chevron-right" size={14} className="ask-receipt__arrow" />
+        </button>
+      </div>
       {receipt?.feedback && <p className="ask-receipt__more">你的回复：{receipt.feedback}</p>}
       {open && (
         <div className="ask-receipt__more" data-testid={`approval-details:${item.id}`}>
-          {receipt && <span className="ask__small" title={receipt.signaturePreview ? `签名 ${receipt.signaturePreview}` : undefined}>由{receipt.by}{verb}</span>}
+          {receipt && <span className="ask__small" title={receipt.signaturePreview ? `签名 ${receipt.signaturePreview}` : undefined}>由{receipt.by}{verb}{receipt.rule && !trail ? " · 已记住这条规则" : ""}</span>}
           {item.reason && <span className="ask__small">{item.state === "cancelled" ? item.reason : `原因：${item.reason}`}</span>}
           <ApprovalBody item={item} whole />
         </div>
@@ -265,11 +291,13 @@ export interface ApprovalCardProps {
   /** Set while another request is open: this one is a line that opens it. */
   onShow?: (() => void) | undefined;
   fullAccess?: FullAccess | undefined;
+  /** Forgets an approval that was given for more than this time. */
+  onRevoke?: ((rule: string) => Promise<void>) | undefined;
 }
 
 export function ApprovalCard({ onShow, ...props }: ApprovalCardProps) {
   const { item, highlighted } = props;
-  if (item.state !== "pending") return <ApprovalReceipt item={item} highlighted={highlighted} />;
+  if (item.state !== "pending") return <ApprovalReceipt item={item} highlighted={highlighted} onRevoke={props.onRevoke} />;
   if (onShow) return <QueuedApproval item={item} highlighted={highlighted} onShow={onShow} />;
   return <OpenApproval key={item.requestId} {...props} />;
 }

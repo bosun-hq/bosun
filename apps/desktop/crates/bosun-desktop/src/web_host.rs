@@ -942,6 +942,12 @@ enum DesktopBridgeAction {
         #[serde(rename = "requestId")]
         request_id: String,
     },
+    DeleteSecret {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        #[serde(rename = "requestId")]
+        request_id: String,
+    },
     SetWorkspaceCleanup {
         #[serde(rename = "machineId")]
         machine_id: String,
@@ -1687,6 +1693,7 @@ async fn handle_bridge_action(
             thread_id,
             request_id,
         },
+        DesktopBridgeAction::DeleteSecret { thread_id, request_id } => ClientAction::DeleteSecret { thread_id, request_id },
         DesktopBridgeAction::SetWorkspaceCleanup { machine_id, after } => {
             ClientAction::SetWorkspaceCleanup { machine_id, after }
         }

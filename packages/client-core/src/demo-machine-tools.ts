@@ -125,6 +125,8 @@ export class DemoMachineTools extends MachineTools {
         this.rules.splice(index, 1);
         return;
       }
+      case "native_rule_revoke":
+        return;
       case "mcp_tool_setting":
         machine.mcpServers = (machine.mcpServers ?? []).map(server => server.id !== change.server ? server : {
           ...server, tools: server.tools.map(tool => tool.id === change.tool ? { ...tool, setting: change.setting } : tool),

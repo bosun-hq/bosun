@@ -241,6 +241,9 @@ pub struct SecretRecord {
     pub ttl_secs: Option<u64>,
     pub status: SecretRequestStatus,
     pub delivered_mode: Option<SecretDelivery>,
+    pub expires_at: Option<u64>,
+    pub delete_at: Option<u64>,
+    pub cancel_reason: Option<String>,
 }
 
 /// Reads a `secret_request` record. Returns `None` when it lacks the request id or binding an
@@ -305,6 +308,9 @@ pub fn parse_secret_request(body: &Value) -> Option<SecretRecord> {
             .pointer("/resolution/delivery")
             .and_then(Value::as_str)
             .and_then(SecretDelivery::from_wire),
+        expires_at: safe_uint(d.get("expiresAt")),
+        delete_at: safe_uint(d.pointer("/resolution/deleteAt")),
+        cancel_reason: (raw_status == "cancelled").then(|| raw_reason.map(str::to_owned)).flatten(),
     })
 }
 

@@ -1,4 +1,5 @@
 import {
+  ProtocolError,
   commandDigest,
   parseTaskAbandoned,
   parseTaskClientCommand,
@@ -17,7 +18,7 @@ import {
   type TaskReassign,
   type TaskRetirement,
 } from "@bosun/protocol";
-import type { Machine, MachineId, ProjectInfo, RuntimeId, SubtaskItem } from "../types.ts";
+import type { BosunDataSource, Machine, MachineId, ProjectInfo, RuntimeId, SubtaskItem } from "../types.ts";
 import type { MachineNameOf } from "./daemon-text.ts";
 import { SUBTASK_RUNTIMES } from "./dispatch-targets.ts";
 import { runtimeBlock } from "./runtime-setup.ts";
@@ -34,6 +35,8 @@ export interface SubtaskMoves {
   retirement?: TaskRetirement;
   giveUp?: TaskGiveUp;
   abandoned?: TaskAbandoned;
+  /** The failed starts that stopped it. Naming them lets it start again. */
+  reopen?: string;
   /** Nothing is moved until it is settled whether the work went on. */
   dispatchUnknown?: true;
   deliveryUnconfirmed?: true;
@@ -73,11 +76,13 @@ export function readSubtaskMoves(card: Record<string, unknown>, parent: string):
   const retirement = read(card.retirement, parseTaskRetirement);
   const giveUp = read(card.giveUp, parseTaskGiveUp);
   const abandoned = read(card.abandoned, parseTaskAbandoned);
+  const breaker = objectOf(card.breaker);
   const moves: SubtaskMoves = {
     ...(reassign && { reassign }),
     ...(retirement && { retirement }),
     ...(giveUp && { giveUp }),
     ...(abandoned && { abandoned }),
+    ...(card.state === "failed" && breaker.state === "open" && typeof breaker.chain === "string" && { reopen: breaker.chain }),
     ...(card.state === "paused" && objectOf(card.limit).dispatch !== undefined && { dispatchUnknown: true as const }),
     ...(card.reason === "delivery_unconfirmed" && { deliveryUnconfirmed: true as const }),
     ...(unsent && { unsent: true as const }),
@@ -190,11 +195,28 @@ export const previewCommand = (task: Attempt): TaskClientCommand => command(task
 
 export const giveUpCommand = (task: Attempt, target: string): TaskClientCommand => command(task, "task_cancel", { abandon: { target } });
 
+export const reopenCommand = (task: Attempt, chain: string): TaskClientCommand => command(task, "task_reopen", { chain });
+
 export function reassignCommand(task: Attempt, offer: ReassignOffer, { to, action }: NonNullable<ReassignRow["move"]>, preview?: HandoffPreview): TaskClientCommand {
   return command(task, "task_retry", {
     action: retryActionDigest(action), mode: offer.mode, to,
     ...(preview && { carry: { pauseId: preview.pauseId, boundary: preview.boundary, excerpt: preview.excerpt } }),
   });
+}
+
+type MovingSource = Pick<BosunDataSource, "moveSubtask">;
+
+/** Whether a subtask that stopped after too many failed starts can start again from here. */
+export const canReopenSubtask = (source: MovingSource, { attemptId, moves }: SubtaskItem): boolean =>
+  Boolean(source.moveSubtask && attemptId && moves?.reopen);
+
+export async function reopenSubtask(source: MovingSource, task: SubtaskItem): Promise<void> {
+  try {
+    await source.moveSubtask!(reopenCommand(task, task.moves!.reopen!));
+  } catch (error) {
+    if (error instanceof ProtocolError && error.code === "busy") throw new ProtocolError("busy", "上一次尝试还没有确认结束，确认后才能重新打开。");
+    throw error;
+  }
 }
 
 // ── what a card says ─────────────────────────────────────────────────────────

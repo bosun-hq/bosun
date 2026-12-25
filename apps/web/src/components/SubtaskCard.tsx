@@ -1,7 +1,9 @@
 import React, { useState, type ReactNode } from "react";
 import {
+  canReopenSubtask,
   canRetrySubtask,
   formatRelativeTime,
+  reopenSubtask,
   retryCount,
   type BosunDataSource,
   type SubtaskItem,
@@ -183,6 +185,7 @@ export function SubtaskCard({ work, task, siblings, source, shownBeside = false,
         {retryCount(task) && <small className="tabular">{retryCount(task)}</small>}
       </React.Fragment>
     ),
+    connected && canReopenSubtask(source, task) && <React.Fragment key="reopen">{action("reopen", "重新打开", "正在重新打开…", "primary", () => reopenSubtask(source, task))}</React.Fragment>,
     canReply && <Button key="reply" testId={`task-reply:${id}`} label="回复这个子任务" variant="tertiary" compact={state === "done"} onClick={() => onReply!(task)} />,
     canSeeContext && <Button key="context" testId={`task-context:${id}`} label={context ? "收起带去的上下文" : "带去的上下文"} variant="tertiary" compact onClick={() => setContext(on => !on)} />,
   ].filter(Boolean);

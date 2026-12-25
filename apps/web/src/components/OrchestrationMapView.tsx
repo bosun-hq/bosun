@@ -2,7 +2,9 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Monitor, Plus, Server } from "lucide-react";
 import {
   formatRelativeTime,
+  canReopenSubtask,
   canRetrySubtask,
+  reopenSubtask,
   retryCount,
   type BosunDataSource,
   type SubtaskItem,
@@ -115,6 +117,7 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
   const targetOffline = task.machineOnline === false;
   const canStop = !offline && (task.state === "running" || task.state === "queued");
   const canRetry = !offline && canRetrySubtask(source, task);
+  const canReopen = !offline && canReopenSubtask(source, task);
 
   const runAction = async (name: string, fn: () => Promise<void>) => {
     if (inFlight.current) return;
@@ -135,7 +138,7 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
 
   return (
     <div className="bosun-task-actions" data-testid={`task-actions:${task.id}`}>
-      {(targetOffline || task.childThreadId || canStop || canRetry) && (
+      {(targetOffline || task.childThreadId || canStop || canRetry || canReopen) && (
         <div className="bosun-task-actions__bar">
           {targetOffline && (
             <span data-testid={`task-offline:${task.id}`} className="badge badge--neutral">
@@ -165,6 +168,17 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
               onClick={() => runAction("stop", () => source.cancelSubtask(task.id))}
             >
               {task.state === "queued" ? face("stop", "取消", "正在取消…") : face("stop", "停止", "正在停止…")}
+            </ActionButton>
+          )}
+          {canReopen && (
+            <ActionButton
+              type="button"
+              data-testid={`task-reopen:${task.id}`}
+              className="btn btn--primary btn--sm"
+              disabled={busy}
+              onClick={() => runAction("reopen", () => reopenSubtask(source, task))}
+            >
+              {face("reopen", "重新打开", "正在重新打开…")}
             </ActionButton>
           )}
           {canRetry && retryCount(task) && <span className="bosun-task-actions__count tabular">{retryCount(task)}</span>}
