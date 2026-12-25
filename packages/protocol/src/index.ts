@@ -113,7 +113,7 @@ export {
   type RuntimeQuotaMoney, type RuntimeQuotaSnapshot,
 } from "./runtime-quota.ts";
 export { MAX_SCRATCH_BYTES, MAX_SCRATCH_DIRECTORIES, MAX_SCRATCH_REMOVAL_TTL, SCRATCH_DIRECTORY_OPS,
-  parseScratchCommand, type ScratchCommand, type ScratchDirectory } from "./scratch.ts";
+  parseScratchCommand, parseScratchDirectories, type ScratchCommand, type ScratchDirectory } from "./scratch.ts";
 export { RateWindow } from "./rate-window.ts";
 export { MessageBudget } from "./message-budget.ts";
 export {

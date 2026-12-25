@@ -258,6 +258,7 @@ describe("texts from the machine", () => {
     expect(notice({ code: "settings_changed", model: "opus" })).toBeNull();
     expect(notice({ code: "task_result_delivered" })).toBeNull();
     expect(notice({ code: "agy_action_not_asked", text: "Antigravity edited a file" })!.title).toContain("未经询问");
+    expect(notice({ code: "agy_ended_declined", text: "The action was declined" })!.title).toContain("没有执行");
     expect(notice({ code: "agy_silent", text: "Antigravity has reported nothing" })!.body).toContain("停止");
     expect(notice({ code: "cursor_quarantined" })!.title).toBe("这个版本的 Cursor CLI 已停用");
     expect(notice({ code: "runtime_auth_retry", text: "Authentication failed. The runtime is retrying." })).toMatchObject({ tone: "warning" });

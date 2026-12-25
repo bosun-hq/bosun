@@ -4,8 +4,12 @@ import {
   readDevelopmentPorts,
   readMachineSettings,
   readRuntimeBilling,
+  readPermissionCaps,
   readRuntimeUpdateChecks,
+  readWorkspaceCleanup,
+  type PermissionCaps,
 } from "@bosun/protocol";
+import { readMcpServerSummaries } from "./models/mcp-inventory.ts";
 import type { TaskPolicyEdit } from "./models/task-policy.ts";
 import type { Machine, MachineId, RuntimeId } from "./types.ts";
 import { rejectionText } from "./models/daemon-text.ts";
@@ -16,7 +20,9 @@ export const MACHINE_CHANGE_TTL_MS = 30_000;
 /** What a machine says about its own settings. */
 export type MachineReport = Pick<Machine,
   | "taskPolicy" | "ownTaskDecision" | "supportsTaskPolicyReset" | "developmentPorts" | "usageConsent" | "usageImport"
-  | "runtimeUpdateChecks" | "runtimeBilling" | "runtimePreferencesRevision" | "labelRevision" | "daemonVersion">;
+  | "runtimeUpdateChecks" | "runtimeBilling" | "runtimePreferencesRevision" | "labelRevision" | "daemonVersion"
+  | "usageSources" | "managesUsageSources" | "nativeImportConsent" | "workspaceCleanup" | "workspaceBytes" | "supportsWorkspaceList"
+  | "supportsScratchDirectories" | "supportsProjectRemoval" | "mcpServers" | "modeCaps">;
 
 /** Reads it from the inventory. Unknown or malformed parts are left out. */
 export function readMachineReport(inventory: Readonly<Record<string, unknown>>): MachineReport {
@@ -26,6 +32,9 @@ export function readMachineReport(inventory: Readonly<Record<string, unknown>>):
   const runtimeBilling = readRuntimeBilling(inventory.runtimeBilling);
   const ownTaskDecision = (["accept", "ask", "reject"] as const).find(decision => decision === inventory.ownTaskDecision);
   const usageImport = (["idle", "running", "complete", "failed"] as const).find(state => state === inventory.usageImport);
+  const cleanup = readWorkspaceCleanup(inventory.workspaceCleanup);
+  const mcpServers = readMcpServerSummaries(inventory.mcpServers);
+  const modeCaps = readModeCaps(inventory.permissionCaps);
   return {
     ...(settings && { labelRevision: settings.labelRevision, daemonVersion: settings.daemonVersion }),
     ...(settings?.runtimePreferences && { runtimePreferencesRevision: settings.runtimePreferences.revision }),
@@ -37,10 +46,34 @@ export function readMachineReport(inventory: Readonly<Record<string, unknown>>):
     ...(usageImport && { usageImport }),
     ...(runtimeUpdateChecks && { runtimeUpdateChecks }),
     ...(runtimeBilling && { runtimeBilling }),
+    ...(settings?.usageSources && { usageSources: settings.usageSources }),
+    ...(settings?.usageSourceActions && { managesUsageSources: true }),
+    ...(settings?.nativeImportConsent !== undefined && { nativeImportConsent: settings.nativeImportConsent }),
+    ...(cleanup && { workspaceCleanup: cleanup.after, workspaceBytes: cleanup.bytes }),
+    ...(inventory.workspaceAttach === true && { supportsWorkspaceList: true }),
+    ...(inventory.scratchDirectoryManagement === true && { supportsScratchDirectories: true }),
+    ...(inventory.projectRemoval === true && { supportsProjectRemoval: true }),
+    ...(mcpServers && { mcpServers }),
+    ...(modeCaps && { modeCaps }),
   };
 }
 
+function readModeCaps(raw: unknown): Readonly<Partial<Record<RuntimeId, PermissionCaps>>> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const caps = Object.entries(raw).flatMap(([runtime, value]) => {
+    const read = readPermissionCaps(value);
+    return read ? [[runtime, read]] : [];
+  });
+  return caps.length > 0 ? Object.fromEntries(caps) : undefined;
+}
+
 export type MachineChange = { op: string; [key: string]: unknown };
+
+/** A command to an offline machine would wait in its mailbox and could apply long after it was given up on. */
+export function reachableMachine(machine: Machine | undefined): Machine {
+  if (!machine?.online || machine.presenceUnknown) throw new ProtocolError("target_offline", rejectionText("target_offline"));
+  return machine;
+}
 
 /**
  * The changes a user makes to a machine's settings. `send` signs one and waits for the machine's answer. Each names the revision
@@ -52,11 +85,8 @@ export class MachineChanges {
     private readonly send: (id: MachineId, change: MachineChange) => Promise<unknown>,
   ) {}
 
-  /** A command to an offline machine would wait in its mailbox and could apply long after it was given up on. */
   private online(id: MachineId): Machine {
-    const machine = this.machine(id);
-    if (!machine?.online || machine.presenceUnknown) throw new ProtocolError("target_offline", rejectionText("target_offline"));
-    return machine;
+    return reachableMachine(this.machine(id));
   }
 
   private async change(id: MachineId, revision: number | undefined, change: MachineChange): Promise<void> {

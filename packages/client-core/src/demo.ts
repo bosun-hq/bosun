@@ -1,3 +1,5 @@
+import { DemoMachineTools } from "./demo-machine-tools.ts";
+import type { MachineTools } from "./machine-tools.ts";
 import { ed25519Sign, sha256 } from "@bosun/crypto";
 import { createDevice } from "@bosun/identity";
 import { b64u, ProtocolError, type FolderNavigation, type MachineTaskPolicy, type PermissionMode, type ProjectFolders, type WorkspaceCleanupAfter } from "@bosun/protocol";
@@ -231,6 +233,7 @@ export class DemoDataSource implements BosunDataSource {
   };
   private incomingTasksList: IncomingTask[] = [];
   private devicesList: DeviceRosterItem[];
+  readonly machineTools: MachineTools;
   private lastWebPushPayload: WebPushRegistrationPayload | null = null;
   private wakeJobsList: WakeJobRecord[] = [];
   private webhookBindingsList: WebhookBindingRecord[] = [];
@@ -573,6 +576,12 @@ export class DemoDataSource implements BosunDataSource {
     this.seedThreads(t);
     this.seedAutomation(t);
     this.seedProjectChat(t);
+    this.machineTools = new DemoMachineTools({
+      machines: () => this.machinesList,
+      threads: () => [...this.threadsMap.values()].map(snap => snap.summary),
+      now: this.now,
+      changed: () => { this.emit({ type: "machines" }); this.emit({ type: "threads" }); },
+    });
   }
 
   private seedAutomation(t: number): void {

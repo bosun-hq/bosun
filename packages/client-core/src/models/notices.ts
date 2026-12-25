@@ -68,6 +68,7 @@ const BY_CODE: Record<string, Shown | ((data: Data, nameOf?: MachineNameOf) => S
   thread_writer_conflict: card("warning", "此线程在另一个 Codex 客户端中打开", "先在那里关闭，再重试。"),
   agy_action_not_asked: card("warning", "Antigravity 未经询问就修改了文件或运行了命令",
     "哪些操作需要批准由 Antigravity 按自己的规则决定。这个操作已经完成，Bosun 只能显示它，无法事先拦下。"),
+  agy_ended_declined: line("操作被拒绝，没有执行。Antigravity 随后结束了这一轮", "warning"),
   agy_silent: card("warning", "Antigravity 很久没有任何进展", "它可能仍在工作。如果这一轮卡住了，你可以停止它。"),
   // The settings themselves, the task's own card or the project's pages show these.
   settings_changed: null,

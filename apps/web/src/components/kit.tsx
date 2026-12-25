@@ -8,8 +8,10 @@ import "../styles/kit.css";
 
 export type ButtonVariant = "primary" | "secondary" | "tertiary" | "danger" | "danger-soft";
 
-export function Button({ label, variant = "secondary", compact, busy, busyLabel, disabled, leading, testId, onClick, autoFocus, submit, dim }: {
+export function Button({ label, ariaLabel, variant = "secondary", compact, busy, busyLabel, disabled, leading, testId, onClick, autoFocus, submit, dim }: {
   label: string;
+  /** Says which row the button is about. */
+  ariaLabel?: string;
   variant?: ButtonVariant;
   /** 28px tall */
   compact?: boolean;
@@ -37,6 +39,7 @@ export function Button({ label, variant = "secondary", compact, busy, busyLabel,
       className={`kit-btn kit-btn--${variant}${compact ? " kit-btn--compact" : ""}`}
       data-testid={testId}
       data-dim={dim || undefined}
+      aria-label={ariaLabel}
       aria-busy={busy || undefined}
       disabled={disabled || busy}
       autoFocus={autoFocus}
@@ -126,16 +129,16 @@ export function Modal({ id, title, onClose, busy = false, dirty = false, discard
   );
 }
 
-export function Field({ id, label, value, onChange, onSubmit, disabled, placeholder, mono, type = "text", autoFocus }: {
+export function Field({ id, label, value, onChange, onSubmit, disabled, placeholder, mono, masked, type = "text", autoFocus }: {
   id: string; label: string; value: string; onChange: (value: string) => void; onSubmit: () => void;
-  disabled?: boolean; placeholder?: string; mono?: boolean; type?: "text" | "email" | "url"; autoFocus?: boolean;
+  disabled?: boolean; placeholder?: string; mono?: boolean; masked?: boolean; type?: "text" | "email" | "url"; autoFocus?: boolean;
 }) {
   return (
     <label className="kit-field">
       <span>{label}</span>
       <input
-        data-testid={id} type="text" inputMode={type} value={value} placeholder={placeholder} disabled={disabled} autoFocus={autoFocus}
-        autoCorrect="off" autoCapitalize="none" spellCheck={false} data-mono={mono || undefined}
+        data-testid={id} type={masked ? "password" : "text"} inputMode={type} value={value} placeholder={placeholder} disabled={disabled} autoFocus={autoFocus}
+        autoComplete={masked ? "off" : undefined} autoCorrect="off" autoCapitalize="none" spellCheck={false} data-mono={mono || undefined}
         onChange={event => onChange(event.target.value)}
         onKeyDown={event => { if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); onSubmit(); } }}
       />
