@@ -23,7 +23,7 @@ Bosun is a native client for coding agents on your own machines. Run Claude Code
 
 - **Work across machines.** Choose a project and agent runtime on a paired machine. Follow the thread from any enrolled client while the runtime stays on that machine.
 - **Review actions from your device.** A client-device signature authorizes approvals. Delegated work is limited by both the caller's permissions and the target machine's settings.
-- **Sync encrypted conversations and files.** Messages, tool output, attachments, and approvals are end-to-end encrypted. The services handle routing and account metadata. The [threat model](docs/threat-model.md) documents what services and endpoints can observe.
+- **Sync encrypted conversations and files.** Messages, tool output, attachments, and approvals are encrypted on your devices, and the services store no readable content and no keys. Whoever controls your account sign-in or the server can add a device, and you get a notice when one is added. The [threat model](docs/threat-model.md) documents what services and endpoints can observe.
 - **Self-host the services.** Deploy exactly two backend services: the [API service (`bosun-api`)](apps/api/README.md) (including optional in-process APNs, FCM, and Web Push notifications) and the [live relay (`bosun-relay`)](deploy/relay/README.md).
 
 ## Installation
