@@ -43,16 +43,16 @@ export function artifactThemeCss(scheme: Scheme): string {
 /**
  * The whole document for the frame of an artifact. The policy comes before anything of the artifact, and the artifact's
  * HTML never gets into the app's own page.
- * `kept`: what its page stored on this device. `hosted`: the app listens to it.
+ * `kept`: what its page stored on this device. `hosted`: the app listens to it. `pass`: what its messages carry after a press.
  */
-export function buildArtifactPage(html: string, { theme, kept = {}, hosted }: { theme: Scheme; kept?: Record<string, string>; hosted: boolean }): string {
+export function buildArtifactPage(html: string, { theme, kept = {}, hosted, pass }: { theme: Scheme; kept?: Record<string, string>; hosted: boolean; pass?: string }): string {
   return (
     `<!doctype html><html data-bosun-theme="${theme}"><head><meta charset="utf-8">` +
     `<meta http-equiv="Content-Security-Policy" content="${ARTIFACT_PAGE_CSP}">` +
     `<meta name="viewport" content="width=device-width, initial-scale=1">` +
     `<style id="bosun-theme-vars">${artifactThemeCss(theme)}</style>` +
     `<style>${baseCss("var(--background)", "var(--text-body)", "var(--border)")}${RESPONSIVE_TABLE_GUARD_CSS}</style>` +
-    `<script data-page="${escapeHtmlAttr(JSON.stringify({ hosted, kept }))}">${pageScript}</script>` +
+    `<script data-page="${escapeHtmlAttr(JSON.stringify({ hosted, kept, pass }))}">${pageScript}</script>` +
     `</head><body>${html}</body></html>`
   );
 }

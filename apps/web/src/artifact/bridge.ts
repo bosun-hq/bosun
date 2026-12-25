@@ -14,6 +14,7 @@ export type ReplyStatus =
 
 export function artifactReplyFailure(reason: string): string {
   switch (reason) {
+    case "needs_press": return "在产物里点一下才能发送回复";
     case "busy": return "上一条回复正在发送，请稍候";
     case "rate_limited": return "回复过于频繁（每分钟最多 5 次）";
     case "artifact_deleted": return "该产物已被删除，无法回复";
@@ -41,6 +42,8 @@ export function isPrivateHost(name: string): boolean {
 
 export interface ArtifactBridgePort {
   item: ArtifactItem;
+  /** Only a message that carries it came after a press in the page. */
+  pass: string;
   /** Absent where the thread takes no messages. */
   reply?: ((reply: ArtifactReply) => Promise<ArtifactReplyReceipt>) | undefined;
   post(message: Record<string, unknown>): void;
@@ -79,7 +82,7 @@ export class ArtifactBridge {
     if (type === "bosun.ready") this.port.onReady();
     else if (type === "bosun.blocked") this.port.onBlocked(rest.what === "page" ? "page" : "network");
     else if (type === "bosun.storageWrite") this.keep(rest);
-    else if (type === "bosun.openLink") this.openLink(rest.url);
+    else if (type === "bosun.openLink") { if (rest.pass === this.port.pass) this.openLink(rest.url); }
     else if (type === "bosun.reply" && typeof rest.requestId === "string") void this.reply(rest.requestId, rest);
   }
 
@@ -110,9 +113,10 @@ export class ArtifactBridge {
       answer({ ok: false, reason, message });
     };
     if (!item.replies || !reply) return fail("invalid");
+    if (input.pass !== this.port.pass) return fail("needs_press");
     let payload: { text?: string; data?: unknown };
     try {
-      payload = checkArtifactReplyPayload(input);
+      payload = checkArtifactReplyPayload({ text: input.text, data: input.data });
     } catch (error) {
       return fail(codeOf(error, "invalid"));
     }
