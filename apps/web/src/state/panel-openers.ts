@@ -6,6 +6,8 @@ export interface PanelOpeners {
   openFile?: (threadId: ThreadId, path: string, line?: number) => void;
   /** Opens what the thread changed, at a file when one is given. */
   openDiff?: (threadId: ThreadId, path?: string) => void;
+  /** Opens the page of a server that the thread runs. */
+  openServer?: (threadId: ThreadId, port: number) => void;
 }
 
 const Openers = createContext<PanelOpeners>({});

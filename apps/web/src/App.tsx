@@ -1604,6 +1604,7 @@ function BosunShell({
         ...(hasPanelView("files")
           ? { openFile: (threadId, path, line) => openInPanel(threadId, { kind: "files", threadId, path, ...(line !== undefined ? { line } : {}) }) }
           : {}),
+        openServer: (threadId, port) => openInPanel(threadId, { kind: "browser", threadId, port }),
         openDiff: (threadId, path) => openInPanel(threadId, { kind: "diff", threadId, ...(path ? { path } : {}) }),
       }
     : {};
