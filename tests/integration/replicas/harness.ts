@@ -67,7 +67,7 @@ type StartOptions = {
   waitReady?: boolean;
 };
 
-export async function startReplicas({ apis = 2, relays = 2 } = {}) {
+export async function startReplicas({ apis = 2, relays = 2, databaseRoundTripMs = 0 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "bosun-replicas-"));
   const database = await testPostgresDatabase(testPostgresUrl!);
   const databaseUrl = new URL(database.url);
@@ -76,6 +76,7 @@ export async function startReplicas({ apis = 2, relays = 2 } = {}) {
   const providers = startProviders();
   const redis = await tcpProxy();
   const postgres = await tcpProxy(databaseUrl.href);
+  if (databaseRoundTripMs) postgres.distant(databaseRoundTripMs);
   const prefix = testPrefix();
   const balancers = { api: await startBalancer(), relay: await startBalancer() };
   const seed = crypto.getRandomValues(new Uint8Array(32));

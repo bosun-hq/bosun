@@ -36,8 +36,8 @@ export class MailboxRetry {
     return true;
   }
 
-  /** Sends part of a backlog. What does not fit now is sent by `wake`, after the relay answered for the earlier part. */
-  sendBacklog(texts: Iterable<string>, write: (text: string) => boolean): void {
+  /** Sends part of a backlog through `send`, which has to call the method above. What does not fit now is sent by `wake`, after the relay answered for the earlier part. */
+  sendBacklog(texts: Iterable<string>, send: (text: string) => boolean): void {
     let room = WINDOW - this.unanswered();
     for (const text of texts) {
       if (room <= 0) { this.heldBack = true; return; }
@@ -45,7 +45,7 @@ export class MailboxRetry {
       try { ref = parseCommandEnvelope(JSON.parse(text)); } catch { continue; }
       const entry = this.entries.get(`${ref.to}/${ref.id}`);
       if (entry && isUnanswered(entry)) continue;
-      if (this.send(text, () => write(text))) room--;
+      if (send(text)) room--;
     }
   }
 

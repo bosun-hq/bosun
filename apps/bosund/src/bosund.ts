@@ -1778,7 +1778,7 @@ export class Bosund {
   }
 
   private sendBacklog(texts: Iterable<string>): void {
-    this.mailboxRetry.sendBacklog(texts, text => this.relay?.sendText(text) ?? false);
+    this.mailboxRetry.sendBacklog(texts, text => this.sendMailbox(text));
   }
 
   private flushOrdinaryReplies(): void {

@@ -49,6 +49,8 @@ All replicas of a service must have the same Redis, prefix, database, `BETTER_AU
 
 Set `BOSUN_API_PG_POOL_MODE=transaction` behind a PgBouncer in transaction mode. Each replica has its own pool and keeps one transaction open for its lease, so plan `default_pool_size` and `max_connections` for one replica more than you run. Set `server_login_retry` to 1 or 2: with the default, PgBouncer refuses connections for 15 seconds after it found PostgreSQL down. Do not set `idle_transaction_timeout` in PgBouncer or `idle_in_transaction_session_timeout` in PostgreSQL for this user.
 
+Keep PostgreSQL and Redis close to the services, below 10 ms for a round trip. With a database 50 ms away, tests showed the first text of a reply after 0.4 seconds in an open conversation and after 3 to 5 seconds in a new one. Later parts followed without a growing delay.
+
 ### Redis
 
 - Version 6.0.6 or newer, a single primary. Redis Cluster is not supported. Failover with Sentinel or a managed service has not been tested.

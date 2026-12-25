@@ -49,11 +49,12 @@ test("a long backlog goes out in parts as the relay answers, and waits while the
   let ready = false;
   const flush = () => {
     if (!ready) return false;
-    retry.sendBacklog(unsent.values(), text => { sent.push((JSON.parse(text) as { id: string }).id); return true; });
+    retry.sendBacklog(unsent.values(), send);
   };
   const retry = new MailboxRetry(Date.now, flush);
+  const send = (text: string) => retry.send(text, () => { sent.push((JSON.parse(text) as { id: string }).id); return true; });
   const answer = (id: string) => { unsent.delete(id); retry.settled({ v: 0, t: "queued", id, to: client.device }); };
-  retry.sendBacklog(unsent.values(), text => { sent.push((JSON.parse(text) as { id: string }).id); return true; });
+  retry.sendBacklog(unsent.values(), send);
   expect(sent).toHaveLength(16);
   for (const id of sent.slice(0, 12)) answer(id);
   expect(sent).toHaveLength(16);

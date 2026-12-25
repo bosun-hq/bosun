@@ -91,6 +91,12 @@ export class AccountActors {
     if (lease && !lease.done && performance.now() > lease.validUntil - SAFETY_MS) throw new LeaseLostError();
   }
 
+  /** True inside a turn of this account. Events of all earlier turns have been handled then, and no other turn runs. */
+  holds(account: string): boolean {
+    const lease = this.context.getStore();
+    return lease?.account === account && !lease.done && performance.now() <= lease.validUntil - SAFETY_MS;
+  }
+
   /** Another replica handed the lock of an account to this one. */
   granted(account: string) { this.grants.get(account)?.(); }
 

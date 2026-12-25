@@ -138,6 +138,8 @@ type DirectMessage =
   | { p: "direct"; id: string; account: string; connection: string; raw: string }
   | { p: "direct_result"; id: string; ok: boolean };
 
+interface ThreadHead { epoch: number; seq: number; hash: Uint8Array; writer: string }
+
 interface MailboxAdmission {
   readonly account: string | undefined;
   readonly device: string;
@@ -159,6 +161,8 @@ interface Conn {
   ip: string;
   relay: string;
   subs: Map<string, Sub>;
+  /** The last record or frame of each thread that this socket sent and that is still being handled. */
+  threadWork: Map<string, Promise<unknown>>;
   accounts: Map<string, { devs?: true; discs?: true; accts?: true }>;
   deletionReplay?: { id: string; next: number; live: boolean };
   closing: boolean;
@@ -330,7 +334,12 @@ export function serveRelay(
   const discoverySubscribers = new Map<string, Set<WS>>();
   const settingsSubs = new Map<string, Set<WS>>(); // account -> signed devices that requested account settings
   const lists = new Map<string, DeviceList>(); // cache of recently used verified device lists
-  const threadWriterCache = new Map<string, string>(); // single-node SQLite cache: account/thread -> active writer
+  /**
+   * What the last turns of an account with sockets here read from the store, so that a streamed reply does not wait for
+   * queries. Everything that changes it runs in a turn of the account and calls `forget`, here and on other replicas.
+   */
+  interface Known { enabled?: true; list?: DeviceList; heads: Map<string, ThreadHead> }
+  const known = new Map<string, Known>();
   const connections = new Set<WS>();
   const writes = new Set<Promise<unknown>>();
   const directAnswers = new Map<string, (ok: boolean) => void>();
@@ -343,11 +352,19 @@ export function serveRelay(
   const deviceKey = (account: string | undefined, device: string) => `${account ?? ""}/${device}`;
   const socketsFor = (account: string | undefined, device: string) => devices.get(deviceKey(account, device)) ?? [];
   const socketsForAccount = (account: string | undefined) => accountSockets.get(account ?? "") ?? [];
-  const cacheThreadWriter = (account: string, thread: string, writer: string) => {
-    const key = `${account}/${thread}`;
-    threadWriterCache.delete(key);
-    threadWriterCache.set(key, writer);
-    if (threadWriterCache.size > 4096) threadWriterCache.delete(threadWriterCache.keys().next().value!);
+  /** Nothing outside a turn: only there have the events of other replicas been handled. */
+  const knownIn = (account: string): Known | undefined => {
+    if (!accountSockets.has(account) || (cluster && !cluster.actors.holds(account))) return;
+    let state = known.get(account);
+    if (!state) known.set(account, state = { heads: new Map() });
+    return state;
+  };
+  const forget = (account: string) => { known.delete(account); };
+  const rememberHead = (state: Known | undefined, thread: string, head: ThreadHead) => {
+    if (!state) return;
+    state.heads.delete(thread);
+    state.heads.set(thread, head);
+    if (state.heads.size > 256) state.heads.delete(state.heads.keys().next().value!);
   };
   const flushDrainWaiters = (ws: WS) => {
     const waiters = ws.data.drainWaiters;
@@ -607,6 +624,7 @@ export function serveRelay(
     const scope = (thread: string) => `thr:${account}/${thread}`;
     switch (event.t) {
       case "live":
+        if (event.rec) known.get(account)?.heads.delete(event.thread);
         for (const [socket, state] of subscribers.get(scope(event.thread)) ?? []) {
           if (!state.live) continue;
           const { rec } = event;
@@ -674,11 +692,16 @@ export function serveRelay(
   shared?.attach({
     event: onBusEvent,
     // The device resumes from its own cursors on a new connection, which reads PostgreSQL.
-    resync(account) { for (const ws of [...socketsForAccount(account)]) closeSocket(ws, 1012, "resync"); },
+    resync(account) {
+      forget(account);
+      for (const ws of [...socketsForAccount(account)]) closeSocket(ws, 1012, "resync");
+    },
     peer: onPeerMessage,
     membership(held) {
       // Other replicas may already treat these devices as offline, and would not tell this one about new data.
-      if (!held) for (const ws of connections) closeSocket(ws, 1012, "coordination lost");
+      if (held) return;
+      known.clear();
+      for (const ws of connections) closeSocket(ws, 1012, "coordination lost");
     },
   });
 
@@ -706,8 +729,7 @@ export function serveRelay(
     send(ws, { v: 0, t: "error", code: "meta_upgrade_required", thread });
   }
 
-  async function resetBehindBase(ws: WS, account: string, thread: string, resume: MetaResume) {
-    const checkpoint = await store.metadata.checkpoint(account, thread);
+  function resetBehindBase(ws: WS, thread: string, resume: MetaResume, checkpoint: MetaCheckpoint | null | undefined) {
     if (!checkpoint || resume.cursor.seq >= checkpoint.base.seq) return false;
     if (resume.compact) resetMetadata(ws, thread, resume.id, checkpoint);
     else requireMetadataUpgrade(ws, thread);
@@ -715,11 +737,12 @@ export function serveRelay(
   }
 
   async function sendMetaPage(ws: WS, account: string, thread: string, resume: MetaResume): Promise<void> {
-    if (await resetBehindBase(ws, account, thread, resume)) return;
     const after = resume.cursor;
-    const head = await store.metadata.head(account, thread);
+    const [checkpoint, head, page] = await Promise.all([store.metadata.checkpoint(account, thread),
+      store.metadata.head(account, thread), store.metadata.page(account, thread, after.seq)]);
+    if (resetBehindBase(ws, thread, resume, checkpoint)) return;
     let next = after, bytes = 0, count = 0;
-    for (const row of await store.metadata.page(account, thread, after.seq)) {
+    for (const row of page) {
       bytes += Buffer.byteLength(row.envelope, "utf8");
       if (bytes > META_PAGE_BYTES) break;
       const sent = must(ws, row.envelope);
@@ -916,7 +939,7 @@ export function serveRelay(
 
   function deliverDeletion(account: string, row: DeletionRow, list: DeviceList) {
     const entry = readDeletionMarker(row.marker);
-    threadWriterCache.delete(`${account}/${entry.thread}`);
+    forget(account);
     for (const peer of socketsForAccount(account)) {
       const sub = peer.data.deletionReplay;
       if (!sub?.live || !canRead(peer) ||
@@ -949,8 +972,8 @@ export function serveRelay(
           const install = () => store.deletions.install(account, device, msg, raw);
           const { row, inserted } = await (blobs ? blobs.serialize(account, install) : install());
           const marker = readDeletionMarker(row.marker);
-          // Evict cached writer immediately on deletion commit before any awaits or replay checks.
-          threadWriterCache.delete(`${account}/${marker.thread}`);
+          // Before any awaits or replay checks.
+          forget(account);
           // Stop old readers and publish the committed marker in the account actor, even if the writer disconnected.
           if (inserted) publishDeletion(account, row, await listOf(account));
           must(ws, JSON.stringify(deletionReply(marker.thread, row)));
@@ -977,19 +1000,32 @@ export function serveRelay(
 
   // ---- thread log (§3, §7) ----
 
+  /** The thread's head, or its deletion. Reads that do not depend on each other share a round trip to the database. */
+  async function readThread(account: string | undefined, thread: string) {
+    const state = account ? knownIn(account) : undefined;
+    const cached = state?.heads.get(thread);
+    if (cached) return { head: cached };
+    const [deleted, head] = await Promise.all([account ? store.deletions.lookup(account, thread) : undefined, store.head(thread, account)]);
+    if (deleted) return { deleted };
+    if (head) rememberHead(state, thread, head);
+    return { head: head ?? undefined };
+  }
+
   async function onRecord(ws: WS, msg: Record<string, unknown>, raw: string) {
     let v;
     try { v = validated(raw, msg, parseRecord); } catch (e) { return send(ws, { v: 0, t: "rejected", code: errorCode(e) }); }
     const { env: rec, text } = v;
     if (rec.author !== ws.data.device) return send(ws, { v: 0, t: "rejected", thread: rec.thread, epoch: rec.epoch, seq: rec.seq, code: "author_mismatch" });
     const account = ws.data.account;
-    await runWrite(threadActor(ws, rec.thread), async () => {
+    await followThread(ws, rec.thread, runWrite(threadActor(ws, rec.thread), async () => {
       if (!await canWrite(ws)) return;
-      if (account && await store.deletions.lookup(account, rec.thread)) {
-        return send(ws, { v: 0, t: "rejected", thread: rec.thread, epoch: rec.epoch, seq: rec.seq, code: "thread_deleted" });
-      }
-      const head = await store.head(rec.thread, account);
-      const reject = (code: string) => send(ws, { v: 0, t: "rejected", thread: rec.thread, epoch: rec.epoch, seq: rec.seq, code, head: headInfo(head) });
+      const { deleted, head } = await readThread(account, rec.thread);
+      if (deleted) return send(ws, { v: 0, t: "rejected", thread: rec.thread, epoch: rec.epoch, seq: rec.seq, code: "thread_deleted" });
+      const state = account ? knownIn(account) : undefined;
+      const reject = (code: string) => {
+        state?.heads.delete(rec.thread);
+        send(ws, { v: 0, t: "rejected", thread: rec.thread, epoch: rec.epoch, seq: rec.seq, code, head: headInfo(head) });
+      };
       if (!head) {
         if (account) {
           const pin = await store.genesisGrant(account, rec.thread);
@@ -1023,10 +1059,13 @@ export function serveRelay(
         }
       }
       const hash = recordHash(headerOf(rec), fromB64u(rec.ct), fromB64u(rec.sig));
+      // Forgotten first, because a failed append can still have been committed.
+      state?.heads.delete(rec.thread);
       await store.append(rec.thread, rec.epoch, rec.seq, hash, rec.author, text, now(), account);
+      rememberHead(state, rec.thread, { epoch: rec.epoch, seq: rec.seq, hash, writer: rec.author });
       send(ws, { v: 0, t: "appended", thread: rec.thread, epoch: rec.epoch, seq: rec.seq });
       live(rec.thread, ws, text, rec);
-    });
+    }));
   }
 
   /**
@@ -1052,13 +1091,12 @@ export function serveRelay(
       }
       const done = await actors.run(key, async () => {
         if (!current()) return true;
-        const deleted = account && await store.deletions.lookup(account, thread);
+        const { deleted, head: stored } = await readThread(account, thread);
         if (deleted && account) {
           unwatchThread(ws, thread);
           sendDeletedThread(ws, deleted, await listOf(account));
           return true;
         }
-        const stored = await store.head(thread, account);
         // A client may follow a verified thread grant before the writer commits genesis.
         const writer = stored?.writer ?? (account ? await store.threadGrantWriter(account, thread) : undefined);
         if (account && !writer) {
@@ -1119,12 +1157,13 @@ export function serveRelay(
   async function prepareSub(ws: WS, msg: Record<string, unknown>, thread: string) {
     if (!canRead(ws)) return;
     const { account, device, mode } = ws.data;
-    const deleted = account && await store.deletions.lookup(account, thread);
+    const [{ deleted, head }, checkpoint] = await Promise.all([
+      readThread(account, thread), account ? store.metadata.checkpoint(account, thread) : undefined,
+    ]);
     if (deleted && account) {
       unwatchThread(ws, thread);
       return sendDeletedThread(ws, deleted, await listOf(account));
     }
-    const checkpoint = account && await store.metadata.checkpoint(account, thread);
     let resume: MetaResume | undefined;
     if (msg.metaResume !== undefined) {
       const request = msg.metaResume as Record<string, unknown> | null;
@@ -1152,7 +1191,6 @@ export function serveRelay(
     // An explicit cursor always keeps its original catch-up semantics.
     let epoch = (msg.epoch as number | undefined) ?? 0;
     if (msg.epoch === undefined && msg.after === undefined) {
-      const head = await store.head(thread, ws.data.account);
       const list = head && ws.data.account ? await listOf(ws.data.account) : undefined;
       epoch = head && list?.get(head.writer)?.revokedSeq !== undefined
         ? list.cutoff(head.writer, thread)?.epoch ?? 0 : head?.epoch ?? 0;
@@ -1177,7 +1215,8 @@ export function serveRelay(
     catch { return send(ws, { v: 0, t: "error", code: "invalid", thread }); }
     const catchRecords = await actors.run(threadActor(ws, thread), async () => {
       if (!canRead(ws)) return;
-      if (await store.deletions.lookup(account, thread)) return send(ws, { v: 0, t: "error", code: "thread_deleted", thread });
+      const { deleted, head } = await readThread(account, thread);
+      if (deleted) return send(ws, { v: 0, t: "error", code: "thread_deleted", thread });
       const sub = ws.data.subs.get(thread);
       const resume = sub?.resume;
       if (!sub || sub.live || !resume?.awaiting || resume.id !== id || !equalMetaCursor(resume.awaiting, next)) {
@@ -1186,14 +1225,14 @@ export function serveRelay(
       }
       delete resume.awaiting;
       resume.cursor = next;
-      const head = await store.head(thread, account);
       if (head && (await listOf(account)).get(head.writer)?.revokedSeq !== undefined) {
         unwatchThread(ws, thread);
         return;
       }
       if (head && (head.epoch !== sub.epoch || head.seq !== sub.after)) return sub;
-      if (await resetBehindBase(ws, account, thread, resume)) return;
-      if (!equalMetaCursor(next, await store.metadata.head(account, thread))) {
+      const [checkpoint, metaHead] = await Promise.all([store.metadata.checkpoint(account, thread), store.metadata.head(account, thread)]);
+      if (resetBehindBase(ws, thread, resume, checkpoint)) return;
+      if (!equalMetaCursor(next, metaHead)) {
         await sendMetaPage(ws, account, thread, resume);
         return;
       }
@@ -1334,20 +1373,54 @@ export function serveRelay(
     const { env, text } = v;
     if (env.author !== ws.data.device) return send(ws, { v: 0, t: "error", code: "author_mismatch", thread: env.thread });
     const { account } = ws.data;
+    if (account && store instanceof PgStore) {
+      // Most frames need nothing from the store. They only wait for what this socket sent before in the thread: behind
+      // every other turn of the account a streamed reply would come in jerks. A deletion or revocation has emptied
+      // `known`, or closed the readers' subscriptions, before a later frame could reach them.
+      const { threadWork } = ws.data;
+      if (threadWork.has(env.thread)) {
+        const prior = threadWork.get(env.thread)!;
+        const turn = prior.then(() => { if (!passFrame(ws, account, env, text)) return frameTurn(ws, env, text); });
+        return followThread(ws, env.thread, turn);
+      }
+      if (passFrame(ws, account, env, text)) return;
+    }
+    await followThread(ws, env.thread, frameTurn(ws, env, text));
+  }
+
+  /** Lets later frames of this socket wait for `work`. */
+  async function followThread(ws: WS, thread: string, work: Promise<unknown>): Promise<void> {
+    const { threadWork } = ws.data;
+    const settled = work.catch(() => {});
+    threadWork.set(thread, settled);
+    try { await work; } finally { if (threadWork.get(thread) === settled) threadWork.delete(thread); }
+  }
+
+  /** Sends a frame at once if the last turns showed that its author may write. */
+  function passFrame(ws: WS, account: string, env: { thread: string; author: string }, text: string): boolean {
+    if (!canRead(ws)) return true;
+    const state = known.get(account);
+    const writer = state?.heads.get(env.thread)?.writer;
+    const list = store instanceof PgStore && !cluster ? lists.get(account) : state?.list;
+    if (!state?.enabled || !list || !writer || ws.data.mode !== "device" || (cluster && !cluster.held())) return false;
+    if (!list.isActive(writer) || !list.isActive(env.author)) return false;
+    if (env.author !== writer && list.get(env.author)?.role === "machine") return false;
+    live(env.thread, ws, text);
+    return true;
+  }
+
+  function frameTurn(ws: WS, env: { thread: string; author: string }, text: string): Promise<void> {
+    const { account } = ws.data;
     // Serialize ephemeral fanout with terminal admission, just like durable record/meta fanout.
-    await actors.run(threadActor(ws, env.thread), async () => {
+    return actors.run(threadActor(ws, env.thread), async () => {
       if (!canRead(ws)) return;
       if (account) {
         const reject = (code: string) => send(ws, { v: 0, t: "error", code, thread: env.thread });
         if (!await canWrite(ws)) return;
-        let writer = store instanceof Store ? threadWriterCache.get(`${account}/${env.thread}`) : undefined;
-        if (writer === undefined) {
-          if (await store.deletions.lookup(account, env.thread)) return reject("thread_deleted");
-          const head = await store.head(env.thread, account);
-          if (!head) return reject("wrong_account");
-          writer = head.writer;
-          if (store instanceof Store) cacheThreadWriter(account, env.thread, writer);
-        }
+        const { deleted, head } = await readThread(account, env.thread);
+        if (deleted) return reject("thread_deleted");
+        if (!head) return reject("wrong_account");
+        const { writer } = head;
         const list = await listOf(account);
         if (!list.isActive(writer)) return reject("revoked_device");
         const author = list.requireActive(env.author);
@@ -1377,7 +1450,13 @@ export function serveRelay(
 
   async function listOf(account: string): Promise<DeviceList> {
     if (store instanceof Store) return sqliteListOf(account);
-    if (cluster) return currentListOf(account, store);
+    if (cluster) {
+      const state = knownIn(account);
+      if (state?.list) return cacheList(account, state.list);
+      const list = await currentListOf(account, store);
+      if (state) state.list = list;
+      return list;
+    }
     const cached = lists.get(account);
     if (cached) return cacheList(account, cached);
     const entries = await store.devEntries(account);
@@ -1410,7 +1489,12 @@ export function serveRelay(
   async function canWrite(ws: WS): Promise<boolean> {
     const { account, device, mode } = ws.data;
     if (mode === "dev") return true;
-    if (!account || (await relayAccount(store, account))?.disabled !== 0) return false;
+    if (!account) return false;
+    const state = knownIn(account);
+    if (!state?.enabled) {
+      if ((await relayAccount(store, account))?.disabled !== 0) return false;
+      if (state) state.enabled = true;
+    }
     const list = await listOf(account);
     if (mode === "recovery") {
       if (ws.data.recoveryGeneration === list.recoveryGeneration) return true;
@@ -1530,7 +1614,7 @@ export function serveRelay(
             store.devAppend(env.account, env.seq, entryHash(env), text, now());
             return revoked ? store.expireDevice(env.account, revoked, now()) : [];
           })();
-      } catch (e) { lists.delete(env.account); throw e; }
+      } catch (e) { lists.delete(env.account); forget(env.account); throw e; }
       cacheList(env.account, list);
       recoverySupport.clearAccount(env.account);
       send(ws, { v: 0, t: "dev_appended", account: env.account, seq: env.seq });
@@ -1550,6 +1634,7 @@ export function serveRelay(
   }
 
   async function deliverDevice(account: string, { text, revoked, revokedMachine }: Extract<RemoteEvent, { t: "device" }>, writer?: WS) {
+    forget(account);
     if (!writer) recoverySupport.clearAccount(account);
     if (revoked) {
       for (const socket of socketsFor(account, revoked)) {
@@ -1701,15 +1786,18 @@ export function serveRelay(
         if (ws.data.account && env.to !== env.account) list.requireActive(env.to);
       } catch (e) { return send(ws, { v: 0, t: "rejected", ...ref, code: errorCode(e) }); }
       const threadKey = !isAccountId(env.scope);
-      if (threadKey && await store.deletions.lookup(env.account, env.scope)) {
-        return send(ws, { v: 0, t: "rejected", ...ref, code: "thread_deleted" });
-      }
       const selfPin = ws.data.account && threadKey && env.key === "k1" && env.author === env.writer && env.to === env.writer;
       if (selfPin && env.fromEpoch !== 0) return send(ws, { v: 0, t: "rejected", ...ref, code: "invalid" });
-      const result = await store.grantWithCommit(env.account, env.scope, env.key, env.to, env.author, text, now(),
-        threadKey ? env.commit : undefined,
-        selfPin ? { writer: env.writer, tnonce: env.tnonce, commit: env.commit } : undefined,
-        env.recoveryGeneration);
+      let result;
+      try {
+        result = await store.grantWithCommit(env.account, env.scope, env.key, env.to, env.author, text, now(),
+          threadKey ? env.commit : undefined,
+          selfPin ? { writer: env.writer, tnonce: env.tnonce, commit: env.commit } : undefined,
+          env.recoveryGeneration);
+      } catch (error) {
+        if (error instanceof ProtocolError) return send(ws, { v: 0, t: "rejected", ...ref, code: error.code });
+        throw error;
+      }
       if (result === "key_conflict" || result === "stale_recovery_generation") {
         return send(ws, { v: 0, t: "rejected", ...ref, code: result });
       }
@@ -1779,6 +1867,7 @@ export function serveRelay(
   }
 
   function deliverRotation(account: string, envelope: string) {
+    forget(account);
     recoverySupport.clearAccount(account);
     for (const peer of socketsFor(account, account)) {
       send(peer, { v: 0, t: "error", code: "stale_recovery_generation" });
@@ -1953,9 +2042,7 @@ export function serveRelay(
   }) : undefined;
   function closeAccount(account: string) {
     recoverySupport.clearAccount(account);
-    for (const key of threadWriterCache.keys()) {
-      if (key.startsWith(`${account}/`)) threadWriterCache.delete(key);
-    }
+    forget(account);
     for (const ws of [...socketsForAccount(account)]) closeSocket(ws, 4403, "disabled");
   }
   function withPushAccount<T>(account: string, fn: (state: { enabled: boolean; list: DeviceList }) => T | Promise<T>) {
@@ -2442,7 +2529,7 @@ export function serveRelay(
         const data: Conn = {
           ip: clientIp(),
           relay: opts.origin ?? url.origin.replace(/^http/, "ws"),
-          subs: new Map(), accounts: new Map(), closing: false,
+          subs: new Map(), threadWork: new Map(), accounts: new Map(), closing: false,
           pendingMessages: 0, pendingBytes: 0, helloBy: performance.now() + helloTimeoutMs, nextPing: 0,
         };
         if (srv.upgrade(req, { data })) return;
@@ -2592,7 +2679,10 @@ export function serveRelay(
         const accKey = account ?? "";
         const accSet = accountSockets.get(accKey);
         accSet?.delete(ws);
-        if (accSet?.size === 0) accountSockets.delete(accKey);
+        if (accSet?.size === 0) {
+          accountSockets.delete(accKey);
+          forget(accKey);
+        }
         const key = deviceKey(account, device);
         const set = devices.get(key);
         set?.delete(ws);
