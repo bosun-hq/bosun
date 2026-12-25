@@ -388,6 +388,8 @@ interface RustAppState {
     accountUrl?: string;
     localMachineOffer?: LocalMachineOffer;
     localMachine?: LocalMachineInfo;
+    agentSetupDone?: boolean;
+    pendingAccount?: PendingAccount | null;
   };
   removedMachineIds?: string[];
   deletedThreadIds?: string[];
@@ -406,6 +408,15 @@ interface RustAppState {
     title: string;
     detail?: string | null;
   }[];
+}
+
+/** A sign-in that waits for an approval from a device that is signed in. */
+export interface PendingAccount {
+  accountId: string;
+  email: string;
+  serviceUrl: string;
+  /** False once the session is gone; only a new sign-in helps then. */
+  active: boolean;
 }
 
 export interface DesktopPairingStarted {
@@ -2141,6 +2152,32 @@ export class DesktopBridgeDataSource implements BosunDataSource {
 
   async answerLocalMachineOffer(allow: boolean): Promise<void> {
     await this.dispatchAction({ kind: allow ? "reconcileLocalMachine" : "declineLocalMachine" });
+  }
+
+  /** An app that does not report it has no such page to remember. */
+  agentSetupPending(): boolean {
+    return this.snapshot?.state.settings?.agentSetupDone === false;
+  }
+
+  async finishAgentSetup(): Promise<void> {
+    await this.dispatchAction({ kind: "finishAgentSetup" });
+  }
+
+  async setRuntimeEnabled(machineId: MachineId, runtime: RuntimeId, enabled: boolean): Promise<void> {
+    await this.dispatchAction({ kind: "setRuntimeEnabled", machineId, runtimeId: runtime, enabled });
+  }
+
+  /** Works on this computer without an account; starts its daemon if none runs. */
+  async startLocalUse(): Promise<void> {
+    await this.dispatchAction({ kind: "startLocalUse" });
+  }
+
+  pendingAccount(): PendingAccount | null {
+    return this.snapshot?.state.settings?.pendingAccount ?? null;
+  }
+
+  async forgetPendingAccount(): Promise<void> {
+    await this.dispatchAction({ kind: "forgetPendingAccount" });
   }
 
   toasts(): { id: string; tone: string; title: string; detail?: string | null }[] {

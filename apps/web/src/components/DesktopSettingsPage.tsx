@@ -220,8 +220,42 @@ interface CopyProps {
   onCopy: (key: string, command: string) => void;
 }
 
+export function useCopiedCommand() {
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (timer.current) clearTimeout(timer.current);
+    },
+    [],
+  );
+  const copy = (key: string, command: string) => {
+    void navigator.clipboard?.writeText(command).catch(() => {});
+    setCopiedKey(key);
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = setTimeout(() => {
+      setCopiedKey(null);
+      timer.current = null;
+    }, 1800);
+  };
+  return { copiedKey, copy };
+}
+
 /** An installed runtime of a machine, with its state and the way to sign in. */
-function RuntimeRow({ machine, rt, last, copiedKey, onCopy }: { machine: Machine; rt: Machine["runtimes"][number] } & CopyProps) {
+export function RuntimeRow({
+  machine,
+  rt,
+  last,
+  copiedKey,
+  onCopy,
+  onToggle,
+  toggleDisabled,
+}: {
+  machine: Machine;
+  rt: Machine["runtimes"][number];
+  onToggle?: (enabled: boolean) => void;
+  toggleDisabled?: boolean;
+} & CopyProps) {
   const meta = runtimeMeta(rt.id);
   const disabled = machine.disabledRuntimes?.includes(rt.id) ?? false;
   const blocked = machine.blockedRuntimes?.includes(rt.id) ?? false;
@@ -274,13 +308,22 @@ function RuntimeRow({ machine, rt, last, copiedKey, onCopy }: { machine: Machine
           >
             {statusLabel}
           </span>
+          {onToggle && (
+            <SettingToggle
+              testId={`runtime-enabled:${rt.id}`}
+              label={`使用 ${meta.label}`}
+              checked={!disabled && !blocked}
+              disabled={Boolean(toggleDisabled) || blocked}
+              onToggle={() => onToggle(disabled)}
+            />
+          )}
         </div>
       </SettingRow>
     </div>
   );
 }
 
-function MissingRuntimeRow({ id, last, copiedKey, onCopy }: { id: RuntimeId } & CopyProps) {
+export function MissingRuntimeRow({ id, last, copiedKey, onCopy }: { id: RuntimeId } & CopyProps) {
   const meta = runtimeMeta(id);
   const guide = RUNTIME_SETUP_GUIDANCE[meta.id];
   const copyId = `install:${meta.id}`;
@@ -408,7 +451,7 @@ function MachineCard({
         <p className="bosun-machine-card__note">
           {stopped
             ? "启动后，你的设备就能继续让智能体在这里工作。"
-            : "接入后，智能体就能在这台电脑上工作，你的其他设备也能给它派任务。Bosun 会安装一个后台服务，退出应用后仍会运行。"}
+            : "接入后，智能体就能在这台电脑上工作，你的其他设备也能给它派任务。Bosun 会安装一个后台服务，退出应用后仍会运行。接入后还会读取本机智能体的用量。"}
         </p>
       )}
       {connecting && <LocalMachineSteps step={local?.step} />}
@@ -548,6 +591,7 @@ export function DesktopSettingsPage({
   onOpenUsage,
   onSwitchToSignIn,
   onOpenConnectMachine,
+  accountApproval,
   pushEnvOverride,
 }: {
   source: BosunDataSource;
@@ -559,6 +603,8 @@ export function DesktopSettingsPage({
   onOpenUsage: () => void;
   onSwitchToSignIn: () => void;
   onOpenConnectMachine?: () => void;
+  /** A sign-in that waits for another device: its state, and the dialog that carries on. */
+  accountApproval?: { summary: string; onOpen: () => void };
   pushEnvOverride?: ReturnType<typeof detectWebPushEnvironment>;
 }) {
   const {
@@ -598,8 +644,8 @@ export function DesktopSettingsPage({
   const [cleanupError, setCleanupError] = useState<string | null>(null);
   const [refreshingRuntimes, setRefreshingRuntimes] = useState(false);
   const [refreshRuntimesError, setRefreshRuntimesError] = useState<string | null>(null);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const { copiedKey, copy: handleCopyCommand } = useCopiedCommand();
+  const [switchingRuntime, setSwitchingRuntime] = useState(false);
   const [windowWidth, setWindowWidth] = useState<number>(() =>
     typeof window !== "undefined" ? window.innerWidth : 1440,
   );
@@ -619,12 +665,6 @@ export function DesktopSettingsPage({
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
     setRefreshRuntimesError(null);
   }, [section, selectedMachineId]);
-
-  useEffect(() => {
-    return () => {
-      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
-    };
-  }, []);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -711,14 +751,17 @@ export function DesktopSettingsPage({
     }
   };
 
-  const handleCopyCommand = (key: string, command: string) => {
-    void navigator.clipboard?.writeText(command).catch(() => {});
-    setCopiedKey(key);
-    if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
-    copiedTimerRef.current = setTimeout(() => {
-      setCopiedKey(prev => (prev === key ? null : prev));
-      copiedTimerRef.current = null;
-    }, 1800);
+  const handleRuntimeEnabled = async (machineId: string, runtime: RuntimeId, enabled: boolean) => {
+    if (!source.setRuntimeEnabled) return;
+    setSwitchingRuntime(true);
+    setRefreshRuntimesError(null);
+    try {
+      await source.setRuntimeEnabled(machineId, runtime, enabled);
+    } catch {
+      setRefreshRuntimesError("没能保存开关，请确认机器在线后重试。");
+    } finally {
+      setSwitchingRuntime(false);
+    }
   };
 
   const activeThreadForMute = activeThreadId ? threads.find(t => t.id === activeThreadId) ?? null : null;
@@ -744,11 +787,14 @@ export function DesktopSettingsPage({
   const isDesktopBridge = isMacDesktopBridge();
   const connectionState = source.connection();
   const isDemo = source.mode === "demo";
+  const localUse = isDesktopBridge && !isDemo && !source.accountId;
   // The desktop app connects by itself. The address saved for the web page never reaches it.
   const ownServer = isDesktopBridge && !isDemo ? source.relayUrl : undefined;
   const accountInitial = (source.accountId ?? "B").slice(0, 1).toUpperCase();
   const runtimeModeLabel = isDemo
     ? "演示模式（本地模拟）"
+    : localUse
+      ? "只在本机使用"
     : connectionState === "connected"
       ? "实时中继会话"
       : CONNECTION_LABELS[connectionState] ?? connectionState;
@@ -1046,6 +1092,22 @@ export function DesktopSettingsPage({
             {/* ---- 1. 账号与设备 ---- */}
             {currentPage === "account" && (
               <div data-testid="settings-account-page" className="bosun-settings-body">
+                {accountApproval && (
+                  <SettingSection title="等待批准">
+                    <SettingRow label="其他设备的会话" detail={accountApproval.summary} last>
+                      <button
+                        type="button"
+                        className="btn btn--secondary btn--sm"
+                        style={{ minHeight: 34 }}
+                        data-testid="settings-account-approval"
+                        onClick={accountApproval.onOpen}
+                      >
+                        继续
+                      </button>
+                    </SettingRow>
+                  </SettingSection>
+                )}
+
                 <SettingSection title="当前会话">
                   <SettingRow label="运行模式">
                     <span className="badge badge--neutral" data-testid="settings-runtime-mode">
@@ -1063,7 +1125,7 @@ export function DesktopSettingsPage({
                       isDemo
                         ? "当前为演示模式，保存的地址仅在切换到账号登录时生效。"
                         : ownServer
-                          ? "要换服务器，请先退出登录，再在登录页填写新地址。"
+                          ? localUse ? "登录时可以在登录页更换服务器。" : "要换服务器，请先退出登录，再在登录页填写新地址。"
                           : "修改后将在下次重新连接时生效。"
                     }
                     last
@@ -1173,19 +1235,19 @@ export function DesktopSettingsPage({
 
                 <SettingSection title="会话操作">
                   <SettingRow
-                    label={isDemo ? "切换到实时中继登录" : "退出当前账号"}
-                    detail="切换登录不会删除远端机器上的工作区文件。"
+                    label={isDemo ? "切换到实时中继登录" : localUse ? "登录账号" : "退出当前账号"}
+                    detail={localUse ? "登录后可以看到其他设备的会话。本机的会话只留在这台电脑上，不会同步。" : "切换登录不会删除远端机器上的工作区文件。"}
                     last
                   >
                     <button
                       type="button"
-                      className="btn btn--danger btn--sm"
+                      className={`btn ${localUse ? "btn--secondary" : "btn--danger"} btn--sm`}
                       style={{ minHeight: 34 }}
                       data-testid="switch-signin-btn"
                       onClick={onSwitchToSignIn}
                     >
-                      <LogOut size={14} strokeWidth={1.8} />
-                      <span>{isDemo ? "切换到实时中继登录" : "退出登录"}</span>
+                      {!localUse && <LogOut size={14} strokeWidth={1.8} />}
+                      <span>{isDemo ? "切换到实时中继登录" : localUse ? "登录" : "退出登录"}</span>
                     </button>
                   </SettingRow>
                 </SettingSection>
@@ -1263,6 +1325,12 @@ export function DesktopSettingsPage({
                             last={idx === activeMachine.runtimes.length - 1}
                             copiedKey={copiedKey}
                             onCopy={handleCopyCommand}
+                            {...(source.setRuntimeEnabled
+                              ? {
+                                  onToggle: (enabled: boolean) => void handleRuntimeEnabled(activeMachine.id, rt.id, enabled),
+                                  toggleDisabled: switchingRuntime || !activeMachine.online,
+                                }
+                              : {})}
                           />
                         ))
                       )}

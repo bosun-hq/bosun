@@ -34,6 +34,13 @@ impl RuntimeBridge {
         self.runtime.block_on(fut)
     }
 
+    /// Takes up work without an account again, in the background.
+    pub fn resume_local_use(&self) {
+        let engine = self.engine.clone();
+        self.runtime
+            .spawn(async move { engine.resume_local_use().await });
+    }
+
     /// Spawns an `AppState` watch-channel forwarder that feeds an `async_channel::Receiver<AppState>`
     /// consumable directly inside `cx.spawn(...)` on the GPUI foreground thread.
     pub fn subscribe_state(&self) -> async_channel::Receiver<AppState> {

@@ -907,8 +907,24 @@ pub struct SettingsView {
     /// Set while this computer could run tasks for the account and does not yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_machine_offer: Option<LocalMachineOffer>,
+    /// The person has seen the page with the agents of this computer.
+    #[serde(default)]
+    pub agent_setup_done: bool,
+    /// The account of a sign-in that waits for an approval from a device that is signed in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_account: Option<PendingAccountView>,
     pub default_workspace_mode: WorkspaceMode,
     pub default_permission_mode: PermissionMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingAccountView {
+    pub account_id: String,
+    pub email: String,
+    pub service_url: String,
+    /// False once the session is gone, after a restart for example. The person signs in again then.
+    pub active: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

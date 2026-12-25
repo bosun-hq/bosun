@@ -24,7 +24,7 @@ use bosun_client_core::bosun_protocol::{
     open_command, open_grant, relay_auth_digest,
 };
 use bosun_client_core::{
-    ActionOutcome, AuthState, ClientAction, ClientEngine, ConnectionState,
+    ActionOutcome, AuthState, ClientAction, ClientEngine, ConnectionState, EngineError,
     EncryptedFileCredentialStore, LiveEngineConfig, LocalStore, ScheduleWakeInput, WakeJobView,
     CreateThreadRequest,
 };
@@ -511,7 +511,7 @@ fn spawn_mock_local_relay(
                                             "disposition": "applied",
                                         })
                                     }
-                                    "runtime_refresh" => {
+                                    "runtime_refresh" | "machine_runtime_set" => {
                                         extra_disc = Some(guard.build_disc_envelope());
                                         json!({
                                             "op": "command_result",
@@ -917,4 +917,85 @@ async fn local_direct_mode_wake_crud_restart_readback_and_structured_quota_windo
 
     engine2.disconnect_relay();
     server_handle.abort();
+}
+
+fn local_engine(root: &std::path::Path, socket_dir: &std::path::Path) -> ClientEngine {
+    let data_dir = root.join("client-data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let cred_key = root.join("cred.key");
+    std::fs::write(&cred_key, [42u8; 32]).unwrap();
+    ClientEngine::new_live(LiveEngineConfig {
+        credentials: Arc::new(
+            EncryptedFileCredentialStore::open_with_key_file(&data_dir, &cred_key).unwrap(),
+        ),
+        data_dir: Some(data_dir),
+        local_socket_dir: Some(socket_dir.to_path_buf()),
+        local_daemon_home: Some(root.join("daemon-home")),
+        bundled_cli_bin: Some(root.join("no-such-bosun")),
+        ..LiveEngineConfig::default()
+    })
+    .unwrap()
+}
+
+fn local_machine_code(err: &EngineError) -> &str {
+    match err {
+        EngineError::LocalMachine { code } => code,
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn local_use_needs_no_account_and_the_next_launch_returns_to_it() {
+    let tmp = TempDirGuard::new("bosun_local_use");
+    let engine = local_engine(&tmp.0, &tmp.0);
+    assert_eq!(engine.state().auth_state, AuthState::SignedOut);
+    let missing = engine.dispatch(ClientAction::StartLocalUse).await.unwrap_err();
+    assert_eq!(local_machine_code(&missing), "local_cli_missing");
+    assert_eq!(engine.state().auth_state, AuthState::SignedOut);
+
+    let daemon = Arc::new(Mutex::new(MockLocalDaemonState::new()));
+    let device = daemon.lock().unwrap().daemon.device.clone();
+    let server = spawn_mock_local_relay(tmp.0.join("local-relay.sock"), Arc::clone(&daemon));
+    engine.dispatch(ClientAction::StartLocalUse).await.unwrap();
+    engine.dispatch(ClientAction::StartLocalUse).await.expect("a second press changes nothing");
+    let shows_machine = |engine: &ClientEngine| {
+        engine.state().machines.iter().any(|m| m.id == device && m.is_local && m.online)
+    };
+    assert!(wait_until(Duration::from_secs(3), || shows_machine(&engine)).await);
+    assert_eq!(engine.state().auth_state, AuthState::LocalOnly);
+
+    engine
+        .dispatch(ClientAction::SetRuntimeEnabled {
+            machine_id: device.clone(),
+            runtime: RuntimeId::Codex,
+            enabled: false,
+        })
+        .await
+        .unwrap();
+    assert!(daemon.lock().unwrap().received_ops.iter().any(|op| op == "machine_runtime_set"));
+
+    assert!(!engine.state().settings.agent_setup_done);
+    engine.dispatch(ClientAction::FinishAgentSetup).await.unwrap();
+    assert!(engine.state().settings.agent_setup_done);
+    engine.disconnect_relay();
+    drop(engine);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let again = local_engine(&tmp.0, &tmp.0);
+    assert_eq!(again.state().auth_state, AuthState::LocalOnly);
+    assert!(again.state().settings.agent_setup_done);
+    again.resume_local_use().await;
+    assert!(wait_until(Duration::from_secs(3), || shows_machine(&again)).await);
+    assert!(again.state().toasts.is_empty());
+
+    // The daemon answers only the app that set it up.
+    let other = TempDirGuard::new("bosun_local_use_other");
+    let refused = local_engine(&other.0, &tmp.0);
+    let err = refused.dispatch(ClientAction::StartLocalUse).await.unwrap_err();
+    assert_eq!(local_machine_code(&err), "local_in_use");
+    refused.resume_local_use().await;
+    assert_eq!(refused.state().auth_state, AuthState::SignedOut);
+
+    again.disconnect_relay();
+    server.abort();
 }

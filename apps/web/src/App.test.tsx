@@ -1352,6 +1352,10 @@ describe("Bosun Mobile Web PWA", () => {
                 { status: 200 },
               );
             }
+            // This computer belongs to another login, so the approval is the only way in.
+            if (body.kind === "startLocalUse") {
+              return new Response(JSON.stringify({ ok: false, error: "in use", code: "local_in_use" }), { status: 400 });
+            }
             if (body.kind === "checkDeviceSponsors") {
               return new Response(
                 JSON.stringify({
@@ -1740,16 +1744,10 @@ describe("Bosun Mobile Web PWA", () => {
     // No misleading empty project picker
     expect(screen.queryByTestId("new-thread-project-btn")).not.toBeInTheDocument();
 
-    // NEVER silently dispatch a project workspace request to scratch without explicit user intent!
+    // Without any repository there is nothing to pick, so the session is a scratch one and says so.
+    expect(screen.getByTestId("new-thread-scratch-only")).toHaveTextContent("临时对话");
     const emptyProjInput = screen.getByTestId("composer-input") as HTMLTextAreaElement;
     fireEvent.change(emptyProjInput, { target: { value: "项目内重构" } });
-    expect(screen.getByTestId("send-btn")).toBeDisabled();
-    fireEvent.keyDown(emptyProjInput, { key: "Enter" });
-    expect(emptyProj.created).toHaveLength(0);
-    expect(emptyProjInput.value).toBe("项目内重构");
-
-    // Only after explicit opt-in to 临时对话 does Send enable and dispatch as scratch
-    fireEvent.click(screen.getByTestId("new-thread-workspace:scratch"));
     expect(screen.getByTestId("send-btn")).not.toBeDisabled();
     fireEvent.click(screen.getByTestId("send-btn"));
     await waitFor(() => {

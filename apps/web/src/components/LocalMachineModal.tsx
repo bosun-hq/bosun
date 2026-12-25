@@ -135,7 +135,7 @@ export function LocalMachineModal({
             ) : (
               <>
                 <p style={{ margin: "4px 0 0", fontSize: 12.5, lineHeight: 1.6, color: "var(--description)" }}>
-                  Bosun 会安装一个后台服务，并把这台电脑加入你的账号。之后你的其他设备也可以让智能体在这里工作，退出 Bosun 后服务仍会运行。
+                  Bosun 会安装一个后台服务，并把这台电脑加入你的账号。之后你的其他设备也可以让智能体在这里工作，退出 Bosun 后服务仍会运行。接入后还会读取本机智能体的用量，显示在用量页。
                 </p>
                 <p style={{ margin: "6px 0 0", fontSize: 12.5, lineHeight: 1.6, color: "var(--description)" }}>
                   不接入也可以查看和操作其他机器上的任务，以后可在“设置 → 机器与服务”里接入。

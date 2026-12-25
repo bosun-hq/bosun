@@ -1360,18 +1360,27 @@ async fn first_run_enrolls_the_daemon_and_a_restart_reuses_it(cli: PathBuf, used
         EncryptedFileCredentialStore::open_with_key_file(&app_data.0, &key_file).unwrap(),
     );
     if used_locally {
-        let socket = sock_dir.0.join("local-relay.sock");
-        bosun_client_core::editor::start_bundled_bosun_daemon(&cli, Some(&daemon_home.0), Some(&sock_dir.0)).unwrap();
-        for _ in 0..100 {
-            if socket.exists() {
-                break;
+        let local = ClientEngine::new_live(LiveEngineConfig {
+            data_dir: Some(app_data.0.clone()),
+            credentials: creds.clone(),
+            local_daemon_home: Some(daemon_home.0.clone()),
+            local_socket_dir: Some(sock_dir.0.clone()),
+            bundled_cli_bin: Some(cli.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        local.dispatch(ClientAction::StartLocalUse).await.expect("the app starts its own daemon");
+        connected(&local).await;
+        tokio::time::timeout(Duration::from_secs(12), async {
+            while !local.state().machines.iter().any(|m| m.online && m.is_local) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let local = bosun_client_core::prepare_local_direct_relay(Some(&socket), &*creds, Duration::from_secs(5))
-            .await
-            .unwrap();
-        assert!(local.bootstrapped);
+        })
+        .await
+        .expect("this computer is ready without an account");
+        local.disconnect_relay();
+        drop(local);
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let engine = ClientEngine::new_live(LiveEngineConfig {
         data_dir: Some(app_data.0.clone()),

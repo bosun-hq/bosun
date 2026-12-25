@@ -208,6 +208,11 @@ export function tightestWindow(
   return { remaining: Math.min(...open.flat().map(w => w.remaining ?? 0)), limited: false };
 }
 
+/** Some runtimes list "whatever is the default" as a model, with an English label. */
+function modelName(label: string): string {
+  return /^default(\s*\(recommended\))?$/i.test(label.trim()) ? "默认模型" : label;
+}
+
 export function runtimeCatalogs(
   machine: Pick<Machine, "runtimes" | "disabledRuntimes" | "blockedRuntimes"> | null | undefined,
   now = Date.now(),
@@ -216,7 +221,7 @@ export function runtimeCatalogs(
     const meta = runtimeMeta(row.id);
     const models: ModelOption[] = (row.models ?? []).map(m => ({
       id: m.id,
-      name: m.label,
+      name: modelName(m.label),
       ...(m.description !== undefined ? { description: m.description } : {}),
       ...(m.efforts ? { efforts: m.efforts.map(id => ({ id, label: effortLabel(id) })) } : {}),
       ...(m.defaultEffort !== undefined ? { defaultEffort: m.defaultEffort } : {}),

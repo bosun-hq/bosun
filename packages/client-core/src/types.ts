@@ -897,6 +897,10 @@ export interface BosunDataSource {
   localMachine?(): LocalMachineInfo | null;
   /** `true` installs the background service and adds this computer to the account. */
   answerLocalMachineOffer?(allow: boolean): Promise<void>;
+  /** The desktop app has not shown the agents of this computer yet. */
+  agentSetupPending?(): boolean;
+  finishAgentSetup?(): Promise<void>;
+  setRuntimeEnabled?(machineId: MachineId, runtime: RuntimeId, enabled: boolean): Promise<void>;
   inviteMachine?: ((signal?: AbortSignal) => Promise<MachineInviteHandle>) | undefined;
   refreshMachines?(): Promise<void>;
   subscribe(listener: (event: DataEvent) => void): () => void;

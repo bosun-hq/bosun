@@ -50,6 +50,8 @@ interface Destination {
   machine: Machine;
   projectId?: string;
   projectName?: string;
+  /** Started without a repository, so that one that shows up later does not take the draft. */
+  scratch?: boolean;
 }
 
 const WORKSPACE_OPTIONS: { id: WorkspaceMode; label: string }[] = [
@@ -68,6 +70,7 @@ export function NewThreadScreen({
   project,
   home,
   startIn,
+  startOn,
   tabs,
   desktop = false,
   draft,
@@ -89,6 +92,8 @@ export function NewThreadScreen({
   home?: ProjectHome;
   /** The project that is selected first. The user can pick another one. */
   startIn?: ProjectHome;
+  /** The machine that is selected first, instead of the one used last. */
+  startOn?: string;
   tabs?: React.ReactNode;
   desktop?: boolean;
   draft?: string;
@@ -140,7 +145,7 @@ export function NewThreadScreen({
     );
     return lastMachineOf(threads, id => own.has(id));
   }, [source, source.threads(), chatId, members]);
-  const [selectedMachineId, setSelectedMachineId] = useState<string | null>(null);
+  const [selectedMachineId, setSelectedMachineId] = useState<string | null>(startOn ?? null);
   const [kept, setKept] = useState<Destination | null>(null);
   const machineGone = Boolean(kept && !machines.some(m => m.id === kept.machine.id));
   const activeMachine = useMemo(() => {
@@ -152,9 +157,12 @@ export function NewThreadScreen({
     return defaultMachine(members, machines, lastUsed) ?? null;
   }, [machines, members, lastUsed, selectedMachineId, kept]);
   const [projectId, setProjectId] = useState<string>(activeMachine?.projects[0]?.id ?? "");
-  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>(
-    project ? "main" : scope && scope.members.length === 0 ? "scratch" : "worktree",
-  );
+  const [pickedMode, setWorkspaceMode] = useState<WorkspaceMode | null>(null);
+  /** Nothing to pick: a machine without a repository starts a session outside of one. */
+  const noRepository = Boolean(!scope && activeMachine && activeMachine.projects.length === 0 && !kept?.projectId);
+  const workspaceMode: WorkspaceMode = noRepository
+    ? "scratch"
+    : pickedMode ?? (project ? "main" : kept?.scratch || scope?.members.length === 0 ? "scratch" : "worktree");
   const [permissionMode, setPermissionMode] = useState<PermissionMode>("auto_edit");
 
   const catalogs = useMemo(() => runtimeCatalogs(activeMachine), [activeMachine]);
@@ -190,10 +198,10 @@ export function NewThreadScreen({
     : (activeMachine?.projects.find(p => p.id === projectId) ?? activeMachine?.projects[0]);
   // Machines go away and lists change while the user writes. The draft must not end up in another repository.
   const written = Boolean(draft?.trim() || (attachments && attachments.length > 0));
-  if (written && activeMachine && (!kept || (!kept.projectId && activeProject))) {
+  if (written && activeMachine && (!kept || (!kept.projectId && !kept.scratch && activeProject))) {
     setKept({
       machine: activeMachine,
-      ...(activeProject ? { projectId: activeProject.id, projectName: activeProject.name } : {}),
+      ...(activeProject ? { projectId: activeProject.id, projectName: activeProject.name } : noRepository ? { scratch: true } : {}),
     });
   } else if (!written && kept) {
     setKept(null);
@@ -270,7 +278,7 @@ export function NewThreadScreen({
   const canAdd = Boolean(
     activeMachine?.online &&
       connection === "connected" &&
-      (missingRepository ? remote && canCloneOn(source, activeMachine) : !hasProjects && workspaceMode !== "scratch" && canAddRepository(source)),
+      (missingRepository ? remote && canCloneOn(source, activeMachine) : !hasProjects && (noRepository || workspaceMode !== "scratch") && canAddRepository(source)),
   );
   const machineNote = !activeMachine
     ? null
@@ -465,7 +473,11 @@ export function NewThreadScreen({
                     <ChevronDown size={12} strokeWidth={1.8} style={{ color: "var(--helper)" }} />
                   </button>
 
-                  {project ? null : hasProjects || (missingRepository && !home) ? (
+                  {project ? null : noRepository ? (
+                    <span className="bosun-new-thread-pill bosun-new-thread-pill--static" data-testid="new-thread-scratch-only">
+                      临时对话
+                    </span>
+                  ) : hasProjects || (missingRepository && !home) ? (
                     <>
                       {workspaceMode !== "scratch" && projectName && (
                         <button
@@ -503,7 +515,7 @@ export function NewThreadScreen({
                         data-testid="new-thread-workspace:scratch"
                         className={`bosun-new-thread-pill${workspaceMode === "scratch" ? " bosun-new-thread-pill--active" : ""}`}
                         onClick={() =>
-                          setWorkspaceMode(prev => (prev === "scratch" ? "worktree" : "scratch"))
+                          setWorkspaceMode(workspaceMode === "scratch" ? "worktree" : "scratch")
                         }
                       >
                         <span>{workspaceMode === "scratch" ? "临时对话" : "使用临时对话"}</span>
@@ -640,7 +652,11 @@ export function NewThreadScreen({
                   <ChevronDown size={13} strokeWidth={1.8} />
                 </button>
 
-                {project ? null : hasProjects || (missingRepository && !home) ? (
+                {project ? null : noRepository ? (
+                  <span className="trigger-pill trigger-pill--static" style={{ minHeight: 44, padding: "0 12px" }} data-testid="new-thread-scratch-only">
+                    临时对话
+                  </span>
+                ) : hasProjects || (missingRepository && !home) ? (
                   workspaceMode !== "scratch" && projectName && (
                     <button
                       type="button"
@@ -662,7 +678,7 @@ export function NewThreadScreen({
                     className={`trigger-pill${workspaceMode === "scratch" ? " trigger-pill--active" : ""}`}
                     style={{ minHeight: 44, padding: "0 12px" }}
                     onClick={() =>
-                      setWorkspaceMode(prev => (prev === "scratch" ? "worktree" : "scratch"))
+                      setWorkspaceMode(workspaceMode === "scratch" ? "worktree" : "scratch")
                     }
                   >
                     <span>{workspaceMode === "scratch" ? "临时对话" : "使用临时对话"}</span>
