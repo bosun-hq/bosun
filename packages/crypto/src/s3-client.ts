@@ -531,7 +531,9 @@ export class UserS3Client {
       if (error instanceof S3EndpointError) throw new S3ClientError(error.code, error.message);
       throw new S3ClientError("invalid_config", "S3 配置无效，请检查 Endpoint、区域、桶名与密钥格式");
     }
-    this.request = opts.fetch ?? fetch;
+    const send = opts.fetch ?? fetch;
+    // A browser's own `fetch` refuses to be called as a method of something else.
+    this.request = ((input, init) => send(input, init)) as typeof fetch;
     this.lookupHost = opts.lookupHost;
     this.now = opts.now ?? (() => new Date());
     this.requestTimeoutMs = opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
