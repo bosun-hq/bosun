@@ -61,6 +61,7 @@ mod quota;
 pub mod relay;
 mod run_progress;
 pub(crate) mod runtime_handoff;
+mod interrupted_reply;
 mod runtime_ready;
 mod runtime_updates;
 pub mod runtimes;

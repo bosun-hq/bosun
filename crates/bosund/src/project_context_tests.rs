@@ -20,6 +20,8 @@ use tokio::sync::mpsc;
 
 #[path = "thread_links_tests.rs"]
 mod links;
+#[path = "interrupted_reply_tests.rs"]
+mod interrupted_reply;
 
 type Prompts = Arc<Mutex<Vec<(String, RuntimeId, String)>>>;
 
@@ -66,7 +68,20 @@ impl RuntimeAdapter for Recorder {
             let text = req.prompt.clone();
             self.prompts.lock().unwrap().push((self.thread.clone(), self.runtime, req.prompt));
             if text.ends_with("COMPACT") {
-                events.unwrap().send(TurnEvent::CompactionCompleted).unwrap();
+                events.as_ref().unwrap().send(TurnEvent::CompactionCompleted).unwrap();
+            }
+            // `CUT` stops in the middle of the reply before it.
+            if let Some(reply) = text.lines().last().unwrap_or_default().strip_suffix("CUT") {
+                let events = events.unwrap();
+                events.send(TurnEvent::TextDelta { text: reply.into() }).unwrap();
+                let native_session_id = self.session.lock().unwrap().clone();
+                events
+                    .send(TurnEvent::Completed { text: String::new(), native_session_id: None, interrupted: true })
+                    .unwrap();
+                return Ok(TurnResult { text: String::new(), native_session_id, interrupted: true });
+            }
+            if text.ends_with("REFUSE") {
+                return Err(AdapterError::Rejected(self.runtime, "refused".into()));
             }
             if text.ends_with("FAIL") {
                 return Err(AdapterError::Protocol(self.runtime, "failed".into()));

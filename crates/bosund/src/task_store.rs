@@ -56,6 +56,8 @@ pub(crate) const MOVED_AWAY: &str = "moved_away";
 pub(crate) const LINKED_THREADS: &str = "linked_threads";
 /// What a thread's native session was told about them.
 pub(crate) const LINKS_SEEN: &str = "links_seen";
+/// The interrupted reply that a thread's native session was told about last.
+pub(crate) const REPLY_RETOLD: &str = "reply_retold";
 
 pub struct TaskStore {
     conn: Mutex<Connection>,

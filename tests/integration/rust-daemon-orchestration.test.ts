@@ -16,6 +16,39 @@ let t: Awaited<ReturnType<typeof twoMachines>>;
 afterEach(async () => { await t?.cleanup(); });
 
 describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
+  test("Codex is told once what it wrote before a stop, a restart or a crash", async () => {
+    t = await twoMachines();
+    const { source } = t;
+    source.start();
+    const thread = await source.createThread();
+    const note = "<bosun_interrupted_reply>";
+    const cutOff = async (text: string, stop: () => Promise<unknown>) => {
+      await source.send(thread, run({ write: text }, { hold: "never" }));
+      await source.waitFor(thread, r => r.kind === "assistant_message" && r.data.text === text, `the start of ${text}`);
+      await stop();
+      await source.waitFor(thread, r => r.kind === "assistant_message" && r.data.text === text && r.status === "interrupted", `the end of ${text}`);
+    };
+    const ask = async (text: string) => {
+      await source.send(thread, text);
+      await until(() => source.prompts().at(-1)?.endsWith(text) ?? false, 15_000, text);
+      const prompt = source.prompts().at(-1)!;
+      await source.waitFor(thread, r => r.kind === "assistant_message" && r.data.text === `ok: ${prompt}`, `the answer to ${text}`);
+      return prompt;
+    };
+    const restart = (signal?: "SIGKILL") => async () => { await source.stop(signal); source.start(); };
+    const stops: [string, () => Promise<unknown>][] = [
+      ["stop", () => source.client.call({ op: "interrupt", thread })], ["restart", restart()], ["crash", restart("SIGKILL")],
+    ];
+    for (const [name, stop] of stops) {
+      await cutOff(`1. ${name}`, stop);
+      expect(await ask(`go on after the ${name}`)).toContain(`${note}\n1. ${name}\n</bosun_interrupted_reply>`);
+      if (name === "stop") await restart()();
+      expect(await ask(`and after the ${name}`)).toBe(`and after the ${name}`);
+      expect(source.client.latest(thread, r => r.kind === "user_message" && String(r.data.text).includes(note))).toBeUndefined();
+    }
+    expect(new Set(source.events().filter(e => e.event === "turn").map(e => e.thread)).size).toBe(1);
+  }, 120_000);
+
   test("a stop during a turn is quick, answers nothing and leaves no agent behind", async () => {
     t = await twoMachines();
     const { source } = t;

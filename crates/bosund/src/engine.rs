@@ -4357,7 +4357,8 @@ fn flush_unsettled_turn_state(
     for segment in unfinished {
         flush_reasoning_segment(Some(segment), has_thread_key, shared, thread_id, run_id);
     }
-    let assistant_status = if turn_interrupted {
+    // The agent that ended with the daemon was cut off too.
+    let assistant_status = if turn_interrupted || (turn_failed && shared.is_stopping()) {
         "interrupted"
     } else {
         "completed"
@@ -5308,6 +5309,9 @@ impl EngineTurnDispatcher {
                 crate::thread_brief::for_turn(&self.shared, thread_id, runtime, native_session.as_deref(), &prompt);
             let mut linked =
                 crate::thread_links::for_turn(&self.shared, thread_id, runtime, native_session.as_deref(), &prompt);
+            let cut_off = (handoff.is_none() && history.is_none())
+                .then(|| crate::interrupted_reply::for_turn(&self.shared, thread_id, runtime, native_session.as_deref()))
+                .flatten();
             let compacted = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mut carried =
                 payload["attemptId"].as_str().and_then(|attempt| crate::task_carry::waiting(&self.shared, attempt));
@@ -6954,10 +6958,11 @@ impl EngineTurnDispatcher {
             let turn_request = |context: Option<&String>,
                                 project: Option<&crate::project_context::TurnContext>,
                                 brief: Option<&crate::thread_brief::TurnBrief>,
-                                linked: Option<&crate::thread_links::LinksContext>| TurnRequest {
+                                linked: Option<&crate::thread_links::LinksContext>,
+                                cut_off: Option<&crate::interrupted_reply::InterruptedReply>| TurnRequest {
                 prompt: self.shared.seed_prompt(
                     thread_id, payload["item"].as_str(), &run_id,
-                    [history.as_ref(), carried_text.as_ref(), context, project.map(|project| &project.text), brief.map(|brief| &brief.text), linked.map(|linked| &linked.text), header.as_ref(), Some(&prompt)]
+                    [history.as_ref(), carried_text.as_ref(), context, project.map(|project| &project.text), brief.map(|brief| &brief.text), linked.map(|linked| &linked.text), cut_off.map(|reply| &reply.text), header.as_ref(), Some(&prompt)]
                         .into_iter().flatten().map(String::as_str).collect::<Vec<_>>().join("\n"),
                 ),
                 model: model.clone(),
@@ -6968,10 +6973,16 @@ impl EngineTurnDispatcher {
             } else if let Err(err) = self.shared.queue_store.mark_sent(thread_id) {
                 Err(AdapterError::Unavailable(runtime, format!("the message queue can't be written: {err}")))
             } else {
+                if let Some(reply) = &cut_off {
+                    reply.sent(&self.shared, thread_id);
+                }
                 adapter
-                    .send_turn(turn_request(handoff.as_ref(), project_context.as_ref(), brief.as_ref(), linked.as_ref()), Some(ev_tx.clone()))
+                    .send_turn(turn_request(handoff.as_ref(), project_context.as_ref(), brief.as_ref(), linked.as_ref(), cut_off.as_ref()), Some(ev_tx.clone()))
                     .await
             };
+            if let Some(reply) = &cut_off {
+                reply.turn_ended(&self.shared, thread_id, &res);
+            }
             // The provider refused before the turn ran, so sending it again can't repeat work.
             if let Err(AdapterError::SessionLost(_, reason)) = res {
                 let _ = self.shared.events.clear_native_session(thread_id);
@@ -6991,7 +7002,7 @@ impl EngineTurnDispatcher {
                             );
                         }
                         adapter
-                            .send_turn(turn_request(handoff.as_ref(), project_context.as_ref(), brief.as_ref(), linked.as_ref()), Some(ev_tx.clone()))
+                            .send_turn(turn_request(handoff.as_ref(), project_context.as_ref(), brief.as_ref(), linked.as_ref(), None), Some(ev_tx.clone()))
                             .await
                     }
                     Err(err) => Err(err),
