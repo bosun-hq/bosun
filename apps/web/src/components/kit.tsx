@@ -4,6 +4,8 @@ import { Icon } from "./Icon.tsx";
 import { useModalFocus } from "./useModalFocus.ts";
 import "../styles/kit.css";
 
+export { MoreMenu, type MenuEntry } from "./Menu.tsx";
+
 /** The buttons, dialogs and small parts that pages share. */
 
 /** True from the press until the promise that `run` returned settles. The button gets the focus back that `disabled` took. */
@@ -178,6 +180,8 @@ export function Modal({ id, title, onClose, busy = false, dirty = false, discard
   useEffect(() => {
     // Before the page behind it, which closes on Escape too.
     const onKey = (event: KeyboardEvent) => {
+      // A menu that is open in the dialog closes first.
+      if (document.querySelector(".kit-menu:not([data-closing])")) return;
       if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
       event.preventDefault();
       event.stopPropagation();
@@ -250,58 +254,6 @@ export function CodeBoxes({ id, value, disabled, onChange, onSubmit }: {
         onChange={event => onChange(event.target.value)}
         onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); onSubmit?.(); } }}
       />
-    </div>
-  );
-}
-
-export interface MenuEntry { id: string; label: string; danger?: boolean; dim?: boolean; onSelect: () => void }
-
-/** The "…" at the end of a row. */
-export function MoreMenu({ label, testId, items }: { label: string; testId?: string; items: MenuEntry[] }) {
-  const [open, setOpen] = useState(false);
-  const [up, setUp] = useState(false);
-  const root = useRef<HTMLDivElement>(null);
-  const button = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const outside = (event: PointerEvent) => { if (!root.current?.contains(event.target as Node)) setOpen(false); };
-    const onKey = (event: KeyboardEvent) => {
-      const entries = [...root.current!.querySelectorAll<HTMLElement>("[role=menuitem]")];
-      const at = entries.indexOf(document.activeElement as HTMLElement);
-      if (event.key === "Escape") { setOpen(false); button.current?.focus(); }
-      else if (event.key === "ArrowDown") entries[(at + 1) % entries.length]?.focus();
-      else if (event.key === "ArrowUp") entries[(at + entries.length - (at < 0 ? 0 : 1)) % entries.length]?.focus();
-      else return;
-      event.preventDefault();
-      event.stopPropagation();
-    };
-    window.addEventListener("pointerdown", outside);
-    window.addEventListener("keydown", onKey, true);
-    return () => { window.removeEventListener("pointerdown", outside); window.removeEventListener("keydown", onKey, true); };
-  }, [open]);
-  return (
-    <div className="kit-more" ref={root}>
-      <button
-        ref={button} type="button" className="kit-more__button" aria-haspopup="menu" aria-expanded={open} aria-label={label} data-testid={testId}
-        onClick={() => {
-          setUp(window.innerHeight - button.current!.getBoundingClientRect().bottom < items.length * 32 + 24);
-          setOpen(!open);
-        }}
-      >
-        <Icon name="more" size={18} />
-      </button>
-      {open && (
-        <div className="kit-menu" role="menu" data-up={up || undefined}>
-          {items.map(item => (
-            <button
-              key={item.id} type="button" role="menuitem" data-testid={item.id} data-danger={item.danger || undefined} data-dim={item.dim || undefined}
-              onClick={() => { setOpen(false); button.current?.focus(); item.onSelect(); }}
-            >
-              {item.label}
-            </button>
-          ))}
-        </div>
-      )}
     </div>
   );
 }
