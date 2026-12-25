@@ -472,7 +472,9 @@ export class BetterUploadBlobClient {
     }
     this.origin = parsed.origin;
     this.route = opts.route ?? BETTER_UPLOAD_ROUTE;
-    this.request = opts.fetch ?? fetch;
+    const send = opts.fetch ?? fetch;
+    // A browser's own `fetch` refuses to be called as a method of something else.
+    this.request = ((input, init) => send(input, init)) as typeof fetch;
     this.allowInsecureLoopback = opts.allowInsecureLoopback === true;
     this.now = opts.now ?? Date.now;
   }
