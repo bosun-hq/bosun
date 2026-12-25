@@ -171,11 +171,11 @@ impl ClientEngine {
 
     /// The same, and it ends only when the computer is there for the account, or with the reason why not.
     pub(super) async fn connect_local_machine(&self) -> Result<Outcome, EngineError> {
-        // The app may be looking at the daemon by itself just now.
+        // The app may be looking at the daemon by itself just now, or still be connecting after the sign-in.
         let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
         let outcome = loop {
             match self.reconcile_local_machine().await? {
-                Outcome::Skipped if tokio::time::Instant::now() < deadline => {
+                Outcome::Skipped | Outcome::NotSignedIn if tokio::time::Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
                 outcome => break outcome,

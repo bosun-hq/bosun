@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BetterUploadBlobClient } from "@bosun/crypto";
-import { type DeviceIdentity, deviceSigner, exportDevice, revokeEntry, threadIdOf } from "@bosun/identity";
+import { addEntry, createDevice, type DeviceIdentity, deviceSigner, exportDevice, joinRequest, revokeEntry, threadIdOf } from "@bosun/identity";
 import { b64u, type RecordBody } from "@bosun/protocol";
 import { fixture, relayUrl, TestClient, until } from "../../../apps/bosund/src/testing/e2e.ts";
 import { startLocalBlobStore } from "../../../scripts/local-blob-store.ts";
@@ -119,6 +119,13 @@ export class Machine {
   }
   waitFor(thread: string, pred: (body: RecordBody) => boolean, what: string, ms = 15_000) {
     return this.client.waitFor(thread, pred, what, ms);
+  }
+  /** Another device of the person signs in to the account. */
+  async addClient(): Promise<void> {
+    const { list, keys } = this.client;
+    const entry = addEntry(list, deviceSigner(keys), joinRequest(createDevice("client"), this.account), Date.now());
+    list.append(JSON.parse(JSON.stringify(entry)));
+    await this.client.publish(entry);
   }
   /** The card another machine's task waits on, from this machine's incoming tasks. */
   async incoming(attempt: string): Promise<RecordBody> {
