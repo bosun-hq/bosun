@@ -85,7 +85,7 @@ import {
   usageToolbarLayout,
   type UsageController,
 } from "./screens/UsageTab.tsx";
-import { clearDiffNotes, moveDiffNotes, threadsWithDiffNotes } from "./state/diff-notes.ts";
+import { clearDiffNotes, moveDiffNotes, openDiffNotes, threadsWithDiffNotes } from "./state/diff-notes.ts";
 import { PreferencesProvider, usePreferences } from "./state/preferences.tsx";
 import { useWorkspaceLayout } from "./state/workspace-layout.tsx";
 import { mobileLinkRoute } from "@bosun/client-core/mobile";
@@ -485,7 +485,6 @@ function BosunShell({
     setProjectStart(null);
     setThreadListView(DEFAULT_THREAD_LIST_VIEW);
     workspace.clearDrafts();
-    clearDiffNotes();
     setInAppBanners([]);
     seenAttentionIdsRef.current = null;
     setSettingsSubpage({ kind: "root" });
@@ -495,8 +494,6 @@ function BosunShell({
   const prevIdentityKeyRef = useRef<string>(activeIdentityKey);
   useEffect(() => {
     if (prevIdentityKeyRef.current !== activeIdentityKey) {
-      // Signing in after a reload is no change of account.
-      if (prevIdentityKeyRef.current) clearDiffNotes();
       prevIdentityKeyRef.current = activeIdentityKey;
       setNewThreadDraft("");
       setNewThreadAttachments([]);
@@ -516,6 +513,13 @@ function BosunShell({
       seenAttentionIdsRef.current = null;
     }
   }, [activeIdentityKey, workspace.clearDrafts]);
+
+  // A rejected session keeps its notes, like its history. Only signing out erases them.
+  const accountStore = auth.status === "authenticated" ? auth.dataStore : undefined;
+  useEffect(
+    () => (activeSource ? openDiffNotes(activeSource.accountId ?? "", accountStore) : undefined),
+    [activeSource, accountStore],
+  );
 
   // A thread that moved has no composer any more, whoever moved it. What was typed for it belongs to its successor.
   useEffect(() => {
@@ -616,6 +620,7 @@ function BosunShell({
     authEpochRef.current += 1;
     const current = auth.status === "authenticated" ? auth : null;
     resetTransientUi();
+    clearDiffNotes();
     setActiveThreadId(null);
     setFocusItemId(null);
     setTab("threads");

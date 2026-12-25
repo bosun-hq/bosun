@@ -38,6 +38,7 @@ export * from "./models/composer-menu.ts";
 export * from "./models/paste.ts";
 export * from "./web-device-keys.ts";
 export * from "./indexeddb-local-store.ts";
+export * from "./diff-note-store.ts";
 export * from "./web-account.ts";
 export * from "./web-session-auth.ts";
 export * from "./thread-mover.ts";

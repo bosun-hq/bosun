@@ -110,6 +110,7 @@ import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { isUsageAllowed, usageHistory } from "./models/usage-history.ts";
 import { followUpReply, parseQuestionAnswer, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
 import { toolRunOf } from "./models/tool-runs.ts";
+import { forgetDiffNotes } from "./diff-note-store.ts";
 import { MemoryLocalStore, type ProjectionBatch, type WebLocalStore } from "./indexeddb-local-store.ts";
 import type {
   BrowserShareSessionRecord,
@@ -2477,6 +2478,7 @@ export class WebLiveSession implements BosunDataSource {
     await this.saveSetting(SETTING_GRANTS_CACHE, kept);
     this.pendingOutboundMeta = this.pendingOutboundMeta.filter(entry => !this.deletedThreads.has(entry.threadId));
     await this.localStore.removeThreads(fresh).catch(() => {});
+    await forgetDiffNotes(this.localStore, this.accountId, fresh).catch(() => {});
     for (const threadId of fresh) this.emit({ type: "thread", threadId });
     this.emit({ type: "threads" });
   }
