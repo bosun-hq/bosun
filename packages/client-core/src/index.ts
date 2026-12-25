@@ -50,6 +50,8 @@ export * from "./models/paste.ts";
 export * from "./web-device-keys.ts";
 export * from "./indexeddb-local-store.ts";
 export * from "./diff-note-store.ts";
+export * from "./draft-store.ts";
+export * from "./models/quotes.ts";
 export * from "./web-account.ts";
 export * from "./login-methods.ts";
 export * from "./web-session-auth.ts";

@@ -1,6 +1,9 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 import {
+  addQuote,
+  withQuotes,
+  type DraftQuote,
   buildFileMenuEntries,
   buildLocalCommands,
   dispatchDraft,
@@ -32,6 +35,7 @@ import {
   type PermissionMode,
   type WorkspaceMode,
 } from "@bosun/client-core";
+import { QuoteChips } from "./ComposerDrafts.tsx";
 import { usePreferences } from "../state/preferences.tsx";
 import { shortcutHint } from "../state/shortcuts.ts";
 import { recentFiles, recordRecentFile } from "../state/recent-files.ts";
@@ -162,6 +166,8 @@ function ActionSlot({
   );
 }
 
+const NO_QUOTES: readonly DraftQuote[] = [];
+
 export interface MobileComposerProps {
   machine: Machine | null | undefined;
   modelChoice: ModelChoice | null;
@@ -208,6 +214,11 @@ export interface MobileComposerProps {
   /** Optional externally controlled unsent attachments so navigation never drops pending files. */
   attachments?: PendingAttachment[];
   onAttachmentsChange?: React.Dispatch<React.SetStateAction<PendingAttachment[]>>;
+  /** Pieces of the conversation that go before the text. */
+  quotes?: readonly DraftQuote[];
+  onQuotesChange?: React.Dispatch<React.SetStateAction<DraftQuote[]>>;
+  /** Shown at the top of the box, about what was typed earlier or elsewhere. */
+  drafts?: React.ReactNode;
   /** Use paperclip icon on desktop NewThread matching `apps/client/src/ui/NewThread.tsx:509`. */
   attachIcon?: "plus" | "paperclip";
   /** False where the session cannot send files. The composer then takes text only. */
@@ -276,6 +287,9 @@ export function MobileComposer({
   onDraftChange,
   attachments: controlledAttachments,
   onAttachmentsChange,
+  quotes = NO_QUOTES,
+  onQuotesChange,
+  drafts,
   attachIcon = "plus",
   sendsFiles = true,
   tallInput = false,
@@ -508,10 +522,10 @@ export function MobileComposer({
       working: running,
     });
 
-  const hasContent = text.trim().length > 0 || attachments.length > 0;
+  const hasContent = text.trim().length > 0 || attachments.length > 0 || quotes.length > 0;
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const canSubmit = hasContent && !sending && !saving && !submitDisabled;
+  const canSubmit = hasContent && !attachments.some(a => a.lost) && !sending && !saving && !submitDisabled;
   const saveTodo = async () => {
     setSaving(true);
     setSaveError(null);
@@ -678,13 +692,16 @@ export function MobileComposer({
     if (!canSubmit) return;
     setSending(true);
     setSendError(null);
-    const body = text.trim();
+    const typed = text.trim();
+    const quoted = [...quotes];
+    const body = withQuotes(quoted, typed);
     const files = [...attachments];
     const clear = () => {
       setText("");
       setCursor(0);
       setMentions([]);
       setAttachments([]);
+      onQuotesChange?.([]);
       setPasteNotice(null);
       if (textareaRef.current) textareaRef.current.style.height = "auto";
     };
@@ -701,8 +718,9 @@ export function MobileComposer({
     } catch (err) {
       // The draft stays, so the user can send it again.
       if (clearsAtOnce) {
-        setText([body, latestText.current].filter(part => part.trim()).join("\n\n"));
+        setText([typed, latestText.current].filter(part => part.trim()).join("\n\n"));
         setAttachments(prev => [...files, ...prev]);
+        if (quoted.length > 0) onQuotesChange?.(prev => prev.reduce(addQuote, quoted));
       }
       setSendError(err instanceof Error && err.message ? err.message : "请稍后重试。");
     } finally {
@@ -841,8 +859,10 @@ export function MobileComposer({
             data-focused={focused ? "true" : "false"}
             data-focus-pulse={focusPulse ? "true" : "false"}
           >
+            {drafts}
             {held?.queue}
             {above}
+            <QuoteChips quotes={quotes} desktop={desktop} onRemove={id => onQuotesChange?.(prev => prev.filter(q => q.id !== id))} />
             <AttachmentTray
               attachments={attachments}
               state={sending ? "sending" : sendError ? "failed" : "idle"}

@@ -8,6 +8,8 @@ import {
   X,
 } from "lucide-react";
 import {
+  addQuote,
+  type DraftQuote,
   dispatchTargets,
   workspaceKind,
   daemonText,
@@ -64,6 +66,8 @@ import { useModeRequest } from "../components/useModeRequest.ts";
 import { QueuedBubbles } from "../components/QueuedBubbles.tsx";
 import type { ProjectFiles } from "../components/useProjectFiles.ts";
 import { sendWithDiffNotes } from "../state/diff-notes.ts";
+import { sendKept } from "../state/drafts.ts";
+import { DraftRecovery } from "../components/ComposerDrafts.tsx";
 import {
   ApprovalCard,
   ArtifactCard,
@@ -111,6 +115,8 @@ export function ThreadScreen({
   onDraftChange,
   attachments,
   onAttachmentsChange,
+  quotes: keptQuotes,
+  onQuotesChange,
   paneId,
   paneFocused = true,
   canClosePane = false,
@@ -146,6 +152,8 @@ export function ThreadScreen({
   onDraftChange?: (next: string) => void;
   attachments?: PendingAttachment[];
   onAttachmentsChange?: React.Dispatch<React.SetStateAction<PendingAttachment[]>>;
+  quotes?: DraftQuote[];
+  onQuotesChange?: React.Dispatch<React.SetStateAction<DraftQuote[]>>;
   paneId?: string;
   paneFocused?: boolean;
   canClosePane?: boolean;
@@ -283,6 +291,10 @@ export function ThreadScreen({
   }, [source, threadId, unread]);
 
   const { sending, track } = useSendingMessages(threadId, snapshot);
+  const [ownQuotes, setOwnQuotes] = useState<DraftQuote[]>([]);
+  const [focusOnQuote, setFocusOnQuote] = useState(0);
+  const quotes = keptQuotes ?? ownQuotes;
+  const setQuotes = onQuotesChange ?? setOwnQuotes;
   const preparing = usePreparing(snapshot);
   const limits = useLimitStrip(source, snapshot?.summary, machine, snapshot?.queued.length ?? 0);
   const runtimeSwitch = useRuntimeSwitch(source, snapshot?.summary, snapshot?.queued.length ?? 0);
@@ -506,6 +518,17 @@ export function ThreadScreen({
     </>
   );
 
+  const quote = canSend
+    ? (piece: DraftQuote) => {
+        setQuotes(prev => addQuote(prev, piece));
+        setFocusOnQuote(n => n + 1);
+      }
+    : undefined;
+  /** Sends with the notes on the diff, and shows the message until the thread has it. */
+  const deliver = (text: string, attachments: PendingAttachment[], send: (full: string) => Promise<void>) =>
+    sendWithDiffNotes(threadId, text, full =>
+      track(full, attachments, () => sendKept(threadId, full, attachments.map(a => a.name), () => send(full))));
+
   const rowContent = (item: TimelineRow): React.ReactNode => {
     switch (item.kind) {
       case "user":
@@ -521,7 +544,7 @@ export function ThreadScreen({
             />
           );
         }
-        return <UserMessage item={item} last={item.id === lastMessage} />;
+        return <UserMessage item={item} last={item.id === lastMessage} onQuote={quote} />;
 
       case "assistant": {
         const live = !!item.streaming && summary.running;
@@ -532,6 +555,7 @@ export function ThreadScreen({
             footer={answers.owners.has(item.id)}
             open={live || (item.id === answers.tail && summary.running)}
             last={item.id === lastMessage}
+            onQuote={quote}
             {...(chat.executionLocation && item.id === answers.tail ? { meta: `${summary.location.machineName} · ${item.runtime ?? summary.location.runtime}` } : {})}
             {...(item.streaming && offline ? { warning: "联系不上，可能还在继续" } : {})}
           />
@@ -865,6 +889,10 @@ export function ThreadScreen({
         {...(onDraftChange ? { onDraftChange } : {})}
         {...(attachments !== undefined ? { attachments } : {})}
         {...(onAttachmentsChange ? { onAttachmentsChange } : {})}
+        quotes={quotes}
+        onQuotesChange={setQuotes}
+        focusRequest={focusOnQuote}
+        drafts={<DraftRecovery key={threadId} snapshot={snapshot} />}
         onModelChange={choice => {
           // The machine changes the runtime of a paused thread only along with the end of the pause.
           if (summary.usagePause && choice.runtimeId !== summary.location.runtimeId) return runtimeSwitch.ask(choice);
@@ -875,10 +903,10 @@ export function ThreadScreen({
         clearsAtOnce
         onSend={(text, attachments) => {
           goToNewest();
-          return sendWithDiffNotes(threadId, text, full => track(full, attachments, () => source.sendMessage(threadId, full, attachments)));
+          return deliver(text, attachments, full => source.sendMessage(threadId, full, attachments));
         }}
-        onSteer={(text, attachments) => sendWithDiffNotes(threadId, text, full => track(full, attachments, () => source.steer(threadId, full, attachments)))}
-        onQueue={(text, attachments) => sendWithDiffNotes(threadId, text, full => track(full, attachments, () => source.queueMessage(threadId, full, attachments)))}
+        onSteer={(text, attachments) => deliver(text, attachments, full => source.steer(threadId, full, attachments))}
+        onQueue={(text, attachments) => deliver(text, attachments, full => source.queueMessage(threadId, full, attachments))}
         onInterrupt={() => source.interrupt(threadId)}
         {...(onNewThread ? { onNewThread } : {})}
         {...(onToggleTerminal ? { onToggleTerminal } : {})}

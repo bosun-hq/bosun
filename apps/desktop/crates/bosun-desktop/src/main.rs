@@ -9,9 +9,10 @@ use bosun_desktop::{
     BosunApp, CopyAction, CutAction, DesktopWebHost, LaunchConfig, PasteAction, QuitAppAction,
     RedoAction, RuntimeBridge, SelectAllAction, UndoAction, bind_global_keys, hand_over, init_desktop_engine,
     resolve_web_dist_dir, startup_problem, webview,
+    window_place::{self, Rect, WindowPlace},
 };
 use gpui::{
-    App, AppContext, Bounds, Menu, MenuItem, OsAction, TaskExt, TitlebarOptions, WindowBounds,
+    App, AppContext, Bounds, Menu, MenuItem, OsAction, Pixels, TaskExt, TitlebarOptions, WindowBounds,
     WindowOptions, point, px, size,
 };
 use gpui_component::Root;
@@ -137,10 +138,24 @@ fn main() {
             },
         ]);
 
-        let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+        const SMALLEST: (f32, f32) = (960., 600.);
+        let place_dir = config.persistent_data_dir();
+        let screens: Vec<Rect> = cx.displays().iter().map(|screen| rect_of(screen.visible_bounds())).collect();
+        let window_bounds = match place_dir.as_deref().and_then(|dir| WindowPlace::load(dir, &screens, SMALLEST)) {
+            Some(WindowPlace { rect: Rect { x, y, width, height }, maximized, fullscreen }) => {
+                let bounds = Bounds::new(point(px(x), px(y)), size(px(width), px(height)));
+                match (fullscreen, maximized) {
+                    (true, _) => WindowBounds::Fullscreen(bounds),
+                    (_, true) => WindowBounds::Maximized(bounds),
+                    _ => WindowBounds::Windowed(bounds),
+                }
+            }
+            None => WindowBounds::centered(None, size(px(1440.), px(900.)), cx),
+        };
+        let places = place_dir.map(window_place::keeper);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(960.), px(600.))),
+            window_bounds: Some(window_bounds),
+            window_min_size: Some(size(px(SMALLEST.0), px(SMALLEST.1))),
             titlebar: Some(TitlebarOptions {
                 title: Some("Bosun".into()),
                 appears_transparent: true,
@@ -157,6 +172,17 @@ fn main() {
 
         cx.open_window(options, move |window, cx| {
             let app_view = cx.new(|cx| {
+                if let Some(places) = places {
+                    cx.observe_window_bounds(window, move |_, window, _| {
+                        let bounds = window.window_bounds();
+                        let _ = places.send(WindowPlace {
+                            rect: rect_of(bounds.get_bounds()),
+                            maximized: matches!(bounds, WindowBounds::Maximized(_)),
+                            fullscreen: matches!(bounds, WindowBounds::Fullscreen(_)),
+                        });
+                    })
+                    .detach();
+                }
                 BosunApp::new(
                     engine_for_win,
                     bridge_for_win,
@@ -172,4 +198,13 @@ fn main() {
 
         cx.activate(true);
     });
+}
+
+fn rect_of(bounds: Bounds<Pixels>) -> Rect {
+    Rect {
+        x: f32::from(bounds.origin.x),
+        y: f32::from(bounds.origin.y),
+        width: f32::from(bounds.size.width),
+        height: f32::from(bounds.size.height),
+    }
 }

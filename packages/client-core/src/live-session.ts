@@ -126,6 +126,7 @@ import { applyTaskMeta, type TaskMetaBody } from "./models/task-marks.ts";
 import { usageSnapshot } from "./models/usage-snapshot.ts";
 import { toolRunOf } from "./models/tool-runs.ts";
 import { forgetDiffNotes } from "./diff-note-store.ts";
+import { forgetDrafts } from "./draft-store.ts";
 import { browserDeviceProfile } from "./device-profile.ts";
 import { MemoryLocalStore, type ProjectionBatch, type WebLocalStore } from "./indexeddb-local-store.ts";
 import { readWorkspaceChanges, readWorkspaceDiff } from "./models/workspace-changes.ts";
@@ -2605,6 +2606,7 @@ export class WebLiveSession implements BosunDataSource {
     this.pendingOutboundMeta = this.pendingOutboundMeta.filter(entry => !this.deletedThreads.has(entry.threadId));
     await this.localStore.removeThreads(fresh).catch(() => {});
     await forgetDiffNotes(this.localStore, this.accountId, fresh).catch(() => {});
+    await forgetDrafts(this.localStore, this.accountId, fresh).catch(() => {});
     for (const threadId of fresh) this.emit({ type: "thread", threadId });
     this.emit({ type: "threads" });
   }
