@@ -82,6 +82,8 @@ const MAX_GENESIS = 4096;
 const CLIENT_IP_HEADER = "x-bosun-relay-client-ip";
 export const LOGIN_METHODS_PATH = "/v0/account/login-methods";
 const LOGIN_FRESH_SECONDS = 300;
+type SocialProvider = "github" | "google";
+const SOCIAL_NAMES: Record<SocialProvider, string> = { github: "GitHub", google: "Google" };
 const VALID_EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export function parseBootstrapEmail(raw: string | undefined): string | undefined {
@@ -319,7 +321,8 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     // unlinked by the user. Do not list `trustedProviders`: it skips the verified check, and GitHub returns unverified emails.
     account: {
       encryptOAuthTokens: true,
-      accountLinking: { enabled: true },
+      // Only an explicit link, asked for from the settings after a fresh sign-in, may bring an account with another address.
+      accountLinking: { enabled: true, allowDifferentEmails: true },
     },
     ...((options.github || options.google) ? { socialProviders: {
       ...(options.github ? { github: options.github } : {}),
@@ -798,20 +801,24 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
       const { user } = session;
       const { adapter } = await auth.$context;
       type PasskeyRow = { id: string; name?: string | null; createdAt?: Date | string | null };
-      type GithubRow = { id: string; createdAt: Date | string };
+      type SocialRow = { id: string; createdAt: Date | string };
       const owner = { field: "userId", value: user.id };
-      const provider = { field: "providerId", value: "github" };
       const verifiedEmail = !!user.emailVerified && emailEnabled(user.email);
       const passkeys = () => adapter.findMany<PasskeyRow>({ model: "passkey", where: [owner], limit: 128 });
-      const github = () => adapter.findMany<GithubRow>({ model: "account", where: [owner, provider], limit: 128 });
+      const social = (id: SocialProvider) =>
+        adapter.findMany<SocialRow>({ model: "account", where: [owner, { field: "providerId", value: id }], limit: 128 });
       const date = (value?: Date | string | null) => value ? new Date(value).getTime() : null;
       const snapshot = async (address = user.email, verified = user.emailVerified) => {
-        const [keys, links] = await Promise.all([passkeys(), github()]);
+        const [keys, github, google] = await Promise.all([passkeys(), social("github"), social("google")]);
+        const links = (rows: SocialRow[], enabled: boolean) => rows.map(link => ({ id: link.id, linkedAt: date(link.createdAt), canSignIn: enabled }));
         return {
           account: bound.accountId,
+          name: user.name?.trim() || null,
           email: { address, verified, canSignIn: verified && emailEnabled(address), canChange: !isTester(address) && !!(options.sendEmail || options.stagingFixedOtp) },
           passkeys: keys.map(key => ({ id: key.id, name: key.name ?? null, createdAt: date(key.createdAt) })),
-          github: links.map(link => ({ id: link.id, linkedAt: date(link.createdAt), canSignIn: !!options.github })),
+          github: links(github, !!options.github),
+          google: links(google, !!options.google),
+          canLink: { github: !!options.github, google: !!options.google },
         };
       };
       if (read) return json(await snapshot());
@@ -829,6 +836,13 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
         });
         return response.ok ? json(await snapshot()) : loginPluginFailure(response, "invalid_passkey");
       }
+      if (op === "/github/link" || op === "/google/link") {
+        if (!exact()) return reject("invalid", 400);
+        const provider = op === "/google/link" ? "google" : "github";
+        if (!options[provider]) return reject("unavailable", 503);
+        const started = await startLink(headers, user, provider, clientIp);
+        return started ? json({ url: started }) : reject("unavailable", 503);
+      }
       if (op === "/passkeys/delete" || op === "/github/unlink" || op === "/google/unlink") {
         if (!exact("id") || typeof body.id !== "string" || !body.id || body.id.length > 128) return reject("invalid", 400);
         const key = op === "/passkeys/delete";
@@ -839,17 +853,16 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
         const where = [...scope, { field: "id", value: body.id }];
         if (!await adapter.findOne({ model, where })) return reject("not_found", 404);
         const hasOther = (queryModel: string, queryScope: Where[]) => adapter.findOne({ model: queryModel, where: queryScope });
-        const googleLinks = () => adapter.findMany<GithubRow>({ model: "account", where: [owner, { field: "providerId", value: "google" }], limit: 128 });
         const other = verifiedEmail || (key
           ? await hasOther("passkey", [...scope, { field: "id", operator: "ne", value: body.id }]) ||
-            (!!options.github && (await github()).length > 0) ||
-            (!!options.google && (await googleLinks()).length > 0)
+            (!!options.github && (await social("github")).length > 0) ||
+            (!!options.google && (await social("google")).length > 0)
           : (await passkeys()).length > 0 ||
             (socialId === "github"
               ? (!!options.github && await hasOther("account", [...scope, { field: "id", operator: "ne", value: body.id }])) ||
-                (!!options.google && (await googleLinks()).length > 0)
+                (!!options.google && (await social("google")).length > 0)
               : (!!options.google && await hasOther("account", [...scope, { field: "id", operator: "ne", value: body.id }])) ||
-                (!!options.github && (await github()).length > 0)));
+                (!!options.github && (await social("github")).length > 0)));
         if (!other) return reject("last_method", 409);
         await adapter.delete({ model, where });
         if (!key) {
@@ -880,6 +893,83 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
         return begin ? empty() : loginCookies(response, await snapshot(email, true));
       }
       return reject("not_found", 404);
+    });
+  }
+
+  /**
+   * Linking GitHub or Google to the account that is signed in. Better Auth ties the attempt to a cookie of the browser that goes through
+   * it, but the desktop app asks from outside a browser, so the attempt waits here behind a one-use ticket that the browser opens.
+   */
+  const LINK_TICKET_MS = 5 * 60_000;
+  const linkTicketId = (ticket: string) => `bosun:social-link:${b64u(sha256(utf8.encode("bosun/social-link/v1"), utf8.encode(ticket)))}`;
+  interface LinkAttempt { userId: string; email: string; provider: SocialProvider; url: string; cookies: string[] }
+
+  async function startLink(session: Headers, user: { id: string; email: string }, provider: SocialProvider, clientIp: string): Promise<string | null> {
+    const headers = new Headers(session);
+    headers.set("Content-Type", "application/json");
+    if (clientIp) headers.set(CLIENT_IP_HEADER, clientIp);
+    const page = `${options.origin}/v0/auth/oauth/linked?provider=${provider}`;
+    const response = await auth.handler(new Request(options.origin + "/api/auth/link-social", {
+      method: "POST", headers, body: JSON.stringify({ provider, callbackURL: page, errorCallbackURL: page, disableRedirect: true }),
+    }));
+    const body = response.ok ? await response.json().catch(() => null) as { url?: unknown } | null : null;
+    if (typeof body?.url !== "string") return null;
+    const attempt: LinkAttempt = {
+      userId: user.id, email: user.email, provider, url: body.url,
+      cookies: response.headers.getSetCookie().filter(cookie => /^(?:__Secure-)?better-auth\.state=/.test(cookie)),
+    };
+    const ticket = b64u(crypto.getRandomValues(new Uint8Array(32)));
+    const now = new Date();
+    const { adapter } = await auth.$context;
+    await adapter.create({ model: "verification", data: {
+      identifier: linkTicketId(ticket), value: JSON.stringify(attempt), expiresAt: new Date(now.getTime() + LINK_TICKET_MS), createdAt: now, updatedAt: now,
+    } });
+    return `${options.origin}/v0/auth/oauth/link?ticket=${ticket}`;
+  }
+
+  /** Asks whose account this is before going on: whoever opens somebody else's link must not tie their GitHub to that account. */
+  async function handleLink(req: Request, clientIp: string): Promise<Response> {
+    const gone = () => oauthPage({ result: "failed", title: "关联没有开始", detail: "这个链接已经失效，请回到 Bosun 重试。", link: "bosun://auth/callback" });
+    if (options.rateLimit !== false && !charge(loginRequests, clientIp || undefined)) return throttled(2);
+    let params = new URL(req.url).searchParams;
+    if (req.method === "POST") {
+      if (req.headers.get("Origin") !== options.origin) return reject("forbidden", 403);
+      const body = await smallJson(req, "application/x-www-form-urlencoded", 1024);
+      if (typeof body !== "object") return reject("invalid", body === "too_large" ? 413 : 400);
+      params = new URLSearchParams(body.text);
+    }
+    const ticket = params.get("ticket") ?? "";
+    if (!/^[A-Za-z0-9_-]{43}$/.test(ticket)) return gone();
+    const { adapter } = await auth.$context;
+    const where: Where[] = [{ field: "identifier", value: linkTicketId(ticket) }];
+    const row = await adapter.findOne<{ value: string; expiresAt: Date | string }>({ model: "verification", where });
+    if (!row || new Date(row.expiresAt).getTime() <= Date.now()) return gone();
+    const attempt = JSON.parse(row.value) as LinkAttempt;
+    const name = SOCIAL_NAMES[attempt.provider];
+    if (req.method === "GET" && (await loginSession(req.headers))?.user.id !== attempt.userId) {
+      return oauthPage({
+        title: `关联 ${name}`, detail: `之后可以用 ${name} 登录这个 Bosun 账号。如果不是你本人发起的，请取消。`,
+        confirm: { email: attempt.email, action: "/v0/auth/oauth/link", field: "ticket", value: ticket, label: `继续前往 ${name}`, next: new URL(attempt.url).origin },
+      });
+    }
+    await adapter.deleteMany({ model: "verification", where });
+    if (req.method === "POST" && params.get("decision") !== "allow") {
+      return oauthPage({ result: "failed", title: "没有关联", detail: "已取消，这个页面可以关掉了。", link: "bosun://auth/callback" });
+    }
+    const headers = new Headers({ ...noStore, Location: attempt.url, "Referrer-Policy": "no-referrer" });
+    for (const cookie of attempt.cookies) headers.append("Set-Cookie", cookie);
+    return new Response(null, { status: 303, headers });
+  }
+
+  function linkedPage(params: URLSearchParams): Response {
+    const name = params.get("provider") === "google" ? "Google" : "GitHub";
+    const error = params.get("error");
+    const link = "bosun://auth/callback";
+    if (!error) return oauthPage({ result: "done", title: `已关联 ${name}`, detail: "请回到 Bosun，这个页面可以关掉了。", link });
+    return oauthPage({
+      result: "failed", title: `没有关联 ${name}`, link,
+      detail: error === "account_already_linked_to_different_user" ? `这个 ${name} 账号已经属于另一个 Bosun 账号。`
+        : error === "access_denied" ? `你在 ${name} 上取消了授权。` : "授权没有完成，请回到 Bosun 重试。",
     });
   }
 
@@ -1269,7 +1359,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
       return oauthPage({
         title: "确认登录 Bosun",
         detail: "如果这次登录不是你本人发起的，请取消。",
-        confirm: { state, email: session.user.email },
+        confirm: { email: session.user.email, action: "/v0/auth/oauth/complete", field: "state", value: state, label: "确认登录" },
       });
     }
     prunePendingOAuth(nowAt);
@@ -1506,6 +1596,8 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     if (req.method === "GET" && path === "/v0/auth/oauth/failed") {
       return oauthPage({ result: "failed", title: "登录未完成", detail: "这次授权已经失效，请回到 Bosun 重新登录。" });
     }
+    if ((req.method === "GET" || req.method === "POST") && path === "/v0/auth/oauth/link") return handleLink(req, clientIp);
+    if (req.method === "GET" && path === "/v0/auth/oauth/linked") return linkedPage(new URL(req.url).searchParams);
     if (req.method === "GET" && path === "/v0/auth/oauth/done") {
       // The desktop app has the code and brings itself to the front, so the link is only there to click.
       return oauthDonePage("bosun://auth/callback", false);
