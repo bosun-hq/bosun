@@ -203,7 +203,7 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     // Delivery watches: read-only authority badge and cancel
     expect(screen.getByTestId("watch-readonly:watch_ci_412")).toHaveTextContent("只读观测 · 不自动合并/发布");
     fireEvent.click(screen.getByTestId("watch-cancel:watch_ci_412"));
-    expect(await screen.findByTestId("watch-card:watch_ci_412")).toHaveTextContent("cancelled");
+    expect(await screen.findByTestId("watch-card:watch_ci_412")).toHaveTextContent("已取消");
 
     // 3. Wake Timers (P0 #1) + Cron & Authenticated Webhooks (P1 #5)
     openProjectTool("schedules");
@@ -897,7 +897,7 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     const demo = new DemoDataSource(() => afternoonUtc);
     const { unmount: unmountDemo } = render(<WakeAndWebhookPanel source={demo} onOpenThread={() => {}} />);
     const nightlyCard = screen.getByTestId("wake-card:wake_nightly_audit");
-    expect(nightlyCard).toHaveTextContent("cron 0 9 * * 1-5 · Asia/Shanghai");
+    expect(nightlyCard).toHaveTextContent("周期 0 9 * * 1-5 · Asia/Shanghai");
     expect(nightlyCard).toHaveTextContent("下次触发 09:00");
     expect(nightlyCard).not.toHaveTextContent("下次触发 00:00");
     unmountDemo();
@@ -931,7 +931,7 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
       const actions = screen.getByTestId("wake-actions:wake_nightly_audit");
       expect(content).toHaveClass("bosun-wake-card__content");
       expect(content).toHaveTextContent("每日 KV Cache 吞吐与显存回归巡检");
-      expect(content).toHaveTextContent("cron 0 9 * * 1-5 · Asia/Shanghai");
+      expect(content).toHaveTextContent("周期 0 9 * * 1-5 · Asia/Shanghai");
       expect(content).toHaveTextContent("下次触发 09:00");
       expect(actions).toHaveClass("bosun-wake-card__actions");
       expect(within(actions).getAllByRole("button")).toHaveLength(4);
