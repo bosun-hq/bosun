@@ -1,7 +1,7 @@
 // Discovery (BOS-203, protocol §11.5): each device publishes one encrypted, signed inventory record under the account
 // key; the relay keeps the latest per device without reading it. Plus the per-direction reachability shown in the UI.
 import { canonicalBytes, xchacha20poly1305Open, xchacha20poly1305Seal } from "@bosun/crypto";
-import { b64u, fromB64u, ProtocolError, readMachineSettings, readDirectLanInventory, readTaskProfilePolicy, type TaskProfilePolicy, readRuntimeBilling, readRuntimeQuota, readRuntimeUpdateChecks, readTerminalPolicy, type DirectLanInventory, type MachineSettings, type RuntimeBillingSnapshot, type RuntimeQuotaSnapshot, type RuntimeUpdateChecksSnapshot, type TerminalPolicySnapshot } from "@bosun/protocol";
+import { b64u, fromB64u, ProtocolError, readDevelopmentPorts, readMachineSettings, type DevelopmentPortsState, readDirectLanInventory, readTaskProfilePolicy, type TaskProfilePolicy, readRuntimeBilling, readRuntimeQuota, readRuntimeUpdateChecks, readTerminalPolicy, type DirectLanInventory, type MachineSettings, type RuntimeBillingSnapshot, type RuntimeQuotaSnapshot, type RuntimeUpdateChecksSnapshot, type TerminalPolicySnapshot } from "@bosun/protocol";
 import type { DeviceIdentity } from "./account.ts";
 import type { DeviceList } from "./device-list.ts";
 import { readInventoryRuntimeBilling, readInventoryRuntimeQuota } from "./discovery-extensions.ts";
@@ -49,6 +49,10 @@ export interface Inventory {
   sendNotAfter?: true;
   threadDeletion?: true;
   developmentPortPreviews?: true;
+  /** §5.8: the machine's switch for development ports. Older machines leave it out. */
+  developmentPorts?: DevelopmentPortsState;
+  /** §5.13: this machine takes `decision: "default"` for a peer, which removes its rule. */
+  taskPolicyPeerReset?: true;
   taskOrchestrationV1?: true;
   /** §8.8: this machine, as a parent writer, applies `task_retry` and publishes `retry` on ended task cards. */
   taskUserRetry?: true;
@@ -205,6 +209,12 @@ export function openDiscovery(raw: unknown, ctx: { list: DeviceList; accountKeys
   if (author.role !== "machine" || inventory.threadDeletion !== true) delete inventory.threadDeletion;
   if (author.role !== "machine" || inventory.projectChat !== true) delete inventory.projectChat;
   if (author.role !== "machine" || inventory.projectContext !== true) delete inventory.projectContext;
+  if (author.role !== "machine" || inventory.taskPolicyPeerReset !== true) delete inventory.taskPolicyPeerReset;
+  if (inventory.developmentPorts !== undefined) {
+    const ports = author.role === "machine" ? readDevelopmentPorts(inventory.developmentPorts) : undefined;
+    if (ports) inventory.developmentPorts = ports;
+    else delete inventory.developmentPorts;
+  }
   if (inventory.scratchThreads !== true) delete inventory.scratchThreads;
   if (inventory.os !== "macOS" && inventory.os !== "Linux") delete inventory.os;
   if (inventory.scratchThreads !== true || inventory.scratchDirectoryManagement !== true) delete inventory.scratchDirectoryManagement;

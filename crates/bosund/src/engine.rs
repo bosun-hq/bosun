@@ -717,6 +717,7 @@ pub async fn start_daemon(
     }
 
     crate::files::purge_removed_scratch(&shared.paths.home);
+    resolve_project_aliases(&shared);
     crate::memory_watch::start(shutdown_rx.clone());
     crate::ports::start(&shared, development_token.is_some(), shutdown_rx.clone());
 
@@ -1113,6 +1114,16 @@ pub async fn start_daemon(
         relay_handle,
         _daemon_lock: daemon_lock,
     })
+}
+
+/// Looks up projects that were registered under an SSH alias, without holding up the start.
+fn resolve_project_aliases(shared: &Arc<EngineShared>) {
+    let shared = Arc::clone(shared);
+    tokio::task::spawn_blocking(move || match shared.projects.resolve_aliases() {
+        Ok(true) => shared.discovery_notify.notify_one(),
+        Ok(false) => {}
+        Err(error) => warn!(%error, "could not update the remotes of the projects"),
+    });
 }
 
 fn spawn_remote_relay_bridge(
@@ -10548,7 +10559,7 @@ struct DiscoveryExtras {
     runtime_billing: Option<Value>,
     runtime_update_checks: Option<Value>,
     runtime_updates: HashMap<RuntimeId, Value>,
-    development_ports: bool,
+    development_ports: Option<Value>,
     direct_lan: Option<DirectLanInventory>,
     permission_caps: Option<Value>,
     mcp_servers: Option<Value>,
@@ -10638,7 +10649,7 @@ impl DiscoveryExtras {
             runtime_billing: Some(shared.machine_prefs.runtime_billing_snapshot_json()),
             runtime_update_checks: Some(shared.machine_prefs.runtime_update_checks_snapshot_json()),
             runtime_updates: HashMap::new(),
-            development_ports: shared.ports.get().is_some(),
+            development_ports: crate::ports::inventory(shared),
             direct_lan: Some(shared.direct_lan.inventory()),
             permission_caps: Some(
                 shared
@@ -10825,10 +10836,14 @@ fn build_discovery_inventory_with_extras(
         "threadFork": true,
         "prCheckoutRefusalDetails": true,
         "clientTaskSend": true,
+        "taskPolicyPeerReset": true,
     });
     let map = inv.as_object_mut().unwrap();
-    if extras.development_ports {
-        map.insert("developmentPortPreviews".into(), json!(true));
+    if let Some(ref ports) = extras.development_ports {
+        if ports["enabled"] == true {
+            map.insert("developmentPortPreviews".into(), json!(true));
+        }
+        map.insert("developmentPorts".into(), ports.clone());
     }
     if let Some(ref tp) = extras.terminal_policy {
         map.insert("terminalPolicy".into(), tp.clone());
@@ -11962,10 +11977,34 @@ pub(crate) mod tests {
             "accept"
         );
 
+        // `default` forgets a machine's own rule.
+        let peer = format!("dev_{}", "a".repeat(26));
+        let mut peers = Vec::new();
+        for (revision, decision) in [(1, "reject"), (2, "default")] {
+            let (res, disc, inv) = call_and_await_disc(
+                &mut client,
+                &bundle,
+                &daemon,
+                &format!("cmd_peer_{decision}"),
+                json!({
+                    "op": "machine_task_policy_set",
+                    "patch": { "peer": { "source": peer, "decision": decision } },
+                    "ifRevision": revision,
+                    "expiresAt": expires_at,
+                }),
+                last_seq,
+            )
+            .await;
+            assert_eq!(res["outcome"], "accepted");
+            last_seq = disc.seq;
+            peers.push(inv["machineSettings"]["taskPolicy"]["peers"].clone());
+        }
+        assert_eq!(peers, [json!([{ "source": peer, "decision": "reject" }]), json!([])]);
+
         // Verify persisted config.json updated trusted_auto_accept = true.
         let persisted_cfg = crate::config::read_config(&daemon.paths).unwrap().unwrap();
         assert!(persisted_cfg.trusted_auto_accept);
-        assert_eq!(persisted_cfg.task_policy_revision, 1);
+        assert_eq!(persisted_cfg.task_policy_revision, 3);
 
         // 2. machine_rename -> "Studio Mac M4"
         let (res2, disc2, inv2) = call_and_await_disc(
@@ -12571,11 +12610,13 @@ pub(crate) mod tests {
             "threadFork",
             "prCheckoutRefusalDetails",
             "clientTaskSend",
+            "taskPolicyPeerReset",
         ] {
             assert_eq!(inv[flag], json!(true), "missing discovery flag {flag}");
         }
-        // Only with BOSUN_DEV_PORTS=1.
+        // Off until the person or the operator turns it on.
         assert!(inv.get("developmentPortPreviews").is_none());
+        assert_eq!(inv["developmentPorts"], json!({ "enabled": false }));
 
         // Parity structured inventory sections
         assert_eq!(inv["terminalPolicy"]["mode"], "account");

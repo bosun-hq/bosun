@@ -41,6 +41,7 @@ import { usePreferences, type DuringRunPreference } from "../state/preferences.t
 import { useWebPush } from "../state/useWebPush.ts";
 import { isMacDesktopBridge, handleWindowDragDoubleClick, handleWindowDragMouseDown } from "./DesktopChrome.tsx";
 import { ChoiceSelect, SearchInput } from "./FormControls.tsx";
+import { MachinePermissions } from "./MachinePermissions.tsx";
 import { StatusDot } from "./Primitives.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 
@@ -1208,6 +1209,8 @@ export function DesktopSettingsPage({
                         </div>
                       )}
                     </SettingSection>
+
+                    <MachinePermissions source={source} machine={activeMachine} />
 
                     <SettingSection title={`已登记项目 (${activeMachine.projects.length})`}>
                       {activeMachine.projects.length === 0 ? (

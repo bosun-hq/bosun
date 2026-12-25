@@ -262,6 +262,14 @@ pub(crate) async fn dispatch_command(
         MACHINE_DIRECT_SET => {
             handle_machine_direct_set(session, shared, sender, cmd_id, body).await
         }
+        "development_ports_set" => match crate::ports::handle_set(shared, body) {
+            Ok(()) => {
+                let _ = session.publish_discovery(shared, false).await;
+                shared.discovery_notify.notify_one();
+                session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
+            }
+            Err(code) => session.send_rejected(shared, sender, cmd_id, code),
+        },
         CODEX_RESET_CREDIT_DETAILS => {
             handle_codex_reset_credit_details(session, shared, sender, cmd_id, body).await
         }
@@ -3477,11 +3485,14 @@ async fn handle_machine_task_policy_set(
             let Some(dec) = peer_obj
                 .get("decision")
                 .and_then(Value::as_str)
-                .filter(|s| matches!(*s, "accept" | "ask" | "reject"))
+                .filter(|s| matches!(*s, "accept" | "ask" | "reject" | "default"))
             else {
                 return session.send_rejected(shared, sender, cmd_id, "invalid");
             };
-            if let Some(existing) = cfg.task_policy_peers.iter_mut().find(|p| p.source == source) {
+            // `default` forgets the machine's own rule.
+            if dec == "default" {
+                cfg.task_policy_peers.retain(|p| p.source != source);
+            } else if let Some(existing) = cfg.task_policy_peers.iter_mut().find(|p| p.source == source) {
                 existing.decision = dec.to_owned();
             } else {
                 cfg.task_policy_peers.push(TaskPolicyPeer {
@@ -3519,7 +3530,11 @@ async fn handle_machine_task_policy_set(
             orch.set_allowed_projects(projs);
         }
         if let Some((source, dec)) = new_peer_policy {
-            orch.set_peer_decision(source, dec);
+            if dec == "default" {
+                orch.clear_peer_decision(&source);
+            } else {
+                orch.set_peer_decision(source, dec);
+            }
         }
     }
 

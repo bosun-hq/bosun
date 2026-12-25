@@ -68,6 +68,7 @@ mod secrets;
 pub mod service;
 pub mod service_manager;
 pub mod sign_out;
+pub(crate) mod ssh_alias;
 pub mod store;
 pub mod takeover;
 pub mod task_mcp;

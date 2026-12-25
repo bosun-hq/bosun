@@ -22,7 +22,7 @@ const ERROR_TEXT: Readonly<Record<string, string>> = {
   auth_required: "这台机器没有访问这个仓库的权限。可以换成 SSH 地址，或者先在那台机器上登录 Git。",
   host_key_unverified: "这台机器还没有信任这个 SSH 主机，请先在那台机器上连接一次。",
   remote_not_found: "找不到这个仓库，请检查地址。",
-  remote_unavailable: "这台机器连不上这个仓库，请检查网络后重试。",
+  remote_unavailable: "这台机器连不上这个仓库。请检查网络；如果地址里是 SSH 别名，它要写在那台机器的 ~/.ssh/config 里。",
   unknown_candidate: "这个目录已经变化，请重新选择。",
   unsupported: "这台机器暂时不支持这个操作。",
 };

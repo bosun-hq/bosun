@@ -37,8 +37,9 @@ use crate::crypto::{
     random_bytes, sha256_parts,
 };
 use crate::identity_ext::{is_project_id, is_thread_id, is_wire_id, MAX_SAFE_INTEGER};
-use crate::projects::{normalize_git_remote, ProjectRegistry};
+use crate::projects::ProjectRegistry;
 use crate::service::{atomic_write_private, create_private_dir, uuid_v4};
+use crate::ssh_alias::remote_identity;
 
 // ---------------------------------------------------------------------------
 // Protocol Constants
@@ -693,7 +694,7 @@ fn probe_git_info(dir: &Path) -> Option<(PathBuf, Option<String>, Option<String>
     }
     let root = fs::canonicalize(top).unwrap_or_else(|_| PathBuf::from(top));
     let remote = run_git_text(&root, &["remote", "get-url", "origin"], GIT_STATUS_TIMEOUT)
-        .and_then(|raw| normalize_git_remote(&raw))
+        .and_then(|raw| remote_identity(&raw))
         .or_else(|| {
             let remotes = run_git_text(&root, &["remote"], GIT_STATUS_TIMEOUT)?;
             let first = remotes.lines().next()?.trim();
@@ -705,7 +706,7 @@ fn probe_git_info(dir: &Path) -> Option<(PathBuf, Option<String>, Option<String>
                 &["remote", "get-url", "--", first],
                 GIT_STATUS_TIMEOUT,
             )?;
-            normalize_git_remote(&raw)
+            remote_identity(&raw)
         });
     let branch = run_git_text(&root, &["branch", "--show-current"], GIT_STATUS_TIMEOUT)
         .map(|s| s.trim().to_owned())

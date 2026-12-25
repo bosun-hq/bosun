@@ -15,6 +15,7 @@ import {
 import {
   authenticateThreadMeta,
   buildCommand,
+  buildPortMessage,
   DeviceList,
   isDeviceId,
   Keyring,
@@ -22,6 +23,7 @@ import {
   openCommand,
   openDiscovery,
   openGrant,
+  openPortMessage,
   openThreadFrame,
   openThreadHistory,
   openThreadRecord,
@@ -76,6 +78,7 @@ import {
   type UserS3StorageConfig,
   type WorkspaceCleanupAfter,
   type OpenedRecord,
+  readMachineSettings,
   readProjectFolders,
   type FolderNavigation,
   type ProjectFolders,
@@ -86,6 +89,7 @@ import {
   MAX_WEB_SINGLE_ARTIFACT_BYTES,
   MAX_WEB_SITE_ARCHIVE_BYTES,
 } from "./artifact-bundle.ts";
+import { DevelopmentPorts } from "./development-ports.ts";
 import { machineInviteCommand } from "./machine-onboarding.ts";
 import { parseQuestionPrompts } from "./models/question-prompts.ts";
 import {
@@ -129,6 +133,8 @@ import type {
   ConnectionState,
   CreateThreadInput,
   DataEvent,
+  DevelopmentServer,
+  DevelopmentServerPage,
   DeviceRosterItem,
   Machine,
   MachineId,
@@ -173,6 +179,7 @@ import {
   type IncomingTaskOutcome,
 } from "./models/incoming-tasks.ts";
 import { PULL_REQUEST_ITEM, readPullRequest } from "./models/pull-requests.ts";
+import type { TaskPolicyEdit } from "./models/task-policy.ts";
 import { readProjectContext, readThreadResult, type ProjectContext } from "./models/project-context.ts";
 import { assertAttachmentsFit, titleFromMessage } from "./models/first-message.ts";
 import { isThreadHandedOver, readThreadMove } from "./models/thread-chain.ts";
@@ -943,6 +950,14 @@ export class WebLiveSession implements BosunDataSource {
   private readonly keyrings = new Map<string, Keyring>();
   private readonly openedKeyMaterials = new Map<string, CommittedKey>();
   private readonly onlineDevices = new Set<string>();
+  private separateLiveRelay = false;
+  private readonly ports = new DevelopmentPorts((machineId, id, body) => {
+    try {
+      return Boolean(this.device) && this.sendRawWire(buildPortMessage(this.list, this.device!, machineId, body, id));
+    } catch {
+      return false;
+    }
+  });
   private hasPresenceRoster = false;
   private readonly pendingDeviceJoinsMap = new Map<string, PendingDeviceJoin>();
   private readonly pendingJoinResponders = new Map<string, (approve: boolean) => void>();
@@ -1724,7 +1739,7 @@ export class WebLiveSession implements BosunDataSource {
         return;
       }
       // An answer to a command has a deadline, so it must not wait behind a long catch-up.
-      const urgent = (msg.t === "cmd" && this.devsSynced) || (msg.t === "error" && typeof msg.id === "string");
+      const urgent = msg.t === "device_direct" || (msg.t === "cmd" && this.devsSynced) || (msg.t === "error" && typeof msg.id === "string");
       if (urgent) {
         void this.handleMessage(msg, data, ws).catch(() => {});
         return;
@@ -1739,6 +1754,7 @@ export class WebLiveSession implements BosunDataSource {
       this.onlineDevices.clear();
       this.hasPresenceRoster = false;
       this.blobs.disconnect();
+      this.ports.disconnected();
       this.followedThreads.clear();
       this.activeMetaSubs.clear();
       this.lastDevsAfter = null;
@@ -1822,8 +1838,21 @@ export class WebLiveSession implements BosunDataSource {
       return;
     }
 
+    if (type === "device_direct" && this.device) {
+      try {
+        this.ports.receive(openPortMessage(msg, this.list, this.device));
+      } catch {
+        // Not a message for the ports, or one that doesn't verify.
+      }
+      return;
+    }
+
     if (type === "error") {
       const code = typeof msg.code === "string" ? msg.code : "error";
+      if (code === "direct_unavailable" && typeof msg.id === "string") {
+        this.ports.undelivered(msg.id);
+        return;
+      }
       if (typeof msg.id === "string") {
         // The relay refused one command and stored nothing. This says nothing about the session itself.
         const refused = this.pendingCommands.get(msg.id);
@@ -1865,6 +1894,7 @@ export class WebLiveSession implements BosunDataSource {
     }
 
     if (type === "welcome") {
+      this.separateLiveRelay = msg.relayTransport === true;
       this.reconnectAttempt = 0;
       this.pushWireTainted = false;
       this.devsSynced = false;
@@ -2496,6 +2526,7 @@ export class WebLiveSession implements BosunDataSource {
       const permissionCap: PermissionMode | undefined = typeof policyCapStr === "string"
         ? normalizeLiveMode(policyCapStr)
         : Object.values(permissionCaps)[0];
+      const taskPolicy = readMachineSettings(inv.machineSettings)?.taskPolicy;
       const usage = readUsageSummary(invAny.usage, inv.at);
       const discovered = readDiscoveredProjects(inv.discovered) ?? [];
       const machine: Machine = {
@@ -2518,6 +2549,9 @@ export class WebLiveSession implements BosunDataSource {
         ...(inv.projectFolders ? { supportsProjectFolders: true } : {}),
         ...(inv.projectClone ? { supportsProjectClone: true } : {}),
         ...(inv.threadMove === true && this.list.get(opened.envelope.author)?.role === "machine" ? { supportsThreadMove: true } : {}),
+        ...(taskPolicy ? { taskPolicy } : {}),
+        ...(inv.taskPolicyPeerReset ? { supportsTaskPolicyReset: true } : {}),
+        ...(inv.developmentPorts ? { developmentPorts: inv.developmentPorts } : {}),
         ...(discovered.length > 0 ? { discovered } : {}),
       };
       const previousName = this.machinesMap.get(machine.id)?.name ?? machine.id;
@@ -4807,6 +4841,50 @@ export class WebLiveSession implements BosunDataSource {
       thread: threadId,
       mode,
     }, threadId);
+  }
+
+  async setTaskPolicy(machineId: MachineId, edit: TaskPolicyEdit): Promise<void> {
+    const machine = this.onlineMachine(machineId);
+    if (!machine.taskPolicy) throw new ProtocolError("unsupported_op", rejectionText("unsupported_op"));
+    await this.directoryCommand(machineId, {
+      op: "machine_task_policy_set",
+      patch: edit,
+      ifRevision: machine.taskPolicy.revision,
+      expiresAt: Date.now() + DIRECTORY_COMMAND_TTL_MS,
+    });
+  }
+
+  async setDevelopmentPorts(machineId: MachineId, enabled: boolean): Promise<void> {
+    this.onlineMachine(machineId);
+    await this.directoryCommand(machineId, { op: "development_ports_set", enabled });
+  }
+
+  /** A command to an offline machine would wait in its mailbox and could apply long after it was given up on. */
+  private onlineMachine(machineId: MachineId): Machine {
+    const machine = this.machinesMap.get(machineId);
+    if (!machine?.online) throw new ProtocolError("target_offline", rejectionText("target_offline"));
+    return machine;
+  }
+
+  /** A service with a separate live relay (§11.12) forwards nothing here, and this client doesn't know that relay. */
+  get reachesDevelopmentServers(): boolean {
+    return !this.separateLiveRelay;
+  }
+
+  private serversOf(threadId: ThreadId): { machineId: MachineId; threadId: ThreadId } {
+    return { machineId: this.writerOf(threadId), threadId };
+  }
+
+  developmentServers(threadId: ThreadId): Promise<DevelopmentServer[]> {
+    return this.ports.list(this.serversOf(threadId));
+  }
+
+  readDevelopmentServer(threadId: ThreadId, server: DevelopmentServer): Promise<DevelopmentServerPage> {
+    return this.ports.page(this.serversOf(threadId), server);
+  }
+
+  stopDevelopmentServer(threadId: ThreadId, server: DevelopmentServer): Promise<void> {
+    return this.ports.stop(this.serversOf(threadId), server);
   }
 
   async setWorkspaceCleanup(machineId: MachineId, after: WorkspaceCleanupAfter): Promise<void> {

@@ -8265,6 +8265,66 @@ button.settings-row:hover {
   flex-shrink: 0;
 }
 
+.bosun-thread-servers {
+  flex-shrink: 0;
+  max-height: 168px;
+  overflow-y: auto;
+  padding: 4px 16px;
+  border-bottom: 1px solid var(--hairline);
+  font-size: 13px;
+  color: var(--description);
+}
+
+.bosun-thread-servers__row {
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bosun-thread-servers__row a {
+  text-decoration: none;
+}
+
+.bosun-thread-servers__port {
+  color: var(--title);
+}
+
+.bosun-thread-servers__process {
+  flex: 1;
+  min-width: 0;
+}
+
+.bosun-thread-servers__note {
+  padding-bottom: 4px;
+  font-size: 12px;
+}
+
+.bosun-modal.bosun-server-preview {
+  width: 960px;
+}
+
+.bosun-server-preview__note {
+  margin: 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--description);
+}
+
+.bosun-server-preview__frame {
+  width: 100%;
+  height: 60dvh;
+  margin: 0;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  font-size: 13px;
+}
+
+pre.bosun-server-preview__frame {
+  padding: 12px;
+}
+
 .bosun-pr-row:hover .bosun-pr-row__number {
   text-decoration: underline;
 }

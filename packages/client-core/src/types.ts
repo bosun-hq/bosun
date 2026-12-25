@@ -1,7 +1,8 @@
 import type { IncomingTask, IncomingTaskDecision, IncomingTaskOutcome } from "./models/incoming-tasks.ts";
 import type { WorkTaskPullRequest } from "./models/pull-requests.ts";
 import type { DiscoveredProject, RuntimeSummary, UsageSummary } from "@bosun/identity";
-import type { FolderNavigation, PermissionMode, ProjectFolders, WorkspaceCleanupAfter } from "@bosun/protocol";
+import type { DevelopmentPortsState, FolderNavigation, MachineTaskPolicy, PermissionMode, ProjectFolders, WorkspaceCleanupAfter } from "@bosun/protocol";
+import type { TaskPolicyEdit } from "./models/task-policy.ts";
 import type {
   BrowserShareSessionRecord,
   ChildDecisionRecord,
@@ -98,8 +99,28 @@ export interface Machine {
   supportsProjectClone?: boolean;
   /** The machine can hand a thread over to another machine, and take one over. */
   supportsThreadMove?: boolean;
+  /** What the machine does with tasks from other machines. */
+  taskPolicy?: MachineTaskPolicy;
+  /** The machine can drop the rule for one machine. Older ones can only change it. */
+  supportsTaskPolicyReset?: boolean;
+  /** Whether the user's devices may see and open the servers that threads start there. */
+  developmentPorts?: DevelopmentPortsState;
   /** Directories the machine's agents used lately that are not registered. */
   discovered?: DiscoveredProject[];
+}
+
+/** A server that a thread's agent started and that listens on the machine's own address only. */
+export interface DevelopmentServer {
+  port: number;
+  process?: { name: string; pid: number };
+}
+
+/** What a server answered for one page. Nothing of it ran. */
+export interface DevelopmentServerPage {
+  path: string;
+  status: number;
+  html: boolean;
+  text: string;
 }
 
 export interface ModelOption {
@@ -809,6 +830,15 @@ export interface BosunDataSource {
   markThreadRead?(threadId: ThreadId): Promise<void>;
   setThreadPinned?(threadId: ThreadId, pinned: boolean): Promise<void>;
   setThreadArchived?(threadId: ThreadId, archived: boolean): Promise<void>;
+  /** Changes one part of the machine's rules for tasks from other machines. Fails when they changed meanwhile. */
+  setTaskPolicy?(machineId: MachineId, edit: TaskPolicyEdit): Promise<void>;
+  setDevelopmentPorts?(machineId: MachineId, enabled: boolean): Promise<void>;
+  /** False when the service has no way for this client to talk to a machine directly. */
+  readonly reachesDevelopmentServers?: boolean;
+  developmentServers?(threadId: ThreadId): Promise<DevelopmentServer[]>;
+  /** Reads the start page of a server on another computer once. */
+  readDevelopmentServer?(threadId: ThreadId, server: DevelopmentServer): Promise<DevelopmentServerPage>;
+  stopDevelopmentServer?(threadId: ThreadId, server: DevelopmentServer): Promise<void>;
   setWorkspaceCleanup(machineId: MachineId, after: WorkspaceCleanupAfter): Promise<void>;
   refreshUsage(machineId?: MachineId): Promise<void>;
   refreshRuntimes?(machineId: MachineId): Promise<void>;

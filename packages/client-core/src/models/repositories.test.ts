@@ -18,6 +18,16 @@ describe("parseCloneAddress", () => {
     }
   });
 
+  it("keeps an address with an alias of the SSH configuration as it was typed", () => {
+    expect(parseCloneAddress("git@github-work:acme/app.git")).toMatchObject({ url: "git@github-work:acme/app.git", name: "app" });
+    expect(parseCloneAddress("My_Work:acme/app.git")).toMatchObject({ url: "My_Work:acme/app.git", name: "app" });
+    expect(parseCloneAddress("ssh://git@my_work/acme/app")).toMatchObject({ url: "ssh://git@my_work/acme/app", name: "app" });
+    expect(parseCloneAddress("git@github.com-work:acme/app.git")?.name).toBe("app");
+    for (const address of ["-work:acme/app", "git@-work:acme/app", "C:\\code\\app", "localhost:3000", "ext::sh/x"]) {
+      expect(parseCloneAddress(address)).toBeNull();
+    }
+  });
+
   it("refuses credentials, other protocols and paths", () => {
     for (const address of [
       "https://user:secret@github.com/a/b",

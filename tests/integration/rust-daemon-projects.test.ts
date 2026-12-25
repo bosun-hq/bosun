@@ -1,7 +1,7 @@
 // The web app's data source against two real Rust daemons, through a real relay.
 // Build one first with `cargo build` in crates/bosund, or name it in BOSUND_RUST_BIN.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { testAccountAuth } from "../../apps/api/src/access-fixture.ts";
@@ -197,6 +197,71 @@ describe.skipIf(!existsSync(BOSUND))("projects in the web app with Rust daemons"
     expect(session.attentionItems().filter(a => a.threadId === thread)).toEqual([]);
   }, 40_000);
 
+  test("clones over an SSH alias as the same project that other computers know", async () => {
+    // Stands in for `ssh` with `Host github-work` in its config: it names the real host, and serves the repository.
+    const ssh = join(server.home, "bin/ssh");
+    writeFileSync(ssh, `#!/bin/sh
+case " $* " in
+  *" -G "*) case "$*" in *github-work) echo "hostname github.com";; *) echo "hostname none.invalid";; esac;;
+  *) exec git-upload-pack '${origin}';;
+esac
+`);
+    chmodSync(ssh, 0o755);
+    const { folder } = await session.browseFolders(server.id);
+    const id = await session.cloneProject(server.id, { folder, remote: "git@github-work:team/app.git", name: "aliased" });
+    const project = await until("the clone", () => server.machine()?.projects.find(p => p.id === id));
+    expect(project.remote).toBe("github.com/team/app");
+    const path = join(server.home, "aliased");
+    expect(git(path, "remote", "get-url", "origin")).toBe("git@github-work:team/app.git");
+
+    // The same for a repository that is already there.
+    const other = join(server.home, "other");
+    git(root, "clone", "-q", origin, other);
+    git(other, "remote", "set-url", "origin", "git@github-work:team/other.git");
+    const added = Bun.spawnSync([BOSUND, "project", "add", other], { env: server.env });
+    expect(added.exitCode).toBe(0);
+    expect(readFileSync(join(server.home, ".bosun/projects.json"), "utf8")).toContain('"github.com/team/other"');
+    for (const at of [path, other]) expect(Bun.spawnSync([BOSUND, "project", "remove", at], { env: server.env }).exitCode).toBe(0);
+  }, 60_000);
+
+  test("lists, reads and stops the web servers of a Thread once the machine allows it", async () => {
+    expect(studio.machine()!.developmentPorts).toEqual({ enabled: false });
+    const id = await session.createThread({ ...inRepo(studio), text: "启动网页" });
+    await until("the reply", () => text(id).includes("启动网页"));
+    await expect(session.developmentServers(id)).rejects.toThrow();
+
+    await session.setDevelopmentPorts(studio.id, true);
+    await until("the setting", () => studio.machine()?.developmentPorts?.enabled);
+    let servers = await session.developmentServers(id);
+    for (const end = Date.now() + 15_000; servers.length === 0 && Date.now() < end; await Bun.sleep(300)) servers = await session.developmentServers(id);
+    expect(servers).toEqual([{ port: expect.any(Number), process: { name: expect.stringContaining("bun"), pid: expect.any(Number) } }]);
+    expect(await session.readDevelopmentServer(id, servers[0]!)).toEqual({ path: "/zh", status: 200, html: true, text: "<title>x</title><h1>开发中的网页</h1>" });
+    if (process.platform === "linux") {
+      await session.stopDevelopmentServer(id, servers[0]!);
+      await until("the server to end", () => !existsSync(`/proc/${servers[0]!.process!.pid}`));
+    }
+
+    await session.setDevelopmentPorts(studio.id, false);
+    await until("the setting", () => studio.machine()?.developmentPorts?.enabled === false);
+    await expect(session.developmentServers(id)).rejects.toThrow();
+  }, 60_000);
+
+  test("changes what a computer allows other computers, and forgets a rule", async () => {
+    const policy = () => server.machine()!.taskPolicy!;
+    expect(server.machine()!.supportsTaskPolicyReset).toBe(true);
+    const before = policy().default.decision;
+    const peer = (decision: "accept" | "default") => session.setTaskPolicy(server.id, { peer: { source: studio.id, decision } });
+    await peer("accept");
+    await until("the rule", () => policy().peers.some(p => p.source === studio.id && p.decision === "accept"));
+    await session.setTaskPolicy(server.id, { cap: "read_only" });
+    await until("the cap", () => policy().cap === "read_only");
+    await session.setTaskPolicy(server.id, { default: { projects: [server.project()] } });
+    await until("the projects", () => Array.isArray(policy().default.projects));
+    await peer("default");
+    await until("the rule to go", () => policy().peers.length === 0);
+    expect(policy().default.decision).toBe(before);
+  }, 60_000);
+
   test("moves a Thread with its unfinished work to another computer", async () => {
     const old = await session.createThread({ ...inRepo(studio), text: "先看看代码" });
     await until("the first reply", () => text(old).includes("先看看代码"));
@@ -227,6 +292,8 @@ describe.skipIf(!existsSync(BOSUND))("projects in the web app with Rust daemons"
     await until("the first reply", () => text(old).includes("开始"));
     await studio.stop();
     await until("the computer to be offline", () => studio.machine()?.online === false);
+    await expect(session.setTaskPolicy(studio.id, { cap: "read_only" })).rejects.toThrow("不在线");
+    await expect(session.setDevelopmentPorts(studio.id, true)).rejects.toThrow("不在线");
     const { machineId, projectId, runtimeId, permissionMode } = inRepo(server);
     const moved = await session.moveThread(old, { machineId, projectId, runtimeId, permissionMode });
     expect(moved.offline).toBe(true);

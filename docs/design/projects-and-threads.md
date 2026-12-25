@@ -117,6 +117,7 @@
 
 - 项目不属于任何一台机器。它包含一个或多个仓库，仓库用规范化后的 Git 远程地址识别（`host/owner/repo`）。
 - 每台机器各自登记自己的本地目录。目录路径只留在那台机器上，不进入中继数据。
+- 远程地址里的 SSH 别名（例如 `github-work`）先由那台机器用 `ssh -G` 查出真正的主机名，再用来识别。所以各台机器别名不同，也算同一个仓库。查询不联网。
 - 没有远程地址的目录，或者不是 Git 仓库的目录，只属于登记它的那台机器，界面会标明「只在这台机器上」。
 
 **添加本地仓库**，三种方式都不需要先在别处登记：
@@ -216,11 +217,20 @@ thread 的 ID 由账号、机器和随机数算出，所以**每个 `thr_` 从�
 - 离线机器上的 Thread 标明「机器离线」和最后同步时间。有没推送的改动时，标明「改动还在那台机器上」。
 - 发给它的消息会排队，界面说明要等它上线。想现在继续，就点「换台机器继续」。
 
-### 7.7 新增的命令和记录
+### 7.7 开发服务和其他机器的任务
+
+两样都在机器的设置里，由你打开或修改，机器离线时不能改：
+
+- **开发服务。** 打开后，Thread 顶部列出智能体启动的服务（端口和进程）。`localhost` 链接只在那台机器自己的浏览器里有用。在别的设备上只能预览首页的静态内容，不运行脚本。Linux 机器上的服务可以停止。没有公网地址。
+- **其他机器派来的任务。** 列出默认规则和给每台机器记住的规则，可以改，也可以恢复默认。最高权限和可用项目对所有机器都一样。
+
+### 7.8 新增的命令和记录
 
 | 名称 | 内容 |
 |---|---|
-| `project_clone { folder, remote, name, expiresAt }` | `folder` 是 `project_folders` 给出的句柄。只接受 `https` 和 `ssh` 地址，不接受带密码的地址，不弹出登录。克隆成功后自动登记，返回项目 ID |
+| `project_clone { folder, remote, name, expiresAt }` | `folder` 是 `project_folders` 给出的句柄。只接受 `https` 和 `ssh` 地址，SSH 地址可以用那台机器上的别名，不接受带密码的地址，不弹出登录。克隆成功后自动登记，返回项目 ID |
+| `development_ports_set { enabled }` | 在机器设置里打开或关闭「在线程里列出开发服务」，默认关闭 |
+| `machine_task_policy_set` 的 `decision: "default"` | 忘掉给某台机器单独记住的规则，之后按默认处理 |
 | `thread_move { thread, phase, to, expiresAt? }` | `phase` 是 `prepare`、`commit` 或 `cancel`，重复发送结果相同。`prepare` 返回 `move: { to, package, skipped, schedules }`，`package` 是加密附件的引用，里面是工作区说明、排队的消息和 Git bundle 的引用。`commit` 没有期限 |
 | `thread_create` 的 `continues` | `{ thread, history, package? }`。`history` 是客户端从已同步的对话里整理的摘要，最多 32 KiB。`package` 原样来自 `prepare`，旧机器离线时没有 |
 | `thread_moved` 记录（`itm_moved`） | `{ state, to }`，写在旧 thread 里 |

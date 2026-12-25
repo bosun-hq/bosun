@@ -1,5 +1,5 @@
 //! Forwards the development servers that a thread's agent started to a client, and previews them (protocol §5.8 and
-//! §5.8.1, `apps/bosund/src/ports/service.ts`). Off unless `BOSUN_DEV_PORTS=1`.
+//! §5.8.1, `apps/bosund/src/ports/service.ts`). Off until a client turns it on for the machine, or `BOSUN_DEV_PORTS=1`.
 
 mod engine;
 mod stream;
@@ -13,13 +13,13 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::info;
 
 use crate::crypto::DeviceIdentity;
 use crate::identity_ext::DeviceList;
 use crate::terminal::terminal_handle as port_handle;
-pub(crate) use engine::{observe, receive, start, EngineHost};
+pub(crate) use engine::{handle_set, inventory, observe, receive, start, EngineHost};
 use stream::{Command, StreamHooks};
 use system::Listener;
 pub(crate) use system::{capture_launch, Launch};
@@ -139,11 +139,12 @@ pub(crate) struct Ports<H> {
     identity: DeviceIdentity,
     list: Arc<Mutex<DeviceList>>,
     state: Mutex<State>,
+    on: watch::Sender<bool>,
 }
 
 impl<H: Host> Ports<H> {
     fn new(host: H, identity: DeviceIdentity, list: Arc<Mutex<DeviceList>>) -> Arc<Self> {
-        Arc::new(Self { host, identity, list, state: Mutex::default() })
+        Arc::new(Self { host, identity, list, state: Mutex::default(), on: watch::Sender::new(true) })
     }
 
     pub(crate) fn has_tunnel(&self, thread: &str) -> bool {
@@ -154,6 +155,21 @@ impl<H: Host> Ports<H> {
         let now = self.host.now();
         let state = self.state.lock().unwrap();
         state.previews.values().any(|p| p.offer.own_thread == thread && !p.closed && p.expires_at > now)
+    }
+
+    pub(crate) fn is_on(&self) -> bool {
+        *self.on.borrow()
+    }
+
+    fn set_on(&self, on: bool) {
+        if self.on.send_replace(on) == on {
+            return;
+        }
+        if on {
+            self.state.lock().unwrap().stopped = false;
+        } else {
+            self.stop();
+        }
     }
 
     pub(crate) fn stop(&self) {
@@ -293,6 +309,7 @@ impl<H: Host> Ports<H> {
             }
             None => return,
         };
+        let details = body == Body::Details;
         let request = match body {
             Body::Stream { listener, stream, frame } => {
                 let state = self.state.lock().unwrap();
@@ -301,7 +318,7 @@ impl<H: Host> Ports<H> {
                 }
                 return;
             }
-            Body::List => None,
+            Body::List | Body::Details => None,
             Body::Request { request, target, expires_at } => Some((request, target, expires_at)),
         };
         let asked = Asked { ports: Arc::clone(self), id, client: sender, thread, route, preview: request.as_ref().is_some_and(|r| r.0.is_preview()) };
@@ -323,7 +340,7 @@ impl<H: Host> Ports<H> {
         let Some((request, target, expires_at)) = request else {
             if state.seen.len() < MAX_RECENT_REQUESTS {
                 state.seen.insert(key, now + REQUEST_MS);
-                self.list(&mut state, &asked, own_thread);
+                self.list(&mut state, &asked, own_thread, details);
             }
             return;
         };
@@ -380,7 +397,7 @@ impl<H: Host> Ports<H> {
         (own == client && named == thread && *over == route && stream.handle == handle && stream.local_port.is_some()).then_some(stream)
     }
 
-    fn list(&self, state: &mut State, asked: &Asked<H>, own_thread: String) {
+    fn list(&self, state: &mut State, asked: &Asked<H>, own_thread: String, details: bool) {
         let rows = state.listeners.get(&own_thread).cloned().unwrap_or_default();
         let mut listeners = Vec::new();
         for row in rows {
@@ -405,11 +422,18 @@ impl<H: Host> Ports<H> {
                     (handle, expires_at)
                 }
             };
-            listeners.push((row.port, handle, expires_at));
+            let process = details.then(|| system::name(&row.owner)).flatten();
+            listeners.push((row.port, handle, expires_at, process.map(|name| (name, row.owner.pid))));
         }
         listeners.sort();
-        let listeners: Vec<Value> =
-            listeners.into_iter().map(|(port, handle, at)| json!({ "listener": handle, "port": port, "expiresAt": at })).collect();
+        let listener = |(port, handle, at, process): (u16, String, i64, Option<(String, u32)>)| {
+            let mut entry = json!({ "listener": handle, "port": port, "expiresAt": at });
+            if let Some((name, pid)) = process {
+                entry["process"] = json!({ "name": name, "pid": pid });
+            }
+            entry
+        };
+        let listeners: Vec<Value> = listeners.into_iter().map(listener).collect();
         asked.reply(json!({ "listeners": listeners }));
     }
 

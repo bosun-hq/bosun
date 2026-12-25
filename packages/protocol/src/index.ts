@@ -49,8 +49,8 @@ export { TASK_POLICY_CLIENT_OPS, isPolicyRevision, isSpawnDigest, parseTaskReque
   type TaskPolicyRule, type TaskPolicySummary, type VersionedTaskPolicy } from "./task-policy.ts";
 export {
   directId, isDirectId, MAX_DIRECT_BYTES, MAX_PORT_FRAME_BYTES, MAX_PORT_LISTENERS, parsePortBody, portHandle,
-  PORT_IDLE_MS, PORT_REQUEST_MS, PORT_STREAM_MS,
-  type DeviceDirect, type DiscoveredPort, type PortBody, type PortError, type PortFrame, type PortLease, type PortPreviewLease, type PortReply, type PortRequest,
+  PORT_IDLE_MS, PORT_REQUEST_MS, PORT_STREAM_MS, readDevelopmentPorts,
+  type DevelopmentPortsState, type DeviceDirect, type DiscoveredPort, type PortBody, type PortError, type PortFrame, type PortLease, type PortPreviewLease, type PortReply, type PortRequest,
 } from "./ports.ts";
 
 export { CAPTURE_REF, durableMessageText, messageTextSelection, parseTimelineCapture, selectReferenceLines, terminalOutput, timelineProvenance, timelineReferenceUri, type TimelineSelection, type TimelineSource } from "./timeline-references.ts";

@@ -16,6 +16,8 @@ export * from "./models/daemon-text.ts";
 export * from "./models/thread-messages.ts";
 export * from "./models/incoming-tasks.ts";
 export * from "./models/project-context.ts";
+export * from "./models/development-servers.ts";
+export * from "./models/task-policy.ts";
 export * from "./models/project-homes.ts";
 export * from "./models/project-index.ts";
 export * from "./models/thread-chain.ts";

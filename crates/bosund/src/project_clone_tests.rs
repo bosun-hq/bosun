@@ -134,6 +134,9 @@ fn accepts_only_plain_https_and_ssh_remotes() {
         "ssh://example.com/team/app",
         "git@example.com:team/app.git",
         "work-alias:team/app",
+        "git@github-work:team/app.git",
+        "git@My_Work:team/app.git",
+        "ssh://git@my_work:2222/team/app.git",
     ] {
         assert_eq!(check_remote(good), Ok(()), "{good}");
     }
@@ -159,6 +162,10 @@ fn accepts_only_plain_https_and_ssh_remotes() {
         "git@-oProxyCommand=x:a/b",
         "-x@example.com:a/b",
         "git@example.com:-a/b",
+        "git@_work:a/b",
+        "git@..:a/b",
+        "ssh://git@work:x/a/b",
+        "https://my_work/a/b",
         "git@example.com:../b",
         "https://example.com/../a",
         "https://example.com",

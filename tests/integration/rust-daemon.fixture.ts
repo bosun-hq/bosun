@@ -36,6 +36,12 @@ for await (const line of createInterface({ input: process.stdin })) {
     reply({ turn: { id: turnId } });
     send({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
     const text = (params.input as { text?: string }[]).map(i => i.text ?? "").join("\n");
+    if (text.includes("启动网页")) {
+      const page = "<title>x</title><h1>开发中的网页</h1>";
+      const serve = `Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: r => new URL(r.url).pathname === "/" ? Response.redirect("/zh", 302)
+        : new Response(${JSON.stringify(page)}, { headers: { "content-type": "text/html" } }) })`;
+      Bun.spawn([process.execPath, "-e", serve], { stdin: "ignore", stdout: "ignore", stderr: "ignore", detached: true });
+    }
     if (text.includes("需要审批"))
       send({
         id: 9001,

@@ -1673,6 +1673,7 @@ The closed command registry below excludes live terminal operations (§5.12).
 | `project_add` | `candidate` | Registers a project the machine discovered itself (§11.5.2). Never carries a path. Client op, sensitive. |
 | `project_remove` | `project`, `expiresAt` | Deregisters one project on the addressed machine (§5.2.3). Client op, sensitive. |
 | `machine_direct_set` | `enabled` (boolean) | Enables or disables the selected machine's private listener (§11.13). Client op, sensitive. |
+| `development_ports_set` | `enabled` (boolean) | Turns development ports on or off for the selected machine (§5.8). Client op, sensitive. |
 | `machine_status_get` | `expiresAt` | Checks live contact with a machine and identifies its published inventory (§5.13). Client op, sensitive. |
 | `machine_usage_source_refresh` | `sourceId`, `expiresAt` | Requests a fresh reading for one configured source (§5.13). Client op, sensitive. |
 | `machine_usage_source_remove` | `sourceId`, `expiresAt` | Removes one configured source and its stored credential (§5.13). Client op, sensitive. |
@@ -1724,7 +1725,7 @@ The closed command registry below excludes live terminal operations (§5.12).
 
 `task` is the stable subtask id (`tsk_3`); `attempt` is one spawn of it (`tsk_3.a1`, `tsk_3.a2` after a reassign or retry) and must start with `task` + `.`. Both are required on every task command, including each re-sent `task_cancel`. Act only on the exact bound attempt. Non-current acks are ignored except for proof on an exact retiring attempt (§8.4) and teardown of an exact archived attempt (§8.8). A late cancel for `a1` can never stop `a2`.
 
-**Who may send what.** `thread_create`, `thread_continue_import`, `thread_fork`, `thread_fork_seed_settle`, `scratch_list`, `project_workspaces`, `scratch_remove`, `thread_delete`, `thread_move`, `artifact_reply`, `artifact_delete`, `send`, `interrupt`, `queue_edit`, `approve`, `answer`, `limit_resume`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, `task_handoff_preview`, `secret_*`, `capture_ref`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings`, `project_add`, `project_folders`, `project_folder_add`, `project_clone`, `project_remove`, `machine_direct_set`, `machine_status_get`, `machine_usage_source_refresh`, `machine_usage_source_remove`, `machine_rename`, `machine_task_policy_set`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `mcp_auth_start`, `mcp_auth_callback`, `mcp_tool_setting`, `mcp_tool_classify`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_rule_revoke`, `workspace_cleanup_settings`, `workspace_action`, `session_restart` are **client ops**: the target accepts them only from a client device of the signed device list. A machine is rejected with `not_client`, so a machine's text is never recorded as the user's. Messages from a parent agent travel the task path (`task_spawn` / `task_send`) with `origin: "agent"` (§8.3). Active clients and machines may send `read_ref` subject to the role-specific access checks in §5.5.1. The command has no `origin` field. Live terminal operations use the separate role and terminal policy checks in §5.12. `machine_remove` shares the client role requirement but is verified and applied locally, with no mailbox delivery (§5.13).
+**Who may send what.** `thread_create`, `thread_continue_import`, `thread_fork`, `thread_fork_seed_settle`, `scratch_list`, `project_workspaces`, `scratch_remove`, `thread_delete`, `thread_move`, `artifact_reply`, `artifact_delete`, `send`, `interrupt`, `queue_edit`, `approve`, `answer`, `limit_resume`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, `task_handoff_preview`, `secret_*`, `capture_ref`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings`, `project_add`, `project_folders`, `project_folder_add`, `project_clone`, `project_remove`, `machine_direct_set`, `development_ports_set`, `machine_status_get`, `machine_usage_source_refresh`, `machine_usage_source_remove`, `machine_rename`, `machine_task_policy_set`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `mcp_auth_start`, `mcp_auth_callback`, `mcp_tool_setting`, `mcp_tool_classify`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_rule_revoke`, `workspace_cleanup_settings`, `workspace_action`, `session_restart` are **client ops**: the target accepts them only from a client device of the signed device list. A machine is rejected with `not_client`, so a machine's text is never recorded as the user's. Messages from a parent agent travel the task path (`task_spawn` / `task_send`) with `origin: "agent"` (§8.3). Active clients and machines may send `read_ref` subject to the role-specific access checks in §5.5.1. The command has no `origin` field. Live terminal operations use the separate role and terminal policy checks in §5.12. `machine_remove` shares the client role requirement but is verified and applied locally, with no mailbox delivery (§5.13).
 
 **Read-only native history.** After ordinary authentication and authorization, the
 writer rejects runtime commands and commands that would mutate an imported thread's
@@ -3553,7 +3554,14 @@ Runtime sources (adapters convert every time to milliseconds once, at the adapte
 ### 5.8 Thread-local development ports (BOS-508)
 
 This contract is tracked in #72. Discovery is opt-in on the paired writer
-with `BOSUN_DEV_PORTS=1`. Scratch threads do not participate (§5.2.1).
+and off by default. A client turns it on for the whole machine with
+`development_ports_set { enabled }`; the choice survives a restart, and
+turning it off closes every open stream and preview. `BOSUN_DEV_PORTS=1`
+turns it on for the operator, and the command then answers `unavailable`.
+The inventory of a writer that takes the command carries
+`developmentPorts: { enabled, locked? }`, where `locked: true` means that
+the environment decides. A writer with a shared relay token can't tell
+clients apart and leaves the field out. Scratch threads do not participate (§5.2.1).
 The initial launch owner is a dedicated Codex
 app-server instance per Bosun thread. Every
 three seconds it refreshes a bounded, in-memory inventory of TCP listeners
@@ -3593,13 +3601,15 @@ outstanding request it signed.
 
 | `op` | Additional fields |
 |---|---|
-| `ports_list` | `thread` |
+| `ports_list` | `thread`, `details?` (literal `true`, only to a writer that publishes `developmentPorts`) |
 | `port_open`, `port_stop` | `thread`, opaque `listener`, `expiresAt` (Unix ms, at most 10 seconds ahead) |
 | `port_reply` | `thread`, `replyTo`, and exactly one of `listeners`, `stream`, `stopped: true`, `preview`, `closed: true`, or `error` (the preview variants are defined in §5.8.1) |
 
 `listeners` contains up to 32 `{listener, port, expiresAt}` entries,
 sorted by port and then handle. A fresh opaque handle binds a concrete
 TCP listener identity to the daemon instance, thread and requesting client.
+With `details: true` an entry may also carry `process: { name, pid }`: the
+file name of its program, for display, and its process id.
 It expires after 10 seconds. The writer consumes open/stop request IDs
 before any side effect and retains them through their expiry. It discards
 duplicate requests in that window and refuses expired or cross-thread
@@ -4489,6 +4499,8 @@ revision are valid and the account's writes are ready.
     `accept`, `ask` or `reject`.
   - `{ peer: { source, decision } }` changes only the decision for one
     other active machine. Initialize a new rule from the current default.
+    To a writer that advertises `taskPolicyPeerReset: true` the decision may
+    also be `default`, which removes that machine's rule.
   - `{ profiles: { source, profiles } }` replaces the subtask profiles
     (§8.6) of the default rule (`source: "default"`) or of one other
     active machine's rule, preserving its other fields; a new peer rule is
@@ -7550,7 +7562,7 @@ require the corresponding authenticated recovery socket (§11.10.1).
   Because the cutoff is inside the signed, ordered list, the revoked key can neither backdate nor rewrite anything. The revoking client fills it from the thread heads it has verified; a recovering client that lost every other device has only what the relay serves at that moment (trust on first use, §11.6).
 - **Verification (clients, machines and the relay).** Start from an empty list **pinned to the `accountId` learned out of band** (pairing QR, recovery code), never from the relay. Apply entries in order; reject the whole list at the first failure: `wrong_account`, `seq_conflict`, `prev_mismatch`, `bad_genesis`, `bad_signature`, `bad_proof`, `duplicate_device`, `unknown_device`, `revoked_device`, `key_conflict`, plus the author codes above.
 - **Rollback and fork.** Each device stores the head `{seq, hash}` it verified. A list that is shorter is `rollback`; one whose entry at that seq has another hash is `fork`. A relay head behind the stored one is `rollback` even before fetching.
-- **Checkpoints between devices.** A checkpoint is `{ account, seq, hash }` (closed) of a device's verified head. It travels inside authenticated peer messages: the sealed body of every command (`ckpt`, §5.1) and of every grant (§11.3), and the pairing channel (the inviting client sends its checkpoint; the joining device verifies the relay's list with it as the trusted head). The fork state belongs to the device's list itself, so no code path can skip it. **Incoming** sensitive operations (a grant, `thread_continue_import`, `thread_fork`, `thread_fork_seed_settle`, `scratch_list`, `project_workspaces`, `scratch_remove`, `thread_create` attaching a worktree or carrying `continues`, `thread_delete`, `thread_move`, `approve`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_tool_classify`, `mcp_tool_setting`, `mcp_rule_revoke`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings` carrying `profile`, `answer`, `secret_*`, `task_spawn`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, the client form of `task_cancel`, `project_add`, `project_folders`, `project_folder_add`, `project_clone`, `project_remove`, `machine_status_get`, `machine_rename`, `machine_task_policy_set`, `machine_remove`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `capture_ref`, `read_ref`, and replies to those reads) are applied only after the sender's checkpoint is compared with the local list: equal or behind, the hash at that seq must match; ahead, the receiver fetches the missing entries from the relay and compares again. Entries that do not parse or verify, or repeat entries already held, are discarded and the operation pauses (`list_behind`, nothing frozen), so a relay cannot force a recovery by serving garbage. The list **freezes** only on fork evidence: the peer's authenticated checkpoint disagrees with a verified entry at that seq, or the relay serves a validly signed entry (by the account root or an active client) that conflicts with one held (same seq, or the next seq chained to another predecessor). A frozen list refuses incoming sensitive operations and **building** them (sensitive commands, grants, thread and account keys) with `fork`, keeps its last verified state and shows a warning, until a trusted recovery path (pairing with a trusted device, or the recovery code) yields a new verified list that replaces it. Sensitive commands without `ckpt` are `missing_checkpoint`.
+- **Checkpoints between devices.** A checkpoint is `{ account, seq, hash }` (closed) of a device's verified head. It travels inside authenticated peer messages: the sealed body of every command (`ckpt`, §5.1) and of every grant (§11.3), and the pairing channel (the inviting client sends its checkpoint; the joining device verifies the relay's list with it as the trusted head). The fork state belongs to the device's list itself, so no code path can skip it. **Incoming** sensitive operations (a grant, `thread_continue_import`, `thread_fork`, `thread_fork_seed_settle`, `scratch_list`, `project_workspaces`, `scratch_remove`, `thread_create` attaching a worktree or carrying `continues`, `thread_delete`, `thread_move`, `approve`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_tool_classify`, `mcp_tool_setting`, `mcp_rule_revoke`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings` carrying `profile`, `answer`, `secret_*`, `task_spawn`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, the client form of `task_cancel`, `project_add`, `project_folders`, `project_folder_add`, `project_clone`, `project_remove`, `development_ports_set`, `machine_status_get`, `machine_rename`, `machine_task_policy_set`, `machine_remove`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `capture_ref`, `read_ref`, and replies to those reads) are applied only after the sender's checkpoint is compared with the local list: equal or behind, the hash at that seq must match; ahead, the receiver fetches the missing entries from the relay and compares again. Entries that do not parse or verify, or repeat entries already held, are discarded and the operation pauses (`list_behind`, nothing frozen), so a relay cannot force a recovery by serving garbage. The list **freezes** only on fork evidence: the peer's authenticated checkpoint disagrees with a verified entry at that seq, or the relay serves a validly signed entry (by the account root or an active client) that conflicts with one held (same seq, or the next seq chained to another predecessor). A frozen list refuses incoming sensitive operations and **building** them (sensitive commands, grants, thread and account keys) with `fork`, keeps its last verified state and shows a warning, until a trusted recovery path (pairing with a trusted device, or the recovery code) yields a new verified list that replaces it. Sensitive commands without `ckpt` are `missing_checkpoint`.
 - **Uses (#123 N6).**
   - Records (§3.1): the thread's writer machine, active or within its cutoff.
   - Frames (§4): `delta`, `heartbeat` and unknown kinds from the writer; `typing` from an active client.
@@ -7593,6 +7605,7 @@ The parent machine picks the child thread with the **target as writer** (`thread
 - One record per device, re-published whenever its inventory changes, with `seq` increasing per device. `key` is a committed account key. `ct` = XChaCha20-Poly1305(account key `key`, `nonce`, `JCS(inventory)`, AAD = `JCS(header)`); `sig` = Ed25519 by `author` over `sha256(JCS(header) || ct)`.
 - Inventory: `{ "name", "at", "runtimes"?: [...], "projects"?: [...], "permissionCaps"?: { runtimeId: PermissionCaps } }` (BOS-303 and BOS-210 define the arrays; readers ignore unknown fields). Names, runtimes, projects and permission capabilities are never cleartext.
 - The optional `developmentPortPreviews` advertises §5.8.1 only when its value is the literal boolean `true`. Missing or invalid values have no capability effect.
+- The optional `developmentPorts` (§5.8) and `taskPolicyPeerReset` (§5.13, literal `true`) count only from a machine. An invalid value has no effect.
 - The optional `directLan` advertises support for the private network path and its current endpoints (§11.13).
 - `scratchThreads: true` advertises §5.2.1. Missing or invalid values have no capability effect.
 - `scratchDirectoryManagement: true` advertises §5.2.2 and requires `scratchThreads: true`.
@@ -8021,7 +8034,8 @@ opened page `folder`, and is then registered as if the person had picked it.
 - `remote` is `https://host/path`, `ssh://[user@]host/path` or `[user@]host:path`, at most 2,048
   bytes. Any user name in an `https` address, a password, a query or a fragment is refused with
   `remote_credentials`, because Git would store it in the project. Other schemes, remote helpers
-  (`ext::`), local paths, whitespace and leading hyphens are `invalid_remote`.
+  (`ext::`), local paths, whitespace and leading hyphens are `invalid_remote`. The host of an SSH
+  address may be a `Host` alias from the machine's SSH configuration.
 - `name` is one visible directory name that is not an excluded project component.
 - Git runs without prompts, hooks, templates or submodules, with SSH in batch mode, and may only
   use `https` and `ssh`, also after a redirect or a rewritten address. It uses the credentials
@@ -8038,6 +8052,13 @@ clone starts are `invalid`, `expired`, `invalid_remote`, `remote_credentials`, `
 `host_key_unverified`, `remote_not_found`, `remote_unavailable`, `timeout`, `exists`,
 `clone_failed`, `not_readable` and `unavailable`. A command that is delivered again after it
 succeeded can answer `exists`.
+
+**SSH aliases.** Wherever a machine derives a repository's identity from a remote, it first replaces
+the host of an SSH address by the `hostname` that `ssh -G -- host` prints, which opens no connection.
+It asks only for a validated name that never starts with a hyphen, for at most 2 seconds, and keeps
+the written host when there is no usable answer. A dotted host name that maps to an IP address or a
+short name also stays as written, because other machines know it by that name. The address in the
+Git configuration does not change.
 
 **Moving threads.** A machine advertising `threadMove: true` accepts `thread_move` and the
 `continues` field of `thread_create` (§5.17). Only literal boolean `true` from a machine counts.

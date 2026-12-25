@@ -1,6 +1,6 @@
 import { ed25519Sign, sha256 } from "@bosun/crypto";
 import { createDevice } from "@bosun/identity";
-import { b64u, ProtocolError, type FolderNavigation, type PermissionMode, type ProjectFolders, type WorkspaceCleanupAfter } from "@bosun/protocol";
+import { b64u, ProtocolError, type FolderNavigation, type MachineTaskPolicy, type PermissionMode, type ProjectFolders, type WorkspaceCleanupAfter } from "@bosun/protocol";
 import { formatClock } from "./models/format.ts";
 import {
   assertIncomingDecision,
@@ -37,6 +37,8 @@ import type {
   ConnectionState,
   CreateThreadInput,
   DataEvent,
+  DevelopmentServer,
+  DevelopmentServerPage,
   DeviceRosterItem,
   Machine,
   MachineId,
@@ -61,6 +63,7 @@ import type {
 } from "./types.ts";
 import type { ProjectContext } from "./models/project-context.ts";
 import { parseCloneAddress } from "./models/repositories.ts";
+import { applyTaskPolicyEdit, type TaskPolicyEdit } from "./models/task-policy.ts";
 import { isThreadHandedOver } from "./models/thread-chain.ts";
 import {
   ThreadMover,
@@ -74,6 +77,14 @@ import {
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
+
+const demoTaskPolicy = (peers: MachineTaskPolicy["peers"]): MachineTaskPolicy => ({
+  revision: 1,
+  cap: "auto_edit",
+  localCap: null,
+  default: { decision: "ask", maxMode: "auto_edit", runtimes: "all", projects: "all" },
+  peers,
+});
 
 /** The folders of every demo machine, by path from the home folder. */
 const DEMO_FOLDERS: Readonly<Record<string, readonly string[]>> = {
@@ -179,6 +190,11 @@ export class DemoDataSource implements BosunDataSource {
   private readonly waiting = new Map<ThreadId, WaitingMessage[]>();
   private threadsMap = new Map<ThreadId, ThreadSnapshot>();
   private extraSubtasks: SubtaskItem[] = [];
+  // The servers of the thread that runs on Linux can be stopped.
+  private readonly serversByThread: Record<ThreadId, DevelopmentServer[]> = {
+    thr_web_push: [{ port: 5173, process: { name: "node", pid: 41207 } }, { port: 8787, process: { name: "bun", pid: 41230 } }],
+    thr_kv_cache: [{ port: 6006, process: { name: "tensorboard", pid: 2210 } }, { port: 8000, process: { name: "python3.12", pid: 2284 } }],
+  };
   private incomingTasksList: IncomingTask[] = [];
   private devicesList: DeviceRosterItem[];
   private lastWebPushPayload: WebPushRegistrationPayload | null = null;
@@ -291,6 +307,9 @@ export class DemoDataSource implements BosunDataSource {
         supportsProjectFolders: true,
         supportsProjectClone: true,
         supportsThreadMove: true,
+        supportsTaskPolicyReset: true,
+        taskPolicy: demoTaskPolicy([{ source: "dev_gpu_box_01", decision: "accept" }]),
+        developmentPorts: { enabled: false },
         disabledRuntimes: ["grok"],
         projects: [
           { id: "prj_bosun", name: "bosun", path: "/Users/demo/Desktop/project/bosun", remote: "github.com/bosun-hq/bosun", branch: "feat/web-push", dirty: true },
@@ -370,6 +389,9 @@ export class DemoDataSource implements BosunDataSource {
         id: "dev_gpu_box_01",
         name: "gpu-box-01",
         os: "Linux",
+        supportsTaskPolicyReset: true,
+        taskPolicy: demoTaskPolicy([{ source: "dev_macbook_pro", decision: "accept" }]),
+        developmentPorts: { enabled: true },
         online: true,
         lastSeen: "刚刚",
         lastSeenAt: t - 18_000,
@@ -426,6 +448,9 @@ export class DemoDataSource implements BosunDataSource {
         id: "dev_build_arm_02",
         name: "build-arm-02",
         os: "Linux",
+        supportsTaskPolicyReset: true,
+        taskPolicy: demoTaskPolicy([]),
+        developmentPorts: { enabled: false },
         online: false,
         lastSeen: "18 分钟前",
         lastSeenAt: t - 18 * MINUTE,
@@ -2655,6 +2680,31 @@ export function deriveWebPushCekAndNonce(
     snap.summary.archived = archived;
     this.emit({ type: "thread", threadId });
     this.emit({ type: "threads" });
+  }
+
+  async setTaskPolicy(machineId: MachineId, edit: TaskPolicyEdit): Promise<void> {
+    const machine = this.machinesList.find(m => m.id === machineId);
+    if (!machine?.taskPolicy) return;
+    machine.taskPolicy = applyTaskPolicyEdit(machine.taskPolicy, edit);
+    this.emit({ type: "machines" });
+  }
+
+  async setDevelopmentPorts(machineId: MachineId, enabled: boolean): Promise<void> {
+    const machine = this.machinesList.find(m => m.id === machineId);
+    if (machine) machine.developmentPorts = { enabled };
+    this.emit({ type: "machines" });
+  }
+
+  async developmentServers(threadId: ThreadId): Promise<DevelopmentServer[]> {
+    return this.serversByThread[threadId] ?? [];
+  }
+
+  async readDevelopmentServer(): Promise<DevelopmentServerPage> {
+    return { path: "/", status: 200, html: true, text: "<h1>Bosun</h1><p>首页的静态内容。</p>" };
+  }
+
+  async stopDevelopmentServer(threadId: ThreadId, { port }: DevelopmentServer): Promise<void> {
+    this.serversByThread[threadId] = (this.serversByThread[threadId] ?? []).filter(s => s.port !== port);
   }
 
   async setWorkspaceCleanup(machineId: MachineId, after: WorkspaceCleanupAfter): Promise<void> {
