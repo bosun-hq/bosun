@@ -28,6 +28,7 @@ use tokio::sync::oneshot;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use url::Url;
 
+use crate::device_name::is_safe_display_name;
 use crate::account_http::AccountHttpClient;
 #[cfg(unix)]
 use crate::editor;
@@ -124,22 +125,6 @@ fn pairing_context_invite(relay_ws_url: &str, rv: &[u8; 16]) -> Result<Vec<u8>, 
         "joiner": null,
     }))
     .map_err(|e| RelayError::Crypto(e.to_string()))
-}
-
-fn is_safe_display_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 256
-        && !s.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '\u{061c}'
-                        | '\u{200e}'
-                        | '\u{200f}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2066}'..='\u{2069}'
-                )
-        })
 }
 
 struct RendezvousWs {

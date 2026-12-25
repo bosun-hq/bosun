@@ -84,6 +84,7 @@ use crate::state::{
 };
 
 mod account_settings;
+mod device_profiles;
 mod ended_threads;
 mod follow_ups;
 mod machine_invite;
@@ -1823,6 +1824,7 @@ struct EngineData {
     snapshots: snapshots::Snapshots,
     /// Authenticated HTTP account session retained solely for completing pending device approval.
     pending_account_session: Option<PendingAccountSession>,
+    device_profiles: device_profiles::DeviceProfiles,
     /// The single in-progress browser OAuth sign-in, if any.
     pending_oauth: Option<PendingOAuthSignIn>,
     /// Active outgoing secondary-device pairing task (Mac as Joiner).
@@ -1987,6 +1989,7 @@ impl ClientEngine {
                 relay_thread_delete: false,
                 ended: Default::default(),
                 snapshots: Default::default(),
+                device_profiles: Default::default(),
                 pending_account_session: None,
                 pending_oauth: None,
                 active_pairing_join: None,
@@ -2370,6 +2373,7 @@ impl ClientEngine {
             relay_thread_delete: false,
             ended: Default::default(),
             snapshots: Default::default(),
+            device_profiles: Default::default(),
             pending_account_session: None,
             pending_oauth: None,
             active_pairing_join: None,
@@ -2468,26 +2472,17 @@ impl ClientEngine {
                 } else {
                     Vec::new()
                 };
-                let name = machine
-                    .map(|m| m.name.clone())
-                    .unwrap_or_else(|| {
-                        if is_current {
-                            "当前桌面设备".into()
-                        } else if role == "machine" {
-                            "运行机器".into()
-                        } else {
-                            "客户端设备".into()
-                        }
-                    });
-                let platform = machine
-                    .map(|m| m.platform.clone())
-                    .unwrap_or_else(|| {
-                        if is_current {
-                            "macOS".into()
-                        } else {
-                            "Client".into()
-                        }
-                    });
+                let profile = if is_current {
+                    Some(device_profiles::Profile::own())
+                } else {
+                    guard.device_profiles.get(dev_id).cloned()
+                };
+                let (name, platform) = match (machine, profile) {
+                    (Some(m), _) => (m.name.clone(), m.platform.clone()),
+                    (None, Some(profile)) => (profile.name, profile.platform),
+                    (None, None) if role == "machine" => ("运行机器".into(), String::new()),
+                    (None, None) => ("未命名设备".into(), "客户端".into()),
+                };
                 let online = machine
                     .map(|m| m.online)
                     .unwrap_or_else(|| {
@@ -5814,16 +5809,8 @@ impl ClientEngine {
                 };
 
                 let fresh_device = create_device(DeviceRole::Client);
-                let device_name = std::env::var("HOSTNAME")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "Bosun Mac".to_owned());
-                let platform = if cfg!(target_os = "macos") {
-                    "macos"
-                } else {
-                    std::env::consts::OS
-                }
-                .to_owned();
+                let device_name = crate::device_name::computer_name();
+                let platform = crate::device_name::platform_label().to_owned();
 
                 let (sas_tx, sas_rx) = oneshot::channel();
                 let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -6177,6 +6164,7 @@ impl ClientEngine {
             d.grant_cursor = 0;
             d.ended = Default::default();
             d.snapshots = Default::default();
+            d.device_profiles = Default::default();
             d.state.removed_machine_ids.clear();
             d.state.deleted_thread_ids.clear();
             d.last_grants_after = None;
@@ -8845,6 +8833,7 @@ impl ClientEngine {
                                         },
                                     ));
                                 }
+                                device_profiles::request(d, &mut outbound);
                             }
                             if let Some(kr) = d.keyring.as_ref() {
                                 let known = kr.known_threads();
@@ -8886,6 +8875,7 @@ impl ClientEngine {
                             drain_verified_records(d, &self.inner.store);
                             retry_deferred_meta(d, &self.inner.store, true);
                             queue_thread_subscriptions(d, unlocked, &mut outbound);
+                            device_profiles::settle(d, &self.inner.store, &mut outbound);
                         }
                     }
                     RelayWireMessage::GrantsEnd { next, more, .. } => {
@@ -8917,6 +8907,7 @@ impl ClientEngine {
                             drain_verified_records(d, &self.inner.store);
                             retry_deferred_meta(d, &self.inner.store, true);
                             queue_thread_subscriptions(d, unlocked, &mut outbound);
+                            device_profiles::settle(d, &self.inner.store, &mut outbound);
                         }
                     }
                     RelayWireMessage::Discovery { envelope } => {
@@ -9229,6 +9220,9 @@ impl ClientEngine {
                         if raw["t"] == "thread_deleted" || raw["t"] == "thread_deletions_page" =>
                     {
                         ended_threads::handle_deletion(d, &self.inner.store, &raw, &mut outbound);
+                    }
+                    RelayWireMessage::Unknown(raw) if raw["t"] == "acct" || raw["t"] == "accts_end" => {
+                        device_profiles::receive(d, &self.inner.store, raw, &mut outbound);
                     }
                     RelayWireMessage::BlobReply(reply) => {
                         if let Some(waiter) = reply

@@ -14,6 +14,7 @@ import {
   deviceSigner,
   genesisEntry,
   joinRequest,
+  keyActiveEntry,
   Keyring,
   newKey,
   newThread,
@@ -74,6 +75,8 @@ export async function createAccountHarness() {
   const received: { from: string; msg: Wire }[] = [];
   const mailbox = new Map<string, Wire>();
   const deletions: Wire[] = [];
+  /** The latest `acct` row per slot and author. */
+  const settings = new Map<string, Wire>();
   const blobs = new Map<string, Uint8Array>();
   /** What the relay sent of the thread's log. */
   const delivered: { epoch: number; seq: number }[] = [];
@@ -128,6 +131,16 @@ export async function createAccountHarness() {
         }
         case "discs":
           return this.push({ v: 0, t: "discs_end", more: false });
+        case "accts":
+          for (const row of settings.values()) this.push(row);
+          return this.push({ v: 0, t: "accts_end", account: keys.account, count: settings.size, next: "AAAAAAAAAAE", more: false });
+        case "acct": {
+          const id = `${msg.slot}/${msg.author}`;
+          if (Number(settings.get(id)?.rev ?? 0) >= Number(msg.rev)) return this.push({ v: 0, t: "rejected", code: "stale" });
+          settings.set(id, msg);
+          for (const socket of sockets) if (socket !== this) socket.push(msg);
+          return;
+        }
         case "sub": {
           if (msg.epoch === undefined && h.needsEpoch) return this.push({ v: 0, t: "error", code: "invalid", thread: thr.thread });
           const from = { epoch: (msg.epoch as number) ?? epoch, seq: (msg.after as number) ?? 0 };
@@ -310,6 +323,16 @@ export async function createAccountHarness() {
         account: keys.account, author: machine, seq: 1, accountKey: account.material,
         inventory: { at: Date.now(), name: "machine", runtimes: [], projects: [], ...inventory } as never,
       }) as unknown as Wire);
+    },
+    settings,
+    /** Gives connected devices an active account key. */
+    activateAccountKey() {
+      const account = accountKey({ list, author: phone, at: Date.now(), signer: deviceSigner(phone) });
+      list.append(account.entry);
+      const active = keyActiveEntry(list, deviceSigner(phone), account.material.key, Date.now());
+      list.append(active);
+      for (const entry of [account.entry, active]) broadcast(entry as unknown as Wire);
+      for (const grant of account.grants) broadcast(grant as unknown as Wire);
     },
     /** Adds a device and grants it nothing. The entry is returned, not delivered. */
     addDevice(device: DeviceIdentity) {
