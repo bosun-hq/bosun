@@ -27,7 +27,7 @@ import {
 import { usePreferences } from "../state/preferences.tsx";
 import { useNow } from "../settings/parts.tsx";
 import { Icon } from "./Icon.tsx";
-import { Button, Spinner, Toggle, type ButtonVariant } from "./kit.tsx";
+import { ActionButton, Button, Spinner, Toggle, type ButtonVariant } from "./kit.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { SubtaskMoveNotes, useReassign } from "./SubtaskMoves.tsx";
 import "../styles/limits.css";
@@ -178,9 +178,9 @@ export function LimitQueueChips({ queued, onRemove }: { queued: readonly QueuedM
       {queued.map(({ id, text }, index) => (
         <span key={id} className="limit-chip" data-testid={`limit-queued:${index}`} data-busy={busy === id || undefined}>
           <span className="truncate" title={text}>排队 {index + 1} · {text}</span>
-          <button type="button" aria-label="取消这条排队" disabled={busy !== null} onClick={() => void remove(id)}>
+          <ActionButton type="button" aria-label="取消这条排队" disabled={busy !== null} onClick={() => remove(id)}>
             {busy === id ? <Spinner size={12} /> : <Icon name="x" size={12} />}
-          </button>
+          </ActionButton>
         </span>
       ))}
       {failed && <span className="limit-error" role="alert">没有取消，请重试。</span>}
@@ -296,7 +296,7 @@ export function PausedSubtaskCard({ task, source, onOpen }: { task: SubtaskItem;
   const button = (id: string, label: string, what: LimitAnswer, variant: ButtonVariant) =>
     pause && task.childThreadId && task.machineId && source.resumeLimit && (
       <Button testId={`${id}:${task.id}`} label={label} variant={variant} busy={busy === id} disabled={waiting}
-        onClick={() => void answer(id, task.machineId!, task.childThreadId!, pause, what)} />
+        onClick={() => answer(id, task.machineId!, task.childThreadId!, pause, what)} />
     );
   const move = (label: string, variant: ButtonVariant) =>
     reassign.offered && <Button testId={`reassign:${task.id}`} label={label} variant={variant} disabled={waiting} onClick={reassign.open} />;
@@ -316,7 +316,7 @@ export function PausedSubtaskCard({ task, source, onOpen }: { task: SubtaskItem;
         {look !== "long" && move("改派", "tertiary")}
         {look !== "scheduled" && (
             <Button testId={`cancel:${task.id}`} label="取消" busyLabel="正在取消" variant="tertiary"
-              busy={cancelling.has(task.id)} disabled={waiting} onClick={() => void cancel([task.id])} />
+              busy={cancelling.has(task.id)} disabled={waiting} onClick={() => cancel([task.id])} />
           )}
       </div>
       <SubtaskMoveNotes task={task} source={source} />
@@ -455,7 +455,7 @@ export function UsageLimitSettings({ source }: { source: BosunDataSource }) {
             {radio("auto", "重置后自动继续（12 小时内重置的）")}
           </div>
           <div className="limit-setting limit-setting--toggle">
-            <Toggle testId="limit-setting:subtasks" label="子任务也照此处理" checked={choice.subtasks} onChange={subtasks => void save({ subtasks })} />
+            <Toggle testId="limit-setting:subtasks" label="子任务也照此处理" checked={choice.subtasks} onChange={subtasks => save({ subtasks })} />
             <span>子任务也照此处理</span>
           </div>
         </>

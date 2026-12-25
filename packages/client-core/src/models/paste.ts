@@ -28,6 +28,10 @@ function nextAttachmentId(): string {
   return `att_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
+/** A file that a draft had when the app closed. Only its name was kept. */
+export const lostAttachment = (name: string): PendingAttachment =>
+  ({ id: nextAttachmentId(), name, bytes: 0, kind: "file", mime: "application/octet-stream", status: "failed", lost: true });
+
 export type PasteTextResult =
   | { converted: false; text: string; byteLength: number }
   | { converted: true; attachment: PendingAttachment; byteLength: number; notice: string };

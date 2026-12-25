@@ -110,6 +110,7 @@ export interface Machine {
   /** The machine lists the folders of its threads without a project, and deletes them. */
   supportsScratchDirectories?: boolean;
   supportsProjectRemoval?: boolean;
+  supportsThreadDeletion?: boolean;
   /** URLs the machine asks for usage figures, and what they last said. */
   usageSources?: readonly UsageSourceReport[];
   /** The machine takes a refresh or removal of one of them. */
@@ -260,6 +261,10 @@ export interface ThreadSummary {
   brief?: ThreadBrief;
   /** The version of the brief that the current one replaced. */
   briefBefore?: ThreadBrief;
+  /** A copy of a conversation that another program wrote. */
+  imported?: boolean;
+  /** The key of the task in an issue tracker, as the person set it. `null` shows none, whatever the title or the branch says. */
+  ticketKey?: string | null;
   /** The ticket that this Thread was started from. */
   ticketId?: string;
   /** On a main chat: what was written down for later, also what was closed. See `openTickets`. */
@@ -357,6 +362,9 @@ export interface AttachmentMeta {
   bytes: number;
   kind: "image" | "file";
   mime: string;
+  /** The size of a picture in pixels, when the record says it. */
+  width?: number;
+  height?: number;
   previewUrl?: string;
   pastedText?: boolean;
   textContent?: string;
@@ -367,6 +375,8 @@ export interface PendingAttachment extends AttachmentMeta {
   progress?: number;
   error?: string;
   blob?: Blob;
+  /** The file itself is gone, so it has to be added again. */
+  lost?: true;
 }
 
 export interface DiffLine {
@@ -457,6 +467,10 @@ export interface ToolStep {
   output?: string;
   /** The record holds only the start of the output. */
   outputTruncated?: boolean;
+  /** Images and other files that a tool returned. */
+  attachments?: AttachmentMeta[];
+  /** The agent drew an image. The timeline shows it as one. */
+  generatedImage?: { prompt?: string };
   diff?: UnifiedFileDiff;
   /** How the row of a command or tool reads. Without it the row shows `title`. */
   call?: ToolCallText;
@@ -1030,6 +1044,8 @@ export interface BosunDataSource {
   machines(): Machine[];
   threads(): ThreadSummary[];
   thread(threadId: ThreadId): ThreadSnapshot | undefined;
+  /** Whether the list of threads is still on its way after a connection. */
+  threadsLoading?(): boolean;
   /** Whether the thread was deleted for good, here or on another device. */
   isThreadDeleted?(threadId: ThreadId): boolean;
   /** Whether messages of the thread are still being fetched, or could not be read on this device. */
@@ -1133,6 +1149,12 @@ export interface BosunDataSource {
   saveTicket?(chatId: ThreadId, edit: ProjectTicketEdit): Promise<void>;
   /** Names a thread on every device. */
   setThreadTitle?(threadId: ThreadId, title: string): Promise<void>;
+  /** `null` takes the key away. */
+  setThreadTicketKey?(threadId: ThreadId, key: string | null): Promise<void>;
+  /** Whether the server and the machine of the thread can delete it for good. */
+  canDeleteThread?(threadId: ThreadId): boolean;
+  /** Deletes the thread for good, on every device. Resolves only once its machine said that it is gone. */
+  deleteThread?(threadId: ThreadId): Promise<void>;
   /** Says how far a task is, on every device. `null` leaves it to what its thread does. See `setTaskDone`. */
   setThreadWorkStatus?(threadId: ThreadId, status: WorkStatus | null): Promise<void>;
   /** Puts a task into one of the person's own groups, or takes it out. See `setTaskGroup`. */
@@ -1172,6 +1194,12 @@ export interface BosunDataSource {
   /** The files of the thread's project, read from its machine. A `truncated` directory is listed by its own path. */
   listFiles?(threadId: ThreadId, path?: string): Promise<FileNode[]>;
   readFile?(threadId: ThreadId, path: string): Promise<ProjectFile>;
+  /** Reads an image of the project as it is, up to 32 MB. */
+  readProjectImage?(threadId: ThreadId, path: string): Promise<Uint8Array>;
+  /** Reads a file that came with a message or that a tool made. Its error says why there is none. */
+  readAttachment?(threadId: ThreadId, itemId: string, attachmentId: string): Promise<Uint8Array>;
+  /** Saves a file to the downloads of this device. Left out where the browser does it. */
+  saveFile?(name: string, bytes: Uint8Array): Promise<void>;
   setWorkspaceCleanup(machineId: MachineId, after: WorkspaceCleanupAfter): Promise<void>;
   refreshUsage(machineId?: MachineId): Promise<void>;
   /** Lets a machine read the history and quota of these agents, on top of those it may read already. */

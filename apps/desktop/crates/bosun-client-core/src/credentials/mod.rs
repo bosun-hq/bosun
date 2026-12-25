@@ -212,6 +212,23 @@ pub trait CredentialStore: Send + Sync {
     fn get_bytes(&self, key: &CredentialKey) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialError>;
     fn set_bytes(&self, key: &CredentialKey, value: &[u8]) -> Result<(), CredentialError>;
     fn delete(&self, key: &CredentialKey) -> Result<(), CredentialError>;
+
+    /// The same as `get_bytes`, and the system may ask the person whether this build may read the secret.
+    /// Only for something the person just asked for. It waits for their answer.
+    fn get_bytes_asking(&self, key: &CredentialKey) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialError> {
+        self.get_bytes(key)
+    }
+
+    /// The client keys for an account in the newest profile of the app before `before`, or before this one
+    /// (`profiles.rs`), with the number of that profile. It asks as `get_bytes_asking` does.
+    fn earlier_device(
+        &self,
+        _relay_url: &str,
+        _account_id: &str,
+        _before: Option<u32>,
+    ) -> Result<Option<(u32, DeviceIdentity)>, CredentialError> {
+        Ok(None)
+    }
 }
 
 /// OS-native credential store (macOS Keychain, Linux Secret Service / encrypted file fallback).
@@ -265,6 +282,12 @@ impl CredentialStore for OsCredentialStore {
             let _ = key;
             Err(CredentialError::UnsupportedPlatform)
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn get_bytes_asking(&self, key: &CredentialKey) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialError> {
+        key.validate()?;
+        macos::get_asking(key).map(|v| v.map(Zeroizing::new))
     }
 
     fn set_bytes(&self, key: &CredentialKey, value: &[u8]) -> Result<(), CredentialError> {
@@ -356,7 +379,7 @@ pub fn clear_recovery_sync(creds: &dyn CredentialStore, account_id: &str) {
     let _ = creds.delete(&CredentialKey::LocalRecoverySync(slot));
 }
 
-fn self_devices_slot(relay_url: &str, account_id: &str) -> String {
+pub(crate) fn self_devices_slot(relay_url: &str, account_id: &str) -> String {
     let mut input = Vec::new();
     input.extend_from_slice(b"bosun/self-devices/v1\0");
     input.extend_from_slice(relay_url.trim().as_bytes());
@@ -429,7 +452,11 @@ pub fn add_self_device(
 pub fn load_account_device(creds: &dyn CredentialStore, relay_url: &str, account_id: &str) -> Option<DeviceIdentity> {
     let slot = self_devices_slot(relay_url, account_id);
     let bytes = creds.get_bytes(&CredentialKey::AccountDevice(slot)).ok().flatten()?;
-    let device = import_device(&serde_json::from_slice(&bytes).ok()?).ok()?;
+    parse_account_device(&bytes)
+}
+
+pub(crate) fn parse_account_device(bytes: &[u8]) -> Option<DeviceIdentity> {
+    let device = import_device(&serde_json::from_slice(bytes).ok()?).ok()?;
     (device.role == DeviceRole::Client).then_some(device)
 }
 

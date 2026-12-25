@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { ChevronLeft, ExternalLink, FileCode2, FileText, Globe, Image as ImageIcon, RefreshCw, ShieldAlert, X } from "lucide-react";
 import { formatBytes, type ArtifactItem } from "@bosun/client-core";
 import { mobileShell } from "../mobile/shell.ts";
+import { ActionButton } from "./kit.tsx";
 
 /**
  * Strict Content-Security-Policy placed FIRST inside a trusted outer document for every
@@ -269,18 +270,18 @@ export function ArtifactPreviewPane({
 
         <div className="bosun-artifact-pane__actions">
           {canOpenExternal && (
-            <button
+            <ActionButton
               type="button"
               className={`bosun-artifact-pane__action-btn${mobile ? " bosun-artifact-pane__action-btn--touch" : ""}`}
               data-testid="artifact-pane-external"
               disabled={openingExternal}
               aria-label={openLabel}
               title={openLabel}
-              onClick={() => void handleOpenExternal()}
+              onClick={() => handleOpenExternal()}
             >
               <ExternalLink size={13} strokeWidth={1.8} />
               {!mobile && <span>{canOpenNativeExternal ? "浏览器打开" : "新标签打开"}</span>}
-            </button>
+            </ActionButton>
           )}
           <button
             type="button"
@@ -363,16 +364,16 @@ export function ArtifactPreviewPane({
                 </button>
               )}
               {canOpenNativeExternal && (
-                <button
+                <ActionButton
                   type="button"
                   className="btn btn--secondary btn--sm"
                   data-testid="artifact-unavailable-external"
                   disabled={openingExternal}
-                  onClick={() => void handleOpenExternal()}
+                  onClick={() => handleOpenExternal()}
                 >
                   <ExternalLink size={13} strokeWidth={1.8} />
                   <span>在系统浏览器打开</span>
-                </button>
+                </ActionButton>
               )}
             </div>
           </div>
@@ -390,16 +391,16 @@ export function ArtifactPreviewPane({
                   : "该产物的正文尚未同步到此客户端，暂无法在此预览。"}
             </div>
             {canOpenNativeExternal && (
-              <button
+              <ActionButton
                 type="button"
                 className="btn btn--secondary btn--sm"
                 data-testid="artifact-unavailable-external"
                 disabled={openingExternal}
-                onClick={() => void handleOpenExternal()}
+                onClick={() => handleOpenExternal()}
               >
                 <ExternalLink size={13} strokeWidth={1.8} />
                 <span>在系统浏览器打开</span>
-              </button>
+              </ActionButton>
             )}
           </div>
         )}

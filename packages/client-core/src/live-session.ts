@@ -122,10 +122,12 @@ import { isRuntimeSignedIn, RUNTIME_REGISTRY, runtimeMeta, startingMode } from "
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { followUpReply, messageAttachments, parseQuestionAnswer, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
 import { answerChildApproval } from "./child-approval.ts";
+import { checkThreadDeleted, threadDeleteCommand } from "./models/thread-actions.ts";
 import { applyTaskMeta, type TaskMetaBody } from "./models/task-marks.ts";
 import { usageSnapshot } from "./models/usage-snapshot.ts";
 import { toolRunOf } from "./models/tool-runs.ts";
 import { forgetDiffNotes } from "./diff-note-store.ts";
+import { forgetDrafts } from "./draft-store.ts";
 import { browserDeviceProfile } from "./device-profile.ts";
 import { MemoryLocalStore, type ProjectionBatch, type WebLocalStore } from "./indexeddb-local-store.ts";
 import { readWorkspaceChanges, readWorkspaceDiff } from "./models/workspace-changes.ts";
@@ -200,7 +202,7 @@ import type {
 } from "./types.ts";
 import { loginMethodsPort, profileOf, type AccountProfile, type LoginMethodsPort } from "./login-methods.ts";
 import { DeviceRemoval, removalOutcome } from "./device-removal.ts";
-import { MachineChanges, readMachineReport } from "./machine-settings.ts";
+import { MachineChanges, reachableMachine, readMachineReport } from "./machine-settings.ts";
 import { MachineTools } from "./machine-tools.ts";
 import { readThreadWorkspace } from "./models/workspace-chip.ts";
 import { noticeItem } from "./models/notices.ts";
@@ -225,6 +227,7 @@ import { readProjectContext, readThreadResult, type ProjectContext } from "./mod
 import {
   readProjectTicket, readThreadBrief, withTicket, type ProjectTicket, type ProjectTicketEdit, type ThreadBriefEdit,
 } from "./models/thread-brief.ts";
+import { attachmentReadError } from "./models/attachment-errors.ts";
 import { assertAttachmentsFit, titleFromMessage } from "./models/first-message.ts";
 import { isThreadHandedOver, readThreadMove } from "./models/thread-chain.ts";
 import { keepsLinks, linkCard, linkHalves, mergeThreadLinks, readThreadLinks, type ThreadLink } from "./models/thread-links.ts";
@@ -998,7 +1001,7 @@ function recordBodyToTimelineItem(
  * protocol (`hello`/challenge-auth, `devs_get`, `grants`, `disc`, thread `sub`/`rec`/`frm`,
  * signed `cmd` envelopes, encrypted blob transfer, and `push_register_web`).
  */
-type ThreadIdentity = Pick<ThreadSummary, "role" | "createdAt" | "homeThreadId" | "ticketId" | "parentThreadId" | "taskId" | "continues">;
+type ThreadIdentity = Pick<ThreadSummary, "role" | "createdAt" | "imported" | "homeThreadId" | "ticketId" | "parentThreadId" | "taskId" | "continues">;
 
 /** The parts of a thread header that never change after the thread was created. */
 function readThreadIdentity(threadId: ThreadId, header: Record<string, unknown>): ThreadIdentity {
@@ -1014,6 +1017,7 @@ function readThreadIdentity(threadId: ThreadId, header: Record<string, unknown>)
     ...(typeof header.ticket === "string" ? { ticketId: header.ticket } : {}),
     ...(continues ? { continues } : {}),
     ...(header.role === "project" ? { role: "project" as const } : {}),
+    ...(Object.hasOwn(header, "importedFrom") ? { imported: true } : {}),
     ...(typeof header.createdAt === "number" && Number.isSafeInteger(header.createdAt) ? { createdAt: header.createdAt } : {}),
   };
 }
@@ -1170,6 +1174,8 @@ export class WebLiveSession implements BosunDataSource {
   private authRejectedError: ProtocolError | null = null;
   private readonly authWaiters: { resolve: () => void; reject: (err: Error) => void }[] = [];
   private blobs: ThreadBlobTransfers;
+  /** Where the files of each message and tool are kept, with their keys, by thread and item. */
+  private readonly attachmentRefs = new Map<ThreadId, Map<string, Record<string, unknown>[]>>();
   private readonly commandAckTimeoutMs: number;
   private readonly pushAckTimeoutMs: number;
   private readonly mover: ThreadMover;
@@ -1458,6 +1464,10 @@ export class WebLiveSession implements BosunDataSource {
       this.listed = { heads, threads };
     }
     return this.listed.threads;
+  }
+
+  threadsLoading(): boolean {
+    return !this.grantsSynced || this.catchingUp.size > 0;
   }
 
   isThreadDeleted(threadId: ThreadId): boolean {
@@ -2605,6 +2615,7 @@ export class WebLiveSession implements BosunDataSource {
     this.pendingOutboundMeta = this.pendingOutboundMeta.filter(entry => !this.deletedThreads.has(entry.threadId));
     await this.localStore.removeThreads(fresh).catch(() => {});
     await forgetDiffNotes(this.localStore, this.accountId, fresh).catch(() => {});
+    await forgetDrafts(this.localStore, this.accountId, fresh).catch(() => {});
     for (const threadId of fresh) this.emit({ type: "thread", threadId });
     this.emit({ type: "threads" });
   }
@@ -3683,6 +3694,21 @@ export class WebLiveSession implements BosunDataSource {
     await this.applyAndPublishMeta(threadId, { field: "title", value: title, hlc: this.hlcClock.tick() });
   }
 
+  async setThreadTicketKey(threadId: ThreadId, value: string | null): Promise<void> {
+    await this.publishTaskMeta(threadId, { field: "ticket", value });
+  }
+
+  canDeleteThread(threadId: ThreadId): boolean {
+    const machine = this.threadsMap.get(threadId)?.summary.location.machineId;
+    return this.threadDeleteSupported && machine !== undefined && this.machinesMap.get(machine)?.supportsThreadDeletion === true;
+  }
+
+  async deleteThread(threadId: ThreadId): Promise<void> {
+    const machine = this.writerOf(threadId);
+    reachableMachine(this.machinesMap.get(machine));
+    checkThreadDeleted(await this.directoryCommand(machine, threadDeleteCommand(threadId)), threadId);
+  }
+
   async setThreadWorkStatus(threadId: ThreadId, value: WorkStatus | null): Promise<void> {
     await this.publishTaskMeta(threadId, { field: "workStatus", value });
   }
@@ -3884,6 +3910,13 @@ export class WebLiveSession implements BosunDataSource {
     const upkeep = body.kind === "workspace" || body.kind === "workspace_attachment" || body.kind === "project_context"
       || (body.kind === "notice" && body.data.code === "worktree_cleaned");
     if (!upkeep) snap.summary.updatedAt = Math.max(snap.summary.updatedAt, body.ts);
+    if (Array.isArray(body.data?.attachments)) {
+      const refs = this.attachmentRefs.get(threadId) ?? new Map<string, Record<string, unknown>[]>();
+      this.attachmentRefs.set(threadId, refs);
+      // An older version of the record can come later. It must not take a file away.
+      refs.set(body.item, [...body.data.attachments.filter(file => this.isRecordObject(file)), ...refs.get(body.item) ?? []]
+        .filter((file, index, all) => all.findIndex(other => other.id === file.id) === index));
+    }
     if (body.kind === "task_request" || (body.kind === "thread" && isIncomingTasksHeader(body.data))) {
       const records = this.incomingRecords.get(threadId) ?? new Map<string, RecordBody>();
       this.incomingRecords.set(threadId, records);
@@ -5404,7 +5437,7 @@ export class WebLiveSession implements BosunDataSource {
     return this.directoryCommand(this.onlineMachine(this.writerOf(threadId)).id, { ...body, thread: threadId });
   }
 
-  private async readProjectFile(threadId: ThreadId, op: "fs.listTree" | "fs.readFile", path: string): Promise<VerifiedFileResult> {
+  private async readProjectFile(threadId: ThreadId, op: FileRequest["op"], path: string): Promise<VerifiedFileResult> {
     const machine = this.onlineMachine(this.writerOf(threadId));
     const epoch = this.keyrings.get(threadId)?.current?.fromEpoch;
     if (epoch === undefined) throw new ProtocolError("not_found", rejectionText("not_found"));
@@ -5416,6 +5449,27 @@ export class WebLiveSession implements BosunDataSource {
   async listFiles(threadId: ThreadId, path = ""): Promise<FileNode[]> {
     const { bytes, truncated } = await this.readProjectFile(threadId, "fs.listTree", path);
     return decodeTree(bytes, truncated, path);
+  }
+
+  async readProjectImage(threadId: ThreadId, path: string): Promise<Uint8Array> {
+    return (await this.readProjectFile(threadId, "fs.readBlob", path)).bytes;
+  }
+
+  async readAttachment(threadId: ThreadId, itemId: string, attachmentId: string): Promise<Uint8Array> {
+    try {
+      const file = this.attachmentRefs.get(threadId)?.get(itemId)?.find(ref => ref.id === attachmentId);
+      if (!file) throw new ProtocolError("attachment_not_synced", "");
+      const { size, blob, fileKey, storageId, writerLocal } = file;
+      if (writerLocal === true) throw new ProtocolError("attachment_writer_local", "");
+      if (typeof size !== "number" || typeof blob !== "string" || typeof fileKey !== "string") {
+        throw new ProtocolError("attachment_corrupted", "");
+      }
+      if (storageId === undefined) return await this.blobs.download(threadId, { size, blob, fileKey });
+      if (typeof storageId !== "string") throw new ProtocolError("unsupported_storage", "");
+      return await this.storage.downloadBlob({ size, blob, fileKey, storageId } as BlobReference);
+    } catch (error) {
+      throw attachmentReadError(error);
+    }
   }
 
   async readFile(threadId: ThreadId, path: string): Promise<ProjectFile> {

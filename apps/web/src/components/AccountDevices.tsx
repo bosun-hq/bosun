@@ -1,8 +1,9 @@
 import React, { useState } from "react";
-import { ChevronDown, ChevronRight, Loader2, MonitorSmartphone } from "lucide-react";
+import { ChevronDown, ChevronRight, MonitorSmartphone } from "lucide-react";
 import { removalNote, type BosunDataSource, type DeviceRosterItem } from "@bosun/client-core";
 import { RemoveDialog, useRemovals } from "../settings/device-dialogs.tsx";
 import { useNewDevices } from "../state/new-devices.ts";
+import { ActionButton } from "./kit.tsx";
 
 export const UNNAMED = "未命名设备";
 
@@ -93,17 +94,16 @@ export function NewDeviceNotice({ source }: { source: BosunDataSource }) {
             是我的
           </button>
           {source.removeDevice && (
-            <button
+            <ActionButton
               type="button"
               className="btn btn--ghost btn--sm"
               data-testid="new-device-remove"
               disabled={removing}
-              aria-busy={removing || undefined}
+              busy={removing}
               onClick={() => setAsking(true)}
             >
-              {removing && <Loader2 size={13} strokeWidth={2} className="bosun-spin" aria-hidden="true" />}
               {removing ? "正在移除…" : removal ? "重试" : "移除"}
-            </button>
+            </ActionButton>
           )}
         </div>
       </div>

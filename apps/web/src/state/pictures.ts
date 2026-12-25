@@ -1,0 +1,141 @@
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { canRetryRead, validateRasterBytes, type BosunDataSource, type ThreadId } from "@bosun/client-core";
+import { ProtocolError } from "@bosun/protocol";
+
+/** Reads the pictures of a thread, and what its messages say about where they are. */
+export interface PictureSource {
+  source: BosunDataSource;
+  threadId: ThreadId;
+  projectRoot: string;
+  /** The thread has no project folder. */
+  scratch: boolean;
+  machine: string;
+}
+
+/** Content that was read and checked. Nothing else is ever drawn. */
+export interface Picture { url: string; blob: Blob; width: number; height: number }
+
+export type PictureState =
+  | { phase: "loading" }
+  | { phase: "ready"; picture: Picture }
+  | { phase: "error"; message: string; retry: boolean };
+
+type Entry = { picture: Picture; users: number };
+
+const KEEP_BYTES = 128 * 1024 * 1024;
+const AT_ONCE = 3;
+
+let kept = new Map<string, Entry>();
+let reading = new Map<string, Promise<Entry>>();
+let running = 0;
+const queue: (() => void)[] = [];
+
+async function inTurn<T>(work: () => Promise<T>): Promise<T> {
+  if (running >= AT_ONCE) await new Promise<void>(go => queue.push(go));
+  else running++;
+  try {
+    return await work();
+  } finally {
+    const next = queue.shift();
+    // The place goes to the next one.
+    if (next) next();
+    else running--;
+  }
+}
+
+/** Lets go of the pictures that nothing draws, the ones that were read first before the others. */
+function trim(): void {
+  let bytes = 0;
+  for (const { picture } of kept.values()) bytes += picture.blob.size;
+  for (const [key, entry] of kept) {
+    if (bytes <= KEEP_BYTES) return;
+    if (entry.users) continue;
+    kept.delete(key);
+    URL.revokeObjectURL(entry.picture.url);
+    bytes -= entry.picture.blob.size;
+  }
+}
+
+function read(key: string, name: string, load: () => Promise<Uint8Array>): Promise<Entry> {
+  const known = reading.get(key);
+  if (known) return known;
+  const mine = reading;
+  const started = inTurn(async () => {
+    const bytes = await load();
+    const checked = validateRasterBytes(bytes, name);
+    if (!checked.ok) throw new ProtocolError("unsupported_picture", checked.message);
+    // The account signed out in the meantime.
+    if (mine !== reading) throw new ProtocolError("cancelled", "已取消读取");
+    const blob = new Blob([bytes as Uint8Array<ArrayBuffer>], { type: checked.mime });
+    const entry = { picture: { url: URL.createObjectURL(blob), blob, width: checked.width, height: checked.height }, users: 0 };
+    kept.set(key, entry);
+    return entry;
+  }).finally(() => mine.delete(key));
+  mine.set(key, started);
+  return started;
+}
+
+/** Pictures belong to the account's threads, so they go when it signs out. */
+export function clearPictures(): void {
+  for (const { picture } of kept.values()) URL.revokeObjectURL(picture.url);
+  kept = new Map();
+  reading = new Map();
+}
+
+const FINAL = new Set(["unsupported_picture", "too_large", "not_found", "forbidden", "not_allowed"]);
+
+function failure(error: unknown): PictureState {
+  const message = error instanceof ProtocolError && error.message ? error.message : "暂时读不到，请重试";
+  return { phase: "error", message, retry: canRetryRead(error) && !(error instanceof ProtocolError && FINAL.has(error.code)) };
+}
+
+/** Reads a picture when `place` comes near the visible part of the page. */
+export function usePicture(place: RefObject<HTMLElement | null>, key: string, name: string, load: () => Promise<Uint8Array>): PictureState & { again: () => void } {
+  const [state, setState] = useState<PictureState & { key: string }>(() => {
+    const known = kept.get(key);
+    return { key, ...(known ? { phase: "ready", picture: known.picture } : { phase: "loading" }) };
+  });
+  const [near, setNear] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const latest = useRef(load);
+  latest.current = load;
+
+  useEffect(() => {
+    if (near || !place.current) return;
+    if (typeof IntersectionObserver === "undefined") return setNear(true);
+    const observer = new IntersectionObserver(entries => { if (entries.some(entry => entry.isIntersecting)) setNear(true); }, {
+      // The margin counts only for the box that scrolls.
+      root: place.current.closest(".scroll-body"), rootMargin: "400px",
+    });
+    observer.observe(place.current);
+    return () => observer.disconnect();
+  }, [near, place]);
+
+  useEffect(() => {
+    if (!near) return;
+    let held: Entry | undefined;
+    let left = false;
+    const show = (entry: Entry) => {
+      held = entry;
+      entry.users++;
+      setState({ key, phase: "ready", picture: entry.picture });
+      trim();
+    };
+    const known = kept.get(key);
+    if (known) show(known);
+    else {
+      setState({ key, phase: "loading" });
+      read(key, name, () => latest.current()).then(
+        entry => { if (!left) show(entry); },
+        (error: unknown) => { if (!left) setState({ key, ...failure(error) }); },
+      );
+    }
+    return () => {
+      left = true;
+      if (held) held.users--;
+    };
+  }, [near, key, name, attempt]);
+
+  const again = useCallback(() => setAttempt(n => n + 1), []);
+  return { ...(state.key === key ? state : { phase: "loading" as const }), again };
+}

@@ -77,6 +77,54 @@ impl ClientEngine {
         Ok(())
     }
 
+    pub(crate) fn say_that_earlier_profiles_exist(&self) {
+        let _ = self.mutate(|d| {
+            d.state.settings.earlier_sign_in_locked = true;
+            Ok(())
+        });
+    }
+
+    /// The account already knows the keys of the earlier build, so no other device has to be there.
+    pub(super) async fn unlock_earlier_sign_in(&self) -> Result<ActionOutcome, EngineError> {
+        let (account, relay, origin, session) = {
+            let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let pending = d.pending_account_session.as_ref().ok_or_else(|| local_error("earlier_sign_in_expired"))?;
+            let session = AccountSession {
+                user_id: String::new(),
+                email: pending.email.clone(),
+                session_cookie: pending.session_cookie.to_string(),
+            };
+            (pending.account_id.clone(), pending.ws_url.clone(), pending.http_origin.clone(), session)
+        };
+        let mut before = None;
+        loop {
+            let credentials = Arc::clone(&self.inner.credentials);
+            let (of_relay, of_account) = (relay.clone(), account.clone());
+            let found = tokio::task::spawn_blocking(move || credentials.earlier_device(&of_relay, &of_account, before))
+                .await
+                .map_err(|_| local_error("earlier_sign_in_unusable"))?
+                .map_err(|err| {
+                    tracing::warn!(%err, "the keys of the earlier build were not read");
+                    local_error(match err {
+                        CredentialError::Locked => "earlier_sign_in_locked",
+                        _ => "earlier_sign_in_declined",
+                    })
+                })?;
+            let Some((profile, device)) = found else { return Err(local_error("earlier_sign_in_unusable")) };
+            before = Some(profile);
+            match verify_device_on_relay_ws(&relay, &account, &device).await {
+                Ok(()) => {
+                    save_account_device(self.inner.credentials.as_ref(), &relay, &account, &device)?;
+                    let client = AccountHttpClient::new(&origin)?;
+                    return self.complete_account_sign_in(&client, session, origin, relay).await;
+                }
+                // It was in another account, or was removed.
+                Err(err @ RelayError::AuthFailed(_)) => tracing::warn!(%err, "the account does not take the earlier keys"),
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+
     /// The sign-in page tells it while this app runs.
     pub(crate) fn say_that_sign_in_was_unreadable(&self) {
         let _ = self.mutate(|d| {
@@ -86,7 +134,8 @@ impl ClientEngine {
     }
 
     /// Starts the bundled daemon if none runs, and works with it directly.
-    pub(super) async fn start_local_use(&self) -> Result<(), EngineError> {
+    /// With `leave`, which the person has to confirm, this computer leaves the account it is in first.
+    pub(super) async fn start_local_use(&self, leave: bool) -> Result<(), EngineError> {
         self.leave_refused_account().await?;
         let daemon = {
             let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -105,9 +154,15 @@ impl ClientEngine {
         self.finish_leaving_account().await;
         let engine = self.clone();
         blocking(move || {
-            let status = daemon.inspect();
+            let mut status = daemon.inspect();
             if status.paired {
-                return Err("local_in_use");
+                let account = status.account_id.as_deref().filter(|_| leave).ok_or("local_in_use")?;
+                super::local_sign_out::leave(account, daemon.sockets.as_deref(), daemon.home.as_deref(), daemon.cli.as_deref())
+                    .map_err(|err| {
+                        tracing::warn!(%err, "this computer did not leave the account it is in");
+                        "local_leave_failed"
+                    })?;
+                status = daemon.wait(None, |new| !new.paired)?;
             }
             // A new daemon ends the work of the old one, so that waits for the next start of the app.
             let replace = daemon.is_outdated(&status)
@@ -135,7 +190,7 @@ impl ClientEngine {
     /// Takes up local use again at launch. A window that already shows the workspace learns by a
     /// notice that the daemon did not start.
     pub async fn resume_local_use(&self) {
-        let Err(err) = self.start_local_use().await else {
+        let Err(err) = self.start_local_use(false).await else {
             return;
         };
         if matches!(&err, EngineError::LocalMachine { code } if code == "local_in_use") {

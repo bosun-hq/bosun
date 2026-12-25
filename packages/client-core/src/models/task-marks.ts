@@ -5,6 +5,7 @@ import type { WorkTask } from "./work-tasks.ts";
 export type TaskMetaBody =
   | { field: "workStatus"; value: WorkStatus | null }
   | { field: "group"; value: string | null }
+  | { field: "ticket"; value: string | null }
   | { field: `ticketMark:${string}`; value: TicketMark };
 
 const MARK = "ticketMark:";
@@ -12,14 +13,16 @@ const MARK = "ticketMark:";
 /** What the person said about a task, from the thread's synced fields and when each was set. */
 export function taskMetaOf(
   fields: Readonly<Record<string, { value: unknown; at: number } | undefined>> = {},
-): Pick<ThreadSummary, "workStatus" | "group" | "ticketMarks"> {
+): Pick<ThreadSummary, "workStatus" | "group" | "ticketKey" | "ticketMarks"> {
   const status = fields.workStatus;
   const group = fields.group?.value;
+  const ticket = fields.ticket?.value;
   const marks = Object.entries(fields).flatMap(([field, entry]) =>
     field.startsWith(MARK) && entry?.value ? [[field.slice(MARK.length), entry.value as TicketMark] as const] : []);
   return {
     ...(isWorkStatus(status?.value) ? { workStatus: { value: status!.value as WorkStatus, at: status!.at } } : {}),
     ...(typeof group === "string" && group ? { group } : {}),
+    ...(typeof ticket === "string" || ticket === null ? { ticketKey: ticket } : {}),
     ...(marks.length > 0 ? { ticketMarks: Object.fromEntries(marks) } : {}),
   };
 }
@@ -27,6 +30,7 @@ export function taskMetaOf(
 export function applyTaskMeta(summary: ThreadSummary, meta: MetaState | undefined): void {
   delete summary.workStatus;
   delete summary.group;
+  delete summary.ticketKey;
   delete summary.ticketMarks;
   Object.assign(summary, taskMetaOf(Object.fromEntries(
     Object.entries(meta ?? {}).flatMap(([field, entry]) => (entry ? [[field, { value: entry.value, at: entry.hlc.wall }]] : [])),

@@ -170,7 +170,7 @@ function Confirm({ confirming, editor, onClose }: { confirming: Confirming; edit
       footer={close => <>
         <Button testId={`${id}-cancel`} label={open ? "取消" : "关闭"} variant="tertiary" disabled={sending} onClick={close} />
         {open && <Button testId={`${id}-confirm`} label={allowing ? mcp.allowConfirmLabel(confirming.request) : mcp.revokeConfirmLabel} busyLabel="正在发送…"
-          variant="primary" busy={sending} onClick={() => void confirm()} />}
+          variant="primary" busy={sending} onClick={() => confirm()} />}
       </>}>
       {gone ? <ErrorLine testId={`${id}-gone`}>{mcp.mcpFailureText(gone)}</ErrorLine>
         : <Bullets key={request.machineId} lines={allowing ? mcp.allowLines(confirming.request) : mcp.revokeLines(confirming.request)} />}

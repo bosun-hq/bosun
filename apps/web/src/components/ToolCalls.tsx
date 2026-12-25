@@ -11,6 +11,7 @@ import { liveThoughtPreview, opens, thoughtDuration, thoughtGroupRow, type Thoug
 import { callLabel, callState, commandLine, runHeader, runMarks, type CallState, type ToolCall } from "../timeline/tool-run.ts";
 import type { ThoughtPart, WorkRow } from "../timeline/work.ts";
 import { Icon } from "./Icon.tsx";
+import { MessageFiles } from "./Pictures.tsx";
 
 const OUTPUT_HEAD = 1_200;
 const OUTPUT_HEAD_LINES = 10;
@@ -162,6 +163,7 @@ function CallLine({ call, tiled, turn }: { call: ToolCall; tiled: boolean; turn:
       ) : (
         <div className="work-line" data-thought="true">{row}</div>
       )}
+      {call.attachments && <div className="work-files"><MessageFiles itemId={call.id} files={call.attachments} /></div>}
       {open && (thought
         ? <div className="work-detail"><p className="work-thought">{opens(thought) ? thought.text : ""}</p></div>
         : <CallDetail call={call} state={state} />)}
@@ -175,7 +177,7 @@ type ReadGroup = { id: string; title: string; ids: string[] };
 /** Three or more reads of one kind in a row are one line, unless the run is nothing else. */
 function readGroups(calls: readonly ToolCall[], gapBefore: (id: string) => boolean, whole: boolean): Map<string, ReadGroup> {
   const kindOf = (call: ToolCall) =>
-    call.status === "ok" && !call.exitCode && !call.thought && (call.kind === "read" || call.kind === "search" || call.kind === "list")
+    call.status === "ok" && !call.exitCode && !call.thought && !call.attachments && (call.kind === "read" || call.kind === "search" || call.kind === "list")
       ? call.kind : undefined;
   const groups = new Map<string, ReadGroup>();
   for (let start = 0; start < calls.length;) {

@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { ArrowUp, Check, Pencil, X } from "lucide-react";
 import type { QueuedMessage } from "@bosun/client-core";
+import { ActionButton } from "./kit.tsx";
 
 /**
  * Exact faithful port of `apps/client/src/ui/QueuedBubbles.tsx`:
@@ -86,7 +87,7 @@ export function QueuedBubbles({
                   >
                     <X size={13} strokeWidth={1.8} />
                   </button>
-                  <button
+                  <ActionButton
                     type="button"
                     data-testid={`queued-save:${idx}`}
                     className="bosun-queued-icon-btn"
@@ -94,7 +95,7 @@ export function QueuedBubbles({
                     disabled={isBusy}
                     onClick={() => {
                       const trimmed = editing.text.trim();
-                      void runAction(
+                      return runAction(
                         item.id,
                         async () => {
                           if (trimmed && onEdit) {
@@ -109,7 +110,7 @@ export function QueuedBubbles({
                     }}
                   >
                     <Check size={13} strokeWidth={2} />
-                  </button>
+                  </ActionButton>
                 </div>
                 {err && <div className="bosun-queued-bubble__error">{err}</div>}
               </div>
@@ -127,17 +128,17 @@ export function QueuedBubbles({
               </div>
               <div className="bosun-queued-bubble__actions">
                 {running && onPromote && (
-                  <button
+                  <ActionButton
                     type="button"
                     data-testid={`queued-promote:${idx}`}
                     className="bosun-queued-promote"
                     aria-label="立即发送"
                     disabled={isBusy}
-                    onClick={() => void runAction(item.id, () => onPromote(item), "立即发送失败")}
+                    onClick={() => runAction(item.id, () => onPromote(item), "立即发送失败")}
                   >
                     <ArrowUp size={12} strokeWidth={1.8} />
                     <span>立即发送</span>
-                  </button>
+                  </ActionButton>
                 )}
                 {onEdit && (
                   <button
@@ -153,17 +154,17 @@ export function QueuedBubbles({
                   </button>
                 )}
                 {onRemove && (
-                  <button
+                  <ActionButton
                     type="button"
                     data-testid={`queued-remove:${idx}`}
                     className="bosun-queued-icon-btn"
                     aria-label="取消"
                     title="取消"
                     disabled={isBusy}
-                    onClick={() => void runAction(item.id, () => onRemove(item.id), "取消排队失败")}
+                    onClick={() => runAction(item.id, () => onRemove(item.id), "取消排队失败")}
                   >
                     <X size={13} strokeWidth={1.8} />
-                  </button>
+                  </ActionButton>
                 )}
               </div>
               {err && <div className="bosun-queued-bubble__error">{err}</div>}

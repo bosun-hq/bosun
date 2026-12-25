@@ -34,6 +34,7 @@ import {
   type WakeKind,
 } from "@bosun/client-core";
 import { SegmentedControl } from "./Primitives.tsx";
+import { ActionForm, ActionButton } from "./kit.tsx";
 
 const WAKE_RECONCILE_COALESCE_MS = 1_000;
 const WAKE_DUE_GRACE_MS = 500;
@@ -470,18 +471,18 @@ export function ThreadWakeBar({
                 </button>
               )}
               {primary.state === "paused" && source.resumeWake && (
-                <button
+                <ActionButton
                   type="button"
                   className="bosun-batch-quiet-btn bosun-wake-strip__btn"
                   data-testid="thread-wake-resume"
                   disabled={!canMutate || busyJobId === primary.id}
                   title={!canMutate ? "离线状态暂不可恢复" : "恢复该定时唤醒"}
                   onClick={() =>
-                    void runJobAction(primary.id, "恢复定时唤醒", () => source.resumeWake!(primary.id))
+                    runJobAction(primary.id, "恢复定时唤醒", () => source.resumeWake!(primary.id))
                   }
                 >
                   恢复
-                </button>
+                </ActionButton>
               )}
               {onManage && (
                 <button
@@ -494,18 +495,18 @@ export function ThreadWakeBar({
                 </button>
               )}
               {source.cancelWake && (
-                <button
+                <ActionButton
                   type="button"
                   className="bosun-batch-quiet-btn bosun-wake-strip__btn bosun-wake-strip__btn--danger"
                   data-testid="thread-wake-cancel"
                   disabled={!canMutate || busyJobId === primary.id}
                   title={!canMutate ? "离线状态暂不可取消" : "取消该定时唤醒"}
                   onClick={() =>
-                    void runJobAction(primary.id, "取消定时唤醒", () => source.cancelWake!(primary.id))
+                    runJobAction(primary.id, "取消定时唤醒", () => source.cancelWake!(primary.id))
                   }
                 >
                   取消
-                </button>
+                </ActionButton>
               )}
             </div>
           </div>
@@ -530,30 +531,30 @@ export function ThreadWakeBar({
                     </div>
                     <div className="bosun-wake-strip__item-actions">
                       {job.state === "paused" && source.resumeWake && (
-                        <button
+                        <ActionButton
                           type="button"
                           className="bosun-batch-quiet-btn bosun-wake-strip__btn"
                           data-testid={`thread-wake-resume:${job.id}`}
                           disabled={!canMutate || busyJobId === job.id}
                           onClick={() =>
-                            void runJobAction(job.id, "恢复定时唤醒", () => source.resumeWake!(job.id))
+                            runJobAction(job.id, "恢复定时唤醒", () => source.resumeWake!(job.id))
                           }
                         >
                           恢复
-                        </button>
+                        </ActionButton>
                       )}
                       {source.cancelWake && (
-                        <button
+                        <ActionButton
                           type="button"
                           className="bosun-batch-quiet-btn bosun-wake-strip__btn bosun-wake-strip__btn--danger"
                           data-testid={`thread-wake-cancel:${job.id}`}
                           disabled={!canMutate || busyJobId === job.id}
                           onClick={() =>
-                            void runJobAction(job.id, "取消定时唤醒", () => source.cancelWake!(job.id))
+                            runJobAction(job.id, "取消定时唤醒", () => source.cancelWake!(job.id))
                           }
                         >
                           取消
-                        </button>
+                        </ActionButton>
                       )}
                     </div>
                   </div>
@@ -676,12 +677,12 @@ export function PlanAndDeliveryPanel({
                             value={editTitle}
                             onChange={e => setEditTitle(e.target.value)}
                           />
-                          <button
+                          <ActionButton
                             type="button"
                             className="btn btn--primary btn--sm"
                             data-testid={`plan-edit-save:${plan.id}`}
                             onClick={() =>
-                              void runAction(async () => {
+                              runAction(async () => {
                                 if (!source.updatePlanLifecycle) {
                                   throw new Error("当前连接暂不支持编辑计划。");
                                 }
@@ -694,7 +695,7 @@ export function PlanAndDeliveryPanel({
                             }
                           >
                             保存
-                          </button>
+                          </ActionButton>
                           <button
                             type="button"
                             className="btn btn--ghost btn--sm"
@@ -783,19 +784,19 @@ export function PlanAndDeliveryPanel({
                       {(plan.status === "waiting_user" || plan.status === "draft" || plan.status === "revision_requested") && (
                         <>
                           {source.confirmPlanLifecycle && (
-                            <button
+                            <ActionButton
                               type="button"
                               className="btn btn--primary btn--sm"
                               data-testid={`plan-confirm:${plan.id}`}
                               onClick={() =>
-                                void runAction(() =>
+                                runAction(() =>
                                   source.confirmPlanLifecycle!(plan.id, plan.revision, plan.permissionMode),
                                 )
                               }
                             >
                               <CheckCircle2 size={13} />
                               <span>确认执行 (Auto)</span>
-                            </button>
+                            </ActionButton>
                           )}
                           {source.updatePlanLifecycle && (
                             <button
@@ -821,18 +822,18 @@ export function PlanAndDeliveryPanel({
                                 value={revisionNote[plan.id] ?? ""}
                                 onChange={e => setRevisionNote(prev => ({ ...prev, [plan.id]: e.target.value }))}
                               />
-                              <button
+                              <ActionButton
                                 type="button"
                                 className="btn btn--ghost btn--sm"
                                 data-testid={`plan-revise:${plan.id}`}
                                 onClick={() =>
-                                  void runAction(() =>
+                                  runAction(() =>
                                     source.requestPlanRevision!(plan.id, revisionNote[plan.id] ?? "请细化验证步骤"),
                                   )
                                 }
                               >
                                 退回重拟
-                              </button>
+                              </ActionButton>
                             </>
                           )}
                         </>
@@ -840,48 +841,48 @@ export function PlanAndDeliveryPanel({
                       {(plan.status === "running" || plan.status === "waiting_external") && (
                         <>
                           {source.pausePlan && (
-                            <button
+                            <ActionButton
                               type="button"
                               className="btn btn--secondary btn--sm"
                               data-testid={`plan-pause:${plan.id}`}
-                              onClick={() => void runAction(() => source.pausePlan!(plan.id))}
+                              onClick={() => runAction(() => source.pausePlan!(plan.id))}
                             >
                               <Pause size={13} />
                               <span>暂停</span>
-                            </button>
+                            </ActionButton>
                           )}
                           {source.completePlan && (
-                            <button
+                            <ActionButton
                               type="button"
                               className="btn btn--ghost btn--sm"
                               data-testid={`plan-complete:${plan.id}`}
-                              onClick={() => void runAction(() => source.completePlan!(plan.id, "手动标记完成"))}
+                              onClick={() => runAction(() => source.completePlan!(plan.id, "手动标记完成"))}
                             >
                               标记完成
-                            </button>
+                            </ActionButton>
                           )}
                         </>
                       )}
                       {plan.status === "paused" && source.resumePlan && (
-                        <button
+                        <ActionButton
                           type="button"
                           className="btn btn--primary btn--sm"
                           data-testid={`plan-resume:${plan.id}`}
-                          onClick={() => void runAction(() => source.resumePlan!(plan.id))}
+                          onClick={() => runAction(() => source.resumePlan!(plan.id))}
                         >
                           <Play size={13} />
                           <span>恢复执行</span>
-                        </button>
+                        </ActionButton>
                       )}
                       {plan.status !== "completed" && plan.status !== "cancelled" && source.cancelPlan && (
-                        <button
+                        <ActionButton
                           type="button"
                           className="btn btn--ghost btn--sm"
                           data-testid={`plan-cancel:${plan.id}`}
-                          onClick={() => void runAction(() => source.cancelPlan!(plan.id))}
+                          onClick={() => runAction(() => source.cancelPlan!(plan.id))}
                         >
                           取消计划
-                        </button>
+                        </ActionButton>
                       )}
                     </div>
                   )}
@@ -948,30 +949,30 @@ export function PlanAndDeliveryPanel({
 
                 {dec.state === "pending_user" && source.answerChildDecision && (
                   <div className="bosun-auto-card__actions">
-                    <button
+                    <ActionButton
                       type="button"
                       className="btn btn--primary btn--sm"
                       data-testid={`decision-approve:${dec.id}`}
                       onClick={() =>
-                        void runAction(() =>
+                        runAction(() =>
                           source.answerChildDecision!(dec.id, true, dec.options[0] ?? "批准执行"),
                         )
                       }
                     >
                       {dec.options[0] ?? "批准执行"}
-                    </button>
-                    <button
+                    </ActionButton>
+                    <ActionButton
                       type="button"
                       className="btn btn--secondary btn--sm"
                       data-testid={`decision-reject:${dec.id}`}
                       onClick={() =>
-                        void runAction(() =>
+                        runAction(() =>
                           source.answerChildDecision!(dec.id, false, dec.options[1] ?? "拒绝变更"),
                         )
                       }
                     >
                       {dec.options[1] ?? "拒绝"}
-                    </button>
+                    </ActionButton>
                   </div>
                 )}
               </article>
@@ -1043,14 +1044,14 @@ export function PlanAndDeliveryPanel({
                         </a>
                       )}
                       {(w.state === "watching" || w.state === "rate_limited") && source.cancelDeliveryWatch && (
-                        <button
+                        <ActionButton
                           type="button"
                           className="btn btn--ghost btn--sm"
                           data-testid={`watch-cancel:${w.id}`}
-                          onClick={() => void runAction(() => source.cancelDeliveryWatch!(w.id))}
+                          onClick={() => runAction(() => source.cancelDeliveryWatch!(w.id))}
                         >
                           取消监听
-                        </button>
+                        </ActionButton>
                       )}
                     </div>
                   </div>
@@ -1209,7 +1210,7 @@ export function WakeAndWebhookPanel({
         </div>
 
         {wakeSupported ? (
-          <form className="surface-card bosun-auto-form" data-testid="wake-create-form" onSubmit={e => void handleScheduleWake(e)}>
+          <ActionForm className="surface-card bosun-auto-form" data-testid="wake-create-form" onSubmit={handleScheduleWake}>
             <div className="bosun-auto-form-grid">
               <input
                 type="text"
@@ -1313,7 +1314,7 @@ export function WakeAndWebhookPanel({
                     会话：{selectedThread?.title.slice(0, 14) ?? "—"}
                   </button>
                 )}
-                <button
+                <ActionButton
                   type="submit"
                   className="btn btn--primary btn--sm"
                   data-testid="wake-create-submit"
@@ -1321,10 +1322,10 @@ export function WakeAndWebhookPanel({
                 >
                   <Plus size={13} />
                   <span>添加计划</span>
-                </button>
+                </ActionButton>
               </div>
             </div>
-          </form>
+          </ActionForm>
         ) : (
           <div className="bosun-auto-policy-note" data-testid="wake-unavailable-notice">
             <ShieldOff size={15} strokeWidth={1.8} aria-hidden="true" style={{ flexShrink: 0, color: "var(--description)" }} />
@@ -1403,52 +1404,52 @@ export function WakeAndWebhookPanel({
                       会话
                     </button>
                     {(job.state === "scheduled" || job.state === "waiting_online") && source.pauseWake ? (
-                      <button
+                      <ActionButton
                         type="button"
                         className="btn btn--ghost btn--sm"
                         data-testid={`wake-pause:${job.id}`}
                         onClick={() =>
-                          void runRowAction(() => source.pauseWake!(job.id), "暂停定时任务")
+                          runRowAction(() => source.pauseWake!(job.id), "暂停定时任务")
                         }
                       >
                         暂停
-                      </button>
+                      </ActionButton>
                     ) : job.state === "paused" && source.resumeWake ? (
-                      <button
+                      <ActionButton
                         type="button"
                         className="btn btn--primary btn--sm"
                         data-testid={`wake-resume:${job.id}`}
                         onClick={() =>
-                          void runRowAction(() => source.resumeWake!(job.id), "恢复定时任务")
+                          runRowAction(() => source.resumeWake!(job.id), "恢复定时任务")
                         }
                       >
                         恢复
-                      </button>
+                      </ActionButton>
                     ) : null}
                     {job.state !== "cancelled" && job.state !== "completed" && source.cancelWake && (
-                      <button
+                      <ActionButton
                         type="button"
                         className="btn btn--ghost btn--sm"
                         data-testid={`wake-cancel:${job.id}`}
                         onClick={() =>
-                          void runRowAction(() => source.cancelWake!(job.id), "取消定时任务")
+                          runRowAction(() => source.cancelWake!(job.id), "取消定时任务")
                         }
                       >
                         取消
-                      </button>
+                      </ActionButton>
                     )}
                     {source.deleteWake && (
-                      <button
+                      <ActionButton
                         type="button"
                         className="btn btn--ghost btn--sm"
                         data-testid={`wake-delete:${job.id}`}
                         aria-label="删除定时任务"
                         onClick={() =>
-                          void runRowAction(() => source.deleteWake!(job.id), "删除定时任务")
+                          runRowAction(() => source.deleteWake!(job.id), "删除定时任务")
                         }
                       >
                         <Trash2 size={13} />
-                      </button>
+                      </ActionButton>
                     )}
                   </div>
                 </div>
@@ -1468,7 +1469,7 @@ export function WakeAndWebhookPanel({
         </div>
 
         {webhookSupported ? (
-          <form className="surface-card bosun-auto-form" data-testid="webhook-create-form" onSubmit={e => void handleCreateWebhook(e)}>
+          <ActionForm className="surface-card bosun-auto-form" data-testid="webhook-create-form" onSubmit={handleCreateWebhook}>
             <div className="bosun-auto-form-grid">
               <input
                 type="text"
@@ -1506,7 +1507,7 @@ export function WakeAndWebhookPanel({
                   onChange={e => setWhRate(e.target.value)}
                   aria-label="每分钟限流"
                 />
-                <button
+                <ActionButton
                   type="submit"
                   className="btn btn--primary btn--sm"
                   data-testid="webhook-create-submit"
@@ -1514,10 +1515,10 @@ export function WakeAndWebhookPanel({
                 >
                   <Plus size={13} />
                   <span>添加 Webhook</span>
-                </button>
+                </ActionButton>
               </div>
             </div>
-          </form>
+          </ActionForm>
         ) : (
           <div className="bosun-auto-policy-note" data-testid="webhook-unavailable-notice">
             <ShieldOff size={15} strokeWidth={1.8} aria-hidden="true" style={{ flexShrink: 0, color: "var(--description)" }} />
@@ -1553,32 +1554,32 @@ export function WakeAndWebhookPanel({
                 </div>
                 <div style={{ display: "flex", gap: 6 }}>
                   {source.setWebhookPaused && (
-                    <button
+                    <ActionButton
                       type="button"
                       className="btn btn--secondary btn--sm"
                       data-testid={`webhook-toggle:${wh.id}`}
                       onClick={() =>
-                        void runRowAction(
+                        runRowAction(
                           () => source.setWebhookPaused!(wh.id, !wh.paused),
                           wh.paused ? "启用 Webhook" : "暂停 Webhook",
                         )
                       }
                     >
                       {wh.paused ? "启用" : "暂停"}
-                    </button>
+                    </ActionButton>
                   )}
                   {source.deleteWebhook && (
-                    <button
+                    <ActionButton
                       type="button"
                       className="btn btn--ghost btn--sm"
                       data-testid={`webhook-delete:${wh.id}`}
                       aria-label="删除 Webhook"
                       onClick={() =>
-                        void runRowAction(() => source.deleteWebhook!(wh.id), "删除 Webhook")
+                        runRowAction(() => source.deleteWebhook!(wh.id), "删除 Webhook")
                       }
                     >
                       <Trash2 size={13} />
-                    </button>
+                    </ActionButton>
                   )}
                 </div>
               </div>
@@ -1663,7 +1664,7 @@ export function BrowserSharePanel({
           <span>当前连接模式暂不支持发起或管理浏览器共享会话（桌面本地桥接暂未开放该接口，请在在线中继 Web 会话中使用）。</span>
         </div>
       ) : (
-        <form className="surface-card bosun-auto-form" data-testid="browser-share-form" onSubmit={e => void handleCreate(e)}>
+        <ActionForm className="surface-card bosun-auto-form" data-testid="browser-share-form" onSubmit={handleCreate}>
           <div className="bosun-auto-form-grid">
             <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.4fr) minmax(0, 1fr)", gap: 8 }}>
               <input
@@ -1729,7 +1730,7 @@ export function BrowserSharePanel({
                   </button>
                 ))}
               </div>
-              <button
+              <ActionButton
                 type="submit"
                 className="btn btn--primary btn--sm"
                 data-testid="browser-share-submit"
@@ -1737,10 +1738,10 @@ export function BrowserSharePanel({
               >
                 <Globe size={13} />
                 <span>开启作用域共享</span>
-              </button>
+              </ActionButton>
             </div>
           </div>
-        </form>
+        </ActionForm>
       )}
 
       <div className="bosun-auto-cards">
@@ -1783,20 +1784,20 @@ export function BrowserSharePanel({
                     会话
                   </button>
                   {active && source.revokeBrowserShare && (
-                    <button
+                    <ActionButton
                       type="button"
                       className="btn btn--danger btn--sm"
                       data-testid={`browser-share-revoke:${share.id}`}
                       onClick={() => {
                         setErrorText(null);
-                        void source
+                        return source
                           .revokeBrowserShare!(share.id, "user_clicked_stop")
                           .catch(err => setErrorText(err instanceof Error ? err.message : "撤销共享失败"));
                       }}
                     >
                       <ShieldOff size={13} />
                       <span>停止共享</span>
-                    </button>
+                    </ActionButton>
                   )}
                 </div>
               </div>
@@ -1834,21 +1835,21 @@ export function ActiveBrowserShareBanner({
         </span>
       </div>
       {onRevoke && (
-        <button
+        <ActionButton
           type="button"
           className="btn btn--danger btn--sm"
           style={{ minHeight: 24, padding: "0 8px", fontSize: 11.5 }}
           data-testid={`thread-browser-share-stop:${first.id}`}
           onClick={() => {
             setRevokeError(null);
-            Promise.resolve(onRevoke(first.id)).catch(err => {
+            return Promise.resolve(onRevoke(first.id)).catch(err => {
               setRevokeError(err instanceof Error ? err.message : "操作失败");
             });
           }}
         >
           <XCircle size={12} />
           <span>停止共享</span>
-        </button>
+        </ActionButton>
       )}
     </div>
   );

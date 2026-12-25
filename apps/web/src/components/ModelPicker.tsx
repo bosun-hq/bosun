@@ -14,6 +14,7 @@ import { BottomSheet, SegmentedControl } from "./Primitives.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { ThinkingLevel } from "./ThinkingLevel.tsx";
 import { usePopoverPlacement } from "./usePopoverPlacement.ts";
+import { ActionButton } from "./kit.tsx";
 
 export interface ModelPickerProps {
   machine: Machine | null | undefined;
@@ -168,7 +169,7 @@ export function ModelPicker({
   const triggerParts = value && visibleChoice ? modelChoiceParts(value, catalogs) : null;
   const triggerLabel = value && visibleChoice ? formatModelChoiceLabel(value, catalogs) : "选择模型";
 
-  const applyChoice = (choice: ModelChoice, closeAfter: boolean) => {
+  const applyChoice = (choice: ModelChoice, closeAfter: boolean): Promise<void> | undefined => {
     if (inFlight.current) return;
     setError(null);
     try {
@@ -176,7 +177,7 @@ export function ModelPicker({
       if (result && typeof (result as Promise<void>).then === "function") {
         inFlight.current = true;
         setBusy(true);
-        void (result as Promise<void>)
+        return (result as Promise<void>)
           .then(() => {
             setPendingSwitch(null);
             if (closeAfter) setOpen(false);
@@ -229,7 +230,7 @@ export function ModelPicker({
     else void applyChoice(nextChoice, false);
   };
 
-  const handleToggleFast = () => {
+  const handleToggleFast = (): Promise<void> | undefined => {
     if (!activeCatalog || !selectedModel || !selectedModel.fastOutput) return;
     const nextChoice = buildModelChoice(
       activeCatalog,
@@ -237,7 +238,7 @@ export function ModelPicker({
       currentEffort,
       !value?.fast,
     );
-    void applyChoice(nextChoice, false);
+    return applyChoice(nextChoice, false);
   };
 
   // The native client's keys: ⌥1 to ⌥4 pick a model, ↑ and ↓ move between them, ← and → change the thinking level.
@@ -461,7 +462,7 @@ export function ModelPicker({
         ) : null}
 
         {showFastToggle && (
-          <button
+          <ActionButton
             type="button"
             role="switch"
             aria-checked={Boolean(value?.fast)}
@@ -475,7 +476,7 @@ export function ModelPicker({
             <span className={`bosun-switch${value?.fast ? " bosun-switch--on" : ""}`}>
               <span className="bosun-switch__thumb" />
             </span>
-          </button>
+          </ActionButton>
         )}
 
         {error && (
@@ -567,16 +568,16 @@ export function ModelPicker({
                   <ChevronLeft size={16} strokeWidth={1.8} />
                   <span>返回</span>
                 </button>
-                <button
+                <ActionButton
                   type="button"
                   className="btn btn--primary"
                   style={{ flex: 2 }}
                   disabled={busy}
                   data-testid="model-switch-confirm"
-                  onClick={() => void applyChoice(pendingSwitch, true)}
+                  onClick={() => applyChoice(pendingSwitch, true)}
                 >
                   {busy ? "切换中…" : "确认切换"}
-                </button>
+                </ActionButton>
               </div>
             </div>
           ) : (
@@ -628,15 +629,15 @@ export function ModelPicker({
               >
                 取消
               </button>
-              <button
+              <ActionButton
                 type="button"
                 className="btn btn--primary btn--sm"
                 data-testid="model-switch-confirm"
                 disabled={busy}
-                onClick={() => void applyChoice(pendingSwitch, true)}
+                onClick={() => applyChoice(pendingSwitch, true)}
               >
                 {busy ? "切换中…" : "切换"}
-              </button>
+              </ActionButton>
             </div>
           </div>
         </div>

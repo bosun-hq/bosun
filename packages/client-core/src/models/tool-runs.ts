@@ -3,7 +3,8 @@ import type { RecordBody } from "@bosun/protocol";
 import type { ToolCallKind, ToolRunItem, ToolStep, ToolStepKind } from "../types.ts";
 import { formatCommandValue } from "./diff-parser.ts";
 import { clipText, plainValue } from "./plain-text.ts";
-import { BUILTIN_SERVER, builtinTool, toolLabel } from "./tool-labels.ts";
+import { messageAttachments } from "./thread-messages.ts";
+import { BUILTIN_SERVER, builtinTool, isImageGeneration, toolLabel } from "./tool-labels.ts";
 import { mcpText, redact, stepApp, stepAppOf, stepArgs, stepFailure, stepResult, stepTitle } from "./tool-steps.ts";
 
 function stepStatus(status: unknown): ToolStep["status"] {
@@ -123,6 +124,7 @@ export function toolRunOf(body: Pick<RecordBody, "kind" | "item" | "status" | "d
         title,
         code,
         ...(exitCode === undefined ? {} : { exitCode }),
+        ...messageAttachments(data.attachments),
         ...(noMatches ? { output: "未找到匹配项 · 退出码 1" } : text(data.output) ? { output: text(data.output), ...cut } : {}),
         call: {
           kind: "shell",
@@ -158,6 +160,8 @@ export function toolRunOf(body: Pick<RecordBody, "kind" | "item" | "status" | "d
   const output = app
     ? status === "failed" ? stepFailure(data.error ?? data.output) : stepResult(name, data.output) ?? ""
     : resultText(data.error ?? data.output);
+  const generated = isImageGeneration(server, name);
+  const prompt = generated ? clipText(plainValue(text(input.prompt)), 2_000) : "";
   // The line shows a built-in tool's own argument, and a step hides what was typed.
   const code = built?.target || app || data.input == null ? "" : JSON.stringify(data.input);
   return {
@@ -171,6 +175,8 @@ export function toolRunOf(body: Pick<RecordBody, "kind" | "item" | "status" | "d
       title: summary,
       ...(code ? { code } : {}),
       ...(output ? { output, ...cut } : {}),
+      ...messageAttachments(data.attachments),
+      ...(generated ? { generatedImage: prompt ? { prompt } : {} } : {}),
       call: {
         kind,
         summary,

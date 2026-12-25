@@ -17,7 +17,7 @@ import {
   type ReassignRow,
   type SubtaskItem,
 } from "@bosun/client-core";
-import { Bullets, Button, Modal } from "./kit.tsx";
+import { ActionButton, Bullets, Button, Modal } from "./kit.tsx";
 import "../styles/limits.css";
 
 /** Moving a subtask to another machine or agent, and giving up an attempt whose machine is gone. */
@@ -158,16 +158,16 @@ function ReassignDialog({ source, offered, onClose, onDone }: {
     <Modal id="reassign-dialog" title={group ? `改派 ${offered.length} 个子任务` : "改派这个子任务？"} onClose={onClose} busy={busy}
       footer={request => <>
         <Button testId="reassign-cancel" label="取消" variant="tertiary" disabled={busy} onClick={request} />
-        <Button testId="reassign-confirm" label="改派" busyLabel="正在改派…" variant="primary" busy={busy} disabled={!ready} onClick={() => void confirm()} />
+        <Button testId="reassign-confirm" label="改派" busyLabel="正在改派…" variant="primary" busy={busy} disabled={!ready} onClick={() => confirm()} />
       </>}>
       <div className="move-rows" data-testid="reassign-rows">
         {rows.map(other => <Destination key={other.key} row={other} picked={other.key === row?.key} onPick={() => pick(other.key)} />)}
       </div>
       {row && (
-        <button type="button" role="switch" className="move-carry" data-testid="reassign-carry" aria-checked={carries} disabled={blocked !== undefined || busy} onClick={toggle}>
+        <ActionButton type="button" role="switch" className="move-carry" data-testid="reassign-carry" aria-checked={carries} disabled={blocked !== undefined || busy} onClick={toggle}>
           <span className="move-carry__track" aria-hidden="true" />
           <span>带上子会话摘要和已改文件清单<small>{blocked ?? "文件内容不会复制。"}</small></span>
-        </button>
+        </ActionButton>
       )}
       {carries && (
         <div className="move-carried">
@@ -175,7 +175,7 @@ function ReassignDialog({ source, offered, onClose, onDone }: {
           {unread !== undefined || (!group && !preview) ? (
             <div className="move-unread">
               <span data-testid="reassign-excerpt-status" role="status">{unread ?? "正在读取摘要…"}</span>
-              {unread !== undefined && <Button testId="reassign-excerpt-retry" label="重试" variant="tertiary" compact onClick={() => void fetchPreviews()} />}
+              {unread !== undefined && <Button testId="reassign-excerpt-retry" label="重试" variant="tertiary" compact onClick={() => fetchPreviews()} />}
             </div>
           ) : !group && preview && (
             <>
@@ -247,7 +247,7 @@ export function SubtaskMoveNotes({ task, source, withReassign = false }: { task:
         <Modal id="give-up-dialog" title="放弃原尝试？" onClose={() => setAsking(false)} busy={busy}
           footer={request => <>
             <Button testId="give-up-cancel" label="取消" variant="primary" disabled={busy} onClick={request} />
-            <Button testId="give-up-confirm" label="放弃原尝试" busyLabel="正在放弃…" busy={busy} onClick={() => void abandon()} />
+            <Button testId="give-up-confirm" label="放弃原尝试" busyLabel="正在放弃…" busy={busy} onClick={() => abandon()} />
           </>}>
           <Bullets lines={giveUpLines(nameOf(giveUp.target) ?? "另一台机器")} />
         </Modal>

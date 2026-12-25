@@ -247,6 +247,9 @@ pub struct ThreadProjectView {
     pub brief: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brief_before: Option<serde_json::Value>,
+    /// A copy of a conversation that another program wrote.
+    #[serde(default)]
+    pub imported: bool,
     /// The ticket that this thread was started from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket_id: Option<String>,
@@ -833,6 +836,9 @@ pub struct ThreadDetailView {
     pub item_runs: HashMap<String, String>,
     #[serde(skip)]
     pub run_runtimes: HashMap<String, RuntimeId>,
+    /// Where the files of each message and tool are kept, with their keys, by item. They never reach the page.
+    #[serde(skip)]
+    pub attachment_refs: HashMap<String, Vec<serde_json::Value>>,
 }
 
 impl ThreadDetailView {
@@ -1040,12 +1046,17 @@ pub struct SettingsView {
     /// Set while this computer could run tasks for the account and does not yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_machine_offer: Option<LocalMachineOffer>,
+    /// The server can delete a thread for good.
+    #[serde(default)]
+    pub thread_deletion: bool,
     /// The computer that this app runs on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_machine: Option<LocalMachineView>,
     /// This version of the app can't read the sign-in of an earlier one, so the person signs in again.
     #[serde(default)]
     pub earlier_sign_in_unreadable: bool,
+    /// An earlier build signed in on this computer, and its keys can be read if the person allows it.
+    pub earlier_sign_in_locked: bool,
     /// The person has seen the page with the agents of this computer.
     #[serde(default)]
     pub agent_setup_done: bool,

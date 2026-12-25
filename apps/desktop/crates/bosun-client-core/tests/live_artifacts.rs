@@ -1093,3 +1093,70 @@ async fn open_artifact_serves_verified_content_from_a_loopback_session() {
 
     h.finish();
 }
+
+/// The bytes of a file, or the code of the refusal.
+async fn attachment(h: &Harness, item: &str, id: &str) -> Result<Vec<u8>, String> {
+    let read = ClientAction::ReadAttachment {
+        thread_id: h.thread_id.clone(),
+        item_id: item.into(),
+        attachment_id: id.into(),
+    };
+    match h.engine.dispatch(read).await {
+        Ok(ActionOutcome::ProjectFile { format, bytes, .. }) if format == "blob" => Ok(bytes),
+        Err(EngineError::CommandRejected(code)) => Err(code),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn images_of_messages_and_tools_are_read_by_id_and_their_keys_stay_out_of_the_page() {
+    let mut h = Harness::start(false).await;
+    let (shot, _) = h.seal(b"screenshot");
+    let (drawn, _) = h.seal(b"drawing");
+    let file = |id: &str, reference: &BlobReference| {
+        json!({
+            "id": id, "name": format!("{id}.png"), "mime": "image/png", "size": reference.size,
+            "blob": reference.blob, "fileKey": reference.file_key,
+        })
+    };
+    let mut local = file("local", &drawn);
+    local["writerLocal"] = json!(true);
+    let mut own = file("own", &drawn);
+    own["storageId"] = json!("stg_aaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let record = |item: &str, kind: &str, data: Value| RecordBody {
+        item: item.into(),
+        kind: kind.into(),
+        run: None,
+        ts: 6_000,
+        status: "completed".into(),
+        data,
+        native: None,
+    };
+    h.publish(vec![
+        record("itm_ask", "user_message", json!({ "text": "look", "attachments": [file("shot", &shot)] })),
+        record(
+            "itm_draw",
+            "tool_call",
+            json!({ "server": "codex", "name": "imageGeneration", "attachments": [file("drawn", &drawn), local, own] }),
+        ),
+    ])
+    .await;
+
+    assert_eq!(attachment(&h, "itm_ask", "shot").await.as_deref(), Ok(&b"screenshot"[..]));
+    assert_eq!(attachment(&h, "itm_draw", "drawn").await.as_deref(), Ok(&b"drawing"[..]));
+    assert_eq!(attachment(&h, "itm_ask", "drawn").await, Err("attachment_not_synced".into()));
+    assert_eq!(attachment(&h, "itm_draw", "local").await, Err("attachment_writer_local".into()));
+    assert_eq!(attachment(&h, "itm_draw", "own").await, Err("unsupported_storage".into()));
+
+    let page = serde_json::to_string(&h.engine.all_thread_details()[&h.thread_id]).unwrap();
+    assert!(page.contains("drawn.png") && page.contains("shot.png"));
+    for reference in [&shot, &drawn] {
+        assert!(!page.contains(&reference.blob) && !page.contains(&reference.file_key));
+    }
+
+    h.storage.lock().unwrap().tampered = true;
+    assert_eq!(attachment(&h, "itm_ask", "shot").await, Err("attachment_corrupted".into()));
+    h.storage.lock().unwrap().tampered = false;
+    h.storage.lock().unwrap().objects.clear();
+    assert_eq!(attachment(&h, "itm_ask", "shot").await, Err("attachment_expired".into()));
+}

@@ -8,6 +8,8 @@ import {
   X,
 } from "lucide-react";
 import {
+  addQuote,
+  type DraftQuote,
   dispatchTargets,
   workspaceKind,
   daemonText,
@@ -35,6 +37,7 @@ import { ActiveBrowserShareBanner, ThreadWakeBar } from "../components/Automatio
 import { ChoiceSelect, SearchInput } from "../components/FormControls.tsx";
 import { FileChangesCard, TurnFiles } from "../components/FileChanges.tsx";
 import { AssistantMessage, TaskResult, UserMessage } from "../components/Messages.tsx";
+import { GeneratedImage } from "../components/GeneratedImage.tsx";
 import { ThinkingLine, ThoughtLine, ToolRunRow } from "../components/ToolCalls.tsx";
 import { Notice, Warnings } from "../components/Notices.tsx";
 import { filterToolSteps, settleStops, switchesInPlace, timelineRows, turnAnswers, type TimelineRow } from "../timeline/work.ts";
@@ -64,6 +67,8 @@ import { useModeRequest } from "../components/useModeRequest.ts";
 import { QueuedBubbles } from "../components/QueuedBubbles.tsx";
 import type { ProjectFiles } from "../components/useProjectFiles.ts";
 import { sendWithDiffNotes } from "../state/diff-notes.ts";
+import { sendKept } from "../state/drafts.ts";
+import { DraftRecovery } from "../components/ComposerDrafts.tsx";
 import {
   ApprovalCard,
   ArtifactCard,
@@ -95,7 +100,7 @@ function subtaskResultTitle(items: readonly TimelineItem[], result: NonNullable<
 /** How far a row stands from the next one. */
 function rowSpacing({ kind }: TimelineRow): "message" | "work" | "card" {
   if (kind === "user" || kind === "assistant" || kind === "notice" || kind === "warnings" || kind === "thread_result") return "message";
-  return kind === "thought" || kind === "calls" || kind === "files" || kind === "rollup" ? "work" : "card";
+  return kind === "thought" || kind === "calls" || kind === "files" || kind === "rollup" || kind === "drawing" ? "work" : "card";
 }
 
 export function ThreadScreen({
@@ -111,6 +116,8 @@ export function ThreadScreen({
   onDraftChange,
   attachments,
   onAttachmentsChange,
+  quotes: keptQuotes,
+  onQuotesChange,
   paneId,
   paneFocused = true,
   canClosePane = false,
@@ -146,6 +153,8 @@ export function ThreadScreen({
   onDraftChange?: (next: string) => void;
   attachments?: PendingAttachment[];
   onAttachmentsChange?: React.Dispatch<React.SetStateAction<PendingAttachment[]>>;
+  quotes?: DraftQuote[];
+  onQuotesChange?: React.Dispatch<React.SetStateAction<DraftQuote[]>>;
   paneId?: string;
   paneFocused?: boolean;
   canClosePane?: boolean;
@@ -177,7 +186,11 @@ export function ThreadScreen({
   const [highlightedId, setHighlightedId] = useState<string | null>(focusItemId ?? null);
   const [batchBusy, setBatchBusy] = useState(false);
   const [findQuery, setFindQuery] = useState("");
-  const messageLinks = useMemo(() => (onOpenThread ? { openThread: (id: string) => onOpenThread(id as ThreadId) } : {}), [onOpenThread]);
+  const { path: projectRoot = "", workspaceMode, machineName = "" } = snapshot?.summary.location ?? {};
+  const messageLinks = useMemo(() => ({
+    ...(onOpenThread ? { openThread: (id: string) => onOpenThread(id as ThreadId) } : {}),
+    pictures: { source, threadId, projectRoot, scratch: workspaceMode === "scratch", machine: machineName },
+  }), [onOpenThread, source, threadId, projectRoot, workspaceMode, machineName]);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
@@ -283,6 +296,10 @@ export function ThreadScreen({
   }, [source, threadId, unread]);
 
   const { sending, track } = useSendingMessages(threadId, snapshot);
+  const [ownQuotes, setOwnQuotes] = useState<DraftQuote[]>([]);
+  const [focusOnQuote, setFocusOnQuote] = useState(0);
+  const quotes = keptQuotes ?? ownQuotes;
+  const setQuotes = onQuotesChange ?? setOwnQuotes;
   const preparing = usePreparing(snapshot);
   const limits = useLimitStrip(source, snapshot?.summary, machine, snapshot?.queued.length ?? 0);
   const runtimeSwitch = useRuntimeSwitch(source, snapshot?.summary, snapshot?.queued.length ?? 0);
@@ -506,6 +523,21 @@ export function ThreadScreen({
     </>
   );
 
+  const quote = canSend
+    ? (piece: DraftQuote) => {
+        setQuotes(prev => addQuote(prev, piece));
+        setFocusOnQuote(n => n + 1);
+      }
+    : undefined;
+  /** Sends with the notes on the diff, and shows the message until the thread has it. */
+  const deliver = (text: string, attachments: PendingAttachment[], send: (full: string) => Promise<void>) =>
+    sendWithDiffNotes(threadId, text, full =>
+      track(full, attachments, async () => {
+        await sendKept(threadId, full, attachments.map(a => a.name), () => send(full));
+        // The mark was about the work before this message.
+        if (summary.workStatus) void source.setThreadWorkStatus?.(threadId, null).catch(() => {});
+      }));
+
   const rowContent = (item: TimelineRow): React.ReactNode => {
     switch (item.kind) {
       case "user":
@@ -521,7 +553,7 @@ export function ThreadScreen({
             />
           );
         }
-        return <UserMessage item={item} last={item.id === lastMessage} />;
+        return <UserMessage item={item} last={item.id === lastMessage} onQuote={quote} />;
 
       case "assistant": {
         const live = !!item.streaming && summary.running;
@@ -532,6 +564,7 @@ export function ThreadScreen({
             footer={answers.owners.has(item.id)}
             open={live || (item.id === answers.tail && summary.running)}
             last={item.id === lastMessage}
+            onQuote={quote}
             {...(chat.executionLocation && item.id === answers.tail ? { meta: `${summary.location.machineName} · ${item.runtime ?? summary.location.runtime}` } : {})}
             {...(item.streaming && offline ? { warning: "联系不上，可能还在继续" } : {})}
           />
@@ -628,6 +661,9 @@ export function ThreadScreen({
         if (item.limit) return <LimitNotice item={item} source={source} thread={summary} />;
         if (item.code === "limit_resumed") return <LimitDivider item={item} />;
         return <Notice item={item} working={summary.running} />;
+
+      case "drawing":
+        return <GeneratedImage row={item} />;
 
       case "warnings":
         return <Warnings row={item} />;
@@ -865,6 +901,10 @@ export function ThreadScreen({
         {...(onDraftChange ? { onDraftChange } : {})}
         {...(attachments !== undefined ? { attachments } : {})}
         {...(onAttachmentsChange ? { onAttachmentsChange } : {})}
+        quotes={quotes}
+        onQuotesChange={setQuotes}
+        focusRequest={focusOnQuote}
+        drafts={<DraftRecovery key={threadId} snapshot={snapshot} />}
         onModelChange={choice => {
           // The machine changes the runtime of a paused thread only along with the end of the pause.
           if (summary.usagePause && choice.runtimeId !== summary.location.runtimeId) return runtimeSwitch.ask(choice);
@@ -875,10 +915,10 @@ export function ThreadScreen({
         clearsAtOnce
         onSend={(text, attachments) => {
           goToNewest();
-          return sendWithDiffNotes(threadId, text, full => track(full, attachments, () => source.sendMessage(threadId, full, attachments)));
+          return deliver(text, attachments, full => source.sendMessage(threadId, full, attachments));
         }}
-        onSteer={(text, attachments) => sendWithDiffNotes(threadId, text, full => track(full, attachments, () => source.steer(threadId, full, attachments)))}
-        onQueue={(text, attachments) => sendWithDiffNotes(threadId, text, full => track(full, attachments, () => source.queueMessage(threadId, full, attachments)))}
+        onSteer={(text, attachments) => deliver(text, attachments, full => source.steer(threadId, full, attachments))}
+        onQueue={(text, attachments) => deliver(text, attachments, full => source.queueMessage(threadId, full, attachments))}
         onInterrupt={() => source.interrupt(threadId)}
         {...(onNewThread ? { onNewThread } : {})}
         {...(onToggleTerminal ? { onToggleTerminal } : {})}

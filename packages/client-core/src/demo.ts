@@ -2773,6 +2773,13 @@ export function deriveWebPushCekAndNonce(
     return { text: DEMO_FILE_TEXT[path] ?? `// ${path}\n`, truncated: false };
   }
 
+  async readAttachment(threadId: ThreadId, itemId: string, attachmentId: string): Promise<Uint8Array> {
+    const item = this.getThreadOrThrow(threadId).items.find(entry => entry.id === itemId);
+    const url = item?.kind === "user" ? item.attachments?.find(file => file.id === attachmentId)?.previewUrl : undefined;
+    if (!url) throw new ProtocolError("attachment_not_synced", "还没同步到这台设备");
+    return new Uint8Array(await (await fetch(url)).arrayBuffer());
+  }
+
   async markThreadRead(threadId: ThreadId): Promise<void> {
     const snap = this.threadsMap.get(threadId);
     if (!snap || snap.summary.unread === 0) return;
@@ -2839,6 +2846,20 @@ export function deriveWebPushCekAndNonce(
     this.mark(threadId, "title", title);
   }
 
+  async setThreadTicketKey(threadId: ThreadId, key: string | null): Promise<void> {
+    this.mark(threadId, "ticketKey", key);
+  }
+
+  canDeleteThread(): boolean {
+    return true;
+  }
+
+  async deleteThread(threadId: ThreadId): Promise<void> {
+    this.getThreadOrThrow(threadId);
+    this.threadsMap.delete(threadId);
+    this.emit({ type: "threads" });
+  }
+
   async setThreadWorkStatus(threadId: ThreadId, value: WorkStatus | null): Promise<void> {
     this.mark(threadId, "workStatus", value ? { value, at: this.now() } : undefined);
   }
@@ -2851,7 +2872,7 @@ export function deriveWebPushCekAndNonce(
     this.mark(chatId, "ticketMarks", { ...this.getThreadOrThrow(chatId).summary.ticketMarks, [ticketId]: mark });
   }
 
-  private mark<K extends "title" | "workStatus" | "group" | "ticketMarks">(threadId: ThreadId, field: K, value: ThreadSummary[K] | undefined): void {
+  private mark<K extends "title" | "workStatus" | "ticketKey" | "group" | "ticketMarks">(threadId: ThreadId, field: K, value: ThreadSummary[K] | undefined): void {
     const { summary } = this.getThreadOrThrow(threadId);
     if (value === undefined) delete summary[field];
     else summary[field] = value;

@@ -540,6 +540,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         item_runtimes: Default::default(),
         item_runs: Default::default(),
         run_runtimes: Default::default(),
+        attachment_refs: Default::default(),
     };
 
     let thr2_summary = ThreadSummaryView {
@@ -600,6 +601,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         item_runtimes: Default::default(),
         item_runs: Default::default(),
         run_runtimes: Default::default(),
+        attachment_refs: Default::default(),
     };
 
     let thr3_summary = ThreadSummaryView {
@@ -660,6 +662,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         item_runtimes: Default::default(),
         item_runs: Default::default(),
         run_runtimes: Default::default(),
+        attachment_refs: Default::default(),
     };
 
     let thr4_summary = ThreadSummaryView {
@@ -709,6 +712,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         item_runtimes: Default::default(),
         item_runs: Default::default(),
         run_runtimes: Default::default(),
+        attachment_refs: Default::default(),
     };
 
     let subtasks = vec![
@@ -948,8 +952,10 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             installed_editors: vec![EditorId::Cursor, EditorId::VsCode, EditorId::Zed],
             local_daemon_running: true,
             local_machine_offer: None,
+            thread_deletion: false,
             local_machine: None,
             earlier_sign_in_unreadable: false,
+            earlier_sign_in_locked: false,
             agent_setup_done: true,
             pending_account: None,
             account_switch: None,

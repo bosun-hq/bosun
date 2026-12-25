@@ -7,6 +7,7 @@ import {
   type WorkTask,
 } from "@bosun/client-core";
 import { TicketModal } from "./TicketModal.tsx";
+import { ActionButton } from "./kit.tsx";
 
 const GROUP_MAX = 64;
 
@@ -45,9 +46,9 @@ export function TaskMarks({ task, source, groups }: { task: WorkTask; source: Bo
         {task.group ?? "分组"}
       </button>
       {settled && !archived && (
-        <button type="button" data-testid={`task-done:${task.id}`} className="btn btn--ghost btn--sm" aria-busy={busy || undefined} disabled={busy} onClick={() => void mark()}>
+        <ActionButton type="button" data-testid={`task-done:${task.id}`} className="btn btn--ghost btn--sm" busy={busy} disabled={busy} onClick={() => mark()}>
           {busy ? "正在保存…" : done ? "标为未完成" : "标为完成"}
-        </button>
+        </ActionButton>
       )}
       {grouping && (
         <GroupDialog
@@ -102,18 +103,18 @@ export function GroupDialog({
       busy={busy}
       onClose={onClose}
       onSubmit={() => {
-        if (wanted && wanted !== name) void save(wanted);
+        if (wanted && wanted !== name) return save(wanted);
       }}
       footer={
         <>
           {removable && (
-            <button type="button" className="btn btn--ghost bosun-ticket__delete" data-testid="task-group-remove" disabled={busy} onClick={() => void save(null)}>
+            <ActionButton type="button" className="btn btn--ghost bosun-ticket__delete" data-testid="task-group-remove" disabled={busy} onClick={() => save(null)}>
               移出分组
-            </button>
+            </ActionButton>
           )}
-          <button type="submit" className="btn btn--primary" data-testid="task-group-save" aria-busy={busy || undefined} disabled={busy || !wanted || wanted === name}>
+          <ActionButton type="submit" className="btn btn--primary" data-testid="task-group-save" disabled={busy || !wanted || wanted === name}>
             {busy ? "正在保存…" : "保存"}
-          </button>
+          </ActionButton>
         </>
       }
     >

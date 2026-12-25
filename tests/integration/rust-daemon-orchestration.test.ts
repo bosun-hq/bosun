@@ -785,6 +785,7 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
 
   describe("across machines", () => {
     let source: typeof t.source, target: typeof t.target, parent: string, project: string, machine: string;
+    const asking = { taskPolicyDefaultDecision: "ask" };
     const trusting = { trustedAutoAccept: true, taskPolicyDefaultDecision: "accept" };
     const start = async (config: Parameters<typeof twoMachines>[0] = { target: trusting }) => {
       t = await twoMachines(config);
@@ -803,22 +804,18 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
     const job = (text: string, extra: Record<string, unknown> = {}) => ({ target: machine, project, runtime: "codex", text, ...extra });
 
     test("the target shows all of a long task before its user decides", async () => {
-      await start({});
+      await start({ target: asking });
       const text = "很长的任务，".repeat(100) + "最后一步";
       await source.send(parent, run({ call: "spawn_task", args: job(text) }, { say: "spawned" }));
-      const ask = await source.waitFor(parent, r => r.kind === "approval_request" && r.status === "waiting", "spawn approval");
-      await source.decide(parent, ask);
       const { attempt } = await spawned(source);
       const { data } = await target.incoming(attempt);
       expect(data.text).toBe(text);
       expect(text.startsWith(data.textPreview as string) && data.textPreview !== text).toBe(true);
     }, 60_000);
 
-    test("both users are asked, and the child runs on the other machine", async () => {
-      await start({});
+    test("the user of the other machine is asked, and the child runs on the other machine", async () => {
+      await start({ target: asking });
       await source.send(parent, run({ call: "spawn_task", args: job("remote work") }, { say: "spawned" }));
-      const ask = await source.waitFor(parent, r => r.kind === "approval_request" && r.status === "waiting", "spawn approval");
-      expect((await source.decide(parent, ask)).outcome).toBe("accepted");
       const { task, attempt } = await spawned(source);
       await settled(parent, task, "pending_policy");
       expect(target.prompts()).toEqual([]);
@@ -838,12 +835,10 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
     }, 90_000);
 
     test("a request outlives a restart of the target, and every end of it reaches the parent", async () => {
-      await start({});
+      await start({ target: asking });
       const offer = async (text: string) => {
         const before = source.tools("spawn_task").length;
         await source.send(parent, run({ call: "spawn_task", args: job(text) }, { say: "spawned" }));
-        const ask = await source.waitFor(parent, r => r.kind === "approval_request" && r.status === "waiting", "spawn approval");
-        await source.decide(parent, ask);
         const { task, attempt } = await spawned(source, "spawn_task", before + 1);
         await settled(parent, task, "pending_policy");
         return { task, card: await target.incoming(attempt) };
@@ -889,9 +884,8 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
     }, 60_000);
 
     test("a request the user accepts after the rules changed never starts, and the parent is told", async () => {
-      await start({});
+      await start({ target: asking });
       await source.send(parent, run({ call: "spawn_task", args: job("remote work") }, { say: "spawned" }));
-      await source.decide(parent, await source.waitFor(parent, r => r.kind === "approval_request" && r.status === "waiting", "spawn approval"));
       const { task, attempt } = await spawned(source);
       const request = await target.incoming(attempt);
       expect(await target.client.call({ op: "machine_task_policy_set", patch: { default: { projects: ["prj_other"] } } })).toMatchObject({ outcome: "accepted" });
@@ -902,9 +896,8 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
     }, 90_000);
 
     test("a cancel of the parent withdraws the request on the target", async () => {
-      await start({});
+      await start({ target: asking });
       await source.send(parent, run({ call: "spawn_task", args: job("remote work") }, { say: "spawned" }));
-      await source.decide(parent, await source.waitFor(parent, r => r.kind === "approval_request" && r.status === "waiting", "spawn approval"));
       const { task, attempt } = await spawned(source);
       const request = await target.incoming(attempt);
       await settled(parent, task, "pending_policy");

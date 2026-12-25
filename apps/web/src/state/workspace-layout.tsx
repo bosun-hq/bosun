@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import type { PendingAttachment, ThreadId } from "@bosun/client-core";
+import { useCallback, useEffect, useState, type SetStateAction } from "react";
+import { addQuote, type DraftQuote, type PendingAttachment, type ThreadId } from "@bosun/client-core";
 
 export interface WorkspacePane {
   id: string;
@@ -22,6 +22,7 @@ export interface WorkspaceLayoutState {
 export interface PaneDraftState {
   text: string;
   attachments: PendingAttachment[];
+  quotes: DraftQuote[];
 }
 
 interface ScopedWorkspaceState {
@@ -118,17 +119,30 @@ export function paneDraftKey(paneId: string, threadId: ThreadId): string {
   return `${paneId}::${threadId}`;
 }
 
-function pruneDraftsByPrefixes(
+const NO_DRAFT: PaneDraftState = { text: "", attachments: [], quotes: [] };
+
+/** Puts one draft in front of another. */
+export function joinDrafts(first: PaneDraftState, second: PaneDraftState): PaneDraftState {
+  return {
+    text: [...new Set([first.text, second.text])].filter(t => t.trim()).join("\n\n"),
+    attachments: [...first.attachments, ...second.attachments],
+    quotes: second.quotes.reduce(addQuote, first.quotes),
+  };
+}
+
+/** Panes that close leave what was typed in them to another one. */
+function handDraftsOver(
   drafts: Record<string, PaneDraftState>,
-  prefixes: readonly string[],
+  closed: readonly string[],
+  toPaneId: string,
 ): Record<string, PaneDraftState> {
-  let changed = false;
   const next: Record<string, PaneDraftState> = {};
-  for (const [k, v] of Object.entries(drafts)) {
-    if (prefixes.some(pre => k.startsWith(pre))) changed = true;
-    else next[k] = v;
+  for (const [key, draft] of Object.entries(drafts)) {
+    const at = key.indexOf("::");
+    const to = closed.includes(key.slice(0, at)) ? paneDraftKey(toPaneId, key.slice(at + 2)) : key;
+    next[to] = next[to] ? joinDrafts(next[to], draft) : draft;
   }
-  return changed ? next : drafts;
+  return next;
 }
 
 function createScopedState(accountKey: string): ScopedWorkspaceState {
@@ -174,14 +188,14 @@ export function useWorkspaceLayout(accountKey: string) {
   );
 
   const updateActiveDesktop = useCallback(
-    (fn: (desk: WorkspaceDesktop) => WorkspaceDesktop, prunePaneId?: string) => {
+    (fn: (desk: WorkspaceDesktop) => WorkspaceDesktop, closedPaneId?: string) => {
       updateScoped(cur => {
         const nextDesktops = cur.layout.desktops.map(d =>
           d.id === cur.layout.activeDesktopId ? fn(d) : d,
         );
-        const nextDrafts = prunePaneId
-          ? pruneDraftsByPrefixes(cur.paneDrafts, [`${prunePaneId}::`])
-          : cur.paneDrafts;
+        const desk = nextDesktops.find(d => d.id === cur.layout.activeDesktopId);
+        const closed = closedPaneId && desk && !desk.panes.some(p => p.id === closedPaneId);
+        const nextDrafts = closed ? handDraftsOver(cur.paneDrafts, [closedPaneId], desk.focusedPaneId) : cur.paneDrafts;
         return {
           ...cur,
           layout: { ...cur.layout, desktops: nextDesktops },
@@ -321,10 +335,7 @@ export function useWorkspaceLayout(accountKey: string) {
             ? remaining[remaining.length - 1]!.id
             : cur.layout.activeDesktopId;
         const nextDrafts = closing
-          ? pruneDraftsByPrefixes(
-              cur.paneDrafts,
-              closing.panes.map(p => `${p.id}::`),
-            )
+          ? handDraftsOver(cur.paneDrafts, closing.panes.map(p => p.id), remaining.find(d => d.id === activeDesktopId)!.focusedPaneId)
           : cur.paneDrafts;
         return {
           ...cur,
@@ -339,54 +350,41 @@ export function useWorkspaceLayout(accountKey: string) {
 
   const getPaneDraft = useCallback(
     (paneId: string, threadId: ThreadId): PaneDraftState =>
-      paneDrafts[paneDraftKey(paneId, threadId)] ?? { text: "", attachments: [] },
+      paneDrafts[paneDraftKey(paneId, threadId)] ?? NO_DRAFT,
     [paneDrafts],
   );
 
-  const setPaneDraftText = useCallback(
-    (paneId: string, threadId: ThreadId, text: string) => {
+  const updatePaneDraft = useCallback(
+    (paneId: string, threadId: ThreadId, change: (cur: PaneDraftState) => PaneDraftState) => {
       const key = paneDraftKey(paneId, threadId);
       updateScoped(cur => {
-        const curAttachments = cur.paneDrafts[key]?.attachments ?? [];
-        if (!text && curAttachments.length === 0) {
-          if (!(key in cur.paneDrafts)) return cur;
-          const copy = { ...cur.paneDrafts };
-          delete copy[key];
-          return { ...cur, paneDrafts: copy };
+        const next = change(cur.paneDrafts[key] ?? NO_DRAFT);
+        if (next.text || next.attachments.length > 0 || next.quotes.length > 0) {
+          return { ...cur, paneDrafts: { ...cur.paneDrafts, [key]: next } };
         }
-        return {
-          ...cur,
-          paneDrafts: { ...cur.paneDrafts, [key]: { text, attachments: curAttachments } },
-        };
+        if (!(key in cur.paneDrafts)) return cur;
+        const { [key]: _, ...rest } = cur.paneDrafts;
+        return { ...cur, paneDrafts: rest };
       });
     },
     [updateScoped],
   );
 
+  const setPaneDraftText = useCallback(
+    (paneId: string, threadId: ThreadId, text: string) => updatePaneDraft(paneId, threadId, cur => ({ ...cur, text })),
+    [updatePaneDraft],
+  );
+
   const setPaneDraftAttachments = useCallback(
-    (
-      paneId: string,
-      threadId: ThreadId,
-      updater: PendingAttachment[] | ((prev: PendingAttachment[]) => PendingAttachment[]),
-    ) => {
-      const key = paneDraftKey(paneId, threadId);
-      updateScoped(cur => {
-        const curText = cur.paneDrafts[key]?.text ?? "";
-        const current = cur.paneDrafts[key]?.attachments ?? [];
-        const nextAttachments = typeof updater === "function" ? updater(current) : updater;
-        if (!curText && nextAttachments.length === 0) {
-          if (!(key in cur.paneDrafts)) return cur;
-          const copy = { ...cur.paneDrafts };
-          delete copy[key];
-          return { ...cur, paneDrafts: copy };
-        }
-        return {
-          ...cur,
-          paneDrafts: { ...cur.paneDrafts, [key]: { text: curText, attachments: nextAttachments } },
-        };
-      });
-    },
-    [updateScoped],
+    (paneId: string, threadId: ThreadId, next: SetStateAction<PendingAttachment[]>) =>
+      updatePaneDraft(paneId, threadId, cur => ({ ...cur, attachments: typeof next === "function" ? next(cur.attachments) : next })),
+    [updatePaneDraft],
+  );
+
+  const setPaneDraftQuotes = useCallback(
+    (paneId: string, threadId: ThreadId, next: SetStateAction<DraftQuote[]>) =>
+      updatePaneDraft(paneId, threadId, cur => ({ ...cur, quotes: typeof next === "function" ? next(cur.quotes) : next })),
+    [updatePaneDraft],
   );
 
   /** Carries what was typed for a thread, in every pane, over to the thread that goes on for it. */
@@ -400,12 +398,9 @@ export function useWorkspaceLayout(accountKey: string) {
           const to = moves.get(key.slice(at + 2));
           if (!to) continue;
           const toKey = paneDraftKey(key.slice(0, at), to);
-          const present = next[toKey];
+          const present = next[toKey] ?? NO_DRAFT;
           delete next[key];
-          next[toKey] = {
-            text: [present?.text ?? "", draft.text].filter(t => t.trim()).join("\n\n"),
-            attachments: [...(present?.attachments ?? []), ...draft.attachments],
-          };
+          next[toKey] = joinDrafts(present, draft);
           changed = true;
         }
         return changed ? { ...cur, paneDrafts: next } : cur;
@@ -437,6 +432,8 @@ export function useWorkspaceLayout(accountKey: string) {
     closeDesktop,
     setPaneDraftText,
     setPaneDraftAttachments,
+    setPaneDraftQuotes,
+    updatePaneDraft,
     moveDrafts,
     clearDrafts,
   };

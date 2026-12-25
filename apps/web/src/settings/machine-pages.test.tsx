@@ -46,6 +46,7 @@ it("adds a usage source only over a safe address", async () => {
   click("usage-source-save");
   expect(screen.getByTestId("usage-source-error")).toBeInTheDocument();
   expect(add).not.toHaveBeenCalled();
+  await waitFor(() => expect(screen.getByTestId("usage-source-save")).toBeEnabled());
   fireEvent.change(url, { target: { value: "https://relay.test/usage" } });
   click("usage-source-save");
   await waitFor(() => expect(screen.queryByTestId("usage-source-dialog")).toBeNull());

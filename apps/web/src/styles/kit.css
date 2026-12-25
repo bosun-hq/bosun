@@ -16,7 +16,16 @@
 .kit-btn--danger { background: var(--danger); color: var(--primary-foreground); }
 .kit-btn--danger:hover:not(:disabled) { opacity: 0.9; }
 .kit-btn--danger-soft { background: var(--danger-bg); color: var(--danger); }
-.kit-spinner { display: inline-flex; flex-shrink: 0; animation: bosun-spin-anim 800ms linear infinite; }
+/* The spinner takes the place of the button's icon. */
+button[aria-busy="true"] { cursor: default; }
+button[aria-busy="true"] > .kit-spinner ~ svg { display: none; }
+.bosun-toggle__thumb .kit-spinner { color: var(--surface); }
+.bosun-toggle--on .bosun-toggle__thumb .kit-spinner { color: var(--primary); }
+.bosun-toggle__thumb { display: inline-flex; align-items: center; justify-content: center; }
+button[aria-busy="true"]:disabled { opacity: 1; }
+/* A button that works keeps its color: only one that cannot be used is gray. */
+.btn--primary[aria-busy="true"]:disabled { background: var(--primary); color: var(--primary-foreground); }
+.kit-spinner { display: inline-flex; vertical-align: middle; flex-shrink: 0; animation: bosun-spin-anim 800ms linear infinite; }
 .kit-text-btn { flex-shrink: 0; height: 28px; padding: 0 8px; border-radius: 999px; font-size: 13px; line-height: 20px; font-weight: 500; color: var(--title); }
 .kit-text-btn:hover { background: var(--fill-weak); }
 .kit-text-btn:active { background: var(--fill); }
@@ -56,13 +65,29 @@
 .kit-more__button { display: flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: 50%; color: var(--subtitle); }
 .kit-more__button:hover, .kit-more__button[aria-expanded="true"] { background: var(--fill-weak); }
 .kit-more__button:active { background: var(--fill); }
-.kit-menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 20; width: 184px; padding: 4px; border: 1px solid var(--hairline); border-radius: 12px; background: var(--popover); box-shadow: var(--shadow-md); animation: kit-rise 120ms var(--ease-out); }
-.kit-menu[data-up] { top: auto; bottom: calc(100% + 4px); }
-.kit-menu button { width: 100%; height: 32px; padding: 0 10px; border-radius: 8px; text-align: left; font-size: 14px; color: var(--title); }
-.kit-menu button:hover, .kit-menu button:focus-visible { background: var(--fill); outline: none; }
-.kit-menu button[data-danger] { color: var(--danger); }
-.kit-menu button[data-danger]:hover, .kit-menu button[data-danger]:focus-visible { background: var(--danger-bg); }
-.kit-menu button[data-dim] { opacity: 0.45; }
+/* Above dialogs and sheets, which open menus of their own. */
+.kit-menu { position: fixed; z-index: 230; width: 184px; max-width: calc(100vw - 16px); padding: 4px; overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--hairline); border-radius: 12px; background: var(--popover); box-shadow: var(--shadow-md); outline: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; animation: kit-pop 180ms var(--ease-out); }
+.kit-menu:focus-visible { outline: none; box-shadow: var(--shadow-md); }
+.kit-menu__item:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; box-shadow: none; }
+.kit-menu[data-up] { animation-name: kit-pop-up; }
+.kit-menu[data-closing] { pointer-events: none; opacity: 0; transform: translateY(-4px) scale(0.96); transition: opacity 130ms cubic-bezier(0.4, 0, 1, 1), transform 130ms cubic-bezier(0.4, 0, 1, 1); }
+.kit-menu[data-closing][data-up] { transform: translateY(4px) scale(0.96); }
+.kit-menu__glide { position: absolute; top: 0; left: 0; border-radius: 8px; background: var(--fill-weak); opacity: 0; pointer-events: none; transition: opacity 100ms var(--ease-out); }
+.kit-menu__glide[data-on] { opacity: 1; }
+.kit-menu__glide[data-moves] { transition: opacity 100ms var(--ease-out), transform 160ms var(--ease-out), height 160ms var(--ease-out); }
+.kit-menu__glide[data-danger] { background: var(--danger-bg); }
+.kit-menu__item { position: relative; display: flex; align-items: center; gap: 8px; width: 100%; height: 32px; padding: 0 10px; border-radius: 8px; text-align: left; font-size: 14px; line-height: 20px; color: var(--title); outline: none; }
+.kit-menu__item + .kit-menu__item { margin-top: 2px; }
+.kit-menu__label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kit-menu__item[data-danger] { color: var(--danger); }
+.kit-menu__item[data-dim], .kit-menu__item:disabled { opacity: 0.4; }
+.kit-menu__item[aria-busy="true"]:disabled { opacity: 1; }
+.kit-menu__item:active { background: var(--fill-weak); }
+.kit-menu__item[data-danger]:active { background: var(--danger-bg); }
+.kit-menu__hint { flex-shrink: 0; font-size: 12px; color: var(--helper); }
+.kit-menu__rule { height: 1px; margin: 4px 0; background: var(--hairline); }
+.kit-menu__sub { margin: 2px 0 2px 8px; padding-left: 4px; border-left: 1px solid var(--hairline); }
+.kit-menu__error { margin: 0; padding: 4px 10px 6px; font-size: 12px; line-height: 16px; color: var(--danger); }
 
 @media (max-width: 559px) {
   .kit-modal-backdrop { align-items: flex-end; padding: 16px 0 0; }
@@ -73,13 +98,16 @@
   .kit-modal__foot .kit-btn { height: 44px; }
   .kit-modal .kit-field input { height: 44px; font-size: 16px; }
   .kit-more__button { width: 44px; height: 44px; }
-  .kit-menu button { height: 44px; }
+  .kit-menu__item { height: 44px; }
 }
 @keyframes kit-fade { from { opacity: 0; } }
 @keyframes kit-rise { from { opacity: 0; transform: translateY(6px) scale(0.97); } }
+@keyframes kit-pop { from { opacity: 0; transform: translateY(-4px) scale(0.96); } }
+@keyframes kit-pop-up { from { opacity: 0; transform: translateY(4px) scale(0.96); } }
 @keyframes kit-slide { from { opacity: 0; transform: translateY(36px); } }
 @media (prefers-reduced-motion: reduce) {
   .kit-modal-backdrop, .kit-modal, .kit-menu { animation: none; }
+  .kit-menu[data-closing], .kit-menu__glide, .kit-menu__glide[data-moves] { transition: none; }
   .kit-btn { transition: none; }
 }
 

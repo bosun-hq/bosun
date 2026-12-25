@@ -23,6 +23,7 @@ import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { TaskRequestRow } from "./TaskRequestRow.tsx";
 import { TaskMarks } from "./TaskMarks.tsx";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
+import { ActionButton } from "./kit.tsx";
 
 export function PullRequestLink({ pr }: { pr: WorkTaskPullRequest }) {
   return (
@@ -98,9 +99,9 @@ function PullRequestFixRow({ fix, source, threadId }: { fix: PullRequestFix; sou
       </span>
       {typeof state === "object" && state && <span role="alert" className="truncate" style={{ color: "var(--danger)" }}>发送未完成：{state.error}</span>}
       {sent && state !== "sending" && <span className="bosun-thread-pr__sent">已发给 Agent</span>}
-      <button type="button" className="btn btn--secondary btn--sm" disabled={state === "sending"} onClick={() => void send()}>
+      <ActionButton type="button" className="btn btn--secondary btn--sm" disabled={state === "sending"} onClick={() => send()}>
         {state === "sending" ? "发送中…" : sent ? "再发一次" : fix.kind === "checks" ? "让 Agent 修复" : "让 Agent 修改"}
-      </button>
+      </ActionButton>
     </div>
   );
 }
@@ -143,8 +144,8 @@ export function taskOffline(task: WorkTask, source: BosunDataSource): string | f
   ].filter(Boolean).join(" · ");
 }
 
-export function taskMeta(task: WorkTask, showProject: boolean, showParent: boolean): string {
-  return [showProject ? task.project.name : null, task.machineName, showParent && task.parentTitle ? `来自 ${task.parentTitle}` : null]
+export function taskMeta(task: WorkTask, showProject: boolean, showParent: boolean, showMachine = true): string {
+  return [showProject ? task.project.name : null, showMachine ? task.machineName : null, showParent && task.parentTitle ? `来自 ${task.parentTitle}` : null]
     .filter(Boolean)
     .join(" · ");
 }
@@ -191,6 +192,7 @@ export function TaskRow({
   groups,
   showProject = false,
   showParent = true,
+  showRoute = false,
   source,
   onOpenTarget,
   onOpenThread,
@@ -201,6 +203,8 @@ export function TaskRow({
   groups?: readonly string[];
   showProject?: boolean;
   showParent?: boolean;
+  /** Shows the machine, and which one sent the task there, in a pill of its own. */
+  showRoute?: boolean;
   source: BosunDataSource;
   onOpenTarget: (target: WorkTaskTarget) => void;
   onOpenThread: (threadId: ThreadId, itemId?: string) => void;
@@ -208,6 +212,8 @@ export function TaskRow({
 }) {
   if (task.incoming) return <IncomingTaskCard task={task.incoming} source={source} />;
   const offline = taskOffline(task, source);
+  const from = task.subtask && source.threads().find(t => t.id === task.subtask!.parentThreadId)?.location.machineName;
+  const route = showRoute && (from && from !== task.machineName ? `${from} → ${task.machineName}` : task.machineName);
 
   return (
     <div data-testid={`task-row:${task.id}`} className="bosun-task-row">
@@ -234,8 +240,9 @@ export function TaskRow({
           )}
           <span className="bosun-task-row__meta-line">
             {!task.notStarted && <RuntimeLogo runtime={task.runtime} size={13} />}
+            {route && <span data-testid={`task-route:${task.id}`} className="bosun-task-row__route truncate">{route}</span>}
             <span data-testid={`task-meta:${task.id}`} className="truncate bosun-task-row__meta">
-              {[task.code, taskMeta(task, showProject, showParent)].filter(Boolean).join(" · ")}
+              {[task.code, taskMeta(task, showProject, showParent, !route)].filter(Boolean).join(" · ")}
             </span>
             <span className="tabular bosun-task-row__when">{formatRelativeTime(task.updatedAt)}</span>
           </span>

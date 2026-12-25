@@ -12,6 +12,7 @@ import { ChoiceSelect } from "./FormControls.tsx";
 import { directoryError, FolderPicker, useFolders } from "./FolderPicker.tsx";
 import { SegmentedControl } from "./Primitives.tsx";
 import { useModalFocus } from "./useModalFocus.ts";
+import { ActionButton } from "./kit.tsx";
 
 type Way = "folder" | "clone";
 
@@ -333,15 +334,15 @@ export function AddRepositoryDialog({
           <button type="button" className="btn btn--secondary" onClick={close} disabled={busy}>
             取消
           </button>
-          <button
+          <ActionButton
             type="submit"
             className="btn btn--primary"
             data-testid="add-repository-submit"
-            aria-busy={busy || undefined}
+            busy={busy}
             disabled={busy || !ready || Boolean(blocked)}
           >
             {way === "clone" ? (busy ? "正在克隆…" : "克隆") : busy ? "正在添加…" : "添加"}
-          </button>
+          </ActionButton>
         </footer>
       </form>
     </div>

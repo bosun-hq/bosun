@@ -769,6 +769,7 @@ async fn a_project_file_is_put_together_from_its_frames_and_checked() {
         thread_id: h.thread.clone(),
         path: "src/a.txt".into(),
         list: false,
+        whole: false,
     });
     {
         let mut relay = h.relay.lock().unwrap();

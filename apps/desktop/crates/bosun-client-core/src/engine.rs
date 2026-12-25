@@ -265,6 +265,8 @@ pub enum TaskChange {
     /// `None` leaves the state to what the thread does.
     WorkStatus { value: Option<WorkStatus> },
     Group { name: Option<String> },
+    /// The key of the task in an issue tracker. `None` also hides the one that the title or the branch names.
+    TicketKey { key: Option<String> },
     /// On a main chat, about one of its tickets.
     TicketMark { ticket: String, done: bool, group: Option<String> },
     /// Adds a ticket (`rev` 0) or changes one.
@@ -434,11 +436,19 @@ pub enum ClientAction {
         thread_id: String,
         path: Option<String>,
     },
-    /// Reads one file of a thread's project, or with `list` the files below a directory.
+    /// Reads one file of a thread's project, or with `list` the files below a directory. With `whole`, the file comes
+    /// as it is, up to 32 MB, and not as text.
     ReadProjectFile {
         thread_id: String,
         path: String,
         list: bool,
+        whole: bool,
+    },
+    /// Reads a file that came with a message or that a tool made.
+    ReadAttachment {
+        thread_id: String,
+        item_id: String,
+        attachment_id: String,
     },
     /// Asks a thread's machine to freeze, close or release it because it moves to another machine.
     MoveThread {
@@ -600,6 +610,10 @@ pub enum ClientAction {
     },
     /// Use this computer without an account.
     StartLocalUse,
+    /// The same on a computer that is in an account, which it leaves first. Its conversations stay on it.
+    LeaveAccountForLocalUse,
+    /// Finishes the sign-in that waits for a device with the keys an earlier build kept. The system asks the person.
+    UnlockEarlierSignIn,
     /// The person is done with the page that lists the agents of this computer.
     FinishAgentSetup,
     /// Give up a sign-in that waits for an approval from another device.
@@ -809,6 +823,12 @@ impl std::fmt::Debug for ClientAction {
                 .debug_struct("ReadProjectFile")
                 .field("thread_id", thread_id)
                 .finish(),
+            Self::ReadAttachment { thread_id, item_id, attachment_id } => f
+                .debug_struct("ReadAttachment")
+                .field("thread_id", thread_id)
+                .field("item_id", item_id)
+                .field("attachment_id", attachment_id)
+                .finish(),
             Self::Directory { machine_id, .. } => f
                 .debug_struct("Directory")
                 .field("machine_id", machine_id)
@@ -1004,6 +1024,8 @@ impl std::fmt::Debug for ClientAction {
                 .field("machine_id", machine_id)
                 .finish(),
             Self::StartLocalUse => f.write_str("StartLocalUse"),
+            Self::LeaveAccountForLocalUse => f.write_str("LeaveAccountForLocalUse"),
+            Self::UnlockEarlierSignIn => f.write_str("UnlockEarlierSignIn"),
             Self::AnswerAccountSwitch { accept } => f
                 .debug_struct("AnswerAccountSwitch")
                 .field("accept", accept)
@@ -1337,7 +1359,7 @@ const MAX_ATTACHMENTS_PER_MESSAGE: usize = 16;
 
 /// Reads a device key from the credential store. This app stores the 32 raw bytes; the old desktop
 /// client stored them as base64url text under the same name.
-fn stored_device_key(value: &[u8]) -> Option<[u8; 32]> {
+pub(crate) fn stored_device_key(value: &[u8]) -> Option<[u8; 32]> {
     value.try_into().ok().or_else(|| {
         bosun_crypto::from_b64u_fixed(std::str::from_utf8(value).ok()?).ok()
     })
@@ -1802,6 +1824,16 @@ fn accept_file_reply(d: &mut EngineData, body: Value) -> Option<Value> {
         let _ = pending.waiter.send(result);
     }
     None
+}
+
+/// What the page may know of the files in a record: not where they are kept, and not their keys.
+fn shown_attachments(data: &Value) -> Vec<Value> {
+    data["attachments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|a| json!({ "id": a["id"], "name": a["name"], "size": a["size"], "mime": a["mime"] }))
+        .collect()
 }
 
 /// Collects the reply to one file read (docs/protocol.md §5.6).
@@ -2634,8 +2666,10 @@ impl ClientEngine {
                 installed_editors,
                 local_daemon_running: local_status.running,
                 local_machine_offer: None,
+                thread_deletion: false,
                 local_machine: Some(local_machine::this_computer()),
                 earlier_sign_in_unreadable: false,
+                earlier_sign_in_locked: false,
                 agent_setup_done: first_run.agent_setup_done,
                 account_switch: None,
                 usage_limit: None,
@@ -4422,6 +4456,7 @@ impl ClientEngine {
                         changed_files: vec![],
                         item_runtimes: Default::default(),
                         item_runs: Default::default(),
+                        attachment_refs: Default::default(),
                         run_runtimes: Default::default(),
                     };
 
@@ -4607,8 +4642,12 @@ impl ClientEngine {
                 self.read_workspace(&thread_id, path).await
             }
 
-            ClientAction::ReadProjectFile { thread_id, path, list } => {
-                self.read_project_file(&thread_id, path, list).await
+            ClientAction::ReadProjectFile { thread_id, path, list, whole } => {
+                self.read_project_file(&thread_id, path, list, whole).await
+            }
+
+            ClientAction::ReadAttachment { thread_id, item_id, attachment_id } => {
+                self.read_attachment(&thread_id, &item_id, &attachment_id).await
             }
 
             ClientAction::DecideApproval {
@@ -6159,8 +6198,11 @@ impl ClientEngine {
                 Ok(ActionOutcome::Ok)
             }
 
-            ClientAction::StartLocalUse => {
-                self.start_local_use().await?;
+            ClientAction::UnlockEarlierSignIn => self.unlock_earlier_sign_in().await,
+
+            ClientAction::StartLocalUse | ClientAction::LeaveAccountForLocalUse => {
+                let leave = matches!(action, ClientAction::LeaveAccountForLocalUse);
+                self.start_local_use(leave).await?;
                 Ok(ActionOutcome::Ok)
             }
 
@@ -7488,6 +7530,7 @@ impl ClientEngine {
             d.pending_cmd_acks.clear();
             d.pending_blob_exchanges.clear();
             d.relay_thread_delete = false;
+            d.state.settings.thread_deletion = false;
             d.pending_account_session = None;
             d.pending_oauth = None;
             d.login_methods_session = None;
@@ -8446,6 +8489,7 @@ impl ClientEngine {
         let command = match change {
             TaskChange::WorkStatus { value } => return self.set_thread_meta(thread_id, "workStatus", json!(value)).await,
             TaskChange::Group { name } => return self.set_thread_meta(thread_id, "group", json!(group(name))).await,
+            TaskChange::TicketKey { key } => return self.set_thread_meta(thread_id, "ticket", json!(key)).await,
             TaskChange::TicketMark { ticket, done, group: name } => {
                 let mark = json!({ "done": done, "group": group(name) });
                 return self.set_thread_meta(thread_id, &format!("{TICKET_MARK}{ticket}"), mark).await;
@@ -8613,11 +8657,58 @@ impl ClientEngine {
         Ok(ActionOutcome::Workspace(body))
     }
 
+    /// Fetches a file by the reference in its signed record. The refusal's code says why there is none.
+    async fn read_attachment(
+        &self,
+        thread_id: &str,
+        item_id: &str,
+        attachment_id: &str,
+    ) -> Result<ActionOutcome, EngineError> {
+        let refused = |code: &str| EngineError::CommandRejected(code.to_owned());
+        let entry = {
+            let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .thread_details
+                .get(thread_id)
+                .ok_or_else(|| EngineError::ThreadNotFound(thread_id.to_owned()))?
+                .attachment_refs
+                .get(item_id)
+                .and_then(|files| files.iter().find(|file| file["id"] == attachment_id))
+                .cloned()
+                .ok_or_else(|| refused("attachment_not_synced"))?
+        };
+        if entry["writerLocal"] == true {
+            return Err(refused("attachment_writer_local"));
+        }
+        if !entry["storageId"].is_null() {
+            return Err(refused("unsupported_storage"));
+        }
+        let reference = BlobReference {
+            blob: entry["blob"].as_str().unwrap_or_default().to_owned(),
+            file_key: entry["fileKey"].as_str().unwrap_or_default().to_owned(),
+            size: entry["size"].as_u64().and_then(|size| usize::try_from(size).ok()).unwrap_or(0),
+            storage_id: None,
+        };
+        if !is_blob_id(&reference.blob) {
+            return Err(refused("attachment_corrupted"));
+        }
+        let bytes = self.download_blob(thread_id, &reference).await.map_err(|error| match error {
+            EngineError::ArtifactLoad { code, .. } => refused(match code.as_str() {
+                "not_found" => "attachment_expired",
+                "integrity" | "too_large" => "attachment_corrupted",
+                _ => "attachment_not_synced",
+            }),
+            other => other,
+        })?;
+        Ok(ActionOutcome::ProjectFile { format: "blob".into(), bytes, truncated: false })
+    }
+
     async fn read_project_file(
         &self,
         thread_id: &str,
         path: String,
         list: bool,
+        whole: bool,
     ) -> Result<ActionOutcome, EngineError> {
         let (machine_id, epoch) = {
             let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -8637,6 +8728,8 @@ impl ClientEngine {
         };
         let (op, limit) = if list {
             ("fs.listTree", 4 * 1024 * 1024)
+        } else if whole {
+            ("fs.readBlob", 32 * 1024 * 1024)
         } else {
             ("fs.readFile", 1024 * 1024)
         };
@@ -8929,6 +9022,7 @@ impl ClientEngine {
                     d.state.connection_state = ConnectionState::Connected;
                     d.relay_supports_meta_resume = meta_resume;
                     d.relay_thread_delete = thread_delete;
+                    d.state.settings.thread_deletion = thread_delete;
                     // Replies to exchanges of the previous socket can never arrive.
                     d.pending_blob_exchanges.clear();
                     d.devs_synced = false;
@@ -10930,8 +11024,8 @@ const TICKET_MARK: &str = "ticketMark:";
 fn task_fields_of(ms: &MetaState) -> Map<String, Value> {
     ms.fields
         .iter()
-        .filter(|(name, _)| matches!(name.as_str(), "workStatus" | "group") || name.starts_with(TICKET_MARK))
-        .filter(|(_, (value, _))| !value.is_null())
+        .filter(|(name, _)| matches!(name.as_str(), "workStatus" | "group" | "ticket") || name.starts_with(TICKET_MARK))
+        .filter(|(name, (value, _))| !value.is_null() || *name == "ticket")
         .map(|(name, (value, hlc))| (name.clone(), json!({ "value": value, "at": hlc.wall })))
         .collect()
 }
@@ -11624,6 +11718,7 @@ fn restore_verified_state_from_store(
                 changed_files: vec![],
                 item_runtimes: Default::default(),
                 item_runs: Default::default(),
+                attachment_refs: Default::default(),
                 run_runtimes: Default::default(),
             },
         );
@@ -11828,6 +11923,7 @@ fn read_thread_identity(summary: &mut ThreadSummaryView, header: &Value) {
     project.home_thread_id = home.or(project.home_thread_id.take());
     project.continues = continues.or(project.continues.take());
     project.ticket_id = ticket.or(project.ticket_id.take());
+    project.imported |= header.get("importedFrom").is_some();
     if header.get("role").and_then(Value::as_str) == Some("project") {
         project.role = Some("project".into());
     }
@@ -11857,6 +11953,7 @@ const MACHINE_OPS: &[&str] = &[
     "workspace_action",
     "scratch_list",
     "scratch_remove",
+    "thread_delete",
 ];
 const MACHINE_SETTING_TTL_MS: i64 = 30_000;
 
@@ -11875,6 +11972,7 @@ const MACHINE_REPORT_KEYS: &[&str] = &[
     "workspaceAttach",
     "scratchDirectoryManagement",
     "projectRemoval",
+    "threadDeletion",
     "nativeImport",
     "mcpServers",
     "permissionCaps",
@@ -11957,6 +12055,7 @@ fn apply_verified_record_body(
 
     // Some of the kinds below take `data` with them.
     let runtime = data.get("runtime").and_then(Value::as_str).and_then(parse_wire_runtime_id);
+    let attachments = data["attachments"].as_array().cloned();
 
     let machine_name = d
         .state
@@ -12028,6 +12127,7 @@ fn apply_verified_record_body(
                 changed_files: vec![],
                 item_runtimes: Default::default(),
                 item_runs: Default::default(),
+                attachment_refs: Default::default(),
                 run_runtimes: Default::default(),
             },
         );
@@ -12793,6 +12893,9 @@ fn apply_verified_record_body(
             if cut {
                 shown["outputTruncated"] = true.into();
             }
+            if data["attachments"].is_array() {
+                shown["attachments"] = shown_attachments(&data).into();
+            }
             let view = TimelineItemView::ToolCall {
                 id: item_id.clone(),
                 title: command.clone().unwrap_or_else(|| tool.clone()),
@@ -13056,12 +13159,7 @@ fn apply_verified_record_body(
                     id: item_id.clone(),
                     text: text.clone(),
                     attachments: vec![],
-                    files: data["attachments"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|a| serde_json::json!({ "id": a["id"], "name": a["name"], "size": a["size"], "mime": a["mime"] }))
-                        .collect(),
+                    files: shown_attachments(&data),
                     steer: data["delivery"] == "steer",
                     ts_ms: ts,
                 };
@@ -13358,6 +13456,10 @@ fn apply_verified_record_body(
     if let Some(detail) = d.thread_details.get_mut(thread_id) {
         let run = body.get("run").and_then(Value::as_str);
         detail.attribute_record(kind, &item_id, run, runtime);
+        match attachments {
+            Some(files) => detail.attachment_refs.insert(item_id, files),
+            None => detail.attachment_refs.remove(&item_id),
+        };
     }
     recompute_attention(&mut d.state, &d.thread_details);
     sync_selected_if_matches(d, thread_id);

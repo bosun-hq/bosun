@@ -201,10 +201,11 @@ function FilterSelect<T extends string>({
   );
 }
 
-/** Tasks grouped by state, one line each on a wide screen. With `homes` it covers every project and can be narrowed to one. */
+/** Tasks grouped by state, With `homes` it covers every project and can be narrowed to one. */
 export function TaskList({
   source,
   desktop,
+  compact = false,
   homes,
   actions,
   renderHits,
@@ -217,6 +218,8 @@ export function TaskList({
 }: {
   source: BosunDataSource;
   desktop: boolean;
+  /** One line for each task, for the list beside a chat. */
+  compact?: boolean;
   homes?: ProjectHomes;
   /** Buttons beside the search field. */
   actions?: React.ReactNode;
@@ -291,7 +294,6 @@ export function TaskList({
     ...WORK_TASK_STATUS_ORDER.map(s => ({ id: s, label: WORK_TASK_STATUS_LABEL[s], count: count(s) })),
   ];
 
-  const Row = desktop ? TaskLine : TaskRow;
   // Tickets of one project share their start, and working it out reads every thread.
   const chats = tasks.some(t => t.ticket) ? (homes ?? buildProjectHomes(machines, source.threads())) : undefined;
   const starts = new Map<ThreadId, ReturnType<typeof ticketStart>>();
@@ -307,7 +309,7 @@ export function TaskList({
         usual={usual}
         ticket={ticket}
         code={task.code}
-        line={desktop}
+        line={compact}
         done={task.status === "done"}
         marks={<TaskMarks task={task} source={source} groups={groups} />}
         {...(homes && !activeProject ? { projectName: task.project.name } : {})}
@@ -317,24 +319,22 @@ export function TaskList({
     );
   };
 
-  const row = (task: WorkTask) => task.ticket ? ticketRow(task, task.ticket) : (
-    <Row
-      task={task}
-      groups={groups}
-      showProject={Boolean(homes) && !activeProject}
-      source={source}
-      onOpenTarget={onOpenTarget}
-      onOpenThread={onOpenThread}
-      {...(onOpenSubtask ? { onOpenSubtask } : {})}
-    />
-  );
+  const row = (task: WorkTask) => {
+    if (task.ticket) return ticketRow(task, task.ticket);
+    const shared = {
+      task, groups, source, onOpenTarget, onOpenThread,
+      showProject: Boolean(homes) && !activeProject,
+      ...(onOpenSubtask ? { onOpenSubtask } : {}),
+    };
+    return compact ? <TaskLine {...shared} /> : <TaskRow {...shared} showRoute />;
+  };
   // The person's own groups come first, each with its tasks in the order of the states.
   const visible = visibleStatuses.flatMap(s => byStatus.get(s)!);
   const inGroup = (group: string) => visible.filter(t => t.group === group);
   const shownGroups = taskGroups(visible);
 
   return (
-    <div className={desktop ? "bosun-task-list bosun-task-list--compact" : "bosun-task-list"}>
+    <div className={compact ? "bosun-task-list bosun-task-list--compact" : "bosun-task-list"}>
       {offline && (
         <div data-testid="task-board-offline" className="bosun-task-board__lead">
           已离线。显示的是上次同步的内容，重新连接后更新。
@@ -452,8 +452,8 @@ export function TaskList({
                 title={WORK_TASK_STATUS_LABEL[status]}
                 paged={isOver(status)}
                 tasks={own}
-                collapsible={!narrowed && (desktop || isOver(status))}
-                open={narrowed || !collapsed.includes(status) || (!desktop && !isOver(status))}
+                collapsible={!narrowed && (compact || isOver(status))}
+                open={narrowed || !collapsed.includes(status) || (!compact && !isOver(status))}
                 onToggle={() => toggle(status)}
               >
                 {row}

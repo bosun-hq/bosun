@@ -10,11 +10,14 @@ import {
   Folder,
   Link2,
   Lock,
+  Pencil,
   Pin,
   PinOff,
+  Trash2,
 } from "lucide-react";
 import { isMachineOffline, type BosunDataSource, type ThreadSummary } from "@bosun/client-core";
 import { canMoveThread, isThreadMovedOrMoving } from "./MoveThread.tsx";
+import { useThreadActions } from "./ThreadActions.tsx";
 import { BottomSheet, StatusDot } from "./Primitives.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 
@@ -76,12 +79,19 @@ export function ThreadMobileHeader({
   const { id, location } = summary;
   const state = threadState(source, summary);
   const fixed = isThreadMovedOrMoving(source, summary);
+  const threadActions = useThreadActions();
   const actions = [
     source.markThreadRead && summary.unread > 0 && {
       id: "thread-mark-read-btn",
       label: "标为已读",
       icon: CheckCheck,
       run: () => void source.markThreadRead?.(id),
+    },
+    threadActions && source.setThreadTitle && !fixed && !summary.imported && {
+      id: "thread-rename-btn",
+      label: "重命名",
+      icon: Pencil,
+      run: () => threadActions.rename(summary),
     },
     onLinkThread && {
       id: "thread-link-btn",
@@ -106,6 +116,13 @@ export function ThreadMobileHeader({
       label: summary.archived ? "恢复对话" : "归档对话",
       icon: summary.archived ? ArchiveRestore : Archive,
       run: () => void source.setThreadArchived?.(id, !summary.archived),
+    },
+    threadActions && source.deleteThread && source.canDeleteThread?.(id) && {
+      id: "thread-delete-btn",
+      label: "删除线程",
+      icon: Trash2,
+      danger: true,
+      run: () => threadActions.remove(summary),
     },
   ].filter(a => !!a);
   const facts = [
@@ -174,11 +191,12 @@ export function ThreadMobileHeader({
         </dl>
         {actions.length > 0 && (
           <div className="bosun-thread-actions">
-            {actions.map(({ id: testId, label, icon: Icon, run }) => (
+            {actions.map(({ id: testId, label, icon: Icon, run, ...action }) => (
               <button
                 key={testId}
                 type="button"
                 data-testid={testId}
+                data-danger={"danger" in action || undefined}
                 onClick={() => {
                   setOpen(false);
                   run();

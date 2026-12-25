@@ -33,7 +33,8 @@ import {
 import type { ScheduleWakeInput, WakeJobRecord } from "./automation.ts";
 import { DesktopAccountSettings } from "./desktop-account-settings.ts";
 import { inviteMachineOnDesktop } from "./desktop-machine-invite.ts";
-import { MachineChanges, readMachineReport, type MachineChange } from "./machine-settings.ts";
+import { MachineChanges, reachableMachine, readMachineReport, type MachineChange } from "./machine-settings.ts";
+import { checkThreadDeleted, threadDeleteCommand } from "./models/thread-actions.ts";
 import { MachineTools } from "./machine-tools.ts";
 import { readThreadWorkspace } from "./models/workspace-chip.ts";
 import type { AccountSettingsStore } from "./indexeddb-local-store.ts";
@@ -46,6 +47,7 @@ import {
   parseRecordFileChanges,
   parseSingleFileChange,
 } from "./models/diff-parser.ts";
+import { attachmentReadError } from "./models/attachment-errors.ts";
 import { assertAttachmentsFit, titleFromMessage } from "./models/first-message.ts";
 import type { LeftCopies } from "./web-session-auth.ts";
 import { readThreadMove } from "./models/thread-chain.ts";
@@ -354,6 +356,7 @@ interface RustThreadSummary {
   briefBefore?: Record<string, unknown> & { ts: number };
   ticketId?: string;
   tickets?: (Record<string, unknown> & { ts: number })[];
+  imported?: boolean;
   taskFields?: Record<string, { value: unknown; at: number }>;
   result?: { summary: string; ts: number };
 }
@@ -464,8 +467,10 @@ interface RustAppState {
     relayUrl?: string;
     accountUrl?: string;
     localMachineOffer?: LocalMachineOffer;
+    threadDeletion?: boolean;
     localMachine?: LocalMachineInfo;
     earlierSignInUnreadable?: boolean;
+    earlierSignInLocked?: boolean;
     agentSetupDone?: boolean;
     pendingAccount?: PendingAccount | null;
     accountSwitch?: AccountSwitch;
@@ -1425,6 +1430,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       ...(t.ticketId ? { ticketId: t.ticketId } : {}),
       ...(tickets.length > 0 ? { tickets } : {}),
       ...taskMetaOf(t.taskFields),
+      ...(t.imported ? { imported: true } : {}),
       ...(result ? { result } : {}),
       ...(t.role === "project" ? { role: "project" as const } : {}),
       ...(typeof t.createdAtMs === "number" ? { createdAt: t.createdAtMs } : {}),
@@ -2414,6 +2420,21 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     await this.dispatchAction({ kind: "startLocalUse" });
   }
 
+  /** The same on a computer that is in an account. It leaves the account and keeps its conversations. */
+  async leaveAccountForLocalUse(): Promise<void> {
+    await this.dispatchAction({ kind: "leaveAccountForLocalUse" });
+  }
+
+  /** The app was replaced by another build, and the system keeps the keys of the earlier one for the person to release. */
+  earlierSignInLocked(): boolean {
+    return this.snapshot?.state.settings?.earlierSignInLocked === true;
+  }
+
+  /** Finishes the waiting sign-in with those keys. The system asks the person first. */
+  async unlockEarlierSignIn(): Promise<void> {
+    await this.dispatchAction({ kind: "unlockEarlierSignIn" });
+  }
+
   pendingAccount(): PendingAccount | null {
     return this.snapshot?.state.settings?.pendingAccount ?? null;
   }
@@ -2811,6 +2832,24 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     await this.dispatchAction({ kind: "setThreadTitle", threadId, title });
   }
 
+  async setThreadTicketKey(threadId: ThreadId, key: string | null): Promise<void> {
+    await this.changeTask(threadId, { type: "ticketKey", key });
+  }
+
+  private machineOf(threadId: ThreadId): Machine | undefined {
+    const id = this.threads().find(thread => thread.id === threadId)?.location.machineId;
+    return this.machines().find(machine => machine.id === id);
+  }
+
+  canDeleteThread(threadId: ThreadId): boolean {
+    return this.snapshot?.state.settings?.threadDeletion === true && this.machineOf(threadId)?.supportsThreadDeletion === true;
+  }
+
+  async deleteThread(threadId: ThreadId): Promise<void> {
+    const machine = reachableMachine(this.machineOf(threadId));
+    checkThreadDeleted(await this.changeMachine(machine.id, threadDeleteCommand(threadId)), threadId);
+  }
+
   async setThreadWorkStatus(threadId: ThreadId, value: WorkStatus | null): Promise<void> {
     await this.changeTask(threadId, { type: "workStatus", value });
   }
@@ -2846,7 +2885,26 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   }
 
   private async readProjectFile(threadId: ThreadId, path: string, list: boolean) {
-    const { file } = await this.dispatchAction({ kind: "readProjectFile", threadId, path, list });
+    return this.fileOf(await this.dispatchAction({ kind: "readProjectFile", threadId, path, list }));
+  }
+
+  async readProjectImage(threadId: ThreadId, path: string): Promise<Uint8Array> {
+    return this.fileOf(await this.dispatchAction({ kind: "readProjectFile", threadId, path, list: false, whole: true })).bytes;
+  }
+
+  async readAttachment(threadId: ThreadId, itemId: string, attachmentId: string): Promise<Uint8Array> {
+    try {
+      return this.fileOf(await this.dispatchAction({ kind: "readAttachment", threadId, itemId, attachmentId })).bytes;
+    } catch (error) {
+      throw attachmentReadError(error);
+    }
+  }
+
+  async saveFile(name: string, bytes: Uint8Array): Promise<void> {
+    await this.dispatchAction({ kind: "saveFile", name, data: b64u(bytes) });
+  }
+
+  private fileOf({ file }: Record<string, unknown>) {
     const { format, data, truncated } = (file ?? {}) as Record<string, unknown>;
     if (typeof format !== "string" || typeof data !== "string" || typeof truncated !== "boolean") {
       throw new ProtocolError("invalid", "机器返回的文件无法识别");

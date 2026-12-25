@@ -28,7 +28,7 @@ type Overlay = { kind: "rename" | "security" | "remove"; device: DeviceRosterIte
 /** 账号与设备: who is signed in, the server, and every device of the account. */
 export function AccountPage({ source, onSignOut, onAddDevice, onOpenLoginMethods, onServerChange, unfinishedSignIn, allowInsecureServer = false, phone = false }: {
   source: BosunDataSource;
-  onSignOut: () => void;
+  onSignOut: () => unknown;
   onAddDevice?: (() => void) | undefined;
   onOpenLoginMethods: () => void;
   /** Keeps the address that the sign-in page starts with. Absent where this client's address cannot be changed here. */
@@ -273,7 +273,7 @@ function DeviceRow({ phone, device, lastSeen, removal, onRename, onSecurityCode,
         <div className="settings-actions">
           {entries.map(entry => (
             <button key={entry.id} type="button" data-testid={entry.id} data-danger={entry.danger || undefined}
-              onClick={() => { setOpen(false); entry.onSelect(); }}>{entry.label}</button>
+              onClick={() => { setOpen(false); void entry.onSelect?.(); }}>{entry.label}</button>
           ))}
         </div>
       </BottomSheet>

@@ -23,7 +23,6 @@ import {
   Terminal,
   Trash2,
   Wrench,
-  Loader2,
 } from "lucide-react";
 import {
   formatBytes,
@@ -42,6 +41,7 @@ import {
 } from "@bosun/client-core";
 import { DiffView } from "./DiffView.tsx";
 import { RuntimeDot, StatusDot } from "./Primitives.tsx";
+import { ActionButton } from "./kit.tsx";
 
 export function ApprovalBatchBar({
   pendingItems,
@@ -63,15 +63,15 @@ export function ApprovalBatchBar({
           {batchable.length} 项待审批（逐条独立签名）
         </span>
       </div>
-      <button
+      <ActionButton
         type="button"
         className="btn btn--primary btn--sm"
         disabled={busy}
         data-testid="approve-all-btn"
-        onClick={() => void onApproveAll(batchable)}
+        onClick={() => onApproveAll(batchable)}
       >
         {busy ? "正在逐条签名…" : `全部批准 (${batchable.length})`}
-      </button>
+      </ActionButton>
     </div>
   );
 }
@@ -194,9 +194,7 @@ export function ApprovalCard({
     return () => clearTimeout(timer);
   }, [sending, pending]);
   const face = (decision: ApprovalDecision, label: string, working: string) =>
-    sending === decision
-      ? <><Loader2 size={14} strokeWidth={2} className="bosun-spin" aria-hidden="true" />{working}</>
-      : label;
+    sending === decision ? working : label;
 
   return (
     <section
@@ -405,14 +403,14 @@ export function ApprovalCard({
               onChange={e => setFeedback(e.target.value)}
             />
             <div style={{ display: "flex", gap: 8 }}>
-              <button
+              <ActionButton
                 type="button"
                 className="btn btn--danger btn--sm"
                 disabled={busy}
-                onClick={() => void submit("decline", feedback.trim() || undefined)}
+                onClick={() => submit("decline", feedback.trim() || undefined)}
               >
                 {face("decline", "确认拒绝", "正在拒绝…")}
-              </button>
+              </ActionButton>
               <button
                 type="button"
                 className="btn btn--ghost btn--sm"
@@ -456,25 +454,25 @@ export function ApprovalCard({
 
       {pending && !declining && (
         <div className="action-card__foot">
-          <button
+          <ActionButton
             type="button"
             className="btn btn--primary btn--sm"
             disabled={busy}
             data-testid={`approve-once:${item.id}`}
-            onClick={() => void submit("approve_once")}
+            onClick={() => submit("approve_once")}
           >
             {face("approve_once", "批准一次", "正在批准…")}
-          </button>
+          </ActionButton>
           {!item.onceOnly && (
-            <button
+            <ActionButton
               type="button"
               className="btn btn--secondary btn--sm"
               disabled={busy}
               data-testid={`approve-session:${item.id}`}
-              onClick={() => void submit("approve_session")}
+              onClick={() => submit("approve_session")}
             >
               {face("approve_session", "本会话允许", "正在批准…")}
-            </button>
+            </ActionButton>
           )}
           <button
             type="button"
@@ -587,7 +585,7 @@ export function QuestionCard({
                 {q.options.map(opt => {
                   const active = picked.includes(opt.label);
                   return (
-                    <button
+                    <ActionButton
                       key={opt.label}
                       type="button"
                       disabled={!waiting || (oneClick && busy)}
@@ -623,7 +621,7 @@ export function QuestionCard({
                         )}
                       </div>
                       {active && <Check size={16} strokeWidth={2} style={{ color: "var(--title)", flexShrink: 0, marginTop: 2 }} />}
-                    </button>
+                    </ActionButton>
                   );
                 })}
               </div>
@@ -651,24 +649,24 @@ export function QuestionCard({
 
       {waiting && (
         <div className="action-card__foot">
-          <button
+          <ActionButton
             type="button"
             className="btn btn--primary btn--sm"
             disabled={busy || (oneClick && !written)}
             data-testid={`question-submit:${item.id}`}
-            onClick={() => void submit()}
+            onClick={() => submit()}
           >
             提交回答
-          </button>
+          </ActionButton>
           {!item.followUp && (
-            <button
+            <ActionButton
               type="button"
               className="btn btn--ghost btn--sm"
               disabled={busy}
-              onClick={() => void send(null)}
+              onClick={() => send(null)}
             >
               跳过
-            </button>
+            </ActionButton>
           )}
         </div>
       )}
@@ -1019,7 +1017,7 @@ export function PlanReviewCard({
               onChange={e => setFeedback(e.target.value)}
             />
             <div style={{ display: "flex", gap: 8 }}>
-              <button
+              <ActionButton
                 type="button"
                 className="btn btn--secondary btn--sm"
                 disabled={busy || !feedback.trim()}
@@ -1040,7 +1038,7 @@ export function PlanReviewCard({
                 }}
               >
                 发送修改意见
-              </button>
+              </ActionButton>
               <button type="button" className="btn btn--ghost btn--sm" onClick={() => setRevising(false)}>
                 取消
               </button>
@@ -1066,7 +1064,7 @@ export function PlanReviewCard({
 
       {waiting && !revising && (
         <div className="action-card__foot">
-          <button
+          <ActionButton
             type="button"
             className="btn btn--primary btn--sm"
             disabled={busy}
@@ -1095,7 +1093,7 @@ export function PlanReviewCard({
             }}
           >
             确认并执行
-          </button>
+          </ActionButton>
           <button
             type="button"
             className="btn btn--ghost btn--sm"
@@ -1284,23 +1282,23 @@ export function SecretCard({
 
         {waiting && (
           <div className="action-card__foot">
-            <button
+            <ActionButton
               type="submit"
               className="btn btn--primary btn--sm"
               disabled={busy || !secretValue.trim()}
               data-testid={`secret-submit:${item.id}`}
             >
               加密发送
-            </button>
-            <button
+            </ActionButton>
+            <ActionButton
               type="button"
               className="btn btn--ghost btn--sm"
               disabled={busy}
               data-testid={`secret-decline:${item.id}`}
-              onClick={() => void handleDecline()}
+              onClick={() => handleDecline()}
             >
               拒绝
-            </button>
+            </ActionButton>
           </div>
         )}
       </form>
@@ -1394,7 +1392,7 @@ export function ArtifactCard({
 
       <div className="bosun-artifact-card__actions">
         {onOpenExternal && (
-          <button
+          <ActionButton
             type="button"
             className="btn btn--ghost btn--sm"
             data-testid={`artifact-open-browser:${item.id}`}
@@ -1412,7 +1410,7 @@ export function ArtifactCard({
           >
             <ExternalLink size={13} strokeWidth={1.8} />
             <span>浏览器打开</span>
-          </button>
+          </ActionButton>
         )}
         {canPreview && (
           <button

@@ -16,6 +16,7 @@ import {
   type ThreadId,
 } from "@bosun/client-core";
 import { createProjectChat } from "./createProjectChat.ts";
+import { ActionButton } from "./kit.tsx";
 
 interface Draft {
   /** What the user saw when they started to edit. */
@@ -76,9 +77,9 @@ function NoContextYet({ source, home, onOpenChat }: { source: BosunDataSource; h
           : "项目的机器上线后，就可以填写目标和规则。"}
       </p>
       {machine ? (
-        <button type="button" className="btn btn--primary" data-testid="project-context-start" disabled={busy} onClick={() => void start()}>
+        <ActionButton type="button" className="btn btn--primary" data-testid="project-context-start" disabled={busy} onClick={() => start()}>
           {busy ? "正在准备…" : "填写目标和规则"}
-        </button>
+        </ActionButton>
       ) : (
         <button type="button" className="btn btn--secondary" onClick={onOpenChat}>
           去对话
@@ -279,7 +280,7 @@ function ContextForm({
         </p>
       )}
       {conflicts.map(conflict => (
-        <ConflictNote key={conflict.id} conflict={conflict} disabled={busy || !canWait} onTake={() => takeConflict(conflict)} onDrop={() => void keepSaved(conflict)} />
+        <ConflictNote key={conflict.id} conflict={conflict} disabled={busy || !canWait} onTake={() => takeConflict(conflict)} onDrop={() => keepSaved(conflict)} />
       ))}
       {field("goal", "目标", "把首页接口的响应时间降到 200 毫秒以内")}
       {field("rules", "规则", "改数据库结构前先问我")}
@@ -357,15 +358,15 @@ function ContextForm({
           <button type="button" className="btn btn--secondary" disabled={busy} onClick={reset}>
             放弃修改
           </button>
-          <button
+          <ActionButton
             type="submit"
             className="btn btn--primary"
             data-testid="project-context-save"
-            aria-busy={busy || undefined}
+            busy={busy}
             disabled={busy || tooLong || !dirty}
           >
             {busy ? "正在保存…" : offline ? "上线后保存" : "保存"}
-          </button>
+          </ActionButton>
         </div>
       )}
     </form>
@@ -377,7 +378,7 @@ function ConflictNote({ conflict, disabled, onTake, onDrop }: {
   conflict: ContextConflict;
   disabled: boolean;
   onTake: () => void;
-  onDrop: () => void;
+  onDrop: () => unknown;
 }) {
   const parts: [string, string][] = [
     ...(conflict.goal ? [["目标", conflict.goal.to] as [string, string]] : []),
@@ -400,9 +401,9 @@ function ConflictNote({ conflict, disabled, onTake, onDrop }: {
         ))}
       </ul>
       <div className="bosun-project-context__choice">
-        <button type="button" className="bosun-pill-btn" disabled={disabled} onClick={onDrop}>
+        <ActionButton type="button" className="bosun-pill-btn" disabled={disabled} onClick={onDrop}>
           保留现在的
-        </button>
+        </ActionButton>
         <button type="button" className="bosun-pill-btn" disabled={disabled} onClick={onTake}>
           改用这一份
         </button>

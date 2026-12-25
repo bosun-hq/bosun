@@ -11,6 +11,7 @@ import {
   type BatchGroup,
 } from "@bosun/client-core";
 import { DiffView } from "./DiffView.tsx";
+import { ActionButton } from "./kit.tsx";
 
 /**
  * Exact faithful port of `apps/client/src/ui/cards/ApprovalBatchBar.tsx`.
@@ -102,7 +103,7 @@ export function ApprovalBatchBar({
             >
               取消
             </button>
-            <button
+            <ActionButton
               type="button"
               className="btn btn--primary btn--sm"
               disabled={busy}
@@ -118,7 +119,7 @@ export function ApprovalBatchBar({
               }}
             >
               {busy ? "正在逐项签名…" : `确认批准 ${confirmingGroup.entries.length} 项`}
-            </button>
+            </ActionButton>
           </div>
         </div>
       ) : (
@@ -311,7 +312,7 @@ export function ApprovalReviewControl({
             </div>
 
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-              <button
+              <ActionButton
                 type="button"
                 className="btn btn--danger btn--sm"
                 disabled={busy}
@@ -322,7 +323,7 @@ export function ApprovalReviewControl({
                 }}
               >
                 拒绝全部
-              </button>
+              </ActionButton>
               <div style={{ display: "flex", gap: 8 }}>
                 <button
                   type="button"
@@ -332,7 +333,7 @@ export function ApprovalReviewControl({
                 >
                   取消
                 </button>
-                <button
+                <ActionButton
                   type="button"
                   className="btn btn--primary btn--sm"
                   disabled={busy || selectedItems.length === 0}
@@ -343,7 +344,7 @@ export function ApprovalReviewControl({
                   }}
                 >
                   {busy ? "正在逐项签名…" : `批准选中的 ${selectedItems.length} 条`}
-                </button>
+                </ActionButton>
               </div>
             </div>
           </div>

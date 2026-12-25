@@ -7,7 +7,7 @@ import {
   type ModelChoice,
   type ThreadSummary,
 } from "@bosun/client-core";
-import { Bullets, Button, Modal, Spinner } from "./kit.tsx";
+import { ActionButton, Bullets, Button, Modal, Spinner } from "./kit.tsx";
 
 /** Goes on with another agent in a thread that a usage limit stopped. */
 export function useRuntimeSwitch(source: BosunDataSource, thread: ThreadSummary | undefined, queued: number) {
@@ -70,7 +70,7 @@ export function useRuntimeSwitch(source: BosunDataSource, thread: ThreadSummary 
         <Modal id="paused-switch-dialog" title={facts ? `使用 ${asked.runtime}（实验性）` : `换成 ${asked.runtime}？`} onClose={close} busy={busy}
           footer={request => <>
             <Button testId="paused-switch-cancel" label="取消" variant="tertiary" disabled={busy} onClick={request} />
-            <Button testId="paused-switch-confirm" label={facts ? `使用 ${asked.runtime}` : "切换"} busyLabel="正在切换…" variant="primary" busy={busy} onClick={() => void confirm()} />
+            <Button testId="paused-switch-confirm" label={facts ? `使用 ${asked.runtime}` : "切换"} busyLabel="正在切换…" variant="primary" busy={busy} onClick={() => confirm()} />
           </>}>
           <p>{thread.usagePause ? "这一轮不会再续跑；排队的消息会在新运行时上按顺序处理。" : `之后的消息由 ${asked.runtime} 处理。`}</p>
           {facts && (
@@ -91,9 +91,9 @@ export function useRuntimeSwitch(source: BosunDataSource, thread: ThreadSummary 
     dialogs,
     carryOn: thread && idle === thread.id && !thread.running && queued === 0 && (
       <div className="limit-queue">
-        <button type="button" className="limit-chip limit-chip--button" data-testid="carry-on" disabled={sending} onClick={() => void carryOn()}>
+        <ActionButton type="button" className="limit-chip limit-chip--button" data-testid="carry-on" disabled={sending} onClick={() => carryOn()}>
           {sending && <Spinner size={12} />}接着做
-        </button>
+        </ActionButton>
       </div>
     ),
   };

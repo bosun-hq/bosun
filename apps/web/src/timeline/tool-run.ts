@@ -4,7 +4,7 @@
 import type { ToolCallKind, ToolCallText, ToolStep } from "@bosun/client-core";
 import type { ThoughtPart } from "./work.ts";
 
-export type ToolCall = ToolCallText & Pick<ToolStep, "id" | "status" | "duration" | "code" | "exitCode" | "output" | "outputTruncated"> & {
+export type ToolCall = ToolCallText & Pick<ToolStep, "id" | "status" | "duration" | "code" | "exitCode" | "output" | "outputTruncated" | "attachments"> & {
   /** The row of the runtime's thinking. */
   thought?: ThoughtPart[];
 };

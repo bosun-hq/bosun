@@ -1,10 +1,11 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import {
-  formatBytes, messageTimeParts, type AssistantItem, type SubtaskItem, type ThreadId, type UserItem,
+  messageQuote, messageTimeParts, type DraftQuote, type AssistantItem, type SubtaskItem, type ThreadId, type UserItem,
 } from "@bosun/client-core";
 
 import { copyText, useFlash } from "../markdown/CodeBlock.tsx";
 import { Icon } from "./Icon.tsx";
+import { MessageFiles } from "./Pictures.tsx";
 import { MarkdownBody } from "./MarkdownBody.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { ThinkingLine } from "./ToolCalls.tsx";
@@ -26,28 +27,65 @@ function CopyAction({ md }: { md: string }) {
   );
 }
 
+export type OnQuote = (quote: DraftQuote) => void;
+
+function QuoteAction({ item, onQuote }: { item: { id: string; md: string }; onQuote: OnQuote }) {
+  return (
+    <button type="button" className="msg-action" aria-label="引用到输入框" title="引用到输入框" onClick={() => onQuote(messageQuote(item))}>
+      <Icon name="quote" size={13} />
+    </button>
+  );
+}
+
+/** Offers to quote the text that is selected in one message. */
+function QuoteSelection({ itemId, within, onQuote }: { itemId: string; within: RefObject<HTMLElement | null>; onQuote: OnQuote }) {
+  const [text, setText] = useState("");
+  useEffect(() => {
+    const read = () => {
+      const selection = document.getSelection();
+      const { anchorNode, focusNode } = selection ?? {};
+      const inside = !!anchorNode && !!focusNode && !!within.current?.contains(anchorNode) && within.current.contains(focusNode);
+      setText(inside ? selection!.toString().trim() : "");
+    };
+    document.addEventListener("selectionchange", read);
+    return () => document.removeEventListener("selectionchange", read);
+  }, [within]);
+  if (!text) return null;
+  return (
+    <button
+      type="button"
+      className="kit-btn kit-btn--secondary kit-btn--compact msg-quote-selection"
+      // A press would otherwise take the selection away first.
+      onMouseDown={event => event.preventDefault()}
+      onClick={() => {
+        onQuote({ ...messageQuote({ id: itemId, md: text }), id: `text:${itemId}:${text.length}:${text.slice(0, 32)}` });
+        document.getSelection()?.removeAllRanges();
+      }}
+    >
+      引用选中文字
+    </button>
+  );
+}
+
 const Time = ({ ts, from }: { ts: number; from?: string }) => {
   const time = messageTimeParts(ts);
   return time && <span className="msg-time" title={[from, time.full].filter(Boolean).join(" · ")}>{time.compact}</span>;
 };
 
 /** What the user said, on the right. `last`: the newest message keeps its actions in view. */
-export function UserMessage({ item, last }: { item: UserItem; last: boolean }) {
+export function UserMessage({ item, last, onQuote }: { item: UserItem; last: boolean; onQuote?: OnQuote | undefined }) {
+  const text = useRef<HTMLDivElement>(null);
   return (
     <div className="msg msg--user">
       {item.steer && <span className="msg-chip msg-chip--steer">插话</span>}
-      {item.md && <div className="user-bubble"><MarkdownBody markdown={item.md} /></div>}
-      {!!item.attachments?.length && (
-        <div className="msg-chips">
-          {item.attachments.map(file => (
-            <span key={file.id} className="msg-chip"><span className="truncate">{file.name}{file.bytes > 0 && ` · ${formatBytes(file.bytes)}`}</span></span>
-          ))}
-        </div>
-      )}
+      {item.md && <div className="user-bubble" ref={text}><MarkdownBody markdown={item.md} /></div>}
+      {onQuote && <QuoteSelection itemId={item.id} within={text} onQuote={onQuote} />}
+      {!!item.attachments?.length && <MessageFiles itemId={item.id} files={item.attachments} />}
       <div className="msg-footer">
         <span className="msg-actions" data-shown={last || undefined}>
           <Time ts={item.ts} {...(item.from ? { from: item.from } : {})} />
           {item.md && <CopyAction md={item.md} />}
+          {onQuote && item.md.trim() && <QuoteAction item={item} onQuote={onQuote} />}
         </span>
       </div>
     </div>
@@ -58,7 +96,7 @@ export function UserMessage({ item, last }: { item: UserItem; last: boolean }) {
  * What the agent said. Only the answer that ends a turn has a footer (`footer`); while the turn goes on (`open`) its line is
  * reserved, so nothing moves when it ends.
  */
-export function AssistantMessage({ item, live, footer, open, last, meta, warning }: {
+export function AssistantMessage({ item, live, footer, open, last, meta, warning, onQuote }: {
   item: AssistantItem;
   /** The text still arrives. */
   live: boolean;
@@ -68,13 +106,16 @@ export function AssistantMessage({ item, live, footer, open, last, meta, warning
   /** "Mac mini · Claude Code" */
   meta?: string;
   warning?: ReactNode;
+  onQuote?: OnQuote | undefined;
 }) {
+  const text = useRef<HTMLDivElement>(null);
   const empty = !item.md.trim();
   const notes = <>{item.interrupted && <span className="msg-warning">已停止生成</span>}{warning && <span className="msg-warning">{warning}</span>}</>;
   return (
-    <div className="msg msg--assistant" {...(live ? { "data-testid": `assistant-streaming:${item.id}` } : {})}>
+    <div ref={text} className="msg msg--assistant" {...(live ? { "data-testid": `assistant-streaming:${item.id}` } : {})}>
       {live && !empty && <span className="msg-live" aria-hidden="true" />}
       {empty && live ? <ThinkingLine /> : <MarkdownBody markdown={item.md} streaming={live} />}
+      {onQuote && !live && <QuoteSelection itemId={item.id} within={text} onQuote={onQuote} />}
       {footer ? (
         <div className="msg-footer">
           {!open && meta && <span className="msg-meta">{meta}</span>}
@@ -82,6 +123,7 @@ export function AssistantMessage({ item, live, footer, open, last, meta, warning
           {!open && (
             <span className="msg-actions" data-shown={last || undefined}>
               {item.md && <CopyAction md={item.md} />}
+              {onQuote && item.md.trim() && <QuoteAction item={item} onQuote={onQuote} />}
               <Time ts={item.ts} />
             </span>
           )}

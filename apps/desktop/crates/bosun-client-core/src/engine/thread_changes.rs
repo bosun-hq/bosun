@@ -126,9 +126,10 @@ fn without_timeline(detail: &ThreadDetailView) -> ThreadDetailView {
         changed_files,
         run_usage,
         item_runtimes,
-        // A window gets only what follows from these two.
+        // A window gets only what follows from the first two, and nothing of the third.
         item_runs: _,
         run_runtimes: _,
+        attachment_refs: _,
     } = detail;
     ThreadDetailView {
         summary: summary.clone(),
@@ -145,6 +146,7 @@ fn without_timeline(detail: &ThreadDetailView) -> ThreadDetailView {
         item_runtimes: item_runtimes.clone(),
         item_runs: HashMap::new(),
         run_runtimes: HashMap::new(),
+        attachment_refs: HashMap::new(),
     }
 }
 

@@ -147,12 +147,10 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
 
     // 1. Overview: each request opens where it is answered, and finished work is collapsed
     expect(screen.queryByTestId("task-center-back")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("task-asks:thr_web_push"));
     expect(screen.getByTestId("task-row:thr_web_push")).toHaveTextContent("等 CI");
     expect(screen.queryByTestId("task-row:itm_sub_2")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId("task-group-done-toggle"));
     expect(screen.getByTestId("task-row:itm_sub_2")).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("task-asks:thr_kv_cache"));
     expect(screen.getByTestId("task-group-needs_you")).toHaveTextContent("KV Cache 分块回收优化方案");
     fireEvent.click(screen.getByTestId("task-request:dec_escalate_prod_1"));
     expect(screen.getByTestId("decision-card:dec_escalate_prod_1")).toBeInTheDocument();
@@ -365,7 +363,6 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
 
     // 8. Opening linked subtask from Task Center list (`task-child:itm_sub_1`) opens parent on LEFT + child on RIGHT!
     fireEvent.click(screen.getByTestId("sidebar-tasks-btn"));
-    fireEvent.click(screen.getByTestId("task-expand:itm_sub_1"));
     fireEvent.click(screen.getByTestId("task-child:itm_sub_1"));
     expect(screen.getByTestId("subtask-right-pane")).toHaveAttribute("data-child-thread", "thr_sub_sw_verify");
     expect(within(screen.getByTestId("desktop-workspace-card")).getByTestId("thread-screen")).toHaveAttribute(

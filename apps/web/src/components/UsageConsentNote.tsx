@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { runtimeMeta, type BosunDataSource, type UsageConsentRequest } from "@bosun/client-core";
+import { ActionButton } from "./kit.tsx";
 
 /** Says which agents a machine keeps back, and lets the person allow them. */
 export function UsageConsentNote({ source, request }: { source: BosunDataSource; request: UsageConsentRequest }) {
@@ -25,9 +26,9 @@ export function UsageConsentNote({ source, request }: { source: BosunDataSource;
           : `“${request.machineName}”离线，上线后才能确认是否允许读取 ${agents} 的会话记录和登录信息。`}
         {error && <span role="alert" style={{ color: "var(--danger)" }}>{error}</span>}
       </span>
-      <button type="button" className="btn btn--secondary btn--sm" disabled={busy || !request.online} onClick={() => void allow()}>
+      <ActionButton type="button" className="btn btn--secondary btn--sm" disabled={busy || !request.online} onClick={() => allow()}>
         允许
-      </button>
+      </ActionButton>
     </div>
   );
 }

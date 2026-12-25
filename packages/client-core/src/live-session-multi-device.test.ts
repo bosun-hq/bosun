@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { canonicalBytes } from "@bosun/crypto";
+import { canonicalBytes, sealBlob } from "@bosun/crypto";
 import { createDevice } from "@bosun/identity";
 import { b64u, type RecordBody } from "@bosun/protocol";
-import { changeDiffNotes, loadDiffNotes, MemoryLocalStore } from "./index.ts";
+import { changeDiffNotes, loadDiffNotes, MemoryLocalStore, type ToolRunItem } from "./index.ts";
 import { closeSessions, createAccountHarness, settle, until, type Wire } from "./live-session-account.fixture.ts";
 
 afterEach(closeSessions);
@@ -278,6 +278,37 @@ describe("what a device shows after a restart", () => {
     expect(unsure).not.toHaveProperty("failed");
     await restarted.dismissWaitingMessage(h.thread, unsure!.id);
     expect(restarted.waitingMessages(h.thread)).toEqual([]);
+  });
+
+  test("a picture of a message is read by its ID, and what cannot be read says why", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    const bytes = new TextEncoder().encode("picture");
+    const [stored, gone] = [sealBlob(bytes), sealBlob(bytes)];
+    h.blobs.set(stored.reference.blob, stored.ciphertext);
+    const file = (id: string, more: object) => ({ id, name: `${id}.png`, mime: "image/png", size: bytes.length, ...more });
+    const attachments = [
+      file("att_ok", { ...stored.reference, width: 4, height: 2 }), file("att_gone", gone.reference),
+      file("att_local", { writerLocal: true }), file("att_new", { ...stored.reference, storageId: 7 }),
+    ];
+    h.append({
+      item: "itm_call", kind: "tool_call",
+      data: { server: "codex", name: "imageGeneration", input: { prompt: "a cat" }, output: "[image]", attachments } as RecordBody["data"],
+    });
+    const session = await h.connect(h.phone, new MemoryLocalStore());
+    await until(() => h.items(session).includes("itm_call"));
+    const run = session.thread(h.thread)!.items.find(item => item.id === "itm_call") as ToolRunItem;
+    expect(run.steps[0]).toMatchObject({
+      generatedImage: { prompt: "a cat" },
+      attachments: [{ id: "att_ok", kind: "image", width: 4, height: 2 }, { id: "att_gone" }, { id: "att_local" }, { id: "att_new" }],
+    });
+    expect(JSON.stringify(run)).not.toContain(stored.reference.fileKey);
+    const read = (id: string) => session.readAttachment(h.thread, "itm_call", id);
+    expect(await read("att_ok")).toEqual(bytes);
+    await expect(read("att_gone")).rejects.toMatchObject({ code: "attachment_expired", message: "附件已过期" });
+    await expect(read("att_local")).rejects.toMatchObject({ code: "attachment_writer_local" });
+    await expect(read("att_new")).rejects.toMatchObject({ code: "unsupported_storage" });
+    await expect(read("att_other")).rejects.toMatchObject({ code: "attachment_not_synced" });
   });
 
   test("the files of a thread's project are listed and read from its machine, and a damaged reply is refused", async () => {
