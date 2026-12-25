@@ -7414,6 +7414,137 @@ button.settings-row:hover {
   gap: 28px;
 }
 
+.bosun-machine-card {
+  padding: 18px 20px;
+  box-shadow: none;
+}
+
+.bosun-machine-card__head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.bosun-machine-card__icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--fill-weak);
+  color: var(--subtitle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.bosun-machine-card__info {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.bosun-machine-card__name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bosun-machine-card__name h2 {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 20px;
+  color: var(--title);
+}
+
+.bosun-machine-card__state {
+  margin-top: 2px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--description);
+}
+
+.bosun-machine-card__note {
+  margin: 12px 0 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--description);
+}
+
+.bosun-machine-card__runtimes {
+  margin-top: 14px;
+  border-top: 1px solid var(--hairline);
+}
+
+.bosun-machine-card__runtimes .bosun-setting-row {
+  min-height: 54px;
+  padding: 10px 0;
+}
+
+.bosun-machine-card__runtimes > :last-child .bosun-setting-row {
+  padding-bottom: 0;
+}
+
+.bosun-local-steps {
+  margin: 14px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bosun-local-step {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--description);
+}
+
+.bosun-local-step--current {
+  color: var(--title);
+}
+
+.bosun-local-step__mark {
+  width: 16px;
+  display: inline-flex;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.bosun-local-step--done .bosun-local-step__mark {
+  color: var(--success);
+}
+
+.bosun-local-step__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--fill-strong);
+}
+
+.bosun-local-error {
+  margin-top: 12px;
+  display: flex;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--danger);
+}
+
+.bosun-local-error svg {
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
 .bosun-settings-section {
   display: flex;
   flex-direction: column;

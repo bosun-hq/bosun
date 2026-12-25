@@ -351,6 +351,7 @@ function BosunShell({
   const [findOpen, setFindOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [connectMachineOpen, setConnectMachineOpen] = useState(false);
+  const [localMachineOpen, setLocalMachineOpen] = useState(false);
   const [mobileKeyboardOpen, setMobileKeyboardOpen] = useState(false);
   const [history, setHistory] = useState<ThreadId[]>([]);
   const [historyIdx, setHistoryIdx] = useState(-1);
@@ -1596,8 +1597,12 @@ function BosunShell({
         joins={pendingDeviceJoins}
         onRespond={(id, approve) => source.respondDeviceJoin!(id, approve)}
       />
-    ) : source.localMachineOffer?.() === "ask" && source.answerLocalMachineOffer ? (
-      <LocalMachineModal onAnswer={allow => source.answerLocalMachineOffer!(allow)} />
+    ) : (localMachineOpen || source.localMachineOffer?.() === "ask") && source.answerLocalMachineOffer ? (
+      <LocalMachineModal
+        step={source.localMachine?.()?.step}
+        onAnswer={allow => source.answerLocalMachineOffer!(allow)}
+        onOpenChange={setLocalMachineOpen}
+      />
     ) : null;
 
   const notificationBannersOverlay = (

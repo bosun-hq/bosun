@@ -1,18 +1,28 @@
 import React, { useState } from "react";
-import { Laptop } from "lucide-react";
+import { Check, CircleAlert, Laptop, Loader2 } from "lucide-react";
+import {
+  LOCAL_MACHINE_ERROR_FALLBACK,
+  localMachineErrorText,
+  type LocalMachineStep,
+} from "@bosun/client-core";
+import { ProtocolError } from "@bosun/protocol";
 
 /** Runs one answer at a time and keeps its error, for the first question and for Settings. */
 export function useLocalMachineAnswer(onAnswer: (allow: boolean) => Promise<void>) {
   const [busy, setBusy] = useState<boolean | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const answer = async (allow: boolean) => {
-    if (busy !== null) return;
+  /** Resolves to whether the answer was carried out. */
+  const answer = async (allow: boolean): Promise<boolean> => {
+    if (busy !== null) return false;
     setBusy(allow);
     setError(null);
     try {
       await onAnswer(allow);
+      return true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : "操作失败，请重试");
+      const known = localMachineErrorText(err instanceof ProtocolError ? err.code : undefined);
+      setError(known ?? (allow ? LOCAL_MACHINE_ERROR_FALLBACK : "没能保存你的选择，请重试。"));
+      return false;
     } finally {
       setBusy(null);
     }
@@ -20,8 +30,69 @@ export function useLocalMachineAnswer(onAnswer: (allow: boolean) => Promise<void
   return { busy, error, answer };
 }
 
-export function LocalMachineModal({ onAnswer }: { onAnswer: (allow: boolean) => Promise<void> }) {
+const STEPS: readonly { id: LocalMachineStep; label: string }[] = [
+  { id: "installing", label: "安装后台服务" },
+  { id: "starting", label: "启动后台服务" },
+  { id: "pairing", label: "加入你的账号" },
+  { id: "connecting", label: "等这台电脑上线" },
+];
+
+/** Follows the step that the app reports. Before the first report no step counts as running. */
+export function LocalMachineSteps({ step }: { step: LocalMachineStep | undefined }) {
+  const current = STEPS.findIndex(s => s.id === step);
+  return (
+    <ol className="bosun-local-steps" data-testid="local-machine-steps" aria-label="接入进度">
+      {STEPS.map(({ id, label }, idx) => {
+        const state = idx < current ? "done" : idx === current ? "current" : "waiting";
+        return (
+          <li
+            key={id}
+            className={`bosun-local-step bosun-local-step--${state}`}
+            data-state={state}
+            aria-current={state === "current" ? "step" : undefined}
+          >
+            <span className="bosun-local-step__mark" aria-hidden="true">
+              {state === "done" ? (
+                <Check size={14} strokeWidth={2} />
+              ) : state === "current" ? (
+                <Loader2 size={14} strokeWidth={2} className="bosun-spin" />
+              ) : (
+                <span className="bosun-local-step__dot" />
+              )}
+            </span>
+            {label}
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+export function LocalMachineError({ text }: { text: string }) {
+  return (
+    <div role="alert" className="bosun-local-error" data-testid="local-machine-error">
+      <CircleAlert size={15} strokeWidth={1.8} aria-hidden="true" />
+      <span>{text}</span>
+    </div>
+  );
+}
+
+export function LocalMachineModal({
+  step,
+  onAnswer,
+  onOpenChange,
+}: {
+  step: LocalMachineStep | undefined;
+  onAnswer: (allow: boolean) => Promise<void>;
+  /** `true` from the first answer on, so that progress and errors stay visible; `false` when it is settled. */
+  onOpenChange: (open: boolean) => void;
+}) {
   const { busy, error, answer } = useLocalMachineAnswer(onAnswer);
+  const connecting = busy === true || step !== undefined;
+  const choose = async (allow: boolean) => {
+    onOpenChange(true);
+    if (await answer(allow)) onOpenChange(false);
+  };
   return (
     <div
       role="dialog"
@@ -51,62 +122,54 @@ export function LocalMachineModal({ onAnswer }: { onAnswer: (allow: boolean) => 
           boxShadow: "0 18px 48px rgba(0, 0, 0, 0.32)",
         }}
       >
-        <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
-          <div
-            style={{
-              width: 34,
-              height: 34,
-              borderRadius: 10,
-              background: "var(--info-bg)",
-              color: "var(--info-fg)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              flexShrink: 0,
-            }}
-          >
+        <div style={{ display: "flex", alignItems: "flex-start", gap: 12 }}>
+          <span className="bosun-machine-card__icon" aria-hidden="true">
             <Laptop size={18} strokeWidth={1.8} />
-          </div>
+          </span>
           <div style={{ minWidth: 0, flex: 1 }}>
             <h2 id="local-machine-title" style={{ margin: 0, fontSize: 15, fontWeight: 600, color: "var(--title)" }}>
-              在这台电脑上运行任务？
+              {connecting ? "正在接入这台电脑" : "在这台电脑上运行任务？"}
             </h2>
-            <p style={{ margin: "4px 0 0", fontSize: 12.5, lineHeight: 1.6, color: "var(--description)" }}>
-              Bosun 会安装一个后台服务，并把这台电脑加入你的账号。之后你的其他设备也可以让智能体在这里工作，退出 Bosun 后服务仍会运行。
-            </p>
-            <p style={{ margin: "6px 0 0", fontSize: 12.5, lineHeight: 1.6, color: "var(--description)" }}>
-              不接入也可以查看和操作其他机器上的任务，以后可在“设置 → 机器与服务”里接入。
-            </p>
+            {connecting ? (
+              <LocalMachineSteps step={step} />
+            ) : (
+              <>
+                <p style={{ margin: "4px 0 0", fontSize: 12.5, lineHeight: 1.6, color: "var(--description)" }}>
+                  Bosun 会安装一个后台服务，并把这台电脑加入你的账号。之后你的其他设备也可以让智能体在这里工作，退出 Bosun 后服务仍会运行。
+                </p>
+                <p style={{ margin: "6px 0 0", fontSize: 12.5, lineHeight: 1.6, color: "var(--description)" }}>
+                  不接入也可以查看和操作其他机器上的任务，以后可在“设置 → 机器与服务”里接入。
+                </p>
+              </>
+            )}
           </div>
         </div>
 
-        {error && (
-          <div role="alert" style={{ fontSize: 12.5, color: "var(--danger)" }}>
-            {error}
+        {error && <LocalMachineError text={error} />}
+
+        {!connecting && (
+          <div style={{ display: "flex", gap: 8 }}>
+            <button
+              type="button"
+              className="btn btn--primary"
+              data-testid="local-machine-allow-btn"
+              style={{ flex: 1 }}
+              disabled={busy !== null}
+              onClick={() => void choose(true)}
+            >
+              {error ? "重试" : "接入这台电脑"}
+            </button>
+            <button
+              type="button"
+              className="btn btn--secondary"
+              data-testid="local-machine-decline-btn"
+              disabled={busy !== null}
+              onClick={() => void choose(false)}
+            >
+              暂不接入
+            </button>
           </div>
         )}
-
-        <div style={{ display: "flex", gap: 8 }}>
-          <button
-            type="button"
-            className="btn btn--primary"
-            data-testid="local-machine-allow-btn"
-            style={{ flex: 1 }}
-            disabled={busy !== null}
-            onClick={() => void answer(true)}
-          >
-            {busy === true ? "正在接入…" : "接入这台电脑"}
-          </button>
-          <button
-            type="button"
-            className="btn btn--secondary"
-            data-testid="local-machine-decline-btn"
-            disabled={busy !== null}
-            onClick={() => void answer(false)}
-          >
-            暂不接入
-          </button>
-        </div>
       </div>
     </div>
   );

@@ -47,6 +47,7 @@ import { readProjectContext, readThreadResult, type ProjectContext } from "./mod
 import type { FetchLike } from "./web-account.ts";
 import { parseQuestionPrompts } from "./models/question-prompts.ts";
 import { daemonReason, daemonText, noticeText, rejectionText } from "./models/daemon-text.ts";
+import { localMachineErrorText } from "./models/local-machine-text.ts";
 import {
   assertIncomingDecision,
   incomingTaskAttention,
@@ -76,6 +77,7 @@ import type {
   MachineInviteHandle,
   ModelChoice,
   PendingAttachment,
+  LocalMachineInfo,
   LocalMachineOffer,
   PendingDeviceJoin,
   PermissionMode,
@@ -385,6 +387,7 @@ interface RustAppState {
     relayUrl?: string;
     accountUrl?: string;
     localMachineOffer?: LocalMachineOffer;
+    localMachine?: LocalMachineInfo;
   };
   removedMachineIds?: string[];
   deletedThreadIds?: string[];
@@ -1023,7 +1026,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       const moved = threadMovedError({ reason: data?.code, to: data?.to });
       if (moved) throw moved;
       const code = resp.status === 401 || resp.status === 403 ? "unauthorized" : (data?.code ?? "internal");
-      const refusal = data?.code && code !== "delivery_unknown" ? rejectionText(data.code) : undefined;
+      const refusal = localMachineErrorText(data?.code)
+        ?? (data?.code && code !== "delivery_unknown" ? rejectionText(data.code) : undefined);
       throw new ProtocolError(code, refusal ?? (data?.error || `这台电脑上的 Bosun 没有完成操作（${resp.status}），请重试。`));
     }
     if (data?.snapshot) {
@@ -2124,6 +2128,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
 
   localMachineOffer(): LocalMachineOffer | null {
     return this.snapshot?.state.settings?.localMachineOffer ?? null;
+  }
+
+  localMachine(): LocalMachineInfo | null {
+    return this.snapshot?.state.settings?.localMachine ?? null;
   }
 
   async answerLocalMachineOffer(allow: boolean): Promise<void> {

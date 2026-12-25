@@ -7,6 +7,7 @@ import {
   Cpu,
   ExternalLink,
   Folder,
+  Laptop,
   LogOut,
   MessageSquare,
   Monitor,
@@ -14,6 +15,7 @@ import {
   PanelLeft,
   Plus,
   RefreshCw,
+  Server,
   Share,
   Shield,
   ShieldCheck,
@@ -36,7 +38,7 @@ import {
   type UsageChartStyle,
   type WorkspaceCleanupAfter,
 } from "@bosun/client-core";
-import { useLocalMachineAnswer } from "./LocalMachineModal.tsx";
+import { LocalMachineError, LocalMachineSteps, useLocalMachineAnswer } from "./LocalMachineModal.tsx";
 import { DesktopSegGroup } from "../screens/UsageTab.tsx";
 import { usePreferences, type DuringRunPreference } from "../state/preferences.tsx";
 import { usePushNotifications } from "../state/useMobilePush.ts";
@@ -212,31 +214,231 @@ function SettingRow({
   );
 }
 
-function LocalMachineSection({ onAnswer }: { onAnswer: (allow: boolean) => Promise<void> }) {
-  const { busy, error, answer } = useLocalMachineAnswer(onAnswer);
+interface CopyProps {
+  last: boolean;
+  copiedKey: string | null;
+  onCopy: (key: string, command: string) => void;
+}
+
+/** An installed runtime of a machine, with its state and the way to sign in. */
+function RuntimeRow({ machine, rt, last, copiedKey, onCopy }: { machine: Machine; rt: Machine["runtimes"][number] } & CopyProps) {
+  const meta = runtimeMeta(rt.id);
+  const disabled = machine.disabledRuntimes?.includes(rt.id) ?? false;
+  const blocked = machine.blockedRuntimes?.includes(rt.id) ?? false;
+  const ready = !disabled && !blocked && isRuntimeSignedIn(rt) && rt.healthy !== false;
+  const guide = RUNTIME_SETUP_GUIDANCE[rt.id];
+  const needsLogin = !disabled && !blocked && !isRuntimeSignedIn(rt);
+  const statusLabel = blocked
+    ? "已受限"
+    : disabled
+      ? "已停用"
+      : !isRuntimeSignedIn(rt)
+        ? rt.login === "unknown" ? "登录状态未知" : "未登录"
+        : rt.healthy === false
+          ? "状态异常"
+          : "已就绪";
+  const copyId = `signin:${rt.id}`;
   return (
-    <SettingSection title="这台电脑">
+    <div data-testid={`settings-runtime-row:${rt.id}`}>
       <SettingRow
-        label="在这台电脑上运行任务"
-        detail="安装后台服务并加入你的账号。你的其他设备也可以让智能体在这里工作，退出 Bosun 后服务仍会运行。"
-        last
+        label={meta.label}
+        detail={[
+          rt.version ? `v${rt.version}` : null,
+          rt.models?.length ? `${rt.models.length} 个模型` : null,
+          needsLogin && guide?.signInNote ? guide.signInNote : null,
+        ]
+          .filter(Boolean)
+          .join(" · ")}
+        last={last}
       >
-        <button
-          type="button"
-          className="btn btn--secondary btn--sm"
-          data-testid="settings-local-machine-btn"
-          disabled={busy !== null}
-          onClick={() => void answer(true)}
-        >
-          {busy === null ? "接入" : "正在接入…"}
-        </button>
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+          {needsLogin && guide?.signInCommand && (
+            <button
+              type="button"
+              data-testid={`runtime-copy-signin:${rt.id}`}
+              className="btn btn--secondary btn--sm"
+              style={{ minHeight: 28, padding: "0 8px", fontSize: 12 }}
+              onClick={() => onCopy(copyId, guide.signInCommand!)}
+            >
+              {copiedKey === copyId ? <Check size={12} strokeWidth={2} /> : <Copy size={12} strokeWidth={1.8} />}
+              <span className="mono">{copiedKey === copyId ? "已复制" : guide.signInCommand}</span>
+            </button>
+          )}
+          <RuntimeLogo runtime={meta.label} size={16} />
+          <StatusDot tone={ready ? "success" : needsLogin ? "warning" : "neutral"} />
+          <span
+            style={{
+              fontSize: 12.5,
+              color: ready ? "var(--subtitle)" : "var(--description)",
+            }}
+          >
+            {statusLabel}
+          </span>
+        </div>
       </SettingRow>
-      {error && (
-        <div role="alert" style={{ fontSize: 12.5, color: "var(--danger)" }}>
-          {error}
+    </div>
+  );
+}
+
+function MissingRuntimeRow({ id, last, copiedKey, onCopy }: { id: RuntimeId } & CopyProps) {
+  const meta = runtimeMeta(id);
+  const guide = RUNTIME_SETUP_GUIDANCE[meta.id];
+  const copyId = `install:${meta.id}`;
+  return (
+    <div data-testid={`settings-runtime-missing:${meta.id}`}>
+      <SettingRow
+        label={meta.label}
+        detail={guide?.missingNote ?? "在终端安装并登录该运行时 CLI 后点击「重新检测」。"}
+        last={last}
+      >
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+          {guide?.installCommand && (
+            <button
+              type="button"
+              data-testid={`runtime-copy-install:${meta.id}`}
+              className="btn btn--secondary btn--sm"
+              style={{ minHeight: 28, padding: "0 8px", fontSize: 12 }}
+              onClick={() => onCopy(copyId, guide.installCommand!)}
+            >
+              {copiedKey === copyId ? <Check size={12} strokeWidth={2} /> : <Copy size={12} strokeWidth={1.8} />}
+              <span>{copiedKey === copyId ? "已复制安装命令" : "复制安装命令"}</span>
+            </button>
+          )}
+          {guide?.docsUrl && (
+            <a
+              href={guide.docsUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid={`runtime-docs:${meta.id}`}
+              className="btn btn--ghost btn--sm"
+              style={{ minHeight: 28, padding: "0 8px", fontSize: 12, textDecoration: "none" }}
+            >
+              <span>安装说明</span>
+              <ExternalLink size={12} strokeWidth={1.8} />
+            </a>
+          )}
+        </div>
+      </SettingRow>
+    </div>
+  );
+}
+
+/** A machine with its state and its runtimes. For this computer it is also the place to connect it. */
+function MachineCard({
+  source,
+  machine,
+  isThisComputer,
+  onRecheck,
+  recheck,
+  copiedKey,
+  onCopy,
+}: {
+  source: BosunDataSource;
+  machine: Machine | undefined;
+  isThisComputer: boolean;
+  onRecheck: (machineId: string) => void;
+  recheck: { busy: boolean; error: string | null };
+} & Omit<CopyProps, "last">) {
+  const { busy, error, answer } = useLocalMachineAnswer(allow => source.answerLocalMachineOffer!(allow));
+  const local = isThisComputer ? source.localMachine?.() ?? null : null;
+  const canConnect = isThisComputer && Boolean(source.localMachineOffer?.() && source.answerLocalMachineOffer);
+  const connecting = isThisComputer && (busy === true || local?.step !== undefined);
+  const platform = machine?.os ?? (local?.platform === "macos" ? "macOS" : local?.platform === "linux" ? "Linux" : local?.platform);
+  const stopped = canConnect && machine !== undefined;
+  const state = connecting
+    ? "正在接入"
+    : stopped
+      ? "后台服务没有运行"
+      : machine
+        ? machine.online ? "在线" : "离线"
+        : canConnect ? "还没有接入" : "正在等它上线";
+  const runtimes = machine && !connecting && !stopped ? machine : undefined;
+  const missing = runtimes ? VISIBLE_RUNTIMES.filter(meta => !runtimes.runtimes.some(rt => rt.id === meta.id)) : [];
+
+  return (
+    <section className="surface-card bosun-machine-card" data-testid={isThisComputer ? "settings-local-machine-card" : "settings-machine-card"}>
+      <div className="bosun-machine-card__head">
+        <span className="bosun-machine-card__icon" aria-hidden="true">
+          {platform === "Linux" ? <Server size={18} strokeWidth={1.8} /> : <Laptop size={18} strokeWidth={1.8} />}
+        </span>
+        <div className="bosun-machine-card__info">
+          <div className="bosun-machine-card__name">
+            <h2>{machine?.name || local?.name || "这台电脑"}</h2>
+            {isThisComputer && (
+              <span className="badge badge--neutral" data-testid="settings-local-machine-tag">
+                本机
+              </span>
+            )}
+          </div>
+          <div className="bosun-machine-card__state">
+            {platform && <span>{platform}</span>}
+            {platform && <span aria-hidden="true">·</span>}
+            {!connecting && <StatusDot tone={runtimes?.online ? "success" : "neutral"} />}
+            <span role="status">{state}</span>
+            {runtimes && !runtimes.online && <span>· {runtimes.lastSeen}</span>}
+          </div>
+        </div>
+        {canConnect && !connecting && (
+          <button
+            type="button"
+            className="btn btn--primary btn--sm"
+            data-testid="settings-local-machine-btn"
+            disabled={busy !== null}
+            onClick={() => void answer(true)}
+          >
+            {error ? "重试" : stopped ? "启动" : "接入"}
+          </button>
+        )}
+        {runtimes && source.refreshRuntimes && (
+          <button
+            type="button"
+            className="btn btn--ghost btn--sm"
+            data-testid="settings-machine-recheck"
+            style={{ minHeight: 28, padding: "0 8px", fontSize: 12 }}
+            disabled={recheck.busy || !runtimes.online}
+            onClick={() => onRecheck(runtimes.id)}
+          >
+            <RefreshCw size={12} strokeWidth={1.8} />
+            <span>{recheck.busy ? "检测中…" : "重新检测"}</span>
+          </button>
+        )}
+      </div>
+
+      {canConnect && !connecting && !error && (
+        <p className="bosun-machine-card__note">
+          {stopped
+            ? "启动后，你的设备就能继续让智能体在这里工作。"
+            : "接入后，智能体就能在这台电脑上工作，你的其他设备也能给它派任务。Bosun 会安装一个后台服务，退出应用后仍会运行。"}
+        </p>
+      )}
+      {connecting && <LocalMachineSteps step={local?.step} />}
+      {error && canConnect && !connecting && <LocalMachineError text={error} />}
+
+      {runtimes && (
+        <div className="bosun-machine-card__runtimes">
+          {recheck.error && <LocalMachineError text={recheck.error} />}
+          {runtimes.runtimes.map((rt, idx) => (
+            <RuntimeRow
+              key={rt.id}
+              machine={runtimes}
+              rt={rt}
+              last={missing.length === 0 && idx === runtimes.runtimes.length - 1}
+              copiedKey={copiedKey}
+              onCopy={onCopy}
+            />
+          ))}
+          {missing.map((meta, idx) => (
+            <MissingRuntimeRow
+              key={meta.id}
+              id={meta.id}
+              last={idx === missing.length - 1}
+              copiedKey={copiedKey}
+              onCopy={onCopy}
+            />
+          ))}
         </div>
       )}
-    </SettingSection>
+    </section>
   );
 }
 
@@ -454,6 +656,13 @@ export function DesktopSettingsPage({
     machines.find(m => m.isLocal && m.online) ??
     machines.find(m => m.isLocal) ??
     machines[0];
+  // This computer comes first while it can still be connected, whichever machine is open below it.
+  const thisComputer = machines.find(m => m.isLocal);
+  const localPending = Boolean(source.answerLocalMachineOffer && source.localMachineOffer?.()) || Boolean(source.localMachine?.()?.step);
+  const machineCards = [
+    ...(localPending || (activeMachine && activeMachine === thisComputer) ? [{ machine: thisComputer, isThisComputer: true }] : []),
+    ...(activeMachine && activeMachine !== thisComputer ? [{ machine: activeMachine, isThisComputer: false }] : []),
+  ];
   const compact = windowWidth < 768;
   const pageTitle = NAVIGATION.find(item => item.id === currentPage)?.label ?? "设置";
   const subTabs = SUB_TABS[currentPage] ?? [];
@@ -798,12 +1007,12 @@ export function DesktopSettingsPage({
                   <button
                     type="button"
                     data-testid="settings-connect-machine-btn"
-                    className="btn btn--primary btn--sm"
+                    className={`btn btn--${localPending ? "secondary" : "primary"} btn--sm`}
                     style={{ minHeight: 30, padding: "0 12px", fontSize: 12.5 }}
                     onClick={onOpenConnectMachine}
                   >
                     <Plus size={14} strokeWidth={2} />
-                    <span>连接机器</span>
+                    <span>{source.localMachine?.() || thisComputer ? "连接其他机器" : "连接机器"}</span>
                   </button>
                 )}
                 {currentPage === "usage-sources" && (
@@ -1045,64 +1254,16 @@ export function DesktopSettingsPage({
                           该机器暂未检测到已安装的智能体 CLI，可按下方指引安装并登录，完成后点击「重新检测」。
                         </div>
                       ) : (
-                        activeMachine.runtimes.map((rt, idx) => {
-                          const meta = runtimeMeta(rt.id);
-                          const disabled = activeMachine.disabledRuntimes?.includes(rt.id) ?? false;
-                          const blocked = activeMachine.blockedRuntimes?.includes(rt.id) ?? false;
-                          const ready = !disabled && !blocked && isRuntimeSignedIn(rt) && rt.healthy !== false;
-                          const guide = RUNTIME_SETUP_GUIDANCE[rt.id];
-                          const needsLogin = !disabled && !blocked && !isRuntimeSignedIn(rt);
-                          const statusLabel = blocked
-                            ? "已受限"
-                            : disabled
-                              ? "已停用"
-                              : !isRuntimeSignedIn(rt)
-                                ? rt.login === "unknown" ? "登录状态未知" : "未登录"
-                                : rt.healthy === false
-                                  ? "状态异常"
-                                  : "已就绪";
-                          const copyId = `signin:${rt.id}`;
-                          return (
-                            <div key={rt.id} data-testid={`settings-runtime-row:${rt.id}`}>
-                              <SettingRow
-                                label={meta.label}
-                                detail={[
-                                  rt.version ? `v${rt.version}` : null,
-                                  rt.models?.length ? `${rt.models.length} 个模型` : null,
-                                  needsLogin && guide?.signInNote ? guide.signInNote : null,
-                                ]
-                                  .filter(Boolean)
-                                  .join(" · ")}
-                                last={idx === activeMachine.runtimes.length - 1}
-                              >
-                                <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                                  {needsLogin && guide?.signInCommand && (
-                                    <button
-                                      type="button"
-                                      data-testid={`runtime-copy-signin:${rt.id}`}
-                                      className="btn btn--secondary btn--sm"
-                                      style={{ minHeight: 28, padding: "0 8px", fontSize: 12 }}
-                                      onClick={() => handleCopyCommand(copyId, guide.signInCommand!)}
-                                    >
-                                      {copiedKey === copyId ? <Check size={12} strokeWidth={2} /> : <Copy size={12} strokeWidth={1.8} />}
-                                      <span className="mono">{copiedKey === copyId ? "已复制" : guide.signInCommand}</span>
-                                    </button>
-                                  )}
-                                  <RuntimeLogo runtime={meta.label} size={16} />
-                                  <StatusDot tone={ready ? "success" : needsLogin ? "warning" : "neutral"} />
-                                  <span
-                                    style={{
-                                      fontSize: 12.5,
-                                      color: ready ? "var(--subtitle)" : "var(--description)",
-                                    }}
-                                  >
-                                    {statusLabel}
-                                  </span>
-                                </div>
-                              </SettingRow>
-                            </div>
-                          );
-                        })
+                        activeMachine.runtimes.map((rt, idx) => (
+                          <RuntimeRow
+                            key={rt.id}
+                            machine={activeMachine}
+                            rt={rt}
+                            last={idx === activeMachine.runtimes.length - 1}
+                            copiedKey={copiedKey}
+                            onCopy={handleCopyCommand}
+                          />
+                        ))
                       )}
                     </SettingSection>
 
@@ -1113,47 +1274,15 @@ export function DesktopSettingsPage({
                       if (missingProviders.length === 0) return null;
                       return (
                         <SettingSection title={`未安装 (${missingProviders.length})`}>
-                          {missingProviders.map((meta, idx) => {
-                            const guide = RUNTIME_SETUP_GUIDANCE[meta.id];
-                            const copyId = `install:${meta.id}`;
-                            return (
-                              <div key={meta.id} data-testid={`settings-runtime-missing:${meta.id}`}>
-                                <SettingRow
-                                  label={meta.label}
-                                  detail={guide?.missingNote ?? "在终端安装并登录该运行时 CLI 后点击「重新检测」。"}
-                                  last={idx === missingProviders.length - 1}
-                                >
-                                  <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                                    {guide?.installCommand && (
-                                      <button
-                                        type="button"
-                                        data-testid={`runtime-copy-install:${meta.id}`}
-                                        className="btn btn--secondary btn--sm"
-                                        style={{ minHeight: 28, padding: "0 8px", fontSize: 12 }}
-                                        onClick={() => handleCopyCommand(copyId, guide.installCommand!)}
-                                      >
-                                        {copiedKey === copyId ? <Check size={12} strokeWidth={2} /> : <Copy size={12} strokeWidth={1.8} />}
-                                        <span>{copiedKey === copyId ? "已复制安装命令" : "复制安装命令"}</span>
-                                      </button>
-                                    )}
-                                    {guide?.docsUrl && (
-                                      <a
-                                        href={guide.docsUrl}
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                        data-testid={`runtime-docs:${meta.id}`}
-                                        className="btn btn--ghost btn--sm"
-                                        style={{ minHeight: 28, padding: "0 8px", fontSize: 12, textDecoration: "none" }}
-                                      >
-                                        <span>安装说明</span>
-                                        <ExternalLink size={12} strokeWidth={1.8} />
-                                      </a>
-                                    )}
-                                  </div>
-                                </SettingRow>
-                              </div>
-                            );
-                          })}
+                          {missingProviders.map((meta, idx) => (
+                            <MissingRuntimeRow
+                              key={meta.id}
+                              id={meta.id}
+                              last={idx === missingProviders.length - 1}
+                              copiedKey={copiedKey}
+                              onCopy={handleCopyCommand}
+                            />
+                          ))}
                         </SettingSection>
                       );
                     })()}
@@ -1169,72 +1298,32 @@ export function DesktopSettingsPage({
             {/* ---- 3. 机器与服务 (`MachinePage.tsx`) ---- */}
             {currentPage === "machines" && (
               <div data-testid="settings-machine-page" className="bosun-settings-body">
-                {source.localMachineOffer?.() && source.answerLocalMachineOffer && (
-                  <LocalMachineSection onAnswer={allow => source.answerLocalMachineOffer!(allow)} />
+                {machineCards.map(card => (
+                  <MachineCard
+                    key={card.isThisComputer ? "this-computer" : card.machine?.id}
+                    source={source}
+                    machine={card.machine}
+                    isThisComputer={card.isThisComputer}
+                    onRecheck={id => void handleRefreshRuntimes(id)}
+                    recheck={{ busy: refreshingRuntimes, error: refreshRuntimesError }}
+                    copiedKey={copiedKey}
+                    onCopy={handleCopyCommand}
+                  />
+                ))}
+                {machineCards.length === 0 && (
+                  <div data-testid="settings-machines-empty-guide" className="surface-card bosun-machine-card">
+                    <div className="bosun-setting-row__label">还没有连接机器</div>
+                    <p className="bosun-machine-card__note" style={{ marginTop: 4 }}>
+                      智能体在你自己的 Mac 或 Linux 机器上工作。点右上角的“连接机器”，按提示在那台机器上运行一条命令即可。
+                    </p>
+                  </div>
                 )}
-                {!activeMachine ? (
-                  <SettingSection title="连接机器">
-                    <div
-                      data-testid="settings-machines-empty-guide"
-                      style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 10, padding: "4px 0" }}
-                    >
-                      <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--title)" }}>
-                        还没有已连接的机器
-                      </div>
-                      <div style={{ fontSize: 12.5, lineHeight: 1.6, color: "var(--description)" }}>
-                        点击下方按钮获取支持 Linux / macOS 的安装命令与单次有效配对指令，完成安全验证码核对后即可开始运行任务。
-                      </div>
-                      {onOpenConnectMachine && (
-                        <button
-                          type="button"
-                          className="btn btn--primary btn--sm"
-                          data-testid="settings-empty-connect-machine-btn"
-                          onClick={onOpenConnectMachine}
-                        >
-                          <Plus size={14} strokeWidth={2} />
-                          <span>连接机器</span>
-                        </button>
-                      )}
-                    </div>
-                  </SettingSection>
-                ) : (
+                {activeMachine && (
                   <>
-                    <SettingSection title="状态">
-                      {activeMachine.isLocal && (
-                        <SettingRow label="当前位置">
-                          <span
-                            data-testid="settings-local-machine-tag"
-                            className="badge badge--neutral"
-                            style={{ fontSize: 12 }}
-                          >
-                            本机
-                          </span>
-                        </SettingRow>
-                      )}
-                      <SettingRow label="连接状态">
-                        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, color: "var(--subtitle)" }}>
-                          <StatusDot tone={activeMachine.online ? "success" : "neutral"} />
-                          <span>{activeMachine.online ? "在线" : "离线"}</span>
-                          <span style={{ color: "var(--description)" }}>· {activeMachine.lastSeen}</span>
-                        </div>
-                      </SettingRow>
-                      <SettingRow label="系统平台">
-                        <span style={{ fontSize: 13, color: "var(--subtitle)" }}>{activeMachine.os}</span>
-                      </SettingRow>
-                      <SettingRow label="权限上限" last>
-                        <span style={{ fontSize: 13, color: "var(--subtitle)" }}>
-                          {activeMachine.permissionCap
-                            ? PERMISSION_MODE_META[activeMachine.permissionCap].label
-                            : "完全放行（默认）"}
-                        </span>
-                      </SettingRow>
-                    </SettingSection>
-
-                    <SettingSection title="工作区">
+                    <SettingSection title="工作区与权限">
                       <SettingRow
                         label="自动清理隔离工作区"
                         detail="自动清理已完成线程留下的隔离工作树。"
-                        last
                       >
                         <ChoiceSelect<WorkspaceCleanupAfter>
                           ariaLabel="自动清理隔离工作区"
@@ -1246,10 +1335,17 @@ export function DesktopSettingsPage({
                         />
                       </SettingRow>
                       {cleanupError && (
-                        <div style={{ fontSize: 12.5, color: "var(--danger)", paddingTop: 6 }}>
+                        <div style={{ fontSize: 12.5, color: "var(--danger)", padding: "6px 0" }}>
                           {cleanupError}
                         </div>
                       )}
+                      <SettingRow label="权限上限" last>
+                        <span style={{ fontSize: 13, color: "var(--subtitle)" }}>
+                          {activeMachine.permissionCap
+                            ? PERMISSION_MODE_META[activeMachine.permissionCap].label
+                            : "完全放行（默认）"}
+                        </span>
+                      </SettingRow>
                     </SettingSection>
 
                     <MachinePermissions source={source} machine={activeMachine} />
@@ -1274,46 +1370,6 @@ export function DesktopSettingsPage({
                             )}
                           </SettingRow>
                         ))
-                      )}
-                    </SettingSection>
-
-                    <SettingSection
-                      title={`可用运行时 (${visibleMachineRuntimes(activeMachine).length})`}
-                      action={
-                        visibleMachineRuntimes(activeMachine).length === 0 ? (
-                          <button
-                            type="button"
-                            className="btn btn--ghost btn--sm"
-                            data-testid="settings-open-runtimes"
-                            style={{ minHeight: 28, padding: "0 8px", fontSize: 12 }}
-                            onClick={() => setSection("runtimes")}
-                          >
-                            查看运行时状态 →
-                          </button>
-                        ) : undefined
-                      }
-                    >
-                      {visibleMachineRuntimes(activeMachine).length === 0 ? (
-                        <div style={{ fontSize: 13, color: "var(--description)", padding: "8px 0" }}>
-                          尚未检测到已登录的可用运行时，前往运行时页查看安装与登录指引。
-                        </div>
-                      ) : (
-                        visibleMachineRuntimes(activeMachine).map((rt, idx, arr) => {
-                          const meta = runtimeMeta(rt.id);
-                          return (
-                            <SettingRow
-                              key={rt.id}
-                              label={meta.label}
-                              {...(rt.version ? { detail: `v${rt.version}` } : {})}
-                              last={idx === arr.length - 1}
-                            >
-                              <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                                <RuntimeLogo runtime={meta.label} size={15} />
-                                <span style={{ fontSize: 12.5, color: "var(--subtitle)" }}>已就绪</span>
-                              </div>
-                            </SettingRow>
-                          );
-                        })
                       )}
                     </SettingSection>
                   </>
