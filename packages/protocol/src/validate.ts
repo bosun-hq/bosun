@@ -80,7 +80,8 @@ export function parseRecordBody(value: unknown): RecordBody {
     if (!isObj(value.native)) throw new ProtocolError("invalid", "native must be an object");
     body.native = value.native;
   }
-  if (kind === "task_request") return parseTaskRequest(body);
+  // Every current reader signs the profile that a request names (§8.6), and knows a withdrawn request.
+  if (kind === "task_request") return parseTaskRequest(body, { profiles: true });
   if (kind === "task") return parseTaskRecord(body);
   if (kind === "task_output") return parseTaskOutputRecord(body);
   if (kind === "workspace") return parseWorkspaceRecord(body);
