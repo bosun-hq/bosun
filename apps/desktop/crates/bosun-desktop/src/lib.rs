@@ -16,6 +16,7 @@ pub mod views;
 pub mod web_host;
 #[cfg(feature = "gui")]
 pub mod webview;
+pub mod window_place;
 
 #[cfg(feature = "gui")]
 pub use app::{

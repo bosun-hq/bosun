@@ -3,27 +3,25 @@ import type { BosunDataSource, ThreadId } from "@bosun/client-core";
 import { announcesStart, replyAnnouncement } from "./announce.ts";
 import type { AnnouncePreference } from "./preferences.tsx";
 
-const CONNECTION: Record<ReturnType<BosunDataSource["connection"]>, string> = {
+const CONNECTION: Record<Exclude<ReturnType<BosunDataSource["connection"]>, "connected">, string> = {
   connecting: "正在连接",
   reconnecting: "重新连接中",
   needs_recovery: "需要恢复同步",
   offline: "离线",
-  connected: "端到端加密",
 };
 
 /** The title of the window: the open thread, or what the agents are doing. */
 export function windowTitle(source: BosunDataSource | null, threadId: ThreadId | null, showStatus: boolean): string {
   if (!source) return "Bosun";
-  if (!showStatus) {
-    const title = threadId && source.thread(threadId)?.summary.title.trim();
-    return title ? `${title} · Bosun` : "Bosun";
-  }
+  const title = threadId && source.thread(threadId)?.summary.title.trim();
+  const quiet = title ? `${title} · Bosun` : "Bosun";
+  if (!showStatus) return quiet;
   const connection = source.connection();
   if (connection !== "connected") return `Bosun · ${CONNECTION[connection]}`;
   // Only what is live can be trusted, so the rest is read once the connection is up.
   const waiting = source.attentionItems().length;
   if (waiting) return `Bosun · 等你处理 · ${waiting}`;
-  return `Bosun · ${source.threads().some(thread => thread.running) ? "运行中" : CONNECTION.connected}`;
+  return source.threads().some(thread => thread.running) ? "Bosun · 运行中" : quiet;
 }
 
 let region: HTMLElement | null = null;
