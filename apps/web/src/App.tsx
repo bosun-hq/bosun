@@ -44,6 +44,7 @@ import {
   type WebLocalStore,
   type WebPushEnvironment,
   type ProjectHome,
+  github,
 } from "@bosun/client-core";
 import {
   CommandPalette,
@@ -104,6 +105,7 @@ import { OpeningThreads } from "./components/Loading.tsx";
 import { useDefaultThread } from "./state/default-thread.ts";
 import { isShortcut, type ShortcutId } from "./state/shortcuts.ts";
 import { useWindowStatus } from "./state/useWindowStatus.ts";
+import { PrPage } from "./components/pr-panel/PrPage.tsx";
 import { TerminalDock } from "./components/TerminalPanel.tsx";
 import { Terminals } from "./state/terminals.ts";
 import { hasPanelView, PanelOpenersProvider, RightPanel, type PanelOpeners } from "./components/RightPanel.tsx";
@@ -374,6 +376,7 @@ function BosunShell({
   const threadOnScreen = useRef<ThreadId | null>(null);
   threadOnScreen.current = null;
   const [panels, setPanels] = useState<Readonly<Record<ThreadId, PanelLayout>>>({});
+  const [gitHubPage, setGitHubPage] = useState<{ threadId: ThreadId; target: github.GitHubTarget } | null>(null);
   const [rightChildFocusSeq, setRightChildFocusSeq] = useState(0);
   const [subtaskNotice, setSubtaskNotice] = useState<{ parentThreadId: ThreadId; message: string } | null>(null);
   const [mobileReturnParentId, setMobileReturnParentId] = useState<ThreadId | null>(null);
@@ -1599,15 +1602,20 @@ function BosunShell({
     if (!isDesktop) setActiveThreadId(null);
   };
 
+  const openGitHub: Pick<PanelOpeners, "openGitHub"> = source.githubPreviews
+    ? { openGitHub: (threadId, target) => (isDesktop ? openInPanel(threadId, { ...target, threadId }) : setGitHubPage({ threadId, target })) }
+    : {};
   const panelOpeners: PanelOpeners = isDesktop
     ? {
+        ...openGitHub,
         ...(hasPanelView("files")
           ? { openFile: (threadId, path, line) => openInPanel(threadId, { kind: "files", threadId, path, ...(line !== undefined ? { line } : {}) }) }
           : {}),
         openServer: (threadId, port) => openInPanel(threadId, { kind: "browser", threadId, port }),
         openDiff: (threadId, path) => openInPanel(threadId, { kind: "diff", threadId, ...(path ? { path } : {}) }),
       }
-    : {};
+    : openGitHub;
+  const gitHubThread = !isDesktop && gitHubPage ? source.thread(gitHubPage.threadId) : undefined;
 
   const withThreadActions = (shell: React.ReactNode) => (
     <PanelOpenersProvider value={panelOpeners}>
@@ -1630,6 +1638,7 @@ function BosunShell({
       }}
     >
       {shell}
+      {gitHubThread && <PrPage source={source} snapshot={gitHubThread} target={gitHubPage!.target} onClose={() => setGitHubPage(null)} />}
     </ThreadActionsProvider>
     </PanelOpenersProvider>
   );

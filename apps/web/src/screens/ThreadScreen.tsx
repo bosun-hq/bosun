@@ -33,6 +33,7 @@ import {
   runStageText,
   type ThreadSummary,
   forkMachine, forkOrigin, forkPoints, provenFork,
+  github,
 } from "@bosun/client-core";
 import { ApprovalBatchBar, ApprovalReviewControl } from "../components/ApprovalControls.tsx";
 import { ActiveBrowserShareBanner, ThreadWakeBar } from "../components/AutomationPanels.tsx";
@@ -197,12 +198,21 @@ export function ThreadScreen({
   latestOpeners.current = openers;
   const opensFiles = Boolean(openers.openFile && snapshot && canBrowseFiles(source, snapshot.summary));
   const opensDiff = Boolean(openers.openDiff);
+  const opensGitHub = Boolean(openers.openGitHub);
   const messageLinks = useMemo(() => ({
     ...(onOpenThread ? { openThread: (id: string) => onOpenThread(id as ThreadId) } : {}),
     pictures: { source, threadId, projectRoot, scratch: workspaceMode === "scratch", machine: machineName },
     ...(opensFiles ? { openFile: (path: string, line?: number) => latestOpeners.current.openFile?.(threadId, path, line) } : {}),
     ...(opensDiff ? { openDiff: (path: string) => latestOpeners.current.openDiff?.(threadId, path) } : {}),
-  }), [onOpenThread, source, threadId, projectRoot, workspaceMode, machineName, opensFiles, opensDiff]);
+    ...(opensGitHub ? {
+      openGitHub: (url: string) => {
+        const known = source.thread(threadId);
+        const target = known && github.githubLinkIn(known, url);
+        if (target) latestOpeners.current.openGitHub?.(threadId, target);
+        return target !== undefined;
+      },
+    } : {}),
+  }), [onOpenThread, source, threadId, projectRoot, workspaceMode, machineName, opensFiles, opensDiff, opensGitHub]);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
@@ -484,7 +494,7 @@ export function ThreadScreen({
       <ThreadBriefBar key={threadId} source={source} threadId={threadId} />
 
       {summary.pullRequest && (
-        <ThreadPullRequest pr={summary.pullRequest} {...(canSend ? { fixIn: { source, threadId } } : {})} />
+        <ThreadPullRequest pr={summary.pullRequest} threadId={threadId} {...(canSend ? { fixIn: { source, threadId } } : {})} />
       )}
       <ThreadServers source={source} thread={summary} machine={machine} />
       <LinkedThreads source={source} threadId={threadId} {...(onOpenThread ? { onOpenThread } : {})} />

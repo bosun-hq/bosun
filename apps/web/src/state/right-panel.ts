@@ -1,4 +1,4 @@
-import type { ArtifactItem, RuntimeLabel, ThreadId } from "@bosun/client-core";
+import type { ArtifactItem, github, RuntimeLabel, ThreadId } from "@bosun/client-core";
 
 /** One tab of the right panel. What a tab shows is found again from these fields, so no content is kept here. */
 export type PanelTab =
@@ -9,6 +9,9 @@ export type PanelTab =
   | { kind: "terminal" }
   /** A page of a server that the thread runs. Without a port it is the first one. */
   | { kind: "browser"; threadId: ThreadId; port?: number }
+  /** A pull request or an issue of the thread's repository. `view` picks what shows first. */
+  | { kind: "pr"; threadId: ThreadId; repo: string; number: number; view?: github.PanelTab }
+  | { kind: "issue"; threadId: ThreadId; repo: string; number: number }
   | { kind: "subtasks" }
   | { kind: "artifacts" }
   /** A subtask's own thread. */
@@ -42,6 +45,7 @@ export function tabKey(tab: PanelTab): string {
   switch (tab.kind) {
     case "child": return `child:${tab.threadId}`;
     case "artifact": return `artifact:${tab.artifactId}`;
+    case "pr": case "issue": return `${tab.kind}:${tab.repo}#${tab.number}`;
     default: return tab.kind;
   }
 }

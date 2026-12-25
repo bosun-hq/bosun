@@ -24,13 +24,14 @@ import { TaskRequestRow } from "./TaskRequestRow.tsx";
 import { TaskMarks } from "./TaskMarks.tsx";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
 import { ActionButton } from "./kit.tsx";
+import { GitHubAnchor } from "./pr-panel/GitHubAnchor.tsx";
 
-export function PullRequestLink({ pr }: { pr: WorkTaskPullRequest }) {
+/** With `threadId` it opens beside that thread. */
+export function PullRequestLink({ pr, threadId }: { pr: WorkTaskPullRequest; threadId?: ThreadId | undefined }) {
   return (
-    <a
+    <GitHubAnchor
+      threadId={threadId}
       href={pr.url}
-      target="_blank"
-      rel="noreferrer"
       data-testid={`task-pr:${pr.number}`}
       className="bosun-pr-row"
       title={`${pr.repo} #${pr.number}`}
@@ -40,16 +41,16 @@ export function PullRequestLink({ pr }: { pr: WorkTaskPullRequest }) {
       </span>
       <span className="tabular bosun-pr-row__number">#{pr.number}</span>
       {pr.state && <span className="truncate">{PULL_REQUEST_STATE_LABEL[pr.state]}</span>}
-    </a>
+    </GitHubAnchor>
   );
 }
 
 /** The pull request of a thread's branch, under the thread's header. With `fixIn`, its agent can be asked to fix it. */
-export function ThreadPullRequest({ pr, fixIn }: { pr: WorkTaskPullRequest; fixIn?: { source: BosunDataSource; threadId: ThreadId } }) {
+export function ThreadPullRequest({ pr, threadId, fixIn }: { pr: WorkTaskPullRequest; threadId?: ThreadId; fixIn?: { source: BosunDataSource; threadId: ThreadId } }) {
   return (
     <div className="bosun-thread-pr" data-testid="thread-pr">
       <div className="bosun-thread-pr__row">
-        <PullRequestLink pr={pr} />
+        <PullRequestLink pr={pr} threadId={threadId} />
         {pr.title && <span className="truncate">{pr.title}</span>}
       </div>
       {fixIn && pr.fixes?.map(fix => <PullRequestFixRow key={fix.key} fix={fix} {...fixIn} />)}

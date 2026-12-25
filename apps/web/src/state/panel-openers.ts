@@ -1,5 +1,5 @@
 import { createContext, useContext } from "react";
-import type { ThreadId } from "@bosun/client-core";
+import type { github, ThreadId } from "@bosun/client-core";
 
 export interface PanelOpeners {
   /** Opens a project file of the thread, at a line when one is given. */
@@ -8,6 +8,8 @@ export interface PanelOpeners {
   openDiff?: (threadId: ThreadId, path?: string) => void;
   /** Opens the page of a server that the thread runs. */
   openServer?: (threadId: ThreadId, port: number) => void;
+  /** Opens a pull request or an issue that the thread's machine can read. */
+  openGitHub?: (threadId: ThreadId, target: github.GitHubTarget) => void;
 }
 
 const Openers = createContext<PanelOpeners>({});
