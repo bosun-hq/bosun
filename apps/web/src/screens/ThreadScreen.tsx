@@ -40,11 +40,13 @@ import { ThreadPullRequest } from "../components/TaskRow.tsx";
 import { ThreadServers } from "../components/ThreadServers.tsx";
 import { ThreadResultCard } from "../components/ThreadResultCard.tsx";
 import { DispatchedTasks, groupDispatched } from "../components/DispatchedTasks.tsx";
+import { DiffNotesBar } from "../components/DiffNotesBar.tsx";
 import { MachineOfflineNotice } from "../components/MachineOfflineNotice.tsx";
 import { canMoveThread, EarlierPartLink, isThreadMovedOrMoving, ThreadMoveNotice } from "../components/MoveThread.tsx";
 import { MobileComposer } from "../components/MobileComposer.tsx";
 import { StatusDot } from "../components/Primitives.tsx";
 import { QueuedBubbles } from "../components/QueuedBubbles.tsx";
+import { sendWithDiffNotes } from "../state/diff-notes.ts";
 import {
   ApprovalCard,
   ArtifactCard,
@@ -246,6 +248,7 @@ export function ThreadScreen({
 
   const { summary, items, queued } = snapshot;
   const movedOrMoving = isThreadMovedOrMoving(source, summary);
+  const canSend = !movedOrMoving && !summary.location.machineRemoved;
   const openTaskThread = (id: ThreadId, itemId?: string) => {
     if (id === threadId && itemId) jumpToItem(itemId);
     else onOpenThread?.(id, itemId);
@@ -461,7 +464,9 @@ export function ThreadScreen({
 
       {tabs}
 
-      {summary.pullRequest && <ThreadPullRequest pr={summary.pullRequest} />}
+      {summary.pullRequest && (
+        <ThreadPullRequest pr={summary.pullRequest} {...(canSend ? { fixIn: { source, threadId } } : {})} />
+      )}
       <ThreadServers source={source} thread={summary} machine={machine} />
 
       {!desktop && parentBreadcrumb && (
@@ -620,7 +625,7 @@ export function ThreadScreen({
                 return <ReasoningRow key={item.id} item={item} />;
 
               case "tool_run":
-                return <ToolRunCard key={item.id} item={item} />;
+                return <ToolRunCard key={item.id} item={item} {...(canSend ? { notesFor: threadId } : {})} />;
 
               case "approval":
                 return (
@@ -780,6 +785,8 @@ export function ThreadScreen({
 
       <MachineOfflineNotice source={source} threadId={threadId} {...(onMoveThread ? { onMove: () => onMoveThread(threadId) } : {})} />
 
+      {canSend && <DiffNotesBar key={threadId} source={source} threadId={threadId} desktop={desktop} />}
+
       {movedOrMoving ? (
         <ThreadMoveNotice
           source={source}
@@ -819,10 +826,10 @@ export function ThreadScreen({
         onModeChange={mode => source.setThreadPermissionMode(threadId, mode)}
         onSend={(text, attachments) => {
           goToNewest();
-          return source.sendMessage(threadId, text, attachments);
+          return sendWithDiffNotes(threadId, text, full => source.sendMessage(threadId, full, attachments));
         }}
-        onSteer={(text, attachments) => source.steer(threadId, text, attachments)}
-        onQueue={(text, attachments) => source.queueMessage(threadId, text, attachments)}
+        onSteer={(text, attachments) => sendWithDiffNotes(threadId, text, full => source.steer(threadId, full, attachments))}
+        onQueue={(text, attachments) => sendWithDiffNotes(threadId, text, full => source.queueMessage(threadId, full, attachments))}
         onInterrupt={() => source.interrupt(threadId)}
         {...(onNewThread ? { onNewThread } : {})}
         {...(onToggleTerminal ? { onToggleTerminal } : {})}

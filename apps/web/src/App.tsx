@@ -81,6 +81,7 @@ import {
   usageToolbarLayout,
   type UsageController,
 } from "./screens/UsageTab.tsx";
+import { clearDiffNotes, moveDiffNotes, threadsWithDiffNotes } from "./state/diff-notes.ts";
 import { PreferencesProvider, usePreferences } from "./state/preferences.tsx";
 import { useWorkspaceLayout } from "./state/workspace-layout.tsx";
 
@@ -467,6 +468,7 @@ function BosunShell({
     setProjectDrafts({});
     setProjectStart(null);
     workspace.clearDrafts();
+    clearDiffNotes();
     setInAppBanners([]);
     seenAttentionIdsRef.current = null;
     setSettingsSubpage({ kind: "root" });
@@ -476,6 +478,8 @@ function BosunShell({
   const prevIdentityKeyRef = useRef<string>(activeIdentityKey);
   useEffect(() => {
     if (prevIdentityKeyRef.current !== activeIdentityKey) {
+      // Signing in after a reload is no change of account.
+      if (prevIdentityKeyRef.current) clearDiffNotes();
       prevIdentityKeyRef.current = activeIdentityKey;
       setNewThreadDraft("");
       setNewThreadAttachments([]);
@@ -499,8 +503,8 @@ function BosunShell({
   useEffect(() => {
     if (!activeSource) return;
     const next = new Map<ThreadId, ThreadId>();
-    for (const key of Object.keys(workspace.paneDrafts)) {
-      const from = key.slice(key.indexOf("::") + 2);
+    const written = Object.keys(workspace.paneDrafts).map(key => key.slice(key.indexOf("::") + 2));
+    for (const from of new Set([...written, ...threadsWithDiffNotes()])) {
       const seen = new Set([from]);
       let last = from;
       for (;;) {
@@ -512,7 +516,10 @@ function BosunShell({
       }
       if (last !== from) next.set(from, last);
     }
-    if (next.size > 0) workspace.moveDrafts(next);
+    if (next.size > 0) {
+      workspace.moveDrafts(next);
+      moveDiffNotes(next);
+    }
   });
 
   // Real local incoming alert feed: surfaces newly arrived attention items (respecting per-account thread mute

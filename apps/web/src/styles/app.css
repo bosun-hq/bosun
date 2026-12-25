@@ -1310,6 +1310,176 @@ a:focus-visible,
   white-space: pre;
 }
 
+/* Notes on diff lines */
+.diff-line--note {
+  cursor: pointer;
+}
+
+.diff-line--note:hover .diff-gutter,
+.diff-line--picked .diff-gutter {
+  background: var(--fill-strong);
+  color: var(--title);
+}
+
+.diff-line--note:focus-visible {
+  outline: 2px solid var(--focus-ink);
+  outline-offset: -2px;
+}
+
+/* Stays in view while the code scrolls sideways. */
+.diff-note {
+  position: sticky;
+  left: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 10px;
+  border-block: 1px solid var(--hairline);
+  background: var(--surface);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.diff-note--open {
+  /* Leaves room for the button that leads to the newest message. */
+  scroll-margin-bottom: 52px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.diff-note__text {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  color: var(--title);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.diff-note__input {
+  width: 100%;
+  min-height: 52px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--title);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 20px;
+  resize: vertical;
+}
+
+.diff-note__input:focus-visible {
+  outline-offset: -1px;
+}
+
+.diff-note__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--description);
+}
+
+.bosun-thread-pr__row .btn,
+.bosun-notes .btn,
+.diff-note .btn {
+  min-height: 28px;
+  padding: 0 10px;
+  flex-shrink: 0;
+  font-size: 12px;
+}
+
+.bosun-notes {
+  gap: 4px;
+  font-size: 13px;
+  color: var(--description);
+}
+
+.bosun-notes__row,
+.bosun-notes li {
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bosun-notes__row {
+  justify-content: space-between;
+}
+
+.bosun-notes__toggle {
+  min-width: 0;
+  min-height: 32px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--title);
+}
+
+.bosun-notes__hint {
+  color: var(--description);
+}
+
+.bosun-notes ul {
+  max-height: 200px;
+  margin: 0;
+  padding: 0 0 0 20px;
+  list-style: none;
+  overflow-y: auto;
+}
+
+.bosun-notes__at {
+  flex: 0 1 auto;
+  max-width: 45%;
+  font-size: 12px;
+}
+
+.bosun-notes__text {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  color: var(--title);
+}
+
+@media (max-width: 767px) {
+  .diff-line--note {
+    padding-block: 4px;
+  }
+
+  /* Smaller text makes iOS zoom in. */
+  .diff-note__input {
+    font-size: 16px;
+  }
+
+  .bosun-notes__row,
+  .bosun-notes__toggle,
+  .bosun-notes li {
+    min-height: 40px;
+  }
+
+  .bosun-notes .btn,
+  .bosun-thread-pr__row .btn,
+  .diff-note .btn {
+    min-height: 36px;
+  }
+
+  .diff-note__text {
+    padding-block: 8px;
+  }
+
+  .diff-note .bosun-queued-icon-btn,
+  .bosun-notes .bosun-queued-icon-btn {
+    width: 36px;
+    height: 36px;
+    flex-shrink: 0;
+  }
+}
+
 /* Interactive Signed Cards — container-aware header adapts to actual card width */
 .action-card {
   width: 100%;
@@ -8252,13 +8422,33 @@ button.settings-row:hover {
 .bosun-thread-pr {
   --pr-row: 32px;
   flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  gap: 10px;
   padding: 0 16px;
   border-bottom: 1px solid var(--hairline);
   font-size: 13px;
   color: var(--description);
+}
+
+.bosun-thread-pr__row {
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.bosun-thread-pr__row + .bosun-thread-pr__row {
+  padding-bottom: 4px;
+}
+
+.bosun-thread-pr__sent {
+  flex-shrink: 0;
+}
+
+.bosun-thread-pr__row a {
+  color: var(--title);
+}
+
+.bosun-thread-pr__row a:hover {
+  text-decoration: underline;
 }
 
 .bosun-thread-pr .bosun-pr-row {

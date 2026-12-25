@@ -50,6 +50,7 @@ import {
   buildPopoverQuotaView,
   formatBytes,
   formatRelativeTime,
+  isThreadHandedOver,
   PERMISSION_MODE_META,
   runtimeShort,
   statusReadings,
@@ -2057,6 +2058,7 @@ export function DesktopSplitPane({
     return (snapshot.changedFiles ?? []).filter(p => p && !diffPaths.has(p));
   }, [diffs, snapshot.changedFiles]);
 
+  const canNote = !isThreadHandedOver(snapshot.summary) && !snapshot.summary.location.machineRemoved;
   const totalChangedCount = diffs.length + extraChangedFiles.length;
 
   const artifacts = useMemo<ArtifactItem[]>(
@@ -2243,7 +2245,7 @@ export function DesktopSplitPane({
             totalChangedCount > 0 ? (
               <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 {diffs.map(d => (
-                  <DiffView key={d.path} diff={d} />
+                  <DiffView key={d.path} diff={d} {...(canNote ? { notesFor: snapshot.summary.id } : {})} />
                 ))}
                 {extraChangedFiles.length > 0 && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>

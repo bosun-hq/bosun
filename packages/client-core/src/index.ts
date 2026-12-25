@@ -5,6 +5,7 @@ export * from "./machine-onboarding.ts";
 export * from "./pending-otp.ts";
 export * from "./models/format.ts";
 export * from "./models/diff-parser.ts";
+export * from "./models/diff-notes.ts";
 export * from "./models/runtime-visibility.ts";
 export * from "./models/reset-time.ts";
 export * from "./models/limit-reset.ts";
