@@ -52,7 +52,7 @@ jobs:
           persist-credentials: false
       - name: Require the macOS signing and notarization settings
         env:
-          BOSUN_PRODUCTION_RELAY_URL: ${{ vars.BOSUN_PRODUCTION_RELAY_URL }}
+          BOSUN_PRODUCTION_API_ORIGIN: ${{ vars.BOSUN_PRODUCTION_API_ORIGIN }}
           BOSUN_MACOS_SIGNING_IDENTITY: ${{ vars.BOSUN_MACOS_SIGNING_IDENTITY }}
           BOSUN_MACOS_NOTARY_KEY_ID: ${{ vars.BOSUN_MACOS_NOTARY_KEY_ID }}
           BOSUN_MACOS_NOTARY_ISSUER_ID: ${{ vars.BOSUN_MACOS_NOTARY_ISSUER_ID }}
@@ -61,7 +61,7 @@ jobs:
           BOSUN_MACOS_NOTARY_KEY_B64: ${{ secrets.BOSUN_MACOS_NOTARY_KEY_B64 && 'set' }}
         run: |
           bash .github/scripts/require-settings.sh bosun-release-signing \
-            variable:BOSUN_PRODUCTION_RELAY_URL variable:BOSUN_MACOS_SIGNING_IDENTITY \
+            variable:BOSUN_PRODUCTION_API_ORIGIN variable:BOSUN_MACOS_SIGNING_IDENTITY \
             variable:BOSUN_MACOS_NOTARY_KEY_ID variable:BOSUN_MACOS_NOTARY_ISSUER_ID \
             secret:BOSUN_MACOS_SIGNING_P12_B64 secret:BOSUN_MACOS_SIGNING_P12_PASSWORD \
             secret:BOSUN_MACOS_NOTARY_KEY_B64

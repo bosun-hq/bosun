@@ -51,7 +51,7 @@ apps/
       bosun-client-core/    # Pure Rust client engine (reusing ext/* logic without nsh-core +
                             #   RelayClient + RecordProjection + CommandSigner + ArtifactHost browser open)
       bosun-desktop/        # Native GPUI + gpui-component desktop app (macOS & Linux)
-  client/                   # Legacy NSH client (retained until cutover)
+  client/                   # Legacy NSH client (retained until cutover; the stable macOS release already uses desktop/)
 
 crates/
   bosund/                   # Native Rust daemon (unchanged standalone Cargo workspace)

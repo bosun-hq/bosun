@@ -50,7 +50,7 @@ The native app uses NSH 0.6.1. With the platform dependencies installed, run `ns
 
 [GitHub Actions CI](.github/workflows/ci.yml) runs checks on GitHub-hosted runners. The [release workflow](.github/workflows/release.yml) builds bundles only after a `vMAJOR.MINOR.PATCH` tag push passes validation. It produces a macOS ZIP, Linux DEB and tarball, signed iOS IPA, signed Android AAB, and daemon archives for macOS and Linux.
 
-The iOS job uploads the signed IPA to TestFlight. Google Play internal testing uses a separate manual workflow that uploads the AAB from the tag run. Set `BOSUN_PRODUCTION_RELAY_URL` in the release environments before tagging. See [release configuration and artifacts](docs/packaging.md#tag-release-candidates).
+The iOS job uploads the signed IPA to TestFlight. Google Play internal testing uses a separate manual workflow that uploads the AAB from the tag run. Set `BOSUN_PRODUCTION_RELAY_URL` and, for macOS, `BOSUN_PRODUCTION_API_ORIGIN` in the release environments before tagging. See [release configuration and artifacts](docs/packaging.md#tag-release-candidates).
 
 The [server image workflow](.github/workflows/relay-image.yml) publishes `ghcr.io/bosun-hq/bosun-relay` and `ghcr.io/bosun-hq/bosun-api` for Linux amd64 and arm64. Push a `relay-vMAJOR.MINOR.PATCH` tag to `bosun-hq/bosun` or run the workflow manually from its `main` branch. See the [GHCR release instructions](deploy/relay/README.md#publish-the-images) for first-time package visibility.
 
