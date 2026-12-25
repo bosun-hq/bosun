@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { connectCluster, type Cluster } from "@bosun/cluster";
-import { redisProxy, testPrefix, testRedisUrl } from "../../../packages/cluster/src/test-redis.ts";
+import { tcpProxy, testPrefix, testRedisUrl } from "../../../packages/cluster/src/test-redis.ts";
 import { sha256 } from "@bosun/crypto";
 import { DeviceList, deviceIdOf } from "@bosun/identity";
 import { b64u } from "@bosun/protocol";
@@ -303,7 +303,7 @@ describe.skipIf(!testRedisUrl || !testPostgresUrl)("two account services", () =>
   }, 30_000);
 
   test("without Redis a pair socket is closed for a retry", async () => {
-    const proxy = await redisProxy();
+    const proxy = await tcpProxy();
     cleanup.push(() => proxy.close());
     const a = await pairings(testPrefix(), proxy.url);
     const socket = a.connect();
@@ -434,7 +434,7 @@ describe.skipIf(!testRedisUrl || !testPostgresUrl)("two account services", () =>
   });
 
   test("without Redis requests that need shared state get 503, and work again afterwards", async () => {
-    const proxy = await redisProxy();
+    const proxy = await tcpProxy();
     cleanup.push(() => proxy.close());
     const { sent, sides: [side] } = await accountServices({ github }, [proxy.url]) as { sent: Map<string, string>; sides: [Side] };
     proxy.cut();

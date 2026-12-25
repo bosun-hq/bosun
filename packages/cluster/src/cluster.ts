@@ -1,6 +1,6 @@
 import { AccountActors, type ActorTimes } from "./actors.ts";
 import { AccountBus, type BusHandler } from "./bus.ts";
-import { lua, RedisLink } from "./link.ts";
+import { CoordinationError, lua, RedisLink } from "./link.ts";
 import { parseRedisUrl } from "./url.ts";
 import { SharedWindow } from "./window.ts";
 
@@ -146,7 +146,7 @@ export async function connectCluster(options: ClusterOptions) {
     if (!isHeld()) throw new Error("Unable to join the cluster");
   } catch (error) {
     await close();
-    throw new Error("Unable to reach the coordination service", { cause: error });
+    throw new CoordinationError("Unable to reach the coordination service", { cause: error });
   }
 
   async function close(): Promise<void> {

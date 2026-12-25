@@ -3,7 +3,7 @@ import type { AccountView, BusEvent } from "./bus.ts";
 import { LeaseLostError } from "./actors.ts";
 import { parseRedisUrl } from "./url.ts";
 import type { Cluster, ClusterOptions } from "./cluster.ts";
-import { redisProxy, testCluster, testPrefix, testRedisUrl } from "./test-redis.ts";
+import { tcpProxy, testCluster, testPrefix, testRedisUrl } from "./test-redis.ts";
 
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => { for (const work of cleanup.splice(0).reverse()) await work(); });
@@ -144,7 +144,7 @@ describe.skipIf(!testRedisUrl)("cluster on Redis", () => {
 
   test("the lock of a replica that died while it waited passes on", async () => {
     const prefix = testPrefix();
-    const proxy = await redisProxy();
+    const proxy = await tcpProxy();
     cleanup.push(() => proxy.close());
     const holder = await replica(prefix), dead = await replica(prefix, { url: proxy.url }), next = await replica(prefix);
     const hold = Promise.withResolvers<void>(), started = Promise.withResolvers<void>();
@@ -172,7 +172,7 @@ describe.skipIf(!testRedisUrl)("cluster on Redis", () => {
 
   test("a frozen replica loses its lease, is fenced, and causes a resync", async () => {
     const prefix = testPrefix();
-    const proxy = await redisProxy();
+    const proxy = await tcpProxy();
     cleanup.push(() => proxy.close());
     const actors = { ttlMs: 1500, waitMs: 10_000, holdMs: 25 };
     const a = await replica(prefix, { url: proxy.url, actors });
@@ -198,7 +198,7 @@ describe.skipIf(!testRedisUrl)("cluster on Redis", () => {
 
   test("others remove the registrations of a dead replica and resync its interrupted turns", async () => {
     const prefix = testPrefix();
-    const proxy = await redisProxy();
+    const proxy = await tcpProxy();
     cleanup.push(() => proxy.close());
     const a = await replica(prefix, { url: proxy.url });
     const b = await replica(prefix), c = await replica(prefix);
@@ -221,7 +221,7 @@ describe.skipIf(!testRedisUrl)("cluster on Redis", () => {
 
   test("a short disconnect without lost events does not resync, a lost event does", async () => {
     const prefix = testPrefix();
-    const proxy = await redisProxy();
+    const proxy = await tcpProxy();
     cleanup.push(() => proxy.close());
     const slow = { memberTtlMs: 8000, heartbeatMs: 200 };
     const a = await replica(prefix, { url: proxy.url, ...slow });
@@ -246,7 +246,7 @@ describe.skipIf(!testRedisUrl)("cluster on Redis", () => {
 
   test("a publish that Redis did not confirm becomes a resync", async () => {
     const prefix = testPrefix();
-    const proxy = await redisProxy();
+    const proxy = await tcpProxy();
     cleanup.push(() => proxy.close());
     const a = await replica(prefix, { url: proxy.url, memberTtlMs: 8000 });
     const b = await replica(prefix);

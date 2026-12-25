@@ -1,3 +1,4 @@
+import { CoordinationError } from "@bosun/cluster";
 import { decodeRelayAccessKey } from "@bosun/crypto";
 import { isAccountId } from "@bosun/identity";
 import { isRelayLoopback } from "@bosun/protocol";
@@ -210,7 +211,7 @@ try {
     }, restore, {
       poolMode: pgPoolMode, poolMax: pgPoolMax,
       ...(redisUrl && { cluster: { url: redisUrl, ...(redisPrefix && { prefix: redisPrefix }) } }),
-      onLeaseWait() { console.log(JSON.stringify({ ev: "waiting_for_exclusive_instance" })); },
+      onStartupWait(reason) { console.log(JSON.stringify({ ev: `waiting_for_${reason}` })); },
     });
   } else {
     relay = startRelay(options);
@@ -218,7 +219,7 @@ try {
   await relay.ready;
 } catch (e) {
   if (databaseUrl !== undefined || restoring) {
-    console.error(JSON.stringify({ ev: restoring ? "postgres_restore_startup_failed" : "postgres_startup_failed" }));
+    console.error(JSON.stringify({ ev: e instanceof CoordinationError ? "redis_startup_failed" : restoring ? "postgres_restore_startup_failed" : "postgres_startup_failed" }));
     process.exit(2);
   }
   if (!(e instanceof StoreIncompatibleError)) throw e;

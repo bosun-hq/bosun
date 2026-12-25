@@ -3,8 +3,8 @@ import { connectCluster, type ClusterOptions } from "./cluster.ts";
 
 export const testRedisUrl = Bun.env.BOSUN_TEST_REDIS_URL;
 
-/** Sits between one replica and Redis, so that a test can cut or freeze its network. */
-export async function redisProxy(url = testRedisUrl!) {
+/** Sits between a process and Redis or PostgreSQL, so that a test can cut or freeze its network. */
+export async function tcpProxy(url = testRedisUrl!) {
   const target = new URL(url);
   const pairs = new Set<[Socket, Socket]>();
   let mode: "open" | "cut" | "frozen" = "open";

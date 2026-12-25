@@ -7,7 +7,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { redisProxy, testPrefix, testRedisUrl } from "../../../packages/cluster/src/test-redis.ts";
+import { tcpProxy, testPrefix, testRedisUrl } from "../../../packages/cluster/src/test-redis.ts";
 import { testPostgresDatabase, testPostgresUrl } from "../../../apps/api/src/test-postgres.ts";
 import { ADDRESS_HEADER, REPLICA_HEADER, startBalancer } from "./balancer.ts";
 
@@ -74,7 +74,8 @@ export async function startReplicas({ apis = 2, relays = 2 } = {}) {
   const pooler = Bun.env.BOSUN_TEST_POSTGRES_POOLER_URL;
   if (pooler) databaseUrl.host = new URL(pooler).host;
   const providers = startProviders();
-  const redis = await redisProxy();
+  const redis = await tcpProxy();
+  const postgres = await tcpProxy(databaseUrl.href);
   const prefix = testPrefix();
   const balancers = { api: await startBalancer(), relay: await startBalancer() };
   const seed = crypto.getRandomValues(new Uint8Array(32));
@@ -94,7 +95,7 @@ export async function startReplicas({ apis = 2, relays = 2 } = {}) {
     api: {
       ...common,
       BETTER_AUTH_SECRET_FILE: file("auth-secret", crypto.randomUUID() + crypto.randomUUID()),
-      BOSUN_API_DATABASE_URL_FILE: file("database-url", databaseUrl.href),
+      BOSUN_API_DATABASE_URL_FILE: file("database-url", postgres.url),
       ...(pooler && { BOSUN_API_PG_POOL_MODE: "transaction" }),
       BOSUN_API_REGISTRATION: "open",
       BOSUN_WEB_ORIGINS: "http://localhost:5173",
@@ -157,7 +158,7 @@ export async function startReplicas({ apis = 2, relays = 2 } = {}) {
   }
 
   const cluster = {
-    api: balancers.api, relay: balancers.relay, providers, redis, prefix, databaseUrl: database.url,
+    api: balancers.api, relay: balancers.relay, providers, redis, postgres, prefix, databaseUrl: database.url,
     replicas: (service: Service) => [...running.values()].filter(replica => replica.name.startsWith(service)),
     start, stop,
     /** Empties this cluster's Redis keys: a Redis that restarted without its data. */
@@ -178,6 +179,7 @@ export async function startReplicas({ apis = 2, relays = 2 } = {}) {
       await Promise.all([balancers.api.close(), balancers.relay.close()]);
       await cluster.forgetRedis();
       redis.close();
+      postgres.close();
       providers.close();
       await database.close();
       rmSync(dir, { recursive: true, force: true });

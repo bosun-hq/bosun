@@ -47,7 +47,7 @@ All replicas of a service must have the same Redis, prefix, database, `BETTER_AU
 
 ### PostgreSQL and PgBouncer
 
-Set `BOSUN_API_PG_POOL_MODE=transaction` behind a PgBouncer in transaction mode. Each replica has its own pool and keeps one transaction open for its lease, so plan `default_pool_size` and `max_connections` for one replica more than you run. Do not set `idle_transaction_timeout` in PgBouncer or `idle_in_transaction_session_timeout` in PostgreSQL for this user.
+Set `BOSUN_API_PG_POOL_MODE=transaction` behind a PgBouncer in transaction mode. Each replica has its own pool and keeps one transaction open for its lease, so plan `default_pool_size` and `max_connections` for one replica more than you run. Set `server_login_retry` to 1 or 2: with the default, PgBouncer refuses connections for 15 seconds after it found PostgreSQL down. Do not set `idle_transaction_timeout` in PgBouncer or `idle_in_transaction_session_timeout` in PostgreSQL for this user.
 
 ### Redis
 
@@ -99,8 +99,8 @@ The shutdown delay has to be longer than the time the load balancer needs to not
 | Redis restarts, or is away for a few seconds | Affected sockets close with `1012` and resume. Requests that need Redis get `503` or `1013` and are retried by clients. |
 | Redis is away for longer than about 7 seconds | Every replica closes its sockets and reports not ready, because it can no longer know whether another one has taken over. They recover by themselves. |
 | Redis loses its data | As above. Pushes that were waiting are dropped, and pairing starts again. No message is lost. |
-| PostgreSQL or PgBouncer is away | The API reports not ready and refuses writes. When a replica loses its lease it exits and has to be restarted by the platform. The relay is not affected. |
-| Redis is not there at startup | The replica does not start. The platform has to restart it. |
+| PostgreSQL or PgBouncer restarts or is away | Every API replica loses its lease and exits, because it can no longer know whether it may write. The platform has to restart it. It then waits for PostgreSQL, alive but not ready, and logs `waiting_for_postgres`. In the test with containers, requests failed for 2.6 seconds when PgBouncer restarted and for 5.4 seconds when PostgreSQL did. Clients resume by themselves. A command sent in that moment can end as "not confirmed", and the person decides whether to send it again. The relay is not affected. |
+| Redis is not there at startup | The replica exits. The platform has to restart it. |
 | One replica is cut off from Redis | It stops serving after about 7 seconds. Until then a replaced relay connection can still reach devices on the same replica. |
 
 ## First change from a single instance
@@ -141,7 +141,7 @@ To go back one release after a rolling update, roll the previous image out in th
 ## What to watch
 
 - `/health/ready` per replica. Fewer than two ready ones for more than a minute needs attention.
-- Container restarts, and the log events `waiting_for_exclusive_instance` (only expected in the first change), `postgres_account_lease_lost`, `postgres_startup_failed` and `shutdown_failed`.
+- Container restarts, and the log events `waiting_for_exclusive_instance` (only expected in the first change), `waiting_for_postgres`, `postgres_account_lease_lost`, `postgres_startup_failed`, `redis_startup_failed` and `shutdown_failed`.
 - WebSocket closes by code. A wave of `1012` belongs to an update or a Redis outage. A steady stream of `1012`, `1013` or `4409` does not.
 - HTTP `503` at the load balancer.
 - Redis: memory against `maxmemory`, `evicted_keys` (must be 0), `rejected_connections`, latency.

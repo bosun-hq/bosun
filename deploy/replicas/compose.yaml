@@ -94,6 +94,8 @@ services:
       # Each API replica also keeps one transaction open for its lease.
       DEFAULT_POOL_SIZE: 40
       MAX_CLIENT_CONN: 400
+      # Seconds. The default of 15 keeps the API away for that long after PostgreSQL restarted.
+      SERVER_LOGIN_RETRY: 1
     restart: unless-stopped
     depends_on:
       postgres: { condition: service_healthy }

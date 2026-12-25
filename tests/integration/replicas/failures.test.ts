@@ -5,7 +5,7 @@ import { keepSending, sendUntilTaken, webAndMachine } from "./people.ts";
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => { for (const work of cleanup.splice(0).reverse()) await work(); }, 30_000);
 
-describe.skipIf(!canRunReplicas)("failures of a replica or of Redis", () => {
+describe.skipIf(!canRunReplicas)("failures of a replica, Redis or PostgreSQL", () => {
   const setup = async () => {
     const cluster = await startReplicas({ relays: 0 });
     cleanup.push(() => cluster.close());
@@ -67,6 +67,30 @@ describe.skipIf(!canRunReplicas)("failures of a replica or of Redis", () => {
     cluster.redis.heal();
     await pending;
     await until(() => both.answers(thread).length === 2, 10_000, "the answer");
+    expect(both.answers(thread)).toEqual(["echo: start", "echo: written meanwhile"]);
+    await until(() => both.row()?.online, 10_000, "the machine online");
+  }, 90_000);
+
+  test("PostgreSQL goes away: the replicas end, and restarted ones wait for it and take over", async () => {
+    const { cluster, both, thread, web, machine, routes } = await setup();
+    delete routes.web.replica;
+    delete routes.machine.replica;
+    cluster.postgres.cut();
+    // Without its lease a replica cannot know whether it may still write.
+    expect(await Promise.all([web.exited, machine.exited])).toEqual([1, 1]);
+    for (const { name } of [web, machine]) cluster.api.remove(name);
+    // The platform starts them again.
+    const restarted = await Promise.all([cluster.start("api", { waitReady: false }), cluster.start("api", { waitReady: false })]);
+    await until(() => restarted.every(({ logs }) => logs.some(line => line.includes("waiting_for_postgres"))), 10_000, "both waiting");
+    for (const { port } of restarted) expect((await fetch(`http://127.0.0.1:${port}/health/live`)).status).toBe(200);
+    expect(cluster.api.ready()).toEqual([]);
+    const pending = sendUntilTaken(both, thread, "written meanwhile");
+    cluster.postgres.heal();
+    const at = performance.now();
+    await until(() => cluster.api.ready().length === 2, 10_000, "both ready");
+    expect(performance.now() - at).toBeLessThan(5000);
+    await pending;
+    await until(() => both.answers(thread).length === 2, 20_000, "the answer");
     expect(both.answers(thread)).toEqual(["echo: start", "echo: written meanwhile"]);
     await until(() => both.row()?.online, 10_000, "the machine online");
   }, 90_000);

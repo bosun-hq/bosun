@@ -1,8 +1,7 @@
 # Bosun API service (`bosun-api`) operations
 
 `GET /health` and `GET /health/ready` return `200 ok` once the store is open, and
-`503` while the service shuts down or cannot reach PostgreSQL or a configured
-Redis. `GET /health/live` returns `200` as long as the process can answer. `GET /` returns `200 bosun-api`. In loopback development,
+`503` while the service starts, shuts down or cannot reach a configured Redis. `GET /health/live` returns `200` as long as the process can answer. `GET /` returns `200 bosun-api`. In loopback development,
 `GET /metrics` serves aggregate process counters and gauges without labels.
 Neither mode sends telemetry.
 

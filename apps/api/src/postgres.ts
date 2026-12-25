@@ -37,6 +37,21 @@ export interface PostgresLeaseOptions {
 }
 
 /** Another process holds the serving lease in a mode that excludes this one. */
+/** The connection that holds the lease ended. */
+export class PostgresLeaseLostError extends Error {
+  constructor() {
+    super("PostgreSQL serving lease was lost");
+    this.name = "PostgresLeaseLostError";
+  }
+}
+
+/** True for failures that end by themselves, such as a restart of PostgreSQL. A wrong password or database is not one. */
+export function isPostgresUnavailable(error: unknown): boolean {
+  if (error instanceof PostgresLeaseLostError) return true;
+  if (!(error instanceof SQL.PostgresError)) return false;
+  return error.code.startsWith("ERR_POSTGRES_CONNECTION_") || /^(08|57P)/.test(error.errno ?? "");
+}
+
 export class PostgresLeaseHeldError extends Error {
   constructor() { super("PostgreSQL relay is already running"); }
 }
@@ -148,6 +163,9 @@ export async function acquirePostgresRelayLease(
   );
 }
 
+/** Seconds. A replica that waits for PostgreSQL tries again soon, so it must not hang long on one attempt. */
+const leaseConnectionTimeout = (shared: boolean) => shared ? 3 : 10;
+
 async function acquireDirectPostgresRelayLease(
   url: string,
   onLost: () => void,
@@ -172,7 +190,7 @@ async function acquireDirectPostgresRelayLease(
   };
   const client = new SQL({
     url, adapter: "postgres", max: 1, idleTimeout: 0, maxLifetime: 0,
-    connectionTimeout: 10, onclose: lost,
+    connectionTimeout: leaseConnectionTimeout(shared), onclose: lost,
   });
   const close = () => {
     if (closing) return closing;
@@ -204,7 +222,7 @@ async function acquireDirectPostgresRelayLease(
       if (closed || !acquired) throw new PostgresLeaseHeldError();
       protectedStartup = true;
       await initialize?.(tx);
-      if (closed) throw new Error("PostgreSQL startup guard was lost");
+      if (closed) throw new PostgresLeaseLostError();
       // The transaction and session locks can overlap on the same PostgreSQL
       // backend. COMMIT drops only the startup guard, leaving no takeover gap.
       const [owner] = shared
@@ -212,7 +230,7 @@ async function acquireDirectPostgresRelayLease(
         : await tx<{ acquired: boolean }[]>`SELECT pg_try_advisory_lock(1819504042, 2) AS acquired`;
       if (closed || !owner?.acquired) throw new Error("PostgreSQL serving lease was not acquired");
     });
-    if (closed) throw new Error("PostgreSQL serving lease was lost");
+    if (closed) throw new PostgresLeaseLostError();
     serving = true;
     heartbeat = setInterval(() => {
       if (deadline !== undefined) return;
@@ -275,7 +293,7 @@ async function acquireTransactionPostgresRelayLease(
     clearTimeout(deadline);
     deadline = undefined;
     releaseLease.resolve();
-    rejectStart(new Error("PostgreSQL serving lease was lost"));
+    rejectStart(new PostgresLeaseLostError());
     if (protectedStartup) onLost();
     void client.close({ timeout: 0 }).catch(() => {});
   };
@@ -286,7 +304,7 @@ async function acquireTransactionPostgresRelayLease(
     max: 1,
     idleTimeout: 0,
     maxLifetime: 0,
-    connectionTimeout: 10,
+    connectionTimeout: leaseConnectionTimeout(shared),
     prepare: false,
     onclose: lost,
   });
@@ -359,7 +377,7 @@ async function acquireTransactionPostgresRelayLease(
     );
 
     await leaseStarted.promise;
-    if (closed) throw new Error("PostgreSQL serving lease was lost");
+    if (closed) throw new PostgresLeaseLostError();
 
     if (initialize) {
       // Keep startup migrations and restoration writes completely out of the
@@ -376,7 +394,7 @@ async function acquireTransactionPostgresRelayLease(
       try {
         await initClient.begin(async initTx => {
           await initialize(initTx);
-          if (closed) throw new Error("PostgreSQL startup guard was lost");
+          if (closed) throw new PostgresLeaseLostError();
           let stillHeld = false;
           const check = checkLeaseHeld();
           activeCheck = check.then(() => {}, () => {});
@@ -393,14 +411,14 @@ async function acquireTransactionPostgresRelayLease(
             ]);
           } catch {
             lost();
-            throw new Error("PostgreSQL startup guard was lost");
+            throw new PostgresLeaseLostError();
           } finally {
             clearTimeout(checkTimer);
             activeCheck = undefined;
           }
           if (closed || !stillHeld) {
             lost();
-            throw new Error("PostgreSQL startup guard was lost");
+            throw new PostgresLeaseLostError();
           }
         });
       } finally {
@@ -408,7 +426,7 @@ async function acquireTransactionPostgresRelayLease(
       }
     }
 
-    if (closed) throw new Error("PostgreSQL serving lease was lost");
+    if (closed) throw new PostgresLeaseLostError();
 
     heartbeat = setInterval(() => {
       if (closed || deadline !== undefined || activeCheck !== undefined) return;

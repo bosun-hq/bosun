@@ -2,7 +2,7 @@ import { connectCluster } from "@bosun/cluster";
 import { drizzle } from "drizzle-orm/bun-sql";
 import { PgStore } from "./pg-store.ts";
 import {
-  acquirePostgresRelayLease, createPostgres, migratePostgres, PostgresLeaseHeldError,
+  acquirePostgresRelayLease, createPostgres, isPostgresUnavailable, migratePostgres, PostgresLeaseHeldError,
   type PostgresLeaseOptions, type PostgresPoolMode,
 } from "./postgres.ts";
 import { loadPostgresDeletionJournal, restorePostgresDeletions, type PostgresDeletionRestore } from "./postgres-deletion-restore.ts";
@@ -41,8 +41,11 @@ export interface PostgresAccountOptions {
   leaseHeartbeatTimeoutMs?: number;
   /** Runs this process as one of several replicas. */
   cluster?: ClusterSettings;
-  /** Called once when an exclusive holder, such as a release without replica support, keeps this replica waiting. */
-  onLeaseWait?: () => void;
+  /**
+   * Called when this replica starts to wait: for the end of an exclusive holder, such as a release without replica
+   * support, or for PostgreSQL.
+   */
+  onStartupWait?: (reason: "exclusive_instance" | "postgres") => void;
 }
 
 export async function startPostgresAccount(
@@ -93,17 +96,24 @@ export async function startPostgresAccount(
       }, leaseOptions);
     }
     const account = serveRelay(options, store, restore ? undefined : async (initialize, stopped) => {
-      for (let waiting = false; ; waiting = true) {
+      let waitingFor: "exclusive_instance" | "postgres" | undefined;
+      for (;;) {
+        let started = false;
         try {
           closeLease = await acquirePostgresRelayLease(url, onLeaseLost, async () => {
+            started = true;
             await migratePostgres(client);
             await initialize();
           }, { ...leaseOptions, shared: shared !== undefined });
           return;
         } catch (error) {
-          // A replica can start before the last single-instance process has stopped. It then takes over at once.
-          if (!shared || stopped() || !(error instanceof PostgresLeaseHeldError)) throw error;
-          if (!waiting) postgres?.onLeaseWait?.();
+          // All replicas restart when PostgreSQL does. Waiting here brings them back at once, while a process that
+          // exits again and again is restarted later each time. A replica can also start before the last
+          // single-instance process has stopped.
+          const reason = error instanceof PostgresLeaseHeldError ? "exclusive_instance"
+            : !started && isPostgresUnavailable(error) ? "postgres" : undefined;
+          if (!shared || stopped() || !reason) throw error;
+          if (waitingFor !== reason) postgres?.onStartupWait?.(waitingFor = reason);
           await Bun.sleep(250);
         }
       }

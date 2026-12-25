@@ -4,7 +4,7 @@ import { addEntry, buildCommand, createAccount, createDevice, DeviceList, device
 import { b64u, DIRECT_FLOW_READY, DIRECT_FLOW_REQUEST } from "@bosun/protocol";
 import { fileURLToPath } from "node:url";
 import { WebSocket as NodeWebSocket } from "ws-node";
-import { redisProxy, testCluster, testPrefix, testRedisUrl } from "../../../packages/cluster/src/test-redis.ts";
+import { tcpProxy, testCluster, testPrefix, testRedisUrl } from "../../../packages/cluster/src/test-redis.ts";
 import type { RelayLimits } from "./limits.ts";
 import { startLiveRelay } from "./server.ts";
 
@@ -246,7 +246,7 @@ describe.skipIf(!testRedisUrl)("live relay replicas", () => {
 
   test("a partitioned replica closes its sockets before others take over its routes", async () => {
     const f = fixture();
-    const proxy = await redisProxy();
+    const proxy = await tcpProxy();
     cleanup.push(() => proxy.close());
     const a = await f.relay({ url: proxy.url }), b = await f.relay();
     const phone = await f.connect(b, f.phone);
@@ -277,7 +277,7 @@ describe.skipIf(!testRedisUrl)("live relay replicas", () => {
   test("a short Redis outage keeps local routes and answers busy for remote ones", async () => {
     const f = fixture();
     const other = f.add("machine");
-    const proxy = await redisProxy();
+    const proxy = await tcpProxy();
     cleanup.push(() => proxy.close());
     const a = await f.relay({ url: proxy.url, memberTtlMs: 8000 }), b = await f.relay({ memberTtlMs: 8000 });
     const phone = await f.connect(a, f.phone);
