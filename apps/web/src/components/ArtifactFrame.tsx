@@ -17,21 +17,32 @@ export interface ArtifactFrameEvents {
  */
 const servesFrame = () => Boolean(window.__BOSUN_DESKTOP_BRIDGE__ || mobileShell());
 
-/** The running page of an HTML artifact or a site, apart from the app. It goes on while the theme changes. */
-export function ArtifactFrame({ item, html, theme, reply, ...events }: ArtifactFrameEvents & {
+interface ArtifactFrameProps extends ArtifactFrameEvents {
   item: ArtifactItem;
   html: string;
   theme: "light" | "dark";
   reply?: ((reply: ArtifactReply) => Promise<ArtifactReplyReceipt>) | undefined;
-}) {
+}
+
+const newPass = () => Array.from(crypto.getRandomValues(new Uint32Array(4)), part => part.toString(36)).join("-");
+
+/** The running page of an HTML artifact or a site, apart from the app. It goes on while the theme changes. */
+export function ArtifactFrame(props: ArtifactFrameProps) {
+  const [run, setRun] = useState(0);
+  return <RunningPage key={run} {...props} onStartOver={() => setRun(run + 1)} />;
+}
+
+function RunningPage({ item, html, theme, reply, onStartOver, ...events }: ArtifactFrameProps & { onStartOver: () => void }) {
   const frame = useRef<HTMLIFrameElement>(null);
-  const write = (kept: Record<string, string>) => buildArtifactPage(html, { theme, kept, hosted: true });
+  const [pass] = useState(newPass);
+  const given = useRef(false);
+  const write = (kept: Record<string, string>) => buildArtifactPage(html, { theme, kept, hosted: true, pass });
   const [page, setPage] = useState(() => {
     const kept = keptNow(item.id);
     return kept && write(kept);
   });
-  const latest = useRef({ item, reply, theme, events, page });
-  latest.current = { item, reply, theme, events, page };
+  const latest = useRef({ item, reply, theme, events, page, onStartOver });
+  latest.current = { item, reply, theme, events, page, onStartOver };
   const served = servesFrame();
 
   useEffect(() => {
@@ -52,6 +63,7 @@ export function ArtifactFrame({ item, html, theme, reply, ...events }: ArtifactF
     if (page === undefined) return;
     const bridge = new ArtifactBridge({
       item,
+      pass,
       reply: message => latest.current.reply?.(message) ?? Promise.reject(Object.assign(new Error("No way to reply"), { code: "read_only_thread" })),
       post,
       kept: keptNow(item.id) ?? {},
@@ -69,8 +81,12 @@ export function ArtifactFrame({ item, html, theme, reply, ...events }: ArtifactF
     });
     const listen = ({ source, data }: MessageEvent) => {
       if (!source || source !== frame.current?.contentWindow) return;
-      if ((data as { type?: unknown } | null)?.type === "bosun.frameReady") post({ type: "bosun.page", html: latest.current.page });
-      else bridge.handle(data);
+      if ((data as { type?: unknown } | null)?.type === "bosun.frameReady") {
+        // The page may say this too, to read its own text with `pass` in it. So a second time gets a new frame.
+        if (given.current) return latest.current.onStartOver();
+        given.current = true;
+        post({ type: "bosun.page", html: latest.current.page });
+      } else bridge.handle(data);
     };
     // Its script tried to take the frame elsewhere. The browser leaves the frame empty then.
     const left = ({ effectiveDirective }: SecurityPolicyViolationEvent) => {

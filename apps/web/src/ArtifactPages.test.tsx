@@ -31,7 +31,7 @@ function bridge(reply: (reply: ArtifactReply) => Promise<{ disposition: "dispatc
   const full = vi.fn();
   let now = 1_000_000;
   const side = new ArtifactBridge({
-    item: { ...item, replies }, reply, kept: {}, now: () => now,
+    item: { ...item, replies }, pass: "pressed", reply, kept: {}, now: () => now,
     post: message => posted.push(message), onReply: status => said.push(status), onKept: values => kept.push(values), onStorageFull: full,
     onReady: () => {}, onBlocked: () => {}, onOpenLink: url => opened.push(url) > 0,
   });
@@ -43,7 +43,7 @@ describe("what the page of an artifact may ask for", () => {
     let release = () => {};
     const send = vi.fn(() => new Promise<{ disposition: "queued" }>(resolve => { release = () => resolve({ disposition: "queued" }); }));
     const { side, posted, said, later } = bridge(send);
-    const ask = (requestId: string, more: object) => side.handle({ type: "bosun.reply", requestId, ...more });
+    const ask = (requestId: string, more: object) => side.handle({ type: "bosun.reply", requestId, pass: "pressed", ...more });
     ask("r1", { text: "选 A", data: { slot: 1 } });
     ask("r2", { text: "再来" });
     expect(posted).toEqual([{ type: "bosun.replyResult", requestId: "r2", ok: false, reason: "busy", message: "上一条回复正在发送，请稍候" }]);
@@ -65,17 +65,28 @@ describe("what the page of an artifact may ask for", () => {
   it("refuses what the machine would refuse, and says why in the pane's words", async () => {
     const send = vi.fn(async () => { throw new ProtocolError("artifact_deleted", "gone"); });
     const { side, posted, said } = bridge(send);
-    side.handle({ type: "bosun.reply", requestId: "r1", text: "  " });
-    side.handle({ type: "bosun.reply", requestId: "r2", text: "x".repeat(70_000) });
+    side.handle({ type: "bosun.reply", requestId: "r1", pass: "pressed", text: "  " });
+    side.handle({ type: "bosun.reply", requestId: "r2", pass: "pressed", text: "x".repeat(70_000) });
     expect(posted.map(entry => entry.reason)).toEqual(["invalid", "too_large"]);
     expect(send).not.toHaveBeenCalled();
-    side.handle({ type: "bosun.reply", requestId: "r3", text: "x" });
+    side.handle({ type: "bosun.reply", requestId: "r3", pass: "pressed", text: "x" });
     await tick();
     expect(said.at(-1)).toEqual({ state: "error", message: "该产物已被删除，无法回复" });
 
     const mute = bridge(send, false);
-    mute.side.handle({ type: "bosun.reply", requestId: "r4", text: "x" });
+    mute.side.handle({ type: "bosun.reply", requestId: "r4", pass: "pressed", text: "x" });
     expect(mute.posted[0]).toMatchObject({ reason: "invalid" });
+  });
+
+  it("sends nothing and opens nothing that no press in the page asked for", () => {
+    const send = vi.fn(async () => ({ disposition: "applied" as const }));
+    const { side, posted, opened } = bridge(send);
+    for (const pass of [undefined, "", "guess", { toString: () => "pressed" }]) {
+      side.handle({ type: "bosun.reply", requestId: "r", text: "我自己发的", pass });
+      side.handle({ type: "bosun.openLink", url: "https://example.com/", pass });
+    }
+    expect(posted.map(entry => entry.reason)).toEqual(Array(4).fill("needs_press"));
+    expect([send.mock.calls, opened]).toEqual([[], []]);
   });
 
   it("keeps text only, up to 5 MiB, and opens public sites only, one at a time", () => {
@@ -92,13 +103,13 @@ describe("what the page of an artifact may ask for", () => {
     expect(full).toHaveBeenCalledTimes(1);
 
     for (const url of ["http://127.0.0.1:8080/", "http://[::1]/", "http://192.168.1.1/", "http://printer.local/", "https://user:pw@example.com/", "javascript:alert(1)", "file:///etc/passwd"]) {
-      side.handle({ type: "bosun.openLink", url });
+      side.handle({ type: "bosun.openLink", pass: "pressed", url });
     }
     expect(opened).toEqual([]);
-    side.handle({ type: "bosun.openLink", url: "https://example.com/a" });
-    side.handle({ type: "bosun.openLink", url: "https://example.com/b" });
+    side.handle({ type: "bosun.openLink", pass: "pressed", url: "https://example.com/a" });
+    side.handle({ type: "bosun.openLink", pass: "pressed", url: "https://example.com/b" });
     later(5_000);
-    side.handle({ type: "bosun.openLink", url: "https://example.com/c" });
+    side.handle({ type: "bosun.openLink", pass: "pressed", url: "https://example.com/c" });
     expect(opened).toEqual(["https://example.com/a", "https://example.com/c"]);
     expect([isPrivateHost("fd00::1"), isPrivateHost("172.20.0.1"), isPrivateHost("fdic.gov"), isPrivateHost("172.40.0.1")]).toEqual([true, true, false, false]);
   });
@@ -116,6 +127,9 @@ describe("the pane around it", () => {
   const fromPage = (data: unknown, source = (screen.getByTestId("artifact-preview-iframe") as HTMLIFrameElement).contentWindow) =>
     fireEvent(window, new MessageEvent("message", { data, source: source as Window }));
 
+  /** What the page's own script adds after a press. */
+  const passOf = () => /"pass":"([^"]+)"/.exec((screen.getByTestId("artifact-preview-iframe").getAttribute("srcdoc") ?? "").replaceAll("&quot;", '"'))![1]!;
+
   it("takes messages from its own frame only, sends the reply and shows where the message came from", async () => {
     const demo = new DemoDataSource();
     const reply = vi.spyOn(demo, "replyArtifact");
@@ -123,9 +137,10 @@ describe("the pane around it", () => {
     fireEvent.click(screen.getByTestId("thread-row:thr_web_push"));
     expect(screen.getByTestId("artifact-card:itm_art_1")).toHaveTextContent("可回复");
     fireEvent.click(screen.getByTestId("artifact-card:itm_art_1"));
-    fromPage({ type: "bosun.reply", requestId: "r0", text: "冒充" }, window);
+    fromPage({ type: "bosun.reply", requestId: "r0", text: "冒充", pass: passOf() }, window);
+    fromPage({ type: "bosun.reply", requestId: "r0", text: "没人点" });
     expect(reply).not.toHaveBeenCalled();
-    fromPage({ type: "bosun.reply", requestId: "r1", text: "就按这份报告发" });
+    fromPage({ type: "bosun.reply", requestId: "r1", text: "就按这份报告发", pass: passOf() });
     expect(await screen.findByText("回复已送达会话")).toBeInTheDocument();
     expect(reply).toHaveBeenCalledWith("thr_web_push", { artifact: "itm_art_1", version: 2, text: "就按这份报告发" });
     const chip = await screen.findByTestId("user-via-artifact");

@@ -1,7 +1,10 @@
 // Runs first in the page of an artifact. It has no origin and no network, so what it wants goes to the app as messages.
 (() => {
-  const { hosted, kept } = JSON.parse(document.currentScript.dataset.page);
-  const send = message => { if (hosted) window.parent.postMessage(message, "*"); };
+  const { hosted, kept, pass } = JSON.parse(document.currentScript.dataset.page);
+  // Taken now, because the page can put something else in their place later.
+  const app = window.parent;
+  const clock = performance.now.bind(performance);
+  const send = message => { if (hosted) app.postMessage(message, "*"); };
   const failure = (code, text) => Object.assign(new Error(text), { code });
 
   // --- localStorage and sessionStorage. A page without an origin has none, so the app keeps them for it.
@@ -52,6 +55,22 @@
     Object.defineProperty(window, name, { configurable: true, enumerable: true, get: () => shim });
   }
 
+  // --- Presses. A message or a site needs one, so that a page can't act on its own when it opens or from a timer. `pass` tells
+  // the app that there was one, and the page never sees it. A click doesn't count, because scripts can cause a trusted one.
+  const PRESS_MS = 5000;
+  const pressed = { reply: -Infinity, link: -Infinity };
+  const press = event => {
+    if (event.isTrusted) pressed.reply = pressed.link = clock();
+  };
+  window.addEventListener("pointerup", press, true);
+  window.addEventListener("keydown", event => { if (!event.repeat && (event.key === "Enter" || event.key === " ")) press(event); }, true);
+  /** The word for the app, once for each press. */
+  const spend = what => {
+    const fresh = clock() - pressed[what] < PRESS_MS;
+    pressed[what] = -Infinity;
+    return fresh ? pass : undefined;
+  };
+
   // --- bosun.reply({ text, data }): a message to the conversation.
   const waiting = new Map();
   let last = 0;
@@ -61,13 +80,13 @@
       if (!hosted) return reject(failure("unavailable", "Replies work only inside Bosun"));
       if (!input || typeof input !== "object") return reject(failure("invalid", "bosun.reply expects { text?, data? }"));
       const requestId = `rep_${++last}`;
-      window.parent.postMessage({ type: "bosun.reply", requestId, text: input.text, data: input.data }, "*");
+      app.postMessage({ type: "bosun.reply", requestId, text: input.text, data: input.data, pass: spend("reply") }, "*");
       waiting.set(requestId, { resolve, reject });
     }),
   });
 
   window.addEventListener("message", event => {
-    if (event.source !== window.parent || !hosted) return;
+    if (event.source !== app || !hosted) return;
     const message = event.data;
     if (message?.type === "bosun.replyResult") {
       const request = waiting.get(message.requestId);
@@ -103,12 +122,12 @@
     }
     const href = web(address.startsWith("//") ? `https:${address}` : address);
     if (href && !hosted) window.open(href, "_blank", "noopener");
-    else send(href ? { type: "bosun.openLink", url: href } : { type: "bosun.blocked", what: "page" });
+    else send(href ? { type: "bosun.openLink", url: href, pass: spend("link") } : { type: "bosun.blocked", what: "page" });
   });
   if (hosted) {
     window.open = address => {
       const href = web(address);
-      if (href) send({ type: "bosun.openLink", url: href });
+      if (href) send({ type: "bosun.openLink", url: href, pass: spend("link") });
       return null;
     };
   }
