@@ -43,6 +43,7 @@ import {
   savePersistedWebSession,
   subscribePendingOtpCrossTab,
   updatePendingOtpCooldown,
+  SignInUnfinishedError,
   validateRelayUrl,
   WebAccountClient,
   WebDeviceKeys,
@@ -1124,6 +1125,11 @@ export function SignInScreen({
         setStep("email");
         const detail = accountErrorText(err, "请稍后再试").replace(/。$/, "");
         setErrorMsg(`邮箱已验证，但完成登录失败（${detail}）。请重试完成登录，或重新发送验证码。`);
+      } else if (err instanceof SignInUnfinishedError) {
+        setOtp("");
+        setStep("email");
+        const detail = err.code === "switch_declined" ? "没有换账号" : accountErrorText(err, "请稍后再试").replace(/。$/, "");
+        setErrorMsg(`验证码是对的，但登录没有完成：${detail}。请重新发送验证码。`);
       } else {
         setErrorMsg(accountErrorText(err, "登录验证失败，请重试。"));
       }

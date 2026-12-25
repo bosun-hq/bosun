@@ -163,6 +163,9 @@ pub enum EngineError {
     /// A machine invite could not start, or no longer takes this step. `code` is machine-readable.
     #[error("Machine invite failed ({code})")]
     MachineInvite { code: String },
+    /// The one-time code was right and is used up, but the sign-in did not finish.
+    #[error("{0}")]
+    SignInUnfinished(Box<EngineError>),
     /// This computer could not be used or joined. `code` is machine-readable.
     #[error("Local machine unavailable ({code})")]
     LocalMachine { code: String },
@@ -3197,7 +3200,17 @@ impl ClientEngine {
                         }
                         // The account removed this device meanwhile, so it needs new keys.
                         Err(_) if kept && self.account_device(&ws_url, &existing.account_id).is_none() => continue,
+                        // This computer's copy of the recovery key does not open the account now, for example
+                        // after the key was changed. A device that is online hands the keys over instead.
+                        Err(err @ RelayError::AuthFailed(_)) => {
+                            tracing::warn!(%err, "the kept recovery key does not open the account");
+                        }
+                        Err(err @ RelayError::Crypto(_)) if err.to_string().contains("missing_key") => {
+                            tracing::warn!(%err, "the kept recovery key does not open the account");
+                        }
+                        // The records of the account do not check out, or there is no connection.
                         Err(err) => {
+                            tracing::warn!(%err, "signing in with the kept recovery key stopped");
                             let _ = client.sign_out(&session.session_cookie).await;
                             return Err(EngineError::Relay(err));
                         }
@@ -6165,6 +6178,7 @@ impl ClientEngine {
                 let session = client.verify_email_otp(email.trim(), otp.trim()).await?;
                 self.complete_account_sign_in(&client, session, http_origin, ws_url)
                     .await
+                    .map_err(|err| EngineError::SignInUnfinished(Box::new(err)))
             }
 
             ClientAction::FetchAuthProviders { service_url } => {

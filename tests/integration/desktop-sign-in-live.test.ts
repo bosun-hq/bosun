@@ -365,6 +365,16 @@ describe("signing in is the only step", () => {
       expect(reopened.app.devices().find(d => d.device === guest.device.device)?.revokedAt).toBeDefined();
       expect(live.connection()).toBe("connected");
 
+      // The phone takes the app out of the account. The person signs in again, and is let in as a new device.
+      expect(await live.removeDevice!(appDevice)).toEqual({ kind: "done" });
+      await waitFor(() => reopened.app.accountRefusal());
+      expect(await signInApp(reopened.app, email)).toBe(account);
+      const newDevice = reopened.app.deviceId!;
+      expect(newDevice).not.toBe(appDevice);
+      await waitFor(() => replied(reopened.app));
+      await waitFor(() => active(live).includes(newDevice));
+      expect(active(live)).toEqual([newDevice, machine, joining.device.device].sort());
+
       // Someone else on this computer, while it is still in the first account.
       await reopened.quit();
       const other = await openApp("app-2");

@@ -1959,6 +1959,8 @@ async fn a_new_mac_starts_the_daemon_only_after_the_person_agrees() {
     assert_eq!(failure(&engine).await, "local_service_failed");
     assert!(started.exists());
     offered(&engine, LocalMachineOffer::Available).await;
+    // The answer is this computer's, so it is still known after signing out and in again.
+    engine.dispatch(ClientAction::SignOut).await.unwrap();
     engine.disconnect_relay();
     drop(engine);
 

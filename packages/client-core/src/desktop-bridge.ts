@@ -878,6 +878,9 @@ function refusalText({ code, error }: { code?: string; error?: string }): string
   return localMachineErrorText(code) ?? (code && code !== "delivery_unknown" ? rejectionText(code) : undefined) ?? (error || undefined);
 }
 
+/** The one-time code was right and is used up, but the sign-in did not finish. */
+export class SignInUnfinishedError extends ProtocolError {}
+
 export class DesktopBridgeDataSource implements BosunDataSource {
   readonly mode = "live" as const;
   readonly clientKind = "bosun-desktop" as const;
@@ -1180,6 +1183,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       code?: string;
       to?: string;
       account?: { code?: string; status?: number | null };
+      codeUsed?: boolean;
       outcome?: Record<string, unknown>;
       snapshot?: BridgeSnapshotPayload;
       look?: number;
@@ -1191,6 +1195,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         code?: string;
         to?: string;
         account?: { code?: string; status?: number | null };
+        codeUsed?: boolean;
         outcome?: Record<string, unknown>;
         snapshot?: BridgeSnapshotPayload;
         look?: number;
@@ -1201,6 +1206,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     if (!resp.ok || data?.ok === false) {
       const moved = threadMovedError({ reason: data?.code, to: data?.to });
       if (moved) throw moved;
+      if (data?.codeUsed) throw new SignInUnfinishedError(data.account?.code ?? data.code ?? "internal", data.error ?? "");
       if (data?.account?.code) {
         throw new AccountHttpError(data.account.code, data.error ?? data.account.code, data.account.status ?? 0);
       }
