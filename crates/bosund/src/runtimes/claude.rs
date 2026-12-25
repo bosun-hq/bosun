@@ -2125,7 +2125,18 @@ impl ClaudeAdapter {
         let state = launch.env.get("CLAUDE_CONFIG_DIR").map_or_else(claude_config_dir, PathBuf::from);
         let (cwd, id) = (launch.cwd.clone(), session.to_owned());
         let place = state.clone();
-        let ours = tokio::task::spawn_blocking(move || kept::wrote_last(&place, &cwd, &id, ENTRYPOINT)).await;
+        let ours = tokio::task::spawn_blocking(move || {
+            let transcript = kept::transcript(&place, &cwd, &id);
+            let read = match &transcript {
+                Some(file) => kept::wrote_last(file, ENTRYPOINT),
+                None => Err(std::io::ErrorKind::NotFound.into()),
+            };
+            read.unwrap_or_else(|error| {
+                kept::report_unreadable(&id, transcript.as_deref(), &error);
+                false
+            })
+        })
+        .await;
         if !ours.unwrap_or(false) {
             return false;
         }
