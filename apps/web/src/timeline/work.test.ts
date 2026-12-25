@@ -2,7 +2,7 @@ import { expect, test } from "vitest";
 import type { TimelineItem, ToolStep } from "@bosun/client-core";
 
 import { runHeader } from "./tool-run.ts";
-import { settleStops, timelineRows, turnAnswers } from "./work.ts";
+import { settleStops, switchesInPlace, timelineRows, turnAnswers } from "./work.ts";
 
 const shell = (id: string, status: ToolStep["status"] = "ok"): TimelineItem => ({
   kind: "tool_run", id, summary: id, quiet: true, ts: 1,
@@ -66,6 +66,15 @@ test("says once that a run was stopped", () => {
   expect(titles([ask("1"), cut, stop, { ...stop, id: "s2" }], false)).toEqual([]);
   expect(titles([ask("1"), stop, { ...stop, id: "s2" }], false)).toEqual(["已停止生成"]);
   expect(titles([ask("1"), stop, ask("2")], true)).toEqual(["已停止生成"]);
+});
+
+test("shows a switch of agents above the turn that the new agent answered first", () => {
+  const change = (id: string): TimelineItem => ({ kind: "notice", id, tone: "info", title: "已切换运行时", body: "", quiet: true, code: "runtime_handoff", ts: 1 });
+  const order = (items: TimelineItem[]) => switchesInPlace(items).map(item => item.id);
+  expect(order([user("1"), answer("a"), user("2"), user("more", true), shell("s"), answer("b"), change("c"), user("3"), answer("d")]))
+    .toEqual(["1", "a", "c", "2", "more", "s", "b", "3", "d"]);
+  expect(order([user("1"), answer("a"), change("c"), user("2"), answer("b"), change("e")])).toEqual(["c", "1", "a", "e", "2", "b"]);
+  expect(order([answer("a"), change("c")])).toEqual(["a", "c"]);
 });
 
 test("folds what the agent warns about by itself", () => {

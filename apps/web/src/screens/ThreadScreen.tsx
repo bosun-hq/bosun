@@ -8,6 +8,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  daemonText,
   formatBytes,
   isMachineOffline,
   formatClock,
@@ -32,7 +33,7 @@ import { FileChangesCard, TurnFiles } from "../components/FileChanges.tsx";
 import { AssistantMessage, TaskResult, UserMessage } from "../components/Messages.tsx";
 import { ThinkingLine, ThoughtLine, ToolRunRow } from "../components/ToolCalls.tsx";
 import { Notice, Warnings } from "../components/Notices.tsx";
-import { filterToolSteps, settleStops, timelineRows, turnAnswers, type TimelineRow } from "../timeline/work.ts";
+import { filterToolSteps, settleStops, switchesInPlace, timelineRows, turnAnswers, type TimelineRow } from "../timeline/work.ts";
 import { PromptNav } from "../components/PromptNav.tsx";
 import { usePreferences } from "../state/preferences.tsx";
 import { MessageLinksContext } from "../markdown/context.ts";
@@ -65,10 +66,14 @@ function subtaskOf(items: readonly TimelineItem[], { taskId }: NonNullable<UserI
   return items.find((i): i is SubtaskItem => i.kind === "subtask" && i.id === taskId);
 }
 
-/** The text of a message. The result of a subtask that never ran is written for the agent, in English. */
+/**
+ * The text of a message. The result of a subtask that never ran is written for the agent, in English, and so are the few
+ * words of one that was stopped.
+ */
 function userText(items: readonly TimelineItem[], { md, subtaskResult }: UserItem): string {
   const task = subtaskResult && subtaskOf(items, subtaskResult);
-  return task && (task.state === "declined" || task.state === "not_started") ? task.summary : md;
+  if (task && (task.state === "declined" || task.state === "not_started")) return task.summary;
+  return subtaskResult?.failed ? daemonText(md) : md;
 }
 
 function subtaskResultTitle(items: readonly TimelineItem[], result: NonNullable<UserItem["subtaskResult"]>): string {
@@ -325,7 +330,7 @@ export function ThreadScreen({
 
   const findNeedle = findQuery.trim().toLowerCase();
   const visibleItems = (() => {
-    const shownItems = settleStops(withoutRepeatedQuestions(items), summary.running);
+    const shownItems = switchesInPlace(settleStops(withoutRepeatedQuestions(items), summary.running));
     if (!findNeedle) return shownItems;
     return shownItems.filter(item => {
       if (item.kind === "user" || item.kind === "assistant") {
@@ -494,7 +499,7 @@ export function ThreadScreen({
             footer={answers.owners.has(item.id)}
             open={live || (item.id === answers.tail && summary.running)}
             last={item.id === lastMessage}
-            {...(chat.executionLocation && item.id === answers.tail ? { meta: `${summary.location.machineName} · ${summary.location.runtime}` } : {})}
+            {...(chat.executionLocation && item.id === answers.tail ? { meta: `${summary.location.machineName} · ${item.runtime ?? summary.location.runtime}` } : {})}
             {...(item.streaming && offline ? { warning: "联系不上，可能还在继续" } : {})}
           />
         );

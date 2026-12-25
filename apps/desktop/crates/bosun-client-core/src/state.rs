@@ -1,5 +1,7 @@
 //! GPUI-friendly, cloneable view-model state types rendered directly by `bosun-desktop`.
 
+use std::collections::{BTreeMap, HashMap};
+
 use bosun_protocol::{ArtifactKind, PermissionMode, RuntimeId, WorkStatus, WorkspaceMode};
 use serde::{Deserialize, Serialize};
 
@@ -779,6 +781,49 @@ pub struct ThreadDetailView {
     /// What each run used, oldest first.
     #[serde(default)]
     pub run_usage: Vec<RunUsageView>,
+    /// The agents of the answers and cards that the thread's current agent did not write, by item.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub item_runtimes: BTreeMap<String, RuntimeId>,
+    /// The run of each answer and card, and the agent of each run. `item_runtimes` follows from them.
+    #[serde(skip)]
+    pub item_runs: HashMap<String, String>,
+    #[serde(skip)]
+    pub run_runtimes: HashMap<String, RuntimeId>,
+}
+
+impl ThreadDetailView {
+    /// Takes the run and the agent from a record that is already part of the view.
+    pub(crate) fn attribute_record(&mut self, kind: &str, item: &str, run: Option<&str>, runtime: Option<RuntimeId>) {
+        match kind {
+            "assistant_message" | "approval_request" | "question" | "plan_review" | "secret_request" => {
+                let Some(run) = run else { return };
+                self.item_runs.insert(item.to_owned(), run.to_owned());
+                match self.run_runtimes.get(run) {
+                    Some(&runtime) if runtime != self.summary.runtime => {
+                        self.item_runtimes.insert(item.to_owned(), runtime);
+                    }
+                    _ => {
+                        self.item_runtimes.remove(item);
+                    }
+                }
+            }
+            "run" | "thread" => {
+                if kind == "run" {
+                    let Some(runtime) = runtime else { return };
+                    if self.run_runtimes.insert(item.to_owned(), runtime) == Some(runtime) {
+                        return;
+                    }
+                }
+                self.item_runtimes = self
+                    .item_runs
+                    .iter()
+                    .filter_map(|(item, run)| Some((item.clone(), *self.run_runtimes.get(run)?)))
+                    .filter(|(_, runtime)| *runtime != self.summary.runtime)
+                    .collect();
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

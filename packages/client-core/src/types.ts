@@ -343,6 +343,8 @@ export interface AssistantItem {
   streaming: boolean;
   interrupted?: boolean;
   run?: string;
+  /** The agent that wrote it, when it is known. The thread can have switched to another one since. */
+  runtime?: RuntimeLabel;
 }
 
 export interface ReasoningItem {

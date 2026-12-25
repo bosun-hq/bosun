@@ -682,6 +682,39 @@ async fn a_restart_after_a_snapshot_shows_the_same_and_goes_on_from_there() {
     assert_eq!(h.take_subs(), [(Some(1), Some(4))]);
 }
 
+#[tokio::test]
+async fn what_an_agent_wrote_keeps_its_name_after_a_switch() {
+    let mut h = Harness::new().await;
+    let header = |runtime: &str, epoch: u64| json!({ "title": "T", "runtime": runtime, "runtimeEpoch": epoch, "mode": "auto_edit", "project": null });
+    let approval = |request: &str| json!({ "request": request, "bind": "b", "type": "command", "command": "make" });
+    h.write("itm_thread", "thread", "completed", header("claude", 0));
+    h.write("run1", "run", "running", json!({ "runtime": "claude" }));
+    h.write("ap1", "approval_request", "completed", approval("req_1"));
+    h.say("a1", "from Claude");
+    h.write("run1", "run", "completed", json!({ "runtime": "claude" }));
+    let live = h.connect("live").await;
+    h.shown(&live, "a1").await;
+    assert_eq!(json!(h.detail(&live))["itemRuntimes"], Value::Null);
+
+    h.write("itm_thread", "thread", "completed", header("codex", 1));
+    let earlier = json!({ "a1": "claude", "ap1": "claude" });
+    wait_until("the switch", || json!(h.detail(&live))["itemRuntimes"] == earlier).await;
+    h.write("run2", "run", "running", json!({ "runtime": "codex" }));
+    h.write("ap2", "approval_request", "waiting", approval("req_2"));
+    h.say("a2", "from Codex");
+    h.shown(&live, "a2").await;
+    assert_eq!(json!(h.detail(&live))["itemRuntimes"], earlier);
+
+    h.snapshot(|_, _| {});
+    let fresh = h.connect("fresh").await;
+    h.shown(&fresh, "a2").await;
+    h.assert_same(&fresh, &live).await;
+    fresh.disconnect_relay();
+    drop(fresh);
+    settle().await;
+    assert_eq!(json!(h.detail(&h.open("fresh")))["itemRuntimes"], earlier);
+}
+
 async fn remove(engine: &ClientEngine, device: &str) -> Result<(), String> {
     match engine.dispatch(ClientAction::RemoveDevice { device_id: device.into() }).await {
         Ok(_) => Ok(()),
