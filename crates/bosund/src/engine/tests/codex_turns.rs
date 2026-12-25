@@ -183,7 +183,7 @@ async fn an_edit_outside_the_project_asks_even_when_edits_are_automatic() {
 
 #[tokio::test]
 async fn network_access_and_extra_permissions_have_cards_of_their_own() {
-    let mut f = Fixture::new("auto_edit", &asking(
+    let mut f = Fixture::new("approval_required", &asking(
         r#"ask q1 item/commandExecution/requestApproval '"itemId":"c1","kind":"command","command":"curl x","cwd":"/p","networkApprovalContext":{"host":"example.com","protocol":"https"},"availableDecisions":["accept","cancel"]'"#
     )).await;
     f.send("go").await;
@@ -196,7 +196,7 @@ async fn network_access_and_extra_permissions_have_cards_of_their_own() {
     assert_eq!(f.answer("q1"), json!({ "decision": "cancel" }));
     f.daemon.shutdown().await;
 
-    let mut f = Fixture::new("auto_edit", &asking(
+    let mut f = Fixture::new("approval_required", &asking(
         r#"ask q1 item/permissions/requestApproval '"itemId":"p1","cwd":"/p","permissions":{"network":{"enabled":true},"fileSystem":null}'"#
     )).await;
     f.send("go").await;
@@ -210,7 +210,7 @@ async fn network_access_and_extra_permissions_have_cards_of_their_own() {
 
 #[tokio::test]
 async fn a_request_that_codex_withdraws_closes_its_card_during_the_turn() {
-    let mut f = Fixture::new("auto_edit",
+    let mut f = Fixture::new("approval_required",
         r#"*'"method":"turn/start"'*) begin
           ask q1 item/commandExecution/requestApproval '"itemId":"c1","command":"make","cwd":"/p"'
           note serverRequest/resolved '"requestId":"q1"';;"#).await;
@@ -218,6 +218,27 @@ async fn a_request_that_codex_withdraws_closes_its_card_during_the_turn() {
     let card = f.wait(|f| f.of_kind("approval_request").pop().filter(|r| r.status != "waiting")).await;
     assert_eq!(card.status, "cancelled");
     assert!(f.of_kind("run").iter().all(|r| r.status == "running"));
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn auto_answers_commands_web_access_and_extra_permissions_without_a_card() {
+    let mut f = Fixture::new("auto_edit", &asking(
+        r#"ask q1 item/permissions/requestApproval '"itemId":"p1","cwd":"/p","permissions":{"network":{"enabled":true},"fileSystem":null}'"#
+    )).await;
+    f.send("go").await;
+    f.ended(1).await;
+    assert_eq!(f.answer("q1"), json!({ "permissions": { "network": { "enabled": true } }, "scope": "turn" }));
+    assert!(f.of_kind("approval_request").iter().all(|r| r.status != "waiting"));
+    f.daemon.shutdown().await;
+
+    let mut f = Fixture::new("auto_edit", &asking(
+        r#"ask q1 item/commandExecution/requestApproval '"itemId":"c1","kind":"command","command":"curl x","cwd":"/p","networkApprovalContext":{"host":"example.com","protocol":"https"},"availableDecisions":["accept","cancel"]'"#
+    )).await;
+    f.send("go").await;
+    f.ended(1).await;
+    assert_eq!(f.answer("q1"), json!({ "decision": "accept" }));
+    assert!(f.of_kind("approval_request").iter().all(|r| r.status != "waiting"));
     f.daemon.shutdown().await;
 }
 

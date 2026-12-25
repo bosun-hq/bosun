@@ -124,6 +124,7 @@ fn without_timeline(detail: &ThreadDetailView) -> ThreadDetailView {
         context_used_tokens,
         context_limit_tokens,
         changed_files,
+        run_usage,
     } = detail;
     ThreadDetailView {
         summary: summary.clone(),
@@ -136,6 +137,7 @@ fn without_timeline(detail: &ThreadDetailView) -> ThreadDetailView {
         context_used_tokens: *context_used_tokens,
         context_limit_tokens: *context_limit_tokens,
         changed_files: changed_files.clone(),
+        run_usage: run_usage.clone(),
     }
 }
 

@@ -2,6 +2,8 @@
 //! `apps/bosund/src/adapters/codex/approvals.ts`.
 
 use super::*;
+use crate::approvals::canonical_permission_mode;
+use crate::runtimes::risky_command;
 
 /// What every request of one turn shares.
 pub(super) struct ApprovalRequests {
@@ -135,18 +137,25 @@ impl ApprovalRequests {
             tool: "Bash".to_owned(),
             ..Default::default()
         };
+        let root = ctx.project_root.clone().unwrap_or_else(|| self.cwd.clone());
+        let place = risky_command::Place { cwd: Path::new(&cwd), project: &root };
         let (mut summary, command) = match &raw_cmd {
             Value::Array(parts) => {
                 let argv: Vec<String> =
                     parts.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
                 policy_action = ApprovalPolicyAction::command("Bash", argv.clone());
+                policy_action.needs_person = risky_command::argv_needs_person(&argv, &place);
                 (argv.join(" "), json!(argv))
             }
             Value::String(shell) => {
                 policy_action.shell_segments = parse_shell_command_segments(shell);
+                policy_action.needs_person = risky_command::needs_person(shell, &place);
                 (shell.clone(), json!({ "shell": shell }))
             }
-            _ => ("command".to_owned(), Value::Null),
+            _ => {
+                policy_action.needs_person = true;
+                ("command".to_owned(), Value::Null)
+            }
         };
         let field = |name: &str| params.get(name).cloned().unwrap_or(Value::Null);
         let network = field("networkApprovalContext");
@@ -335,6 +344,10 @@ impl ApprovalRequests {
         ) else {
             return self.reply(answer(Map::new())).await;
         };
+        let mode = canonical_permission_mode(PermissionMode::strictest(self.mode, ctx.permissions.mode_cap()));
+        if mode == PermissionMode::AutoEdit && writes_stay_inside(&requested["fileSystem"], ctx.project_root.as_deref().unwrap_or(&self.cwd)) {
+            return self.reply(answer(granted)).await;
+        }
         let card = Card {
             kind: ApprovalType::Permissions,
             action_kind: ActionKind::Unknown,
@@ -452,6 +465,24 @@ impl ApprovalRequests {
     }
 }
 
+/// Whether access to more files adds nothing that Bosun would ask about: no credentials, and no writing
+/// outside the project. A shape Bosun does not know may hide either.
+fn writes_stay_inside(access: &Value, root: &Path) -> bool {
+    let Some(access) = access.as_object() else { return access.is_null() };
+    access.iter().all(|(kind, paths)| {
+        if paths.is_null() {
+            return true;
+        }
+        let (Some(paths), true) = (paths.as_array(), matches!(kind.as_str(), "read" | "write")) else { return false };
+        paths.iter().all(|path| path.as_str().is_some_and(|path| {
+            let target = classify_approval_path(root, path);
+            Path::new(path).is_absolute()
+                && !risky_command::is_credential(path)
+                && (kind == "read" || risky_command::is_temporary(path) || (!target.outside_project && !target.protected_path))
+        }))
+    })
+}
+
 struct FileTargets {
     policy: ApprovalPolicyAction,
     bound: Vec<Value>,
@@ -501,6 +532,7 @@ impl FileTargets {
             bound.push(change);
         }
         policy.path_targets_unknown |= entries.is_empty() || unknown;
+        policy.needs_person = policy.path_targets_unknown;
         policy.protected_edit |= any_delete || !params["grantRoot"].is_null();
         policy.tool = if any_delete { "Delete" } else if all_add && !entries.is_empty() { "Write" } else { "Edit" }.to_owned();
         policy.kind = Some(match (unknown || entries.is_empty(), all_add) {

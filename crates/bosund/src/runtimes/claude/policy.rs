@@ -265,7 +265,7 @@ mod tests {
         for (mode, read, edit, bash, web, outside) in [
             (PermissionMode::ReadOnly, "allow", "deny", "deny", "deny", "deny"),
             (PermissionMode::ApprovalRequired, "allow", "ask", "ask", "ask", "ask"),
-            (PermissionMode::AutoEdit, "allow", "allow", "ask", "ask", "ask"),
+            (PermissionMode::AutoEdit, "allow", "allow", "allow", "allow", "ask"),
             (PermissionMode::FullAccess, "allow", "allow", "allow", "allow", "allow"),
         ] {
             let s = setup(mode);
@@ -282,10 +282,43 @@ mod tests {
             assert_eq!(s.hook("mcp__bosun__list_targets", no.clone(), json!({ "agent_id": "a" })), "deny");
             assert_eq!(s.hook("Grep", json!({ "pattern": "k" }), no.clone()), match mode {
                 PermissionMode::ReadOnly => "deny",
-                PermissionMode::FullAccess => "allow",
-                _ => "ask",
+                PermissionMode::ApprovalRequired => "ask",
+                _ => "allow",
             });
         }
+    }
+
+    #[test]
+    fn auto_asks_only_about_protected_places_and_destruction_outside_the_project() {
+        let s = setup(PermissionMode::AutoEdit);
+        let root = s.dir.path().canonicalize().unwrap();
+        let bash = |command: &str| s.hook("Bash", json!({ "command": command }), json!({}));
+        for command in ["npm install && npm test", "if true; then make; fi", "rm -rf build", "curl https://x"] {
+            assert_eq!(bash(command), "allow", "{command}");
+        }
+        for command in ["rm -rf ~/x", "cat ~/.ssh/id_rsa", "echo x > .git/hooks/pre-push"] {
+            assert_eq!(bash(command), "ask", "{command}");
+        }
+        for (tool, input, expected) in [
+            ("WebSearch", json!({ "query": "x" }), "allow"),
+            ("Skill", json!({ "skill": "x" }), "allow"),
+            ("Read", json!({ "file_path": "/etc/hosts" }), "allow"),
+            ("Read", json!({ "file_path": user_home().join(".ssh/id_rsa") }), "ask"),
+            ("Read", json!({ "file_path": root.join(".env") }), "ask"),
+            ("Write", json!({ "file_path": root.join("src/hooks/a.ts"), "content": "" }), "allow"),
+            ("Write", json!({ "file_path": root.join(".claude/settings.json"), "content": "" }), "ask"),
+            ("Write", json!({ "file_path": "/tmp/bosun-note.txt", "content": "" }), "allow"),
+        ] {
+            assert_eq!(s.hook(tool, input.clone(), json!({})), expected, "{tool} {input}");
+        }
+        let rule = crate::approvals::RuleInput {
+            target: crate::approvals::RuleTarget::Machine,
+            effect: RuleEffect::Ask,
+            tool: "Bash".to_owned(),
+            pattern: crate::approvals::RulePattern::ArgvPrefix { argv: vec!["git".to_owned()] },
+        };
+        s.ctx.permissions.upsert_rule(rule, None, None, "dev", "git", 1).unwrap();
+        assert_eq!(bash("git push"), "ask", "the person's own rule holds");
     }
 
     #[test]

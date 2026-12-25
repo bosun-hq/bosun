@@ -645,6 +645,9 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
             role: None,
             home: None,
             successor: None,
+            brief: None,
+            ticket: None,
+            tickets: vec![],
         }))
         .await
         .unwrap();
@@ -839,6 +842,9 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
                 expires_at: 1_900_000_000_000,
                 context: None,
             }),
+            brief: None,
+            ticket: None,
+            tickets: vec![],
         }))
         .await
         .unwrap();

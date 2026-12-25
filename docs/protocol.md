@@ -2716,10 +2716,22 @@ coverage cannot be proven, writes, commands, network operations, skills,
 and task spawn, retry, send, cancel and result submission keep their
 existing approval and execution checks.
 
-**Automatic edits.** In `auto_edit`, only verified in-project
-creation of regular files or edits of existing regular file contents
-qualify. Delete, rename, move, permission or ownership changes and
-symlink creation require approval in that mode. All modes require
+**Automatic mode.** `auto_edit` works without asking. It allows edits of
+files in the project and of temporary files, commands, web access, reads
+and other tools, including managed MCP tools without a rule of their own.
+It still asks about:
+- anything that names credentials (`~/.ssh`, `~/.gnupg`, `~/.aws`, `.env`
+  files, key files, sign-in files of the runtimes and the like);
+- writes to protected paths, and commands that stop Bosun itself;
+- commands that delete, move, overwrite or change the owner or permissions
+  of something outside the project and the temporary folders, that remove
+  the project folder or its `.git`, or that format disks or shut down;
+- file edits outside the project and the temporary folders, and Codex
+  patches that delete, move or touch hidden files.
+
+A command is judged by its text before it runs. This is a guard against
+mistakes and no sandbox. A person's own ask or deny rule still applies.
+All modes require
 explicit approval for mutations of protected paths where mutations are
 permitted. For Claude Bash, Bosun gates the whole command before execution.
 Protection against its subsequent filesystem writes depends on native
@@ -2729,7 +2741,7 @@ configuration used by Bosun and runners, and any configured hook
 file or directory. This includes configured Git hook paths and
 Bosun's machine configuration, even when relocated. Use both lexical
 and canonical forms for the guard. Do not auto-allow such targets through
-rules or remembered grants. Commands and unclassified tools are not edits.
+rules or remembered grants.
 
 A remembered approval derives its rule from the bound action rather
 than accepting a client-supplied replacement action. Extend the exact
@@ -5369,7 +5381,7 @@ only deleted what a move left behind still answers `movedTo`. A decision that no
 
 ## 6. Multi-writer thread state (`meta`)
 
-Fields any client may change: `title`, `pinned`, `archived`, `readUpTo`, `movedTo`, `draft`, `contextEdits`.
+Fields any client may change: `title`, `pinned`, `archived`, `workStatus`, `group`, `readUpTo`, `movedTo`, `draft`, `contextEdits`, `ticketMark`.
 
 ```json
 { "v": 0, "t": "meta", "thread": "thr_8f3k2m", "author": "dev_mac…", "key": "k1", "nonce": "…", "ct": "…", "sig": "…" }
@@ -5391,6 +5403,9 @@ Body: `{ "field": "title", "value": "支付回调偶发 500", "hlc": { "wall": 1
 - **Fields.**
   - `title` is a string of at most 200 characters, or `null`.
   - `pinned` and `archived` are booleans.
+  - `workStatus` is `todo`, `in_progress`, `review`, `done` or `null`. Clients show a thread marked `done` as finished until it has a newer reply, and one marked otherwise as not finished.
+  - `group` is the name of the group that the thread's task is in, inside its project: one line of at most 64 characters, or `null`. A group exists as long as something names it.
+  - `ticketMark:<ticketId>` is on a project's main chat and is `{ done, group }` for one of its tickets, or `null`. The thread started from the ticket takes over its `group` until it has one of its own.
   - `movedTo` is the ID of the thread that carries this one on (§5.17).
   - `draft:<deviceId>` is `{ text, refs, attachments }` with `text` of at most 65,536 UTF-8 bytes, or `null` to clear it. A `draft:` field whose device differs from the envelope `author` is dropped.
   - `contextEdits:<deviceId>` is a list of at most 256 edits (§5.18) in at most 256 KiB of canonical JSON, or `null`. Like a draft, it must belong to the envelope `author`, and so must each `dev` in it.
@@ -6084,7 +6099,8 @@ A mode is never widened (hard rule 4).
 
 **Approval of delegated actions.**
 - **`read_only` caller.** `spawn_task`, `retry_task` and `send_to_task` are refused with `read_only`. `list_targets`, `task_status`, `read_ref` and `cancel_task` of the caller's own tasks are allowed. Reporting with `submit_task_result` is allowed for the authenticated structured child in every mode.
-- **`approval_required` or `auto_edit` caller.** Each `spawn_task`, `retry_task` or `send_to_task` raises an `approval_request` in the parent thread with `type: "tool"`. Its `action` is `{ server: "bosun", name, input }`, where `input` is the **fully resolved action** as it will be sent:
+- **`auto_edit` caller.** Calls proceed without approval, for every runtime, project, machine and number of subtasks, within the inherited ceiling and the target's accept policy. Two things still ask: the person's own `ask` policy for tasks on this machine, and a retry of a task that the person declined.
+- **`approval_required` caller.** Each `spawn_task`, `retry_task` or `send_to_task` raises an `approval_request` in the parent thread with `type: "tool"`. Its `action` is `{ server: "bosun", name, input }`, where `input` is the **fully resolved action** as it will be sent:
   - `target`, `attempt`, `project`, `runtime`, `model`;
   - the effective `mode`;
   - the final `text`, including materialized dependency results (§8.5);
@@ -6097,13 +6113,13 @@ A mode is never widened (hard rule 4).
 - **Scope of an approval.** An approval covers that one attempt and that one send. It never follows a task onto a new attempt.
 - **User retry.** A signed user retry (§8.8) approves exactly one attempt: the one it creates. It is never raised as a parent-thread approval and no agent tool can send it. An automatic retry of that attempt is a new attempt under the parent thread's authority and needs approval as above. A user retry of an attempt whose runtime runs only under a profile carries the profile in its signed action (§8.8) and is the source consent for the attempt it creates.
 - **Dependent tasks** are approved when they dispatch, over their final materialized text (§8.5), not when they are created.
-- **`full_access` caller.** Calls proceed without approval within the inherited ceiling and target accept policy, except for profile spawns below. Decode legacy `auto` as `auto_edit` (§5.3).
+- **`full_access` caller.** Calls proceed without approval within the inherited ceiling and target accept policy. Decode legacy `auto` as `auto_edit` (§5.3).
 
 **Profile subtasks.** DSH runs only under `dsh_native_default` (§§5.3,
 10.4). The Rust writer offers agy as a subtask runtime under
-`agy_native_default`. On the machine of the calling thread it starts like
-any other runtime, in the child's effective mode, and the profile asks for
-nothing more. On another machine it needs the source consent below, and is
+`agy_native_default`. It always needs the source consent below, in every
+mode and on every machine, because it can act without asking Bosun. To another
+machine it is
 sent as `approval_required` unless the target's `permissionCaps` has an
 `agy` entry. A writer that does not offer it never lists it in
 `list_targets` and returns `unsupported_target` before any approval or
@@ -6126,8 +6142,9 @@ attempt runs on and drops any profile an earlier attempt carried.
   its inherited ceiling, the requested `mode` or the target cap is
   `read_only`, the source refuses with `unsupported_target`; a wider one
   is narrowed to `approval_required`.
-- **Source consent.** The spawn approval is always raised for a profile
-  attempt, including for a `full_access` caller. Its action `input`
+- **Source consent.** The mode of an `auto_edit` or `full_access` caller is
+  the consent, so no approval is raised. For any other caller the spawn
+  approval is always raised for a profile attempt. Its action `input`
   includes `profile`, and the `approval_request` carries the same
   `profile` beside the action. A signed `approve` must carry `profile`
   equal to it; a missing or different value is `bind_mismatch`, and so is
@@ -6143,7 +6160,7 @@ attempt runs on and drops any profile an earlier attempt carried.
   another attempt, so an automatic retry or a dependent raises its own
   approval.
 - **Batch.** All profile entries of one `spawn_tasks` call name the same
-  profile (`invalid` otherwise). Its approval always requires a client
+  profile (`invalid` otherwise). Its approval, where one is raised, requires a client
   signature, its action `input` names that profile once, and it is the
   consent for the batch's profile roots. Each profile dependent gets its
   own approval when it is ready to dispatch.

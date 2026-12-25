@@ -21,6 +21,7 @@ import { IncomingTaskCard } from "./IncomingTaskCard.tsx";
 import { SharedTaskActions } from "./OrchestrationMapView.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { TaskRequestRow } from "./TaskRequestRow.tsx";
+import { TaskMarks } from "./TaskMarks.tsx";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
 
 export function PullRequestLink({ pr }: { pr: WorkTaskPullRequest }) {
@@ -187,6 +188,7 @@ export function TaskAsks({
 /** One task: its status, what it is doing now, its pull requests, and what it asks the user. */
 export function TaskRow({
   task,
+  groups,
   showProject = false,
   showParent = true,
   source,
@@ -195,6 +197,8 @@ export function TaskRow({
   onOpenSubtask,
 }: {
   task: WorkTask;
+  /** The groups it can go into. Without them it cannot be marked here. */
+  groups?: readonly string[];
   showProject?: boolean;
   showParent?: boolean;
   source: BosunDataSource;
@@ -229,7 +233,7 @@ export function TaskRow({
             </span>
           )}
           <span className="bosun-task-row__meta-line">
-            <RuntimeLogo runtime={task.runtime} size={13} />
+            {!task.notStarted && <RuntimeLogo runtime={task.runtime} size={13} />}
             <span data-testid={`task-meta:${task.id}`} className="truncate bosun-task-row__meta">
               {[task.code, taskMeta(task, showProject, showParent)].filter(Boolean).join(" · ")}
             </span>
@@ -247,6 +251,7 @@ export function TaskRow({
       </div>
 
       <TaskAsks task={task} source={source} onOpenTarget={onOpenTarget} onOpenThread={onOpenThread} {...(onOpenSubtask ? { onOpenSubtask } : {})} />
+      {groups && <TaskMarks task={task} source={source} groups={groups} />}
     </div>
   );
 }

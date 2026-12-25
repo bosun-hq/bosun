@@ -769,6 +769,9 @@ impl BosunApp {
                 role: None,
                 home: None,
                 successor: None,
+                brief: None,
+                ticket: None,
+                tickets: vec![],
             };
             let rx = self
                 .bridge

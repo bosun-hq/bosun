@@ -62,6 +62,9 @@ async fn demo_engine_full_interactive_flow() {
             role: None,
             home: None,
             successor: None,
+            brief: None,
+            ticket: None,
+            tickets: vec![],
         })
         .await
         .unwrap_err();
@@ -244,6 +247,9 @@ async fn demo_engine_full_interactive_flow() {
             role: None,
             home: None,
             successor: None,
+            brief: None,
+            ticket: None,
+            tickets: vec![],
         })
         .await
         .unwrap();
@@ -336,6 +342,9 @@ async fn project_context_is_saved_on_the_version_it_was_based_on() {
             role: Some("project".into()),
             home: None,
             successor: None,
+            brief: None,
+            ticket: None,
+            tickets: vec![],
         })
         .await
         .unwrap();

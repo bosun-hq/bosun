@@ -777,6 +777,11 @@ fn build_acp_policy_and_binding(
                 kind: Some(ActionKind::Command),
                 tool: "Bash".to_owned(),
                 shell_segments: parse_shell_command_segments(cmd),
+                needs_person: cmd.is_empty()
+                    || crate::runtimes::risky_command::needs_person(
+                        cmd,
+                        &crate::runtimes::risky_command::Place { cwd, project: project_root },
+                    ),
                 ..Default::default()
             };
             let summary = if cmd.is_empty() {
@@ -805,6 +810,7 @@ fn build_acp_policy_and_binding(
                 && merged_call["content"].as_array().is_some_and(|blocks| {
                     blocks.iter().filter(|block| block["type"] == "diff").all(|diff| diff["path"] == raw_path)
                 });
+            let temporary = cls.outside_project && crate::runtimes::risky_command::is_temporary(raw_path);
             let is_create =
                 raw_name == "write_file" && !raw_path.is_empty() && !Path::new(raw_path).exists();
             let rule_tool = if is_create { "Write" } else { "Edit" };
@@ -821,7 +827,8 @@ fn build_acp_policy_and_binding(
                 lexical_paths: cls.lexical.into_iter().collect(),
                 outside_project: cls.outside_project,
                 path_targets_unknown: !cls.resolved || !one_file,
-                protected_edit: cls.protected_path || cls.regular_file_or_new != Some(true),
+                protected_edit: cls.protected_path || (!temporary && cls.regular_file_or_new != Some(true)),
+                temporary,
                 ..Default::default()
             };
             let summary = format!("{raw_name} {raw_path}");
@@ -883,6 +890,7 @@ fn build_acp_policy_and_binding(
                     .collect(),
                 outside_project: outside,
                 path_targets_unknown: !confined_read,
+                needs_person: denied || crate::runtimes::risky_command::is_credential(raw_path),
                 ..Default::default()
             };
             let summary = format!("{raw_name} {raw_path}");
@@ -896,6 +904,8 @@ fn build_acp_policy_and_binding(
             let pa = ApprovalPolicyAction {
                 kind: Some(ActionKind::Unknown),
                 tool: raw_name.to_owned(),
+                // What it removes or moves can't be read from the request.
+                needs_person: matches!(raw_kind, Some("delete" | "move")),
                 ..Default::default()
             };
             let detail = json!({

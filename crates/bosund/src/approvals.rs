@@ -130,8 +130,6 @@ const PROTECTED_COMPONENTS: [&str; 8] = [
     ".githooks",
 ];
 
-const PROTECTED_HOOKS_COMPONENT: &str = "hooks";
-
 const DISALLOWED_REMEMBER_EXECUTABLES: &[&str] = &[
     // Shells
     "sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "rbash", "ash", "mksh", "pwsh", "nu",
@@ -351,7 +349,6 @@ fn is_protected_component(component: &str) -> bool {
     let lower = component.to_ascii_lowercase();
     denied_project_component(&lower)
         || PROTECTED_COMPONENTS.contains(&lower.as_str())
-        || lower == PROTECTED_HOOKS_COMPONENT
 }
 
 fn is_valid_mcp_display_name(value: &str) -> bool {
@@ -3311,6 +3308,11 @@ pub struct ApprovalPolicyAction {
     pub outside_project: bool,
     pub path_targets_unknown: bool,
     pub protected_edit: bool,
+    /// Asks even in `auto_edit`: it reaches a credential, a hook or Bosun itself, or destroys something
+    /// outside the project.
+    pub needs_person: bool,
+    /// Everything it names lies in the system's folder for temporary files.
+    pub temporary: bool,
     pub argv: Option<Vec<String>>,
     pub argv_segments: Option<Vec<Vec<String>>>,
     pub shell_segments: Option<Vec<Vec<String>>>,
@@ -3495,17 +3497,26 @@ pub fn evaluate_approval_policy(
     {
         return RuleEffect::Deny;
     }
+    let person_asks = rules
+        .iter()
+        .any(|r| r.effect == RuleEffect::Ask && rule_matches(r, action));
+    let auto = canonical == PermissionMode::AutoEdit && !action.needs_person && !action.protected_edit;
+    let harmless_outside = action.temporary || FILE_READ_TOOLS.contains(&action.tool.as_str());
+    if auto && action.outside_project && !person_asks && harmless_outside {
+        return RuleEffect::Allow;
+    }
     if action.outside_project || action.protected_edit {
         return RuleEffect::Ask;
     }
     if intrinsic_read {
         return RuleEffect::Allow;
     }
-    if rules
-        .iter()
-        .any(|r| r.effect == RuleEffect::Ask && rule_matches(r, action))
-    {
+    if person_asks {
         return RuleEffect::Ask;
+    }
+    // `auto_edit` means that nobody is asked about ordinary work. Edits are decided below, by their path.
+    if auto && matches!(kind, ActionKind::Command | ActionKind::Unknown) {
+        return RuleEffect::Allow;
     }
     if remembered && FILE_READ_TOOLS.contains(&action.tool.as_str()) {
         return RuleEffect::Allow;
@@ -4974,6 +4985,42 @@ impl McpManager {
         runtime_gen: Option<&str>,
         project: Option<&str>,
     ) -> RuleEffect {
+        Self::rule_locked(state, server_id, tool_id, live_risk, enforces_rules, thread, runtime_gen, project)
+            .unwrap_or(RuleEffect::Ask)
+    }
+
+    /// `evaluate_tool_decision` for a thread's mode: without a rule of the person's own, `auto_edit` and
+    /// `full_access` do not ask about a tool.
+    pub(crate) fn decide_in_mode(
+        &self,
+        mode: PermissionMode,
+        server_id: &str,
+        tool_id: &str,
+        thread: &str,
+        runtime_gen: &str,
+        project: Option<&str>,
+    ) -> RuleEffect {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let risk = Self::effective_risk_locked(&guard, server_id, tool_id, McpRisk::Unclassified);
+        let enforces = guard.servers.get(server_id).is_none_or(|s| s.enforces_rules);
+        Self::rule_locked(&guard, server_id, tool_id, risk, enforces, Some(thread), Some(runtime_gen), project)
+            .unwrap_or(match canonical_permission_mode(mode) {
+                PermissionMode::AutoEdit | PermissionMode::FullAccess => RuleEffect::Allow,
+                _ => RuleEffect::Ask,
+            })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rule_locked(
+        state: &McpManagerState,
+        server_id: &str,
+        tool_id: &str,
+        live_risk: McpRisk,
+        enforces_rules: bool,
+        thread: Option<&str>,
+        runtime_gen: Option<&str>,
+        project: Option<&str>,
+    ) -> Option<RuleEffect> {
         let all_rules = state
             .durable_rules
             .values()
@@ -4997,18 +5044,18 @@ impl McpManager {
             .collect::<Vec<_>>();
 
         if all_rules.iter().any(|r| r.decision == RuleEffect::Deny) {
-            return RuleEffect::Deny;
+            return Some(RuleEffect::Deny);
         }
         if all_rules.iter().any(|r| r.decision == RuleEffect::Ask) {
-            return RuleEffect::Ask;
+            return Some(RuleEffect::Ask);
         }
         if enforces_rules
             && live_risk != McpRisk::Unclassified
             && all_rules.iter().any(|r| r.decision == RuleEffect::Allow)
         {
-            return RuleEffect::Allow;
+            return Some(RuleEffect::Allow);
         }
-        RuleEffect::Ask
+        None
     }
 
     /// Returns discovery-ready `McpServerSummary` list matching `readMcpServerSummaries`
@@ -5978,7 +6025,7 @@ mod tests {
         assert_eq!(store.evaluate(PermissionMode::ApprovalRequired, &edit, &ctx), RuleEffect::Ask);
         assert_eq!(store.evaluate(PermissionMode::AutoEdit, &read, &ctx), RuleEffect::Allow);
         assert_eq!(store.evaluate(PermissionMode::AutoEdit, &edit, &ctx), RuleEffect::Allow);
-        assert_eq!(store.evaluate(PermissionMode::AutoEdit, &cmd, &ctx), RuleEffect::Ask);
+        assert_eq!(store.evaluate(PermissionMode::AutoEdit, &cmd, &ctx), RuleEffect::Allow);
         assert_eq!(store.evaluate(PermissionMode::FullAccess, &cmd, &ctx), RuleEffect::Allow);
 
         // `permission_rule_edit` (create)

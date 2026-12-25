@@ -4,6 +4,7 @@ import {
   buildWorkTasks,
   workTaskInput,
   formatRelativeTime,
+  isNotStarted,
   type AttentionItem,
   type BosunDataSource,
   type ProjectHome,
@@ -148,7 +149,9 @@ export function ThreadsTab({
 
   const connection = source.connection();
   const connecting = connection === "connecting" || connection === "reconnecting";
-  const threads = source.threads().filter(t => !t.parentThreadId && !homes.ofChat(t.id));
+  const threads = source.threads().filter(t => !t.parentThreadId && !homes.ofChat(t.id)
+    // A task that nobody started is no conversation yet. It is in its project's list.
+    && (!isNotStarted(t) || t.id === activeThreadId));
   const archivedCount = threads.filter(t => t.archived).length;
   const activity = projectActivity(buildWorkTasks(workTaskInput(source)), homes);
 

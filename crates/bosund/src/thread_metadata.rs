@@ -67,8 +67,9 @@ impl MetadataReader {
 }
 
 fn known_field(field: &str, author: &str) -> bool {
-    matches!(field, "title" | "ticket" | "workStatus" | "pinned" | "archived" | "movedTo" | "readUpTo")
+    matches!(field, "title" | "ticket" | "workStatus" | "group" | "pinned" | "archived" | "movedTo" | "readUpTo")
         || field.strip_prefix("draft:").or(field.strip_prefix("contextEdits:")) == Some(author)
+        || field.strip_prefix("ticketMark:").is_some_and(crate::project_tickets::is_ticket_id)
 }
 
 /// Whether a snapshot keeps this envelope. One that cannot be opened yet is kept: its key or epoch may

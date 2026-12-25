@@ -1037,6 +1037,10 @@ fn build_claude_policy_and_binding(
                 kind: Some(ActionKind::Command),
                 tool: "Bash".to_owned(),
                 shell_segments: parse_shell_command_segments(cmd),
+                needs_person: crate::runtimes::risky_command::needs_person(
+                    cmd,
+                    &crate::runtimes::risky_command::Place { cwd, project: project_root },
+                ),
                 ..Default::default()
             };
             let summary = if cmd.is_empty() {
@@ -1054,6 +1058,7 @@ fn build_claude_policy_and_binding(
         "file_change" => {
             let raw_path = file_tool_path(input).unwrap_or("");
             let cls = classify_approval_path(project_root, raw_path);
+            let temporary = cls.outside_project && crate::runtimes::risky_command::is_temporary(raw_path);
             let is_create = tool_name == "Write" && !raw_path.is_empty() && !Path::new(raw_path).exists();
             let action_kind = if is_create {
                 ActionKind::Create
@@ -1079,10 +1084,8 @@ fn build_claude_policy_and_binding(
                 lexical_paths: cls.lexical.into_iter().collect(),
                 outside_project: cls.outside_project,
                 path_targets_unknown: !cls.resolved,
-                protected_edit: cls.protected_path
-                    || cls.regular_file_or_new != Some(true)
-                    || (tool_name == "NotebookEdit"
-                        && input["edit_mode"].as_str() == Some("delete")),
+                protected_edit: cls.protected_path || (!temporary && cls.regular_file_or_new != Some(true)),
+                temporary,
                 ..Default::default()
             };
             let summary = format!("{tool_name} {}", display_path(raw_path, cwd));
@@ -1171,6 +1174,7 @@ fn build_claude_policy_and_binding(
                     .collect(),
                 outside_project: outside,
                 path_targets_unknown: !confined_read,
+                needs_person: denied || crate::runtimes::risky_command::is_credential(raw_path),
                 ..Default::default()
             };
             let action = json!({

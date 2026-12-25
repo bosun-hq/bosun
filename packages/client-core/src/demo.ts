@@ -2,7 +2,7 @@ import { DemoMachineTools } from "./demo-machine-tools.ts";
 import type { MachineTools } from "./machine-tools.ts";
 import { ed25519Sign, sha256 } from "@bosun/crypto";
 import { createDevice } from "@bosun/identity";
-import { b64u, ProtocolError, type FolderNavigation, type MachineTaskPolicy, type PermissionMode, type ProjectFolders, type WorkspaceCleanupAfter } from "@bosun/protocol";
+import { b64u, ProtocolError, type FolderNavigation, type MachineTaskPolicy, type PermissionMode, type ProjectFolders, type TicketMark, type WorkspaceCleanupAfter, type WorkStatus } from "@bosun/protocol";
 import { formatClock } from "./models/format.ts";
 import {
   assertIncomingDecision,
@@ -2833,6 +2833,25 @@ export function deriveWebPushCekAndNonce(
   async deleteTicket(chatId: ThreadId, ticketId: string): Promise<void> {
     const known = this.getThreadOrThrow(chatId).summary.tickets?.find(t => t.id === ticketId);
     if (known) this.showTicket(chatId, { ...known, rev: known.rev + 1, closed: true });
+  }
+
+  async setThreadWorkStatus(threadId: ThreadId, value: WorkStatus | null): Promise<void> {
+    this.mark(threadId, "workStatus", value ? { value, at: this.now() } : undefined);
+  }
+
+  async setThreadGroup(threadId: ThreadId, group: string | null): Promise<void> {
+    this.mark(threadId, "group", group ?? undefined);
+  }
+
+  async setTicketMark(chatId: ThreadId, ticketId: string, mark: TicketMark): Promise<void> {
+    this.mark(chatId, "ticketMarks", { ...this.getThreadOrThrow(chatId).summary.ticketMarks, [ticketId]: mark });
+  }
+
+  private mark<K extends "workStatus" | "group" | "ticketMarks">(threadId: ThreadId, field: K, value: ThreadSummary[K] | undefined): void {
+    const { summary } = this.getThreadOrThrow(threadId);
+    if (value === undefined) delete summary[field];
+    else summary[field] = value;
+    this.emit({ type: "threads" });
   }
 
   private showTicket(chatId: ThreadId, ticket: ProjectTicket): void {

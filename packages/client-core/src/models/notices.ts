@@ -23,7 +23,7 @@ const RESTARTED: Record<string, string> = {
 };
 
 const BY_CODE: Record<string, Shown | ((data: Data, nameOf?: MachineNameOf) => Shown)> = {
-  interrupt_requested: line("已请求停止"),
+  interrupt_requested: line("已停止"),
   server_restarted: card("neutral", "Bosun 在那台机器上重启了", "进行中的运行已停止。"),
   session_restarted: data => (data.reason === "model_changed" ? null : line(RESTARTED[text(data.reason)] ?? "已开启新的原生会话继续此线程")),
   context_recovered: line("已恢复上下文"),

@@ -981,8 +981,7 @@ fn build_tool_catalog() -> Value {
     let mut catalog = json!([
         tool(
             "list_targets",
-            "List verified machines, runtimes and projects available for delegation. A runtime entry with a profile \
-             runs under that native execution profile: every spawn to it waits for the user's approval.",
+            "List verified machines, runtimes and projects available for delegation.",
             object(json!({}), json!([])),
         ),
         tool(
@@ -1617,15 +1616,11 @@ pub struct CallerSpawnGateTarget {
 /// - `ReadOnly` is always rejected (never spawned).
 /// - Nested child spawns require `allow_child_spawn == true` and `depth < MAX_NESTED_SUBTASK_DEPTH`.
 /// - `ApprovalRequired` (strict caller mode) ALWAYS requires explicit user confirmation.
-/// - Profile runtimes (`agy_native_default`) on ANOTHER machine require signed profile consent.
-/// - Unrelated local projects (`is_local && !same_workspace`) are NEVER auto-granted just because they
-///   are registered — they require explicit consolidated scope confirmation.
-/// - Explicit `"ask"` policy on local or remote targets is NEVER silently bypassed.
-/// - New / untrusted remote machines (`!is_local && !target_trusted_auto_accept`) ALWAYS require confirmation.
+///   The card also names other projects, other machines and native profiles of the batch.
+/// - `AutoEdit` / `Auto` / `FullAccess` callers are not asked, whatever the runtime, the project, the
+///   machine or the number of subtasks. Another machine still applies its own rule for incoming tasks.
+/// - Explicit `"ask"` policy of the person on this machine is NEVER silently bypassed.
 /// - Previously declined tasks (`previously_declined == true`) ALWAYS require fresh confirmation on retry.
-/// - `AutoEdit` / `Auto` / `FullAccess` callers spawning routine in-scope subtasks within authorized bounds
-///   on the same authorized workspace OR onto a verified, explicitly trusted same-account remote machine
-///   auto-dispatch with 0 repetitive approval popups (NEVER by mapping `AutoEdit` to `FullAccess`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallerSpawnGateDecision {
     AutoDispatch,
@@ -1645,18 +1640,26 @@ pub fn evaluate_caller_spawn_gate(
         }
     };
 
+    let auto = matches!(
+        caller_mode,
+        PermissionMode::AutoEdit | PermissionMode::Auto | PermissionMode::FullAccess
+    );
     if caller_mode == PermissionMode::ApprovalRequired {
         push_unique("strict_caller_mode".to_owned());
-    }
-    if let Some(prof) = batch_profile.filter(|_| targets.iter().any(|t| !t.is_local)) {
-        push_unique(format!("profile_consent_required:{prof}"));
     }
     if previously_declined {
         push_unique("previously_declined_retry".to_owned());
     }
+    // Such a runtime can act without asking Bosun, so a person agrees to it first, whatever the mode.
+    if let Some(prof) = batch_profile {
+        push_unique(format!("profile_consent_required:{prof}"));
+    }
     for t in targets {
         if t.explicit_ask_policy {
             push_unique(format!("explicit_ask_policy:{}", t.machine_id));
+        }
+        if auto {
+            continue;
         }
         if t.is_local {
             if !t.same_workspace {
@@ -1666,12 +1669,7 @@ pub fn evaluate_caller_spawn_gate(
             push_unique(format!("untrusted_remote_target:{}", t.machine_id));
         }
     }
-    if reasons.is_empty()
-        && matches!(
-            caller_mode,
-            PermissionMode::AutoEdit | PermissionMode::Auto | PermissionMode::FullAccess
-        )
-    {
+    if reasons.is_empty() && auto {
         CallerSpawnGateDecision::AutoDispatch
     } else {
         if reasons.is_empty() {
@@ -2390,11 +2388,8 @@ async fn handle_spawn_batch(
     }
 
     // Layer 1 Caller Spawn Authorization Gate:
-    // Routine in-scope subtasks in `AutoEdit` / `Auto` / `FullAccess` within authorized bounds on the
-    // parent's own workspace OR onto a verified, explicitly trusted same-account remote machine
-    // auto-dispatch with 0 extra popups. Strict mode (`ApprovalRequired`), unrelated local projects,
-    // explicit `ask` policy, Antigravity on another machine, or untrusted remote targets
-    // consolidate the whole batch into ONE clear scope confirmation card.
+    // `AutoEdit` / `Auto` / `FullAccess` dispatch without a card. Strict mode (`ApprovalRequired`) and the
+    // person's own `ask` policy for this machine show ONE card for the whole batch.
     let gate_targets: Vec<CallerSpawnGateTarget> = prepared
         .iter()
         .map(|e| CallerSpawnGateTarget {
@@ -3300,7 +3295,7 @@ mod tests {
     }
 
     #[test]
-    fn caller_spawn_gate_auto_edit_routine_vs_cross_workspace_ask_strict_untrusted_and_profile() {
+    fn caller_spawn_gate_asks_only_in_strict_mode_by_own_rule_or_after_a_decline() {
         let local_in_scope = CallerSpawnGateTarget {
             machine_id: "dev_local".into(),
             project_id: "prj_parent".into(),
@@ -3321,7 +3316,7 @@ mod tests {
             CallerSpawnGateDecision::AutoDispatch
         );
 
-        // 2. AutoEdit targeting an UNRELATED local registered project -> MUST NOT auto-grant!
+        // 2. AutoEdit targeting another local project -> 0 approval cards
         let local_other_proj = CallerSpawnGateTarget {
             machine_id: "dev_local".into(),
             project_id: "prj_unrelated".into(),
@@ -3337,9 +3332,7 @@ mod tests {
                 false,
                 &[local_other_proj],
             ),
-            CallerSpawnGateDecision::RequireConsolidatedApproval {
-                reasons: vec!["cross_workspace_project:prj_unrelated".to_owned()],
-            }
+            CallerSpawnGateDecision::AutoDispatch
         );
 
         // 3. Explicit local "ask" policy -> MUST NOT silently bypass!
@@ -3378,7 +3371,7 @@ mod tests {
             CallerSpawnGateDecision::AutoDispatch
         );
 
-        // 5. AutoEdit targeting an UNTRUSTED / new remote machine -> 1 consolidated scope approval
+        // 5. AutoEdit targeting a new remote machine, which decides about its own intake -> 0 approval cards
         let remote_untrusted = CallerSpawnGateTarget {
             machine_id: "dev_new_box".into(),
             project_id: "prj_new".into(),
@@ -3394,9 +3387,7 @@ mod tests {
                 false,
                 &[remote_untrusted.clone(), remote_untrusted],
             ),
-            CallerSpawnGateDecision::RequireConsolidatedApproval {
-                reasons: vec!["untrusted_remote_target:dev_new_box".to_owned()],
-            }
+            CallerSpawnGateDecision::AutoDispatch
         );
 
         // 6. Strict ApprovalRequired parent -> still gated (1 consolidated scope approval)
@@ -3412,27 +3403,20 @@ mod tests {
             }
         );
 
-        // 7. Antigravity starts by itself here; another machine still needs the signed profile consent.
-        assert_eq!(
-            evaluate_caller_spawn_gate(
-                PermissionMode::AutoEdit,
-                Some("agy_native_default"),
-                false,
-                &[local_in_scope.clone()],
-            ),
-            CallerSpawnGateDecision::AutoDispatch
-        );
-        assert_eq!(
-            evaluate_caller_spawn_gate(
-                PermissionMode::AutoEdit,
-                Some("agy_native_default"),
-                false,
-                &[CallerSpawnGateTarget { is_local: false, ..local_in_scope.clone() }],
-            ),
-            CallerSpawnGateDecision::RequireConsolidatedApproval {
-                reasons: vec!["profile_consent_required:agy_native_default".to_owned()],
-            }
-        );
+        // 7. Antigravity can act without asking Bosun, so a person agrees first, here and on another machine.
+        for is_local in [true, false] {
+            assert_eq!(
+                evaluate_caller_spawn_gate(
+                    PermissionMode::AutoEdit,
+                    Some("agy_native_default"),
+                    false,
+                    &[CallerSpawnGateTarget { is_local, ..local_in_scope.clone() }],
+                ),
+                CallerSpawnGateDecision::RequireConsolidatedApproval {
+                    reasons: vec!["profile_consent_required:agy_native_default".to_owned()],
+                }
+            );
+        }
 
         // 8. Retrying a previously declined task -> always requires fresh confirmation
         assert_eq!(

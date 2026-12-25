@@ -45,7 +45,18 @@ const REJECTION_TEXT: Readonly<Record<string, string>> = {
   decision_already_resolved: "这个问题已经有了决定。",
   expired: "这个请求已经过期，需要重新发起。",
   withdrawn: "这个请求已经撤回。",
+  already_resolved: "这个请求已经处理过了。",
+  already_dispatched: "这个任务已经派发出去了。",
+  completed: "这个任务已经完成。",
+  cancelled: "这个请求已经取消。",
+  stale_question: "这个问题已经回答过或过期了，请查看最新内容。",
+  stale_registration: "这台机器的信息刚刚变过，请重试。",
+  stale_rule: "这条规则刚刚在别处改过，请查看后重试。",
+  bind_mismatch: "这个请求的内容变了，没有执行。请让它重新发起。",
   // Something is gone
+  unknown_request: "没有找到这个请求，它可能已经处理过。",
+  unknown_rule: "没有找到这条规则，它可能已经被删除。",
+  unknown_item: "没有找到对应的内容，它可能已经被删除。",
   not_found: "没有找到对应的内容，它可能已经被删除。",
   unknown_thread: "这台机器上没有这个线程，它可能已经被删除。",
   missing_thread: "这台机器上没有这个线程，它可能已经被删除。",
@@ -55,6 +66,16 @@ const REJECTION_TEXT: Readonly<Record<string, string>> = {
   unknown_project: "这台机器上没有这个项目目录，请先在那台机器上添加仓库。",
   unknown_target: "没有找到要派发的机器，它可能已经从账号中移除。",
   // Permission
+  choice_not_offered: "这个请求不能这样处理，请换一个选项。",
+  scope_not_offered: "这个请求只能批准这一次。",
+  delivery_not_offered: "这个请求不支持这种交付方式。",
+  feedback_unsupported: "这个请求不能附带说明，请直接拒绝。",
+  decision_unsupported: "这个请求不能这样处理，请换一个选项。",
+  risk_changed: "这个工具的风险等级变了，请重新选择。",
+  unclassified_tool: "这个工具还没有分类，只能逐次批准。",
+  approval_required: "这个操作需要先批准。",
+  read_only: "这个线程是只读的，不能执行这个操作。",
+  peer_denied: "对方机器没有允许这个操作。",
   denied: "这个操作没有被允许。",
   not_client: "这台设备没有处理这个请求的权限，请换一台已登录的设备。",
   fork: "设备列表不一致，为安全起见没有执行。请重新连接后再试。",
@@ -71,7 +92,13 @@ const REJECTION_TEXT: Readonly<Record<string, string>> = {
   exceeds_thread_permission_mode: "超过了这个线程当前的权限，请先调整线程权限。",
   project_scope_mismatch: "这个操作超出了线程所在的项目。",
   untrusted_continuation_source: "不能从这个来源继续线程。",
+  // Form
+  invalid: "内容不完整或格式不对，请检查后重试。",
+  invalid_answer: "回答不完整，请检查后重试。",
+  retry_limit: "重试次数已经用完。",
+  queue_full: "排队的任务太多了，请等一些完成后再试。",
   // Runtime
+  usage_limit: "这个运行时的额度用完了，请稍后再试或换一个运行时。",
   runtime_unavailable: "运行时没有安装或没有登录，请在那台机器上检查后重试。",
   runtime_disabled: "这个运行时已停用，请在机器设置中启用。",
   runtime_error: "运行时出错了，请重试。",
@@ -86,9 +113,11 @@ export function isRejectionCode(code: string): boolean {
   return Object.hasOwn(REJECTION_TEXT, code);
 }
 
-/** A sentence for a refusal. The code stays visible when there is nothing better to say, so it can be reported. */
+/** A sentence for a refusal. A code is for the log, so an unknown one is not shown. */
 export function rejectionText(code: string): string {
-  return isRejectionCode(code) ? REJECTION_TEXT[code]! : `这台机器没有接受这个操作（${code}）。`;
+  if (isRejectionCode(code)) return REJECTION_TEXT[code]!;
+  console.warn("Bosun: refused with", code);
+  return "这台机器没有接受这个操作，请重试。";
 }
 
 const EXACT_TEXT: Readonly<Record<string, string>> = {
@@ -124,7 +153,7 @@ function spawnReason(reason: string, nameOf: MachineNameOf): string | undefined 
     case "previously_declined_retry":
       return "之前拒绝过这个任务";
     case "profile_consent_required":
-      return "Antigravity 会在另一台机器上运行";
+      return "Antigravity 可能不经询问就运行命令或修改文件";
     case "explicit_confirmation_required":
       return "需要你确认";
     default:

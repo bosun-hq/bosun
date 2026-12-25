@@ -678,6 +678,9 @@ async fn local_direct_mode_wake_crud_restart_readback_and_structured_quota_windo
             role: None,
             home: None,
             successor: None,
+            brief: None,
+            ticket: None,
+            tickets: vec![],
         }))
         .await
         .expect("the local daemon accepts the thread id");
