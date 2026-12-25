@@ -4,7 +4,6 @@ import {
   briefBytes,
   briefHeadline,
   buildModelChoice,
-  buildProjectHomes,
   defaultMachine,
   formatRelativeTime,
   lastMachineOf,
@@ -109,18 +108,23 @@ export function ticketStart(source: BosunDataSource, home: ProjectHome, choice: 
 /** Work that was written down for later. One press starts it as a Thread. */
 export function TicketRow({
   source,
-  chatId,
+  home,
+  usual,
   ticket,
   code,
+  line,
   projectName,
   onOpenThread,
   onCreatedUnsent,
 }: {
   source: BosunDataSource;
-  chatId: ThreadId;
+  home: ProjectHome;
+  /** Where one press starts it, from `ticketStart`. */
+  usual: Start;
   ticket: ProjectTicket;
-  /** Shows it on one line, with this code. */
-  code?: string;
+  code: string;
+  /** Shows it on one line. */
+  line: boolean;
   projectName?: string;
   onOpenThread: (threadId: ThreadId) => void;
   onCreatedUnsent?: (unsent: UnsentStart) => void;
@@ -128,9 +132,6 @@ export function TicketRow({
   const [dialog, setDialog] = useState<"edit" | "start" | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const home = buildProjectHomes(source.machines(), source.threads()).ofChat(chatId);
-  if (!home) return null;
-  const usual = ticketStart(source, home);
 
   const start = async (input: Omit<CreateThreadInput, "text">) => {
     setBusy(true);
@@ -139,7 +140,7 @@ export function TicketRow({
     try {
       const id = await source.createThread({
         ...input,
-        home: chatId,
+        home: home.chat!.id,
         title: ticket.title,
         ticket: ticket.id,
         ...(ticket.text.trim() ? { brief: { text: ticket.text, by: ticket.by } } : {}),
@@ -148,7 +149,9 @@ export function TicketRow({
       setDialog(null);
       onOpenThread(id);
     } catch (err) {
-      const unsent = unsentStart(err, text);
+      // A machine that keeps no brief was to get the text with the first message.
+      const keepsBrief = source.machines().find(m => m.id === input.machineId)?.supportsThreadBrief;
+      const unsent = unsentStart(err, keepsBrief ? text : [text, ticket.text].filter(part => part.trim()).join("\n\n"));
       if (unsent && onCreatedUnsent) onCreatedUnsent(unsent);
       else if (unsent) onOpenThread(unsent.threadId);
       else setError(err instanceof Error && err.message ? err.message : "没有开始，请重试。");
@@ -158,7 +161,7 @@ export function TicketRow({
   };
 
   const latest = briefHeadline(ticket.text);
-  const meta = [projectName, `${ticket.by === "agent" ? "Agent " : ""}${formatRelativeTime(ticket.createdAt)}记下`].filter(Boolean).join(" · ");
+  const meta = [line ? null : code, projectName, `${ticket.by === "agent" ? "Agent " : ""}${formatRelativeTime(ticket.createdAt)}记下`].filter(Boolean).join(" · ");
   const actions = (
     <span className="bosun-ticket__actions">
       <button type="button" data-testid={`ticket-choose:${ticket.id}`} className="btn btn--ghost btn--sm" aria-haspopup="dialog" disabled={busy} onClick={() => setDialog("start")}>
@@ -178,8 +181,8 @@ export function TicketRow({
     </span>
   );
   return (
-    <div data-testid={`ticket:${ticket.id}`} className={code ? "bosun-task-line" : "bosun-task-row"}>
-      {code ? (
+    <div data-testid={`ticket:${ticket.id}`} className={line ? "bosun-task-line" : "bosun-task-row"}>
+      {line ? (
         <div className="bosun-task-line__row">
           <button
             type="button"
@@ -288,7 +291,13 @@ interface TicketDraft {
   id: string;
   title: string;
   text: string;
+  /** What was there when the user started to write. For a new ticket, what was last sent. */
+  base: Written;
 }
+
+type Written = Pick<ProjectTicket, "title" | "text">;
+
+const sameText = (a: Written, b: Written) => a.title.trim() === b.title.trim() && a.text.trim() === b.text.trim();
 
 // Kept while the app is open, so that closing the window does not lose what was typed.
 const drafts = new Map<string, TicketDraft>();
@@ -306,21 +315,25 @@ export function TicketDialog({
   onClose: () => void;
 }) {
   const draftKey = ticket?.id ?? `new:${home.key}`;
-  const [draft, setDraft] = useState<TicketDraft>(
-    () => drafts.get(draftKey) ?? { id: ticket?.id ?? newTicketId(), title: ticket?.title ?? "", text: ticket?.text ?? "" },
-  );
+  const written: Written = { title: ticket?.title ?? "", text: ticket?.text ?? "" };
+  const [newId] = useState(newTicketId);
+  const [typed, setTyped] = useState(() => drafts.get(draftKey));
+  const draft: TicketDraft = typed ?? { id: ticket?.id ?? newId, ...written, base: written };
+  // A new ticket can be there already: its first save arrived, but the answer did not.
+  const current = ticket ?? home.chat?.tickets?.find(t => t.id === draft.id);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const blocked = ticketsBlocked(source, home);
-  const dirty = draft.title !== (ticket?.title ?? "") || draft.text !== (ticket?.text ?? "");
+  const dirty = draft.title !== written.title || draft.text !== written.text;
+  const changedElsewhere = dirty && current && !sameText(draft.base, current) && !sameText(draft, current);
   const tooLong = briefBytes(draft.text) > MAX_BRIEF_BYTES;
   const ready = !blocked && !busy && !tooLong && dirty && Boolean(draft.title.trim());
 
   const update = (change: Partial<TicketDraft>) => {
     const next = { ...draft, ...change };
     drafts.set(draftKey, next);
-    setDraft(next);
+    setTyped(next);
     setError(null);
   };
   const run = async (work: () => Promise<void>) => {
@@ -341,7 +354,13 @@ export function TicketDialog({
     }
   };
   const save = () => {
-    if (ready) void run(() => source.saveTicket!(home.chat!.id, { ...draft, rev: ticket?.rev ?? 0, title: draft.title.trim(), text: draft.text.trim() }));
+    if (!ready) return;
+    const { id } = draft;
+    const text = { title: draft.title.trim(), text: draft.text.trim() };
+    if (!ticket) update({ base: text });
+    void run(async () => {
+      if (!current || !sameText(text, current)) await source.saveTicket!(home.chat!.id, { id, rev: current?.rev ?? 0, ...text });
+    });
   };
 
   return (
@@ -404,6 +423,9 @@ export function TicketDialog({
           onChange={e => update({ text: e.target.value })}
         />
       </label>
+      {changedElsewhere && !error && (
+        <p className="bosun-project-context__note" role="status">刚在别处改过，保存后会以你写的为准。</p>
+      )}
       {(blocked || error || tooLong) && (
         <p className="bosun-new-project__caption" role={error ? "alert" : "status"} data-testid="ticket-caption">
           {error ?? blocked ?? "内容超过 64 KB，请精简后再保存。"}

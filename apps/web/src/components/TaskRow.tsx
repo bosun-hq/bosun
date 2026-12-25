@@ -22,8 +22,6 @@ import { SharedTaskActions } from "./OrchestrationMapView.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { TaskRequestRow } from "./TaskRequestRow.tsx";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
-import { TicketRow } from "./Tickets.tsx";
-import type { UnsentStart } from "../screens/NewThreadScreen.tsx";
 
 export function PullRequestLink({ pr }: { pr: WorkTaskPullRequest }) {
   return (
@@ -195,7 +193,6 @@ export function TaskRow({
   onOpenTarget,
   onOpenThread,
   onOpenSubtask,
-  onCreatedUnsent,
 }: {
   task: WorkTask;
   showProject?: boolean;
@@ -204,20 +201,7 @@ export function TaskRow({
   onOpenTarget: (target: WorkTaskTarget) => void;
   onOpenThread: (threadId: ThreadId, itemId?: string) => void;
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
-  onCreatedUnsent?: (unsent: UnsentStart) => void;
 }) {
-  if (task.ticket) {
-    return (
-      <TicketRow
-        source={source}
-        chatId={task.threadId}
-        ticket={task.ticket}
-        {...(showProject ? { projectName: task.project.name } : {})}
-        onOpenThread={onOpenThread}
-        {...(onCreatedUnsent ? { onCreatedUnsent } : {})}
-      />
-    );
-  }
   if (task.incoming) return <IncomingTaskCard task={task.incoming} source={source} />;
   const offline = taskOffline(task, source);
 
@@ -247,7 +231,7 @@ export function TaskRow({
           <span className="bosun-task-row__meta-line">
             <RuntimeLogo runtime={task.runtime} size={13} />
             <span data-testid={`task-meta:${task.id}`} className="truncate bosun-task-row__meta">
-              {taskMeta(task, showProject, showParent)}
+              {[task.code, taskMeta(task, showProject, showParent)].filter(Boolean).join(" · ")}
             </span>
             <span className="tabular bosun-task-row__when">{formatRelativeTime(task.updatedAt)}</span>
           </span>

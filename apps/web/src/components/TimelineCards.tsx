@@ -167,7 +167,8 @@ export function ToolRunCard({ item, notesFor }: { item: ToolRunItem; notesFor?: 
                           borderRadius: 8,
                           background: "var(--bg-medium)",
                           color: "var(--code-fg)",
-                          overflowX: "auto",
+                          whiteSpace: "pre-wrap",
+                          wordBreak: "break-word",
                         }}
                       >
                         {step.code}
@@ -671,22 +672,24 @@ export function QuestionCard({
     }
   };
 
+  const waiting = item.state === "waiting";
+  // The agent does not wait for a follow-up, and one click can be the whole reply.
+  const oneClick = item.followUp && item.questions.length === 1 && !item.questions[0]!.multiSelect;
+  const written = Object.values(others).some(text => text.trim());
+  // There, a written answer replaces the option that was suggested.
+  const chosen = (qId: string) => (oneClick && written ? [] : selections[qId] ?? []);
+
   const submit = () => {
     const answer: QuestionAnswer = {};
     for (const q of item.questions) {
       const otherVal = (others[q.id] ?? "").trim();
       answer[q.id] = {
-        selected: selections[q.id] ?? [],
+        selected: chosen(q.id),
         other: otherVal ? otherVal : null,
       };
     }
     return send(answer);
   };
-
-  const waiting = item.state === "waiting";
-  // The agent does not wait for a follow-up, and one click can be the whole reply.
-  const oneClick = item.followUp && item.questions.length === 1 && !item.questions[0]!.multiSelect;
-  const written = Object.values(others).some(text => text.trim());
 
   return (
     <section
@@ -709,7 +712,7 @@ export function QuestionCard({
 
       <div className="action-card__body">
         {item.questions.map(q => {
-          const picked = (waiting ? undefined : item.answer?.[q.id]?.selected) ?? selections[q.id] ?? [];
+          const picked = waiting ? chosen(q.id) : item.answer?.[q.id]?.selected ?? [];
           const own = waiting ? null : item.answer?.[q.id]?.other;
           return (
             <div key={q.id} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
