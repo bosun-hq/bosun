@@ -6,6 +6,8 @@ import {
   formatMoney,
   formatPercent,
   formatResetCountdown,
+  quotaObservationDigest,
+  refreshFailureText,
   runtimeMeta,
   type BosunDataSource,
   type MachineId,
@@ -45,7 +47,36 @@ export function usageToolbarLayout(availableWidth: number, sidebarOpen: boolean)
   return availableWidth >= USAGE_ROW_MIN_WIDTH + (sidebarOpen ? 0 : USAGE_NAV_EXTRA_WIDTH) ? "row" : "stacked";
 }
 
-export interface UsageController {
+interface UsageRefresh {
+  refreshing: boolean;
+  /** Why the last refresh failed, until newer numbers arrive. */
+  refreshError: string | null;
+  onRefresh: () => Promise<void>;
+}
+
+export function useUsageRefresh(source: BosunDataSource | null | undefined): UsageRefresh {
+  const [refreshing, setRefreshing] = useState(false);
+  const [failure, setFailure] = useState<{ source: BosunDataSource; text: string; digest: string } | null>(null);
+  const readings = () => quotaObservationDigest(source?.machines() ?? [], Date.now());
+  return {
+    refreshing,
+    refreshError: failure && failure.source === source && failure.digest === readings() ? failure.text : null,
+    onRefresh: async () => {
+      if (!source) return;
+      setRefreshing(true);
+      setFailure(null);
+      try {
+        await source.refreshUsage();
+      } catch (error) {
+        setFailure({ source, text: refreshFailureText(error), digest: readings() });
+      } finally {
+        setRefreshing(false);
+      }
+    },
+  };
+}
+
+export interface UsageController extends UsageRefresh {
   tab: UsageViewTab;
   setTab: (tab: UsageViewTab) => void;
   range: UsageRange;
@@ -54,8 +85,6 @@ export interface UsageController {
   setMachineId: (id: MachineId | null) => void;
   runtime: RuntimeLabel | null;
   setRuntime: (rt: RuntimeLabel | null) => void;
-  refreshing: boolean;
-  onRefresh: () => Promise<void>;
   onClose: () => void;
 }
 
@@ -338,11 +367,7 @@ export function UsageBarActions({
         aria-label="刷新"
         title="刷新"
         disabled={controller.refreshing}
-        onClick={() => {
-          void Promise.resolve(controller.onRefresh()).catch(() => {
-            // Avoid unhandled rejections when manual usage refresh fails offline or over HTTP.
-          });
-        }}
+        onClick={() => void controller.onRefresh()}
       >
         <RefreshCw size={15} strokeWidth={1.8} className={controller.refreshing ? "bosun-spin" : undefined} />
       </button>
@@ -982,7 +1007,7 @@ function DesktopLimitsView({ limits }: { limits: readonly QuotaLimitItem[] }) {
                         {lim.machineName}
                       </span>
                       <span style={{ color: isLow ? "var(--warning-fg)" : "var(--description)", fontWeight: isLow ? 600 : 400, flexShrink: 0 }}>
-                        {[balanceText, resetPart].filter(Boolean).join(" · ")}
+                        {[balanceText, lim.cached && "缓存", resetPart].filter(Boolean).join(" · ")}
                       </span>
                     </div>
                     {lim.kind === "percent" && (
@@ -991,7 +1016,7 @@ function DesktopLimitsView({ limits }: { limits: readonly QuotaLimitItem[] }) {
                           className="usage-bar-fill"
                           style={{
                             width: `${Math.max(2, Math.min(100, lim.remainingPct ?? 0))}%`,
-                            background: isLow ? "var(--warning)" : meta.colorVar,
+                            background: isLow ? "var(--warning)" : lim.cached ? "var(--helper)" : meta.colorVar,
                           }}
                         />
                         {lim.pacePct !== undefined && (
@@ -1015,12 +1040,18 @@ function DesktopLimitsView({ limits }: { limits: readonly QuotaLimitItem[] }) {
 }
 
 /** Why numbers are missing, and the way to let a machine read them. */
-function UsageNotes({ source, data }: { source: BosunDataSource; data: UsageSnapshot }) {
-  const notes = data.capabilities?.notes ?? [];
+function UsageNotes({ source, data, limits, error }: {
+  source: BosunDataSource;
+  data: UsageSnapshot;
+  limits: boolean;
+  error: string | null;
+}) {
+  const notes = [...((limits && data.limitNotes) || []), ...(data.capabilities?.notes ?? [])];
   const consent = source.allowUsage ? data.consent ?? [] : [];
-  if (notes.length === 0 && consent.length === 0) return null;
+  if (notes.length === 0 && consent.length === 0 && !error) return null;
   return (
     <div className="bosun-usage-notes" data-testid="usage-capability-notes">
+      {error && <div role="alert" className="bosun-usage-note" style={{ color: "var(--danger)" }}>{error}</div>}
       {consent.map(request => <UsageConsentNote key={request.machineId} source={source} request={request} />)}
       {notes.map(note => <div key={note} className="bosun-usage-note">{note}</div>)}
     </div>
@@ -1049,7 +1080,7 @@ export function UsageTab({
   const [localRange, setLocalRange] = useState<UsageRange>("30d");
   const [localMachineId, setLocalMachineId] = useState<MachineId | null>(null);
   const [localRuntime, setLocalRuntime] = useState<RuntimeLabel | null>(null);
-  const [localRefreshing, setLocalRefreshing] = useState(false);
+  const localRefresh = useUsageRefresh(source);
   const [picker, setPicker] = useState<"machine" | "runtime" | "range" | null>(null);
   const [sourceRev, setSourceRev] = useState(0);
 
@@ -1066,26 +1097,7 @@ export function UsageTab({
   const setMachineId = controller ? controller.setMachineId : setLocalMachineId;
   const runtime = controller ? controller.runtime : localRuntime;
   const setRuntime = controller ? controller.setRuntime : setLocalRuntime;
-  const refreshing = controller ? controller.refreshing : localRefreshing;
-
-  const handleRefresh = async () => {
-    if (controller) {
-      try {
-        await controller.onRefresh();
-      } catch {
-        // Avoid unhandled rejections when manual usage refresh fails offline or over HTTP.
-      }
-      return;
-    }
-    setLocalRefreshing(true);
-    try {
-      await source.refreshUsage();
-    } catch {
-      // Handled via connection/status state without unhandled promise rejections.
-    } finally {
-      setLocalRefreshing(false);
-    }
-  };
+  const { refreshing, refreshError, onRefresh } = controller ?? localRefresh;
 
   void dataVersion;
   void sourceRev;
@@ -1230,7 +1242,7 @@ export function UsageTab({
               </div>
             )}
 
-            <UsageNotes source={source} data={data} />
+            <UsageNotes source={source} data={data} limits={tab === "limits"} error={refreshError} />
 
             {tab !== "limits" ? (
               <div data-testid={`usage-${metric}`} className="bosun-usage-cost-body">
@@ -1371,7 +1383,7 @@ export function UsageTab({
             className="btn--icon"
             aria-label="刷新用量"
             disabled={refreshing}
-            onClick={() => void handleRefresh()}
+            onClick={() => void onRefresh()}
           >
             <RefreshCw size={17} strokeWidth={1.8} />
           </button>
@@ -1397,7 +1409,7 @@ export function UsageTab({
 
       <div className="scroll-body">
         <div className="usage-page">
-          <UsageNotes source={source} data={data} />
+          <UsageNotes source={source} data={data} limits={tab === "limits"} error={refreshError} />
           {tab !== "limits" ? (
             <>
               <div>
@@ -1574,6 +1586,7 @@ export function UsageTab({
                         </div>
                         <div className="tabular" style={{ fontSize: 12.5, color: "var(--description)", marginTop: 2 }}>
                           {lim.windowLabel} · {lim.machineName}
+                          {lim.cached ? " · 缓存" : ""}
                           {lim.resetAt ? ` · ${formatResetCountdown(lim.resetAt)}` : ""}
                         </div>
                       </div>
@@ -1603,7 +1616,7 @@ export function UsageTab({
                           className="usage-bar-fill"
                           style={{
                             width: `${Math.max(2, Math.min(100, lim.remainingPct ?? 0))}%`,
-                            background: isLow ? "var(--warning)" : meta.colorVar,
+                            background: isLow ? "var(--warning)" : lim.cached ? "var(--helper)" : meta.colorVar,
                           }}
                         />
                         {lim.pacePct !== undefined && (

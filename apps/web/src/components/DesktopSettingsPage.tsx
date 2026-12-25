@@ -1047,7 +1047,7 @@ export function DesktopSettingsPage({
                             : disabled
                               ? "已停用"
                               : !isRuntimeSignedIn(rt)
-                                ? "未登录"
+                                ? rt.login === "unknown" ? "登录状态未知" : "未登录"
                                 : rt.healthy === false
                                   ? "状态异常"
                                   : "已就绪";

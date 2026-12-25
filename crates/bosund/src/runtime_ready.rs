@@ -25,6 +25,9 @@ impl EngineShared {
             let answer = probe_codex_live_with_usage(&codex, CODEX_TIMEOUT_SECS, false).await;
             self.runtime_sign_in.lock().unwrap().codex_answered(&answer, &codex_auth_file());
         }
+        if runtime == RuntimeId::Agy {
+            self.ask_agy_sign_in().await;
+        }
         let mut now = probe_one(runtime, Some(&self.usage_store)).await;
         self.apply_sign_in(&mut now);
         is_stopped(&now)

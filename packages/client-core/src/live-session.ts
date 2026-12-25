@@ -103,6 +103,7 @@ import {
   parseRecordFileChanges,
 } from "./models/diff-parser.ts";
 import { formatRelativeTime } from "./models/format.ts";
+import { quotaFailures } from "./models/quota-error.ts";
 import { isRuntimeSignedIn, RUNTIME_REGISTRY, runtimeMeta } from "./models/runtime-visibility.ts";
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { isUsageAllowed, usageHistory } from "./models/usage-history.ts";
@@ -1503,14 +1504,17 @@ export class WebLiveSession implements BosunDataSource {
             kind: "percent",
             remainingPct: win.remaining != null ? Math.round(win.remaining * 100) : 0,
             limited: win.limited,
+            ...(group.quotaError ? { cached: true } : {}),
             ...(win.resetAt !== null ? { resetAt: win.resetAt } : {}),
           });
         }
       }
     }
+    const limitNotes = quotaFailures(machines, now, filter.runtime).map(failure => failure.text);
     return {
       ...history,
       range: filter.range,
+      ...(limitNotes.length ? { limitNotes } : {}),
       // The history does not say how many sessions it covers.
       sessions: 0,
       activeRuntimes: RUNTIME_REGISTRY.map(r => r.label).filter(label => activeRuntimes.has(label)),

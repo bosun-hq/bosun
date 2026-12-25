@@ -1,12 +1,24 @@
 import React from "react";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { DemoDataSource, type UsageFilter } from "@bosun/client-core";
+import { DemoDataSource, quotaErrorText, type UsageFilter, type UsageViewTab } from "@bosun/client-core";
 import { describe, expect, it } from "vitest";
-import { UsageTab } from "./screens/UsageTab.tsx";
+import { UsageBarActions, UsageTab, useUsageRefresh, type UsageController } from "./screens/UsageTab.tsx";
 import { PreferencesProvider } from "./state/preferences.tsx";
 
-const show = (source: DemoDataSource, desktop: boolean) =>
-  render(<PreferencesProvider><UsageTab source={source} desktop={desktop} /></PreferencesProvider>);
+const show = (source: DemoDataSource, desktop: boolean, tab: UsageViewTab = "cost") =>
+  render(<PreferencesProvider>{desktop ? <Desktop source={source} tab={tab} /> : <UsageTab source={source} />}</PreferencesProvider>);
+
+/** On desktop, the app's bar holds the buttons. */
+function Desktop({ source, tab }: { source: DemoDataSource; tab: UsageViewTab }) {
+  const controller: UsageController = {
+    ...useUsageRefresh(source), tab, setTab: () => {}, range: "30d", setRange: () => {},
+    machineId: null, setMachineId: () => {}, runtime: null, setRuntime: () => {}, onClose: () => {},
+  };
+  return <>
+    <UsageBarActions controller={controller} stacked={false} supportedRanges={["30d"]} />
+    <UsageTab source={source} desktop controller={controller} />
+  </>;
+}
 
 function undecided(): { source: DemoDataSource; id: string } {
   const source = new DemoDataSource();
@@ -74,5 +86,37 @@ describe.each([["desktop", true], ["phone", false]] as const)("usage page on %s"
       expect(screen.getByTestId("usage-detail:row:2026-12-25")).toHaveTextContent("US$3.00");
     }
     expect(screen.queryByText("US$0.00")).toBeNull();
+  });
+
+  it("says that a refresh failed, until newer numbers arrive", async () => {
+    const source = new DemoDataSource();
+    let fails = true;
+    source.refreshUsage = async () => { if (fails) throw Object.assign(new Error("no"), { code: "unavailable" }); };
+    show(source, desktop);
+    const refresh = screen.getByRole("button", { name: /^刷新/ });
+    fireEvent.click(refresh);
+    expect(await screen.findByRole("alert")).toHaveTextContent(quotaErrorText("unavailable"));
+    await waitFor(() => expect(refresh).toBeEnabled());
+    fails = false;
+    fireEvent.click(refresh);
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+
+  it("marks limits from before a failed reading as cached, and says why on the limits tab only", () => {
+    const source = new DemoDataSource();
+    const usage = source.usage.bind(source);
+    source.usage = (filter: UsageFilter) => ({
+      ...usage(filter),
+      limits: [{ id: "a", machineId: "m", runtimeId: "agy", runtime: "Antigravity", windowLabel: "周额度", machineName: "mac", kind: "percent", remainingPct: 97, limited: false, cached: true }],
+      limitNotes: ["Antigravity 额度刷新失败：网络连接失败。"],
+    });
+    const { unmount } = show(source, desktop);
+    expect(screen.queryByText(/额度刷新失败/)).toBeNull();
+    if (desktop) {
+      unmount();
+      show(source, true, "limits");
+    } else fireEvent.click(screen.getByText("限制"));
+    expect(screen.getByText(/额度刷新失败：网络连接失败/)).toBeInTheDocument();
+    expect(screen.getByText(/· 缓存/)).toBeInTheDocument();
   });
 });

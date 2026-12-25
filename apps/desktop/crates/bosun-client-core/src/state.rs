@@ -90,6 +90,8 @@ pub struct RuntimeStatusView {
     pub quota_groups: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_usage: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_error: Option<serde_json::Value>,
     #[serde(default)]
     pub login_probe_failed: bool,
     #[serde(default)]

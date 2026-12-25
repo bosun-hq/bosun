@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { testAccountAuth } from "../../apps/api/src/access-fixture.ts";
 import { startRelay } from "../../apps/api/src/server.ts";
 import {
-  buildPopoverQuotaView, runtimeCatalogs, statusReadings, threadContext, usageConsentRequests,
+  buildPopoverQuotaView, quotaFailures, runtimeCatalogs, statusReadings, threadContext, usageConsentRequests,
   type RuntimeId, type RuntimeLabel, type WebLiveSession,
 } from "../../packages/client-core/src/index.ts";
 import type { Numbers } from "./rust-daemon-quota.fixture.ts";
@@ -57,6 +57,9 @@ describe.skipIf(!existsSync(BOSUND))("quota and context in the web app with a Ru
   const strip = (runtime: RuntimeLabel) => statusReadings(session.machines(), [], Date.now()).rows.find(row => row.runtime === runtime)?.value;
   const modelMenu = (id: RuntimeId) => runtimeCatalogs(machine()).find(catalog => catalog.runtimeId === id)?.remainingPct;
   const waiting = () => usageConsentRequests(session.machines(), ALL).flatMap(request => request.runtimes);
+  const agy = () => machine().runtimes.find(rt => rt.id === "agy")!;
+  const failures = () => quotaFailures(session.machines(), Date.now()).filter(failure => failure.text.includes("Antigravity"));
+  const cached = () => session.usage({ ...ALL, runtime: "Antigravity" }).limits.map(limit => Boolean(limit.cached));
   const start = async () => {
     daemon = Bun.spawn([BOSUND, "daemon"], { env, stdout: "ignore", stderr: process.env.BOSUND_LOG ? Bun.file(process.env.BOSUND_LOG) : "ignore" });
     await until("the machine with its agents", () => {
@@ -208,9 +211,46 @@ describe.skipIf(!existsSync(BOSUND))("quota and context in the web app with a Ru
     await until("the first numbers", () => shown("Antigravity").startsWith("Gemini 模型 five_hour 35%, Gemini 模型 weekly 72%"));
     expect(shown("Antigravity")).toContain("weekly 40%");
     expect([limitsTab("Antigravity").split(", ").length, modelMenu("agy")]).toEqual([3, 35]);
+    expect([cached(), failures()]).toEqual([[false, false, false], []]);
+
+    // The network fails. The sign-in is not in doubt, and what is left of the last reading is marked.
+    set("agy", { asked: null, says: "dial tcp: lookup example.test: no such host" });
+    await until("the failed reading", () => agy().quotaError?.reason === "network", 30_000);
+    expect([agy().login, shown("Antigravity"), cached()]).toEqual(["logged_in", "Gemini 模型 weekly 72%, Claude & GPT 模型 weekly 40%", [true, true]]);
+    expect(failures()).toHaveLength(1);
+
     set("agy", { asked: groups(0.98, at + 5 * HOUR) });
-    await until("the next window", () => shown("Antigravity").startsWith("Gemini 模型 five_hour 98%"), 30_000);
-  }, 60_000);
+    await until("the next window", () => shown("Antigravity").startsWith("Gemini 模型 five_hour 98%"), 60_000);
+    expect([agy().quotaError, cached(), failures()]).toEqual([undefined, [false, false, false], []]);
+  }, 120_000);
+
+  test("Antigravity: a proven sign-out shows at once and hides the numbers, until the next sign-in", async () => {
+    const before = shown("Antigravity");
+    expect(before).toContain("five_hour 98%");
+
+    // A turn finds out that the sign-in is gone.
+    const send = async () => {
+      const thread = await session.createThread({
+        machineId: machine().id, runtimeId: "agy", permissionMode: "approval_required", workspaceMode: "scratch", title: "登录", text: "你好",
+      });
+      await until("the turn to end", () => session.thread(thread)?.summary.running === false && session.thread(thread)!.items.length > 1);
+    };
+    set("agy", { signedOut: "prompt" });
+    await send();
+    await until("the sign-out", () => agy().login === "logged_out", 5_000);
+    expect([shown("Antigravity"), limitsTab("Antigravity"), agy().quotaError]).toEqual(["", "", undefined]);
+    expect(failures()).toEqual([{ text: expect.stringContaining("未登录"), cached: false }]);
+
+    set("agy", { signedOut: "session" });
+    await session.refreshUsage().catch(() => {});
+    expect([agy().login, shown("Antigravity")]).toEqual(["logged_out", ""]);
+
+    // The person signs in again.
+    set("agy", { signedOut: null });
+    await session.refreshUsage().catch(() => {});
+    await until("the sign-in", () => agy().login === "logged_in" && shown("Antigravity") === before);
+    expect(failures()).toEqual([]);
+  }, 90_000);
 
   test("keeps the numbers over a restart", async () => {
     const before = shown("Claude Code");

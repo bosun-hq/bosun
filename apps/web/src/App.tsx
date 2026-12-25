@@ -81,6 +81,7 @@ import {
   UsageBarActions,
   UsageBarLeft,
   UsageTab,
+  useUsageRefresh,
   usageToolbarLayout,
   type UsageController,
 } from "./screens/UsageTab.tsx";
@@ -314,7 +315,7 @@ function BosunShell({
   const [usageRange, setUsageRange] = useState<UsageRange>("30d");
   const [usageMachineId, setUsageMachineId] = useState<MachineId | null>(null);
   const [usageRuntime, setUsageRuntime] = useState<RuntimeLabel | null>(null);
-  const [usageRefreshing, setUsageRefreshing] = useState(false);
+  const usageRefresh = useUsageRefresh("source" in auth ? auth.source : null);
 
   // Desktop-specific workspace chrome states (`apps/client/src/AppShell.tsx` & `apps/client/src/data/split.ts`)
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -1677,17 +1678,7 @@ function BosunShell({
       setMachineId: setUsageMachineId,
       runtime: usageRuntime,
       setRuntime: setUsageRuntime,
-      refreshing: usageRefreshing,
-      onRefresh: async () => {
-        setUsageRefreshing(true);
-        try {
-          await source.refreshUsage();
-        } catch {
-          // Handled via connection/status state without unhandled promise rejections.
-        } finally {
-          setUsageRefreshing(false);
-        }
-      },
+      ...usageRefresh,
       onClose: () => {
         setCreatingThread(false);
         setTab("threads");

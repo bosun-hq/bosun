@@ -576,6 +576,12 @@ export function QuotaDetail({
             {connection === "connected" ? "暂无可用运行时额度" : "未连接中继，恢复连接后自动获取额度"}
           </div>
         )}
+        {quotaRefresh.error && view.sections.some(s => s.groups.length > 0) &&
+          !view.sections.some(s => s.groups.some(g => g.emptyState === "missing")) && (
+          <StatusText tone="danger" testId="quota-refresh-error" className="bosun-status-text--wrap">
+            {quotaRefresh.error}
+          </StatusText>
+        )}
         {view.sections.map((section, index) => (
           <div
             key={section.runtime}

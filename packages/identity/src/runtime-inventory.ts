@@ -43,6 +43,13 @@ export interface RuntimeQuotaGroup {
   windows: RuntimeQuotaWindow[];
 }
 
+export const QUOTA_ERROR_REASONS = ["network", "timeout", "failed", "unreadable", "stopped"] as const;
+/** The last reading of the quota failed, so every number of the row is older than `at` (§11.5). */
+export interface RuntimeQuotaError {
+  reason: typeof QUOTA_ERROR_REASONS[number];
+  at: number;
+}
+
 export interface RuntimeSummary {
   id: typeof RUNTIME_IDS[number];
   version: string | null;
@@ -67,6 +74,7 @@ export interface RuntimeSummary {
   limits: RuntimeLimitSummary[];
   /** Structured per-model-group quota windows (e.g. Antigravity Gemini vs Claude & GPT). */
   quotaGroups?: RuntimeQuotaGroup[];
+  quotaError?: RuntimeQuotaError;
   models?: RuntimeModel[];
   /** Native-mediated profiles (§5.3) the writer executes for this runtime now; only ids known for the runtime are kept. */
   profiles?: ProfileId[];
@@ -125,6 +133,14 @@ export function readRuntimeModels(raw: unknown): RuntimeModel[] | undefined {
       ...(defaultValue && { defaultEffort: defaultValue }), ...(fast !== undefined && { fast }) });
   }
   return models.filter(model => model.default === true).length === 1 ? models : undefined;
+}
+
+/** A reason that this reader does not know is still a failure. */
+export function readRuntimeQuotaError(raw: unknown): RuntimeQuotaError | undefined {
+  const error = object(raw);
+  if (!error || typeof error.reason !== "string" || typeof error.at !== "number" ||
+      !Number.isSafeInteger(error.at) || error.at <= 0 || error.at > 8.64e15) return undefined;
+  return { reason: QUOTA_ERROR_REASONS.find(reason => reason === error.reason) ?? "failed", at: error.at };
 }
 
 /** `at` is the inventory's own timestamp; it bounds how far ahead an update check's time may be (§11.5). */
@@ -196,10 +212,12 @@ export function readRuntimeSummaries(raw: unknown, at?: number): RuntimeSummary[
           return windows.length > 0 ? [{ key: group.key.trim(), ...(label && { label }), windows }] : [];
         })
       : undefined;
+    const quotaError = login === "logged_out" ? undefined : readRuntimeQuotaError(row.quotaError);
     const contextUsage = readContext(row.contextUsage);
     const update = readRuntimeUpdate(row.update, { id, version }, at);
     return [{ id, version, login, accountCount: count, limits,
       ...(quotaGroups && quotaGroups.length > 0 && { quotaGroups }),
+      ...(quotaError && { quotaError }),
       ...(id === "codex" && row.login === "unknown" && row.healthy === true && row.apiKeyAuth === true && { apiKeyAuth: true as const }),
       ...(id === "codex" && row.login === "unknown" && row.apiKeyAuth !== true && row.loginProbeFailed === true &&
         { loginProbeFailed: true as const }),

@@ -6,8 +6,9 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
-/** `asked` answers a question about the quota, or null fails it. `turn` is what the agent reports during a turn. */
-export type Numbers = Record<"codex" | "claude" | "agy", { asked: unknown; turn?: object[] }>;
+/** `asked` answers a question about the quota, or null fails it. `turn` is what the agent reports during a turn.
+ * For `agy`, `says` is what a failed `agy usage` writes, and `signedOut` is when `agy acp` asks for a sign-in. */
+export type Numbers = Record<"codex" | "claude" | "agy", { asked: unknown; turn?: object[]; says?: string; signedOut?: "session" | "prompt" | null }>;
 
 const [agent, ...args] = process.argv.slice(2) as [keyof Numbers, ...string[]];
 const numbers = () => (JSON.parse(readFileSync(join(homedir(), "quota.json"), "utf8")) as Numbers)[agent];
@@ -77,15 +78,29 @@ async function claude() {
 }
 
 async function agy() {
+  const { asked, says = "", signedOut } = numbers();
   if (args[0] === "usage") {
-    const { asked } = numbers();
-    if (!asked) process.exit(1);
+    if (!asked || signedOut) {
+      console.error(says);
+      process.exit(1);
+    }
     const usage = { input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 0 };
     return console.log(JSON.stringify({ status: "SUCCESS", num_turns: 0, usage, command: { name: "usage", data: { groups: asked } } }));
   }
+  const update = (update: object) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "agy_1", update } });
   for await (const { id, method } of lines()) {
-    if (method === "initialize") send({ jsonrpc: "2.0", id, result: { protocolVersion: 1, agentInfo: { name: "agy", version: "1.5.30" } } });
-    else if (id !== undefined) send({ jsonrpc: "2.0", id, result: { sessionId: "agy_1" } });
+    const reply = (result: object) => send({ jsonrpc: "2.0", id, result });
+    const signIn = () => send({ jsonrpc: "2.0", id, error: { code: -32000, message: "Authentication required" } });
+    if (method === "initialize")
+      reply({ protocolVersion: 1, agentInfo: { name: "agy", version: "1.5.30" }, agentCapabilities: { sessionCapabilities: { resume: {} } } });
+    else if (method === "session/new" && signedOut === "session") signIn();
+    else if (method === "session/prompt") {
+      if (numbers().signedOut) signIn();
+      else {
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "好了" } });
+        reply({ stopReason: "end_turn" });
+      }
+    } else if (id !== undefined && method) reply({ sessionId: "agy_1" });
   }
 }
 

@@ -9791,6 +9791,7 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
                         limits: raw_limits,
                         quota_groups: raw_quota_groups,
                         native_usage: raw_native_usage,
+                        quota_error: rt.get("quotaError").cloned(),
                         login_probe_failed,
                         api_key_auth,
                         models,
