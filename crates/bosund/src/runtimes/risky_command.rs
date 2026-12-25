@@ -45,6 +45,8 @@ pub(crate) struct Place<'a> {
 struct Scan<'a> {
     place: &'a Place<'a>,
     home: PathBuf,
+    /// Where Bosun keeps its keys and conversations, which can be any folder.
+    bosun: PathBuf,
     cwd: Option<PathBuf>,
     variables: HashMap<String, String>,
 }
@@ -84,7 +86,7 @@ fn in_temporary_folder(path: &Path) -> bool {
 
 impl<'a> Scan<'a> {
     fn new(place: &'a Place<'a>) -> Self {
-        Self { place, home: crate::config::user_home(), cwd: Some(place.cwd.to_owned()), variables: HashMap::new() }
+        Self { place, home: crate::config::user_home(), bosun: crate::config::bosun_home(), cwd: Some(place.cwd.to_owned()), variables: HashMap::new() }
     }
 
     fn script(&mut self, source: &str, depth: usize) -> bool {
@@ -235,6 +237,10 @@ impl<'a> Scan<'a> {
         if CREDENTIALS.iter().any(|name| self.below_home(path, name)) {
             return true;
         }
+        let project = normal(self.place.project);
+        if (project == Path::new("/") || !path.starts_with(project)) && self.is_bosun_state(path) {
+            return true;
+        }
         let shown = self.inside_project(path).unwrap_or(path);
         shown.components().filter_map(|c| c.as_os_str().to_str()).any(|name| {
             let lower = name.to_ascii_lowercase();
@@ -243,19 +249,23 @@ impl<'a> Scan<'a> {
         })
     }
 
+    /// Projects can lie in Bosun's worktrees. The rest of its folder is its state.
+    fn is_bosun_state(&self, path: &Path) -> bool {
+        [self.bosun.clone(), physical(&self.bosun)].iter()
+            .any(|bosun| path.starts_with(bosun) && !path.starts_with(bosun.join("worktrees")))
+    }
+
     fn steers_agent(&self, path: &Path) -> bool {
         if let Some(shown) = self.inside_project(path) {
             let names: Vec<String> = shown.components().filter_map(|c| c.as_os_str().to_str().map(str::to_ascii_lowercase)).collect();
             return names.iter().any(|name| SETTINGS.contains(&name.as_str()))
                 || names.windows(2).any(|w| w[0] == ".git" && (w[1] == "hooks" || w[1] == "config"));
         }
-        // Other projects live in Bosun's worktrees. The rest of that folder is its state.
-        let bosun = crate::config::bosun_home();
-        if path.starts_with(bosun.join("worktrees")) {
-            return false;
-        }
-        if path.starts_with(bosun) {
+        if self.is_bosun_state(path) {
             return true;
+        }
+        if path.starts_with(self.bosun.join("worktrees")) {
+            return false;
         }
         SETTINGS.iter().any(|name| self.below_home(path, name)) || path.ends_with(".git/hooks") || path.ends_with(".git/config")
             || path.parent().is_some_and(|dir| dir.ends_with(".git/hooks"))
@@ -545,5 +555,21 @@ mod tests {
         let argv = |words: &[&str]| argv_needs_person(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>(), &place);
         assert!(!argv(&["/bin/zsh", "-lc", "cargo test"]));
         assert!(argv(&["/bin/zsh", "-lc", "rm -rf ~/x"]));
+    }
+
+    #[test]
+    fn the_folder_of_bosun_is_guarded_wherever_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let bosun = dir.path().join("moved");
+        std::fs::create_dir(&bosun).unwrap();
+        let place = Place { cwd: Path::new("/"), project: Path::new("/work/app") };
+        let scan = Scan { bosun: bosun.clone(), ..Scan::new(&place) };
+        assert!(scan.holds_credentials(&bosun.join("attachments/thr_other/build.log")));
+        assert!(scan.holds_credentials(&physical(&bosun).join("keys")));
+        assert!(!scan.holds_credentials(&bosun.join("worktrees/app/src/a.ts")));
+        assert!(!scan.holds_credentials(&dir.path().join("notes")));
+        let inside = Place { cwd: &bosun, project: &bosun.join("scratch") };
+        let scan = Scan { bosun: bosun.clone(), ..Scan::new(&inside) };
+        assert!(!scan.holds_credentials(&bosun.join("scratch/a.ts")));
     }
 }

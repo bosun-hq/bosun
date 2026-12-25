@@ -242,15 +242,18 @@ mod tests {
         let own = home.join("attachments/thr");
         std::os::unix::fs::symlink(home.join("a.txt"), own.join("link")).unwrap();
         let read = |s: &Setup, path: &Path| s.hook("Read", json!({ "file_path": path }), json!({}));
+        // 自动 reads files outside the project, but nothing of Bosun's own.
+        let state = crate::config::bosun_home();
+        for path in ["attachments/thr_other/build.log", "keys.json"].map(|name| state.join(name)) {
+            assert_eq!(read(&s, &path), "ask", "{}", path.display());
+        }
+        assert_eq!(s.hook("Bash", json!({ "command": format!("cat {}/keys.json", state.display()) }), json!({})), "ask");
+        let others = [home.join("attachments/thr_other/build.log"), own.join("../thr_other/build.log")];
+        assert_eq!(read(&s, &home.join("a.txt")), "allow");
+        s.ctx.mode = PermissionMode::ApprovalRequired;
         assert_eq!(read(&s, &own.join("build.log")), "allow");
         assert_eq!(s.hook("Grep", json!({ "path": own.join("build.log"), "pattern": "x" }), json!({})), "allow");
-        for path in [
-            home.join("attachments/thr_other/build.log"),
-            own.join("../thr_other/build.log"),
-            own.join("link"),
-            own.join("missing"),
-            home.join("a.txt"),
-        ] {
+        for path in others.into_iter().chain([own.join("link"), own.join("missing"), home.join("a.txt")]) {
             assert_eq!(read(&s, &path), "ask", "{}", path.display());
         }
         let edit = json!({ "file_path": own.join("build.log"), "old_string": "x", "new_string": "y" });

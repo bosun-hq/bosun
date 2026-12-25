@@ -137,11 +137,33 @@ async fn split_work_runs_on_three_runtimes_and_every_outcome_reaches_the_main_ag
     let task = |runtime: &str, text: &str| {
         json!({ "target": daemon.identity.device, "project": project.id, "runtime": runtime, "text": text })
     };
-    let (_, reply) = tokio::time::timeout(Duration::from_secs(10), post_task_mcp(mcp.port(), &endpoint.auth_header, &json!({
-        "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "spawn_tasks", "arguments": { "tasks": [
-            task("codex", "BUILD"), task("claude", "FAIL-ONCE"), task("agy", "TEST"), task("codex", "NEVER-ENDS"),
-        ] } },
-    }))).await.expect("no card holds up a batch in auto mode");
+    let spawn = |id: u64, tasks: Vec<Value>| {
+        json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": "spawn_tasks", "arguments": { "tasks": tasks } } })
+    };
+    let batch = spawn(1, vec![task("codex", "BUILD"), task("claude", "FAIL-ONCE"), task("codex", "NEVER-ENDS")]);
+    let (_, reply) = tokio::time::timeout(Duration::from_secs(10), post_task_mcp(mcp.port(), &endpoint.auth_header, &batch))
+        .await.expect("no card holds up a batch in auto mode");
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    let cards = || -> Vec<Value> {
+        daemon.events.read_records(&parent, 0, 0, 1024).unwrap().iter()
+            .map(|r| serde_json::from_str::<RecordBody>(&r.payload_json).unwrap())
+            .filter(|r| r.kind == "approval_request").map(|r| json!(r.data)).collect()
+    };
+    assert_eq!(cards().len(), 0);
+
+    // Antigravity can act without asking Bosun, so the person agrees to its subtask first.
+    let batch = spawn(2, vec![task("agy", "TEST")]);
+    let approve = async {
+        let card = until("the card for agy", || cards().pop()).await;
+        assert!(!prompts.lock().unwrap().iter().any(|(_, _, p)| p.contains("TEST")));
+        let answer = call_client_cmd(&mut client, &bundle, &daemon, "cmd_agree", json!({
+            "op": "approve", "thread": parent, "request": card["request"], "bind": card["bind"],
+            "decision": "approve_once", "scope": "once",
+            "profile": card["profile"],
+        })).await;
+        assert_eq!(answer["outcome"], "accepted", "{answer}");
+    };
+    let ((_, reply), ()) = tokio::join!(post_task_mcp(mcp.port(), &endpoint.auth_header, &batch), approve);
     assert_ne!(reply["result"]["isError"], true, "{reply}");
     drop(guard);
     drop(turn);
@@ -193,9 +215,6 @@ async fn split_work_runs_on_three_runtimes_and_every_outcome_reaches_the_main_ag
     until("the stopped row", || (row(&endless.task_id).as_deref() == Some("cancelled")).then_some(())).await;
     assert_eq!(state(&build.task_id), TaskState::Done);
 
-    let cards = daemon.events.read_records(&parent, 0, 0, 1024).unwrap().iter()
-        .filter(|r| serde_json::from_str::<RecordBody>(&r.payload_json).unwrap().kind == "approval_request")
-        .count();
-    assert_eq!(cards, 0);
+    assert_eq!(cards().len(), 1);
     daemon.shutdown().await;
 }

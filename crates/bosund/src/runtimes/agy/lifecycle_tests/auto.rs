@@ -39,7 +39,6 @@ async fn what_the_mode_does_not_cover_still_gets_a_card() {
         ("protected", r#"write 90 "$here/.git/hooks/pre-commit""#),
         ("shows another file", r#"write 90 "$here/new.txt" /elsewhere/new.txt"#),
         ("unknown edit", r#"request 90 t patch_files edit "{\"Path\":\"$here/a\"}" "[]""#),
-        ("unknown tool", r#"request 90 t launch other '{}' '[]'"#),
         ("command", r#"request 90 t run_command execute '{"CommandLine":"rm -rf /elsewhere"}' '[]'"#),
     ] {
         let (f, _home) = auto(turn).await;

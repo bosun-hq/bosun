@@ -2721,7 +2721,8 @@ files in the project and of temporary files, commands, web access, reads
 and other tools, including managed MCP tools without a rule of their own.
 It still asks about:
 - anything that names credentials (`~/.ssh`, `~/.gnupg`, `~/.aws`, `.env`
-  files, key files, sign-in files of the runtimes and the like);
+  files, key files, sign-in files of the runtimes and the like), or a path
+  in Bosun's own folder outside its worktrees, wherever that folder is;
 - writes to protected paths, and commands that stop Bosun itself;
 - `git push`, and commands that run as the administrator (`sudo`);
 - commands that delete, move, overwrite or change the owner or permissions
