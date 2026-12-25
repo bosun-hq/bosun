@@ -1,79 +1,66 @@
-import { AccountPage } from "../settings/AccountPage.tsx";
-import { LoginMethodsPage } from "../settings/LoginMethodsPage.tsx";
-import { isLoopbackBrowserOrigin } from "./SignInScreen.tsx";
-import React, { useMemo, useState } from "react";
-import {
-  Bell,
-  ChevronRight,
-  Laptop,
-  LogOut,
-  Palette,
-  Plus,
-  RefreshCw,
-  Server,
-  Share,
-  ShieldCheck,
-  UserCheck,
-} from "lucide-react";
+import React, { useState } from "react";
 import {
   detectWebPushEnvironment,
+  RUNTIME_CREDENTIAL_STATEMENT,
   runtimeMeta,
-  tightestWindow,
   visibleMachineRuntimes,
   type BosunDataSource,
   type Machine,
+  type RuntimeId,
+  type RuntimeSummary,
   type SendKeyPreference,
   type ThemePreference,
   type ThreadId,
   type UsageChartStyle,
-  type WorkspaceCleanupAfter,
 } from "@bosun/client-core";
-import { MobileHeader } from "../components/MobileHeader.tsx";
-import { RuntimeDot, SegmentedControl, StatusDot } from "../components/Primitives.tsx";
+import { Icon } from "../components/Icon.tsx";
+import { Button, ErrorLine, Spinner, Toggle } from "../components/kit.tsx";
 import { MachinePermissions } from "../components/MachinePermissions.tsx";
-import { ChoiceSheet } from "../components/Sheets.tsx";
-import { usePreferences } from "../state/preferences.tsx";
+import { RuntimeTile } from "../components/RuntimeLogo.tsx";
+import { AccountPage } from "../settings/AccountPage.tsx";
+import { LoginMethodsPage } from "../settings/LoginMethodsPage.tsx";
+import { CLEANUP_CHOICES } from "../settings/MachinePage.tsx";
+import { StateDot } from "../settings/parts.tsx";
+import { Group, PickerRow, ValueRow } from "../settings/phone-kit.tsx";
+import { RuntimeDetail, UpdateChecks } from "../settings/RuntimesPage.tsx";
+import { usePreferences, type DuringRunPreference } from "../state/preferences.tsx";
 import { usePushNotifications } from "../state/useMobilePush.ts";
+import { isLoopbackBrowserOrigin } from "./SignInScreen.tsx";
+import "../styles/settings.css";
+import "../styles/settings-phone.css";
 
 export type SettingsSubpage =
   | { kind: "root" }
   | { kind: "account" }
   | { kind: "login-methods" }
   | { kind: "machine"; machineId: string }
+  | { kind: "runtime"; machineId: string; runtime: RuntimeId }
   | { kind: "notifications" }
-  | { kind: "appearance" };
+  | { kind: "chat" };
 
-const CLEANUP_CHOICES: readonly { id: WorkspaceCleanupAfter; label: string }[] = [
-  { id: "off", label: "关闭" },
-  { id: "1h", label: "1 小时后" },
-  { id: "2h", label: "2 小时后" },
-  { id: "6h", label: "6 小时后" },
-  { id: "24h", label: "24 小时后" },
+const CHART_STYLES: readonly { id: UsageChartStyle; label: string }[] = [
+  { id: "swimlanes", label: "多 Agent 泳道" },
+  { id: "stacked", label: "交互堆叠细柱" },
+  { id: "cumulative_matrix", label: "累计与活跃矩阵" },
+];
+const THEMES: readonly { id: ThemePreference; label: string }[] = [
+  { id: "light", label: "浅色" },
+  { id: "dark", label: "深色" },
+  { id: "system", label: "跟随系统" },
+];
+const DURING_RUN: readonly { id: DuringRunPreference; label: string }[] = [
+  { id: "steer", label: "插话" },
+  { id: "queue", label: "排队" },
+];
+const SEND_KEYS: readonly { id: SendKeyPreference; label: string }[] = [
+  { id: "enter", label: "Enter 发送" },
+  { id: "mod_enter", label: "Cmd / Ctrl + Enter" },
 ];
 
-const CHART_STYLE_LABELS: Record<UsageChartStyle, string> = {
-  swimlanes: "多 Agent 泳道",
-  stacked: "交互堆叠细柱",
-  cumulative_matrix: "累计与活跃矩阵",
-};
-
-const THEME_LABELS: Record<ThemePreference, string> = {
-  light: "浅色",
-  dark: "深色",
-  system: "跟随系统",
-};
-
-/** A phone settings page. Its header floats like the one of a session, and the root has the header of the home list. */
-function SettingsPage({
-  title,
-  sub,
-  testId,
-  onBack,
-  trailing,
-  children,
-}: {
+/** A phone settings page: a bar with the way back, and cards of rows under it. The first page has a large title instead. */
+function SettingsPage({ title, back = "设置", testId, onBack, trailing, children }: {
   title: string;
-  sub?: string;
+  back?: string;
   testId?: string;
   onBack?: () => void;
   trailing?: React.ReactNode;
@@ -81,183 +68,117 @@ function SettingsPage({
 }) {
   return (
     <div className="settings-page" data-testid={testId}>
-      {!onBack && (
-        <header className="bosun-home__header">
-          <h1>{title}</h1>
-        </header>
-      )}
-      <div className="scroll-body">
+      <header className="settings-page__bar" data-root={!onBack || undefined}>
         {onBack && (
-          <div className="bosun-float-top">
-            <MobileHeader onBack={onBack} backLabel="返回设置" backTestId="settings-back-btn" trailing={trailing}>
-              <div className="bosun-float bosun-mobile-header__title">
-                <h1 className="truncate">{title}</h1>
-                {sub && <span className="bosun-mobile-header__sub truncate">{sub}</span>}
-              </div>
-            </MobileHeader>
-          </div>
+          <button type="button" data-testid="settings-back-btn" aria-label={`返回${back}`} onClick={onBack}>
+            <Icon name="chevron-left" size={22} /><span>{back}</span>
+          </button>
         )}
+        <h1>{title}</h1>
+        {onBack && <div>{trailing}</div>}
+      </header>
+      <div className="scroll-body">
         <div className="settings-page__body">{children}</div>
       </div>
     </div>
   );
 }
 
+const PERMISSION: Record<ReturnType<typeof detectWebPushEnvironment>["permission"], string> = {
+  granted: "已允许", denied: "已拒绝", default: "未询问", unsupported: "当前环境不支持",
+};
+const LIMIT_WINDOWS: Record<RuntimeSummary["limits"][number]["window"], string> = {
+  five_hour: "会话（5 小时）", weekly: "每周", primary: "主窗口", secondary: "次窗口", unknown: "用量",
+};
+const phoneGlyph = (machine: Machine) => machine.os === "Linux" ? "server" : /book/i.test(machine.name) ? "laptop" : "monitor";
+const presence = (machine: Machine) => machine.presenceUnknown ? undefined : machine.online ? "在线" : "离线";
+/** What a machine that can be reached is ready to run, or how long it has been away. */
+function machineLine(machine: Machine): string {
+  const agents = visibleMachineRuntimes(machine).map(rt => runtimeMeta(rt.id).label).join("、");
+  if (machine.presenceUnknown) return agents;
+  if (machine.online) return ["在线", agents].filter(Boolean).join(" · ");
+  const away = /^(\d+ ?(?:分钟|小时|天))前$/.exec(machine.lastSeen.trim())?.[1];
+  return away ? `离线 ${away}` : "离线";
+}
+
 /**
- * Strictly follows `bosun-uxui/06-mobile.md`:
- * - `可用运行时` section ONLY renders enabled + logged-in + healthy runtimes in READ-ONLY rows
- *   (no switches, no login buttons, no usage-source forms!).
- * - Footnote strictly says: 「运行时启停与用量来源请在该电脑的桌面端设置中管理。」
+ * One machine. Its agents are listed to read: turning them on and off belongs to the settings of a computer.
  */
-export function MachineScreen({
-  source,
-  machine,
-  onBack,
-  onSetCleanup,
-}: {
+export function MachineScreen({ source, machine, onBack, onOpenRuntime }: {
   source: BosunDataSource;
   machine: Machine | undefined;
   onBack: () => void;
-  onSetCleanup: (machineId: string, after: WorkspaceCleanupAfter) => Promise<void>;
+  onOpenRuntime: (runtime: RuntimeId) => void;
 }) {
-  const [cleanupSheetOpen, setCleanupSheetOpen] = useState(false);
-  const runtimes = useMemo(() => visibleMachineRuntimes(machine), [machine]);
-
+  const [cleanupFailed, setCleanupFailed] = useState(false);
   if (!machine) {
-    return (
-      <SettingsPage title="机器详情" onBack={onBack}>
-        <div style={{ color: "var(--description)" }}>这台机器已不在列表中。</div>
-      </SettingsPage>
-    );
+    return <SettingsPage title="机器" onBack={onBack}><p className="settings-page__missing">这台机器已不在列表中</p></SettingsPage>;
   }
-
-  const cleanupLabel =
-    CLEANUP_CHOICES.find(c => c.id === (machine.workspaceCleanup ?? "24h"))?.label ?? "24 小时后";
-
+  const runtimes = visibleMachineRuntimes(machine);
   return (
-    <SettingsPage
-      testId="machine-screen"
-      title={machine.name}
-      sub={`${machine.isLocal ? "本机 · " : ""}${machine.os} · ${machine.online ? "在线" : "离线"} · ${machine.lastSeen}`}
-      onBack={onBack}
-    >
-      {/* Read-only enabled & logged-in runtimes */}
-      <section data-testid="machine-runtimes-section">
-        <div className="section-label">
-          <span>运行时</span>
-          <span className="tabular">{runtimes.length}</span>
-        </div>
-        <div className="settings-group">
-          {runtimes.length === 0 ? (
-            <div style={{ padding: "16px 0", fontSize: 14, color: "var(--description)" }}>
-              暂无已开启且已登录的可用运行时
-            </div>
-          ) : (
-            runtimes.map(rt => {
-              const meta = runtimeMeta(rt.id);
-              const activeWin = tightestWindow(rt);
-              const statusText = activeWin
-                ? activeWin.limited
-                  ? "已达上限"
-                  : `剩余 ${Math.round(activeWin.remaining * 100)}%`
-                : "已就绪";
-              const low = activeWin !== null && (activeWin.limited || activeWin.remaining <= 0.15);
-              return (
-                <div
-                  key={rt.id}
-                  className="settings-row"
-                  data-testid={`machine-runtime-row:${rt.id}`}
-                >
-                  <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                    <RuntimeDot runtime={meta.label} size={9} />
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                        <span className="settings-row__title">
-                          {meta.label}
-                        </span>
-                        {rt.version && (
-                          <span className="mono tabular" style={{ fontSize: 12, color: "var(--description)" }}>
-                            v{rt.version}
-                          </span>
-                        )}
-                      </div>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 2 }}>
-                        <StatusDot tone={low ? "warning" : "success"} />
-                        <span
-                          className="tabular"
-                          style={{ fontSize: 13, color: low ? "var(--warning-fg)" : "var(--description)" }}
-                        >
-                          {statusText}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                  <span style={{ fontSize: 12, color: "var(--helper)" }}>只读</span>
-                </div>
-              );
-            })
-          )}
-        </div>
-        <p style={{ margin: "8px 0 0", fontSize: 13, color: "var(--description)" }}>
-          运行时启停与用量来源请在该电脑的桌面端设置中管理。
+    <SettingsPage testId="machine-screen" title={machine.name} onBack={onBack}>
+      <div className="settings-machine">
+        <span><Icon name={phoneGlyph(machine)} size={32} /></span>
+        <h2>{machine.name}</h2>
+        <p>
+          {!machine.presenceUnknown && <StateDot on={machine.online} />}
+          {[machine.isLocal && "本机", presence(machine), machine.lastSeen].filter(Boolean).join(" · ")}
         </p>
-      </section>
+      </div>
 
-      {/* Machine Workspace Settings */}
-      <section>
-        <div className="section-label">
-          <span>工作区设置</span>
-        </div>
-        <div className="settings-group">
-          <button
-            type="button"
-            className="settings-row"
-            data-testid="workspace-cleanup-row"
-            onClick={() => setCleanupSheetOpen(true)}
-          >
-            <span className="settings-row__title">自动清理隔离工作区</span>
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "var(--description)" }}>
-              <span>{cleanupLabel}</span>
-              <ChevronRight size={16} strokeWidth={1.8} />
-            </span>
-          </button>
-        </div>
-      </section>
+      <Group label="可用运行时" testId="machine-runtimes-section" note="运行时启停与用量来源请在该电脑的桌面端设置中管理。">
+        {runtimes.map(rt => {
+          const { label, experimental } = runtimeMeta(rt.id);
+          return (
+            <button key={rt.id} type="button" className="settings-row settings-row--icon" data-testid={`machine-runtime-row:${rt.id}`}
+              onClick={() => onOpenRuntime(rt.id)}>
+              <RuntimeTile runtime={label} size={32} />
+              <span className="settings-runtime">
+                <b>{label}{experimental && <small>实验性</small>}{rt.version && <code>{rt.version}</code>}</b>
+                <span><StateDot on />{runtimeLine(rt)}</span>
+              </span>
+            </button>
+          );
+        })}
+        {runtimes.length === 0 && <p className="settings-empty">暂无可用运行时</p>}
+      </Group>
+
+      <div className="settings-updates"><UpdateChecks key={machine.id} source={source} machine={machine} phone /></div>
+
+      <Group label="工作区">
+        <PickerRow testId="workspace-cleanup-row" label="自动清理隔离工作区" value={machine.workspaceCleanup ?? "24h"} disabled={!machine.online}
+          choices={CLEANUP_CHOICES.map(({ value, label }) => ({ id: value, label }))}
+          onChange={after => {
+            setCleanupFailed(false);
+            source.setWorkspaceCleanup(machine.id, after).catch(() => setCleanupFailed(true));
+          }} />
+        {cleanupFailed && <ErrorLine>未能保存，请重试。</ErrorLine>}
+      </Group>
 
       <MachinePermissions source={source} machine={machine} phone />
 
-      {/* Registered Projects */}
-      <section>
-        <div className="section-label">
-          <span>已登记项目</span>
-          <span className="tabular">{machine.projects.length}</span>
-        </div>
-        <div className="settings-group">
+      {machine.projects.length > 0 && (
+        <Group label="已登记项目">
           {machine.projects.map(project => (
             <div key={project.id} className="settings-row">
-              <div style={{ minWidth: 0 }}>
+              <div>
                 <div className="settings-row__title">{project.name}</div>
-                <div className="settings-row__sub mono truncate">
-                  {project.path || project.branch}
-                </div>
+                <div className="settings-row__sub mono truncate">{project.path || project.branch}</div>
               </div>
-              {project.branch && (
-                <span className="badge badge--neutral mono">{project.branch}</span>
-              )}
+              {project.branch && <span className="badge badge--neutral mono">{project.branch}</span>}
             </div>
           ))}
-        </div>
-      </section>
-      <ChoiceSheet
-        open={cleanupSheetOpen}
-        title="自动清理隔离工作区"
-        selected={machine.workspaceCleanup ?? "24h"}
-        choices={CLEANUP_CHOICES}
-        onSelect={after => void onSetCleanup(machine.id, after)}
-        onClose={() => setCleanupSheetOpen(false)}
-      />
+        </Group>
+      )}
     </SettingsPage>
   );
+}
+
+function runtimeLine(rt: RuntimeSummary): string {
+  if (rt.apiKeyAuth) return "API 密钥授权";
+  const limit = rt.limits.find(row => row.limited || row.remaining !== null);
+  if (!limit) return "就绪";
+  return `${LIMIT_WINDOWS[limit.window]} ${limit.limited ? "已达上限" : `剩余 ${Math.round(limit.remaining! * 100)}%`}`;
 }
 
 export function SettingsTab({
@@ -268,6 +189,7 @@ export function SettingsTab({
   onNavigate,
   onSwitchToSignIn,
   onOpenConnectMachine,
+  onOpenUsage,
   pushEnvOverride,
 }: {
   source: BosunDataSource;
@@ -277,6 +199,7 @@ export function SettingsTab({
   onNavigate: (next: SettingsSubpage) => void;
   onSwitchToSignIn: () => void;
   onOpenConnectMachine?: () => void;
+  onOpenUsage?: () => void;
   pushEnvOverride?: ReturnType<typeof detectWebPushEnvironment>;
 }) {
   const {
@@ -286,6 +209,8 @@ export function SettingsTab({
     setUsageChartStyle,
     sendKey,
     setSendKey,
+    duringRun,
+    setDuringRun,
     relayUrl,
     setRelayUrl,
     notifyShowContentForAccount,
@@ -296,13 +221,9 @@ export function SettingsTab({
   } = usePreferences();
   const notifyShowContent = notifyShowContentForAccount(accountKey);
 
-  const [relayDraft, setRelayDraft] = useState(relayUrl);
-
   const machines = source.machines();
   const threads = source.threads();
   const devices = source.devices();
-  const activeDevices = devices.filter(d => d.revokedAt === undefined);
-  const removedDevices = devices.filter(d => d.revokedAt !== undefined);
   const push = usePushNotifications(source, relayUrl, pushEnvOverride);
   const activeThreadForMute = activeThreadId ? threads.find(t => t.id === activeThreadId) ?? null : null;
   const mutedThreadEntries = mutedThreadsForAccount(accountKey).map(id => ({
@@ -317,14 +238,28 @@ export function SettingsTab({
         source={source}
         machine={machine}
         onBack={() => onNavigate({ kind: "root" })}
-        onSetCleanup={(id, after) => source.setWorkspaceCleanup(id, after)}
+        onOpenRuntime={runtime => onNavigate({ kind: "runtime", machineId: subpage.machineId, runtime })}
       />
+    );
+  }
+
+  if (subpage.kind === "runtime") {
+    const machine = machines.find(m => m.id === subpage.machineId);
+    const runtime = visibleMachineRuntimes(machine).find(rt => rt.id === subpage.runtime);
+    return (
+      <SettingsPage testId="runtime-screen" title={runtime ? runtimeMeta(runtime.id).label : "运行时"} back={machine?.name ?? "机器"}
+        onBack={() => onNavigate({ kind: "machine", machineId: subpage.machineId })}>
+        {machine && runtime ? <>
+          <p className="settings-note">{RUNTIME_CREDENTIAL_STATEMENT}</p>
+          <RuntimeDetail machine={machine} runtime={runtime} now={Date.now()} onOpenUsage={onOpenUsage} />
+        </> : <p className="settings-page__missing">此运行时暂不可用</p>}
+      </SettingsPage>
     );
   }
 
   if (subpage.kind === "login-methods" && source.loginMethods) {
     return (
-      <SettingsPage testId="settings-login-methods" title="登录方式" onBack={() => onNavigate({ kind: "account" })}>
+      <SettingsPage testId="settings-login-methods" title="登录方式" back="账号与设备" onBack={() => onNavigate({ kind: "account" })}>
         <LoginMethodsPage port={source.loginMethods} heading={false} />
       </SettingsPage>
     );
@@ -334,6 +269,7 @@ export function SettingsTab({
     return (
       <SettingsPage testId="settings-account" title="账号与设备" onBack={() => onNavigate({ kind: "root" })}>
         <AccountPage
+          phone
           source={source}
           onSignOut={onSwitchToSignIn}
           onAddDevice={onOpenConnectMachine}
@@ -346,448 +282,138 @@ export function SettingsTab({
   }
 
   if (subpage.kind === "notifications") {
+    const { permission, supported } = push.env;
+    const reason = !push.transportSupported ? "当前客户端暂不支持开启网页推送"
+      : !push.serverSupported ? "当前服务暂未开启推送通知"
+      : !push.online ? "连接已断开，恢复连接后可修改"
+      : "推送只含固定的提醒，不含对话或命令内容。";
+    const canAsk = permission === "default" && supported && push.transportSupported && source.mode !== "demo";
+    const current = activeThreadForMute && !mutedThreadEntries.some(entry => entry.id === activeThreadForMute.id) ? activeThreadForMute : null;
     return (
-      <SettingsPage
-        testId="settings-notifications-page"
-        title="通知与推送"
-        onBack={() => onNavigate({ kind: "root" })}
-        trailing={
-          <button
-            type="button"
-            data-testid="web-push-refresh"
-            className="bosun-float bosun-float--round"
-            aria-label={push.checking ? "检查中…" : "刷新"}
-            disabled={push.checking || push.pending}
-            onClick={() => void push.refresh()}
-          >
-            <RefreshCw size={18} strokeWidth={1.8} />
+      <SettingsPage testId="settings-notifications-page" title="审批提醒" onBack={() => onNavigate({ kind: "root" })}
+        trailing={(
+          <button type="button" data-testid="web-push-refresh" aria-label={push.checking ? "检查中…" : "刷新"} disabled={push.checking || push.pending}
+            onClick={() => void push.refresh()}>
+            {push.checking ? <Spinner /> : <Icon name="refresh" size={18} />}
           </button>
-        }
-      >
+        )}>
         {push.env.needsIosHomeScreenInstall && (
-          <div
-            data-testid="ios-pwa-guide"
-            style={{
-              padding: "12px 14px",
-              borderRadius: 14,
-              background: "var(--info-bg)",
-              border: "1px solid var(--info-border)",
-              color: "var(--info-fg)",
-              display: "flex",
-              alignItems: "flex-start",
-              gap: 10,
-            }}
-          >
-            <Share size={17} strokeWidth={1.8} style={{ flexShrink: 0, marginTop: 2 }} />
-            <div style={{ fontSize: 13, lineHeight: 1.5 }}>
-              在 Safari 点击分享 → 添加到主屏幕即可接收审批推送
-            </div>
-          </div>
+          <p className="set-info" data-testid="ios-pwa-guide">在 Safari 点击分享 → 添加到主屏幕即可接收审批推送</p>
         )}
+        <Group note={reason}>
+          <div className="settings-row">
+            <span className="settings-row__title">通知</span>
+            <Toggle testId="web-push-toggle" label="审批通知推送" checked={push.enabled}
+              disabled={push.pending || !push.transportSupported || !push.serverSupported || (!push.online && !push.enabled)
+                || (source.mode !== "demo" && (!supported || permission === "denied"))}
+              onChange={() => void push.toggle()} />
+          </div>
+          <div className="settings-row">
+            <span className="settings-row__title">在提醒中显示内容</span>
+            <Toggle testId="notify-content-toggle" label="窗口内提醒显示内容" checked={notifyShowContent}
+              onChange={on => setNotifyShowContentForAccount(accountKey, on)} />
+          </div>
+          <div className="settings-row">
+            <span className="settings-row__title">系统通知</span>
+            <span className="settings-row__value" data-testid="web-push-permission">{PERMISSION[permission]}</span>
+            {canAsk && <Button testId="notify-permission-btn" label="允许" compact busy={push.pending} onClick={() => void push.requestPermission()} />}
+          </div>
+        </Group>
+        {push.errorMessage ? (
+          <div className="settings-push-error">
+            <ErrorLine testId="web-push-error">{push.errorMessage}</ErrorLine>
+            {push.failedAction && <Button testId="web-push-retry" label="重试" compact busy={push.pending} onClick={() => void push.retry()} />}
+          </div>
+        ) : push.statusMessage && <p className="settings-note" data-testid="web-push-status">{push.statusMessage}</p>}
 
-        <div className="settings-group">
-          <div className="settings-row">
-            <div style={{ minWidth: 0 }}>
-              <div className="settings-row__title">审批通知推送</div>
-              <div className="settings-row__sub">
-                {!push.transportSupported
-                  ? "当前客户端暂不支持开启网页推送"
-                  : !push.serverSupported
-                    ? "当前服务暂未开启推送通知"
-                    : !push.online
-                      ? "连接已断开，恢复连接后可修改"
-                      : "仅发送固定提醒，不传输任何对话或命令内容"}
-              </div>
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={push.enabled}
-              aria-label="审批通知推送"
-              data-testid="web-push-toggle"
-              disabled={
-                push.pending ||
-                !push.transportSupported ||
-                !push.serverSupported ||
-                (!push.online && !push.enabled) ||
-                (source.mode !== "demo" && (!push.env.supported || push.env.permission === "denied"))
-              }
-              className={`bosun-toggle${push.enabled ? " bosun-toggle--on" : ""}`}
-              onClick={() => void push.toggle()}
-            >
-              <span className="bosun-toggle__thumb" />
-            </button>
-          </div>
-          <div className="settings-row">
-            <span className="settings-row__title">通知权限</span>
-            <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-              {push.env.permission === "default" && push.env.supported && push.transportSupported && source.mode !== "demo" && (
-                <button
-                  type="button"
-                  data-testid="notify-permission-btn"
-                  className="btn btn--secondary btn--sm"
-                  style={{ minHeight: 28, padding: "0 10px", fontSize: 12 }}
-                  disabled={push.pending}
-                  onClick={() => void push.requestPermission()}
-                >
-                  允许
-                </button>
-              )}
-              <span data-testid="web-push-permission" style={{ color: "var(--description)", fontSize: 13 }}>
-                {push.env.permission === "granted"
-                  ? "已允许"
-                  : push.env.permission === "denied"
-                    ? "已拒绝"
-                    : push.env.permission === "default"
-                      ? "未询问"
-                      : "当前环境不支持"}
-              </span>
-            </div>
-          </div>
-          <div className="settings-row">
-            <div style={{ minWidth: 0 }}>
-              <div className="settings-row__title">窗口内提醒显示内容</div>
-              <div className="settings-row__sub">
-                仅影响窗口内提醒；推送通知始终不含对话内容
-              </div>
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={notifyShowContent}
-              aria-label="窗口内提醒显示内容"
-              data-testid="notify-content-toggle"
-              className={`bosun-toggle${notifyShowContent ? " bosun-toggle--on" : ""}`}
-              onClick={() => setNotifyShowContentForAccount(accountKey, !notifyShowContent)}
-            >
-              <span className="bosun-toggle__thumb" />
-            </button>
-          </div>
-        </div>
-
-        {(push.errorMessage || push.statusMessage) && (
-          <div
-            data-testid={push.errorMessage ? "web-push-error" : "web-push-status"}
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 10,
-              padding: "10px 12px",
-              borderRadius: 10,
-              fontSize: 13,
-              background: push.errorMessage ? "var(--danger-bg)" : "var(--fill-weak)",
-              border: `1px solid ${push.errorMessage ? "var(--danger-border)" : "var(--hairline)"}`,
-              color: push.errorMessage ? "var(--danger)" : "var(--subtitle)",
-            }}
-          >
-            <span>{push.errorMessage ?? push.statusMessage}</span>
-            {push.failedAction && (
-              <button
-                type="button"
-                data-testid="web-push-retry"
-                className="btn btn--secondary btn--sm"
-                style={{ minHeight: 28, padding: "0 10px", fontSize: 12, flexShrink: 0 }}
-                disabled={push.pending}
-                onClick={() => void push.retry()}
-              >
-                重试
+        {(current || mutedThreadEntries.length > 0) && (
+          <Group label="静音">
+            {current && (
+              <button type="button" className="settings-row" data-testid="notify-mute-current" onClick={() => toggleThreadMuted(accountKey, current.id)}>
+                <span className="settings-row__title truncate">{current.title}</span>
+                <span className="settings-row__value">静音</span>
               </button>
             )}
-          </div>
+            {mutedThreadEntries.map(entry => (
+              <button key={entry.id} type="button" className="settings-row" data-testid={`unmute:${entry.id}`} aria-label={`取消静音 ${entry.title}`}
+                onClick={() => toggleThreadMuted(accountKey, entry.id)}>
+                <span className="settings-row__title truncate">{entry.title}</span>
+                <span className="settings-row__value">取消静音</span>
+              </button>
+            ))}
+          </Group>
         )}
-
-        {(activeThreadForMute || mutedThreadEntries.length > 0) && (
-          <section>
-            <div className="section-label"><span>静音</span></div>
-            <div className="settings-group">
-              {activeThreadForMute && (
-                <div className="settings-row">
-                  <div style={{ minWidth: 0 }}>
-                    <div className="settings-row__title">静音当前对话</div>
-                    <div className="settings-row__sub truncate">
-                      {activeThreadForMute.title}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={isThreadMuted(accountKey, activeThreadForMute.id)}
-                    aria-label={`静音「${activeThreadForMute.title}」`}
-                    data-testid="notify-mute-current"
-                    className={`bosun-toggle${isThreadMuted(accountKey, activeThreadForMute.id) ? " bosun-toggle--on" : ""}`}
-                    onClick={() => toggleThreadMuted(accountKey, activeThreadForMute.id)}
-                  >
-                    <span className="bosun-toggle__thumb" />
-                  </button>
-                </div>
-              )}
-              {mutedThreadEntries.map(entry => (
-                <div key={entry.id} className="settings-row">
-                  <span className="truncate" style={{ fontSize: 14, color: "var(--title)" }}>{entry.title}</span>
-                  <button
-                    type="button"
-                    data-testid={`unmute:${entry.id}`}
-                    className="btn btn--secondary btn--sm"
-                    style={{ minHeight: 30, padding: "0 10px", fontSize: 13, flexShrink: 0 }}
-                    onClick={() => toggleThreadMuted(accountKey, entry.id)}
-                  >
-                    取消静音
-                  </button>
-                </div>
-              ))}
-            </div>
-          </section>
-        )}
-
-        <p
-          data-testid="notify-lockscreen-note"
-          style={{ margin: 0, fontSize: 13, lineHeight: 1.55, color: "var(--description)" }}
-        >
-          锁屏预览与勿扰模式由系统通知设置管理，应用内不提供系统锁屏开关。
-        </p>
+        <p className="settings-note" data-testid="notify-lockscreen-note">锁屏预览与勿扰模式由系统通知设置管理。</p>
       </SettingsPage>
     );
   }
 
-  if (subpage.kind === "appearance") {
+  if (subpage.kind === "chat") {
     return (
-      <SettingsPage testId="settings-appearance-page" title="外观与对话" onBack={() => onNavigate({ kind: "root" })}>
-        <section>
-          <div className="section-label"><span>主题外观</span></div>
-          <SegmentedControl<ThemePreference>
-            label="主题模式"
-            fullWidth
-            touch
-            testId="theme-segments"
-            value={theme}
-            onChange={setTheme}
-            items={[
-              { id: "light", label: "浅色" },
-              { id: "dark", label: "深色" },
-              { id: "system", label: "跟随系统" },
-            ]}
-          />
-        </section>
-
-        <section>
-          <div className="section-label"><span>用量图表样式</span></div>
-          <SegmentedControl<UsageChartStyle>
-            label="用量图表样式"
-            fullWidth
-            touch
-            testId="chart-style-segments"
-            value={usageChartStyle}
-            onChange={setUsageChartStyle}
-            items={[
-              { id: "swimlanes", label: "多 Agent 泳道" },
-              { id: "stacked", label: "交互堆叠细柱" },
-              { id: "cumulative_matrix", label: "累计与活跃矩阵" },
-            ]}
-          />
-        </section>
-
-        <section>
-          <div className="section-label"><span>发送快捷键</span></div>
-          <SegmentedControl<SendKeyPreference>
-            label="发送键设置"
-            fullWidth
-            touch
-            testId="send-key-segments"
-            value={sendKey}
-            onChange={setSendKey}
-            items={[
-              { id: "enter", label: "Enter 发送" },
-              { id: "mod_enter", label: "Cmd / Ctrl + Enter" },
-            ]}
-          />
-        </section>
+      <SettingsPage testId="settings-chat-page" title="聊天" onBack={() => onNavigate({ kind: "root" })}>
+        <Group label="回复生成中再发消息">
+          <PickerRow testId="settings-during-run" label="默认行为" value={duringRun} choices={DURING_RUN} onChange={setDuringRun} />
+        </Group>
+        <Group label="键盘">
+          <PickerRow testId="settings-send-key" label="发送快捷键" value={sendKey} choices={SEND_KEYS} onChange={setSendKey} />
+        </Group>
       </SettingsPage>
     );
   }
 
-  // Settings Root
+  const profile = source.account?.() ?? {};
+  const demo = source.mode === "demo";
+  const name = profile.name || profile.email?.split("@")[0]?.trim() || (demo ? "Demo" : "Bosun 账号");
   return (
     <SettingsPage testId="settings-tab" title="设置">
-      {/* Account Row */}
       <div className="settings-group">
-        <button
-          type="button"
-          className="settings-row"
-          data-testid="settings-row-account"
-          onClick={() => onNavigate({ kind: "account" })}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
-            <div
-              style={{
-                width: 40,
-                height: 40,
-                borderRadius: 999,
-                background: "var(--fill)",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                color: "var(--title)",
-                flexShrink: 0,
-              }}
-            >
-              <UserCheck size={18} strokeWidth={1.8} />
-            </div>
-            <div style={{ minWidth: 0 }}>
-              <div className="settings-row__title">账号与设备</div>
-              <div className="settings-row__sub truncate">
-                {devices.length} 台设备 · 端到端加密
-              </div>
-            </div>
+        <button type="button" className="settings-row settings-account" data-testid="settings-row-account" aria-label="账号与设备"
+          onClick={() => onNavigate({ kind: "account" })}>
+          <span aria-hidden>{name.slice(0, 1).toUpperCase()}</span>
+          <div>
+            <b className="truncate">{name}</b>
+            <small>{devices.filter(d => d.revokedAt === undefined).length} 台设备 · {demo ? "演示模式" : "云端加密同步已开启"}</small>
           </div>
-          <ChevronRight size={16} strokeWidth={1.8} style={{ color: "var(--helper)" }} />
+          <Icon name="chevron-right" size={14} color="var(--helper)" />
         </button>
       </div>
 
-      {/* Machines Group */}
-      <section>
-        <div className="section-label">
-          <span>机器</span>
-          <span className="tabular">{machines.length}</span>
-        </div>
-        <div className="settings-group">
-          {machines.length === 0 ? (
-            <div
-              data-testid="settings-machines-empty-guide"
-              style={{ padding: "8px 0", display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 10 }}
-            >
-              <div style={{ fontSize: 14, fontWeight: 500, color: "var(--title)" }}>还没有已连接的机器</div>
-              <div style={{ fontSize: 13, lineHeight: 1.55, color: "var(--description)" }}>
-                生成单次有效的安装与配对命令，在目标 Linux 或 macOS 机器终端运行并完成验证码核对即可加入。
-              </div>
-              {onOpenConnectMachine && (
-                <button
-                  type="button"
-                  className="btn btn--primary btn--sm"
-                  data-testid="settings-connect-machine-btn"
-                  onClick={onOpenConnectMachine}
-                >
-                  <Plus size={14} strokeWidth={2} />
-                  <span>连接机器</span>
-                </button>
-              )}
-            </div>
-          ) : (
-            <>
-            {machines.map(machine => {
-              const readyCount = visibleMachineRuntimes(machine).length;
-              return (
-                <button
-                  key={machine.id}
-                  type="button"
-                  className="settings-row"
-                  data-testid={`settings-machine:${machine.id}`}
-                  onClick={() => onNavigate({ kind: "machine", machineId: machine.id })}
-                >
-                  <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                    <div
-                      style={{
-                        width: 34,
-                        height: 34,
-                        borderRadius: 10,
-                        background: machine.online ? "var(--fill)" : "var(--fill-weak)",
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        color: "var(--body)",
-                        flexShrink: 0,
-                      }}
-                    >
-                      {machine.os === "macOS" ? <Laptop size={17} strokeWidth={1.8} /> : <Server size={17} strokeWidth={1.8} />}
-                    </div>
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                        <span className="settings-row__title">{machine.name}</span>
-                        {machine.isLocal && (
-                          <span
-                            data-testid={`settings-machine-local:${machine.id}`}
-                            style={{
-                              fontSize: 11,
-                              lineHeight: "16px",
-                              padding: "0 5px",
-                              borderRadius: 999,
-                              background: "var(--fill-weak)",
-                              color: "var(--description)",
-                              flexShrink: 0,
-                            }}
-                          >
-                            本机
-                          </span>
-                        )}
-                      </div>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13, color: "var(--description)" }}>
-                        <StatusDot tone={machine.online ? "success" : "neutral"} />
-                        <span>{machine.online ? "在线" : "离线"}</span>
-                        <span>·</span>
-                        <span className="tabular">{readyCount} 个可用运行时</span>
-                      </div>
-                    </div>
-                  </div>
-                  <ChevronRight size={16} strokeWidth={1.8} style={{ color: "var(--helper)" }} />
-                </button>
-              );
-            })}
+      <Group label="机器" action={onOpenConnectMachine && machines.length > 0 && (
+        <button type="button" data-testid="settings-connect-machine-btn" onClick={onOpenConnectMachine}>添加</button>
+      )}>
+        {machines.map(machine => (
+          <button key={machine.id} type="button" className="settings-row settings-row--icon" data-testid={`settings-machine:${machine.id}`}
+            data-offline={!machine.online || undefined} onClick={() => onNavigate({ kind: "machine", machineId: machine.id })}>
+            <span className="settings-glyph"><Icon name={phoneGlyph(machine)} size={18} /></span>
+            <span className="settings-runtime">
+              <b>{machine.name}{machine.isLocal && <small data-testid={`settings-machine-local:${machine.id}`}>本机</small>}</b>
+              <span>{!machine.presenceUnknown && <StateDot on={machine.online} />}<span className="truncate">{machineLine(machine)}</span></span>
+            </span>
+            <Icon name="chevron-right" size={14} color="var(--helper)" />
+          </button>
+        ))}
+        {machines.length === 0 && (
+          <div className="settings-empty" data-testid="settings-machines-empty-guide">
+            <b>还没有已连接的机器</b>
+            <p>生成一条只能用一次的安装命令，在 Linux 或 macOS 机器的终端里运行，它就会加入你的账号。</p>
             {onOpenConnectMachine && (
-              <button
-                type="button"
-                className="settings-row"
-                data-testid="settings-connect-machine-btn"
-                onClick={onOpenConnectMachine}
-              >
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 10, fontSize: 16, color: "var(--title)" }}>
-                  <Plus size={16} strokeWidth={1.8} style={{ color: "var(--description)" }} />
-                  <span>连接新机器</span>
-                </span>
-                <ChevronRight size={16} strokeWidth={1.8} style={{ color: "var(--helper)" }} />
-              </button>
+              <Button testId="settings-connect-machine-btn" label="连接机器" variant="primary" leading={<Icon name="plus" size={14} />} onClick={onOpenConnectMachine} />
             )}
-            </>
-          )}
-        </div>
-      </section>
+          </div>
+        )}
+      </Group>
 
-      {/* Device & Appearance Settings */}
-      <section>
-        <div className="section-label"><span>本机偏好</span></div>
-        <div className="settings-group">
-          <button
-            type="button"
-            className="settings-row"
-            data-testid="settings-row-notifications"
-            onClick={() => onNavigate({ kind: "notifications" })}
-          >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 10, fontSize: 16, color: "var(--title)" }}>
-              <Bell size={16} strokeWidth={1.8} style={{ color: "var(--description)" }} />
-              <span>通知与推送</span>
-            </span>
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "var(--description)", fontSize: 13 }}>
-              <span>{push.pending ? "处理中…" : push.enabled ? "已开启" : "未开启"}</span>
-              <ChevronRight size={16} strokeWidth={1.8} />
-            </span>
-          </button>
+      <Group label="这台设备">
+        <ValueRow testId="settings-row-notifications" label="审批提醒" value={push.pending ? "处理中…" : push.enabled ? "已开启" : "未开启"}
+          onClick={() => onNavigate({ kind: "notifications" })} />
+        <ValueRow testId="settings-row-chat" label="聊天" value={DURING_RUN.find(option => option.id === duringRun)!.label}
+          onClick={() => onNavigate({ kind: "chat" })} />
+      </Group>
 
-          <button
-            type="button"
-            className="settings-row"
-            data-testid="settings-row-appearance"
-            onClick={() => onNavigate({ kind: "appearance" })}
-          >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 10, fontSize: 16, color: "var(--title)" }}>
-              <Palette size={16} strokeWidth={1.8} style={{ color: "var(--description)" }} />
-              <span>外观与对话</span>
-            </span>
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "var(--description)", fontSize: 13 }}>
-              <span>{THEME_LABELS[theme]} · {CHART_STYLE_LABELS[usageChartStyle]}</span>
-              <ChevronRight size={16} strokeWidth={1.8} />
-            </span>
-          </button>
-        </div>
-      </section>
+      <Group label="显示偏好">
+        <PickerRow testId="settings-theme" label="外观" value={theme} choices={THEMES} onChange={setTheme} />
+        <PickerRow testId="settings-chart-style" label="用量图表样式" value={usageChartStyle} choices={CHART_STYLES} onChange={setUsageChartStyle} />
+      </Group>
     </SettingsPage>
   );
 }

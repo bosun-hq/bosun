@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
-  extractRuntimeQuotaGroups, isRuntimeSignedIn, isVisibleRuntime, resetText, RUNTIME_CREDENTIAL_STATEMENT, runtimeBlock, runtimeMeta,
+  extractRuntimeQuotaGroups, isRuntimeSignedIn, formatResetFull, isVisibleRuntime, RUNTIME_CREDENTIAL_STATEMENT, runtimeBlock, runtimeMeta,
   runtimeSetup, runtimeUpdateRow, updateAgo, updateChecksState, VISIBLE_RUNTIMES, visibleMachineRuntimes,
   type BosunDataSource, type Machine, type RuntimeId, type RuntimeSummary,
 } from "@bosun/client-core";
@@ -230,7 +230,7 @@ export function RuntimeDetail({ machine, runtime: rt, now, onOpenUsage }: {
                 <div key={w.window}>
                   <small>
                     {WINDOWS[w.window]} · {w.limited && w.remaining === null ? "已达上限" : `剩余 ${w.percentText}`}
-                    {w.notStarted ? " · 未开始" : w.resetAt ? `，${resetText(w.resetAt, now)}` : ""}
+                    {w.notStarted ? " · 未开始" : w.resetAt ? `，${formatResetFull(w.resetAt, now)}` : ""}
                   </small>
                   {w.remaining !== null && (
                     <span className="set-quota__track">

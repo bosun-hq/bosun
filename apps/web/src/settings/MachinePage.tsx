@@ -16,7 +16,7 @@ export const CLEANUP_CHOICES: readonly ChoiceOption<WorkspaceCleanupAfter>[] = [
   { value: "24h", label: "24 小时后" },
 ];
 
-const glyphOf = (machine: Machine) => machine.os === "Linux" ? "server-thin" : /mini/i.test(machine.name) ? "mini" : "notebook";
+const machineGlyph = (machine: Machine) => machine.os === "Linux" ? "server-thin" : /mini/i.test(machine.name) ? "mini" : "notebook";
 
 /** One machine: its name and state, what other machines may do there, and removing it from the account. */
 export function MachinePage({ source, machine }: { source: BosunDataSource; machine: Machine }) {
@@ -27,7 +27,7 @@ export function MachinePage({ source, machine }: { source: BosunDataSource; mach
   const close = () => setDialog(undefined);
   return <>
     <header className="set-machine">
-      <span><Icon name={glyphOf(machine)} size={24} /></span>
+      <span><Icon name={machineGlyph(machine)} size={24} /></span>
       <div>
         <h2 data-testid="settings-machine-name">{machine.name}</h2>
         <p data-testid="settings-machine-status">
