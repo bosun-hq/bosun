@@ -11847,6 +11847,71 @@ pre.bosun-server-preview__frame {
   color: var(--subtitle);
 }
 
+.bosun-folders__head {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.bosun-folders__search {
+  min-height: 40px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--hairline);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--helper);
+}
+
+.bosun-folders__search svg {
+  flex: none;
+}
+
+.bosun-folders__search input {
+  min-width: 0;
+  flex: 1;
+  border: 0;
+  outline: 0;
+  background: none;
+  font: inherit;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--body);
+}
+
+.bosun-folders__search input::placeholder {
+  color: var(--helper);
+}
+
+.bosun-folders__hints {
+  padding: 8px 12px;
+  border-top: 1px solid var(--hairline);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.bosun-folders__item {
+  display: flex;
+  align-items: center;
+}
+
+.bosun-folders__item .bosun-folders__row {
+  flex: 1;
+}
+
+.bosun-folders__add {
+  height: 32px;
+  padding: 0 12px;
+  flex: none;
+  border-radius: 999px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--title);
+}
+
 .bosun-folders__list {
   height: 200px;
   margin: 0;
@@ -11884,6 +11949,8 @@ pre.bosun-server-preview__frame {
 
 .bosun-folders__path button:hover,
 .bosun-folders__row:hover:not(:disabled),
+.bosun-folders__row[data-highlight],
+.bosun-folders__add:hover:not(:disabled),
 .bosun-folders__row[aria-pressed="true"],
 .bosun-offline li button:hover {
   background: var(--fill);
@@ -12038,8 +12105,21 @@ pre.bosun-server-preview__frame {
 
 @media (max-width: 767px) {
   .bosun-folders__path,
+  .bosun-folders__search,
   .bosun-folders__row {
     min-height: 44px;
+  }
+
+  .bosun-folders__search input {
+    font-size: 16px;
+  }
+
+  .bosun-folders__add {
+    height: 44px;
+  }
+
+  .bosun-folders__hints {
+    display: none;
   }
 
   .bosun-folders__path button {

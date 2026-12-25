@@ -1280,6 +1280,11 @@ export interface BosunDataSource {
   browseFolders?(machineId: MachineId, navigation?: FolderNavigation): Promise<ProjectFolders>;
   /** Registers the folder a page shows. Returns its project ID, also when it was registered before. */
   addFolder?(machineId: MachineId, folder: string): Promise<string>;
+  /**
+   * Shows the system's folder chooser of this computer and registers what the person picks. `machineId` is this computer.
+   * Returns `undefined` when they pick nothing.
+   */
+  readonly chooseLocalFolder?: ((machineId: MachineId) => Promise<string | undefined>) | undefined;
   /** Registers one of the machine's `discovered` directories. */
   addDiscovered?(machineId: MachineId, candidate: string): Promise<string>;
   /** Clones `remote` into a new directory `name` inside the folder a page shows, and registers it. */

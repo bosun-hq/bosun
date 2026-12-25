@@ -96,6 +96,7 @@ mod device_removal;
 mod direct;
 mod ended_threads;
 mod follow_ups;
+mod local_folder;
 mod local_machine;
 mod local_sign_out;
 mod handover;

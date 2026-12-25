@@ -12,7 +12,7 @@ use bosun_client_core::{
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyBinding, ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled,
-    Subscription, Window, WindowAppearance, actions, div, prelude::FluentBuilder as _, px,
+    PathPromptOptions, Subscription, Window, WindowAppearance, actions, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit_assets::IconName;
@@ -396,6 +396,32 @@ impl BosunApp {
             }
         })
         .detach();
+
+        // The page cannot show the system's folder chooser itself.
+        if let Some(mut requests) = web_host.as_ref().and_then(DesktopWebHost::folder_requests) {
+            cx.spawn(async move |this, cx| {
+                while let Some(reply) = requests.recv().await {
+                    let chooser = this.update(cx, |_, cx| {
+                        cx.prompt_for_paths(PathPromptOptions {
+                            files: false,
+                            directories: true,
+                            multiple: false,
+                            prompt: Some("选择文件夹".into()),
+                        })
+                    });
+                    let Ok(chooser) = chooser else { break };
+                    match chooser.await {
+                        Ok(Ok(paths)) => {
+                            let _ = reply.send(paths.and_then(|paths| paths.into_iter().next()));
+                        }
+                        // Dropping `reply` tells the page that this computer has no chooser.
+                        Ok(Err(err)) => tracing::warn!("no folder chooser: {err}"),
+                        Err(_) => {}
+                    }
+                }
+            })
+            .detach();
+        }
 
         let keep_awake_active = state.settings.keep_awake_when_running;
         let settings_runtime_machine_id = selected_machine_id.clone();

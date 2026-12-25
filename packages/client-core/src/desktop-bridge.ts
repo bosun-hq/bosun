@@ -189,6 +189,8 @@ export interface DesktopBridgeConfig {
   readonly storage?: boolean;
   /** The host passes live messages to machines and back. Older ones cannot, so they offer no terminals. */
   readonly directMessages?: boolean;
+  /** The host can show the system's folder chooser. */
+  readonly folderChooser?: boolean;
   /** Of the app. The build is missing outside a bundle. */
   readonly version?: string;
   readonly build?: string | null;
@@ -3127,6 +3129,14 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   async addFolder(machineId: MachineId, folder: string): Promise<string> {
     const outcome = await this.dispatchAction({ kind: "addFolder", machineId, folder });
     return String(outcome.projectId);
+  }
+
+  get chooseLocalFolder(): ((machineId: MachineId) => Promise<string | undefined>) | undefined {
+    if (!this.config.folderChooser || this.isDemo()) return undefined;
+    return async machineId => {
+      const { projectId } = await this.dispatchAction({ kind: "chooseLocalFolder", machineId });
+      return typeof projectId === "string" ? projectId : undefined;
+    };
   }
 
   async addDiscovered(machineId: MachineId, candidate: string): Promise<string> {
