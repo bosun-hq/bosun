@@ -2178,7 +2178,8 @@ async fn handle_bridge_action(
                     version,
                     html,
                     text,
-                } => artifact_preview_outcome_json(&artifact_id, version, html, text),
+                    site,
+                } => artifact_preview_outcome_json(&artifact_id, version, html, text, site),
                 ActionOutcome::SearchResults(hits) => json!({ "kind": "searchResults", "hits": hits }),
                 ActionOutcome::SignedIn { account_id, email } => {
                     json!({ "kind": "signedIn", "accountId": account_id, "email": email })
@@ -2396,6 +2397,7 @@ fn artifact_preview_outcome_json(
     version: u64,
     html: Option<String>,
     text: Option<String>,
+    site: Option<bosun_client_core::SiteArchive>,
 ) -> Value {
     let mut out = json!({
         "kind": "artifactPreview",
@@ -2407,6 +2409,9 @@ fn artifact_preview_outcome_json(
     }
     if let Some(text) = text {
         out["text"] = json!(text);
+    }
+    if let Some(site) = site {
+        out["site"] = json!(site);
     }
     out
 }
@@ -2426,6 +2431,11 @@ fn sanitize_relative_path(raw_path: &str) -> Result<PathBuf, &'static str> {
     }
     Ok(out)
 }
+
+/// The empty page that an artifact's own page is written into (`apps/web/public/artifact-frame.html`).
+const ARTIFACT_FRAME: &str = "artifact-frame.html";
+/// It has no origin, reaches no network and opens no other frame. Keep this like `ARTIFACT_PAGE_CSP` in `apps/web/src/artifact/page.ts`.
+const ARTIFACT_FRAME_HEADERS: &str = "Content-Security-Policy: sandbox allow-scripts allow-forms allow-modals allow-downloads; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' data: blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; worker-src blob:; connect-src data: blob:; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'\r\n";
 
 async fn serve_static_asset(
     stream: &mut TcpStream,
@@ -2491,8 +2501,14 @@ async fn serve_static_asset(
     };
 
     let content_type = content_type_for(&canonical);
+    // The page's own policy would stop the scripts of an artifact, and a frame that has no address inherits it.
+    let framing = if rel == Path::new(ARTIFACT_FRAME) {
+        ARTIFACT_FRAME_HEADERS
+    } else {
+        "X-Frame-Options: DENY\r\n"
+    };
     let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\n{framing}X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
         bytes.len()
     );
     stream.write_all(header.as_bytes()).await?;
@@ -2570,6 +2586,27 @@ mod tests {
         assert_eq!(save("..\\.."), dir.path().join("file"));
         assert_eq!(save(".env"), dir.path().join("env"));
         assert_eq!(std::fs::read(dir.path().join("a.png")).expect("read"), b"a.png");
+    }
+
+    #[test]
+    fn only_the_empty_artifact_page_may_be_framed_and_it_has_no_origin() {
+        let bridge = RuntimeBridge::new(ClientEngine::new_demo()).expect("bridge");
+        let web = tempfile::tempdir().unwrap();
+        for name in ["index.html", ARTIFACT_FRAME, "other.html"] {
+            std::fs::write(web.path().join(name), "<!doctype html>").unwrap();
+        }
+        let host = DesktopWebHost::start(&bridge, web.path().to_owned()).expect("start host");
+        let addr = host.addr();
+        let head = |name: &str| {
+            let request = format!("GET /{name} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", addr.port());
+            let (status, head, _) = bridge.block_on(raw_http(addr, &request));
+            assert_eq!(status, 200);
+            head.to_ascii_lowercase()
+        };
+        let frame = head(ARTIFACT_FRAME);
+        assert!(frame.contains("content-security-policy: sandbox allow-scripts "), "{frame}");
+        assert!(frame.contains("frame-ancestors 'self'") && !frame.contains("allow-same-origin") && !frame.contains("x-frame-options"));
+        assert!(head("other.html").contains("x-frame-options: deny"));
     }
 
     #[test]
@@ -4225,11 +4262,11 @@ mod tests {
         );
         // ...and of the answer: the kind of content decides which single key carries it.
         assert_eq!(
-            artifact_preview_outcome_json("art_1", 3, Some("<h1>x</h1>".into()), None),
+            artifact_preview_outcome_json("art_1", 3, Some("<h1>x</h1>".into()), None, None),
             json!({ "kind": "artifactPreview", "artifactId": "art_1", "version": 3, "html": "<h1>x</h1>" })
         );
         assert_eq!(
-            artifact_preview_outcome_json("art_2", 1, None, Some("# notes".into())),
+            artifact_preview_outcome_json("art_2", 1, None, Some("# notes".into()), None),
             json!({ "kind": "artifactPreview", "artifactId": "art_2", "version": 1, "text": "# notes" })
         );
 

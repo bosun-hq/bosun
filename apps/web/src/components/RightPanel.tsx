@@ -261,6 +261,8 @@ export function RightPanel({
             theme={theme}
             loading={state?.loading ?? false}
             loadError={state?.error ?? null}
+            source={rest.source}
+            threadId={threadId}
             {...(onRetryArtifactLoad ? { onRetryLoad: () => onRetryArtifactLoad(threadId, artifactId) } : {})}
             onClose={() => close(tabKey(tab))}
             {...(external && item?.state === "active" ? { onOpenExternal: () => external(threadId, artifactId) } : {})}

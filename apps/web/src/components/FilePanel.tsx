@@ -46,7 +46,9 @@ const CodeLines = React.memo(function CodeLines({ lines, first, marked, digits }
   );
 });
 
-function CodeView({ path, text, asked }: { path: string; text: string; asked: Asked }) {
+const NO_LINE = {};
+
+export function CodeView({ path, text, asked = NO_LINE }: { path: string; text: string; asked?: Pick<Asked, "line"> }) {
   const box = useRef<HTMLDivElement>(null);
   const groups = useMemo(() => {
     const lines = runsByLine(highlightCode(text.replaceAll("\r\n", "\n").replace(/\n$/, ""), languageOfPath(path)));

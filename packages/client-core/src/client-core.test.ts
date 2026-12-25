@@ -1902,14 +1902,14 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
     const loadedS3 = session.thread(thr.thread)?.items.find(i => i.id === "art_byos_s3_02");
     expect(loadedS3?.kind === "artifact" ? loadedS3.previewHtml : "").toContain("BYOS S3 Artifact OK");
 
-    // 3. Multi-file static TAR bundle unpacks, inlines CSS + SVG, strips scripts
+    // 3. Multi-file static TAR bundle unpacks, inlines CSS + SVG, keeps its own scripts
     await session.loadArtifactPreview(thr.thread, "art_site_tar_03");
     const loadedSite = session.thread(thr.thread)?.items.find(i => i.id === "art_site_tar_03");
     const siteHtml = loadedSite?.kind === "artifact" ? (loadedSite.previewHtml ?? "") : "";
     expect(siteHtml).toContain("Multi-File Static Site");
     expect(siteHtml).toContain(".bundle-ok { color: #123456; }");
     expect(siteHtml).toContain("data:image/svg+xml;base64,");
-    expect(siteHtml).not.toContain("<script");
+    expect(siteHtml).toContain("<script");
 
     // 4. A change of the storage reaches the account, and a refused one changes nothing
     const storage = session.storage;

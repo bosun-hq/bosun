@@ -8,6 +8,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  type ArtifactItem,
   addQuote,
   withQuotes,
   type DraftQuote,
@@ -633,7 +634,21 @@ export function ThreadScreen({
             />
           );
         }
-        return <UserMessage item={item} phone={!desktop} last={item.id === lastMessage} onQuote={quote} onFork={forkFrom(item.id)} />;
+        const { via } = item;
+        const from = via && items.find((entry): entry is ArtifactItem => entry.kind === "artifact" && entry.id === via.artifact);
+        return (
+          <UserMessage
+            item={item}
+            phone={!desktop}
+            last={item.id === lastMessage}
+            onQuote={quote}
+            onFork={forkFrom(item.id)}
+            artifact={via && {
+              label: ["来自产物", from?.title, `v${via.version}`],
+              onOpen: from?.state === "active" && onOpenArtifact ? () => onOpenArtifact(threadId, from.id) : undefined,
+            }}
+          />
+        );
 
       case "assistant": {
         const live = !!item.streaming && summary.running;

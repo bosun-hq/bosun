@@ -1238,6 +1238,14 @@ fn first_message_command(thread: &str, text: &str) -> Value {
     json!({ "op": "send", "thread": thread, "delivery": "new", "text": text })
 }
 
+/// The files of a `site` artifact. The page unpacks them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SiteArchive {
+    /// base64url.
+    pub archive: String,
+    pub entry: Option<String>,
+}
+
 /// Structured result returned by `ClientEngine::dispatch`.
 #[derive(Debug, Clone)]
 pub enum ActionOutcome {
@@ -1268,12 +1276,13 @@ pub enum ActionOutcome {
     SubtaskMoved { handoff: Value },
     ArtifactOpened(ArtifactSessionInfo),
     /// Verified artifact content for an inline preview: `html` for an `html` artifact, `text`
-    /// for `markdown` / `text`.
+    /// for `markdown` / `text`, `site` for the archive of a `site`.
     ArtifactPreview {
         artifact_id: String,
         version: u64,
         html: Option<String>,
         text: Option<String>,
+        site: Option<SiteArchive>,
     },
     SearchResults(Vec<SearchHit>),
     RelayConnecting,
@@ -1667,6 +1676,7 @@ fn apply_artifact_record(d: &mut EngineData, thread_id: &str, record: ArtifactRe
             preview_url: kept_preview_url.filter(|_| unchanged),
             version,
             deleted: false,
+            replies: active.replies,
             ts_ms: active.updated_at,
         },
         ArtifactRecord::Deleted {
@@ -1685,6 +1695,7 @@ fn apply_artifact_record(d: &mut EngineData, thread_id: &str, record: ArtifactRe
             preview_url: None,
             version,
             deleted: true,
+            replies: false,
             ts_ms: *updated_at,
         },
     };
@@ -1873,6 +1884,14 @@ fn accept_file_reply(d: &mut EngineData, body: Value) -> Option<Value> {
         let _ = pending.waiter.send(result);
     }
     None
+}
+
+/// The artifact that a message was sent from. Anything else in the field is not shown.
+fn shown_via(data: &Value) -> Option<Value> {
+    let via = &data["via"];
+    let artifact = via["artifact"].as_str().filter(|id| crate::live_records::is_artifact_id(id))?;
+    let version = via["version"].as_u64().filter(|n| *n > 0)?;
+    (via["kind"] == "artifact").then(|| json!({ "artifact": artifact, "version": version }))
 }
 
 /// What the page may know of the files in a record: not where they are kept, and not their keys.
@@ -3912,6 +3931,7 @@ impl ClientEngine {
                         attachments: att_names,
                         files: vec![],
                         steer: false,
+                        via: None,
                         ts_ms: ts,
                     });
                     detail.is_running = true;
@@ -5998,14 +6018,8 @@ impl ClientEngine {
                         "this kind of artifact has no inline preview; open it in the browser",
                     )
                 };
-                let inline = |kind: ArtifactKind| {
-                    matches!(
-                        kind,
-                        ArtifactKind::Html | ArtifactKind::Markdown | ArtifactKind::Text
-                    )
-                };
                 // Demo artifacts are answered from the built-in blobs; Live ones only after the
-                // kind is known to be previewable, so a site archive is never downloaded for this.
+                // record says that the page can show them, so nothing is downloaded in vain.
                 let demo = {
                     let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
                     if guard.mode == EngineMode::Demo {
@@ -6024,27 +6038,29 @@ impl ClientEngine {
                             })
                         });
                         let (kind, version) = shown.unwrap_or((ArtifactKind::Html, 1));
-                        Some((kind, version, Arc::new(bytes.clone())))
-                    } else if !inline(verified_artifact_in(&guard, &thread_id, &artifact_id)?.kind)
-                    {
-                        return Err(unsupported());
+                        Some((kind, version, None, Arc::new(bytes.clone())))
                     } else {
+                        let meta = verified_artifact_in(&guard, &thread_id, &artifact_id)?;
+                        if meta.kind == ArtifactKind::Site && meta.bytes > MAX_SITE_PREVIEW_BYTES {
+                            return Err(artifact_error("too_large", "the site is too large for a preview"));
+                        }
                         None
                     }
                 };
-                let (kind, version, bytes) = match demo {
+                let (kind, version, entry, bytes) = match demo {
                     Some(found) => found,
                     None => {
                         let (meta, bytes) =
                             self.load_live_artifact(&thread_id, &artifact_id).await?;
-                        (meta.kind, meta.version, bytes)
+                        (meta.kind, meta.version, meta.entry, bytes)
                     }
                 };
                 // Lossy, like the web client: an artifact with a stray byte still previews.
-                let content = String::from_utf8_lossy(&bytes).into_owned();
-                let (html, text) = match kind {
-                    ArtifactKind::Html => (Some(content), None),
-                    ArtifactKind::Markdown | ArtifactKind::Text => (None, Some(content)),
+                let content = || Some(String::from_utf8_lossy(&bytes).into_owned());
+                let (html, text, site) = match kind {
+                    ArtifactKind::Html => (content(), None, None),
+                    ArtifactKind::Markdown | ArtifactKind::Text => (None, content(), None),
+                    ArtifactKind::Site => (None, None, Some(SiteArchive { archive: URL_SAFE_NO_PAD.encode(bytes.as_slice()), entry })),
                     _ => return Err(unsupported()),
                 };
                 Ok(ActionOutcome::ArtifactPreview {
@@ -6052,6 +6068,7 @@ impl ClientEngine {
                     version,
                     html,
                     text,
+                    site,
                 })
             }
 
@@ -12196,8 +12213,12 @@ const MACHINE_OPS: &[&str] = &[
     "scratch_list",
     "scratch_remove",
     "thread_delete",
+    "artifact_reply",
+    "artifact_delete",
 ];
 const MACHINE_SETTING_TTL_MS: i64 = 30_000;
+/// The same limit as in the browser (`MAX_WEB_SITE_ARCHIVE_BYTES`).
+const MAX_SITE_PREVIEW_BYTES: u64 = 32 * 1024 * 1024;
 
 /// What the clients read of a machine's inventory with the readers they share (`machine-settings.ts` in client-core).
 const MACHINE_REPORT_KEYS: &[&str] = &[
@@ -13419,6 +13440,7 @@ fn apply_verified_record_body(
                     attachments: vec![],
                     files: shown_attachments(&data),
                     steer: data["delivery"] == "steer",
+                    via: shown_via(&data),
                     ts_ms: ts,
                 };
                 if let Some(detail) = d.thread_details.get_mut(thread_id) {

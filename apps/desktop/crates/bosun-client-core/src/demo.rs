@@ -334,6 +334,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 attachments: vec!["gpui-and-web-migration.md".into()],
                 files: vec![],
                 steer: false,
+                via: None,
                 ts_ms: DEMO_BASE_TS - 240_000,
             },
             TimelineItemView::Reasoning {
@@ -387,6 +388,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 preview_url: None,
                 version: 1,
                 deleted: false,
+                replies: false,
                 ts_ms: DEMO_BASE_TS - 140_000,
             },
             TimelineItemView::ApprovalRequest {
@@ -586,6 +588,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 attachments: vec![],
                 files: vec![],
                 steer: false,
+                via: None,
                 ts_ms: DEMO_BASE_TS - 90_000,
             },
             TimelineItemView::AssistantMessage {
@@ -648,6 +651,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 attachments: vec![],
                 files: vec![],
                 steer: false,
+                via: None,
                 ts_ms: DEMO_BASE_TS - 3_700_000,
             },
             TimelineItemView::AssistantMessage {
