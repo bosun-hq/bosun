@@ -3932,14 +3932,10 @@ impl ClientEngine {
 
                 let is_scratch =
                     req.project_id.is_none() || req.workspace_mode == WorkspaceMode::Scratch;
-                let effective_mode = if req.runtime == RuntimeId::Agy {
-                    PermissionMode::ApprovalRequired
-                } else {
-                    let requested = canonical_permission_mode(req.permission_mode);
-                    match machine_cap {
-                        Some(cap) => PermissionMode::strictest(requested, cap),
-                        None => requested,
-                    }
+                let requested = canonical_permission_mode(req.permission_mode);
+                let effective_mode = match machine_cap {
+                    Some(cap) => PermissionMode::strictest(requested, cap),
+                    None => requested,
                 };
 
                 let first_text = initial_prompt.as_ref().filter(|text| !text.trim().is_empty());
@@ -10026,7 +10022,20 @@ fn effective_cap_for(
     {
         return Some(rt_cap);
     }
-    d.machine_permission_caps.get(machine_id).copied()
+    unnamed_runtime_cap(runtime, d.machine_permission_caps.get(machine_id).copied())
+}
+
+/// The cap of a runtime the daemon names none for. An older daemon takes Antigravity only when it asks.
+fn unnamed_runtime_cap(
+    runtime: RuntimeId,
+    machine_cap: Option<PermissionMode>,
+) -> Option<PermissionMode> {
+    match (runtime, machine_cap) {
+        (RuntimeId::Agy, Some(cap)) => {
+            Some(PermissionMode::strictest(cap, PermissionMode::ApprovalRequired))
+        }
+        (_, cap) => cap,
+    }
 }
 
 fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inventory: &Value) {
@@ -10240,7 +10249,10 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
                         .find(|m| m.is_default)
                         .or_else(|| models.first())
                         .map(|m| m.id.clone());
-                    let rt_cap = rt_caps.get(&rt_id).copied().or(machine_cap);
+                    let rt_cap = rt_caps
+                        .get(&rt_id)
+                        .copied()
+                        .or(unnamed_runtime_cap(rt_id, machine_cap));
                     Some(RuntimeStatusView {
                         id: rt_id,
                         display_name: rt_id.metadata().display_name.to_owned(),
@@ -11609,11 +11621,7 @@ fn restore_verified_state_from_store(
             .get("mode")
             .and_then(Value::as_str)
             .and_then(parse_wire_permission_mode)
-            .unwrap_or(if rt == RuntimeId::Agy {
-                PermissionMode::ApprovalRequired
-            } else {
-                PermissionMode::AutoEdit
-            });
+            .unwrap_or(PermissionMode::AutoEdit);
         let permission_mode = match cap {
             Some(c) => PermissionMode::strictest(raw_mode, c),
             None => canonical_permission_mode(raw_mode),
@@ -11983,11 +11991,7 @@ fn apply_verified_record_body(
             .and_then(Value::as_str)
             .and_then(parse_wire_runtime_id)
             .unwrap_or(RuntimeId::Claude);
-        let base_default = if initial_rt == RuntimeId::Agy {
-            PermissionMode::ApprovalRequired
-        } else {
-            PermissionMode::AutoEdit
-        };
+        let base_default = PermissionMode::AutoEdit;
         let default_mode = match effective_cap_for(d, writer_id, initial_rt) {
             Some(c) => PermissionMode::strictest(base_default, c),
             None => base_default,

@@ -333,6 +333,7 @@ export class DemoDataSource implements BosunDataSource {
         lastSeen: "刚刚",
         lastSeenAt: t - 12_000,
         workspaceCleanup: "24h",
+        permissionCaps: { claude: "full_access", codex: "full_access", agy: "full_access" },
         supportsWorktree: true,
         supportsScratch: true,
         supportsProjectChat: true,
@@ -1271,7 +1272,7 @@ export function deriveWebPushCekAndNonce(
             taskCount: 2,
             callerMode: "auto_edit",
             reasons: ["untrusted_remote_target:edge-node-03"],
-            impact: "向未受信远程机器 edge-node-03 派发 2 项隔离工作树任务（不高于 approval_required 上限）",
+            impact: "向未受信远程机器 edge-node-03 派发 2 项隔离工作树任务",
             targets: [
               {
                 machine: "edge-node-03",
@@ -1300,9 +1301,9 @@ export function deriveWebPushCekAndNonce(
             name: "spawn_tasks",
             writes: true,
             args: [
-              ["targets", "edge-node-03 (未受信 · cap=approval_required)"],
+              ["targets", "edge-node-03 （未受信）"],
               ["tasks", "2 项 · 隔离工作树回归验证 + Safari 推送探活"],
-              ["callerMode", "auto_edit（未映射为 full_access）"],
+              ["callerMode", "自动"],
             ],
           },
         },
@@ -2667,9 +2668,7 @@ export function deriveWebPushCekAndNonce(
     const id = input.id?.thread ?? `thr_${ts.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     const title = input.title || input.text.trim().split("\n")[0]?.slice(0, 48) || "新建对话";
 
-    const effectiveMode: PermissionMode = input.runtimeId === "agy"
-      ? "approval_required"
-      : (input.permissionMode ?? "auto_edit");
+    const effectiveMode: PermissionMode = input.permissionMode ?? "auto_edit";
 
     const snap: ThreadSnapshot = {
       summary: {

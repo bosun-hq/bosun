@@ -756,18 +756,13 @@ impl BosunApp {
         self.close_popovers();
 
         if self.active_view == AppView::NewThread {
-            let effective_permission_mode = if self.draft_runtime == bosun_client_core::bosun_protocol::RuntimeId::Agy {
-                PermissionMode::ApprovalRequired
-            } else {
-                self.draft_permission_mode
-            };
             let req = CreateThreadRequest {
                 machine_id: self.selected_machine_id.clone(),
                 project_id: self.selected_project_id.clone(),
                 workspace_mode: self.draft_workspace_mode,
                 runtime: self.draft_runtime,
                 model: Some(self.draft_model.clone()),
-                permission_mode: effective_permission_mode,
+                permission_mode: self.draft_permission_mode,
                 title: None,
                 initial_prompt: Some(text),
                 effort: None,

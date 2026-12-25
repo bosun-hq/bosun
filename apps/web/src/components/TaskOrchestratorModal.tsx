@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Plus, X } from "lucide-react";
 import {
   runtimeMeta,
+  runtimeModeCap,
   strictestMode,
   visibleMachineRuntimes,
   type BosunDataSource,
@@ -201,10 +202,6 @@ export function TaskOrchestratorModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
-  const [profileConsentKey, setProfileConsentKey] = useState<string | null>(null);
-
-  const currentConsentKey = JSON.stringify([leadMachineId, leadProjectId, leadRuntimeId]);
-  const profileConsentOpen = profileConsentKey !== null && profileConsentKey === currentConsentKey;
 
   const peersEnabled = workers.length >= 2 && (peersManual ?? true);
   const leadMachine = eligibleMachines.find(m => m.id === leadMachineId);
@@ -212,13 +209,6 @@ export function TaskOrchestratorModal({
   const leadProject = leadProjects.find(p => p.id === leadProjectId);
   const leadRuntimes = runtimesFor(leadMachineId);
   const leadRuntime = leadRuntimes.find(r => r.id === leadRuntimeId);
-
-  // Invalidate any open profile consent if lead selection changed
-  useEffect(() => {
-    if (profileConsentKey !== null && profileConsentKey !== currentConsentKey) {
-      setProfileConsentKey(null);
-    }
-  }, [profileConsentKey, currentConsentKey]);
 
   const isDirty =
     !submitting && (goal.trim().length > 0 || workers.some(w => w.prompt.trim().length > 0));
@@ -238,9 +228,7 @@ export function TaskOrchestratorModal({
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        if (profileConsentOpen) {
-          setProfileConsentKey(null);
-        } else if (confirmDiscard) {
+        if (confirmDiscard) {
           setConfirmDiscard(false);
         } else {
           requestClose();
@@ -249,7 +237,7 @@ export function TaskOrchestratorModal({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [profileConsentOpen, confirmDiscard, isDirty, submitting]);
+  }, [confirmDiscard, isDirty, submitting]);
 
   const blockedReason: string | null =
     source.connection() !== "connected"
@@ -304,7 +292,6 @@ export function TaskOrchestratorModal({
     if (!nextRuntimes.some(r => r.id === leadRuntimeId)) {
       setLeadRuntimeId(nextRuntimes[0]?.id ?? "");
     }
-    setProfileConsentKey(null);
     setError(null);
   };
 
@@ -339,7 +326,7 @@ export function TaskOrchestratorModal({
     setError(null);
   };
 
-  const executeStart = async (confirmedConsentKey: string | null) => {
+  const executeStart = async () => {
     if (submitting) return;
     if (source.connection() !== "connected") {
       setError("当前已离线，重新连接后可发起编排。");
@@ -402,13 +389,6 @@ export function TaskOrchestratorModal({
       });
     }
 
-    const submissionConsentKey = JSON.stringify([liveLead.id, liveLeadProject.id, liveLeadRuntime.id]);
-    // Antigravity (`agy`) uses `agy_native_default` profile -> require explicit consent bound to current lead tuple.
-    if (liveLeadRuntime.id === "agy" && confirmedConsentKey !== submissionConsentKey) {
-      setProfileConsentKey(submissionConsentKey);
-      return;
-    }
-
     const plan: OrchestrationPlan = {
       goal: goal.trim(),
       lead: {
@@ -424,12 +404,7 @@ export function TaskOrchestratorModal({
     };
 
     const prompt = buildOrchestrationPrompt(plan);
-    const machineCap =
-      liveLead.permissionCaps?.[liveLeadRuntime.id] ?? liveLead.permissionCap ?? "full_access";
-    const permissionMode: PermissionMode =
-      liveLeadRuntime.id === "agy"
-        ? strictestMode("approval_required", machineCap)
-        : strictestMode("auto_edit", machineCap);
+    const permissionMode = strictestMode("auto_edit", runtimeModeCap(liveLead, liveLeadRuntime.id));
 
     setSubmitting(true);
     setError(null);
@@ -587,7 +562,6 @@ export function TaskOrchestratorModal({
                         options={leadRuntimes.map(rt => ({ value: rt.id, label: rt.label }))}
                         onChange={val => {
                           setLeadRuntimeId(val);
-                          setProfileConsentKey(null);
                           setError(null);
                         }}
                       />
@@ -803,7 +777,7 @@ export function TaskOrchestratorModal({
                     data-testid="orchestrator-start"
                     className="btn btn--primary btn--sm"
                     disabled={!canSubmit}
-                    onClick={() => void executeStart(null)}
+                    onClick={() => void executeStart()}
                   >
                     {submitting ? "正在启动…" : "开始编排"}
                   </button>
@@ -813,55 +787,6 @@ export function TaskOrchestratorModal({
           )}
         </div>
       </div>
-
-      {/* Native profile consent dialog when lead runtime is Antigravity (`agy_native_default`) */}
-      {profileConsentOpen && leadMachine && leadProject && (
-        <div className="bosun-dialog-backdrop" style={{ zIndex: 90 }}>
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="确认使用原生配置启动主控线程"
-            data-testid="orchestrator-profile-consent"
-            className="bosun-dialog"
-            onClick={e => e.stopPropagation()}
-          >
-            <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600, color: "var(--title)" }}>
-              使用 Antigravity 原生配置启动主控线程
-            </h3>
-            <p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.6, color: "var(--body)" }}>
-              将在 <strong>{leadMachine.name}</strong> 的项目 <strong>{leadProject.name}</strong> 中以受控原生配置{" "}
-              <code className="mono">agy_native_default</code> 启动主控线程：
-            </p>
-            <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13, lineHeight: 1.6, color: "var(--subtitle)" }}>
-              <li>主控线程固定以「需审批（approval_required）」模式运行。</li>
-              <li>子任务派发需经过验证后执行。</li>
-              <li>哪些操作需要批准由 Antigravity 自己决定，修改文件（包括项目以外的文件）也可能不经询问。</li>
-            </ul>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
-              <button
-                type="button"
-                data-testid="orchestrator-profile-cancel"
-                className="btn btn--ghost btn--sm"
-                onClick={() => setProfileConsentKey(null)}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                data-testid="orchestrator-profile-confirm"
-                className="btn btn--primary btn--sm"
-                onClick={() => {
-                  const key = profileConsentKey;
-                  setProfileConsentKey(null);
-                  void executeStart(key);
-                }}
-              >
-                确认并开始编排
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </>
   );
 }

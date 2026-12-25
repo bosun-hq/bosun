@@ -1545,7 +1545,7 @@ async fn handle_interrupt(
 /// Emits an updated canonical `itm_thread` (`kind: "thread"`, `status: "completed"`) header
 /// record reflecting the current `ThreadRuntimeState` so connected clients immediately update
 /// `location.permissionMode`, `location.mode`, `location.model`, and `writerSettings`.
-fn emit_thread_header_update(shared: &EngineShared, thread_id: &str) {
+pub(crate) fn emit_thread_header_update(shared: &EngineShared, thread_id: &str) {
     let now = Utc::now().timestamp_millis();
     let header_opt = {
         let mut threads = shared.threads.lock().unwrap();
@@ -1671,6 +1671,10 @@ async fn handle_thread_settings(
             if exp_epoch != st.runtime_epoch {
                 return session.send_rejected(shared, sender, cmd_id, "stale_runtime");
             }
+        }
+        // Antigravity never asks for everything, so it can't be held to reading.
+        if parsed_mode == Some(PermissionMode::ReadOnly) && profile_for_runtime(st.runtime).is_some() {
+            return session.send_rejected(shared, sender, cmd_id, "unsupported_setting");
         }
         let before = RunSettings::of(st);
         let settings = match before.patched(body, &shared.models_of(st.runtime)) {
@@ -1810,12 +1814,7 @@ async fn handle_thread_runtime_switch(
 
     let new_epoch = current_epoch + 1;
     let now_ms = Utc::now().timestamp_millis();
-    let target_cap = if profile_for_runtime(parsed.runtime).is_some() {
-        PermissionMode::strictest(PermissionMode::ApprovalRequired, shared.permissions.mode_cap())
-    } else {
-        shared.permissions.mode_cap()
-    };
-    let narrowed_mode = PermissionMode::strictest(current_mode, target_cap);
+    let narrowed_mode = PermissionMode::strictest(current_mode, shared.permissions.mode_cap());
     let parsed_effort = parsed
         .effort
         .as_deref()
@@ -2868,6 +2867,14 @@ async fn handle_permission_command(
     let now_ms = Utc::now().timestamp_millis();
     let ckpt = current_proto_ckpt(session);
     let extra_mcp_rules = shared.mcp.managed_permission_rules();
+    let reading_only = body["op"] == "permission_mode_set"
+        && body["mode"] == "read_only"
+        && body["thread"].as_str().is_some_and(|thread| {
+            shared.threads.lock().unwrap().get(thread).is_some_and(|st| profile_for_runtime(st.runtime).is_some())
+        });
+    if reading_only {
+        return session.send_rejected(shared, sender, cmd_id, "unsupported_setting");
+    }
 
     let res = shared.permissions.handle_command(
         body,
@@ -4134,19 +4141,13 @@ fn handle_canonical_task_spawn(
     }
 
     let expected_profile = profile_for_runtime(runtime);
-    let mut cap = PermissionMode::strictest(
+    let cap = PermissionMode::strictest(
         cfg.task_approval_cap.unwrap_or(PermissionMode::Auto),
         shared.permissions.mode_cap(),
     );
     if expected_profile.is_some() || profile.is_some() {
         if expected_profile != profile.as_deref()
-            || requested_mode != PermissionMode::ApprovalRequired
-        {
-            return record_refusal_and_ack("runtime_not_allowed", runtime);
-        }
-        cap = PermissionMode::strictest(cap, PermissionMode::ApprovalRequired);
-        if PermissionMode::strictest(PermissionMode::ApprovalRequired, cap)
-            != PermissionMode::ApprovalRequired
+            || PermissionMode::strictest(requested_mode, cap) == PermissionMode::ReadOnly
         {
             return record_refusal_and_ack("runtime_not_allowed", runtime);
         }

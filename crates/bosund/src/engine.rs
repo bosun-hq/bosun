@@ -3332,14 +3332,7 @@ pub(crate) fn provision_child_thread_for_subtask(
         }
     }
 
-    let target_cap = if profile_for_runtime(input.runtime).is_some() {
-        PermissionMode::strictest(PermissionMode::ApprovalRequired, shared.permissions.mode_cap())
-    } else {
-        shared.permissions.mode_cap()
-    };
-    let effective_mode = shared
-        .permissions
-        .set_thread_mode(input.child_thread, PermissionMode::strictest(input.mode, target_cap));
+    let effective_mode = shared.permissions.set_thread_mode(input.child_thread, input.mode);
     let profile = profile_for_runtime(input.runtime).map(str::to_owned);
     let parsed_effort = input
         .effort
@@ -8373,6 +8366,7 @@ async fn run_in_process_engine(
             continue;
         }
         backfill_missing_workspace_record(&shared, &tid);
+        crate::mode_defaults::record(&shared, &tid);
         let reconciled = shared.reconcile_orphaned_thread_items(&tid, "daemon_restarted", true);
         if reconciled > 0 {
             info!(
@@ -9515,6 +9509,8 @@ fn apply_opened_grant(
                 let mut has_workspace_record = false;
                 let mut hydrated_clean_at: Option<(u64, u64)> = None;
                 let mut moved: Option<Value> = None;
+                let modes_chosen_since = shared.permissions.modes_chosen_since();
+                let mut chosen_mode = crate::mode_defaults::ChosenMode::default();
 
                 {
                     let mut full_epoch_scanned = true;
@@ -9606,6 +9602,7 @@ fn apply_opened_grant(
                                 if let Some(tid) = body.data.get("task").and_then(Value::as_str) {
                                     task_id = Some(tid.to_owned());
                                 }
+                                chosen_mode.read(&body, modes_chosen_since);
                                 last_header = Some(body);
                             }
                             crate::thread_move::MOVED_KIND => moved = Some(body.data),
@@ -9686,6 +9683,10 @@ fn apply_opened_grant(
                     }
                 }
 
+                // A child takes the mode of the thread that started it.
+                if parent_thread.is_none() {
+                    mode = chosen_mode.instead_of(mode);
+                }
                 let effective_mode = shared.permissions.set_thread_mode(&opened.scope, mode);
                 threads.insert(
                     opened.scope.clone(),
@@ -9788,6 +9789,7 @@ fn apply_opened_grant(
                     "reconciled orphaned waiting/running records after daemon restart"
                 );
             }
+            crate::mode_defaults::record(shared, &opened.scope);
             shared.seed_after_restart(&opened.scope);
             resume_thread_tasks(shared, &opened.scope);
         }
@@ -9803,6 +9805,7 @@ fn apply_opened_grant(
 /// and what waited goes on. The uplink sends its records in order whenever the relay can take them.
 fn settle_opened_thread(shared: &EngineShared, thread: &str) {
     backfill_missing_workspace_record(shared, thread);
+    crate::mode_defaults::record(shared, thread);
     let reconciled = shared.reconcile_orphaned_thread_items(thread, "daemon_restarted", true);
     if reconciled > 0 {
         info!(%thread, reconciled, "reconciled orphaned waiting/running records after daemon restart");
@@ -12797,7 +12800,7 @@ pub(crate) mod tests {
         assert!(inv["permissionCaps"]["claude"].is_object());
         assert!(inv["permissionCaps"]["codex"].is_object());
         // Antigravity must NOT advertise Bosun permissionModes.
-        assert!(inv["permissionCaps"].get("agy").is_none());
+        assert_eq!(inv["permissionCaps"]["agy"]["modes"][0], "approval_required");
         assert!(inv["mcpServers"].is_array());
         assert!(inv["workspaceCleanup"]["after"].is_string());
         assert!(inv["workspaceCleanup"]["bytes"].is_u64());
@@ -14436,7 +14439,7 @@ done
         assert_eq!(settings_notice.data["model"], "gpt-6.3-astra");
         assert_eq!(settings_notice.data["effort"], "high");
 
-        // 3. Fix 2: `thread_runtime_switch` from `codex` (`full_access`) -> `agy` MUST narrow mode to `approval_required`!
+        // 3. Fix 2: `thread_runtime_switch` from `codex` (`full_access`) -> `agy` keeps the thread's mode.
         let switch_reply_id = send_cmd(
             &mut client,
             "cmd_qa_switch_agy",
@@ -14461,21 +14464,20 @@ done
         .unwrap();
         assert_eq!(switch_res["outcome"], "accepted");
 
-        // Verify in-memory ThreadRuntimeState AND PermissionPolicyStore both narrowed to ApprovalRequired!
         assert_eq!(
             daemon.shared.threads.lock().unwrap()[&thread_id].mode,
-            PermissionMode::ApprovalRequired
+            PermissionMode::FullAccess
         );
         assert_eq!(
             daemon.permissions.thread_mode(&thread_id),
-            Some(PermissionMode::ApprovalRequired)
+            Some(PermissionMode::FullAccess)
         );
         let switch_header = daemon.shared.threads.lock().unwrap()[&thread_id]
             .last_header
             .clone()
             .unwrap();
         assert_eq!(switch_header.data["runtime"], "agy");
-        assert_eq!(switch_header.data["mode"], "approval_required");
+        assert_eq!(switch_header.data["mode"], "full_access");
         let events = &daemon.shared.events;
         let stored = events.get_thread(&thread_id).unwrap().unwrap();
         assert_eq!(stored.runtime, RuntimeId::Agy);

@@ -26,7 +26,7 @@ use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use tracing::{debug, warn};
 
 use crate::approvals::{
-    classify_approval_path, compute_bind_digest, compute_exact_action_key, compute_question_bind,
+    canonical_permission_mode, classify_approval_path, compute_bind_digest, compute_exact_action_key, compute_question_bind,
     denied_project_component, sha256_b64u, ActionKind, ApprovalChoice, ApprovalPolicyAction,
     ApprovalScope, ApprovalType, PendingApprovalDetails, PolicyEvalContext, QuestionAnswerEntry,
     QuestionDef, QuestionOptionDef,
