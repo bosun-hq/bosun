@@ -21,7 +21,7 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command as StdCommand, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -74,7 +74,9 @@ const MAX_ZST_DECOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
 const USAGE_SCAN_WORKERS: usize = 4;
 /// Bounded file batch size for low-RSS streaming SQLite-cached scans.
 const USAGE_SCAN_BATCH_SIZE: usize = 64;
-const USAGE_CACHE_SCHEMA_VERSION: &str = "v2";
+/// Cached files are read again when this or the price table changes.
+const USAGE_CACHE_SCHEMA_VERSION: &str = "v3";
+const USAGE_CLAIM_BATCH: usize = 512;
 pub const CLAUDE_USAGE_PROBE_TIMEOUT_SECS: u64 = 15;
 pub const MAX_CLAUDE_PROBE_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 
@@ -281,7 +283,7 @@ fn local_host_machine_id() -> Option<&'static str> {
         .get_or_init(|| {
             #[cfg(target_os = "macos")]
             {
-                if let Ok(out) = StdCommand::new("/usr/sbin/ioreg")
+                if let Ok(out) = std::process::Command::new("/usr/sbin/ioreg")
                     .args(["-rd1", "-c", "IOPlatformExpertDevice"])
                     .stdin(Stdio::null())
                     .stderr(Stdio::null())
@@ -2737,34 +2739,6 @@ pub fn parse_codex_line(line: &str, ctx: &mut CodexFileContext) -> ParsedLine {
 // 6. Bounded Line Streaming & Incremental (mtime, size) File Cache
 // ---------------------------------------------------------------------------
 
-/// Locates the system `zstd` binary for streaming Codex `.jsonl.zst` archives.
-pub fn find_zstd_binary() -> Option<&'static Path> {
-    static ZSTD_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
-    ZSTD_BIN
-        .get_or_init(|| {
-            for candidate in [
-                "/opt/homebrew/bin/zstd",
-                "/usr/local/bin/zstd",
-                "/usr/bin/zstd",
-            ] {
-                let p = Path::new(candidate);
-                if p.is_file() {
-                    return Some(p.to_path_buf());
-                }
-            }
-            if let Ok(path_var) = env::var("PATH") {
-                for dir in env::split_paths(&path_var) {
-                    let cand = dir.join("zstd");
-                    if cand.is_file() {
-                        return Some(cand);
-                    }
-                }
-            }
-            None
-        })
-        .as_deref()
-}
-
 fn is_zst_path(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -2886,48 +2860,23 @@ where
     Ok(total_bytes)
 }
 
-/// Streams a JSONL (or `.jsonl.zst` via `zstd -dc --stdout`) file line-by-line with a hard cap on
-/// single-line buffer size so whole files are never loaded into RAM and oversized lines are skipped
-/// without unbounded allocation.
+/// Streams a JSONL (or `.jsonl.zst`) file line-by-line with a hard cap on single-line buffer size so
+/// whole files are never loaded into RAM and oversized lines are skipped without unbounded allocation.
 fn stream_jsonl_file<F>(path: &Path, max_line_bytes: usize, on_line: F) -> std::io::Result<u64>
 where
     F: FnMut(&str),
 {
-    if is_zst_path(path) {
-        let Some(zstd_bin) = find_zstd_binary() else {
-            return Ok(0);
-        };
-        let mut child = StdCommand::new(zstd_bin)
-            .args(["-dc", "--stdout"])
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(std::io::Error::other("zstd missing stdout pipe"));
-        };
-        let read_res =
-            stream_jsonl_reader(stdout, max_line_bytes, Some(MAX_ZST_DECOMPRESSED_BYTES), on_line);
-        if read_res.is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return read_res;
-        }
-        let status = child.wait()?;
-        if !status.success() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "zstd exited with non-zero status",
-            ));
-        }
-        return read_res;
-    }
-
     let file = File::open(path)?;
+    if is_zst_path(path) {
+        let decoder = zstd::stream::read::Decoder::new(file)?;
+        return stream_jsonl_reader(decoder, max_line_bytes, Some(MAX_ZST_DECOMPRESSED_BYTES), on_line);
+    }
     stream_jsonl_reader(file, max_line_bytes, None, on_line)
+}
+
+/// A root that nobody created yet is empty, but one that cannot be read hides usage.
+fn is_unreadable_root(root: &Path) -> bool {
+    fs::read_dir(root).is_err_and(|err| err.kind() != std::io::ErrorKind::NotFound)
 }
 
 fn collect_jsonl_files(root: &Path, include_zst: bool, out: &mut Vec<PathBuf>) {
@@ -3257,6 +3206,8 @@ impl UsageScanRoots {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageScanStats {
+    /// Agents whose log folder exists but cannot be read.
+    pub unreadable_roots: usize,
     pub files: usize,
     pub parsed_files: usize,
     pub cached_files: usize,
@@ -3510,7 +3461,7 @@ fn parse_single_file_stateless(
     max_line_bytes: usize,
 ) -> (CachedFileEntry, u64) {
     if runtime == RuntimeId::Agy {
-        let (events, bytes) = scan_agy_conversation_db(path);
+        let (events, bytes) = scan_agy_conversation_db(path).unwrap_or_default();
         return (
             CachedFileEntry {
                 runtime,
@@ -3758,7 +3709,7 @@ fn encode_sqlite_file_uri(path: &Path, has_wal: bool) -> String {
 /// `busy_timeout=0` (and `?immutable=1` when no `-wal` sidecar exists) so it NEVER creates
 /// sidecars or blocks live Antigravity writers, and queries ONLY token/model/timestamp counters
 /// from `steps.metadata` and `gen_metadata.data` (never transcript or tool payload text).
-fn scan_agy_conversation_db(path: &Path) -> (Vec<UsageEvent>, u64) {
+fn scan_agy_conversation_db(path: &Path) -> Option<(Vec<UsageEvent>, u64)> {
     let mut wal_os = path.as_os_str().to_os_string();
     wal_os.push("-wal");
     let wal_meta = fs::metadata(Path::new(&wal_os)).ok();
@@ -3771,13 +3722,14 @@ fn scan_agy_conversation_db(path: &Path) -> (Vec<UsageEvent>, u64) {
         | SqliteOpenFlags::SQLITE_OPEN_URI
         | SqliteOpenFlags::SQLITE_OPEN_NO_MUTEX;
     let Ok(conn) = SqliteConnection::open_with_flags(&uri, flags) else {
-        return (Vec::new(), 0);
+        return None;
     };
     if conn
         .execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA busy_timeout=0;")
+        .and_then(|()| conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())))
         .is_err()
     {
-        return (Vec::new(), 0);
+        return None;
     }
 
     let has_table = |name: &str| -> bool {
@@ -3789,7 +3741,7 @@ fn scan_agy_conversation_db(path: &Path) -> (Vec<UsageEvent>, u64) {
         .is_ok()
     };
     if !has_table("steps") {
-        return (Vec::new(), bytes_read);
+        return Some((Vec::new(), bytes_read));
     }
 
     let mut models: HashMap<String, String> = HashMap::new();
@@ -3924,7 +3876,7 @@ fn scan_agy_conversation_db(path: &Path) -> (Vec<UsageEvent>, u64) {
         }
     }
 
-    (events, bytes_read)
+    Some((events, bytes_read))
 }
 
 /// Drops live `RecordedTurnUsage` rows for `agy` sessions already covered by an Antigravity
@@ -5523,11 +5475,16 @@ fn resolve_fallback_account_id(
         .cloned()
 }
 
-/// Stable cache key identifying the schema version and timezone mapping of a `DayZone`.
+/// Stable cache key identifying the schema version, the prices and the timezone mapping of a `DayZone`.
 pub fn day_zone_cache_key(zone: DayZone) -> String {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    let version = VERSION.get_or_init(|| {
+        let digest = sha256_parts(&[format!("{PRICES:?}").as_bytes()]);
+        format!("{USAGE_CACHE_SCHEMA_VERSION}-{:02x}{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2], digest[3])
+    });
     match zone {
-        DayZone::Utc => format!("{USAGE_CACHE_SCHEMA_VERSION}:utc"),
-        DayZone::FixedOffsetSecs(secs) => format!("{USAGE_CACHE_SCHEMA_VERSION}:fixed:{secs}"),
+        DayZone::Utc => format!("{version}:utc"),
+        DayZone::FixedOffsetSecs(secs) => format!("{version}:fixed:{secs}"),
         DayZone::Local => {
             let tz_env = env::var("TZ").unwrap_or_default();
             let jan = DateTime::<Utc>::from_timestamp(1_767_225_600, 0)
@@ -5536,7 +5493,7 @@ pub fn day_zone_cache_key(zone: DayZone) -> String {
             let jul = DateTime::<Utc>::from_timestamp(1_782_864_000, 0)
                 .map(|t| t.with_timezone(&Local).offset().local_minus_utc())
                 .unwrap_or(0);
-            format!("{USAGE_CACHE_SCHEMA_VERSION}:local:{jan}:{jul}:{tz_env}")
+            format!("{version}:local:{jan}:{jul}:{tz_env}")
         }
     }
 }
@@ -5585,9 +5542,17 @@ fn dedup_key_fingerprint(key: &str) -> [u8; 16] {
     out
 }
 
+fn usage_file_id(path: &str) -> i64 {
+    let digest = sha256_parts(&[path.as_bytes()]);
+    i64::from_le_bytes(digest[..8].try_into().unwrap())
+}
+
 /// Streaming single-file accumulator that folds each parsed JSONL line directly into tiny
 /// day/hour buckets without ever materializing a full-file `Vec<UsageEvent>` in memory.
-struct CompactFileUsageAccumulator {
+struct CompactFileUsageAccumulator<'a> {
+    /// Says which requests no other file counts already: a resumed or forked session copies them.
+    claim: &'a dyn Fn(&[[u8; 16]]) -> Vec<bool>,
+    waiting: Vec<(Option<[u8; 16]>, UsageEvent)>,
     zone: DayZone,
     hour_retain_since_ms: i64,
     seen_keys: HashSet<[u8; 16]>,
@@ -5604,9 +5569,11 @@ struct CompactFileUsageAccumulator {
     max_event_ts_ms: Option<i64>,
 }
 
-impl CompactFileUsageAccumulator {
-    fn new(zone: DayZone, hour_retain_since_ms: i64) -> Self {
+impl<'a> CompactFileUsageAccumulator<'a> {
+    fn new(zone: DayZone, hour_retain_since_ms: i64, claim: &'a dyn Fn(&[[u8; 16]]) -> Vec<bool>) -> Self {
         Self {
+            claim,
+            waiting: Vec::new(),
             zone,
             hour_retain_since_ms,
             seen_keys: HashSet::new(),
@@ -5645,8 +5612,19 @@ impl CompactFileUsageAccumulator {
             }
         }
         if let Some(ev) = parsed.usage {
-            if let Some(prev) = self.pending_event.replace(ev) {
-                self.fold_event(&prev);
+            match self.pending_event.as_mut() {
+                // Claude repeats a message for each of its blocks. An early one can miss output.
+                Some(prev) if ev.dedup_key.is_some() && prev.dedup_key == ev.dedup_key => {
+                    self.duplicates += 1;
+                    if ev.output > prev.output {
+                        *prev = ev;
+                    }
+                }
+                _ => {
+                    if let Some(prev) = self.pending_event.replace(ev) {
+                        self.fold_event(prev);
+                    }
+                }
             }
         }
         if let Some(corr) = parsed.speed_correction {
@@ -5664,13 +5642,32 @@ impl CompactFileUsageAccumulator {
         }
     }
 
-    fn fold_event(&mut self, ev: &UsageEvent) {
-        if let Some(ref key) = ev.dedup_key {
-            if !self.seen_keys.insert(dedup_key_fingerprint(key)) {
+    fn fold_event(&mut self, ev: UsageEvent) {
+        let key = ev.dedup_key.as_deref().map(dedup_key_fingerprint);
+        if key.is_some_and(|key| !self.seen_keys.insert(key)) {
+            self.duplicates += 1;
+            return;
+        }
+        self.waiting.push((key, ev));
+        if self.waiting.len() >= USAGE_CLAIM_BATCH {
+            self.settle();
+        }
+    }
+
+    fn settle(&mut self) {
+        let waiting = std::mem::take(&mut self.waiting);
+        let keys: Vec<[u8; 16]> = waiting.iter().filter_map(|(key, _)| *key).collect();
+        let mut ours = (self.claim)(&keys).into_iter();
+        for (key, ev) in waiting {
+            if key.is_some() && ours.next() == Some(false) {
                 self.duplicates += 1;
-                return;
+            } else {
+                self.count_event(&ev);
             }
         }
+    }
+
+    fn count_event(&mut self, ev: &UsageEvent) {
         self.events += 1;
         if ev.ts <= 0 || ev.ts > MAX_SAFE_TIMESTAMP_MS {
             return;
@@ -5784,8 +5781,9 @@ impl CompactFileUsageAccumulator {
 
     fn finish(mut self) -> CompactFileUsageSummary {
         if let Some(last) = self.pending_event.take() {
-            self.fold_event(&last);
+            self.fold_event(last);
         }
+        self.settle();
         let mut session_owners: Vec<(String, String)> = self.session_owners.into_iter().collect();
         session_owners.sort();
         let mut codex_accounts: Vec<String> = self.codex_accounts.into_iter().collect();
@@ -5805,38 +5803,38 @@ impl CompactFileUsageAccumulator {
     }
 }
 
+/// `None` when the file cannot be read now, so that an earlier reading of it stays.
 fn stream_fold_single_file_compact(
     runtime: RuntimeId,
     path: &Path,
     zone: DayZone,
     hour_retain_since_ms: i64,
     max_line_bytes: usize,
-) -> (CompactFileUsageSummary, u64) {
-    let mut acc = CompactFileUsageAccumulator::new(zone, hour_retain_since_ms);
+    claim: &dyn Fn(&[[u8; 16]]) -> Vec<bool>,
+) -> Option<(CompactFileUsageSummary, u64)> {
+    let mut acc = CompactFileUsageAccumulator::new(zone, hour_retain_since_ms, claim);
     if runtime == RuntimeId::Agy {
-        let (events, bytes) = scan_agy_conversation_db(path);
-        for ev in &events {
+        let (events, bytes) = scan_agy_conversation_db(path)?;
+        for ev in events {
             acc.fold_event(ev);
         }
-        return (acc.finish(), bytes);
+        return Some((acc.finish(), bytes));
     }
 
     let mut claude_ctx = ClaudeFileContext::default();
     let mut codex_ctx = CodexFileContext::default();
 
-    let stream_res = stream_jsonl_file(path, max_line_bytes, |line| {
+    let bytes = stream_jsonl_file(path, max_line_bytes, |line| {
         let parsed = match runtime {
             RuntimeId::Claude => parse_claude_line(line, &mut claude_ctx),
             RuntimeId::Codex => parse_codex_line(line, &mut codex_ctx),
             RuntimeId::Agy => ParsedLine::default(),
         };
         acc.push_parsed(parsed);
-    });
-
-    match stream_res {
-        Ok(bytes) => (acc.finish(), bytes),
-        Err(_) => (CompactFileUsageSummary::default(), 0),
-    }
+    })
+    .inspect_err(|err| debug!(runtime = runtime.as_str(), error = %err, "usage log not read"))
+    .ok()?;
+    Some((acc.finish(), bytes))
 }
 
 #[cfg(test)]
@@ -6180,12 +6178,15 @@ pub fn scan_v1_local_usage_cached_with_host_id(
     }
 
     let zone_key = day_zone_cache_key(zone);
-    let cached_meta = cache_store
-        .load_usage_file_cache_meta(&zone_key)
-        .unwrap_or_default();
+    let cached_meta = cache_store.load_usage_file_cache_meta().unwrap_or_default();
 
     let now_ns = now_epoch_ns();
     let mut stats = UsageScanStats::default();
+    for (rt, rt_roots) in [(RuntimeId::Claude, &roots.claude_projects), (RuntimeId::Codex, &roots.codex_sessions)] {
+        if runtime_enabled(rt) && rt_roots.iter().any(|root| is_unreadable_root(root)) {
+            stats.unreadable_roots += 1;
+        }
+    }
     let mut active_path_strs: HashSet<String> = HashSet::new();
     let mut uncached: Vec<(RuntimeId, PathBuf, String, i128, u64)> = Vec::new();
 
@@ -6216,7 +6217,7 @@ pub fn scan_v1_local_usage_cached_with_host_id(
 
         let hit = cached_meta
             .get(&path_str)
-            .is_some_and(|&(cm, cs)| cm == mtime_i64 && cs == stamp_size);
+            .is_some_and(|(zk, cm, cs)| *zk == zone_key && *cm == mtime_i64 && *cs == stamp_size);
         if hit {
             stats.cached_files += 1;
         } else {
@@ -6224,6 +6225,8 @@ pub fn scan_v1_local_usage_cached_with_host_id(
             uncached.push((*runtime, path.clone(), path_str, stamp_mtime_ns, stamp_size));
         }
     }
+
+    let known_files: HashSet<i64> = active_path_strs.iter().chain(cached_meta.keys()).map(|path| usage_file_id(path)).collect();
 
     // Retain hourly buckets for any events within 72 hours of `now_ms` so cached recent files
     // always cover the 24-hour hourly view while old archives remain tiny (~200 bytes JSON).
@@ -6246,13 +6249,22 @@ pub fn scan_v1_local_usage_cached_with_host_id(
                                 break;
                             }
                             let (runtime, ref path, ref path_str, mtime_ns, size) = chunk[idx];
-                            let (compact, bytes) = stream_fold_single_file_compact(
+                            let claim = |requests: &[[u8; 16]]| {
+                                if runtime == RuntimeId::Agy || requests.is_empty() {
+                                    return Vec::new();
+                                }
+                                cache_store.claim_usage_requests(usage_file_id(path_str), requests, &known_files).unwrap_or_default()
+                            };
+                            let Some((compact, bytes)) = stream_fold_single_file_compact(
                                 runtime,
                                 path,
                                 zone,
                                 hour_retain_since_ms,
                                 MAX_USAGE_LINE_BYTES,
-                            );
+                                &claim,
+                            ) else {
+                                continue;
+                            };
                             if let Ok(summary_json) = serde_json::to_string(&compact) {
                                 let mtime_i64 =
                                     mtime_ns.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
@@ -6372,7 +6384,13 @@ pub fn scan_v1_local_usage_cached_with_host_id(
             hit.pub_hours,
         )
     } else {
-        let _ = cache_store.prune_usage_file_cache(&active_path_strs, &enabled);
+        // Agents delete old logs, but what was used stays used.
+        let is_past = |(path, (_, mtime_ns, _)): &(&String, &(String, i64, u64))| {
+            let is_agy = path.ends_with(".db");
+            !active_path_strs.contains(*path) && if is_agy { runtime_enabled(RuntimeId::Agy) } else { is_file_older_than_cutoff(i128::from(*mtime_ns), now_ns) }
+        };
+        let past: Vec<String> = cached_meta.iter().filter(is_past).map(|(path, _)| path.clone()).collect();
+        let _ = cache_store.remove_usage_file_cache(&past);
         let (gen_store_id, gen_before) = cache_store.usage_file_cache_version();
 
         // Single streaming pass over SQLite cache: gather session owners, verified Codex accounts,
@@ -6391,8 +6409,9 @@ pub fn scan_v1_local_usage_cached_with_host_id(
         let mut agg_events: usize = 0;
         let mut agg_duplicates: usize = 0;
 
-        let _ = cache_store.for_each_usage_file_cache(&zone_key, |path, rt, summary_json| {
-            if !runtime_enabled(rt) || !active_path_strs.contains(path) {
+        let _ = cache_store.for_each_usage_file_cache(|path, row_zone, rt, summary_json| {
+            // A deleted log cannot be read again for another time zone or newer prices.
+            if !runtime_enabled(rt) || (row_zone != zone_key && active_path_strs.contains(path)) {
                 return;
             }
             let Ok(compact) = serde_json::from_str::<CompactFileUsageSummary>(summary_json) else {
@@ -9475,16 +9494,11 @@ echo '{{"type":"control_response","response":{{"request_id":"bosun_usage_get","s
 
     #[test]
     fn codex_jsonl_zst_archives_scan_and_cache_in_sqlite() {
-        let Some(zstd_bin) = find_zstd_binary() else {
-            // Skip cleanly on environments without a `zstd` binary.
-            return;
-        };
         let dir = tempdir().unwrap();
         let archived_dir = dir.path().join("archived_sessions");
         fs::create_dir_all(&archived_dir).unwrap();
 
         let at_ms = parse_rfc3339_ms("2026-11-25T10:30:00Z").unwrap();
-        let raw_path = dir.path().join("rollout-zst-1.jsonl");
         let zst_path = archived_dir.join("rollout-zst-1.jsonl.zst");
         let content = format!(
             "{}\n{}\n{}\n",
@@ -9507,15 +9521,7 @@ echo '{{"type":"control_response","response":{{"request_id":"bosun_usage_get","s
                 }
             }),
         );
-        fs::write(&raw_path, &content).unwrap();
-        let status = StdCommand::new(zstd_bin)
-            .args(["-q", "-f"])
-            .arg(&raw_path)
-            .arg("-o")
-            .arg(&zst_path)
-            .status()
-            .expect("run zstd");
-        assert!(status.success());
+        fs::write(&zst_path, zstd::encode_all(content.as_bytes(), 0).unwrap()).unwrap();
 
         let roots = UsageScanRoots {
             claude_projects: vec![],
@@ -9640,7 +9646,9 @@ echo '{{"type":"control_response","response":{{"request_id":"bosun_usage_get","s
             DayZone::Utc,
             hour_retain_since_ms,
             MAX_USAGE_LINE_BYTES,
-        );
+            &|_| Vec::new(),
+        )
+        .unwrap();
         assert_eq!(stream_bytes, full_bytes);
         assert_eq!(stream_claude.events, expected_claude.events);
         assert_eq!(stream_claude.duplicates, expected_claude.duplicates);
@@ -9723,7 +9731,9 @@ echo '{{"type":"control_response","response":{{"request_id":"bosun_usage_get","s
             DayZone::Utc,
             hour_retain_since_ms,
             MAX_USAGE_LINE_BYTES,
-        );
+            &|_| Vec::new(),
+        )
+        .unwrap();
         assert_eq!(stream_xbytes, full_xbytes);
         assert_eq!(stream_codex.events, expected_codex.events);
         assert_eq!(stream_codex.duplicates, expected_codex.duplicates);
@@ -9953,6 +9963,142 @@ echo '{{"type":"control_response","response":{{"request_id":"bosun_usage_get","s
         assert!(mb_days.iter().any(|m| m.model == "claude-opus-5-5-high"));
         assert!(mb_days.iter().any(|m| m.model == "gemini-4-carbon"));
         drop(conn);
+    }
+
+    fn claude_message(id: &str, session: &str, output: u64) -> String {
+        json!({
+            "type": "assistant", "sessionId": session, "timestamp": "2026-12-13T10:10:00Z",
+            "message": { "id": id, "model": "claude-opus-5-5", "usage": {
+                "input_tokens": 100, "cache_read_input_tokens": 50, "cache_creation_input_tokens": 0, "output_tokens": output,
+            } },
+        })
+        .to_string()
+    }
+
+    fn codex_rollout(thread: &str, model: &str, provider: Value) -> String {
+        [
+            json!({ "type": "session_meta", "payload": { "id": thread, "model_provider": provider } }),
+            json!({ "type": "turn_context", "payload": { "model": model } }),
+            json!({ "type": "event_msg", "timestamp": "2026-12-13T10:10:00Z", "payload": { "type": "token_count", "info": {
+                "total_token_usage": { "input_tokens": 900, "cached_input_tokens": 400, "output_tokens": 30 },
+                "last_token_usage": { "input_tokens": 900, "cached_input_tokens": 400, "output_tokens": 30 },
+            } } }),
+        ]
+        .map(|line| line.to_string())
+        .join("\n")
+    }
+
+    /// Tokens and requests of the days, and how the scan went.
+    fn counted(roots: &UsageScanRoots, zone: DayZone, store: &UsageStore) -> ((u64, u64), UsageScanStats) {
+        let now = parse_rfc3339_ms("2026-12-13T12:00:00Z").unwrap();
+        let scan = scan_v1_local_usage_cached(roots, &[], now, zone, &[], store);
+        let sum = scan.local_history.rows.iter().fold((0, 0), |(tokens, requests), row| {
+            (tokens + row.input + row.cache_read + row.cache_write + row.output, requests + row.requests)
+        });
+        (sum, scan.stats)
+    }
+
+    fn scan_roots(dir: &Path) -> UsageScanRoots {
+        let roots = UsageScanRoots {
+            claude_projects: vec![dir.join("projects")],
+            codex_sessions: vec![dir.join("sessions"), dir.join("archived_sessions")],
+            agy_conversations: vec![],
+        };
+        for root in roots.claude_projects.iter().chain(&roots.codex_sessions) {
+            fs::create_dir_all(root).unwrap();
+        }
+        roots
+    }
+
+    #[test]
+    fn a_resumed_session_that_copies_messages_counts_them_once() {
+        let dir = tempdir().unwrap();
+        let roots = scan_roots(dir.path());
+        let store = UsageStore::open(&dir.path().join("usage.sqlite")).unwrap();
+        let file = |name: &str| dir.path().join("projects").join(name);
+        // The blocks of one message repeat its usage, and an early one can miss output.
+        fs::write(file("a.jsonl"), [claude_message("m1", "a", 1), claude_message("m1", "a", 10)].join("\n")).unwrap();
+        assert_eq!(counted(&roots, DayZone::Utc, &store).0, (160, 1));
+        fs::write(file("b.jsonl"), [claude_message("m1", "b", 10), claude_message("m2", "b", 20)].join("\n")).unwrap();
+        assert_eq!(counted(&roots, DayZone::Utc, &store).0, (330, 2));
+        // Both files read again, in either order, by a new daemon and in another time zone.
+        for name in ["a.jsonl", "b.jsonl"] {
+            let grown = fs::read_to_string(file(name)).unwrap() + "\n";
+            fs::write(file(name), grown).unwrap();
+        }
+        drop(store);
+        let store = UsageStore::open(&dir.path().join("usage.sqlite")).unwrap();
+        assert_eq!(counted(&roots, DayZone::Utc, &store).0, (330, 2));
+        assert_eq!(counted(&roots, DayZone::FixedOffsetSecs(3600), &store).0, (330, 2));
+        assert_eq!(counted(&roots, DayZone::FixedOffsetSecs(3600), &UsageStore::open_in_memory().unwrap()).0, (330, 2));
+    }
+
+    #[test]
+    fn deleted_and_archived_logs_stay_counted_once() {
+        let dir = tempdir().unwrap();
+        let roots = scan_roots(dir.path());
+        let store = UsageStore::open_in_memory().unwrap();
+        let live = dir.path().join("sessions/rollout-1.jsonl");
+        let claude = dir.path().join("projects/a.jsonl");
+        fs::write(&live, codex_rollout("t1", "gpt-6.2-sol", json!("openai"))).unwrap();
+        fs::write(&claude, claude_message("m1", "a", 10)).unwrap();
+        assert_eq!(counted(&roots, DayZone::Utc, &store).0, (1090, 2));
+        // Codex packs an old rollout, and Claude Code removes an old session.
+        let packed = zstd::encode_all(fs::read(&live).unwrap().as_slice(), 0).unwrap();
+        fs::write(dir.path().join("archived_sessions/rollout-1.jsonl.zst"), packed).unwrap();
+        fs::remove_file(&live).unwrap();
+        fs::remove_file(&claude).unwrap();
+        for zone in [DayZone::Utc, DayZone::FixedOffsetSecs(3600)] {
+            assert_eq!(counted(&roots, zone, &store).0, (1090, 2));
+        }
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_read_keeps_its_last_numbers_and_is_tried_again() {
+        let dir = tempdir().unwrap();
+        let mut roots = scan_roots(dir.path());
+        let store = UsageStore::open_in_memory().unwrap();
+        let archive = dir.path().join("archived_sessions/rollout-1.jsonl.zst");
+        let packed = zstd::encode_all(codex_rollout("t1", "gpt-6.2-sol", json!("openai")).as_bytes(), 0).unwrap();
+        // Codex is still writing the archive.
+        fs::write(&archive, &packed[..packed.len() / 2]).unwrap();
+        assert_eq!(counted(&roots, DayZone::Utc, &store).0, (0, 0));
+        assert_eq!(counted(&roots, DayZone::Utc, &store).1.parsed_files, 1);
+        fs::write(&archive, &packed).unwrap();
+        assert_eq!(counted(&roots, DayZone::Utc, &store).0, (930, 1));
+        fs::write(&archive, &packed[..packed.len() / 2]).unwrap();
+        let (sum, stats) = counted(&roots, DayZone::Utc, &store);
+        assert_eq!((sum, stats.unreadable_roots), ((930, 1), 0));
+        // A folder that is not there is empty. One that cannot be listed is a failure.
+        roots.codex_sessions = vec![dir.path().join("missing"), archive];
+        assert_eq!(counted(&roots, DayZone::Utc, &store).1.unreadable_roots, 1);
+    }
+
+    #[test]
+    fn a_model_without_a_price_or_a_known_provider_still_counts_its_tokens() {
+        for (model, provider, is_priced, is_named) in [
+            ("gpt-6.2-sol", json!("openai"), true, true),
+            ("gpt-6.2-sol", json!("corporate-proxy"), true, false),
+            ("gpt-6.2-sol", Value::Null, true, false),
+            ("gpt-9-sol", json!("openai"), false, true),
+            ("secret-model", json!("openai"), false, false),
+        ] {
+            let dir = tempdir().unwrap();
+            let roots = scan_roots(dir.path());
+            fs::write(dir.path().join("sessions/rollout-1.jsonl"), codex_rollout("t1", model, provider)).unwrap();
+            let store = UsageStore::open_in_memory().unwrap();
+            let now = parse_rfc3339_ms("2026-12-13T12:00:00Z").unwrap();
+            let scan = scan_v1_local_usage_cached(&roots, &[], now, DayZone::Utc, &[], &store);
+            let usage = project_usage_summary_for_secret(
+                Some(&scan), &HashMap::new(), &HashMap::new(), &[7; 32], now, false, &[],
+            )
+            .unwrap();
+            validate_usage_summary_wire(&serde_json::to_value(&usage).unwrap(), now).unwrap();
+            let day = &usage.history.unwrap().days[0];
+            assert_eq!((day.input, day.output, day.requests), (900, 30, 1), "{model}");
+            assert_eq!((day.cost_usd > 0.0, day.unpriced == 0), (is_priced, is_priced), "{model}");
+            assert_eq!(usage.model_breakdown.is_some_and(|b| b.days.len() == 1), is_named, "{model}");
+        }
     }
 
     #[test]

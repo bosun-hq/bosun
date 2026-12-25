@@ -3,6 +3,7 @@
 import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { claudeTurn, USES_TOKENS } from "../usage-logs.fixture.ts";
 
 const control = process.argv[2]!;
 if (process.argv.includes("--version")) {
@@ -47,6 +48,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       const value = JSON.parse(result.content[0].text);
       log({ event: "tool", name, result: result.isError ? { error: value } : value });
       finish("called");
-    } else if (!prompt.startsWith("HOLD")) finish("ok: " + prompt);
+    } else if (!prompt.startsWith("HOLD")) {
+      finish("ok: " + prompt);
+      // This one saves its session a moment after it answers, and leaves.
+      if (prompt.includes(USES_TOKENS)) setTimeout(() => { claudeTurn(join(process.env.HOME!, ".claude"), session_id); process.exit(0); }, 300);
+    }
   }
 }

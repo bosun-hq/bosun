@@ -467,4 +467,45 @@ esac
     await until("the history of both", () => usage().totalTokens === 4200, 30_000);
     expect(usage().consent).toBeUndefined();
   }, 90_000);
+
+  test("counts each turn of every agent soon after it ends, exactly as its log says", async () => {
+    const script = (name: string, file: string, ...args: string[]) =>
+      writeFileSync(join(server.home, "bin", name), `#!/bin/sh\nexec ${process.execPath} ${join(import.meta.dir, file)} ${args.join(" ")} "$@"\n`, { mode: 0o755 });
+    script("claude", "rust-daemon/scripted-claude.ts", server.home);
+    script("agy", "scripted-agy.fixture.ts");
+    await session.refreshRuntimes(server.id);
+    await until("three agents", () => server.machine()?.runtimes.filter(r => r.login === "logged_in").length === 3);
+    await session.allowUsage(server.id, ["codex", "claude", "agy"]);
+    await until("the first report", () => server.machine()?.usage?.history && server.machine()?.usageImport === "complete", 30_000);
+    // The page after a reload reads the same inventory.
+    const usage = (runtime: "Codex" | "Claude Code" | "Antigravity") => session.usage({ range: "24h", machineId: server.id, runtime });
+
+    for (const { runtimeId, runtime, turn, model } of [
+      { runtimeId: "codex", runtime: "Codex", turn: { cacheRead: 600, cacheWrite: 0, uncachedInput: 400, output: 50 }, model: "gpt-6.2-sol" },
+      { runtimeId: "claude", runtime: "Claude Code", turn: { cacheRead: 300, cacheWrite: 200, uncachedInput: 100, output: 40 }, model: "claude-opus-5-5" },
+      { runtimeId: "agy", runtime: "Antigravity", turn: { cacheRead: 200, cacheWrite: 0, uncachedInput: 300, output: 30 }, model: "gemini-4-neon" },
+    ] as const) {
+      const before = usage(runtime);
+      const total = turn.cacheRead + turn.cacheWrite + turn.uncachedInput + turn.output;
+      const thread = await session.createThread({ ...base(server), runtimeId, workspaceMode: "scratch", title: runtime, text: "记用量 1" });
+      for (const n of [1, 2]) {
+        if (n > 1) await session.sendMessage(thread, `记用量 ${n}`, []);
+        await until(`a reply of ${runtime}`, () => text(thread).includes(`记用量 ${n}`));
+        await until(`turn ${n} of ${runtime} in the usage`, () => usage(runtime).totalTokens === before.totalTokens + n * total, 10_000);
+      }
+      const { tokenSplit, models, totalCostUsd } = usage(runtime);
+      for (const [kind, tokens] of Object.entries(turn))
+        expect([kind, tokenSplit[kind as keyof typeof turn] - before.tokenSplit[kind as keyof typeof turn]]).toEqual([kind, 2 * tokens]);
+      expect(models.find(row => row.model === model)).toMatchObject({ runtime, tokens: 2 * total });
+      expect(totalCostUsd).toBeGreaterThan(before.totalCostUsd);
+    }
+
+    // A new daemon counts nothing twice.
+    const all = () => session.usage({ range: "7d", machineId: server.id, runtime: null });
+    const [totalTokens, at] = [all().totalTokens, server.machine()!.usage!.history!.at];
+    await server.stop();
+    await server.start();
+    await until("the report of the new daemon", () => server.machine()!.usage!.history!.at > at, 30_000);
+    expect(all().totalTokens).toBe(totalTokens);
+  }, 120_000);
 });

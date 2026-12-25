@@ -112,6 +112,13 @@ describe("usage history of the machines", () => {
     expect(none.capabilities.notes).toEqual(["“mac”还没有上报历史用量。", "正在读取“busy”的历史用量。"]);
   });
 
+  test("says why the numbers of a machine that reported are zero or may be low", () => {
+    const usage = report([], { source: SOURCE_A });
+    expect(usageHistory([machine("mac", { usage })], ALL, NOW).capabilities.notes).toEqual(["在“mac”上没有找到用量记录。"]);
+    const failed = usageHistory([machine("mac", { usage: report([{ input: 5, output: 5 }]), usageImport: "failed" })], ALL, NOW);
+    expect([failed.totalTokens, failed.capabilities.notes]).toEqual([10, ["读取“mac”的最新用量失败，可以刷新重试。"]]);
+  });
+
   test("says when a report is old, short, partial or from the future", () => {
     const notes = (usage: UsageSummary, filter = ALL) => usageHistory([machine("mac", { usage })], filter, NOW).capabilities.notes?.join() ?? "";
     const rows = [{ input: 1, output: 1 }];

@@ -207,6 +207,11 @@ export function usageHistory(machines: readonly Machine[], filter: UsageFilter, 
       : m.usageImport === "failed" ? `读取“${m.name}”的历史用量失败，可以刷新重试。`
         : m.usage?.history ? `“${m.name}”没有按小时的用量。`
           : `“${m.name}”还没有上报历史用量。`);
+  for (const { machine } of reports) {
+    const days = machine.usage!.extended?.days ?? machine.usage!.history!.days;
+    if (machine.usageImport === "failed") notes.push(`读取“${machine.name}”的最新用量失败，可以刷新重试。`);
+    else if (!days.some(row => relevant.includes(row.runtime))) notes.push(`在“${machine.name}”上没有找到用量记录。`);
+  }
   for (const report of used) {
     const { name } = report.machine;
     if (now - report.at >= USAGE_STALE_MS) notes.push(`“${name}”的用量只统计到 ${scanTime(report.at)}。`);

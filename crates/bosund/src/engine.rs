@@ -139,6 +139,7 @@ use crate::usage_history::{
 };
 
 const DISCOVERY_REFRESH_SECS: u64 = 600; // 10 minutes
+const USAGE_AFTER_TURN: Duration = Duration::from_secs(1);
 const WAL_CHECKPOINT_SECS: u64 = 300; // 5 minutes
 const IDLE_REAPER_SECS: u64 = 30;
 const AUTOMATION_TICK_SECS: u64 = 2;
@@ -656,6 +657,7 @@ pub async fn start_daemon(
         direct_lan: Arc::clone(&direct_lan),
         usage_import_status: Mutex::new(UsageImportStatus::Idle),
         usage_scan_gate: Arc::new(tokio::sync::Mutex::new(())),
+        usage_scan_due: Default::default(),
         agy_probe_gate: Arc::new(tokio::sync::Mutex::new(())),
         agy_probe_state: Mutex::new(AgyProbeState::default()),
         runtime_sign_in: Default::default(),
@@ -1559,6 +1561,7 @@ pub(crate) struct EngineShared {
     pub(crate) direct_lan: Arc<DirectLanManager>,
     pub(crate) usage_import_status: Mutex<UsageImportStatus>,
     pub(crate) usage_scan_gate: Arc<tokio::sync::Mutex<()>>,
+    usage_scan_due: std::sync::atomic::AtomicBool,
     pub(crate) agy_probe_gate: Arc<tokio::sync::Mutex<()>>,
     pub(crate) agy_probe_state: Mutex<AgyProbeState>,
     pub(crate) runtime_updates: crate::runtime_updates::RuntimeUpdates,
@@ -6733,7 +6736,8 @@ impl EngineTurnDispatcher {
                                     thread_id: stream_tid.clone(),
                                     native_session_id: usage_native_sid,
                                     model: usage_model.or_else(|| stream_model.clone()),
-                                    ts_ms: Utc::now().timestamp_millis(),
+                                    // Its steps in Antigravity's own log are never earlier.
+                                    ts_ms: run_started_at,
                                     input_tokens,
                                     output_tokens,
                                     cached_tokens,
@@ -7030,6 +7034,7 @@ impl EngineTurnDispatcher {
                 forwarder.await.unwrap_or((false, false, String::new()));
             self.shared.seed_turn_ended(thread_id, &res);
             crate::context_usage::turn_ended(&self.shared, thread_id, run_started_at);
+            count_usage_after_turn(&self.shared);
             prune_pending_task_status_receipts_for_run(&self.shared, thread_id, &run_id);
             if let Some(mat) = materialized {
                 mat.cleanup();
@@ -7086,12 +7091,6 @@ impl EngineTurnDispatcher {
                         .supervisor
                         .mark_turn_finished(thread_id, turn.native_session_id)
                         .await;
-                    if runtime == RuntimeId::Agy && !self.shared.disable_background_probes {
-                        let s = Arc::clone(&self.shared);
-                        tokio::spawn(async move {
-                            let _ = ensure_usage_history_scanned_quiet(s).await;
-                        });
-                    }
                     if has_thread_key {
                         if !emitted_any_assistant && !turn.text.is_empty() {
                             let _ = self.shared.emit_thread_record(
@@ -7224,6 +7223,23 @@ pub(crate) struct EngineSession {
     pub(crate) cached_runtimes: Option<Vec<DiscoveredRuntime>>,
     /// Commands whose sender has seen a newer device list.
     pub(crate) behind: Vec<Value>,
+}
+
+/// Near the wire limit, older usage goes before recent usage, and all usage before the machine itself.
+fn fit_inventory(inventory: &mut Value, seal: impl Fn(&Value) -> Option<String>) -> Option<String> {
+    let mut raw = seal(inventory)?;
+    for (parent, key) in [("/usage", "calendar"), ("/usage", "modelBreakdown"), ("/usage", "extended"), ("", "usage")] {
+        if raw.len() <= MAX_ENVELOPE_BYTES {
+            break;
+        }
+        for part in [parent.to_owned(), format!("{parent}/native")] {
+            if let Some(object) = inventory.pointer_mut(&part).and_then(Value::as_object_mut) {
+                object.remove(key);
+            }
+        }
+        raw = seal(inventory)?;
+    }
+    (raw.len() <= MAX_ENVELOPE_BYTES).then_some(raw)
 }
 
 impl EngineSession {
@@ -7503,38 +7519,7 @@ impl EngineSession {
             .ok()?;
             serde_json::to_string(&env).ok()
         };
-        let mut raw = match seal(&inventory, self.last_disc_seq) {
-            Some(s) => s,
-            None => return false,
-        };
-        if raw.len() > MAX_ENVELOPE_BYTES {
-            // Near the wire limit, drop older calendar buckets first before sacrificing recent usage.
-            if let Some(usage_obj) = inventory.get_mut("usage").and_then(Value::as_object_mut) {
-                usage_obj.remove("calendar");
-                if let Some(native_obj) =
-                    usage_obj.get_mut("native").and_then(Value::as_object_mut)
-                {
-                    native_obj.remove("calendar");
-                }
-            }
-            if let Some(trimmed) = seal(&inventory, self.last_disc_seq) {
-                raw = trimmed;
-            }
-        }
-        if raw.len() > MAX_ENVELOPE_BYTES {
-            if let Some(usage_obj) = inventory.get_mut("usage").and_then(Value::as_object_mut) {
-                usage_obj.remove("modelBreakdown");
-                if let Some(native_obj) =
-                    usage_obj.get_mut("native").and_then(Value::as_object_mut)
-                {
-                    native_obj.remove("modelBreakdown");
-                }
-            }
-            if let Some(trimmed) = seal(&inventory, self.last_disc_seq) {
-                raw = trimmed;
-            }
-        }
-        if raw.len() <= MAX_ENVELOPE_BYTES {
+        if let Some(raw) = fit_inventory(&mut inventory, |inv| seal(inv, self.last_disc_seq)) {
             self.send_raw_envelope(shared, raw);
             if let Some(ref dl) = extras.direct_lan {
                 shared.direct_lan.on_disc_advertised(self.last_disc_seq, dl);
@@ -9999,11 +9984,16 @@ pub(crate) fn run_usage_history_scan(shared: &EngineShared) {
     }
 
     let parsed_any_bytes = cached_scan.stats.bytes_read > 0;
+    let is_partial = cached_scan.stats.unreadable_roots > 0;
+    if is_partial {
+        warn!("an agent's log folder cannot be read, so its new usage is not counted");
+    }
     let post_now_ms = Utc::now().timestamp_millis();
     *shared.cached_runtime_turn_usage.lock().unwrap() = cached_scan.runtime_turn_usage.clone();
     *shared.cached_local_usage.lock().unwrap() = Some(cached_scan);
     *shared.usage_last_scanned_at.lock().unwrap() = Some(post_now_ms);
-    *shared.usage_import_status.lock().unwrap() = UsageImportStatus::Complete;
+    *shared.usage_import_status.lock().unwrap() =
+        if is_partial { UsageImportStatus::Failed } else { UsageImportStatus::Complete };
     if parsed_any_bytes {
         let _ = shared.usage_store.shrink_memory();
         trim_allocator_after_scan();
@@ -10019,11 +10009,18 @@ pub(crate) async fn ensure_usage_history_scanned(
     ensure_usage_history_scanned_inner(shared, max_age_ms, true).await
 }
 
-/// Incremental silent refresh triggered right after an ACP (`agy`) turn completes so newly
-/// recorded token usage & conversation DB updates appear immediately without flickering the UI's
-/// background-import banner.
-pub(crate) async fn ensure_usage_history_scanned_quiet(shared: Arc<EngineShared>) -> bool {
-    ensure_usage_history_scanned_inner(shared, 0, false).await
+/// Counts what a turn used, however it ended, without showing the import banner. Agents write the end
+/// of their logs a moment after they answer, and turns that end together share one scan.
+fn count_usage_after_turn(shared: &Arc<EngineShared>) {
+    if shared.disable_background_probes || shared.usage_scan_due.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let shared = Arc::clone(shared);
+    tokio::spawn(async move {
+        tokio::time::sleep(USAGE_AFTER_TURN).await;
+        shared.usage_scan_due.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = ensure_usage_history_scanned_inner(shared, 0, false).await;
+    });
 }
 
 async fn ensure_usage_history_scanned_inner(
@@ -10046,7 +10043,6 @@ async fn ensure_usage_history_scanned_inner(
         has_scan && last.is_some_and(|t| now_ms.saturating_sub(t) <= max_age_ms)
     };
     if is_fresh {
-        *shared.usage_import_status.lock().unwrap() = UsageImportStatus::Complete;
         return true;
     }
     if announce_running || !has_scan {
@@ -10442,7 +10438,7 @@ pub(crate) fn spawn_background_runtime_probes(shared: Arc<EngineShared>, manual:
     if shared.config.lock().unwrap().has_any_usage_allowed() {
         let shared = Arc::clone(&shared);
         tokio::spawn(async move {
-            let _ = ensure_usage_history_scanned(shared, 5 * 60_000).await;
+            let _ = ensure_usage_history_scanned(shared, if manual { 0 } else { 5 * 60_000 }).await;
         });
     }
 }
@@ -18394,6 +18390,31 @@ done
         daemon.shutdown().await;
     }
 
+
+    #[test]
+    fn too_much_usage_never_hides_the_machine() {
+        let part = "x".repeat(100_000);
+        let usage = json!({
+            "calendar": part, "modelBreakdown": part, "extended": part, "history": part,
+            "native": { "calendar": "", "modelBreakdown": "", "extended": "", "history": "" },
+        });
+        for (free, kept) in [
+            (450_000, Some(vec!["calendar", "extended", "history", "modelBreakdown"])),
+            (350_000, Some(vec!["extended", "history", "modelBreakdown"])),
+            (250_000, Some(vec!["extended", "history"])),
+            (150_000, Some(vec!["history"])),
+            (50_000, None),
+        ] {
+            let mut inventory = json!({ "name": "n".repeat(MAX_ENVELOPE_BYTES - free), "usage": usage });
+            let raw = fit_inventory(&mut inventory, |inv| serde_json::to_string(inv).ok()).unwrap();
+            let sent: Value = serde_json::from_str(&raw).unwrap();
+            assert!(sent["name"].is_string());
+            for part in [&sent["usage"], &sent["usage"]["native"]] {
+                let keys = part.as_object().map(|o| o.keys().map(String::as_str).filter(|k| *k != "native").collect::<Vec<_>>());
+                assert_eq!(keys, kept);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn usage_consent_gates_reads_allows_subset_remembers_deny_and_survives_restart() {
