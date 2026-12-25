@@ -68,10 +68,11 @@ it("offers a browser that was removed the same, also after it was closed", async
   await dataStore.applyProjection({
     threads: [{ id: "thr_a", machineId: "dev_1", projectId: "prj_1", header: { title: "A" }, unread: 0, pinned: false, archived: false }],
   });
-  await leaveRefusedAccount(authStore, accountId);
+  await leaveRefusedAccount(authStore, accountId, "这台设备已从账号中移除。");
   render(<App authServices={{ authStore, keyStore: new MemoryDeviceKeyStore(), resolveAccountStore: () => dataStore, fetchImpl: async () => new Response("{}") }} />);
 
   expect(await screen.findByTestId("signin-left-copies")).toHaveTextContent("这个浏览器上还留着这个账号的 1 个会话副本");
+  expect(await screen.findByText("这台设备已从账号中移除。")).toBeInTheDocument();
   expect(await dataStore.listThreads()).toHaveLength(1);
   fireEvent.click(screen.getByTestId("signin-delete-copies"));
   fireEvent.click(await screen.findByTestId("signin-copies-confirm"));

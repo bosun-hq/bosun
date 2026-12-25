@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { DemoDataSource, type TimelineItem } from "@bosun/client-core";
 import { beforeEach, expect, it } from "vitest";
 import { App } from "./App.tsx";
@@ -37,6 +37,12 @@ it("puts the open thread or the state in the window title", () => {
   expect(windowTitle(source, thread.id, false)).toBe(`${thread.title} · Bosun`);
   expect(windowTitle(source, thread.id, true)).toBe(`Bosun · 等你处理 · ${source.attentionItems().length}`);
   expect(windowTitle(Object.assign(source, { connection: () => "offline" }), null, true)).toBe("Bosun · 离线");
+  Object.assign(source, { connection: () => "connected", attentionItems: () => [], threads: () => [thread] });
+  thread.running = true;
+  expect(windowTitle(source, thread.id, true)).toBe("Bosun · 运行中");
+  thread.running = false;
+  expect(windowTitle(source, thread.id, true)).toBe(`${thread.title} · Bosun`);
+  expect(windowTitle(source, null, true)).toBe("Bosun");
 });
 
 it("keeps the chat settings, and puts them back without the ones of other pages", async () => {
@@ -53,6 +59,20 @@ it("keeps the chat settings, and puts them back without the ones of other pages"
   fireEvent.click(screen.getByTestId("settings-reset"));
   expect(checked("chat-setting:showExecutionLocation")).toBe("true");
   expect(JSON.parse(localStorage.getItem("bosun.web.ui-prefs.v1")!).chat).toMatchObject({ executionLocation: true, statusInTitle: true });
+});
+
+it("keeps the sidebar hidden", async () => {
+  const open = async () => {
+    render(<App initialSource={new DemoDataSource()} initialSignedIn />);
+    await act(async () => {});
+  };
+  await open();
+  expect(screen.getByTestId("desktop-sidebar")).toBeInTheDocument();
+  fireEvent.keyDown(window, { key: "b", metaKey: true });
+  expect(screen.queryByTestId("desktop-sidebar")).toBeNull();
+  cleanup();
+  await open();
+  expect(screen.queryByTestId("desktop-sidebar")).toBeNull();
 });
 
 it("opens the model menu with its key", async () => {

@@ -7,6 +7,7 @@ import {
   clearAllPendingOtp,
   leaveRefusedAccount,
   loadLeftCopies,
+  loadLeftNotice,
   type LeftCopies,
   clearPersistedWebSession,
   DesktopBridgeDataSource,
@@ -349,7 +350,7 @@ function BosunShell({
   const usageRefresh = useUsageRefresh("source" in auth ? auth.source : null);
 
   // Desktop-specific workspace chrome states (`apps/client/src/AppShell.tsx` & `apps/client/src/data/split.ts`)
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useStoredState("bosun.web.sidebar-open.v1", true, (value): value is boolean => typeof value === "boolean");
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [rightSplitByParent, setRightSplitByParent] = useState<
@@ -827,8 +828,13 @@ function BosunShell({
     if (!signedOut) return;
     const desktop = desktopBridgeRef.current;
     if (!initialSource || desktop) void refreshLeftCopies();
+    if (!initialSource && !desktop) {
+      void loadLeftNotice(getAuthStore()).then(notice => {
+        if (notice) setAuth(prev => (prev.status === "unauthenticated" && prev.notice === null ? { ...prev, notice } : prev));
+      }, () => {});
+    }
     return desktop?.subscribe(event => { if (event.type === "threads") void refreshLeftCopies(); });
-  }, [signedOut, initialSource, refreshLeftCopies]);
+  }, [signedOut, initialSource, refreshLeftCopies, getAuthStore]);
 
   // Subscribe to active source data updates AND runtime auth rejections (`4401`/`4403`/`revoked`/`disabled`).
   useEffect(() => {
@@ -854,7 +860,7 @@ function BosunShell({
         });
         showSignIn();
         // Only the login ends here. What is stored of the account stays until the person deletes it.
-        if (!initialSource && !desktop) void leaveRefusedAccount(getAuthStore(), activeSource.accountId).then(refreshLeftCopies);
+        if (!initialSource && !desktop) void leaveRefusedAccount(getAuthStore(), activeSource.accountId, event.message).then(refreshLeftCopies);
         return;
       }
       setTick(t => t + 1);
