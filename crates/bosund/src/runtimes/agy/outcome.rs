@@ -52,7 +52,7 @@ pub(super) fn classify(error: AdapterError, resuming: bool) -> AdapterError {
             _ => gone(),
         };
     };
-    if resuming && *code == Some(-32602) && message.starts_with("Session not found:") {
+    if resuming && (*code == Some(-32002) || *code == Some(-32602) && message.starts_with("Session not found:")) {
         return AdapterError::SessionLost(RuntimeId::Agy, SessionLoss::ResumeFailed);
     }
     use FailureClass::*;

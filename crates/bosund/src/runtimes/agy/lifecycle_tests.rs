@@ -215,11 +215,15 @@ async fn how_a_turn_ended_is_told_apart() {
 
 #[tokio::test]
 async fn a_session_the_cli_no_longer_has_is_lost() {
-    let f = Fixture::new(r#"*'"method":"session/resume"'*) log "$line"; fail '{"code":-32602,"message":"Session not found: s0"}' ;;"#);
-    let config = RuntimeSessionConfig { native_session_id: Some("s0".into()), ..f.config.clone() };
-    let result = f.adapter.start_or_resume(config).await;
-    assert!(matches!(result, Err(AdapterError::SessionLost(_, SessionLoss::ResumeFailed))), "{result:?}");
-    assert!(f.log().contains(r#""mcpServers":[]"#));
+    for code in [-32602, -32002] {
+        let f = Fixture::new(&format!(
+            r#"*'"method":"session/resume"'*) log "$line"; fail '{{"code":{code},"message":"Session not found: s0"}}' ;;"#
+        ));
+        let config = RuntimeSessionConfig { native_session_id: Some("s0".into()), ..f.config.clone() };
+        let result = f.adapter.start_or_resume(config).await;
+        assert!(matches!(result, Err(AdapterError::SessionLost(_, SessionLoss::ResumeFailed))), "{result:?}");
+        assert!(f.log().contains(r#""mcpServers":[]"#));
+    }
 }
 
 #[tokio::test]
