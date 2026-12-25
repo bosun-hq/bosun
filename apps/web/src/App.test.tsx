@@ -2054,6 +2054,21 @@ describe("Bosun Mobile Web PWA", () => {
     }
   });
 
+  it("opens every item that waits for the person in turn with ⌘⇧A, also from another conversation", () => {
+    setDesktopViewport();
+    const source = new DemoDataSource();
+    const waiting = source.attentionItems();
+    expect(new Set(waiting.map(item => item.threadId)).size).toBeGreaterThan(1);
+    render(<App initialSource={source} />);
+    fireEvent.click(screen.getByTestId("thread-row:thr_kv_cache"));
+    const opened = vi.spyOn(source, "markThreadRead");
+    for (const item of [...waiting, waiting[0]!]) {
+      fireEvent.keyDown(window, { key: "A", code: "KeyA", metaKey: true, shiftKey: true });
+      expect(opened).toHaveBeenLastCalledWith(item.threadId);
+      expect(screen.getAllByText(source.thread(item.threadId)!.summary.title).length).toBeGreaterThan(0);
+    }
+  });
+
   it("wires notifyShowContent and account-isolated thread mute into real local incoming alerts on desktop and mobile", async () => {
     const makeAlertSource = (accountId: string) => {
       const base = new DemoDataSource();
