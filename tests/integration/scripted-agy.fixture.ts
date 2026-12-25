@@ -13,11 +13,11 @@ const send = (frame: object) => process.stdout.write(`${JSON.stringify({ jsonrpc
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line);
   if (id === undefined || !method) continue;
-  if (method === "initialize") send({ id, result: { protocolVersion: 1, agentInfo: { version: "1.5.25" }, agentCapabilities: { loadSession: true } } });
+  if (method === "initialize") send({ id, result: { protocolVersion: 1, agentInfo: { version: "1.5.25" }, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } } } });
   else if (method.startsWith("session/") && method !== "session/prompt") {
     sessionId = params?.sessionId ?? sessionId;
-    const models = { currentModelId: "gemini-4-neon", availableModels: [{ modelId: "gemini-4-neon", name: "Gemini 4 Neon" }] };
-    send({ id, result: { sessionId, models } });
+    const options = [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }];
+    send({ id, result: { sessionId, configOptions: [{ id: "model", name: "Model", category: "model", type: "select", currentValue: "gemini-4-neon", options }] } });
   } else if (method === "session/prompt") {
     const text = params.prompt.map((part: { text?: string }) => part.text ?? "").join("\n");
     send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `收到：${text.trim().split("\n").at(-1)}` } } } });

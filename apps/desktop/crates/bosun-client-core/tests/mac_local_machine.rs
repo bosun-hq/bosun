@@ -24,7 +24,7 @@ use bosun_client_core::editor::{
 };
 use bosun_client_core::{
     AuthState, ClientAction, ClientEngine, ConnectionState, EncryptedFileCredentialStore, LiveEngineConfig,
-    LocalMachineReconcileOutcome, MemoryCredentialStore, NoticeTone, TimelineItemView,
+    LocalMachineOffer, LocalMachineReconcileOutcome, MemoryCredentialStore, NoticeTone, TimelineItemView,
     resolve_default_service_endpoints,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -1863,5 +1863,108 @@ async fn reused_stopped_daemon_failed_start_dedup_notices_post_start_conflict_an
     assert_eq!(post_warns_2, 1, "post-start conflict notice must deduplicate");
 
     post_conflict_engine.disconnect_relay();
+    srv_handle.abort();
+}
+
+/// Nothing starts on a new Mac until the person agrees, and the answer outlives a restart.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_mac_starts_the_daemon_only_after_the_person_agrees() {
+    use std::os::unix::fs::PermissionsExt;
+
+    async fn offered(engine: &ClientEngine, offer: LocalMachineOffer) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while engine.state().settings.local_machine_offer != Some(offer) {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("expected the offer {offer:?}"));
+    }
+
+    let mac_client = create_device(DeviceRole::Client);
+    let bundle = create_local_identity_bundle(&mac_client, None, 1_765_000_000_000).unwrap();
+    let account_id = bundle.account.clone();
+    let relay_state = Arc::new(Mutex::new(SharedRelayState {
+        account_id: account_id.clone(),
+        entries: bundle.entries.clone(),
+        grants: bundle.grants.clone(),
+        discoveries: HashMap::new(),
+        online: vec![],
+    }));
+    let (http_origin, ws_url, srv_handle) = start_shared_mock_relay(relay_state).await;
+
+    let app_data = TempDirGuard::new("bsn_ask_app");
+    let key_file = app_data.0.join("cred.key");
+    std::fs::write(&key_file, [44u8; 32]).unwrap();
+    let creds = Arc::new(
+        EncryptedFileCredentialStore::open_with_key_file(&app_data.0, &key_file).unwrap(),
+    );
+    let daemon_home = TempDirGuard::new("bsn_ask_hm");
+    let sock_dir = TempDirGuard::new("bsn_ask_sk");
+    let scripts_dir = TempDirGuard::new("bsn_ask_cli");
+    let started = scripts_dir.0.join("started");
+    let cli = scripts_dir.0.join("bosun");
+    std::fs::write(&cli, format!("#!/bin/sh\ntouch \"{}\"\nexit 1\n", started.display())).unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let open = || {
+        let config = || LiveEngineConfig {
+            data_dir: Some(app_data.0.clone()),
+            credentials: creds.clone(),
+            account_id: Some(account_id.clone()),
+            email: Some("owner@example.test".into()),
+            device_identity: Some(mac_client.clone()),
+            relay_url: ws_url.clone(),
+            account_url: http_origin.clone(),
+            local_daemon_home: Some(daemon_home.0.clone()),
+            local_socket_dir: Some(sock_dir.0.clone()),
+            bundled_cli_bin: Some(cli.clone()),
+            local_machine_auto_provision: true,
+            ..Default::default()
+        };
+        // The engine before this one closes its store a moment after it is dropped.
+        let engine = (0..100)
+            .find_map(|_| {
+                ClientEngine::new_live(config())
+                    .inspect_err(|_| std::thread::sleep(Duration::from_millis(50)))
+                    .ok()
+            })
+            .expect("the store must open");
+        let relay_url = ws_url.clone();
+        async move {
+            engine.dispatch(ClientAction::ConnectLiveRelay { relay_url }).await.unwrap();
+            engine
+        }
+    };
+
+    let engine = open().await;
+    offered(&engine, LocalMachineOffer::Ask).await;
+    engine.dispatch(ClientAction::DeclineLocalMachine).await.unwrap();
+    offered(&engine, LocalMachineOffer::Available).await;
+    engine.disconnect_relay();
+    drop(engine);
+
+    let engine = open().await;
+    offered(&engine, LocalMachineOffer::Available).await;
+    assert!(!started.exists(), "the daemon must not start before the person agrees");
+
+    // This daemon exits at once, so the offer stays for another try.
+    engine.dispatch(ClientAction::ReconcileLocalMachine).await.unwrap();
+    assert!(started.exists());
+    offered(&engine, LocalMachineOffer::Available).await;
+    engine.disconnect_relay();
+    drop(engine);
+
+    std::fs::remove_file(&started).unwrap();
+    let engine = open().await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("after a yes the daemon starts without another question");
+    engine.disconnect_relay();
     srv_handle.abort();
 }

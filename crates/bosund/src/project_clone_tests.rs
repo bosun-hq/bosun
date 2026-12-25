@@ -62,8 +62,7 @@ impl World {
     /// A program that stands in for `ssh`.
     fn ssh(&self, script: &str) -> PathBuf {
         let path = self.home.join("fake-ssh");
-        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&path, script).unwrap();
         path
     }
 
@@ -71,7 +70,8 @@ impl World {
         let request = self
             .parse(&self.body("git@example.com:team/app.git", "app"))
             .unwrap();
-        let ssh = self.ssh(script);
+        // Another test that starts a program right now can still hold the file open, and then it cannot be executed.
+        let ssh = format!("sh '{}'", self.ssh(script).display());
         clone_with(
             request,
             &self.home,

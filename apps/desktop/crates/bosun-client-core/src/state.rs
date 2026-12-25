@@ -899,8 +899,20 @@ pub struct SettingsView {
     pub preferred_editor: Option<EditorId>,
     pub installed_editors: Vec<EditorId>,
     pub local_daemon_running: bool,
+    /// Set while this computer could run tasks for the account and does not yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_machine_offer: Option<LocalMachineOffer>,
     pub default_workspace_mode: WorkspaceMode,
     pub default_permission_mode: PermissionMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LocalMachineOffer {
+    /// The person has not answered yet.
+    Ask,
+    /// The person said no, or starting it failed. Settings can still do it.
+    Available,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

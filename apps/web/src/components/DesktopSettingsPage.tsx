@@ -36,6 +36,7 @@ import {
   type UsageChartStyle,
   type WorkspaceCleanupAfter,
 } from "@bosun/client-core";
+import { useLocalMachineAnswer } from "./LocalMachineModal.tsx";
 import { DesktopSegGroup } from "../screens/UsageTab.tsx";
 import { usePreferences, type DuringRunPreference } from "../state/preferences.tsx";
 import { useWebPush } from "../state/useWebPush.ts";
@@ -208,6 +209,34 @@ function SettingRow({
       </div>
       <div className="bosun-setting-row__control">{children}</div>
     </div>
+  );
+}
+
+function LocalMachineSection({ onAnswer }: { onAnswer: (allow: boolean) => Promise<void> }) {
+  const { busy, error, answer } = useLocalMachineAnswer(onAnswer);
+  return (
+    <SettingSection title="这台电脑">
+      <SettingRow
+        label="在这台电脑上运行任务"
+        detail="安装后台服务并加入你的账号。你的其他设备也可以让智能体在这里工作，退出 Bosun 后服务仍会运行。"
+        last
+      >
+        <button
+          type="button"
+          className="btn btn--secondary btn--sm"
+          data-testid="settings-local-machine-btn"
+          disabled={busy !== null}
+          onClick={() => void answer(true)}
+        >
+          {busy === null ? "接入" : "正在接入…"}
+        </button>
+      </SettingRow>
+      {error && (
+        <div role="alert" style={{ fontSize: 12.5, color: "var(--danger)" }}>
+          {error}
+        </div>
+      )}
+    </SettingSection>
   );
 }
 
@@ -1130,6 +1159,9 @@ export function DesktopSettingsPage({
             {/* ---- 3. 机器与服务 (`MachinePage.tsx`) ---- */}
             {currentPage === "machines" && (
               <div data-testid="settings-machine-page" className="bosun-settings-body">
+                {source.localMachineOffer?.() && source.answerLocalMachineOffer && (
+                  <LocalMachineSection onAnswer={allow => source.answerLocalMachineOffer!(allow)} />
+                )}
                 {!activeMachine ? (
                   <SettingSection title="连接机器">
                     <div
@@ -1673,7 +1705,7 @@ export function DesktopSettingsPage({
                   </SettingRow>
                   <SettingRow label="设备密钥存储" last>
                     <span style={{ fontSize: 13.5, color: "var(--subtitle)" }}>
-                      {isDemo ? "演示模式无持久密钥" : isDesktopBridge ? "系统钥匙串保护" : "浏览器受保护本地存储"}
+                      {isDemo ? "演示模式无持久密钥" : isDesktopBridge ? "系统钥匙串，或你指定的密钥文件" : "浏览器受保护本地存储"}
                     </span>
                   </SettingRow>
                 </SettingSection>

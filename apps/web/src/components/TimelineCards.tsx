@@ -709,7 +709,8 @@ export function QuestionCard({
 
       <div className="action-card__body">
         {item.questions.map(q => {
-          const picked = selections[q.id] ?? [];
+          const picked = (waiting ? undefined : item.answer?.[q.id]?.selected) ?? selections[q.id] ?? [];
+          const own = waiting ? null : item.answer?.[q.id]?.other;
           return (
             <div key={q.id} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--title)" }}>
@@ -759,6 +760,7 @@ export function QuestionCard({
                   );
                 })}
               </div>
+              {own && <div style={{ fontSize: 13, color: "var(--subtitle)", whiteSpace: "pre-wrap" }}>回答：{own}</div>}
               {(q.allowOther || item.followUp) && waiting && (
                 <input
                   type="text"

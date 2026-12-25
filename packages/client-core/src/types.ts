@@ -724,6 +724,9 @@ export interface PendingDeviceJoin {
   expiresAt: number;
 }
 
+/** `ask` until the person has answered; `available` once they said no or starting it failed. */
+export type LocalMachineOffer = "ask" | "available";
+
 export interface MachineInviteCandidate {
   readonly device: string;
   readonly name: string;
@@ -826,6 +829,10 @@ export interface BosunDataSource {
   devices(): DeviceRosterItem[];
   pendingDeviceJoins?(): PendingDeviceJoin[];
   respondDeviceJoin?(id: string, approve: boolean): Promise<void>;
+  /** Set in the desktop app while this computer could run tasks for the account and does not yet. */
+  localMachineOffer?(): LocalMachineOffer | null;
+  /** `true` installs the background service and adds this computer to the account. */
+  answerLocalMachineOffer?(allow: boolean): Promise<void>;
   inviteMachine?(signal?: AbortSignal): Promise<MachineInviteHandle>;
   refreshMachines?(): Promise<void>;
   subscribe(listener: (event: DataEvent) => void): () => void;

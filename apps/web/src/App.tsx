@@ -55,6 +55,7 @@ import {
   DesktopSettingsPage,
   type DesktopSettingsSection,
 } from "./components/DesktopSettingsPage.tsx";
+import { LocalMachineModal } from "./components/LocalMachineModal.tsx";
 import { DeviceApprovalModal } from "./components/DeviceApprovalModal.tsx";
 import { NotificationBanners, type LocalNotificationBanner } from "./components/NotificationBanners.tsx";
 import { MobileDockNav } from "./components/Primitives.tsx";
@@ -1553,6 +1554,8 @@ function BosunShell({
         joins={pendingDeviceJoins}
         onRespond={(id, approve) => source.respondDeviceJoin!(id, approve)}
       />
+    ) : source.localMachineOffer?.() === "ask" && source.answerLocalMachineOffer ? (
+      <LocalMachineModal onAnswer={allow => source.answerLocalMachineOffer!(allow)} />
     ) : null;
 
   const notificationBannersOverlay = (

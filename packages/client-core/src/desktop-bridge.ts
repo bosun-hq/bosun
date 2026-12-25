@@ -68,6 +68,7 @@ import type {
   MachineId,
   ModelChoice,
   PendingAttachment,
+  LocalMachineOffer,
   PendingDeviceJoin,
   PermissionMode,
   PlanReviewItem,
@@ -366,6 +367,7 @@ interface RustAppState {
   settings?: {
     relayUrl?: string;
     accountUrl?: string;
+    localMachineOffer?: LocalMachineOffer;
   };
   removedMachineIds?: string[];
   deletedThreadIds?: string[];
@@ -2063,6 +2065,14 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       id,
       approve,
     });
+  }
+
+  localMachineOffer(): LocalMachineOffer | null {
+    return this.snapshot?.state.settings?.localMachineOffer ?? null;
+  }
+
+  async answerLocalMachineOffer(allow: boolean): Promise<void> {
+    await this.dispatchAction({ kind: allow ? "reconcileLocalMachine" : "declineLocalMachine" });
   }
 
   toasts(): { id: string; tone: string; title: string; detail?: string | null }[] {
