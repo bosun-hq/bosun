@@ -126,6 +126,7 @@ import type {
   WorkspaceChanges,
   WorkspaceFileDiff,
 } from "./types.ts";
+import type { NativeHistoryPort, NativeHistoryStatus } from "./native-history-consent.ts";
 import { loginMethodsOf, loginMethodsPort, profileOf, type AccountProfile, type LoginMethodsPort } from "./login-methods.ts";
 
 export interface DesktopBridgeConfig {
@@ -137,6 +138,11 @@ export interface DesktopBridgeConfig {
   readonly accountSettings?: boolean;
   /** The host can invite machines. Older ones cannot. */
   readonly machineInvites?: boolean;
+  /** The host can ask the daemon on this computer about sessions to import. */
+  readonly nativeHistory?: boolean;
+  /** Of the app. The build is missing outside a bundle. */
+  readonly version?: string;
+  readonly build?: string | null;
 }
 
 declare global {
@@ -923,6 +929,22 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   /** Where this device keeps settings of the signed-in account. The demo and a local-only app have no account to keep them for. */
   get accountSettings(): AccountSettingsStore | undefined {
     return this.config.accountSettings && this.accountId && !this.isDemo() ? this.settings : undefined;
+  }
+
+  private historyAccount = "";
+  private readonly history: NativeHistoryPort = {
+    read: () => this.askHistory({ kind: "nativeHistory" }),
+    set: (device, enabled) => this.askHistory({ kind: "setNativeHistory", accountId: this.historyAccount, device, enabled }),
+  };
+
+  private async askHistory(action: Record<string, unknown>): Promise<NativeHistoryStatus> {
+    const status = (await this.dispatchAction(action)).status as NativeHistoryStatus;
+    this.historyAccount = status.account;
+    return status;
+  }
+
+  get nativeHistory(): NativeHistoryPort | undefined {
+    return this.config.nativeHistory && this.accountId && !this.isDemo() ? this.history : undefined;
   }
 
   /** Absent when the host is too old, or when no account is signed in that a machine could join. */

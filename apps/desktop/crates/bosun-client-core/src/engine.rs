@@ -12355,6 +12355,7 @@ const MACHINE_REPORT_KEYS: &[&str] = &[
     "workspaceAttach",
     "scratchDirectoryManagement",
     "projectRemoval",
+    "nativeImport",
     "mcpServers",
     "permissionCaps",
 ];

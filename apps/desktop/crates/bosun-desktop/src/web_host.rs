@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bosun_client_core::bosun_protocol::{PermissionMode, RuntimeId, WorkspaceMode};
+use bosun_client_core::editor::native_history;
 use bosun_client_core::{
     ActionOutcome, ApprovalDecision, ClientAction, ClientEngine, CreateThreadRequest, DirectoryAction,
     EngineError, PendingAttachment, PlanDecision, QuestionAnswer, QuestionReply, RelayError,
@@ -590,6 +591,9 @@ async fn serve_html_entry(
         "accountSettings": true,
         // Without this the page says that the app cannot invite machines.
         "machineInvites": true,
+        "nativeHistory": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "build": bundle_build(),
     }))
     .unwrap_or_else(|_| "{}".to_owned());
     let tidy_url = if opening {
@@ -1213,6 +1217,13 @@ enum DesktopBridgeAction {
         key: String,
         previous: Value,
         value: Value,
+    },
+    NativeHistory,
+    SetNativeHistory {
+        #[serde(rename = "accountId")]
+        account_id: String,
+        device: String,
+        enabled: bool,
     },
 }
 
@@ -1892,6 +1903,10 @@ async fn handle_bridge_action(
                 .map(|replaced| json!({ "kind": "accountSettingReplaced", "replaced": replaced }));
             return write_account_setting_outcome(stream, outcome).await;
         }
+        DesktopBridgeAction::NativeHistory => return write_native_history(stream, None).await,
+        DesktopBridgeAction::SetNativeHistory { account_id, device, enabled } => {
+            return write_native_history(stream, Some((account_id, device, enabled))).await;
+        }
     };
 
     let signs_in = matches!(
@@ -2114,6 +2129,38 @@ async fn write_account_setting_outcome(
             write_json_response(stream, 400, "Bad Request", &json!({ "ok": false, "error": err.to_string() })).await
         }
     }
+}
+
+async fn write_native_history(
+    stream: &mut TcpStream,
+    change: Option<(String, String, bool)>,
+) -> Result<(), std::io::Error> {
+    let answer = tokio::task::spawn_blocking(move || {
+        native_history(change.as_ref().map(|(account, device, enabled)| (account.as_str(), device.as_str(), *enabled)))
+    })
+    .await;
+    match answer {
+        Ok(Ok(status)) => {
+            let outcome = json!({ "kind": "nativeHistory", "status": status });
+            write_json_response(stream, 200, "OK", &json!({ "ok": true, "outcome": outcome })).await
+        }
+        _ => {
+            let body = json!({ "ok": false, "error": "the daemon on this computer did not answer" });
+            write_json_response(stream, 503, "Service Unavailable", &body).await
+        }
+    }
+}
+
+/// The build number of the app bundle this program runs from.
+fn bundle_build() -> Option<String> {
+    let plist = std::env::current_exe().ok()?.parent()?.parent()?.join("Info.plist");
+    build_in(&std::fs::read_to_string(plist).ok()?)
+}
+
+fn build_in(plist: &str) -> Option<String> {
+    let (_, after) = plist.split_once("<key>CFBundleVersion</key>")?;
+    let (value, _) = after.trim_start().strip_prefix("<string>")?.split_once("</string>")?;
+    Some(value.to_owned())
 }
 
 /// `{ kind: "artifactPreview", artifactId, version, html?, text? }`: exactly one of `html` /
@@ -3324,6 +3371,13 @@ mod tests {
         .unwrap();
         assert!(matches!(approve, DesktopBridgeAction::Approve { feedback: Some(f), .. } if f == "why"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn the_build_number_comes_from_the_bundle() {
+        let plist = "<dict>\n  <key>CFBundleVersion</key>\n  <string>59</string>\n</dict>";
+        assert_eq!(build_in(plist).as_deref(), Some("59"));
+        assert_eq!(build_in("<dict/>"), None);
     }
 
     #[test]

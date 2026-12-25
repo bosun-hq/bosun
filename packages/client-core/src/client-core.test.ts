@@ -1802,9 +1802,11 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
     const keyStore = new MemoryDeviceKeyStore();
     await saveDeviceKeys(keyStore, clientDev);
     const localStore = new MemoryLocalStore();
+    await localStore.setSetting(null, `acct/v0/${keys.account}/${clientDev.device}/settings.storage.s3`, acctSettingEnv);
     const emitRef: { send: ((payload: object) => void) | null } = { send: null };
     const s3Downloads: string[] = [];
 
+    let refuseSettings = false;
     class MockExtendedArtifactSocket {
       readyState: number = WebSocket.OPEN;
       onopen: (() => void) | null = null;
@@ -1836,6 +1838,11 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
         } else if (msg.t === "accts") {
           emitRef.send?.(acctSettingEnv);
           emitRef.send?.({ v: 0, t: "accts_end", account: keys.account, count: 1, more: false });
+        } else if (msg.t === "acct") {
+          const { account, author, key, slot, rev } = msg;
+          emitRef.send?.(refuseSettings
+            ? { v: 0, t: "rejected", account, code: "stale" }
+            : { v: 0, t: "acct_stored", account, author, key, slot, rev, cursor: "AAAAAAAAAAA", duplicate: false });
         } else if (msg.t === "sub" && msg.thread === thr.thread) {
           emitRef.send?.(r1.envelope);
           emitRef.send?.(r2.envelope);
@@ -1903,6 +1910,19 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
     expect(siteHtml).toContain(".bundle-ok { color: #123456; }");
     expect(siteHtml).toContain("data:image/svg+xml;base64,");
     expect(siteHtml).not.toContain("<script");
+
+    // 4. A change of the storage reaches the account, and a refused one changes nothing
+    const storage = session.storage;
+    expect(storage.status()).toMatchObject({ mode: "user_s3_paused", ready: true });
+    await storage.setEnabled(true);
+    expect(storage.status().mode).toBe("user_s3");
+    refuseSettings = true;
+    expect(await storage.setEnabled(false).catch((error: ProtocolError) => error.code)).toBe("stale");
+    expect(storage.status().mode).toBe("user_s3");
+    refuseSettings = false;
+    await storage.deleteConfig();
+    expect(storage.status()).toMatchObject({ mode: "server", ready: true });
+    expect(storage.status().config).toBeUndefined();
 
     session.close();
   });
