@@ -1871,9 +1871,15 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
 /// What still fits into one sealed record.
 const MAX_PLAN_BYTES: usize = (crate::protocol::MAX_ENVELOPE_BYTES - 2048) * 3 / 4;
 
+fn continue_limit(turn: &turn::Turn) -> Duration {
+    if turn.agents.running() { BACKGROUND_LIMIT } else { CONTINUE_LIMIT }
+}
+
 fn begins_turn(message: &Value) -> bool {
-    matches!(message["type"].as_str(), Some("assistant" | "stream_event" | "user"))
-        || (message["subtype"] == "status" && message["status"] == "requesting")
+    // A subagent in the background has messages of its own.
+    message["parent_tool_use_id"].is_null()
+        && (matches!(message["type"].as_str(), Some("assistant" | "stream_event" | "user"))
+            || (message["subtype"] == "status" && message["status"] == "requesting"))
 }
 
 async fn await_approval(
@@ -1931,6 +1937,8 @@ const FORCE_STOP: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 
 const EXIT_LIMIT: Duration = Duration::from_secs(10);
 /// After background work ended, the CLI may start another turn to report it.
 const CONTINUE_LIMIT: Duration = Duration::from_millis(500);
+/// How long background work may stay silent while the turn waits for it, as in the Agent SDK.
+const BACKGROUND_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 600 });
 /// How long the CLI may take to say which account it uses.
 const ACCOUNT_LIMIT: Duration = Duration::from_secs(30);
 
@@ -2259,6 +2267,14 @@ impl RuntimeAdapter for ClaudeAdapter {
                             if held.is_some() {
                                 break;
                             }
+                            if answered {
+                                // No result follows this stop. What it stopped is not complete.
+                                if turn.agents.running() {
+                                    turn.ending.result = None;
+                                }
+                                may_continue = false;
+                                self.release_stdin(&mut stdin, &mut control_tasks).await;
+                            }
                             limit = Some(tokio::time::Instant::now() + FORCE_STOP);
                         }
                         continue;
@@ -2266,6 +2282,12 @@ impl RuntimeAdapter for ClaudeAdapter {
                     () = expired => {
                         if may_continue && self.unanswered.waits() {
                             limit = None;
+                            continue;
+                        }
+                        while control_tasks.try_join_next().is_some() {}
+                        if may_continue && !control_tasks.is_empty() {
+                            // A person has yet to answer.
+                            limit = Some(tokio::time::Instant::now() + BACKGROUND_LIMIT);
                             continue;
                         }
                         if !std::mem::take(&mut may_continue) {
@@ -2345,11 +2367,13 @@ impl RuntimeAdapter for ClaudeAdapter {
                         continue;
                     }
                     answered = true;
-                    may_continue = turn.agents.may_continue() && turn.ending.is_clean();
+                    may_continue = turn.agents.may_continue()
+                        && turn.ending.is_clean()
+                        && !self.interrupt_flag.load(Ordering::SeqCst);
                     if !may_continue {
                         self.release_stdin(&mut stdin, &mut control_tasks).await;
                     }
-                    let wait = if may_continue { CONTINUE_LIMIT } else { EXIT_LIMIT };
+                    let wait = if may_continue { continue_limit(&turn) } else { EXIT_LIMIT };
                     limit = Some(tokio::time::Instant::now() + wait);
                 } else if answered && begins_turn(&message) {
                     // Another turn has begun. It ends with its own result.
@@ -2357,6 +2381,8 @@ impl RuntimeAdapter for ClaudeAdapter {
                     may_continue = false;
                     limit = self.interrupt_flag.load(Ordering::SeqCst)
                         .then(|| tokio::time::Instant::now() + FORCE_STOP);
+                } else if may_continue {
+                    limit = Some(tokio::time::Instant::now() + continue_limit(&turn));
                 }
                 if turn.auth_failed {
                     break;
@@ -2424,7 +2450,7 @@ impl RuntimeAdapter for ClaudeAdapter {
                 let control = json!({
                     "type": "control_request",
                     "request_id": new_interaction_id("int"),
-                    "request": { "subtype": "interrupt" }
+                    "request": { "subtype": "interrupt", "cancel_queued": true }
                 });
                 write_claude_stdin(&stdin, &control).await;
             }

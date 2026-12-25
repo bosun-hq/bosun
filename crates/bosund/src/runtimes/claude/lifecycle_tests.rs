@@ -338,3 +338,72 @@ async fn a_stopped_turn_takes_no_more_messages() {
     assert!(matches!(refused, Err(AdapterError::Unavailable(..))), "{refused:?}");
     assert!(turn.await.unwrap().unwrap().interrupted);
 }
+
+/// Recorded from `claude` 2.1.358: the result comes at once, and the agent works on.
+const AGENT: &str = r#"begin
+say '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m1","model":"m","content":[{"type":"tool_use","id":"tu_a","name":"Agent","input":{"description":"look","prompt":"x","run_in_background":true}}]}}'
+say '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"k","task_type":"local_agent","subagent_type":"general-purpose","description":"look"}]}'
+say '{"type":"system","subtype":"task_started","task_id":"k","tool_use_id":"tu_a","is_backgrounded":true,"task_type":"local_agent"}'
+say '{"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"tu_a","content":"Async agent launched successfully."}]}}'
+text started
+result u1 started
+"#;
+const WORKS: &str = r#"say '{"type":"assistant","parent_tool_use_id":"tu_a","agent_id":"k","message":{"id":"m2","model":"m","content":[{"type":"tool_use","id":"tu_b","name":"Bash","input":{"command":"x"}}]}}'
+"#;
+const REPORT: &str = r#"
+say "{\"type\":\"system\",\"subtype\":\"task_updated\",\"task_id\":\"k\",\"patch\":{\"status\":\"$state\"}}"
+say "{\"type\":\"system\",\"subtype\":\"task_notification\",\"task_id\":\"k\",\"tool_use_id\":\"tu_a\",\"status\":\"$state\",\"summary\":\"found it\"}"
+say '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
+"#;
+const FOLLOW_UP: &str = r#"
+say '{"type":"system","subtype":"init","session_id":"s1","model":"m"}'
+text reported
+say '{"type":"result","subtype":"success","uuid":"u2","session_id":"s1","is_error":false,"result":"reported","origin":{"kind":"task-notification"},"queued_turn_count":0}'
+"#;
+
+#[tokio::test]
+async fn a_background_agent_can_still_ask_after_the_result() {
+    // The answer only arrives when the input stays open, and the person takes a while.
+    let f = Fixture::new(&format!(r#"{AGENT}
+sleep 0.8
+{WORKS}ask r1 WebFetch '{{"url":"https://example.com"}}'
+IFS= read -r answer || exit 9
+say "$answer" >> "$(dirname "$0")/log"
+state=completed
+{REPORT}{FOLLOW_UP}cat > /dev/null
+"#), None).await;
+    let (turn, mut rx) = f.start();
+    let (request, bind) = next_approval(&mut rx).await;
+    tokio::time::sleep(BACKGROUND_LIMIT + Duration::from_millis(500)).await;
+    f.broker
+        .resolve_approval("thr", &request, &bind, ApprovalChoice::ApproveOnce, ApprovalScope::Once, None, None, "phone")
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(8), turn).await.unwrap().unwrap().unwrap();
+    assert_eq!(result.text, "reported");
+    assert!(f.log().contains(r#""behavior":"allow""#), "{}", f.log());
+}
+
+#[tokio::test]
+async fn silent_background_work_does_not_hold_the_turn_forever() {
+    let f = Fixture::new(&format!("{AGENT}{WORKS}cat > /dev/null\n"), None).await;
+    assert_eq!(f.run().await.0.unwrap().text, "started");
+}
+
+#[tokio::test]
+async fn a_stop_ends_background_work_after_the_result() {
+    let f = Fixture::new(&format!(r#"{AGENT}
+IFS= read -r stop
+say "$stop" >> "$(dirname "$0")/log"
+state=stopped
+{REPORT}cat > /dev/null
+"#), None).await;
+    let (turn, mut rx) = f.start();
+    until_text(&mut rx).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    f.adapter.interrupt().await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(3), turn).await.unwrap().unwrap().unwrap();
+    assert_eq!((result.interrupted, result.text.as_str()), (true, "started"));
+    let stop: Value = serde_json::from_str(&f.log()).unwrap();
+    // Without it the CLI answers the messages that still wait, after the stop.
+    assert_eq!(stop["request"], json!({ "subtype": "interrupt", "cancel_queued": true }));
+}
