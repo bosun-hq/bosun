@@ -37,24 +37,35 @@ pub(super) struct Native {
 }
 
 impl Native {
+    /// Every report carries all options, so a model without a thought level has none.
     fn observe(&mut self, options: &Value) {
-        for (id, slot) in
-            [("model", &mut self.model), ("thought_level", &mut self.effort), ("mode", &mut self.mode)]
-        {
-            if let Some(value) = option_value(options, id) {
-                *slot = Some(value.to_owned());
-            }
+        if !options.is_array() {
+            return;
         }
+        if let Some(model) = option_value(options, "model") {
+            self.model = Some(model.to_owned());
+        }
+        self.effort = option_value(options, "thought_level").map(str::to_owned);
     }
 }
 
-pub(super) fn option_value<'a>(options: &'a Value, id: &str) -> Option<&'a str> {
-    options
-        .as_array()?
-        .iter()
-        .find(|o| o["id"] == id || o["category"] == id)?["currentValue"]
-        .as_str()
-        .filter(|s| !s.is_empty())
+fn option<'a>(options: &'a Value, id: &str) -> Option<&'a Value> {
+    let options = options.as_array()?;
+    options.iter().find(|o| o["id"] == id).or_else(|| options.iter().find(|o| o["category"] == id))
+}
+
+fn option_value<'a>(options: &'a Value, id: &str) -> Option<&'a str> {
+    option(options, id)?["currentValue"].as_str().filter(|s| !s.is_empty())
+}
+
+/// Whether an option is set to `value` and offers it, in a flat or a grouped list.
+fn is_set(options: &Value, id: &str, value: &str) -> bool {
+    let offers = |list: &Value| list.as_array().is_some_and(|list| list.iter().any(|o| o["value"] == value));
+    option(options, id).is_some_and(|option| {
+        let groups = option["options"].as_array().into_iter().flatten();
+        option["currentValue"] == value
+            && (offers(&option["options"]) || groups.into_iter().any(|group| offers(&group["options"])))
+    })
 }
 
 /// Why Bosun ended the turn itself.
@@ -111,12 +122,21 @@ pub(super) struct Link {
     pending: StdMutex<HashMap<u64, oneshot::Sender<Reply>>>,
     next_id: AtomicU64,
     prompt_id: AtomicU64,
-    frames: AtomicU64,
+    /// Messages that show that the CLI works on the prompt.
+    receipts: AtomicU64,
+    /// The session a `session/resume` in flight asks for.
+    resuming: StdMutex<Option<String>>,
+    /// The request that opens the session.
+    open_id: AtomicU64,
+    /// Whether the CLI takes images in a prompt.
+    pub images: AtomicBool,
     alive: AtomicBool,
     /// A turn runs and may still be granted something.
     accepting: AtomicBool,
     configuring: AtomicBool,
     events: StdMutex<Option<mpsc::UnboundedSender<TurnEvent>>>,
+    /// The message the last chunk belonged to, by its kind and ID.
+    speaking: StdMutex<Option<(String, String)>>,
     tools: StdMutex<HashMap<String, Value>>,
     started: StdMutex<HashSet<String>>,
     /// Calls that were still running when their turn ended, as last reported.
@@ -151,8 +171,12 @@ impl Link {
         self.alive.load(Ordering::SeqCst)
     }
 
-    pub(super) fn frames(&self) -> u64 {
-        self.frames.load(Ordering::SeqCst)
+    pub(super) fn receipts(&self) -> u64 {
+        self.receipts.load(Ordering::SeqCst)
+    }
+
+    fn received(&self) {
+        self.receipts.fetch_add(1, Ordering::SeqCst);
     }
 
     pub(super) fn halted(&self) -> Option<Halt> {
@@ -183,6 +207,9 @@ impl Link {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         if method == "session/prompt" {
             self.prompt_id.store(id, Ordering::SeqCst);
+        } else if matches!(method, "session/new" | "session/resume") {
+            *guard(&self.resuming) = params["sessionId"].as_str().map(str::to_owned);
+            self.open_id.store(id, Ordering::SeqCst);
         }
         let (tx, rx) = oneshot::channel();
         guard(&self.pending).insert(id, tx);
@@ -196,9 +223,9 @@ impl Link {
     }
 
     pub(super) async fn request(&self, method: &str, params: Value) -> Reply {
-        let rx = self.send(method, params).await?;
-        match tokio::time::timeout(OPEN_LIMIT, rx).await {
-            Ok(reply) => reply.unwrap_or_else(|_| Err(outcome::gone())),
+        let answer = async { self.send(method, params).await?.await.unwrap_or_else(|_| Err(outcome::gone())) };
+        match tokio::time::timeout(OPEN_LIMIT, answer).await {
+            Ok(reply) => reply,
             Err(_) => Err(outcome::failed(
                 crate::thread_ops::FailureClass::TransportError,
                 true,
@@ -215,29 +242,17 @@ impl Link {
         let reply = self.request("session/set_config_option", params).await;
         self.configuring.store(false, Ordering::SeqCst);
         let reply = reply.map_err(|e| outcome::configuration(Some(e), what))?;
-        guard(&self.native).observe(&reply["configOptions"]);
-        if option_value(&reply["configOptions"], id).is_some_and(|now| now != value) {
-            return Err(outcome::configuration(None, what));
+        let options = &reply["configOptions"];
+        guard(&self.native).observe(options);
+        if let Some(mode) = option_value(options, "mode") {
+            self.mode_reported(mode).await;
         }
-        let mut native = guard(&self.native);
-        match id {
-            "model" => native.model = Some(value.to_owned()),
-            _ => native.effort = Some(value.to_owned()),
-        }
-        Ok(())
+        if is_set(options, id, value) { Ok(()) } else { Err(outcome::configuration(None, what)) }
     }
 
     /// Keeps the CLI in the mode in which it asks. A session can come back in another one.
-    pub(super) async fn pin_mode(&self, opened: &Value) -> Result<(), AdapterError> {
-        let reported = {
-            let mut native = guard(&self.native);
-            native.observe(&opened["configOptions"]);
-            if let Some(mode) = opened.pointer("/modes/currentModeId").and_then(Value::as_str) {
-                native.mode = Some(mode.to_owned());
-            }
-            native.mode.clone()
-        };
-        if reported.is_none_or(|mode| mode == NATIVE_MODE) {
+    pub(super) async fn pin_mode(&self) -> Result<(), AdapterError> {
+        if self.in_native_mode() {
             return Ok(());
         }
         let session = guard(&self.session).clone();
@@ -261,6 +276,11 @@ impl Link {
             _ if confirmed => Ok(()),
             _ => Err(outcome::permission(outcome::MODE)),
         }
+    }
+
+    /// A CLI without modes reports none.
+    pub(super) fn in_native_mode(&self) -> bool {
+        guard(&self.native).mode.as_deref().is_none_or(|mode| mode == NATIVE_MODE)
     }
 
     pub(super) fn data_dir(&self) -> Option<PathBuf> {
@@ -295,7 +315,8 @@ impl Link {
 
     pub(super) fn turn_begins(&self, events: mpsc::UnboundedSender<TurnEvent>) {
         *guard(&self.events) = Some(events);
-        *guard(&self.halt) = None;
+        *guard(&self.speaking) = None;
+        guard(&self.halt).take_if(|halt| *halt == Halt::Rules);
         guard(&self.integrity).window_started();
         self.accepting.store(true, Ordering::SeqCst);
     }
@@ -392,7 +413,10 @@ impl Link {
     // ── what the CLI writes ─────────────────────────────────────────────────
 
     async fn receive(self: &Arc<Self>, frame: Value) {
-        self.frames.fetch_add(1, Ordering::SeqCst);
+        if frame["jsonrpc"] != "2.0" {
+            debug!("ignoring a message of agy acp that is not JSON-RPC 2.0");
+            return;
+        }
         let Some(method) = frame["method"].as_str() else {
             self.response(frame);
             return;
@@ -401,12 +425,13 @@ impl Link {
         let foreign = params["sessionId"].as_str().is_some_and(|id| {
             guard(&self.session).as_deref().is_some_and(|own| own != id)
         });
-        let id = frame.get("id").filter(|id| !id.is_null()).cloned();
+        // An ID of null still asks for an answer.
+        let id = frame.get("id").cloned();
         match (method, id) {
             ("session/update", _) if !foreign => self.update(params).await,
-            ("session/request_permission", Some(id)) => self.permission(id, params, foreign).await,
+            ("session/request_permission", Some(id)) => self.permission(id, params).await,
             ("elicitation/create", Some(id)) if self.relaying => self.question(id, params).await,
-            ("$/cancel_request", None) => self.withdraw_question(&params["requestId"]),
+            ("$/cancel_request", _) => self.withdraw_question(&params["requestId"]),
             (method, Some(id)) if method.to_ascii_lowercase().contains("elicit") => {
                 let running = self.accepting.load(Ordering::SeqCst) && guard(&self.session).as_deref() == params["sessionId"].as_str();
                 if running && method == "elicitation/create" {
@@ -431,6 +456,9 @@ impl Link {
         let Some(waiter) = guard(&self.pending).remove(&id) else { return };
         let error = &frame["error"];
         if error.is_null() {
+            if id == self.open_id.load(Ordering::SeqCst) {
+                self.opened(&frame["result"]);
+            }
             if id == self.prompt_id.load(Ordering::SeqCst) {
                 self.accepting.store(false, Ordering::SeqCst);
                 guard(&self.integrity).window_result();
@@ -446,9 +474,30 @@ impl Link {
         }));
     }
 
+    /// Runs before any later line is read, so a mode change after the answer is seen as one.
+    fn opened(&self, result: &Value) {
+        let session = guard(&self.resuming).take().or_else(|| result["sessionId"].as_str().map(str::to_owned));
+        let options = &result["configOptions"];
+        let mode = result.pointer("/modes/currentModeId").and_then(Value::as_str);
+        let mut native = guard(&self.native);
+        native.observe(options);
+        if let Some(mode) = mode.or_else(|| option_value(options, "mode")) {
+            native.mode = Some(mode.to_owned());
+        }
+        *guard(&self.session) = session.filter(|id| !id.is_empty());
+    }
+
     async fn update(&self, params: &Value) {
         let update = params.get("update").unwrap_or(params);
-        match update["sessionUpdate"].as_str().unwrap_or_default() {
+        let kind = update["sessionUpdate"].as_str().unwrap_or_default();
+        if matches!(
+            kind,
+            "agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update" | "usage_update" | "plan"
+        ) {
+            self.received();
+        }
+        match kind {
+            "agent_message_chunk" | "agent_thought_chunk" => self.chunk(kind, update),
             "tool_call" | "tool_call_update" => self.tool_update(update).await,
             "current_mode_update" => {
                 if let Some(mode) = update["currentModeId"].as_str() {
@@ -476,10 +525,28 @@ impl Link {
         }
     }
 
+    /// A chunk with another message ID than the one before it starts a new message.
+    fn chunk(&self, kind: &str, update: &Value) {
+        let Some(event) = parse_acp_session_updates(update).into_iter().next() else { return };
+        let now = update["messageId"].as_str().map(|id| (kind.to_owned(), id.to_owned()));
+        let before = std::mem::replace(&mut *guard(&self.speaking), now.clone());
+        let next = before.zip(now).is_some_and(|(before, now)| before.0 == now.0 && before.1 != now.1);
+        self.emit(match event {
+            TurnEvent::ReasoningDelta { text } if next => TurnEvent::ReasoningDelta { text: format!("\n\n{text}") },
+            event => {
+                if next {
+                    self.emit(TurnEvent::AssistantMessageCompleted { item_id: None, text: String::new(), phase: None });
+                }
+                event
+            }
+        });
+    }
+
+    /// Before the session is open, a report is only noted: `pin_mode` still has to set the mode.
     async fn mode_reported(&self, mode: &str) {
-        guard(&self.native).mode = Some(mode.to_owned());
+        let before = guard(&self.native).mode.replace(mode.to_owned());
         self.mode_changed.notify_waiters();
-        if mode != NATIVE_MODE && !self.configuring.load(Ordering::SeqCst) {
+        if mode != NATIVE_MODE && before.as_deref() != Some(mode) && guard(&self.session).is_some() {
             self.stop(Halt::Drift).await;
         }
     }
@@ -539,6 +606,7 @@ impl Link {
 
     fn show(&self, call_id: &str, update: &Value, merged: &Value) {
         let call_id = call_id.to_owned();
+        *guard(&self.speaking) = None;
         let done = ended(merged);
         let name = merged["name"].as_str().or_else(|| merged["title"].as_str()).unwrap_or("tool").to_owned();
         let first = guard(&self.started).insert(call_id.clone());
@@ -615,7 +683,11 @@ impl Link {
 
     /// Runs in the order of the CLI's output, so the grant check knows of the request before any
     /// later report of the call.
-    async fn permission(self: &Arc<Self>, id: Value, params: &Value, foreign: bool) {
+    async fn permission(self: &Arc<Self>, id: Value, params: &Value) {
+        let foreign = guard(&self.session).as_deref() != params["sessionId"].as_str();
+        if !foreign {
+            self.received();
+        }
         let tool_call = &params["toolCall"];
         let tool = tool_call["toolCallId"].as_str().filter(|t| !t.is_empty() && !foreign).map(str::to_owned);
         let (Some(tool), Some((allow_once, reject_once))) = (tool, one_time_options(params)) else {
@@ -676,9 +748,12 @@ impl Link {
         guard(&self.answers).push(answer);
     }
 
-    /// `option` selects one of the CLI's one-time choices, with true for the one that allows.
-    async fn answer(&self, tool: &str, id: &Value, merged: &Value, option: Option<(bool, &str)>) {
-        let option = option.filter(|(allow, _)| !allow || guard(&self.integrity).may_grant(tool, id));
+    /// `option` selects one of the CLI's one-time choices, with true for the one that allows. Returns
+    /// whether the call was allowed.
+    async fn answer(&self, tool: &str, id: &Value, merged: &Value, option: Option<(bool, &str)>) -> bool {
+        let option = option.filter(|(allow, _)| {
+            !allow || (self.accepting.load(Ordering::SeqCst) && guard(&self.integrity).may_grant(tool, id))
+        });
         // The grant is known before the CLI can act on it.
         let allowed = option.is_some_and(|(allow, _)| allow);
         guard(&self.integrity).answered(tool, id, allowed, merged);
@@ -693,6 +768,7 @@ impl Link {
             |(_, option)| acp_allow_once_permission_reply(id, option),
         );
         self.write(&reply).await;
+        allowed
     }
 
     async fn answer_permission(&self, id: Value, tool: String, allow_once: String, reject_once: String) {
@@ -789,8 +865,18 @@ impl Link {
                 ApprovalChoice::Decline => declined,
                 _ => None,
             };
-            self.answer(&tool, &id, &merged, option).await;
-            self.emit(approval_outcome(item_id, request_id, decision.as_str().to_owned(), resolution));
+            // A rule or a stop may have come while the card was open.
+            if decision == ApprovalChoice::ApproveOnce {
+                if let Some(halt) = self.fence() {
+                    self.stop(halt).await;
+                }
+            }
+            let answered = self.answer(&tool, &id, &merged, option).await;
+            self.emit(if answered || decision != ApprovalChoice::ApproveOnce {
+                approval_outcome(item_id, request_id, decision.as_str().to_owned(), resolution)
+            } else {
+                TurnEvent::ApprovalResolved { item_id, request_id, decision: "cancel".to_owned() }
+            });
             return;
         }
     }
@@ -799,6 +885,9 @@ impl Link {
 
     async fn question(self: &Arc<Self>, id: Value, params: &Value) {
         let own = guard(&self.session).as_deref() == params["sessionId"].as_str();
+        if own {
+            self.received();
+        }
         let tool = params["toolCallId"].as_str().unwrap_or("");
         let call = guard(&self.tools).get(tool).cloned();
         let accepting = self.accepting.load(Ordering::SeqCst);
@@ -1000,11 +1089,15 @@ impl AcpProcess {
             pending: Default::default(),
             next_id: AtomicU64::new(1),
             prompt_id: AtomicU64::new(0),
-            frames: AtomicU64::new(0),
+            receipts: AtomicU64::new(0),
+            resuming: Default::default(),
+            open_id: AtomicU64::new(0),
+            images: AtomicBool::new(false),
             alive: AtomicBool::new(true),
             accepting: AtomicBool::new(false),
             configuring: AtomicBool::new(false),
             events: Default::default(),
+            speaking: Default::default(),
             tools: Default::default(),
             started: Default::default(),
             closed: Default::default(),

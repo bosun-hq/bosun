@@ -13941,16 +13941,16 @@ printf '%s\n' \
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
-    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"agentInfo":{"version":"1.5.25"}}}\n' "$id" ;;
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"agy","version":"1.5.25"},"agentCapabilities":{"promptCapabilities":{"image":true},"sessionCapabilities":{"resume":{}}}}}\n' "$id" ;;
     *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy_reasoning"}}\n' "$id" ;;
     *'"method":"session/prompt"'*)
       printf '%s\n' \
-        '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Checking "}}}}' \
-        '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"input"}}}}' \
-        '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"check","name":"run_command","kind":"execute","status":"in_progress","rawInput":{"CommandLine":"pwd"}}}}' \
-        '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"check","name":"run_command","status":"completed","rawOutput":"/tmp/test"}}}' \
-        '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Checking result"}}}}' \
-        '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done"}}}}'
+        '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy_reasoning","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Checking "}}}}' \
+        '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy_reasoning","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"input"}}}}' \
+        '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy_reasoning","update":{"sessionUpdate":"tool_call","toolCallId":"check","title":"run_command","name":"run_command","kind":"execute","status":"in_progress","rawInput":{"CommandLine":"pwd"}}}}' \
+        '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy_reasoning","update":{"sessionUpdate":"tool_call_update","toolCallId":"check","name":"run_command","status":"completed","rawOutput":"/tmp/test"}}}' \
+        '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy_reasoning","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Checking result"}}}}' \
+        '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy_reasoning","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done"}}}}'
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
       ;;
   esac
