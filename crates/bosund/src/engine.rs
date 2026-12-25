@@ -22,6 +22,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::os::unix::fs::MetadataExt;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
@@ -847,6 +848,7 @@ pub async fn start_daemon(
 
     // Start LocalRelayBroker unless disabled.
     let identity_notify = Arc::clone(&shared.identity_notify);
+    let mut project_add_dir = paths.home.clone();
     let (broker, local_socket_path, local_relay_handle) = if !disable_local_relay {
         let now_fn: Arc<dyn Fn() -> i64 + Send + Sync> =
             Arc::new(|| Utc::now().timestamp_millis());
@@ -953,6 +955,7 @@ pub async fn start_daemon(
                 }
             }
             crate::native_import::serve(&shared, &socket_dir, shutdown_rx.clone());
+            project_add_dir = socket_dir.clone();
             match broker.listen_unix_socket(&socket_dir, LOCAL_RELAY_SOCKET, shutdown_rx.clone()) {
                 Ok((p, h)) => (Some(p), Some(h)),
                 Err(err) => {
@@ -1083,6 +1086,7 @@ pub async fn start_daemon(
                 engine_queue,
                 engine_notify,
                 engine_shutdown,
+                project_add_dir,
                 disable_bg,
                 runtime_override,
                 automation_tick_ms,
@@ -8368,6 +8372,7 @@ async fn run_in_process_engine(
     queue_engine: Arc<QueueEngine>,
     identity_notify: Arc<Notify>,
     mut shutdown_rx: watch::Receiver<bool>,
+    project_add_dir: PathBuf,
     disable_background_probes: bool,
     runtime_probe_override: Option<Vec<DiscoveredRuntime>>,
     automation_tick_ms: Option<u64>,
@@ -8416,9 +8421,9 @@ async fn run_in_process_engine(
         error!(error = %err, "failed to reload tasks from the task store");
     }
 
-    // 2. Start `project-add.sock` in `paths.home` backed by ProjectRegistry + live DeviceList.
+    // 2. Start `project-add.sock` beside `pair.sock`, where the app looks for it, backed by ProjectRegistry + live DeviceList.
     let project_add_handle =
-        start_project_add_listener(&shared, &broker, &account, shutdown_rx.clone());
+        start_project_add_listener(&shared, &broker, &account, &project_add_dir, shutdown_rx.clone());
 
     // 3. Connect via in-process channel and authenticate using v0 challenge-response.
     let mut client = broker.open_in_process_client();
@@ -9107,6 +9112,7 @@ fn start_project_add_listener(
     shared: &Arc<EngineShared>,
     broker: &Arc<LocalRelayBroker>,
     account: &str,
+    socket_dir: &Path,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Option<JoinHandle<()>> {
     let broker_for_list = Arc::clone(broker);
@@ -9132,7 +9138,7 @@ fn start_project_add_listener(
     let projects = Arc::clone(&shared.projects);
     let bosun_home = shared.paths.home.clone();
     let disc_notify = Arc::clone(&shared.discovery_notify);
-    let on_add: ProjectAddCallback = Arc::new(move |raw_path, _dir_meta| {
+    let on_add: ProjectAddCallback = Arc::new(move |raw_path, picked| {
         let projects = Arc::clone(&projects);
         let bosun_home = bosun_home.clone();
         let disc_notify = Arc::clone(&disc_notify);
@@ -9159,6 +9165,12 @@ fn start_project_add_listener(
             if !meta.is_dir() {
                 return ProjectAddOutcome::Rejected {
                     reason: ProjectAddRejectReason::NotDirectory,
+                };
+            }
+            // Another folder took the place of the one that the person picked.
+            if picked.device != meta.dev().to_string() || picked.inode != meta.ino().to_string() {
+                return ProjectAddOutcome::Rejected {
+                    reason: ProjectAddRejectReason::NotFound,
                 };
             }
             let Ok(canonical) = fs::canonicalize(&candidate) else {
@@ -9198,7 +9210,7 @@ fn start_project_add_listener(
     });
 
     let cfg = ProjectAddServerConfig::new(shared.identity.clone(), list_provider, on_add);
-    match serve_project_add_socket(&shared.paths.home, cfg, shutdown_rx) {
+    match serve_project_add_socket(socket_dir, cfg, shutdown_rx) {
         Ok((path, handle)) => {
             debug!(socket = %path.display(), "project-add.sock ready");
             Some(handle)
@@ -12049,6 +12061,63 @@ pub(crate) mod tests {
             ..Default::default()
         };
         start_daemon(paths, opts).await.unwrap()
+    }
+
+    /// Answers the daemon's challenge the way the app does.
+    async fn add_picked_folder(
+        socket: &Path,
+        list: &DeviceList,
+        client: &crate::crypto::DeviceIdentity,
+        machine: &str,
+        path: &Path,
+        inode: u64,
+    ) -> Value {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        // Right after it was paired, the daemon closes the connection until it has read the whole device list.
+        let (mut lines, mut write, challenge) = loop {
+            let (read, write) = tokio::net::UnixStream::connect(socket).await.unwrap().into_split();
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            if let Some(line) = lines.next_line().await.unwrap() {
+                break (lines, write, serde_json::from_str(&line).unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let folder = crate::identity_ext::LocalProjectDirectory {
+            device: fs::metadata(path).unwrap().dev().to_string(),
+            inode: inode.to_string(),
+            birthtime_ns: "1700000000000000000".to_owned(),
+        };
+        let proof = crate::identity_ext::local_project_add_proof(
+            list, client, &challenge, path.to_str().unwrap(), &folder, machine, Utc::now().timestamp_millis(),
+        )
+        .unwrap();
+        write.write_all(format!("{}\n", serde_json::to_string(&proof).unwrap()).as_bytes()).await.unwrap();
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_app_adds_a_picked_folder_beside_the_pairing_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let picked = tmp.path().join("notes");
+        fs::create_dir(&picked).unwrap();
+        let daemon = start_test_daemon(tmp.path()).await;
+        let (_client, bundle, list) = bootstrap_and_auth_client(&daemon).await;
+        let socket = tmp.path().join("run/project-add.sock");
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let inode = fs::metadata(&picked).unwrap().ino();
+        let machine = &daemon.identity.device;
+        let swapped = add_picked_folder(&socket, &list, &bundle.client, machine, &picked, inode + 1).await;
+        assert_eq!(swapped["reason"], "not_found");
+        let added = add_picked_folder(&socket, &list, &bundle.client, machine, &picked, inode).await;
+        assert_eq!(added["outcome"], "applied");
+        let again = add_picked_folder(&socket, &list, &bundle.client, machine, &picked, inode).await;
+        assert_eq!((&again["outcome"], &again["project"]), (&json!("duplicate"), &added["project"]));
+        daemon.shutdown().await;
     }
 
     pub(crate) async fn bootstrap_and_auth_client(

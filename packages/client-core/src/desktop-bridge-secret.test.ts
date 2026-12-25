@@ -67,6 +67,7 @@ function rustSecretItems(): Record<string, unknown>[] {
       login_runtime: null,
       ttl_secs: null,
       delivered_mode: null,
+      cancel_reason: "expired",
       ts_ms: 2002,
     },
     {
@@ -79,6 +80,8 @@ function rustSecretItems(): Record<string, unknown>[] {
       consumer_host: "api.example.test",
       ttl_secs: 600,
       delivered_mode: "use",
+      expires_at: 5_000,
+      delete_at: 9_000,
       ts_ms: 2003,
     },
     // The same fields spelled in camelCase are read too.
@@ -152,11 +155,12 @@ describe("DesktopBridgeDataSource secret requests", () => {
     expect(file.consumer).toBeNull();
     expect(file.login).toBeNull();
     expect(file.ttlHours).toBe(2); // absent ttl_secs
-    expect(file.state).toBe("cancelled");
+    expect(file.state).toBe("expired");
 
     expect(deleted.state).toBe("deleted");
     expect(deleted.deliveredMode).toBe("use");
     expect(deleted.ttlHours).toBe(0.17);
+    expect([deleted.expiresAt, deleted.deleteAt]).toEqual([5_000, 9_000]);
 
     expect(camel).toMatchObject({
       label: "CAMEL_TOKEN",
@@ -188,18 +192,20 @@ describe("DesktopBridgeDataSource secret requests", () => {
     await bridge.provideSecret("thr_sec", "sec_login", SECRET_VALUE, "runtime_login");
     await bridge.provideSecret("thr_sec", "sec_file", SECRET_VALUE, "file");
     await bridge.declineSecret("thr_sec", "sec_use");
+    await bridge.deleteSecret("thr_sec", "sec_file");
     expect(dispatched).toEqual([
       { kind: "provideSecret", threadId: "thr_sec", requestId: "sec_use", value: SECRET_VALUE, delivery: "use" },
       { kind: "provideSecret", threadId: "thr_sec", requestId: "sec_login", value: SECRET_VALUE, delivery: "runtime_login" },
       { kind: "provideSecret", threadId: "thr_sec", requestId: "sec_file", value: SECRET_VALUE, delivery: "file" },
       { kind: "declineSecret", threadId: "thr_sec", requestId: "sec_use" },
+      { kind: "deleteSecret", threadId: "thr_sec", requestId: "sec_file" },
     ]);
 
     // The machine (or the desktop core) said no: the caller must see it, never a silent success.
     refuse = "Command rejected by daemon: expired";
     await expect(bridge.provideSecret("thr_sec", "sec_use", SECRET_VALUE, "use")).rejects.toThrow("expired");
     await expect(bridge.declineSecret("thr_sec", "sec_use")).rejects.toThrow("expired");
-    expect(dispatched).toHaveLength(6);
+    expect(dispatched).toHaveLength(7);
     bridge.close();
   });
 });

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ChevronRight, CornerLeftUp, Folder } from "lucide-react";
+import { ChevronRight, CornerLeftUp, Folder, Search } from "lucide-react";
+import { isApple } from "../state/shortcuts.ts";
 import type { BosunDataSource, MachineId, ProjectFolders } from "@bosun/client-core";
 
 interface Level {
@@ -27,6 +28,21 @@ const ERROR_TEXT: Readonly<Record<string, string>> = {
   unsupported: "这台机器暂时不支持这个操作。",
 };
 
+/** What this computer says about a folder that was picked in the system's chooser. */
+const CHOOSER_ERROR_TEXT: Readonly<Record<string, string>> = {
+  not_absolute: "选中的位置不是有效的文件夹。",
+  not_found: "这个文件夹已不存在或被替换，请重新选择。",
+  not_directory: "选中的不是文件夹。",
+  not_readable: "Bosun 无法读取这个文件夹，或它不能作为项目。",
+  busy: "文件夹检查正忙，请稍后重试。",
+  inside_bosun_home: "项目不能与 Bosun 的状态目录重叠。",
+  too_broad: "根目录和主目录不能作为项目。",
+  unsupported: "这台电脑打不开系统的文件夹选择窗口，请在下面的列表里选择。",
+};
+
+export const chooserError = (error: unknown): string =>
+  CHOOSER_ERROR_TEXT[codeOf(error)] ?? "没能确认是否已添加。请稍后在项目列表里查看，或重试。";
+
 export function directoryError(error: unknown, fallback: string): string {
   return ERROR_TEXT[codeOf(error)] ?? fallback;
 }
@@ -36,6 +52,8 @@ export function useFolders(source: BosunDataSource, machineId: MachineId | undef
   const [levels, setLevels] = useState<Level[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** Narrows the open folder to matching names. */
+  const [query, setQuery] = useState("");
   const request = useRef(0);
   const retry = useRef<() => void>(() => {});
 
@@ -62,9 +80,9 @@ export function useFolders(source: BosunDataSource, machineId: MachineId | undef
 
   /** Runs one read. A later read replaces it, and an expired page is opened again by its names. */
   const load = useCallback(
-    async (read: () => Promise<Level[]>, names: readonly string[]) => {
+    async (read: () => Promise<Level[]>, names: readonly string[], depth = 0) => {
       const current = ++request.current;
-      retry.current = () => void load(() => walk(names), names);
+      retry.current = () => void load(() => walk(names), names, depth);
       setLoading(true);
       setError(null);
       try {
@@ -72,7 +90,9 @@ export function useFolders(source: BosunDataSource, machineId: MachineId | undef
           if (codeOf(reason) !== "unknown_candidate") throw reason;
           return walk(names);
         });
-        if (current === request.current) setLevels(next);
+        if (current !== request.current) return;
+        setLevels(next);
+        if (next.length !== depth) setQuery("");
       } catch (reason) {
         if (current === request.current) setError(directoryError(reason, "暂时读不到这台机器上的文件夹，请重试。"));
       } finally {
@@ -85,6 +105,7 @@ export function useFolders(source: BosunDataSource, machineId: MachineId | undef
   useEffect(() => {
     setLevels([]);
     setError(null);
+    setQuery("");
     if (machineId && source.browseFolders) void load(() => walk([]), []);
     return () => {
       request.current++;
@@ -95,9 +116,17 @@ export function useFolders(source: BosunDataSource, machineId: MachineId | undef
   const level = levels.at(-1);
   const last = level?.pages.at(-1);
 
+  const entries = level?.pages.flatMap(page => page.names) ?? [];
+  const wanted = query.trim().toLowerCase();
+  const matches = (name: string) => name.toLowerCase().includes(wanted);
+
   return {
     names,
-    entries: level?.pages.flatMap(page => page.names) ?? [],
+    query,
+    setQuery,
+    matches,
+    entries: entries.filter(matches),
+    empty: entries.length === 0,
     ready: Boolean(level),
     canAdd: Boolean(last?.canAdd),
     more: Boolean(last?.more),
@@ -113,12 +142,14 @@ export function useFolders(source: BosunDataSource, machineId: MachineId | undef
           { name, pages: [await source.browseFolders!(machineId!, { folder: page.folder, child: page.names.indexOf(name) })] },
         ],
         [...names, name],
+        levels.length,
       );
     },
     up() {
       request.current++;
       setLoading(false);
       setError(null);
+      setQuery("");
       if (levels.length > 1) setLevels(levels.slice(0, -1));
     },
     loadMore() {
@@ -129,6 +160,7 @@ export function useFolders(source: BosunDataSource, machineId: MachineId | undef
           { ...level, pages: [...level.pages, await source.browseFolders!(machineId!, { folder: last.folder, next: true })] },
         ],
         names,
+        levels.length,
       );
     },
     /** Runs a command on the open folder, once more with a new handle when the first one has expired. */
@@ -148,8 +180,69 @@ export function useFolders(source: BosunDataSource, machineId: MachineId | undef
 
 export type Folders = ReturnType<typeof useFolders>;
 
-export function FolderPicker({ folders, disabled, children }: { folders: Folders; disabled: boolean; children?: React.ReactNode }) {
-  const { names, entries, loading, error, ready } = folders;
+const Hint = ({ keys, label }: { keys: string; label: string }) => (
+  <span className="project-picker__hint">
+    <kbd>{keys}</kbd>
+    {label}
+  </span>
+);
+
+/** The folder that is open, its search, and its rows. `shortcut` is what a row offers beside opening it. */
+export function FolderPicker({
+  folders,
+  disabled,
+  children,
+  shortcut,
+  onAdd,
+}: {
+  folders: Folders;
+  disabled: boolean;
+  /** Rows above the folders. The search does not filter them. */
+  children?: React.ReactNode;
+  shortcut?: (name: string) => React.ReactNode;
+  /** ⌘ or Ctrl with Enter. */
+  onAdd?: () => void;
+}) {
+  const { names, entries, loading, error, ready, query } = folders;
+  const rows = error ? [] : entries;
+  const count = rows.length + (folders.more && !error ? 1 : 0);
+  const [highlight, setHighlight] = useState(-1);
+  const search = useRef<HTMLInputElement>(null);
+  const list = useRef<HTMLUListElement>(null);
+  const place = names.join("/");
+  useEffect(() => setHighlight(-1), [place]);
+
+  const row = (index: number) => list.current?.querySelector<HTMLElement>(`[data-row="${index}"]`);
+  const move = (by: number) => {
+    if (count === 0) return;
+    const next = highlight < 0 ? (by > 0 ? 0 : count - 1) : (highlight + by + count) % count;
+    setHighlight(next);
+    row(next)?.scrollIntoView?.({ block: "nearest" });
+  };
+  const open = (name: string) => {
+    folders.open(name);
+    // The row goes away with its page, and the next key belongs to the new one.
+    if (window.matchMedia?.("(pointer: fine)").matches) search.current?.focus();
+  };
+  const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing) return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      move(e.key === "ArrowDown" ? 1 : -1);
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      if (e.metaKey || e.ctrlKey) return onAdd?.();
+      if (disabled || loading) return;
+      const at = highlight < 0 && query.trim() ? 0 : highlight;
+      const name = rows[at];
+      if (name !== undefined) open(name);
+      else if (at >= 0 && at === rows.length && folders.more) folders.loadMore();
+    } else if (e.key === "Backspace" && !query && names.length > 0 && !disabled) {
+      e.preventDefault();
+      folders.up();
+    }
+  };
+
   return (
     <div className="bosun-folders" data-testid="folder-picker" aria-busy={loading || undefined}>
       <div className="bosun-folders__path">
@@ -163,7 +256,27 @@ export function FolderPicker({ folders, disabled, children }: { folders: Folders
           <bdi>{["主目录", ...names].join(" / ")}</bdi>
         </span>
       </div>
-      <ul className="bosun-folders__list">
+      <label className="bosun-folders__search">
+        <Search size={16} strokeWidth={1.8} aria-hidden="true" />
+        <input
+          ref={search}
+          data-testid="folder-search"
+          aria-label="搜索当前文件夹"
+          placeholder="搜索当前文件夹"
+          autoCapitalize="off"
+          autoCorrect="off"
+          autoComplete="off"
+          spellCheck={false}
+          value={query}
+          disabled={disabled}
+          onChange={e => {
+            folders.setQuery(e.target.value);
+            setHighlight(e.target.value.trim() ? 0 : -1);
+          }}
+          onKeyDown={onKeyDown}
+        />
+      </label>
+      <ul className="bosun-folders__list" ref={list}>
         {children}
         {error ? (
           <li className="bosun-folders__note" role="alert">
@@ -174,27 +287,56 @@ export function FolderPicker({ folders, disabled, children }: { folders: Folders
           </li>
         ) : !ready ? (
           <li className="bosun-folders__note">正在读取文件夹…</li>
+        ) : folders.empty ? (
+          <li className="bosun-folders__note">{folders.canAdd ? "没有子文件夹，可以添加当前文件夹。" : "没有可浏览的文件夹。"}</li>
         ) : entries.length === 0 ? (
-          <li className="bosun-folders__note">这里没有子文件夹。</li>
+          <li className="bosun-folders__note">
+            没有匹配项
+            <button type="button" data-testid="folder-search-clear" onClick={() => folders.setQuery("")}>
+              清除搜索
+            </button>
+          </li>
         ) : null}
-        {!error &&
-          entries.map(name => (
-            <li key={name}>
-              <button type="button" className="bosun-folders__row" data-testid={`folder:${name}`} disabled={disabled || loading} onClick={() => folders.open(name)}>
-                <Folder size={16} strokeWidth={1.8} aria-hidden="true" />
-                <span className="truncate">{name}</span>
-                <ChevronRight size={16} strokeWidth={1.8} aria-hidden="true" />
-              </button>
-            </li>
-          ))}
+        {rows.map((name, index) => (
+          <li key={name} className="bosun-folders__item">
+            <button
+              type="button"
+              className="bosun-folders__row"
+              data-testid={`folder:${name}`}
+              data-row={index}
+              data-highlight={highlight === index || undefined}
+              disabled={disabled || loading}
+              onMouseEnter={() => setHighlight(index)}
+              onClick={() => open(name)}
+            >
+              <Folder size={16} strokeWidth={1.8} aria-hidden="true" />
+              <span className="truncate">{name}</span>
+              <ChevronRight size={16} strokeWidth={1.8} aria-hidden="true" />
+            </button>
+            {shortcut?.(name)}
+          </li>
+        ))}
         {!error && folders.more && (
           <li>
-            <button type="button" className="bosun-folders__row bosun-folders__row--more" disabled={disabled || loading} onClick={folders.loadMore}>
-              显示更多
+            <button
+              type="button"
+              className="bosun-folders__row bosun-folders__row--more"
+              data-row={rows.length}
+              data-highlight={highlight === rows.length || undefined}
+              disabled={disabled || loading}
+              onClick={folders.loadMore}
+            >
+              {loading ? "正在加载…" : "加载更多文件夹"}
             </button>
           </li>
         )}
       </ul>
+      <div className="bosun-folders__hints" aria-hidden="true">
+        <Hint keys="↑↓" label="移动" />
+        <Hint keys="Enter" label="进入" />
+        <Hint keys="Backspace" label="返回" />
+        {onAdd && <Hint keys={isApple() ? "⌘ Enter" : "Ctrl Enter"} label="添加" />}
+      </div>
     </div>
   );
 }

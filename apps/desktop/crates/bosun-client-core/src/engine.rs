@@ -96,6 +96,7 @@ mod device_removal;
 mod direct;
 mod ended_threads;
 mod follow_ups;
+mod local_folder;
 mod local_machine;
 mod local_sign_out;
 mod handover;
@@ -396,12 +397,17 @@ pub enum SubtaskMove {
     TaskCancel { thread: String, task: String, attempt: String, origin: String, abandon: Value },
     /// Asks what context would go along.
     TaskHandoffPreview { thread: String, task: String, attempt: String, origin: String },
+    /// Lets it start again after too many failed starts, which `chain` names.
+    TaskReopen { thread: String, task: String, attempt: String, chain: String, origin: String },
 }
 
 impl SubtaskMove {
     fn thread(&self) -> &str {
         match self {
-            Self::TaskRetry { thread, .. } | Self::TaskCancel { thread, .. } | Self::TaskHandoffPreview { thread, .. } => thread,
+            Self::TaskRetry { thread, .. }
+            | Self::TaskCancel { thread, .. }
+            | Self::TaskHandoffPreview { thread, .. }
+            | Self::TaskReopen { thread, .. } => thread,
         }
     }
 }
@@ -557,6 +563,11 @@ pub enum ClientAction {
     },
     /// Tells the machine the user will not provide the requested secret (`secret_decline`).
     DeclineSecret {
+        thread_id: String,
+        request_id: String,
+    },
+    /// Lets the machine delete a secret that it still holds, before its time (`secret_delete`).
+    DeleteSecret {
         thread_id: String,
         request_id: String,
     },
@@ -954,6 +965,14 @@ impl std::fmt::Debug for ClientAction {
                 request_id,
             } => f
                 .debug_struct("DeclineSecret")
+                .field("thread_id", thread_id)
+                .field("request_id", request_id)
+                .finish(),
+            Self::DeleteSecret {
+                thread_id,
+                request_id,
+            } => f
+                .debug_struct("DeleteSecret")
                 .field("thread_id", thread_id)
                 .field("request_id", request_id)
                 .finish(),
@@ -3468,6 +3487,13 @@ impl ClientEngine {
             .unwrap_or_else(|e| e.into_inner()) = Arc::new(opener);
     }
 
+    /// Keeps this computer from going to sleep while an agent works, or lets it.
+    pub fn set_keep_awake_when_running(&self, on: bool) -> Result<bool, power::PowerError> {
+        let mut d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+        d.state.settings.keep_awake_when_running = on;
+        sync_keep_awake(&d)
+    }
+
     /// Waits until the browser brings an OAuth sign-in back, so the host can show its window again.
     pub fn oauth_returned(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
         let returned = self.inner.oauth_returned.clone();
@@ -3679,6 +3705,101 @@ impl ClientEngine {
                 Err(oauth_poll_failure(err))
             }
         }
+    }
+
+    /// Refuses a requested secret, or deletes one that was provided.
+    async fn settle_secret(
+        &self,
+        thread_id: String,
+        request_id: String,
+        op: &str,
+    ) -> Result<ActionOutcome, EngineError> {
+        let (from, to) = match op {
+            "secret_delete" => (SecretRequestStatus::Submitted, SecretRequestStatus::Deleted),
+            _ => (SecretRequestStatus::Pending, SecretRequestStatus::Cancelled),
+        };
+        let (engine_mode, machine_id, wire, projected_item) = {
+            let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let detail = d
+                .thread_details
+                .get(&thread_id)
+                .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+            (
+                d.mode,
+                detail.summary.machine_id.clone(),
+                d.secret_wire
+                    .get(&(thread_id.clone(), request_id.clone()))
+                    .cloned(),
+                detail.timeline.iter().find_map(|item| match item {
+                    TimelineItemView::SecretRequest { id, request_id: rid, .. }
+                        if rid == &request_id || id == &request_id =>
+                    {
+                        Some(id.clone())
+                    }
+                    _ => None,
+                }),
+            )
+        };
+        if engine_mode == EngineMode::Live {
+            // The agent keeps waiting until the machine hears the refusal, and a secret is there until
+            // the machine deleted it, so the card only changes once the machine accepted it.
+            let body = match wire {
+                // The machine accepts it only when it repeats the request id and
+                // binding of the verified `secret_request` record.
+                Some(wire) => json!({
+                    "op": op,
+                    "thread": thread_id,
+                    "item": wire.item_id,
+                    "request": request_id,
+                    "bind": wire.bind,
+                    "origin": "user",
+                }),
+                // Let the machine judge a request this client has no verified record of;
+                // its refusal is returned to the caller.
+                None => json!({
+                    "op": op,
+                    "thread": thread_id,
+                    "item": projected_item.unwrap_or_else(|| request_id.clone()),
+                }),
+            };
+            self.send_live_command_and_await_ack(&machine_id, &body)
+                .await?;
+        }
+        self.mutate(|d| {
+            let detail = d
+                .thread_details
+                .get_mut(&thread_id)
+                .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+            let mut found = false;
+            for item in &mut detail.timeline {
+                if let TimelineItemView::SecretRequest {
+                    id,
+                    request_id: rid,
+                    status,
+                    ..
+                } = item
+                    && (rid == &request_id || id == &request_id)
+                {
+                    found = true;
+                    // In Live mode the machine's own record may already have replaced
+                    // the card; never overwrite a status it published.
+                    if *status == from {
+                        *status = to;
+                    } else if engine_mode == EngineMode::Demo {
+                        return Err(EngineError::CommandRejected(
+                            "already_resolved".into(),
+                        ));
+                    }
+                    break;
+                }
+            }
+            if !found && engine_mode == EngineMode::Demo {
+                return Err(EngineError::RequestNotFound(request_id));
+            }
+            recompute_attention(&mut d.state, &d.thread_details);
+            sync_selected_if_matches(d, &thread_id);
+            Ok(ActionOutcome::Ok)
+        })
     }
 
     /// Dispatches a `ClientAction` and broadcasts any state transitions.
@@ -5577,92 +5698,12 @@ impl ClientEngine {
                 })
             }
 
-            ClientAction::DeclineSecret {
-                thread_id,
-                request_id,
-            } => {
-                let (engine_mode, machine_id, wire, projected_item) = {
-                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-                    let detail = d
-                        .thread_details
-                        .get(&thread_id)
-                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
-                    (
-                        d.mode,
-                        detail.summary.machine_id.clone(),
-                        d.secret_wire
-                            .get(&(thread_id.clone(), request_id.clone()))
-                            .cloned(),
-                        detail.timeline.iter().find_map(|item| match item {
-                            TimelineItemView::SecretRequest { id, request_id: rid, .. }
-                                if rid == &request_id || id == &request_id =>
-                            {
-                                Some(id.clone())
-                            }
-                            _ => None,
-                        }),
-                    )
-                };
-                if engine_mode == EngineMode::Live {
-                    // The agent keeps waiting until the machine hears the refusal, so the card
-                    // only changes once the machine accepted it.
-                    let body = match wire {
-                        // The machine accepts a refusal only when it repeats the request id and
-                        // binding of the verified `secret_request` record.
-                        Some(wire) => json!({
-                            "op": "secret_decline",
-                            "thread": thread_id,
-                            "item": wire.item_id,
-                            "request": request_id,
-                            "bind": wire.bind,
-                            "origin": "user",
-                        }),
-                        // Let the machine judge a request this client has no verified record of;
-                        // its refusal is returned to the caller.
-                        None => json!({
-                            "op": "secret_decline",
-                            "thread": thread_id,
-                            "item": projected_item.unwrap_or_else(|| request_id.clone()),
-                        }),
-                    };
-                    self.send_live_command_and_await_ack(&machine_id, &body)
-                        .await?;
-                }
-                self.mutate(|d| {
-                    let detail = d
-                        .thread_details
-                        .get_mut(&thread_id)
-                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
-                    let mut found = false;
-                    for item in &mut detail.timeline {
-                        if let TimelineItemView::SecretRequest {
-                            id,
-                            request_id: rid,
-                            status,
-                            ..
-                        } = item
-                            && (rid == &request_id || id == &request_id)
-                        {
-                            found = true;
-                            // In Live mode the machine's own record may already have replaced
-                            // the card; never overwrite a status it published.
-                            if *status == SecretRequestStatus::Pending {
-                                *status = SecretRequestStatus::Cancelled;
-                            } else if engine_mode == EngineMode::Demo {
-                                return Err(EngineError::CommandRejected(
-                                    "already_resolved".into(),
-                                ));
-                            }
-                            break;
-                        }
-                    }
-                    if !found && engine_mode == EngineMode::Demo {
-                        return Err(EngineError::RequestNotFound(request_id));
-                    }
-                    recompute_attention(&mut d.state, &d.thread_details);
-                    sync_selected_if_matches(d, &thread_id);
-                    Ok(ActionOutcome::Ok)
-                })
+            ClientAction::DeclineSecret { thread_id, request_id } => {
+                self.settle_secret(thread_id, request_id, "secret_decline").await
+            }
+
+            ClientAction::DeleteSecret { thread_id, request_id } => {
+                self.settle_secret(thread_id, request_id, "secret_delete").await
             }
 
             ClientAction::SetWorkspaceCleanup { machine_id, after } => {
@@ -10771,7 +10812,7 @@ fn drain_verified_records(d: &mut EngineData, store_mutex: &Mutex<Option<LocalSt
         applied_any = true;
     }
     if applied_any {
-        sync_keep_awake(d);
+        let _ = sync_keep_awake(d);
     }
 }
 
@@ -10856,10 +10897,10 @@ fn searchable_text(data: &Value) -> String {
 
 /// Holds the system keep-awake assertion only while some thread has an active run (and the
 /// setting allows it), so a finished live run never leaves the machine awake indefinitely.
-fn sync_keep_awake(d: &EngineData) {
+fn sync_keep_awake(d: &EngineData) -> Result<bool, power::PowerError> {
     let want = d.state.settings.keep_awake_when_running
         && d.thread_details.values().any(|t| t.is_running);
-    let _ = power::set_keep_awake(want);
+    power::set_keep_awake(want)
 }
 
 fn is_incoming_unread_record(body: &Value) -> bool {
@@ -12265,6 +12306,7 @@ const MACHINE_OPS: &[&str] = &[
     "usage_history_import",
     "permission_rule_list",
     "permission_rule_revoke",
+    "native_rule_revoke",
     "mcp_tool_setting",
     "mcp_rule_revoke",
     "project_remove",
@@ -13183,6 +13225,7 @@ fn apply_verified_record_body(
                     .pointer("/resolution/by")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                resolution: data.get("resolution").filter(|resolution| resolution.is_object()).cloned(),
                 ts_ms: ts,
             };
             if let Some(detail) = d.thread_details.get_mut(thread_id) {
@@ -13451,6 +13494,9 @@ fn apply_verified_record_body(
                         login_runtime: rec.login_runtime,
                         ttl_secs: rec.ttl_secs,
                         delivered_mode: rec.delivered_mode,
+                        expires_at: rec.expires_at,
+                        delete_at: rec.delete_at,
+                        cancel_reason: rec.cancel_reason,
                         ts_ms: ts,
                     };
                     match slot {
@@ -13836,7 +13882,7 @@ fn apply_verified_record_body(
 
 /// The parts of a task card that say what the user can do with the task next. The clients check them.
 fn task_offers(data: &Value, ts: i64) -> Option<Value> {
-    const OFFERS: [&str; 6] = ["limit", "retry", "reassign", "retirement", "giveUp", "abandoned"];
+    const OFFERS: [&str; 7] = ["limit", "retry", "reassign", "retirement", "giveUp", "abandoned", "breaker"];
     const ABOUT: [&str; 7] = ["task", "attempt", "state", "reason", "target", "isolation", "supersedes"];
     let mut offers: serde_json::Map<String, Value> =
         OFFERS.iter().filter(|key| data[**key].is_object()).map(|key| ((*key).to_owned(), data[*key].clone())).collect();
@@ -13844,8 +13890,8 @@ fn task_offers(data: &Value, ts: i64) -> Option<Value> {
     if offers.is_empty() && !unsent && data["reason"] != "delivery_unconfirmed" && !data["supersedes"].is_string() {
         return None;
     }
-    // Only a move to another place is checked against the text that was sent.
-    let text = (unsent || offers.contains_key("reassign")).then_some("contextSent");
+    // Both show the text that was sent, and check it.
+    let text = (unsent || offers.contains_key("reassign") || offers.contains_key("retry")).then_some("contextSent");
     for key in ABOUT.into_iter().chain(text) {
         if let Some(value) = data.get(key) {
             offers.insert(key.to_owned(), value.clone());

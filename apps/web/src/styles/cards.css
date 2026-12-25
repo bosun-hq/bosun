@@ -78,16 +78,21 @@
 
 .ask-receipt { width: 100%; display: flex; flex-direction: column; gap: 4px; padding: 6px 4px; font-size: 13px; line-height: 20px; color: var(--subtitle); }
 .ask-receipt p { margin: 0; }
-.ask-receipt__line { width: 100%; min-height: 24px; display: flex; align-items: center; gap: 6px; text-align: left; }
-.ask-receipt__line > svg { flex-shrink: 0; }
-.ask-receipt[data-tone="allowed"] .ask-receipt__line > svg:first-child { color: var(--success-fg); }
-.ask-receipt[data-tone="denied"] .ask-receipt__line > svg:first-child { color: var(--danger); }
+.ask-receipt__line { width: 100%; min-height: 24px; display: flex; align-items: center; gap: 6px; }
+.ask-receipt__line > * { flex-shrink: 0; }
+.ask-receipt__line > .ask-receipt__what { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; text-align: left; }
+.ask-receipt__what > svg { flex-shrink: 0; }
+.ask-receipt__when { display: flex; align-items: center; gap: 6px; }
+.ask-receipt__line small { font-size: 12px; color: var(--helper); }
+.ask-receipt__line small.ask-receipt__failed { color: var(--danger); }
+.ask-receipt[data-tone="allowed"] .ask-receipt__what > svg { color: var(--success-fg); }
+.ask-receipt[data-tone="denied"] .ask-receipt__what > svg { color: var(--danger); }
 .ask-receipt__say { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; white-space: nowrap; }
 .ask-receipt__chip { min-width: 0; max-width: 320px; display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 6px; background: var(--fill); color: var(--title); font-size: 12px; line-height: 18px; }
 .ask-receipt__chip > svg { flex-shrink: 0; }
 .ask-receipt time { flex-shrink: 0; font-size: 12px; color: var(--helper); font-variant-numeric: tabular-nums; }
 .ask-receipt__arrow { transition: transform 140ms var(--ease-out); color: var(--description); }
-.ask-receipt__line[aria-expanded="true"] .ask-receipt__arrow { transform: rotate(90deg); }
+.ask-receipt__what[aria-expanded="true"] ~ .ask-receipt__when .ask-receipt__arrow { transform: rotate(90deg); }
 .ask-receipt__more { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding-left: 20px; }
 .ask-receipt__more .ask__code { font-size: 12px; max-height: 240px; overflow-y: auto; }
 

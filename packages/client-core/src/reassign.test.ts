@@ -103,6 +103,13 @@ test("an offer counts only for the card it stands on", () => {
   expect(reads({ state: "cancelled", contextSent: { text: TEXT, refs: [], attachments: [], unsent: true } })).toBe(true);
 });
 
+test("only a card that says it stopped after too many failed starts can be reopened", () => {
+  const reopens = (extra: Wire) => readSubtaskMoves({ task: "tsk_1", attempt: "tsk_1.a1", ...extra }, "thr_1")?.reopen;
+  expect(reopens({ state: "failed", breaker: { chain: "chain_1", failedStarts: 3, state: "open" } })).toBe("chain_1");
+  expect(reopens({ state: "failed", breaker: { chain: "chain_1", failedStarts: 1, state: "closed" } })).toBeUndefined();
+  expect(reopens({ state: "running", breaker: { chain: "chain_1", failedStarts: 3, state: "open" } })).toBeUndefined();
+});
+
 test("a place that cannot take the subtask says why", () => {
   const offer = readSubtaskMoves(cardOf("thr_1", "dev_a"), "thr_1")!.reassign!;
   const machines = [

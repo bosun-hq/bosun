@@ -73,6 +73,15 @@ export class MachineTools {
     return this.tell(id, { op: "permission_rule_revoke", rule, ifRevision: revision });
   }
 
+  /** Forgets one approval that was given for more than this time. That it is gone already is fine too. */
+  async revokeRememberedApproval(id: MachineId, rule: string): Promise<void> {
+    try {
+      await this.tell(id, { op: "native_rule_revoke", rule });
+    } catch (error) {
+      if (!(error instanceof ProtocolError && error.code === "unknown_rule")) throw error;
+    }
+  }
+
   setMcpTool(id: MachineId, server: string, tool: string, setting: McpToolSetting): Promise<void> {
     return this.tell(id, { op: "mcp_tool_setting", server, tool, ...setting });
   }

@@ -2,7 +2,7 @@ import React from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { DemoDataSource, type Machine, type SubtaskItem, type ThreadSnapshot, type UsagePause } from "@bosun/client-core";
-import type { RetryAction } from "@bosun/protocol";
+import { ProtocolError, type RetryAction } from "@bosun/protocol";
 import { ThreadLimitMark, UsageLimitSettings } from "./components/UsageLimits.tsx";
 import { ThreadScreen } from "./screens/ThreadScreen.tsx";
 import { PreferencesProvider } from "./state/preferences.tsx";
@@ -188,6 +188,17 @@ it("gives up an attempt whose machine is gone, and says why it could not", async
   await press("give-up-confirm");
   expect(moveSubtask).toHaveBeenCalledWith(expect.objectContaining({ op: "task_cancel", abandon: { target: "m_gone" } }));
   expect(screen.getByTestId("paused-note:tsk_1")).toHaveTextContent("稍后再试");
+});
+
+it("starts a subtask again that stopped after too many failed starts", async () => {
+  const moveSubtask = showMoves({ reopen: "chain_1" }, { state: "failed", canRetry: false });
+  expect(screen.queryByTestId("task-retry:tsk_1")).toBeNull();
+  moveSubtask.mockRejectedValueOnce(new ProtocolError("busy", "机器正忙"));
+  await press("task-reopen:tsk_1");
+  expect(moveSubtask).toHaveBeenCalledWith({ op: "task_reopen", thread: template.id, task: "tsk_1", attempt: "tsk_1.a1", chain: "chain_1", origin: "user" });
+  expect(screen.getByTestId("task-action-error:tsk_1")).toHaveTextContent("上一次尝试还没有确认结束，确认后才能重新打开。");
+  await press("task-reopen:tsk_1");
+  expect(screen.queryByTestId("task-action-error:tsk_1")).toBeNull();
 });
 
 it("goes on with another agent at a pause", async () => {

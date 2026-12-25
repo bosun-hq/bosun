@@ -419,7 +419,7 @@ fn install(
         admit_meta_envelope(d, store_mutex, &proof, digest);
     }
     recompute_thread_unread_from_meta(d, thread);
-    sync_keep_awake(d);
+    let _ = sync_keep_awake(d);
 }
 
 /// A snapshot lists items by first appearance. The timeline shows a message that waited in the queue where it was sent

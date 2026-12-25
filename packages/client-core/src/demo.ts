@@ -2500,6 +2500,7 @@ export function deriveWebPushCekAndNonce(
       at,
       signaturePreview: sig.slice(0, 12),
       ...(feedback ? { feedback } : {}),
+      ...(decision === "approve_session" || decision === "approve_project" || decision === "approve_machine" ? { rule: `exact_${item.requestId}` } : {}),
     };
 
     item.state = decision === "cancel" ? "cancelled" : decision === "decline" ? "declined" : "approved";
@@ -2597,6 +2598,7 @@ export function deriveWebPushCekAndNonce(
     const at = this.now();
     item.state = "saved";
     item.deliveredMode = delivery;
+    if (delivery !== "runtime_login") item.deleteAt = at + item.ttlHours * 60 * MINUTE;
     const modeLabel = delivery === "use" ? "HTTP 代理使用（Agent 不可见）" : delivery === "runtime_login" ? "运行时登录" : "0600 临时文件";
     item.resolution = `已加密送达 ${item.machine}（${modeLabel}）· ${formatClock(at)}`;
     snap.summary.updatedAt = at;
@@ -2616,6 +2618,15 @@ export function deriveWebPushCekAndNonce(
     this.recomputeSummary(snap);
     this.emit({ type: "thread", threadId });
     this.emit({ type: "threads" });
+  }
+
+  async deleteSecret(threadId: ThreadId, itemId: string): Promise<void> {
+    const snap = this.getThreadOrThrow(threadId);
+    const item = snap.items.find(i => i.kind === "secret" && i.id === itemId);
+    if (item?.kind !== "secret" || item.state !== "saved") return;
+    item.state = "deleted";
+    delete item.resolution;
+    this.emit({ type: "thread", threadId });
   }
 
   private findSubtask(subtaskId: string): SubtaskItem | undefined {

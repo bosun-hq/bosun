@@ -9,7 +9,7 @@ import {
   type MachineId,
 } from "@bosun/client-core";
 import { ChoiceSelect } from "./FormControls.tsx";
-import { directoryError, FolderPicker, useFolders } from "./FolderPicker.tsx";
+import { chooserError, directoryError, FolderPicker, useFolders } from "./FolderPicker.tsx";
 import { SegmentedControl } from "./Primitives.tsx";
 import { useModalFocus } from "./useModalFocus.ts";
 import { ActionButton } from "./kit.tsx";
@@ -71,7 +71,8 @@ export function AddRepositoryDialog({
   const [address, setAddress] = useState(repository ? cloneUrls(repository).https : "");
   const [name, setName] = useState("");
   const [picked, setPicked] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [doing, setDoing] = useState<"form" | "beside" | null>(null);
+  const busy = doing !== null;
   const [error, setError] = useState<{ text: string; ssh?: string } | null>(null);
   const dialog = useRef<HTMLFormElement>(null);
   useModalFocus(dialog);
@@ -80,7 +81,9 @@ export function AddRepositoryDialog({
   const reachable = connected && Boolean(machine?.online) && Boolean(machine?.supportsProjectFolders && source.browseFolders);
   const folders = useFolders(source, reachable ? machineId : undefined);
   const discovered = (way === "folder" && folders.names.length === 0 && machine?.online && source.addDiscovered && machine.discovered) || [];
-  const found = discovered.find(d => d.candidate === picked);
+  const suggested = discovered.filter(d => folders.matches(`${d.name} ${d.remote ?? ""} ${d.path}`));
+  const sameName = (name: string) => discovered.filter(d => d.name === name).length > 1;
+  const found = suggested.find(d => d.candidate === picked);
   const target = parseCloneAddress(address);
   const cloneName = name.trim() || target?.name || "";
 
@@ -113,9 +116,35 @@ export function AddRepositoryDialog({
           ? `${machine.name} 上的 Bosun 版本还不能浏览文件夹，请先升级。`
           : null;
 
+  /** The machine found this folder before, so it can be added without opening it. */
+  const candidateAt = (name: string) =>
+    way === "folder" && source.addDiscovered
+      ? machine?.discovered?.find(d => d.path === `~/${[...folders.names, name].join("/")}`)?.candidate
+      : undefined;
+  const chooses = way === "folder" && !blocked && machine?.isLocal ? source.chooseLocalFolder : undefined;
+
+  /** Registers what `pick` returns. Nothing changes when the person picked nothing. */
+  const add = async (pick: () => Promise<string | undefined>, explain: (reason: unknown) => string) => {
+    if (!machine || busy) return;
+    setDoing("beside");
+    setError(null);
+    try {
+      const projectId = await pick();
+      if (projectId) {
+        await whenListed(source, machine.id, projectId);
+        onAdded(machine.id, projectId);
+      } else {
+        setDoing(null);
+      }
+    } catch (reason) {
+      setError({ text: explain(reason) });
+      setDoing(null);
+    }
+  };
+
   const submit = async () => {
     if (!machine || !ready || busy || blocked) return;
-    setBusy(true);
+    setDoing("form");
     setError(null);
     try {
       const projectId =
@@ -135,7 +164,7 @@ export function AddRepositoryDialog({
           : directoryError(reason, way === "clone" ? "克隆失败，请重试。" : "添加失败，请重试。"),
         ...(code === "auth_required" && target?.url.startsWith("https:") ? { ssh: cloneUrls(target.repository).ssh } : {}),
       });
-      setBusy(false);
+      setDoing(null);
     }
   };
 
@@ -277,12 +306,44 @@ export function AddRepositoryDialog({
 
           {!blocked && (
             <div className="bosun-form-field" role="group" aria-label={way === "clone" ? "放在哪个文件夹" : "选择目录"}>
-              <span className="bosun-form-field__label">{way === "clone" ? "放在哪个文件夹" : "选择目录"}</span>
-              <FolderPicker folders={folders} disabled={busy}>
-                {discovered.length > 0 && (
+              <div className="bosun-folders__head">
+                <span className="bosun-form-field__label">{way === "clone" ? "放在哪个文件夹" : "选择目录"}</span>
+                {chooses && (
+                  <ActionButton
+                    type="button"
+                    className="btn btn--secondary btn--sm"
+                    data-testid="choose-local-folder"
+                    disabled={busy}
+                    onClick={() => add(() => chooses(machine!.id), chooserError)}
+                  >
+                    在本机选择
+                  </ActionButton>
+                )}
+              </div>
+              <FolderPicker
+                folders={folders}
+                disabled={busy}
+                onAdd={() => void submit()}
+                shortcut={name => {
+                  const candidate = candidateAt(name);
+                  return candidate && !folders.loading ? (
+                    <button
+                      type="button"
+                      className="bosun-folders__add"
+                      data-testid={`folder-add:${name}`}
+                      aria-label={`添加 ${name}`}
+                      disabled={busy}
+                      onClick={() => void add(() => source.addDiscovered!(machineId, candidate), reason => directoryError(reason, "添加失败，请重试。"))}
+                    >
+                      添加
+                    </button>
+                  ) : null;
+                }}
+              >
+                {suggested.length > 0 && (
                   <>
                     <li className="bosun-folders__group">最近用过</li>
-                    {discovered.map(d => (
+                    {suggested.map(d => (
                       <li key={d.candidate}>
                         <button
                           type="button"
@@ -299,7 +360,7 @@ export function AddRepositoryDialog({
                           )}
                           <span className="bosun-folders__two">
                             <span className="truncate">{d.name}</span>
-                            <small className="truncate">{d.remote ?? "只在这台机器上"}</small>
+                            <small className="truncate">{sameName(d.name) ? d.path : (d.remote ?? "只在这台机器上")}</small>
                           </span>
                           {picked === d.candidate && <Check size={16} strokeWidth={2} aria-hidden="true" />}
                         </button>
@@ -339,10 +400,10 @@ export function AddRepositoryDialog({
             type="submit"
             className="btn btn--primary"
             data-testid="add-repository-submit"
-            busy={busy}
+            busy={doing === "form"}
             disabled={busy || !ready || Boolean(blocked)}
           >
-            {way === "clone" ? (busy ? "正在克隆…" : "克隆") : busy ? "正在添加…" : "添加"}
+            {way === "clone" ? (doing === "form" ? "正在克隆…" : "克隆") : doing === "form" ? "正在添加…" : "添加"}
           </ActionButton>
         </footer>
       </form>

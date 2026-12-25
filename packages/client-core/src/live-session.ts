@@ -132,7 +132,8 @@ import {
   parseRecordFileChanges,
 } from "./models/diff-parser.ts";
 import { formatRelativeTime } from "./models/format.ts";
-import { approvalOffers, approvalWire } from "./models/approval-offers.ts";
+import { approvalOffers, approvalReceipt, approvalWire } from "./models/approval-offers.ts";
+import { secretTimes } from "./models/secret-times.ts";
 import { approvalDetails } from "./models/approval-details.ts";
 import { isRuntimeSignedIn, PERMISSION_MODE_META, RUNTIME_REGISTRY, runtimeMeta, startingMode } from "./models/runtime-visibility.ts";
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
@@ -744,22 +745,7 @@ function recordBodyToTimelineItem(
       const diffs = parseRecordFileChanges(data.changes ?? data.diffs, { ...(projectPath ? { projectPath } : {}) });
       const hosts = approvalHosts(data);
       const grants = approvalGrants(data.action);
-      const resObj = data.resolution && typeof data.resolution === "object"
-        ? (data.resolution as Record<string, unknown>)
-        : undefined;
-      const rawDecision = resObj?.decision;
-      const receipt: ApprovalReceipt | undefined =
-        resObj &&
-        (rawDecision === "approve_once" || rawDecision === "approve_session" || rawDecision === "decline")
-          ? {
-              decision: rawDecision,
-              by: resObj.by === "policy" ? "策略" : typeof resObj.by === "string" ? ctx?.deviceNameOf?.(resObj.by) ?? "另一台设备" : machineName,
-              at: typeof resObj.at === "number" ? resObj.at : ts,
-              signaturePreview: typeof data.bind === "string" ? data.bind.slice(0, 12) : "",
-              ...(typeof resObj.feedback === "string" && resObj.feedback ? { feedback: resObj.feedback } : {}),
-              ...(typeof resObj.rule === "string" ? { rule: resObj.rule } : {}),
-            }
-          : undefined;
+      const receipt = approvalReceipt(data.resolution, { bind: data.bind, ts, machine: machineName, nameOf: ctx?.deviceNameOf });
       return {
         kind: "approval",
         id: body.item,
@@ -884,7 +870,7 @@ function recordBodyToTimelineItem(
       const targetMachineId = firstText(target.machine, data.target, data.machine);
       const taskState = parseSubtaskState(data.state ?? body.status);
       const usagePause = taskState === "paused" ? readAttemptPause(data.limit, attemptId, ts) : undefined;
-      const retry = readRetryOffer(data.retry);
+      const retry = readRetryOffer(data);
       const parentThreadId = ctx?.threadId ?? (typeof data.parentThread === "string" ? data.parentThread : "");
       const moves = readSubtaskMoves(data, parentThreadId);
       // The machine's own words for this are written for the agent, in English.
@@ -945,7 +931,7 @@ function recordBodyToTimelineItem(
           : rawStatus === "deleted" || (rawStatus === "cancelled" && data.reason === "deleted")
             ? "deleted"
             : rawStatus === "cancelled"
-              ? "cancelled"
+              ? data.reason === "expired" ? "expired" : "cancelled"
               : "declined";
       const resolution = data.resolution && typeof data.resolution === "object"
         ? (data.resolution as Record<string, unknown>)
@@ -970,9 +956,9 @@ function recordBodyToTimelineItem(
         login: data.login && typeof data.login === "object"
           ? { runtime: String((data.login as Record<string, unknown>).runtime ?? "") }
           : null,
-        ttlHours: typeof data.ttlSec === "number" && data.ttlSec > 0
-          ? Math.max(0.01, Math.round(data.ttlSec / 36) / 100)
-          : 2,
+        ...secretTimes({
+          ttl: data.ttlSec, expiresAt: data.expiresAt, deleteAt: resolution.deleteAt, cancelReason: rawStatus === "cancelled" ? data.reason : undefined,
+        }, deliveredMode),
         state: st,
         ...(deliveredMode === "use" || deliveredMode === "runtime_login" || deliveredMode === "file"
           ? { deliveredMode }
@@ -4999,6 +4985,14 @@ export class WebLiveSession implements BosunDataSource {
     await this.signDispatchAndAwaitAck(
       this.writerOf(threadId),
       { op: "secret_decline", ...this.secretAnswer(threadId, itemId) },
+      threadId,
+    );
+  }
+
+  async deleteSecret(threadId: ThreadId, itemId: string): Promise<void> {
+    await this.signDispatchAndAwaitAck(
+      this.writerOf(threadId),
+      { op: "secret_delete", ...this.secretAnswer(threadId, itemId) },
       threadId,
     );
   }

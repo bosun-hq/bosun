@@ -1,4 +1,4 @@
-import type { ApprovalDecision, ApprovalItem, ApprovalScopeName } from "../types.ts";
+import type { ApprovalDecision, ApprovalItem, ApprovalReceipt, ApprovalScopeName } from "../types.ts";
 
 const SCOPES: readonly ApprovalScopeName[] = ["session", "project", "machine"];
 
@@ -30,6 +30,21 @@ export function approvalWire(decision: ApprovalDecision): { decision: string; sc
     case "approve_machine": return { decision: "approve_once", scope: "machine" };
     default: return { decision, scope: "once" };
   }
+}
+
+/** What the machine recorded about the decision, or nothing when no person or policy made one. */
+export function approvalReceipt(resolution: unknown, about: { bind?: unknown; ts: number; machine: string; nameOf: ((device: string) => string | undefined) | undefined }): ApprovalReceipt | undefined {
+  if (!resolution || typeof resolution !== "object") return undefined;
+  const { decision, by, at, feedback, rule } = resolution as Record<string, unknown>;
+  if (decision !== "approve_once" && decision !== "approve_session" && decision !== "decline") return undefined;
+  return {
+    decision,
+    by: by === "policy" ? "策略" : typeof by === "string" ? about.nameOf?.(by) ?? "另一台设备" : about.machine,
+    at: typeof at === "number" ? at : about.ts,
+    signaturePreview: typeof about.bind === "string" ? about.bind.slice(0, 12) : "",
+    ...(typeof feedback === "string" && feedback ? { feedback } : {}),
+    ...(typeof rule === "string" ? { rule } : {}),
+  };
 }
 
 /** The scopes that the card can offer. A source that lists none allows the session, unless the request is once only. */

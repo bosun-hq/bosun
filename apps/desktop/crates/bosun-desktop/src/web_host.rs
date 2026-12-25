@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bosun_client_core::bosun_protocol::{PermissionMode, RuntimeId, WorkspaceMode};
@@ -31,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use zeroize::Zeroizing;
 
 use crate::page_storage::PageStorage;
@@ -184,6 +185,9 @@ fn resolve_web_dist_dir_with(
     None
 }
 
+/// Takes the folder that the person picked, or nothing when they closed the chooser.
+pub type FolderReply = oneshot::Sender<Option<PathBuf>>;
+
 /// Handle to the running local-only shared Web UI host.
 #[derive(Clone)]
 pub struct DesktopWebHost {
@@ -192,6 +196,8 @@ pub struct DesktopWebHost {
     token: Arc<Zeroizing<String>>,
     page_access: Arc<PageAccess>,
     web_dist: PathBuf,
+    folder_requests: Arc<std::sync::Mutex<Option<mpsc::UnboundedReceiver<FolderReply>>>>,
+    folder_chooser: Arc<AtomicBool>,
     _shutdown: Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>,
 }
 
@@ -221,6 +227,8 @@ impl DesktopWebHost {
         let page_access = Arc::new(PageAccess::new());
         let engine = bridge.engine().clone();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let (choose_folder, folder_requests) = mpsc::unbounded_channel();
+        let folder_chooser = Arc::new(AtomicBool::new(false));
 
         let addr = bridge.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -233,6 +241,8 @@ impl DesktopWebHost {
                 engine,
                 page_storage: PageStorage::open(data_dir),
                 look_now: watch::Sender::new(()),
+                choose_folder,
+                folder_chooser: Arc::clone(&folder_chooser),
             });
             tokio::spawn(accept_loop(listener, ctx, shutdown_rx));
             Ok::<SocketAddr, std::io::Error>(local_addr)
@@ -243,6 +253,8 @@ impl DesktopWebHost {
             token,
             page_access,
             web_dist: canonical_dist,
+            folder_requests: Arc::new(std::sync::Mutex::new(Some(folder_requests))),
+            folder_chooser,
             _shutdown: Arc::new(std::sync::Mutex::new(Some(shutdown_tx))),
         })
     }
@@ -264,6 +276,14 @@ impl DesktopWebHost {
             self.base_url(),
             self.page_access.mint_bootstrap().as_str()
         )
+    }
+
+    /// The page's requests for the system's folder chooser. Pages opened from now on offer it, so take this
+    /// only where a window can show one. `None` when it was taken before.
+    pub fn folder_requests(&self) -> Option<mpsc::UnboundedReceiver<FolderReply>> {
+        let requests = self.folder_requests.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        self.folder_chooser.store(true, Ordering::Release);
+        Some(requests)
     }
 
     pub fn web_dist(&self) -> &Path {
@@ -297,6 +317,8 @@ struct HostContext {
     page_storage: PageStorage,
     /// Tells the windows to look now, because one of them did something and waits to see it.
     look_now: watch::Sender<()>,
+    choose_folder: mpsc::UnboundedSender<FolderReply>,
+    folder_chooser: Arc<AtomicBool>,
 }
 
 async fn accept_loop(
@@ -597,6 +619,9 @@ async fn serve_html_entry(
         "editors": true,
         "storage": true,
         "directMessages": true,
+        // Only macOS has a way to do it.
+        "keepAwake": cfg!(target_os = "macos"),
+        "folderChooser": ctx.folder_chooser.load(Ordering::Acquire),
         "version": env!("CARGO_PKG_VERSION"),
         "build": bundle_build(),
     }))
@@ -937,6 +962,12 @@ enum DesktopBridgeAction {
         delivery: Option<String>,
     },
     DeclineSecret {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        #[serde(rename = "requestId")]
+        request_id: String,
+    },
+    DeleteSecret {
         #[serde(rename = "threadId")]
         thread_id: String,
         #[serde(rename = "requestId")]
@@ -1321,6 +1352,15 @@ enum DesktopBridgeAction {
         device: String,
         enabled: bool,
     },
+    /// Whether this computer stays awake while an agent works on it. The page keeps the choice.
+    SetKeepAwake {
+        on: bool,
+    },
+    /// Shows the system's folder chooser and adds the picked folder to this computer.
+    ChooseLocalFolder {
+        #[serde(rename = "machineId")]
+        machine_id: String,
+    },
     /// The editors on this computer, and the daemon that opens files in them.
     Editors,
     OpenLocally {
@@ -1687,6 +1727,7 @@ async fn handle_bridge_action(
             thread_id,
             request_id,
         },
+        DesktopBridgeAction::DeleteSecret { thread_id, request_id } => ClientAction::DeleteSecret { thread_id, request_id },
         DesktopBridgeAction::SetWorkspaceCleanup { machine_id, after } => {
             ClientAction::SetWorkspaceCleanup { machine_id, after }
         }
@@ -2096,6 +2137,14 @@ async fn handle_bridge_action(
         DesktopBridgeAction::SetNativeHistory { account_id, device, enabled } => {
             return write_native_history(stream, Some((account_id, device, enabled))).await;
         }
+        DesktopBridgeAction::SetKeepAwake { on } => {
+            let kept = ctx.engine.set_keep_awake_when_running(on);
+            let outcome = json!({ "kind": "keepAwake", "failed": kept.is_err() });
+            return write_json_response(stream, 200, "OK", &json!({ "ok": true, "outcome": outcome })).await;
+        }
+        DesktopBridgeAction::ChooseLocalFolder { machine_id } => {
+            return choose_local_folder(stream, ctx, &machine_id).await;
+        }
         DesktopBridgeAction::Editors => {
             return write_editor_outcome(stream, || Ok(json!({ "kind": "editors", "host": discover_editors() }))).await;
         }
@@ -2348,6 +2397,38 @@ async fn write_account_setting_outcome(
         Ok(outcome) => write_json_response(stream, 200, "OK", &json!({ "ok": true, "outcome": outcome })).await,
         Err(err) => {
             write_json_response(stream, 400, "Bad Request", &json!({ "ok": false, "error": err.to_string() })).await
+        }
+    }
+}
+
+async fn choose_local_folder(
+    stream: &mut TcpStream,
+    ctx: &HostContext,
+    machine_id: &str,
+) -> Result<(), std::io::Error> {
+    let (reply, picked) = oneshot::channel();
+    let answer = if ctx.folder_chooser.load(Ordering::Acquire) && ctx.choose_folder.send(reply).is_ok() {
+        match picked.await {
+            Ok(Some(path)) => ctx.engine.add_local_folder(machine_id, path).await.map(Some),
+            Ok(None) => Ok(None),
+            Err(_) => Err(EngineError::CommandRejected("unsupported".into())),
+        }
+    } else {
+        Err(EngineError::CommandRejected("unsupported".into()))
+    };
+    match answer {
+        Ok(project) => {
+            let outcome = json!({ "kind": "localFolder", "projectId": project });
+            write_json_response(stream, 200, "OK", &json!({ "ok": true, "outcome": outcome })).await
+        }
+        Err(err) => {
+            let code = match &err {
+                EngineError::CommandRejected(code) => code.as_str(),
+                EngineError::MachineNotFound(_) => "unknown_target",
+                _ => "unavailable",
+            };
+            let body = json!({ "ok": false, "code": code, "error": err.to_string() });
+            write_json_response(stream, 400, "Bad Request", &body).await
         }
     }
 }
@@ -4436,6 +4517,45 @@ mod tests {
                 }
                 let _ = client.await;
             }
+        });
+    }
+
+    #[test]
+    fn the_folder_chooser_belongs_to_a_host_with_a_window() {
+        let web = tempfile::tempdir().unwrap();
+        std::fs::write(web.path().join("index.html"), "<!doctype html><html><head></head></html>").unwrap();
+        let bridge = RuntimeBridge::new(ClientEngine::new_demo()).unwrap();
+        let host = DesktopWebHost::start(&bridge, web.path().to_owned()).unwrap();
+        let (addr, token) = (host.addr(), host.token_for_test().to_owned());
+        let choose = async || -> (u16, Value) {
+            let body = json!({ "kind": "chooseLocalFolder", "machineId": "nobody" }).to_string();
+            let (status, _, resp) = raw_http(
+                addr,
+                &format!(
+                    "POST /api/desktop/action HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Bosun-Desktop-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    addr.port(),
+                    body.len()
+                ),
+            )
+            .await;
+            (status, serde_json::from_str(&resp).unwrap())
+        };
+
+        // Nobody would ever answer.
+        let (status, resp) = bridge.block_on(choose());
+        assert_eq!((status, &resp["code"]), (400, &json!("unsupported")));
+
+        let mut requests = host.folder_requests().unwrap();
+        assert!(host.folder_requests().is_none());
+        bridge.block_on(async {
+            let mut ask = async |answer: Option<PathBuf>| {
+                let window = async { requests.recv().await.unwrap().send(answer).unwrap() };
+                tokio::join!(choose(), window).0
+            };
+            let (status, resp) = ask(None).await;
+            assert_eq!((status, &resp["outcome"]), (200, &json!({ "kind": "localFolder", "projectId": null })));
+            let (status, resp) = ask(Some(web.path().to_owned())).await;
+            assert_eq!((status, &resp["code"]), (400, &json!("unknown_target")));
         });
     }
 }

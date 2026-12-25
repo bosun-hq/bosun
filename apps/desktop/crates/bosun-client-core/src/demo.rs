@@ -416,6 +416,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 changes: vec![],
                 status: ApprovalStatus::Pending,
                 decision_id: None,
+                resolution: None,
                 ts_ms: DEMO_BASE_TS - 120_000,
             },
             TimelineItemView::ApprovalRequest {
@@ -441,6 +442,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 changes: vec![],
                 status: ApprovalStatus::Pending,
                 decision_id: None,
+                resolution: None,
                 ts_ms: DEMO_BASE_TS - 110_000,
             },
             TimelineItemView::QuestionCard {
@@ -510,6 +512,9 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 login_runtime: None,
                 ttl_secs: Some(7_200),
                 delivered_mode: None,
+                expires_at: None,
+                delete_at: None,
+                cancel_reason: None,
                 ts_ms: DEMO_BASE_TS - 60_000,
             },
             TimelineItemView::SubtaskCard {

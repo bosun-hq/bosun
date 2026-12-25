@@ -1,3 +1,5 @@
+import { secretTimes } from "./models/secret-times.ts";
+import { approvalReceipt } from "./models/approval-offers.ts";
 import { approvalDetails } from "./models/approval-details.ts";
 import { draftValue, isPublished } from "./models/synced-drafts.ts";
 import { taskMetaOf } from "./models/task-marks.ts";
@@ -187,6 +189,10 @@ export interface DesktopBridgeConfig {
   readonly storage?: boolean;
   /** The host passes live messages to machines and back. Older ones cannot, so they offer no terminals. */
   readonly directMessages?: boolean;
+  /** The host can keep this computer awake. */
+  readonly keepAwake?: boolean;
+  /** The host can show the system's folder chooser. */
+  readonly folderChooser?: boolean;
   /** Of the app. The build is missing outside a bundle. */
   readonly version?: string;
   readonly build?: string | null;
@@ -1670,7 +1676,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     const state = mapSubtaskState(sub.status);
     const usagePause = state === "paused"
       ? readAttemptPause(sub.offers?.limit, sub.attemptId ?? undefined, Number(sub.offers?.ts ?? sub.updatedAtMs)) : undefined;
-    const retryOffer = readRetryOffer(sub.offers?.retry);
+    const retryOffer = readRetryOffer(sub.offers);
     const moves = sub.offers ? readSubtaskMoves(sub.offers, sub.threadId) : undefined;
     return {
       kind: "subtask",
@@ -1850,6 +1856,13 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         const decisionId = typeof (raw.decision_id ?? raw.decisionId) === "string"
           ? String(raw.decision_id ?? raw.decisionId)
           : undefined;
+        const receipt: ApprovalReceipt | undefined = approvalReceipt(raw.resolution, {
+          bind: raw.bind, ts, machine: summary.location.machineName, nameOf: device => (device === this.deviceId ? "这台设备" : this.machineNameOf(device)),
+        // Answered here, and the machine's record is still on its way.
+        }) ?? (decisionId ? {
+          decision: state === "declined" ? "decline" : stRaw === "approved_session" ? "approve_session" : "approve_once",
+          by: "Bosun Desktop", at: ts, signaturePreview: decisionId.slice(0, 12),
+        } : undefined);
         const rawDiffList = raw.diffs ?? raw.changes;
         let approvalDiffs = parseRecordFileChanges(rawDiffList, { ...(projectPath ? { projectPath } : {}) });
         if (approvalDiffs.length === 0 && typeof raw.diff === "string" && typeof raw.path === "string") {
@@ -1895,20 +1908,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           ...(grants.length > 0 ? { grants } : {}),
           ...approvalDetails({ type: rawType, action: raw.action }, this.machineNameOf),
           ...(approvalDiffs.length > 0 ? { diffs: approvalDiffs } : {}),
-          ...(decisionId
-            ? {
-                receipt: {
-                  decision: stRaw === "denied" || stRaw === "declined"
-                    ? "decline"
-                    : stRaw === "approved_session"
-                      ? "approve_session"
-                      : "approve_once",
-                  by: "Bosun Desktop",
-                  at: ts,
-                  signaturePreview: decisionId.slice(0, 12),
-                },
-              }
-            : {}),
+          ...(receipt ? { receipt } : {}),
           ts,
         });
       } else if (kind === "question_card") {
@@ -2038,14 +2038,12 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           ...(typeof url === "string" && url ? { url } : {}),
           consumer: typeof consumerHost === "string" ? { kind: "http", host: consumerHost } : null,
           login: typeof loginRuntime === "string" ? { runtime: loginRuntime } : null,
-          // Whole hours where possible, two decimals otherwise; never shown as zero.
-          ttlHours:
-            typeof ttlSecs === "number" && ttlSecs > 0 ? Math.max(0.01, Math.round(ttlSecs / 36) / 100) : 2,
+          ...secretTimes({ ttl: ttlSecs, expiresAt: raw.expires_at, deleteAt: raw.delete_at, cancelReason: raw.cancel_reason }, deliveredMode),
           state:
             stRaw === "submitted"
               ? "saved"
               : stRaw === "cancelled" || stRaw === "deleted"
-                ? stRaw
+                ? stRaw === "cancelled" && raw.cancel_reason === "expired" ? "expired" : stRaw
                 : "waiting",
           ...(deliveredMode === "use" || deliveredMode === "runtime_login" || deliveredMode === "file"
             ? { deliveredMode }
@@ -2812,6 +2810,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     await this.dispatchAction({ kind: "declineSecret", threadId, requestId: itemId });
   }
 
+  async deleteSecret(threadId: ThreadId, itemId: string): Promise<void> {
+    await this.dispatchAction({ kind: "deleteSecret", threadId, requestId: itemId });
+  }
+
   private findSubtaskThreadId(subtaskId: string): string {
     return this.subtasks().find(s => s.id === subtaskId)?.parentThreadId ?? "";
   }
@@ -3129,6 +3131,22 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   async addFolder(machineId: MachineId, folder: string): Promise<string> {
     const outcome = await this.dispatchAction({ kind: "addFolder", machineId, folder });
     return String(outcome.projectId);
+  }
+
+  get keepAwake(): ((on: boolean) => Promise<void>) | undefined {
+    if (!this.config.keepAwake || this.isDemo()) return undefined;
+    return async on => {
+      const { failed } = await this.dispatchAction({ kind: "setKeepAwake", on });
+      if (failed) throw new ProtocolError("unavailable", "无法启用防休眠");
+    };
+  }
+
+  get chooseLocalFolder(): ((machineId: MachineId) => Promise<string | undefined>) | undefined {
+    if (!this.config.folderChooser || this.isDemo()) return undefined;
+    return async machineId => {
+      const { projectId } = await this.dispatchAction({ kind: "chooseLocalFolder", machineId });
+      return typeof projectId === "string" ? projectId : undefined;
+    };
   }
 
   async addDiscovered(machineId: MachineId, candidate: string): Promise<string> {

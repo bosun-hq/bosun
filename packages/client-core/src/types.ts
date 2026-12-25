@@ -719,8 +719,16 @@ export interface SecretItem {
   consumer: { kind: "http"; host: string } | null;
   login: { runtime: string } | null;
   ttlHours: number;
-  state: "waiting" | "saved" | "declined" | "cancelled" | "deleted";
+  /** The same time as the machine wrote it. */
+  ttlSeconds?: number;
+  state: "waiting" | "saved" | "declined" | "expired" | "cancelled" | "deleted";
   deliveredMode?: SecretDelivery;
+  /** Until when the machine waits for it. */
+  expiresAt?: number;
+  /** When the machine deletes what was provided. Absent once a runtime keeps it. */
+  deleteAt?: number;
+  /** The machine's code for why the request was cancelled. */
+  cancelReason?: string;
   resolution?: string;
   ts: number;
 }
@@ -1241,6 +1249,8 @@ export interface BosunDataSource {
   ): Promise<void>;
   provideSecret(threadId: ThreadId, itemId: string, value: string, delivery: SecretDelivery): Promise<void>;
   declineSecret(threadId: ThreadId, itemId: string): Promise<void>;
+  /** Has the machine delete a provided secret before its time. */
+  deleteSecret?(threadId: ThreadId, itemId: string): Promise<void>;
 
   replyToSubtask(subtaskId: string, text: string): Promise<void>;
   approveSubtask(subtaskId: string, decision: "approve_once" | "decline"): Promise<void>;
@@ -1270,6 +1280,13 @@ export interface BosunDataSource {
   browseFolders?(machineId: MachineId, navigation?: FolderNavigation): Promise<ProjectFolders>;
   /** Registers the folder a page shows. Returns its project ID, also when it was registered before. */
   addFolder?(machineId: MachineId, folder: string): Promise<string>;
+  /** Keeps this computer awake while an agent works on it, or lets it sleep. Fails when the system refuses. */
+  readonly keepAwake?: ((on: boolean) => Promise<void>) | undefined;
+  /**
+   * Shows the system's folder chooser of this computer and registers what the person picks. `machineId` is this computer.
+   * Returns `undefined` when they pick nothing.
+   */
+  readonly chooseLocalFolder?: ((machineId: MachineId) => Promise<string | undefined>) | undefined;
   /** Registers one of the machine's `discovered` directories. */
   addDiscovered?(machineId: MachineId, candidate: string): Promise<string>;
   /** Clones `remote` into a new directory `name` inside the folder a page shows, and registers it. */

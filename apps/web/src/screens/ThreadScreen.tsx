@@ -712,6 +712,7 @@ export function ThreadScreen({
             others={pendingApprovals.length - 1}
             onShow={item.id === openApproval?.id ? undefined : () => setAskedApproval(item.id)}
             fullAccess={fullAccess}
+            onRevoke={source.machineTools && (rule => source.machineTools!.revokeRememberedApproval(location.machineId, rule))}
             onApprove={async (id, decision, feedback) => {
               await source.approve(threadId, id, decision, feedback);
             }}
@@ -744,6 +745,7 @@ export function ThreadScreen({
             highlighted={highlightedId === item.id}
             onProvide={(id, val, delivery) => source.provideSecret(threadId, id, val, delivery)}
             onDecline={id => source.declineSecret(threadId, id)}
+            onDelete={source.deleteSecret && (id => source.deleteSecret!(threadId, id))}
           />
         );
 

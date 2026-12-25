@@ -609,6 +609,10 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
                     assert_eq!((&body["method"], &body["expectedRuntimeEpoch"]), (&json!("context"), &json!(0)));
                     json!({ "op": "command_result", "replyTo": env.id, "outcome": "accepted", "disposition": "applied" })
                 }
+                "task_reopen" => {
+                    assert_eq!(body["chain"], "chain_1");
+                    json!({ "op": "command_result", "replyTo": env.id, "outcome": "accepted", "disposition": "applied" })
+                }
                 "github.preview" => json!({
                     "op": "command_result",
                     "replyTo": env.id,
@@ -924,6 +928,7 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
     let moves = [
         json!({ "op": "task_handoff_preview" }),
         json!({ "op": "task_cancel", "abandon": { "target": "dev_gone" } }),
+        json!({ "op": "task_reopen", "chain": "chain_1" }),
     ]
     .map(|mut command| {
         command.as_object_mut().unwrap().extend(about.as_object().unwrap().clone());

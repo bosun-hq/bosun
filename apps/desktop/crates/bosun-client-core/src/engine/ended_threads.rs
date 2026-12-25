@@ -380,7 +380,7 @@ pub(super) fn mark_removed_machines(d: &mut EngineData) {
         }
     }
     d.state.removed_machine_ids = removed;
-    sync_keep_awake(d);
+    let _ = sync_keep_awake(d);
     recompute_attention(&mut d.state, &d.thread_details);
     let selected = d.state.selected_thread_id.clone();
     sync_active_thread(d, selected);
