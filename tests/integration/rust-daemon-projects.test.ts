@@ -448,6 +448,7 @@ esac
     }
     const usage = (machineId: string | null = null, range: "24h" | "7d" = "7d") => session.usage({ range, machineId, runtime: "Codex" });
 
+    await session.refreshUsage();
     await until("the history of the studio", () => usage(studio.id).totalTokens > 0, 30_000);
     expect(usage(studio.id)).toMatchObject({
       totalTokens: 2100,

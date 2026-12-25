@@ -13,6 +13,7 @@ import {
   type ThreadId,
   type ThreadSummary,
 } from "@bosun/client-core";
+import { ThreadListState } from "../components/Loading.tsx";
 import { projectActivity, ProjectRow } from "../components/ProjectNav.tsx";
 import { SearchInput } from "../components/FormControls.tsx";
 import { EmptyState, StatusDot } from "../components/Primitives.tsx";
@@ -281,12 +282,17 @@ export function ThreadsTab({
 
       <div className="scroll-body bosun-home__scroll">
         {filled.length === 0 ? (
-          <EmptyState
-            icon={<MessageSquare size={24} strokeWidth={1.8} />}
-            message={needle ? "没有匹配的对话记录。" : showArchived ? "没有已归档的对话。" : "还没有进行中的对话。"}
-            {...(showArchived
-              ? { actionLabel: "返回活跃对话", onAction: () => setShowArchived(false) }
-              : { actionLabel: "新建对话", onAction: onNewThread })}
+          <ThreadListState
+            source={source}
+            empty={
+              <EmptyState
+                icon={<MessageSquare size={24} strokeWidth={1.8} />}
+                message={needle ? "没有匹配的对话记录。" : showArchived ? "没有已归档的对话。" : "还没有进行中的对话。"}
+                {...(showArchived
+                  ? { actionLabel: "返回活跃对话", onAction: () => setShowArchived(false) }
+                  : { actionLabel: "新建对话", onAction: onNewThread })}
+              />
+            }
           />
         ) : (
           filled.map(group => {

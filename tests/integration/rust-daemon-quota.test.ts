@@ -144,8 +144,8 @@ describe.skipIf(!existsSync(BOSUND))("quota and context in the web app with a Ru
     expect([limitsTab("Codex"), modelMenu("codex"), strip("Codex")]).toEqual(["5 小时窗口 29%, 周额度 42%", 29, expect.any(String)]);
     const context = await until("the context", () => threadContext(session.thread(thread)!, machine()));
     expect(context).toMatchObject({ used: 47_000, size: 258_400 });
-    const used = await until("what the thread used", () => threadUsage({ id: thread }, machine()));
-    expect(used.turn).toBe(used.total);
+    const used = await until("what the thread used", () => threadUsage(session.thread(thread)!.runUsage));
+    expect(used.last).toEqual(used.total);
 
     set("codex", { turn: [{ limitId: "codex", primary: codexWindow(100, 300, five), secondary: codexWindow(60, 10_080, week) }] });
     await turn("codex", thread);

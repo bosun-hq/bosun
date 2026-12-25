@@ -122,7 +122,8 @@ export function extractTicketFromBranch(branch: string | null | undefined): stri
   return null;
 }
 
-export function threadTicket(thread: Pick<ThreadSummary, "title" | "location">): string | null {
+export function threadTicket(thread: Pick<ThreadSummary, "title" | "location" | "ticketKey">): string | null {
+  if (thread.ticketKey !== undefined) return thread.ticketKey;
   return extractTicketFromText(thread.title, true) ?? extractTicketFromBranch(thread.location.branch);
 }
 
@@ -152,7 +153,12 @@ export function threadTaskStatus(
   if (thread.waiting.length > 0 || thread.badge === "waiting_approval" || subWaiting) return "waiting";
   const subRunning = subtaskStatuses.includes("running");
   if (thread.running || thread.badge === "running" || subRunning) return "running";
-  if (thread.badge === "new_result") return "review";
+  if (thread.imported) return "idle";
+  // A reply that came after the mark is something new to look at.
+  const newResult = thread.badge === "new_result";
+  const mark = newResult && thread.updatedAt > (thread.workStatus?.at ?? 0) ? undefined : thread.workStatus?.value;
+  if (mark) return mark === "review" || mark === "todo" ? mark : "idle";
+  if (newResult) return "review";
   if (thread.messageCount === 0) return "todo";
   return "idle";
 }
@@ -490,8 +496,9 @@ export function buildSidebarGroups(input: {
 }
 
 /** Exact `apps/client/src/ui/Sidebar.tsx:728-733` connection wording. */
-export function sidebarConnectionLabel(connection: ConnectionState, isNativeLocal: boolean): string {
+export function sidebarConnectionLabel(connection: ConnectionState, isNativeLocal: boolean, slow = false): string {
   if (isNativeLocal) return "本机加密";
+  if (slow && (connection === "connecting" || connection === "reconnecting")) return "正在等待中继连接…";
   switch (connection) {
     case "connected":
       return "内容已加密";

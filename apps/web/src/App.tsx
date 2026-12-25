@@ -85,6 +85,7 @@ import { TasksTab, type ProjectTool } from "./screens/TasksTab.tsx";
 import { useStoredState } from "./components/useStoredState.ts";
 import { isOpenProject, ProjectScreen, ProjectTabs, type ProjectView } from "./screens/ProjectScreen.tsx";
 import { IncomingTaskDialog } from "./components/IncomingTaskCard.tsx";
+import { ThreadActionsProvider } from "./components/ThreadActions.tsx";
 import { canMoveThread, isThreadMovedOrMoving, MoveThreadDialog } from "./components/MoveThread.tsx";
 import { linkChoices, ThreadLinksDialog } from "./components/ThreadLinks.tsx";
 import { NewProjectDialog } from "./components/NewProjectDialog.tsx";
@@ -1759,6 +1760,25 @@ function BosunShell({
     if (!isDesktop) setActiveThreadId(null);
   };
 
+  const withThreadActions = (shell: React.ReactNode) => (
+    <ThreadActionsProvider
+      source={source}
+      onOpenProjectSettings={() => {
+        setPaletteOpen(false);
+        setDesktopSettings({ section: "projects" });
+      }}
+      onDeleted={id => {
+        const { focusedPane } = workspace;
+        const open = (focusedPane.threadId ?? activeThreadId) === id;
+        for (const pane of workspace.activeDesktop.panes) if (pane.threadId === id) workspace.assignThreadToPane(pane.id, null);
+        if (activeThreadId === id) setActiveThreadId(null);
+        if (open && isDesktop) openNewThread();
+      }}
+    >
+      {shell}
+    </ThreadActionsProvider>
+  );
+
   // ---- DESKTOP SHELL (`>= 900px`): exact port of original `apps/client/src/AppShell.tsx` ----
   const localMachineOffer = source.localMachineOffer?.();
   const askingLocalMachine = localMachineOpen || localMachineOffer === "ask" || localMachineOffer === "otherAccount";
@@ -1788,7 +1808,7 @@ function BosunShell({
   // Once per computer. Without an account its agents are all there is, so the page waits for them.
   const thisComputer = source.machines().find(m => m.isLocal);
   if (source.agentSetupPending?.() && !askingLocalMachine && !source.localMachine?.()?.step && (thisComputer || isNativeLocal)) {
-    return (
+    return withThreadActions(
       <div className="bosun-desktop-app" data-testid="bosun-app-shell">
         <AgentSetupPage
           source={source}
@@ -1837,7 +1857,7 @@ function BosunShell({
 
   if (isDesktop) {
     if (desktopSettings) {
-      return (
+      return withThreadActions(
         <div className="bosun-desktop-app" data-testid="bosun-app-shell">
           <DesktopSettingsPage
             source={source}
@@ -1946,7 +1966,7 @@ function BosunShell({
         ? usageBaseSnap.activeRuntimes
         : (["Claude Code", "Codex", "Antigravity"] as RuntimeLabel[]);
 
-    return (
+    return withThreadActions(
       <div className="bosun-desktop-app" data-testid="bosun-app-shell">
         {sidebarOpen && (
           <DesktopSidebar
@@ -1970,10 +1990,6 @@ function BosunShell({
             onOpenSubtask={openSubtaskSplit}
             onNavigate={navigateDesktop}
             onOpenMachineSettings={openMachineSettings}
-            onOpenProjectsSettings={() => {
-              setPaletteOpen(false);
-              setDesktopSettings({ section: "projects" });
-            }}
             {...(isNativeLocal ? { onSignIn: () => (accountHandover ? setHandoverOpen(true) : void handleSignOut()) } : {})}
             {...(accountHandover ? { signInState: accountHandoverSummary(accountHandover.state) } : {})}
           />
@@ -2024,15 +2040,6 @@ function BosunShell({
             onFindInThread={() => setFindOpen(true)}
             {...(activeLinkAction ? { onLink: activeLinkAction } : {})}
             {...(canMoveThread(source, activeThreadSummary) ? { onMove: () => openMove(activeThreadSummary!.id) } : {})}
-            {...(activeThreadSummary && source.setThreadPinned && !activeMovedAway
-              ? { onTogglePin: () => void source.setThreadPinned!(activeThreadSummary.id, !activeThreadSummary.pinned) }
-              : {})}
-            {...(activeThreadSummary && source.markThreadRead
-              ? { onMarkRead: () => void source.markThreadRead!(activeThreadSummary.id) }
-              : {})}
-            {...(activeThreadSummary && source.setThreadArchived && !activeMovedAway
-              ? { onToggleArchive: () => void source.setThreadArchived!(activeThreadSummary.id, !activeThreadSummary.archived) }
-              : {})}
             onToggleDetails={() => setDetailsOpen(v => !v)}
             onToggleTerminal={() => setTerminalOpen(v => !v)}
             onToggleSplit={() => toggleRightSplitFor(effectiveThreadId)}
@@ -2484,7 +2491,7 @@ function BosunShell({
         ?.items.find((i): i is ArtifactItem => i.kind === "artifact" && i.id === mobileArtifact.artifactId)
     : undefined;
 
-  return (
+  return withThreadActions(
     <div className={`app-shell${showMobileDock ? " app-shell--has-dock" : ""}`} data-testid="bosun-app-shell">
       <main className="shell-main">
         {tab === "threads" && (
