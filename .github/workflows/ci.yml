@@ -2,6 +2,8 @@ name: ci
 on:
   push:
     branches: [main]
+  # Runs every job on any branch.
+  workflow_dispatch:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths-ignore:
@@ -13,12 +15,34 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  test:
+  scope:
+    # Selects the jobs that a pull request needs. The rules are in scripts/ci-scope.ts.
     # Drafts skip CI until marked ready.
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    timeout-minutes: 5
+    outputs:
+      lanes: ${{ steps.scope.outputs.lanes }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          # A pull request is checked out as its merge into the base branch, which is the first parent.
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.3
+      - id: scope
+        run: bun scripts/ci-scope.ts
+  test:
+    # Runs on every pull request: the type check and the tests that are quick or read the whole repository.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -27,23 +51,113 @@ jobs:
         with:
           bun-version: 1.4.3
       - run: bun install --frozen-lockfile
-      - name: Install the pinned Rust toolchain for cross-language desktop relay tests
+      - name: Run the tests
         run: |
           set -euo pipefail
-          if command -v rustup >/dev/null; then
-            rustup toolchain install 1.100.0 --profile minimal
-          else
-            rustup_dir=$(mktemp -d "$RUNNER_TEMP/bosun-rustup.XXXXXX")
-            curl --fail --location --silent --show-error --retry 3 https://sh.rustup.rs \
-              --output "$rustup_dir/rustup-init.sh"
-            sh "$rustup_dir/rustup-init.sh" -y --no-modify-path --profile minimal --default-toolchain 1.100.0
-            rm -rf -- "$rustup_dir"
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          fi
-          echo 'RUSTUP_TOOLCHAIN=1.100.0' >> "$GITHUB_ENV"
+          files="$(bun scripts/ci-scope.ts --tests test)"
+          xargs bun test <<< "$files"
+      - run: bun run typecheck
+  web:
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.lanes), 'web')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.3
+      - run: bun install --frozen-lockfile
       - name: Run Web UI tests (Vitest DOM)
         timeout-minutes: 5
         run: bun run --cwd apps/web test
+      - name: Build shared Web UI bundle
+        timeout-minutes: 5
+        run: bun run --cwd apps/web build
+  daemon-tests:
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.lanes), 'daemon-tests')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.3
+      - run: bun install --frozen-lockfile
+      - name: Run the tests
+        run: |
+          set -euo pipefail
+          files="$(bun scripts/ci-scope.ts --tests daemon-tests)"
+          xargs bun test <<< "$files"
+  api-tests:
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.lanes), 'api-tests')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.3
+      - run: bun install --frozen-lockfile
+      - name: Run the tests
+        run: |
+          set -euo pipefail
+          files="$(bun scripts/ci-scope.ts --tests api-tests)"
+          xargs bun test <<< "$files"
+  integration-tests:
+    # One of these tests builds the release daemon, which takes minutes.
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.lanes), 'integration-tests')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.3
+      - run: bun install --frozen-lockfile
+      - name: Install the pinned Rust toolchain
+        run: bash .github/scripts/install-rust.sh
+      - name: Run the tests
+        run: |
+          set -euo pipefail
+          files="$(bun scripts/ci-scope.ts --tests integration-tests)"
+          xargs bun test <<< "$files"
+  desktop-sync-tests:
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.lanes), 'desktop-sync-tests')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.3
+      - run: bun install --frozen-lockfile
+      - name: Install the pinned Rust toolchain
+        run: bash .github/scripts/install-rust.sh
       - name: Build shared Web UI bundle
         timeout-minutes: 5
         run: bun run --cwd apps/web build
@@ -53,10 +167,11 @@ jobs:
           set -euo pipefail
           cargo build --locked --manifest-path apps/desktop/Cargo.toml -p bosun-client-core --example live_relay_smoke
           cargo build --locked --no-default-features --manifest-path apps/desktop/Cargo.toml -p bosun-desktop --example desktop_sync_probe
-      - name: Run Bun unit and integration tests
-        timeout-minutes: 25
-        run: bun test
-      - run: bun run typecheck
+      - name: Run the tests
+        run: |
+          set -euo pipefail
+          files="$(bun scripts/ci-scope.ts --tests desktop-sync-tests)"
+          xargs bun test <<< "$files"
   relay-postgres:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
@@ -161,7 +276,8 @@ jobs:
           fi
   ios-app:
     # Builds the shared web UI into the iOS app and runs the app's own tests on a simulator.
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.lanes), 'ios-app')
     # GitHub cancels the job after 15 minutes when its arm64 macOS pool has no free runner. The Intel pool has them.
     runs-on: macos-26-intel
     permissions:
@@ -183,16 +299,17 @@ jobs:
           name: ios-app-screenshots
           path: ${{ runner.temp }}/ios/screenshots
           retention-days: 14
-      - name: Test the packager and build the unsigned device app
+      - name: Test the packager, and build the unsigned device app after a merge
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-          BOSUN_IOS_UNSIGNED_SOURCE: ${{ github.workspace }}
+          # Pull requests leave this empty, which skips the device build.
+          BOSUN_IOS_UNSIGNED_SOURCE: ${{ github.event_name != 'pull_request' && github.workspace || '' }}
           BOSUN_IOS_UNSIGNED_CHANNEL: production
           BOSUN_PRODUCTION_API_ORIGIN: https://api.example.test
         run: python3 -m unittest discover -s scripts -p 'test_package_ios_release.py' -v
   bosund-rust:
-    # Drafts skip CI until marked ready.
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.lanes), 'bosund-rust')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -202,19 +319,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install the pinned Rust toolchain
-        run: |
-          set -euo pipefail
-          if command -v rustup >/dev/null; then
-            rustup toolchain install 1.100.0 --profile minimal
-          else
-            rustup_dir=$(mktemp -d "$RUNNER_TEMP/bosun-rustup.XXXXXX")
-            curl --fail --location --silent --show-error --retry 3 https://sh.rustup.rs \
-              --output "$rustup_dir/rustup-init.sh"
-            sh "$rustup_dir/rustup-init.sh" -y --no-modify-path --profile minimal --default-toolchain 1.100.0
-            rm -rf -- "$rustup_dir"
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          fi
-          echo 'RUSTUP_TOOLCHAIN=1.100.0' >> "$GITHUB_ENV"
+        run: bash .github/scripts/install-rust.sh
       - name: Test native Rust bosund
         env:
           RUSTFLAGS: -D warnings
@@ -229,8 +334,8 @@ jobs:
           test "$actual_version" = "bosun $expected_version"
           crates/bosund/target/release/bosund __check-event-loop-watchdog
   desktop-rust:
-    # Drafts skip CI until marked ready.
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.lanes), 'desktop-rust')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -250,19 +355,20 @@ jobs:
         timeout-minutes: 10
         run: bash .github/scripts/install-apt-packages.sh --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev
       - name: Install the pinned Rust toolchain
-        run: |
-          set -euo pipefail
-          if command -v rustup >/dev/null; then
-            rustup toolchain install 1.100.0 --profile minimal
-          else
-            rustup_dir=$(mktemp -d "$RUNNER_TEMP/bosun-rustup.XXXXXX")
-            curl --fail --location --silent --show-error --retry 3 https://sh.rustup.rs \
-              --output "$rustup_dir/rustup-init.sh"
-            sh "$rustup_dir/rustup-init.sh" -y --no-modify-path --profile minimal --default-toolchain 1.100.0
-            rm -rf -- "$rustup_dir"
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          fi
-          echo 'RUSTUP_TOOLCHAIN=1.100.0' >> "$GITHUB_ENV"
+        run: bash .github/scripts/install-rust.sh
       # Tests marked cfg(target_os = "macos") (webview.rs and power.rs) are not compiled on this runner.
       - name: Test the native desktop app
         run: cargo test --locked --manifest-path apps/desktop/Cargo.toml --workspace --no-fail-fast
+  result:
+    # One check that says whether everything this change needs has passed.
+    needs: [scope, test, web, daemon-tests, api-tests, integration-tests, desktop-sync-tests, bosund-rust, desktop-rust, ios-app]
+    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.value.result) \(.key)"' <<< "$RESULTS"
+          jq -e 'all(.[]; .result == "success" or .result == "skipped") and .scope.result == "success"' <<< "$RESULTS" >/dev/null
