@@ -122,7 +122,8 @@ export function buildIosApp(options: IosBuild): string {
     const products = join(work, "derived/Build/Products");
     if (options.test) {
       run([...xcodebuild, "-destination", options.test, "-resultBundlePath", join(options.out, "Tests.xcresult"),
-        "test-without-building"], project);
+        // A test that hangs on a busy machine ends as a failure, not with the job's time limit.
+        "-test-timeouts-enabled", "YES", "-default-test-execution-time-allowance", "600", "test-without-building"], project);
     }
     renameOrCopy(join(products, `${configuration}-${options.sdk}/Bosun.app`), app);
     return app;

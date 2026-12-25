@@ -100,6 +100,9 @@ final class PageViewController: UIViewController {
         closeBrowser()
         let browser = SFSafariViewController(url: ShellNetwork.destination(url))
         browser.dismissButtonStyle = .close
+        // The page stays in the window under a sheet. iOS would soon suspend it otherwise, and it has to go on asking
+        // whether the person has signed in.
+        browser.modalPresentationStyle = .pageSheet
         self.browser = browser
         present(browser, animated: true)
     }

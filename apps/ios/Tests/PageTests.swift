@@ -1,3 +1,4 @@
+import SafariServices
 import WebKit
 import XCTest
 @testable import Bosun
@@ -28,13 +29,14 @@ final class PageTests: XCTestCase {
             else { if (message.event) test.events.push(message); receive(text); }
           };
         }
-        const call = (method, params = {}) => new Promise(resolve => {
+        const call = (method, params = {}) => new Promise((resolve, reject) => {
           const id = bosunTest.next++;
           bosunTest.calls.set(id, resolve);
+          setTimeout(() => reject(new Error("No answer: " + method)), 60_000);
           webkit.messageHandlers.bosunShell.postMessage(JSON.stringify({ id, method, params }));
         });
         const event = async match => {
-          for (let i = 0; i < 100; i++) {
+          for (let i = 0; i < 600; i++) {
             const found = bosunTest.events.find(match);
             if (found) return found;
             await new Promise(resolve => setTimeout(resolve, 50));
@@ -145,6 +147,27 @@ final class PageTests: XCTestCase {
         XCTAssertEqual(result as? String, #"[{"end":"http.end","status":200,"cookie":false,"body":"ok"},"#
             + #"{"method":"POST","cookie":"session=test","origin":"http://\#(server)","body":"first second"},"#
             + #"{"method":"GET","cookie":null,"origin":null,"body":""},"http.error","GET"]"#)
+    }
+
+    func testThePageGoesOnUnderTheSystemBrowserAndClosesIt() async throws {
+        let page = try self.page
+        let opened = try await evaluate("""
+        window.ticks = 0;
+        window.ticking = setInterval(() => window.ticks++, 500);
+        return (await call("browser.open", { url: "https://api.example.test/v0/auth/oauth/start" })).ok;
+        """)
+        XCTAssertEqual(opened as? Bool, true)
+        XCTAssertTrue(page.presentedViewController is SFSafariViewController)
+
+        // iOS suspends a page that it takes out of the window, after a few seconds.
+        try await Task.sleep(for: .seconds(20))
+        let ticks = try await evaluate("clearInterval(ticking); return ticks;")
+        XCTAssertGreaterThan(try XCTUnwrap(ticks as? Int), 20)
+
+        let closed = try await evaluate("return (await call(\"browser.close\")).ok;")
+        XCTAssertEqual(closed as? Bool, true)
+        for _ in 0..<100 where page.presentedViewController != nil { try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertNil(page.presentedViewController)
     }
 
     func testSocketsSendNoOriginAndReportHowTheyClosed() async throws {

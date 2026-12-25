@@ -10,7 +10,7 @@ final class ScreenTests: XCTestCase {
         add(attachment)
     }
 
-    func testSignInWithTheKeyboardAndInTheSystemBrowser() {
+    func testTheKeyboardLeavesTheSignInFieldVisible() {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchEnvironment["BOSUN_TEST_SERVER"] = ProcessInfo.processInfo.environment["BOSUN_TEST_SERVER"]
@@ -29,22 +29,5 @@ final class ScreenTests: XCTestCase {
         XCTAssertTrue(field.isHittable)
         XCTAssertLessThan(field.frame.maxY, app.keyboards.firstMatch.frame.minY)
         keep("keyboard")
-
-        app.terminate()
-        app.launch()
-        XCTAssertTrue(google.waitForExistence(timeout: 60))
-        google.tap()
-        // The provider's page is Safari's view on top, never the app's own web view.
-        let close = app.buttons.matching(NSPredicate(format: "identifier == 'Close' OR label == 'Close' OR label == '关闭'")).firstMatch
-        XCTAssertTrue(close.waitForExistence(timeout: 30))
-        XCTAssertTrue(app.staticTexts["Test provider"].waitForExistence(timeout: 30))
-        keep("system-browser")
-
-        // The page kept its attempt, and still waits for the answer.
-        close.tap()
-        let waiting = app.webViews.buttons.matching(NSPredicate(format: "label CONTAINS '取消，换一种方式'")).firstMatch
-            .waitForExistence(timeout: 20)
-        keep("waiting")
-        XCTAssertTrue(waiting, app.debugDescription)
     }
 }
