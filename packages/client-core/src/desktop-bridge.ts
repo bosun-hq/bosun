@@ -480,6 +480,54 @@ export interface BridgeSnapshotPayload {
   buildInfo?: { client?: string; webDistDir?: string };
 }
 
+/** What is new since the last message of the event stream. */
+interface BridgeChanges {
+  /** Grows with every message. */
+  look: number;
+  /** The first message of a stream has everything. */
+  full?: boolean;
+  /** Only the parts that changed. */
+  state: Partial<RustAppState>;
+  stateGone: string[];
+  devices?: DeviceRosterItem[];
+  /** Each timeline starts after the first `kept` items, which stay as they are. */
+  threadDetails: Record<string, RustThreadDetail & { kept: number }>;
+  threadsGone: string[];
+  artifactPreviews: Record<string, string>;
+  buildInfo?: BridgeSnapshotPayload["buildInfo"];
+}
+
+/** How long an action waits until its outcome shows. */
+const OUTCOME_SHOWS_MS = 3000;
+
+function withChanges(old: BridgeSnapshotPayload | null, changes: BridgeChanges): BridgeSnapshotPayload {
+  const base = changes.full ? null : old;
+  const state = { ...base?.state, ...changes.state } as RustAppState;
+  for (const key of changes.stateGone) delete state[key as keyof RustAppState];
+  const threadDetails = { ...base?.threadDetails };
+  for (const id of changes.threadsGone) delete threadDetails[id];
+  for (const [id, { kept, ...detail }] of Object.entries(changes.threadDetails)) {
+    const before = threadDetails[id]?.timeline ?? [];
+    if (before.length < kept) throw new Error("a change without what it changes");
+    threadDetails[id] = { ...detail, timeline: [...before.slice(0, kept), ...detail.timeline] };
+  }
+  // The list has the newest summaries.
+  for (const summary of changes.state.threads ?? []) {
+    const detail = threadDetails[summary.id];
+    if (detail) threadDetails[summary.id] = { ...detail, summary };
+  }
+  for (const id of Object.keys(changes.threadDetails)) {
+    const summary = state.threads?.find(thread => thread.id === id);
+    if (summary && threadDetails[id]!.summary !== summary) threadDetails[id] = { ...threadDetails[id]!, summary };
+  }
+  const devices = changes.devices ?? base?.devices;
+  const buildInfo = changes.buildInfo ?? base?.buildInfo;
+  return {
+    state, threadDetails, artifactPreviews: { ...base?.artifactPreviews, ...changes.artifactPreviews },
+    ...(devices && { devices }), ...(buildInfo && { buildInfo }),
+  };
+}
+
 /** The Rust core sends no more with one message. */
 /** How long a refusal by this device can take. A machine that is offline does not answer at all. */
 const OFFLINE_ANSWER_MS = 500;
@@ -813,6 +861,9 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   private abortController: AbortController | null = null;
   private eventsStarted = false;
   private closed = false;
+  /** The number of the last message, while the event stream is open. */
+  private looked: number | undefined;
+  private readonly waitingForLook = new Set<() => void>();
   private readonly lifetime = new AbortController();
   // The engine holds the keys and sends the commands. The order of the steps is the same as in the browser.
   private readonly mover: ThreadMover;
@@ -933,34 +984,52 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         }
         const reader = resp.body.getReader();
         const decoder = new TextDecoder();
-        let buffer = "";
+        // The parts of one message. A long one is not searched again with every part.
+        let parts: string[] = [];
         while (!this.closed) {
           const { done, value } = await reader.read();
           if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          let idx: number;
-          while ((idx = buffer.indexOf("\n\n")) >= 0) {
-            const frame = buffer.slice(0, idx);
-            buffer = buffer.slice(idx + 2);
-            const dataLines = frame
-              .split("\n")
-              .filter(line => line.startsWith("data:"))
-              .map(line => line.slice(5).trim());
-            if (dataLines.length > 0) {
-              try {
-                const payload = JSON.parse(dataLines.join("\n")) as BridgeSnapshotPayload;
-                this.applySnapshot(payload);
-              } catch {
-                // Ignore malformed SSE frame.
-              }
-            }
+          let text = decoder.decode(value, { stream: true });
+          if (text.startsWith("\n") && parts.at(-1)?.endsWith("\n")) text = parts.pop()! + text;
+          const frames = text.split("\n\n");
+          frames[0] = [...parts, frames[0]].join("");
+          parts = [frames.pop()!];
+          if (frames.length === 0) continue;
+          for (const frame of frames) {
+            const data = frame.split("\n").filter(line => line.startsWith("data:")).map(line => line.slice(5)).join("\n");
+            if (data) this.applyChanges(JSON.parse(data) as BridgeChanges);
           }
         }
       } catch {
         if (this.closed) break;
         await new Promise(r => setTimeout(r, 1500));
+      } finally {
+        this.looked = undefined;
+        ctrl.abort();
       }
     }
+  }
+
+  private applyChanges(changes: BridgeChanges): void {
+    this.looked = changes.look;
+    this.applySnapshot(withChanges(this.snapshot, changes));
+    for (const seen of this.waitingForLook) seen();
+  }
+
+  /** Waits until the page shows what the app had at `look`. */
+  private async shows(look: number): Promise<void> {
+    const isShown = () => this.looked !== undefined && this.looked >= look;
+    if (isShown()) return;
+    await new Promise<void>(resolve => {
+      const finish = () => {
+        clearTimeout(timer);
+        this.waitingForLook.delete(seen);
+        resolve();
+      };
+      const seen = () => { if (isShown()) finish(); };
+      const timer = setTimeout(finish, OUTCOME_SHOWS_MS);
+      this.waitingForLook.add(seen);
+    });
   }
 
   private applySnapshot(payload: BridgeSnapshotPayload): void {
@@ -1046,7 +1115,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     const resp = await this.fetchImpl(`${this.config.baseUrl}/api/desktop/action`, {
       ...init,
       method: "POST",
-      headers: this.headers({ "Content-Type": "application/json" }),
+      headers: this.headers({ "Content-Type": "application/json", ...(this.looked !== undefined && { "X-Bosun-Follows": "1" }) }),
       body: JSON.stringify(action),
     });
     let data: {
@@ -1057,6 +1126,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       account?: { code?: string; status?: number | null };
       outcome?: Record<string, unknown>;
       snapshot?: BridgeSnapshotPayload;
+      look?: number;
     } | null = null;
     try {
       data = (await resp.json()) as {
@@ -1067,6 +1137,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         account?: { code?: string; status?: number | null };
         outcome?: Record<string, unknown>;
         snapshot?: BridgeSnapshotPayload;
+        look?: number;
       };
     } catch {
       data = null;
@@ -1082,6 +1153,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     }
     if (data?.snapshot) {
       this.applySnapshot(data.snapshot);
+    } else if (data?.look !== undefined) {
+      await this.shows(data.look);
     }
     return data?.outcome ?? {};
   }

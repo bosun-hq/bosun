@@ -228,7 +228,7 @@ fn terminal_commands_change_the_local_policy() {
 }
 
 #[test]
-fn a_running_daemon_shows_in_status_and_sign_out_stops_it_and_erases_the_enrollment() {
+fn a_running_daemon_shows_in_status_and_sign_out_stops_it_and_keeps_the_conversations() {
     let home = Home::new();
     let account = "acc_3uxtsdietc2wdvs2p3s27sleh3";
     assert_eq!(home.run(&["identity", "join-request", "--account", account]).code, Some(0));
@@ -244,8 +244,19 @@ fn a_running_daemon_shows_in_status_and_sign_out_stops_it_and_erases_the_enrollm
     assert_eq!((busy.code, home.path().join("copy").exists()), (Some(1), false));
 
     let signed_out = home.run(&["sign-out"]);
-    assert_eq!((signed_out.code, signed_out.out.as_str()), (Some(0), "Local sign-out complete.\n"));
+    assert_eq!(signed_out.code, Some(0));
+    assert!(signed_out.out.starts_with("Signed out. The conversations of this machine are still in "), "{}", signed_out.out);
     assert!(daemon.0.wait().unwrap().success());
+    assert!(home.state().join("identity").exists());
+    assert!(home.state().join("eventlog.sqlite").exists());
+    let again = home.run(&["sign-out"]);
+    assert_eq!((again.code, again.out.as_str()), (Some(0), "This machine is not signed in to an account.\n"));
+
+    let unconfirmed = home.run(&["sign-out", "--erase-conversations"]);
+    assert_eq!(unconfirmed.code, Some(2));
+    assert!(home.state().join("eventlog.sqlite").exists());
+    let erased = home.run(&["sign-out", "--erase-conversations", "--yes"]);
+    assert_eq!((erased.code, erased.out.as_str()), (Some(0), "Signed out. The conversations of this machine were erased.\n"));
     assert!(!home.state().join("identity").exists());
     assert!(!home.state().join("eventlog.sqlite").exists());
     assert!(home.run(&["status"]).out.contains("daemon    not running\n"));

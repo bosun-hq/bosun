@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::files::StoredRefEntry;
+use crate::kept_threads::Kept;
 use crate::protocol::RuntimeId;
 use crate::store::{EventStore, StoreError, StoredRecord};
 use crate::thread_ops::LimitState;
@@ -17,6 +18,14 @@ pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS account_copies (
   copy_id  TEXT PRIMARY KEY,
   original TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS kept_threads (
+  thread_id    TEXT PRIMARY KEY,
+  origin       TEXT NOT NULL,
+  thread_epoch INTEGER NOT NULL DEFAULT 0,
+  thread_seq   INTEGER NOT NULL DEFAULT 0,
+  origin_epoch INTEGER NOT NULL DEFAULT 0,
+  origin_seq   INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS copy_snapshots (
   copy_id TEXT NOT NULL,
@@ -153,6 +162,74 @@ impl EventStore {
 
     pub(crate) fn put_account_copy(&self, copy: &str, original: &str) -> Result<(), StoreError> {
         self.change("INSERT OR IGNORE INTO account_copies VALUES (?1, ?2)", params![copy, original])
+    }
+
+    /// Whether an account got a copy of this thread that is not `copy`.
+    pub(crate) fn is_copied_elsewhere(&self, original: &str, copy: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM account_copies WHERE original = ?1)
+                AND NOT EXISTS (SELECT 1 FROM account_copies WHERE original = ?1 AND copy_id = ?2)",
+        )?;
+        Ok(stmt.query_row(params![original, copy], |r| r.get(0))?)
+    }
+
+    pub(crate) fn put_kept_thread(&self, thread: &str, origin: &str) -> Result<(), StoreError> {
+        self.change("INSERT OR IGNORE INTO kept_threads (thread_id, origin) VALUES (?1, ?2)", params![thread, origin])
+    }
+
+    pub(crate) fn kept_threads(&self) -> Result<Vec<Kept>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT thread_id, origin, thread_epoch, thread_seq, origin_epoch, origin_seq FROM kept_threads",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let at = |epoch, seq| Ok::<_, rusqlite::Error>((r.get::<_, i64>(epoch)? as u64, r.get::<_, i64>(seq)? as u64));
+            Ok(Kept { thread: r.get(0)?, origin: r.get(1)?, thread_at: at(2, 3)?, origin_at: at(4, 5)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn kept_thread(&self, thread: &str) -> Result<Option<Kept>, StoreError> {
+        Ok(self.kept_threads()?.into_iter().find(|kept| kept.thread == thread))
+    }
+
+    /// Both have the same conversation up to these positions. Either of them may be the copy.
+    pub(crate) fn move_kept_thread(
+        &self,
+        (a, a_at): (&str, (u64, u64)),
+        (b, b_at): (&str, (u64, u64)),
+    ) -> Result<(), StoreError> {
+        for ((thread, thread_at), (origin, origin_at)) in [((a, a_at), (b, b_at)), ((b, b_at), (a, a_at))] {
+            self.change(
+                "UPDATE kept_threads SET thread_epoch = ?3, thread_seq = ?4, origin_epoch = ?5, origin_seq = ?6
+                 WHERE thread_id = ?1 AND origin = ?2",
+                params![
+                    thread, origin, thread_at.0 as i64, thread_at.1 as i64, origin_at.0 as i64, origin_at.1 as i64
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// What an earlier copy had on its own is in the current one now.
+    pub(crate) fn forget_kept_news(&self, thread: &str) -> Result<(), StoreError> {
+        self.change(
+            "UPDATE kept_threads SET (thread_epoch, thread_seq) =
+               (SELECT epoch, seq FROM records WHERE thread_id = ?1 ORDER BY epoch DESC, seq DESC LIMIT 1)
+             WHERE thread_id = ?1 AND EXISTS (SELECT 1 FROM records WHERE thread_id = ?1)",
+            params![thread],
+        )
+    }
+
+    /// The runtime's session goes on in whichever thread was used last.
+    pub(crate) fn take_native_session(&self, from: &str, to: &str) -> Result<(), StoreError> {
+        self.change(
+            "UPDATE threads SET (native_session_id, session_payer) =
+               (SELECT native_session_id, session_payer FROM threads WHERE thread_id = ?1)
+             WHERE thread_id = ?2 AND runtime = (SELECT runtime FROM threads WHERE thread_id = ?1)",
+            params![from, to],
+        )
     }
 
     /// Whether the machine works on this thread. It does not on copies made for an account, nor on
@@ -545,6 +622,7 @@ impl EventStore {
             "DELETE FROM granted_keys WHERE scope = ?1",
             "DELETE FROM unsent_blobs WHERE thread_id = ?1",
             "DELETE FROM copy_snapshots WHERE copy_id = ?1",
+            "DELETE FROM kept_threads WHERE thread_id = ?1",
             // With the passages that its parent shared with it.
             "DELETE FROM thread_refs WHERE thread_id = ?1 OR substr(ref_id, 1, length(?1) + 1) = ?1 || '/'",
             "DELETE FROM thread_pauses WHERE thread_id = ?1",

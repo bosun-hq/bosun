@@ -44,6 +44,10 @@ use crate::identity_ext::{
 };
 use crate::protocol::PROTOCOL_VERSION;
 
+mod door;
+pub(crate) use door::ReadRecords;
+use door::Door;
+
 /// Synthetic relay URL bound to local-mode Ed25519 challenge-response (never dialed over TCP).
 pub const LOCAL_RELAY_URL: &str = "ws://127.0.0.1/ws";
 /// WHATWG URL origin of `LOCAL_RELAY_URL` (`new URL("ws://127.0.0.1/ws").origin === "ws://127.0.0.1"`).
@@ -1041,6 +1045,8 @@ struct PeerConn {
     watches: HashSet<WatchKind>,
     prepared_account: Option<(String, String)>,
     upgrade_in_flight: bool,
+    /// Works in the account that the machine is in, not in the one it has for itself (`account_door`).
+    at_door: bool,
 }
 
 impl PeerConn {
@@ -1096,6 +1102,8 @@ pub struct LocalRelayBroker {
     db: Mutex<Connection>,
     state: Mutex<BrokerState>,
     bootstrap_lock: Mutex<()>,
+    /// Set while the account of the user is reachable here.
+    door: Mutex<Option<Door>>,
 }
 
 impl LocalRelayBroker {
@@ -1147,6 +1155,7 @@ impl LocalRelayBroker {
                 closed: false,
             }),
             bootstrap_lock: Mutex::new(()),
+            door: Mutex::new(None),
         }))
     }
 
@@ -1342,6 +1351,14 @@ impl LocalRelayBroker {
         Ok(())
     }
 
+    /// The account relay does not take this device any more. Signing out then takes a new device key.
+    pub(crate) fn note_refused(&self, account: &str) {
+        let set = "INSERT OR REPLACE INTO local_relay_state (k, v) VALUES (?1, ?2)";
+        if let Err(err) = self.db.lock().unwrap().execute(set, params![crate::sign_out::REFUSED, account]) {
+            warn!(error = %err, "failed to note that the account removed this machine");
+        }
+    }
+
     pub fn pair_relay(&self) -> Option<String> {
         let db = self.db.lock().unwrap();
         Self::state_value_db(&db, "pair_relay").filter(|s| !s.trim().is_empty())
@@ -1492,6 +1509,8 @@ impl LocalRelayBroker {
             [],
         )
         .map_err(|e| IdentityError::invalid(e.to_string()))?;
+        tx.execute("UPDATE local_relay_state SET v = ?1 WHERE k = 'local_origin_account'", params![account])
+            .map_err(|e| IdentityError::invalid(e.to_string()))?;
         tx.commit()
             .map_err(|e| IdentityError::invalid(e.to_string()))?;
         state.lists.insert(account.to_owned(), list);
@@ -1533,7 +1552,19 @@ impl LocalRelayBroker {
         }
         tx.commit()
             .map_err(|e| IdentityError::invalid(e.to_string()))?;
+        let removed: Vec<u64> = state
+            .conns
+            .iter()
+            .filter(|(_, conn)| conn.account.as_deref() == Some(account))
+            .filter(|(_, conn)| conn.device.as_deref().is_some_and(|device| list.require_active(device, None).is_err()))
+            .map(|(id, _)| *id)
+            .collect();
         state.lists.insert(account.to_owned(), list);
+        drop(db);
+        drop(state);
+        for conn in removed {
+            self.close_conn(conn, 4403, "revoked");
+        }
         Ok(())
     }
 
@@ -1609,6 +1640,7 @@ impl LocalRelayBroker {
                         watches: HashSet::new(),
                         prepared_account: None,
                         upgrade_in_flight: false,
+                        at_door: false,
                     },
                 );
             }
@@ -1779,6 +1811,7 @@ impl LocalRelayBroker {
                     watches: HashSet::new(),
                     prepared_account: None,
                     upgrade_in_flight: false,
+                    at_door: false,
                 },
             );
             id
@@ -2022,6 +2055,10 @@ impl LocalRelayBroker {
             return;
         }
 
+        if self.at_door(conn_id) {
+            return self.on_door(conn_id, t, &msg, raw);
+        }
+
         match t {
             "devs" => self.on_devs(conn_id, &msg),
             "dev" => self.on_dev(conn_id, &msg, raw),
@@ -2065,7 +2102,8 @@ impl LocalRelayBroker {
             .filter(|s| is_account_id(s));
 
         let daemon_join_req = if let Some(req_acc) = requested_account {
-            if !paired && (existing.is_none() || existing.as_deref() == Some(req_acc)) {
+            // Without an account of the user, the app may start the local one anew.
+            if !paired && attached.is_none() {
                 Some(join_request(&self.daemon, req_acc))
             } else if existing.as_deref() == Some(req_acc) {
                 Some(join_request(&self.daemon, req_acc))
@@ -2090,6 +2128,7 @@ impl LocalRelayBroker {
             "account": existing.or_else(|| attached.clone()),
             "localMode": local_mode,
             "paired": attached.is_some(),
+            "accountPath": self.door.lock().unwrap().is_some(),
         });
         if let Some(attached) = attached {
             resp["pairedAccount"] = json!(attached);
@@ -2150,7 +2189,18 @@ impl LocalRelayBroker {
 
         let account = {
             let _serial = self.bootstrap_lock.lock().unwrap();
-            if self.is_paired.as_ref().is_some_and(|f| f()) || self.active_account().is_some() {
+            // The app lost its key for the local account, or the daemon made that account itself. The
+            // conversations are carried over by `kept_threads`.
+            let own = self.active_account();
+            let replaces = own.is_some() && msg["replace"].as_str() == own.as_deref() && {
+                let state = self.state.lock().unwrap();
+                let conn = state.conns.get(&conn_id);
+                conn.is_some_and(|conn| conn.external && conn.peer_verified)
+            };
+            if self.is_paired.as_ref().is_some_and(|f| f())
+                || self.attached_account().is_some()
+                || own.is_some() && !replaces
+            {
                 self.send_to(
                     conn_id,
                     &json!({ "v": 0, "t": "error", "code": "already_paired" }),
@@ -2469,12 +2519,22 @@ impl LocalRelayBroker {
                 self.close_conn(conn_id, 4401, "unauthorized");
                 return;
             }
+            let at_door = self.door.lock().unwrap().as_ref().is_some_and(|door| door.account == ch.account);
+            if !at_door && Self::active_account_db(&db).is_some_and(|account| account != ch.account) {
+                drop(db);
+                drop(state);
+                // This machine is just joining the account or leaving it.
+                self.send_to(conn_id, &json!({ "v": 0, "t": "error", "code": "unavailable" }));
+                self.close_conn(conn_id, 1013, "not_ready");
+                return;
+            }
             tracing::info!(conn_id, device = %ch.device, account = %ch.account, "local relay peer authenticated");
 
             if let Some(conn) = state.conns.get_mut(&conn_id) {
                 conn.account = Some(ch.account.clone());
                 conn.device = Some(ch.device.clone());
                 conn.authenticated = true;
+                conn.at_door = at_door;
             } else {
                 return;
             }
@@ -2872,6 +2932,40 @@ impl LocalRelayBroker {
                 peer.send_raw(raw);
             }
         }
+    }
+
+    /// Stores keys that this machine shares in the local account, before anything is written with them.
+    pub(crate) fn commit_own_grants(&self, grants: &[Value]) -> Result<(), IdentityError> {
+        let mut state = self.state.lock().unwrap();
+        let db = self.db.lock().unwrap();
+        for grant in grants {
+            let parsed = parse_grant(grant)?;
+            let list = Self::load_list_locked(&mut state, &db, &parsed.account)
+                .ok_or_else(|| IdentityError::new("wrong_account", "no device list"))?;
+            verify_grant(list, grant, true)?;
+            if parsed.author != self.daemon.device {
+                return Err(IdentityError::new("author_mismatch", "not a grant of this machine"));
+            }
+            let raw = grant.to_string();
+            let added = db
+                .execute(
+                    "INSERT OR IGNORE INTO local_relay_grants (account, scope, key_id, recipient, author, envelope) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![&parsed.account, &parsed.scope, &parsed.key, &parsed.to, &parsed.author, &raw],
+                )
+                .map_err(|err| IdentityError::invalid(err.to_string()))?;
+            if added == 0 {
+                continue;
+            }
+            for peer in state.conns.values() {
+                if !peer.closed
+                    && peer.account.as_deref() == Some(parsed.account.as_str())
+                    && peer.device.as_deref() == Some(parsed.to.as_str())
+                {
+                    peer.send_raw(&raw);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn on_discs(&self, conn_id: u64, msg: &Value) {
@@ -3764,11 +3858,14 @@ impl LocalRelayBroker {
         };
         let id = msg.get("id").and_then(Value::as_str).unwrap_or("");
         let from = msg.get("from").and_then(Value::as_str).unwrap_or("");
+        // The machine recognizes a repeat itself, and the results are kept at the account relay.
+        let settle = if conn.at_door {
+            "DELETE FROM local_relay_mailbox WHERE account = ?1 AND recipient = ?2 AND sender = ?3 AND id = ?4"
+        } else {
+            "UPDATE local_relay_mailbox SET acked = 1 WHERE account = ?1 AND recipient = ?2 AND sender = ?3 AND id = ?4 AND acked = 0"
+        };
         let changes = db
-            .execute(
-                "UPDATE local_relay_mailbox SET acked = 1 WHERE account = ?1 AND recipient = ?2 AND sender = ?3 AND id = ?4 AND acked = 0",
-                params![account, device, from, id],
-            )
+            .execute(settle, params![account, device, from, id])
             .unwrap_or(0);
         conn.send_json(&json!({
             "v": PROTOCOL_VERSION,

@@ -34,7 +34,7 @@ use bosund::runtimes::discovery::{
 };
 use bosund::service;
 use bosund::service_manager::{self, ServiceContext, SystemUnitDirectory};
-use bosund::sign_out;
+use bosund::sign_out::{self, SignOut};
 use bosund::store::{EventStore, QueueStore, UsageStore};
 use bosund::takeover;
 use bosund::terminal::TerminalPolicyMode;
@@ -185,8 +185,14 @@ enum Commands {
         #[command(subcommand)]
         action: IdentityCommand,
     },
-    /// Sign out this daemon and erase its local enrollment.
+    /// Sign this machine out of its account. Its conversations stay on it.
     SignOut {
+        /// Also delete this machine's conversations, settings and keys. This cannot be undone.
+        #[arg(long)]
+        erase_conversations: bool,
+        /// Do not ask before erasing.
+        #[arg(long, requires = "erase_conversations")]
+        yes: bool,
         /// Emit machine-readable JSON output.
         #[arg(long)]
         json: bool,
@@ -666,7 +672,9 @@ fn main() -> ExitCode {
             Commands::Terminal { action } => cmd_terminal(paths, action).map(done),
             Commands::LocalState { action } => cmd_local_state(paths, action),
             Commands::Identity { action } => cmd_identity(paths, action).map(done),
-            Commands::SignOut { json } => cmd_sign_out(paths, json).map(done),
+            Commands::SignOut { erase_conversations, yes, json } => {
+                cmd_sign_out(paths, erase_conversations, yes, json).map(done)
+            },
             Commands::Probe { json } => cmd_probe(paths, json).await.map(done),
             Commands::Quota {
                 runtime,
@@ -1361,19 +1369,44 @@ fn cmd_identity(
     Ok(())
 }
 
-fn cmd_sign_out(paths: BosunPaths, as_json: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let erased = sign_out::sign_out(&paths, read_active_account(&paths).is_some())?;
+fn confirm_erasing(paths: &BosunPaths) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        return Err(usage("erasing the conversations needs a confirmation: add --yes"));
+    }
+    println!("This deletes the conversations and settings in {} for good.", paths.home.display());
+    println!("Conversations that never reached an account cannot be brought back.");
+    print!("Type \"erase\" to go on: ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer)?;
+    if answer.trim() == "erase" { Ok(()) } else { Err("nothing was changed".into()) }
+}
+
+fn cmd_sign_out(paths: BosunPaths, erase: bool, yes: bool, as_json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if erase && !yes {
+        confirm_erasing(&paths)?;
+    }
+    let mode = if erase { SignOut::Erase } else { SignOut::Keep };
+    let done = sign_out::sign_out(&paths, mode)?;
     if as_json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "signedOut": true,
                 "home": paths.home,
-                "erased": erased,
+                "erased": erase && done,
             }))?
         );
-    } else {
-        println!("Local sign-out complete.");
+        return Ok(());
+    }
+    match (mode, done) {
+        (SignOut::Erase, _) => println!("Signed out. The conversations of this machine were erased."),
+        (SignOut::Keep, true) => println!(
+            "Signed out. The conversations of this machine are still in {} and open in Bosun without an account.",
+            paths.home.display()
+        ),
+        (SignOut::Keep, false) => println!("This machine is not signed in to an account."),
     }
     Ok(())
 }
@@ -2002,7 +2035,7 @@ mod tests {
     }
 
     #[test]
-    fn sign_out_removes_local_relay_state_and_clears_config_account() {
+    fn only_a_confirmed_erase_removes_local_state() {
         let dir = tempdir().unwrap();
         let paths = BosunPaths::new(dir.path().join(".bosun"));
         paths.ensure_dirs().unwrap();
@@ -2016,7 +2049,15 @@ mod tests {
         fs::write(paths.home.join("relay-token"), b"tok").unwrap();
         fs::create_dir_all(paths.home.join("blobs")).unwrap();
 
-        cmd_sign_out(paths.clone(), true).unwrap();
+        cmd_sign_out(paths.clone(), false, false, true).unwrap();
+        assert!(paths.home.join("blobs").exists());
+        assert!(!paths.home.join("relay-token").exists());
+        assert!(read_config(&paths).unwrap().unwrap().relay.is_none());
+
+        // Erasing never happens without a confirmation. A test has no terminal.
+        assert!(cmd_sign_out(paths.clone(), true, false, true).is_err());
+        assert!(paths.home.join("blobs").exists());
+        cmd_sign_out(paths.clone(), true, true, true).unwrap();
         assert!(!paths.home.join("local-relay.db").exists());
         assert!(!paths.home.join("relay-token").exists());
         assert!(!paths.home.join("blobs").exists());
