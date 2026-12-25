@@ -72,7 +72,7 @@ import { IncomingTaskDialog } from "./components/IncomingTaskCard.tsx";
 import { canMoveThread, isThreadMovedOrMoving, MoveThreadDialog } from "./components/MoveThread.tsx";
 import { NewProjectDialog } from "./components/NewProjectDialog.tsx";
 import { ThreadScreen } from "./screens/ThreadScreen.tsx";
-import { ThreadsTab } from "./screens/ThreadsTab.tsx";
+import { DEFAULT_THREAD_LIST_VIEW, ThreadsTab, type ThreadListView } from "./screens/ThreadsTab.tsx";
 import {
   usageAvailableWidth,
   UsageBarActions,
@@ -274,6 +274,7 @@ function BosunShell({
   const [tab, setTab] = useState<MainTab>(initialDeepLink.tab);
   const [activeThreadId, setActiveThreadId] = useState<ThreadId | null>(initialDeepLink.threadId);
   const [focusItemId, setFocusItemId] = useState<string | null>(initialDeepLink.itemId);
+  const [threadListView, setThreadListView] = useState<ThreadListView>(DEFAULT_THREAD_LIST_VIEW);
   const [creatingThread, setCreatingThread] = useState(false);
   const [newThreadProjectKey, setNewThreadProjectKey] = useState<string>();
   /** An open project that has no main chat yet. With one, the open thread says which project it is. */
@@ -466,6 +467,7 @@ function BosunShell({
     setNewThreadAttachments([]);
     setProjectDrafts({});
     setProjectStart(null);
+    setThreadListView(DEFAULT_THREAD_LIST_VIEW);
     workspace.clearDrafts();
     setInAppBanners([]);
     seenAttentionIdsRef.current = null;
@@ -481,6 +483,7 @@ function BosunShell({
       setNewThreadAttachments([]);
       setProjectDrafts({});
       setProjectStart(null);
+      setThreadListView(DEFAULT_THREAD_LIST_VIEW);
       setConnectMachineOpen(false);
       workspace.clearDrafts();
       setRightSplitByParent({});
@@ -2206,6 +2209,8 @@ function BosunShell({
                 <ThreadsTab
                   source={source}
                   homes={homes}
+                  view={threadListView}
+                  onViewChange={setThreadListView}
                   activeThreadId={activeThreadId}
                   onSelectThread={openThread}
                   onOpenProject={key => openProject(key)}
