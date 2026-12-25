@@ -60,6 +60,10 @@ pub(crate) fn watched<F: Future>(name: &'static str, future: F) -> impl Future<O
     Watched { steps, future: Box::pin(future) }
 }
 
+fn all_watched() -> Vec<Weak<Steps>> {
+    WATCHED.lock().unwrap().clone()
+}
+
 /// The processor time that this process used so far.
 fn processor_time() -> Duration {
     #[cfg(unix)]
@@ -86,9 +90,8 @@ struct Seen {
 struct Checks(Vec<Seen>);
 
 impl Checks {
-    /// Returns what has been in the same step for too long. `used` is the processor time so far.
-    fn check(&mut self, used: Duration) -> Option<&'static str> {
-        let now = WATCHED.lock().unwrap().clone();
+    /// Returns which of `now` has been in the same step for too long. `used` is the processor time so far.
+    fn check(&mut self, now: Vec<Weak<Steps>>, used: Duration) -> Option<&'static str> {
         let before = std::mem::take(&mut self.0);
         let mut stuck = None;
         for weak in now {
@@ -133,7 +136,7 @@ pub(crate) fn start() {
                 }
                 continue;
             }
-            if let Some(name) = checks.check(processor_time()) {
+            if let Some(name) = checks.check(all_watched(), processor_time()) {
                 // Not through the log, which may be what is stuck. The report of the system has every thread's stack.
                 eprintln!("bosund: \"{name}\" is stuck, so the daemon ends and is started again");
                 std::process::abort();
@@ -158,7 +161,13 @@ mod tests {
             let lock = Arc::clone(&lock);
             tokio::spawn(watched("blocked", async move { drop(lock.lock().unwrap()) }))
         };
-        while !WATCHED.lock().unwrap().iter().filter_map(Weak::upgrade).any(|steps| {
+        // The engines of other tests are watched too.
+        let own = all_watched();
+        let own = || {
+            let named = |weak: &&Weak<Steps>| weak.upgrade().is_some_and(|steps| ["waits", "blocked"].contains(&steps.name));
+            own.iter().filter(named).cloned().collect::<Vec<_>>()
+        };
+        while !own().iter().filter_map(Weak::upgrade).any(|steps| {
             steps.name == "blocked" && steps.count.load(Ordering::Acquire) == 1
         }) {
             std::thread::sleep(Duration::from_millis(5));
@@ -166,19 +175,19 @@ mod tests {
         let idle = Duration::from_secs(100);
         let mut checks = Checks::default();
         for _ in 1..CHECKS {
-            assert_eq!(checks.check(idle), None);
+            assert_eq!(checks.check(own(), idle), None);
         }
-        assert_eq!(checks.check(idle), Some("blocked"));
+        assert_eq!(checks.check(own(), idle), Some("blocked"));
 
         // A step in which the process computes may take longer.
         let mut checks = Checks::default();
         for n in 1..BUSY_CHECKS {
-            assert_eq!(checks.check(CHECK * n), None);
+            assert_eq!(checks.check(own(), CHECK * n), None);
         }
-        assert_eq!(checks.check(CHECK * BUSY_CHECKS), Some("blocked"));
+        assert_eq!(checks.check(own(), CHECK * BUSY_CHECKS), Some("blocked"));
         drop(held);
         blocked.await.unwrap();
-        assert_eq!(checks.check(idle), None);
+        assert_eq!(checks.check(own(), idle), None);
         waits.abort();
     }
 }

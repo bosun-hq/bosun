@@ -14372,7 +14372,6 @@ pub(crate) mod tests {
     async fn e2e_claude_and_agy_reasoning_finalize_once_around_a_tool_call() {
         use scripted::Scripted;
         use crate::runtimes::{agy::AgyAcpAdapter, claude::ClaudeAdapter, RuntimeAdapter};
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempdir().unwrap();
         let daemon = start_test_daemon(dir.path()).await;
@@ -14423,8 +14422,7 @@ done
         for (adapter, script) in fixtures {
             let stub = path(adapter.runtime_id());
             let runtime = adapter.runtime_id().as_str();
-            std::fs::write(&stub, script).unwrap();
-            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_program::write(&stub, script).unwrap();
             let nonce = b64u(&random_bytes::<16>());
             let thread = thread_id_of(&bundle.account, &daemon.identity.device, &nonce).unwrap();
             let created = call_client_cmd(
@@ -15178,7 +15176,6 @@ done
     async fn signed_native_codex_decline_feedback_stays_on_its_thread_and_runs_once() {
         use crate::runtimes::codex::CodexAdapter;
         use crate::runtimes::RuntimeAdapter;
-        use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempdir().unwrap();
         let daemon = start_test_daemon(tmp.path()).await;
@@ -15216,7 +15213,7 @@ done
 
         let script = tmp.path().join("app-server-fixture");
         let log = tmp.path().join("app-server-input");
-        std::fs::write(&script, format!(r#"#!/bin/sh
+        crate::test_program::write(&script, format!(r#"#!/bin/sh
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "{log}"
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
@@ -15246,7 +15243,6 @@ while IFS= read -r line; do
   esac
 done
 "#, log = log.display(), cwd = tmp.path().display())).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let adapter = Arc::new(CodexAdapter::new());
         adapter.start_or_resume(RuntimeSessionConfig {
             thread_id: tid.into(),
@@ -15935,7 +15931,6 @@ done
     #[tokio::test]
     async fn m04_signed_queue_and_bound_codex_steer_survive_cold_replay() {
         use crate::runtimes::{codex::CodexAdapter, RuntimeAdapter};
-        use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempdir().unwrap();
         let daemon = start_test_daemon(tmp.path()).await;
@@ -15957,7 +15952,7 @@ done
         // Real adapter, local stdin/stdout fixture. Hold Q0 open until the explicit
         // steer. No interrupt and no extra turn for either promoted or cancelled input.
         let stub = tmp.path().join("fixture.sh");
-        std::fs::write(&stub, r#"#!/bin/sh
+        crate::test_program::write(&stub, r#"#!/bin/sh
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
@@ -15984,7 +15979,6 @@ while IFS= read -r line; do
   esac
 done
 "#).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         let adapter = Arc::new(CodexAdapter::new());
         adapter.start_or_resume(RuntimeSessionConfig {
             thread_id: thread.clone(), cwd: tmp.path().to_path_buf(),

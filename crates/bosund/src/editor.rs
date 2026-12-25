@@ -442,8 +442,7 @@ mod tests {
         symlink(root.join("elsewhere"), project.join("escape")).unwrap();
         fs::create_dir(&bin).unwrap();
         let program = bin.join(launcher);
-        fs::write(&program, format!("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{}'; done\n{script}\n", log.display())).unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&program, format!("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{}'; done\n{script}\n", log.display())).unwrap();
         let server = EditorServer {
             directory: root,
             machine_id: "dev_me".into(),

@@ -202,7 +202,7 @@ describe("a Thread started outside a project's page", () => {
     expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
   });
 
-  it("opens the thread that exists although its first message failed, with the text in its composer", async () => {
+  it("opens the thread that exists although its first message failed, with the text and the picture in its composer", async () => {
     render(<App initialSource={demo} />);
     click(`project-row:${BOSUN}`);
     fireEvent.keyDown(window, { key: "n", metaKey: true });
@@ -212,9 +212,13 @@ describe("a Thread started outside a project's page", () => {
       throw Object.assign(new Error("线程已经建好，但消息没有发出去。"), { threadId: created });
     });
     fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "改一下登录" } });
+    fireEvent.paste(screen.getByTestId("composer-input"), {
+      clipboardData: { files: [new File(["p"], "login.png", { type: "image/png" })], getData: () => "" },
+    });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
     await waitFor(() => expect(screen.getByTestId("thread-screen")).toHaveAttribute("data-thread-id", created));
     expect(screen.getByTestId("composer-input")).toHaveValue("改一下登录");
+    expect(screen.getByTestId("attachment-chip:login.png")).toBeInTheDocument();
     expect(screen.getByTestId("subtask-unavailable-notice")).toHaveTextContent("线程已经建好，但消息没有发出去。");
     fireEvent.keyDown(window, { key: "n", metaKey: true });
     expect(screen.getByTestId("composer-input")).toHaveValue("");

@@ -119,6 +119,8 @@ mod pr_watch;
 mod worktree_cleanup;
 mod thread_move;
 mod turn_attachments;
+#[cfg(all(test, unix))]
+mod test_program;
 pub mod thread_ops;
 pub mod tool_images;
 pub mod upgrade;

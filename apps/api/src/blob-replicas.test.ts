@@ -76,7 +76,8 @@ describe.skipIf(!testPostgresUrl)("attachments with two replicas", () => {
         controller.enqueue(body);
         controller.close();
       },
-    }));
+      // Without this the stream asks for its first part before the upload has begun.
+    }, { highWaterMark: 0 }));
     await reading.promise;
     const undisturbed = async () => {
       await f.b.blobs.collect();

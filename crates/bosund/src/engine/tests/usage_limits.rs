@@ -3,7 +3,6 @@
 use super::*;
 use crate::runtimes::codex::CodexAdapter;
 use crate::runtimes::RuntimeAdapter;
-use std::os::unix::fs::PermissionsExt;
 
 const CODEX: &str = r#"#!/bin/sh
 while IFS= read -r line; do
@@ -43,8 +42,7 @@ impl Fixture {
         })).await;
         assert_eq!(created["outcome"], "accepted", "{created}");
         let script = fixture.tmp.path().join("codex");
-        std::fs::write(&script, CODEX).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&script, CODEX).unwrap();
         let adapter = Arc::new(CodexAdapter::new());
         adapter.start_or_resume(RuntimeSessionConfig {
             thread_id: fixture.thread.clone(),

@@ -634,7 +634,7 @@ fn attach_row(row: &mut Map<String, Value>, updates: &HashMap<RuntimeId, Value>)
 mod tests {
     use super::*;
     use crate::protocol::{LoginState, RuntimeSummary};
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::symlink;
 
     struct Machine {
         dir: tempfile::TempDir,
@@ -666,8 +666,7 @@ mod tests {
         fn file(&self, path: &str, text: &str) -> PathBuf {
             let file = self.root().join(path);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(&file, text).unwrap();
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_program::write(&file, text).unwrap();
             file
         }
 

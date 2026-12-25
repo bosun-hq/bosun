@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::runtimes::{AdapterFuture, RuntimeAdapter, TurnResult};
-use std::os::unix::fs::PermissionsExt;
 
 /// The real adapter, started with the script instead of an installed CLI.
 pub(super) struct Scripted<A> {
@@ -99,8 +98,7 @@ impl Fixture {
     ) -> Self {
         let tmp = tempdir().unwrap();
         let path = tmp.path().join("stub");
-        std::fs::write(&path, script(tmp.path())).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&path, script(tmp.path())).unwrap();
         let daemon = Self::scripted_daemon(tmp.path(), adapter).await;
         let (mut client, bundle, list) = bootstrap_and_auth_client(&daemon).await;
         let desc = ThreadDescriptor::new(&bundle.account, &daemon.identity.device).unwrap();

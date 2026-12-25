@@ -43,7 +43,7 @@ test("the rules cover everything that the tests import", async () => {
       const kind = /\.(tsx?)$/.exec(file)?.[1] as "ts" | "tsx" | undefined;
       found = (kind ? transpilers[kind].scanImports(read(file).replace(/^#!.*/, "")) : [])
         .filter(({ path }) => path.startsWith(".") || path.startsWith("@bosun/"))
-        .map(({ path }) => relative(root, Bun.resolveSync(path, dirname(join(root, file)))));
+        .map(({ path }) => relative(root, Bun.resolveSync(path, dirname(join(root, file))).replace(/\?raw$/, "")));
       imports.set(file, found);
     }
     return found;

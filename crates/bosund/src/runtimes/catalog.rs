@@ -1296,7 +1296,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_provider_without_an_account_is_usable_with_its_own_model() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let binary = dir.path().join("codex");
         let script = r#"#!/bin/sh
@@ -1310,8 +1309,7 @@ while IFS= read -r line; do
   esac
 done
 "#;
-        std::fs::write(&binary, script).unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&binary, script).unwrap();
         let probe = probe_codex_live(&binary, 10).await;
         assert_eq!(probe.login, Some(LoginState::LoggedIn));
         let models = probe.models.unwrap();
@@ -1478,7 +1476,6 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn probe_claude_models_omits_bare_so_oauth_catalogs_work() {
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let mock_claude = dir.path().join("mock-claude-models");
@@ -1491,8 +1488,7 @@ echo '{{"type":"control_response","response":{{"request_id":"bosun_model_catalog
 "#,
             argv_file.display()
         );
-        fs::write(&mock_claude, script).unwrap();
-        fs::set_permissions(&mock_claude, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&mock_claude, script).unwrap();
 
         let models = probe_claude_models(&mock_claude, 5).await.unwrap();
         assert_eq!(models.len(), 1);
@@ -1575,7 +1571,6 @@ echo '{{"type":"control_response","response":{{"request_id":"bosun_model_catalog
     #[cfg(unix)]
     #[tokio::test]
     async fn no_account_means_signed_out_only_with_the_sign_in_in_a_file() {
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let binary = dir.path().join("codex");
@@ -1586,7 +1581,7 @@ echo '{{"type":"control_response","response":{{"request_id":"bosun_model_catalog
             (r#"{"cli_auth_credentials_store":"keyring"}"#, None),
             (r#"{"cli_auth_credentials_store":"auto"}"#, None),
         ] {
-            std::fs::write(&binary, format!(r#"#!/bin/sh
+            crate::test_program::write(&binary, format!(r#"#!/bin/sh
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
@@ -1596,19 +1591,17 @@ while IFS= read -r line; do
   esac
 done
 "#)).unwrap();
-            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert_eq!(probe_codex_live(&binary, 10).await.login, login, "{config}");
         }
     }
 
     #[tokio::test]
     async fn limits_that_cross_a_change_of_account_are_dropped() {
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let binary = dir.path().join("codex");
         for (second_user, kept) in [("user_a", 1), ("user_b", 0)] {
-            std::fs::write(&binary, format!(r#"#!/bin/sh
+            crate::test_program::write(&binary, format!(r#"#!/bin/sh
 user=user_a
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
@@ -1620,7 +1613,6 @@ while IFS= read -r line; do
   esac
 done
 "#)).unwrap();
-            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
             let probe = probe_codex_live_with_usage(&binary, 10, true).await;
             assert_eq!((probe.limits.len(), probe.account_id.is_some()), (kept, kept == 1), "{second_user}");
             assert!(probe.quota_asked, "{second_user}");

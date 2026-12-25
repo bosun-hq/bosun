@@ -230,6 +230,17 @@ describe("Pure-TS SigV4 UserS3Client", () => {
     expect(s3.objects.size).toBe(0);
   });
 
+  test("calls fetch the way a browser allows", async () => {
+    const receivers: unknown[] = [];
+    const browserFetch = function (this: unknown) {
+      receivers.push(this);
+      return Promise.resolve(new Response("", { status: 403 }));
+    };
+    const client = new UserS3Client(makeConfig("http://127.0.0.1:9999"), { fetch: browserFetch as unknown as typeof fetch });
+    await client.testConnection();
+    expect(receivers).toEqual([undefined]);
+  });
+
   test("reports specific Chinese errors and never leaks credentials across all failure modes", async () => {
     const secret = "SecretKey_NeverLeak_987654321";
     const accessKey = "AKIA_BOSUN_TEST_KEY";

@@ -106,14 +106,11 @@ fn read_framed(mut out: impl Read + AsRawFd, deadline: Instant) -> Option<OsStri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use tempfile::tempdir;
 
     fn shell(dir: &Path, script: &str) -> String {
         let path = dir.join("shell");
-        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
         path.to_string_lossy().into_owned()
     }
 

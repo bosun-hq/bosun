@@ -12,7 +12,8 @@ import { appendFileSync } from "node:fs";
 
 /** What each job reads. An entry is a file, or a directory with everything in it. */
 export const lanes = {
-  "web": ["apps/web", "packages"],
+  // A test compares the policy for the pages of artifacts with the ones in the apps for macOS and iOS.
+  "web": ["apps/web", "packages", "apps/desktop/crates/bosun-desktop/src/web_host.rs", "apps/ios/Sources/PageAssets.swift"],
   "daemon-tests": ["apps/bosund", "apps/api", "apps/client", "packages"],
   "api-tests": ["apps/api", "apps/relay", "apps/client", "packages"],
   // Several API and relay processes on real PostgreSQL, PgBouncer and Redis servers.

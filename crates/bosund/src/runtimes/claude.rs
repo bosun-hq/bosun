@@ -2846,7 +2846,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn claude_stream_json_adapter_idle_release_and_resume() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let stub = dir.path().join("fake-claude.sh");
         let script = r#"#!/bin/sh
@@ -2863,8 +2862,7 @@ while IFS= read -r line; do
   printf '{"type":"result","result":"reply(%s)","session_id":"%s","is_error":false,"usage":{"input_tokens":3,"output_tokens":4,"cache_read_input_tokens":0}}\n' "$sid" "$sid"
 done
 "#;
-        std::fs::write(&stub, script).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&stub, script).unwrap();
 
         let adapter = ClaudeAdapter::new();
         adapter
@@ -2915,7 +2913,6 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn claude_interactive_approval_question_tools_rate_limit_effort_and_attachments() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let stub = dir.path().join("fake-claude-interactive.sh");
@@ -2970,8 +2967,7 @@ printf '{{"type":"result","result":"all done","session_id":"claude_int_1","is_er
 "#,
             target_file.display()
         );
-        std::fs::write(&stub, script).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&stub, script).unwrap();
 
         let store = Arc::new(
             PermissionPolicyStore::open(home.path(), "dev_host", PermissionMode::FullAccess)
@@ -3116,7 +3112,6 @@ printf '{{"type":"result","result":"all done","session_id":"claude_int_1","is_er
     #[cfg(unix)]
     #[tokio::test]
     async fn claude_policy_auto_allows_confined_edit_and_handles_declined_question() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let target = dir.path().join("auto.rs");
@@ -3145,8 +3140,7 @@ printf '{{"type":"result","result":"done-auto","session_id":"claude_auto_1","is_
 "#,
             target.display()
         );
-        std::fs::write(&stub, script).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&stub, script).unwrap();
 
         let store = Arc::new(
             PermissionPolicyStore::open(home.path(), "dev_host", PermissionMode::FullAccess)
@@ -3232,10 +3226,9 @@ printf '{{"type":"result","result":"done-auto","session_id":"claude_auto_1","is_
 
     #[tokio::test]
     async fn claude_auth_retry_warns_once_and_recovers_after_two_retries() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let stub = dir.path().join("claude-auth-recover.sh");
-        std::fs::write(
+        crate::test_program::write(
             &stub,
             r#"#!/bin/sh
 read -r _line
@@ -3247,7 +3240,6 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"sess
 "#,
         )
         .unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let adapter = ClaudeAdapter::new();
         adapter
@@ -3291,10 +3283,9 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"sess
 
     #[tokio::test]
     async fn claude_persistent_401_auth_retry_fails_boundedly_and_drops_process() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let stub = dir.path().join("claude-auth-loop.sh");
-        std::fs::write(
+        crate::test_program::write(
             &stub,
             r#"#!/bin/sh
 read -r _line
@@ -3307,7 +3298,6 @@ sleep 60
 "#,
         )
         .unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let adapter = ClaudeAdapter::new();
         adapter
@@ -3405,14 +3395,13 @@ sleep 60
 
     #[tokio::test]
     async fn claude_allows_bosun_task_mcp_tools_directly_without_bypassing_third_party_mcp() {
-        use std::os::unix::fs::PermissionsExt;
         use crate::approvals::{InteractionBroker, PermissionPolicyStore};
         use crate::runtimes::{RuntimeInteractionCtx, RuntimeSessionExtras, TaskMcpEndpointConfig};
 
         let dir = tempfile::tempdir().unwrap();
         let log_file = dir.path().join("claude-mcp-log.jsonl");
         let stub = dir.path().join("claude-mcp-stub.sh");
-        std::fs::write(
+        crate::test_program::write(
             &stub,
             format!(
                 r#"#!/bin/sh
@@ -3435,7 +3424,6 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"ses
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let permissions = Arc::new(
             PermissionPolicyStore::open(dir.path(), "dev_m_test", PermissionMode::FullAccess)

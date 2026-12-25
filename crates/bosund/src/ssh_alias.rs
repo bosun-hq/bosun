@@ -119,7 +119,6 @@ fn identity_host(written: &str, configured: &str) -> String {
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn splits_ssh_addresses_around_their_host() {
@@ -159,8 +158,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (ssh, log) = (dir.path().join("ssh"), dir.path().join("log"));
         let script = |body: &str| {
-            fs::write(&ssh, format!("#!/bin/sh\necho \"$*\" >> '{}'\n{body}\n", log.display())).unwrap();
-            fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_program::write(&ssh, format!("#!/bin/sh\necho \"$*\" >> '{}'\n{body}\n", log.display())).unwrap();
         };
         let identity = |remote: &str| remote_identity_with(&ssh, remote);
         script("echo 'user git'; echo 'hostname github.com'; echo 'port 22'");

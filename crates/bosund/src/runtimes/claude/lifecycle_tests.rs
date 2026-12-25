@@ -1,7 +1,6 @@
 use super::*;
 use crate::approvals::{InteractionBroker, PermissionPolicyStore};
 use crate::runtimes::SessionLoss;
-use std::os::unix::fs::PermissionsExt;
 
 /// Replies of the scripted CLI. `$1` is always the JSON of one message.
 const HELPERS: &str = r#"#!/bin/sh
@@ -22,8 +21,7 @@ impl Fixture {
     async fn new(script: &str, session: Option<&str>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let stub = dir.path().join("claude");
-        std::fs::write(&stub, format!("{HELPERS}{script}")).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&stub, format!("{HELPERS}{script}")).unwrap();
         let permissions =
             Arc::new(PermissionPolicyStore::open(dir.path(), "dev", PermissionMode::FullAccess).unwrap());
         let broker = Arc::new(InteractionBroker::new("dev", Some(Arc::clone(&permissions))));
