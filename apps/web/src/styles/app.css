@@ -9096,8 +9096,31 @@ pre.bosun-server-preview__frame {
   width: 28px;
 }
 
-.bosun-sidebar-group--flat .bosun-sidebar-thread {
-  padding-left: 8px;
+.bosun-project-row--nested .bosun-project-row__open {
+  min-height: 32px;
+  padding: 4px 8px 4px 30px;
+}
+
+.bosun-project-row--nested .bosun-project-row__open > svg:first-child {
+  width: 18px;
+}
+
+.bosun-sidebar-section__head--action {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-right: 2px;
+}
+
+.bosun-sidebar-section__add {
+  width: 24px;
+  height: 24px;
+  margin: -4px 0;
+}
+
+.bosun-sidebar-new-project {
+  font-size: 14px;
+  color: var(--subtitle);
 }
 
 /* Modal: skills/design-system/components/modal.md */

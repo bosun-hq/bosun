@@ -1005,14 +1005,13 @@ describe("Bosun Mobile Web PWA", () => {
 
     render(<App initialSource={wrappedSource} />);
 
-    // Selected pinned unread row: title rendered cleanly, pinned shown by its section (NO duplicated <Pin /> svg inside row head!),
+    // Selected pinned unread row: title rendered cleanly, pinned shown as one word (NO duplicated <Pin /> svg inside row head!),
     // unread + metadata preserved on line 2 and row aria-label, and sibling hover/selected controls remain accessible.
     const selectedShell = screen.getByTestId("thread-row-shell:thr_web_push");
     const selectedRow = screen.getByTestId("thread-row:thr_web_push");
     expect(selectedShell).toHaveClass("bosun-sidebar-thread-shell--active");
     expect(screen.getByTestId("thread-title:thr_web_push")).toHaveTextContent("Build Rust Desktop Core & Client Engine");
-    expect(within(screen.getByTestId("sidebar-pinned")).getByTestId("thread-row:thr_web_push")).toBe(selectedRow);
-    expect(screen.queryByTestId("thread-pinned:thr_web_push")).not.toBeInTheDocument();
+    expect(screen.getByTestId("thread-pinned:thr_web_push")).toHaveTextContent("置顶");
     expect(selectedRow.querySelectorAll("svg.lucide-pin")).toHaveLength(0);
     expect(screen.getByTestId("thread-unread:thr_web_push")).toHaveTextContent("2 未读");
     expect(selectedRow.getAttribute("aria-label")).toContain("2 未读");

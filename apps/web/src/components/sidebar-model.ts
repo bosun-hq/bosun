@@ -5,13 +5,15 @@ import {
   type LogicalProject,
   type Machine,
   type MachineId,
+  type ProjectHome,
+  type ProjectHomes,
   type SubtaskItem,
   type ThreadId,
   type ThreadSummary,
 } from "@bosun/client-core";
 
 export type TaskStatus = "waiting" | "running" | "review" | "todo" | "idle";
-export type SidebarGroupMode = "recent" | "project" | "machine" | "status";
+export type SidebarGroupMode = "project" | "machine" | "status";
 export type SidebarStatusFilter = "all" | "attention" | "running" | "todo";
 
 export interface SidebarFilterState {
@@ -22,7 +24,6 @@ export interface SidebarFilterState {
 }
 
 export const DEFAULT_GROUP_LIMIT = 5;
-export const RECENT_LIMIT = 12;
 
 export const TASK_STATUS_LABEL: Readonly<Record<TaskStatus, string>> = {
   waiting: "等你处理",
@@ -32,8 +33,11 @@ export const TASK_STATUS_LABEL: Readonly<Record<TaskStatus, string>> = {
   idle: "",
 };
 
+export function isSidebarGroupMode(value: unknown): value is SidebarGroupMode {
+  return value === "project" || value === "machine" || value === "status";
+}
+
 export const GROUP_MODE_LABEL: Readonly<Record<SidebarGroupMode, string>> = {
-  recent: "最近",
   project: "按项目",
   machine: "按机器",
   status: "按状态",
@@ -207,6 +211,8 @@ export interface SidebarGroup {
   key: string;
   kind: SidebarGroupMode;
   name: string;
+  /** The project this group stands for. Absent for sessions without a project. */
+  home?: ProjectHome;
   machineId?: MachineId;
   machineIds: MachineId[];
   presence: "online" | "offline" | "none";
@@ -270,6 +276,8 @@ export function buildSidebarGroups(input: {
   expandedGroups: ReadonlySet<string>;
   selectedId: ThreadId | null;
   groupLimit?: number;
+  /** Lets a project group open its page, and keeps work under the project whose main chat started it. */
+  homes?: ProjectHomes;
 }): SidebarGroup[] {
   const { filter, machines, subtasksByParent, expandedGroups, selectedId } = input;
   const limit = input.groupLimit ?? DEFAULT_GROUP_LIMIT;
@@ -299,36 +307,6 @@ export function buildSidebarGroups(input: {
     }
     return true;
   });
-
-  if (filter.groupBy === "recent") {
-    if (filtered.length === 0) return [];
-    // Pinned sessions stand on their own, unless a filter turns the list into search results.
-    const pinned = hasFilter ? [] : sortGroupThreads(filtered.filter(t => t.pinned));
-    const rest = [...filtered].filter(t => !pinned.includes(t)).sort((a, b) => b.updatedAt - a.updatedAt);
-    return ([["pinned", "置顶", pinned], ["recent", "会话", rest]] as const).flatMap(([key, name, list]) =>
-      list.length === 0
-        ? []
-        : [
-            {
-              key,
-              kind: "recent" as const,
-              name,
-              machineIds: [...new Set(list.map(t => t.location.machineId))],
-              presence: "none" as const,
-              secondLine: "",
-              threads: [...list],
-              ...foldGroupThreads([...list], statusOf, {
-                expanded: hasQuery || key === "pinned" || expandedGroups.has(key),
-                selectedId,
-                limit: RECENT_LIMIT,
-              }),
-              counts: countGroup(list, statusOf),
-              showMachineOnRows: false,
-              showProjectOnRows: true,
-            },
-          ],
-    );
-  }
 
   if (filter.groupBy === "status") {
     const buckets = new Map<TaskStatus, ThreadSummary[]>();
@@ -401,6 +379,7 @@ export function buildSidebarGroups(input: {
 
   // Default `"project"` mode: one group per project, whichever machines its directories are on.
   type ProjectBucket = {
+    home?: ProjectHome;
     key: string;
     name: string;
     threads: ThreadSummary[];
@@ -409,27 +388,38 @@ export function buildSidebarGroups(input: {
   };
   const projects = buildProjectIndex(machines);
   const buckets = new Map<string, ProjectBucket>();
-  const ensureBucket = (project: LogicalProject, machineId: MachineId, machineName: string): ProjectBucket => {
+  const ensureBucket = (project: Pick<LogicalProject, "key" | "name">, machineId?: MachineId, machineName = ""): ProjectBucket => {
+    const home = input.homes?.byKey.get(project.key);
     let bucket = buckets.get(project.key);
     if (!bucket) {
       bucket = {
+        ...(home ? { home } : {}),
         key: project.key,
-        name: project.name,
+        name: home?.name ?? project.name,
         threads: [],
         machineIds: new Set(),
         fallbackMachineName: machineName,
       };
       buckets.set(project.key, bucket);
     }
-    bucket.machineIds.add(machineId);
+    if (machineId) bucket.machineIds.add(machineId);
     return bucket;
+  };
+  const ensureHome = (home: ProjectHome) => {
+    const bucket = ensureBucket(home);
+    for (const { machineId } of home.members) bucket.machineIds.add(machineId);
+    if (home.members.length === 0 && home.chat) {
+      bucket.machineIds.add(home.chat.location.machineId);
+      bucket.fallbackMachineName ||= home.chat.location.machineName;
+    }
   };
 
   for (const t of filtered) {
-    ensureBucket(projects.resolve(t.location), t.location.machineId, t.location.machineName).threads.push(t);
+    const project = input.homes?.ofThread(t.id) ?? projects.resolve(t.location);
+    ensureBucket(project, t.location.machineId, t.location.machineName).threads.push(t);
   }
 
-  // Include registered projects with 0 threads when no active filter narrows the list
+  // Projects without a matching session: all of them in the plain list, and the ones a typed filter names.
   if (!hasFilter) {
     for (const project of projects.registered) {
       for (const { machineId } of project.members) {
@@ -437,8 +427,15 @@ export function buildSidebarGroups(input: {
       }
     }
   }
+  if (input.homes && filter.machineId === null && filter.status === "all") {
+    for (const home of input.homes.list) {
+      if (words.every(w => home.name.toLowerCase().includes(w))) ensureHome(home);
+    }
+  }
 
   const ordered = [...buckets.values()].sort((a, b) => {
+    const pinnedDiff = Number(Boolean(b.home?.pinned)) - Number(Boolean(a.home?.pinned));
+    if (pinnedDiff !== 0) return pinnedDiff;
     const aHas = a.threads.length > 0 ? 1 : 0;
     const bHas = b.threads.length > 0 ? 1 : 0;
     if (aHas !== bHas) return bHas - aHas;
@@ -464,7 +461,7 @@ export function buildSidebarGroups(input: {
       const mName = m?.name ?? bucket.fallbackMachineName;
       presence = m ? (m.online ? "online" : "offline") : "none";
       secondLine = presence === "offline" ? `${mName} · 离线` : mName;
-    } else {
+    } else if (machineIds.length > 1) {
       const onlineCount = machineIds.filter(id => machineMap.get(id)?.online).length;
       presence = onlineCount > 0 ? "online" : "offline";
       secondLine =
@@ -478,6 +475,7 @@ export function buildSidebarGroups(input: {
       key: bucket.key,
       kind: "project",
       name: bucket.name,
+      ...(bucket.home ? { home: bucket.home } : {}),
       ...(singleMachineId ? { machineId: singleMachineId } : {}),
       machineIds,
       presence,
