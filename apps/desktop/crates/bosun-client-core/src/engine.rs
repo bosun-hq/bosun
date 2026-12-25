@@ -94,8 +94,10 @@ mod local_sign_out;
 mod local_use;
 mod machine_invite;
 mod snapshots;
+mod thread_changes;
 
 pub use machine_invite::MachineInviteStage;
+pub use thread_changes::{ShownThreads, ThreadChange, ThreadChanges};
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -1870,7 +1872,9 @@ fn oauth_poll_failure(err: AccountHttpError) -> EngineError {
 struct EngineData {
     mode: EngineMode,
     state: AppState,
-    thread_details: HashMap<String, ThreadDetailView>,
+    thread_details: thread_changes::ThreadDetails,
+    /// How often a window was told what there is.
+    looks: u64,
     artifact_blobs: HashMap<String, (String, Vec<u8>)>,
     /// Latest verified active version of each artifact keyed by `(thread_id, artifact_id)`.
     verified_artifacts: HashMap<(String, String), ActiveArtifact>,
@@ -2086,7 +2090,8 @@ impl ClientEngine {
             data: Mutex::new(EngineData {
                 mode: EngineMode::Demo,
                 state: world.state,
-                thread_details: world.thread_details,
+                looks: 0,
+                thread_details: world.thread_details.into(),
                 artifact_blobs: world.artifact_blobs,
                 verified_artifacts: HashMap::new(),
                 live_artifact_content: Vec::new(),
@@ -2474,7 +2479,8 @@ impl ClientEngine {
         let mut engine_data = EngineData {
             mode: EngineMode::Live,
             state,
-            thread_details: HashMap::new(),
+            looks: 0,
+            thread_details: Default::default(),
             artifact_blobs: HashMap::new(),
             verified_artifacts: HashMap::new(),
             live_artifact_content: Vec::new(),
@@ -2669,7 +2675,7 @@ impl ClientEngine {
     pub fn all_thread_details(&self) -> HashMap<String, ThreadDetailView> {
         let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = HashMap::with_capacity(guard.thread_details.len());
-        for (id, detail) in &guard.thread_details {
+        for (id, detail) in guard.thread_details.iter() {
             let mut copy = detail.clone();
             if let Some(summary) = guard.state.threads.iter().find(|t| t.id == *id) {
                 copy.summary = summary.clone();
@@ -6327,7 +6333,7 @@ impl ClientEngine {
                 d.wake_owner_machine.clear();
                 d.wake_mutation_gen.clear();
                 d.state = world.state;
-                d.thread_details = world.thread_details;
+                d.thread_details.replace(world.thread_details);
                 d.artifact_blobs = world.artifact_blobs;
                 clear_live_artifacts(d);
                 Ok(ActionOutcome::Ok)

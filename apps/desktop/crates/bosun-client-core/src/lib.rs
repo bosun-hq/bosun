@@ -49,6 +49,7 @@ pub use engine::{
     ActionOutcome, ClientAction, ClientEngine, CreateThreadRequest, DirectoryAction, EngineError,
     SuccessorRequest, ThreadMovePhase,
     LiveEngineConfig, LocalMachineReconcileOutcome, MachineInviteStage, ScheduleWakeInput,
+    ShownThreads, ThreadChange, ThreadChanges,
 };
 pub use formatting::{
     MAX_COMMAND_TEXT_UNITS, PASTE_TEXT_LIMIT, PasteClassification, classify_paste,
