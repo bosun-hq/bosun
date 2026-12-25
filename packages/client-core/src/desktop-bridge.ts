@@ -60,7 +60,8 @@ import {
 import { quotaFailures } from "./models/quota-error.ts";
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
-import { followUpReply, readSubtaskResult, sendFollowUpReply } from "./models/thread-messages.ts";
+import { followUpReply, messageAttachments, readSubtaskResult, sendFollowUpReply } from "./models/thread-messages.ts";
+import { formatDuration, toolRunOf } from "./models/tool-runs.ts";
 import type {
   ApprovalDecision,
   ApprovalItem,
@@ -110,6 +111,7 @@ import type {
   WorkspaceChanges,
   WorkspaceFileDiff,
 } from "./types.ts";
+import { loginMethodsOf, loginMethodsPort, profileOf, type AccountProfile, type LoginMethodsPort } from "./login-methods.ts";
 
 export interface DesktopBridgeConfig {
   readonly baseUrl: string;
@@ -1360,6 +1362,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           ...readSubtaskResult(id, String(raw.text ?? "")),
           ts,
           from: "这台设备",
+          ...(raw.steer ? { steer: true } : {}),
+          ...messageAttachments(raw.files),
         });
       } else if (kind === "assistant_message") {
         items.push({
@@ -1377,8 +1381,12 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           summary: String(raw.summary ?? "思考过程"),
           text: String(raw.text ?? ""),
           durationMs: Number(raw.duration_ms ?? raw.durationMs ?? 0),
+          ...(raw.streaming ? { streaming: true } : {}),
           ts,
         });
+      } else if (kind === "tool_call" && raw.record && typeof raw.record === "object") {
+        const run = toolRunOf({ ...(raw.record as Pick<RecordBody, "kind" | "status" | "data">), item: id }, ts);
+        if (run) items.push(run);
       } else if (kind === "tool_call") {
         const statusRaw = String(raw.status ?? "completed").toLowerCase();
         const status = statusRaw === "failed" || statusRaw === "error"
@@ -1400,7 +1408,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
               title: String(raw.title ?? raw.tool ?? "执行"),
               ...(typeof raw.command === "string" ? { code: raw.command } : {}),
               ...(typeof raw.output === "string" ? { output: raw.output } : {}),
-              duration: ms > 0 ? `${(ms / 1000).toFixed(1)}s` : "0.1s",
+              duration: formatDuration(ms),
             },
           ],
         });
@@ -1443,7 +1451,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
                 ? raw.summary
                 : `${verbOf(diffObj.kind)} ${diffObj.path}`,
               code: diffObj.path,
-              duration: "0.2s",
+              duration: "",
               diff: diffObj,
             })),
           });
@@ -2093,6 +2101,40 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         ...(notes.length > 0 ? { notes } : {}),
       },
     };
+  }
+
+  private known: { account: string; profile: AccountProfile } | undefined;
+  private readonly loginPort = loginMethodsPort({
+    request: async (operation, body) => {
+      const { status, body: reply } = await this.dispatchAction({ kind: "loginMethods", operation, body: body ?? null });
+      return { status: Number(status), body: reply };
+    },
+    email: () => this.account().email,
+    opensLinks: true,
+    close: () => void this.dispatchAction({ kind: "loginMethods", operation: "close" }).catch(() => {}),
+    seen: list => this.remember(profileOf(list)),
+  });
+
+  get loginMethods(): LoginMethodsPort | undefined {
+    return this.accountId && !this.isDemo() ? this.loginPort : undefined;
+  }
+
+  private remember(profile: AccountProfile): void {
+    if (!this.accountId) return;
+    this.known = { account: this.accountId, profile };
+    this.emit({ type: "devices" });
+  }
+
+  account(): AccountProfile {
+    const account = this.accountId;
+    if (account && !this.isDemo() && this.known?.account !== account) {
+      this.known = { account, profile: {} };
+      // The engine keeps the list it read when this device signed in.
+      void this.dispatchAction({ kind: "loginMethods", operation: "known" })
+        .then(reply => { if (reply.status === 200 && this.accountId === account) this.remember(profileOf(loginMethodsOf(reply.body))); })
+        .catch(() => {});
+    }
+    return { ...this.known?.profile, ...(this.email && { email: this.email }) };
   }
 
   devices(): DeviceRosterItem[] {

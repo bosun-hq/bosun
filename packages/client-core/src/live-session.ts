@@ -108,7 +108,7 @@ import { approvalDetails } from "./models/approval-details.ts";
 import { isRuntimeSignedIn, RUNTIME_REGISTRY, runtimeMeta } from "./models/runtime-visibility.ts";
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { isUsageAllowed, usageHistory } from "./models/usage-history.ts";
-import { followUpReply, parseQuestionAnswer, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
+import { followUpReply, messageAttachments, parseQuestionAnswer, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
 import { toolRunOf } from "./models/tool-runs.ts";
 import { forgetDiffNotes } from "./diff-note-store.ts";
 import { MemoryLocalStore, type ProjectionBatch, type WebLocalStore } from "./indexeddb-local-store.ts";
@@ -180,6 +180,7 @@ import type {
   WorkspaceChanges,
   WorkspaceFileDiff,
 } from "./types.ts";
+import { loginMethodsPort, profileOf, type AccountProfile, type LoginMethodsPort } from "./login-methods.ts";
 import { daemonReason, daemonText, isRejectionCode, noticeText, rejectionText, unstartedText, type MachineNameOf } from "./models/daemon-text.ts";
 import {
   assertIncomingDecision,
@@ -574,6 +575,8 @@ function recordBodyToTimelineItem(
           body.item,
           typeof data.text === "string" ? data.text : typeof data.markdown === "string" ? data.markdown : "",
         ),
+        ...(data.delivery === "steer" ? { steer: true } : {}),
+        ...messageAttachments(data.attachments),
         ts,
       };
     case "assistant_message":
@@ -593,6 +596,7 @@ function recordBodyToTimelineItem(
         summary: "思考过程",
         text: typeof data.text === "string" ? data.text : "",
         durationMs: typeof data.durationMs === "number" ? data.durationMs : 0,
+        ...(body.status === "running" ? { streaming: true } : {}),
         ts,
       };
     case "file_change": {
@@ -966,6 +970,7 @@ export class WebLiveSession implements BosunDataSource {
   readonly mode = "live" as const;
   readonly accountId: string;
   readonly relayUrl: string;
+  private readonly httpOrigin: string;
   deviceId: string | undefined;
 
   private readonly socketUrl: string;
@@ -1154,6 +1159,7 @@ export class WebLiveSession implements BosunDataSource {
     const validated = validateRelayUrl(options.relayUrl, options.allowInsecureLoopback ?? true);
     this.relayUrl = options.relayUrl;
     this.socketUrl = validated.socketUrl;
+    this.httpOrigin = validated.httpOrigin;
     this.accountId = options.accountId;
     this.keyStore = options.keyStore;
     this.localStore = options.localStore;
@@ -1538,6 +1544,34 @@ export class WebLiveSession implements BosunDataSource {
       activeRuntimes: RUNTIME_REGISTRY.map(r => r.label).filter(label => activeRuntimes.has(label)),
       limits: limits.sort((a, b) => Number(b.limited) - Number(a.limited) || (a.remainingPct ?? 100) - (b.remainingPct ?? 100)),
     };
+  }
+
+  private profile: AccountProfile | undefined;
+  readonly loginMethods: LoginMethodsPort = loginMethodsPort({
+    request: async (operation, body, signal) => {
+      const response = await (this.fetchImpl ?? fetch)(`${this.httpOrigin}/v0/account/login-methods${operation}`, {
+        method: operation ? "POST" : "GET",
+        credentials: "include",
+        ...(operation && {
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(operation.startsWith("/reauth/") ? { ...body, account: this.accountId } : body ?? {}),
+        }),
+        ...(signal && { signal }),
+      });
+      return { status: response.status, body: await response.json().catch(() => null) };
+    },
+    email: () => this.profile?.email,
+    opensLinks: false,
+    seen: list => { this.profile = profileOf(list); this.emit({ type: "devices" }); },
+  });
+
+  account(): AccountProfile {
+    if (!this.profile) {
+      this.profile = {};
+      // The browser keeps the session it signed in with. Without one, the page asks for a code.
+      void this.loginMethods.list().catch(() => {});
+    }
+    return this.profile;
   }
 
   devices(): DeviceRosterItem[] {
@@ -4361,6 +4395,7 @@ export class WebLiveSession implements BosunDataSource {
         const existing = snap.items.find(i => i.kind === "reasoning" && i.id === itemId);
         if (existing && existing.kind === "reasoning") {
           existing.text = assembled;
+          existing.streaming = true;
           existing.durationMs = Math.max(0, Date.now() - streamState.reasoning.startedAt);
         } else {
           snap.items.push({
@@ -4369,6 +4404,7 @@ export class WebLiveSession implements BosunDataSource {
             summary: "正在思考…",
             text: assembled,
             durationMs: 0,
+            streaming: true,
             ts: at,
           });
         }

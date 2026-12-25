@@ -63,6 +63,7 @@ import type {
   WaitingMessage,
   WebPushRegistrationPayload,
 } from "./types.ts";
+import { demoLoginMethods, profileOf, type AccountProfile, type LoginMethodsPort } from "./login-methods.ts";
 import { applyContextEdits, diffContext } from "./models/context-edits.ts";
 import { EMPTY_PROJECT_CONTEXT, type ProjectContext } from "./models/project-context.ts";
 import type { FileNode, ProjectFile } from "./models/project-files.ts";
@@ -2194,6 +2195,13 @@ export function deriveWebPushCekAndNonce(
         cacheSavingsAvailable: true,
       },
     };
+  }
+
+  private readonly login = demoLoginMethods(() => this.emit({ type: "devices" }));
+  readonly loginMethods: LoginMethodsPort = this.login.port;
+
+  account(): AccountProfile {
+    return profileOf(this.login.list());
   }
 
   devices(): DeviceRosterItem[] {

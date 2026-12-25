@@ -474,6 +474,12 @@ pub enum TimelineItemView {
         id: String,
         text: String,
         attachments: Vec<String>,
+        /// `id`, `name`, `size` and `mime` of what was sent along.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<serde_json::Value>,
+        /// It went into the turn that was already running.
+        #[serde(default)]
+        steer: bool,
         ts_ms: i64,
     },
     AssistantMessage {
@@ -501,6 +507,9 @@ pub enum TimelineItemView {
         output: Option<String>,
         status: String,
         duration_ms: Option<u64>,
+        /// `kind`, `status` and `data` of the signed record, with long texts cut. The page words the row from it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<serde_json::Value>,
         ts_ms: i64,
     },
     FileEdit {
@@ -512,6 +521,15 @@ pub enum TimelineItemView {
         diff: String,
         additions: u32,
         deletions: u32,
+        /// The new path of a renamed file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        moved_to: Option<String>,
+        /// The machine recorded only the start of the diff.
+        #[serde(default)]
+        truncated: bool,
+        /// The record's status. Absent on a change that was made.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
         ts_ms: i64,
     },
     ApprovalRequest {

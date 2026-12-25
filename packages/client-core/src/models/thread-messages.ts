@@ -1,6 +1,7 @@
 import { ProtocolError } from "@bosun/protocol";
 
 import type {
+  AttachmentMeta,
   BosunDataSource,
   QuestionAnswer,
   QuestionItem,
@@ -19,6 +20,23 @@ export function readSubtaskResult(itemId: string, text: string): Pick<UserItem, 
   const head = itemId.startsWith("itm_task_result_") ? /^\[result of ([^\]\s]+)\]( \(failed\))?\n?/.exec(text) : null;
   if (!head) return { md: text };
   return { md: text.slice(head[0].length), subtaskResult: { taskId: head[1]!, failed: Boolean(head[2]) } };
+}
+
+/** What was sent along with a message. Its content stays on the machine. */
+export function messageAttachments(raw: unknown): Partial<Pick<UserItem, "attachments">> {
+  const attachments = (Array.isArray(raw) ? raw : []).flatMap((value, index): AttachmentMeta[] => {
+    const { id, name, size, mime } = (value ?? {}) as Record<string, unknown>;
+    if (typeof name !== "string" || !name) return [];
+    const type = typeof mime === "string" ? mime : "";
+    return [{
+      id: typeof id === "string" ? id : `${index}`,
+      name,
+      bytes: typeof size === "number" ? size : 0,
+      mime: type,
+      kind: type.startsWith("image/") ? "image" : "file",
+    }];
+  });
+  return attachments.length ? { attachments } : {};
 }
 
 /** The answer in a record. What does not fit is left out. */

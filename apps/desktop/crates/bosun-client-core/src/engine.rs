@@ -87,6 +87,7 @@ use crate::state::{
 mod account_settings;
 mod ended_threads;
 mod follow_ups;
+mod login_methods;
 mod machine_invite;
 mod snapshots;
 
@@ -461,6 +462,11 @@ pub enum ClientAction {
     },
     /// Asks the account service once whether the pending browser sign-in has finished.
     PollOAuthSignIn,
+    /// One request about the account's sign-in methods; see `engine/login_methods.rs`.
+    LoginMethods {
+        operation: String,
+        body: Option<Value>,
+    },
     /// Opens the browser again on the pending attempt's start URL.
     ReopenOAuthSignIn,
     /// Drops the pending attempt (idempotent).
@@ -836,6 +842,9 @@ impl std::fmt::Debug for ClientAction {
                 .field("provider", provider)
                 .finish(),
             Self::PollOAuthSignIn => f.write_str("PollOAuthSignIn"),
+            Self::LoginMethods { operation, .. } => {
+                f.debug_struct("LoginMethods").field("operation", operation).finish_non_exhaustive()
+            }
             Self::ReopenOAuthSignIn => f.write_str("ReopenOAuthSignIn"),
             Self::CancelOAuthSignIn => f.write_str("CancelOAuthSignIn"),
             Self::RecoverAccountWithCode {
@@ -1031,6 +1040,12 @@ pub enum ActionOutcome {
     },
     /// The user has not finished authorizing in the browser yet; poll again.
     OAuthPending,
+    /// The account service's answer about sign-in methods.
+    LoginMethods {
+        status: u16,
+        body: Value,
+        retry_after: Option<u64>,
+    },
     LocalMachineReconciled(LocalMachineReconcileOutcome),
     WakeJob(WakeJobView),
     WakeJobs(Vec<WakeJobView>),
@@ -1904,6 +1919,8 @@ struct EngineData {
     pending_account_session: Option<PendingAccountSession>,
     /// The single in-progress browser OAuth sign-in, if any.
     pending_oauth: Option<PendingOAuthSignIn>,
+    /// The HTTP session that changes sign-in methods. Lives in memory only.
+    login_methods_session: Option<Zeroizing<String>>,
     /// Active outgoing secondary-device pairing task (Mac as Joiner).
     active_pairing_join: Option<ActivePairingJoin>,
     /// Active incoming device-approval decision responders (Mac as Sponsor).
@@ -2068,6 +2085,7 @@ impl ClientEngine {
                 snapshots: Default::default(),
                 pending_account_session: None,
                 pending_oauth: None,
+                login_methods_session: None,
                 active_pairing_join: None,
                 pending_join_responders: HashMap::new(),
                 machine_invite: None,
@@ -2451,6 +2469,7 @@ impl ClientEngine {
             snapshots: Default::default(),
             pending_account_session: None,
             pending_oauth: None,
+            login_methods_session: None,
             active_pairing_join: None,
             pending_join_responders: HashMap::new(),
             machine_invite: None,
@@ -2984,7 +3003,6 @@ impl ClientEngine {
         };
 
         let active_device_id = device.device.clone();
-        let _ = client.sign_out(&session.session_cookie).await;
         {
             let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
             guard.pending_account_session = None;
@@ -3030,6 +3048,7 @@ impl ClientEngine {
                 .credentials
                 .delete(&CredentialKey::FirstDeviceEnrollment)?;
         }
+        self.retire_sign_in_session(client.clone(), account_id.clone(), session.session_cookie);
         Ok(ActionOutcome::SignedIn {
             account_id,
             email: session.email,
@@ -3518,6 +3537,8 @@ impl ClientEngine {
                         id: msg_id.clone(),
                         text: text_owned.clone(),
                         attachments: att_names,
+                        files: vec![],
+                        steer: false,
                         ts_ms: ts,
                     });
                     detail.is_running = true;
@@ -5760,6 +5781,8 @@ impl ClientEngine {
 
             ClientAction::PollOAuthSignIn => self.poll_oauth_sign_in().await,
 
+            ClientAction::LoginMethods { operation, body } => self.login_methods(&operation, body).await,
+
             ClientAction::ReopenOAuthSignIn => {
                 let start_url = {
                     let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -6950,6 +6973,7 @@ impl ClientEngine {
             d.relay_thread_delete = false;
             d.pending_account_session = None;
             d.pending_oauth = None;
+            d.login_methods_session = None;
             if let Some(mut active) = d.active_pairing_join.take() {
                 if let Some(cancel) = active.cancel_tx.take() {
                     let _ = cancel.send(());
@@ -12610,12 +12634,39 @@ fn apply_verified_record_body(
                 }
             }
         }
+        // A subagent and Bosun's own tools have cards of their own.
+        "command" | "tool_call"
+            if data["subagent"].is_null() && data["server"].as_str() != Some("bosun") =>
+        {
+            let command = approval_command_text(&data);
+            let tool = data["name"].as_str().unwrap_or(kind).to_owned();
+            let mut shown = data.clone();
+            let mut cut = false;
+            cut_long_texts(&mut shown, &mut cut);
+            if cut {
+                shown["outputTruncated"] = true.into();
+            }
+            let view = TimelineItemView::ToolCall {
+                id: item_id.clone(),
+                title: command.clone().unwrap_or_else(|| tool.clone()),
+                tool,
+                command,
+                output: None,
+                status: status.to_owned(),
+                duration_ms: data["durationMs"].as_u64(),
+                record: Some(serde_json::json!({ "kind": kind, "status": status, "data": shown })),
+                ts_ms: ts,
+            };
+            if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                if let Some(slot) = detail.timeline.iter_mut().find(|it| it.id() == item_id) {
+                    *slot = view;
+                } else {
+                    detail.timeline.push(view);
+                }
+            }
+        }
         "file_change" => {
             let changes = extract_file_change_entries(&data);
-            let is_failed = matches!(
-                status,
-                "failed" | "declined" | "cancelled" | "interrupted" | "error"
-            );
             if let Some(detail) = d.thread_details.get_mut(thread_id) {
                 let base_id = if item_id.is_empty() {
                     format!("itm_fc_{ts}")
@@ -12623,12 +12674,7 @@ fn apply_verified_record_body(
                     item_id.clone()
                 };
                 let prefix = format!("{base_id}::fc::");
-                if is_failed {
-                    detail.timeline.retain(|it| {
-                        let existing_id = it.id();
-                        existing_id != base_id && !existing_id.starts_with(&prefix)
-                    });
-                } else if !changes.is_empty() {
+                if !changes.is_empty() {
                     let next_ids: HashSet<String> = changes
                         .iter()
                         .map(|ch| {
@@ -12655,6 +12701,10 @@ fn apply_verified_record_body(
                         } else {
                             format!("{prefix}{}", ch.path)
                         };
+                        let raw = data["changes"]
+                            .as_array()
+                            .and_then(|all| all.iter().rfind(|raw| raw["path"].as_str().map(str::trim) == Some(&ch.path)))
+                            .unwrap_or(&Value::Null);
                         let action_label = match ch.kind.as_deref() {
                             Some("create" | "add") => "创建",
                             Some("delete" | "remove") => "删除",
@@ -12668,6 +12718,9 @@ fn apply_verified_record_body(
                             diff: ch.diff,
                             additions: ch.additions,
                             deletions: ch.deletions,
+                            moved_to: raw["movePath"].as_str().filter(|to| *to != ch.path).map(str::to_owned),
+                            truncated: raw["diffTruncated"] == true,
+                            status: (status != "completed").then(|| status.to_owned()),
                             ts_ms: ts,
                         };
                         if let Some(slot) = detail.timeline.iter_mut().find(|it| it.id() == entry_id) {
@@ -12682,8 +12735,9 @@ fn apply_verified_record_body(
                 let mut seen_paths = HashSet::new();
                 let mut next_changed = Vec::new();
                 for it in &detail.timeline {
-                    if let TimelineItemView::FileEdit { path, .. } = it
+                    if let TimelineItemView::FileEdit { path, status, .. } = it
                         && !path.is_empty()
+                        && status.as_deref().is_none_or(file_change_may_apply)
                         && seen_paths.insert(path.clone())
                     {
                         next_changed.push(path.clone());
@@ -12855,6 +12909,13 @@ fn apply_verified_record_body(
                     id: item_id.clone(),
                     text: text.clone(),
                     attachments: vec![],
+                    files: data["attachments"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|a| serde_json::json!({ "id": a["id"], "name": a["name"], "size": a["size"], "mime": a["mime"] }))
+                        .collect(),
+                    steer: data["delivery"] == "steer",
                     ts_ms: ts,
                 };
                 if let Some(detail) = d.thread_details.get_mut(thread_id) {
@@ -13457,7 +13518,27 @@ fn count_diff_stats(diff: &str) -> (u32, u32) {
     (add, del)
 }
 
-/// The command of an approval, recorded as a string, as an argv array or as `{ "shell": … }`.
+/// Whether the files of a change in this state count as changed.
+fn file_change_may_apply(status: &str) -> bool {
+    !matches!(status, "failed" | "declined" | "cancelled" | "interrupted" | "error")
+}
+
+/// Longest text of a command or tool the page gets. Every change sends the whole thread again.
+const TOOL_TEXT_BYTES: usize = 16 * 1024;
+
+fn cut_long_texts(value: &mut Value, cut: &mut bool) {
+    match value {
+        Value::String(text) if text.len() > TOOL_TEXT_BYTES => {
+            text.truncate(text.floor_char_boundary(TOOL_TEXT_BYTES));
+            *cut = true;
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| cut_long_texts(item, cut)),
+        Value::Object(fields) => fields.values_mut().for_each(|field| cut_long_texts(field, cut)),
+        _ => {}
+    }
+}
+
+/// The command of a record or an approval, written as a string, as an argv array or as `{ "shell": … }`.
 fn approval_command_text(data: &Value) -> Option<String> {
     let format = |value: &Value| -> Option<String> {
         let text = match value {

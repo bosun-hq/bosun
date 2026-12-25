@@ -314,6 +314,8 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 id: "itm_u1".into(),
                 text: "Port the native crypto, SQLCipher store, and loopback artifact host into `bosun-client-core` with zero `nsh-core` dependencies.".into(),
                 attachments: vec!["gpui-and-web-migration.md".into()],
+                files: vec![],
+                steer: false,
                 ts_ms: DEMO_BASE_TS - 240_000,
             },
             TimelineItemView::Reasoning {
@@ -332,6 +334,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 output: Some("running 6 tests\ntest crypto_vectors_match_byte_for_byte ... ok\ntest result: ok. 6 passed; 0 failed".into()),
                 status: "completed".into(),
                 duration_ms: Some(2_310),
+                record: None,
                 ts_ms: DEMO_BASE_TS - 210_000,
             },
             TimelineItemView::FileEdit {
@@ -342,6 +345,9 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 diff: "@@ -182,6 +182,12 @@\n+pub fn open_in_system_browser(url: &str) -> Result<(), ArtifactHostError> {\n+    let validated = validate_browser_url(url)?;\n+    launch_os_browser(validated.as_str())\n+}\n".into(),
                 additions: 48,
                 deletions: 6,
+                moved_to: None,
+                truncated: false,
+                status: None,
                 ts_ms: DEMO_BASE_TS - 180_000,
             },
             TimelineItemView::AssistantMessage {
@@ -541,6 +547,8 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 id: "itm_m_u1".into(),
                 text: "Ensure the PWA composer handles 400KB paste promotion and safe-area bottom insets on iOS.".into(),
                 attachments: vec![],
+                files: vec![],
+                steer: false,
                 ts_ms: DEMO_BASE_TS - 90_000,
             },
             TimelineItemView::AssistantMessage {
@@ -595,6 +603,8 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 id: "itm_s_u1".into(),
                 text: "Benchmark SQLCipher FTS5 trigram search and short CJK queries like 中文搜索.".into(),
                 attachments: vec![],
+                files: vec![],
+                steer: false,
                 ts_ms: DEMO_BASE_TS - 3_700_000,
             },
             TimelineItemView::AssistantMessage {

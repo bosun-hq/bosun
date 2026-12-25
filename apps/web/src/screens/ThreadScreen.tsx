@@ -22,14 +22,17 @@ import {
   type UserItem,
   type WorkTaskTarget,
   withoutRepeatedQuestions,
-  groupToolRuns,
   type ThreadSummary,
 } from "@bosun/client-core";
 import { ApprovalBatchBar, ApprovalReviewControl } from "../components/ApprovalControls.tsx";
 import { ActiveBrowserShareBanner, ThreadWakeBar } from "../components/AutomationPanels.tsx";
 import { ChoiceSelect, SearchInput } from "../components/FormControls.tsx";
-import { MarkdownBody } from "../components/MarkdownBody.tsx";
+import { FileChangesCard, TurnFiles } from "../components/FileChanges.tsx";
+import { AssistantMessage, TaskResult, UserMessage } from "../components/Messages.tsx";
+import { ThinkingLine, ThoughtLine, ToolRunRow } from "../components/ToolCalls.tsx";
+import { timelineRows, turnAnswers, type TimelineRow } from "../timeline/work.ts";
 import { MessageLinksContext } from "../markdown/context.ts";
+import "../styles/timeline.css";
 import type { ProjectTool } from "./TasksTab.tsx";
 import { LinkedThreads } from "../components/ThreadLinks.tsx";
 import { ThreadPullRequest } from "../components/TaskRow.tsx";
@@ -43,7 +46,6 @@ import { MachineOfflineNotice } from "../components/MachineOfflineNotice.tsx";
 import { canMoveThread, EarlierPartLink, isThreadMovedOrMoving, ThreadMoveNotice } from "../components/MoveThread.tsx";
 import { ThreadMobileHeader } from "../components/MobileHeader.tsx";
 import { MobileComposer } from "../components/MobileComposer.tsx";
-import { StatusDot } from "../components/Primitives.tsx";
 import { QueuedBubbles } from "../components/QueuedBubbles.tsx";
 import type { ProjectFiles } from "../components/useProjectFiles.ts";
 import { sendWithDiffNotes } from "../state/diff-notes.ts";
@@ -53,9 +55,7 @@ import {
   NoticeBanner,
   PlanReviewCard,
   QuestionCard,
-  ReasoningRow,
   SecretCard,
-  ToolRunCard,
 } from "../components/TimelineCards.tsx";
 
 function subtaskOf(items: readonly TimelineItem[], { taskId }: NonNullable<UserItem["subtaskResult"]>): SubtaskItem | undefined {
@@ -72,6 +72,12 @@ function subtaskResultTitle(items: readonly TimelineItem[], result: NonNullable<
   const { failed } = result;
   const task = subtaskOf(items, result);
   return `子任务${task ? `“${task.title}”` : ""}${failed ? "没有完成" : "的结果"}`;
+}
+
+/** How far a row stands from the next one. */
+function rowSpacing({ kind }: TimelineRow): "message" | "work" | "card" {
+  if (kind === "user" || kind === "assistant" || kind === "notice" || kind === "thread_result") return "message";
+  return kind === "thought" || kind === "calls" || kind === "files" || kind === "rollup" ? "work" : "card";
 }
 
 export function ThreadScreen({
@@ -317,7 +323,7 @@ export function ThreadScreen({
 
   const findNeedle = findQuery.trim().toLowerCase();
   const visibleItems = (() => {
-    const shownItems = groupToolRuns(withoutRepeatedQuestions(items), summary.running);
+    const shownItems = withoutRepeatedQuestions(items);
     if (!findNeedle) return shownItems;
     return shownItems.filter(item => {
       if (item.kind === "user" || item.kind === "assistant") {
@@ -342,6 +348,19 @@ export function ThreadScreen({
       return true;
     });
   })();
+
+  const rows = timelineRows(visibleItems, summary.running);
+  const answers = turnAnswers(items);
+  const lastMessage = items.findLast(item => (item.kind === "user" && !item.subtaskResult) || (item.kind === "assistant" && answers.owners.has(item.id)))?.id;
+  const offline = isMachineOffline(machine ?? undefined, source.connection() === "connected");
+  const lastRow = rows.at(-1);
+  // Something that moves already says that the agent works.
+  const thinking = summary.running && summary.waiting.length === 0 && !findNeedle && !(
+    (lastRow?.kind === "assistant" && lastRow.streaming) ||
+    (lastRow?.kind === "thought" && lastRow.parts.at(-1)!.streaming) ||
+    (lastRow?.kind === "calls" && lastRow.calls.some(call => call.status === "running" || call.thought?.at(-1)?.streaming)) ||
+    (lastRow?.kind === "files" && lastRow.files.some(file => file.status === "running"))
+  );
 
   const dispatchedGroups = groupDispatched(visibleItems);
 
@@ -446,6 +465,130 @@ export function ThreadScreen({
     </>
   );
 
+  const rowContent = (item: TimelineRow): React.ReactNode => {
+    switch (item.kind) {
+      case "user":
+        if (item.subtaskResult) {
+          const task = subtaskOf(items, item.subtaskResult);
+          return (
+            <TaskResult
+              item={item}
+              md={userText(items, item)}
+              title={subtaskResultTitle(items, item.subtaskResult)}
+              {...(task ? { task } : {})}
+              {...(onOpenThread ? { onOpenThread: openTaskThread } : {})}
+            />
+          );
+        }
+        return <UserMessage item={item} last={item.id === lastMessage} />;
+
+      case "assistant": {
+        const live = !!item.streaming && summary.running;
+        return (
+          <AssistantMessage
+            item={item}
+            live={live}
+            footer={answers.owners.has(item.id)}
+            open={live || (item.id === answers.tail && summary.running)}
+            last={item.id === lastMessage}
+            {...(item.id === answers.tail ? { meta: `${summary.location.machineName} · ${summary.location.runtime}` } : {})}
+            {...(item.streaming && offline ? { warning: "联系不上，可能还在继续" } : {})}
+          />
+        );
+      }
+
+      case "thought":
+        return <ThoughtLine row={item} />;
+
+      case "calls":
+        return <ToolRunRow row={item} waiting={summary.waiting.length > 0} desktop={desktop} />;
+
+      case "files":
+        return <FileChangesCard row={item} {...(canSend ? { notesFor: threadId } : {})} />;
+
+      case "rollup":
+        return <TurnFiles row={item} {...(canSend ? { notesFor: threadId } : {})} />;
+
+      case "approval":
+        return (
+          <ApprovalCard
+            item={item}
+            highlighted={highlightedId === item.id}
+            onApprove={async (id, decision, feedback) => {
+              await source.approve(threadId, id, decision, feedback);
+            }}
+          />
+        );
+
+      case "question":
+        return (
+          <QuestionCard
+            item={item}
+            highlighted={highlightedId === item.id}
+            onAnswer={(id, ans) => source.answerQuestion(threadId, id, ans)}
+          />
+        );
+
+      case "plan_review":
+        return (
+          <PlanReviewCard
+            item={item}
+            highlighted={highlightedId === item.id}
+            onReview={(id, dec) => source.reviewPlan(threadId, id, dec)}
+          />
+        );
+
+      case "secret":
+        return (
+          <SecretCard
+            item={item}
+            highlighted={highlightedId === item.id}
+            onProvide={(id, val, delivery) => source.provideSecret(threadId, id, val, delivery)}
+            onDecline={id => source.declineSecret(threadId, id)}
+          />
+        );
+
+      case "subtask": {
+        const group = dispatchedGroups.get(item.id) ?? [];
+        if (group.length === 0) return null;
+        return (
+          <DispatchedTasks
+            subtasks={group}
+            source={source}
+            onOpenTarget={openTaskTarget}
+            onOpenThread={openTaskThread}
+            {...(onOpenSubtask ? { onOpenSubtask } : {})}
+          />
+        );
+      }
+
+      case "artifact":
+        return (
+          <ArtifactCard
+            item={item}
+            isOpen={Boolean(activeRightArtifactId && activeRightArtifactId === item.id)}
+            {...(onOpenArtifact
+              ? { onOpenPreview: (artifactId: string) => onOpenArtifact(threadId, artifactId) }
+              : {})}
+            {...(source.openArtifactExternal
+              ? { onOpenExternal: (artifactId: string) => source.openArtifactExternal!(threadId, artifactId) }
+              : {})}
+          />
+        );
+
+      case "thread_result":
+        return (
+          <ThreadResultCard md={item.md} ts={item.ts} />
+        );
+
+      case "notice":
+        return <NoticeBanner tone={item.tone} title={item.title} body={item.body} />;
+
+      default:
+        return null;
+    }
+  };
+
   return (
     <div
       ref={rootRef}
@@ -524,180 +667,24 @@ export function ThreadScreen({
       >
         {!desktop && <div className="bosun-float-top">{top}</div>}
         <MessageLinksContext.Provider value={messageLinks}>
-        <div className={secondary ? "timeline timeline--secondary" : desktop ? "timeline timeline--desktop" : "timeline"}>
+        <div className={secondary ? "timeline timeline--secondary" : desktop ? "timeline timeline--desktop" : "timeline timeline--phone"}>
           <EarlierPartLink source={source} thread={summary} empty={items.length === 0} {...(onOpenThread ? { onOpenThread } : {})} />
-          {visibleItems.map(item => {
-            switch (item.kind) {
-              case "user":
-                return (
-                  <div key={item.id} {...jumpTarget(item.id)} style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
-                    <div className="user-bubble">
-                      {item.subtaskResult && (
-                        <div style={{ fontSize: 12, color: "var(--description)", fontWeight: 500, marginBottom: 4 }}>
-                          {subtaskResultTitle(items, item.subtaskResult)}
-                        </div>
-                      )}
-                      {item.steer && (
-                        <div style={{ fontSize: 11.5, color: "var(--info-fg)", fontWeight: 500, marginBottom: 4 }}>
-                          插话指令
-                        </div>
-                      )}
-                      <div style={{ fontSize: 14 }}>
-                        <MarkdownBody markdown={userText(items, item)} />
-                      </div>
-                      {item.attachments && item.attachments.length > 0 && (
-                        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 }}>
-                          {item.attachments.map(att => (
-                            <span key={att.id} className="badge badge--neutral mono">
-                              <Paperclip size={11} strokeWidth={1.8} />
-                              <span>{att.name}</span>
-                              <span className="tabular">({formatBytes(att.bytes)})</span>
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                    <span className="tabular" style={{ fontSize: 11, color: "var(--helper)" }}>
-                      {item.from ? `${item.from} · ` : ""}{formatClock(item.ts)}
-                    </span>
-                  </div>
-                );
-
-              case "assistant":
-                return (
-                  <article key={item.id} {...jumpTarget(item.id, "assistant-block")}>
-                    <MarkdownBody markdown={item.md} streaming={!!item.streaming && summary.running} />
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 6, fontSize: 11.5, color: "var(--helper)" }}>
-                      {item.streaming && isMachineOffline(machine ?? undefined, source.connection() === "connected") && <span style={{ color: "var(--warning-fg)" }}>联系不上，可能还在继续</span>}
-                      {item.streaming && summary.running && (
-                        <span
-                          data-testid={`assistant-streaming:${item.id}`}
-                          style={{ display: "inline-flex", alignItems: "center", gap: 5, color: "var(--info-fg)" }}
-                        >
-                          <StatusDot tone="info" pulse />
-                          <span>正在生成</span>
-                        </span>
-                      )}
-                      {item.interrupted && (
-                        <span style={{ color: "var(--warning-fg)" }}>已停止生成</span>
-                      )}
-                      <span className="tabular">{formatClock(item.ts)}</span>
-                    </div>
-                  </article>
-                );
-
-              case "reasoning":
-                return <ReasoningRow key={item.id} item={item} />;
-
-              case "tool_run":
-                return <ToolRunCard key={item.id} item={item} {...(canSend ? { notesFor: threadId } : {})} />;
-
-              case "approval":
-                return (
-                  <ApprovalCard
-                    key={item.id}
-                    item={item}
-                    highlighted={highlightedId === item.id}
-                    onApprove={async (id, decision, feedback) => {
-                      await source.approve(threadId, id, decision, feedback);
-                    }}
-                  />
-                );
-
-              case "question":
-                return (
-                  <QuestionCard
-                    key={item.id}
-                    item={item}
-                    highlighted={highlightedId === item.id}
-                    onAnswer={(id, ans) => source.answerQuestion(threadId, id, ans)}
-                  />
-                );
-
-              case "plan_review":
-                return (
-                  <PlanReviewCard
-                    key={item.id}
-                    item={item}
-                    highlighted={highlightedId === item.id}
-                    onReview={(id, dec) => source.reviewPlan(threadId, id, dec)}
-                  />
-                );
-
-              case "secret":
-                return (
-                  <SecretCard
-                    key={item.id}
-                    item={item}
-                    highlighted={highlightedId === item.id}
-                    onProvide={(id, val, delivery) => source.provideSecret(threadId, id, val, delivery)}
-                    onDecline={id => source.declineSecret(threadId, id)}
-                  />
-                );
-
-              case "subtask": {
-                const group = dispatchedGroups.get(item.id) ?? [];
-                if (group.length === 0) return null;
-                return (
-                  <DispatchedTasks
-                    key={`dispatched-${item.id}`}
-                    subtasks={group}
-                    source={source}
-                    onOpenTarget={openTaskTarget}
-                    onOpenThread={openTaskThread}
-                    {...(onOpenSubtask ? { onOpenSubtask } : {})}
-                  />
-                );
-              }
-
-              case "artifact":
-                return (
-                  <ArtifactCard
-                    key={item.id}
-                    item={item}
-                    isOpen={Boolean(activeRightArtifactId && activeRightArtifactId === item.id)}
-                    {...(onOpenArtifact
-                      ? { onOpenPreview: (artifactId: string) => onOpenArtifact(threadId, artifactId) }
-                      : {})}
-                    {...(source.openArtifactExternal
-                      ? { onOpenExternal: (artifactId: string) => source.openArtifactExternal!(threadId, artifactId) }
-                      : {})}
-                  />
-                );
-
-              case "thread_result":
-                return (
-                  <div key={item.id} {...jumpTarget(item.id)}>
-                    <ThreadResultCard md={item.md} ts={item.ts} />
-                  </div>
-                );
-
-              case "notice":
-                return <NoticeBanner key={item.id} tone={item.tone} title={item.title} body={item.body} />;
-
-              default:
-                return null;
-            }
+          {rows.map(item => {
+            const content = rowContent(item);
+            if (!content) return null;
+            const jump = item.kind === "user" || item.kind === "assistant" || item.kind === "thread_result";
+            return (
+              <div
+                key={item.id}
+                {...(jump ? jumpTarget(item.id) : {})}
+                data-row={rowSpacing(item)}
+              >
+                {content}
+              </div>
+            );
           })}
 
-          {summary.running &&
-            summary.waiting.length === 0 &&
-            !items.some(i => i.kind === "assistant" && i.streaming) && (
-              <div
-                data-testid="thread-running-indicator"
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 6,
-                  fontSize: 12,
-                  color: "var(--description)",
-                  padding: "4px 2px",
-                }}
-              >
-                <StatusDot tone="info" pulse />
-                <span>正在运行…</span>
-              </div>
-            )}
+          {thinking && <div data-row="work"><ThinkingLine /></div>}
 
           {/* Queued messages render as right-aligned dashed bubbles at the end of the timeline (`apps/client/src/ui/QueuedBubbles.tsx`) */}
           <QueuedBubbles

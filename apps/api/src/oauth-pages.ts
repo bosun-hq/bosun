@@ -46,8 +46,8 @@ export interface OAuthPage {
   link?: string;
   /** Follow `link` without waiting for a click. */
   follow?: boolean;
-  /** Ask before releasing the session to whoever started this attempt. */
-  confirm?: { state: string; email: string };
+  /** Ask before going on. `field` and `value` name the attempt; `next` is the other origin that the answer leads to. */
+  confirm?: { email: string; action: string; field: string; value: string; label: string; next?: string };
   status?: number;
 }
 
@@ -55,7 +55,7 @@ export function oauthPage({ title, detail, result, link, follow, confirm, status
   const refresh = link && follow ? `<meta http-equiv="refresh" content="0;url=${escape(link)}">` : "";
   const account = confirm ? `<p class="account">${escape(confirm.email)}</p>` : "";
   const actions = confirm
-    ? `<form class="actions" method="post" action="/v0/auth/oauth/complete"><input type="hidden" name="state" value="${escape(confirm.state)}"><button class="button" name="decision" value="allow">确认登录</button><button class="button quiet" name="decision" value="cancel">取消</button></form>`
+    ? `<form class="actions" method="post" action="${escape(confirm.action)}"><input type="hidden" name="${escape(confirm.field)}" value="${escape(confirm.value)}"><button class="button" name="decision" value="allow">${escape(confirm.label)}</button><button class="button quiet" name="decision" value="cancel">取消</button></form>`
     : link ? `<div class="actions"><a class="button" href="${escape(link)}">返回 Bosun</a></div>` : "";
   return new Response(
     `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">${refresh}<title>${escape(title)}</title><style>${STYLE}</style></head><body><main>${tile(result)}<h1>${escape(title)}</h1><p>${escape(detail)}</p>${account}${actions}</main></body></html>`,
@@ -67,7 +67,7 @@ export function oauthPage({ title, detail, result, link, follow, confirm, status
         "X-Content-Type-Options": "nosniff",
         // `same-origin` for the form, not `no-referrer`: the latter makes browsers send `Origin: null`, which the POST must refuse.
         "Referrer-Policy": confirm ? "same-origin" : "no-referrer",
-        "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; form-action ${confirm ? "'self'" : "'none'"}; base-uri 'none'; frame-ancestors 'none'`,
+        "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; form-action ${confirm ? `'self'${confirm.next ? ` ${confirm.next}` : ""}` : "'none'"}; base-uri 'none'; frame-ancestors 'none'`,
       },
     },
   );

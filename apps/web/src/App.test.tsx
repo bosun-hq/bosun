@@ -140,8 +140,9 @@ describe("Bosun Mobile Web PWA", () => {
     // Orange sticky approval banner removed per original `apps/client/src/ui/ThreadView.tsx`
     expect(screen.queryByTestId("approval-jump-bar")).not.toBeInTheDocument();
 
-    // Failed tool step auto-expanded with exit code 1
-    expect(screen.getByText(/exit code 1/i)).toBeInTheDocument();
+    // The failed tool step is open
+    expect(screen.getByTestId("tool-step:st_4")).toHaveTextContent("退出码 1");
+    expect(screen.getByTestId("tool-step:st_4")).toHaveTextContent("AssertionError");
 
     // Consolidated approval card renders structured scopeSummary
     expect(screen.getByTestId("approval-scope:itm_ap_mcp")).toHaveTextContent("合并范围确认");
@@ -941,7 +942,7 @@ describe("Bosun Mobile Web PWA", () => {
     fireEvent.change(input, { target: { value: "插话：先跑回归测试" } });
     fireEvent.keyDown(input, { key: "Enter", metaKey: true, shiftKey: true });
     await waitFor(() => {
-      expect(screen.getByText("插话指令")).toBeInTheDocument();
+      expect(screen.getByText("插话")).toBeInTheDocument();
       expect(screen.getByText("插话：先跑回归测试")).toBeInTheDocument();
     });
 
@@ -3515,7 +3516,7 @@ describe("Bosun Mobile Web PWA", () => {
     const { unmount } = render(<App initialSource={source} />);
     try {
       // 1. Thread running indicator follows authoritative summary.running even when latest commentary is complete!
-      expect(screen.getByTestId("thread-running-indicator")).toHaveTextContent("正在运行…");
+      expect(screen.getByTestId("thread-running-indicator")).toHaveTextContent("思考中");
 
       // Open right split pane: Files & Diff tab count includes BOTH fileDiffs (src/a.ts) AND extra changedFiles (assets/logo.bin) without duplicates!
       fireEvent.click(screen.getByTestId("toggle-split"));

@@ -39,7 +39,7 @@ describe("the brief of a Thread", () => {
     fireEvent.click(bar);
     expect(within(screen.getByTestId("thread-brief-body")).getByRole("heading", { name: "为什么" })).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("thread-brief-compare"));
-    expect(screen.getByTestId("diff:需求文档")).toHaveTextContent("+- 点通知直接到对应的审批卡片");
+    expect(screen.getByTestId("diff:需求文档").querySelector(".diff-line--add:last-child")).toHaveTextContent("- 点通知直接到对应的审批卡片");
     fireEvent.click(screen.getByTestId("thread-brief-restore"));
     await waitFor(() => expect(thread().brief).toMatchObject({ rev: 3, by: "user" }));
     expect(thread().brief!.text).not.toContain("点通知直接到");
@@ -64,7 +64,7 @@ describe("the brief of a Thread", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("刚在别处改过");
     await act(() => demo.setThreadBrief(THREAD, { rev: 2, text: "别处写的" }));
     fireEvent.click(screen.getByTestId("thread-brief-compare"));
-    expect(screen.getByTestId("diff:需求文档")).toHaveTextContent("+别处写的");
+    expect(screen.getByTestId("diff:需求文档").querySelector(".diff-line--add:last-child")).toHaveTextContent("别处写的");
     fireEvent.click(screen.getByTestId("thread-brief-compare"));
     fireEvent.click(screen.getByTestId("thread-brief-save"));
     await waitFor(() => expect(thread().brief).toMatchObject({ rev: 4, text: "我写的" }));
