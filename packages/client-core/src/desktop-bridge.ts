@@ -20,6 +20,7 @@ import {
 } from "@bosun/protocol";
 import type { ScheduleWakeInput, WakeJobRecord } from "./automation.ts";
 import { DesktopAccountSettings } from "./desktop-account-settings.ts";
+import { inviteMachineOnDesktop } from "./desktop-machine-invite.ts";
 import type { AccountSettingsStore } from "./indexeddb-local-store.ts";
 import { formatClock } from "./models/format.ts";
 import {
@@ -72,6 +73,7 @@ import type {
   DeviceRosterItem,
   Machine,
   MachineId,
+  MachineInviteHandle,
   ModelChoice,
   PendingAttachment,
   LocalMachineOffer,
@@ -114,6 +116,8 @@ export interface DesktopBridgeConfig {
   readonly artifactExternalBrowser?: boolean;
   /** The host can keep account settings. Older ones cannot. */
   readonly accountSettings?: boolean;
+  /** The host can invite machines. Older ones cannot. */
+  readonly machineInvites?: boolean;
 }
 
 declare global {
@@ -759,6 +763,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   private abortController: AbortController | null = null;
   private eventsStarted = false;
   private closed = false;
+  private readonly lifetime = new AbortController();
   // The engine holds the keys and sends the commands. The order of the steps is the same as in the browser.
   private readonly mover: ThreadMover;
   private readonly settings = new DesktopAccountSettings(action => this.dispatchAction(action));
@@ -805,6 +810,16 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   /** Where this device keeps settings of the signed-in account. The demo and a local-only app have no account to keep them for. */
   get accountSettings(): AccountSettingsStore | undefined {
     return this.config.accountSettings && this.accountId && !this.isDemo() ? this.settings : undefined;
+  }
+
+  /** Absent when the host is too old, or when no account is signed in that a machine could join. */
+  get inviteMachine(): ((signal?: AbortSignal) => Promise<MachineInviteHandle>) | undefined {
+    if (!this.config.machineInvites || !this.accountId || this.isDemo()) return undefined;
+    return signal =>
+      inviteMachineOnDesktop(
+        (action, init) => this.dispatchAction(action, init),
+        signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal,
+      );
   }
 
   authStateKind(): DesktopAuthStateKind {
@@ -974,8 +989,12 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     }
   }
 
-  private async dispatchAction(action: Record<string, unknown>): Promise<Record<string, unknown>> {
+  private async dispatchAction(
+    action: Record<string, unknown>,
+    init?: { keepalive?: boolean },
+  ): Promise<Record<string, unknown>> {
     const resp = await this.fetchImpl(`${this.config.baseUrl}/api/desktop/action`, {
+      ...init,
       method: "POST",
       headers: this.headers({ "Content-Type": "application/json" }),
       body: JSON.stringify(action),
@@ -2795,6 +2814,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   close(): void {
     this.mover.close();
     this.closed = true;
+    this.lifetime.abort();
     this.abortController?.abort();
     this.listeners.clear();
     this.artifactPreviewCache.clear();

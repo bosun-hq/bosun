@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import {
   DemoDataSource,
+  DesktopBridgeDataSource,
   type BosunDataSource,
   type Machine,
   type MachineInviteCandidate,
@@ -314,5 +315,53 @@ describe("ConnectMachineDialog & all onboarding entry points", () => {
     expect(screen.getByTestId("connect-release-unhosted-note")).toBeTruthy();
     expect(screen.queryByTestId("connect-verified-downloads")).toBeNull();
     expect(screen.queryByTestId("connect-command-mode")).toBeNull();
+  });
+
+  describe("in the desktop app", () => {
+    const machine = { device: "dev_box", name: "build-box", platform: "linux" };
+    const openInDesktop = (machineInvites: boolean) => {
+      const stages = [{ stage: "digits", digits: "012345" }, { stage: "confirm", ...machine }, { stage: "paired", ...machine }];
+      const kinds: string[] = [];
+      const source = new DesktopBridgeDataSource(
+        { baseUrl: "http://127.0.0.1:45679", token: "t", client: "bosun-desktop", machineInvites },
+        {
+          state: {
+            connectionState: "connected", authState: { accountId: "acc_desk", deviceId: "dev_desk" },
+            machines: [], projects: [], threads: [], attention: [], subtasks: [],
+            usage: { totalTokens: 0, totalCostUsd: 0, activeSessions: 0, daily: [], byRuntime: [], quotas: [] },
+          },
+          threadDetails: {},
+        } as unknown as ConstructorParameters<typeof DesktopBridgeDataSource>[1],
+        {
+          fetchImpl: async (_url, init) => {
+            const { kind } = JSON.parse(String(init?.body)) as { kind: string };
+            kinds.push(kind);
+            const outcome = kind === "createMachineInvite"
+              ? { id: "inv_1", locator: "A".repeat(22), relayUrl: "wss://relay.bosun.test/ws", expiresAt: Date.now() + 300_000 }
+              : kind === "pollMachineInvite" ? { invite: stages.shift() } : {};
+            return Response.json({ ok: true, outcome });
+          },
+        },
+      );
+      const { unmount } = render(<ConnectMachineDialog open desktop source={source} cliRelease={null} onClose={() => {}} />);
+      return { kinds, close: () => { unmount(); source.close(); } };
+    };
+
+    it("pairs a machine through the host", async () => {
+      const { close } = openInDesktop(true);
+      expect((await screen.findByTestId("connect-sas-digits")).textContent).toBe("012 345");
+      fireEvent.click(screen.getByTestId("connect-sas-approve"));
+      expect((await screen.findByTestId("connect-candidate-name")).textContent).toBe("build-box");
+      fireEvent.click(screen.getByTestId("connect-confirm-approve"));
+      expect((await screen.findByTestId("connect-machine-paired")).textContent).toContain("build-box 已加入账号");
+      close();
+    });
+
+    it("says that a host without machine invites cannot do it", async () => {
+      const { kinds, close } = openInDesktop(false);
+      expect((await screen.findByTestId("connect-machine-unsupported")).textContent).toContain("当前会话不支持直接生成邀请码");
+      expect(kinds).toEqual([]);
+      close();
+    });
   });
 });

@@ -86,7 +86,10 @@ use crate::state::{
 mod account_settings;
 mod ended_threads;
 mod follow_ups;
+mod machine_invite;
 mod snapshots;
+
+pub use machine_invite::MachineInviteStage;
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -143,6 +146,9 @@ pub enum EngineError {
     /// `integrity`, `timeout` or `transfer`.
     #[error("Artifact unavailable ({code}): {message}")]
     ArtifactLoad { code: String, message: String },
+    /// A machine invite could not start, or no longer takes this step. `code` is machine-readable.
+    #[error("Machine invite failed ({code})")]
+    MachineInvite { code: String },
     #[error("Editor/daemon error: {0}")]
     Editor(#[from] EditorError),
 }
@@ -467,6 +473,22 @@ pub enum ClientAction {
     RespondDeviceJoin {
         id: String,
         approve: bool,
+    },
+    /// Opens a single-use invite for one machine. It ends any earlier one.
+    CreateMachineInvite,
+    /// Waits for the invite to leave the stage `seen`.
+    PollMachineInvite {
+        id: String,
+        seen: Option<String>,
+    },
+    /// Answers for the digits, or with `machine` for the machine of that device id.
+    AnswerMachineInvite {
+        id: String,
+        machine: Option<String>,
+        accept: bool,
+    },
+    CancelMachineInvite {
+        id: String,
     },
     SignOut,
     StartLocalDaemon,
@@ -833,6 +855,26 @@ impl std::fmt::Debug for ClientAction {
                 .field("id", id)
                 .field("approve", approve)
                 .finish(),
+            Self::CreateMachineInvite => f.write_str("CreateMachineInvite"),
+            Self::PollMachineInvite { id, seen } => f
+                .debug_struct("PollMachineInvite")
+                .field("id", id)
+                .field("seen", seen)
+                .finish(),
+            Self::AnswerMachineInvite {
+                id,
+                machine,
+                accept,
+            } => f
+                .debug_struct("AnswerMachineInvite")
+                .field("id", id)
+                .field("machine", machine)
+                .field("accept", accept)
+                .finish(),
+            Self::CancelMachineInvite { id } => f
+                .debug_struct("CancelMachineInvite")
+                .field("id", id)
+                .finish(),
             Self::SignOut => f.write_str("SignOut"),
             Self::StartLocalDaemon => f.write_str("StartLocalDaemon"),
             Self::ReconcileLocalMachine => f.write_str("ReconcileLocalMachine"),
@@ -955,6 +997,14 @@ pub enum ActionOutcome {
         expires_at_ms: u64,
         auto_completing: bool,
     },
+    /// The room is open. `locator` and `relay_url` are what the join command names.
+    MachineInviteCreated {
+        id: String,
+        locator: String,
+        relay_url: String,
+        expires_at_ms: u64,
+    },
+    MachineInvite(MachineInviteStage),
     /// Sign-in methods offered by an account service (`FetchAuthProviders`).
     AuthProviders {
         email: bool,
@@ -1779,6 +1829,8 @@ struct EngineData {
     active_pairing_join: Option<ActivePairingJoin>,
     /// Active incoming device-approval decision responders (Mac as Sponsor).
     pending_join_responders: HashMap<String, oneshot::Sender<bool>>,
+    /// The open invite for a machine, if any.
+    machine_invite: Option<machine_invite::ActiveMachineInvite>,
     /// Deduplication set of rendezvous IDs already handled on this session.
     seen_join_announcements: HashSet<String>,
     /// Verified local-mode account ID while connected directly to local `bosund` (`LocalOnly`).
@@ -1939,6 +1991,7 @@ impl ClientEngine {
                 pending_oauth: None,
                 active_pairing_join: None,
                 pending_join_responders: HashMap::new(),
+                machine_invite: None,
                 seen_join_announcements: HashSet::new(),
                 local_direct_account_id: None,
                 local_direct_daemon_device: None,
@@ -2321,6 +2374,7 @@ impl ClientEngine {
             pending_oauth: None,
             active_pairing_join: None,
             pending_join_responders: HashMap::new(),
+            machine_invite: None,
             seen_join_announcements: HashSet::new(),
             local_direct_account_id: None,
             local_direct_daemon_device: None,
@@ -5914,6 +5968,23 @@ impl ClientEngine {
                 }
             }
 
+            ClientAction::CreateMachineInvite => self.create_machine_invite().await,
+
+            ClientAction::PollMachineInvite { id, seen } => {
+                self.poll_machine_invite(&id, seen.as_deref()).await
+            }
+
+            ClientAction::AnswerMachineInvite {
+                id,
+                machine,
+                accept,
+            } => self.answer_machine_invite(&id, machine.as_deref(), accept),
+
+            ClientAction::CancelMachineInvite { id } => {
+                self.cancel_machine_invite(&id);
+                Ok(ActionOutcome::Ok)
+            }
+
             ClientAction::SignOut => {
                 self.sign_out_live()?;
                 Ok(ActionOutcome::Ok)
@@ -5950,6 +6021,7 @@ impl ClientEngine {
                 }
                 let world = build_demo_world();
                 d.mode = EngineMode::Demo;
+                d.machine_invite = None;
                 d.local_direct_account_id = None;
                 d.local_direct_daemon_device = None;
                 d.local_machine_device_id = None;
@@ -5983,6 +6055,10 @@ impl ClientEngine {
             d.mode = EngineMode::Live;
             d.local_direct_account_id = None;
             d.local_direct_daemon_device = None;
+            // A reconnect keeps the invite. It has its own socket, but only on the relay it names.
+            if d.state.settings.relay_url != relay_url {
+                d.machine_invite = None;
+            }
             d.state.settings.relay_url = relay_url.clone();
             d.state.connection_state = ConnectionState::Connecting;
             if let Some(old) = d.relay_handle.take() {
@@ -6670,6 +6746,7 @@ impl ClientEngine {
             d.wake_mutation_gen.clear();
             d.state.wake_jobs.clear();
             d.identity = device.clone();
+            d.machine_invite = None;
             d.hlc_clock = HlcClock::new(device.device.clone());
             d.device_list = verified_list;
             d.keyring = Some(Keyring::new(account_id));
@@ -6798,6 +6875,7 @@ impl ClientEngine {
             for (_, tx) in d.pending_join_responders.drain() {
                 let _ = tx.send(false);
             }
+            d.machine_invite = None;
             d.seen_join_announcements.clear();
             d.local_direct_account_id = None;
             d.local_direct_daemon_device = None;
@@ -9443,6 +9521,9 @@ fn apply_verified_dev_entries(
         d.local_device_revoked = list
             .get(&d.identity.device)
             .is_some_and(|info| info.revoked_seq.is_some());
+        if d.local_device_revoked {
+            d.machine_invite = None;
+        }
         if d.local_device_revoked && !was_revoked {
             push_toast(
                 &mut d.state,

@@ -565,6 +565,8 @@ async fn serve_html_entry(
         "artifactExternalBrowser": true,
         // The page only uses the account setting actions when the host says that it has them.
         "accountSettings": true,
+        // Without this the page says that the app cannot invite machines.
+        "machineInvites": true,
     }))
     .unwrap_or_else(|_| "{}".to_owned());
     let tidy_url = if opening {
@@ -977,6 +979,19 @@ enum DesktopBridgeAction {
     RespondDeviceJoin {
         id: String,
         approve: bool,
+    },
+    CreateMachineInvite,
+    PollMachineInvite {
+        id: String,
+        seen: Option<String>,
+    },
+    AnswerMachineInvite {
+        id: String,
+        machine: Option<String>,
+        accept: bool,
+    },
+    CancelMachineInvite {
+        id: String,
     },
     ConnectLiveRelay {
         #[serde(rename = "relayUrl")]
@@ -1623,6 +1638,22 @@ async fn handle_bridge_action(
         DesktopBridgeAction::RespondDeviceJoin { id, approve } => {
             ClientAction::RespondDeviceJoin { id, approve }
         }
+        DesktopBridgeAction::CreateMachineInvite => ClientAction::CreateMachineInvite,
+        DesktopBridgeAction::PollMachineInvite { id, seen } => {
+            ClientAction::PollMachineInvite { id, seen }
+        }
+        DesktopBridgeAction::AnswerMachineInvite {
+            id,
+            machine,
+            accept,
+        } => ClientAction::AnswerMachineInvite {
+            id,
+            machine,
+            accept,
+        },
+        DesktopBridgeAction::CancelMachineInvite { id } => {
+            ClientAction::CancelMachineInvite { id }
+        }
         DesktopBridgeAction::ConnectLiveRelay { relay_url } => {
             ClientAction::ConnectLiveRelay { relay_url }
         }
@@ -1782,6 +1813,22 @@ async fn handle_bridge_action(
                     "expiresAt": expires_at_ms,
                     "autoCompleting": auto_completing,
                 }),
+                ActionOutcome::MachineInviteCreated {
+                    id,
+                    locator,
+                    relay_url,
+                    expires_at_ms,
+                } => json!({
+                    "kind": "machineInviteCreated",
+                    "id": id,
+                    "locator": locator,
+                    "relayUrl": relay_url,
+                    "expiresAt": expires_at_ms,
+                }),
+                ActionOutcome::MachineInvite(stage) => json!({
+                    "kind": "machineInvite",
+                    "invite": stage,
+                }),
                 ActionOutcome::WakeJob(job) => json!({
                     "kind": "wakeJob",
                     "job": job,
@@ -1836,6 +1883,7 @@ async fn handle_bridge_action(
                     body["code"] = json!(code);
                     body["to"] = json!(to);
                 }
+                EngineError::MachineInvite { code } => body["code"] = json!(code),
                 EngineError::DeliveryUnknown => body["code"] = json!("delivery_unknown"),
                 EngineError::Relay(RelayError::Closed) => body["code"] = json!("offline"),
                 EngineError::DeviceRevoked(_) => body["code"] = json!("device_revoked"),
@@ -2172,6 +2220,7 @@ mod tests {
             assert!(body.contains("__BOSUN_DESKTOP_BRIDGE__"));
             assert!(body.contains("\"artifactExternalBrowser\":true"));
             assert!(body.contains("\"accountSettings\":true"));
+            assert!(body.contains("\"machineInvites\":true"));
             assert!(body.contains(token.as_str()));
             assert!(body.contains("history.replaceState"), "the spent secret must leave the address bar");
             let cookie_line = head
@@ -3297,6 +3346,50 @@ mod tests {
             assert!(bridge_bodies.iter().all(|body| !body.contains(&secrets[0])));
         });
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn machine_invite_actions_need_the_token_an_account_and_a_live_invite() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bosun_web_host_invite_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        std::fs::write(tmp.join("index.html"), "<!doctype html><html></html>").expect("write index");
+        let bridge = RuntimeBridge::new(ClientEngine::new_demo()).unwrap();
+        let host = DesktopWebHost::start(&bridge, tmp.clone()).unwrap();
+        let addr = host.addr();
+        bridge.block_on(async {
+            let act = async |payload: Value, token: &str| -> (u16, Value) {
+                let body = payload.to_string();
+                let (status, _, resp) = raw_http(
+                    addr,
+                    &format!(
+                        "POST /api/desktop/action HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Bosun-Desktop-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        addr.port(),
+                        body.len()
+                    ),
+                )
+                .await;
+                (status, serde_json::from_str(&resp).unwrap_or(Value::Null))
+            };
+            let token = host.token_for_test();
+            assert_eq!(act(json!({ "kind": "createMachineInvite" }), "wrong").await.0, 401);
+            for (action, code) in [
+                (json!({ "kind": "createMachineInvite" }), "disconnected"),
+                (json!({ "kind": "pollMachineInvite", "id": "gone", "seen": "waiting" }), "cancelled"),
+                (json!({ "kind": "answerMachineInvite", "id": "gone", "accept": true }), "cancelled"),
+            ] {
+                let (status, resp) = act(action, token).await;
+                assert_eq!((status, &resp["code"]), (400, &json!(code)));
+            }
+            // An answer has to be a plain yes or no.
+            let unclear = json!({ "kind": "answerMachineInvite", "id": "gone", "accept": "yes" });
+            assert_eq!(act(unclear, token).await.0, 400);
+            let cancel = json!({ "kind": "cancelMachineInvite", "id": "gone" });
+            assert_eq!(act(cancel, token).await.0, 200);
+        });
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

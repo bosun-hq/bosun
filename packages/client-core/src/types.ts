@@ -887,7 +887,7 @@ export interface BosunDataSource {
   localMachineOffer?(): LocalMachineOffer | null;
   /** `true` installs the background service and adds this computer to the account. */
   answerLocalMachineOffer?(allow: boolean): Promise<void>;
-  inviteMachine?(signal?: AbortSignal): Promise<MachineInviteHandle>;
+  inviteMachine?: ((signal?: AbortSignal) => Promise<MachineInviteHandle>) | undefined;
   refreshMachines?(): Promise<void>;
   subscribe(listener: (event: DataEvent) => void): () => void;
 
