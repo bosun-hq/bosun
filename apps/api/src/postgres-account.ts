@@ -1,18 +1,48 @@
+import { connectCluster } from "@bosun/cluster";
 import { drizzle } from "drizzle-orm/bun-sql";
 import { PgStore } from "./pg-store.ts";
 import {
-  acquirePostgresRelayLease, createPostgres, migratePostgres,
+  acquirePostgresRelayLease, createPostgres, migratePostgres, PostgresLeaseHeldError,
   type PostgresLeaseOptions, type PostgresPoolMode,
 } from "./postgres.ts";
 import { loadPostgresDeletionJournal, restorePostgresDeletions, type PostgresDeletionRestore } from "./postgres-deletion-restore.ts";
 import { RotationPersistence } from "./recovery-checkpoints.ts";
-import { serveRelay, type RelayOptions } from "./server.ts";
+import { serveRelay, type RelayCluster, type RelayOptions } from "./server.ts";
+
+export interface ClusterSettings {
+  /** Redis that every replica of this service uses. */
+  url: string;
+  prefix?: string;
+  memberTtlMs?: number;
+  heartbeatMs?: number;
+}
+
+export const DEFAULT_REDIS_PREFIX = "bosun:api:";
+
+async function joinCluster(settings: ClusterSettings) {
+  let target: Parameters<RelayCluster["attach"]>[0] | undefined;
+  const cluster = await connectCluster({
+    ...settings,
+    prefix: settings.prefix ?? DEFAULT_REDIS_PREFIX,
+    handler: {
+      event: (account, event, view) => target?.event(account, event, view),
+      resync: (account, view) => target?.resync(account, view),
+    },
+    peer: (from, body) => target?.peer(from, body),
+    membership: held => target?.membership(held),
+  });
+  return { cluster, attach(value) { target = value; } } satisfies RelayCluster;
+}
 
 export interface PostgresAccountOptions {
   poolMode?: PostgresPoolMode;
   poolMax?: number;
   leaseHeartbeatIntervalMs?: number;
   leaseHeartbeatTimeoutMs?: number;
+  /** Runs this process as one of several replicas. */
+  cluster?: ClusterSettings;
+  /** Called once when an exclusive holder, such as a release without replica support, keeps this replica waiting. */
+  onLeaseWait?: () => void;
 }
 
 export async function startPostgresAccount(
@@ -22,6 +52,7 @@ export async function startPostgresAccount(
   if (restore && !options.recoveryCheckpointPath) {
     throw new Error("PostgreSQL restore requires the independent recovery witness");
   }
+  if (restore && postgres?.cluster) throw new Error("PostgreSQL restore runs in a single process without Redis");
   const snapshot = restore && await loadPostgresDeletionJournal(restore);
   const client = createPostgres(url, {
     ...(postgres?.poolMode !== undefined && { poolMode: postgres.poolMode }),
@@ -33,12 +64,24 @@ export async function startPostgresAccount(
     ...(postgres.leaseHeartbeatTimeoutMs !== undefined && { heartbeatTimeoutMs: postgres.leaseHeartbeatTimeoutMs }),
   } : undefined;
   let closeLease: (() => Promise<void>) | undefined;
+  let shared: RelayCluster | undefined;
   const close = async (timeout?: number) => {
-    try { await client.close(timeout === undefined ? undefined : { timeout }); }
-    finally { await closeLease?.(); }
+    try {
+      await shared?.cluster.close();
+      await client.close(timeout === undefined ? undefined : { timeout });
+    } finally { await closeLease?.(); }
   };
   try {
-    const store = new PgStore(drizzle(client), close);
+    const db = drizzle(client);
+    if (postgres?.cluster) {
+      const { cluster } = shared = await joinCluster(postgres.cluster);
+      const begin = db.transaction.bind(db);
+      db.transaction = (...args) => {
+        cluster.actors.fence();
+        return begin(...args);
+      };
+    }
+    const store = new PgStore(db, close);
     if (restore && snapshot) {
       // A restored listener must never bind while the target can still contain
       // readable ciphertext or an uncommitted terminal fence.
@@ -49,12 +92,22 @@ export async function startPostgresAccount(
         await restorePostgresDeletions(tx, snapshot, restore.sha256);
       }, leaseOptions);
     }
-    const account = serveRelay(options, store, restore ? undefined : async initialize => {
-      closeLease = await acquirePostgresRelayLease(url, onLeaseLost, async () => {
-        await migratePostgres(client);
-        await initialize();
-      }, leaseOptions);
-    }, undefined, true);
+    const account = serveRelay(options, store, restore ? undefined : async (initialize, stopped) => {
+      for (let waiting = false; ; waiting = true) {
+        try {
+          closeLease = await acquirePostgresRelayLease(url, onLeaseLost, async () => {
+            await migratePostgres(client);
+            await initialize();
+          }, { ...leaseOptions, shared: shared !== undefined });
+          return;
+        } catch (error) {
+          // A replica can start before the last single-instance process has stopped. It then takes over at once.
+          if (!shared || stopped() || !(error instanceof PostgresLeaseHeldError)) throw error;
+          if (!waiting) postgres?.onLeaseWait?.();
+          await Bun.sleep(250);
+        }
+      }
+    }, undefined, true, shared);
     void account.ready.catch(() => account.stop()).catch(() => {});
     return account;
   } catch (error) {

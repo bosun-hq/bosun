@@ -4,11 +4,12 @@ import type { PgStore } from "./pg-store.ts";
 import type { Store } from "./store.ts";
 
 const MINUTE = 60_000;
-const TTL = 5 * MINUTE;
-const BURN = 10 * MINUTE;
+export const PAIR_TTL = 5 * MINUTE;
+export const PAIR_BURN = 10 * MINUTE;
+export const PAIR_ATTEMPTS = 10;
 const MAX_DATA = 64 * 1024;
-const MAX_MESSAGES = 16;
-const MAX_PER_IP = 10;
+export const MAX_MESSAGES = 16;
+export const MAX_PER_IP = 10;
 const MESSAGES_PER_SECOND = 32;
 
 interface Admission {
@@ -17,7 +18,7 @@ interface Admission {
   refilledAt: number;
 }
 
-function validRv(rv: unknown): rv is string {
+export function validRv(rv: unknown): rv is string {
   if (typeof rv !== "string" || rv.length < 3 || rv.length > 22) return false;
   try {
     const bytes = fromB64u(rv);
@@ -32,48 +33,38 @@ function validData(data: unknown): boolean {
   try { return fromB64u(data).length <= MAX_DATA; } catch { return false; }
 }
 
-interface Rendezvous<Socket> {
-  rv: string;
-  expiresAt: number;
-  openerProto: number;
-  opener: Socket;
-  joiner?: Socket;
-  openedMessages: number;
-  joinedMessages: number;
+type PairMessage = { rv: string; t: "pair_open" | "pair_join" | "pair_msg" | "pair_close"; proto: number; valid: boolean };
+
+/** Checks a pair message on its own. Returns the rejection code if no room could accept it. */
+export function parsePairMessage(message: Record<string, unknown>, raw: string): PairMessage | "pair_only" | "invalid" {
+  const { rv, t } = message;
+  if (t !== "pair_open" && t !== "pair_join" && t !== "pair_msg" && t !== "pair_close") return "pair_only";
+  const hasProto = (t === "pair_open" || t === "pair_join") && Object.hasOwn(message, "proto");
+  const keys = t === "pair_msg"
+    ? ["v", "t", "rv", "data"]
+    : hasProto ? ["v", "t", "rv", "proto"] : ["v", "t", "rv"];
+  if (!validRv(rv) || Object.keys(message).length !== keys.length || !Object.keys(message).every(key => keys.includes(key))) return "invalid";
+  if (hasProto && message.proto !== 1) return "invalid";
+  // Bad data is reported only after the room was found.
+  return { rv, t, proto: hasProto ? 1 : 0, valid: t !== "pair_msg" || (validData(message.data) && JSON.stringify(message) === raw) };
 }
 
-/** Pair traffic is opaque and kept only for the lifetime of a rendezvous. */
-export class Pairings<Socket extends { data: { ip: string } }> {
+/** Limits on the pair sockets of this process. */
+export class PairAdmissions<Socket extends { data: { ip: string } }> {
   private readonly admissions = new Map<Socket, Admission>();
   private readonly byIp = new Map<string, number>();
-  private readonly entries = new Map<string, Rendezvous<Socket>>();
-  private readonly sockets = new Map<Socket, Rendezvous<Socket>>();
-  private readonly attempts = new Map<string, number[]>();
 
-  private readonly actors = new InProcessActorHost();
+  constructor(private readonly maxConnections: number, private readonly timeoutMs: number) {}
 
-  constructor(
-    private readonly store: Store | PgStore,
-    private readonly now: () => number,
-    private readonly maxConnections: number,
-    private readonly admissionTimeoutMs: number,
-    private readonly send: (socket: Socket, message: unknown) => void,
-    private readonly forward: (socket: Socket, raw: string) => void,
-    private readonly close: (socket: Socket, code: number, reason: string) => void,
-    private readonly onRoomEnd?: (rv: string) => void,
-  ) {}
+  has(socket: Socket): boolean { return this.admissions.has(socket); }
 
-  announcementStatus(rv: string, expiresAt: number): "expired" | "rv_busy" | undefined {
-    const room = this.entries.get(rv);
-    if (!room || expiresAt <= this.now() || expiresAt > room.expiresAt) return "expired";
-    if (room.joiner) return "rv_busy";
-  }
+  expired(socket: Socket): boolean { return performance.now() >= (this.admissions.get(socket)?.by ?? 0); }
 
   admit(socket: Socket): boolean {
     const count = this.byIp.get(socket.data.ip) ?? 0;
     if (count >= MAX_PER_IP || this.admissions.size >= this.maxConnections) return false;
     const at = performance.now();
-    this.admissions.set(socket, { by: at + this.admissionTimeoutMs, allowance: MESSAGES_PER_SECOND, refilledAt: at });
+    this.admissions.set(socket, { by: at + this.timeoutMs, allowance: MESSAGES_PER_SECOND, refilledAt: at });
     this.byIp.set(socket.data.ip, count + 1);
     return true;
   }
@@ -90,6 +81,75 @@ export class Pairings<Socket extends { data: { ip: string } }> {
     return true;
   }
 
+  remove(socket: Socket): void {
+    if (!this.admissions.delete(socket)) return;
+    const { ip } = socket.data;
+    const remaining = this.byIp.get(ip)! - 1;
+    if (remaining) this.byIp.set(ip, remaining);
+    else this.byIp.delete(ip);
+  }
+}
+
+export interface PairHost<Socket> {
+  announcementStatus(rv: string, expiresAt: number): Promise<"expired" | "rv_busy" | undefined> | "expired" | "rv_busy" | undefined;
+  admit(socket: Socket): boolean;
+  takeMessage(socket: Socket): boolean;
+  message(socket: Socket, message: Record<string, unknown>, raw: string): Promise<void>;
+  disconnect(socket: Socket): void;
+  expire(socket: Socket): boolean;
+  prune(at: number): Promise<void>;
+}
+
+export interface PairHooks<Socket> {
+  send(socket: Socket, message: unknown): void;
+  forward(socket: Socket, raw: string): void;
+  close(socket: Socket, code: number, reason: string): void;
+  /** Can run on both replicas of a room. */
+  ended?(rv: string): void;
+}
+
+interface Rendezvous<Socket> {
+  rv: string;
+  expiresAt: number;
+  openerProto: number;
+  opener: Socket;
+  joiner?: Socket;
+  openedMessages: number;
+  joinedMessages: number;
+}
+
+/** Pair traffic is opaque and kept only for the lifetime of a rendezvous. */
+export class Pairings<Socket extends { data: { ip: string } }> implements PairHost<Socket> {
+  private readonly admissions: PairAdmissions<Socket>;
+  private readonly entries = new Map<string, Rendezvous<Socket>>();
+  private readonly sockets = new Map<Socket, Rendezvous<Socket>>();
+  private readonly attempts = new Map<string, number[]>();
+
+  private readonly actors = new InProcessActorHost();
+
+  constructor(
+    private readonly store: Store | PgStore,
+    private readonly now: () => number,
+    maxConnections: number,
+    admissionTimeoutMs: number,
+    private readonly send: (socket: Socket, message: unknown) => void,
+    private readonly forward: (socket: Socket, raw: string) => void,
+    private readonly close: (socket: Socket, code: number, reason: string) => void,
+    private readonly onRoomEnd?: (rv: string) => void,
+  ) {
+    this.admissions = new PairAdmissions(maxConnections, admissionTimeoutMs);
+  }
+
+  announcementStatus(rv: string, expiresAt: number): "expired" | "rv_busy" | undefined {
+    const room = this.entries.get(rv);
+    if (!room || expiresAt <= this.now() || expiresAt > room.expiresAt) return "expired";
+    if (room.joiner) return "rv_busy";
+  }
+
+  admit(socket: Socket): boolean { return this.admissions.admit(socket); }
+
+  takeMessage(socket: Socket): boolean { return this.admissions.takeMessage(socket); }
+
   message(socket: Socket, message: Record<string, unknown>, raw: string): Promise<void> {
     // Bun may deliver close immediately after the final data frame. Forward it
     // in the message callback before disconnect removes the rendezvous.
@@ -101,21 +161,13 @@ export class Pairings<Socket extends { data: { ip: string } }> {
 
   private async handleMessage(socket: Socket, message: Record<string, unknown>, raw: string): Promise<void> {
     if (!this.admissions.has(socket)) return;
-    const { rv, t } = message;
-    const reject = (code: string) => this.send(socket, { v: 0, t: "rejected", ...(validRv(rv) ? { rv } : {}), code });
+    const reject = (code: string) => this.send(socket, { v: 0, t: "rejected", ...(validRv(message.rv) ? { rv: message.rv } : {}), code });
     const at = this.now();
     const current = this.sockets.get(socket);
     if (this.expire(socket)) return;
-    if (t !== "pair_open" && t !== "pair_join" && t !== "pair_msg" && t !== "pair_close") return reject("pair_only");
-    const hasProto = (t === "pair_open" || t === "pair_join") && Object.hasOwn(message, "proto");
-    const keys = t === "pair_msg"
-      ? ["v", "t", "rv", "data"]
-      : hasProto ? ["v", "t", "rv", "proto"] : ["v", "t", "rv"];
-    if (!validRv(rv) || Object.keys(message).length !== keys.length || !Object.keys(message).every(key => keys.includes(key))) {
-      return reject("invalid");
-    }
-    if (hasProto && message.proto !== 1) return reject("invalid");
-    const requestedProto = hasProto ? 1 : 0;
+    const parsed = parsePairMessage(message, raw);
+    if (typeof parsed === "string") return reject(parsed);
+    const { rv, t, proto: requestedProto } = parsed;
     if (t === "pair_open" || t === "pair_join") {
       if (!this.takeAttempt(socket.data.ip, at)) return reject("rate_limit");
       if (current) return reject("rv_busy");
@@ -124,8 +176,8 @@ export class Pairings<Socket extends { data: { ip: string } }> {
       const target = this.entries.get(rv);
       if (t === "pair_open") {
         if (target || await this.store.pairBurned(rv, at)) return reject("rv_busy");
-        const pair = { rv, expiresAt: at + TTL, openerProto: requestedProto, opener: socket, openedMessages: 0, joinedMessages: 0 };
-        await this.store.burnPair(rv, pair.expiresAt + BURN);
+        const pair = { rv, expiresAt: at + PAIR_TTL, openerProto: requestedProto, opener: socket, openedMessages: 0, joinedMessages: 0 };
+        await this.store.burnPair(rv, pair.expiresAt + PAIR_BURN);
         if (!this.admissions.has(socket)) return;
         this.entries.set(rv, pair);
         this.sockets.set(socket, pair);
@@ -142,7 +194,7 @@ export class Pairings<Socket extends { data: { ip: string } }> {
     }
     if (!current || current.rv !== rv) return reject("rv_not_found");
     if (t === "pair_close") return this.end(current);
-    if (!validData(message.data) || JSON.stringify(message) !== raw) return reject("invalid");
+    if (!parsed.valid) return reject("invalid");
     if (!current.joiner) return reject("rv_not_connected");
     const isOpener = current.opener === socket;
     const count = isOpener ? "openedMessages" : "joinedMessages";
@@ -152,12 +204,7 @@ export class Pairings<Socket extends { data: { ip: string } }> {
   }
 
   disconnect(socket: Socket): void {
-    if (this.admissions.delete(socket)) {
-      const ip = socket.data.ip;
-      const remaining = this.byIp.get(ip)! - 1;
-      if (remaining) this.byIp.set(ip, remaining);
-      else this.byIp.delete(ip);
-    }
+    this.admissions.remove(socket);
     const pair = this.sockets.get(socket);
     if (pair) this.end(pair);
   }
@@ -168,7 +215,7 @@ export class Pairings<Socket extends { data: { ip: string } }> {
       if (this.now() < pair.expiresAt) return false;
       this.end(pair);
     } else {
-      if (performance.now() < (this.admissions.get(socket)?.by ?? 0)) return false;
+      if (!this.admissions.expired(socket)) return false;
       this.close(socket, 1008, "pair admission timeout");
     }
     return true;
@@ -183,7 +230,7 @@ export class Pairings<Socket extends { data: { ip: string } }> {
 
   private takeAttempt(ip: string, at: number): boolean {
     const attempts = (this.attempts.get(ip) ?? []).filter(time => time > at - MINUTE);
-    if (attempts.length >= 10) return false;
+    if (attempts.length >= PAIR_ATTEMPTS) return false;
     attempts.push(at);
     this.attempts.set(ip, attempts);
     return true;
@@ -195,7 +242,7 @@ export class Pairings<Socket extends { data: { ip: string } }> {
     if (pair.joiner) this.sockets.delete(pair.joiner);
     this.onRoomEnd?.(pair.rv);
     try {
-      void Promise.resolve(this.store.burnPair(pair.rv, Math.min(this.now(), pair.expiresAt) + BURN)).catch(() => {});
+      void Promise.resolve(this.store.burnPair(pair.rv, Math.min(this.now(), pair.expiresAt) + PAIR_BURN)).catch(() => {});
     } catch {
       // The provisional burn was persisted at open and already covers TTL plus the full burn period.
     }

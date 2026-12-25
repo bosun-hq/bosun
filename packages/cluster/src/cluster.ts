@@ -63,6 +63,7 @@ export async function connectCluster(options: ClusterOptions) {
   let subscribed = false;
   for (const client of [redis, subscriber]) client.on("error", () => { /* Every caller sees its own failure. */ });
   redis.on("ready", () => { if (held || heldUntil) void heartbeat(); });
+  subscriber.on("close", () => { subscribed = false; });
   subscriber.on("message", (channel: string, message: string) => {
     if (bus.receive(channel, message) || channel !== inbox) return;
     const split = message.indexOf("\n");
@@ -153,6 +154,7 @@ export async function connectCluster(options: ClusterOptions) {
     clearInterval(timer);
     clearInterval(watchdog);
     actors.close();
+    bus.close();
     // Expire at once, so that others clean up without waiting for the timeout.
     await link.call("ZADD", members, 1, instance).catch(() => {});
     // Redis must have dropped the subscriptions before this returns, so that others see the replica as gone.
@@ -165,6 +167,8 @@ export async function connectCluster(options: ClusterOptions) {
     instance, link, bus, actors, close,
     /** False when other replicas may already have removed this one's registrations. */
     held: isHeld,
+    /** False while messages from other replicas, such as answers to `send`, would be lost. */
+    listening: () => subscribed && redis.status === "ready",
     /** False once a replica has not renewed its membership in time. */
     async alive(target: string): Promise<boolean> {
       return await link.call<string | null>("ZSCORE", members, target) !== null &&

@@ -28,7 +28,7 @@ if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
 return redis.call('PEXPIRE', KEYS[1], ARGV[2])`);
 
 interface Turn { run: () => Promise<void>; reject: (error: unknown) => void; deadline: number }
-interface Lease { account: string; keys: string[]; token: string; validUntil: number }
+interface Lease { account: string; keys: string[]; token: string; validUntil: number; done?: true }
 
 export interface ActorTimes {
   ttlMs: number;
@@ -73,10 +73,10 @@ export class AccountActors {
     });
   }
 
-  /** Throws when the current turn may have lost its lease. Does nothing outside a turn. */
+  /** Throws when the current turn may have lost its lease. Does nothing outside a turn, or in work that outlived one. */
   fence(): void {
     const lease = this.context.getStore();
-    if (lease && performance.now() > lease.validUntil - SAFETY_MS) throw new LeaseLostError();
+    if (lease && !lease.done && performance.now() > lease.validUntil - SAFETY_MS) throw new LeaseLostError();
   }
 
   close() { clearInterval(this.renewal); }
@@ -137,6 +137,7 @@ export class AccountActors {
 
   /** Reports whether another replica was waiting. */
   private async unlock(lease: Lease): Promise<boolean> {
+    lease.done = true;
     this.held.delete(lease);
     try {
       const result = await this.link.script<number>(release, lease.keys, [lease.token, "", lease.account]);

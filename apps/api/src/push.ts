@@ -8,7 +8,12 @@ import {
   type AccountPushKind, type ActivityKey, type ActivityTarget, type AnyPushKind, type DeviceList, type PushDelivery,
 } from "@bosun/identity";
 import { b64u } from "@bosun/protocol";
+import type { Cluster } from "@bosun/cluster";
 import { PgStore } from "./pg-store.ts";
+import {
+  LocalPushStates, PUSH_COUNTER_MS, SharedPushStates, type Activity, type ActivityDelivery, type PushState, type PushStates,
+  type Retry, type Row, type Wake, type WakeDelivery,
+} from "./push-state.ts";
 import type { PushDeliveryResult, PushService } from "./push/service.ts";
 import { Store } from "./store.ts";
 
@@ -19,9 +24,9 @@ type Retryable = "retry" | { retryAfterMs: number };
 export type { PushDeliveryResult, PushService };
 const MAX_REGISTRATIONS = MAX_PUSH_TARGETS;
 const MAX_ROWS = 64;
-const WAKE_WINDOW_MS = 60_000;
 const WAKE_DEDUPE_MS = 86_400_000;
 const MAX_WAKES_PER_ACCOUNT = 32;
+/** Requests to providers at a time. Each replica has its own limit; the rest waits for the next sweep. */
 const MAX_DELIVERING = 16;
 const MAX_ATTEMPTS = 3;
 const RETRY_WINDOW_MS = 120_000;
@@ -51,29 +56,6 @@ type Registration = {
   activity: (ActivityKey & { token: string }) | null;
   update: string | null;
   activityFence: number;
-};
-type Row = { writer: string; active: boolean; alert: boolean; at: number; sealed: string };
-type ActivityDelivery = Extract<PushDelivery, { kind: "activity" }>;
-type WakeDelivery = Exclude<PushDelivery, ActivityDelivery>;
-type Retry = { attempts: number; expires: number; next: number };
-type Wake = {
-  /** Machine device ID for machine-originated notices; null for account-service notices (e.g. device_join). */
-  writer: string | null;
-  recipient: string;
-  delivery: WakeDelivery;
-  retry: Retry;
-  sending: boolean;
-};
-type Activity = {
-  account: string;
-  device: string;
-  key: string;
-  rows: Map<string, Row>;
-  acceptedStart: boolean;
-  rotating: Map<string, number>;
-  last: { token: string; sealed: string } | undefined;
-  pending: { delivery: ActivityDelivery; retry: Retry } | undefined;
-  sendAfter: number;
 };
 type AccountState = { enabled: boolean; list: DeviceList };
 type AccountActor = <T>(account: string, run: (state: AccountState) => T | Promise<T>) => Promise<T>;
@@ -162,14 +144,18 @@ function wakeMatchesState(delivery: WakeDelivery, state?: Registration): boolean
   return state.notification === delivery.token;
 }
 
+/** The state of one account during one turn, with the network requests to start once it is saved. */
+interface Turn { account: string; state: PushState; outbox: (() => void)[] }
+
+/**
+ * An attempt is written to the shared state before its request starts. If the replica dies before it can store the
+ * result, nobody knows whether the provider accepted it. A wake is then dropped, because a second notice is worse than
+ * a missing one. An activity update replaces the previous one, so it is sent again.
+ */
 export class RelayPush {
   readonly ready: Promise<void>;
-  private readonly activities = new Map<string, Activity>();
-  private readonly activitiesByAccount = new Map<string, Set<string>>();
-  private readonly activityInFlight = new Set<string>();
-  private readonly wakes = new Map<string, Set<Wake>>();
-  private readonly budgets = new Map<string, { start: number; count: number }>();
-  private readonly accountPushCooldown = new Map<string, number>();
+  private readonly states: PushStates;
+  /** Clocks of replicas can differ, so only this process's own clock is expected not to go back. */
   private time = 0;
   private delivering = 0;
 
@@ -184,11 +170,27 @@ export class RelayPush {
     private readonly withAccount: AccountActor,
     private readonly track: (work: Promise<void>) => void,
     private readonly allowLoopbackWebEndpoint = false,
+    cluster?: Cluster,
   ) {
+    this.states = cluster ? new SharedPushStates(cluster) : new LocalPushStates();
     this.apnsEnabled = service.capabilities.apns;
     this.fcmEnabled = service.capabilities.fcm;
     this.webEnabled = service.capabilities.web;
     this.ready = this.initialize();
+  }
+
+  private async turn<T>(account: string, run: (turn: Turn) => Promise<T>): Promise<T> {
+    const turn: Turn = { account, state: await this.states.load(account), outbox: [] };
+    let started = false;
+    try {
+      const result = await run(turn);
+      await this.states.save(account, turn.state, this.now());
+      started = true;
+      return result;
+    } finally {
+      if (started) for (const start of turn.outbox) start();
+      else this.delivering -= turn.outbox.length;
+    }
   }
 
   private providerEnabled(provider?: "fcm" | "web"): boolean {
@@ -288,71 +290,51 @@ export class RelayPush {
   }
 
   /** Account-service push (e.g. device_join wake, account_recovery alert) with per-account 15s cooldown and zero plaintext payload. */
-  async notifyAccountClients(
+  notifyAccountClients(
     account: string, list: DeviceList, kind: AccountPushKind, excludeDevice?: string,
   ): Promise<number> {
-    const now = this.now();
-    const cooldownKey = `${account}/${kind}`;
-    const last = this.accountPushCooldown.get(cooldownKey);
-    const inCooldown = last !== undefined && now - last < 15_000;
-    // Reserve cooldown synchronously before awaiting registrations to prevent concurrent burst bypass.
-    if (!inCooldown) this.accountPushCooldown.set(cooldownKey, now);
-    const registered = await this.registrations(account);
-    let reachable = 0;
-    const targets: Array<[string, Registration, WakeDelivery]> = [];
-    for (const [recipient, state] of registered) {
-      if (recipient === excludeDevice) continue;
-      if (!this.providerEnabled(state.provider) || !activeRole(list, recipient, "client")) continue;
-      const delivery = wakeDelivery(state, kind);
-      if (!delivery) continue;
-      reachable++;
-      targets.push([recipient, state, delivery]);
-    }
-    if (!reachable) {
-      if (!inCooldown) {
-        if (last === undefined) this.accountPushCooldown.delete(cooldownKey);
-        else this.accountPushCooldown.set(cooldownKey, last);
+    return this.turn(account, async turn => {
+      const now = this.now();
+      const { cooldowns } = turn.state;
+      const last = cooldowns.get(kind);
+      const inCooldown = last !== undefined && now - last < 15_000;
+      // Reserve cooldown synchronously before awaiting registrations to prevent concurrent burst bypass.
+      if (!inCooldown) cooldowns.set(kind, now);
+      const registered = await this.registrations(account);
+      let reachable = 0;
+      const targets: Array<[string, Registration, WakeDelivery]> = [];
+      for (const [recipient, state] of registered) {
+        if (recipient === excludeDevice) continue;
+        if (!this.providerEnabled(state.provider) || !activeRole(list, recipient, "client")) continue;
+        const delivery = wakeDelivery(state, kind);
+        if (!delivery) continue;
+        reachable++;
+        targets.push([recipient, state, delivery]);
       }
-      return 0;
-    }
-    if (inCooldown) return reachable;
-    for (const [recipient, state, delivery] of targets) {
-      const wake: Wake = {
-        writer: null, recipient,
-        delivery,
-        retry: retryUntil(now + RETRY_WINDOW_MS), sending: false,
-      };
-      if (!this.wakes.has(account)) this.wakes.set(account, new Set());
-      this.wakes.get(account)!.add(wake);
-      this.deliverWake(account, wake, list, state);
-    }
-    return reachable;
+      if (!reachable) {
+        if (!inCooldown) {
+          if (last === undefined) cooldowns.delete(kind);
+          else cooldowns.set(kind, last);
+        }
+        return 0;
+      }
+      if (inCooldown) return reachable;
+      for (const [recipient, state, delivery] of targets) this.addWake(turn, null, recipient, delivery, list, state);
+      return reachable;
+    });
   }
 
-  private setActivity(id: string, activity: Activity) {
-    this.activities.set(id, activity);
-    let ids = this.activitiesByAccount.get(activity.account);
-    if (!ids) {
-      ids = new Set();
-      this.activitiesByAccount.set(activity.account, ids);
-    }
-    ids.add(id);
-  }
-
-  private deleteActivity(id: string) {
-    const existing = this.activities.get(id);
-    if (!existing) return;
-    this.activities.delete(id);
-    const ids = this.activitiesByAccount.get(existing.account);
-    if (ids) {
-      ids.delete(id);
-      if (!ids.size) this.activitiesByAccount.delete(existing.account);
-    }
+  private addWake(turn: Turn, writer: string | null, recipient: string, delivery: WakeDelivery, list: DeviceList, state: Registration) {
+    const wake: Wake = { id: crypto.randomUUID(), writer, recipient, delivery, retry: retryUntil(this.now() + RETRY_WINDOW_MS) };
+    turn.state.wakes.set(wake.id, wake);
+    this.deliverWake(turn, wake, list, state);
   }
 
   async revoke(account: string, device: string): Promise<void> {
-    this.deleteActivity(`${account}/${device}`);
-    this.dropWakes(account, wake => wake.writer === device || wake.recipient === device);
+    await this.turn(account, async turn => {
+      turn.state.activities.delete(device);
+      this.dropWakes(turn, wake => wake.writer === device || wake.recipient === device);
+    });
     const previous = await this.registration(account, device);
     if (previous) await this.clearRevoked(account, device, previous);
   }
@@ -362,28 +344,19 @@ export class RelayPush {
     await this.save(account, device, { ...empty(), activityFence: Math.max(previous?.activityFence ?? 0, this.now()) });
   }
 
-  private dropWakes(account: string, drop: (wake: Wake) => boolean) {
-    const queue = this.wakes.get(account);
-    if (!queue) return;
-    for (const wake of queue) if (drop(wake)) queue.delete(wake);
-    if (!queue.size) this.wakes.delete(account);
+  private dropWakes({ state }: Turn, drop: (wake: Wake) => boolean) {
+    for (const [id, wake] of state.wakes) if (drop(wake)) state.wakes.delete(id);
   }
 
-  private removeWake(account: string, wake: Wake) {
-    const queue = this.wakes.get(account);
-    if (queue?.delete(wake) && !queue.size) this.wakes.delete(account);
-  }
-
-  private registrationChanged(account: string, device: string, previous: Registration, state: Registration) {
+  private registrationChanged(turn: Turn, device: string, previous: Registration, state: Registration) {
     if (previous.provider !== state.provider || previous.notification !== state.notification ||
         previous.webPush?.p256dh !== state.webPush?.p256dh || previous.webPush?.auth !== state.webPush?.auth) {
-      this.dropWakes(account, wake => wake.recipient === device);
+      this.dropWakes(turn, wake => wake.recipient === device);
     }
-    const id = `${account}/${device}`;
-    const activity = this.activities.get(id);
+    const activity = turn.state.activities.get(device);
     if (!activity) return;
     if (!state.activity) {
-      this.deleteActivity(id);
+      turn.state.activities.delete(device);
       return;
     }
     if (previous.activity?.key !== state.activity.key || previous.provider !== state.provider) {
@@ -404,11 +377,11 @@ export class RelayPush {
     }
   }
 
-  private spend(key: string, limit: number, now: number): boolean {
-    let budget = this.budgets.get(key);
-    if (!budget || budget.start + WAKE_WINDOW_MS <= now) {
+  private spend({ state }: Turn, key: string, limit: number, now: number): boolean {
+    let budget = state.budgets.get(key);
+    if (!budget || budget.start + PUSH_COUNTER_MS <= now) {
       budget = { start: now, count: 0 };
-      this.budgets.set(key, budget);
+      state.budgets.set(key, budget);
     }
     if (budget.count >= limit) return false;
     budget.count++;
@@ -429,23 +402,26 @@ export class RelayPush {
   async prune(): Promise<void> {
     const now = this.now();
     if (now < this.time) return;
-    for (const [key, budget] of this.budgets) if (budget.start + WAKE_WINDOW_MS <= now) this.budgets.delete(key);
-    for (const [key, at] of this.accountPushCooldown) if (at + WAKE_WINDOW_MS <= now) this.accountPushCooldown.delete(key);
+    this.states.prune(now);
     if (this.store instanceof PgStore) await this.store.db.execute(sql`DELETE FROM push_wake_dedupe WHERE at <= ${now - WAKE_DEDUPE_MS}`);
     else this.store.db.query("DELETE FROM push_wake_dedupe WHERE at <= ?").run(now - WAKE_DEDUPE_MS);
   }
 
   // All state mutation and dispatch initiation run under the account actor.
-  async handle(device: string, { enabled, list }: AccountState, message: Record<string, unknown>) {
+  handle(device: string, state: AccountState, message: Record<string, unknown>) {
+    return this.turn(state.list.account, turn => this.handleTurn(turn, device, state, message));
+  }
+
+  private async handleTurn(turn: Turn, device: string, { enabled, list }: AccountState, message: Record<string, unknown>) {
     const now = this.now();
-    const { account } = list;
+    const { account } = turn;
     const reject = (code = "invalid") => ({ v: 0, t: "error", code });
     if (!enabled || !list.isActive(device)) return reject("unauthorized");
     const sender = list.requireActive(device);
     if (now < this.time) return reject("stale_push_key");
     this.time = now;
     const spend = (operation: keyof typeof REQUESTS_PER_MINUTE, suffix = "") =>
-      this.spend(`${account}/${device}/${operation}/${suffix}`, REQUESTS_PER_MINUTE[operation], now);
+      this.spend(turn, `${device}/${operation}/${suffix}`, REQUESTS_PER_MINUTE[operation], now);
     if (message.t === "push_register" || message.t === "push_register_fcm" || message.t === "push_register_web") {
       if (sender.role !== "client") return reject("not_client");
       if (message.t === "push_register" && !this.apnsEnabled) return reject("unknown_type");
@@ -476,10 +452,9 @@ export class RelayPush {
         return reject("push_limit");
       }
       if (!await this.save(account, device, state)) return reject("push_token_in_use");
-      this.registrationChanged(account, device, previous, state);
-      const activityId = `${account}/${device}`;
-      const activity = this.activities.get(activityId);
-      if (activity) this.deliverActivity(activity, state, list);
+      this.registrationChanged(turn, device, previous, state);
+      const activity = turn.state.activities.get(device);
+      if (activity) this.deliverActivity(turn, device, activity, state, list);
       return { v: 0, t: "push_registered", changed: previous.activity?.sig !== proof?.sig };
     }
     if (sender.role !== "machine") return reject("not_machine");
@@ -499,20 +474,14 @@ export class RelayPush {
       const { kind, id } = message;
       if (!fields(message, ["v", "t", "kind", "id"]) || !isPushKind(kind) ||
           typeof id !== "string" || !pushBytes(id, 32)) return reject();
-      if (!spend("push_notify", kind) || !this.spend(`${account}/notify`, MAX_WAKES_PER_ACCOUNT, now)) return reject("rate_limit");
+      if (!spend("push_notify", kind) || !this.spend(turn, "notify", MAX_WAKES_PER_ACCOUNT, now)) return reject("rate_limit");
       if (!await this.claimWake(account, device, kind, id, now)) return;
       const registrations = await this.registrations(account);
       for (const [recipient, state] of registrations) {
         if (!this.providerEnabled(state.provider) || !activeRole(list, recipient, "client")) continue;
         const delivery = wakeDelivery(state, kind);
         if (!delivery) continue;
-        const wake: Wake = {
-          writer: device, recipient, delivery,
-          retry: retryUntil(now + RETRY_WINDOW_MS), sending: false,
-        };
-        if (!this.wakes.has(account)) this.wakes.set(account, new Set());
-        this.wakes.get(account)!.add(wake);
-        this.deliverWake(account, wake, list, state);
+        this.addWake(turn, device, recipient, delivery, list, state);
       }
       return;
     }
@@ -528,66 +497,73 @@ export class RelayPush {
     const state = await this.registration(account, to);
     if (!state?.activity || !this.providerEnabled(state.provider) || state.activity.key !== key ||
         !verifyActivityKey(list, to, state.activity, now)) return reject("unknown_push_target");
-    const id = `${account}/${to}`;
-    const activity = this.activities.get(id) ?? {
-      account, device: to, key, rows: new Map<string, Row>(),
-      acceptedStart: false, rotating: new Map<string, number>(), last: undefined, pending: undefined, sendAfter: 0,
+    const activity: Activity = turn.state.activities.get(to) ?? {
+      id: crypto.randomUUID(), key, rows: new Map<string, Row>(),
+      acceptedStart: false, rotating: new Map<string, number>(), sendAfter: 0,
     };
     const current = activity.rows.get(device);
     if ((current && at <= current.at) || (!current && activity.rows.size >= MAX_ROWS)) return;
     activity.rotating.delete(device);
     activity.rows.set(device, { writer: device, active, alert, at, sealed });
-    this.setActivity(id, activity);
-    this.deliverActivity(activity, state, list);
+    turn.state.activities.set(to, activity);
+    this.deliverActivity(turn, to, activity, state, list);
     return;
   }
 
-  accounts(): string[] {
-    return [...new Set([...this.wakes.keys(), ...this.activitiesByAccount.keys()])];
-  }
+  /** Accounts whose sweep is due. When replicas share the state, each account goes to one of them. */
+  accounts(): Promise<string[]> { return this.states.due(this.now()); }
 
   async sweep({ enabled, list }: AccountState): Promise<void> {
     const now = this.now();
     if (now < this.time) return;
     const { account } = list;
-    const registered = enabled ? await this.registrations(account) : undefined;
-    for (const wake of this.wakes.get(account) ?? []) {
-      this.deliverWake(account, wake, list, registered?.get(wake.recipient));
-    }
-    for (const id of [...(this.activitiesByAccount.get(account) ?? [])]) {
-      const activity = this.activities.get(id);
-      if (!activity) continue;
-      const state = registered?.get(activity.device);
-      if (!state?.activity || !verifyActivityKey(list, activity.device, state.activity, now)) {
-        this.deleteActivity(id);
-        continue;
+    await this.turn(account, async turn => {
+      const { wakes, activities, inFlight } = turn.state;
+      const registered = enabled ? await this.registrations(account) : undefined;
+      for (const wake of [...wakes.values()]) this.deliverWake(turn, wake, list, registered?.get(wake.recipient));
+      for (const [device, activity] of [...activities]) {
+        const state = registered?.get(device);
+        if (!state?.activity || !verifyActivityKey(list, device, state.activity, now)) {
+          activities.delete(device);
+          continue;
+        }
+        this.deliverActivity(turn, device, activity, state, list);
+        if (!activity.rows.size && !activity.rotating.size && !state.update && !inFlight.has(device)) activities.delete(device);
       }
-      this.deliverActivity(activity, state, list);
-      if (!activity.rows.size && !activity.rotating.size && !state.update && !this.activityInFlight.has(id)) this.deleteActivity(id);
-    }
+    });
   }
 
-  private async send(delivery: PushDelivery): Promise<PushDeliveryResult> {
+  /** Queues a request. It starts once the turn has saved that the attempt is under way. */
+  private send(turn: Turn, delivery: PushDelivery, settle: (turn: Turn, state: AccountState, result: PushDeliveryResult) => Promise<void>) {
+    const { account } = turn;
     this.delivering++;
-    try { return await this.service.deliver(delivery); } catch { return "retry"; }
-    finally { this.delivering--; }
+    // Start network I/O in the actor. Waiting for its result never holds the actor.
+    turn.outbox.push(() => this.track((async () => {
+      let result: PushDeliveryResult;
+      try { result = await this.service.deliver(delivery); } catch { result = "retry"; }
+      finally { this.delivering--; }
+      await this.withAccount(account, state => this.turn(account, next => settle(next, state, result)));
+    })()));
   }
 
-  private deliverWake(account: string, wake: Wake, list: DeviceList, state?: Registration) {
+  private deliverWake(turn: Turn, wake: Wake, list: DeviceList, state?: Registration) {
     const now = this.now();
+    const { account } = turn, { id } = wake;
     const writerValid = wake.writer === null || activeRole(list, wake.writer, "machine");
+    const lost = wake.sendingUntil !== undefined && wake.sendingUntil <= now;
     if (!writerValid || !activeRole(list, wake.recipient, "client") ||
-        !wakeMatchesState(wake.delivery, state) || now >= wake.retry.expires) {
-      this.removeWake(account, wake);
+        !wakeMatchesState(wake.delivery, state) || now >= wake.retry.expires || lost) {
+      turn.state.wakes.delete(wake.id);
       return;
     }
-    if (wake.sending || this.delivering >= MAX_DELIVERING || !readyToSend(wake.retry, now)) return;
-    wake.sending = true;
+    if (wake.sendingUntil !== undefined || this.delivering >= MAX_DELIVERING || !readyToSend(wake.retry, now)) return;
+    wake.sendingUntil = now + this.states.attemptMs;
     wake.retry.attempts++;
-    // Start network I/O in the actor. Waiting for its result never holds the actor.
-    this.track(this.send(wake.delivery).then(result => this.withAccount(account, async ({ enabled, list }) => {
-      wake.sending = false;
-      if (!this.wakes.get(account)?.has(wake)) return;
+    this.send(turn, wake.delivery, async (turn, { enabled, list }, result) => {
+      const { wakes } = turn.state;
+      const wake = wakes.get(id);
+      if (!wake) return;
+      delete wake.sendingUntil;
       if (enabled && activeRole(list, wake.recipient, "client")) {
         if (result === "invalid_token") {
           const current = await this.registration(account, wake.recipient);
@@ -596,7 +572,7 @@ export class RelayPush {
               ? { ...empty(), activityFence: current!.activityFence }
               : { ...current!, notification: null };
             await this.save(account, wake.recipient, next);
-            this.registrationChanged(account, wake.recipient, current!, next);
+            this.registrationChanged(turn, wake.recipient, current!, next);
           }
         } else if (result === "retry" || typeof result === "object") {
           backOff(wake.retry, result, this.now(), 0, wake.delivery.provider === "fcm" || wake.delivery.provider === "web");
@@ -605,18 +581,25 @@ export class RelayPush {
               wake.retry.next < wake.retry.expires) return;
         }
       }
-      this.removeWake(account, wake);
-    })));
+      wakes.delete(id);
+    });
   }
 
-  private deliverActivity(activity: Activity, state: Registration, list: DeviceList) {
+  private deliverActivity(turn: Turn, device: string, activity: Activity, state: Registration, list: DeviceList) {
     const now = this.now();
-    const { account, device } = activity;
-    const id = `${account}/${device}`;
+    const { account, state: { inFlight } } = turn;
+    const attempted = inFlight.get(device);
+    if (attempted && attempted.until <= now) {
+      inFlight.delete(device);
+      const { pending } = activity;
+      if (pending?.id === attempted.attempt) {
+        backOff(pending.retry, "retry", now, pending.delivery.event === "start" ? AMBIGUOUS_START_MS : 0);
+      }
+    }
     for (const [writer, row] of activity.rows) {
       if (row.at + PUSH_ROW_LEASE_MS <= now || !activeRole(list, writer, "machine")) activity.rows.delete(writer);
     }
-    if (this.activityInFlight.has(id) || !state.activity || state.activity.key !== activity.key ||
+    if (inFlight.has(device) || !state.activity || state.activity.key !== activity.key ||
         !verifyActivityKey(list, device, state.activity, now)) return;
     for (const [writer, expires] of activity.rotating) {
       if (expires <= now || !activeRole(list, writer, "machine")) activity.rotating.delete(writer);
@@ -650,33 +633,36 @@ export class RelayPush {
         ((delivery.provider === "fcm" || delivery.event === "update") && pending.delivery.sealed !== delivery.sealed &&
           (pending.retry.attempts >= MAX_ATTEMPTS || pending.retry.expires <= now))) {
       const window = delivery.event === "start" ? PUSH_ROW_LEASE_MS : RETRY_WINDOW_MS;
-      pending = activity.pending = { delivery, retry: retryUntil(now + window) };
+      pending = activity.pending = { id: crypto.randomUUID(), delivery, retry: retryUntil(now + window) };
     }
     if (!readyToSend(pending.retry, now)) return;
     pending.delivery = delivery;
     pending.retry.attempts++;
     activity.sendAfter = now + DELIVERY_INTERVAL_MS;
-    this.activityInFlight.add(id);
-    const attempt = pending;
-    this.track(this.send(delivery).then(result => this.withAccount(account, async ({ enabled, list }) => {
-      this.activityInFlight.delete(id);
-      if (!enabled || !activeRole(list, device, "client") || this.activities.get(id) !== activity) return;
+    const attempt = pending.id, activityId = activity.id;
+    inFlight.set(device, { attempt, until: now + this.states.attemptMs });
+    this.send(turn, delivery, async (turn, { enabled, list }, result) => {
+      const { activities, inFlight } = turn.state;
+      if (inFlight.get(device)?.attempt === attempt) inFlight.delete(device);
+      const activity = activities.get(device);
+      if (!enabled || !activeRole(list, device, "client") || activity?.id !== activityId) return;
       if (result === "accepted" && delivery.event === "start") {
         // A successful start is associated with this activity, even if the registration rotated
         // while APNs was working. Do not mutate the new registration or its pending request.
         if (activity.rotating.size || [...activity.rows.values()].some(row => row.active)) activity.acceptedStart = true;
-        if (activity.pending === attempt) activity.pending = undefined;
+        if (activity.pending?.id === attempt) activity.pending = undefined;
         return;
       }
-      if (activity.pending !== attempt) return;
+      const { pending } = activity;
+      if (pending?.id !== attempt) return;
       if (result === "retry" || typeof result === "object") {
         // A start with an unknown outcome may already be visible. Give its update
         // token time to arrive. A gateway 429 was rejected before APNs was called.
-        backOff(attempt.retry, result, this.now(), delivery.event === "start" ? AMBIGUOUS_START_MS : 0, delivery.provider === "fcm");
+        backOff(pending.retry, result, this.now(), delivery.event === "start" ? AMBIGUOUS_START_MS : 0, delivery.provider === "fcm");
         return;
       }
       if (result === "rejected") {
-        attempt.retry.attempts = MAX_ATTEMPTS;
+        pending.retry.attempts = MAX_ATTEMPTS;
         return;
       }
       if (result === "accepted" && (delivery.provider === "fcm" || delivery.event === "update")) {
@@ -688,11 +674,11 @@ export class RelayPush {
         const next = delivery.provider === "fcm" ? { ...empty(), activityFence: current.activityFence }
           : { ...current, update: null, activity: delivery.event === "start" ? null : current.activity };
         await this.save(account, device, next);
-        this.registrationChanged(account, device, current, next);
+        this.registrationChanged(turn, device, current, next);
         if (result === "accepted" && delivery.event === "end") activity.acceptedStart = false;
       }
       activity.pending = undefined;
-    })));
+    });
   }
 }
 

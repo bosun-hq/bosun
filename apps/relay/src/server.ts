@@ -1,5 +1,6 @@
 import { ed25519Verify, relayTransportAuthDigest, verifyRelayAccessToken } from "@bosun/crypto";
 import { isAccountId, isDeviceId, parseCommandEnvelope } from "@bosun/identity";
+import { connectCluster, type AccountView, type BusEvent, type Cluster, type ClusterOptions, type Entry } from "@bosun/cluster";
 import { b64u, DIRECT_FLOW_READY, fromB64u, isDirectId, isRelayLoopback, isTerminalEnvelopeId, MAX_DIRECT_BYTES, MessageBudget, RateWindow } from "@bosun/protocol";
 import { createServer } from "node:http";
 import { isIP } from "node:net";
@@ -10,6 +11,7 @@ import { relayLimits, type RelayLimits } from "./limits.ts";
 
 type Credential = NonNullable<ReturnType<typeof verifyRelayAccessToken>>;
 type Challenge = { account: string; device: string; relay: string; nonce: string; at: number };
+type Claim = { id: string; credential: Credential };
 type Connection = {
   ip: string;
   opened: number;
@@ -24,9 +26,26 @@ type Connection = {
   lastInbound: number;
   pongBy?: number;
   buffered?: { bytes: number; until: number };
+  /** Set while a claim for the route is under way in the shared registry. */
+  claiming?: Claim;
+  /** Generation of the route in the shared registry. */
+  gen?: number;
+  joined?: string;
 };
 type Socket = { ws: WebSocket; data: Connection };
-type AccountState = { sockets: number; bytes: number; routes: Map<string, Socket> };
+type Route = { gen: number; instance: string; role: Credential["role"] };
+type AccountState = {
+  account: string;
+  sockets: number;
+  bytes: number;
+  /** Routes of this replica. */
+  routes: Map<string, Socket>;
+  /** Routes of all replicas as local peers know them. Only used with a cluster. */
+  online?: Map<string, Route>;
+};
+type Admission = "forwarded" | "busy" | "unavailable";
+type RemoteFrame = { ws: Socket; state: AccountState; id: string; bytes: number; target: string; receipt: string; receiptBytes: number;
+  timer: ReturnType<typeof setTimeout> };
 type Keys = ReadonlyMap<string, Uint8Array>;
 type Options = {
   issuer: string;
@@ -37,11 +56,19 @@ type Options = {
   trustedIpHeader?: string;
   now?: () => number;
   limits?: Partial<RelayLimits>;
+  /** Shares routes with the other replicas that use the same Redis database and prefix. */
+  cluster?: { url: string; prefix?: string } & Pick<ClusterOptions, "memberTtlMs" | "heartbeatMs">;
+  /** How long to keep serving after `stop`, so that load balancers see the failed readiness check first. */
+  shutdownDelayMs?: number;
 };
 
 const MAX_PRE_AUTH = 32;
 const incoming = new Set(["hello", "auth", "relay_refresh", "device_direct", "direct_flow"]);
 const websocketHeaderBytes = 10;
+// A sender stops waiting for a receipt after five seconds (§11.13).
+const REMOTE_RECEIPT_MS = 5000;
+// After Redis lost its data, every replica registers its routes again. Wait for that before calling a route lost.
+const RESTORE_GRACE_MS = 3000;
 const burstLimit = (perSecond: number) => ({ perSecond, burst: perSecond * 2 });
 
 export async function startLiveRelay(options: Options) {
@@ -68,6 +95,15 @@ export async function startLiveRelay(options: Options) {
   let totalBytes = 0;
   let peakBytes = 0;
   let accepting = true;
+  let ready = true;
+  let draining = false;
+  // Other replicas may have removed this one's routes, so none of them can be used.
+  let fenced = false;
+  let cluster: Cluster | undefined;
+  const claims = new Map<string, Socket>();
+  const remoteFrames = new Map<string, RemoteFrame>();
+  const remoteBytes = new Map<string, number>();
+  let frameNumber = 0;
   let stopping: Promise<void> | undefined;
 
   function charge(state: Connection, delta: number) {
@@ -132,7 +168,7 @@ export async function startLiveRelay(options: Options) {
     send(ws, { v: 0, t: "error", code: "busy", id, retryAfterMs: 250 + Math.floor(Math.random() * 251) });
   }
 
-  function announce(credential: Credential, online: boolean) {
+  function announce(credential: Pick<Credential, "account" | "device" | "role">, online: boolean) {
     const peers = accounts.get(credential.account)?.routes;
     if (!peers) return;
     for (const peer of [...peers.values()]) {
@@ -146,9 +182,15 @@ export async function startLiveRelay(options: Options) {
   function detach(ws: Socket): Credential | undefined {
     const current = ws.data.credential;
     if (!current) return;
-    const routes = ws.data.account!.routes;
-    if (routes.get(current.device) !== ws) return;
-    routes.delete(current.device);
+    const state = ws.data.account!;
+    if (state.routes.get(current.device) !== ws) return;
+    state.routes.delete(current.device);
+    if (cluster && ws.data.gen !== undefined) {
+      if (state.online?.get(current.device)?.gen === ws.data.gen) state.online.delete(current.device);
+      // During a drain the device is about to claim a route on another replica, which gives its peers the ordered
+      // notices. The routes of devices that do not return are removed with this instance.
+      if (!draining) void cluster.bus.release(current.account, current.device, ws.data.gen);
+    }
     return current;
   }
 
@@ -160,7 +202,8 @@ export async function startLiveRelay(options: Options) {
     charge(state, -(state.queued + state.reserved));
     if (state.account) {
       state.account.sockets--;
-      if (!state.account.sockets) accounts.delete(state.credential!.account);
+      if (!state.account.sockets) accounts.delete(state.account.account);
+      if (state.joined) cluster!.bus.leave(state.joined);
     } else {
       preAuthCount--;
     }
@@ -180,6 +223,8 @@ export async function startLiveRelay(options: Options) {
     } else ws.ws.terminate();
     if (detached && code !== 1012) announce(detached, false);
   }
+
+  const goingAway = () => `going_away:${250 + Math.floor(Math.random() * 4751)}`;
 
   function valid(ws: Socket): boolean {
     if (ws.data.closing || ws.ws.readyState !== WebSocket.OPEN) return false;
@@ -205,7 +250,8 @@ export async function startLiveRelay(options: Options) {
         credential.device !== challenge.device || !ed25519Verify(credential.publicKey, relayTransportAuthDigest(challenge), signature)) {
       return close(ws, 4401, "unauthorized");
     }
-    const account = accounts.get(credential.account) ?? { sockets: 0, bytes: 0, routes: new Map<string, Socket>() };
+    const account = accounts.get(credential.account) ??
+      { account: credential.account, sockets: 0, bytes: 0, routes: new Map<string, Socket>() };
     sync(ws);
     if (account.sockets >= limits.accountConnections || account.bytes + ws.data.queued > limits.accountBufferBytes) {
       error(ws, "rate_limited");
@@ -216,12 +262,200 @@ export async function startLiveRelay(options: Options) {
     account.bytes += ws.data.queued;
     preAuthCount--;
     ws.data.account = account;
+    if (cluster) {
+      const pending = { id: crypto.randomUUID(), credential };
+      ws.data.claiming = pending;
+      claims.set(pending.id, ws);
+      void claim(cluster, ws, account, pending).catch(() => close(ws, 1013, "coordination unavailable"))
+        .finally(() => { claims.delete(pending.id); });
+      return;
+    }
     const prior = account.routes.get(credential.device);
     if (prior) close(prior, 4409, "replaced");
     ws.data.credential = credential;
     account.routes.set(credential.device, ws);
     send(ws, { v: 0, t: "welcome" });
     if (valid(ws)) announce(credential, true);
+  }
+
+  // ---- routes shared with other replicas ----
+
+  async function claim({ bus }: Cluster, ws: Socket, state: AccountState, { id, credential }: Claim) {
+    const { account, device, role } = credential;
+    await bus.join(account);
+    if (!connections.has(ws)) { bus.leave(account); return; }
+    ws.data.joined = account;
+    state.online ??= routesOf(bus.view(account) ?? new Map());
+    if (ws.data.closing) return;
+    // The claim takes effect in `applyRoute`, in the order that every replica sees.
+    const claimed = await bus.claim(account, device, JSON.stringify({ id, role }), limits.accountConnections);
+    if (!claimed) {
+      if (ws.data.closing) return;
+      error(ws, "rate_limited");
+      return close(ws, 1013, "account connection limit");
+    }
+    if (ws.data.gen === claimed.gen) return;
+    // The socket closed first, or a later claim already replaced this one.
+    void bus.release(account, device, claimed.gen);
+    close(ws, 4409, "replaced");
+  }
+
+  function toRoute(entry: Entry): Route & { id: string } {
+    const { id, role } = JSON.parse(entry.meta) as { id: string; role: Credential["role"] };
+    return { gen: entry.gen, instance: entry.instance, role, id };
+  }
+  function routesOf(view: AccountView): Map<string, Route> {
+    return new Map([...view].map(([device, entry]) => [device, toRoute(entry)]));
+  }
+
+  function applyRoute(state: AccountState, device: string, entry: Entry) {
+    const online = state.online!;
+    const { account } = state;
+    const route = toRoute(entry);
+    const known = online.get(device);
+    if (known && known.gen >= route.gen) return;
+    const prior = state.routes.get(device);
+    if (prior) close(prior, 4409, "replaced");
+    else if (known) announce({ account, device, role: known.role }, false);
+    online.set(device, route);
+    const ws = claims.get(route.id);
+    if (ws) {
+      if (ws.data.closing || !connections.has(ws)) return; // `claim` releases the route.
+      ws.data.credential = ws.data.claiming!.credential;
+      delete ws.data.claiming;
+      ws.data.gen = route.gen;
+      state.routes.set(device, ws);
+      send(ws, { v: 0, t: "welcome" });
+      if (!valid(ws)) return;
+    }
+    announce({ account, device, role: route.role }, true);
+  }
+
+  function dropRoute(state: AccountState, device: string, gen: number) {
+    const known = state.online?.get(device);
+    if (known?.gen !== gen) return;
+    state.online!.delete(device);
+    const local = state.routes.get(device);
+    // Only this replica releases its own live routes, so an open one was taken from it.
+    if (local) close(local, 1012, goingAway());
+    announce({ account: state.account, device, role: known.role }, false);
+  }
+
+  function onAccountEvent(account: string, event: BusEvent, view: AccountView) {
+    const state = accounts.get(account);
+    if (!state || event.kind === "message") return;
+    if (!state.online) { state.online = routesOf(view); return; } // No local route can exist before the first join.
+    if (event.kind === "down") dropRoute(state, event.field, event.entry.gen);
+    else applyRoute(state, event.field, event.entry);
+  }
+
+  async function onResync(account: string, view: AccountView) {
+    const state = accounts.get(account);
+    if (!state?.online) return;
+    for (const [device, entry] of view) applyRoute(state, device, entry);
+    const missing: [string, number][] = [];
+    for (const [device, known] of [...state.online]) {
+      if ((view.get(device)?.gen ?? 0) >= known.gen) continue;
+      const local = state.routes.get(device);
+      if (!local?.data.credential || local.data.gen !== known.gen) {
+        missing.push([device, known.gen]);
+        continue;
+      }
+      // Redis lost the route. Only the newest generation can come back.
+      const { role } = local.data.credential;
+      if (!await cluster!.bus.restore(account, device, known.gen, JSON.stringify({ id: crypto.randomUUID(), role }))) {
+        close(local, 4409, "replaced");
+      }
+    }
+    if (!missing.length) return;
+    setTimeout(() => {
+      const current = cluster?.bus.view(account);
+      for (const [device, gen] of missing) if (current?.get(device)?.gen !== gen) dropRoute(state, device, gen);
+    }, RESTORE_GRACE_MS).unref();
+  }
+
+  function onMembership(held: boolean) {
+    fenced = !held;
+    if (held) return;
+    // Others may now remove these routes and accept replacements, so no old socket may stay.
+    for (const ws of connections) close(ws, 1012, goingAway());
+  }
+
+  /** Runs on the target's replica. The answer describes admission to the target's buffer, as for a local target. */
+  function admitRemote(account: string, device: string, gen: number, from: string, fromGen: number, raw: string): Admission {
+    const state = accounts.get(account);
+    const target = state?.routes.get(device);
+    if (!state || !target || target.data.gen !== gen || !valid(target)) return "unavailable";
+    // The sender lost its route while the frame was on its way.
+    if ((state.online?.get(from)?.gen ?? 0) > fromGen) return "unavailable";
+    const bytes = Buffer.byteLength(raw) + websocketHeaderBytes;
+    if (!accepting || fenced || !reserve(target, bytes, false)) return "busy";
+    if (write(target, raw, bytes)) return "forwarded";
+    close(target, 1013, "backpressure");
+    return "unavailable";
+  }
+
+  function onPeer(from: string, body: string) {
+    const split = body.indexOf("\n");
+    if (split < 0) {
+      const [number, admission] = body.split(" ") as [string, Admission];
+      return settleRemote(number, admission);
+    }
+    const [number, account, device, gen, sender, senderGen] = body.slice(0, split).split(" ") as [string, string, string, string, string, string];
+    const admission = admitRemote(account, device, Number(gen), sender, Number(senderGen), body.slice(split + 1));
+    void cluster?.send(from, `${number} ${admission}`).catch(() => {});
+  }
+
+  function chargeRemote(state: AccountState, target: string, delta: number) {
+    totalBytes += delta;
+    peakBytes = Math.max(peakBytes, totalBytes);
+    state.bytes += delta;
+    const bytes = (remoteBytes.get(target) ?? 0) + delta;
+    if (bytes) remoteBytes.set(target, bytes);
+    else remoteBytes.delete(target);
+  }
+
+  function forwardRemote(ws: Socket, raw: string, bytes: number, id: string, device: string, route: Route) {
+    const state = ws.data.account!;
+    const target = `${state.account}/${device}`;
+    const size = bytes + websocketHeaderBytes;
+    if (!cluster!.listening() ||
+        (remoteBytes.get(target) ?? 0) + size > limits.socketBufferBytes - limits.socketControlBytes ||
+        totalBytes + size > limits.totalBufferBytes - limits.totalControlBytes ||
+        state.bytes + size > limits.accountBufferBytes - limits.accountControlBytes) return busy(ws, id);
+    const receipt = ws.data.flow ? JSON.stringify({ v: 0, t: "forwarded", id }) : "";
+    const receiptBytes = receipt ? Buffer.byteLength(receipt) + websocketHeaderBytes : 0;
+    if (receipt && !reserve(ws, receiptBytes, true)) return close(ws, 1013, "backpressure");
+    const number = String(++frameNumber);
+    chargeRemote(state, target, size);
+    remoteFrames.set(number, { ws, state, id, bytes: size, target, receipt, receiptBytes, timer: setTimeout(() => {
+      // The target may have the frame or not. `busy` would make the sender repeat an operation that may already have
+      // run, and `direct_unavailable` would call it undelivered. A disconnect after a send means uncertain delivery,
+      // which the sender must not replay (§11.13).
+      if (settleRemote(number)) close(ws, 1013, "backpressure");
+    }, REMOTE_RECEIPT_MS) });
+    // One connection carries all messages, so frames of one sender stay in order.
+    void cluster!.send(route.instance, `${number} ${state.account} ${device} ${route.gen} ${ws.data.credential!.device} ${ws.data.gen}\n${raw}`)
+      // Nobody listened, so the frame was certainly not delivered and the sender may try again.
+      .then(heard => { if (!heard) settleRemote(number, "busy"); }, () => { /* Unknown. An answer or the timer decides. */ });
+  }
+
+  /** Ends the wait for a remote admission and gives the sender its receipt. */
+  function settleRemote(number: string, admission?: Admission): boolean {
+    const frame = remoteFrames.get(number);
+    if (!frame) return false;
+    remoteFrames.delete(number);
+    clearTimeout(frame.timer);
+    const { ws, id, receipt, receiptBytes } = frame;
+    chargeRemote(frame.state, frame.target, -frame.bytes);
+    if (admission === "forwarded" && receipt && !ws.data.closing) {
+      if (!write(ws, receipt, receiptBytes)) close(ws, 1013, "backpressure");
+      return true;
+    }
+    if (receipt) release(ws, receiptBytes);
+    if (admission === "busy") busy(ws, id);
+    else if (admission === "unavailable") error(ws, "direct_unavailable", id);
+    return true;
   }
 
   function forward(ws: Socket, raw: string, bytes: number, inner: unknown, permitted: boolean) {
@@ -231,6 +465,11 @@ export async function startLiveRelay(options: Options) {
     const sender = ws.data.credential!;
     if (command.from !== sender.device) return error(ws, "from_mismatch", command.id);
     const target = ws.data.account!.routes.get(command.to);
+    const route = target || !cluster ? undefined : ws.data.account!.online?.get(command.to);
+    if (route && route.instance !== cluster!.instance && route.role !== sender.role) {
+      if (!permitted || !accepting) return busy(ws, command.id);
+      return forwardRemote(ws, raw, bytes, command.id, command.to, route);
+    }
     if (!target || !valid(target) || target.data.credential!.role === sender.role) return error(ws, "direct_unavailable", command.id);
     if (!permitted || !accepting) return busy(ws, command.id);
     const targetBytes = bytes + websocketHeaderBytes;
@@ -252,7 +491,7 @@ export async function startLiveRelay(options: Options) {
   function handle(ws: Socket, raw: string, at: number) {
     const current = ws.data.credential;
     if (current && !valid(ws)) return close(ws, 4401, "expired credential");
-    if (!current && at >= ws.data.opened + (ws.data.challenge ? 10_000 : 5000)) {
+    if (!current && !ws.data.claiming && at >= ws.data.opened + (ws.data.challenge ? 10_000 : 5000)) {
       return ws.data.challenge ? close(ws, 4401, "handshake timeout") : close(ws, 1008, "hello timeout");
     }
     const bytes = Buffer.byteLength(raw);
@@ -307,14 +546,17 @@ export async function startLiveRelay(options: Options) {
     return error(ws, "invalid");
   }
 
-  const full = () => !accepting || socketCount >= limits.maxConnections || preAuthCount >= MAX_PRE_AUTH;
+  const full = () => !accepting || fenced || socketCount >= limits.maxConnections || preAuthCount >= MAX_PRE_AUTH;
   const retryAfter = () => accepting ? "1" : "5";
   const rateLimited = JSON.stringify({ v: 0, t: "error", code: "rate_limited" });
   const path = (url: string | undefined) => url?.split("?", 1)[0];
   const server = createServer({ headersTimeout: 5000, requestTimeout: 10_000 }, (request, response) => {
     const headers = { Connection: "close" };
-    if (request.method === "GET" && path(request.url) === "/health") {
-      response.writeHead(accepting ? 200 : 503, headers).end(accepting ? "ok" : "unavailable");
+    if (request.method === "GET" && path(request.url) === "/health/live") {
+      response.writeHead(200, headers).end("ok");
+    } else if (request.method === "GET" && (path(request.url) === "/health" || path(request.url) === "/health/ready")) {
+      const healthy = ready && accepting && !fenced;
+      response.writeHead(healthy ? 200 : 503, headers).end(healthy ? "ok" : "unavailable");
     } else if (request.method === "GET" && path(request.url) === "/ws") {
       if (full()) response.writeHead(503, { ...headers, "Retry-After": retryAfter(), "Content-Type": "application/json" }).end(rateLimited);
       else response.writeHead(400, headers).end("upgrade failed");
@@ -366,13 +608,18 @@ export async function startLiveRelay(options: Options) {
     });
   });
 
+  if (options.cluster) {
+    const { prefix = "bosun:relay:", ...rest } = options.cluster;
+    cluster = await connectCluster({ ...rest, prefix, peer: onPeer, membership: onMembership,
+      handler: { event: onAccountEvent, resync: onResync } });
+  }
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen({ port: options.port ?? 0, host: hostname }, () => {
       server.off("error", reject);
       resolve();
     });
-  });
+  }).catch(async error => { await cluster?.close(); throw error; });
 
   function socketControl(ws: Socket, length: number, sendControl: () => void): boolean {
     const bytes = length + websocketHeaderBytes;
@@ -395,7 +642,9 @@ export async function startLiveRelay(options: Options) {
       sync(ws);
       if (state.closing) continue;
       if (!state.credential) {
-        if (state.challenge && at >= state.opened + 10_000) close(ws, 4401, "handshake timeout");
+        if (state.claiming) {
+          if (at >= state.opened + 15_000) close(ws, 1013, "coordination unavailable");
+        } else if (state.challenge && at >= state.opened + 10_000) close(ws, 4401, "handshake timeout");
         else if (!state.challenge && at >= state.opened + 5000) close(ws, 1008, "hello timeout");
         continue;
       }
@@ -418,18 +667,25 @@ export async function startLiveRelay(options: Options) {
   timer.unref();
 
   async function drain() {
+    ready = false;
+    if (options.shutdownDelayMs) await Bun.sleep(options.shutdownDelayMs);
+    draining = true;
     accepting = false;
     const deadline = performance.now() + 5000;
     while (totalBytes > 0 && performance.now() < deadline) await Bun.sleep(20);
     clearInterval(timer);
-    for (const ws of connections) close(ws, 1012, `going_away:${250 + Math.floor(Math.random() * 4751)}`);
+    for (const ws of connections) close(ws, 1012, goingAway());
     // Peers which stopped reading cannot prolong shutdown while waiting for a close handshake.
     const force = setTimeout(() => { for (const socket of transports) socket.destroy(); }, 1000);
     try {
       await new Promise<void>(resolve => server.close(() => resolve()));
       while (transports.size) await Bun.sleep(10);
     }
-    finally { clearTimeout(force); }
+    finally {
+      clearTimeout(force);
+      for (const { timer } of remoteFrames.values()) clearTimeout(timer);
+      await cluster?.close();
+    }
   }
 
   return {

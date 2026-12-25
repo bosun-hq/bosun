@@ -19,6 +19,8 @@ const ACTIVITY_DISMISS_SECONDS = 180;
 const ACTIVITY_STALE_SECONDS = 240;
 // These unpadded lengths decode to exactly 768, 1536, or 2688 opaque bytes.
 const SEALED_LENGTHS = new Set([1024, 2048, 3584]);
+// These limits protect the providers from a runaway process. Each replica counts for itself, so the total grows with
+// the number of replicas. What an account may send is counted once for all replicas in RelayPush.
 const SERVICE_BURST = 60;
 const SERVICE_REFILL_MS = 1000;
 const TOKEN_LIMIT = 10;

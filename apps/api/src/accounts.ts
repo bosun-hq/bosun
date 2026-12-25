@@ -1,4 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { CoordinationError, type Cluster } from "@bosun/cluster";
 import { passkey } from "@better-auth/passkey";
 import { ed25519Verify, httpDeviceAuthDigest, parseDeviceHttpAuthHeader, sha256 } from "@bosun/crypto";
 import {
@@ -24,7 +25,10 @@ import { isPrivateStagingOtp, isStagingAccountOrigin, randomEmailOtp, stagingDel
 import { stagingOtpState, testerAttemptWindowMs } from "./staging-otp-state.ts";
 import { InProcessActorHost } from "./actor.ts";
 import { normalizeWebOrigins } from "./cors.ts";
+import { localNativeOAuthStates, sharedNativeOAuthStates, type NativeOAuthSession } from "./native-oauth-state.ts";
 import { oauthPage } from "./oauth-pages.ts";
+import { localOtpCooldown, sharedOtpCooldown } from "./otp-cooldown.ts";
+import { claimNonce, credentialKey, SharedBudget, sharedAuthRateLimit, type BudgetLimit } from "./shared-state.ts";
 
 export type Registration = "closed" | "invite" | "open";
 export type EmailSender = (message: { email: string; otp: string }) => Promise<void>;
@@ -64,7 +68,7 @@ interface Services {
   sponsorOnline(account: string): Awaitable<boolean>;
   sponsorReachable?(account: string): Awaitable<boolean>;
   listOf(account: string): Awaitable<DeviceList>;
-  online(account: string, device: string): boolean;
+  online(account: string, device: string): Awaitable<boolean>;
   notifyReset?(account: string): Awaitable<void>;
   disable(account: string): Awaitable<void>;
   withAccount?<T>(account: string, fn: () => Promise<T>): Promise<T>;
@@ -75,6 +79,8 @@ interface Services {
     abort(req: Request, ip: string): Promise<Response>;
   };
   webPushPublicKey?: string;
+  /** Shares sign-in state and limits with the other replicas. `withAccount` must then hold the shared account turn. */
+  cluster?: Cluster;
   now(): number;
 }
 
@@ -182,6 +188,8 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     return registration === "open" || (registration === "invite" && await invite(email));
   };
   const otpRecipients = new RateWindow(3);
+  const sharedOtpRecipients = services.cluster?.window("otp-recipient", 3);
+  const otpLimited = () => new APIError("TOO_MANY_REQUESTS", { code: "RATE_LIMITED", message: "Try again later" });
   const otpSendFailures = new WeakSet<object>();
   const testerOtp = options.stagingFixedOtp ? options.testerOtp : undefined;
   const fixedCode = testerOtp?.code;
@@ -210,13 +218,11 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
   const unlinkedId = (userId: string, providerId: string) => `bosun:unlinked-social:${userId}:${providerId}`;
   const UNLINK_FOREVER_MS = 100 * 365 * 24 * 3600_000;
 
-  type PendingNativeOAuth =
-    | { kind: "ok"; code: string; codeOnly: boolean; state: string; userId: string; email: string; cookie: string; expiresAt: number }
-    | { kind: "error"; state: string; error: string; expiresAt: number };
-  const pendingNativeOAuth = new Map<string, PendingNativeOAuth>();
-  const oauthPolls = new MessageBudget({ perSecond: 40, burst: 80 }, { perSecond: 2, burst: 20 });
-  const NATIVE_OAUTH_TTL_MS = 180_000;
-  const MAX_PENDING_NATIVE_OAUTH = 2_048;
+  const { cluster } = services;
+  const budget = (name: string, all: BudgetLimit, each: BudgetLimit) =>
+    cluster ? new SharedBudget(cluster, name, all, each) : new MessageBudget(all, each);
+  const nativeOAuth = cluster ? sharedNativeOAuthStates(cluster, options.secret) : localNativeOAuthStates(services.now);
+  const oauthPolls = budget("oauth-poll", { perSecond: 40, burst: 80 }, { perSecond: 2, burst: 20 });
   const oauthStateFromPollSecret = (pollSecret: string): string | null => {
     try {
       const raw = fromB64u(pollSecret);
@@ -238,7 +244,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     // Where the browser lands when a provider answers an attempt that Better Auth can no longer match.
     onAPIError: { errorURL: `${options.origin}/v0/auth/oauth/failed` },
     logger: { disabled: true },
-    rateLimit: { enabled: options.rateLimit ?? true },
+    rateLimit: { enabled: options.rateLimit ?? true, ...(cluster && { customStorage: sharedAuthRateLimit(cluster) }) },
     hooks: {
       before: createAuthMiddleware(async ctx => {
         // An explicit link of a provider the user unlinked earlier lifts the block on it.
@@ -248,6 +254,13 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
             const { adapter } = await auth.$context;
             await adapter.deleteMany({ model: "verification", where: [{ field: "identifier", value: unlinkedId(session.user.id, ctx.body.provider) }] });
           }
+        }
+        if (sharedOtpRecipients && options.rateLimit !== false) {
+          // `generateOTP` cannot wait, so the shared limit is applied before Better Auth creates the code.
+          const recipient = ctx.path === "/email-otp/request-email-change" ? ctx.body?.newEmail
+            : ctx.path === "/email-otp/send-verification-otp" && (ctx.body?.type === "sign-in" || ctx.body?.type === "change-email")
+              ? ctx.body.email : undefined;
+          if (typeof recipient === "string" && await sharedOtpRecipients.take(credentialKey(recipient.toLowerCase()))) throw otpLimited();
         }
         if (!options.stagingFixedOtp) return;
         if (testerOtp?.emails.size && ctx.path && testerSensitiveAuthPaths.has(ctx.path)) {
@@ -353,8 +366,8 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
         changeEmail: { enabled: true },
         generateOTP({ email, type }, ctx) {
           if (type === "sign-in" || type === "change-email") {
-            if (options.rateLimit !== false && !otpRecipients.take(email.toLowerCase(), performance.now())) {
-              throw new APIError("TOO_MANY_REQUESTS", { code: "RATE_LIMITED", message: "Try again later" });
+            if (!sharedOtpRecipients && options.rateLimit !== false && !otpRecipients.take(email.toLowerCase(), performance.now())) {
+              throw otpLimited();
             }
             if (isBuiltInFixture(email)) return stagingOtp;
             if (type === "sign-in" && isTester(email)) {
@@ -536,28 +549,14 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     db.query("INSERT INTO relay_join_announcements VALUES (?, ?, ?)").run(rv, account, at);
   });
 
-  const machineAuth = machineSignIn(services.now);
-  const loginRequests = new MessageBudget({ perSecond: 40, burst: 80 }, { perSecond: 2, burst: 32 });
-  const loginUsers = new MessageBudget({ perSecond: 30, burst: 60 }, { perSecond: 1, burst: 24 });
-  const loginMail = new MessageBudget({ perSecond: 10, burst: 40 }, { perSecond: 1 / 60, burst: 1 });
+  const machineAuth = machineSignIn(services.now, cluster);
+  const loginRequests = budget("login-request", { perSecond: 40, burst: 80 }, { perSecond: 2, burst: 32 });
+  const loginUsers = budget("login-user", { perSecond: 30, burst: 60 }, { perSecond: 1, burst: 24 });
+  const loginMail = budget("login-mail", { perSecond: 10, burst: 40 }, { perSecond: 1 / 60, burst: 1 });
   const loginActors = new InProcessActorHost();
-  const OTP_COOLDOWN_SECONDS = 60;
-  const OTP_COOLDOWN_MS = OTP_COOLDOWN_SECONDS * 1000;
-  const MAX_OTP_COOLDOWNS = 8_192;
-  const otpCooldownUntil = new Map<string, number>();
+  const otpCooldown = cluster ? sharedOtpCooldown(cluster) : localOtpCooldown(services.now);
   let lastPruned = 0;
   const emailEnabled = (email: string) => isFixtureEmail(email) || !!options.sendEmail;
-
-  function pruneOtpCooldowns(nowAt: number) {
-    for (const [key, until] of otpCooldownUntil) {
-      if (until <= nowAt) otpCooldownUntil.delete(key);
-    }
-    while (otpCooldownUntil.size >= MAX_OTP_COOLDOWNS) {
-      const oldest = otpCooldownUntil.keys().next().value;
-      if (oldest === undefined) break;
-      otpCooldownUntil.delete(oldest);
-    }
-  }
 
   const otpCooldownResponse = (retryAfter: number) => Response.json(
     { error: "rate_limit", code: "OTP_COOLDOWN", retryAfter },
@@ -610,49 +609,16 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
       return forward();
     }
 
-    const cooldownKey = `${type}:${normalizedEmail}`;
-
-    return loginActors.run("otp-send:" + normalizedEmail, async () => {
-      const nowAt = services.now();
-      const existingUntil = otpCooldownUntil.get(cooldownKey);
-      if (existingUntil !== undefined) {
-        if (nowAt < existingUntil) {
-          const retryAfter = Math.min(
-            OTP_COOLDOWN_SECONDS,
-            Math.max(1, Math.ceil((existingUntil - nowAt) / 1000)),
-          );
-          return otpCooldownResponse(retryAfter);
-        }
-        otpCooldownUntil.delete(cooldownKey);
-      }
-
-      pruneOtpCooldowns(nowAt);
-      const reservedUntil = nowAt + OTP_COOLDOWN_MS;
-      otpCooldownUntil.set(cooldownKey, reservedUntil);
-
-      let response: Response;
-      try {
-        response = await forward();
-      } catch (error) {
-        if (otpCooldownUntil.get(cooldownKey) === reservedUntil) {
-          otpCooldownUntil.delete(cooldownKey);
-        }
-        throw error;
-      }
-      if (response.status >= 500 || response.status === 400 || response.status === 422 || !response.ok) {
-        if (otpCooldownUntil.get(cooldownKey) === reservedUntil) {
-          otpCooldownUntil.delete(cooldownKey);
-        }
-      }
-      return response;
-    });
+    const result = await otpCooldown.run(type, normalizedEmail, forward);
+    return result instanceof Response ? result : otpCooldownResponse(result.retryAfter);
   }
 
-  function charge(budget: MessageBudget, key: string | undefined): boolean {
+  function charge(budget: MessageBudget | SharedBudget, key: string | undefined): Awaitable<boolean> {
+    if (budget instanceof SharedBudget) return budget.take(key);
     const at = performance.now();
     if (at - lastPruned >= 60_000) {
       lastPruned = at;
-      for (const limiter of [loginRequests, loginUsers, loginMail]) limiter.prune(at);
+      for (const limiter of [loginRequests, loginUsers, loginMail]) if (limiter instanceof MessageBudget) limiter.prune(at);
     }
     return budget.take(key, at);
   }
@@ -697,7 +663,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     const beginRegistration = op === "/passkeys/begin" && req.method === "GET";
     if (!read && !beginRegistration && req.method !== "POST") return reject("not_found", 404);
     if (!isAllowedOrigin(req.headers.get("Origin"))) return reject("forbidden", 403);
-    if (!charge(loginRequests, clientIp || undefined)) return throttled(2);
+    if (!await charge(loginRequests, clientIp || undefined)) return throttled(2);
     const headers = new Headers({ Origin: options.origin });
     const cookies = req.headers.get("Cookie");
     if (cookies) headers.set("Cookie", cookies);
@@ -719,7 +685,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     if (op === "/reauth/passkey/begin" || op === "/reauth/passkey/finish") {
       const scope = body.account;
       if (!isAccountId(scope)) return reject("invalid", 400);
-      if (!charge(loginUsers, "reauth:" + scope)) return throttled(2);
+      if (!await charge(loginUsers, "reauth:" + scope)) return throttled(2);
       const { adapter } = await auth.$context;
       if (op.endsWith("/begin")) {
         if (!(exact("account") || (exact("account", "email") && email))) return reject("invalid", 400);
@@ -763,8 +729,8 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
         return reject("invalid", 400);
       }
       const scope = body.account;
-      if (!charge(loginUsers, "reauth:" + scope)) return throttled(2);
-      if (begin && !charge(loginMail, "reauth:" + scope)) return throttled(60);
+      if (!await charge(loginUsers, "reauth:" + scope)) return throttled(2);
+      if (begin && !await charge(loginMail, "reauth:" + scope)) return throttled(60);
       return locked(body.account, async () => {
         const owner = await findUser(email);
         const account = owner && await webAccount(owner.id);
@@ -784,7 +750,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     if (!current) return reject("unauthorized", 401);
     const bound = await webAccount(current.user.id);
     if (!bound || bound.disabled) return reject(bound?.disabled ? "disabled" : "forbidden", 403);
-    if (!charge(loginUsers, bound.accountId)) return throttled(2);
+    if (!await charge(loginUsers, bound.accountId)) return throttled(2);
     if (!read && isTester(current.user.email)) return reject(testerReauthError, 403);
     if (!read && !fresh(current.session)) return reject("reauth_required", 403);
 
@@ -867,7 +833,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
         // is suppressed. The built-in fixtures stay in their original email-change group.
         if (isBuiltInFixture(user.email) !== isBuiltInFixture(email)) return reject("forbidden", 403);
         if (!isBuiltInFixture(email) && !options.sendEmail) return reject("unavailable", 503);
-        if (begin && (!charge(loginMail, "change:" + bound.accountId) || !charge(loginMail, "destination:" + email))) {
+        if (begin && (!await charge(loginMail, "change:" + bound.accountId) || !await charge(loginMail, "destination:" + email))) {
           return throttled(60);
         }
         const response = begin
@@ -906,7 +872,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     const known = (await services.listOf(account.accountId)).entries.find(entry => entry.op === "add" && entry.device === notice.device);
     if (known?.op === "add" && known.role !== notice.role) return reject("invalid", 400);
     if (scoped) {
-      const reserved = machineAuth.reserve(scoped.token);
+      const reserved = await machineAuth.reserve(scoped.token);
       if (reserved === "invalid") return reject("unauthorized", 401);
       if (reserved === "in_flight") return reject("rate_limit", 429);
     }
@@ -916,18 +882,19 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     try {
       code = await services.announce(account.accountId, notice, claim);
     } catch (error) {
-      if (scoped) machineAuth.release(scoped.token);
+      if (scoped) await machineAuth.release(scoped.token);
       throw error;
     }
     if (scoped) {
-      if (code === "no_sponsor" || code === "rate_limit") machineAuth.release(scoped.token);
-      else machineAuth.consume(scoped.token);
+      if (code === "no_sponsor" || code === "rate_limit") await machineAuth.release(scoped.token);
+      else await machineAuth.consume(scoped.token);
     }
     if (code) return reject(code, code === "expired" ? 410 : code === "rate_limit" ? 429 : 409);
     return new Response(null, { status: 204, headers: noStore });
   }
 
   const vaultReads = new Map<string, number[]>();
+  const sharedVaultReads = cluster?.window("vault-read", 10, 3_600_000);
   const deviceAuthNonces = new Map<string, number>();
   const VAULT_MAX_READS_HOUR = 10;
   const VAULT_HOUR_MS = 3_600_000;
@@ -967,11 +934,13 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     return row ? { slot: row.slot, generation: row.generation, envelope: row.envelope, updatedAt: row.updated_at } : null;
   }
 
-  async function putVaultRow(accountId: string, slot: string, generation: number, envelope: string, updatedAt: number) {
-    if (pg) return pg.putVault(accountId, slot, generation, envelope, updatedAt);
+  /** False if the slot no longer holds `prior`. */
+  async function putVaultRow(accountId: string, slot: string, generation: number, envelope: string, updatedAt: number, prior: string | undefined) {
+    if (pg) return pg.putVault(accountId, slot, generation, envelope, updatedAt, prior);
     sqlite!.db.query(
       "INSERT INTO account_key_vaults (account, slot, generation, envelope, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(account, slot) DO UPDATE SET generation = excluded.generation, envelope = excluded.envelope, updated_at = excluded.updated_at",
     ).run(accountId, slot, generation, envelope, updatedAt);
+    return true;
   }
 
   async function deleteVaultRow(accountId: string, slot?: string) {
@@ -985,7 +954,8 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     sqlite!.db.query("DELETE FROM account_key_vaults WHERE account = ? AND generation < ?").run(accountId, minGeneration);
   }
 
-  function takeVaultRead(accountId: string): boolean {
+  async function takeVaultRead(accountId: string): Promise<boolean> {
+    if (sharedVaultReads) return await sharedVaultReads.take(accountId) === 0;
     const at = services.now();
     const cutoff = at - VAULT_HOUR_MS;
     if (vaultReads.size > 2_048) {
@@ -1026,13 +996,17 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     if (!ed25519Verify(member.sign, digest, fromB64u(parsed.sig))) return null;
     // Atomically check & reserve nonce after signature verification; expiry covers future-skewed timestamps.
     const nowAt = services.now();
+    const nonceUntil = Math.max(nowAt, parsed.ts) + DEVICE_AUTH_WINDOW_MS;
+    if (cluster) {
+      return await claimNonce(cluster, "vault", nonceKey, nonceUntil - nowAt) ? { account: parsed.account, device: parsed.device } : null;
+    }
     for (const [k, exp] of deviceAuthNonces) if (exp <= nowAt) deviceAuthNonces.delete(k);
     if (deviceAuthNonces.has(nonceKey)) return null;
     if (deviceAuthNonces.size >= MAX_DEVICE_AUTH_NONCES) {
       const oldest = deviceAuthNonces.keys().next().value;
       if (oldest !== undefined) deviceAuthNonces.delete(oldest);
     }
-    deviceAuthNonces.set(nonceKey, Math.max(nowAt, parsed.ts) + DEVICE_AUTH_WINDOW_MS);
+    deviceAuthNonces.set(nonceKey, nonceUntil);
     return { account: parsed.account, device: parsed.device };
   }
 
@@ -1047,26 +1021,26 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
 
     if (req.method === "GET") {
       if (!slot) {
-        if (options.rateLimit !== false && !charge(loginRequests, clientIp)) return throttled(2);
+        if (options.rateLimit !== false && !await charge(loginRequests, clientIp)) return throttled(2);
         const header = req.headers.get("Authorization");
         if (!header?.startsWith("Bosun-Device ")) return reject("unauthorized", 401);
         const parsedHeader = parseDeviceHttpAuthHeader(header);
         if (!parsedHeader) return reject("unauthorized", 401);
         const accountId = parsedHeader.account;
-        if (options.rateLimit !== false && !charge(loginUsers, "vault:" + accountId)) return throttled(2);
+        if (options.rateLimit !== false && !await charge(loginUsers, "vault:" + accountId)) return throttled(2);
         return locked(accountId, async () => {
           const verified = await verifyDeviceHttpAuth(req, path, new Uint8Array());
           if (!verified || verified.account !== accountId) return reject("unauthorized", 401);
           return json({ vaults: await vaultSummaries(verified.account) });
         });
       }
-      if (options.rateLimit !== false && !charge(loginRequests, clientIp)) return throttled(2);
+      if (options.rateLimit !== false && !await charge(loginRequests, clientIp)) return throttled(2);
       const session = await loginSession(req.headers);
       if (!session) return reject("unauthorized", 401);
       const account = await webAccount(session.user.id);
       if (!account) return reject("not_found", 404);
       if (account.disabled) return reject("disabled", 403);
-      if (options.rateLimit !== false && !takeVaultRead(account.accountId)) return reject("rate_limit", 429);
+      if (options.rateLimit !== false && !await takeVaultRead(account.accountId)) return reject("rate_limit", 429);
       const [row, list] = await Promise.all([getVaultRow(account.accountId, slot), services.listOf(account.accountId)]);
       if (!row || row.generation !== list.recoveryGeneration) return reject("not_found", 404);
       return json({ envelope: JSON.parse(row.envelope), updatedAt: row.updatedAt });
@@ -1074,7 +1048,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
 
     if (req.method === "PUT") {
       if (!slot) return reject("invalid", 400);
-      if (options.rateLimit !== false && !charge(loginRequests, clientIp)) return throttled(2);
+      if (options.rateLimit !== false && !await charge(loginRequests, clientIp)) return throttled(2);
       const body = await smallJson(req, "application/json", 8192);
       if (body === "too_large") return reject("invalid", 413);
       if (body === "invalid") return reject("invalid", 400);
@@ -1096,7 +1070,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
         if (account.disabled) return reject("disabled", 403);
         accountId = account.accountId;
       }
-      if (options.rateLimit !== false && !charge(loginUsers, "vault:" + accountId)) return throttled(2);
+      if (options.rateLimit !== false && !await charge(loginUsers, "vault:" + accountId)) return throttled(2);
       let rawEnvelope: unknown;
       try { rawEnvelope = JSON.parse(body.text); } catch { return reject("invalid", 400); }
       return locked(accountId, async () => {
@@ -1122,19 +1096,21 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
           } catch { /* Replace unreadable legacy row. */ }
         }
         const updatedAt = services.now();
-        await putVaultRow(accountId, slot, envelope.generation, JSON.stringify(envelope), updatedAt);
+        if (!await putVaultRow(accountId, slot, envelope.generation, JSON.stringify(envelope), updatedAt, prior?.envelope)) {
+          return reject("stale_vault_rev", 409);
+        }
         return json({ slot, generation: envelope.generation, rev: envelope.rev, updatedAt });
       });
     }
 
     if (req.method === "DELETE") {
-      if (options.rateLimit !== false && !charge(loginRequests, clientIp)) return throttled(2);
+      if (options.rateLimit !== false && !await charge(loginRequests, clientIp)) return throttled(2);
       const header = req.headers.get("Authorization");
       if (!header?.startsWith("Bosun-Device ")) return reject("unauthorized", 401);
       const parsedHeader = parseDeviceHttpAuthHeader(header);
       if (!parsedHeader) return reject("unauthorized", 401);
       const accountId = parsedHeader.account;
-      if (options.rateLimit !== false && !charge(loginUsers, "vault:" + accountId)) return throttled(2);
+      if (options.rateLimit !== false && !await charge(loginUsers, "vault:" + accountId)) return throttled(2);
       return locked(accountId, async () => {
         const verified = await verifyDeviceHttpAuth(req, path, new Uint8Array());
         if (!verified || verified.account !== accountId) return reject("unauthorized", 401);
@@ -1144,17 +1120,6 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     }
 
     return reject("method_not_allowed", 405);
-  }
-
-  function prunePendingOAuth(nowAt: number) {
-    for (const [k, v] of pendingNativeOAuth) {
-      if (v.expiresAt <= nowAt) pendingNativeOAuth.delete(k);
-    }
-    while (pendingNativeOAuth.size >= MAX_PENDING_NATIVE_OAUTH) {
-      const oldest = pendingNativeOAuth.keys().next().value;
-      if (oldest === undefined) break;
-      pendingNativeOAuth.delete(oldest);
-    }
   }
 
   /**
@@ -1194,7 +1159,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
   };
 
   async function handleNativeOAuthStart(req: Request, clientIp: string): Promise<Response> {
-    if (options.rateLimit !== false && !charge(loginRequests, clientIp)) return throttled(2);
+    if (options.rateLimit !== false && !await charge(loginRequests, clientIp)) return throttled(2);
     const params = new URL(req.url).searchParams;
     const returns = params.get("return") ?? "ask";
     if (returns !== "ask" && returns !== "app" && !(/^[1-9]\d{3,4}$/.test(returns) && Number(returns) >= 1024 && Number(returns) <= 65535)) {
@@ -1251,10 +1216,8 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
       // Record nothing: this browser has no say over the attempt behind `state`.
       return oauthPage({ result: "failed", title: "登录未完成", detail: "这个登录请求不是从当前浏览器发起的，请返回 Bosun 重试。", link: "bosun://auth/callback?error=oauth_failed", follow: true });
     }
-    const nowAt = services.now();
-    const fail = (error: string, title: string, detail: string) => {
-      prunePendingOAuth(nowAt);
-      pendingNativeOAuth.set(state, { kind: "error", state, error, expiresAt: nowAt + NATIVE_OAUTH_TTL_MS });
+    const fail = async (error: string, title: string, detail: string) => {
+      await nativeOAuth.fail(state, error);
       const link = `bosun://auth/callback?state=${encodeURIComponent(state)}&error=${encodeURIComponent(error)}`;
       return returns === "app" ? oauthSeeOther(link, state) : oauthPage({ result: "failed", title, detail, link, follow: true });
     };
@@ -1272,17 +1235,9 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
         confirm: { state, email: session.user.email },
       });
     }
-    prunePendingOAuth(nowAt);
     const code = b64u(crypto.getRandomValues(new Uint8Array(32)));
-    pendingNativeOAuth.set(state, {
-      kind: "ok",
-      code,
-      codeOnly: returns !== "ask",
-      state,
-      userId: session.user.id,
-      email: session.user.email,
-      cookie: sessionCookie,
-      expiresAt: nowAt + NATIVE_OAUTH_TTL_MS,
+    await nativeOAuth.finish(state, {
+      code, codeOnly: returns !== "ask", userId: session.user.id, email: session.user.email, cookie: sessionCookie,
     });
     const redeem = `code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`;
     if (returns === "app") return oauthSeeOther(`bosun://auth/callback?${redeem}`, state);
@@ -1294,7 +1249,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
 
   const oauthDonePage = (link: string, follow = true) => oauthPage({ result: "done", title: "登录成功", detail: "正在回到 Bosun，这个页面可以关掉了。", link, follow });
 
-  function nativeOAuthSessionResponse(entry: Extract<PendingNativeOAuth, { kind: "ok" }>): Response {
+  function nativeOAuthSessionResponse(entry: NativeOAuthSession): Response {
     const headers = new Headers(noStore);
     const secureAttr = url.protocol === "https:" ? "; Secure" : "";
     const sameSite = crossOriginHttps ? "None" : "Lax";
@@ -1304,7 +1259,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
 
   async function handleNativeOAuthExchange(req: Request, clientIp: string): Promise<Response> {
     if (!isAllowedOrigin(req.headers.get("Origin"))) return reject("forbidden", 403);
-    if (options.rateLimit !== false && !charge(loginRequests, clientIp)) return throttled(2);
+    if (options.rateLimit !== false && !await charge(loginRequests, clientIp)) return throttled(2);
     const body = await smallJson(req, "application/json", 2048);
     if (typeof body !== "object") return reject("invalid", body === "too_large" ? 413 : 400);
     let parsed: { code?: unknown; state?: unknown; pollSecret?: unknown };
@@ -1312,21 +1267,13 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     if (typeof parsed?.code !== "string" || typeof parsed?.state !== "string" || typeof parsed?.pollSecret !== "string") return reject("invalid", 400);
     // The deep link carries the code and state; only the client that started the flow holds the secret behind the state.
     if (oauthStateFromPollSecret(parsed.pollSecret) !== parsed.state) return reject("invalid_code", 400);
-    const entry = pendingNativeOAuth.get(parsed.state);
-    if (!entry || entry.expiresAt <= services.now()) {
-      pendingNativeOAuth.delete(parsed.state);
-      return reject("invalid_code", 400);
-    }
-    if (entry.kind !== "ok" || entry.code !== parsed.code) {
-      return reject("invalid_code", 400);
-    }
-    pendingNativeOAuth.delete(parsed.state);
-    return nativeOAuthSessionResponse(entry);
+    const session = await nativeOAuth.exchange(parsed.state, parsed.code);
+    return session ? nativeOAuthSessionResponse(session) : reject("invalid_code", 400);
   }
 
   async function handleNativeOAuthPoll(req: Request, clientIp: string): Promise<Response> {
     if (!isAllowedOrigin(req.headers.get("Origin"))) return reject("forbidden", 403);
-    if (options.rateLimit !== false && !charge(oauthPolls, clientIp || undefined)) return throttled(2);
+    if (options.rateLimit !== false && !await charge(oauthPolls, clientIp || undefined)) return throttled(2);
     const body = await smallJson(req, "application/json", 1024);
     if (typeof body !== "object") return reject("invalid", body === "too_large" ? 413 : 400);
     let parsed: { pollSecret?: unknown };
@@ -1334,19 +1281,17 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     if (typeof parsed?.pollSecret !== "string") return reject("invalid", 400);
     const state = oauthStateFromPollSecret(parsed.pollSecret);
     if (!state) return reject("invalid", 400);
-    const entry = pendingNativeOAuth.get(state);
-    // This attempt was finished without a confirmation, so the poll secret alone must not collect it.
-    if (!entry || (entry.kind === "ok" && entry.codeOnly && entry.expiresAt > services.now())) return json({ status: "pending" }, 202);
-    pendingNativeOAuth.delete(state);
-    if (entry.expiresAt <= services.now()) return reject("expired", 410);
-    if (entry.kind === "error") return reject(entry.error, 400);
-    return nativeOAuthSessionResponse(entry);
+    // An attempt that finished without a confirmation stays pending here: the poll secret alone must not collect it.
+    const result = await nativeOAuth.poll(state);
+    if (result.status === "ok") return nativeOAuthSessionResponse(result.session);
+    if (result.status === "pending") return json({ status: "pending" }, 202);
+    return result.status === "expired" ? reject("expired", 410) : reject(result.error, 400);
   }
 
   async function handleMachineEmailSignIn(req: Request, path: string, clientIp: string): Promise<Response> {
     const reqOrigin = req.headers.get("Origin");
     if (reqOrigin && !isAllowedOrigin(reqOrigin)) return reject("forbidden", 403);
-    if (options.rateLimit !== false && !charge(loginRequests, clientIp)) return throttled(2);
+    if (options.rateLimit !== false && !await charge(loginRequests, clientIp)) return throttled(2);
     const body = await smallJson(req);
     if (body === "too_large") return reject("invalid", 413);
     if (body === "invalid") return reject("invalid", 400);
@@ -1367,7 +1312,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
 
     if (path.endsWith("/start")) {
       if (Object.keys(raw).length !== 2) return reject("invalid", 400);
-      if (options.rateLimit !== false && !charge(loginMail, "machine:" + email)) return throttled(60);
+      if (options.rateLimit !== false && !await charge(loginMail, "machine:" + email)) return throttled(60);
       if (!owner || !existingAccount || existingAccount.disabled) return json({ ok: true });
       try {
         const sendResp = await auth.api.sendVerificationOTP({ headers, body: { email, type: "sign-in" }, asResponse: true });
@@ -1384,7 +1329,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     if (Object.keys(raw).length !== 3 || typeof raw.otp !== "string" || !/^\d{6}$/.test(raw.otp.trim())) {
       return reject("invalid", 400);
     }
-    if (options.rateLimit !== false && !charge(loginUsers, "machine:" + email)) return throttled(2);
+    if (options.rateLimit !== false && !await charge(loginUsers, "machine:" + email)) return throttled(2);
     if (!owner || !existingAccount || existingAccount.disabled) return reject("invalid_code", 401);
     const signInResponse = await auth.api.signInEmailOTP({
       headers,
@@ -1405,7 +1350,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     const account = await webAccount(session.user.id);
     if (!account) return reject("no_account", 403);
     if (account.disabled) return reject("disabled", 403);
-    const issued = machineAuth.issueDirect(account.accountId, session.user.id, raw.device, clientIp);
+    const issued = await machineAuth.issueDirect(account.accountId, session.user.id, raw.device, clientIp);
     if ("error" in issued && issued.error) return reject(issued.error, issued.status);
     return json(issued);
   }
@@ -1441,8 +1386,10 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
         if (entry.op === "add") added.set(entry.device, entry.at);
         if (entry.op === "revoke") revoked.set(entry.device, entry.at);
       }
+      const online = new Set<string>();
+      for (const device of added.keys()) if (await services.online(account.accountId, device)) online.add(device);
       const rows = entries.flatMap(entry => entry.op === "add" ? [
-        `<tr><td>${escape(entry.device)}</td><td>${entry.role}</td><td>${iso(added.get(entry.device))}</td><td>${iso(revoked.get(entry.device))}</td><td>${services.online(account.accountId, entry.device) ? "Online" : "Offline"}</td><td>${iso(lastSeen.get(entry.device))}</td></tr>`,
+        `<tr><td>${escape(entry.device)}</td><td>${entry.role}</td><td>${iso(added.get(entry.device))}</td><td>${iso(revoked.get(entry.device))}</td><td>${online.has(entry.device) ? "Online" : "Offline"}</td><td>${iso(lastSeen.get(entry.device))}</td></tr>`,
       ] : []).join("");
       devices = `<p>${escape(account.accountId)}</p><table><thead><tr><th>Device</th><th>Role</th><th>Added</th><th>Revoked</th><th>Presence</th><th>Last seen</th></tr></thead><tbody>${rows}</tbody></table>`;
     }
@@ -1456,6 +1403,15 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
   }
 
   async function fetch(req: Request, path: string, clientIp: string): Promise<Response> {
+    try { return await route(req, path, clientIp); }
+    catch (error) {
+      // Shared limits and one-time state cannot be checked now. Refuse instead of deciding on local state.
+      if (!(error instanceof CoordinationError)) throw error;
+      return Response.json({ error: "unavailable" }, { status: 503, headers: { ...noStore, "Retry-After": "2" } });
+    }
+  }
+
+  async function route(req: Request, path: string, clientIp: string): Promise<Response> {
     await ready;
     if (path === LOGIN_METHODS_PATH || path.startsWith(LOGIN_METHODS_PATH + "/")) return loginMethods(req, path, clientIp);
     if (path.startsWith("/api/auth/")) {
@@ -1522,16 +1478,19 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
       try {
         const raw = typeof body === "object" && JSON.parse(body.text);
         if (!raw || typeof raw !== "object" || Array.isArray(raw) || Object.keys(raw).length !== 1) return reject("invalid", 400);
-        const result = path.endsWith("/start") ? machineAuth.start(raw.device, clientIp) : machineAuth.poll(raw.poll);
+        const result = await (path.endsWith("/start") ? machineAuth.start(raw.device, clientIp) : machineAuth.poll(raw.poll));
         if (result.error) return reject(result.error, result.status);
         return json(result);
-      } catch { return reject("invalid", 400); }
+      } catch (error) {
+        if (error instanceof CoordinationError) throw error;
+        return reject("invalid", 400);
+      }
     }
     if (path === "/v0/join-announcements" && req.method === "POST") {
       const authorization = req.headers.get("Authorization");
       if (authorization?.startsWith("BosunMachine ")) {
         const token = authorization.slice("BosunMachine ".length);
-        const binding = machineAuth.session(token);
+        const binding = await machineAuth.session(token);
         if (!binding) return reject("unauthorized", 401);
         return announce(req, binding.user, { ...binding, token });
       }
@@ -1571,7 +1530,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
         const body = await smallJson(req, "application/x-www-form-urlencoded");
         if (typeof body !== "object") return reject("invalid", 400);
         const code = new URLSearchParams(body.text).get("code");
-        const failure = machineAuth.approve(code ?? "", account.accountId, user.id);
+        const failure = await machineAuth.approve(code ?? "", account.accountId, user.id);
         if (failure === "rate_limit") return reject(failure, 429);
         if (failure) return html('<h1>Invalid or expired code</h1><a href="/admin/machine-sign-in">Try again</a>');
         return html("<h1>CLI sign-in approved</h1><p>Return to the terminal and complete pairing with an existing Bosun client.</p>");

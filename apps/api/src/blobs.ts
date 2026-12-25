@@ -40,7 +40,14 @@ const STORE_WRITE_GRACE_MS = 2 * STORE_WRITE_TIMEOUT_MS;
 const DELETE_RETRY_MS = 120_000;
 const DEFAULT_RETENTION_MS = 90 * 86_400_000;
 export const BLOB_UPLOAD_PATH = "/v0/blobs/";
+/** Uploads that one process buffers at a time. The limit protects its memory, so each replica has its own. */
 const MAX_UPLOADS = 2;
+// How long an upload claim lasts without renewal, and when it is renewed. Replicas compare it with their own
+// clocks, so the difference between the two must exceed the clock skew.
+const UPLOAD_CLAIM_MS = 90_000;
+const UPLOAD_RENEW_MS = 20_000;
+// The object store accepts a signed write until its timeout after signing. Do not start one with less room than that.
+const STORE_WRITE_START_MS = 60_000;
 
 export interface BlobObjects {
   put(key: string, bytes: Uint8Array<ArrayBuffer>, signal: AbortSignal): Promise<void>;
@@ -94,6 +101,8 @@ export interface BlobOptions {
   retentionMs?: number;
   now?: () => number;
   managed?: (account: string) => boolean;
+  /** Other replicas serve the same database. Upload claims then need a lifetime of their own. */
+  replicated?: boolean;
   active: (member: Member) => boolean | Promise<boolean>;
 }
 
@@ -117,8 +126,14 @@ function isLoopbackHost(hostname: string): boolean {
   return lower === "localhost" || lower === "[::1]" || lower === "::1" || /^127(?:\.\d{1,3}){3}$/.test(lower);
 }
 
-/** One relay process owns the SQLite store. Persist object keys before writes so a
- * restarted process can clean up a generation without ever serving it. */
+/**
+ * Persists object keys before writes, so that any process can clean up a generation without ever serving it.
+ *
+ * `cleanup_after` is the claim on a row's objects. Whoever writes or deletes them first moves it into the future with a
+ * conditional update, and every later step requires the value that this holder wrote. A claim can only be taken once
+ * the previous value has passed, so a new value is always larger and a holder that lost its claim changes nothing.
+ * `leases` lets one process see its own claims without a query. Replicas depend on the column alone.
+ */
 export class BlobService {
   private readonly now: () => number;
   private readonly quota: number;
@@ -196,10 +211,15 @@ export class BlobService {
       () => installCheckpoint(checkpoint, this.now(), this.retention, accountLimit, this.db instanceof Database), true);
   }
 
+  /** Orders operations of this process. Transactions take the account's advisory locks to order those of all replicas. */
   serialize<T>(account: string, operation: () => T | Promise<T>): Promise<T> {
     return this.actors.run(account, operation);
   }
 
+  /**
+   * Whether this process still works on the blob. For other replicas the purge relies on `cleanup_after`: the deletion
+   * marker copies it to `retry_at` of every object, and makes every later step of the holder fail.
+   */
   hasLease(account: string, blob: string) {
     return this.leases.has(reservationKey({ account, blob }));
   }
@@ -295,7 +315,7 @@ export class BlobService {
           const destination = row.published_key ?? (row.thread
             ? `managed/blobs/${account}/${row.thread}/${blob}/${crypto.randomUUID()}`
             : `blobs/${lease}`);
-          if (!await this.updateIn(db, row, "published_key = ?, cleanup_after = ?", destination, at + STORE_WRITE_GRACE_MS)) {
+          if (!await this.hold(row, at + STORE_WRITE_GRACE_MS, { set: ["published_key = ?", destination], db })) {
             return reject("blob_missing");
           }
           return { lease, copy: async () => {
@@ -370,38 +390,56 @@ export class BlobService {
           !await this.opts.active(row) || (row.thread && await this.scopedAccess(this.db, row, row.thread))) return response(404);
       if (this.busy(row, this.now())) return response(409, "busy");
       if (this.uploads >= MAX_UPLOADS) return response(503);
-      if (!await this.update(row, "state = 'uploading'")) return response(404);
-      this.leases.add(reservationKey(row));
       this.uploads++;
+      try {
+        // Without renewal another replica may reset the upload. A single process keeps it for as long as it lives.
+        const until = this.opts.replicated ? this.now() + UPLOAD_CLAIM_MS : row.cleanup_after;
+        if (!await this.hold(row, until, { set: ["state = 'uploading'"], where: ["ticket = ? AND state = ?", hash, row.state] })) {
+          this.uploads--;
+          return response(404);
+        }
+      } catch (error) {
+        this.uploads--;
+        throw error;
+      }
+      this.leases.add(reservationKey(row));
       return row;
     });
     if (claimed instanceof Response) return claimed;
 
     const row = claimed;
     const lease = reservationKey(row);
-    const signal = this.reservationSignal(row);
+    const claim = this.renewClaim(row);
+    const signal = AbortSignal.any([this.reservationSignal(row), claim.lost]);
     try {
-      const bytes = await this.readUpload(req, row, signal);
+      let bytes;
+      try { bytes = await this.readUpload(req, row, signal); } finally { await claim.stop(); }
       if (signal.aborted || row.expires <= this.now() || !await this.opts.active(row)) return response(404);
       if (bytes === null) {
-        if (!await this.update(row, "state = 'deleting', ticket = NULL")) return response(404);
+        if (!await this.hold(row, row.cleanup_after, { set: ["state = 'deleting', ticket = NULL"] })) return response(404);
         await this.remove(row, row.checkpoint_stage ? "reset" : "delete");
         return response(422, "blob_mismatch");
       }
       if (row.state !== "ready") {
         const prefix = row.thread ? `managed/upload/${row.account}/${row.thread}/${row.blob}` : `upload/${lease}`;
         const key = row.object_key || `${prefix}/${crypto.randomUUID()}`;
-        if (!await this.update(row, "object_key = ?, cleanup_after = ?", key, this.now() + STORE_WRITE_GRACE_MS)) return response(404);
+        if (!await this.hold(row, this.now() + STORE_WRITE_GRACE_MS, { set: ["object_key = ?", key] })) return response(404);
+        this.requireWriteTime(row);
         await this.opts.objects.put(key, bytes, signal);
-        await this.update(row, "cleanup_after = 0");
       }
-      if (signal.aborted || row.expires <= this.now() || !await this.opts.active(row)) return response(404);
-      const ready = await this.markAvailable(row, "ready", row.expires);
-      return ready ? response(201) : response(404);
+      if (signal.aborted || row.expires <= this.now() || !await this.opts.active(row)) {
+        await this.hold(row, 0);
+        return response(404);
+      }
+      return await this.markAvailable(row, "ready", row.expires) ? response(201) : response(404);
     } catch {
       return response(signal.aborted ? 404 : 503);
     } finally {
-      try { await this.update(row, "ticket = NULL"); } finally {
+      // The ticket identifies this upload, also after its claim has ended.
+      try {
+        await this.query(this.db, "UPDATE relay_blobs SET ticket = NULL WHERE account = ? AND blob = ? AND ticket = ?",
+          row.account, row.blob, hash);
+      } finally {
         this.leases.delete(lease);
         this.uploads--;
       }
@@ -443,26 +481,29 @@ export class BlobService {
     try {
       if (row.state === "presigned") {
         if (!row.object_key || !this.opts.objects.head) {
-          await this.update(row, "published_key = NULL, cleanup_after = 0");
+          await this.hold(row, 0, { set: ["published_key = NULL"] });
           return "blob_missing";
         }
         const meta = await this.opts.objects.head(row.object_key, signal);
         if (!meta) {
           // Staged object has not landed in S3 yet; clear published_key/cleanup_after so client can retry commit.
-          await this.update(row, "published_key = NULL, cleanup_after = 0");
+          await this.hold(row, 0, { set: ["published_key = NULL"] });
           return "blob_missing";
         }
         if (meta.contentLength !== row.bytes) {
-          if (await this.update(row, "state = 'deleting', ticket = NULL")) {
+          if (await this.hold(row, row.cleanup_after, { set: ["state = 'deleting', ticket = NULL"] })) {
             await this.remove(row, row.checkpoint_stage ? "reset" : "delete");
           }
           return "blob_missing";
         }
       }
+      this.requireWriteTime(row);
       await this.opts.objects.copy(row.object_key, destination, signal);
-      await this.update(row, "cleanup_after = 0");
-      if (signal.aborted || row.expires <= this.now()) return "blob_missing";
-      if (!await this.opts.active(member)) return "invalid";
+      const late = signal.aborted || row.expires <= this.now();
+      if (late || !await this.opts.active(member)) {
+        await this.hold(row, 0);
+        return late ? "blob_missing" : "invalid";
+      }
       const expiresAt = row.checkpoint_stage ? row.expires : this.now() + this.retention;
       return await this.markAvailable(row, "committed", expiresAt) ? expiresAt : "blob_missing";
     } catch {
@@ -768,24 +809,21 @@ export class BlobService {
         const { account, blob } = candidate;
         const lease = reservationKey(candidate);
         if (this.leases.has(lease)) continue;
-        const job = await this.actors.run(account, async () => {
-          // Re-check under the same account queue that installs pins and issues tickets.
-          const row = await this.find(account, blob);
+        const job = await this.actors.run(account, () => this.transaction(async db => {
+          // Re-check under the locks that install pins and issue tickets. The claim keeps other replicas off the
+          // objects, and lets a DELETE that this process may not see through settle before the next attempt.
+          if (!(db instanceof Database)) await this.lockQuota(db, account);
+          const row = await this.find(account, blob, db);
           if (!row || row.purge_thread !== null || this.leases.has(lease) || row.cleanup_after > this.now()) return;
           const expired = (row.expires <= this.now() && !row.pinned) || row.state === "deleting";
           if (!expired && row.state !== "uploading" && !(row.state === "committed" && row.published_key && row.object_key)) return;
-          this.leases.add(lease);
-          try {
-            if (expired && !await this.update(row, "state = 'deleting', ticket = NULL")) {
-              this.leases.delete(lease);
-              return;
-            }
-            return { row, action: expired ? "delete" : row.state === "uploading" ? "reset" : "dropStage" } as const;
-          } catch (error) {
-            this.leases.delete(lease);
-            throw error;
-          }
-        });
+          if (!await this.hold(row, this.now() + DELETE_RETRY_MS,
+            { db, ...(expired && { set: ["state = 'deleting', ticket = NULL"] as const }) })) return;
+          return { row, action: expired ? "delete" : row.state === "uploading" ? "reset" : "dropStage" } as const;
+        }).then(claimed => {
+          if (claimed) this.leases.add(lease);
+          return claimed;
+        }));
         if (!job) continue;
         try {
           await this.remove(job.row, job.action);
@@ -802,24 +840,66 @@ export class BlobService {
     }
   }
 
+  /** Deletes the objects of a row that the caller holds. */
   private async remove(row: Row, action: "delete" | "reset" | "dropStage"): Promise<void> {
     try {
       const signal = this.stopping.signal;
-      // A prior process's admitted DELETE must settle before a retry can release
-      // this row and let a new reservation publish to the same destination.
-      if (!await this.update(row, "cleanup_after = ?", this.now() + DELETE_RETRY_MS)) return;
+      // An admitted DELETE must settle before a retry can release this row and let a
+      // new reservation publish to the same destination.
+      if (!await this.hold(row, this.now() + DELETE_RETRY_MS)) return;
       if (row.object_key) await this.opts.objects.delete(row.object_key, signal);
       if (action !== "dropStage" && row.published_key) await this.opts.objects.delete(row.published_key, signal);
       if (action === "delete") {
-        await this.query(this.db, "DELETE FROM relay_blobs WHERE account = ? AND blob = ? AND purge_thread IS NULL", row.account, row.blob);
+        await this.query(this.db, "DELETE FROM relay_blobs WHERE account = ? AND blob = ? AND purge_thread IS NULL AND cleanup_after = ?",
+          row.account, row.blob, row.cleanup_after);
       } else if (action === "reset") {
-        await this.update(row, "state = 'reserved', object_key = '', published_key = NULL, ticket = NULL, cleanup_after = 0");
+        await this.hold(row, 0, { set: ["state = 'reserved', object_key = '', published_key = NULL, ticket = NULL"] });
       } else {
-        await this.update(row, "object_key = '', cleanup_after = 0");
+        await this.hold(row, 0, { set: ["object_key = ''"] });
       }
     } catch {
-      await this.update(row, "cleanup_after = ?", this.now() + DELETE_RETRY_MS);
+      await this.hold(row, this.now() + DELETE_RETRY_MS);
     }
+  }
+
+  /**
+   * Moves the claim on a row, and changes it in the same step. Fails when somebody else has claimed the row, or its
+   * thread was deleted, since `row` was read or last held.
+   */
+  private async hold(row: Row, until: number, { set, where, db = this.db }: {
+    set?: readonly [string, ...(string | number)[]]; where?: readonly [string, ...(string | number)[]]; db?: Database | PgExecutor;
+  } = {}): Promise<boolean> {
+    const [change, ...values] = set ?? [], [condition, ...tests] = where ?? [];
+    const changed = await this.query(db, `UPDATE relay_blobs SET cleanup_after = ?${change ? `, ${change}` : ""}
+      WHERE account = ? AND blob = ? AND purge_thread IS NULL AND cleanup_after = ?${condition ? ` AND ${condition}` : ""} RETURNING blob`,
+      until, ...values, row.account, row.blob, row.cleanup_after, ...tests);
+    if (changed.length) row.cleanup_after = until;
+    return changed.length > 0;
+  }
+
+  /** Keeps an upload claimed while its body arrives, which can take as long as the reservation. */
+  private renewClaim(row: Row) {
+    const lost = new AbortController();
+    if (!this.opts.replicated) return { lost: lost.signal, stop: async () => {} };
+    let renewal: Promise<void> | undefined;
+    const timer = setInterval(() => {
+      renewal ??= this.hold(row, this.now() + UPLOAD_CLAIM_MS)
+        // A failed query can still have moved the claim. The next step finds out and gives the upload up.
+        .then(held => { if (!held) lost.abort(); }, () => {})
+        .finally(() => { renewal = undefined; });
+    }, UPLOAD_RENEW_MS);
+    return {
+      lost: lost.signal,
+      async stop() {
+        clearInterval(timer);
+        await renewal;
+      },
+    };
+  }
+
+  /** Stops a process that was suspended after it claimed the row, before its write could outlive the claim. */
+  private requireWriteTime(row: Row) {
+    if (this.now() > row.cleanup_after - STORE_WRITE_GRACE_MS + STORE_WRITE_START_MS) throw new Error("blob claim is too old");
   }
 
   private busy(row: Row, at: number): boolean {
@@ -832,13 +912,9 @@ export class BlobService {
   }
 
   private async markAvailable(row: Row, state: "ready" | "committed", expires: number): Promise<boolean> {
-    const changed = await this.query(this.db, `UPDATE relay_blobs SET state = ?, ticket = NULL, expires = ?
-      WHERE account = ? AND blob = ? AND expires > ? AND purge_thread IS NULL RETURNING blob`, state, expires, row.account, row.blob, this.now());
-    return !!changed.length;
-  }
-
-  private update(row: Row, set: string, ...args: (string | number)[]) {
-    return this.updateIn(this.db, row, set, ...args);
+    if (await this.hold(row, 0, { set: ["state = ?, ticket = NULL, expires = ?", state, expires], where: ["expires > ?", this.now()] })) return true;
+    await this.hold(row, 0);
+    return false;
   }
 
   private async updateIn(db: Database | PgExecutor, row: Row, set: string, ...args: (string | number)[]): Promise<boolean> {

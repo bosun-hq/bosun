@@ -274,6 +274,12 @@ export class AccountBus {
 
   // ---- called by the cluster ----
 
+  /** Ends every retry loop, so that a stopped replica can exit. */
+  close(): void {
+    for (const state of this.accounts.values()) for (const waiter of state.waiters) waiter.wake();
+    this.accounts.clear();
+  }
+
   receive(channel: string, raw: string): boolean {
     if (!channel.startsWith(this.channelPrefix)) return false;
     const state = this.accounts.get(channel.slice(this.channelPrefix.length));
@@ -382,7 +388,15 @@ export class AccountBus {
     // Events that Redis has published can still be on their way, and later ones can arrive before the reply.
     // Only a difference that remains proves a loss.
     for (let attempt = 0; attempt < 3; attempt++) {
-      const [counter] = await this.link.script<[string, string[]]>(snapshot, this.keys(state.account).slice(0, 2));
+      let counter: string;
+      try { [counter] = await this.link.script<[string, string[]]>(snapshot, this.keys(state.account).slice(0, 2)); }
+      catch {
+        // The command connection can come back after the subscriber. Without an answer a loss would stay unnoticed.
+        if (state.loading || this.accounts.get(state.account) !== state) return;
+        await Bun.sleep(100);
+        attempt--;
+        continue;
+      }
       if (state.loading || this.accounts.get(state.account) !== state || Number(counter) === state.received) return;
       await Bun.sleep(50);
       if (Number(counter) === state.received) return;
