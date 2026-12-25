@@ -1306,7 +1306,7 @@ describe("Cross-Language Real Relay E2E: Multi-Page Sync, Live Streaming, Bidire
     }
   });
 
-  test("bilateral cross-client device approval across REAL Mac (bosun-desktop) and fresh Web in BOTH directions (Mac -> Web AND Web -> Mac)", async () => {
+  test("sign-in alone gets a device into the account across REAL Mac (bosun-desktop) and fresh Web in BOTH directions (Mac -> Web AND Web -> Mac)", async () => {
     if (!existsSync(join(WEB_DIST_DIR, "index.html"))) {
       const webBuild = Bun.spawnSync(["bun", "run", "--cwd", "apps/web", "build"], {
         cwd: REPO_ROOT,
@@ -1448,41 +1448,20 @@ describe("Cross-Language Real Relay E2E: Multi-Page Sync, Live Streaming, Bidire
         expect(webLookup1.accountId).toBe(account1);
         expect(webLookup1.sponsorOnline).toBe(true);
 
-        // Decline first attempt on Mac -> Web rejects cleanly without enrolling.
-        const webDeclineHandle = await webClient1.startSecondaryPairing({
+        // The Mac answers without a person, and Web verifies its grant of the active account key.
+        const webJoining = await webClient1.startSecondaryPairing({
           accountId: account1,
           deviceName: "Safari MacBook",
           platform: "web",
         });
-        expect(webDeclineHandle.autoCompleting).toBe(true);
-        const macPromptDecline = await waitFor(() => mac1Bridge.pendingDeviceJoins()[0], 10_000);
-        expect(macPromptDecline.device).toBe(webDeclineHandle.device.device);
-        expect(macPromptDecline.sas).toBe(webDeclineHandle.sas);
-        await mac1Bridge.respondDeviceJoin(macPromptDecline.id, false);
-        await expect(webDeclineHandle.waitForCompletion()).rejects.toThrow();
-        await waitFor(() => (mac1Bridge.pendingDeviceJoins().length === 0 ? true : null), 5_000);
-
-        // Approve second attempt on Mac -> Web completes automatically & verifies active account key grant!
-        const webApproveHandle = await webClient1.startSecondaryPairing({
-          accountId: account1,
-          deviceName: "Safari MacBook",
-          platform: "web",
-        });
-        expect(webApproveHandle.autoCompleting).toBe(true);
-        const macPromptApprove = await waitFor(() => mac1Bridge.pendingDeviceJoins()[0], 10_000);
-        expect(macPromptApprove.device).toBe(webApproveHandle.device.device);
-        expect(macPromptApprove.name).toBe("Safari MacBook");
-        expect(macPromptApprove.sas).toBe(webApproveHandle.sas);
-        await mac1Bridge.respondDeviceJoin(macPromptApprove.id, true);
-
-        const webPairResult = await webApproveHandle.waitForCompletion();
+        const webPairResult = await webJoining.waitForCompletion();
         expect(webPairResult.account).toBe(account1);
-        expect(webPairResult.list.isActive(webApproveHandle.device.device)).toBe(true);
+        expect(webPairResult.list.isActive(webJoining.device.device)).toBe(true);
 
-        // Newly approved Web opens live session and verifies BOTH devices are active & online!
+        // The new Web device opens live session and verifies BOTH devices are active & online!
         const webKeys1 = new MemoryDeviceKeyStore();
         const webStore1 = new MemoryLocalStore();
-        await saveDeviceKeys(webKeys1, webApproveHandle.device);
+        await saveDeviceKeys(webKeys1, webJoining.device);
         await prepareAccountLocalStore(webStore1, account1);
         const webLive1 = new WebLiveSession({
           relayUrl: wsUrl,
@@ -1498,7 +1477,7 @@ describe("Cross-Language Real Relay E2E: Multi-Page Sync, Live Streaming, Bidire
           await webLive1.waitForAuth(10_000);
           expect(webLive1.devices().find(d => d.current)?.online).toBe(true);
           expect(webLive1.devices().filter(d => d.revokedAt === undefined).map(d => d.device).sort()).toEqual(
-            [mac1DeviceId, webApproveHandle.device.device].sort(),
+            [mac1DeviceId, webJoining.device.device].sort(),
           );
         } finally {
           webLive1.close();
@@ -1580,16 +1559,8 @@ describe("Cross-Language Real Relay E2E: Multi-Page Sync, Live Streaming, Bidire
         expect(macOutcome2.accountId).toBe(account2);
         expect(macOutcome2.sponsorOnline).toBe(true);
 
-        // Fresh Mac requests approval from online Web sponsor -> exact matching 6-digit SAS!
-        const macPairing = await mac2Bridge.startDesktopPairing(httpOrigin, account2, email2);
-        expect(macPairing.autoCompleting).toBe(true);
-        expect(macPairing.sas).toMatch(/^\d{6}$/);
-
-        const webPrompt = await waitFor(() => webSponsor2.pendingDeviceJoins()[0], 10_000);
-        expect(webPrompt.sas).toBe(macPairing.sas);
-
-        // Online Web sponsor approves Mac -> Mac finishes automatically, binds account & connects live!
-        await webSponsor2.respondDeviceJoin(webPrompt.id, true);
+        // The online Web client answers without a person. The Mac binds the account and connects live.
+        await mac2Bridge.joinDesktopAccount({ serviceUrl: httpOrigin, accountId: account2, email: email2 });
         await waitFor(
           () => (mac2Bridge.authStateKind() === "signed_in" && mac2Bridge.connection() === "connected" ? true : null),
           15_000,

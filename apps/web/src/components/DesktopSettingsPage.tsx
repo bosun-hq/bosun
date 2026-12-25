@@ -160,6 +160,7 @@ export function DesktopSettingsPage({
   onSwitchToSignIn,
   onOpenConnectMachine,
   onOpenThread,
+  accountHandover,
   pushEnvOverride,
 }: {
   source: BosunDataSource;
@@ -172,6 +173,8 @@ export function DesktopSettingsPage({
   onSwitchToSignIn: () => void;
   onOpenConnectMachine?: () => void;
   onOpenThread?: (id: ThreadId) => void;
+  /** A sign-in that has not finished: its state, and the dialog about it. */
+  accountHandover?: { summary: string; onOpen: () => void };
   pushEnvOverride?: ReturnType<typeof detectWebPushEnvironment>;
 }) {
   const { relayUrl, setRelayUrl, setDuringRun, setChat } = usePreferences();
@@ -587,6 +590,7 @@ export function DesktopSettingsPage({
                   // The desktop app connects by itself, so an address kept here would never reach it.
                   onServerChange={isMacDesktopBridge() || source.mode === "demo" ? undefined : setRelayUrl}
                   allowInsecureServer={isLoopbackBrowserOrigin()}
+                  unfinishedSignIn={accountHandover}
                 />
               ))}
 

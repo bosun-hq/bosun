@@ -950,7 +950,6 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             default_permission_mode: PermissionMode::AutoEdit,
         },
         toasts: vec![],
-        pending_device_joins: vec![],
         removed_machine_ids: Vec::new(),
         incoming_tasks: Vec::new(),
         deleted_thread_ids: Vec::new(),

@@ -48,8 +48,8 @@ use crate::live_records::{
 };
 use crate::credentials::{
     CredentialError, CredentialKey, CredentialStore, MemoryCredentialStore, add_self_device,
-    clear_recovery_sync, load_recovery_sync, load_self_devices, save_recovery_sync,
-    set_self_devices,
+    clear_recovery_sync, forget_account_device, load_account_device, load_recovery_sync,
+    load_self_devices, save_account_device, save_recovery_sync, set_self_devices,
 };
 use crate::demo::{build_demo_world, recompute_attention};
 use crate::editor::{self, EditorError};
@@ -77,7 +77,7 @@ use crate::relay::{
 use crate::secret_answer::seal_secret_answer;
 use crate::state::{
     AppState, ApprovalDecision, ApprovalStatus, AuthState, ConnectionState, FileChangeEntryView,
-    IncomingTaskView, MachineView, ModelOptionView, NoticeTone, PendingAttachment, PendingDeviceJoinView,
+    IncomingTaskView, MachineView, ModelOptionView, NoticeTone, PendingAttachment,
     PlanDecision, PlanDecisionForkView, PlanReviewStatus, ProjectView, QuestionOption,
     QuestionAnswer, QuestionReply, QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit,
     LocalMachineOffer, PendingAccountView, SecretDelivery, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode,
@@ -92,6 +92,7 @@ mod device_removal;
 mod ended_threads;
 mod follow_ups;
 mod local_sign_out;
+mod handover;
 mod local_use;
 mod login_methods;
 mod machine_invite;
@@ -572,10 +573,8 @@ pub enum ClientAction {
     CancelDevicePairing,
     /// Asks the account service whether a device that can approve this one is there.
     CheckDeviceSponsors,
-    RespondDeviceJoin {
-        id: String,
-        approve: bool,
-    },
+    /// Takes this computer out of the account it is in, and adds it to the one signed in to.
+    SwitchLocalMachineAccount,
     /// Opens a single-use invite for one machine. It ends any earlier one.
     CreateMachineInvite,
     /// Waits for the invite to leave the stage `seen`.
@@ -976,11 +975,6 @@ impl std::fmt::Debug for ClientAction {
                 .finish(),
             Self::CancelDevicePairing => f.write_str("CancelDevicePairing"),
             Self::CheckDeviceSponsors => f.write_str("CheckDeviceSponsors"),
-            Self::RespondDeviceJoin { id, approve } => f
-                .debug_struct("RespondDeviceJoin")
-                .field("id", id)
-                .field("approve", approve)
-                .finish(),
             Self::CreateMachineInvite => f.write_str("CreateMachineInvite"),
             Self::PollMachineInvite { id, seen } => f
                 .debug_struct("PollMachineInvite")
@@ -1003,6 +997,7 @@ impl std::fmt::Debug for ClientAction {
                 .finish(),
             Self::SignOut => f.write_str("SignOut"),
             Self::StartLocalDaemon => f.write_str("StartLocalDaemon"),
+            Self::SwitchLocalMachineAccount => f.write_str("SwitchLocalMachineAccount"),
             Self::ReconcileLocalMachine => f.write_str("ReconcileLocalMachine"),
             Self::DeclineLocalMachine => f.write_str("DeclineLocalMachine"),
             Self::SwitchToDemo => f.write_str("SwitchToDemo"),
@@ -2048,11 +2043,11 @@ struct EngineData {
     /// Active outgoing secondary-device pairing task (Mac as Joiner).
     active_pairing_join: Option<ActivePairingJoin>,
     /// Active incoming device-approval decision responders (Mac as Sponsor).
-    pending_join_responders: HashMap<String, oneshot::Sender<bool>>,
     /// The open invite for a machine, if any.
     machine_invite: Option<machine_invite::ActiveMachineInvite>,
     /// Deduplication set of rendezvous IDs already handled on this session.
     seen_join_announcements: HashSet<String>,
+    answered_sign_ins: handover::AnsweredSignIns,
     /// Verified local-mode account ID while connected directly to local `bosund` (`LocalOnly`).
     local_direct_account_id: Option<String>,
     /// Verified local daemon device ID while connected directly to local `bosund` (`LocalOnly`).
@@ -2219,9 +2214,9 @@ impl ClientEngine {
                 pending_oauth: None,
                 login_methods_session: None,
                 active_pairing_join: None,
-                pending_join_responders: HashMap::new(),
                 machine_invite: None,
                 seen_join_announcements: HashSet::new(),
+                answered_sign_ins: Default::default(),
                 local_direct_account_id: None,
                 local_direct_daemon_device: None,
                 local_machine_device_id: None,
@@ -2541,7 +2536,6 @@ impl ClientEngine {
                 default_workspace_mode: WorkspaceMode::Worktree,
                 default_permission_mode: PermissionMode::AutoEdit,
             },
-            pending_device_joins: vec![],
             removed_machine_ids: Vec::new(),
             deleted_thread_ids: Vec::new(),
             toasts: vec![],
@@ -2611,9 +2605,9 @@ impl ClientEngine {
             pending_oauth: None,
             login_methods_session: None,
             active_pairing_join: None,
-            pending_join_responders: HashMap::new(),
             machine_invite: None,
             seen_join_announcements: HashSet::new(),
+            answered_sign_ins: Default::default(),
             local_direct_account_id: None,
             local_direct_daemon_device: None,
             local_machine_device_id: None,
@@ -2818,7 +2812,7 @@ impl ClientEngine {
 
     /// Finishes a sign-in once the account service has issued an HTTP session: looks the account
     /// up, stages / resumes first-device enrollment, re-joins through local keys or recovery sync,
-    /// or reports that another device has to approve this one. Shared by every sign-in method.
+    /// or reports that a device of the account has to hand over the keys. Shared by every sign-in method.
     async fn complete_account_sign_in(
         &self,
         client: &AccountHttpClient,
@@ -3051,12 +3045,17 @@ impl ClientEngine {
             };
 
             let mut joined: Option<(DeviceIdentity, Vec<Value>)> = None;
-            if let Some(dev) = existing_stored_device
-                && verify_device_on_relay_ws(&ws_url, &existing.account_id, &dev)
-                    .await
-                    .is_ok()
+            for dev in existing_stored_device
+                .into_iter()
+                .chain(self.account_device(&ws_url, &existing.account_id))
             {
-                joined = Some((dev, Vec::new()));
+                match verify_device_on_relay_ws(&ws_url, &existing.account_id, &dev).await {
+                    Ok(()) => {
+                        joined = Some((dev, Vec::new()));
+                        break;
+                    }
+                    Err(err) => self.forget_removed_device(&ws_url, &existing.account_id, &dev, &err),
+                }
             }
 
             // 2. Seamless re-login via OS Keychain / iCloud recovery-sync slot (zero recovery UI!).
@@ -3064,51 +3063,60 @@ impl ClientEngine {
                 && let Ok(Some(synced_code)) =
                     load_recovery_sync(self.inner.credentials.as_ref(), &existing.account_id)
             {
-                let fresh_device = create_device(DeviceRole::Client);
-                let prior_self = load_self_devices(
-                    self.inner.credentials.as_ref(),
-                    &ws_url,
-                    &existing.account_id,
-                );
-                add_self_device(
-                    self.inner.credentials.as_ref(),
-                    &ws_url,
-                    &existing.account_id,
-                    &fresh_device.device,
-                );
-                match recover_joined_device_ws(
-                    &ws_url,
-                    &existing.account_id,
-                    synced_code.as_str(),
-                    &fresh_device,
-                    &prior_self,
-                    now_ms,
-                )
-                .await
-                {
-                    Ok(entries) => {
-                        joined = Some((fresh_device, entries));
+                loop {
+                    let kept = self.account_device(&ws_url, &existing.account_id).is_some();
+                    let fresh_device = self.device_for_account(&ws_url, &existing.account_id);
+                    let prior_self = load_self_devices(
+                        self.inner.credentials.as_ref(),
+                        &ws_url,
+                        &existing.account_id,
+                    );
+                    add_self_device(
+                        self.inner.credentials.as_ref(),
+                        &ws_url,
+                        &existing.account_id,
+                        &fresh_device.device,
+                    );
+                    let recovered = recover_joined_device_ws(
+                        &ws_url,
+                        &existing.account_id,
+                        synced_code.as_str(),
+                        &fresh_device,
+                        &prior_self,
+                        now_ms,
+                    )
+                    .await;
+                    if let Err(err) = &recovered {
+                        self.forget_removed_device(&ws_url, &existing.account_id, &fresh_device, err);
                     }
-                    Err(RelayError::Crypto(msg))
-                        if msg.contains("invalid_recovery")
-                            || msg.contains("wrong_account") =>
-                    {
-                        clear_recovery_sync(
-                            self.inner.credentials.as_ref(),
-                            &existing.account_id,
-                        );
+                    match recovered {
+                        Ok(entries) => {
+                            joined = Some((fresh_device, entries));
+                        }
+                        Err(RelayError::Crypto(msg))
+                            if msg.contains("invalid_recovery")
+                                || msg.contains("wrong_account") =>
+                        {
+                            clear_recovery_sync(
+                                self.inner.credentials.as_ref(),
+                                &existing.account_id,
+                            );
+                        }
+                        // The account removed this device meanwhile, so it needs new keys.
+                        Err(_) if kept && self.account_device(&ws_url, &existing.account_id).is_none() => continue,
+                        Err(err) => {
+                            let _ = client.sign_out(&session.session_cookie).await;
+                            return Err(EngineError::Relay(err));
+                        }
                     }
-                    Err(err) => {
-                        let _ = client.sign_out(&session.session_cookie).await;
-                        return Err(EngineError::Relay(err));
-                    }
+                    break;
                 }
             }
 
             let Some((dev, entries)) = joined else {
                 // Cross-device or legacy recovery-only account without local keys or recovery sync:
                 // preserve account & data — never silently reset! Retain the authenticated HTTP
-                // session cookie so the user can request approval from an already-signed-in device.
+                // session cookie: a device of the account hands the keys over once one is online.
                 let old_session = {
                     let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
                     guard.pending_account_session.replace(PendingAccountSession {
@@ -3129,6 +3137,7 @@ impl ClientEngine {
                     email: session.email.clone(),
                     service_url: http_origin.clone(),
                     active: true,
+                    joining: false,
                 }))?;
                 return Ok(ActionOutcome::EnrollmentRequired {
                     account_id: existing.account_id,
@@ -6189,7 +6198,7 @@ impl ClientEngine {
                     }
                     let Some(pending) = guard.pending_account_session.as_ref() else {
                         return Err(EngineError::InvalidInput(
-                            "登录验证会话已失效，请重新验证邮箱验证码后再请求批准".into(),
+                            "登录已过期，请重新登录。".into(),
                         ));
                     };
                     if pending.account_id != trimmed_account
@@ -6197,7 +6206,7 @@ impl ClientEngine {
                         || pending.ws_url != req_ws_url
                     {
                         return Err(EngineError::InvalidInput(
-                            "账号或服务器地址已变更，请重新验证邮箱验证码".into(),
+                            "账号或服务器地址已变更，请重新登录。".into(),
                         ));
                     }
                     let mail = email
@@ -6211,7 +6220,14 @@ impl ClientEngine {
                     )
                 };
 
-                let fresh_device = create_device(DeviceRole::Client);
+                // The same keys at every attempt, so this computer is one device of the account.
+                let fresh_device = self.device_for_account(&ws_url, &trimmed_account);
+                save_account_device(
+                    self.inner.credentials.as_ref(),
+                    &ws_url,
+                    &trimmed_account,
+                    &fresh_device,
+                )?;
                 let device_name = crate::device_name::computer_name();
                 let platform = crate::device_name::platform_label().to_owned();
 
@@ -6279,6 +6295,7 @@ impl ClientEngine {
                             )
                             .is_err()
                             {
+                                engine.set_joining(false);
                                 let _ = engine.mutate(|d| {
                                     push_toast(
                                         &mut d.state,
@@ -6298,35 +6315,7 @@ impl ClientEngine {
                             );
                         }
                         Err(err) => {
-                            let (title, detail) = match &err {
-                                RelayError::Protocol(code) if code == "cancelled" => (None, None),
-                                RelayError::Protocol(code) if code == "declined" => {
-                                    (Some("已登录设备拒绝了此次登录请求"), None)
-                                }
-                                RelayError::Protocol(code) if code == "expired" => {
-                                    (Some("设备批准请求已过期，请重新发起"), None)
-                                }
-                                RelayError::Transport(_) | RelayError::Closed => (
-                                    Some("设备批准未完成"),
-                                    Some("和另一台设备的连接断开了，请重新请求批准。"),
-                                ),
-                                _ => (
-                                    Some("设备批准未完成"),
-                                    Some("没能核对另一台设备的批准，请重新请求。"),
-                                ),
-                            };
-                            let _ = engine.mutate(|d| {
-                                d.active_pairing_join = None;
-                                if let Some(title) = title {
-                                    push_toast(
-                                        &mut d.state,
-                                        NoticeTone::Error,
-                                        title.into(),
-                                        detail.map(str::to_owned),
-                                    );
-                                }
-                                Ok(())
-                            });
+                            engine.handover_failed(&bg_ws_url, &bg_account, &bg_device, &err);
                         }
                     }
                 });
@@ -6339,7 +6328,9 @@ impl ClientEngine {
                     });
                 }
 
-                match sas_rx.await {
+                let answer = sas_rx.await;
+                self.set_joining(matches!(answer, Ok(Ok(_))));
+                match answer {
                     Ok(Ok(prompt)) => Ok(ActionOutcome::PairingStarted {
                         pairing_id: prompt.pairing_id,
                         sas: prompt.sas,
@@ -6358,7 +6349,7 @@ impl ClientEngine {
                         let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
                         guard.active_pairing_join = None;
                         Err(EngineError::InvalidInput(
-                            "未收到已登录设备响应，请确认另一台设备保持在线后重试".into(),
+                            "账号里的电脑没有回应，会自动再试。".into(),
                         ))
                     }
                 }
@@ -6372,6 +6363,8 @@ impl ClientEngine {
                     }
                     active.handle.abort();
                 }
+                drop(guard);
+                self.set_joining(false);
                 Ok(ActionOutcome::Ok)
             }
 
@@ -6408,19 +6401,8 @@ impl ClientEngine {
                 })
             }
 
-            ClientAction::RespondDeviceJoin { id, approve } => {
-                let responder = self.mutate(|d| {
-                    d.state.pending_device_joins.retain(|j| j.id != id);
-                    Ok(d.pending_join_responders.remove(&id))
-                })?;
-                match responder {
-                    Some(tx) => {
-                        let _ = tx.send(approve);
-                        Ok(ActionOutcome::Ok)
-                    }
-                    None => Err(EngineError::RequestNotFound(id)),
-                }
-            }
+            ClientAction::SwitchLocalMachineAccount => self.switch_local_machine_account().await,
+
 
             ClientAction::CreateMachineInvite => self.create_machine_invite().await,
 
@@ -6455,6 +6437,7 @@ impl ClientEngine {
 
             ClientAction::ReconcileLocalMachine => {
                 let outcome = self.reconcile_local_machine().await?;
+                self.local_machine_checked(&outcome);
                 Ok(ActionOutcome::LocalMachineReconciled(outcome))
             }
 
@@ -7164,6 +7147,7 @@ impl ClientEngine {
         self.inner
             .credentials
             .set_bytes(&CredentialKey::DeviceEncryption, &device.box_secret)?;
+        let _ = save_account_device(self.inner.credentials.as_ref(), relay_url, account_id, &device);
 
         {
             let mut store_guard = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -7289,6 +7273,10 @@ impl ClientEngine {
             add_self_device(self.inner.credentials.as_ref(), &previous_relay, acc, dev);
         }
 
+        if let Some(acc) = previous_account.as_deref() {
+            self.keep_account_device(&previous_relay, acc);
+        }
+
         // 1. Immediately tear down live network connections and in-memory session state FIRST so
         // logout can never silently retain an active socket or workspace even if persistence fails.
         self.mutate(|d| {
@@ -7351,9 +7339,6 @@ impl ClientEngine {
                 }
                 active.handle.abort();
             }
-            for (_, tx) in d.pending_join_responders.drain() {
-                let _ = tx.send(false);
-            }
             d.machine_invite = None;
             d.seen_join_announcements.clear();
             d.local_direct_account_id = None;
@@ -7383,7 +7368,6 @@ impl ClientEngine {
             d.state.subtasks.clear();
             d.state.incoming_tasks.clear();
             d.state.wake_jobs.clear();
-            d.state.pending_device_joins.clear();
             Ok(())
         })?;
         // Verified artifact content of the departing account is no longer served or kept.
@@ -9803,84 +9787,7 @@ impl ClientEngine {
                         role,
                         expires_at,
                     } => {
-                        if role == "client"
-                            && d.mode == EngineMode::Live
-                            && !d.local_device_revoked
-                            && !d.seen_join_announcements.contains(&rv)
-                            && let Some(list) = d.device_list.as_ref()
-                            && list.head().is_some()
-                            && list.require_active(&d.identity.device, Some(DeviceRole::Client)).is_ok()
-                        {
-                            d.seen_join_announcements.insert(rv.clone());
-                            let ws_url = d.state.settings.relay_url.clone();
-                            let account_id = list.account().to_owned();
-                            let sponsor_device = d.identity.clone();
-                            let trusted_list = list.clone();
-                            let engine = self.clone();
-                            tokio::spawn(async move {
-                                let engine_prompt = engine.clone();
-                                let res = run_pair_sponsor_ws(
-                                    &ws_url,
-                                    &account_id,
-                                    &sponsor_device,
-                                    trusted_list,
-                                    &rv,
-                                    &device,
-                                    &role,
-                                    expires_at,
-                                    move |prompt| {
-                                        let (tx, rx) = oneshot::channel();
-                                        let _ = engine_prompt.mutate(|d| {
-                                            d.pending_join_responders.insert(prompt.id.clone(), tx);
-                                            d.state.pending_device_joins.retain(|j| j.id != prompt.id);
-                                            d.state.pending_device_joins.push(PendingDeviceJoinView {
-                                                id: prompt.id,
-                                                device: prompt.device,
-                                                role: prompt.role,
-                                                name: prompt.name,
-                                                platform: prompt.platform,
-                                                sas: prompt.sas,
-                                                expires_at_ms: prompt.expires_at_ms,
-                                            });
-                                            Ok(())
-                                        });
-                                        rx
-                                    },
-                                )
-                                .await;
-                                let _ = engine.mutate(|d| {
-                                    d.pending_join_responders.remove(&rv);
-                                    d.state.pending_device_joins.retain(|j| j.id != rv);
-                                    match res {
-                                        Ok(updated_entries) => {
-                                            apply_verified_dev_entries(
-                                                d,
-                                                updated_entries,
-                                                &engine.inner.store,
-                                            );
-                                            push_toast(
-                                                &mut d.state,
-                                                NoticeTone::Success,
-                                                "已批准新设备登录".into(),
-                                                None,
-                                            );
-                                        }
-                                        Err(err) => {
-                                            let msg = err.to_string();
-                                            if !msg.contains("declined") && !msg.contains("cancelled") {
-                                                push_toast(
-                                                    &mut d.state,
-                                                    NoticeTone::Warning,
-                                                    "新设备登录审批未完成".into(),
-                                                    Some(msg),
-                                                );
-                                            }
-                                        }
-                                    }
-                                    Ok(())
-                                });
-                            });
-                        }
+                        self.answer_sign_in(d, rv, device, role, expires_at);
                     }
                     RelayWireMessage::CmdAck { id, accepted, .. } => {
                         if accepted
@@ -9955,7 +9862,9 @@ impl ClientEngine {
             let engine = self.clone();
             tokio::spawn(async move {
                 engine.finish_leaving_account().await;
-                let _ = engine.reconcile_local_machine_and_offer(false).await;
+                if let Ok(outcome) = engine.reconcile_local_machine_and_offer(false).await {
+                    engine.local_machine_checked(&outcome);
+                }
             });
         }
         self.stop_retired_artifact_sessions();

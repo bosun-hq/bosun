@@ -167,6 +167,7 @@ jobs:
           set -euo pipefail
           cargo build --locked --manifest-path apps/desktop/Cargo.toml -p bosun-client-core --example live_relay_smoke
           cargo build --locked --no-default-features --manifest-path apps/desktop/Cargo.toml -p bosun-desktop --example desktop_sync_probe
+          cargo build --locked --manifest-path crates/bosund/Cargo.toml --bin bosund
       - name: Run the tests
         run: |
           set -euo pipefail

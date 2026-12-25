@@ -2,8 +2,8 @@
 //! wire-compatible with `packages/identity/src/pairing.ts` and `apps/account/src/server.ts`.
 //!
 //! Supports BOTH directions:
-//! - Sponsor (`run_pair_sponsor_ws`): online Mac approves a joining fresh Web/client device.
-//! - Joiner (`open_pair_joiner_ws`, `finish_pair_joiner_ws`): fresh Mac requests approval from an online Web/client sponsor.
+//! - Sponsor (`run_pair_sponsor_ws`): hands the account's keys to a device that signed in to it.
+//! - Joiner (`open_pair_joiner_ws`, `finish_pair_joiner_ws`): this computer signed in, and gets the keys from a device that is online.
 
 use std::collections::BTreeMap;
 #[cfg(unix)]
@@ -34,24 +34,12 @@ use crate::device_name::is_safe_display_name;
 use crate::editor;
 use crate::relay::{
     RelayError, append_dev_entry_ws, connect_raw_auth_ws, fetch_all_devs_ws, fetch_all_grants_ws,
-    send_grant_ws,
+    send_grant_ws, send_grants_ws,
 };
 
 const PAIR_MAX_BYTES: usize = 32 * 1024;
 const PAIR_MAX_MESSAGES: usize = 32;
 const PAIR_TTL_MS: u64 = 5 * 60 * 1_000;
-
-/// Verified preview of a joining device ready for explicit user approval on the sponsor.
-#[derive(Debug, Clone)]
-pub struct SponsorApprovalPrompt {
-    pub id: String,
-    pub device: String,
-    pub role: String,
-    pub name: String,
-    pub platform: String,
-    pub sas: String,
-    pub expires_at_ms: u64,
-}
 
 /// Active SAS prompt surfaced to the joiner UI while waiting for sponsor approval.
 #[derive(Debug, Clone)]
@@ -336,9 +324,8 @@ impl RendezvousWs {
     }
 }
 
-/// Runs the Sponsor side of §11.8 SAS pairing so an online Mac can securely approve a fresh
-/// Web/client device joining the same account.
-#[allow(clippy::too_many_arguments)]
+/// Hands the account's keys to a device that signed in to it (§11.8.1). Nobody is asked: the account
+/// service announced the sign-in, and the key exchange is bound to that announcement.
 pub async fn run_pair_sponsor_ws(
     ws_url: &str,
     account_id: &str,
@@ -348,198 +335,26 @@ pub async fn run_pair_sponsor_ws(
     announced_device: &str,
     announced_role: &str,
     expires_at_ms: u64,
-    on_prompt: impl FnOnce(SponsorApprovalPrompt) -> oneshot::Receiver<bool>,
 ) -> Result<Vec<Value>, RelayError> {
-    if !is_account_id(account_id) || !is_device_id(announced_device) || announced_role != "client" {
+    let role = match announced_role {
+        "client" => DeviceRole::Client,
+        "machine" => DeviceRole::Machine,
+        _ => return Err(RelayError::Protocol("Invalid join announcement".into())),
+    };
+    if !is_account_id(account_id) || !is_device_id(announced_device) {
         return Err(RelayError::Protocol("Invalid join announcement".into()));
     }
     let rv: [u8; 16] =
         from_b64u_fixed::<16>(rv_b64).map_err(|e| RelayError::Crypto(e.to_string()))?;
     let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-    if expires_at_ms <= now_ms {
+    // The clocks of two devices may differ by a minute.
+    if expires_at_ms <= now_ms || expires_at_ms > now_ms + PAIR_TTL_MS + 60_000 {
         return Err(RelayError::Protocol("expired".into()));
     }
     let remaining = Duration::from_millis((expires_at_ms - now_ms).min(PAIR_TTL_MS));
     let step_timeout = remaining.min(Duration::from_secs(30));
 
-    let mut link = RendezvousWs::connect(ws_url, "pair_join", rv_b64, step_timeout).await?;
-    let ci = pairing_context_sas(ws_url, &rv, account_id, announced_device, link.proto)?;
-    let sid = pairing_session_id(&rv);
-    let mut cpace =
-        start_cpace(CPaceRole::Responder, &[], &ci, &sid).map_err(|e| RelayError::Crypto(e.to_string()))?;
-
-    // Responder handshake: receive commit -> send share -> receive peer share -> verify commit.
-    let commit = link.receive_bytes(step_timeout).await?;
-    if commit.len() != 32 {
-        link.close().await;
-        return Err(RelayError::Protocol("bad_share".into()));
-    }
-    link.send_bytes(cpace.share()).await?;
-    let peer_share = link.receive_bytes(step_timeout).await?;
-    if pair_share_commitment(&peer_share).as_slice() != commit.as_slice() {
-        link.close().await;
-        return Err(RelayError::Protocol("bad_share".into()));
-    }
-    let isk = cpace
-        .finish(&peer_share, &[])
-        .map_err(|e| RelayError::Crypto(e.to_string()))?;
-    let sas = pair_sas(isk.as_slice());
-    let mut channel =
-        PairChannel::new(isk.as_slice(), PairChannelRole::Sponsor).map_err(|e| RelayError::Crypto(e.to_string()))?;
-
-    let (preview_name, preview_platform) = if link.proto == 1 {
-        let preview = link.receive_encrypted(&mut channel, step_timeout).await?;
-        if preview.get("t").and_then(Value::as_str) != Some("join_preview")
-            || preview.get("device").and_then(Value::as_str) != Some(announced_device)
-            || preview.get("role").and_then(Value::as_str) != Some("client")
-        {
-            let _ = link
-                .send_encrypted(&mut channel, &json!({ "t": "pair_abort", "reason": "wrong_device" }))
-                .await;
-            link.close().await;
-            return Err(RelayError::Protocol("wrong_device".into()));
-        }
-        let name = preview
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|s| is_safe_display_name(s))
-            .ok_or_else(|| RelayError::Protocol("invalid_preview".into()))?
-            .to_owned();
-        let platform = preview
-            .get("platform")
-            .and_then(Value::as_str)
-            .filter(|s| is_safe_display_name(s))
-            .ok_or_else(|| RelayError::Protocol("invalid_preview".into()))?
-            .to_owned();
-        (name, platform)
-    } else {
-        ("新设备".to_owned(), "Bosun".to_owned())
-    };
-
-    let decision_rx = on_prompt(SponsorApprovalPrompt {
-        id: rv_b64.to_owned(),
-        device: announced_device.to_owned(),
-        role: announced_role.to_owned(),
-        name: preview_name.clone(),
-        platform: preview_platform.clone(),
-        sas,
-        expires_at_ms,
-    });
-
-    // Race explicit user decision against peer abort or expiry.
-    let approved = tokio::select! {
-        res = tokio::time::timeout(remaining, decision_rx) => {
-            match res {
-                Ok(Ok(true)) => true,
-                _ => false,
-            }
-        }
-        peer = link.receive_encrypted(&mut channel, remaining) => {
-            match peer {
-                Err(err) => {
-                    link.close().await;
-                    return Err(err);
-                }
-                Ok(_) => {
-                    let _ = link.send_encrypted(&mut channel, &json!({ "t": "pair_abort", "reason": "unexpected" })).await;
-                    link.close().await;
-                    return Err(RelayError::Protocol("unexpected_message".into()));
-                }
-            }
-        }
-    };
-
-    if !approved {
-        let _ = link
-            .send_encrypted(&mut channel, &json!({ "t": "pair_abort", "reason": "declined" }))
-            .await;
-        link.close().await;
-        return Err(RelayError::Protocol("declined".into()));
-    }
-
-    // Send pair_offer with verified checkpoint.
-    let offer_ckpt = trusted_list
-        .checkpoint()
-        .map_err(|e| RelayError::Crypto(e.to_string()))?;
-    link.send_encrypted(
-        &mut channel,
-        &json!({
-            "t": "pair_offer",
-            "account": account_id,
-            "ckpt": {
-                "account": offer_ckpt.account,
-                "seq": offer_ckpt.seq,
-                "hash": offer_ckpt.hash,
-            },
-            "relay": ws_url,
-        }),
-    )
-    .await?;
-
-    // Receive and cryptographically verify join_request.
-    let req_val = link.receive_encrypted(&mut channel, step_timeout).await?;
-    if req_val.get("t").and_then(Value::as_str) != Some("join_request")
-        || req_val.get("account").and_then(Value::as_str) != Some(account_id)
-        || req_val.get("device").and_then(Value::as_str) != Some(announced_device)
-        || req_val.get("role").and_then(Value::as_str) != Some("client")
-    {
-        let _ = link
-            .send_encrypted(&mut channel, &json!({ "t": "pair_abort", "reason": "wrong_device" }))
-            .await;
-        link.close().await;
-        return Err(RelayError::Protocol("wrong_device".into()));
-    }
-    if link.proto == 1
-        && (req_val.get("name").and_then(Value::as_str) != Some(preview_name.as_str())
-            || req_val.get("platform").and_then(Value::as_str) != Some(preview_platform.as_str()))
-    {
-        let _ = link
-            .send_encrypted(
-                &mut channel,
-                &json!({ "t": "pair_abort", "reason": "preview_mismatch" }),
-            )
-            .await;
-        link.close().await;
-        return Err(RelayError::Protocol("preview_mismatch".into()));
-    }
-
-    let jr = JoinRequest {
-        device: announced_device.to_owned(),
-        role: DeviceRole::Client,
-        sign: req_val
-            .get("sign")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        box_key: req_val
-            .get("box")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        proof: req_val
-            .get("proof")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-    };
-    if let Err(err) = verify_join_request(account_id, &jr) {
-        let _ = link
-            .send_encrypted(&mut channel, &json!({ "t": "pair_abort", "reason": "bad_proof" }))
-            .await;
-        link.close().await;
-        return Err(RelayError::Crypto(err.to_string()));
-    }
-    let joiner_box: [u8; 32] = from_b64u_fixed::<32>(&jr.box_key)
-        .map_err(|e| RelayError::Crypto(e.to_string()))?;
-    if x25519_shared_secret(&[1u8; 32], &joiner_box).is_err() {
-        let _ = link
-            .send_encrypted(&mut channel, &json!({ "t": "pair_abort", "reason": "bad_box_key" }))
-            .await;
-        link.close().await;
-        return Err(RelayError::Protocol("bad_box_key".into()));
-    }
-
-    // Publish signed `add` entry + recipient grants for EVERY committed account key and thread key.
+    // Before the room is taken: a device that this one cannot help may still find another.
     let mut dev_ws = connect_raw_auth_ws(
         ws_url,
         account_id,
@@ -549,60 +364,37 @@ pub async fn run_pair_sponsor_ws(
         step_timeout,
     )
     .await?;
+    let result = tokio::time::timeout(
+        remaining,
+        answer_sign_in(
+            &mut dev_ws, ws_url, account_id, sponsor_device, trusted_list, &rv, announced_device, role, step_timeout,
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| Err(RelayError::Protocol("expired".into())));
+    let _ = dev_ws.close(None).await;
+    result
+}
 
-    let publish_res: Result<DeviceList, RelayError> = async {
-        let mut current = trusted_list;
-        for attempt in 0..4 {
-            let remote_entries = fetch_all_devs_ws(&mut dev_ws, account_id, step_timeout).await?;
-            let ckpt = current
-                .checkpoint()
-                .map_err(|e| RelayError::Crypto(e.to_string()))?;
-            current = DeviceList::verify(account_id, &remote_entries, Some(&ckpt))
-                .map_err(|e| RelayError::Crypto(e.to_string()))?;
-            current
-                .require_open()
-                .map_err(|e| RelayError::Crypto(e.to_string()))?;
-            current
-                .require_active(&sponsor_device.device, Some(DeviceRole::Client))
-                .map_err(|e| RelayError::Crypto(e.to_string()))?;
-
-            if current.get(&jr.device).is_none() {
-                let add = build_add_entry(
-                    &current,
-                    &sponsor_device.device,
-                    &sponsor_device.sign_seed,
-                    &jr,
-                    chrono::Utc::now().timestamp_millis().max(0) as u64,
-                )
-                .map_err(|e| RelayError::Crypto(e.to_string()))?;
-                match append_dev_entry_ws(&mut dev_ws, account_id, &add, step_timeout).await {
-                    Ok(()) => {
-                        current
-                            .append(&add)
-                            .map_err(|e| RelayError::Crypto(e.to_string()))?;
-                        break;
-                    }
-                    Err(RelayError::Protocol(code)) if code == "seq_conflict" && attempt < 3 => {
-                        continue;
-                    }
-                    Err(err) => return Err(err),
-                }
-            } else {
-                current
-                    .require_active(&jr.device, Some(DeviceRole::Client))
-                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
-                break;
-            }
-        }
-
-        // Open all grants held by sponsor and re-seal to joining client.
-        let raw_grants =
-            fetch_all_grants_ws(&mut dev_ws, account_id, &sponsor_device.device, step_timeout).await?;
-        let mut keys_map: BTreeMap<String, CommittedKey> = BTreeMap::new();
-        for raw_g in &raw_grants {
-            if let Ok(opened) = open_grant(raw_g, &current, sponsor_device) {
-                let id = format!("{}:{}", opened.scope, opened.key);
-                keys_map.entry(id).or_insert(CommittedKey {
+/// The keys of the account, and for a client those of the conversations that this device holds.
+async fn keys_to_hand_over(
+    dev_ws: &mut RelayWs,
+    account_id: &str,
+    sponsor_device: &DeviceIdentity,
+    list: &DeviceList,
+    role: DeviceRole,
+    timeout: Duration,
+) -> Result<Vec<CommittedKey>, RelayError> {
+    let raw = fetch_all_grants_ws(dev_ws, account_id, &sponsor_device.device, timeout).await?;
+    // Fails when an account key is missing.
+    let mut keys = committed_account_keys(list, account_id, sponsor_device, &raw)?;
+    if role == DeviceRole::Client {
+        let mut threads: BTreeMap<(String, String), CommittedKey> = BTreeMap::new();
+        for grant in &raw {
+            if let Ok(opened) = open_grant(grant, list, sponsor_device)
+                && opened.scope != account_id
+            {
+                threads.entry((opened.scope.clone(), opened.key.clone())).or_insert(CommittedKey {
                     account: opened.account.clone(),
                     scope: opened.scope.clone(),
                     key: opened.key.clone(),
@@ -613,58 +405,186 @@ pub async fn run_pair_sponsor_ws(
                 });
             }
         }
-        // Fail closed if sponsor lacks any committed account key.
-        for entry in current.entries() {
-            if entry.get("op").and_then(Value::as_str) == Some("key")
-                && let Some(key_id) = entry.get("key").and_then(Value::as_str)
-            {
-                let map_id = format!("{account_id}:{key_id}");
-                if !keys_map.contains_key(&map_id) {
-                    return Err(RelayError::Crypto(
-                        "missing_key: sponsor does not hold committed account key".into(),
-                    ));
+        keys.extend(threads.into_values());
+    }
+    Ok(keys)
+}
+
+/// Whether the account lets `joiner` in: never a device that it removed, nor other keys under a known id.
+fn check_joiner(
+    list: &DeviceList,
+    sponsor_device: &DeviceIdentity,
+    joiner: &str,
+    request: Option<(&JoinRequest, &[u8; 32])>,
+) -> Result<(), RelayError> {
+    let crypto = |e: bosun_protocol::IdentityError| RelayError::Crypto(e.to_string());
+    list.require_open().map_err(crypto)?;
+    list.require_active(&sponsor_device.device, Some(DeviceRole::Client)).map_err(crypto)?;
+    let Some(known) = list.get(joiner) else {
+        return Ok(());
+    };
+    if known.revoked_seq.is_some() {
+        return Err(RelayError::Protocol("revoked".into()));
+    }
+    if let Some((request, joiner_box)) = request
+        && (known.role != request.role || known.box_pub != *joiner_box || b64u(&known.sign) != request.sign)
+    {
+        return Err(RelayError::Protocol("duplicate_device".into()));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn answer_sign_in(
+    dev_ws: &mut RelayWs,
+    ws_url: &str,
+    account_id: &str,
+    sponsor_device: &DeviceIdentity,
+    trusted_list: DeviceList,
+    rv: &[u8; 16],
+    joiner: &str,
+    role: DeviceRole,
+    step_timeout: Duration,
+) -> Result<Vec<Value>, RelayError> {
+    let crypto = |e: bosun_protocol::IdentityError| RelayError::Crypto(e.to_string());
+    let trusted = trusted_list.checkpoint().map_err(crypto)?;
+    let entries = fetch_all_devs_ws(dev_ws, account_id, step_timeout).await?;
+    let list = DeviceList::verify(account_id, &entries, Some(&trusted)).map_err(crypto)?;
+    check_joiner(&list, sponsor_device, joiner, None)?;
+    let keys = keys_to_hand_over(dev_ws, account_id, sponsor_device, &list, role, step_timeout).await?;
+
+    let mut link = RendezvousWs::connect(ws_url, "pair_join", &b64u(rv), step_timeout).await?;
+    let mut channel: Option<PairChannel> = None;
+    let result = async {
+        // Responder handshake: the joiner commits to its share before it sees ours.
+        let ci = pairing_context_sas(ws_url, rv, account_id, joiner, link.proto)?;
+        let mut cpace = start_cpace(CPaceRole::Responder, &[], &ci, &pairing_session_id(rv))
+            .map_err(|e| RelayError::Crypto(e.to_string()))?;
+        let commit = link.receive_bytes(step_timeout).await?;
+        link.send_bytes(cpace.share()).await?;
+        let peer_share = link.receive_bytes(step_timeout).await?;
+        if pair_share_commitment(&peer_share).as_slice() != commit.as_slice() {
+            return Err(RelayError::Protocol("bad_share".into()));
+        }
+        let isk = cpace.finish(&peer_share, &[]).map_err(|e| RelayError::Crypto(e.to_string()))?;
+        let channel = channel.insert(
+            PairChannel::new(isk.as_slice(), PairChannelRole::Sponsor)
+                .map_err(|e| RelayError::Crypto(e.to_string()))?,
+        );
+        let from_joiner = |message: &Value, kind: &str| {
+            if message["t"] == kind && message["device"] == joiner && message["role"] == json!(role) {
+                Ok(())
+            } else {
+                Err(RelayError::Protocol("wrong_device".into()))
+            }
+        };
+        if link.proto == 1 {
+            let preview = link.receive_encrypted(channel, step_timeout).await?;
+            from_joiner(&preview, "join_preview")?;
+        }
+
+        let offer = list.checkpoint().map_err(crypto)?;
+        link.send_encrypted(
+            channel,
+            &json!({ "t": "pair_offer", "account": account_id, "ckpt": offer, "relay": ws_url }),
+        )
+        .await?;
+        let request = link.receive_encrypted(channel, step_timeout).await?;
+        from_joiner(&request, "join_request")?;
+        if request["account"] != account_id {
+            return Err(RelayError::Protocol("wrong_account".into()));
+        }
+        let field = |name: &str| request[name].as_str().unwrap_or_default().to_owned();
+        let jr = JoinRequest {
+            device: joiner.to_owned(),
+            role,
+            sign: field("sign"),
+            box_key: field("box"),
+            proof: field("proof"),
+        };
+        verify_join_request(account_id, &jr).map_err(|_| RelayError::Protocol("bad_proof".into()))?;
+        let bad_box_key = || RelayError::Protocol("bad_box_key".into());
+        let joiner_box = from_b64u_fixed::<32>(&jr.box_key).map_err(|_| bad_box_key())?;
+        if x25519_shared_secret(&[1u8; 32], &joiner_box).is_err() {
+            return Err(bad_box_key());
+        }
+
+        let mut current = list;
+        for attempt in 0.. {
+            check_joiner(&current, sponsor_device, joiner, Some((&jr, &joiner_box)))?;
+            if current.get(joiner).is_some() {
+                break;
+            }
+            let add = build_add_entry(
+                &current,
+                &sponsor_device.device,
+                &sponsor_device.sign_seed,
+                &jr,
+                chrono::Utc::now().timestamp_millis().max(0) as u64,
+            )
+            .map_err(crypto)?;
+            match append_dev_entry_ws(dev_ws, account_id, &add, step_timeout).await {
+                Ok(()) => {
+                    current.append(&add).map_err(crypto)?;
+                    break;
                 }
+                Err(RelayError::Protocol(code)) if code == "seq_conflict" && attempt < 3 => {
+                    let known = current.checkpoint().map_err(crypto)?;
+                    let entries = fetch_all_devs_ws(dev_ws, account_id, step_timeout).await?;
+                    current = DeviceList::verify(account_id, &entries, Some(&known)).map_err(crypto)?;
+                }
+                Err(err) => return Err(err),
             }
         }
-        for mat in keys_map.values() {
-            let grant_env = build_grant(mat, &jr.device, &joiner_box, sponsor_device, &current)
-                .map_err(|e| RelayError::Crypto(e.to_string()))?;
-            send_grant_ws(&mut dev_ws, &grant_env, step_timeout).await?;
+
+        // The joiner waits 30 seconds for the end, and the keys of older conversations may follow it.
+        let started = std::time::Instant::now();
+        let mut done = false;
+        for (index, batch) in keys.chunks(GRANTS_AT_ONCE).enumerate() {
+            let account_keys_sent = index > 0 && batch.iter().all(|key| key.scope != account_id);
+            if !done && account_keys_sent && started.elapsed() >= Duration::from_secs(12) {
+                done = true;
+                send_pair_done(&mut link, channel, account_id, &current).await?;
+            }
+            let grants = batch
+                .iter()
+                .map(|key| build_grant(key, joiner, &joiner_box, sponsor_device, &current))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(crypto)?;
+            send_grants_ws(dev_ws, &grants, step_timeout).await?;
         }
-        Ok(current)
+        if !done {
+            send_pair_done(&mut link, channel, account_id, &current).await?;
+        }
+        Ok(current.entries().to_vec())
     }
     .await;
-    let _ = dev_ws.close(None).await;
-
-    let final_list = match publish_res {
-        Ok(l) => l,
-        Err(err) => {
-            let _ = link
-                .send_encrypted(&mut channel, &json!({ "t": "pair_abort", "reason": "failed" }))
-                .await;
-            link.close().await;
-            return Err(err);
-        }
-    };
-
-    let done_ckpt = final_list
-        .checkpoint()
-        .map_err(|e| RelayError::Crypto(e.to_string()))?;
-    link.send_encrypted(
-        &mut channel,
-        &json!({
-            "t": "pair_done",
-            "account": account_id,
-            "ckpt": {
-                "account": done_ckpt.account,
-                "seq": done_ckpt.seq,
-                "hash": done_ckpt.hash,
-            }
-        }),
-    )
-    .await?;
+    if let (Err(err), Some(channel)) = (&result, channel.as_mut()) {
+        let reason = match err {
+            RelayError::Protocol(code) if is_abort_code(code) => code.as_str(),
+            _ => "failed",
+        };
+        let _ = link.send_encrypted(channel, &json!({ "t": "pair_abort", "reason": reason })).await;
+    }
     link.close().await;
-    Ok(final_list.entries().to_vec())
+    result
+}
+
+/// The relay holds at most 32 unanswered messages of a connection.
+const GRANTS_AT_ONCE: usize = 16;
+
+fn is_abort_code(code: &str) -> bool {
+    (1..=64).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+}
+
+async fn send_pair_done(
+    link: &mut RendezvousWs,
+    channel: &mut PairChannel,
+    account_id: &str,
+    list: &DeviceList,
+) -> Result<(), RelayError> {
+    let ckpt = list.checkpoint().map_err(|e| RelayError::Crypto(e.to_string()))?;
+    link.send_encrypted(channel, &json!({ "t": "pair_done", "account": account_id, "ckpt": ckpt })).await
 }
 
 /// Why an approval request ended before there were digits to compare.

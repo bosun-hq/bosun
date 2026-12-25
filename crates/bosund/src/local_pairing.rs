@@ -53,7 +53,10 @@ impl LocalPairing {
                 if !self.is_paired() {
                     match bind_private_socket(&directory, PAIR_SOCKET) {
                         Ok(bound) => socket = Some(bound),
-                        Err(err) => return warn!(error = %err, "failed to bind pair.sock again"),
+                        Err(err) => {
+                            warn!(error = %err, "failed to bind pair.sock again");
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
                     }
                 }
             }

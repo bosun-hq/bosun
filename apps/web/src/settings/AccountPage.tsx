@@ -6,6 +6,7 @@ import {
 import { Bullets, Button, ErrorLine, Field, Modal, MoreMenu, TextButton, type MenuEntry } from "../components/kit.tsx";
 import { Icon } from "../components/Icon.tsx";
 import { BottomSheet } from "../components/Primitives.tsx";
+import { OldDevices, splitDevices } from "../components/AccountDevices.tsx";
 import { Section, StateDot } from "./parts.tsx";
 import { Group, ValueRow } from "./phone-kit.tsx";
 import { RemoveDialog, RenameDialog, useRemovals } from "./device-dialogs.tsx";
@@ -25,30 +26,35 @@ export function methodsLine(methods: readonly LoginMethod[]): string {
 type Overlay = { kind: "rename" | "security" | "remove"; device: DeviceRosterItem } | { kind: "signout" | "server" };
 
 /** 账号与设备: who is signed in, the server, and every device of the account. */
-export function AccountPage({ source, onSignOut, onAddDevice, onOpenLoginMethods, onServerChange, allowInsecureServer = false, phone = false }: {
+export function AccountPage({ source, onSignOut, onAddDevice, onOpenLoginMethods, onServerChange, unfinishedSignIn, allowInsecureServer = false, phone = false }: {
   source: BosunDataSource;
   onSignOut: () => void;
   onAddDevice?: (() => void) | undefined;
   onOpenLoginMethods: () => void;
   /** Keeps the address that the sign-in page starts with. Absent where this client's address cannot be changed here. */
   onServerChange?: ((address: string) => void) | undefined;
+  /** A sign-in that still waits for the account's keys: how it is going, and the dialog about it. */
+  unfinishedSignIn?: { summary: string; onOpen: () => void } | undefined;
   allowInsecureServer?: boolean;
   phone?: boolean;
 }) {
   const [overlay, setOverlay] = useState<Overlay | null>(null);
   const demo = source.mode === "demo";
+  // The desktop app without an account: this computer only.
+  const localUse = !demo && !source.accountId;
   const profile = source.account?.() ?? {};
   const devices = source.devices();
   const machines = source.machines();
   const connection = source.connection();
   const close = () => setOverlay(null);
-  const name = profile.name || profile.email?.split("@")[0]?.trim() || (demo ? "Demo" : "Bosun 账号");
+  const name = profile.name || profile.email?.split("@")[0]?.trim() || (demo ? "Demo" : localUse ? "没有登录" : "Bosun 账号");
 
   const { removalOf, remove } = useRemovals(source);
 
+  const { shown, old } = splitDevices(devices.filter(d => d.revokedAt === undefined));
   const groups = [
-    { id: "clients", title: "客户端", items: devices.filter(d => d.role === "client" && d.revokedAt === undefined) },
-    { id: "machines", title: "机器", items: devices.filter(d => d.role === "machine" && d.revokedAt === undefined) },
+    { id: "clients", title: "客户端", items: shown.filter(d => d.role === "client") },
+    { id: "machines", title: "机器", items: shown.filter(d => d.role === "machine") },
     { id: "removed", title: "已移除", items: devices.filter(d => d.revokedAt !== undefined) },
   ].filter(group => group.items.length > 0);
 
@@ -64,7 +70,9 @@ export function AccountPage({ source, onSignOut, onAddDevice, onOpenLoginMethods
       onRemove={source.removeDevice && !device.current ? () => setOverlay({ kind: "remove", device }) : undefined}
     />
   );
-  const signOut = demo ? onSignOut : () => setOverlay({ kind: "signout" });
+  const signsIn = demo || localUse;
+  const signOutLabel = signsIn ? "登录账号" : "退出登录";
+  const signOut = signsIn ? onSignOut : () => setOverlay({ kind: "signout" });
 
   const phonePage = () => <>
     <Group>
@@ -77,7 +85,8 @@ export function AccountPage({ source, onSignOut, onAddDevice, onOpenLoginMethods
           )}
         </div>
       </div>
-      {!demo && (
+      {unfinishedSignIn && <ValueRow testId="settings-account-handover" label={unfinishedSignIn.summary} onClick={unfinishedSignIn.onOpen} />}
+      {!signsIn && (
         <div className="settings-row" data-testid="settings-sync-card">
           <span className="settings-row__title">云端加密同步</span><span className="settings-row__value" data-testid="settings-sync-status">已开启</span>
         </div>
@@ -88,7 +97,8 @@ export function AccountPage({ source, onSignOut, onAddDevice, onOpenLoginMethods
         <button type="button" data-testid="settings-add-device" onClick={onAddDevice}>添加</button>
       )}>{group.items.map(deviceRow)}</Group>
     ))}
-    {!demo && (
+    <OldDevices count={old.length}><Group>{old.map(deviceRow)}</Group></OldDevices>
+    {!signsIn && (
       <Group label="服务器" note="中继只转发加密后的数据，看不到对话内容">
         <div className="settings-row settings-server">
           <span className="settings-row__title mono" data-testid="settings-server-address">{source.relayUrl ?? "—"}</span>
@@ -100,7 +110,7 @@ export function AccountPage({ source, onSignOut, onAddDevice, onOpenLoginMethods
     {source.loginMethods && (
       <Group><ValueRow testId="settings-manage-login" label="管理登录方式" onClick={onOpenLoginMethods} /></Group>
     )}
-    <Group><ValueRow testId="switch-signin-btn" label={demo ? "登录账号" : "退出登录"} danger={!demo} onClick={signOut} /></Group>
+    <Group><ValueRow testId="switch-signin-btn" label={signOutLabel} danger={!signsIn} onClick={signOut} /></Group>
   </>;
 
   return (
@@ -120,7 +130,16 @@ export function AccountPage({ source, onSignOut, onAddDevice, onOpenLoginMethods
           {source.loginMethods && <TextButton testId="settings-manage-login" label="管理登录方式" onClick={onOpenLoginMethods} />}
         </div>
 
-        <Section title="服务器">
+        {unfinishedSignIn && (
+          <Section title="登录">
+            <div className="set-row">
+              <div className="set-row__text"><b>{unfinishedSignIn.summary}</b><span>完成之前，这里的会话只在这台电脑上。</span></div>
+              <TextButton testId="settings-account-handover" label="查看" onClick={unfinishedSignIn.onOpen} />
+            </div>
+          </Section>
+        )}
+
+        {!localUse && <Section title="服务器">
           <div className="set-row">
             <Icon name="server-thin" size={20} />
             <div className="set-row__text">
@@ -134,9 +153,9 @@ export function AccountPage({ source, onSignOut, onAddDevice, onOpenLoginMethods
             )}
             {onServerChange && <TextButton testId="settings-relay-change" label="更改" onClick={() => setOverlay({ kind: "server" })} />}
           </div>
-        </Section>
+        </Section>}
 
-        {!demo && (
+        {!signsIn && (
           <Section title="云端同步">
             <div className="set-row set-row--sync" data-testid="settings-sync-card">
               <span className="set-sync-icon"><Icon name="circle-check-thin" size={20} /></span>
@@ -158,13 +177,14 @@ export function AccountPage({ source, onSignOut, onAddDevice, onOpenLoginMethods
               {group.items.map(deviceRow)}
             </div>
           ))}
+          <OldDevices count={old.length}>{old.map(deviceRow)}</OldDevices>
           <p className="set-hint" data-testid="settings-pairing-guidance">
             Mac / iPhone：在新设备上登录同一账号即可使用。Linux 机器：点「添加设备」，在那台机器上运行给出的命令。
           </p>
         </Section>
 
         <div className="set-signout">
-          <Button testId="switch-signin-btn" label={demo ? "登录账号" : "退出登录"} variant="tertiary" onClick={signOut} />
+          <Button testId="switch-signin-btn" label={signOutLabel} variant="tertiary" onClick={signOut} />
         </div>
       </>}
 

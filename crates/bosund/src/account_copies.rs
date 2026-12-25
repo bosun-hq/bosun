@@ -154,6 +154,27 @@ impl EngineShared {
         });
     }
 
+    /// Id and nonce of the copy of a thread in `account`.
+    fn copy_id(&self, account: &str, original: &str) -> Option<(String, String)> {
+        let seed = derived(self, b"bosun/account-copy-id/v0", &format!("{account}:{original}"));
+        let nonce = b64u(&seed[..16]);
+        Some((thread_id_of(account, &self.identity.device, &nonce).ok()?, nonce))
+    }
+
+    /// The machine leaves `account`. What was written until now belongs to that account, and never
+    /// goes to another one, also when the copy was still waiting for a connection.
+    pub(crate) fn keep_from_other_accounts(&self, account: &str) {
+        let threads = self.threads.lock().unwrap();
+        for (thread, _) in threads.iter().filter(|(_, state)| is_copied(state)) {
+            let Some((id, _)) = self.copy_id(account, thread) else {
+                continue;
+            };
+            if let Err(err) = self.events.put_account_copy(&id, thread) {
+                error!(thread, error = %err, "failed to keep a thread with its account");
+            }
+        }
+    }
+
     /// The machine left the account. The copies stay as they are and continue if it returns.
     pub(crate) fn detach_account_copies(&self) {
         *self.account_copies.attached.lock().unwrap() = None;
@@ -163,9 +184,7 @@ impl EngineShared {
         if attached.copies.contains_key(original) || self.is_kept_thread(original) {
             return;
         }
-        let seed = derived(self, b"bosun/account-copy-id/v0", &format!("{}:{original}", attached.account));
-        let nonce = b64u(&seed[..16]);
-        let Ok(id) = thread_id_of(&attached.account, &self.identity.device, &nonce) else {
+        let Some((id, nonce)) = self.copy_id(&attached.account, original) else {
             return;
         };
         // What was written in one account is not shown to the next.

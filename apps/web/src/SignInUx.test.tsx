@@ -852,11 +852,12 @@ describe("Shared Web Login UX, Skeleton Session Check & Pending OTP Cooldown", (
     }
   });
 
-  it("signs in on the desktop bridge through the system browser and asks an online device for approval without a second click", async () => {
+  it("signs in on the desktop bridge through the system browser and gets into an existing account without a second click", async () => {
     setViewportWidth(1280);
     const calls: string[] = [];
     let pollOutcome: Record<string, unknown> = { kind: "pending" };
     const onDesktopAuthenticated = vi.fn();
+    let joined: { resolve: () => void; reject: (err: Error) => void } | undefined;
     const bridge = {
       relayUrl: "https://relay.bosun.sh",
       toasts: () => [],
@@ -877,9 +878,12 @@ describe("Shared Web Login UX, Skeleton Session Check & Pending OTP Cooldown", (
       cancelDesktopOAuth: async () => {
         calls.push("cancel");
       },
-      startDesktopPairing: async () => {
-        calls.push("pair");
-        return { pairingId: "p1", sas: "482915", expiresAt: Date.now() + 300_000, autoCompleting: true };
+      checkDesktopSponsors: async () => ({ sponsorOnline: true, sponsorReachable: true, pairV1: true }),
+      joinDesktopAccount: async () => {
+        calls.push("join");
+        return new Promise<void>((resolve, reject) => {
+          joined = { resolve, reject };
+        });
       },
       cancelDesktopPairing: async () => {
         calls.push("pair-cancel");
@@ -909,8 +913,8 @@ describe("Shared Web Login UX, Skeleton Session Check & Pending OTP Cooldown", (
     await waitFor(() => expect(onDesktopAuthenticated).toHaveBeenCalledTimes(1));
     first.unmount();
 
-    // 2. GitHub on an account that already has devices: the approval request goes out by itself,
-    //    there is no recovery-key or passphrase entry, and cancelling offers the request again.
+    // 2. GitHub on an account that already has devices: the keys come by themselves. There is no
+    //    recovery-key or passphrase entry, and a failure offers the next try right away.
     calls.length = 0;
     pollOutcome = {
       kind: "enrollmentRequired",
@@ -922,13 +926,15 @@ describe("Shared Web Login UX, Skeleton Session Check & Pending OTP Cooldown", (
     };
     renderScreen();
     fireEvent.click(await screen.findByTestId("signin-oauth-github-btn"));
-    await waitFor(() => expect(screen.getByTestId("signin-pair-sas").textContent).toBe("482915"));
-    expect(calls.filter(call => call === "pair")).toHaveLength(1);
+    await waitFor(() => expect(calls).toEqual(expect.arrayContaining(["join"])));
     const existing = screen.getByTestId("signin-existing-account");
-    expect(existing.textContent).not.toMatch(/恢复口令|恢复密钥/);
+    expect(existing.textContent).not.toMatch(/恢复口令|恢复密钥|批准|授权/);
     expect(existing.querySelector("input")).toBeNull();
-    fireEvent.click(screen.getByTestId("signin-pair-cancel-btn"));
-    await waitFor(() => expect(screen.getByTestId("signin-pair-start-btn")).toBeTruthy());
-    expect(calls).toContain("pair-cancel");
+    joined!.reject(new Error("closed"));
+    fireEvent.click(await screen.findByTestId("signin-handover-retry-btn"));
+    await waitFor(() => expect(calls.filter(call => call === "join")).toHaveLength(2));
+    onDesktopAuthenticated.mockClear();
+    joined!.resolve();
+    await waitFor(() => expect(onDesktopAuthenticated).toHaveBeenCalledTimes(1));
   });
 });

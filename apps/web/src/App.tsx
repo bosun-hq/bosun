@@ -12,7 +12,9 @@ import {
   hasPersistedSessionHint,
   IndexedDbLocalStore,
   loadPendingOtp,
+  loadDeviceKeys,
   recordTrackedSelfDevice,
+  saveAccountDevice,
   resolveAuthorizedSubtaskChild,
   restoreValidatedWebSession,
   validateDesktopBridgeConfig,
@@ -56,14 +58,13 @@ import {
   type DesktopSettingsSection,
 } from "./components/DesktopSettingsPage.tsx";
 import {
-  AccountApprovalBanner,
-  AccountApprovalDialog,
-  accountApprovalSummary,
-  useAccountApproval,
-} from "./components/AccountApproval.tsx";
+  AccountHandoverDialog,
+  accountHandoverSummary,
+  useAccountHandover,
+} from "./components/AccountHandover.tsx";
+import { NewDeviceNotice } from "./components/AccountDevices.tsx";
 import { AgentSetupPage } from "./components/AgentSetupPage.tsx";
 import { LocalMachineModal } from "./components/LocalMachineModal.tsx";
-import { DeviceApprovalModal } from "./components/DeviceApprovalModal.tsx";
 import { NotificationBanners, type LocalNotificationBanner } from "./components/NotificationBanners.tsx";
 import { MobileDockNav } from "./components/Primitives.tsx";
 import { SessionCheckSkeleton } from "./components/SessionSkeleton.tsx";
@@ -365,8 +366,7 @@ function BosunShell({
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [connectMachineOpen, setConnectMachineOpen] = useState(false);
   const [localMachineOpen, setLocalMachineOpen] = useState(false);
-  const [approvalOpen, setApprovalOpen] = useState(false);
-  const [approvalHidden, setApprovalHidden] = useState(false);
+  const [handoverOpen, setHandoverOpen] = useState(false);
   /** The next session starts on this computer, right after its agents were set up. */
   const [startOnMachineId, setStartOnMachineId] = useState<string>();
   const [mobileKeyboardOpen, setMobileKeyboardOpen] = useState(false);
@@ -475,12 +475,12 @@ function BosunShell({
   const activeSource = auth.status === "authenticated" ? auth.source : null;
   const isNativeLocal = auth.status === "authenticated" && auth.nativeLocal && !auth.source.accountId;
 
-  const accountApproval = useAccountApproval(
+  const accountHandover = useAccountHandover(
     isNativeLocal && activeSource instanceof DesktopBridgeDataSource ? activeSource : null,
   );
   useEffect(() => {
-    if (!accountApproval) setApprovalOpen(false);
-  }, [accountApproval]);
+    if (!accountHandover) setHandoverOpen(false);
+  }, [accountHandover]);
 
   // Clear all unsent drafts, attachments, and in-app alerts whenever the authenticated account/source identity changes.
   const activeIdentityKey = activeSource
@@ -718,6 +718,16 @@ function BosunShell({
 
       let cleanupError: string | null = null;
       if (!initialSource) {
+        // Signing in to this account again is the same device then. A removed one stays out.
+        if (relayUrl && signingOutAccountId) {
+          try {
+            const { socketUrl } = validateRelayUrl(relayUrl, allowLoopback);
+            const device = await loadDeviceKeys(getKeyStore(), true);
+            await saveAccountDevice(getRecoverySync(), socketUrl, signingOutAccountId, device);
+          } catch {
+            // The next sign-in uses new keys.
+          }
+        }
         try {
           await clearPersistedWebSession(getAuthStore(), getKeyStore(), current.dataStore);
         } catch (err) {
@@ -1054,7 +1064,6 @@ function BosunShell({
                 await activeDesktopBridge.startLocalUse();
                 authEpochRef.current += 1;
                 nativeBridgeSourceRef.current = activeDesktopBridge;
-                setApprovalHidden(false);
                 setAuth({ status: "authenticated", source: activeDesktopBridge, nativeLocal: true });
               },
             }
@@ -1642,28 +1651,28 @@ function BosunShell({
   };
 
   // ---- DESKTOP SHELL (`>= 900px`): exact port of original `apps/client/src/AppShell.tsx` ----
-  const pendingDeviceJoins = source.pendingDeviceJoins?.() ?? [];
-  const askingLocalMachine = localMachineOpen || source.localMachineOffer?.() === "ask";
-  const deviceApprovalDialog =
-    pendingDeviceJoins.length > 0 && source.respondDeviceJoin ? (
-      <DeviceApprovalModal
-        joins={pendingDeviceJoins}
-        onRespond={(id, approve) => source.respondDeviceJoin!(id, approve)}
-      />
-    ) : askingLocalMachine && source.answerLocalMachineOffer ? (
+  const localMachineOffer = source.localMachineOffer?.();
+  const askingLocalMachine = localMachineOpen || localMachineOffer === "ask" || localMachineOffer === "otherAccount";
+  const accountDialog =
+    askingLocalMachine && source.answerLocalMachineOffer ? (
       <LocalMachineModal
         step={source.localMachine?.()?.step}
-        onAnswer={allow => source.answerLocalMachineOffer!(allow)}
+        otherAccount={localMachineOffer === "otherAccount"}
+        onAnswer={allow =>
+          allow && localMachineOffer === "otherAccount" && source.switchLocalMachineAccount
+            ? source.switchLocalMachineAccount()
+            : source.answerLocalMachineOffer!(allow)
+        }
         onOpenChange={setLocalMachineOpen}
       />
-    ) : accountApproval && approvalOpen ? (
-      <AccountApprovalDialog
-        approval={accountApproval}
+    ) : accountHandover && handoverOpen ? (
+      <AccountHandoverDialog
+        handover={accountHandover}
         onSignIn={() => {
-          setApprovalOpen(false);
+          setHandoverOpen(false);
           void handleSignOut();
         }}
-        onClose={() => setApprovalOpen(false)}
+        onClose={() => setHandoverOpen(false)}
       />
     ) : null;
 
@@ -1680,12 +1689,14 @@ function BosunShell({
             setStartOnMachineId(thisComputer?.id);
           }}
         />
-        {deviceApprovalDialog}
+        {accountDialog}
       </div>
     );
   }
 
   const notificationBannersOverlay = (
+    <>
+    <NewDeviceNotice key={activeIdentityKey} source={source} />
     <NotificationBanners
       banners={inAppBanners}
       showContent={notifyShowContentForAccount(activeIdentityKey)}
@@ -1700,6 +1711,7 @@ function BosunShell({
         setInAppBanners(prev => prev.filter(b => b.threadId !== threadId));
       }}
     />
+    </>
   );
 
   const connectMachineDialog = (
@@ -1736,12 +1748,15 @@ function BosunShell({
               setDesktopSettings(null);
               openThread(id);
             }}
+            {...(accountHandover
+              ? { accountHandover: { summary: accountHandoverSummary(accountHandover.state), onOpen: () => setHandoverOpen(true) } }
+              : {})}
             {...(pushEnvOverride ? { pushEnvOverride } : {})}
           />
           {moveDialogs}
           {connectMachineDialog}
           {notificationBannersOverlay}
-          {deviceApprovalDialog}
+          {accountDialog}
         </div>
       );
     }
@@ -1849,7 +1864,8 @@ function BosunShell({
               setPaletteOpen(false);
               setDesktopSettings({ section: "projects" });
             }}
-            {...(isNativeLocal ? { onSignIn: () => (accountApproval ? setApprovalOpen(true) : void handleSignOut()) } : {})}
+            {...(isNativeLocal ? { onSignIn: () => (accountHandover ? setHandoverOpen(true) : void handleSignOut()) } : {})}
+            {...(accountHandover ? { signInState: accountHandoverSummary(accountHandover.state) } : {})}
           />
         )}
 
@@ -2018,14 +2034,6 @@ function BosunShell({
                     )}
                   </div>
                 </div>
-              )}
-
-              {accountApproval && !approvalHidden && (
-                <AccountApprovalBanner
-                  approval={accountApproval}
-                  onOpen={() => setApprovalOpen(true)}
-                  onDismiss={() => setApprovalHidden(true)}
-                />
               )}
 
               {subtaskNotice && (
@@ -2352,7 +2360,7 @@ function BosunShell({
         {moveDialogs}
         {connectMachineDialog}
         {notificationBannersOverlay}
-        {deviceApprovalDialog}
+        {accountDialog}
       </div>
     );
   }
@@ -2680,7 +2688,7 @@ function BosunShell({
       {moveDialogs}
       {connectMachineDialog}
       {notificationBannersOverlay}
-      {deviceApprovalDialog}
+      {accountDialog}
     </div>
   );
 }

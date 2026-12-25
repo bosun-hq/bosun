@@ -600,6 +600,7 @@ export function DesktopSidebar({
   onOpenMachineSettings,
   onOpenProjectsSettings,
   onSignIn,
+  signInState,
 }: {
   source: BosunDataSource;
   homes: ProjectHomes;
@@ -624,6 +625,8 @@ export function DesktopSidebar({
   onOpenProjectsSettings?: () => void;
   /** Provided ONLY in validated Mac native local-only mode (`apps/client/src/ui/Sidebar.tsx:919-931`). */
   onSignIn?: () => void;
+  /** How far a sign-in is that has not finished. */
+  signInState?: string;
 }) {
   const [filterText, setFilterText] = useState("");
   const [statusFilter, setStatusFilter] = useState<SidebarStatusFilter>("all");
@@ -1501,12 +1504,12 @@ export function DesktopSidebar({
         <button
           type="button"
           data-testid="sidebar-sign-in"
-          aria-label="登录以同步到其他设备"
+          aria-label={signInState ?? "登录以同步到其他设备"}
           className="bosun-sidebar-signin-row"
           onClick={onSignIn}
         >
           <Users size={13} strokeWidth={1.8} style={{ color: "var(--description)", flexShrink: 0 }} />
-          <span className="truncate" style={{ flex: 1, textAlign: "left" }}>登录以同步到其他设备</span>
+          <span className="truncate" style={{ flex: 1, textAlign: "left" }}>{signInState ?? "登录以同步到其他设备"}</span>
           <ChevronRight size={12} strokeWidth={1.8} style={{ color: "var(--helper)", flexShrink: 0 }} />
         </button>
       )}

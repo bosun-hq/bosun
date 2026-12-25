@@ -607,6 +607,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RemoteUpgradeSocket<S> {
                 Some(Ok(Message::Pong(_))) => {}
                 Some(Ok(Message::Close(frame))) => {
                     let code = frame.as_ref().map(|f| u16::from(f.code));
+                    if code == Some(4403) && frame.as_ref().is_some_and(|f| f.reason == "revoked") {
+                        return Err(IdentityError::new("revoked", "the account removed this device"));
+                    }
                     if matches!(code, Some(4401 | 4403)) {
                         return Err(IdentityError::new(
                             "unauthorized",
@@ -637,6 +640,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RemoteUpgradeSocket<S> {
         }
     }
 
+    /// How long the next calls wait. The relay pings an idle connection every 20 seconds.
+    pub(crate) fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
+    }
+
     pub(crate) async fn receive(&mut self) -> Result<Value, IdentityError> {
         Self::recv_json_on(&mut self.stream, self.timeout).await
     }
@@ -652,7 +660,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RemoteUpgradeSocket<S> {
 
     /// Reads until a message whose `t` is in `types` arrives, discarding unsolicited traffic
     /// (such as `mailbox_end`, `presence`, `cmd`), matching `pair-relay.ts:withPairDevice`.
-    async fn receive_types(&mut self, types: &[&str]) -> Result<Value, IdentityError> {
+    pub(crate) async fn receive_types(&mut self, types: &[&str]) -> Result<Value, IdentityError> {
         loop {
             let msg = Self::recv_json_on(&mut self.stream, self.timeout).await?;
             if let Some(t) = msg.get("t").and_then(Value::as_str) {
@@ -740,7 +748,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RemoteUpgradeSocket<S> {
         id
     }
 
-    async fn close(mut self) {
+    pub(crate) async fn close(mut self) {
         let _ = self.stream.close(None).await;
     }
 }
@@ -771,7 +779,7 @@ pub async fn read_pair_device_list(
     res
 }
 
-async fn read_pair_device_list_on<S: AsyncRead + AsyncWrite + Unpin>(
+pub(crate) async fn read_pair_device_list_on<S: AsyncRead + AsyncWrite + Unpin>(
     socket: &mut RemoteUpgradeSocket<S>,
     account: &str,
     trusted: &ListCheckpoint,

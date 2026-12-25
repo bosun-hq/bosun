@@ -7735,6 +7735,39 @@ button.bosun-details__row:hover {
   pointer-events: none;
 }
 
+/* Beside the notifications, which cover it on a phone while they show. */
+.bosun-notify-banners--device {
+  z-index: 60;
+}
+
+@media (min-width: 900px) {
+  .bosun-notify-banners--device {
+    right: 50%;
+    transform: translateX(50%);
+  }
+}
+
+.bosun-notify-banner__error {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--danger);
+}
+
+.bosun-old-devices__toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 40px;
+  font-size: 13px;
+  color: var(--description);
+}
+
+.bosun-old-devices__toggle:hover {
+  color: var(--title);
+}
+
 .bosun-notify-banner {
   pointer-events: auto;
   border-radius: 14px;
@@ -7968,31 +8001,6 @@ button.bosun-details__row:hover {
   gap: 8px;
 }
 
-.bosun-account-approval {
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 14px;
-  border-bottom: 1px solid var(--hairline);
-}
-
-.bosun-account-approval__open {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 12.5px;
-  line-height: 18px;
-  text-align: left;
-  color: var(--description);
-}
-
-.bosun-account-approval__open:hover {
-  color: var(--title);
-}
-
 .bosun-account-dialog__backdrop {
   position: fixed;
   inset: 0;
@@ -8046,17 +8054,6 @@ button.bosun-details__row:hover {
   display: flex;
   align-items: center;
   gap: 7px;
-}
-
-.bosun-account-dialog__sas {
-  padding: 16px 0;
-  border-radius: 12px;
-  background: var(--bg-medium);
-  text-align: center;
-  font-size: 34px;
-  font-weight: 500;
-  letter-spacing: 0.08em;
-  color: var(--title);
 }
 
 .bosun-local-steps {

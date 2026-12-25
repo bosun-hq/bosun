@@ -23,7 +23,7 @@ export const lanes = {
     "scripts/bosund-artifact.ts", "scripts/build-bosund.ts", "scripts/local-blob-store.ts", "scripts/macos-signing.ts",
     "scripts/release-tools.ts",
   ],
-  "desktop-sync-tests": ["tests/integration", "apps/desktop", "apps/web", "apps/bosund", "apps/api", "packages"],
+  "desktop-sync-tests": ["tests/integration", "apps/desktop", "apps/web", "apps/bosund", "apps/api", "crates/bosund", "packages"],
   "bosund-rust": ["crates/bosund", "apps/bosund/package.json", "apps/bosund/src/native-history/fixtures", "packages"],
   // One test starts the TypeScript daemon.
   "desktop-rust": ["apps/desktop", "apps/bosund", "packages"],
@@ -55,7 +55,7 @@ export function selectLanes(files: readonly string[]): Lane[] {
   return allLanes.filter(lane => files.some(file => !file.endsWith(".md") && within(file, lanes[lane])));
 }
 
-const desktopSync = /^tests\/integration\/desktop-(mobile-sync|rust-relay)-live\.test\.ts$/;
+const desktopSync = /^tests\/integration\/desktop-(mobile-sync|rust-relay|sign-in)-live\.test\.ts$/;
 
 /** The job that runs a `bun test` file. */
 export function laneOfTest(file: string): Lane | "test" {

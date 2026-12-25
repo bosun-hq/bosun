@@ -1,0 +1,387 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { createDevice, runPairJoiner, WebSocketRendezvous, type DeviceIdentity } from "@bosun/identity";
+import { b64u } from "@bosun/protocol";
+import {
+  DesktopBridgeDataSource,
+  MemoryDeviceKeyStore,
+  MemoryLocalStore,
+  MemoryRecoverySyncStore,
+  prepareAccountLocalStore,
+  saveDeviceKeys,
+  WebAccountClient,
+  WebLiveSession,
+  type FetchLike,
+} from "../../packages/client-core/src/index.ts";
+import { testAccountAuth } from "../../apps/api/src/access-fixture.ts";
+import { startRelay } from "../../apps/api/src/server.ts";
+
+const REPO_ROOT = resolve(import.meta.dir, "../..");
+const PROBE_BIN = process.env.BOSUN_DESKTOP_PROBE_BIN ?? join(REPO_ROOT, "apps/desktop/target/debug/examples/desktop_sync_probe");
+const BOSUND_BIN = process.env.BOSUND_RUST_BIN ?? join(REPO_ROOT, "crates/bosund/target/debug/bosund");
+
+async function waitFor<T>(fn: () => Promise<T | null | undefined | false> | T | null | undefined | false, timeoutMs = 15_000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = await fn();
+    if (value) return value;
+    await Bun.sleep(30);
+  }
+  throw new Error(`timed out after ${timeoutMs}ms`);
+}
+
+let relay: ReturnType<typeof startRelay>;
+let auth: ReturnType<typeof testAccountAuth>;
+let origin: string;
+let wsUrl: string;
+let cleanup: (() => unknown)[];
+
+beforeEach(async () => {
+  const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  const port = probe.port!;
+  await probe.stop(true);
+  origin = `http://127.0.0.1:${port}`;
+  wsUrl = `ws://127.0.0.1:${port}/ws`;
+  auth = testAccountAuth("open");
+  auth.options.origin = origin;
+  relay = startRelay({ hostname: "127.0.0.1", port, dbPath: ":memory:", accountAuth: auth.options });
+  await relay.ready;
+  cleanup = [];
+});
+afterEach(async () => {
+  for (const undo of cleanup.reverse()) await undo();
+  await relay.stop();
+});
+
+/** One browser: its cookies, and its session with the account service. */
+function browser(): { client: WebAccountClient; fetchImpl: FetchLike } {
+  const cookies = new Map<string, string>();
+  const fetchImpl: FetchLike = async (input, init = {}) => {
+    const headers = new Headers(init.headers);
+    headers.set("Origin", origin);
+    if (cookies.size) headers.set("Cookie", [...cookies].map(([k, v]) => `${k}=${v}`).join("; "));
+    const resp = await fetch(input, { ...init, headers });
+    for (const line of resp.headers.getSetCookie()) {
+      const [name, ...value] = line.split(";")[0]!.split("=");
+      cookies.set(name!, value.join("="));
+    }
+    return resp;
+  };
+  return { client: new WebAccountClient({ relayUrl: wsUrl, allowInsecureLoopback: true, fetchImpl }), fetchImpl };
+}
+
+async function signIn(client: WebAccountClient, email: string) {
+  await client.sendEmailOtp(email);
+  return client.verifyEmailOtp(email, auth.sent.get(email)!);
+}
+
+/** A web client that stays open. `sockets` are all it opened, the live one first. */
+async function openSession(account: string, device: DeviceIdentity, entries: readonly unknown[]) {
+  const [keyStore, localStore] = [new MemoryDeviceKeyStore(), new MemoryLocalStore()];
+  await saveDeviceKeys(keyStore, device);
+  await prepareAccountLocalStore(localStore, account);
+  const sockets: WebSocket[] = [];
+  const live = new WebLiveSession({
+    relayUrl: wsUrl,
+    accountId: account,
+    keyStore,
+    localStore,
+    allowInsecureLoopback: true,
+    requireExistingKeys: true,
+    initialDeviceEntries: entries,
+    openSocket: url => {
+      const socket = new WebSocket(url);
+      sockets.push(socket);
+      return socket;
+    },
+  });
+  cleanup.push(() => live.close());
+  await live.start();
+  await live.waitForAuth(10_000);
+  return { live, sockets };
+}
+
+async function firstDevice(email: string) {
+  const { client } = browser();
+  expect((await signIn(client, email)).accountId).toBeNull();
+  const enrolled = await client.completeFirstDeviceDirectly({ recoverySync: new MemoryRecoverySyncStore(), loginIdentity: email, expectedAccountId: null });
+  return { account: enrolled.accountId, device: enrolled.device, ...(await openSession(enrolled.accountId, enrolled.device, enrolled.list.entries)) };
+}
+
+const active = (live: WebLiveSession) => live.devices().filter(d => d.revokedAt === undefined).map(d => d.device).sort();
+
+/** Announces `announced`, and answers in the room as `device`. */
+async function joinAs(fetchImpl: FetchLike, account: string, device: DeviceIdentity, announced: string, inContext = announced) {
+  const rv = crypto.getRandomValues(new Uint8Array(16));
+  const signal = AbortSignal.timeout(8_000);
+  const link = await new WebSocketRendezvous(wsUrl).open(b64u(rv), signal, { proto: 1 });
+  const body = { v: 0, t: "join_announce", rv: b64u(rv), device: announced, role: "client", expiresAt: link.expiresAt };
+  const posted = await fetchImpl(`${origin}/v0/join-announcements`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const joined = runPairJoiner({
+    mode: { kind: "sas", rv, relay: wsUrl, account, joiner: inContext, expiresAt: link.expiresAt },
+    link,
+    signal,
+    device,
+    name: "x",
+    platform: "web",
+    claimInvitation: () => true,
+    onSas: () => {},
+    compareSas: () => true,
+    fetchList: async () => {
+      throw new Error("must not get this far");
+    },
+    persist: async () => {},
+  }).finally(() => link.close());
+  return { status: posted.status, joined, body };
+}
+
+describe("signing in is the only step", () => {
+  test("an online web client adds a new browser by itself, removes it on request, and never lets the removed one back", async () => {
+    const email = "handover-web@example.test";
+    const a = await firstDevice(email);
+    const b = browser();
+    expect(await signIn(b.client, email)).toMatchObject({ accountId: a.account, sponsorOnline: true });
+
+    const device = createDevice("client");
+    const joining = await b.client.startSecondaryPairing({ accountId: a.account, device, deviceName: "Firefox", platform: "Linux" });
+    const result = await joining.waitForCompletion();
+    await waitFor(() => active(a.live).includes(device.device));
+    // Signing in again with the kept keys adds nothing.
+    const entries = result.list.entries.length;
+    const again = await (await b.client.startSecondaryPairing({ accountId: a.account, device })).waitForCompletion();
+    expect(again.list.entries).toHaveLength(entries);
+    const second = await openSession(a.account, device, again.list.entries);
+    expect(active(second.live)).toEqual([a.device.device, device.device].sort());
+
+    await a.live.removeDevice(device.device);
+    expect(active(a.live)).toEqual([a.device.device]);
+    // The other side is out, and the account has a new key that it did not get.
+    await waitFor(() => second.live.connection() !== "connected");
+    const { fetchImpl } = b;
+    const back = await joinAs(fetchImpl, a.account, device, device.device);
+    if (back.status === 204) await expect(back.joined).rejects.toThrow();
+    else await back.joined.catch(() => {});
+    expect(active(a.live)).toEqual([a.device.device]);
+
+    // A new identity of the same browser may come in again, and gets the new key.
+    const fresh = await (await b.client.startSecondaryPairing({ accountId: a.account })).waitForCompletion();
+    expect(fresh.list.activeAccountKey).toBe("k2");
+    // The person can never lock themselves out from here.
+    await a.live.removeDevice(a.device.device);
+    expect(active(a.live)).toContain(a.device.device);
+  }, 60_000);
+
+  test("a forged device, another account's room and repeated, expired or excessive announcements get nothing", async () => {
+    const a = await firstDevice("handover-victim@example.test");
+    const attacker = browser();
+    await signIn(attacker.client, "handover-victim@example.test");
+    const [announced, other] = [createDevice("client"), createDevice("client")];
+    const before = active(a.live);
+
+    // Announced as one device, in the room as another, whether or not it admits so in the handshake.
+    for (const inContext of [other.device, announced.device]) {
+      const forged = await joinAs(attacker.fetchImpl, a.account, other, announced.device, inContext);
+      expect(forged.status).toBe(204);
+      await expect(forged.joined).rejects.toThrow();
+    }
+    expect(active(a.live)).toEqual(before);
+
+    // From here on the relay itself is dishonest: it repeats and makes up announcements.
+    const inject = async (message: object) => {
+      const opened = a.sockets.length;
+      a.sockets[0]!.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(message) }));
+      await Bun.sleep(300);
+      return a.sockets.length - opened;
+    };
+    const announce = (over: object = {}) => ({
+      v: 0, t: "join_announce", rv: b64u(crypto.getRandomValues(new Uint8Array(16))), device: other.device, role: "client",
+      expiresAt: Date.now() + 200_000, ...over,
+    });
+    expect(await inject(announce({ expiresAt: Date.now() - 1 }))).toBe(0);
+    expect(await inject(announce({ expiresAt: Date.now() + 3_600_000 }))).toBe(0);
+    expect(await inject(announce({ device: a.device.device }))).toBe(0);
+    expect(await inject(announce({ device: "dev_forged" }))).toBe(0);
+    expect(await inject(announce({ role: "admin" }))).toBe(0);
+
+    // A room that someone opened for their own account.
+    const own = await firstDevice("handover-attacker@example.test");
+    const stray = browser();
+    await signIn(stray.client, "handover-attacker@example.test");
+    own.live.close();
+    await waitFor(async () => !(await stray.client.lookupAccount()).sponsorOnline);
+    const rv = crypto.getRandomValues(new Uint8Array(16));
+    const link = await new WebSocketRendezvous(wsUrl).open(b64u(rv), AbortSignal.timeout(8_000), { proto: 1 });
+    const room = announce({ rv: b64u(rv) });
+    const joined = runPairJoiner({
+      mode: { kind: "sas", rv, relay: wsUrl, account: own.account, joiner: other.device, expiresAt: link.expiresAt },
+      link, signal: AbortSignal.timeout(8_000), device: other, name: "x", platform: "web",
+      claimInvitation: () => true, onSas: () => {}, compareSas: () => true,
+      fetchList: async () => { throw new Error("must not get this far"); },
+      persist: async () => {},
+    });
+    joined.catch(() => {});
+    expect(await inject(room)).toBeGreaterThan(0);
+    await expect(joined).rejects.toThrow();
+    link.close();
+    expect(active(a.live)).toEqual(before);
+
+    // The same room again, then more rooms than an hour allows: two forged ones and this one count.
+    expect(await inject(room)).toBe(0);
+    expect(await inject(announce())).toBeGreaterThan(0);
+    expect(await inject(announce())).toBeGreaterThan(0);
+    expect(await inject(announce())).toBe(0);
+    expect(active(a.live)).toEqual(before);
+  }, 60_000);
+
+  test.skipIf(!existsSync(PROBE_BIN) || !existsSync(BOSUND_BIN))(
+    "with the app closed, the daemon of a joined computer lets a phone in; one entry after signing in again; the computer changes accounts on request",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "bosun-handover-"));
+      cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+      const [home, run, dist, bin, codex] = ["home", "run", "dist", "bin", ".codex"].map(name => join(root, name)) as [string, string, string, string, string];
+      for (const dir of [home, run, dist, bin, codex]) Bun.spawnSync(["mkdir", "-m", "700", dir]);
+      writeFileSync(join(dist, "index.html"), "<html><head></head><body></body></html>");
+      writeFileSync(join(root, "cred.key"), new Uint8Array(32).fill(7), { mode: 0o600 });
+      writeFileSync(join(codex, "auth.json"), "{}");
+      symlinkSync(join(import.meta.dir, "rust-daemon.fixture.ts"), join(bin, "codex"));
+      cleanup.push(() => {
+        const pid = Bun.spawnSync(["pgrep", "-f", BOSUND_BIN]).stdout.toString().split("\n").map(Number).filter(Boolean)
+          .filter(id => { try { return readFileSync(`/proc/${id}/environ`, "utf8").includes(home); } catch { return false; } });
+        for (const id of pid) process.kill(id);
+      });
+
+      const openApp = async (data = "app") => {
+        const proc = Bun.spawn(
+          [PROBE_BIN, "--relay", wsUrl, "--data-dir", join(root, data), "--credential-key-file", join(root, "cred.key"), "--web-dist", dist],
+          {
+            stdin: "pipe", stdout: "pipe", stderr: "inherit",
+            env: { ...process.env, HOME: root, CODEX_HOME: codex, PATH: `${bin}:${process.env.PATH}`, BOSUN_HOME: home, BOSUN_LOCAL_SOCKET_DIR: run, BOSUN_BUNDLED_CLI_BIN: BOSUND_BIN, BOSUN_ALLOW_UNSIGNED_LOCAL_PEER: "1" },
+          },
+        );
+        const reader = proc.stdout.getReader();
+        let text = "";
+        while (!text.includes("\n")) {
+          const { value, done } = await reader.read();
+          if (done) throw new Error("the app stopped");
+          text += new TextDecoder().decode(value);
+        }
+        const ready = JSON.parse(text.split("\n")[0]!) as { webHostUrl: string; webBootstrapUrl: string };
+        const html = await (await fetch(ready.webBootstrapUrl)).text();
+        const { token } = JSON.parse(/__BOSUN_DESKTOP_BRIDGE__\s*=\s*(?:Object\.freeze\()?(\{[^)]+\})/.exec(html)![1]!) as { token: string };
+        const fetchImpl: FetchLike = (input, init = {}) => {
+          const headers = new Headers(init.headers);
+          headers.set("Origin", ready.webHostUrl);
+          headers.set("X-Bosun-Desktop-Token", token);
+          return fetch(input, { ...init, headers });
+        };
+        const state = await (await fetchImpl(`${ready.webHostUrl}/api/desktop/state`)).json();
+        const app = new DesktopBridgeDataSource({ baseUrl: ready.webHostUrl, token, client: "bosun-desktop" }, state as never, { fetchImpl });
+        app.startEvents();
+        const quit = async () => {
+          app.close();
+          proc.kill();
+          await proc.exited;
+        };
+        cleanup.push(quit);
+        return { app, quit };
+      };
+      const signInApp = async (app: DesktopBridgeDataSource, email: string) => {
+        await app.sendDesktopEmailOtp(origin, email);
+        const outcome = await app.signInDesktopEmailOtp(origin, email, auth.sent.get(email)!);
+        expect(outcome.kind).toBe("signedIn");
+        await waitFor(() => app.connection() === "connected");
+        return outcome.accountId;
+      };
+
+      const email = "handover-mac@example.test";
+      const { app, quit } = await openApp();
+      // A conversation from before there was an account.
+      await app.startLocalUse();
+      const local = await waitFor(() => app.machines().find(m => m.online && m.runtimes.some(rt => rt.id === "codex" && rt.login === "logged_in"))?.id, 30_000);
+      await app.createThread({ machineId: local, runtimeId: "codex", permissionMode: "auto_edit", workspaceMode: "scratch", text: "登录之前的会话" });
+      const replied = (source: { threads(): readonly { title: string }[] }) => source.threads().some(t => t.title.includes("登录之前的会话"));
+      await waitFor(() => replied(app));
+
+      const account = await signInApp(app, email);
+      const appDevice = app.deviceId!;
+      // On a Mac the app looks for the daemon by itself. Here the test does what its button does.
+      await app.answerLocalMachineOffer(true);
+      const machine = await waitFor(() => app.machines().find(m => m.online)?.id);
+
+      // Signing out and in three times keeps one entry for the app and one for the computer.
+      for (let i = 0; i < 3; i++) {
+        await app.signOutDesktop();
+        expect(await signInApp(app, email)).toBe(account);
+        expect(app.deviceId).toBe(appDevice);
+        // Signing out took the computer out of the account as well.
+        await app.answerLocalMachineOffer(true);
+        await waitFor(() => app.machines().some(m => m.id === machine && m.online));
+      }
+      await waitFor(() => app.devices().some(d => d.device === machine));
+      expect(app.devices().map(d => d.device).sort()).toEqual([appDevice, machine].sort());
+
+      const phone = browser();
+      await signIn(phone.client, email);
+      const sponsorOnline = async () => (await phone.client.lookupAccount()).sponsorOnline;
+      // Neither the app nor the daemon lets in a device other than the announced one.
+      const forge = async () => {
+        await waitFor(sponsorOnline, 30_000);
+        const forged = await joinAs(phone.fetchImpl, account, createDevice("client"), createDevice("client").device);
+        expect(forged.status).toBe(204);
+        await expect(forged.joined).rejects.toThrow();
+      };
+      await forge();
+      expect(app.devices()).toHaveLength(2);
+
+      // Nobody has the app open. The phone signs in, and sees the computer.
+      await quit();
+      await forge();
+      await waitFor(sponsorOnline, 30_000);
+      const joining = await phone.client.startSecondaryPairing({ accountId: account, deviceName: "iPhone", platform: "iOS" });
+      const joined = await joining.waitForCompletion();
+      const { live } = await openSession(account, joining.device, joined.list.entries);
+      await waitFor(() => live.machines().some(m => m.id === machine && m.online));
+      expect(active(live)).toEqual([appDevice, machine, joining.device.device].sort());
+      await waitFor(() => replied(live));
+
+      // The app comes back, and moves to another account. The computer follows only when asked to.
+      const reopened = await openApp();
+      await waitFor(() => reopened.app.connection() === "connected");
+      expect(reopened.app.deviceId).toBe(appDevice);
+
+      // It lets another device in, and takes it out again. The phone stays.
+      await waitFor(sponsorOnline);
+      const guest = await phone.client.startSecondaryPairing({ accountId: account });
+      const guestSession = await openSession(account, guest.device, (await guest.waitForCompletion()).list.entries);
+      await waitFor(() => reopened.app.devices().some(d => d.device === guest.device.device));
+      expect(await reopened.app.removeDevice!(guest.device.device)).toEqual({ kind: "done" });
+      await waitFor(() => guestSession.live.connection() !== "connected");
+      expect(reopened.app.devices().find(d => d.device === guest.device.device)?.revokedAt).toBeDefined();
+      expect(live.connection()).toBe("connected");
+
+      // Someone else on this computer, while it is still in the first account.
+      await reopened.quit();
+      const other = await openApp("app-2");
+      const otherAccount = await signInApp(other.app, "handover-mac-2@example.test");
+      expect(otherAccount).not.toBe(account);
+      await other.app.answerLocalMachineOffer(true).catch(() => {});
+      await waitFor(() => other.app.localMachineOffer() === "otherAccount");
+      expect(live.machines().some(m => m.id === machine && m.online)).toBe(true);
+      await other.app.switchLocalMachineAccount();
+      await waitFor(() => other.app.machines().some(m => m.id === machine && m.online));
+      expect(other.app.localMachineOffer()).toBeNull();
+      // The conversation belongs to the first account. It stays there, and is on this computer still.
+      await Bun.sleep(2_000);
+      expect(other.app.threads()).toEqual([]);
+      expect(replied(live)).toBe(true);
+      await waitFor(() => live.machines().every(m => !m.online));
+    },
+    180_000,
+  );
+});

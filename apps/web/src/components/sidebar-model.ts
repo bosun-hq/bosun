@@ -494,7 +494,7 @@ export function sidebarConnectionLabel(connection: ConnectionState, isNativeLoca
   if (isNativeLocal) return "本机加密";
   switch (connection) {
     case "connected":
-      return "端到端加密";
+      return "内容已加密";
     case "connecting":
       return "正在连接…";
     case "reconnecting":

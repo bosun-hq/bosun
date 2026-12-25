@@ -863,18 +863,11 @@ export interface DeviceRosterItem {
  */
 export type DeviceRemovalOutcome = { kind: "done" } | { kind: "uncertain" } | { kind: "refused"; text: string; retry: boolean };
 
-export interface PendingDeviceJoin {
-  id: string;
-  device: string;
-  role: "client" | "machine";
-  name: string;
-  platform: string;
-  sas: string;
-  expiresAt: number;
-}
-
-/** `ask` until the person has answered; `available` once they said no or starting it failed. */
-export type LocalMachineOffer = "ask" | "available";
+/**
+ * `ask` until the person has answered; `available` once they said no or starting it failed;
+ * `otherAccount` when this computer is in another account.
+ */
+export type LocalMachineOffer = "ask" | "available" | "otherAccount";
 
 /** The computer that the desktop app runs on. `step` is set only while it is being connected. */
 export interface LocalMachineInfo {
@@ -961,7 +954,6 @@ export type DataEvent =
   | { type: "subtasks" }
   | { type: "usage" }
   | { type: "devices" }
-  | { type: "device_joins" }
   | { type: "automation" };
 
 export interface BosunDataSource {
@@ -996,13 +988,13 @@ export interface BosunDataSource {
   renameMachine?(machineId: MachineId, name: string): Promise<void>;
   /** Signs a device out of the account for good. */
   removeDevice?: ((device: string) => Promise<DeviceRemovalOutcome>) | undefined;
-  pendingDeviceJoins?(): PendingDeviceJoin[];
-  respondDeviceJoin?(id: string, approve: boolean): Promise<void>;
   /** Set in the desktop app while this computer could run tasks for the account and does not yet. */
   localMachineOffer?(): LocalMachineOffer | null;
   localMachine?(): LocalMachineInfo | null;
   /** `true` installs the background service and adds this computer to the account. */
   answerLocalMachineOffer?(allow: boolean): Promise<void>;
+  /** Takes this computer out of the account it is in, and adds it to the one signed in to here. */
+  switchLocalMachineAccount?(): Promise<void>;
   /** The desktop app has not shown the agents of this computer yet. */
   agentSetupPending?(): boolean;
   finishAgentSetup?(): Promise<void>;

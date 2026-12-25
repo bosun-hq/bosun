@@ -539,7 +539,7 @@ fn create_private_dir(path: &Path) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn write_private_file(path: &Path, data: &[u8]) -> Result<(), ConfigError> {
+pub(crate) fn write_private_file(path: &Path, data: &[u8]) -> Result<(), ConfigError> {
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, data).map_err(|source| ConfigError::Io {
         path: tmp.clone(),

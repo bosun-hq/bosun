@@ -77,7 +77,7 @@ pub use relay::{
 pub use state::{
     AppState, ApprovalDecision, ApprovalStatus, AttentionItem, AttentionKind, AuthState, IncomingTaskView,
     ConnectionState, FileChangeEntryView, MachineView, ModelOptionView, NoticeTone,
-    PendingAttachment, PendingDeviceJoinView, PlanDecision, PlanDecisionForkView,
+    PendingAttachment, PlanDecision, PlanDecisionForkView,
     PlanReviewStatus, ProjectView, QuestionAnswer, QuestionOption, QuestionReply, QueuedMessageView, QuotaBarView,
     LocalMachineOffer, RuntimeStatusView, SearchHit, SecretDelivery, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView,
     ThemeMode, ThreadBadge, ThreadDetailView, ThreadMoveState, ThreadMoveView, ThreadProjectView, ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage,

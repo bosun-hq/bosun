@@ -11,7 +11,6 @@ import {
   type BosunDataSource,
   type DeviceRosterItem,
   type Machine,
-  type PendingDeviceJoin,
 } from "@bosun/client-core";
 import { App } from "./App.tsx";
 import { DesktopSplitPane } from "./components/DesktopChrome.tsx";
@@ -1081,7 +1080,6 @@ describe("Bosun Mobile Web PWA", () => {
           subtasks: [],
           usage: { totalTokens: 0, totalCostUsd: 0, activeSessions: 0, daily: [], byRuntime: [], quotas: [] },
           settings: { relayUrl: "ws://127.0.0.1:41235/ws", accountUrl: "http://127.0.0.1:41235" },
-          pendingDeviceJoins: [],
           toasts: [],
         },
         devices: [],
@@ -1152,7 +1150,7 @@ describe("Bosun Mobile Web PWA", () => {
     }
   });
 
-  it("renders truthful device online states (online/offline/unknown), separates removed devices, and supports bilateral DeviceApprovalModal", async () => {
+  it("renders truthful device online states (online/offline/unknown), folds old devices away, and tells about a new device", async () => {
     setDesktopViewport();
     const demo = new DemoDataSource();
     const roster: DeviceRosterItem[] = [
@@ -1197,18 +1195,22 @@ describe("Bosun Mobile Web PWA", () => {
         securityCode: ["AAAA", "BBBB", "CCCC", "DDDD"],
       },
     ];
-    let pendingJoins: PendingDeviceJoin[] = [
-      {
-        id: "rv_join_1",
-        device: "dev_fresh_mac",
+    // Left behind by earlier sign-ins on this browser.
+    for (const n of [1, 2]) {
+      roster.push({
+        device: `dev_leftover_${n}`,
+        name: "未命名设备",
         role: "client",
-        name: "Bosun Mac",
-        platform: "macos",
-        sas: "482910",
-        expiresAt: Date.now() + 180_000,
-      },
-    ];
-    const joinDecisions: { id: string; approve: boolean }[] = [];
+        platform: "",
+        addedAt: Date.now() - 86_400_000 * (n + 1),
+        current: false,
+        online: false,
+        securityCode: [],
+      });
+    }
+    window.localStorage.removeItem("bosun:seen-devices:v1:acc_test_12345");
+    const removed: string[] = [];
+    let refuse = true;
     const listeners = new Set<() => void>();
 
     const wrappedSource: BosunDataSource = Object.assign(
@@ -1217,16 +1219,20 @@ describe("Bosun Mobile Web PWA", () => {
       {
         mode: "live" as const,
         accountId: "acc_test_12345",
-        devices: () => roster,
-        pendingDeviceJoins: () => pendingJoins,
-        respondDeviceJoin: async (id: string, approve: boolean) => {
-          joinDecisions.push({ id, approve });
-          pendingJoins = pendingJoins.filter(j => j.id !== id);
+        devices: () => [...roster],
+        removeDevice: async (device: string) => {
+          if (refuse) {
+            refuse = false;
+            throw new Error("socket closed");
+          }
+          removed.push(device);
+          roster.splice(roster.findIndex(d => d.device === device), 1);
           for (const fn of listeners) fn();
+          return { kind: "done" as const };
         },
         subscribe: (fn: (ev: import("@bosun/client-core").DataEvent) => void) => {
           const unsub = demo.subscribe(fn);
-          const ping = () => fn({ type: "device_joins" });
+          const ping = () => fn({ type: "devices" });
           listeners.add(ping);
           return () => {
             unsub();
@@ -1238,19 +1244,28 @@ describe("Bosun Mobile Web PWA", () => {
 
     render(<App initialSource={wrappedSource} />);
 
-    // 1. Bilateral DeviceApprovalModal surfaces automatically with exact device info and 6-digit code
-    const modal = screen.getByTestId("device-approval-modal");
-    expect(modal).toHaveTextContent("Bosun Mac");
-    expect(modal).toHaveTextContent("macOS");
-    expect(screen.getByTestId("device-join-sas")).toHaveTextContent("482910");
-    expect(modal.textContent).not.toMatch(/CPace|SAS|X25519|Ed25519/);
-
-    // Approve join -> dispatches respondDeviceJoin(id, true) and closes modal
-    fireEvent.click(screen.getByTestId("device-join-approve-btn"));
-    await waitFor(() => {
-      expect(joinDecisions).toEqual([{ id: "rv_join_1", approve: true }]);
-      expect(screen.queryByTestId("device-approval-modal")).not.toBeInTheDocument();
-    });
+    // 1. What was there before is no news. A device that signs in from now on is.
+    expect(screen.queryByTestId("new-device-notice")).not.toBeInTheDocument();
+    const join = (device: string, name: string) => {
+      roster.push({ device, name, role: "client", platform: "macOS", addedAt: Date.now(), current: false, online: true, securityCode: [] });
+      act(() => {
+        for (const fn of listeners) fn();
+      });
+    };
+    join("dev_mine", "Mac mini");
+    expect(screen.getByTestId("new-device-notice")).toHaveTextContent("Mac mini · macOS");
+    fireEvent.click(screen.getByTestId("new-device-ok"));
+    expect(screen.queryByTestId("new-device-notice")).not.toBeInTheDocument();
+    join("dev_stranger", "Unknown Mac");
+    const stranger = within(screen.getByTestId("new-device-notice"));
+    fireEvent.click(stranger.getByTestId("new-device-remove"));
+    expect(removed).toEqual([]);
+    fireEvent.click(screen.getByTestId("settings-remove-confirm"));
+    expect(await stranger.findByRole("alert")).toHaveTextContent("还没有确认是否移除，请重试。");
+    fireEvent.click(stranger.getByTestId("new-device-remove"));
+    fireEvent.click(screen.getByTestId("settings-remove-confirm"));
+    await waitFor(() => expect(screen.queryByTestId("new-device-notice")).not.toBeInTheDocument());
+    expect(removed).toEqual(["dev_stranger"]);
 
     // 2. Open Desktop Settings -> Account section: check online/offline/unknown states and active vs removed separation
     fireEvent.click(screen.getByTestId("sidebar-settings-btn"));
@@ -1262,7 +1277,13 @@ describe("Bosun Mobile Web PWA", () => {
     expect(screen.getByTestId("settings-active-device:dev_machine_offline")).toHaveTextContent("离线");
     expect(screen.queryByTestId("settings-active-device:dev_old_removed")).not.toBeInTheDocument();
     expect(screen.getByTestId("settings-removed-device:dev_old_removed")).toHaveTextContent("已移除");
-    expect(screen.getByTestId("settings-pairing-guidance").textContent).not.toMatch(/CPace|SAS/);
+    expect(screen.getByTestId("settings-pairing-guidance").textContent).not.toMatch(/CPace|SAS|批准|授权/);
+    expect(screen.queryByTestId("settings-device-remove:dev_web_current")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("settings-active-device:dev_leftover_1")).not.toBeInTheDocument();
+    expect(screen.getByTestId("old-devices-toggle")).toHaveTextContent("旧设备2");
+    fireEvent.click(screen.getByTestId("old-devices-toggle"));
+    expect(screen.getByTestId("settings-active-device:dev_leftover_1")).toBeInTheDocument();
+    expect(removed).toEqual(["dev_stranger"]);
 
     demo.close();
   });
@@ -1301,7 +1322,7 @@ describe("Bosun Mobile Web PWA", () => {
     demo.close();
   });
 
-  it("supports desktop bridge existing-account approval request and avoids dead-end buttons when no sponsor is online", async () => {
+  it("gets into an existing account on the desktop by itself, and waits on the sign-in page while none of its devices is there", async () => {
     setDesktopViewport();
     const calls: string[] = [];
     const later = { online: false, gone: false };
@@ -1319,8 +1340,7 @@ describe("Bosun Mobile Web PWA", () => {
             subtasks: [],
             usage: { totalTokens: 0, totalCostUsd: 0, activeSessions: 0, daily: [], byRuntime: [], quotas: [] },
             settings: { relayUrl: "ws://127.0.0.1:41237/ws", accountUrl: "http://127.0.0.1:41237" },
-            pendingDeviceJoins: [],
-            toasts: [],
+              toasts: [],
           },
           devices: [],
           threadDetails: {},
@@ -1349,7 +1369,7 @@ describe("Bosun Mobile Web PWA", () => {
                 { status: 200 },
               );
             }
-            // This computer belongs to another login, so the approval is the only way in.
+            // This computer belongs to another login, so it cannot be used without the account.
             if (body.kind === "startLocalUse") {
               return new Response(JSON.stringify({ ok: false, error: "in use", code: "local_in_use" }), { status: 400 });
             }
@@ -1393,55 +1413,48 @@ describe("Bosun Mobile Web PWA", () => {
         },
       );
 
-    // 1. Online sponsor available on Desktop bridge -> requests approval and displays the 6-digit code
+    const signIn = async () => {
+      fireEvent.change(screen.getByTestId("signin-email-input"), { target: { value: "user@example.test" } });
+      fireEvent.click(screen.getByTestId("signin-send-otp-btn"));
+      await waitFor(() => expect(screen.getByTestId("signin-otp-input")).toBeInTheDocument());
+      fireEvent.change(screen.getByTestId("signin-otp-input"), { target: { value: "123456" } });
+      fireEvent.click(screen.getByTestId("signin-verify-otp-btn"));
+      return screen.findByTestId("signin-existing-account");
+    };
+
+    // 1. A device is there: it goes on without a click, and shows no digits
+    later.online = true;
     const bridgeOnline = makeBridge(true);
-    const { unmount: unmountOnline } = render(
-      <App initialSource={bridgeOnline} initialSignedIn={false} />,
-    );
-    fireEvent.change(screen.getByTestId("signin-email-input"), { target: { value: "user@example.test" } });
-    fireEvent.click(screen.getByTestId("signin-send-otp-btn"));
-    await waitFor(() => expect(screen.getByTestId("signin-otp-input")).toBeInTheDocument());
-    fireEvent.change(screen.getByTestId("signin-otp-input"), { target: { value: "123456" } });
-    fireEvent.click(screen.getByTestId("signin-verify-otp-btn"));
-    // A fresh sign-in on a new device asks the online device straight away: no second click.
-    await waitFor(() => expect(screen.getByTestId("signin-pair-sas")).toHaveTextContent("654321"));
-    expect(calls).toContain("startDevicePairing");
+    const { unmount: unmountOnline } = render(<App initialSource={bridgeOnline} initialSignedIn={false} />);
+    await signIn();
+    await waitFor(() => expect(calls).toContain("startDevicePairing"));
+    expect(document.body.textContent).not.toMatch(/654321|批准|授权/);
     unmountOnline();
     bridgeOnline.close();
 
-    // 2. No sponsor online -> truthful guidance, NO dead-end request-approval button
+    // 2. None is there: it says what it waits for, and is no error
+    later.online = false;
+    calls.length = 0;
     const bridgeOffline = makeBridge(false);
-    const { unmount: unmountOffline } = render(
-      <App initialSource={bridgeOffline} initialSignedIn={false} />,
-    );
-    fireEvent.change(screen.getByTestId("signin-email-input"), { target: { value: "user@example.test" } });
-    fireEvent.click(screen.getByTestId("signin-send-otp-btn"));
-    await waitFor(() => expect(screen.getByTestId("signin-otp-input")).toBeInTheDocument());
-    fireEvent.change(screen.getByTestId("signin-otp-input"), { target: { value: "123456" } });
-    fireEvent.click(screen.getByTestId("signin-verify-otp-btn"));
-    await waitFor(() => expect(screen.getByTestId("signin-no-online-sponsor")).toBeInTheDocument());
-    expect(screen.queryByTestId("signin-pair-start-btn")).not.toBeInTheDocument();
-    expect(screen.getByTestId("signin-no-online-sponsor")).toHaveTextContent("网页版");
-
-    // 3. Asking again finds nobody: a quiet line, no error
-    fireEvent.click(screen.getByTestId("signin-recheck-btn"));
-    await waitFor(() => expect(screen.getByTestId("signin-status")).toHaveTextContent("还是没有检测到"));
+    const { unmount: unmountOffline } = render(<App initialSource={bridgeOffline} initialSignedIn={false} />);
+    const page = await signIn();
+    await waitFor(() => expect(page).toHaveAttribute("data-state", "waiting"));
+    expect(page).toHaveTextContent("正在等你的其他设备上线");
     expect(screen.queryByTestId("signin-error")).not.toBeInTheDocument();
+    expect(calls).not.toContain("startDevicePairing");
 
-    // 4. A device that leaves between the check and the request: back to the same quiet card
-    later.online = true;
+    // 3. One comes, and leaves before the request: still the same quiet page
     later.gone = true;
-    fireEvent.click(screen.getByTestId("signin-recheck-btn"));
-    await waitFor(() => expect(later.gone).toBe(false));
-    await waitFor(() => expect(screen.getByTestId("signin-no-online-sponsor")).toBeInTheDocument());
-    expect(screen.getByTestId("signin-status")).toHaveTextContent("还是没有检测到");
+    later.online = true;
+    await waitFor(() => expect(later.gone).toBe(false), { timeout: 8_000 });
+    await waitFor(() => expect(page).toHaveAttribute("data-state", "waiting"));
     expect(document.body.textContent).not.toMatch(/HTTP|no_sponsor/);
 
-    // 5. It is back: the card notices without a click and asks for approval
-    await waitFor(() => expect(screen.getByTestId("signin-pair-sas")).toHaveTextContent("654321"), { timeout: 8_000 });
+    // 4. It is back: the page goes on without a click
+    await waitFor(() => expect(calls.filter(kind => kind === "startDevicePairing")).toHaveLength(2), { timeout: 8_000 });
     unmountOffline();
     bridgeOffline.close();
-  }, 15_000);
+  }, 25_000);
 
   it("renders desktop Usage, Settings, Tasks (list/map + TaskOrchestratorModal), and responsive 960px/900px StatusBar cleanly", async () => {
     Object.defineProperty(window, "innerWidth", { value: 960, writable: true, configurable: true });

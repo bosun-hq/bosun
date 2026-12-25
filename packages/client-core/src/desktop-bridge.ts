@@ -98,7 +98,6 @@ import type {
   PendingAttachment,
   LocalMachineInfo,
   LocalMachineOffer,
-  PendingDeviceJoin,
   PermissionMode,
   PlanReviewItem,
   QuestionAnswer,
@@ -444,15 +443,6 @@ interface RustAppState {
   };
   removedMachineIds?: string[];
   deletedThreadIds?: string[];
-  pendingDeviceJoins?: {
-    id: string;
-    device: string;
-    role: string;
-    name: string;
-    platform: string;
-    sas: string;
-    expiresAtMs: number;
-  }[];
   toasts?: {
     id: string;
     tone: string;
@@ -461,20 +451,15 @@ interface RustAppState {
   }[];
 }
 
-/** A sign-in that waits for an approval from a device that is signed in. */
+/** A sign-in that waits for the keys from a device of the account. */
 export interface PendingAccount {
   accountId: string;
   email: string;
   serviceUrl: string;
   /** False once the session is gone; only a new sign-in helps then. */
   active: boolean;
-}
-
-export interface DesktopPairingStarted {
-  pairingId: string;
-  sas: string;
-  expiresAt: number;
-  autoCompleting: boolean;
+  /** A device of the account answered, and the keys are on their way. */
+  joining?: boolean;
 }
 
 export type DesktopAuthStateKind = "signed_out" | "signed_in" | "local_only";
@@ -1109,7 +1094,6 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     this.emit({ type: "automation" });
     this.emit({ type: "usage" });
     this.emit({ type: "devices" });
-    this.emit({ type: "device_joins" });
     for (const id of Object.keys(payload.threadDetails ?? {})) {
       this.emit({ type: "thread", threadId: id });
     }
@@ -2324,28 +2308,6 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     return [];
   }
 
-  pendingDeviceJoins(): PendingDeviceJoin[] {
-    const raw = this.snapshot?.state.pendingDeviceJoins;
-    if (!Array.isArray(raw)) return [];
-    return raw.map(item => ({
-      id: item.id,
-      device: item.device,
-      role: item.role === "machine" ? "machine" : "client",
-      name: item.name,
-      platform: item.platform,
-      sas: item.sas,
-      expiresAt: item.expiresAtMs,
-    }));
-  }
-
-  async respondDeviceJoin(id: string, approve: boolean): Promise<void> {
-    await this.dispatchAction({
-      kind: "respondDeviceJoin",
-      id,
-      approve,
-    });
-  }
-
   localMachineOffer(): LocalMachineOffer | null {
     return this.snapshot?.state.settings?.localMachineOffer ?? null;
   }
@@ -2356,6 +2318,11 @@ export class DesktopBridgeDataSource implements BosunDataSource {
 
   async answerLocalMachineOffer(allow: boolean): Promise<void> {
     await this.dispatchAction({ kind: allow ? "reconcileLocalMachine" : "declineLocalMachine" });
+  }
+
+  /** Takes this computer out of the account it is in, and adds it to the one signed in to here. */
+  async switchLocalMachineAccount(): Promise<void> {
+    await this.dispatchAction({ kind: "switchLocalMachineAccount" });
   }
 
   /** An app that does not report it has no such page to remember. */
@@ -3012,26 +2979,31 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     };
   }
 
-  async startDesktopPairing(
-    serviceUrl: string,
-    accountId: string,
-    email?: string,
-  ): Promise<DesktopPairingStarted> {
-    const outcome = await this.dispatchAction({
+  /**
+   * Gets the account's keys from one of its devices that is online. Resolves once this app is signed in,
+   * and throws if the keys did not arrive.
+   */
+  async joinDesktopAccount(account: Pick<PendingAccount, "serviceUrl" | "accountId" | "email">): Promise<void> {
+    await this.dispatchAction({
       kind: "startDevicePairing",
-      serviceUrl,
-      accountId,
-      ...(email?.trim() ? { email: email.trim() } : {}),
+      serviceUrl: account.serviceUrl,
+      accountId: account.accountId,
+      ...(account.email.trim() ? { email: account.email.trim() } : {}),
     });
-    return {
-      pairingId: String(outcome.pairingId ?? ""),
-      sas: String(outcome.sas ?? ""),
-      expiresAt: typeof outcome.expiresAt === "number" ? outcome.expiresAt : Date.now() + 5 * 60_000,
-      autoCompleting: outcome.autoCompleting === true,
-    };
+    await new Promise<void>((resolve, reject) => {
+      let unsubscribe = () => {};
+      const check = () => {
+        if (this.authStateKind() === "signed_in") resolve();
+        else if (!this.pendingAccount()?.joining) reject(new ProtocolError("handover_failed", "没能收到账号密钥"));
+        else return false;
+        unsubscribe();
+        return true;
+      };
+      if (!check()) unsubscribe = this.subscribe(check);
+    });
   }
 
-  /** Asks whether a device that can approve this one is there. */
+  /** Asks whether a device that can hand over the account's keys is there. */
   async checkDesktopSponsors(): Promise<{ sponsorOnline: boolean; sponsorReachable: boolean; pairV1: boolean }> {
     const outcome = await this.dispatchAction({ kind: "checkDeviceSponsors" });
     return {

@@ -8,13 +8,13 @@ function runtime(id: string, displayName: string, more: Record<string, unknown> 
 }
 
 /** The desktop app on a computer that nobody has used yet, with the answers of its Rust core. */
-export function firstRunBridge(start: { signsIn?: "needs_approval"; localError?: string } = {}) {
+export function firstRunBridge(start: { signsIn?: "needs_keys"; localError?: string } = {}) {
   const calls: Record<string, unknown>[] = [];
   const core = {
     auth: { kind: "signed_out" } as Record<string, unknown>,
     pending: null as PendingAccount | null,
     setupDone: false,
-    offer: undefined as "ask" | "available" | undefined,
+    offer: undefined as "ask" | "available" | "otherAccount" | undefined,
     machine: false,
     sponsor: false,
     localError: start.localError,
@@ -48,7 +48,6 @@ export function firstRunBridge(start: { signsIn?: "needs_approval"; localError?:
         ...(core.pending ? { pendingAccount: core.pending } : {}),
         ...(core.offer ? { localMachineOffer: core.offer } : {}),
       },
-      pendingDeviceJoins: [],
       toasts: core.toasts,
     },
     devices: [],
@@ -63,13 +62,13 @@ export function firstRunBridge(start: { signsIn?: "needs_approval"; localError?:
         core.machine = true;
         return { kind: "ok" };
       case "signInEmailOtp":
-        if (start.signsIn !== "needs_approval") return { kind: "ok" };
+        if (start.signsIn !== "needs_keys") return { kind: "ok" };
         core.pending = { accountId: "acc_first", email: "user@example.test", serviceUrl: "http://127.0.0.1:41237", active: true };
         return { kind: "enrollmentRequired", accountId: "acc_first", email: "user@example.test", sponsorOnline: core.sponsor, sponsorReachable: core.sponsor, pairV1: true };
       case "startDevicePairing":
-        return core.sponsor
-          ? { kind: "pairingStarted", pairingId: "rv_1", sas: "654321", expiresAt: Date.now() + 180_000, autoCompleting: true }
-          : refuse({ account: { code: "no_sponsor", status: 409 } });
+        if (!core.sponsor) return refuse({ account: { code: "no_sponsor", status: 409 } });
+        if (core.pending) core.pending = { ...core.pending, joining: true };
+        return { kind: "pairingStarted", pairingId: "rv_1", sas: "654321", expiresAt: Date.now() + 180_000 };
       case "checkDeviceSponsors":
         return { kind: "deviceSponsors", sponsorOnline: core.sponsor, sponsorReachable: core.sponsor, pairV1: true };
       case "forgetPendingAccount":

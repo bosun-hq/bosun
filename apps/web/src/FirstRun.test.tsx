@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "./App.tsx";
-import { SPONSOR_POLL_INTERVAL_MS } from "./components/AccountApproval.tsx";
+import { HANDOVER_POLL_MS } from "./state/key-handover.ts";
 import { firstRunBridge, NEW_MAC } from "./test/first-run-bridge.ts";
 
 beforeEach(() => {
@@ -65,32 +65,33 @@ it("keeps the person on the sign-in page and says why when this computer cannot 
   bridge.close();
 });
 
-it("lets a sign-in wait for another device beside the local workspace, then asks about this computer", async () => {
-  const { bridge, calls, report } = firstRunBridge({ signsIn: "needs_approval" });
+it("finishes a sign-in by itself beside the local workspace, without asking for anything", async () => {
+  const { bridge, calls, report } = firstRunBridge({ signsIn: "needs_keys" });
+  vi.useFakeTimers({ shouldAdvanceTime: true });
   render(<App initialSource={bridge} initialSignedIn={false} />);
   await signIn();
   await screen.findByTestId("agent-setup-page");
   expect(screen.queryByTestId("signin-screen")).not.toBeInTheDocument();
-  expect(kinds(calls)).not.toContain("startDevicePairing");
   fireEvent.click(screen.getByTestId("agent-setup-start"));
 
-  const banner = await screen.findByTestId("account-approval-banner");
-  expect(banner).toHaveTextContent("在已登录的设备上点一次");
-  fireEvent.click(screen.getByText(/在已登录的设备上点一次/));
-  expect(screen.getByTestId("account-approval-dialog")).toHaveTextContent("只留在这台电脑上");
+  // None of the account's devices is there: it says so, and this computer stays usable.
+  fireEvent.click(await screen.findByText("正在等你的其他设备上线"));
+  const dialog = screen.getByTestId("account-handover-dialog");
+  expect(dialog).toHaveTextContent("只在这台电脑上");
+  expect(dialog.textContent).not.toMatch(/批准|授权|数字|\d{6}/);
+  expect(kinds(calls)).not.toContain("startDevicePairing");
+  fireEvent.click(screen.getByLabelText("关闭"));
 
-  // Nobody is there yet. The request goes out by itself once a device is.
-  vi.useFakeTimers({ shouldAdvanceTime: true });
-  fireEvent.click(screen.getByTestId("account-approval-request"));
-  await screen.findByTestId("account-approval-waiting");
   report({ sponsor: true });
-  await act(() => vi.advanceTimersByTimeAsync(SPONSOR_POLL_INTERVAL_MS));
-  expect(await screen.findByTestId("account-approval-sas")).toHaveTextContent("654321");
+  await act(() => vi.advanceTimersByTimeAsync(HANDOVER_POLL_MS));
+  await waitFor(() => expect(kinds(calls)).toContain("startDevicePairing"));
+  expect(document.body.textContent).not.toContain("654321");
 
-  act(() => report({ toasts: [{ id: "t1", tone: "error", title: "已登录设备拒绝了此次登录请求" }] }));
-  expect(screen.getByTestId("account-approval-dialog")).toHaveTextContent("拒绝了此次登录请求");
-  fireEvent.click(screen.getByTestId("account-approval-request"));
-  await screen.findByTestId("account-approval-sas");
+  // The device went away in the middle: the next try comes without a click.
+  act(() => report({ pending: { ...bridge.pendingAccount()!, joining: false } }));
+  await screen.findByText("还没连上你的账号，会自动再试");
+  await act(() => vi.advanceTimersByTimeAsync(10_000));
+  await waitFor(() => expect(kinds(calls).filter(kind => kind === "startDevicePairing")).toHaveLength(2));
 
   act(() =>
     report({
@@ -101,7 +102,24 @@ it("lets a sign-in wait for another device beside the local workspace, then asks
     }),
   );
   expect(await screen.findByTestId("local-machine-modal")).toHaveTextContent("读取本机智能体的用量");
-  expect(screen.queryByTestId("account-approval-dialog")).not.toBeInTheDocument();
+  expect(screen.queryByText("正在等你的其他设备上线")).not.toBeInTheDocument();
+  bridge.close();
+});
+
+it("asks once before this computer moves to the account signed in to", async () => {
+  const { bridge, calls, report } = firstRunBridge();
+  report({
+    auth: { kind: "signed_in", accountId: "acc_first", deviceId: "dev_client", email: "user@example.test" },
+    setupDone: true,
+    offer: "otherAccount",
+  });
+  render(<App initialSource={bridge} initialSignedIn />);
+  const modal = await screen.findByTestId("local-machine-modal");
+  expect(modal).toHaveTextContent("另一个账号");
+  expect(kinds(calls)).not.toContain("switchLocalMachineAccount");
+  fireEvent.click(screen.getByTestId("local-machine-allow-btn"));
+  await waitFor(() => expect(kinds(calls)).toContain("switchLocalMachineAccount"));
+  expect(kinds(calls)).not.toContain("answerLocalMachineOffer");
   bridge.close();
 });
 
@@ -115,13 +133,13 @@ it("asks for a new sign-in when the waiting one did not survive", async () => {
   });
   render(<App initialSource={bridge} initialNativeLocal />);
   fireEvent.click(screen.getByText(/请重新登录/));
-  fireEvent.click(screen.getByTestId("account-approval-sign-in"));
+  fireEvent.click(screen.getByTestId("account-handover-sign-in"));
   expect(await screen.findByTestId("signin-email-input")).toBeInTheDocument();
   expect(screen.queryByTestId("signin-use-locally-btn")).not.toBeInTheDocument();
   fireEvent.click(screen.getByTestId("return-native-local-btn"));
   fireEvent.click(await screen.findByText(/请重新登录/));
-  fireEvent.click(screen.getByTestId("account-approval-forget"));
-  await waitFor(() => expect(screen.queryByTestId("account-approval-banner")).not.toBeInTheDocument());
+  fireEvent.click(screen.getByTestId("account-handover-forget"));
+  await waitFor(() => expect(screen.queryByText(/请重新登录/)).not.toBeInTheDocument());
   expect(kinds(calls)).toContain("forgetPendingAccount");
   bridge.close();
 });

@@ -2116,6 +2116,32 @@ where
     }
 }
 
+/// Sends grants to one device without waiting for each answer.
+pub(crate) async fn send_grants_ws<S>(
+    ws: &mut tokio_tungstenite::WebSocketStream<S>,
+    grants: &[Value],
+    timeout: Duration,
+) -> Result<(), RelayError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    for grant in grants {
+        ws.send(Message::Text(grant.to_string().into()))
+            .await
+            .map_err(|e| RelayError::Transport(e.to_string()))?;
+    }
+    let mut left = grants.len();
+    while left > 0 {
+        let msg = read_raw_json_msg(ws, timeout).await?;
+        if msg["t"] == "granted" && grants.iter().any(|grant| {
+            ["scope", "key", "to"].iter().all(|field| grant[*field] == msg[*field])
+        }) {
+            left -= 1;
+        }
+    }
+    Ok(())
+}
+
 /// Verifies an already-enrolled device identity can complete challenge-response authentication
 /// against the target relay (`mode: "device"`).
 pub async fn verify_device_on_relay_ws(

@@ -1199,7 +1199,7 @@ export function SecretCard({
           <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--description)" }}>
             <Lock size={13} strokeWidth={1.8} />
             <span>
-              输入值仅驻留当前页面内存，提交或离开线程立即清空；端到端加密直送 {item.machine}（有效期 {item.ttlHours} 小时）。
+              输入值仅驻留当前页面内存，提交或离开线程立即清空；加密后直送 {item.machine}（有效期 {item.ttlHours} 小时）。
             </span>
           </div>
 

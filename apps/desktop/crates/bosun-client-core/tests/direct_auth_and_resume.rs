@@ -10,7 +10,7 @@ use bosun_client_core::bosun_crypto::{
     b64u, ed25519_verify, from_b64u_fixed, random_bytes, sha256,
 };
 use bosun_client_core::bosun_protocol::{
-    DeviceList, DeviceRole, RelayAuthChallenge, RelayAuthMode, build_add_entry, create_device,
+    DeviceList, DeviceRole, RelayAuthChallenge, RelayAuthMode, build_add_entry, build_revoke_entry, create_device,
     device_from_secrets, join_request, parse_grant, relay_auth_digest,
 };
 use bosun_client_core::{
@@ -49,7 +49,7 @@ struct MockServerState {
     /// `Cookie` headers presented to `GET /v0/accounts`.
     account_lookup_cookies: Vec<String>,
     sign_out_calls: usize,
-    /// Whether a signed-in device can approve a new one.
+    /// Whether a device that can hand over the keys is there.
     sponsor_online: bool,
     session_expired: bool,
     /// `(path, Cookie)` of every sign-in method request.
@@ -747,40 +747,56 @@ async fn native_sign_in_fails_closed_before_bind_resumes_after_drop_and_cleans_g
             .is_none()
     );
 
-    // 4. Direct re-login #2 -> same account_id, revokes ONLY first_device_id, preserves unrelated_client, rotates k1->k2!
-    let outcome2 = engine
-        .dispatch(ClientAction::SignInEmailOtp {
-            account_url: http_origin.clone(),
-            email: "mac-test@example.test".into(),
-            otp: "654321".into(),
-        })
-        .await
-        .expect("direct re-login #2 succeeds without recovery UI");
-    let second_device_id = match outcome2 {
-        ActionOutcome::SignedIn { account_id, .. } => {
-            assert_eq!(account_id, bound_account_id);
-            match engine.state().auth_state {
-                AuthState::SignedIn { device_id, .. } => device_id,
-                other => panic!("expected SignedIn, got {other:?}"),
-            }
+    // 4. Signing in again, three times: the same device every time, no new entry, no removal, no new key.
+    let entries_before = server_state.lock().unwrap().dev_entries.len();
+    let sign_in = async || {
+        let outcome = engine
+            .dispatch(ClientAction::SignInEmailOtp {
+                account_url: http_origin.clone(),
+                email: "mac-test@example.test".into(),
+                otp: "654321".into(),
+            })
+            .await
+            .expect("signing in again succeeds without a recovery page");
+        assert!(matches!(outcome, ActionOutcome::SignedIn { ref account_id, .. } if *account_id == bound_account_id));
+        match engine.state().auth_state {
+            AuthState::SignedIn { device_id, .. } => device_id,
+            other => panic!("expected SignedIn, got {other:?}"),
         }
-        other => panic!("expected SignedIn, got {other:?}"),
     };
-    assert_ne!(second_device_id, first_device_id);
+    for _ in 0..3 {
+        assert_eq!(sign_in().await, first_device_id);
+        assert_eq!(server_state.lock().unwrap().dev_entries.len(), entries_before);
+        engine.dispatch(ClientAction::SignOut).await.expect("sign out again");
+    }
+
+    // 5. Another client removed this device while it was signed out: it comes back with new keys, never
+    //    under the removed id, and the unrelated client stays.
+    {
+        let mut st = server_state.lock().unwrap();
+        let list = DeviceList::verify(&bound_account_id, &st.dev_entries, None).unwrap();
+        let revoke = build_revoke_entry(
+            &list,
+            &unrelated_client.device,
+            &unrelated_client.sign_seed,
+            &first_device_id,
+            chrono::Utc::now().timestamp_millis() as u64,
+            Vec::new(),
+        )
+        .unwrap();
+        st.dev_entries.push(revoke);
+    }
+    let new_device_id = sign_in().await;
+    assert_ne!(new_device_id, first_device_id);
     {
         let st = server_state.lock().unwrap();
         let list = DeviceList::verify(&bound_account_id, &st.dev_entries, None).unwrap();
-        assert!(!list.is_active(&first_device_id), "first self-device must be revoked");
-        assert!(list.is_active(&second_device_id), "replacement self-device must be active");
-        assert!(
-            list.is_active(&unrelated_client.device),
-            "unrelated client device must NEVER be revoked"
-        );
+        assert!(!list.is_active(&first_device_id));
+        assert!(list.is_active(&new_device_id));
+        assert!(list.is_active(&unrelated_client.device), "unrelated client device must NEVER be revoked");
         assert_eq!(list.active_account_key(), Some("k2"));
         assert!(!list.account_key_publication_suspended());
     }
-
-    // Verify engine.verified_devices() truthfully distinguishes active vs revoked devices.
     let roster = engine.verified_devices();
     let active_ids: Vec<&str> = roster
         .iter()
@@ -788,39 +804,8 @@ async fn native_sign_in_fails_closed_before_bind_resumes_after_drop_and_cleans_g
         .filter_map(|d| d["device"].as_str())
         .collect();
     assert_eq!(active_ids.len(), 2);
-    assert!(active_ids.contains(&second_device_id.as_str()));
+    assert!(active_ids.contains(&new_device_id.as_str()));
     assert!(active_ids.contains(&unrelated_client.device.as_str()));
-
-    // 5. Repeat SignOut + direct re-login #3 -> rotates k2->k3, revokes second_device_id, ZERO ghost accumulation!
-    engine.dispatch(ClientAction::SignOut).await.expect("sign out #2");
-    let outcome3 = engine
-        .dispatch(ClientAction::SignInEmailOtp {
-            account_url: http_origin.clone(),
-            email: "mac-test@example.test".into(),
-            otp: "111222".into(),
-        })
-        .await
-        .expect("direct re-login #3 succeeds");
-    let third_device_id = match outcome3 {
-        ActionOutcome::SignedIn { account_id, .. } => {
-            assert_eq!(account_id, bound_account_id);
-            match engine.state().auth_state {
-                AuthState::SignedIn { device_id, .. } => device_id,
-                other => panic!("expected SignedIn, got {other:?}"),
-            }
-        }
-        other => panic!("expected SignedIn, got {other:?}"),
-    };
-    {
-        let st = server_state.lock().unwrap();
-        let list = DeviceList::verify(&bound_account_id, &st.dev_entries, None).unwrap();
-        assert!(!list.is_active(&first_device_id));
-        assert!(!list.is_active(&second_device_id));
-        assert!(list.is_active(&third_device_id));
-        assert!(list.is_active(&unrelated_client.device));
-        assert_eq!(list.active_account_key(), Some("k3"));
-        assert!(!list.account_key_publication_suspended());
-    }
 
     // 6. Strict SignOut failure guard: if Keychain delete fails, in-memory state STILL clears to SignedOut
     //    AND SignOut propagates the credential error loudly instead of silently retaining an active session.

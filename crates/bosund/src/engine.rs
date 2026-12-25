@@ -868,7 +868,8 @@ pub async fn start_daemon(
             let _ = new_device_shutdown.send(true);
         }));
         let detach_shared = Arc::clone(&shared);
-        upgrade_ctx.on_detached = Some(Arc::new(move |_detached_account: &str| {
+        upgrade_ctx.on_detached = Some(Arc::new(move |detached_account: &str| {
+            detach_shared.keep_from_other_accounts(detached_account);
             let local_origin = detach_shared
                 .local_broker
                 .lock()
@@ -905,7 +906,12 @@ pub async fn start_daemon(
         let upgrade_ctx = Arc::new(upgrade_ctx);
         broker_opts.on_upgrade_account = Some(make_upgrade_account_handler(Arc::clone(&upgrade_ctx)));
 
+        let handover = crate::handover::Handover::new(&identity.device);
+        let accepting = Arc::clone(&handover);
+        broker_opts.on_handover_key = Some(Arc::new(move |message, account, relay| accepting.accept(message, account, relay)));
+
         let broker = LocalRelayBroker::new(broker_opts)?;
+        tokio::spawn(handover.run(Arc::clone(&broker), Arc::clone(&direct_bridge), shutdown_rx.clone()));
         if let Some(account) = cfg.account_id.as_deref().filter(|_| development_token.is_some()) {
             // Nothing paired this machine: the operator named the account.
             broker.use_account(account)?;
@@ -19654,6 +19660,15 @@ done
             broker2.active_account().as_deref(),
             Some(local_bundle.account.as_str())
         );
+        // It can join another account without a restart.
+        let pair_socket = sock_path2.with_file_name("pair.sock");
+        for _ in 0..80 {
+            if pair_socket.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(pair_socket.exists());
         assert!(relay_protocol_violations.lock().unwrap().is_empty());
 
         let _ = server_stop_tx.send(true);

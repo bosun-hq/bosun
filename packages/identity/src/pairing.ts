@@ -53,6 +53,8 @@ export type SponsorOptions = PairEndpoint & {
   fetchList: DeviceListReader;
   append(entry: AddEntry, signal: AbortSignal): Promise<void>;
   grant(envelope: GrantEnvelope, signal: AbortSignal): Promise<void>;
+  /** Several at once, for an account with many conversations. */
+  grants?(envelopes: readonly GrantEnvelope[], signal: AbortSignal): Promise<void> | void;
   confirm(request: PairRequest, signal: AbortSignal): boolean | Promise<boolean>;
   compareSas?(digits: string, signal: AbortSignal): boolean | Promise<boolean>;
   /** Single-screen pairV1 approval: receives decrypted preview + 3-choice SAS buttons. */
@@ -317,7 +319,7 @@ function sameAdd(entry: unknown, request: JoinRequest): entry is AddEntry {
 }
 
 type JoinPublisher = Pick<SponsorOptions, "device" | "list" | "keys" | "fetchList" |
-  "append" | "grant" | "persistList" | "now">;
+  "append" | "grant" | "grants" | "persistList" | "now">;
 
 function eligibleKeys(opts: JoinPublisher, role: JoinRequest["role"]): readonly CommittedKey[] {
   const { list } = opts;
@@ -337,6 +339,9 @@ function eligibleKeys(opts: JoinPublisher, role: JoinRequest["role"]): readonly 
   }
   return grants;
 }
+
+/** The relay holds at most 32 unanswered messages of a connection. */
+const GRANTS_AT_ONCE = 16;
 
 async function appendJoin(opts: JoinPublisher, request: JoinRequest, signal: AbortSignal, requireLive?: () => void): Promise<void> {
   const { list, device } = opts;
@@ -386,11 +391,15 @@ async function publishJoin(
   const { list, device } = opts;
   await appendJoin(opts, request, signal, requireLive);
   const recipient = { id: request.device, box: fromB64u(request.box) };
-  for (const key of eligibleKeys(opts, request.role)) {
+  const keys = eligibleKeys(opts, request.role);
+  const atOnce = opts.grants ? GRANTS_AT_ONCE : 1;
+  for (let next = 0; next < keys.length; next += atOnce) {
     signal.throwIfAborted();
     list.requireActive(device.device, "client");
     list.requireActive(request.device);
-    await opts.grant(buildGrant(key, recipient, device, list), signal);
+    const batch = keys.slice(next, next + atOnce).map((key) => buildGrant(key, recipient, device, list));
+    if (opts.grants) await opts.grants(batch, signal);
+    else await opts.grant(batch[0]!, signal);
   }
   signal.throwIfAborted();
   list.requireOpen();
