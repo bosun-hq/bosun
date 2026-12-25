@@ -1548,7 +1548,7 @@ async fn handle_interrupt(
 /// Emits an updated canonical `itm_thread` (`kind: "thread"`, `status: "completed"`) header
 /// record reflecting the current `ThreadRuntimeState` so connected clients immediately update
 /// `location.permissionMode`, `location.mode`, `location.model`, and `writerSettings`.
-fn emit_thread_header_update(shared: &EngineShared, thread_id: &str) {
+pub(crate) fn emit_thread_header_update(shared: &EngineShared, thread_id: &str) {
     let now = Utc::now().timestamp_millis();
     let header_opt = {
         let mut threads = shared.threads.lock().unwrap();
@@ -2870,6 +2870,14 @@ async fn handle_permission_command(
     let now_ms = Utc::now().timestamp_millis();
     let ckpt = current_proto_ckpt(session);
     let extra_mcp_rules = shared.mcp.managed_permission_rules();
+    let reading_only = body["op"] == "permission_mode_set"
+        && body["mode"] == "read_only"
+        && body["thread"].as_str().is_some_and(|thread| {
+            shared.threads.lock().unwrap().get(thread).is_some_and(|st| profile_for_runtime(st.runtime).is_some())
+        });
+    if reading_only {
+        return session.send_rejected(shared, sender, cmd_id, "unsupported_setting");
+    }
 
     let runtime = body["thread"].as_str().and_then(|tid| shared.threads.lock().unwrap().get(tid).map(|st| st.runtime));
     let mode = body["mode"].as_str().and_then(crate::thread_ops::parse_permission_mode_command);

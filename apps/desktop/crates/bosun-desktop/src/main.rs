@@ -45,13 +45,9 @@ fn main() {
     } else if !config.offline
         && !config.demo
         && matches!(engine.state().auth_state, AuthState::LocalOnly)
-        && engine.state().settings.local_daemon_running
     {
-        if let Err(err) = bridge.block_on(engine.dispatch(ClientAction::ConnectLocalRelay {
-            socket_path: None,
-        })) {
-            eprintln!("Bosun Desktop local direct relay connect skipped: {err}");
-        }
+        // Starting the daemon takes a moment, and the window does not wait for it.
+        bridge.resume_local_use();
     }
 
     #[cfg(target_os = "macos")]

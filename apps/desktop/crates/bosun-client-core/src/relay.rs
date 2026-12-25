@@ -40,6 +40,15 @@ use crate::credentials::{CredentialKey, CredentialStore};
 #[cfg(unix)]
 use crate::editor;
 
+/// A shorter session with the daemon counts as a failed one.
+#[cfg(unix)]
+const STABLE_AFTER: Duration = Duration::from_secs(10);
+
+#[cfg(unix)]
+mod account_link;
+#[cfg(unix)]
+pub use account_link::spawn_account_link;
+
 #[derive(Debug, Error)]
 pub enum RelayError {
     #[error("Invalid relay URL: {0}")]
@@ -940,6 +949,11 @@ impl RelayHandle {
     pub fn close(&self) {
         let _ = self.shutdown.shutdown.send(true);
     }
+
+    /// Whether both handles belong to the same connection.
+    pub fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shutdown, &other.shutdown)
+    }
 }
 
 /// High-level Bosun Relay WebSocket client.
@@ -1068,12 +1082,19 @@ async fn run_single_session(
     established: &mut bool,
 ) -> Result<(), RelayError> {
     let url = config.validate_url()?;
-    let (mut ws, _) = tokio::time::timeout(config.handshake_timeout, connect_async(url.as_str()))
-        .await
-        .map_err(|_| RelayError::Transport("Connection timed out".into()))?
-        .map_err(|e| RelayError::Transport(e.to_string()))?;
-
-    let (device, online, meta_resume, thread_delete) = perform_handshake(config, &mut ws).await?;
+    let connect = async {
+        let (mut ws, _) = tokio::time::timeout(config.handshake_timeout, connect_async(url.as_str()))
+            .await
+            .map_err(|_| RelayError::Transport("Connection timed out".into()))?
+            .map_err(|e| RelayError::Transport(e.to_string()))?;
+        let welcome = perform_handshake(config, &mut ws).await?;
+        Ok::<_, RelayError>((ws, welcome))
+    };
+    // A server that does not answer must not keep a closed session alive.
+    let (ws, (device, online, meta_resume, thread_delete)) = tokio::select! {
+        connected = connect => connected?,
+        _ = shut_rx.wait_for(|closed| *closed) => return Ok(()),
+    };
     *established = true;
     let _ = ev_tx
         .send(RelayEvent::Connected {
@@ -1457,12 +1478,14 @@ pub async fn prepare_local_direct_relay(
                 bootstrapped: false,
             });
         }
-        let reason = if local_mode {
-            "本地守护进程已绑定至另一份本地客户端身份，已阻止越权接入。"
-        } else {
-            "本地守护进程已配对至 Bosun 账号，请登录该账号以管理定时任务。"
-        };
-        return Err(RelayError::AuthFailed(reason.into()));
+        if !local_mode || status["paired"] == true {
+            return Err(RelayError::AuthFailed(
+                "本地守护进程已配对至 Bosun 账号，请登录该账号以管理定时任务。".into(),
+            ));
+        }
+        // The daemon is used without an account, and this app has no key for its local account: the
+        // daemon made it itself when it joined an account, or the key is gone. The local account starts
+        // anew, and the daemon carries its conversations over.
     }
 
     // Case 2: Unbootstrapped local daemon -> mint local-only account + client identity,
@@ -1490,6 +1513,11 @@ pub async fn prepare_local_direct_relay(
         return Err(RelayError::Protocol(format!(
             "Local daemon rejected joinRequest status query: {code}"
         )));
+    }
+    if existing_account.is_some() && jr_resp.get("joinRequest").is_none() {
+        return Err(RelayError::AuthFailed(
+            "本地守护进程已绑定至另一份本地客户端身份，已阻止越权接入。".into(),
+        ));
     }
     let daemon_jr: JoinRequest = serde_json::from_value(
         jr_resp
@@ -1561,13 +1589,16 @@ pub async fn prepare_local_direct_relay(
 
     editor::verify_local_relay_inode(&socket_path, uid, inode)
         .map_err(|e| RelayError::Transport(e.to_string()))?;
-    let bootstrap_msg = json!({
+    let mut bootstrap_msg = json!({
         "v": 0,
         "t": "local_bootstrap",
         "account": account_id,
         "entries": [e1, e2, e3, e4],
         "grants": [grant_daemon, grant_client],
     });
+    if let Some(existing) = &existing_account {
+        bootstrap_msg["replace"] = json!(existing);
+    }
     write_ndjson_line(&mut write_half, &bootstrap_msg.to_string()).await?;
     let boot_line = read_ndjson_line(&mut reader, timeout).await?;
     let boot_resp: Value =
@@ -1616,6 +1647,7 @@ pub fn spawn_local_unix_relay(
             let _ = ev_tx.send(RelayEvent::Connecting { attempt }).await;
 
             let mut established = false;
+            let started = std::time::Instant::now();
             match run_single_local_unix_session(
                 &socket_path,
                 &account_id,
@@ -1630,7 +1662,8 @@ pub fn spawn_local_unix_relay(
             {
                 Ok(()) => break,
                 Err(err) => {
-                    if established {
+                    // A daemon that takes the app and drops it at once is not asked twice a second.
+                    if established && started.elapsed() >= STABLE_AFTER {
                         attempt = 1;
                     }
                     let delay = backoff.delay_for_attempt(attempt);
@@ -1670,6 +1703,44 @@ async fn run_single_local_unix_session(
     shut_rx: &mut watch::Receiver<bool>,
     established: &mut bool,
 ) -> Result<(), RelayError> {
+    let session = open_local_session(socket_path, account_id, identity, handshake_timeout, false).await?;
+    *established = true;
+    let _ = ev_tx
+        .send(RelayEvent::Connected {
+            device: session.device.clone(),
+            online: session.online.clone(),
+            meta_resume: session.meta_resume,
+            // The local daemon socket has no blob storage behind it.
+            thread_delete: false,
+        })
+        .await;
+    session.pump(out_rx, ev_tx, shut_rx).await
+}
+
+#[cfg(unix)]
+pub(crate) struct LocalSession {
+    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    write_half: tokio::net::unix::OwnedWriteHalf,
+    path: PathBuf,
+    inode: (u64, u64),
+    uid: u32,
+    device: String,
+    online: Vec<String>,
+    meta_resume: bool,
+    /// The machine that answers. Only known for the account of the user.
+    pub(crate) machine: String,
+}
+
+/// Signs in on the daemon's socket. With `user_account` the daemon has to be in that account and to
+/// offer its threads here.
+#[cfg(unix)]
+pub(crate) async fn open_local_session(
+    socket_path: &Path,
+    account_id: &str,
+    identity: &DeviceIdentity,
+    handshake_timeout: Duration,
+    user_account: bool,
+) -> Result<LocalSession, RelayError> {
     let (std_stream, verified_path, inode, uid) =
         editor::connect_verified_local_relay_stream(Some(socket_path))
             .map_err(|e| RelayError::Transport(e.to_string()))?;
@@ -1680,6 +1751,17 @@ async fn run_single_local_unix_session(
         .map_err(|e| RelayError::Transport(e.to_string()))?;
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
+
+    let mut machine = String::new();
+    if user_account {
+        write_ndjson_line(&mut write_half, r#"{"v":0,"t":"local_status"}"#).await?;
+        let line = read_ndjson_line(&mut reader, handshake_timeout).await?;
+        let status: Value = serde_json::from_str(&line).map_err(|e| RelayError::Protocol(e.to_string()))?;
+        if status["pairedAccount"] != account_id || status["accountPath"] != true {
+            return Err(RelayError::Transport("the daemon does not serve this account".into()));
+        }
+        machine = status["device"].as_str().unwrap_or_default().to_owned();
+    }
 
     // 1. Bosun v0 relay challenge/auth handshake over local-relay.sock.
     let hello = json!({
@@ -1733,56 +1815,58 @@ async fn run_single_local_unix_session(
         }
     };
 
-    *established = true;
-    let _ = ev_tx
-        .send(RelayEvent::Connected {
-            device,
-            online,
-            meta_resume,
-            // The local daemon socket has no blob storage behind it.
-            thread_delete: false,
-        })
-        .await;
+    Ok(LocalSession { reader, write_half, path: verified_path, inode, uid, device, online, meta_resume, machine })
+}
 
-    // 2. Bidirectional NDJSON pump with continuous socket-inode verification before writes.
-    // `partial_line` outlives each `select!` round so a read cancelled by another branch never
-    // loses the bytes it already consumed from a frame spanning several socket reads.
-    let mut partial_line: Vec<u8> = Vec::new();
-    loop {
-        tokio::select! {
-            _ = shut_rx.changed() => {
-                if *shut_rx.borrow() {
-                    let _ = write_half.shutdown().await;
-                    return Ok(());
-                }
-            }
-            maybe_out = out_rx.recv() => {
-                let Some(msg) = maybe_out else {
-                    let _ = write_half.shutdown().await;
-                    return Ok(());
-                };
-                editor::verify_local_relay_inode(&verified_path, uid, inode)
-                    .map_err(|e| RelayError::Transport(e.to_string()))?;
-                let text = msg.to_wire_json()?;
-                write_ndjson_line(&mut write_half, &text).await?;
-            }
-            maybe_line = read_ndjson_line_resumable(
-                &mut reader,
-                &mut partial_line,
-                Duration::from_secs(3600),
-            ) => {
-                let line = maybe_line?;
-                if line.trim().is_empty() {
-                    continue;
-                }
-                match parse_relay_message(&line) {
-                    Ok(parsed) => {
-                        if ev_tx.send(RelayEvent::Message(parsed)).await.is_err() {
-                            return Ok(());
-                        }
+#[cfg(unix)]
+impl LocalSession {
+    pub(crate) async fn pump(
+        self,
+        out_rx: &mut mpsc::Receiver<RelayOutbound>,
+        ev_tx: &mpsc::Sender<RelayEvent>,
+        shut_rx: &mut watch::Receiver<bool>,
+    ) -> Result<(), RelayError> {
+        let Self { mut reader, mut write_half, path: verified_path, inode, uid, .. } = self;
+        // 2. Bidirectional NDJSON pump with continuous socket-inode verification before writes.
+        // `partial_line` outlives each `select!` round so a read cancelled by another branch never
+        // loses the bytes it already consumed from a frame spanning several socket reads.
+        let mut partial_line: Vec<u8> = Vec::new();
+        loop {
+            tokio::select! {
+                _ = shut_rx.changed() => {
+                    if *shut_rx.borrow() {
+                        let _ = write_half.shutdown().await;
+                        return Ok(());
                     }
-                    Err(err) => {
-                        debug!(%err, "ignoring malformed local relay message");
+                }
+                maybe_out = out_rx.recv() => {
+                    let Some(msg) = maybe_out else {
+                        let _ = write_half.shutdown().await;
+                        return Ok(());
+                    };
+                    editor::verify_local_relay_inode(&verified_path, uid, inode)
+                        .map_err(|e| RelayError::Transport(e.to_string()))?;
+                    let text = msg.to_wire_json()?;
+                    write_ndjson_line(&mut write_half, &text).await?;
+                }
+                maybe_line = read_ndjson_line_resumable(
+                    &mut reader,
+                    &mut partial_line,
+                    Duration::from_secs(3600),
+                ) => {
+                    let line = maybe_line?;
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    match parse_relay_message(&line) {
+                        Ok(parsed) => {
+                            if ev_tx.send(RelayEvent::Message(parsed)).await.is_err() {
+                                return Ok(());
+                            }
+                        }
+                        Err(err) => {
+                            debug!(%err, "ignoring malformed local relay message");
+                        }
                     }
                 }
             }

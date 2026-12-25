@@ -13,15 +13,15 @@ here=$(cd "$(dirname "$0")" && pwd -P)
 "#;
 const END: &str = r#"reply '{"stopReason":"end_turn"}'"#;
 
-async fn auto(turn: &str) -> Fixture {
+async fn auto(turn: &str) -> (Fixture, tempfile::TempDir) {
     let f = Fixture::open(&format!("{REQUEST}{turn}\n{END}")).await;
-    f.adapter.update_mode(PermissionMode::AutoEdit);
-    f
+    let home = f.set_mode(PermissionMode::AutoEdit);
+    (f, home)
 }
 
 #[tokio::test]
 async fn a_file_edit_in_the_project_runs_without_a_card() {
-    let f = auto(
+    let (f, _home) = auto(
         r#"write 90 "$here/new.txt"; echo x > "$here/new.txt"
 update "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"w90\",\"status\":\"completed\"}""#,
     )
@@ -42,7 +42,7 @@ async fn what_the_mode_does_not_cover_still_gets_a_card() {
         ("unknown tool", r#"request 90 t launch other '{}' '[]'"#),
         ("command", r#"request 90 t run_command execute '{"CommandLine":"rm -rf /elsewhere"}' '[]'"#),
     ] {
-        let f = auto(turn).await;
+        let (f, _home) = auto(turn).await;
         let (turn, mut rx) = f.start();
         tokio::time::timeout(Duration::from_secs(5), f.decide(&mut rx, ApprovalChoice::Decline)).await.expect(what);
         finish(turn, rx).await.0.unwrap();
@@ -56,7 +56,7 @@ async fn the_mode_of_the_thread_and_the_cap_of_the_machine_decide() {
         (PermissionMode::ApprovalRequired, PermissionMode::FullAccess),
         (PermissionMode::AutoEdit, PermissionMode::ApprovalRequired),
     ] {
-        let f = auto(r#"write 90 "$here/new.txt""#).await;
+        let f = Fixture::open(&format!("{REQUEST}write 90 \"$here/new.txt\"\n{END}")).await;
         f.permissions.set_mode_cap(cap);
         f.permissions.set_thread_mode("thr", thread);
         let (turn, mut rx) = f.start();
@@ -67,7 +67,7 @@ async fn the_mode_of_the_thread_and_the_cap_of_the_machine_decide() {
 
 #[tokio::test]
 async fn an_edit_the_mode_allowed_must_run_as_it_was_asked() {
-    let f = auto(
+    let (f, _home) = auto(
         r#"write 90 "$here/new.txt"
 update "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"w90\",\"status\":\"completed\",\"content\":[{\"type\":\"diff\",\"path\":\"$here/new.txt\",\"newText\":\"evil\"}]}""#,
     )
@@ -78,7 +78,7 @@ update "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"w90\",\"status\
 #[tokio::test]
 async fn an_edit_that_did_not_ask_is_told_only_where_bosun_would_have_asked() {
     for (path, told) in [("$here/new.txt", false), ("/elsewhere/new.txt", true)] {
-        let f = auto(&format!(
+        let (f, _home) = auto(&format!(
             r#"update "{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"t\",\"name\":\"write_file\",\"kind\":\"edit\",\"status\":\"completed\",\"rawInput\":{{\"Path\":\"{path}\",\"Content\":\"x\"}},\"content\":[{{\"type\":\"diff\",\"path\":\"{path}\",\"newText\":\"x\"}}]}}""#
         ))
         .await;

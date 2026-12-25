@@ -696,7 +696,7 @@ async fn continue_import(session: &EngineSession, shared: &EngineShared, body: &
         return Err("runtime_unavailable");
     }
 
-    let mode = strictest_mode(PermissionMode::ApprovalRequired, shared.permissions.mode_cap());
+    let mode = strictest_mode(PermissionMode::AutoEdit, shared.permissions.mode_cap());
     let mut genesis = build_thread_genesis_record(&ThreadGenesisInput {
         writer: shared.identity.device.clone(),
         machine: shared.identity.device.clone(),

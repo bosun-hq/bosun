@@ -26,6 +26,12 @@ export type ProjectView = "chat" | "tasks" | "context" | ProjectTool;
 
 const TOOLS = Object.keys(PROJECT_TOOL_TITLE) as ProjectTool[];
 
+/** Whether a stored value names a project and the section of it that was open. */
+export function isOpenProject(value: unknown): value is { key: string; view: ProjectView } {
+  const { key, view } = (value ?? {}) as { key?: unknown; view?: unknown };
+  return typeof key === "string" && ["chat", "tasks", "context", ...TOOLS].includes(view as ProjectView);
+}
+
 /** The sections of a project. A phone or a split pane has no room for all of them, so the tools share one tab there. */
 export function ProjectTabs({
   view,

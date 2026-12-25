@@ -568,6 +568,9 @@ async fn run_attachment_flow(thread_scoped: bool) {
             role: None,
             home: None,
             successor: None,
+            brief: None,
+            ticket: None,
+            tickets: vec![],
         }))
         .await
         .unwrap();

@@ -55,6 +55,13 @@ import {
   DesktopSettingsPage,
   type DesktopSettingsSection,
 } from "./components/DesktopSettingsPage.tsx";
+import {
+  AccountApprovalBanner,
+  AccountApprovalDialog,
+  accountApprovalSummary,
+  useAccountApproval,
+} from "./components/AccountApproval.tsx";
+import { AgentSetupPage } from "./components/AgentSetupPage.tsx";
 import { LocalMachineModal } from "./components/LocalMachineModal.tsx";
 import { DeviceApprovalModal } from "./components/DeviceApprovalModal.tsx";
 import { NotificationBanners, type LocalNotificationBanner } from "./components/NotificationBanners.tsx";
@@ -69,7 +76,7 @@ import {
 } from "./screens/SignInScreen.tsx";
 import { TasksTab, type ProjectTool } from "./screens/TasksTab.tsx";
 import { useStoredState } from "./components/useStoredState.ts";
-import { ProjectScreen, ProjectTabs, type ProjectView } from "./screens/ProjectScreen.tsx";
+import { isOpenProject, ProjectScreen, ProjectTabs, type ProjectView } from "./screens/ProjectScreen.tsx";
 import { IncomingTaskDialog } from "./components/IncomingTaskCard.tsx";
 import { canMoveThread, isThreadMovedOrMoving, MoveThreadDialog } from "./components/MoveThread.tsx";
 import { linkChoices, ThreadLinksDialog } from "./components/ThreadLinks.tsx";
@@ -297,8 +304,10 @@ function BosunShell({
   const [creatingThread, setCreatingThread] = useState(false);
   const [newThreadProjectKey, setNewThreadProjectKey] = useState<string>();
   /** An open project that has no main chat yet. With one, the open thread says which project it is. */
-  const [emptyProjectKey, setEmptyProjectKey] = useState<string | null>(null);
-  const [projectView, setProjectView] = useState<{ key: string; view: ProjectView } | null>(null);
+  const [emptyProjectKey, setEmptyProjectKey] = useStoredState<string | null>(
+    "bosun.web.open-project.v1", null, (v): v is string | null => !initialDeepLink.threadId && typeof v === "string");
+  const [projectView, setProjectView] = useStoredState<{ key: string; view: ProjectView } | null>(
+    "bosun.web.project-view.v1", null, (v): v is { key: string; view: ProjectView } => !initialDeepLink.threadId && isOpenProject(v));
   /** The user wants the main chat on its own, also where the list fits beside it. */
   const [besideHidden, setBesideHidden] = useStoredState("bosun.web.project-list-hidden.v1", false, (v): v is boolean => typeof v === "boolean");
   const [newProjectOpen, setNewProjectOpen] = useState(false);
@@ -357,6 +366,11 @@ function BosunShell({
   const [findOpen, setFindOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [connectMachineOpen, setConnectMachineOpen] = useState(false);
+  const [localMachineOpen, setLocalMachineOpen] = useState(false);
+  const [approvalOpen, setApprovalOpen] = useState(false);
+  const [approvalHidden, setApprovalHidden] = useState(false);
+  /** The next session starts on this computer, right after its agents were set up. */
+  const [startOnMachineId, setStartOnMachineId] = useState<string>();
   const [mobileKeyboardOpen, setMobileKeyboardOpen] = useState(false);
   const [history, setHistory] = useState<ThreadId[]>([]);
   const [historyIdx, setHistoryIdx] = useState(-1);
@@ -463,6 +477,13 @@ function BosunShell({
   const activeSource = auth.status === "authenticated" ? auth.source : null;
   const isNativeLocal = auth.status === "authenticated" && auth.nativeLocal && !auth.source.accountId;
 
+  const accountApproval = useAccountApproval(
+    isNativeLocal && activeSource instanceof DesktopBridgeDataSource ? activeSource : null,
+  );
+  useEffect(() => {
+    if (!accountApproval) setApprovalOpen(false);
+  }, [accountApproval]);
+
   // Clear all unsent drafts, attachments, and in-app alerts whenever the authenticated account/source identity changes.
   const activeIdentityKey = activeSource
     ? `${activeSource.mode}:${activeSource.accountId ?? ""}:${activeSource.deviceId ?? ""}`
@@ -471,6 +492,7 @@ function BosunShell({
   const workspace = useWorkspaceLayout(workspaceAccountKey);
 
   const resetTransientUi = useCallback(() => {
+    setStartOnMachineId(undefined);
     setDesktopSettings(null);
     setPaletteOpen(false);
     setConnectMachineOpen(false);
@@ -665,7 +687,7 @@ function BosunShell({
         }
         setAuth({
           status: "unauthenticated",
-          notice: signOutError ?? "已退出登录。",
+          notice: signOutError ?? "已退出登录。这台电脑上的会话都还在，不登录也能继续使用，换一个账号登录不会看到它们。",
           canRetryRestore: false,
         });
         return;
@@ -1022,6 +1044,13 @@ function BosunShell({
                   nativeLocal: false,
                 });
               },
+              onUseLocally: async () => {
+                await activeDesktopBridge.startLocalUse();
+                authEpochRef.current += 1;
+                nativeBridgeSourceRef.current = activeDesktopBridge;
+                setApprovalHidden(false);
+                setAuth({ status: "authenticated", source: activeDesktopBridge, nativeLocal: true });
+              },
             }
           : {})}
         onAuthenticated={(session, meta) => {
@@ -1280,6 +1309,7 @@ function BosunShell({
     }
     setTab("threads");
     setCreatingThread(false);
+    setStartOnMachineId(undefined);
     setEmptyProjectKey(null);
     // Opening a main chat always lands on the conversation. A tool view is chosen after this call.
     setProjectView(null);
@@ -1618,15 +1648,47 @@ function BosunShell({
 
   // ---- DESKTOP SHELL (`>= 900px`): exact port of original `apps/client/src/AppShell.tsx` ----
   const pendingDeviceJoins = source.pendingDeviceJoins?.() ?? [];
+  const askingLocalMachine = localMachineOpen || source.localMachineOffer?.() === "ask";
   const deviceApprovalDialog =
     pendingDeviceJoins.length > 0 && source.respondDeviceJoin ? (
       <DeviceApprovalModal
         joins={pendingDeviceJoins}
         onRespond={(id, approve) => source.respondDeviceJoin!(id, approve)}
       />
-    ) : source.localMachineOffer?.() === "ask" && source.answerLocalMachineOffer ? (
-      <LocalMachineModal onAnswer={allow => source.answerLocalMachineOffer!(allow)} />
+    ) : askingLocalMachine && source.answerLocalMachineOffer ? (
+      <LocalMachineModal
+        step={source.localMachine?.()?.step}
+        onAnswer={allow => source.answerLocalMachineOffer!(allow)}
+        onOpenChange={setLocalMachineOpen}
+      />
+    ) : accountApproval && approvalOpen ? (
+      <AccountApprovalDialog
+        approval={accountApproval}
+        onSignIn={() => {
+          setApprovalOpen(false);
+          void handleSignOut();
+        }}
+        onClose={() => setApprovalOpen(false)}
+      />
     ) : null;
+
+  // Once per computer. Without an account its agents are all there is, so the page waits for them.
+  const thisComputer = source.machines().find(m => m.isLocal);
+  if (source.agentSetupPending?.() && !askingLocalMachine && !source.localMachine?.()?.step && (thisComputer || isNativeLocal)) {
+    return (
+      <div className="bosun-desktop-app" data-testid="bosun-app-shell">
+        <AgentSetupPage
+          source={source}
+          onDone={() => {
+            openNewThread();
+            setNewThreadProjectKey(undefined);
+            setStartOnMachineId(thisComputer?.id);
+          }}
+        />
+        {deviceApprovalDialog}
+      </div>
+    );
+  }
 
   const notificationBannersOverlay = (
     <NotificationBanners
@@ -1792,7 +1854,7 @@ function BosunShell({
               setPaletteOpen(false);
               setDesktopSettings({ section: "projects" });
             }}
-            {...(isNativeLocal ? { onSignIn: () => void handleSignOut() } : {})}
+            {...(isNativeLocal ? { onSignIn: () => (accountApproval ? setApprovalOpen(true) : void handleSignOut()) } : {})}
           />
         )}
 
@@ -1963,6 +2025,14 @@ function BosunShell({
                 </div>
               )}
 
+              {accountApproval && !approvalHidden && (
+                <AccountApprovalBanner
+                  approval={accountApproval}
+                  onOpen={() => setApprovalOpen(true)}
+                  onDismiss={() => setApprovalHidden(true)}
+                />
+              )}
+
               {subtaskNotice && (
                 <div className="bosun-subtask-notice" role="status" data-testid="subtask-unavailable-notice">
                   <span style={{ flex: 1, minWidth: 0 }}>{subtaskNotice.message}</span>
@@ -1985,6 +2055,7 @@ function BosunShell({
                   key={newThreadProjectKey}
                   source={source}
                   {...(newThreadProject ? { startIn: newThreadProject } : {})}
+                  {...(startOnMachineId ? { startOn: startOnMachineId } : {})}
                   desktop
                   draft={newThreadDraft}
                   onDraftChange={setNewThreadDraft}
@@ -2087,6 +2158,7 @@ function BosunShell({
                             key={newThreadProjectKey}
                             source={source}
                             {...(newThreadProject ? { startIn: newThreadProject } : {})}
+                  {...(startOnMachineId ? { startOn: startOnMachineId } : {})}
                             desktop
                             draft={newThreadDraft}
                             onDraftChange={setNewThreadDraft}
@@ -2338,6 +2410,7 @@ function BosunShell({
                   key={newThreadProjectKey}
                   source={source}
                   {...(newThreadProject ? { startIn: newThreadProject } : {})}
+                  {...(startOnMachineId ? { startOn: startOnMachineId } : {})}
                   draft={newThreadDraft}
                   onDraftChange={setNewThreadDraft}
                   attachments={newThreadAttachments}

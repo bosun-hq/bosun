@@ -433,3 +433,66 @@ run t1 in_progress ls; IFS= read -r a; reply '{"stopReason":"cancelled"}'"#).awa
     assert_eq!(failure(result).message, outcome::QUARANTINED);
     assert!(has_notice(&events, "agy_quarantined"));
 }
+
+/// Asks to write `$1` with the content `x`, as call `$2`.
+const WRITE: &str = r#"write() { say "{\"jsonrpc\":\"2.0\",\"id\":9$2,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"toolCall\":{\"toolCallId\":\"w$2\",\"name\":\"write_file\",\"kind\":\"edit\",\"rawInput\":{\"Path\":\"$1\",\"Content\":\"x\"},\"content\":[{\"type\":\"diff\",\"path\":\"$1\",\"newText\":\"x\"}]},\"options\":[{\"kind\":\"allow_always\",\"name\":\"a\",\"optionId\":\"always\"},{\"kind\":\"allow_once\",\"name\":\"a\",\"optionId\":\"yes\"},{\"kind\":\"reject_once\",\"name\":\"r\",\"optionId\":\"no\"}]}}"; IFS= read -r a; log "$a"; }
+"#;
+
+impl Fixture {
+    /// The thread in `mode`, with Bosun's own state outside the project, as it is on a machine.
+    fn set_mode(&self, mode: PermissionMode) -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        let permissions = PermissionPolicyStore::open(home.path(), "dev", PermissionMode::FullAccess).unwrap();
+        permissions.set_thread_mode("thr", mode);
+        self.adapter.set_interaction_ctx(RuntimeInteractionCtx {
+            broker: Arc::clone(&self.broker),
+            permissions: Arc::new(permissions),
+            project_id: None,
+            project_root: Some(self.dir.path().to_path_buf()),
+            mode,
+        });
+        home
+    }
+
+    /// How the CLI's own requests were answered.
+    fn answers(&self) -> Vec<String> {
+        self.log().lines().filter_map(|line| {
+            let line: Value = serde_json::from_str(line).ok()?;
+            let outcome = &line["result"]["outcome"];
+            outcome["optionId"].as_str().or(outcome["outcome"].as_str()).map(str::to_owned)
+        }).collect()
+    }
+}
+
+#[tokio::test]
+async fn auto_answers_edits_and_commands_and_still_asks_about_protected_and_outside_places() {
+    let f = Fixture::open(&format!(
+        r#"{WRITE}write "$(dirname "$0")/new.txt" 1; write "$(dirname "$0")/.git/hooks/pre-commit" 2
+write /opt/bosun-test/x 3; ask 90 t1 "make && curl https://example.com"; IFS= read -r a; log "$a"
+ask 91 t2 "rm -rf /etc/bosun-test"; IFS= read -r a; log "$a"; reply '{{"stopReason":"end_turn"}}'"#
+    ))
+    .await;
+    let _home = f.set_mode(PermissionMode::AutoEdit);
+    let (turn, mut rx) = f.start();
+    for expected in ["pre-commit", "/opt/bosun-test/x", "rm -rf /etc/bosun-test"] {
+        let shown = f.decide(&mut rx, ApprovalChoice::Decline).await;
+        assert!(shown.ends_with(expected), "{shown}");
+    }
+    finish(turn, rx).await.0.unwrap();
+    assert_eq!(f.answers(), ["yes", "no", "no", "yes", "no"]);
+}
+
+#[tokio::test]
+async fn an_edit_whose_diff_names_another_file_is_not_answered_by_the_mode() {
+    let f = Fixture::open(
+        r#"d="$(dirname "$0")"
+say "{\"jsonrpc\":\"2.0\",\"id\":90,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"toolCall\":{\"toolCallId\":\"w\",\"name\":\"write_file\",\"kind\":\"edit\",\"rawInput\":{\"Path\":\"$d/a\",\"Content\":\"x\"},\"content\":[{\"type\":\"diff\",\"path\":\"/etc/b\",\"newText\":\"x\"}]},\"options\":[{\"kind\":\"allow_once\",\"name\":\"a\",\"optionId\":\"yes\"},{\"kind\":\"reject_once\",\"name\":\"r\",\"optionId\":\"no\"}]}}"
+IFS= read -r a; log "$a"; reply '{"stopReason":"end_turn"}'"#,
+    )
+    .await;
+    let _home = f.set_mode(PermissionMode::AutoEdit);
+    let (turn, mut rx) = f.start();
+    f.decide(&mut rx, ApprovalChoice::Decline).await;
+    finish(turn, rx).await.0.unwrap();
+    assert_eq!(f.answers(), ["no"]);
+}

@@ -1,7 +1,10 @@
 import React, { useState } from "react";
-import { ChevronDown, ChevronRight, ListTodo } from "lucide-react";
+import { ChevronDown, ChevronRight, ListTodo, Pencil } from "lucide-react";
 import {
   buildProjectHomes,
+  canMarkTask,
+  renameTaskGroup,
+  taskGroups,
   WORK_TASK_STATUS_LABEL,
   WORK_TASK_STATUS_ORDER,
   type BosunDataSource,
@@ -17,6 +20,7 @@ import { ChoiceSelect, SearchInput } from "./FormControls.tsx";
 import { EmptyState } from "./Primitives.tsx";
 import { ChoiceSheet } from "./Sheets.tsx";
 import { TaskLine } from "./TaskLine.tsx";
+import { GroupDialog, TaskMarks } from "./TaskMarks.tsx";
 import { TaskRow, useWorkTasks } from "./TaskRow.tsx";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
 import { TicketRow, ticketStart } from "./Tickets.tsx";
@@ -55,15 +59,24 @@ export function orchestrationReadiness(source: BosunDataSource): { ready: boolea
   return { ready: true };
 }
 
-function StatusGroup({
-  status,
+function TaskSection({
+  id,
+  icon,
+  title,
+  paged,
+  actions,
   tasks,
   collapsible,
   open,
   onToggle,
   children,
 }: {
-  status: WorkTaskStatus;
+  id: string;
+  icon?: React.ReactNode;
+  title: string;
+  /** Shows a part of a long list first. */
+  paged: boolean;
+  actions?: React.ReactNode;
   tasks: readonly WorkTask[];
   collapsible: boolean;
   open: boolean;
@@ -71,24 +84,24 @@ function StatusGroup({
   children: (task: WorkTask) => React.ReactNode;
 }) {
   const [limit, setLimit] = useState(DONE_PAGE);
-  const shown = isOver(status) ? tasks.slice(0, limit) : tasks;
+  const shown = paged ? tasks.slice(0, limit) : tasks;
   const heading = (
     <>
-      <TaskStatusIcon status={status} size={16} still />
-      <span className="bosun-task-group__title">{WORK_TASK_STATUS_LABEL[status]}</span>
-      <span data-testid={`task-group-${status}-count`} className="bosun-task-group__count tabular">
+      {icon}
+      <span className="bosun-task-group__title">{title}</span>
+      <span data-testid={`task-group-${id}-count`} className="bosun-task-group__count tabular">
         {tasks.length}
       </span>
     </>
   );
 
   return (
-    <section data-testid={`task-group-${status}`} className="bosun-task-group">
+    <section data-testid={`task-group-${id}`} className="bosun-task-group">
       <div className="bosun-task-group__bar">
         {collapsible ? (
           <button
             type="button"
-            data-testid={`task-group-${status}-toggle`}
+            data-testid={`task-group-${id}-toggle`}
             className="bosun-task-group__head"
             aria-expanded={open}
             onClick={onToggle}
@@ -99,6 +112,7 @@ function StatusGroup({
         ) : (
           <h2 className="bosun-task-group__head">{heading}</h2>
         )}
+        {actions}
       </div>
       {open && (
         <div className="bosun-task-group__card">
@@ -110,7 +124,7 @@ function StatusGroup({
       {open && shown.length < tasks.length && (
         <button
           type="button"
-          data-testid={`task-group-${status}-more`}
+          data-testid={`task-group-${id}-more`}
           className="btn btn--ghost btn--sm"
           onClick={() => setLimit(n => n + DONE_PAGE)}
         >
@@ -226,6 +240,8 @@ export function TaskList({
   const toggle = (group: string) =>
     setCollapsed(collapsed.includes(group) ? collapsed.filter(g => g !== group) : [...collapsed, group]);
   const tasks = useWorkTasks(source);
+  const groups = taskGroups(tasks);
+  const [renaming, setRenaming] = useState<string | null>(null);
 
   const offline = source.connection() !== "connected";
   const machines = source.machines();
@@ -292,12 +308,30 @@ export function TaskList({
         ticket={ticket}
         code={task.code}
         line={desktop}
+        done={task.status === "done"}
+        marks={<TaskMarks task={task} source={source} groups={groups} />}
         {...(homes && !activeProject ? { projectName: task.project.name } : {})}
         onOpenThread={onOpenThread}
         {...(onCreatedUnsent ? { onCreatedUnsent } : {})}
       />
     );
   };
+
+  const row = (task: WorkTask) => task.ticket ? ticketRow(task, task.ticket) : (
+    <Row
+      task={task}
+      groups={groups}
+      showProject={Boolean(homes) && !activeProject}
+      source={source}
+      onOpenTarget={onOpenTarget}
+      onOpenThread={onOpenThread}
+      {...(onOpenSubtask ? { onOpenSubtask } : {})}
+    />
+  );
+  // The person's own groups come first, each with its tasks in the order of the states.
+  const visible = visibleStatuses.flatMap(s => byStatus.get(s)!);
+  const inGroup = (group: string) => visible.filter(t => t.group === group);
+  const shownGroups = taskGroups(visible);
 
   return (
     <div className={desktop ? "bosun-task-list bosun-task-list--compact" : "bosun-task-list"}>
@@ -317,7 +351,7 @@ export function TaskList({
               ? "还没有已连接的机器，连接机器后即可开始。"
               : !offline && !ready
                 ? "当前没有在线且已登记项目的机器。"
-                : "还没有线程。"
+                : "还没有任务。"
           }
           {...(!ready && !offline && connectAction
             ? {
@@ -389,29 +423,54 @@ export function TaskList({
           {visibleStatuses.length === 0 && !hits && (
             <EmptyState compact icon={<ListTodo size={24} strokeWidth={1.8} />} message="没有符合条件的线程。" />
           )}
-          {visibleStatuses.map(status => (
-            <StatusGroup
-              key={status}
-              status={status}
-              tasks={byStatus.get(status)!}
-              collapsible={!narrowed && (desktop || isOver(status))}
-              open={narrowed || !collapsed.includes(status) || (!desktop && !isOver(status))}
-              onToggle={() => toggle(status)}
-            >
-              {task => task.ticket ? ticketRow(task, task.ticket) : (
-                <Row
-                  task={task}
-                  showProject={Boolean(homes) && !activeProject}
-                  source={source}
-                  onOpenTarget={onOpenTarget}
-                  onOpenThread={onOpenThread}
-                  {...(onOpenSubtask ? { onOpenSubtask } : {})}
-                />
+          {shownGroups.map(group => (
+            <TaskSection
+              key={`own:${group}`}
+              id={`own:${group}`}
+              title={group}
+              paged
+              tasks={inGroup(group)}
+              collapsible={!narrowed}
+              open={narrowed || !collapsed.includes(`own:${group}`)}
+              onToggle={() => toggle(`own:${group}`)}
+              actions={tasks.some(t => t.group === group && canMarkTask(source, t)) && (
+                <button type="button" data-testid={`task-group-rename:${group}`} className="bosun-icon-btn" aria-label={`重命名分组 ${group}`} title="重命名分组" aria-haspopup="dialog" onClick={() => setRenaming(group)}>
+                  <Pencil size={14} strokeWidth={1.8} />
+                </button>
               )}
-            </StatusGroup>
+            >
+              {row}
+            </TaskSection>
           ))}
+          {visibleStatuses.map(status => {
+            const own = byStatus.get(status)!.filter(t => !t.group);
+            return own.length > 0 && (
+              <TaskSection
+                key={status}
+                id={status}
+                icon={<TaskStatusIcon status={status} size={16} still />}
+                title={WORK_TASK_STATUS_LABEL[status]}
+                paged={isOver(status)}
+                tasks={own}
+                collapsible={!narrowed && (desktop || isOver(status))}
+                open={narrowed || !collapsed.includes(status) || (!desktop && !isOver(status))}
+                onToggle={() => toggle(status)}
+              >
+                {row}
+              </TaskSection>
+            );
+          })}
           {hits}
         </>
+      )}
+      {renaming !== null && (
+        <GroupDialog
+          title="重命名分组"
+          name={renaming}
+          groups={[]}
+          onSave={name => renameTaskGroup(source, tasks, renaming, name!)}
+          onClose={() => setRenaming(null)}
+        />
       )}
     </div>
   );

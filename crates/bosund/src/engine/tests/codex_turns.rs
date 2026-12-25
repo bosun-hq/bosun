@@ -183,7 +183,7 @@ async fn an_edit_outside_the_project_asks_even_when_edits_are_automatic() {
 
 #[tokio::test]
 async fn network_access_and_extra_permissions_have_cards_of_their_own() {
-    let mut f = Fixture::new("auto_edit", &asking(
+    let mut f = Fixture::new("approval_required", &asking(
         r#"ask q1 item/commandExecution/requestApproval '"itemId":"c1","kind":"command","command":"curl x","cwd":"/p","networkApprovalContext":{"host":"example.com","protocol":"https"},"availableDecisions":["accept","cancel"]'"#
     )).await;
     f.send("go").await;
@@ -196,7 +196,7 @@ async fn network_access_and_extra_permissions_have_cards_of_their_own() {
     assert_eq!(f.answer("q1"), json!({ "decision": "cancel" }));
     f.daemon.shutdown().await;
 
-    let mut f = Fixture::new("auto_edit", &asking(
+    let mut f = Fixture::new("approval_required", &asking(
         r#"ask q1 item/permissions/requestApproval '"itemId":"p1","cwd":"/p","permissions":{"network":{"enabled":true},"fileSystem":null}'"#
     )).await;
     f.send("go").await;
@@ -210,7 +210,7 @@ async fn network_access_and_extra_permissions_have_cards_of_their_own() {
 
 #[tokio::test]
 async fn a_request_that_codex_withdraws_closes_its_card_during_the_turn() {
-    let mut f = Fixture::new("auto_edit",
+    let mut f = Fixture::new("approval_required",
         r#"*'"method":"turn/start"'*) begin
           ask q1 item/commandExecution/requestApproval '"itemId":"c1","command":"make","cwd":"/p"'
           note serverRequest/resolved '"requestId":"q1"';;"#).await;
@@ -218,6 +218,27 @@ async fn a_request_that_codex_withdraws_closes_its_card_during_the_turn() {
     let card = f.wait(|f| f.of_kind("approval_request").pop().filter(|r| r.status != "waiting")).await;
     assert_eq!(card.status, "cancelled");
     assert!(f.of_kind("run").iter().all(|r| r.status == "running"));
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn auto_answers_commands_web_access_and_extra_permissions_without_a_card() {
+    let mut f = Fixture::new("auto_edit", &asking(
+        r#"ask q1 item/permissions/requestApproval '"itemId":"p1","cwd":"/p","permissions":{"network":{"enabled":true},"fileSystem":null}'"#
+    )).await;
+    f.send("go").await;
+    f.ended(1).await;
+    assert_eq!(f.answer("q1"), json!({ "permissions": { "network": { "enabled": true } }, "scope": "turn" }));
+    assert!(f.of_kind("approval_request").iter().all(|r| r.status != "waiting"));
+    f.daemon.shutdown().await;
+
+    let mut f = Fixture::new("auto_edit", &asking(
+        r#"ask q1 item/commandExecution/requestApproval '"itemId":"c1","kind":"command","command":"curl x","cwd":"/p","networkApprovalContext":{"host":"example.com","protocol":"https"},"availableDecisions":["accept","cancel"]'"#
+    )).await;
+    f.send("go").await;
+    f.ended(1).await;
+    assert_eq!(f.answer("q1"), json!({ "decision": "accept" }));
+    assert!(f.of_kind("approval_request").iter().all(|r| r.status != "waiting"));
     f.daemon.shutdown().await;
 }
 
@@ -712,5 +733,65 @@ async fn a_patch_that_changes_under_its_card_gets_a_new_card() {
     f.approve(&second, "approve_once").await;
     f.ended(1).await;
     assert_eq!(f.answer("q1"), json!({ "decision": "accept" }));
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_run_says_that_its_runtime_starts_only_while_it_does() {
+    let mut f = Fixture::new("read_only", &format!(r#"*'"method":"turn/start"'*) {SAY};;"#)).await;
+    let starting = |f: &Fixture| -> Vec<Value> {
+        f.of_kind("run").iter().filter(|r| r.status == "running").map(|r| r.data["starting"].clone()).collect()
+    };
+    f.send("one").await;
+    f.ended(1).await;
+    assert_eq!(starting(&f), [json!(true), json!(false)]);
+    f.send("two").await;
+    f.ended(2).await;
+    assert_eq!(starting(&f)[2..], [Value::Null]);
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_turn_asks_codex_for_the_account_and_the_configuration_at_once() {
+    // The answer about the configuration comes only once the account was asked for.
+    let mut f = Fixture::new("read_only", &format!(
+        r#"*'"method":"config/read"'*) config=$id;;
+        *'"method":"account/read"'*) reply '{{"account":null}}'
+          printf '{{"id":%s,"result":{{"config":{{"model_reasoning_summary":"detailed"}}}}}}\n' "$config";;
+        *'"method":"turn/start"'*) {SAY};;"#
+    )).await;
+    f.send("go").await;
+    f.ended(1).await;
+    assert_eq!(f.trace("turn/start")[0]["params"]["summary"], "detailed");
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_device_that_catches_up_late_soon_has_the_text_that_it_missed() {
+    let mut f = Fixture::new("read_only",
+        r#"*'"method":"turn/start"'*) begin
+          note item/agentMessage/delta '"itemId":"m","delta":"MISSED"'; sleep 4
+          item completed '{"type":"agentMessage","id":"m","text":"MISSED"}'; finish completed;;"#
+    ).await;
+    f.send("go").await;
+    f.wait(|f| f.trace("turn/start").first().cloned()).await;
+    // The relay hands out nothing live to a device that is still reading the thread.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let subscribed = std::time::Instant::now();
+    f.client.send_json(&json!({ "v": 0, "t": "sub", "thread": f.thread })).unwrap();
+    let key = f.daemon.shared.threads.lock().unwrap()[&f.thread].thread_key;
+    let text = loop {
+        let msg = recv_msg(&mut f.client).await;
+        if msg["t"] != "frm" {
+            continue;
+        }
+        let env: crate::protocol::FrameEnvelope = serde_json::from_value(msg).unwrap();
+        let body: Value = crate::crypto::open_frame(&env, &f.daemon.identity.sign_public, &key).unwrap();
+        if body["kind"] == "delta_snapshot" {
+            break body["text"].clone();
+        }
+    };
+    assert_eq!(text, "MISSED");
+    assert!(subscribed.elapsed() < Duration::from_millis(1_500), "{:?}", subscribed.elapsed());
     f.daemon.shutdown().await;
 }

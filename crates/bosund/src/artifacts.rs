@@ -959,7 +959,6 @@ pub(crate) mod tests {
             local_socket_dir_override: Some(dir.join("run")),
             disable_background_probes: true,
             channel_override: Some(RelayChannel::Staging),
-            allow_unsigned_dev_override: Some(true),
             runtime_probe_override: Some(Vec::new()),
             ..Default::default()
         };

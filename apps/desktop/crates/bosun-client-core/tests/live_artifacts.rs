@@ -535,6 +535,9 @@ impl Harness {
                 role: None,
                 home: None,
                 successor: None,
+                brief: None,
+                ticket: None,
+                tickets: vec![],
             }))
             .await
             .unwrap();

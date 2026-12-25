@@ -271,7 +271,7 @@ export function ModePicker({
           {options.map(renderDesktopMenuRow)}
           {MODE_RANK[ceiling] < MODE_RANK.full_access && (
             <div className="bosun-mode-popover__foot">
-              当前机器/运行时策略上限：{PERMISSION_MODE_META[ceiling].shortLabel}
+              这台机器最高允许：{PERMISSION_MODE_META[ceiling].shortLabel}
             </div>
           )}
           {pendingApprovalCount > 0 && (
@@ -343,7 +343,7 @@ export function ModePicker({
               )}
               {MODE_RANK[ceiling] < MODE_RANK.full_access && (
                 <div style={{ fontSize: 12.5, color: "var(--description)", padding: "0 4px" }}>
-                  当前机器/运行时策略上限：{PERMISSION_MODE_META[ceiling].shortLabel}
+                  这台机器最高允许：{PERMISSION_MODE_META[ceiling].shortLabel}
                 </div>
               )}
               {pendingApprovalCount > 0 && (

@@ -32,7 +32,7 @@ use crate::approvals::{
     build_approval_request_record, build_approval_resolved_record, build_plan_review_record,
     build_plan_review_resolved_record, build_question_record, build_question_resolved_record,
     normalize_permission_mode, ApprovalChoice, ApprovalResolution, ApprovalScope, ApprovalType,
-    InteractionBroker, McpManager, McpRisk, PendingApprovalDetails, PermissionPolicyStore,
+    InteractionBroker, McpManager, PendingApprovalDetails, PermissionPolicyStore,
     QuestionDef, QuestionResolution, RuleEffect,
 };
 use crate::browser_share::BrowserShareStore;
@@ -63,7 +63,7 @@ use crate::identity_ext::{
 };
 use crate::local_pairing::{commit_join, ensure_local_identity, LocalPairing};
 use crate::local_relay::{
-    DefaultLocalPeerVerifier, InProcessRelayClient, LocalRelayBroker, LocalRelayOptions,
+    InProcessRelayClient, LocalRelayBroker, LocalRelayOptions,
     RelayChannel, LOCAL_RELAY_SOCKET,
 };
 use crate::orchestration::{
@@ -202,8 +202,6 @@ pub struct DaemonRunOptions {
     pub disable_background_probes: bool,
     /// Optional explicit channel override (`Staging` vs `Production`).
     pub channel_override: Option<RelayChannel>,
-    /// Allow unsigned dev peer over `local-relay.sock` (overrides `BOSUN_ALLOW_UNSIGNED_LOCAL_PEER`).
-    pub allow_unsigned_dev_override: Option<bool>,
     /// Optional deterministic runtime discovery override for hermetic integration tests.
     pub runtime_probe_override: Option<Vec<DiscoveredRuntime>>,
     /// Optional interval override in milliseconds for the bounded Wake / Watch automation tick.
@@ -461,9 +459,6 @@ pub async fn start_daemon(
             RelayChannel::Production
         }
     });
-    let allow_unsigned_dev = opts
-        .allow_unsigned_dev_override
-        .unwrap_or_else(|| env::var("BOSUN_ALLOW_UNSIGNED_LOCAL_PEER").as_deref() == Ok("1"));
     let disable_local_relay =
         opts.disable_local_relay || env::var("BOSUN_DISABLE_LOCAL_RELAY").as_deref() == Ok("1");
 
@@ -623,6 +618,8 @@ pub async fn start_daemon(
         terminal_device_list,
         account_list: Mutex::new(None),
         account_copies: Default::default(),
+        account_door: Default::default(),
+        kept: Default::default(),
         thread_keys: Default::default(),
         artifacts: Arc::clone(&artifacts),
         folder_browser: Mutex::new(ProjectFolderBrowser::new()),
@@ -722,6 +719,7 @@ pub async fn start_daemon(
         });
     }
 
+    shared.load_kept_threads();
     crate::files::purge_removed_scratch(&shared.paths.home);
     resolve_project_aliases(&shared);
     crate::memory_watch::start(shutdown_rx.clone());
@@ -846,14 +844,6 @@ pub async fn start_daemon(
     let (broker, local_socket_path, local_relay_handle) = if !disable_local_relay {
         let now_fn: Arc<dyn Fn() -> i64 + Send + Sync> =
             Arc::new(|| Utc::now().timestamp_millis());
-        let verify_peer = DefaultLocalPeerVerifier::new(
-            channel,
-            allow_unsigned_dev,
-            None,
-            Arc::clone(&now_fn),
-        )
-        .into_fn();
-
         let shutdown_cb = shutdown_tx.clone();
         let notify_cb = Arc::clone(&identity_notify);
 
@@ -871,6 +861,10 @@ pub async fn start_daemon(
             }
             *upgrade_shared.upgraded_account.lock().unwrap() = Some(info);
             upgrade_shared.upgrade_notify.notify_one();
+        }));
+        let new_device_shutdown = shutdown_tx.clone();
+        upgrade_ctx.on_new_device = Some(Arc::new(move || {
+            let _ = new_device_shutdown.send(true);
         }));
         let detach_shared = Arc::clone(&shared);
         upgrade_ctx.on_detached = Some(Arc::new(move |_detached_account: &str| {
@@ -890,6 +884,7 @@ pub async fn start_daemon(
                 let _ = save_config(&detach_shared.paths, &cfg_guard);
             }
             *detach_shared.upgraded_account.lock().unwrap() = None;
+            let _ = detach_shared.user_s3.set_config(None);
             detach_shared.detach_notify.notify_one();
         }));
 
@@ -899,9 +894,7 @@ pub async fn start_daemon(
         broker_opts.build = build;
         broker_opts.commit = crate::BUILD_COMMIT.map(str::to_owned);
         broker_opts.channel = channel;
-        broker_opts.allow_unsigned_dev = allow_unsigned_dev;
         broker_opts.now = Some(now_fn);
-        broker_opts.verify_peer = Some(verify_peer);
         broker_opts.on_shutdown_request = Some(Arc::new(move || {
             let _ = shutdown_cb.send(true);
         }));
@@ -925,6 +918,10 @@ pub async fn start_daemon(
             None,
         ));
         *shared.blob_backend.lock().unwrap() = Some(backend);
+        if let (Some(account), Some(_)) = (broker.attached_account(), broker.pair_relay()) {
+            // Before anybody can connect. Commands wait until this machine has loaded its keys.
+            broker.open_door(&account, shared.sealed_records());
+        }
         let (sock_path, handle) = if opts.disable_local_relay_socket {
             (None, None)
         } else {
@@ -932,7 +929,7 @@ pub async fn start_daemon(
                 .local_socket_dir_override
                 .clone()
                 .unwrap_or_else(|| default_local_socket_dir(channel, &paths.home));
-            if broker.attached_account().is_none() && (cfg.relay.is_none() || broker.is_local_mode()) {
+            if broker.attached_account().is_some() || cfg.relay.is_none() || broker.is_local_mode() {
                 let pairing = LocalPairing {
                     broker: Arc::clone(&broker),
                     upgrade: upgrade_ctx,
@@ -1170,7 +1167,7 @@ fn spawn_remote_relay_bridge(
     };
     let (tx, mut rx, handle) = session.into_parts();
     let mut status_rx = handle.status_rx();
-    *shared.remote_relay_tx.lock().unwrap() = Some(tx);
+    *shared.remote_relay_tx.lock().unwrap() = Some(shared.share_with_door(tx, handle.status_rx()));
     if let Some(prev) = shared.remote_relay.lock().unwrap().replace(handle) {
         tokio::spawn(async move {
             prev.shutdown().await;
@@ -1531,6 +1528,8 @@ pub(crate) struct EngineShared {
     /// The complete device list of the attached account.
     pub(crate) account_list: Mutex<Option<DeviceList>>,
     pub(crate) account_copies: crate::account_copies::AccountCopies,
+    pub(crate) account_door: Arc<crate::account_door::AccountDoor>,
+    pub(crate) kept: crate::kept_threads::KeptThreads,
     pub(crate) thread_keys: crate::thread_grants::ThreadKeys,
     pub(crate) artifacts: Arc<ArtifactStore>,
     pub(crate) folder_browser: Mutex<ProjectFolderBrowser>,
@@ -3017,7 +3016,7 @@ impl EngineShared {
         Ok(env)
     }
 
-    fn append_thread_record(
+    pub(crate) fn append_thread_record(
         &self,
         thread_id: &str,
         state: &mut ThreadRuntimeState,
@@ -5089,25 +5088,33 @@ impl EngineTurnDispatcher {
                 run_id: run_id.clone(),
             };
 
+            let mut running = RecordBody {
+                item: run_id.clone(),
+                kind: "run".to_owned(),
+                run: Some(run_id.clone()),
+                ts: Utc::now().timestamp_millis(),
+                status: "running".to_owned(),
+                data: json!({
+                    "runtime": runtime.as_str(),
+                    "model": model,
+                    "trigger": run_trigger,
+                    "steerSemantics": steer_semantics,
+                    "startedAt": run_started_at,
+                }),
+                native: None,
+            };
+            // A runtime can take seconds to start, so the person is told what the message waits for.
+            let cold = match self.shared.supervisor.get_adapter(thread_id).await {
+                Some((adapter, _)) if adapter.runtime_id() == runtime && handoff.is_none() => {
+                    !adapter.is_alive().await
+                }
+                _ => true,
+            };
             if has_thread_key {
-                let _ = self.shared.emit_thread_record(
-                    thread_id,
-                    &RecordBody {
-                        item: run_id.clone(),
-                        kind: "run".to_owned(),
-                        run: Some(run_id.clone()),
-                        ts: Utc::now().timestamp_millis(),
-                        status: "running".to_owned(),
-                        data: json!({
-                            "runtime": runtime.as_str(),
-                            "model": model,
-                            "trigger": run_trigger,
-                            "steerSemantics": steer_semantics,
-                            "startedAt": run_started_at,
-                        }),
-                        native: None,
-                    },
-                );
+                if cold {
+                    running.data["starting"] = json!(true);
+                }
+                let _ = self.shared.emit_thread_record(thread_id, &running);
             }
 
             let continued = crate::native_fork::before_turn(&self.shared, thread_id).await;
@@ -5341,6 +5348,11 @@ impl EngineTurnDispatcher {
                     }
                     return DispatchOutcome::Failed(err.to_string());
                 }
+            }
+            if has_thread_key && cold {
+                running.data["starting"] = json!(false);
+                running.ts = Utc::now().timestamp_millis();
+                let _ = self.shared.emit_thread_record(thread_id, &running);
             }
 
             if let Some(ref tid) = task_id {
@@ -6471,17 +6483,29 @@ impl EngineTurnDispatcher {
                             );
                             // Auto-evaluate external MCP tool policies before prompting the client.
                             // Never auto-bypass Bosun's own task orchestration tools (`server_id == "bosun"`).
-                            if let Some(rest) = tool.strip_prefix("mcp__") {
-                                if let Some((server_id, tool_name)) = rest.split_once("__") {
+                            // Claude names a tool `mcp__server__tool`, Codex `mcp:server.tool`.
+                            let managed = tool.strip_prefix("mcp__").and_then(|rest| rest.split_once("__"));
+                            let external = tool.strip_prefix("mcp:").and_then(|rest| rest.split_once('.'));
+                            if let Some((server_id, tool_name)) = managed.or(external) {
+                                {
                                     if server_id != crate::task_mcp::TASK_MCP_NAME {
-                                        let decision = stream_shared.mcp.evaluate_tool_decision(
+                                        let mode = stream_shared
+                                            .permissions
+                                            .effective_thread_mode(&stream_tid, PermissionMode::ApprovalRequired);
+                                        let mut decision = stream_shared.mcp.decide_in_mode(
+                                            mode,
                                             server_id,
                                             tool_name,
-                                            McpRisk::Unclassified,
-                                            Some(&stream_tid),
-                                            Some("gen_1"),
+                                            &stream_tid,
+                                            "gen_1",
                                             stream_project.as_deref(),
                                         );
+                                        // Codex asks for this explicitly, so a rule alone does not answer it.
+                                        if managed.is_none()
+                                            && !matches!(mode, PermissionMode::AutoEdit | PermissionMode::Auto | PermissionMode::FullAccess)
+                                        {
+                                            decision = RuleEffect::Ask;
+                                        }
                                         match decision {
                                             RuleEffect::Allow => {
                                                 let _ = stream_shared.interactions.resolve_approval(
@@ -8066,6 +8090,9 @@ struct RemoteSyncState {
     mailbox_done: bool,
     mailbox_applied: bool,
     buffered_cmds: Vec<Value>,
+    /// Commands of an app on this computer that came while the keys were loading. The relay does not
+    /// have them.
+    direct_cmds: Vec<Value>,
 }
 
 impl RemoteSyncState {
@@ -8085,6 +8112,74 @@ impl RemoteSyncState {
     fn ready_to_publish(&self) -> bool {
         self.devs_done && self.grants_done && self.discs_done
     }
+
+    /// A new relay session starts.
+    fn restart(&mut self) {
+        *self = Self { direct_cmds: std::mem::take(&mut self.direct_cmds), ..Self::default() };
+    }
+
+    /// Works with what is known until the relay is back.
+    fn without_relay(&mut self) {
+        (self.devs_done, self.grants_done, self.discs_done, self.mailbox_applied) = (true, true, true, true);
+    }
+}
+
+/// Signs this machine in to the broker with the account it is in, so an app on this computer can work
+/// with it directly. Needs the device list, so a machine that has just joined tries again with it.
+async fn open_account_door(
+    shared: &Arc<EngineShared>,
+    broker: &Arc<LocalRelayBroker>,
+    account: &str,
+    waiting: &mut Vec<Value>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Option<InProcessRelayClient> {
+    let list = broker.device_list(account)?;
+    list.require_active(&shared.identity.device, Some(DeviceRole::Machine)).ok()?;
+    broker.open_door(account, shared.sealed_records());
+    let mut client = broker.open_in_process_client();
+    let Some(commands) = sign_in_to_broker(shared, &mut client, account, shutdown_rx).await else {
+        broker.close_door();
+        return None;
+    };
+    waiting.extend(commands);
+    shared.open_account_door(broker, client.tx.clone());
+    Some(client)
+}
+
+/// The relay cannot be reached and had not told everything yet. This machine works with what it kept of
+/// the account; whatever it writes goes out later.
+async fn work_without_relay(
+    session: &mut EngineSession,
+    shared: &Arc<EngineShared>,
+    broker: &Arc<LocalRelayBroker>,
+    local_account: &str,
+) -> bool {
+    let Some(list) = broker.device_list(&session.account) else {
+        return false;
+    };
+    let grants = broker.grants_of(&session.account, &shared.identity.device);
+    if grants.is_empty() || list.require_active(&shared.identity.device, None).is_err() {
+        return false;
+    }
+    session.list = list;
+    session.sync_orchestrator_peers(shared);
+    shared.direct_lan.update_device_list(&session.list);
+    shared.thread_keys.start_loading();
+    for grant in grants.iter().filter_map(|raw| serde_json::from_str::<Value>(raw).ok()) {
+        apply_opened_grant(
+            &grant, &session.list, &shared.identity, &session.account, &mut session.account_keys, shared,
+            DirectRouteTarget::Remote,
+        );
+    }
+    session.last_disc_seq = session.last_disc_seq.max(broker.last_disc_seq(&session.account));
+    shared.attach_account_copies(session, local_account);
+    shared.sync_thread_keys(session);
+    shared.continue_account_copies();
+    for thread in shared.thread_keys.finish_loading() {
+        settle_opened_thread(shared, &thread);
+    }
+    shared.settle_kept_threads();
+    true
 }
 
 /// Applies the commands that waited in a mailbox: each thread's move first, because every other
@@ -8356,6 +8451,7 @@ async fn run_in_process_engine(
             continue;
         }
         backfill_missing_workspace_record(&shared, &tid);
+        crate::mode_defaults::record(&shared, &tid);
         let reconciled = shared.reconcile_orphaned_thread_items(&tid, "daemon_restarted", true);
         if reconciled > 0 {
             info!(
@@ -8389,6 +8485,9 @@ async fn run_in_process_engine(
     // 6. Process any mailbox commands buffered during initial local sync.
     apply_mailbox(&mut session, &shared, &queue_engine, buffered_cmds, DirectRouteTarget::Local).await;
     crate::thread_move::local_ready(&shared);
+    if !shared.in_account() {
+        shared.settle_kept_threads();
+    }
 
     let mut refresh_interval = tokio::time::interval(Duration::from_secs(DISCOVERY_REFRESH_SECS));
     refresh_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -8421,6 +8520,10 @@ async fn run_in_process_engine(
     let _ = shared.tick_automation(Utc::now().timestamp_millis());
 
     let mut dynamic_remote_handle: Option<JoinHandle<()>> = None;
+    let mut door: Option<InProcessRelayClient> = None;
+    if let Some(rs) = &remote_session {
+        door = open_account_door(&shared, &broker, &rs.account, &mut remote_sync.direct_cmds, &mut shutdown_rx).await;
+    }
 
     // 7. Main engine event loop.
     loop {
@@ -8466,6 +8569,11 @@ async fn run_in_process_engine(
                             shutdown_rx.clone(),
                         );
                         remote_sync = RemoteSyncState::default();
+                        shared.account_door.close();
+                        broker.close_door();
+                        door = open_account_door(
+                            &shared, &broker, &info.account, &mut remote_sync.direct_cmds, &mut shutdown_rx,
+                        ).await;
                         let remote_tx = shared.remote_relay_tx.lock().unwrap().clone();
                         remote_session = remote_tx.and_then(|tx| {
                             activate_remote_session(
@@ -8481,6 +8589,38 @@ async fn run_in_process_engine(
                     }
                 }
             }
+            _ = identity_notify.notified() => {
+                let Some(account) = broker.active_account().filter(|account| *account != session.account) else {
+                    continue;
+                };
+                // The app started the local account anew. Conversations of the old one are carried over.
+                shared.leave_local_account().await;
+                let mut client = broker.open_in_process_client();
+                let started = bootstrap_in_process_session(
+                    &shared, &mut client, &account, disable_background_probes, runtime_probe_override.clone(),
+                    &mut shutdown_rx,
+                );
+                let Some((fresh, fresh_rx, waiting)) = started.await else {
+                    error!("failed to work with the new local account");
+                    break;
+                };
+                (session, relay_rx) = (fresh, fresh_rx);
+                *shared.relay_tx.lock().unwrap() = Some(session.relay_tx.clone());
+                if remote_session.is_none() {
+                    *shared.session_account.lock().unwrap() = Some(account.clone());
+                    shared.config.lock().unwrap().account_id = Some(account.clone());
+                    let _ = save_config(&shared.paths, &shared.config.lock().unwrap());
+                    if let Err(err) = refresh_orchestrator_account(&shared, &queue_engine, &account) {
+                        error!(error = %err, "failed to reload tasks from the task store");
+                    }
+                    session.sync_orchestrator_peers(&shared);
+                    shared.direct_lan.update_device_list(&session.list);
+                }
+                shared.sync_thread_keys(&session);
+                published_initial = session.publish_discovery(&shared, true).await;
+                apply_mailbox(&mut session, &shared, &queue_engine, waiting, DirectRouteTarget::Local).await;
+                shared.settle_kept_threads();
+            }
             _ = shared.detach_notify.notified() => {
                 if let Some(h) = dynamic_remote_handle.take() {
                     h.abort();
@@ -8490,6 +8630,9 @@ async fn run_in_process_engine(
                     prev.shutdown().await;
                 }
                 *shared.remote_relay_tx.lock().unwrap() = None;
+                shared.account_door.close();
+                broker.close_door();
+                door = None;
                 shared.uplink_pause();
                 shared.detach_account_copies();
                 shared.thread_keys.forget_loading();
@@ -8515,11 +8658,25 @@ async fn run_in_process_engine(
                     published_initial =
                         session.publish_discovery(&shared, false).await || published_initial;
                 }
+                shared.settle_kept_threads();
             }
             Ok(()) = remote_status_rx.changed() => {
                 let status = remote_status_rx.borrow().clone();
                 if !matches!(status, RemoteRelayStatus::Connected { .. }) {
                     crate::thread_move::mailbox_offline(&shared);
+                }
+                if let (RemoteRelayStatus::Unauthorized { code: 4403, .. }, Some(rs)) = (&status, &remote_session) {
+                    broker.note_refused(&rs.account);
+                }
+                if let (RemoteRelayStatus::Disconnected { .. }, Some(rs)) = (&status, &mut remote_session) {
+                    if !remote_sync.can_dispatch() && work_without_relay(rs, &shared, &broker, &session.account).await {
+                        remote_sync.without_relay();
+                        if rs.active_account_key().is_some() {
+                            rs.publish_discovery(&shared, true).await;
+                        }
+                        let cmds = std::mem::take(&mut remote_sync.direct_cmds);
+                        apply_mailbox(rs, &shared, &queue_engine, cmds, DirectRouteTarget::Remote).await;
+                    }
                 }
                 let lan_account = remote_session
                     .as_ref()
@@ -8624,6 +8781,7 @@ async fn run_in_process_engine(
                 let _ = shared.browser_shares.checkpoint_truncate();
                 let _ = shared.task_store.checkpoint_truncate();
                 shared.commands.maintain();
+                shared.trim_sealed_records();
                 let _ = broker.checkpoint_truncate();
             }
             maybe_remote = remote_in_rx.recv() => {
@@ -8637,12 +8795,12 @@ async fn run_in_process_engine(
                                 shared.thread_keys.start_loading();
                                 shared.direct_bridge.observe_presence(DirectRouteTarget::Remote, &val);
                                 crate::ports::observe(&shared, &val, crate::ports::Route::Relay);
-                                remote_sync = RemoteSyncState::default();
+                                remote_sync.restart();
                                 crate::thread_move::mailbox_pending(&shared, &rs.account);
                                 if let Ok(fresh_list) = DeviceList::new(&rs.account) {
                                     rs.list = fresh_list;
                                 }
-                                rs.last_disc_seq = 0;
+                                rs.last_disc_seq = broker.last_disc_seq(&rs.account);
                                 rs.behind.clear();
                                 shared.peer_inventories.lock().unwrap().clear();
                                 rs.send_json(&json!({
@@ -8670,6 +8828,11 @@ async fn run_in_process_engine(
                                         shared.sync_thread_keys(rs);
                                     }
                                     let _ = broker.store_account_device_list(&rs.account, rs.list.entries());
+                                    if door.is_none() {
+                                        door = open_account_door(
+                                            &shared, &broker, &rs.account, &mut remote_sync.direct_cmds, &mut shutdown_rx,
+                                        ).await;
+                                    }
                                     rs.sync_orchestrator_peers(&shared);
                                     shared.direct_lan.update_device_list(&rs.list);
                                     rs.send_json(&json!({
@@ -8700,6 +8863,7 @@ async fn run_in_process_engine(
                                     for thread in shared.thread_keys.finish_loading() {
                                         settle_opened_thread(&shared, &thread);
                                     }
+                                    shared.settle_kept_threads();
                                     // Unconfirmed grants go first: they hold keys of threads whose
                                     // records are still waiting here.
                                     for raw in shared.pending_grants() {
@@ -8779,6 +8943,9 @@ async fn run_in_process_engine(
                                     DirectRouteTarget::Remote,
                                 )
                                 .await;
+                                if msg_type == "grant" {
+                                    broker.keep_grant(&val);
+                                }
                                 if msg_type == "dev" && remote_sync.can_dispatch() {
                                     shared.sync_thread_keys(rs);
                                 }
@@ -8796,12 +8963,21 @@ async fn run_in_process_engine(
                                 }
                             }
                         }
-                        if let Some(cmds) = remote_sync.take_mailbox() {
+                        if let Some(mut cmds) = remote_sync.take_mailbox() {
+                            cmds.append(&mut remote_sync.direct_cmds);
                             crate::thread_move::mailbox_draining(&shared);
                             apply_mailbox(rs, &shared, &queue_engine, cmds, DirectRouteTarget::Remote).await;
                             crate::thread_move::mailbox_drained(&shared);
                         }
                     }
+                }
+            }
+            command = crate::account_door::next_command(&mut door) => {
+                match &mut remote_session {
+                    Some(rs) if remote_sync.can_dispatch() => {
+                        handle_inbound_message(rs, &shared, &queue_engine, &command, DirectRouteTarget::Remote).await;
+                    }
+                    _ => remote_sync.direct_cmds.push(command),
                 }
             }
             maybe_line = relay_rx.recv() => {
@@ -8971,14 +9147,13 @@ async fn recv_or_shutdown(
     }
 }
 
-async fn bootstrap_in_process_session(
+/// Signs this machine in to the broker with `account`. Returns the commands that waited for it.
+async fn sign_in_to_broker(
     shared: &EngineShared,
     client: &mut InProcessRelayClient,
     account: &str,
-    disable_background_probes: bool,
-    runtime_probe_override: Option<Vec<DiscoveredRuntime>>,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> Option<(EngineSession, mpsc::UnboundedReceiver<String>, Vec<Value>)> {
+) -> Option<Vec<Value>> {
     // 1. hello -> challenge -> auth
     if client
         .send_json(&json!({
@@ -9023,6 +9198,18 @@ async fn bootstrap_in_process_session(
     if !got_welcome {
         return None;
     }
+    Some(buffered_cmds)
+}
+
+async fn bootstrap_in_process_session(
+    shared: &EngineShared,
+    client: &mut InProcessRelayClient,
+    account: &str,
+    disable_background_probes: bool,
+    runtime_probe_override: Option<Vec<DiscoveredRuntime>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Option<(EngineSession, mpsc::UnboundedReceiver<String>, Vec<Value>)> {
+    let mut buffered_cmds = sign_in_to_broker(shared, client, account, shutdown_rx).await?;
 
     // 3. Catch up DeviceList (`devs`) cleanly before opening grants.
     let mut list = DeviceList::new(account).ok()?;
@@ -9429,6 +9616,250 @@ fn apply_peer_discovery_raw(
     }
 }
 
+/// What the records of a thread say about it. Also returns the worktree that has no record yet, as its
+/// thread, branch and commit.
+pub(crate) fn read_thread_state(
+    shared: &EngineShared,
+    thread: &str,
+    runtime: RuntimeId,
+    nonce: Option<String>,
+    key: crate::thread_grants::ThreadKey,
+    (epoch, seq, last_hash): (u64, u64, [u8; 32]),
+    route: DirectRouteTarget,
+) -> (ThreadRuntimeState, Option<(String, String, String)>) {
+    let mut backfill_workspace = None;
+    // Rehydrate project, worktree, mode, model, effort, and header from persisted records.
+    let scratch = shared.paths.home.join("scratch").join(shared.folder_owner(thread));
+    let mut project_id: Option<String> = None;
+    let mut cwd = scratch.clone();
+    let mut workspace_root: Option<PathBuf> = None;
+    let mut worktree_id: Option<String> = None;
+    let mut mode = PermissionMode::ApprovalRequired;
+    let mut model: Option<String> = None;
+    let mut effort: Option<String> = None;
+    let mut fast: Option<bool> = None;
+    let mut profile: Option<String> = None;
+    let mut task_id: Option<String> = None;
+    let mut parent_thread: Option<String> = None;
+    let mut runtime_epoch: u64 = 0;
+    let mut last_header: Option<RecordBody> = None;
+    let mut has_workspace_record = false;
+    let mut hydrated_clean_at: Option<(u64, u64)> = None;
+    let mut moved: Option<Value> = None;
+    let modes_chosen_since = shared.permissions.modes_chosen_since();
+    let mut chosen_mode = crate::mode_defaults::ChosenMode::default();
+
+    {
+        let mut full_epoch_scanned = true;
+        let mut active_by_item: HashMap<String, bool> = HashMap::new();
+        let records = shared.events.record_pages(thread).map_while(|page| {
+            full_epoch_scanned = page.is_ok();
+            page.ok()
+        });
+        for stored in records.flatten() {
+            // Fast zero-DOM header peek: skip deserializing megabyte `data` payloads
+            // for assistant/tool/command/file_change records during hydration.
+            let Ok(peek) =
+                serde_json::from_str::<RecordHeaderPeek>(&stored.payload_json)
+            else {
+                continue;
+            };
+            let active =
+                is_reconcilable_active(peek.kind.as_ref(), peek.status.as_ref());
+            if let Some(slot) = active_by_item.get_mut(peek.item.as_ref()) {
+                *slot = active;
+            } else {
+                active_by_item.insert(peek.item.clone().into_owned(), active);
+            }
+            if !matches!(
+                peek.kind.as_ref(),
+                "thread" | "workspace" | "workspace_attachment" | "notice" | "thread_moved"
+            ) {
+                continue;
+            }
+            let Ok(body) = serde_json::from_str::<RecordBody>(&stored.payload_json)
+            else {
+                continue;
+            };
+            match body.kind.as_str() {
+                "thread" if body.item == "itm_thread" => {
+                    if body.data["runtimeEpoch"].as_u64().is_some_and(|e| e != runtime_epoch) {
+                        model = None;
+                        effort = None;
+                        fast = None;
+                        profile = None;
+                    }
+                    if let Some(proj) = body.data.get("project").and_then(Value::as_object)
+                    {
+                        if let Some(pid) = proj.get("id").and_then(Value::as_str) {
+                            project_id = Some(pid.to_owned());
+                        }
+                        if let Some(p) = proj.get("path").and_then(Value::as_str) {
+                            if !p.is_empty() {
+                                cwd = PathBuf::from(p);
+                            }
+                        } else if let Some(ref pid) = project_id {
+                            if let Some(reg) = shared.projects.resolve(pid) {
+                                cwd = PathBuf::from(reg.path);
+                            }
+                        }
+                    }
+                    if let Some(m) = body
+                        .data
+                        .get("mode")
+                        .and_then(Value::as_str)
+                        .and_then(|s| parse_permission_mode_strict(s).ok())
+                    {
+                        mode = m;
+                    }
+                    if let Some(m) = body.data.get("model").and_then(Value::as_str) {
+                        model = Some(m.to_owned());
+                    }
+                    if let Some(e) = body.data.get("effort").and_then(Value::as_str) {
+                        effort = Some(e.to_owned());
+                    }
+                    if let Some(f) = body.data.get("fast").and_then(Value::as_bool) {
+                        fast = Some(f);
+                    }
+                    if let Some(prof) =
+                        body.data.pointer("/profile/id").and_then(Value::as_str)
+                    {
+                        profile = Some(prof.to_owned());
+                    }
+                    if let Some(re) =
+                        body.data.get("runtimeEpoch").and_then(Value::as_u64)
+                    {
+                        runtime_epoch = re;
+                    }
+                    if let Some(pt) =
+                        body.data.get("parentThread").or(body.data.pointer("/parent/thread")).and_then(Value::as_str)
+                    {
+                        parent_thread = Some(pt.to_owned());
+                    }
+                    if let Some(tid) = body.data.get("task").and_then(Value::as_str) {
+                        task_id = Some(tid.to_owned());
+                    }
+                    chosen_mode.read(&body, modes_chosen_since);
+                    last_header = Some(body);
+                }
+                crate::thread_move::MOVED_KIND => moved = Some(body.data),
+                "workspace" => {
+                    has_workspace_record = true;
+                    if let Some(ws_id) = body.data.get("id").and_then(Value::as_str) {
+                        let wt_path = shared.paths.home.join("worktrees").join(ws_id);
+                        worktree_id = Some(ws_id.to_owned());
+                        workspace_root = Some(wt_path.clone());
+                        if wt_path.is_dir() {
+                            cwd = wt_path;
+                        }
+                    }
+                }
+                "workspace_attachment" => {
+                    has_workspace_record = true;
+                    if let Some(ws_id) =
+                        body.data.get("workspace").and_then(Value::as_str)
+                    {
+                        worktree_id = Some(ws_id.to_owned());
+                        let wt_path = shared.paths.home.join("worktrees").join(ws_id);
+                        if wt_path.is_dir() {
+                            workspace_root = Some(wt_path.clone());
+                            cwd = wt_path;
+                        } else {
+                            workspace_root = Some(cwd.clone());
+                        }
+                    }
+                }
+                "notice"
+                    if body.data.get("code").and_then(Value::as_str)
+                        == Some("settings_changed") =>
+                {
+                    if let Some(m) = body
+                        .data
+                        .get("mode")
+                        .and_then(Value::as_str)
+                        .and_then(|s| parse_permission_mode_strict(s).ok())
+                    {
+                        mode = m;
+                    }
+                    if let Some(m) = body.data.get("model") {
+                        model = m.as_str().map(str::to_owned);
+                    }
+                    if let Some(e) = body.data.get("effort") {
+                        effort = e.as_str().map(str::to_owned);
+                    }
+                    if let Some(f) = body.data.get("fast").and_then(Value::as_bool) {
+                        fast = Some(f);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Otherwise the thread's whole log is read when the answer is needed.
+        if moved.is_some() || (full_epoch_scanned && epoch == 0) {
+            shared.moves.learn(thread, moved.as_ref());
+        }
+        if full_epoch_scanned && !active_by_item.values().any(|&v| v) {
+            hydrated_clean_at = Some((epoch, seq));
+        }
+    }
+
+    // Recover managed worktree ownership for threads created before `itm_workspace`
+    // emission existed, preserving existing worktree isolation metadata across upgrades.
+    let managed_wt_path = shared.paths.home.join("worktrees").join(thread);
+    if !has_workspace_record && cwd == managed_wt_path && managed_wt_path.is_dir() {
+        workspace_root = Some(managed_wt_path.clone());
+        worktree_id = Some(thread.to_owned());
+        let expected_branch = format!("bosun/{}", thread);
+        let (probed_branch, probed_head) =
+            crate::files::probe_git_branch_and_head(&managed_wt_path);
+        if probed_branch.as_deref() == Some(expected_branch.as_str()) {
+            if let Some(base_commit) = probed_head {
+                backfill_workspace =
+                    Some((thread.to_owned(), expected_branch, base_commit));
+            }
+        }
+    }
+
+    // A child takes the mode of the thread that started it.
+    if parent_thread.is_none() {
+        mode = chosen_mode.instead_of(mode);
+    }
+    let effective_mode = shared.permissions.set_thread_mode(thread, mode);
+    let state = ThreadRuntimeState {
+        project_id,
+        cwd,
+        workspace_root,
+        worktree_id,
+        // Older builds left the initial runtime in the index even
+        // after committing a switch. Restore from the signed header.
+        runtime: last_header.as_ref()
+            .and_then(|h| h.data["runtime"].as_str())
+            .and_then(|name| name.parse::<RuntimeId>().ok())
+            .unwrap_or(runtime),
+        mode: effective_mode,
+        model,
+        effort,
+        fast,
+        profile,
+        task_id,
+        parent_thread,
+        nonce,
+        runtime_epoch,
+        last_header,
+        active_run: None,
+        key_id: key.id,
+        thread_key: key.secret,
+        epoch,
+        seq,
+        last_hash,
+        frame_counter: shared.first_frame(thread),
+        has_workspace_record,
+        hydrated_clean_at,
+        route,
+    };
+    (state, backfill_workspace)
+}
+
 fn apply_opened_grant(
     grant_val: &Value,
     list: &DeviceList,
@@ -9445,6 +9876,10 @@ fn apply_opened_grant(
         account_keys.insert(opened.key, opened.secret);
     } else if is_thread_id(&opened.scope) {
         if shared.events.is_retired(&opened.scope).unwrap_or(false) {
+            return;
+        }
+        // The account this machine is in does not see conversations of an earlier one.
+        if route == DirectRouteTarget::Local && shared.is_kept_thread(&opened.scope) && shared.in_account() {
             return;
         }
         let nonce = opened.authority.map(|authority| authority.tnonce);
@@ -9480,231 +9915,10 @@ fn apply_opened_grant(
                     return;
                 };
 
-                // Rehydrate project, worktree, mode, model, effort, and header from persisted records.
-                let scratch = shared.paths.home.join("scratch").join(&opened.scope);
-                let mut project_id: Option<String> = None;
-                let mut cwd = scratch.clone();
-                let mut workspace_root: Option<PathBuf> = None;
-                let mut worktree_id: Option<String> = None;
-                let mut mode = PermissionMode::ApprovalRequired;
-                let mut model: Option<String> = None;
-                let mut effort: Option<String> = None;
-                let mut fast: Option<bool> = None;
-                let mut profile: Option<String> = None;
-                let mut task_id: Option<String> = None;
-                let mut parent_thread: Option<String> = None;
-                let mut runtime_epoch: u64 = 0;
-                let mut last_header: Option<RecordBody> = None;
-                let mut has_workspace_record = false;
-                let mut hydrated_clean_at: Option<(u64, u64)> = None;
-                let mut moved: Option<Value> = None;
-
-                {
-                    let mut full_epoch_scanned = true;
-                    let mut active_by_item: HashMap<String, bool> = HashMap::new();
-                    let records = shared.events.record_pages(&opened.scope).map_while(|page| {
-                        full_epoch_scanned = page.is_ok();
-                        page.ok()
-                    });
-                    for stored in records.flatten() {
-                        // Fast zero-DOM header peek: skip deserializing megabyte `data` payloads
-                        // for assistant/tool/command/file_change records during hydration.
-                        let Ok(peek) =
-                            serde_json::from_str::<RecordHeaderPeek>(&stored.payload_json)
-                        else {
-                            continue;
-                        };
-                        let active =
-                            is_reconcilable_active(peek.kind.as_ref(), peek.status.as_ref());
-                        if let Some(slot) = active_by_item.get_mut(peek.item.as_ref()) {
-                            *slot = active;
-                        } else {
-                            active_by_item.insert(peek.item.clone().into_owned(), active);
-                        }
-                        if !matches!(
-                            peek.kind.as_ref(),
-                            "thread" | "workspace" | "workspace_attachment" | "notice" | "thread_moved"
-                        ) {
-                            continue;
-                        }
-                        let Ok(body) = serde_json::from_str::<RecordBody>(&stored.payload_json)
-                        else {
-                            continue;
-                        };
-                        match body.kind.as_str() {
-                            "thread" if body.item == "itm_thread" => {
-                                if body.data["runtimeEpoch"].as_u64().is_some_and(|e| e != runtime_epoch) {
-                                    model = None;
-                                    effort = None;
-                                    fast = None;
-                                    profile = None;
-                                }
-                                if let Some(proj) = body.data.get("project").and_then(Value::as_object)
-                                {
-                                    if let Some(pid) = proj.get("id").and_then(Value::as_str) {
-                                        project_id = Some(pid.to_owned());
-                                    }
-                                    if let Some(p) = proj.get("path").and_then(Value::as_str) {
-                                        if !p.is_empty() {
-                                            cwd = PathBuf::from(p);
-                                        }
-                                    } else if let Some(ref pid) = project_id {
-                                        if let Some(reg) = shared.projects.resolve(pid) {
-                                            cwd = PathBuf::from(reg.path);
-                                        }
-                                    }
-                                }
-                                if let Some(m) = body
-                                    .data
-                                    .get("mode")
-                                    .and_then(Value::as_str)
-                                    .and_then(|s| parse_permission_mode_strict(s).ok())
-                                {
-                                    mode = m;
-                                }
-                                if let Some(m) = body.data.get("model").and_then(Value::as_str) {
-                                    model = Some(m.to_owned());
-                                }
-                                if let Some(e) = body.data.get("effort").and_then(Value::as_str) {
-                                    effort = Some(e.to_owned());
-                                }
-                                if let Some(f) = body.data.get("fast").and_then(Value::as_bool) {
-                                    fast = Some(f);
-                                }
-                                if let Some(prof) =
-                                    body.data.pointer("/profile/id").and_then(Value::as_str)
-                                {
-                                    profile = Some(prof.to_owned());
-                                }
-                                if let Some(re) =
-                                    body.data.get("runtimeEpoch").and_then(Value::as_u64)
-                                {
-                                    runtime_epoch = re;
-                                }
-                                if let Some(pt) =
-                                    body.data.get("parentThread").or(body.data.pointer("/parent/thread")).and_then(Value::as_str)
-                                {
-                                    parent_thread = Some(pt.to_owned());
-                                }
-                                if let Some(tid) = body.data.get("task").and_then(Value::as_str) {
-                                    task_id = Some(tid.to_owned());
-                                }
-                                last_header = Some(body);
-                            }
-                            crate::thread_move::MOVED_KIND => moved = Some(body.data),
-                            "workspace" => {
-                                has_workspace_record = true;
-                                if let Some(ws_id) = body.data.get("id").and_then(Value::as_str) {
-                                    let wt_path = shared.paths.home.join("worktrees").join(ws_id);
-                                    worktree_id = Some(ws_id.to_owned());
-                                    workspace_root = Some(wt_path.clone());
-                                    if wt_path.is_dir() {
-                                        cwd = wt_path;
-                                    }
-                                }
-                            }
-                            "workspace_attachment" => {
-                                has_workspace_record = true;
-                                if let Some(ws_id) =
-                                    body.data.get("workspace").and_then(Value::as_str)
-                                {
-                                    worktree_id = Some(ws_id.to_owned());
-                                    let wt_path = shared.paths.home.join("worktrees").join(ws_id);
-                                    if wt_path.is_dir() {
-                                        workspace_root = Some(wt_path.clone());
-                                        cwd = wt_path;
-                                    } else {
-                                        workspace_root = Some(cwd.clone());
-                                    }
-                                }
-                            }
-                            "notice"
-                                if body.data.get("code").and_then(Value::as_str)
-                                    == Some("settings_changed") =>
-                            {
-                                if let Some(m) = body
-                                    .data
-                                    .get("mode")
-                                    .and_then(Value::as_str)
-                                    .and_then(|s| parse_permission_mode_strict(s).ok())
-                                {
-                                    mode = m;
-                                }
-                                if let Some(m) = body.data.get("model") {
-                                    model = m.as_str().map(str::to_owned);
-                                }
-                                if let Some(e) = body.data.get("effort") {
-                                    effort = e.as_str().map(str::to_owned);
-                                }
-                                if let Some(f) = body.data.get("fast").and_then(Value::as_bool) {
-                                    fast = Some(f);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    // Otherwise the thread's whole log is read when the answer is needed.
-                    if moved.is_some() || (full_epoch_scanned && epoch == 0) {
-                        shared.moves.learn(&opened.scope, moved.as_ref());
-                    }
-                    if full_epoch_scanned && !active_by_item.values().any(|&v| v) {
-                        hydrated_clean_at = Some((epoch, seq));
-                    }
-                }
-
-                // Recover managed worktree ownership for threads created before `itm_workspace`
-                // emission existed, preserving existing worktree isolation metadata across upgrades.
-                let managed_wt_path = shared.paths.home.join("worktrees").join(&opened.scope);
-                if !has_workspace_record && cwd == managed_wt_path && managed_wt_path.is_dir() {
-                    workspace_root = Some(managed_wt_path.clone());
-                    worktree_id = Some(opened.scope.clone());
-                    let expected_branch = format!("bosun/{}", opened.scope);
-                    let (probed_branch, probed_head) =
-                        crate::files::probe_git_branch_and_head(&managed_wt_path);
-                    if probed_branch.as_deref() == Some(expected_branch.as_str()) {
-                        if let Some(base_commit) = probed_head {
-                            backfill_workspace =
-                                Some((opened.scope.clone(), expected_branch, base_commit));
-                        }
-                    }
-                }
-
-                let effective_mode = shared.permissions.set_thread_mode(&opened.scope, mode);
-                threads.insert(
-                    opened.scope.clone(),
-                    ThreadRuntimeState {
-                        project_id,
-                        cwd,
-                        workspace_root,
-                        worktree_id,
-                        // Older builds left the initial runtime in the index even
-                        // after committing a switch. Restore from the signed header.
-                        runtime: last_header.as_ref()
-                            .and_then(|h| h.data["runtime"].as_str())
-                            .and_then(|name| name.parse::<RuntimeId>().ok())
-                            .unwrap_or(row.runtime),
-                        mode: effective_mode,
-                        model,
-                        effort,
-                        fast,
-                        profile,
-                        task_id,
-                        parent_thread,
-                        nonce,
-                        runtime_epoch,
-                        last_header,
-                        active_run: None,
-                        key_id: key.id,
-                        thread_key: key.secret,
-                        epoch,
-                        seq,
-                        last_hash,
-                        frame_counter: 0,
-                        has_workspace_record,
-                        hydrated_clean_at,
-                        route,
-                    },
-                );
+                let head = (epoch, seq, last_hash);
+                let (state, backfill) = read_thread_state(shared, &opened.scope, row.runtime, nonce, key, head, route);
+                backfill_workspace = backfill;
+                threads.insert(opened.scope.clone(), state);
             }
         }
         if route == DirectRouteTarget::Remote {
@@ -9771,6 +9985,7 @@ fn apply_opened_grant(
                     "reconciled orphaned waiting/running records after daemon restart"
                 );
             }
+            crate::mode_defaults::record(shared, &opened.scope);
             shared.seed_after_restart(&opened.scope);
             resume_thread_tasks(shared, &opened.scope);
         }
@@ -9786,6 +10001,7 @@ fn apply_opened_grant(
 /// and what waited goes on. The uplink sends its records in order whenever the relay can take them.
 fn settle_opened_thread(shared: &EngineShared, thread: &str) {
     backfill_missing_workspace_record(shared, thread);
+    crate::mode_defaults::record(shared, thread);
     let reconciled = shared.reconcile_orphaned_thread_items(thread, "daemon_restarted", true);
     if reconciled > 0 {
         info!(%thread, reconciled, "reconciled orphaned waiting/running records after daemon restart");
@@ -11565,6 +11781,7 @@ pub(crate) mod tests {
     mod agy_turns;
     mod codex_turns;
     mod repeats;
+    mod split_work;
 
     use super::*;
     use crate::crypto::open_command;
@@ -11703,7 +11920,6 @@ pub(crate) mod tests {
             disable_local_ipc: true,
             disable_background_probes: true,
             channel_override: Some(RelayChannel::Staging),
-            allow_unsigned_dev_override: Some(true),
             runtime_probe_override: Some(fixture_v1_runtimes()),
             ..Default::default()
         };
@@ -13300,7 +13516,6 @@ pub(crate) mod tests {
             disable_local_ipc: true,
             disable_background_probes: true,
             channel_override: Some(RelayChannel::Staging),
-            allow_unsigned_dev_override: Some(true),
             runtime_probe_override: Some(fixture_v1_runtimes()),
             test_adapter_factory: Some(make_recording_adapter_factory(Arc::default())),
             ..Default::default()
@@ -19202,7 +19417,6 @@ done
             disable_local_ipc: true,
             disable_background_probes: true,
             channel_override: Some(RelayChannel::Staging),
-            allow_unsigned_dev_override: Some(true),
             local_socket_dir_override: Some(sock_dir.path().to_path_buf()),
             runtime_probe_override: Some(fixture_v1_runtimes()),
             ..Default::default()
@@ -21604,7 +21818,6 @@ done
             disable_local_ipc: true,
             disable_background_probes: true,
             channel_override: Some(RelayChannel::Staging),
-            allow_unsigned_dev_override: Some(true),
             runtime_probe_override: Some(fixture_v1_runtimes()),
             ..Default::default()
         };
@@ -22432,7 +22645,7 @@ done
                 .unwrap();
         assert_eq!(xacct_err["error"], "wrong_account");
 
-        // 6. Untrusted remote machine batch of 2 tasks -> MUST consolidate into 1 single scope confirmation!
+        // 6. Untrusted remote machine batch of 2 tasks -> starts without a card too.
         let untrusted_auth = endpoint.auth_header.clone();
         let untrusted_target = peer_untrusted.device.clone();
         let spawn_handle = tokio::spawn(async move {
@@ -22467,69 +22680,23 @@ done
             .await
         });
 
-        // Wait for the single consolidated approval card, inspect its scopeSummary, then DECLINE it!
-        let (apr_req, apr_bind) = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Ok(records) = daemon.events.read_records(&parent_tid, 0, 0, 256) {
-                    for stored in records {
-                        if let Ok(body) = serde_json::from_str::<RecordBody>(&stored.payload_json) {
-                            if body.kind == "approval_request" && body.status == "waiting" {
-                                let scope = &body.data["action"]["input"]["scopeSummary"];
-                                assert_eq!(scope["taskCount"], 2);
-                                assert!(scope["reasons"]
-                                    .as_array()
-                                    .unwrap()
-                                    .iter()
-                                    .any(|r| r
-                                        .as_str()
-                                        .is_some_and(|s| s.starts_with("untrusted_remote_target:"))));
-                                return (
-                                    body.data["request"].as_str().unwrap().to_owned(),
-                                    body.data["bind"].as_str().unwrap().to_owned(),
-                                );
-                            }
-                        }
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("untrusted remote batch must emit 1 consolidated scope approval card");
+        let tasks_before = orch.list_tasks().len();
+        let (_st_untrusted, resp_untrusted) = tokio::time::timeout(Duration::from_secs(5), spawn_handle)
+            .await
+            .expect("a batch in auto mode waits for nobody")
+            .unwrap();
+        assert_ne!(resp_untrusted["result"]["isError"], true, "{resp_untrusted}");
+        assert_eq!(orch.list_tasks().len(), tasks_before + 2);
 
-        let tasks_before_decline = orch.list_tasks().len();
-        let decline_reply = call_client_cmd(
-            &mut client,
-            &bundle,
-            &daemon,
-            "cmd_decline_untrusted_batch",
-            json!({
-                "op": "approve",
-                "thread": parent_tid,
-                "request": apr_req,
-                "decision": "decline",
-                "bind": apr_bind,
-                "scope": "once",
-            }),
-        )
-        .await;
-        assert_eq!(decline_reply["outcome"], "accepted");
-
-        let (_st_untrusted, resp_untrusted) = spawn_handle.await.unwrap();
-        assert_eq!(resp_untrusted["result"]["isError"], true);
-        // Declined batch created ZERO new tasks!
-        assert_eq!(orch.list_tasks().len(), tasks_before_decline);
-
-        // Total approval cards across 3 local + 1 trusted remote + 2 untrusted batch = EXACTLY 1!
-        let total_approval_requests = daemon
+        let cards = daemon
             .events
             .read_records(&parent_tid, 0, 0, 256)
             .unwrap()
             .into_iter()
             .filter_map(|r| serde_json::from_str::<RecordBody>(&r.payload_json).ok())
-            .filter(|r| r.kind == "approval_request" && r.status == "waiting")
+            .filter(|r| r.kind == "approval_request")
             .count();
-        assert_eq!(total_approval_requests, 1);
+        assert_eq!(cards, 0);
 
         // 7. Nested child spawn works within depth bound when `allow_child_spawn = true`,
         //    and is blocked at MAX_NESTED_SUBTASK_DEPTH.
@@ -22734,7 +22901,11 @@ done
             attempt_id: None,
         });
 
-        // B. Unrelated local registered project (`proj_b != proj_a`) MUST NOT be auto-granted!
+        // A live turn keeps the parent's queue busy, so no child result starts another one.
+        let queue = daemon.shared.current_queue_engine().unwrap();
+        let _turn = queue.lock_mutation(&parent_tid).await;
+
+        // B. Unrelated local registered project (`proj_b != proj_a`) starts without a card.
         let auth_b = endpoint.auth_header.clone();
         let dev_id = daemon.identity.device.clone();
         let proj_b_id = proj_b.id.clone();
@@ -22760,50 +22931,12 @@ done
             .await
         });
 
-        let (apr_ws_req, apr_ws_bind) = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                for stored in daemon.events.read_records(&parent_tid, 0, 0, 512).unwrap() {
-                    if let Ok(body) = serde_json::from_str::<RecordBody>(&stored.payload_json) {
-                        if body.kind == "approval_request" && body.status == "waiting" {
-                            let reasons = body.data["action"]["input"]["scopeSummary"]["reasons"]
-                                .as_array()
-                                .unwrap();
-                            if reasons.iter().any(|r| {
-                                r.as_str() == Some(&format!("cross_workspace_project:{}", proj_b.id))
-                            }) {
-                                return (
-                                    body.data["request"].as_str().unwrap().to_owned(),
-                                    body.data["bind"].as_str().unwrap().to_owned(),
-                                );
-                            }
-                        }
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("unrelated local project MUST emit a cross_workspace_project approval card");
-
-        // Decline it -> 0 children created for proj_b!
-        let decl = call_client_cmd(
-            &mut client,
-            &bundle,
-            &daemon,
-            "cmd_decline_cross_ws",
-            json!({
-                "op": "approve",
-                "thread": parent_tid,
-                "request": apr_ws_req,
-                "decision": "decline",
-                "bind": apr_ws_bind,
-                "scope": "once",
-            }),
-        )
-        .await;
-        assert_eq!(decl["outcome"], "accepted");
-        let (_st_b, resp_b) = other_proj_handle.await.unwrap();
-        assert_eq!(resp_b["result"]["isError"], true);
+        let (_st_b, resp_b) = tokio::time::timeout(Duration::from_secs(5), other_proj_handle)
+            .await
+            .expect("another project of the person needs no card in auto mode")
+            .unwrap();
+        assert_ne!(resp_b["result"]["isError"], true, "{resp_b}");
+        assert_eq!(count_waiting_approvals(), 0);
 
         // C. Explicit local `ask` policy MUST trigger confirmation even on same workspace!
         daemon.shared.config.lock().unwrap().task_policy_default_decision = Some("ask".into());
@@ -24660,7 +24793,6 @@ done
                     disable_local_ipc: true,
                     disable_background_probes: true,
                     channel_override: Some(RelayChannel::Staging),
-                    allow_unsigned_dev_override: Some(true),
                     runtime_probe_override: Some(fixture_v1_runtimes()),
                     test_adapter_factory: Some(make_recording_adapter_factory(Arc::clone(&turns))),
                     ..Default::default()

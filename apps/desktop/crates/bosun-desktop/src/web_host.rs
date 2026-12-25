@@ -22,13 +22,13 @@ use bosun_client_core::bosun_protocol::{PermissionMode, RuntimeId, WorkspaceMode
 use bosun_client_core::{
     ActionOutcome, ApprovalDecision, ClientAction, ClientEngine, CreateThreadRequest, DirectoryAction,
     EngineError, PendingAttachment, PlanDecision, QuestionAnswer, QuestionReply, RelayError,
-    ScheduleWakeInput, SecretDelivery, SuccessorRequest, ThemeMode, ThreadMovePhase,
+    ScheduleWakeInput, SecretDelivery, ShownThreads, SuccessorRequest, TaskChange, ThemeMode, ThreadMovePhase,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use zeroize::Zeroizing;
 
 use crate::page_storage::PageStorage;
@@ -229,6 +229,7 @@ impl DesktopWebHost {
                 web_dist: canonical_dist.clone(),
                 engine,
                 page_storage: PageStorage::open(data_dir),
+                look_now: watch::Sender::new(()),
             });
             tokio::spawn(accept_loop(listener, ctx, shutdown_rx));
             Ok::<SocketAddr, std::io::Error>(local_addr)
@@ -291,6 +292,8 @@ struct HostContext {
     web_dist: PathBuf,
     engine: ClientEngine,
     page_storage: PageStorage,
+    /// Tells the windows to look now, because one of them did something and waits to see it.
+    look_now: watch::Sender<()>,
 }
 
 async fn accept_loop(
@@ -489,7 +492,8 @@ async fn handle_connection(mut stream: TcpStream, ctx: Arc<HostContext>) -> Resu
                 handle_sse_stream(&mut stream, &ctx).await?;
             }
             ("POST", "/api/desktop/action") => {
-                handle_bridge_action(&mut stream, &req.body, &ctx).await?;
+                let follows = req.headers.contains_key("x-bosun-follows");
+                handle_bridge_action(&mut stream, &req.body, follows, &ctx).await?;
             }
             ("POST", "/api/desktop/page-storage") => match ctx.page_storage.save(&req.body) {
                 Ok(saved) => write_json_response(&mut stream, 200, "OK", &json!({ "saved": saved })).await?,
@@ -630,19 +634,25 @@ async fn serve_html_entry(
     stream.flush().await
 }
 
+fn artifact_previews<'a>(
+    ctx: &HostContext,
+    threads: impl Iterator<Item = &'a bosun_client_core::ThreadDetailView>,
+) -> HashMap<String, String> {
+    let mut previews = HashMap::new();
+    for item in threads.flat_map(|detail| &detail.timeline) {
+        if let bosun_client_core::TimelineItemView::ArtifactCard { artifact_id, .. } = item
+            && let Some(html) = ctx.engine.artifact_preview_html(artifact_id)
+        {
+            previews.insert(artifact_id.clone(), html);
+        }
+    }
+    previews
+}
+
 fn build_bridge_snapshot(ctx: &HostContext) -> Value {
     let state = ctx.engine.state();
     let thread_details = ctx.engine.all_thread_details();
-    let mut artifact_previews: HashMap<String, String> = HashMap::new();
-    for detail in thread_details.values() {
-        for item in &detail.timeline {
-            if let bosun_client_core::TimelineItemView::ArtifactCard { artifact_id, .. } = item
-                && let Some(html) = ctx.engine.artifact_preview_html(artifact_id)
-            {
-                artifact_previews.insert(artifact_id.clone(), html);
-            }
-        }
-    }
+    let artifact_previews = artifact_previews(ctx, thread_details.values());
     let devices = ctx.engine.verified_devices();
     json!({
         "state": state,
@@ -654,6 +664,73 @@ fn build_bridge_snapshot(ctx: &HostContext) -> Value {
             "webDistDir": ctx.web_dist.display().to_string(),
         }
     })
+}
+
+/// Changes come at most this often. The first one after a pause goes out at once.
+const LOOK_INTERVAL: Duration = Duration::from_millis(25);
+
+/// What one window has, so it only gets what changed.
+#[derive(Default)]
+struct WindowView {
+    threads: ShownThreads,
+    state: Map<String, Value>,
+    devices: Value,
+    previews: HashMap<String, String>,
+    is_open: bool,
+}
+
+/// The changes since `view`. The first message has everything and `full`.
+fn next_window_message(ctx: &HostContext, view: &mut WindowView) -> String {
+    let (look, state, threads) = ctx.engine.look(&mut view.threads);
+    let state = match serde_json::to_value(&state) {
+        Ok(Value::Object(state)) => state,
+        _ => Map::new(),
+    };
+    let changed: Map<String, Value> = state
+        .iter()
+        .filter(|(key, value)| view.state.get(*key) != Some(value))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let gone: Vec<&String> = view.state.keys().filter(|key| !state.contains_key(*key)).collect();
+    let mut message = json!({
+        "look": look,
+        "state": changed,
+        "stateGone": gone,
+        "threadDetails": threads.changed,
+        "threadsGone": threads.removed,
+    });
+    let devices = Value::from(ctx.engine.verified_devices());
+    if devices != view.devices {
+        message["devices"] = devices.clone();
+        view.devices = devices;
+    }
+    let mut previews = artifact_previews(ctx, view.threads.threads());
+    previews.retain(|id, html| view.previews.get(id) != Some(html));
+    message["artifactPreviews"] = json!(previews);
+    view.previews.extend(previews);
+    if !std::mem::replace(&mut view.is_open, true) {
+        message["full"] = json!(true);
+        message["buildInfo"] = json!({
+            "client": "bosun-desktop",
+            "webDistDir": ctx.web_dist.display().to_string(),
+        });
+    }
+    view.state = state;
+    let mut chunk = format!("event: state\ndata: {message}\n\n");
+    push_out(&mut chunk);
+    chunk
+}
+
+/// WebKit keeps the end of a large piece, about 70 KB of it, until more comes. A comment after it is
+/// what waits there instead.
+fn push_out(chunk: &mut String) {
+    const LARGE: usize = 32 * 1024;
+    const HELD_BACK: usize = 128 * 1024;
+    if chunk.len() > LARGE {
+        chunk.push(':');
+        chunk.extend(std::iter::repeat_n(' ', HELD_BACK));
+        chunk.push_str("\n\n");
+    }
 }
 
 async fn handle_sse_stream(stream: &mut TcpStream, ctx: &HostContext) -> Result<(), std::io::Error> {
@@ -669,24 +746,37 @@ async fn handle_sse_stream(stream: &mut TcpStream, ctx: &HostContext) -> Result<
     stream.write_all(headers.as_bytes()).await?;
     stream.flush().await?;
 
-    let initial = build_bridge_snapshot(ctx);
-    let initial_chunk = format!("event: state\ndata: {initial}\n\n");
-    stream.write_all(initial_chunk.as_bytes()).await?;
+    let mut watch_rx = ctx.engine.subscribe_watch();
+    let mut look_now = ctx.look_now.subscribe();
+    let mut view = WindowView::default();
+    stream.write_all(next_window_message(ctx, &mut view).as_bytes()).await?;
     stream.flush().await?;
 
-    let mut watch_rx = ctx.engine.subscribe_watch();
     let mut keepalive = tokio::time::interval(Duration::from_secs(15));
     keepalive.tick().await;
 
+    let mut looked_at = tokio::time::Instant::now();
     loop {
         tokio::select! {
-            changed = watch_rx.changed() => {
-                if changed.is_err() {
+            changed = async {
+                tokio::select! {
+                    asked = look_now.changed() => asked.is_ok(),
+                    changed = watch_rx.changed() => {
+                        // More may come until then, and an answer to an action does not wait for it.
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(looked_at + LOOK_INTERVAL) => {}
+                            _ = look_now.changed() => {}
+                        }
+                        changed.is_ok()
+                    }
+                }
+            } => {
+                if !changed {
                     break;
                 }
+                looked_at = tokio::time::Instant::now();
                 let _ = watch_rx.borrow_and_update();
-                let snap = build_bridge_snapshot(ctx);
-                let chunk = format!("event: state\ndata: {snap}\n\n");
+                let chunk = next_window_message(ctx, &mut view);
                 if stream.write_all(chunk.as_bytes()).await.is_err() {
                     break;
                 }
@@ -862,6 +952,10 @@ enum DesktopBridgeAction {
         home: Option<String>,
         title: Option<String>,
         successor: Option<SuccessorRequest>,
+        brief: Option<Value>,
+        ticket: Option<String>,
+        #[serde(default)]
+        tickets: Vec<Value>,
     },
     MoveThread {
         #[serde(rename = "threadId")]
@@ -878,6 +972,11 @@ enum DesktopBridgeAction {
         #[serde(rename = "threadId")]
         thread_id: String,
         to: String,
+    },
+    ChangeTask {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        change: TaskChange,
     },
     SetProjectContext {
         #[serde(rename = "threadId")]
@@ -1014,6 +1113,7 @@ enum DesktopBridgeAction {
         email: Option<String>,
     },
     CancelDevicePairing,
+    CheckDeviceSponsors,
     RespondDeviceJoin {
         id: String,
         approve: bool,
@@ -1096,6 +1196,9 @@ enum DesktopBridgeAction {
         #[serde(rename = "machineId")]
         machine_id: String,
     },
+    StartLocalUse,
+    FinishAgentSetup,
+    ForgetPendingAccount,
     ReconcileLocalMachine,
     DeclineLocalMachine,
     SignOut,
@@ -1239,12 +1342,18 @@ fn parse_workspace_mode(raw: &str) -> WorkspaceMode {
 struct ActionResponsePayload {
     ok: bool,
     outcome: Value,
-    snapshot: Value,
+    /// Everything, for a window that is not following the changes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot: Option<Value>,
+    /// The window sees the outcome in any later look at the changes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    look: Option<u64>,
 }
 
 async fn handle_bridge_action(
     stream: &mut TcpStream,
     body: &[u8],
+    follows: bool,
     ctx: &HostContext,
 ) -> Result<(), std::io::Error> {
     let parsed: DesktopBridgeAction = match serde_json::from_slice(body) {
@@ -1474,25 +1583,30 @@ async fn handle_bridge_action(
             home,
             title,
             successor,
+            brief,
+            ticket,
+            tickets,
         } => {
             let Some(rt) = try_parse_runtime_id(&runtime_id) else {
                 write_unsupported_runtime(stream, &runtime_id).await?;
                 return Ok(());
             };
-            let effective_mode = permission_mode.unwrap_or(PermissionMode::AutoEdit);
             ClientAction::CreateThread(CreateThreadRequest {
                 machine_id,
                 project_id,
                 workspace_mode: parse_workspace_mode(&workspace_mode),
                 runtime: rt,
                 model,
-                permission_mode: effective_mode,
+                permission_mode: permission_mode.unwrap_or(PermissionMode::AutoEdit),
                 title,
                 initial_prompt: Some(text),
                 effort,
                 role,
                 home,
                 successor,
+                brief,
+                ticket,
+                tickets,
             })
         }
         DesktopBridgeAction::MoveThread {
@@ -1509,6 +1623,9 @@ async fn handle_bridge_action(
         }
         DesktopBridgeAction::SetThreadMovedTo { thread_id, to } => {
             ClientAction::SetThreadMovedTo { thread_id, to }
+        }
+        DesktopBridgeAction::ChangeTask { thread_id, change } => {
+            ClientAction::ChangeTask { thread_id, change }
         }
         DesktopBridgeAction::SetProjectContext { thread_id, context } => {
             ClientAction::SetProjectContext { thread_id, context }
@@ -1677,6 +1794,7 @@ async fn handle_bridge_action(
             email,
         },
         DesktopBridgeAction::CancelDevicePairing => ClientAction::CancelDevicePairing,
+        DesktopBridgeAction::CheckDeviceSponsors => ClientAction::CheckDeviceSponsors,
         DesktopBridgeAction::RespondDeviceJoin { id, approve } => {
             ClientAction::RespondDeviceJoin { id, approve }
         }
@@ -1749,6 +1867,9 @@ async fn handle_bridge_action(
         DesktopBridgeAction::RefreshRuntimes { machine_id } => {
             ClientAction::RefreshRuntimes { machine_id }
         }
+        DesktopBridgeAction::StartLocalUse => ClientAction::StartLocalUse,
+        DesktopBridgeAction::FinishAgentSetup => ClientAction::FinishAgentSetup,
+        DesktopBridgeAction::ForgetPendingAccount => ClientAction::ForgetPendingAccount,
         DesktopBridgeAction::ReconcileLocalMachine => ClientAction::ReconcileLocalMachine,
         DesktopBridgeAction::DeclineLocalMachine => ClientAction::DeclineLocalMachine,
         DesktopBridgeAction::SignOut => ClientAction::SignOut,
@@ -1773,6 +1894,17 @@ async fn handle_bridge_action(
         }
     };
 
+    let signs_in = matches!(
+        client_action,
+        ClientAction::SendEmailOtp { .. }
+            | ClientAction::SignInEmailOtp { .. }
+            | ClientAction::StartOAuthSignIn { .. }
+            | ClientAction::PollOAuthSignIn
+            | ClientAction::ReopenOAuthSignIn
+            | ClientAction::RecoverAccountWithCode { .. }
+            | ClientAction::StartDevicePairing { .. }
+            | ClientAction::CheckDeviceSponsors
+    );
     match ctx.engine.dispatch(client_action).await {
         Ok(outcome) => {
             let outcome_json = match outcome {
@@ -1780,6 +1912,11 @@ async fn handle_bridge_action(
                 ActionOutcome::ThreadCreated { thread_id } => {
                     json!({ "kind": "threadCreated", "threadId": thread_id })
                 }
+                ActionOutcome::ThreadCreatedUnsent { thread_id, code, error } => json!({
+                    "kind": "threadCreated",
+                    "threadId": thread_id,
+                    "unsent": { "code": code, "error": error },
+                }),
                 ActionOutcome::MachineAnswer(answer) => json!({ "kind": "machineAnswer", "answer": answer }),
                 ActionOutcome::ThreadMove(result) => json!({ "kind": "threadMove", "move": result }),
                 ActionOutcome::Folders(page) => {
@@ -1847,6 +1984,16 @@ async fn handle_bridge_action(
                     "sponsorReachable": sponsor_reachable,
                     "pairV1": pair_v1,
                     "hasPassphraseVault": has_passphrase_vault,
+                }),
+                ActionOutcome::DeviceSponsors {
+                    online,
+                    reachable,
+                    pair_v1,
+                } => json!({
+                    "kind": "deviceSponsors",
+                    "sponsorOnline": online,
+                    "sponsorReachable": reachable,
+                    "pairV1": pair_v1,
                 }),
                 ActionOutcome::PairingStarted {
                     pairing_id,
@@ -1920,8 +2067,12 @@ async fn handle_bridge_action(
             let payload = ActionResponsePayload {
                 ok: true,
                 outcome: outcome_json,
-                snapshot: build_bridge_snapshot(ctx),
+                snapshot: (!follows).then(|| build_bridge_snapshot(ctx)),
+                look: follows.then(|| ctx.engine.look_number()),
             };
+            if follows {
+                ctx.look_now.send_replace(());
+            }
             let val = serde_json::to_value(&payload).unwrap_or_else(|_| json!({ "ok": true }));
             write_json_response(stream, 200, "OK", &val).await
         }
@@ -1933,7 +2084,7 @@ async fn handle_bridge_action(
                     body["code"] = json!(code);
                     body["to"] = json!(to);
                 }
-                EngineError::MachineInvite { code } => body["code"] = json!(code),
+                EngineError::MachineInvite { code } | EngineError::LocalMachine { code } => body["code"] = json!(code),
                 EngineError::DeliveryUnknown => body["code"] = json!("delivery_unknown"),
                 EngineError::Relay(RelayError::Closed) => body["code"] = json!("offline"),
                 EngineError::DeviceRevoked(_) => body["code"] = json!("device_revoked"),
@@ -1942,6 +2093,9 @@ async fn handle_bridge_action(
                 EngineError::SubtaskNotFound(_) => body["code"] = json!("unknown_subtask"),
                 EngineError::RequestNotFound(_) => body["code"] = json!("stale_request"),
                 _ => {}
+            }
+            if signs_in && let Some((code, status)) = err.sign_in_failure() {
+                body["account"] = json!({ "code": code, "status": status });
             }
             write_json_response(stream, 400, "Bad Request", &body)
             .await
@@ -2132,6 +2286,80 @@ mod tests {
             .and_then(|c| c.parse::<u16>().ok())
             .unwrap_or(0);
         (status, head.to_owned(), body.to_owned())
+    }
+
+    #[test]
+    fn a_window_that_follows_gets_what_an_action_changed() {
+        let engine = ClientEngine::new_demo();
+        let bridge = RuntimeBridge::new(engine.clone()).expect("bridge");
+        let web = std::env::temp_dir().join(format!("bosun_window_{}", std::process::id()));
+        std::fs::create_dir_all(&web).unwrap();
+        std::fs::write(web.join("index.html"), "<!doctype html><title>Bosun</title>").unwrap();
+        let host = DesktopWebHost::start(&bridge, web.clone()).expect("start host");
+        let (addr, token) = (host.addr(), host.token_for_test().to_owned());
+        let host_hdr = format!("127.0.0.1:{}", addr.port());
+        let details = engine.all_thread_details();
+        let (thread, before) = details.iter().find(|(_, detail)| !detail.timeline.is_empty()).unwrap();
+
+        async fn next(stream: &mut tokio::io::BufReader<TcpStream>) -> Value {
+            use tokio::io::AsyncBufReadExt;
+            let read = async {
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if let Some(data) = line.strip_prefix("data: ") {
+                        return serde_json::from_str(data).unwrap();
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), read).await.expect("a message")
+        }
+
+        bridge.block_on(async {
+            let mut events = TcpStream::connect(addr).await.unwrap();
+            let head = format!("GET /api/desktop/events HTTP/1.1\r\nHost: {host_hdr}\r\nX-Bosun-Desktop-Token: {token}\r\n\r\n");
+            events.write_all(head.as_bytes()).await.unwrap();
+            let mut events = tokio::io::BufReader::new(events);
+            let first = next(&mut events).await;
+            assert_eq!(first["full"], true);
+            assert_eq!(first["threadDetails"].as_object().unwrap().len(), details.len());
+            assert_eq!(first["state"]["threads"].as_array().unwrap().len(), engine.state().threads.len());
+
+            let act = |body: Value| {
+                let body = body.to_string();
+                format!(
+                    "POST /api/desktop/action HTTP/1.1\r\nHost: {host_hdr}\r\nX-Bosun-Desktop-Token: {token}\r\nX-Bosun-Follows: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            let (status, _, answer) = raw_http(addr, &act(json!({ "kind": "sendMessage", "threadId": thread, "text": "hello" }))).await;
+            assert_eq!(status, 200, "{answer}");
+            let answer: Value = serde_json::from_str(&answer).unwrap();
+            assert!(answer.get("snapshot").is_none());
+            let mut seen = Vec::new();
+            loop {
+                let message = next(&mut events).await;
+                assert!(message.get("full").is_none());
+                let look = message["look"].as_u64().unwrap();
+                seen.push(message);
+                if look > answer["look"].as_u64().unwrap() {
+                    break;
+                }
+            }
+            let change = seen.iter().find_map(|message| message["threadDetails"].get(thread)).expect("the thread changed");
+            assert_eq!(change["kept"], before.timeline.len());
+            assert!(change["timeline"].to_string().contains("hello"));
+            for message in &seen {
+                assert!(message["threadDetails"].as_object().unwrap().len() < details.len());
+                assert!(message["state"].get("machines").is_none(), "nothing changed there");
+            }
+
+            // An action that changes nothing is answered on the stream too.
+            let (_, _, answer) = raw_http(addr, &act(json!({ "kind": "selectThread", "threadId": thread }))).await;
+            let answer: Value = serde_json::from_str(&answer).unwrap();
+            while next(&mut events).await["look"].as_u64() < answer["look"].as_u64() {}
+        });
+        let _ = std::fs::remove_dir_all(web);
     }
 
     #[test]
@@ -3276,6 +3504,28 @@ mod tests {
     }
 
     #[test]
+    fn task_changes_arrive_as_the_shared_ui_sends_them() {
+        let change = |change: Value| {
+            let sent = json!({ "kind": "changeTask", "threadId": "thr_1", "change": change });
+            match serde_json::from_value(sent).unwrap() {
+                DesktopBridgeAction::ChangeTask { thread_id, change } => (thread_id, change),
+                other => panic!("{other:?}"),
+            }
+        };
+        let of = |expected| ("thr_1".to_owned(), expected);
+        assert_eq!(
+            change(json!({ "type": "ticketMark", "ticket": "tkt_1", "done": true, "group": null })),
+            of(TaskChange::TicketMark { ticket: "tkt_1".into(), done: true, group: None })
+        );
+        assert_eq!(
+            change(json!({ "type": "saveTicket", "ticket": "tkt_1", "rev": 0, "title": "a", "text": "b" })),
+            of(TaskChange::SaveTicket { ticket: "tkt_1".into(), rev: 0, title: "a".into(), text: "b".into() })
+        );
+        assert_eq!(change(json!({ "type": "workStatus", "value": null })), of(TaskChange::WorkStatus { value: None }));
+        assert_eq!(change(json!({ "type": "group", "name": "v2" })), of(TaskChange::Group { name: Some("v2".into()) }));
+    }
+
+    #[test]
     fn desktop_web_host_bridges_oauth_sign_in_actions_with_stable_json_shapes() {
         let tmp = std::env::temp_dir().join(format!(
             "bosun_web_host_oauth_{}",
@@ -3351,7 +3601,14 @@ mod tests {
                 assert_eq!(resp["ok"], false);
                 let error = resp["error"].as_str().unwrap_or_default();
                 assert!(error.contains(code), "{provider}: {error}");
+                assert_eq!(resp["account"], json!({ "code": code, "status": null }));
             }
+            let (_, resp) = act(
+                json!({ "kind": "sendEmailOtp", "serviceUrl": service_url, "email": "a@example.test" }),
+                true,
+            )
+            .await;
+            assert_eq!(resp["account"], json!({ "code": "not_found", "status": 404 }));
             assert!(opened.lock().unwrap().is_empty());
 
             let (status, resp) = act(

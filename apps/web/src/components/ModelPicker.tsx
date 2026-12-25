@@ -556,14 +556,6 @@ export function ModelPicker({
                   </div>
                 </div>
               </div>
-              {pendingSwitch.runtimeId === "agy" && (
-                <div className="bosun-native-lock-box">
-                  <div className="bosun-mode-row__title">Antigravity 原生执行配置</div>
-                  <div className="bosun-mode-row__desc">
-                    哪些操作需要批准由 Antigravity 自己决定，修改文件也可能不经询问。
-                  </div>
-                </div>
-              )}
               <div style={{ display: "flex", gap: 8 }}>
                 <button
                   type="button"
@@ -625,14 +617,6 @@ export function ModelPicker({
             <p style={{ margin: 0, fontSize: 14, lineHeight: 1.6, color: "var(--body)" }}>
               下一条消息将交接给 {pendingSwitch.runtime}（{formatModelChoiceLabel(pendingSwitch, catalogs)}）继续执行。
             </p>
-            {pendingSwitch.runtimeId === "agy" && (
-              <div className="bosun-native-lock-box">
-                <div className="bosun-mode-row__title">Antigravity 原生执行配置</div>
-                <div className="bosun-mode-row__desc">
-                  哪些操作需要批准由 Antigravity 自己决定，修改文件也可能不经询问。
-                </div>
-              </div>
-            )}
             {error && <div style={{ fontSize: 13, color: "var(--danger)" }}>{error}</div>}
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
               <button

@@ -46,11 +46,16 @@ export function RuntimesPage({ source, machine, onSelectMachine, onOpenUsage }: 
 /** When this device last asked each machine to look for its agents. */
 const asked = new Map<string, number>();
 
-function RuntimeRows({ source, machine, onOpenUsage }: { source: BosunDataSource; machine: Machine; onOpenUsage: (() => void) | undefined }) {
+export function RuntimeRows({ source, machine, onOpenUsage, missingOpen = false }: {
+  source: BosunDataSource;
+  machine: Machine;
+  onOpenUsage?: (() => void) | undefined;
+  missingOpen?: boolean;
+}) {
   const now = useNow();
   const [open, setOpen] = useState<RuntimeId>();
   const [onlyUpdates, setOnlyUpdates] = useState(false);
-  const [showMissing, setShowMissing] = useState(false);
+  const [showMissing, setShowMissing] = useState(missingOpen);
   const [refreshing, setRefreshing] = useState(false);
   const [failed, setFailed] = useState(false);
 

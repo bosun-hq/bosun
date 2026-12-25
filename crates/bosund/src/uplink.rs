@@ -169,6 +169,7 @@ impl EngineShared {
 
     /// Sends the next unconfirmed records of `thread`, up to the window.
     pub(crate) fn uplink_pump(&self, thread: &str) {
+        self.account_door.grew(thread);
         let mut session = self.uplink.session.lock().unwrap();
         if !session.ready {
             return;

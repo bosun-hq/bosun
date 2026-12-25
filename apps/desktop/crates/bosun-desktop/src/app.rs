@@ -769,6 +769,9 @@ impl BosunApp {
                 role: None,
                 home: None,
                 successor: None,
+                brief: None,
+                ticket: None,
+                tickets: vec![],
             };
             let rx = self
                 .bridge
@@ -779,6 +782,14 @@ impl BosunApp {
                         Ok(ActionOutcome::ThreadCreated { .. }) => {
                             app.active_view = AppView::Workspace;
                             cx.notify();
+                        }
+                        Ok(ActionOutcome::ThreadCreatedUnsent { error, .. }) => {
+                            app.active_view = AppView::Workspace;
+                            app.set_local_toast(
+                                NoticeTone::Error,
+                                format!("会话已经建好，但第一条消息没有确认送到：{error}"),
+                                cx,
+                            );
                         }
                         Err(err) => {
                             app.set_local_toast(

@@ -23,6 +23,7 @@ import {
   Terminal,
   Trash2,
   Wrench,
+  Loader2,
 } from "lucide-react";
 import {
   formatBytes,
@@ -140,7 +141,9 @@ export function ApprovalCard({
   highlighted?: boolean;
   onApprove: (itemId: string, decision: ApprovalDecision, feedback?: string) => Promise<void>;
 }) {
-  const [busy, setBusy] = useState(false);
+  const [sending, setSending] = useState<ApprovalDecision | null>(null);
+  const inFlight = useRef(false);
+  const busy = sending !== null;
   const [declining, setDeclining] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -160,21 +163,38 @@ export function ApprovalCard({
     "命令执行审批";
 
   const submit = async (decision: ApprovalDecision, note?: string) => {
-    if (busy) return;
-    setBusy(true);
+    // A second press can come before the next render.
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setSending(decision);
     setSubmitError(null);
     try {
       await onApprove(item.id, decision, note);
       setDeclining(false);
       setFeedback("");
     } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : "提交失败，请重试");
-    } finally {
-      setBusy(false);
+      setSubmitError(err instanceof Error && err.message ? err.message : "提交失败，请重试");
+      inFlight.current = false;
+      setSending(null);
     }
   };
 
   const pending = item.state === "pending";
+  // The card's new state follows the machine's answer. Until then nobody can answer twice.
+  useEffect(() => {
+    if (!sending) return;
+    const release = () => {
+      inFlight.current = false;
+      setSending(null);
+    };
+    if (!pending) return release();
+    const timer = setTimeout(release, 20_000);
+    return () => clearTimeout(timer);
+  }, [sending, pending]);
+  const face = (decision: ApprovalDecision, label: string, working: string) =>
+    sending === decision
+      ? <><Loader2 size={14} strokeWidth={2} className="bosun-spin" aria-hidden="true" />{working}</>
+      : label;
 
   return (
     <section
@@ -389,11 +409,12 @@ export function ApprovalCard({
                 disabled={busy}
                 onClick={() => void submit("decline", feedback.trim() || undefined)}
               >
-                确认拒绝
+                {face("decline", "确认拒绝", "正在拒绝…")}
               </button>
               <button
                 type="button"
                 className="btn btn--ghost btn--sm"
+                disabled={busy}
                 onClick={() => setDeclining(false)}
               >
                 返回
@@ -440,7 +461,7 @@ export function ApprovalCard({
             data-testid={`approve-once:${item.id}`}
             onClick={() => void submit("approve_once")}
           >
-            批准一次
+            {face("approve_once", "批准一次", "正在批准…")}
           </button>
           {!item.onceOnly && (
             <button
@@ -450,7 +471,7 @@ export function ApprovalCard({
               data-testid={`approve-session:${item.id}`}
               onClick={() => void submit("approve_session")}
             >
-              本会话允许
+              {face("approve_session", "本会话允许", "正在批准…")}
             </button>
           )}
           <button
@@ -1295,11 +1316,10 @@ function formatScopeReason(reason: string): string {
   if (reason.startsWith("explicit_ask_policy:")) {
     return `显式审批策略：${reason.slice("explicit_ask_policy:".length)}`;
   }
-  if (reason.startsWith("profile_consent_required:")) {
-    return `运行时 Profile 确认：${reason.slice("profile_consent_required:".length)}`;
-  }
+  if (reason.startsWith("profile_consent_required:")) return "Antigravity 可能不经询问就运行命令或修改文件";
+  if (reason === "strict_caller_mode") return "父会话的权限是需确认";
   if (reason === "previously_declined_retry") return "曾被拒绝的重试需重新确认";
-  if (reason === "caller_mode_requires_approval") return "父会话为严格审批模式";
+  if (reason === "caller_mode_requires_approval") return "父会话的权限是需确认";
   return reason;
 }
 

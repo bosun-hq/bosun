@@ -63,7 +63,7 @@ type OpenedSetting = { envelope: AccountSettingEnvelope; setting: ReadSetting };
 
 const utf8 = new TextEncoder();
 
-function slotOf(secret: Uint8Array, key: string, field: string): string {
+export function slotOf(secret: Uint8Array, key: string, field: string): string {
   const slotKey = hkdfSha256(secret, utf8.encode("bosun/acct-slot/v0"), utf8.encode(key), 32);
   return `slt_${base32(hmacSha256(slotKey, utf8.encode(field))).slice(0, 26)}`;
 }
@@ -114,7 +114,7 @@ function parseSetting(raw: unknown, author: string, reading = false): ReadSettin
   return { field: field as AccountSettingField, value, hlc: { wall: int(hlc, "wall"), n: int(hlc, "n"), dev: author } };
 }
 
-function accountSecret({ list, accountKeys }: AccountSettingsContext, key: string): Uint8Array {
+export function accountSecret({ list, accountKeys }: AccountSettingsContext, key: string): Uint8Array {
   if (accountKeys.scope !== list.account) return fail("settings need the account's keyring", "wrong_scope");
   const held = accountKeys.get(key);
   if (!held) return fail("account settings key is missing", "missing_key");
@@ -144,7 +144,8 @@ export function verifyAccountSetting(list: DeviceList, raw: unknown): AccountSet
   return env;
 }
 
-export function openAccountSetting(ctx: AccountSettingsContext, raw: unknown): OpenedSetting {
+/** Verifies and decrypts. The caller checks the body, and that it is canonical and belongs to its slot. */
+export function decryptAccountSetting(ctx: AccountSettingsContext, raw: unknown) {
   const envelope = verifyAccountSetting(ctx.list, raw);
   const secret = accountSecret(ctx, envelope.key);
   const header = without(envelope, "ct", "sig");
@@ -154,14 +155,19 @@ export function openAccountSetting(ctx: AccountSettingsContext, raw: unknown): O
   } catch {
     return fail("account setting does not decrypt", "decrypt_failed");
   }
-  const setting = parseSetting(parseJson(plaintext, "account setting"), header.author, true);
+  return { envelope, secret, plaintext };
+}
+
+export function openAccountSetting(ctx: AccountSettingsContext, raw: unknown): OpenedSetting {
+  const { envelope, secret, plaintext } = decryptAccountSetting(ctx, raw);
+  const setting = parseSetting(parseJson(plaintext, "account setting"), envelope.author, true);
   if (!equalBytes(plaintext, canonicalBytes(setting))) return fail("account setting body is not canonical");
-  if (slotOf(secret, header.key, setting.field) !== header.slot) return fail("account setting does not match its slot");
+  if (slotOf(secret, envelope.key, setting.field) !== envelope.slot) return fail("account setting does not match its slot");
   return { envelope, setting };
 }
 
-function seal(
-  ctx: AccountSettingsContext, author: DeviceIdentity, setting: ReadSetting, key: string, secret: Uint8Array, revision: number,
+export function sealAccountSetting(
+  ctx: AccountSettingsContext, author: DeviceIdentity, setting: { field: string; value: unknown; hlc: Hlc }, key: string, secret: Uint8Array, revision: number,
 ): AccountSettingEnvelope {
   const nonce = randomBytes(24);
   const header = {
@@ -205,11 +211,11 @@ export function stageAccountSetting(
         return fail("local settings clock must advance on edit", "stale");
       }
       const revision = previous?.envelope.key === key ? previous.envelope.rev + 1 : 1;
-      return seal(ctx, author, desired, key, secret, revision);
+      return sealAccountSetting(ctx, author, desired, key, secret, revision);
     }
     if (!previous) return fail("no local setting is available to migrate", "missing_setting");
     if (previous.envelope.key === key) return previous.envelope;
-    return seal(ctx, author, parseSetting(previous.setting, author.device), key, secret, 1);
+    return sealAccountSetting(ctx, author, parseSetting(previous.setting, author.device), key, secret, 1);
   });
 }
 

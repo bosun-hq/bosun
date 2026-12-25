@@ -7,6 +7,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./account-settings": "./src/account-settings.ts",
+    "./device-profile": "./src/device-profile.ts",
     "./usage-pricing": "./src/usage-pricing.ts",
     "./vectors.json": "./vectors.json"
   },

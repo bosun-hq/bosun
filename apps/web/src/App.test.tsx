@@ -71,36 +71,30 @@ describe("Bosun Mobile Web PWA", () => {
     demo.close();
   });
 
-  it("defaults NewThreadScreen to Auto (自动编辑) mode with original ModeSheet and zero Auto confirmation", async () => {
+  it("starts every runtime in 自动 and offers Antigravity the modes it has", async () => {
     setMobileViewport();
     const demo = new DemoDataSource();
     render(<App initialSource={demo} />);
 
     fireEvent.click(screen.getByTestId("new-thread-btn"));
     expect(screen.getByTestId("new-thread-screen")).toBeInTheDocument();
-    // Default permission trigger matches original MODE_LABEL (`自动编辑`) while preserving `auto_edit` default policy
-    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动编辑");
+    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动");
 
-    // ModeSheet shows original MODE_LABEL items cleanly (`只读`, `需审批`, `自动编辑`, `完全放行`)
     fireEvent.click(screen.getByTestId("mode-trigger"));
     expect(screen.getByTestId("mode-option:read_only")).toHaveTextContent("只读");
-    expect(screen.getByTestId("mode-option:approval_required")).toHaveTextContent("需审批");
-    expect(screen.getByTestId("mode-option:auto_edit")).toHaveTextContent("自动编辑");
+    expect(screen.getByTestId("mode-option:approval_required")).toHaveTextContent("需确认");
     expect(screen.getByTestId("mode-option:full_access")).toHaveTextContent("完全放行");
-
-    // Selecting 自动编辑 closes immediately with zero confirmation dialog
     fireEvent.click(screen.getByTestId("mode-option:auto_edit"));
     expect(screen.queryByTestId("mode-sheet")).not.toBeInTheDocument();
 
-    // Antigravity starts in 自动编辑 too. It offers no 只读 and no 完全放行.
+    // Antigravity starts in 自动 too. It offers no 只读 and no 完全放行.
     fireEvent.click(screen.getByTestId("model-trigger"));
     fireEvent.click(within(screen.getByTestId("model-sheet-runtimes")).getByRole("tab", { name: "Antigravity" }));
     const agyModelBtn = within(screen.getByTestId("model-sheet"))
       .getAllByTestId(/^model-option:/)[0]!;
     fireEvent.click(agyModelBtn);
     fireEvent.click(screen.getByLabelText("关闭"));
-    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动编辑");
-    expect(screen.getByTestId("agy-native-profile-notice")).toHaveTextContent("由 Antigravity 自己决定");
+    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动");
     fireEvent.click(screen.getByTestId("mode-trigger"));
     expect(screen.getAllByTestId(/^mode-option:/).map(el => el.dataset.testid)).toEqual([
       "mode-option:approval_required",
@@ -108,12 +102,12 @@ describe("Bosun Mobile Web PWA", () => {
     ]);
     fireEvent.click(screen.getByLabelText("关闭"));
 
-    // Switching back to Claude keeps 自动编辑
+    // Switching back to Claude keeps 自动
     fireEvent.click(screen.getByTestId("model-trigger"));
     fireEvent.click(within(screen.getByTestId("model-sheet-runtimes")).getByRole("tab", { name: "Claude" }));
     fireEvent.click(within(screen.getByTestId("model-sheet")).getAllByTestId(/^model-option:/)[0]!);
     fireEvent.click(screen.getByLabelText("关闭"));
-    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动编辑");
+    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动");
 
     fireEvent.click(screen.getByTestId("model-trigger"));
     fireEvent.click(within(screen.getByTestId("model-sheet-runtimes")).getByRole("tab", { name: "Antigravity" }));
@@ -639,7 +633,7 @@ describe("Bosun Mobile Web PWA", () => {
     expect(screen.getByTestId("desktop-split-pane")).toBeInTheDocument();
 
     // The permission menu lists the modes from strictest to widest, each with its icon, and marks the one in use.
-    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动编辑");
+    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动");
     fireEvent.click(screen.getByTestId("mode-trigger"));
     const modeMenu = screen.getByTestId("mode-menu");
     const menuItems = within(modeMenu).getAllByRole("menuitemradio");
@@ -649,7 +643,7 @@ describe("Bosun Mobile Web PWA", () => {
       "mode-option:auto_edit",
       "mode-option:full_access",
     ]);
-    for (const [mode, label] of [["read_only", "只读"], ["approval_required", "需审批"], ["auto_edit", "自动编辑"], ["full_access", "完全放行"]]) {
+    for (const [mode, label] of [["read_only", "只读"], ["approval_required", "需确认"], ["auto_edit", "自动"], ["full_access", "完全放行"]]) {
       expect(within(modeMenu).getByTestId(`mode-option:${mode}`)).toHaveTextContent(label!);
     }
     expect(within(modeMenu).getByTestId("mode-option:auto_edit")).toHaveAttribute("aria-checked", "true");
@@ -660,7 +654,7 @@ describe("Bosun Mobile Web PWA", () => {
     expect(screen.getByTestId("mode-full-dialog")).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("mode-full-cancel"));
     expect(screen.queryByTestId("mode-full-dialog")).not.toBeInTheDocument();
-    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动编辑");
+    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动");
 
     // Draft (new thread) desktop ModePicker uses the same compact style, and respects caps
     fireEvent.click(screen.getByTestId("new-thread-btn"));
@@ -810,7 +804,7 @@ describe("Bosun Mobile Web PWA", () => {
       "mode-option:auto_edit",
     ]);
     expect(within(cappedMenu).queryByTestId("mode-option:full_access")).not.toBeInTheDocument();
-    expect(cappedMenu).toHaveTextContent("当前机器/运行时策略上限");
+    expect(cappedMenu).toHaveTextContent("这台机器最高允许：自动");
   });
 
   it("shows understated matching-scope ApprovalBatchBar only for exact matching commands and requires inline confirmation", async () => {
@@ -1310,6 +1304,7 @@ describe("Bosun Mobile Web PWA", () => {
   it("supports desktop bridge existing-account approval request and avoids dead-end buttons when no sponsor is online", async () => {
     setDesktopViewport();
     const calls: string[] = [];
+    const later = { online: false, gone: false };
     const makeBridge = (sponsorOnline: boolean) =>
       new DesktopBridgeDataSource(
         { baseUrl: "http://127.0.0.1:41236", token: "tok_pair", client: "bosun-desktop" },
@@ -1354,7 +1349,31 @@ describe("Bosun Mobile Web PWA", () => {
                 { status: 200 },
               );
             }
+            // This computer belongs to another login, so the approval is the only way in.
+            if (body.kind === "startLocalUse") {
+              return new Response(JSON.stringify({ ok: false, error: "in use", code: "local_in_use" }), { status: 400 });
+            }
+            if (body.kind === "checkDeviceSponsors") {
+              return new Response(
+                JSON.stringify({
+                  ok: true,
+                  outcome: { kind: "deviceSponsors", sponsorOnline: later.online, sponsorReachable: later.online, pairV1: true },
+                }),
+                { status: 200 },
+              );
+            }
             if (body.kind === "startDevicePairing") {
+              if (later.gone) {
+                later.gone = false;
+                return new Response(
+                  JSON.stringify({
+                    ok: false,
+                    error: 'Account HTTP error: Account service returned HTTP 409: {"error":"no_sponsor"}',
+                    account: { code: "no_sponsor", status: 409 },
+                  }),
+                  { status: 400 },
+                );
+              }
               return new Response(
                 JSON.stringify({
                   ok: true,
@@ -1402,9 +1421,27 @@ describe("Bosun Mobile Web PWA", () => {
     fireEvent.click(screen.getByTestId("signin-verify-otp-btn"));
     await waitFor(() => expect(screen.getByTestId("signin-no-online-sponsor")).toBeInTheDocument());
     expect(screen.queryByTestId("signin-pair-start-btn")).not.toBeInTheDocument();
+    expect(screen.getByTestId("signin-no-online-sponsor")).toHaveTextContent("网页版");
+
+    // 3. Asking again finds nobody: a quiet line, no error
+    fireEvent.click(screen.getByTestId("signin-recheck-btn"));
+    await waitFor(() => expect(screen.getByTestId("signin-status")).toHaveTextContent("还是没有检测到"));
+    expect(screen.queryByTestId("signin-error")).not.toBeInTheDocument();
+
+    // 4. A device that leaves between the check and the request: back to the same quiet card
+    later.online = true;
+    later.gone = true;
+    fireEvent.click(screen.getByTestId("signin-recheck-btn"));
+    await waitFor(() => expect(later.gone).toBe(false));
+    await waitFor(() => expect(screen.getByTestId("signin-no-online-sponsor")).toBeInTheDocument());
+    expect(screen.getByTestId("signin-status")).toHaveTextContent("还是没有检测到");
+    expect(document.body.textContent).not.toMatch(/HTTP|no_sponsor/);
+
+    // 5. It is back: the card notices without a click and asks for approval
+    await waitFor(() => expect(screen.getByTestId("signin-pair-sas")).toHaveTextContent("654321"), { timeout: 8_000 });
     unmountOffline();
     bridgeOffline.close();
-  });
+  }, 15_000);
 
   it("renders desktop Usage, Settings, Tasks (list/map + TaskOrchestratorModal), and responsive 960px/900px StatusBar cleanly", async () => {
     Object.defineProperty(window, "innerWidth", { value: 960, writable: true, configurable: true });
@@ -1557,7 +1594,7 @@ describe("Bosun Mobile Web PWA", () => {
     expect(screen.queryByTestId("workspace-mode-segments")).not.toBeInTheDocument();
     expect(zeroScreen.textContent).not.toContain("bosund");
     // Auto default mode stays intact
-    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动编辑");
+    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动");
 
     // Typing text + adding an attachment keeps Send disabled and preserves BOTH text & attachment on Enter and Cmd+Enter
     const zeroInput = screen.getByTestId("composer-input") as HTMLTextAreaElement;
@@ -1704,16 +1741,10 @@ describe("Bosun Mobile Web PWA", () => {
     // No misleading empty project picker
     expect(screen.queryByTestId("new-thread-project-btn")).not.toBeInTheDocument();
 
-    // NEVER silently dispatch a project workspace request to scratch without explicit user intent!
+    // Without any repository there is nothing to pick, so the session is a scratch one and says so.
+    expect(screen.getByTestId("new-thread-scratch-only")).toHaveTextContent("临时对话");
     const emptyProjInput = screen.getByTestId("composer-input") as HTMLTextAreaElement;
     fireEvent.change(emptyProjInput, { target: { value: "项目内重构" } });
-    expect(screen.getByTestId("send-btn")).toBeDisabled();
-    fireEvent.keyDown(emptyProjInput, { key: "Enter" });
-    expect(emptyProj.created).toHaveLength(0);
-    expect(emptyProjInput.value).toBe("项目内重构");
-
-    // Only after explicit opt-in to 临时对话 does Send enable and dispatch as scratch
-    fireEvent.click(screen.getByTestId("new-thread-workspace:scratch"));
     expect(screen.getByTestId("send-btn")).not.toBeDisabled();
     fireEvent.click(screen.getByTestId("send-btn"));
     await waitFor(() => {

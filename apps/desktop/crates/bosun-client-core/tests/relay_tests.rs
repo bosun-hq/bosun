@@ -242,7 +242,8 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
             "projects": [],
             "permissionCaps": {
                 "claude": { "cap": "auto_edit", "modes": ["read_only", "approval_required", "auto_edit"] },
-                "codex": { "cap": "auto_edit", "modes": ["read_only", "approval_required", "auto_edit"] }
+                "codex": { "cap": "auto_edit", "modes": ["read_only", "approval_required", "auto_edit"] },
+                "agy": { "cap": "auto_edit", "modes": ["approval_required", "auto_edit"] }
             },
             "machineSettings": {
                 "taskPolicy": { "cap": "auto_edit", "localCap": "auto_edit" }
@@ -292,9 +293,17 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
             .unwrap();
 
         let mut resolved_requests: HashSet<String> = HashSet::new();
-        while let Some(Ok(msg)) = ws.next().await {
-            let Message::Text(text) = msg else { continue };
-            let frame: Value = serde_json::from_str(text.as_str()).unwrap();
+        let mut early: Option<Value> = None;
+        let mut held_once = false;
+        loop {
+            let frame = match early.take() {
+                Some(frame) => frame,
+                None => match ws.next().await {
+                    Some(Ok(Message::Text(text))) => serde_json::from_str(text.as_str()).unwrap(),
+                    Some(Ok(_)) => continue,
+                    _ => break,
+                },
+            };
             if frame["t"] != "cmd" {
                 continue;
             }
@@ -317,7 +326,7 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
                         "live command must include verified DeviceList checkpoint"
                     );
                     if body["runtime"] == "agy" {
-                        assert_eq!(body["mode"], "approval_required");
+                        assert_eq!(body["mode"], "auto_edit");
                         assert_eq!(body["profile"], "agy_native_default");
                     } else {
                         assert_eq!(body["mode"], "auto_edit");
@@ -546,6 +555,24 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
                 &reply_body,
             )
             .unwrap();
+            // The first message must not wait for the answer about its thread.
+            if op == "thread_create" && body["runtime"] == "claude" && !held_once {
+                held_once = true;
+                let next = async {
+                    loop {
+                        let Some(Ok(Message::Text(text))) = ws.next().await else { continue };
+                        let frame: Value = serde_json::from_str(text.as_str()).unwrap();
+                        if frame["t"] == "cmd" {
+                            return frame;
+                        }
+                    }
+                };
+                early = Some(
+                    tokio::time::timeout(Duration::from_secs(5), next)
+                        .await
+                        .expect("the message comes before the thread is confirmed"),
+                );
+            }
             ws.send(Message::Text(
                 serde_json::to_string(&reply_env).unwrap().into(),
             ))
@@ -618,6 +645,9 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
             role: None,
             home: None,
             successor: None,
+            brief: None,
+            ticket: None,
+            tickets: vec![],
         }))
         .await
         .unwrap();
@@ -792,7 +822,7 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
     assert_eq!(retried.status, SubtaskStatus::Running);
     assert_eq!(retried.attempt, 2);
 
-    // 4. Antigravity (agy) thread creation respects validate_profile (approval_required + agy_native_default)
+    // 4. Antigravity (agy) thread creation keeps the chosen mode and sends its profile
     let agy_created = engine
         .dispatch(ClientAction::CreateThread(CreateThreadRequest {
             machine_id: machine_id.device.clone(),
@@ -812,6 +842,9 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
                 expires_at: 1_900_000_000_000,
                 context: None,
             }),
+            brief: None,
+            ticket: None,
+            tickets: vec![],
         }))
         .await
         .unwrap();
@@ -823,7 +856,7 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
     };
     assert_eq!(
         engine.all_thread_details()[&agy_tid].summary.permission_mode,
-        PermissionMode::ApprovalRequired
+        PermissionMode::AutoEdit
     );
 
     // 5. Offline failure after dropping the live relay MUST NOT leave a ghost command in SQLCipher outbox!
@@ -878,7 +911,7 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
         .iter()
         .find(|v| v["op"] == "thread_create" && v["runtime"] == "agy")
         .expect("agy thread_create command");
-    assert_eq!(agy_cmd["mode"], "approval_required");
+    assert_eq!(agy_cmd["mode"], "auto_edit");
     assert_eq!(agy_cmd["profile"], "agy_native_default");
     // The ID was chosen before, because the old machine had to name it.
     assert_eq!(agy_cmd["nonce"], "A".repeat(22));

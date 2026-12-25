@@ -19,6 +19,8 @@ import {
   type WorkspaceMode,
 } from "@bosun/client-core";
 import { AddRepositoryDialog, canAddRepository, canCloneOn } from "../components/AddRepositoryDialog.tsx";
+import { keepFirstMessage, SendingBubble } from "../components/SendingMessages.tsx";
+import { ThinkingLine } from "../components/ToolCalls.tsx";
 import { MobileComposer } from "../components/MobileComposer.tsx";
 import { SegmentedControl } from "../components/Primitives.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
@@ -53,6 +55,8 @@ interface Destination {
   machine: Machine;
   projectId?: string;
   projectName?: string;
+  /** Started without a repository, so that one that shows up later does not take the draft. */
+  scratch?: boolean;
 }
 
 const WORKSPACE_OPTIONS: { id: WorkspaceMode; label: string }[] = [
@@ -71,6 +75,7 @@ export function NewThreadScreen({
   project,
   home,
   startIn,
+  startOn,
   tabs,
   desktop = false,
   draft,
@@ -92,6 +97,8 @@ export function NewThreadScreen({
   home?: ProjectHome;
   /** The project that is selected first. The user can pick another one. */
   startIn?: ProjectHome;
+  /** The machine that is selected first, instead of the one used last. */
+  startOn?: string;
   tabs?: React.ReactNode;
   desktop?: boolean;
   draft?: string;
@@ -143,7 +150,7 @@ export function NewThreadScreen({
     );
     return lastMachineOf(threads, id => own.has(id));
   }, [source, source.threads(), chatId, members]);
-  const [selectedMachineId, setSelectedMachineId] = useState<string | null>(null);
+  const [selectedMachineId, setSelectedMachineId] = useState<string | null>(startOn ?? null);
   const [kept, setKept] = useState<Destination | null>(null);
   const machineGone = Boolean(kept && !machines.some(m => m.id === kept.machine.id));
   const activeMachine = useMemo(() => {
@@ -155,9 +162,12 @@ export function NewThreadScreen({
     return defaultMachine(members, machines, lastUsed) ?? null;
   }, [machines, members, lastUsed, selectedMachineId, kept]);
   const [projectId, setProjectId] = useState<string>(activeMachine?.projects[0]?.id ?? "");
-  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>(
-    project ? "main" : scope && scope.members.length === 0 ? "scratch" : "worktree",
-  );
+  const [pickedWorkspace, setWorkspaceMode] = useState<WorkspaceMode | null>(null);
+  /** Nothing to pick: a machine without a repository starts a session outside of one. */
+  const noRepository = Boolean(!scope && activeMachine && activeMachine.projects.length === 0 && !kept?.projectId);
+  const workspaceMode: WorkspaceMode = noRepository
+    ? "scratch"
+    : pickedWorkspace ?? (project ? "main" : kept?.scratch || scope?.members.length === 0 ? "scratch" : "worktree");
   const { defaultMode } = usePreferences();
   const [pickedMode, setPermissionMode] = useState<PermissionMode>();
   const permissionMode = pickedMode ?? defaultMode;
@@ -195,10 +205,10 @@ export function NewThreadScreen({
     : (activeMachine?.projects.find(p => p.id === projectId) ?? activeMachine?.projects[0]);
   // Machines go away and lists change while the user writes. The draft must not end up in another repository.
   const written = Boolean(draft?.trim() || (attachments && attachments.length > 0));
-  if (written && activeMachine && (!kept || (!kept.projectId && activeProject))) {
+  if (written && activeMachine && (!kept || (!kept.projectId && !kept.scratch && activeProject))) {
     setKept({
       machine: activeMachine,
-      ...(activeProject ? { projectId: activeProject.id, projectName: activeProject.name } : {}),
+      ...(activeProject ? { projectId: activeProject.id, projectName: activeProject.name } : noRepository ? { scratch: true } : {}),
     });
   } else if (!written && kept) {
     setKept(null);
@@ -223,10 +233,12 @@ export function NewThreadScreen({
   const machineCap = modeCeiling(activeMachine, activeRuntimeId);
   const effectivePermissionMode = startingMode(activeMachine, activeRuntimeId, permissionMode);
 
+  const [starting, setStarting] = useState<{ text: string; files: number } | null>(null);
   const handleCreate = async (text: string, attachments: PendingAttachment[]) => {
     if (!activeMachine || !effectiveChoice) return;
     if (workspaceMode !== "scratch" && !activeProject) return;
     onCreateState?.("creating");
+    setStarting({ text, files: attachments.length });
     rememberModel(effectiveChoice);
     const id = await source.createThread({
       machineId: activeMachine.id,
@@ -243,6 +255,7 @@ export function NewThreadScreen({
       text,
       attachments,
     }).catch((err: unknown) => {
+      setStarting(null);
       const unsent = onCreatedUnsent ? unsentStart(err, text, attachments) : null;
       if (!unsent) {
         onCreateState?.("failed");
@@ -253,6 +266,7 @@ export function NewThreadScreen({
       return null;
     });
     if (id === null) return;
+    keepFirstMessage(id, text, attachments.length);
     onCreateState?.("done");
     onCreated(id);
   };
@@ -269,7 +283,7 @@ export function NewThreadScreen({
   const canAdd = Boolean(
     activeMachine?.online &&
       connection === "connected" &&
-      (missingRepository ? remote && canCloneOn(source, activeMachine) : !hasProjects && workspaceMode !== "scratch" && canAddRepository(source)),
+      (missingRepository ? remote && canCloneOn(source, activeMachine) : !hasProjects && (noRepository || workspaceMode !== "scratch") && canAddRepository(source)),
   );
   const machineNote = !activeMachine
     ? null
@@ -384,12 +398,24 @@ export function NewThreadScreen({
     </>
   );
 
+  // The composer stays mounted underneath, because it gets the text back when this fails.
+  const startingView = starting && (
+    <div className="scroll-body">
+      <div className={desktop ? "timeline timeline--desktop" : "timeline"}>
+        <SendingBubble text={starting.text} files={starting.files} />
+        <ThinkingLine label="正在创建会话" />
+      </div>
+    </div>
+  );
+  const whileStarting = { display: starting ? "none" : "contents" };
+
   // Desktop layout: exact port of `apps/client/src/ui/NewThread.tsx:460-560, 723-770`
   if (desktop) {
     return (
       <>
       {tabs}
-      <div className="bosun-new-thread-desktop" data-testid={project ? "project-start" : "new-thread-screen"}>
+      {startingView}
+      <div className="bosun-new-thread-desktop" {...(starting ? { style: whileStarting } : {})} data-testid={project ? "project-start" : "new-thread-screen"}>
         <div className="bosun-new-thread-desktop__col">
           {home && (
             <button type="button" className="btn btn--ghost btn--sm bosun-new-thread-desktop__back" data-testid="new-thread-back" onClick={onBack}>
@@ -463,7 +489,11 @@ export function NewThreadScreen({
                     <ChevronDown size={12} strokeWidth={1.8} style={{ color: "var(--helper)" }} />
                   </button>
 
-                  {project ? null : hasProjects || (missingRepository && !home) ? (
+                  {project ? null : noRepository ? (
+                    <span className="bosun-new-thread-pill bosun-new-thread-pill--static" data-testid="new-thread-scratch-only">
+                      临时对话
+                    </span>
+                  ) : hasProjects || (missingRepository && !home) ? (
                     <>
                       {workspaceMode !== "scratch" && projectName && (
                         <button
@@ -501,7 +531,7 @@ export function NewThreadScreen({
                         data-testid="new-thread-workspace:scratch"
                         className={`bosun-new-thread-pill${workspaceMode === "scratch" ? " bosun-new-thread-pill--active" : ""}`}
                         onClick={() =>
-                          setWorkspaceMode(prev => (prev === "scratch" ? "worktree" : "scratch"))
+                          setWorkspaceMode(workspaceMode === "scratch" ? "worktree" : "scratch")
                         }
                       >
                         <span>{workspaceMode === "scratch" ? "临时对话" : "使用临时对话"}</span>
@@ -550,15 +580,6 @@ export function NewThreadScreen({
             </div>
 
             {machineHint}
-
-            {isNativeProfileRuntime && (
-              <div
-                data-testid="agy-native-profile-notice"
-                className="bosun-new-thread-desktop__notice"
-              >
-                哪些操作需要批准由 Antigravity 自己决定，修改文件也可能不经询问。
-              </div>
-            )}
           </div>
         </div>
         {sheets}
@@ -578,6 +599,8 @@ export function NewThreadScreen({
       </header>
       {tabs}
 
+      {startingView}
+      <div style={whileStarting}>
       <div className="scroll-body" style={{ padding: "20px 16px" }}>
         <div style={{ maxWidth: 600, margin: "0 auto", display: "flex", flexDirection: "column", gap: 16 }}>
           <div>
@@ -585,22 +608,6 @@ export function NewThreadScreen({
               {desktopTitle}
             </h2>
             {contextNote && <p className="bosun-new-thread__context">{contextNote}</p>}
-            {isNativeProfileRuntime && (
-              <div
-                data-testid="agy-native-profile-notice"
-                style={{
-                  marginTop: 10,
-                  padding: "8px 10px",
-                  borderRadius: 10,
-                  fontSize: 12.5,
-                  color: "var(--info-fg)",
-                  background: "var(--info-bg)",
-                  border: "1px solid var(--info-border)",
-                }}
-              >
-                哪些操作需要批准由 Antigravity 自己决定，修改文件也可能不经询问。
-              </div>
-            )}
           </div>
 
           <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
@@ -638,7 +645,11 @@ export function NewThreadScreen({
                   <ChevronDown size={13} strokeWidth={1.8} />
                 </button>
 
-                {project ? null : hasProjects || (missingRepository && !home) ? (
+                {project ? null : noRepository ? (
+                  <span className="trigger-pill trigger-pill--static" style={{ minHeight: 44, padding: "0 12px" }} data-testid="new-thread-scratch-only">
+                    临时对话
+                  </span>
+                ) : hasProjects || (missingRepository && !home) ? (
                   workspaceMode !== "scratch" && projectName && (
                     <button
                       type="button"
@@ -660,7 +671,7 @@ export function NewThreadScreen({
                     className={`trigger-pill${workspaceMode === "scratch" ? " trigger-pill--active" : ""}`}
                     style={{ minHeight: 44, padding: "0 12px" }}
                     onClick={() =>
-                      setWorkspaceMode(prev => (prev === "scratch" ? "worktree" : "scratch"))
+                      setWorkspaceMode(workspaceMode === "scratch" ? "worktree" : "scratch")
                     }
                   >
                     <span>{workspaceMode === "scratch" ? "临时对话" : "使用临时对话"}</span>
@@ -755,6 +766,7 @@ export function NewThreadScreen({
           ? { onOpenMachineSettings: () => onOpenMachineSettings(activeMachine.id) }
           : {})}
       />
+      </div>
 
       {sheets}
     </div>

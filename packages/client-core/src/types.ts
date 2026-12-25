@@ -27,6 +27,7 @@ import type { ContextEdit } from "@bosun/protocol";
 import type { ProjectContext, ThreadResult } from "./models/project-context.ts";
 import type { RunUsage } from "./models/run-usage.ts";
 import type { FileNode, ProjectFile } from "./models/project-files.ts";
+import type { TicketMark, WorkStatus } from "@bosun/protocol";
 import type { ProjectTicket, ProjectTicketEdit, ThreadBrief, ThreadBriefEdit } from "./models/thread-brief.ts";
 import type { ThreadMoveRecord } from "./models/thread-chain.ts";
 import type { ThreadLink } from "./models/thread-links.ts";
@@ -251,6 +252,12 @@ export interface ThreadSummary {
   ticketId?: string;
   /** On a main chat: what was written down for later, also what was closed. See `openTickets`. */
   tickets?: readonly ProjectTicket[];
+  /** What the person said about the state of this task, and when. */
+  workStatus?: { value: WorkStatus; at: number };
+  /** The person's own group for this task inside its project. */
+  group?: string;
+  /** On a main chat: what the person decided about its tickets, by ticket id. */
+  ticketMarks?: Readonly<Record<string, TicketMark>>;
   /** The links that this thread recorded itself. `linkedThreads` joins them with those of the other side. */
   links?: readonly ThreadLink[];
   /** The pull request of the branch this thread works on. */
@@ -268,6 +275,8 @@ export interface ThreadSummary {
   archived?: boolean;
   pinned?: boolean;
   running: boolean;
+  /** The runtime is still starting for the reply that runs. */
+  starting?: boolean;
   lastPreview?: string;
   /** The working tree that Bosun made for this thread. */
   workspace?: WorkspaceView;
@@ -867,6 +876,15 @@ export interface PendingDeviceJoin {
 /** `ask` until the person has answered; `available` once they said no or starting it failed. */
 export type LocalMachineOffer = "ask" | "available";
 
+/** The computer that the desktop app runs on. `step` is set only while it is being connected. */
+export interface LocalMachineInfo {
+  name: string;
+  platform: string;
+  step?: LocalMachineStep;
+}
+
+export type LocalMachineStep = "installing" | "starting" | "pairing" | "connecting";
+
 export interface MachineInviteCandidate {
   readonly device: string;
   readonly name: string;
@@ -952,6 +970,8 @@ export interface BosunDataSource {
   readonly relayUrl?: string | undefined;
   readonly deviceId?: string | undefined;
   connection(): ConnectionState;
+  /** Tries the server again now, instead of after the wait between two attempts. */
+  reconnect?(): Promise<void>;
   machines(): Machine[];
   threads(): ThreadSummary[];
   thread(threadId: ThreadId): ThreadSnapshot | undefined;
@@ -980,8 +1000,13 @@ export interface BosunDataSource {
   respondDeviceJoin?(id: string, approve: boolean): Promise<void>;
   /** Set in the desktop app while this computer could run tasks for the account and does not yet. */
   localMachineOffer?(): LocalMachineOffer | null;
+  localMachine?(): LocalMachineInfo | null;
   /** `true` installs the background service and adds this computer to the account. */
   answerLocalMachineOffer?(allow: boolean): Promise<void>;
+  /** The desktop app has not shown the agents of this computer yet. */
+  agentSetupPending?(): boolean;
+  finishAgentSetup?(): Promise<void>;
+  setRuntimeEnabled?(machineId: MachineId, runtime: RuntimeId, enabled: boolean): Promise<void>;
   inviteMachine?: ((signal?: AbortSignal) => Promise<MachineInviteHandle>) | undefined;
   refreshMachines?(): Promise<void>;
   subscribe(listener: (event: DataEvent) => void): () => void;
@@ -1040,6 +1065,12 @@ export interface BosunDataSource {
   setThreadBrief?(threadId: ThreadId, edit: ThreadBriefEdit): Promise<void>;
   /** Adds a ticket (`rev` 0) or changes one. Fails with `conflict` when `rev` is no longer the current one. */
   saveTicket?(chatId: ThreadId, edit: ProjectTicketEdit): Promise<void>;
+  /** Says how far a task is, on every device. `null` leaves it to what its thread does. See `setTaskDone`. */
+  setThreadWorkStatus?(threadId: ThreadId, status: WorkStatus | null): Promise<void>;
+  /** Puts a task into one of the person's own groups, or takes it out. See `setTaskGroup`. */
+  setThreadGroup?(threadId: ThreadId, group: string | null): Promise<void>;
+  /** The same two for a ticket, which has no thread yet. */
+  setTicketMark?(chatId: ThreadId, ticketId: string, mark: TicketMark): Promise<void>;
   /** Deletes a ticket that was not started. */
   deleteTicket?(chatId: ThreadId, ticketId: string): Promise<void>;
   /** Links two Threads, or removes the link. Resolves once one of their machines, if one is online, recorded it. */

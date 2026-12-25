@@ -2,12 +2,10 @@ import React, { useMemo, useState } from "react";
 import { AlertTriangle, Check, ChevronDown, ChevronRight, Cpu } from "lucide-react";
 import {
   buildModelChoice,
-  PERMISSION_MODE_META,
   runtimeCatalogs,
   type Machine,
   type ModelCatalog,
   type ModelChoice,
-  type PermissionMode,
   type RuntimeId,
 } from "@bosun/client-core";
 import { BottomSheet, EmptyState, RuntimeDot, SegmentedControl } from "./Primitives.tsx";

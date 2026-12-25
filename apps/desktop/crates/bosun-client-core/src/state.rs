@@ -144,6 +144,12 @@ pub struct MachineView {
     pub supports_project_folders: bool,
     #[serde(default)]
     pub supports_project_clone: bool,
+    /// The daemon keeps what a thread has to do apart from its messages.
+    #[serde(default)]
+    pub supports_thread_brief: bool,
+    /// A main chat on this machine keeps work for later.
+    #[serde(default)]
+    pub supports_project_tickets: bool,
     /// The daemon lists the uncommitted changes in the folder of a thread.
     #[serde(default)]
     pub supports_workspace_changes: bool,
@@ -229,6 +235,20 @@ pub struct ThreadProjectView {
     pub project_context: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<ThreadResultView>,
+    /// The newest `thread_brief` and the one before it, as recorded, with the time in `ts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief_before: Option<serde_json::Value>,
+    /// The ticket that this thread was started from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_id: Option<String>,
+    /// On a main chat: each `project_ticket` as recorded, with the time in `ts`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tickets: Vec<serde_json::Value>,
+    /// The synced fields that say what the person thinks of this task, by name: `{ value, at }`.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub task_fields: serde_json::Map<String, serde_json::Value>,
     /// Its machine reported work in its directory that is not pushed anywhere.
     #[serde(default)]
     pub local_changes: bool,
@@ -548,9 +568,12 @@ pub enum TimelineItemView {
         request_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bind: Option<String>,
-        /// The execution profile an approval consents to. The machine refuses one that does not name it.
+        /// The runtime profile that the approval names. The machine wants it back with the answer.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profile: Option<String>,
+        /// It can't be allowed for the rest of the session.
+        #[serde(default)]
+        once_only: bool,
         tool: String,
         /// The daemon's `data.type` (`kind` is the serde tag of this enum).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -560,9 +583,6 @@ pub enum TimelineItemView {
         /// `command` is everything being approved: no hidden arguments, environment or extra permissions.
         #[serde(default)]
         command_complete: bool,
-        /// The machine takes this approval for one time only.
-        #[serde(default)]
-        once_only: bool,
         /// The signed tool call of a `tool` approval, such as the subtasks that Bosun would start.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         action: Option<serde_json::Value>,
@@ -783,6 +803,9 @@ pub struct ThreadDetailView {
     pub streaming_text: Option<String>,
     pub streaming_reasoning: Option<String>,
     pub is_running: bool,
+    /// The runtime is still starting, so the run has not begun its work.
+    #[serde(default)]
+    pub is_starting: bool,
     pub queued_messages: Vec<QueuedMessageView>,
     pub context_used_tokens: u64,
     pub context_limit_tokens: u64,
@@ -1004,8 +1027,24 @@ pub struct SettingsView {
     /// Set while this computer could run tasks for the account and does not yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_machine_offer: Option<LocalMachineOffer>,
+    /// The person has seen the page with the agents of this computer.
+    #[serde(default)]
+    pub agent_setup_done: bool,
+    /// The account of a sign-in that waits for an approval from a device that is signed in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_account: Option<PendingAccountView>,
     pub default_workspace_mode: WorkspaceMode,
     pub default_permission_mode: PermissionMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingAccountView {
+    pub account_id: String,
+    pub email: String,
+    pub service_url: String,
+    /// False once the session is gone, after a restart for example. The person signs in again then.
+    pub active: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

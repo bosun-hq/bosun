@@ -1,0 +1,18 @@
+/** Why this computer could not be connected: what happened, then what to do. */
+const LOCAL_MACHINE_ERROR: Readonly<Record<string, readonly [problem: string, fix: string]>> = {
+  local_cli_missing: ["应用里缺少运行任务用的程序。", "请重新安装 Bosun，再试一次。"],
+  local_service_failed: ["后台服务没能启动。", "请重试。如果系统提示是否允许 Bosun 在后台运行，请选择允许。"],
+  local_service_timeout: ["后台服务启动太久，没有回应。", "请稍等片刻再重试，还不行就重启这台电脑。"],
+  local_app_refused: ["后台服务没有接受这个应用。", "它可能还是旧版本。请退出并重新打开 Bosun，再试一次。"],
+  local_other_account: ["这台电脑已经接入了另一个账号或服务器。", "原来的设置没有改动。请用那个账号登录，或先在那边移除这台电脑。"],
+  local_removed: ["这台电脑之前被移出了账号。", "要重新接入，请先在终端运行 bosun sign-out，再回来重试。"],
+  local_pair_failed: ["后台服务已经启动，但没能加入你的账号。", "请重试。"],
+  local_in_use: ["这台电脑上的 Bosun 已经在用别的登录。", "请登录原来的账号继续使用。"],
+  account_unreachable: ["连不上 Bosun 服务器。", "请检查网络，再试一次。"],
+};
+
+export const LOCAL_MACHINE_ERROR_FALLBACK = "没能接入这台电脑。请重试，还不行就重新打开 Bosun。";
+
+export function localMachineErrorText(code: string | undefined): string | undefined {
+  return code !== undefined && Object.hasOwn(LOCAL_MACHINE_ERROR, code) ? LOCAL_MACHINE_ERROR[code]!.join("") : undefined;
+}

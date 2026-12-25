@@ -5606,15 +5606,6 @@ button.bosun-details__row:hover {
   color: var(--title);
 }
 
-.bosun-new-thread-desktop__notice {
-  padding: 8px 10px;
-  border-radius: 10px;
-  font-size: 12px;
-  color: var(--info-fg);
-  background: var(--info-bg);
-  border: 1px solid var(--info-border);
-}
-
 .bosun-paste-notice {
   display: flex;
   align-items: center;
@@ -5860,23 +5851,6 @@ button.bosun-details__row:hover {
   font-weight: 500;
   color: var(--title);
   line-height: 1.35;
-}
-
-.bosun-native-lock-box {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--info-border);
-  background: var(--info-bg);
-}
-
-.bosun-native-lock-box__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
 }
 
 /* Exact Original ModelPicker (`apps/client/src/ui/ModelPicker.tsx`) */
@@ -7840,6 +7814,303 @@ button.bosun-details__row:hover {
   display: flex;
   flex-direction: column;
   gap: 32px;
+}
+
+.bosun-machine-card {
+  padding: 18px 20px;
+  box-shadow: none;
+}
+
+.bosun-machine-card__head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.bosun-machine-card__icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--fill-weak);
+  color: var(--subtitle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.bosun-machine-card__info {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.bosun-machine-card__name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bosun-machine-card__name h2 {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 20px;
+  color: var(--title);
+}
+
+.bosun-machine-card__state {
+  margin-top: 2px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--description);
+}
+
+.bosun-machine-card__note {
+  margin: 12px 0 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--description);
+}
+
+.bosun-machine-card__runtimes {
+  margin-top: 14px;
+  border-top: 1px solid var(--hairline);
+}
+
+.bosun-machine-card__runtimes .bosun-setting-row {
+  min-height: 54px;
+  padding: 10px 0;
+}
+
+.bosun-machine-card__runtimes > :last-child .bosun-setting-row {
+  padding-bottom: 0;
+}
+
+.bosun-new-thread-pill--static,
+.trigger-pill--static {
+  pointer-events: none;
+}
+
+.bosun-agent-setup {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  display: flex;
+  padding: 48px 24px;
+}
+
+.bosun-agent-setup__drag {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 44px;
+}
+
+.bosun-agent-setup__col {
+  position: relative;
+  width: 100%;
+  max-width: 600px;
+  margin: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.bosun-agent-setup__title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 28px;
+  color: var(--title);
+}
+
+.bosun-agent-setup__text,
+.bosun-agent-setup__wait {
+  margin: 4px 0 0;
+  font-size: 13.5px;
+  line-height: 20px;
+  color: var(--description);
+}
+
+.bosun-agent-setup__wait {
+  min-height: 64px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bosun-agent-setup__list {
+  padding: 0 16px;
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.bosun-agent-setup__error,
+.bosun-account-dialog__error {
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--danger);
+}
+
+.bosun-agent-setup__actions,
+.bosun-account-dialog__actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.bosun-account-approval {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.bosun-account-approval__open {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  line-height: 18px;
+  text-align: left;
+  color: var(--description);
+}
+
+.bosun-account-approval__open:hover {
+  color: var(--title);
+}
+
+.bosun-account-dialog__backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.45);
+}
+
+.bosun-account-dialog {
+  width: 100%;
+  max-width: 400px;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.32);
+}
+
+.bosun-account-dialog__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.bosun-account-dialog h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--title);
+}
+
+.bosun-account-dialog p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--subtitle);
+}
+
+.bosun-account-dialog p.bosun-account-dialog__email,
+.bosun-account-dialog p.bosun-account-dialog__note {
+  font-size: 12.5px;
+  color: var(--description);
+  overflow-wrap: anywhere;
+}
+
+.bosun-account-dialog p.bosun-account-dialog__wait {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.bosun-account-dialog__sas {
+  padding: 16px 0;
+  border-radius: 12px;
+  background: var(--bg-medium);
+  text-align: center;
+  font-size: 34px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  color: var(--title);
+}
+
+.bosun-local-steps {
+  margin: 14px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bosun-local-step {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--description);
+}
+
+.bosun-local-step--current {
+  color: var(--title);
+}
+
+.bosun-local-step__mark {
+  width: 16px;
+  display: inline-flex;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.bosun-local-step--done .bosun-local-step__mark {
+  color: var(--success);
+}
+
+.bosun-local-step__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--fill-strong);
+}
+
+.bosun-local-error {
+  margin-top: 12px;
+  display: flex;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--danger);
+}
+
+.bosun-local-error svg {
+  flex-shrink: 0;
+  margin-top: 1px;
 }
 
 .bosun-settings-section {

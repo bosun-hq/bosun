@@ -1,0 +1,114 @@
+import { DesktopBridgeDataSource, type PendingAccount } from "@bosun/client-core";
+
+export const NEW_MAC = "dev_new_mac";
+const EMPTY_USAGE = { totalTokens: 0, totalCostUsd: 0, activeSessions: 0, daily: [], byRuntime: [], quotas: [] };
+
+function runtime(id: string, displayName: string, more: Record<string, unknown> = {}) {
+  return { id, displayName, installed: true, enabled: true, loggedIn: true, login: "logged_in", healthy: true, limited: false, ...more };
+}
+
+/** The desktop app on a computer that nobody has used yet, with the answers of its Rust core. */
+export function firstRunBridge(start: { signsIn?: "needs_approval"; localError?: string } = {}) {
+  const calls: Record<string, unknown>[] = [];
+  const core = {
+    auth: { kind: "signed_out" } as Record<string, unknown>,
+    pending: null as PendingAccount | null,
+    setupDone: false,
+    offer: undefined as "ask" | "available" | undefined,
+    machine: false,
+    sponsor: false,
+    localError: start.localError,
+    toasts: [] as { id: string; tone: string; title: string; detail?: string }[],
+    runtimes: [
+      runtime("codex", "Codex", {
+        version: "0.177.0",
+        models: [{ id: "gpt-5.5", label: "Default (recommended)", default: true }],
+      }),
+      runtime("claude", "Claude Code", { version: "2.1.48", loggedIn: false, login: "logged_out" }),
+    ],
+  };
+  const snapshot = () => ({
+    state: {
+      connectionState: { kind: core.auth.kind === "signed_out" ? "disconnected" : "connected" },
+      authState: core.auth,
+      machines: core.machine
+        ? [{ id: NEW_MAC, name: "Mac mini", platform: "macOS", online: true, isLocal: true, lastSeenMs: Date.now(), runtimes: core.runtimes,
+            reported: { machineSettings: { daemonVersion: "0.1.0", registeredProjects: 0, labelRevision: 1, runtimePreferences: { disabled: [], revision: 1 } } } }]
+        : [],
+      projects: [],
+      threads: [],
+      attention: [],
+      subtasks: [],
+      usage: EMPTY_USAGE,
+      settings: {
+        relayUrl: "ws://127.0.0.1:41237/ws",
+        accountUrl: "http://127.0.0.1:41237",
+        agentSetupDone: core.setupDone,
+        ...(core.pending ? { pendingAccount: core.pending } : {}),
+        ...(core.offer ? { localMachineOffer: core.offer } : {}),
+      },
+      pendingDeviceJoins: [],
+      toasts: core.toasts,
+    },
+    devices: [],
+    threadDetails: {},
+  });
+  const refuse = (body: Record<string, unknown>) => new Response(JSON.stringify({ ok: false, error: "refused", ...body }), { status: 400 });
+  const act = (action: Record<string, unknown>): Record<string, unknown> | Response => {
+    switch (action.kind) {
+      case "startLocalUse":
+        if (core.localError) return refuse({ code: core.localError });
+        core.auth = { kind: "local_only" };
+        core.machine = true;
+        return { kind: "ok" };
+      case "signInEmailOtp":
+        if (start.signsIn !== "needs_approval") return { kind: "ok" };
+        core.pending = { accountId: "acc_first", email: "user@example.test", serviceUrl: "http://127.0.0.1:41237", active: true };
+        return { kind: "enrollmentRequired", accountId: "acc_first", email: "user@example.test", sponsorOnline: core.sponsor, sponsorReachable: core.sponsor, pairV1: true };
+      case "startDevicePairing":
+        return core.sponsor
+          ? { kind: "pairingStarted", pairingId: "rv_1", sas: "654321", expiresAt: Date.now() + 180_000, autoCompleting: true }
+          : refuse({ account: { code: "no_sponsor", status: 409 } });
+      case "checkDeviceSponsors":
+        return { kind: "deviceSponsors", sponsorOnline: core.sponsor, sponsorReachable: core.sponsor, pairV1: true };
+      case "forgetPendingAccount":
+        core.pending = null;
+        return { kind: "ok" };
+      case "finishAgentSetup":
+        core.setupDone = true;
+        return { kind: "ok" };
+      case "changeMachine": {
+        const { runtime, enabled } = action.command as { runtime: string; enabled: boolean };
+        core.runtimes = core.runtimes.map(rt => (rt.id === runtime ? { ...rt, enabled } : rt));
+        return { kind: "ok" };
+      }
+      case "createThread":
+        return { kind: "threadCreated", threadId: "thr_first" };
+      case "authProviders":
+        return { kind: "authProviders", email: true, github: false, google: false };
+      default:
+        return { kind: "ok" };
+    }
+  };
+  const bridge = new DesktopBridgeDataSource(
+    { baseUrl: "http://127.0.0.1:41236", token: "tok_first", client: "bosun-desktop" },
+    snapshot() as never,
+    {
+      fetchImpl: async (_url, init) => {
+        const action = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        calls.push(action);
+        const outcome = act(action);
+        return outcome instanceof Response ? outcome : new Response(JSON.stringify({ ok: true, outcome, snapshot: snapshot() }), { status: 200 });
+      },
+    },
+  );
+  return {
+    bridge,
+    calls,
+    /** What the core would report by itself. */
+    report(next: { [K in keyof typeof core]?: (typeof core)[K] | undefined }) {
+      Object.assign(core, next);
+      (bridge as unknown as { applySnapshot(data: unknown): void }).applySnapshot(snapshot());
+    },
+  };
+}

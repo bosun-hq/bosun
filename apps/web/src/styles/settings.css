@@ -118,6 +118,7 @@
 .set-machine > div { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .set-machine h2 { margin: 0; font-size: 20px; line-height: 28px; font-weight: 500; color: var(--title); overflow-wrap: anywhere; }
 .set-machine p { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 14px; line-height: 20px; color: var(--description); }
+.set-machine__note { margin: 8px 0 0; font-size: 13px; line-height: 20px; color: var(--description); }
 .set-divided { border-top: 1px solid var(--hairline); }
 .bosun-setting-row__detail code { font-family: var(--font-mono); font-size: 12px; }
 

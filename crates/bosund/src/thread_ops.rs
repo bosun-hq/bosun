@@ -6333,7 +6333,7 @@ mod tests {
             "project": SAMPLE_PROJECT,
             "runtime": "agy",
             "profile": AGY_NATIVE_PROFILE_ID,
-            "mode": "full_access",
+            "mode": "read_only",
         }))
         .unwrap();
         assert_eq!(

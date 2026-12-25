@@ -247,6 +247,11 @@ fn matches(grant: &Grant, merged: &Value, update: &Value, status: Option<&str>) 
 }
 
 /// The diff of an edit whose one diff restates its input. Any other call has no diff to bind.
+/// Whether the request says exactly what one edit does, so its path is the whole of it.
+pub(super) fn is_known_edit(call: &Value) -> bool {
+    known_edit(call).is_some()
+}
+
 fn known_edit(call: &Value) -> Option<GrantedEdit> {
     let input = &call["rawInput"];
     let [diff] = call["content"].as_array()?.as_slice() else { return None };

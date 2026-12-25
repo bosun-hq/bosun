@@ -46,6 +46,7 @@ import {
   type StoredDevice,
 } from "@bosun/identity";
 import { b64u, fromB64u, isRelayLoopback, ProtocolError, relayAuthResponse } from "@bosun/protocol";
+import { browserDeviceProfile } from "./device-profile.ts";
 import type { WebPushRegistrationPayload } from "./types.ts";
 import { recoverySyncSlotFor, type RecoverySyncKeyStore } from "./web-device-keys.ts";
 
@@ -1340,6 +1341,7 @@ export class WebAccountClient {
       resolveCompare = resolve;
     });
 
+    const profile = browserDeviceProfile();
     const claimed = new Set<string>();
     const done: Promise<PairResult> = runPairJoiner({
       mode: {
@@ -1353,8 +1355,8 @@ export class WebAccountClient {
       link,
       signal,
       device,
-      name: input.deviceName ?? "Bosun Web",
-      platform: input.platform ?? "web",
+      name: input.deviceName ?? profile.name,
+      platform: input.platform ?? profile.platform,
       claimInvitation: id => {
         if (claimed.has(id)) return false;
         claimed.add(id);

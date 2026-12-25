@@ -6,7 +6,6 @@ import {
   type Machine,
   type ThreadId,
 } from "@bosun/client-core";
-import { useLocalMachineAnswer } from "./LocalMachineModal.tsx";
 import { DesktopSegGroup } from "../screens/UsageTab.tsx";
 import { DEFAULT_CHAT, usePreferences } from "../state/preferences.tsx";
 import { isShortcut, shortcutHint } from "../state/shortcuts.ts";
@@ -23,6 +22,7 @@ import { PermissionsPage } from "../settings/PermissionsPage.tsx";
 import { ProjectsPage } from "../settings/ProjectsPage.tsx";
 import { UsageSourcesPage } from "../settings/UsageSourcesPage.tsx";
 import { RuntimesPage } from "../settings/RuntimesPage.tsx";
+import { localMachinePending, ThisComputer } from "../settings/ThisComputer.tsx";
 import { LoginMethodsPage } from "../settings/LoginMethodsPage.tsx";
 import { isLoopbackBrowserOrigin } from "../screens/SignInScreen.tsx";
 import { Icon } from "./Icon.tsx";
@@ -144,34 +144,6 @@ function SettingRow({
   );
 }
 
-function LocalMachineSection({ onAnswer }: { onAnswer: (allow: boolean) => Promise<void> }) {
-  const { busy, error, answer } = useLocalMachineAnswer(onAnswer);
-  return (
-    <SettingSection title="这台电脑">
-      <SettingRow
-        label="在这台电脑上运行任务"
-        detail="安装后台服务并加入你的账号。你的其他设备也可以让智能体在这里工作，退出 Bosun 后服务仍会运行。"
-        last
-      >
-        <button
-          type="button"
-          className="btn btn--secondary btn--sm"
-          data-testid="settings-local-machine-btn"
-          disabled={busy !== null}
-          onClick={() => void answer(true)}
-        >
-          {busy === null ? "接入" : "正在接入…"}
-        </button>
-      </SettingRow>
-      {error && (
-        <div role="alert" style={{ fontSize: 12.5, color: "var(--danger)" }}>
-          {error}
-        </div>
-      )}
-    </SettingSection>
-  );
-}
-
 /**
  * Exact desktop port of `apps/client/src/ui/settings/SettingsPage.tsx`.
  * Replaces the main workspace + thread sidebar with a searchable 248px grouped nav,
@@ -263,6 +235,8 @@ export function DesktopSettingsPage({
     machines.find(m => m.isLocal) ??
     machines[0];
   const loginMethods = currentPage === "account" && showLoginMethods ? source.loginMethods : undefined;
+  const thisComputer = machines.find(m => m.isLocal);
+  const localPending = localMachinePending(source);
   const compact = windowWidth < 768;
   const pageTitle = NAVIGATION.find(item => item.id === currentPage)?.label ?? "设置";
   const subTabs = SUB_TABS[currentPage] ?? [];
@@ -623,10 +597,8 @@ export function DesktopSettingsPage({
             {/* ---- 3. 机器与服务 (`MachinePage.tsx`) ---- */}
             {currentPage === "machines" && (
               <div data-testid="settings-machine-page" className="bosun-settings-body">
-                {source.localMachineOffer?.() && source.answerLocalMachineOffer && (
-                  <LocalMachineSection onAnswer={allow => source.answerLocalMachineOffer!(allow)} />
-                )}
-                {!activeMachine ? (
+                {localPending && <ThisComputer source={source} machine={thisComputer} />}
+                {!activeMachine ? !localPending && (
                   <SettingSection title="连接机器">
                     <div
                       data-testid="settings-machines-empty-guide"
@@ -636,7 +608,7 @@ export function DesktopSettingsPage({
                         还没有已连接的机器
                       </div>
                       <div style={{ fontSize: 12.5, lineHeight: 1.6, color: "var(--description)" }}>
-                        点击下方按钮获取支持 Linux / macOS 的安装命令与单次有效配对指令，完成安全验证码核对后即可开始运行任务。
+                        智能体在你自己的 Mac 或 Linux 机器上工作。点“连接机器”，按提示在那台机器上运行一条命令即可。
                       </div>
                       {onOpenConnectMachine && (
                         <button
@@ -651,7 +623,7 @@ export function DesktopSettingsPage({
                       )}
                     </div>
                   </SettingSection>
-                ) : <MachinePage source={source} machine={activeMachine} />}
+                ) : !(localPending && activeMachine === thisComputer) && <MachinePage source={source} machine={activeMachine} />}
               </div>
             )}
 

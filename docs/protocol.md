@@ -547,7 +547,7 @@ index range and digest of the redacted text in the prepared intent and
 sealed header. Raw text and all these bindings stay sealed on the wire.
 
 Both methods MUST use the source runtime, §5.9 defaults for model, effort
-and fast output, §5.3's `approval_required` default narrowed by the machine
+and fast output, §5.3's `auto_edit` default narrowed by the machine
 cap, no new workspace and `runtimeEpoch: 0`. Omit `native` at genesis. Record
 the new native id only after the provider confirms it. Use `thread_settings`
 and `thread_runtime_switch` for later changes, with the normal policy checks.
@@ -818,6 +818,8 @@ replacement recovers from the fork's own records.
                          "window": { "kind": "weekly", "minutes": 10080, "bucket": "codex", "slot": "secondary" },
                          "account": "acct_7f2c", "resetAt": 1795580000000 } } }
 ```
+While the status is `running`, `data.starting: true` says that the runtime is still starting. The writer repeats the record with `false` once it has started, before the turn is handed over. A run whose runtime was already there has no such field, and readers that do not know it ignore it.
+
 Failure classes: `usage_limit`, `provider_error`, `transport_error`, `permission_error`, `validation_error`, `runtime_unavailable`, `unknown`.
 
 `failure` = `{ class, retryable, message }`, plus, **only** for `usage_limit` and then all three required:
@@ -1611,7 +1613,7 @@ No `seq`, no `prev`. `ct` = XChaCha20-Poly1305(thread key `key`, `nonce`, canoni
 | Body `kind` | Fields | Purpose |
 |---|---|---|
 | `delta` | `item`, `part` (`text` \| `reasoning` \| `output`), `idx`, `text` | Streaming. `idx` increases per `(item, part)`. A client that sees a gap waits for a valid snapshot or the final record. |
-| `delta_snapshot` | `item`, `part` (same enum as `delta`), `through`, `text` | Complete current render prefix through delta index `through`, for sender-side coalescing (§11.13). |
+| `delta_snapshot` | `item`, `part` (same enum as `delta`), `through`, `text` | Complete current render prefix through delta index `through`, for sender-side coalescing (§11.13). The relay gives no frames to a reader that is still catching up, so a writer repeats a short unfinished text twice a second at first, also when it did not grow, and every 2 s later. |
 | `heartbeat` | `run`, `state`, `at` | Every 15 s while a run is active; drives `stalled` (section 8). |
 | `typing` | `device` | Optional presence. `device` must equal the envelope `author`, else the frame is dropped (#123 N5). |
 
@@ -2376,15 +2378,24 @@ authorize a later call. Rule data and action inputs remain encrypted
 across the relay and excluded from plaintext logs.
 
 **Permission mode.** New permission-aware writers use the ordered values
-`read_only` (只读), `approval_required` (需审批), `auto_edit` (自动编辑),
+`read_only` (只读), `approval_required` (需确认), `auto_edit` (自动),
 and `full_access` (完全放行). Decode legacy `auto` as `auto_edit` and `approval-required` as
 `approval_required` when reading legacy thread, plan or subtask values.
 Validate a plan decision against its original signed values before
 normalizing. New writers use the canonical values above; clients use the vocabulary advertised by the target when talking to legacy
 writers. Account clients use their verified §6.1 default for new threads
 and send the selection as `thread_create.mode`. An omitted selection or
-absent, reset or invalid synced default resolves to `approval_required`. A default change affects future creation only.
+absent, reset or invalid synced default resolves to `auto_edit`, for every
+runtime. A default change affects future creation only.
 The encrypted thread header records the mode.
+
+Earlier writers let Antigravity threads and threads continued from imported
+history start only in `approval_required`. A writer records when it first
+ran a version that offers a choice. When it next opens such a thread, whose
+latest `approval_required` header is older than that and which no person had
+put in that mode before, it sets the mode to `auto_edit`, or to the narrower
+mode that was chosen earlier, within the machine cap, and publishes the
+header. A child thread keeps its mode.
 
 `permission_mode_set` is a closed client command to the writer. On an idle
 thread the writer validates the advertised mode, applies the strictest of
@@ -2705,10 +2716,23 @@ coverage cannot be proven, writes, commands, network operations, skills,
 and task spawn, retry, send, cancel and result submission keep their
 existing approval and execution checks.
 
-**Automatic edits.** In `auto_edit`, only verified in-project
-creation of regular files or edits of existing regular file contents
-qualify. Delete, rename, move, permission or ownership changes and
-symlink creation require approval in that mode. All modes require
+**Automatic mode.** `auto_edit` works without asking. It allows edits of
+files in the project and of temporary files, commands, web access, reads
+and other tools, including managed MCP tools without a rule of their own.
+It still asks about:
+- anything that names credentials (`~/.ssh`, `~/.gnupg`, `~/.aws`, `.env`
+  files, key files, sign-in files of the runtimes and the like);
+- writes to protected paths, and commands that stop Bosun itself;
+- `git push`, and commands that run as the administrator (`sudo`);
+- commands that delete, move, overwrite or change the owner or permissions
+  of something outside the project and the temporary folders, that remove
+  the project folder or its `.git`, or that format disks or shut down;
+- file edits outside the project and the temporary folders, and Codex
+  patches that delete, move or touch hidden files.
+
+A command is judged by its text before it runs. This is a guard against
+mistakes and no sandbox. A person's own ask or deny rule still applies.
+All modes require
 explicit approval for mutations of protected paths where mutations are
 permitted. For Claude Bash, Bosun gates the whole command before execution.
 Protection against its subsequent filesystem writes depends on native
@@ -2718,7 +2742,7 @@ configuration used by Bosun and runners, and any configured hook
 file or directory. This includes configured Git hook paths and
 Bosun's machine configuration, even when relocated. Use both lexical
 and canonical forms for the guard. Do not auto-allow such targets through
-rules or remembered grants. Commands and unclassified tools are not edits.
+rules or remembered grants.
 
 A remembered approval derives its rule from the bound action rather
 than accepting a client-supplied replacement action. Extend the exact
@@ -5358,7 +5382,7 @@ only deleted what a move left behind still answers `movedTo`. A decision that no
 
 ## 6. Multi-writer thread state (`meta`)
 
-Fields any client may change: `title`, `pinned`, `archived`, `readUpTo`, `movedTo`, `draft`, `contextEdits`.
+Fields any client may change: `title`, `pinned`, `archived`, `workStatus`, `group`, `readUpTo`, `movedTo`, `draft`, `contextEdits`, `ticketMark`.
 
 ```json
 { "v": 0, "t": "meta", "thread": "thr_8f3k2m", "author": "dev_mac…", "key": "k1", "nonce": "…", "ct": "…", "sig": "…" }
@@ -5380,6 +5404,9 @@ Body: `{ "field": "title", "value": "支付回调偶发 500", "hlc": { "wall": 1
 - **Fields.**
   - `title` is a string of at most 200 characters, or `null`.
   - `pinned` and `archived` are booleans.
+  - `workStatus` is `todo`, `in_progress`, `review`, `done` or `null`. Clients show a thread marked `done` as finished until it has a newer reply, and one marked otherwise as not finished.
+  - `group` is the name of the group that the thread's task is in, inside its project: one line of at most 64 characters, or `null`. A group exists as long as something names it.
+  - `ticketMark:<ticketId>` is on a project's main chat and is `{ done, group }` for one of its tickets, or `null`. The thread started from the ticket takes over its `group` until it has one of its own.
   - `movedTo` is the ID of the thread that carries this one on (§5.17).
   - `draft:<deviceId>` is `{ text, refs, attachments }` with `text` of at most 65,536 UTF-8 bytes, or `null` to clear it. A `draft:` field whose device differs from the envelope `author` is dropped.
   - `contextEdits:<deviceId>` is a list of at most 256 edits (§5.18) in at most 256 KiB of canonical JSON, or `null`. Like a draft, it must belong to the envelope `author`, and so must each `dev` in it.
@@ -5450,13 +5477,13 @@ Account-level settings (chat defaults, default reply target, notification prefer
 
   | Field | Accepted value | Effective default when absent or reset |
   |---|---|---|
-  | `settings.chat.defaultPermissionMode` | `PermissionMode` (§5.3) or `null` | `"approval_required"` for new threads. |
+  | `settings.chat.defaultPermissionMode` | `PermissionMode` (§5.3) or `null` | `"auto_edit"` for new threads. |
   | `settings.chat.usageLimit.onLimit` | `"ask"`, `"auto"`, or `null` | `"ask"` leaves new pauses unscheduled. |
   | `settings.chat.usageLimit.subtasks` | `"on"`, `"off"`, or `null` | `"on"` includes child attempts when the mode is `"auto"`. |
   | `settings.storage.s3` | `UserS3StorageConfig` (v1 object below) or `null` | Relay/account default blob store (§3.6). |
 
   Writers reject other values. Readers treat an invalid winner as absent.
-New threads then default to `approval_required`, and limit scheduling
+New threads then default to `auto_edit`, and limit scheduling
 defaults to `ask` as specified in §5.7. The device-local usage reminder is the reminder control in Desktop-Usage-Limit, section D3; it has no synced field. D3 uses the same signed `acct` envelope and key cutover as the other settings.
 
   **`settings.storage.s3` (v1 schema, rc7).** Encrypted under the account key inside `acct` (never visible to the relay or account service, and never readable by unapproved devices). Its canonical JSON encoding MUST fit within the 16 KiB `value` bound. `null` clears the configuration.
@@ -5479,7 +5506,7 @@ defaults to `ask` as specified in §5.7. The device-local usage reminder is the 
   | `keyRotatedAt` | optional safe integer `>= 0` | Milliseconds since Unix epoch when credentials were last saved or rotated; drives post-revocation key-rotation reminders. |
 
   - **Unknown fields and versioning.** Writers MUST reject unknown properties, out-of-bounds values, and blocked endpoints. Readers resolve LWW across verified envelopes within the 16 KiB budget before interpreting the winner: on `v: 1`, readers MUST ignore unknown additive properties; if `v !== 1` or any required property is invalid, readers MUST NOT crash and MUST treat the winner as `unsupported` (shadowing older values, prompting `需要更新 Bosun`).
-  - **Slot test vector.** Under the fixture account key `k1` (`secret` = `0x22` × 32 in `packages/identity/src/fixture.ts`), `slot("settings.storage.s3")` = `"slt_6h742qwy5crk3qabjzraszr5eo"`.
+  - **Slot test vector.** Under the fixture account key `k1` (`secret` = `0x42` × 32 in `packages/identity/src/fixture.ts`), `slot("settings.storage.s3")` = `"slt_6h742qwy5crk3qabjzraszr5eo"`.
 - **Authors.** Only an active **client** authors `acct`. Readers drop envelopes from machines, unknown or revoked devices, and keys not committed in the list.
 - **Relay.** Before storing, the relay checks that `author` is the socket's device and an active client of the account, that `key` is committed, and that `sig` verifies.
   - It keeps one row per `(account, slot, author)` and replaces it only by **compare-and-replace on `rev`**. A higher `rev` replaces the row. A lower `rev` is rejected with `stale`. An equal `rev` with identical bytes answers `duplicate`, and an equal `rev` with different bytes is rejected with `conflict` and the stored row is kept.
@@ -5490,6 +5517,18 @@ defaults to `ask` as specified in §5.7. The device-local usage reminder is the 
   - Each client republishes the current value of every field it has set, resets included, under the new key and slots. Each republished row starts at `rev` 1 under its new slot.
   - Readers merge every envelope they can verify and decrypt, whatever the key, so pre-cutover values stay valid during migration.
   - **v0 retains every row under an older key indefinitely.** Old-key rows are never retired, so an interrupted migration can always resume and no setting or reset is lost. Retirement waits for a later contract that defines durable per-row migration completion.
+
+#### 6.1.1 Device profile (`settings.device.profile`)
+
+Each client tells the other clients of the account what it is called. The name uses the `acct` envelope, encryption, slot and relay rules above, so the relay sees neither the name nor that the row is one.
+
+- **Value.** `{ "name", "platform" }`. Both are 1–256 bytes of UTF-8 without surrounding white space, control characters or bidirectional controls. Writers send exactly these fields and never `null`. Readers ignore other fields, and drop a row whose `name` or `platform` breaks these rules.
+- **One value per author.** This field is not merged across authors. A row names its `author` and no other device, so a client cannot rename another one. Within one account key the highest `rev` wins. Across keys, where `rev` starts again, the later `hlc` wins. The value only labels a device, so the clock bound of §6 does not apply.
+- **Content.** The desktop app sends the computer's name and system. A browser cannot read that name, so it sends the browser and the system. Machines are named by discovery (§11.5) and write no profile.
+- **Publishing.** After the last `accts_end` of a connection, a client writes its profile if its own row under the active account key is missing or differs. `rev` is one more than the highest it has stored or received for that key, and is stored before sending. This also covers key cutover and devices that joined before profiles existed.
+- **Display.** A name is a claim of that device. Lists keep showing the security code derived from its keys. A client without a profile is shown as unnamed.
+- **Older clients** drop these rows as an unknown setting.
+- **Slot test vector.** Under the fixture account key `k1`, `slot("settings.device.profile")` = `"slt_6jp7grgfe44vtdk6kxpwxn27zg"`.
 
 ## 7. Catch-up, snapshots and epochs
 
@@ -6061,7 +6100,8 @@ A mode is never widened (hard rule 4).
 
 **Approval of delegated actions.**
 - **`read_only` caller.** `spawn_task`, `retry_task` and `send_to_task` are refused with `read_only`. `list_targets`, `task_status`, `read_ref` and `cancel_task` of the caller's own tasks are allowed. Reporting with `submit_task_result` is allowed for the authenticated structured child in every mode.
-- **`approval_required` or `auto_edit` caller.** Each `spawn_task`, `retry_task` or `send_to_task` raises an `approval_request` in the parent thread with `type: "tool"`. Its `action` is `{ server: "bosun", name, input }`, where `input` is the **fully resolved action** as it will be sent:
+- **`auto_edit` caller.** Calls proceed without approval, for every runtime, project, machine and number of subtasks, within the inherited ceiling and the target's accept policy. Three things still ask: a subtask of a runtime that runs only under a profile, the person's own `ask` policy for tasks on this machine, and a retry of a task that the person declined.
+- **`approval_required` caller.** Each `spawn_task`, `retry_task` or `send_to_task` raises an `approval_request` in the parent thread with `type: "tool"`. Its `action` is `{ server: "bosun", name, input }`, where `input` is the **fully resolved action** as it will be sent:
   - `target`, `attempt`, `project`, `runtime`, `model`;
   - the effective `mode`;
   - the final `text`, including materialized dependency results (§8.5);
@@ -6074,13 +6114,17 @@ A mode is never widened (hard rule 4).
 - **Scope of an approval.** An approval covers that one attempt and that one send. It never follows a task onto a new attempt.
 - **User retry.** A signed user retry (§8.8) approves exactly one attempt: the one it creates. It is never raised as a parent-thread approval and no agent tool can send it. An automatic retry of that attempt is a new attempt under the parent thread's authority and needs approval as above. A user retry of an attempt whose runtime runs only under a profile carries the profile in its signed action (§8.8) and is the source consent for the attempt it creates.
 - **Dependent tasks** are approved when they dispatch, over their final materialized text (§8.5), not when they are created.
-- **`full_access` caller.** Calls proceed without approval within the inherited ceiling and target accept policy, except for profile spawns below. Decode legacy `auto` as `auto_edit` (§5.3).
+- **`full_access` caller.** Calls proceed without approval within the inherited ceiling and target accept policy. Decode legacy `auto` as `auto_edit` (§5.3).
 
 **Profile subtasks.** DSH runs only under `dsh_native_default` (§§5.3,
-10.4). agy is not offered as a subtask runtime in this version: `list_targets`
-never lists it, and a `spawn_task`, `spawn_tasks` entry or `retry_task`
-naming it returns `unsupported_target` before any approval or dispatch
-(§10.5). The agent never passes a profile. On every path (`spawn_task`,
+10.4). The Rust writer offers agy as a subtask runtime under
+`agy_native_default`. It always needs the source consent below, in every
+mode and on every machine, because it can act without asking Bosun. To another
+machine it is
+sent as `approval_required` unless the target's `permissionCaps` has an
+`agy` entry. A writer that does not offer it never lists it in
+`list_targets` and returns `unsupported_target` before any approval or
+dispatch. The agent never passes a profile. On every path (`spawn_task`,
 `spawn_tasks`, `retry_task`, reassign, dependent dispatch and automatic
 retry) the source resolves the attempt's profile from the runtime the
 attempt runs on and drops any profile an earlier attempt carried.
@@ -6099,8 +6143,9 @@ attempt runs on and drops any profile an earlier attempt carried.
   its inherited ceiling, the requested `mode` or the target cap is
   `read_only`, the source refuses with `unsupported_target`; a wider one
   is narrowed to `approval_required`.
-- **Source consent.** The spawn approval is always raised for a profile
-  attempt, including for a `full_access` caller. Its action `input`
+- **Source consent.** The mode of an `auto_edit` or `full_access` caller is
+  the consent, so no approval is raised. For any other caller the spawn
+  approval is always raised for a profile attempt. Its action `input`
   includes `profile`, and the `approval_request` carries the same
   `profile` beside the action. A signed `approve` must carry `profile`
   equal to it; a missing or different value is `bind_mismatch`, and so is
@@ -6116,7 +6161,7 @@ attempt runs on and drops any profile an earlier attempt carried.
   another attempt, so an automatic retry or a dependent raises its own
   approval.
 - **Batch.** All profile entries of one `spawn_tasks` call name the same
-  profile (`invalid` otherwise). Its approval always requires a client
+  profile (`invalid` otherwise). Its approval, where one is raised, requires a client
   signature, its action `input` names that profile once, and it is the
   consent for the batch's profile roots. Each profile dependent gets its
   own approval when it is ready to dispatch.
@@ -6362,7 +6407,7 @@ Each machine decides what it accepts from each other machine. The policy is loca
   - **Immediate rejection.** `reject`, or a project or runtime outside the policy, gives `task_ack { state: "not_started", reason: "policy_rejected" | "project_not_allowed" | "runtime_not_allowed" }`. This uses the `requested`/`not_delivered → not_started` edge.
   - **`ask`** gives `pending_policy`. Clients see it on an incoming-task card (below).
   - **`accept`** proceeds.
-  - **Profile spawns.** A target that implements profile subtasks admits a spawn for a runtime that runs only under a profile (§5.3) only as `orchestrationVersion: 2`, or as `orchestrationVersion: 3` for an exact start (§8.4.1), naming that runtime's subtask profile; this version admits only DSH under `dsh_native_default`; a spawn naming `agy`, with or without a profile, never starts. A version-2 spawn that names any other runtime, has no `profile`, or names a different profile, a version-3 spawn that names a profile other than its runtime's subtask profile, or a version-1 spawn that names a profile, ends `not_started` with `invalid_schema`. For spawns that pass schema checks, the immediate rejections above apply first. An otherwise eligible version-1 or version-3 DSH spawn without a profile ends `not_started` with `runtime_not_allowed`. The same outcome applies when the operator disabled the profile (§11.5), the spawn mode differs from `approval_required`, or the effective cap is below `approval_required`. After rejecting inactive
+  - **Profile spawns.** A target that implements profile subtasks admits a spawn for a runtime that runs only under a profile (§5.3) only as `orchestrationVersion: 2`, or as `orchestrationVersion: 3` for an exact start (§8.4.1), naming that runtime's subtask profile; this version admits only DSH under `dsh_native_default`; the Rust writer also starts `agy` under `agy_native_default` (§8.4), in any effective mode but `read_only`. A version-2 spawn that names any other runtime, has no `profile`, or names a different profile, a version-3 spawn that names a profile other than its runtime's subtask profile, or a version-1 spawn that names a profile, ends `not_started` with `invalid_schema`. For spawns that pass schema checks, the immediate rejections above apply first. An otherwise eligible version-1 or version-3 DSH spawn without a profile ends `not_started` with `runtime_not_allowed`. The same outcome applies when the operator disabled the profile (§11.5), the spawn mode differs from `approval_required`, or the effective cap is below `approval_required`. After rejecting inactive
     machines, reject rules, disallowed projects or runtimes, unavailable
     profiles and insufficient ceilings, a matching profile entry follows
     the rule's decision. Without a matching profile entry, an otherwise
@@ -7538,7 +7583,8 @@ filesystem, command or network confinement for it.
   every option has a non-empty `optionId`, the option IDs are distinct,
   and exactly one option has kind `allow_once` and exactly one
   `reject_once`; other option kinds may be present. Each answerable
-  request, whatever its tool call ID looks like, becomes one `tool` card bound to the full
+  request the thread's mode does not answer (Modes), whatever its tool call
+  ID looks like, becomes one `tool` card bound to the full
   execution-relevant action, the offered choices, native IDs and runtime
   generation, unless `auto_edit` allows its call (Modes), with four further exceptions, each answered `cancelled` without a
   card. (a) One that arrives when no run is open and accepting requests
@@ -7858,7 +7904,7 @@ The parent machine picks the child thread with the **target as writer** (`thread
   runtime that runs only under a profile must also advertise that
   profile. `permissionCaps` keeps exactly its three keys. Nothing in an
   `agy` row, `taskProfileChildren` or `taskProfilePolicy` implies any
-  permission for an `agy` subtask.
+  permission for an `agy` subtask from another machine.
 - **`runtimes[].buildState`.** Only on an `agy` row, and only while the
   installed CLI cannot run: `outdated` when its reported version is below
   the writer's supported minimum, `quarantined` when this writer stopped
@@ -8962,8 +9008,11 @@ barrier. Closing one client does not authorize wiping that daemon.
   thread keys, staged enrollment and rotation data, and Bosun-owned local
   account state. This includes projections, cursors, drafts, pending commands,
   receipts, cached attachments, local profile and any associated database
-  sidecars. A daemon purges its own Bosun-owned enrollment data when locally
-  signed out. Preserve other enrollments, device-wide preferences, user project
+  sidecars. A daemon removes its credentials and account keys, and keeps the
+  conversations of its machine for local use as §11.15.3 says. It erases them
+  only when the operator asks for that by a separate, confirmed command
+  (`bosun sign-out --erase-conversations`). A wipe marker says which of the two
+  it is, and a marker that does not say so keeps them. Preserve other enrollments, device-wide preferences, user project
   files and external runtime data. Release in-memory references to signing and
   decryption state. If cleanup abandons a pending key, remaining eligible
   holders follow the abandoned-key rule (§11.9). Key material, grants and wipe
@@ -10396,12 +10445,16 @@ A desktop app running on the same host as its bundled `bosund` MAY operate witho
 - Both sides MUST enforce:
   1. **Directory and inode pinning**: verify directory mode `0700`, socket mode `0600`, same UID ownership, and identical `(dev, ino)` before and after `connect(2)`.
   2. **Kernel peer UID check**: macOS `getpeereid` / Linux `SO_PEERCRED` MUST match `getuid()`.
-  3. **Peer executable and instance authentication**:
-     - Signed macOS bundles MUST verify peer PID (`LOCAL_PEERPID`), executable path (`proc_pidpath`), and Apple code-signing identity belonging to the same `.app` bundle and TeamIdentifier.
-     - Unsigned development builds MUST use an inherited one-time socketpair or capability file descriptor created at spawn time; credentials MUST NOT be passed in `argv` or environment variables.
+  3. **No check of the program**: any process of the same user may connect, whatever signed it, so that builds of one's own and self-hosted setups work. What a peer may do follows from the device key it proves in the next step. Credentials MUST NOT be passed in `argv` or environment variables.
   4. **Protocol challenge-response**: after OS-level checks succeed, the socket executes the standard `hello` → `challenge` → `auth` → `welcome` exchange (§11.10) bound to a synthetic local endpoint URI (`unix://local-relay/<instanceId>`), verifying both devices against the signed `DeviceList`.
 - Framing: UTF-8 newline-delimited JSON (`\n`), max frame size matching §11.13 (`MAX_ENVELOPE_BYTES` / `MAX_DIRECT_BYTES`).
 - **Dual-path preference and deduplication**: when signed in to a remote account, the client prefers the same-host Unix socket for its local `bosund` even while the remote relay is offline. Both client and `bosund` deduplicate identical records by `(thread, epoch, seq)` and identical commands/results by `(from, id)`.
+- **The user's account on the socket**: `local_status_result` carries `accountPath: true` once `bosund` serves the threads of its `pairedAccount` here. A client MUST NOT sign in with that account without it. `bosund` accepts every device that the account's device list has, and disconnects one that is removed. It closes these sessions when the machine leaves the account. The rules of this way are:
+  - `bosund` serves `devs`, `grants` and `discs` with what it holds. Positions are its own, so `grants` returns everything for the device, and `grants_end.next` repeats the `after` of the request.
+  - `cmd` is accepted for this machine only. `sub` serves the sealed envelopes that this machine writes for the account, byte for byte those that go to the relay, and then every new one and the live frames. With `recent: true` a backlog of 200 records or more is left out, because the relay sends it anyway.
+  - Everything else is answered with the error `unavailable` and belongs to the relay.
+  - A client that has both ways sends a command for this machine to the socket. It sends it to the relay as well if the socket closes before the command was `queued`. The lists, ends and presence of the relay count while the relay is connected.
+  - `bosund` MAY drop the oldest sealed envelopes that the relay has confirmed. A client then has them from its own store or from the relay.
 - **Instance fencing**: the local socket `welcome` includes `daemonInstanceId` (opaque random UUID per daemon start) and `generation` (monotonic integer from the local takeover manifest). A client rejects frames from a superseded `daemonInstanceId` so a shutting-down daemon cannot clobber or duplicate work after an atomic takeover.
 
 #### 11.15.3 Sign-in upgrade and sign-out
@@ -10410,7 +10463,10 @@ A desktop app running on the same host as its bundled `bosund` MAY operate witho
   - For a new or existing account, once the desktop client itself is verified on that account (via first-device genesis, recovery code, or cross-device 6-digit SAS approval), the client MAY automatically enroll the same-host bundled `bosund` over the verified local socket without a second approval prompt.
   - Cross-device enrollment (another Mac or iPhone) STILL requires explicit 6-digit SAS verification and user approval (§11.8).
   - Pre-sign-in local threads remain stored locally under the local identity ("local threads"), remain usable, and MUST NOT be uploaded to the remote account by default.
-- On sign-out, account credentials, remote device lists, and account caches are cleared, and the desktop client returns to local mode without deleting local-mode threads or data belonging to other accounts.
+- On sign-out, account credentials, remote device lists, and account caches are cleared, and the desktop client and `bosund` return to local mode without deleting local-mode threads or data belonging to other accounts.
+- The machine's conversations stay readable and usable after it leaves an account. For each thread of that account that the machine wrote, `bosund` opens the records it holds, and seals them again in a local thread of its own. The id and key of that thread are derived from the machine's own secret, the local account and the thread it was made from, so a repeated or interrupted sign-out makes no second one. It continues the same native session in the same folder.
+- These local threads are kept for the account they came from. They MUST NOT be copied to or shown under another account. While the machine is in another account they stay on its disk and are not served. When the machine is back in the account they came from, what was added to them is carried into the original threads, and the local ones are no longer served.
+- A client that has no key for the local account of its machine, for example after its app data was removed, MAY send `local_bootstrap` with `replace` set to the id of the existing local account. `bosund` accepts it only over the verified socket of §11.15.2, only while it is in no account, and only when `replace` names the account it has. It then starts the new local account and keeps the conversations.
 
 ## 12. Open questions
 

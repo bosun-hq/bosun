@@ -82,42 +82,20 @@ export const PERMISSION_MODE_ORDER: readonly PermissionMode[] = [
 ] as const;
 
 export const PERMISSION_MODE_META: Readonly<Record<PermissionMode, { label: string; shortLabel: string; description: string }>> = {
-  read_only: {
-    label: "只读",
-    shortLabel: "只读",
-    description: "本线程仅允许只读查看，不再放行改文件或执行命令；立即对后续操作生效。",
-  },
-  approval_required: {
-    label: "需审批",
-    shortLabel: "需审批",
-    description: "本线程在修改文件和执行命令前都会先询问你；立即对后续操作生效。",
-  },
-  auto_edit: {
-    label: "自动编辑",
-    shortLabel: "自动编辑",
-    description: "本线程修改项目内文件不再询问，授权范围内连续执行子任务，跨边界与高风险仍会询问；立即对后续操作生效。",
-  },
-  full_access: {
-    label: "完全放行",
-    shortLabel: "完全放行",
-    description: "本线程后续操作默认不再询问（仍遵守禁止规则与沙箱限制）；立即对后续操作生效。",
-  },
+  read_only: { label: "只读", shortLabel: "只读", description: "只能查看，不能修改" },
+  approval_required: { label: "需确认", shortLabel: "需确认", description: "修改文件和运行命令前先问你" },
+  auto_edit: { label: "自动", shortLabel: "自动", description: "直接修改项目内的文件，其他操作先问你" },
+  full_access: { label: "完全放行", shortLabel: "完全放行", description: "直接执行，不再询问" },
 };
+
+const ANTIGRAVITY: RuntimeId = "agy";
 
 export function modeMenuDescription(mode: PermissionMode, runtime?: RuntimeId | RuntimeLabel): string {
   const isCodex = runtime === "codex" || runtime === "Codex";
-  if (isCodex) {
-    switch (mode) {
-      case "read_only":
-        return "本线程可运行只读命令，不能修改文件，立即对后续操作生效。";
-      case "approval_required":
-        return "本线程可直接运行可信的只读命令，其他命令需审批，立即对后续操作生效。";
-      case "auto_edit":
-        return "本线程可直接编辑工作区并在授权范围内连续执行子任务，跨边界命令仍需审批，立即对后续操作生效。";
-      case "full_access":
-        return "本线程将关闭沙箱，可修改项目外的文件，不再询问，立即对后续操作生效。";
-    }
-  }
+  if (isCodex && mode === "auto_edit") return "直接在项目内修改和运行命令，超出范围先问你";
+  if (isCodex && mode === "approval_required") return "除了只读命令，其他操作先问你";
+  // It decides itself what it asks for.
+  if ((runtime === ANTIGRAVITY || runtime === "Antigravity") && mode === "approval_required") return "它请求批准时先问你";
   return PERMISSION_MODE_META[mode].description;
 }
 
@@ -229,6 +207,11 @@ export function tightestWindow(
   return { remaining: Math.min(...open.flat().map(w => w.remaining ?? 0)), limited: false };
 }
 
+/** Some runtimes list "whatever is the default" as a model, with an English label. */
+function modelName(label: string): string {
+  return /^default(\s*\(recommended\))?$/i.test(label.trim()) ? "默认模型" : label;
+}
+
 export function runtimeCatalogs(
   machine: Pick<Machine, "runtimes" | "disabledRuntimes" | "blockedRuntimes"> | null | undefined,
   now = Date.now(),
@@ -237,7 +220,7 @@ export function runtimeCatalogs(
     const meta = runtimeMeta(row.id);
     const models: ModelOption[] = (row.models ?? []).map(m => ({
       id: m.id,
-      name: m.label,
+      name: modelName(m.label),
       ...(m.description !== undefined ? { description: m.description } : {}),
       ...(m.efforts ? { efforts: m.efforts.map(id => ({ id, label: effortLabel(id) })) } : {}),
       ...(m.defaultEffort !== undefined ? { defaultEffort: m.defaultEffort } : {}),

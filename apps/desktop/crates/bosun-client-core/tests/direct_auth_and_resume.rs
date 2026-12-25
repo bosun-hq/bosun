@@ -49,6 +49,9 @@ struct MockServerState {
     /// `Cookie` headers presented to `GET /v0/accounts`.
     account_lookup_cookies: Vec<String>,
     sign_out_calls: usize,
+    /// Whether a signed-in device can approve a new one.
+    sponsor_online: bool,
+    session_expired: bool,
     /// `(path, Cookie)` of every sign-in method request.
     login_method_calls: Vec<(String, Option<String>)>,
 }
@@ -253,17 +256,26 @@ async fn start_mock_account_relay(
                             ("400 Bad Request", "", json!({ "error": "invalid" }).to_string())
                         }
                     }
+                    ("POST", "/v0/join-announcements") => {
+                        ("409 Conflict", "", json!({ "error": "no_sponsor" }).to_string())
+                    }
+                    ("GET", "/v0/accounts") if state.lock().unwrap().session_expired => {
+                        ("401 Unauthorized", "", json!({ "error": "unauthorized" }).to_string())
+                    }
                     ("GET", "/v0/accounts") => {
                         if let Some(cookie) = cookie_header.clone() {
                             state.lock().unwrap().account_lookup_cookies.push(cookie);
                         }
-                        let acc = state.lock().unwrap().account_id.clone();
+                        let (acc, sponsor) = {
+                            let st = state.lock().unwrap();
+                            (st.account_id.clone(), st.sponsor_online)
+                        };
                         let payload = match acc {
                             Some(id) => json!({
                                 "accountId": id,
                                 "email": "mac-test@example.test",
-                                "sponsorOnline": false,
-                                "sponsorReachable": false,
+                                "sponsorOnline": sponsor,
+                                "sponsorReachable": sponsor,
                                 "pairV1": false,
                                 "vaults": []
                             }),
@@ -330,6 +342,16 @@ async fn handle_mock_ws(
     let Ok(hello) = serde_json::from_str::<Value>(hello_txt.as_str()) else {
         return;
     };
+    if hello["mode"] == "pair" {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let msg: Value = serde_json::from_str(text.as_str()).unwrap();
+            if msg["t"] == "pair_open" {
+                let opened = json!({ "v": 0, "t": "pair_opened", "rv": msg["rv"], "expiresAt": u64::MAX >> 12 });
+                let _ = ws.send(Message::Text(opened.to_string().into())).await;
+            }
+        }
+        return;
+    }
     let account = hello["account"].as_str().unwrap_or("").to_owned();
     let device = hello["device"].as_str().unwrap_or("").to_owned();
     let mode_str = hello["mode"].as_str().unwrap_or("device");
@@ -1299,6 +1321,93 @@ async fn oauth_poll_is_single_flight_and_a_cancel_mid_request_never_signs_in() {
 
     engine.disconnect_relay();
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn a_join_request_nobody_can_approve_says_so_and_a_later_check_finds_the_device() {
+    let server_state = Arc::new(Mutex::new(MockServerState {
+        account_id: Some("acc_joined_elsewhere".into()),
+        ..MockServerState::default()
+    }));
+    let (http_origin, ws_url, server_handle) = start_mock_account_relay(server_state.clone()).await;
+    let temp_dir = tempfile::tempdir().expect("temp data dir");
+    let credentials = Arc::new(MemoryCredentialStore::new());
+    let engine = ClientEngine::new_live(LiveEngineConfig {
+        data_dir: Some(temp_dir.path().to_path_buf()),
+        credentials: credentials.clone(),
+        relay_url: ws_url,
+        account_url: http_origin.clone(),
+        ..LiveEngineConfig::default()
+    })
+    .expect("create live engine");
+
+    let before_sign_in = engine.dispatch(ClientAction::CheckDeviceSponsors).await;
+    assert!(matches!(before_sign_in, Err(EngineError::InvalidInput(_))));
+
+    let outcome = engine
+        .dispatch(ClientAction::SignInEmailOtp {
+            account_url: http_origin.clone(),
+            email: "mac-test@example.test".into(),
+            otp: "123456".into(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(outcome, ActionOutcome::EnrollmentRequired { sponsor_online: false, .. }));
+    let pending = engine.state().settings.pending_account.expect("the app shows who waits");
+    assert_eq!(pending.account_id, "acc_joined_elsewhere");
+    assert!(pending.active);
+
+    let err = engine
+        .dispatch(ClientAction::StartDevicePairing {
+            service_url: http_origin.clone(),
+            account_id: "acc_joined_elsewhere".into(),
+            email: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.sign_in_failure(), Some(("no_sponsor".to_owned(), Some(409))));
+    assert!(engine.state().toasts.is_empty(), "the answer to the request is enough");
+
+    let check = || engine.dispatch(ClientAction::CheckDeviceSponsors);
+    assert!(matches!(check().await.unwrap(), ActionOutcome::DeviceSponsors { online: false, .. }));
+    server_state.lock().unwrap().sponsor_online = true;
+    assert!(matches!(
+        check().await.unwrap(),
+        ActionOutcome::DeviceSponsors { online: true, reachable: true, .. }
+    ));
+    server_state.lock().unwrap().session_expired = true;
+    let expired = check().await.unwrap_err();
+    assert_eq!(expired.sign_in_failure(), Some(("unauthorized".to_owned(), Some(401))));
+    let pending = engine.state().settings.pending_account.expect("the account stays shown");
+    assert!(!pending.active, "only a new sign-in helps now");
+    assert!(matches!(check().await, Err(EngineError::InvalidInput(_))));
+
+    server_state.lock().unwrap().session_expired = false;
+    let sign_in = || ClientAction::SignInEmailOtp {
+        account_url: http_origin.clone(),
+        email: "mac-test@example.test".into(),
+        otp: "123456".into(),
+    };
+    engine.dispatch(sign_in()).await.unwrap();
+    server_handle.abort();
+    let unreachable = check().await.unwrap_err();
+    assert_eq!(unreachable.sign_in_failure(), Some(("offline".to_owned(), None)));
+    assert!(engine.state().settings.pending_account.unwrap().active, "a lost connection ends nothing");
+
+    let restart = |engine: ClientEngine| {
+        drop(engine);
+        ClientEngine::new_live(LiveEngineConfig {
+            data_dir: Some(temp_dir.path().to_path_buf()),
+            credentials: credentials.clone(),
+            ..LiveEngineConfig::default()
+        })
+        .unwrap()
+    };
+    let engine = restart(engine);
+    let pending = engine.state().settings.pending_account.expect("the account outlives a restart");
+    assert!(!pending.active, "its session does not");
+    engine.dispatch(ClientAction::ForgetPendingAccount).await.unwrap();
+    assert!(restart(engine).state().settings.pending_account.is_none());
 }
 
 #[tokio::test]

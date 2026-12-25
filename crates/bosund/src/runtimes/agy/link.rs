@@ -1,6 +1,6 @@
 //! One `agy acp` process: its requests, its reports, and the answers Bosun gives it.
 
-use super::integrity::{Breach, GrantIntegrity};
+use super::integrity::{is_known_edit, Breach, GrantIntegrity};
 use super::questions::{self, Questions};
 use super::silence::Silence;
 use super::*;
@@ -654,7 +654,7 @@ impl Link {
         {
             self.warn(
                 "agy_action_not_asked",
-                "Antigravity changed files or ran a command without asking for approval. It decides by its own rules which actions ask; Bosun can only show the ones that do not",
+                "Antigravity changed files or ran a command without asking",
             );
         }
     }
@@ -868,8 +868,17 @@ impl Link {
             };
             let root = ctx.project_root.clone().unwrap_or_else(|| self.cwd.clone());
             let bound = bound_action(&merged);
-            let (policy, kind, label, action, summary, mut detail, exact_key) =
+            let (mut policy, kind, label, action, summary, mut detail, exact_key) =
                 build_acp_policy_and_binding(&bound, &self.cwd, &root, ctx.project_id.as_deref());
+            if matches!(policy.kind, Some(ActionKind::Edit | ActionKind::Create)) {
+                // An edit of an unknown shape may touch more than the path it names.
+                policy.path_targets_unknown |= !is_known_edit(&merged);
+                crate::runtimes::protected_paths::guard(&mut policy, &ctx, &root, Some(user_home().join(".gemini"))).await;
+                let now = guard(&self.tools).get(&tool).cloned();
+                if now.is_some_and(|now| bound_action(&now) != bound) {
+                    continue;
+                }
+            }
             if self.runs_by_mode(&ctx, &policy) {
                 self.answer(&tool, &id, &merged, Some((true, &allow_once))).await;
                 return;

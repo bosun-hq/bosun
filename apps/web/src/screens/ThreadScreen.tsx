@@ -24,6 +24,8 @@ import {
   type UserItem,
   type WorkTaskTarget,
   withoutRepeatedQuestions,
+  runStage,
+  runStageText,
   type ThreadSummary,
 } from "@bosun/client-core";
 import { ApprovalBatchBar, ApprovalReviewControl } from "../components/ApprovalControls.tsx";
@@ -47,6 +49,7 @@ import { ThreadBriefBar } from "../components/ThreadBrief.tsx";
 import { ThreadResultCard } from "../components/ThreadResultCard.tsx";
 import { DispatchedTasks, groupDispatched } from "../components/DispatchedTasks.tsx";
 import { DiffNotesBar } from "../components/DiffNotesBar.tsx";
+import { SendingBubble, usePreparing, useSendingMessages } from "../components/SendingMessages.tsx";
 import { MachineOfflineNotice } from "../components/MachineOfflineNotice.tsx";
 import { canMoveThread, EarlierPartLink, isThreadMovedOrMoving, ThreadMoveNotice } from "../components/MoveThread.tsx";
 import { ThreadMobileHeader } from "../components/MobileHeader.tsx";
@@ -269,6 +272,9 @@ export function ThreadScreen({
     document.addEventListener("visibilitychange", read);
     return () => document.removeEventListener("visibilitychange", read);
   }, [source, threadId, unread]);
+
+  const { sending, track } = useSendingMessages(threadId, snapshot);
+  const preparing = usePreparing(snapshot);
 
   if (!snapshot) {
     return (
@@ -699,7 +705,9 @@ export function ThreadScreen({
             );
           })}
 
-          {thinking && <div data-row="work"><ThinkingLine /></div>}
+          {(thinking || preparing) && (
+            <div data-row="work"><ThinkingLine label={thinking ? runStageText(runStage(snapshot), summary.location.runtime) : "已送达，正在准备"} /></div>
+          )}
 
           {/* Queued messages render as right-aligned dashed bubbles at the end of the timeline (`apps/client/src/ui/QueuedBubbles.tsx`) */}
           <QueuedBubbles
@@ -713,6 +721,9 @@ export function ThreadScreen({
             onEdit={(id, text) => source.editQueued(threadId, id, text)}
             onRemove={id => source.removeQueued(threadId, id)}
           />
+          {sending.map(message => (
+            <SendingBubble key={message.id} text={message.text} files={message.files} {...(message.delivered ? { state: "已送达" } : {})} />
+          ))}
         </div>
         </MessageLinksContext.Provider>
         {awayFromNewest && (
@@ -801,12 +812,13 @@ export function ThreadScreen({
           return source.setThreadModel(threadId, choice);
         }}
         onModeChange={mode => source.setThreadPermissionMode(threadId, mode)}
+        clearsAtOnce
         onSend={(text, attachments) => {
           goToNewest();
-          return sendWithDiffNotes(threadId, text, full => source.sendMessage(threadId, full, attachments));
+          return sendWithDiffNotes(threadId, text, full => track(full, attachments, () => source.sendMessage(threadId, full, attachments)));
         }}
-        onSteer={(text, attachments) => sendWithDiffNotes(threadId, text, full => source.steer(threadId, full, attachments))}
-        onQueue={(text, attachments) => sendWithDiffNotes(threadId, text, full => source.queueMessage(threadId, full, attachments))}
+        onSteer={(text, attachments) => sendWithDiffNotes(threadId, text, full => track(full, attachments, () => source.steer(threadId, full, attachments)))}
+        onQueue={(text, attachments) => sendWithDiffNotes(threadId, text, full => track(full, attachments, () => source.queueMessage(threadId, full, attachments)))}
         onInterrupt={() => source.interrupt(threadId)}
         {...(onNewThread ? { onNewThread } : {})}
         {...(onToggleTerminal ? { onToggleTerminal } : {})}

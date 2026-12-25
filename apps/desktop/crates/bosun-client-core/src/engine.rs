@@ -62,10 +62,12 @@ use crate::local_store::{
 #[cfg(unix)]
 use crate::pairing::run_local_machine_pair_sponsor;
 use crate::oauth_return::OAuthReturnListener;
-use crate::pairing::{run_pair_joiner_ws, run_pair_sponsor_ws};
+use crate::pairing::{
+    JoinRequestError, finish_pair_joiner_ws, open_pair_joiner_ws, run_pair_sponsor_ws,
+};
 use crate::power;
 #[cfg(unix)]
-use crate::relay::{prepare_local_direct_relay, spawn_local_unix_relay};
+use crate::relay::{prepare_local_direct_relay, spawn_account_link, spawn_local_unix_relay};
 use crate::relay::{
     BLOB_EXCHANGE_ID_PREFIX, BackoffSchedule, RelayClient, RelayClientConfig, RelayError,
     RelayEvent, RelayHandle, RelayOutbound, RelayWireMessage, build_signed_command, build_signed_command_with_checkpoint,
@@ -78,21 +80,26 @@ use crate::state::{
     IncomingTaskView, MachineView, ModelOptionView, NoticeTone, PendingAttachment, PendingDeviceJoinView,
     PlanDecision, PlanDecisionForkView, PlanReviewStatus, ProjectView, QuestionOption,
     QuestionAnswer, QuestionReply, QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit,
-    LocalMachineOffer, SecretDelivery, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode,
+    LocalMachineOffer, PendingAccountView, SecretDelivery, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode,
     ThreadBadge, ThreadDetailView, ThreadMoveState, ThreadMoveView, ThreadProjectView,
     RunUsageView, ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle,
     UsageSnapshotView, WakeJobView, visible_runtimes,
 };
 
 mod account_settings;
+mod device_profiles;
 mod device_removal;
 mod ended_threads;
 mod follow_ups;
+mod local_sign_out;
+mod local_use;
 mod login_methods;
 mod machine_invite;
 mod snapshots;
+mod thread_changes;
 
 pub use machine_invite::MachineInviteStage;
+pub use thread_changes::{ShownThreads, ThreadChange, ThreadChanges};
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -152,8 +159,44 @@ pub enum EngineError {
     /// A machine invite could not start, or no longer takes this step. `code` is machine-readable.
     #[error("Machine invite failed ({code})")]
     MachineInvite { code: String },
+    /// This computer could not be used or joined. `code` is machine-readable.
+    #[error("Local machine unavailable ({code})")]
+    LocalMachine { code: String },
     #[error("Editor/daemon error: {0}")]
     Editor(#[from] EditorError),
+}
+
+impl EngineError {
+    /// What a failed sign-in step can be told by: the account service's own code where it sent one,
+    /// with its HTTP status, or a code for what went wrong on the way to it.
+    pub fn sign_in_failure(&self) -> Option<(String, Option<u16>)> {
+        let own = |code: &str| Some((code.to_owned(), None));
+        match self {
+            Self::AccountHttp(AccountHttpError::HttpStatus { status, message }) => {
+                let code = if *status == 429 {
+                    Some("rate_limit".to_owned())
+                } else {
+                    serde_json::from_str::<Value>(message).ok().and_then(|body| {
+                        ["code", "error", "message"]
+                            .iter()
+                            .find_map(|key| body.get(key)?.as_str().map(str::to_owned))
+                    })
+                };
+                Some((code.unwrap_or_else(|| "http_error".into()), Some(*status)))
+            }
+            Self::AccountHttp(AccountHttpError::Transport(_)) => own("offline"),
+            Self::AccountHttp(AccountHttpError::InvalidUrl(_)) => own("invalid_server"),
+            Self::AccountHttp(_) => own("bad_response"),
+            Self::OAuthSignIn { code, .. } => own(code),
+            Self::Relay(RelayError::Transport(_) | RelayError::Closed) => own("offline"),
+            Self::Relay(RelayError::InvalidUrl(_)) => own("invalid_server"),
+            Self::Relay(RelayError::Protocol(code)) => own(code),
+            Self::Relay(RelayError::AuthFailed(_) | RelayError::Crypto(_)) => {
+                own("verification_failed")
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,6 +221,30 @@ pub struct CreateThreadRequest {
     /// Set when the thread carries on one from another machine.
     #[serde(default)]
     pub successor: Option<SuccessorRequest>,
+    /// `{ text, by }`: what it has to do and why.
+    #[serde(default)]
+    pub brief: Option<Value>,
+    /// The ticket of `home` that it is started from.
+    #[serde(default)]
+    pub ticket: Option<String>,
+    /// The open tickets of a main chat that this one carries on.
+    #[serde(default)]
+    pub tickets: Vec<Value>,
+}
+
+/// A change to a task of a project, or to what is known about it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum TaskChange {
+    /// `None` leaves the state to what the thread does.
+    WorkStatus { value: Option<WorkStatus> },
+    Group { name: Option<String> },
+    /// On a main chat, about one of its tickets.
+    TicketMark { ticket: String, done: bool, group: Option<String> },
+    /// Adds a ticket (`rev` 0) or changes one.
+    SaveTicket { ticket: String, rev: u64, title: String, text: String },
+    CloseTicket { ticket: String },
+    SaveBrief { rev: u64, text: String },
 }
 
 /// What a new thread needs to carry on one from another machine.
@@ -275,6 +342,10 @@ pub enum ClientAction {
     },
     CreateThread(CreateThreadRequest),
     /// Replaces what a project's threads share. `context.rev` names the version it was based on.
+    ChangeTask {
+        thread_id: String,
+        change: TaskChange,
+    },
     SetProjectContext {
         thread_id: String,
         context: Value,
@@ -451,6 +522,12 @@ pub enum ClientAction {
     RefreshRuntimes {
         machine_id: String,
     },
+    /// Use this computer without an account.
+    StartLocalUse,
+    /// The person is done with the page that lists the agents of this computer.
+    FinishAgentSetup,
+    /// Give up a sign-in that waits for an approval from another device.
+    ForgetPendingAccount,
     SendEmailOtp {
         service_url: String,
         email: String,
@@ -493,6 +570,8 @@ pub enum ClientAction {
         email: Option<String>,
     },
     CancelDevicePairing,
+    /// Asks the account service whether a device that can approve this one is there.
+    CheckDeviceSponsors,
     RespondDeviceJoin {
         id: String,
         approve: bool,
@@ -631,6 +710,10 @@ impl std::fmt::Debug for ClientAction {
                 .field("thread_id", thread_id)
                 .field("to", to)
                 .finish(),
+            Self::ChangeTask { thread_id, .. } => f
+                .debug_struct("ChangeTask")
+                .field("thread_id", thread_id)
+                .finish_non_exhaustive(),
             Self::SetProjectContext { thread_id, .. } => f
                 .debug_struct("SetProjectContext")
                 .field("thread_id", thread_id)
@@ -835,6 +918,9 @@ impl std::fmt::Debug for ClientAction {
                 .debug_struct("RefreshRuntimes")
                 .field("machine_id", machine_id)
                 .finish(),
+            Self::StartLocalUse => f.write_str("StartLocalUse"),
+            Self::FinishAgentSetup => f.write_str("FinishAgentSetup"),
+            Self::ForgetPendingAccount => f.write_str("ForgetPendingAccount"),
             Self::SendEmailOtp { service_url, email } => f
                 .debug_struct("SendEmailOtp")
                 .field("service_url", service_url)
@@ -889,6 +975,7 @@ impl std::fmt::Debug for ClientAction {
                 .field("email", email)
                 .finish(),
             Self::CancelDevicePairing => f.write_str("CancelDevicePairing"),
+            Self::CheckDeviceSponsors => f.write_str("CheckDeviceSponsors"),
             Self::RespondDeviceJoin { id, approve } => f
                 .debug_struct("RespondDeviceJoin")
                 .field("id", id)
@@ -991,11 +1078,17 @@ const COMMAND_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 /// The machine answers a clone when it is done, which takes minutes for a large repository.
 const CLONE_TIMEOUT: Duration = Duration::from_secs(600);
 
+fn first_message_command(thread: &str, text: &str) -> Value {
+    json!({ "op": "send", "thread": thread, "delivery": "new", "text": text })
+}
+
 /// Structured result returned by `ClientEngine::dispatch`.
 #[derive(Debug, Clone)]
 pub enum ActionOutcome {
     Ok,
     ThreadCreated { thread_id: String },
+    /// The thread is there, but its first message failed for the reason that `code` names.
+    ThreadCreatedUnsent { thread_id: String, code: String, error: String },
     /// One page of folders, as the machine sent it.
     Folders(Value),
     /// The uncommitted changes in a thread's folder, or the diff of one file, as the machine sent it.
@@ -1033,6 +1126,11 @@ pub enum ActionOutcome {
         sponsor_reachable: bool,
         pair_v1: bool,
         has_passphrase_vault: bool,
+    },
+    DeviceSponsors {
+        online: bool,
+        reachable: bool,
+        pair_v1: bool,
     },
     PairingStarted {
         pairing_id: String,
@@ -1842,7 +1940,9 @@ fn oauth_poll_failure(err: AccountHttpError) -> EngineError {
 struct EngineData {
     mode: EngineMode,
     state: AppState,
-    thread_details: HashMap<String, ThreadDetailView>,
+    thread_details: thread_changes::ThreadDetails,
+    /// How often a window was told what there is.
+    looks: u64,
     artifact_blobs: HashMap<String, (String, Vec<u8>)>,
     /// Latest verified active version of each artifact keyed by `(thread_id, artifact_id)`.
     verified_artifacts: HashMap<(String, String), ActiveArtifact>,
@@ -1940,6 +2040,7 @@ struct EngineData {
     snapshots: snapshots::Snapshots,
     /// Authenticated HTTP account session retained solely for completing pending device approval.
     pending_account_session: Option<PendingAccountSession>,
+    device_profiles: device_profiles::DeviceProfiles,
     /// The single in-progress browser OAuth sign-in, if any.
     pending_oauth: Option<PendingOAuthSignIn>,
     /// The HTTP session that changes sign-in methods. Lives in memory only.
@@ -2037,6 +2138,8 @@ struct EngineInner {
     watch_tx: watch::Sender<AppState>,
     /// Held while this device removes another or changes the account key after a removal.
     device_removal: Arc<tokio::sync::Mutex<()>>,
+    /// Held while this computer is taken out of an account.
+    leaving: tokio::sync::Mutex<()>,
 }
 
 /// Thread-safe, cheaply cloneable Bosun Desktop client engine for GPUI.
@@ -2057,10 +2160,12 @@ impl ClientEngine {
         let hlc_clock = HlcClock::new(identity.device.clone());
 
         let inner = EngineInner {
+            leaving: Default::default(),
             data: Mutex::new(EngineData {
                 mode: EngineMode::Demo,
                 state: world.state,
-                thread_details: world.thread_details,
+                looks: 0,
+                thread_details: world.thread_details.into(),
                 artifact_blobs: world.artifact_blobs,
                 verified_artifacts: HashMap::new(),
                 live_artifact_content: Vec::new(),
@@ -2109,6 +2214,7 @@ impl ClientEngine {
                 relay_thread_delete: false,
                 ended: Default::default(),
                 snapshots: Default::default(),
+                device_profiles: Default::default(),
                 pending_account_session: None,
                 pending_oauth: None,
                 login_methods_session: None,
@@ -2378,8 +2484,10 @@ impl ClientEngine {
         // Only enter `LocalOnly` when a local daemon is explicitly running in local-only mode
         // (`local_mode == true && !paired`). A Mac already paired via CLI (`paired == true`) or a
         // clean first run starts at `SignedOut` so the user signs in cleanly and reuses/enrolls.
-        let can_enter_local_only =
-            local_status.running && local_status.local_mode && !local_status.paired;
+        // A computer that was used without an account before goes straight back to that.
+        let first_run = local_use::FirstRun::load(&store)?;
+        let can_enter_local_only = !local_status.paired
+            && (first_run.local_use || (local_status.running && local_status.local_mode));
 
         let auth_state = match (effective_account_id.clone(), effective_email.clone()) {
             (Some(account_id), Some(email)) => AuthState::SignedIn {
@@ -2428,6 +2536,8 @@ impl ClientEngine {
                 installed_editors,
                 local_daemon_running: local_status.running,
                 local_machine_offer: None,
+                agent_setup_done: first_run.agent_setup_done,
+                pending_account: first_run.pending_account,
                 default_workspace_mode: WorkspaceMode::Worktree,
                 default_permission_mode: PermissionMode::AutoEdit,
             },
@@ -2446,7 +2556,8 @@ impl ClientEngine {
         let mut engine_data = EngineData {
             mode: EngineMode::Live,
             state,
-            thread_details: HashMap::new(),
+            looks: 0,
+            thread_details: Default::default(),
             artifact_blobs: HashMap::new(),
             verified_artifacts: HashMap::new(),
             live_artifact_content: Vec::new(),
@@ -2495,6 +2606,7 @@ impl ClientEngine {
             relay_thread_delete: false,
             ended: Default::default(),
             snapshots: Default::default(),
+            device_profiles: Default::default(),
             pending_account_session: None,
             pending_oauth: None,
             login_methods_session: None,
@@ -2536,6 +2648,7 @@ impl ClientEngine {
 
         Ok(Self {
             inner: Arc::new(EngineInner {
+                leaving: Default::default(),
                 data: Mutex::new(engine_data),
                 store: Mutex::new(Some(store)),
                 credentials: config.credentials,
@@ -2595,30 +2708,17 @@ impl ClientEngine {
                 } else {
                     Vec::new()
                 };
-                let name = machine
-                    .map(|m| m.name.clone())
-                    .unwrap_or_else(|| {
-                        if is_current {
-                            "当前桌面设备".into()
-                        } else {
-                            let kind = if role == "machine" { "机器" } else { "客户端" };
-                            let end = dev_id.char_indices().nth_back(3).map_or(0, |(at, _)| at);
-                            format!("{kind} {}", &dev_id[end..])
-                        }
-                    });
-                let platform = machine
-                    .map(|m| m.platform.clone())
-                    .unwrap_or_else(|| {
-                        if !is_current {
-                            "Client".into()
-                        } else if cfg!(target_os = "macos") {
-                            "macOS".into()
-                        } else if cfg!(windows) {
-                            "Windows".into()
-                        } else {
-                            "Linux".into()
-                        }
-                    });
+                let profile = if is_current {
+                    Some(device_profiles::Profile::own())
+                } else {
+                    guard.device_profiles.get(dev_id).cloned()
+                };
+                let (name, platform) = match (machine, profile) {
+                    (Some(m), _) => (m.name.clone(), m.platform.clone()),
+                    (None, Some(profile)) => (profile.name, profile.platform),
+                    (None, None) if role == "machine" => ("运行机器".into(), String::new()),
+                    (None, None) => ("未命名设备".into(), "客户端".into()),
+                };
                 let online = machine
                     .map(|m| m.online)
                     .unwrap_or_else(|| {
@@ -2655,7 +2755,7 @@ impl ClientEngine {
     pub fn all_thread_details(&self) -> HashMap<String, ThreadDetailView> {
         let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = HashMap::with_capacity(guard.thread_details.len());
-        for (id, detail) in &guard.thread_details {
+        for (id, detail) in guard.thread_details.iter() {
             let mut copy = detail.clone();
             if let Some(summary) = guard.state.threads.iter().find(|t| t.id == *id) {
                 copy.summary = summary.clone();
@@ -3024,6 +3124,12 @@ impl ClientEngine {
                 {
                     let _ = old_client.sign_out(&old.session_cookie).await;
                 }
+                self.set_pending_account(Some(PendingAccountView {
+                    account_id: existing.account_id.clone(),
+                    email: session.email.clone(),
+                    service_url: http_origin.clone(),
+                    active: true,
+                }))?;
                 return Ok(ActionOutcome::EnrollmentRequired {
                     account_id: existing.account_id,
                     email: session.email,
@@ -3878,7 +3984,7 @@ impl ClientEngine {
 
             ClientAction::CreateThread(req) => {
                 let ts = now_ms();
-                let initial_prompt = req.initial_prompt.clone();
+                let mut initial_prompt = req.initial_prompt.clone();
 
                 let (
                     engine_mode,
@@ -3944,6 +4050,17 @@ impl ClientEngine {
                     )
                 };
 
+                let brief = req.brief.clone().filter(|_| req.home.is_some());
+                let keeps_brief = validated_machine_model.0.supports_thread_brief;
+                if !keeps_brief
+                    && let (Some(prompt), Some(text)) = (initial_prompt.as_mut(), brief.as_ref().and_then(|b| b["text"].as_str()))
+                    && !prompt.trim().is_empty()
+                {
+                    // Without a brief on the machine, only the first message carries the text.
+                    prompt.push_str("\n\n");
+                    prompt.push_str(text);
+                }
+
                 let is_scratch =
                     req.project_id.is_none() || req.workspace_mode == WorkspaceMode::Scratch;
                 let requested = match canonical_permission_mode(req.permission_mode) {
@@ -3957,6 +4074,8 @@ impl ClientEngine {
                     None => requested,
                 };
 
+                let first_text = initial_prompt.as_ref().filter(|text| !text.trim().is_empty());
+                let mut first_message = None;
                 let thread_id = if engine_mode == EngineMode::Live {
                     let nonce = match &req.successor {
                         Some(successor) => successor.nonce.clone(),
@@ -4015,6 +4134,17 @@ impl ClientEngine {
                     if let Some(context) = remote_context {
                         body.insert("context".into(), context);
                     }
+                    if keeps_brief && req.home.is_some() {
+                        if let Some(brief) = &brief {
+                            body.insert("brief".into(), json!({ "text": brief["text"], "by": brief["by"] }));
+                        }
+                        if let Some(ticket) = &req.ticket {
+                            body.insert("ticket".into(), json!(ticket));
+                        }
+                    }
+                    if !req.tickets.is_empty() && validated_machine_model.0.supports_project_tickets {
+                        body.insert("tickets".into(), json!(req.tickets));
+                    }
                     let mut timeout = COMMAND_ACK_TIMEOUT;
                     if let Some(successor) = &req.successor {
                         timeout = MOVE_TIMEOUT;
@@ -4024,13 +4154,39 @@ impl ClientEngine {
                             body.insert("context".into(), context.clone());
                         }
                     }
-                    self.send_live_command_within(
-                        &req.machine_id,
-                        &Value::Object(body),
-                        true,
-                        timeout,
-                    )
-                    .await?;
+                    let body = Value::Object(body);
+                    let mut create = Box::pin(self.send_live_command_within(&req.machine_id, &body, true, timeout));
+                    // The machine takes commands in order, so the message doesn't wait for the answer
+                    // to the first one. Without the thread it is refused.
+                    let mut sending = first_text.map(|text| {
+                        let (engine, machine) = (self.clone(), req.machine_id.clone());
+                        let message = first_message_command(&tid, text);
+                        Box::pin(async move {
+                            engine
+                                .send_live_command_within(&machine, &message, true, timeout + COMMAND_ACK_TIMEOUT)
+                                .await
+                        })
+                    });
+                    let mut answered = None;
+                    let created = loop {
+                        tokio::select! {
+                            biased;
+                            created = &mut create => break created,
+                            sent = async { sending.as_mut().expect("checked by the guard").await },
+                                if sending.is_some() && answered.is_none() => answered = Some(sent),
+                        }
+                    };
+                    drop(create);
+                    if answered.is_some() {
+                        sending = None;
+                    }
+                    if let Err(err) = created {
+                        if let Some(sending) = sending {
+                            tokio::spawn(sending);
+                        }
+                        return Err(err);
+                    }
+                    first_message = Some((sending, answered));
                     if let Some(rh) = relay_handle_opt {
                         let meta_resume = {
                             let mut guard = self
@@ -4112,6 +4268,10 @@ impl ClientEngine {
                             role: req.role.clone(),
                             home_thread_id: req.home.clone(),
                             created_at_ms: Some(ts),
+                            ticket_id: req.ticket.clone().filter(|_| req.home.is_some()),
+                            brief: brief.as_ref().filter(|_| keeps_brief).map(|brief| {
+                                json!({ "rev": 0, "text": brief["text"], "by": brief["by"], "ts": ts })
+                            }),
                             continues: req.successor.as_ref().and_then(|successor| {
                                 let old = successor.continues.get("thread")?;
                                 old.as_str().map(str::to_owned)
@@ -4126,6 +4286,7 @@ impl ClientEngine {
                         streaming_text: None,
                         streaming_reasoning: None,
                         is_running: false,
+                        is_starting: false,
                         queued_messages: vec![],
                         context_used_tokens: 0,
                         context_limit_tokens: 200_000,
@@ -4146,7 +4307,39 @@ impl ClientEngine {
                     Ok(())
                 })?;
 
-                if let Some(prompt) = initial_prompt
+                if let Some((sending, answered)) = first_message {
+                    let mut sent = match (answered, sending) {
+                        (Some(sent), _) => Some(sent),
+                        (None, Some(sending)) => Some(sending.await),
+                        (None, None) => None,
+                    };
+                    if let (Some(text), Some(Err(EngineError::CommandRejected(reason)))) = (first_text, &sent)
+                        && reason == "unknown_thread"
+                    {
+                        // It got there before the thread, so it certainly did not run.
+                        let message = first_message_command(&thread_id, text);
+                        sent = Some(self.send_live_command_and_await_ack(&req.machine_id, &message).await);
+                    }
+                    if let Some(Err(err)) = sent {
+                        let code = match &err {
+                            EngineError::CommandRejected(reason) => reason.clone(),
+                            EngineError::DeliveryUnknown => "delivery_unknown".into(),
+                            EngineError::Relay(RelayError::Closed) => "offline".into(),
+                            _ => "internal".into(),
+                        };
+                        match (&req.home, &req.ticket) {
+                            (Some(home), Some(ticket)) if keeps_brief => {
+                                self.close_started_ticket(home, ticket, &thread_id);
+                            }
+                            // The ticket is still the only copy of its text.
+                            _ => self.mutate(|d| {
+                                update_thread_summary(d, &thread_id, |summary| summary.project.ticket_id = None);
+                                Ok(())
+                            })?,
+                        }
+                        return Ok(ActionOutcome::ThreadCreatedUnsent { thread_id, code, error: err.to_string() });
+                    }
+                } else if let Some(prompt) = initial_prompt
                     && !prompt.trim().is_empty()
                 {
                     let _ = Box::pin(self.dispatch(ClientAction::SendMessage {
@@ -4157,8 +4350,13 @@ impl ClientEngine {
                     .await?;
                 }
 
+                if let (EngineMode::Live, Some(home), Some(ticket)) = (engine_mode, &req.home, &req.ticket) {
+                    self.close_started_ticket(home, ticket, &thread_id);
+                }
                 Ok(ActionOutcome::ThreadCreated { thread_id })
             }
+
+            ClientAction::ChangeTask { thread_id, change } => self.change_task(&thread_id, change).await,
 
             ClientAction::SetProjectContext {
                 thread_id,
@@ -5829,6 +6027,21 @@ impl ClientEngine {
                 Ok(ActionOutcome::Ok)
             }
 
+            ClientAction::StartLocalUse => {
+                self.start_local_use().await?;
+                Ok(ActionOutcome::Ok)
+            }
+
+            ClientAction::FinishAgentSetup => {
+                self.finish_agent_setup()?;
+                Ok(ActionOutcome::Ok)
+            }
+
+            ClientAction::ForgetPendingAccount => {
+                self.forget_pending_account().await?;
+                Ok(ActionOutcome::Ok)
+            }
+
             ClientAction::SendEmailOtp { service_url, email } => {
                 let (http_origin, _) = normalize_service_endpoints(&service_url)?;
                 let client = AccountHttpClient::new(&http_origin)?;
@@ -5999,19 +6212,11 @@ impl ClientEngine {
                 };
 
                 let fresh_device = create_device(DeviceRole::Client);
-                let device_name = std::env::var("HOSTNAME")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "Bosun Mac".to_owned());
-                let platform = if cfg!(target_os = "macos") {
-                    "macos"
-                } else {
-                    std::env::consts::OS
-                }
-                .to_owned();
+                let device_name = crate::device_name::computer_name();
+                let platform = crate::device_name::platform_label().to_owned();
 
                 let (sas_tx, sas_rx) = oneshot::channel();
-                let (cancel_tx, cancel_rx) = oneshot::channel();
+                let (cancel_tx, mut cancel_rx) = oneshot::channel();
                 let engine = self.clone();
                 let bg_http_origin = http_origin.clone();
                 let bg_ws_url = ws_url.clone();
@@ -6021,7 +6226,7 @@ impl ClientEngine {
                 let bg_device = fresh_device.clone();
 
                 let handle = tokio::spawn(async move {
-                    let res = run_pair_joiner_ws(
+                    let session = match open_pair_joiner_ws(
                         &bg_http_origin,
                         &bg_ws_url,
                         bg_cookie.as_str(),
@@ -6029,7 +6234,24 @@ impl ClientEngine {
                         &bg_device,
                         &device_name,
                         &platform,
-                        sas_tx,
+                        &mut cancel_rx,
+                    )
+                    .await
+                    {
+                        Ok(session) => session,
+                        Err(err) => {
+                            let _ = sas_tx.send(Err(err));
+                            return;
+                        }
+                    };
+                    let _ = sas_tx.send(Ok(session.prompt.clone()));
+                    let res = finish_pair_joiner_ws(
+                        session,
+                        &bg_ws_url,
+                        &bg_account,
+                        &bg_device,
+                        &device_name,
+                        &platform,
                         cancel_rx,
                     )
                     .await;
@@ -6047,20 +6269,22 @@ impl ClientEngine {
                             {
                                 let _ = c.sign_out(&old.session_cookie).await;
                             }
-                            if let Err(err) = engine.finalize_live_sign_in(
+                            if engine.finalize_live_sign_in(
                                 &bg_account,
                                 &bg_email,
                                 &bg_http_origin,
                                 &bg_ws_url,
                                 bg_device,
                                 &verified_entries,
-                            ) {
+                            )
+                            .is_err()
+                            {
                                 let _ = engine.mutate(|d| {
                                     push_toast(
                                         &mut d.state,
                                         NoticeTone::Error,
                                         "新设备初始化失败".into(),
-                                        Some(err.to_string()),
+                                        Some("请退出 Bosun 再打开，然后重新登录。".into()),
                                     );
                                     Ok(())
                                 });
@@ -6074,22 +6298,31 @@ impl ClientEngine {
                             );
                         }
                         Err(err) => {
-                            let msg = err.to_string();
+                            let (title, detail) = match &err {
+                                RelayError::Protocol(code) if code == "cancelled" => (None, None),
+                                RelayError::Protocol(code) if code == "declined" => {
+                                    (Some("已登录设备拒绝了此次登录请求"), None)
+                                }
+                                RelayError::Protocol(code) if code == "expired" => {
+                                    (Some("设备批准请求已过期，请重新发起"), None)
+                                }
+                                RelayError::Transport(_) | RelayError::Closed => (
+                                    Some("设备批准未完成"),
+                                    Some("和另一台设备的连接断开了，请重新请求批准。"),
+                                ),
+                                _ => (
+                                    Some("设备批准未完成"),
+                                    Some("没能核对另一台设备的批准，请重新请求。"),
+                                ),
+                            };
                             let _ = engine.mutate(|d| {
                                 d.active_pairing_join = None;
-                                if !msg.contains("cancelled") {
-                                    let title = if msg.contains("declined") {
-                                        "已登录设备拒绝了此次登录请求"
-                                    } else if msg.contains("expired") {
-                                        "设备批准请求已过期，请重新发起"
-                                    } else {
-                                        "设备批准未完成"
-                                    };
+                                if let Some(title) = title {
                                     push_toast(
                                         &mut d.state,
                                         NoticeTone::Error,
                                         title.into(),
-                                        Some(msg.clone()),
+                                        detail.map(str::to_owned),
                                     );
                                 }
                                 Ok(())
@@ -6113,10 +6346,13 @@ impl ClientEngine {
                         expires_at_ms: prompt.expires_at_ms,
                         auto_completing: prompt.auto_completing,
                     }),
-                    Ok(Err(msg)) => {
+                    Ok(Err(err)) => {
                         let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
                         guard.active_pairing_join = None;
-                        Err(EngineError::InvalidInput(msg))
+                        Err(match err {
+                            JoinRequestError::Account(err) => EngineError::AccountHttp(err),
+                            JoinRequestError::Relay(err) => EngineError::Relay(err),
+                        })
                     }
                     Err(_) => {
                         let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -6137,6 +6373,39 @@ impl ClientEngine {
                     active.handle.abort();
                 }
                 Ok(ActionOutcome::Ok)
+            }
+
+            ClientAction::CheckDeviceSponsors => {
+                let (http_origin, account_id, session_cookie) = {
+                    let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(pending) = guard.pending_account_session.as_ref() else {
+                        return Err(EngineError::InvalidInput(
+                            "登录会话已过期，请重新登录。".into(),
+                        ));
+                    };
+                    (
+                        pending.http_origin.clone(),
+                        pending.account_id.clone(),
+                        pending.session_cookie.clone(),
+                    )
+                };
+                let profile = AccountHttpClient::new(&http_origin)?
+                    .get_account(&session_cookie)
+                    .await
+                    .inspect_err(|err| {
+                        if matches!(err, AccountHttpError::HttpStatus { status: 401, .. }) {
+                            self.expire_pending_account();
+                        }
+                    })?
+                    .filter(|profile| profile.account_id == account_id)
+                    .ok_or_else(|| {
+                        EngineError::InvalidInput("登录会话已变更，请重新登录。".into())
+                    })?;
+                Ok(ActionOutcome::DeviceSponsors {
+                    online: profile.sponsor_online,
+                    reachable: profile.sponsor_reachable,
+                    pair_v1: profile.pair_v1,
+                })
             }
 
             ClientAction::RespondDeviceJoin { id, approve } => {
@@ -6171,7 +6440,7 @@ impl ClientEngine {
             }
 
             ClientAction::SignOut => {
-                self.sign_out_live()?;
+                self.sign_out_here().await?;
                 Ok(ActionOutcome::Ok)
             }
 
@@ -6219,7 +6488,7 @@ impl ClientEngine {
                 d.wake_owner_machine.clear();
                 d.wake_mutation_gen.clear();
                 d.state = world.state;
-                d.thread_details = world.thread_details;
+                d.thread_details.replace(world.thread_details);
                 d.artifact_blobs = world.artifact_blobs;
                 clear_live_artifacts(d);
                 Ok(ActionOutcome::Ok)
@@ -6308,16 +6577,30 @@ impl ClientEngine {
             backoff: BackoffSchedule::default(),
             handshake_timeout: Duration::from_secs(10),
         };
-        let (handle, mut events) = RelayClient::spawn(cfg)?;
+        #[cfg(unix)]
+        let socket = {
+            let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let signed_in = matches!(d.state.auth_state, AuthState::SignedIn { .. });
+            editor::resolve_local_socket_dir(d.local_socket_dir.as_deref())
+                .filter(|_| signed_in)
+                .map(|dir| dir.join("local-relay.sock"))
+        };
+        #[cfg(not(unix))]
+        let socket: Option<PathBuf> = None;
+        let (handle, mut events) = match socket {
+            #[cfg(unix)]
+            Some(socket) => spawn_account_link(cfg, socket)?,
+            _ => RelayClient::spawn(cfg)?,
+        };
         {
             let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-            guard.relay_handle = Some(handle);
+            guard.relay_handle = Some(handle.clone());
         }
 
         let engine = self.clone();
         tokio::spawn(async move {
             while let Some(ev) = events.recv().await {
-                engine.handle_relay_event(ev);
+                engine.handle_relay_event(&handle, ev);
             }
         });
         Ok(())
@@ -6363,6 +6646,7 @@ impl ClientEngine {
             d.grant_cursor = 0;
             d.ended = Default::default();
             d.snapshots = Default::default();
+            d.device_profiles = Default::default();
             d.state.removed_machine_ids.clear();
             d.state.deleted_thread_ids.clear();
             d.last_grants_after = None;
@@ -6412,13 +6696,13 @@ impl ClientEngine {
         )?;
         {
             let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-            guard.relay_handle = Some(handle);
+            guard.relay_handle = Some(handle.clone());
         }
 
         let engine = self.clone();
         tokio::spawn(async move {
             while let Some(ev) = events.recv().await {
-                engine.handle_relay_event(ev);
+                engine.handle_relay_event(&handle, ev);
             }
         });
         Ok(())
@@ -6912,12 +7196,17 @@ impl ClientEngine {
             DeviceList::new(account_id).ok()
         };
 
+        self.forget_local_use();
+        self.set_pending_account(None)?;
         self.mutate(|d| {
             for (_, h) in d.active_stream_tasks.drain() {
                 h.abort();
             }
             if let Some(old) = d.relay_handle.take() {
                 old.close();
+            }
+            if matches!(d.state.auth_state, AuthState::LocalOnly) {
+                local_use::clear_local_workspace(d);
             }
             d.mode = EngineMode::Live;
             d.local_direct_account_id = None;
@@ -7807,7 +8096,8 @@ impl ClientEngine {
 
     pub async fn create_thread(&self, req: CreateThreadRequest) -> Result<String, EngineError> {
         match self.dispatch(ClientAction::CreateThread(req)).await? {
-            ActionOutcome::ThreadCreated { thread_id } => Ok(thread_id),
+            ActionOutcome::ThreadCreated { thread_id }
+            | ActionOutcome::ThreadCreatedUnsent { thread_id, .. } => Ok(thread_id),
             _ => unreachable!(),
         }
     }
@@ -8601,6 +8891,88 @@ impl ClientEngine {
         Ok(ActionOutcome::Ok)
     }
 
+    async fn change_task(&self, thread_id: &str, change: TaskChange) -> Result<ActionOutcome, EngineError> {
+        let group = |name: Option<String>| name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
+        let command = match change {
+            TaskChange::WorkStatus { value } => return self.set_thread_meta(thread_id, "workStatus", json!(value)).await,
+            TaskChange::Group { name } => return self.set_thread_meta(thread_id, "group", json!(group(name))).await,
+            TaskChange::TicketMark { ticket, done, group: name } => {
+                let mark = json!({ "done": done, "group": group(name) });
+                return self.set_thread_meta(thread_id, &format!("{TICKET_MARK}{ticket}"), mark).await;
+            }
+            TaskChange::SaveTicket { ticket, rev, title, text } => {
+                json!({ "op": "project_ticket_set", "thread": thread_id, "ticket": ticket, "rev": rev, "title": title, "text": text })
+            }
+            TaskChange::CloseTicket { ticket } => {
+                json!({ "op": "project_ticket_close", "thread": thread_id, "ticket": ticket })
+            }
+            TaskChange::SaveBrief { rev, text } => {
+                json!({ "op": "thread_brief_set", "thread": thread_id, "rev": rev, "text": text })
+            }
+        };
+        let machine_id = {
+            let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            if d.mode != EngineMode::Live {
+                return Err(EngineError::CommandRejected("unsupported".into()));
+            }
+            let detail = d.thread_details.get(thread_id).ok_or_else(|| EngineError::ThreadNotFound(thread_id.to_owned()))?;
+            detail.summary.machine_id.clone()
+        };
+        // Not kept for a later retry: by then the text it replaces may have changed.
+        self.send_live_command_and_await_ack_opts(&machine_id, &command, false).await?;
+        // The record follows the receipt. Until then this shows what was just accepted.
+        self.mutate(|d| {
+            let ts = now_ms();
+            update_thread_summary(d, thread_id, |summary| {
+                let project = &mut summary.project;
+                let next = |rev: u64| json!({ "rev": rev + 1, "text": command["text"], "by": "user", "ts": ts });
+                match (command["op"].as_str(), command["ticket"].as_str()) {
+                    (Some("thread_brief_set"), _) => {
+                        let rev = command["rev"].as_u64().unwrap_or_default();
+                        let before = project.brief.take().filter(|brief| brief["rev"].as_u64() != Some(0));
+                        keep_brief(&mut project.brief, next(rev));
+                        project.brief_before = before.or(project.brief_before.take());
+                    }
+                    (op, Some(ticket)) => {
+                        let known = project.tickets.iter().find(|t| t["id"] == ticket).cloned();
+                        let mut shown = known.unwrap_or_else(|| json!({ "id": ticket, "by": "user", "createdAt": ts, "rev": 0 }));
+                        shown["ts"] = json!(ts);
+                        if op == Some("project_ticket_close") {
+                            shown["rev"] = json!(shown["rev"].as_u64().unwrap_or_default() + 1);
+                            shown["state"] = json!("closed");
+                        } else {
+                            shown["rev"] = json!(command["rev"].as_u64().unwrap_or_default() + 1);
+                            shown["title"] = command["title"].clone();
+                            shown["text"] = command["text"].clone();
+                            shown["state"] = json!("open");
+                        }
+                        keep_ticket(&mut project.tickets, shown);
+                    }
+                    _ => {}
+                }
+            });
+            sync_selected_if_matches(d, thread_id);
+            Ok(ActionOutcome::Ok)
+        })
+    }
+
+    /// Tells the main chat which thread a ticket became. The thread names the ticket too, so a chat
+    /// whose machine is off can hear it later.
+    fn close_started_ticket(&self, home: &str, ticket: &str, thread: &str) {
+        let machine = {
+            let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            d.thread_details.get(home).map(|detail| detail.summary.machine_id.clone())
+        };
+        let command = json!({ "op": "project_ticket_close", "thread": home, "ticket": ticket, "startedAs": thread });
+        let Some(machine) = machine else { return };
+        let engine = self.clone();
+        tokio::spawn(async move {
+            if let Err(err) = engine.send_live_command_and_await_ack(&machine, &command).await {
+                tracing::debug!("the ticket stays open until its machine hears of the thread: {err}");
+            }
+        });
+    }
+
     /// Never kept for a later retry: it acts on what the user sees right now.
     async fn directory_command(
         &self,
@@ -8936,12 +9308,17 @@ impl ClientEngine {
         }
     }
 
-    fn handle_relay_event(&self, event: RelayEvent) {
+    /// `from` is the connection that the event came from. One that was replaced, for example by a sign-in to
+    /// another server, can still report that it failed. That says nothing about the connection in use.
+    fn handle_relay_event(&self, from: &RelayHandle, event: RelayEvent) {
         let mut outbound: Vec<(RelayHandle, OutboundSyncAction)> = Vec::new();
         let mut hydrate_local_wakes: Option<String> = None;
         let mut trigger_local_reconcile = false;
         let mut finish_removal = None;
         let _ = self.mutate(|d| {
+            if !d.relay_handle.as_ref().is_some_and(|current| current.is_same(from)) {
+                return Ok(());
+            }
             retry_deferred_meta(d, &self.inner.store, false);
             match event {
                 RelayEvent::Connecting { attempt } => {
@@ -9125,6 +9502,7 @@ impl ClientEngine {
                                         },
                                     ));
                                 }
+                                device_profiles::request(d, &mut outbound);
                             }
                             if let Some(kr) = d.keyring.as_ref() {
                                 let known = kr.known_threads();
@@ -9166,6 +9544,7 @@ impl ClientEngine {
                             drain_verified_records(d, &self.inner.store);
                             retry_deferred_meta(d, &self.inner.store, true);
                             queue_thread_subscriptions(d, unlocked, &mut outbound);
+                            device_profiles::settle(d, &self.inner.store, &mut outbound);
                         }
                     }
                     RelayWireMessage::GrantsEnd { next, more, .. } => {
@@ -9197,6 +9576,7 @@ impl ClientEngine {
                             drain_verified_records(d, &self.inner.store);
                             retry_deferred_meta(d, &self.inner.store, true);
                             queue_thread_subscriptions(d, unlocked, &mut outbound);
+                            device_profiles::settle(d, &self.inner.store, &mut outbound);
                             finish_removal = device_removal::help_after(d, true);
                         }
                     }
@@ -9515,6 +9895,9 @@ impl ClientEngine {
                     {
                         ended_threads::handle_deletion(d, &self.inner.store, &raw, &mut outbound);
                     }
+                    RelayWireMessage::Unknown(raw) if raw["t"] == "acct" || raw["t"] == "accts_end" => {
+                        device_profiles::receive(d, &self.inner.store, raw, &mut outbound);
+                    }
                     RelayWireMessage::BlobReply(reply) => {
                         if let Some(waiter) = reply
                             .get("id")
@@ -9571,6 +9954,7 @@ impl ClientEngine {
         if trigger_local_reconcile {
             let engine = self.clone();
             tokio::spawn(async move {
+                engine.finish_leaving_account().await;
                 let _ = engine.reconcile_local_machine_and_offer(false).await;
             });
         }
@@ -10287,6 +10671,8 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
             == Some(true),
         supports_project_clone: inventory.get("projectClone").and_then(Value::as_bool)
             == Some(true),
+        supports_thread_brief: inventory.get("threadBrief").and_then(Value::as_bool) == Some(true),
+        supports_project_tickets: inventory.get("projectTickets").and_then(Value::as_bool) == Some(true),
         supports_workspace_changes: inventory.get("workspaceChanges").and_then(Value::as_bool)
             == Some(true),
         supports_thread_move: inventory.get("threadMove").and_then(Value::as_bool) == Some(true),
@@ -10632,6 +11018,7 @@ fn stored_thread_from_summary(summary: &ThreadSummaryView) -> StoredThread {
             "parentThread": summary.project.parent_thread_id,
             "createdAt": summary.project.created_at_ms,
             "continues": summary.project.continues,
+            "ticket": summary.project.ticket_id,
         }),
         unread: i64::from(summary.unread_count),
         pinned: summary.pinned,
@@ -11028,6 +11415,36 @@ fn persist_meta_cursor(d: &EngineData, store_mutex: &Mutex<Option<LocalStore>>, 
     }
 }
 
+/// The person's decision about a ticket is a field of the main chat, named after the ticket.
+const TICKET_MARK: &str = "ticketMark:";
+
+/// The synced fields about a task, with the time each was set.
+fn task_fields_of(ms: &MetaState) -> Map<String, Value> {
+    ms.fields
+        .iter()
+        .filter(|(name, _)| matches!(name.as_str(), "workStatus" | "group") || name.starts_with(TICKET_MARK))
+        .filter(|(_, (value, _))| !value.is_null())
+        .map(|(name, (value, hlc))| (name.clone(), json!({ "value": value, "at": hlc.wall })))
+        .collect()
+}
+
+fn keep_brief(slot: &mut Option<Value>, brief: Value) {
+    let rev = |brief: &Value| brief["rev"].as_u64().unwrap_or_default();
+    // A replay must not put an older version back.
+    if brief["text"].is_string() && slot.as_ref().is_none_or(|known| rev(known) <= rev(&brief)) {
+        *slot = Some(brief);
+    }
+}
+
+fn keep_ticket(tickets: &mut Vec<Value>, ticket: Value) {
+    let rev = |ticket: &Value| ticket["rev"].as_u64().unwrap_or_default();
+    match tickets.iter_mut().find(|known| known["id"] == ticket["id"]) {
+        Some(known) if rev(known) > rev(&ticket) => {}
+        Some(known) => *known = ticket,
+        None => tickets.push(ticket),
+    }
+}
+
 fn moved_to_of(ms: &MetaState) -> Option<String> {
     let (value, _) = ms.fields.get("movedTo")?;
     value.as_str().filter(|to| !to.is_empty()).map(str::to_owned)
@@ -11074,6 +11491,8 @@ fn apply_verified_meta_update(
                 detail.summary.work_status = ws;
             }
         }
+        let task_fields = task_fields_of(&ms);
+        update_thread_summary(d, thread_id, |summary| summary.project.task_fields = task_fields.clone());
         if let Some(to) = moved_to_of(&ms) {
             update_thread_summary(d, thread_id, |summary| {
                 summary.project.moved_to = Some(to.clone());
@@ -11606,11 +12025,7 @@ fn restore_verified_state_from_store(
             .get("mode")
             .and_then(Value::as_str)
             .and_then(parse_wire_permission_mode)
-            .unwrap_or(if rt == RuntimeId::Agy {
-                PermissionMode::ApprovalRequired
-            } else {
-                PermissionMode::AutoEdit
-            });
+            .unwrap_or(PermissionMode::AutoEdit);
         let permission_mode = match cap {
             Some(c) => PermissionMode::strictest(raw_mode, c),
             None => canonical_permission_mode(raw_mode),
@@ -11689,6 +12104,7 @@ fn restore_verified_state_from_store(
                 streaming_text: None,
                 streaming_reasoning: None,
                 is_running: false,
+                is_starting: false,
                 queued_messages: vec![],
                 context_used_tokens: 0,
                 context_limit_tokens: 200_000,
@@ -11803,6 +12219,8 @@ fn restore_verified_state_from_store(
                 .and_then(|(v, _)| v.as_str())
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned);
+            let task_fields = task_fields_of(&ms);
+            update_thread_summary(d, &tid, |summary| summary.project.task_fields = task_fields.clone());
             if let Some(to) = moved_to_of(&ms) {
                 update_thread_summary(d, &tid, |summary| {
                     summary.project.moved_to = Some(to.clone());
@@ -11892,10 +12310,12 @@ fn read_thread_identity(summary: &mut ThreadSummaryView, header: &Value) {
     let parent = other_thread("/parentThread").or_else(|| other_thread("/parent/thread"));
     let home = other_thread("/home");
     let continues = other_thread("/continues");
+    let ticket = other_thread("/ticket");
     let project = &mut summary.project;
     project.parent_thread_id = parent.or(project.parent_thread_id.take());
     project.home_thread_id = home.or(project.home_thread_id.take());
     project.continues = continues.or(project.continues.take());
+    project.ticket_id = ticket.or(project.ticket_id.take());
     if header.get("role").and_then(Value::as_str) == Some("project") {
         project.role = Some("project".into());
     }
@@ -12037,11 +12457,7 @@ fn apply_verified_record_body(
             .and_then(Value::as_str)
             .and_then(parse_wire_runtime_id)
             .unwrap_or(RuntimeId::Claude);
-        let base_default = if initial_rt == RuntimeId::Agy {
-            PermissionMode::ApprovalRequired
-        } else {
-            PermissionMode::AutoEdit
-        };
+        let base_default = PermissionMode::AutoEdit;
         let default_mode = match effective_cap_for(d, writer_id, initial_rt) {
             Some(c) => PermissionMode::strictest(base_default, c),
             None => base_default,
@@ -12089,6 +12505,7 @@ fn apply_verified_record_body(
                 streaming_text: None,
                 streaming_reasoning: None,
                 is_running: false,
+                is_starting: false,
                 queued_messages: vec![],
                 context_used_tokens: 0,
                 context_limit_tokens: 200_000,
@@ -12118,6 +12535,22 @@ fn apply_verified_record_body(
                 update_thread_summary(d, thread_id, |summary| {
                     summary.project.project_context = Some(data.clone());
                 });
+            }
+        }
+        "thread_brief" => {
+            let mut brief = data.clone();
+            brief["ts"] = json!(ts);
+            let current = item_id == "itm_brief";
+            update_thread_summary(d, thread_id, |summary| {
+                let project = &mut summary.project;
+                keep_brief(if current { &mut project.brief } else { &mut project.brief_before }, brief.clone());
+            });
+        }
+        "project_ticket" => {
+            if data["id"].is_string() && data["rev"].is_u64() {
+                let mut ticket = data.clone();
+                ticket["ts"] = json!(ts);
+                update_thread_summary(d, thread_id, |summary| keep_ticket(&mut summary.project.tickets, ticket.clone()));
             }
         }
         "thread_moved" => {
@@ -12748,6 +13181,7 @@ fn apply_verified_record_body(
                 request_id: request_id.clone(),
                 bind,
                 profile: data_text("profile"),
+                once_only: is_once_only(&data),
                 tool: data
                     .get("tool")
                     .or_else(|| data.get("type"))
@@ -12759,9 +13193,6 @@ fn apply_verified_record_body(
                     .or_else(|| data_text("path"))
                     .unwrap_or_else(|| "待审批操作".to_owned()),
                 command_complete: is_command && command.is_some() && !approval_asks_for_more(&data),
-                once_only: data["scope"]
-                    .as_array()
-                    .is_some_and(|scope| !scope.is_empty() && !scope.contains(&json!("session"))),
                 action: (approval_type.as_deref() == Some("tool"))
                     .then(|| data.get("action").cloned())
                     .flatten(),
@@ -13308,6 +13739,7 @@ fn apply_verified_record_body(
             }
             if let Some(detail) = d.thread_details.get_mut(thread_id) {
                 detail.is_running = running;
+                detail.is_starting = running && data["starting"] == true;
                 if !running {
                     detail.streaming_text = None;
                     detail.streaming_reasoning = None;
@@ -13734,6 +14166,14 @@ fn cut_long_texts(value: &mut Value, cut: &mut bool) {
         Value::Object(fields) => fields.values_mut().for_each(|field| cut_long_texts(field, cut)),
         _ => {}
     }
+}
+
+/// Whether an approval offers no answer for the rest of the session.
+fn is_once_only(data: &Value) -> bool {
+    let lists_without = |key: &str, wanted: &str| {
+        data.get(key).and_then(Value::as_array).is_some_and(|list| !list.iter().any(|entry| entry == wanted))
+    };
+    lists_without("choices", "approve_session") || lists_without("scope", "session")
 }
 
 /// The command of a record or an approval, written as a string, as an argv array or as `{ "shell": … }`.

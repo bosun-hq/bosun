@@ -690,6 +690,9 @@ async fn live_secret_requests_are_projected_sealed_to_the_machine_and_never_fake
             role: None,
             home: None,
             successor: None,
+            brief: None,
+            ticket: None,
+            tickets: vec![],
         }))
         .await
         .unwrap();

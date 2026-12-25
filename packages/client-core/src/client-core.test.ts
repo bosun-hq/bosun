@@ -48,6 +48,7 @@ import {
   MemoryLocalStore,
   PASTE_TEXT_LIMIT,
   permissionModesUpTo,
+  modeCeiling,
   processPastedText,
   runtimeCatalogs,
   saveDeviceKeys,
@@ -542,6 +543,11 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
 
     // Plan review strictly enforces thread permission ceiling & accepts inline step edits + decision forks
     expect(permissionModesUpTo("auto_edit")).toEqual(["read_only", "approval_required", "auto_edit"]);
+    expect(permissionModesUpTo("auto_edit", "agy")).toEqual(["approval_required", "auto_edit"]);
+    expect(modeCeiling({ permissionCap: "full_access", permissionCaps: { agy: "auto_edit" } }, "agy")).toBe("auto_edit");
+    // A daemon that names no modes for Antigravity only lets it ask.
+    expect(modeCeiling({ permissionCap: "full_access", permissionCaps: { claude: "full_access" } }, "agy")).toBe("approval_required");
+    expect(modeCeiling({ permissionCap: "full_access" }, "codex")).toBe("full_access");
     await expect(
       demo.reviewPlan("thr_kv_cache", "itm_kv_plan1", { start: true, mode: "full_access" }),
     ).rejects.toThrow(/权限上限/);
@@ -2070,6 +2076,18 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
     const plain = await session.createThread({ ...base, text: "", attachments: [file] });
     expect(sent).toEqual([[plain, "", [file]]]);
     expect(created[0]).not.toHaveProperty("role");
+
+    // Antigravity starts in the same mode, unless its machine still runs a daemon that only lets it ask.
+    const agy = { ...base, runtimeId: "agy" as const, text: "" };
+    const { machinesMap } = session as unknown as { machinesMap: Map<string, unknown> };
+    for (const permissionCaps of [{ claude: "full_access" }, { claude: "full_access", agy: "full_access" }]) {
+      machinesMap.set(base.machineId, { id: base.machineId, permissionCaps });
+      await session.createThread(agy);
+    }
+    machinesMap.delete(base.machineId);
+    expect(created.splice(1).map(body => [body.mode, body.profile])).toEqual([
+      ["approval_required", "agy_native_default"], ["auto_edit", "agy_native_default"],
+    ]);
 
     const chat = await session.createThread({ ...base, role: "project", title: "接口性能", text: "" });
     expect(created[1]).toMatchObject({ role: "project", title: "接口性能", project: null });

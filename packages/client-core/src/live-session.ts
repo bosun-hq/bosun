@@ -12,6 +12,7 @@ import {
   AccountSettingsSubscription,
   readUserS3StorageSetting,
 } from "@bosun/identity/account-settings";
+import { DeviceProfiles, sealDeviceProfile } from "@bosun/identity/device-profile";
 import {
   authenticateThreadMeta,
   buildCommand,
@@ -73,6 +74,8 @@ import {
   type MetaEnvelope,
   type ContextEdit,
   type MetaState,
+  type TicketMark,
+  type WorkStatus,
   type MetaStreamCursor,
   type MetaUpdate,
   type PermissionMode,
@@ -111,8 +114,11 @@ import { isRuntimeSignedIn, RUNTIME_REGISTRY, runtimeMeta, startingMode } from "
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { isUsageAllowed, usageHistory } from "./models/usage-history.ts";
 import { followUpReply, messageAttachments, parseQuestionAnswer, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
+import { answerChildApproval } from "./child-approval.ts";
+import { applyTaskMeta, type TaskMetaBody } from "./models/task-marks.ts";
 import { toolRunOf } from "./models/tool-runs.ts";
 import { forgetDiffNotes } from "./diff-note-store.ts";
+import { browserDeviceProfile } from "./device-profile.ts";
 import { MemoryLocalStore, type ProjectionBatch, type WebLocalStore } from "./indexeddb-local-store.ts";
 import { readWorkspaceChanges, readWorkspaceDiff } from "./models/workspace-changes.ts";
 import { decodeTree, projectFile, type FileNode, type ProjectFile } from "./models/project-files.ts";
@@ -251,6 +257,7 @@ export interface WebLiveSessionOptions {
 
 const SETTING_WAITING_MESSAGES = "waiting_messages.v0";
 const SETTING_DEVS_CACHE = "sync.devs.v0";
+const SETTING_DEVICE_PROFILE_REV = "device_profile_rev.v0";
 const SETTING_GRANTS_CACHE = "sync.grants.v0";
 const SETTING_DELETIONS = "sync.deletions.v0";
 const SETTING_GRANT_CURSOR = "sync.grant_cursor.v0";
@@ -295,6 +302,7 @@ interface ThreadStreamState {
 interface ThreadRunEntry {
   status: string;
   pos: ReadPosition;
+  starting: boolean;
 }
 
 export type NativePushOutcome = "registered" | "token_in_use" | "unavailable";
@@ -698,7 +706,7 @@ function recordBodyToTimelineItem(
         id: body.item,
         requestId: typeof data.request === "string" ? data.request : body.item,
         bindDigest: typeof data.bind === "string" ? data.bind : "",
-        ...(typeof data.profile === "string" ? { profile: data.profile } : {}),
+        ...(typeof data.profile === "string" && data.profile ? { profile: data.profile } : {}),
         type: approvalType,
         who: machineName,
         cwd: approvalCwd(data),
@@ -1003,6 +1011,10 @@ export class WebLiveSession implements BosunDataSource {
     | undefined;
   private readonly allowInsecureLoopback: boolean;
   private accountSettingsSub: AccountSettingsSubscription | null = null;
+  private deviceProfiles: DeviceProfiles | null = null;
+  /** This connection has read every row of the account, so a missing own name really is missing. */
+  private deviceProfilesRead = false;
+  private readonly ownProfile = browserDeviceProfile();
   private readonly listeners = new Set<(event: DataEvent) => void>();
 
   private device: DeviceIdentity | null = null;
@@ -1392,6 +1404,20 @@ export class WebLiveSession implements BosunDataSource {
     return this.state;
   }
 
+  async reconnect(): Promise<void> {
+    if (this.closed || this.state === "connected") return;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    const stuck = this.socket;
+    this.socket = null;
+    try {
+      stuck?.close(1000, "retry");
+    } catch {
+      // A socket that never opened can refuse to close.
+    }
+    this.connect();
+  }
+
   machines(): Machine[] {
     return [...this.machinesMap.values()];
   }
@@ -1606,6 +1632,7 @@ export class WebLiveSession implements BosunDataSource {
         const securityCode = Array.from({ length: 8 }, (_, idx) => hex.slice(idx * 4, idx * 4 + 4));
         const machine = this.machinesMap.get(entry.device);
         const isCurrent = entry.device === this.deviceId;
+        const profile = isCurrent ? this.ownProfile : this.deviceProfiles?.get(entry.device);
         const online: boolean | undefined = isCurrent
           ? this.state === "connected"
           : machine
@@ -1615,9 +1642,9 @@ export class WebLiveSession implements BosunDataSource {
               : undefined;
         out.set(entry.device, {
           device: entry.device,
-          name: machine?.name ?? (isCurrent ? thisClient().name : `${entry.role === "machine" ? "机器" : "客户端"} ${entry.device.slice(-4)}`),
+          name: machine?.name ?? profile?.name ?? (entry.role === "machine" ? "运行机器" : "未命名设备"),
           role: entry.role,
-          platform: machine?.os ?? (isCurrent ? thisClient().platform : ""),
+          platform: machine?.os ?? profile?.platform ?? (entry.role === "machine" ? "" : "客户端"),
           addedAt: entry.at,
           current: isCurrent,
           ...(online !== undefined ? { online } : {}),
@@ -1978,7 +2005,7 @@ export class WebLiveSession implements BosunDataSource {
         this.pendingCommands.delete(msg.id);
         if (refused) {
           clearTimeout(refused.timer);
-          refused.reject(new ProtocolError(code, isRejectionCode(code) ? rejectionText(code) : `没有发出去，中继没有接收（${code}）。请重试。`));
+          refused.reject(new ProtocolError(code, isRejectionCode(code) ? rejectionText(code) : "没有发出去，请重试。"));
         }
         await this.localStore.acknowledge(msg.id);
         return;
@@ -2188,6 +2215,7 @@ export class WebLiveSession implements BosunDataSource {
         return;
       }
       await this.applyGrant(msg);
+      if (msg.scope === this.accountId) await this.settleDeviceProfiles();
       return;
     }
 
@@ -2210,6 +2238,7 @@ export class WebLiveSession implements BosunDataSource {
       } else {
         // Every key is here now. Threads still waiting pass over the records that do not open.
         this.grantsSynced = true;
+        await this.settleDeviceProfiles();
         for (const threadId of [...this.blockedThreads]) await this.followThread(threadId);
         this.resumeRemoval();
       }
@@ -2219,6 +2248,12 @@ export class WebLiveSession implements BosunDataSource {
     if (type === "acct" || type === "accts_end") {
       if (this.accountSettingsSub) this.accountSettingsSub.receive(msg);
       else this.pendingAcctMessages.push(msg);
+      if (type === "acct") {
+        if (this.deviceProfiles?.receive(msg)) this.emit({ type: "devices" });
+      } else if (msg.more === false && msg.account === this.accountId) {
+        this.deviceProfilesRead = true;
+        await this.settleDeviceProfiles();
+      }
       return;
     }
 
@@ -3276,11 +3311,11 @@ export class WebLiveSession implements BosunDataSource {
     return rs;
   }
 
-  private observeRunRecord(threadId: ThreadId, runId: string, status: string, pos: ReadPosition): void {
+  private observeRunRecord(threadId: ThreadId, runId: string, status: string, pos: ReadPosition, starting: boolean): void {
     const rs = this.runStateOf(threadId);
     const prev = rs.runs.get(runId);
     if (!prev || compareReadPosition(pos, prev.pos) >= 0) {
-      rs.runs.set(runId, { status, pos });
+      rs.runs.set(runId, { status, pos, starting });
     }
     if (!rs.latestRunPos || compareReadPosition(pos, rs.latestRunPos) >= 0) {
       rs.latestRunId = runId;
@@ -3311,7 +3346,12 @@ export class WebLiveSession implements BosunDataSource {
         : snap.summary.unread > 0
           ? "new_result"
           : null;
-    const changed = snap.summary.running !== nextRunning || snap.summary.badge !== nextBadge;
+    const run = this.threadRuns.get(threadId);
+    const nextStarting = nextRunning && Boolean(run?.latestRunId && run.runs.get(run.latestRunId)?.starting);
+    const changed = snap.summary.running !== nextRunning || snap.summary.badge !== nextBadge
+      || Boolean(snap.summary.starting) !== nextStarting;
+    if (nextStarting) snap.summary.starting = true;
+    else delete snap.summary.starting;
     snap.summary.running = nextRunning;
     snap.summary.badge = nextBadge;
     return changed;
@@ -3366,6 +3406,7 @@ export class WebLiveSession implements BosunDataSource {
     const movedTo = ms?.movedTo?.value;
     if (typeof movedTo === "string") snap.summary.movedTo = movedTo;
     else delete snap.summary.movedTo;
+    applyTaskMeta(snap.summary, ms);
     this.applyContextEditsMeta(snap.summary, ms);
     const readUpTo = ms?.readUpTo?.value as ReadPosition | undefined;
     const latestIn = this.threadLatestIncomingPos.get(threadId);
@@ -3664,6 +3705,23 @@ export class WebLiveSession implements BosunDataSource {
     if (!this.device || !this.hlcClock) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
     const update: MetaUpdate = { field: "archived", value: archived, hlc: this.hlcClock.tick() };
     await this.applyAndPublishMeta(threadId, update);
+  }
+
+  private async publishTaskMeta(threadId: ThreadId, body: TaskMetaBody): Promise<void> {
+    if (!this.device || !this.hlcClock) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
+    await this.applyAndPublishMeta(threadId, { ...body, hlc: this.hlcClock.tick() } as MetaUpdate);
+  }
+
+  async setThreadWorkStatus(threadId: ThreadId, value: WorkStatus | null): Promise<void> {
+    await this.publishTaskMeta(threadId, { field: "workStatus", value });
+  }
+
+  async setThreadGroup(threadId: ThreadId, group: string | null): Promise<void> {
+    await this.publishTaskMeta(threadId, { field: "group", value: group?.trim() || null });
+  }
+
+  async setTicketMark(chatId: ThreadId, ticketId: string, { done, group }: TicketMark): Promise<void> {
+    await this.publishTaskMeta(chatId, { field: `ticketMark:${ticketId}`, value: { done, group: group?.trim() || null } });
   }
 
   /** Takes one reply to a file read. Every reply restarts the wait, so a large file does not time out on its way. */
@@ -3988,7 +4046,8 @@ export class WebLiveSession implements BosunDataSource {
     const streamState = this.streamStateOf(threadId);
     const known = this.threadRuns.get(threadId)?.runs.get(body.item);
     if (known && compareReadPosition(pos, known.pos) < 0) return;
-    this.observeRunRecord(threadId, body.item, body.status, pos);
+    const starting = (body.data as Record<string, unknown> | undefined)?.starting === true;
+    this.observeRunRecord(threadId, body.item, body.status, pos, starting);
     if (isTerminalRunStatus(body.status)) {
       if (streamState.assistant) streamState.finalizedItems.add(streamState.assistant.itemId);
       if (streamState.reasoning) streamState.finalizedItems.add(streamState.reasoning.itemId);
@@ -4493,7 +4552,7 @@ export class WebLiveSession implements BosunDataSource {
     target: string,
     body: { op: string; [k: string]: unknown },
     threadId?: string,
-    options?: { persistOutbox?: boolean; ackTimeoutMs?: number; file?: FileRequest },
+    options?: { persistOutbox?: boolean; ackTimeoutMs?: number; file?: FileRequest; onSent?: () => void },
   ): Promise<{ envelope: CommandEnvelope; result: Record<string, unknown> }> {
     if (!this.device) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
     if (!this.online) {
@@ -4549,6 +4608,7 @@ export class WebLiveSession implements BosunDataSource {
       if (persistOutbox) await this.localStore.acknowledge(id);
       throw new ProtocolError("offline", rejectionText("offline"));
     }
+    options?.onSent?.();
     try {
       const result = await ackPromise;
       return { envelope, result };
@@ -4834,8 +4894,8 @@ export class WebLiveSession implements BosunDataSource {
 
   async approveSubtask(subtaskId: string, decision: "approve_once" | "decline"): Promise<void> {
     const task = this.subtasks().find(s => s.id === subtaskId);
-    if (!task) throw new ProtocolError("unknown_task", "未找到对应子任务");
-    await this.approve(task.parentThreadId, subtaskId, decision);
+    if (!task) throw new ProtocolError("unknown_task", rejectionText("unknown_task"));
+    await answerChildApproval(this, task, decision);
   }
 
   async cancelSubtask(subtaskId: string): Promise<void> {
@@ -4909,8 +4969,19 @@ export class WebLiveSession implements BosunDataSource {
       ...(input.continues ? { continues: input.continues } : {}),
       ...(input.expiresAt ? { expiresAt: input.expiresAt } : {}),
     };
+    const text = brief && !keepsBrief ? `${input.text}\n\n${brief.text}` : input.text;
+    // The machine takes commands in order, so the message doesn't wait for the answer to the first one. Without the
+    // thread it is refused.
+    let early: Promise<unknown> | undefined;
+    const sendEarly = () => {
+      early = this.signDispatchAndAwaitAck(input.machineId, {
+        op: "send", thread: descriptor.thread, delivery: "new", text,
+      }, descriptor.thread, { ackTimeoutMs: (ackTimeoutMs ?? this.commandAckTimeoutMs) + this.commandAckTimeoutMs });
+      early.catch(() => {});
+    };
     await this.signDispatchAndAwaitAck(input.machineId, createBody, descriptor.thread, {
       ...(ackTimeoutMs ? { ackTimeoutMs } : {}),
+      ...(target?.online && input.text.trim() && !input.attachments?.length ? { onSent: sendEarly } : {}),
     });
 
     // The new Thread names the ticket, so this is only for the main chat's agent. A machine that is off reads it later.
@@ -4964,9 +5035,19 @@ export class WebLiveSession implements BosunDataSource {
       for (const other of linked) void this.linkThread(descriptor.thread, other.id, true).catch(() => {});
     }
     try {
-      await this.followThread(descriptor.thread);
-      if (input.text.trim() || input.attachments?.length) {
-        const text = brief && !keepsBrief ? `${input.text}\n\n${brief.text}` : input.text;
+      const following = this.followThread(descriptor.thread);
+      if (early) {
+        // The message is on its way whether or not this device can read the thread yet.
+        following.catch(() => {});
+        await early.catch((err: unknown) => {
+          // It got there before the thread, so it certainly did not run.
+          if (err instanceof ProtocolError && err.code === "unknown_thread") return this.sendMessage(descriptor.thread, text);
+          throw err;
+        });
+      }
+      if (early) await following.catch(() => {});
+      else await following;
+      if (!early && (input.text.trim() || input.attachments?.length)) {
         await this.sendMessage(descriptor.thread, text, input.attachments);
       }
     } catch (err) {
@@ -5362,6 +5443,8 @@ export class WebLiveSession implements BosunDataSource {
       this.keyrings.set(this.accountId, accountKeys);
     }
     this.accountSettingsSub = null;
+    this.deviceProfiles ??= new DeviceProfiles({ list: this.list, accountKeys });
+    this.deviceProfilesRead = false;
     this.pendingAcctMessages.length = 0;
     const sub = new AccountSettingsSubscription(
       { list: this.list, accountKeys },
@@ -5380,6 +5463,32 @@ export class WebLiveSession implements BosunDataSource {
     for (const queued of this.pendingAcctMessages.splice(0)) {
       sub.receive(queued);
     }
+  }
+
+  /** Reads names that waited for a key, and tells the account what this browser is called. */
+  private async settleDeviceProfiles(): Promise<void> {
+    const profiles = this.deviceProfiles;
+    if (!profiles) return;
+    if (profiles.retryWaiting()) this.emit({ type: "devices" });
+    const ctx = { list: this.list, accountKeys: this.keyrings.get(this.accountId)! };
+    const next = this.device && this.deviceProfilesRead ? profiles.next(this.device.device, this.ownProfile) : null;
+    if (!next || !this.device) return;
+    let envelope: ReturnType<typeof sealDeviceProfile>;
+    try {
+      // Another tab of this browser is the same device: each revision is taken once, and before it is sent.
+      let rev = next.rev;
+      await this.localStore.updateSetting(this.accountId, SETTING_DEVICE_PROFILE_REV, stored => {
+        const used = stored as { key?: unknown; rev?: unknown } | null | undefined;
+        if (used?.key === next.key && typeof used.rev === "number") rev = Math.max(rev, used.rev + 1);
+        return { key: next.key, rev };
+      });
+      envelope = sealDeviceProfile(ctx, this.device, this.ownProfile, rev, Date.now());
+    } catch {
+      return; // Storage is closed, or this device was just removed. The next connection tries again.
+    }
+    if (this.socket?.readyState !== WebSocket.OPEN) return;
+    this.sendWire(envelope as unknown as Record<string, unknown>);
+    profiles.receive(envelope);
   }
 
   private resolveUserS3Config(storageId: string): UserS3StorageConfig | null {
