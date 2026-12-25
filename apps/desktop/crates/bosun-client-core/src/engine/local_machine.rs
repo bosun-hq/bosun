@@ -181,7 +181,7 @@ impl ClientEngine {
                 matches!(d.state.auth_state, AuthState::LocalOnly).then(|| LocalDaemon::of(&d))
             };
             if let Some(daemon) = local_only {
-                self.restart_for_local_use(daemon).await?;
+                Box::pin(self.restart_for_local_use(daemon)).await?;
                 return Ok(Outcome::Skipped);
             }
         }
@@ -450,7 +450,7 @@ impl ClientEngine {
             });
         };
         let (mut outdated, mut status) = inspect().await?;
-        if status.silent && self.stop_if_silent(&target.daemon).await? {
+        if status.silent && Box::pin(self.stop_if_silent(&target.daemon)).await? {
             (outdated, status) = inspect().await?;
         }
         set_running(status.running);

@@ -2,6 +2,7 @@
 //! and Live (`ClientEngine::new_live(...)`) modes with reactive `broadcast` + `watch` streams.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::pin::Pin;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -3591,7 +3592,15 @@ impl ClientEngine {
     }
 
     /// Dispatches a `ClientAction` and broadcasts any state transitions.
-    pub async fn dispatch(&self, action: ClientAction) -> Result<ActionOutcome, EngineError> {
+    pub fn dispatch(
+        &self,
+        action: ClientAction,
+    ) -> Pin<Box<dyn Future<Output = Result<ActionOutcome, EngineError>> + Send + '_>> {
+        // Its state is large: on the heap it does not fill the stack of whoever waits for it.
+        Box::pin(self.carry_out(action))
+    }
+
+    async fn carry_out(&self, action: ClientAction) -> Result<ActionOutcome, EngineError> {
         match action {
             ClientAction::SelectThread { thread_id } => {
                 let mut outbound_meta_raw: Vec<(RelayHandle, String)> = Vec::new();
