@@ -53,9 +53,9 @@ test("only the iOS shell's own channel counts as a shell", () => {
 });
 
 test("a refused call rejects with the shell's code", async () => {
-  const { shell } = fakeShell({ "app.start": () => ({ version: "1.2.3", build: "4", launchUrl: null }), "browser.open": () => { throw new Error("no"); } });
+  const { shell } = fakeShell({ "app.start": () => ({ version: "1.2.3", build: "4", launchUrl: null }), "auth.signIn": () => { throw new Error("no"); } });
   expect(await shell.start()).toEqual({ version: "1.2.3", build: "4", launchUrl: null });
-  await expect(shell.openExternal("https://example.test")).rejects.toMatchObject({ code: "failed", message: "no" });
+  await expect(shell.signIn("https://example.test")).rejects.toMatchObject({ code: "failed", message: "no" });
 });
 
 test("a request uploads in parts and streams the answer", async () => {

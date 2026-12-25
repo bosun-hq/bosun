@@ -68,6 +68,14 @@ final class ShellNetwork: NSObject {
         return url?.scheme == "https" || url?.scheme == "wss"
     }
 
+    static var usesTestServer: Bool {
+        #if DEBUG
+        ProcessInfo.processInfo.environment["BOSUN_TEST_SERVER"] != nil
+        #else
+        false
+        #endif
+    }
+
     /// In a debug build, the address on the test server that stands for the service's address.
     static func destination(_ url: URL) -> URL {
         #if DEBUG
