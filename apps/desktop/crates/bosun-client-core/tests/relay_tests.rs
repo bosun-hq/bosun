@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use bosun_client_core::{
     ActionOutcome, ApprovalDecision, QuestionAnswer, QuestionReply, AttentionKind, BackoffSchedule, ClientAction, ClientEngine, ConnectionState,
-    CreateThreadRequest, SuccessorRequest, EngineError, LimitResume, LiveEngineConfig, PlanDecision, PlanReviewStatus,
+    CreateThreadRequest, SuccessorRequest, EngineError, LimitResume, ThreadFork, LiveEngineConfig, PlanDecision, PlanReviewStatus,
     RelayClient, RelayClientConfig, RelayEvent, RelayWireMessage, SubtaskStatus, TimelineItemView,
     build_signed_command, open_signed_command,
 };
@@ -592,6 +592,11 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
                     "disposition": "applied",
                     "handoff": { "fromAttempt": body["attempt"], "text": "what goes along" },
                 }),
+                "thread_fork" => {
+                    assert_eq!((&body["item"], &body["mode"], &body["workspace"]), (&json!("itm_a"), &json!("read_only"), &json!("shared")));
+                    assert_eq!((&body["method"], &body["expectedRuntimeEpoch"]), (&json!("context"), &json!(0)));
+                    json!({ "op": "command_result", "replyTo": env.id, "outcome": "accepted", "disposition": "applied" })
+                }
                 "limit_resume" => {
                     assert_eq!(body["origin"], "user");
                     assert_eq!((&body["pauseId"], &body["run"]), (&json!("pause_1"), &json!("run_limited")));
@@ -932,6 +937,20 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
         let outcome = engine.dispatch(ClientAction::ResumeLimit(answer(now))).await.unwrap();
         assert!(matches!(outcome, ActionOutcome::LimitResumed { goes_on } if goes_on == now), "{outcome:?}");
     }
+
+    // 3b. A fork of the thread is there before its first record, on the same machine and in the mode that was asked for.
+    let fork = ThreadFork {
+        thread: thread_id.clone(),
+        item: "itm_a".into(),
+        nonce: "B".repeat(22),
+        mode: PermissionMode::ReadOnly,
+        workspace: "shared".into(),
+    };
+    let ActionOutcome::ThreadCreated { thread_id: forked } = engine.dispatch(ClientAction::ForkThread(fork)).await.unwrap() else {
+        panic!("a thread")
+    };
+    let forked = engine.all_thread_details().remove(&forked).unwrap().summary;
+    assert_eq!((forked.title.as_str(), &forked.machine_id, forked.permission_mode), ("新会话", &machine_id.device, PermissionMode::ReadOnly));
 
     // 4. Antigravity (agy) thread creation keeps the chosen mode and sends its profile
     let agy_created = engine

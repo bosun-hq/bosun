@@ -71,6 +71,7 @@ export function readMachineReport(inventory: Readonly<Record<string, unknown>>):
     ...(inventory.scratchDirectoryManagement === true && { supportsScratchDirectories: true }),
     ...(inventory.projectRemoval === true && { supportsProjectRemoval: true }),
     ...(inventory.threadDeletion === true && { supportsThreadDeletion: true }),
+    ...(inventory.threadFork === true && { supportsFork: true }),
     ...(inventory.taskOrchestrationV1 === true && { runsSubtasks: true }),
     ...(inventory.taskProfileChildren === true && { runsSubtaskProfiles: true }),
     ...(mcpServers && { mcpServers }),

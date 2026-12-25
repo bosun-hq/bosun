@@ -1701,7 +1701,7 @@ a:focus-visible,
 
 .bosun-sidebar-thread__detail {
   min-width: 0;
-  flex: 0 2 auto;
+  flex: none;
   max-width: 44%;
   font-size: 12px;
   line-height: 16px;

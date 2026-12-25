@@ -21,7 +21,9 @@ import {
   readProjectFolders,
   readUsageConsent,
   WORKSPACE_CLEANUP_DELAYS,
+  parseForkedFrom,
   type FolderNavigation,
+  type ForkSeedChoice,
   type ProjectFolders,
   type RecordBody,
   type TicketMark,
@@ -68,7 +70,8 @@ import { readProjectContext, readThreadResult, type ProjectContext } from "./mod
 import { AccountHttpError, type FetchLike } from "./web-account.ts";
 import { parseQuestionPrompts } from "./models/question-prompts.ts";
 import { localMachineErrorText } from "./models/local-machine-text.ts";
-import { noticeItem } from "./models/notices.ts";
+import { compactionItem, noticeItem } from "./models/notices.ts";
+import { commandFailure } from "./models/command-failure.ts";
 import { readRetryOffer } from "./models/task-offers.ts";
 import { readSubtaskMoves } from "./models/reassign.ts";
 import { readAttemptPause, readThreadPause, usageLimitNotice } from "./models/usage-limits.ts";
@@ -128,6 +131,7 @@ import type {
   TimelineItem,
   UnifiedFileDiff,
   UsageBucket,
+  ForkThreadInput,
   LimitResumeInput,
   UsageLimitChoice,
   UsageModelRow,
@@ -352,6 +356,7 @@ interface RustThreadSummary {
   createdAtMs?: number;
   homeThreadId?: string;
   continues?: string;
+  forkedFrom?: unknown;
   move?: unknown;
   movedTo?: string;
   localChanges?: boolean;
@@ -409,6 +414,8 @@ interface RustThreadDetail {
   changedFiles?: string[];
   /** The agents of the items that the thread's current agent did not write. */
   itemRuntimes?: Record<string, string>;
+  /** The run of each message, and whether the person began it with that message. */
+  turns?: Record<string, { run: string; opens?: boolean }>;
 }
 
 /** A sign-in to another account waits until the person agrees that this computer leaves the old one. */
@@ -1432,12 +1439,14 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     const briefBefore = t.briefBefore && readThreadBrief(t.briefBefore, t.briefBefore.ts);
     const tickets = (t.tickets ?? []).flatMap(ticket => readProjectTicket(ticket, ticket.ts) ?? []);
     const move = readThreadMove(t.move, validBridgeTimestamp((t.move as { at?: unknown } | undefined)?.at));
+    const forkedFrom = parseForkedFrom(t.forkedFrom);
     const result = t.result ? readThreadResult(t.result, t.result.ts) : undefined;
     return {
       id: t.id,
       ...(derivedParent ? { parentThreadId: derivedParent } : {}),
       ...(t.homeThreadId ? { homeThreadId: t.homeThreadId } : {}),
       ...(t.continues ? { continues: t.continues } : {}),
+      ...(forkedFrom && forkedFrom.sourceThread !== t.id ? { forkedFrom } : {}),
       ...(move ? { move } : {}),
       ...(t.movedTo ? { movedTo: t.movedTo } : {}),
       ...(t.localChanges ? { localChanges: true } : {}),
@@ -1595,6 +1604,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     const subtasksById = new Map((this.snapshot.state.subtasks ?? []).map(s => [s.id, s]));
     const previews = this.snapshot.artifactPreviews ?? {};
 
+    const turnOf = (id: string) => {
+      const turn = detail.turns?.[id];
+      return turn && { run: turn.run, ...(turn.opens ? { opensTurn: true as const } : {}) };
+    };
     const items: TimelineItem[] = [];
     for (const raw of detail.timeline) {
       const kind = String(raw.kind ?? "");
@@ -1610,6 +1623,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           ts,
           from: "这台设备",
           ...(raw.steer ? { steer: true } : {}),
+          ...turnOf(id),
           ...messageAttachments(raw.files),
         });
       } else if (kind === "assistant_message") {
@@ -1619,6 +1633,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           md: String(raw.markdown ?? ""),
           streaming: Boolean(raw.streaming),
           ...(raw.interrupted ? { interrupted: true } : {}),
+          ...turnOf(id),
           runtime,
           ts,
         });
@@ -1984,7 +1999,9 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         const failed = raw.tone === "error";
         const data = raw.data && typeof raw.data === "object" ? (raw.data as Record<string, unknown>)
           : { [failed ? "message" : "title"]: raw.text, level: raw.tone };
-        const notice = data.code === "usage_limited" && data.failure
+        const notice = typeof raw.compaction === "string"
+          ? compactionItem(id, raw.compaction, data, ts)
+          : data.code === "usage_limited" && data.failure
           ? usageLimitNotice({ item: String(data.item), status: "failed", data: { failure: data.failure, endedAt: ts }, ts })
           : noticeItem(failed ? "error" : "notice", id, data, ts, this.machineNameOf);
         if (notice) items.push(notice);
@@ -2837,6 +2854,27 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       }
     }
     return threadId;
+  }
+
+  /** Forks whose answer never came, by what they start from. */
+  private readonly unansweredForks = new Map<string, string>();
+
+  async forkThread({ threadId, item, mode, workspace }: ForkThreadInput): Promise<ThreadId> {
+    const key = `${threadId}\n${item}`;
+    const nonce = this.unansweredForks.get(key) ?? b64u(crypto.getRandomValues(new Uint8Array(16)));
+    this.unansweredForks.set(key, nonce);
+    try {
+      const outcome = await this.dispatchAction({ kind: "forkThread", thread: threadId, item, nonce, mode, workspace });
+      this.unansweredForks.delete(key);
+      return String(outcome.threadId ?? "");
+    } catch (err) {
+      if (commandFailure(err).kind !== "unknown") this.unansweredForks.delete(key);
+      throw err;
+    }
+  }
+
+  async settleFork(threadId: ThreadId, item: string, attempt: string, choice: ForkSeedChoice): Promise<void> {
+    await this.dispatchAction({ kind: "settleFork", thread: threadId, item, attempt, choice });
   }
 
   private async changeTask(threadId: ThreadId, change: Record<string, unknown> & { type: string }): Promise<void> {

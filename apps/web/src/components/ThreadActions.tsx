@@ -5,6 +5,7 @@ import {
 } from "@bosun/client-core";
 import type { WorkStatus } from "@bosun/protocol";
 import { Bullets, Button, ErrorLine, Field, Modal } from "./kit.tsx";
+import { ForkDialog, type ForkRequest, type ForkStart } from "./Fork.tsx";
 import { isThreadMovedOrMoving } from "./MoveThread.tsx";
 import { threadTicket } from "./sidebar-model.ts";
 
@@ -28,6 +29,10 @@ export interface ThreadActions {
   rename(thread: ThreadSummary): void;
   /** Opens the dialog that asks whether to delete the thread for good. */
   remove(thread: ThreadSummary): void;
+  /** Opens the dialog that starts a new thread from a message of this one. */
+  fork(request: ForkRequest): void;
+  /** What the person has to attach again before the first message of a fork. */
+  reattach(id: ThreadId): readonly string[] | undefined;
   openProjectSettings(): void;
 }
 
@@ -36,9 +41,11 @@ const Context = createContext<ThreadActions | null>(null);
 export const useThreadActions = () => useContext(Context);
 
 /** What can be done with a thread from its menu. The dialogs live here because a sidebar row and its menu can go away under them. */
-export function ThreadActionsProvider({ source, onDeleted, onOpenProjectSettings, children }: {
+export function ThreadActionsProvider({ source, onDeleted, onForked, onOpenProjectSettings, children }: {
   source: BosunDataSource;
   onDeleted: (id: ThreadId) => void;
+  /** Opens the new thread, with what the person can send first. */
+  onForked: (id: ThreadId, draft: string) => void;
   onOpenProjectSettings: () => void;
   children: ReactNode;
 }) {
@@ -46,6 +53,8 @@ export function ThreadActionsProvider({ source, onDeleted, onOpenProjectSettings
   const [failures, setFailures] = useState<ReadonlyMap<ThreadId, string>>(new Map());
   const [renaming, setRenaming] = useState<ThreadSummary | null>(null);
   const [removing, setRemoving] = useState<ThreadSummary | null>(null);
+  const [forking, setForking] = useState<ForkRequest | null>(null);
+  const [reattach, setReattach] = useState<ReadonlyMap<ThreadId, readonly string[]>>(new Map());
   const busy = useRef(new Set<ThreadId>());
   const openSettings = useRef(onOpenProjectSettings);
   openSettings.current = onOpenProjectSettings;
@@ -82,14 +91,24 @@ export function ThreadActionsProvider({ source, onDeleted, onOpenProjectSettings
       }),
       rename: setRenaming,
       remove: setRemoving,
+      fork: setForking,
+      reattach: id => reattach.get(id),
       openProjectSettings: () => openSettings.current(),
     };
-  }, [source, pending, failures]);
+  }, [source, pending, failures, reattach]);
+
+  const forked = (from: ThreadId) => (id: ThreadId, { draft, reattach: names }: ForkStart, archive: boolean) => {
+    setForking(null);
+    if (names.length > 0) setReattach(known => new Map(known).set(id, names));
+    onForked(id, draft);
+    if (archive) void actions.setArchived(from, true);
+  };
 
   return (
     <Context.Provider value={actions}>
       {children}
       {renaming && <RenameDialog source={source} thread={renaming} onClose={() => setRenaming(null)} />}
+      {forking && <ForkDialog source={source} request={forking} onClose={() => setForking(null)} onForked={forked(forking.thread.id)} />}
       {removing && <DeleteDialog source={source} thread={removing} onClose={() => setRemoving(null)} onDeleted={onDeleted} />}
     </Context.Provider>
   );

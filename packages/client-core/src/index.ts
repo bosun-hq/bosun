@@ -44,6 +44,7 @@ export * from "./models/project-homes.ts";
 export * from "./models/project-index.ts";
 export * from "./models/thread-chain.ts";
 export * from "./models/thread-links.ts";
+export * from "./models/thread-fork.ts";
 export * from "./models/text-search.ts";
 export * from "./models/project-search.ts";
 export * from "./models/repositories.ts";

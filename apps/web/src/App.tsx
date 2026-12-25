@@ -1619,6 +1619,10 @@ function BosunShell({
         setPaletteOpen(false);
         setDesktopSettings({ section: "projects" });
       }}
+      onForked={(id, draft) => {
+        openThread(id);
+        if (draft) workspace.setPaneDraftText(workspace.focusedPane.id, id, draft);
+      }}
       onDeleted={id => {
         const { focusedPane } = workspace;
         const open = (focusedPane.threadId ?? activeThreadId) === id;
