@@ -781,6 +781,15 @@ export interface PendingDeviceJoin {
 /** `ask` until the person has answered; `available` once they said no or starting it failed. */
 export type LocalMachineOffer = "ask" | "available";
 
+/** The computer that the desktop app runs on. `step` is set only while it is being connected. */
+export interface LocalMachineInfo {
+  name: string;
+  platform: string;
+  step?: LocalMachineStep;
+}
+
+export type LocalMachineStep = "installing" | "starting" | "pairing" | "connecting";
+
 export interface MachineInviteCandidate {
   readonly device: string;
   readonly name: string;
@@ -885,6 +894,7 @@ export interface BosunDataSource {
   respondDeviceJoin?(id: string, approve: boolean): Promise<void>;
   /** Set in the desktop app while this computer could run tasks for the account and does not yet. */
   localMachineOffer?(): LocalMachineOffer | null;
+  localMachine?(): LocalMachineInfo | null;
   /** `true` installs the background service and adds this computer to the account. */
   answerLocalMachineOffer?(allow: boolean): Promise<void>;
   inviteMachine?: ((signal?: AbortSignal) => Promise<MachineInviteHandle>) | undefined;
