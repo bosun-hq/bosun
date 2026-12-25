@@ -11,6 +11,7 @@ import {
   isLowRemaining,
   LOW_REMAINING,
   parseNativeUsageQuotaGroups,
+  quotaEmptyText,
   quotaFailures,
   quotaObservationDigest,
   resetIn,
@@ -638,6 +639,15 @@ describe("a quota that could not be read again", () => {
     const machine = agy({ login: "logged_out" });
     expect(quotaFailures([machine], NOW)).toEqual([{ text: "“Mac mini”的 Antigravity 未登录，请在这台机器上重新登录。", cached: false }]);
     expect(quotaFailures([{ ...machine, online: false }], NOW)).toEqual([]);
+  });
+
+  test("an empty quota page names an offline machine and an agent that was not found", () => {
+    const machine = agy({});
+    expect(quotaEmptyText([{ ...machine, online: false }])).toBe("暂无额度数据：“Mac mini” 离线，上线后才能读取。");
+    expect(quotaEmptyText([machine], "Codex")).toBe("暂无额度数据：“Mac mini” 上没有找到 Codex。");
+    expect(quotaEmptyText([{ ...machine, runtimes: [] }])).toBe("暂无额度数据：“Mac mini” 上没有找到可以读取额度的 agent。");
+    expect(quotaEmptyText([machine])).toBe("暂无额度数据。");
+    expect(quotaEmptyText([])).toBe("暂无额度数据。");
   });
 
   test("the desktop app passes the reason on", () => {

@@ -20,8 +20,9 @@ export function UsageConsentNote({ source, request }: { source: BosunDataSource;
   return (
     <div className="bosun-usage-note bosun-usage-note--consent" data-testid={`usage-consent:${request.machineId}`}>
       <span>
-        “{request.machineName}”还没有允许读取 {agents} 的会话记录和登录信息。
-        {!request.online && "等它上线后可以允许。"}
+        {request.online
+          ? `“${request.machineName}”还没有允许读取 ${agents} 的会话记录和登录信息。`
+          : `“${request.machineName}”离线，上线后才能确认是否允许读取 ${agents} 的会话记录和登录信息。`}
         {error && <span role="alert" style={{ color: "var(--danger)" }}>{error}</span>}
       </span>
       <button type="button" className="btn btn--secondary btn--sm" disabled={busy || !request.online} onClick={() => void allow()}>

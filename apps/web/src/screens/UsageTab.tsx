@@ -6,6 +6,7 @@ import {
   formatMoney,
   formatPercent,
   formatResetCountdown,
+  quotaEmptyText,
   quotaObservationDigest,
   refreshFailureText,
   runtimeMeta,
@@ -914,7 +915,7 @@ function DesktopDetailTable({
 
 // ---- Desktop LiveQuotaTab (`apps/client/src/ui/usage/LiveQuotaTab.tsx`) ----
 
-function DesktopLimitsView({ limits }: { limits: readonly QuotaLimitItem[] }) {
+function DesktopLimitsView({ limits, emptyText }: { limits: readonly QuotaLimitItem[]; emptyText: string }) {
   const hasPace = limits.some(l => l.kind === "percent" && l.pacePct !== undefined);
 
   const grouped = useMemo(() => {
@@ -942,7 +943,7 @@ function DesktopLimitsView({ limits }: { limits: readonly QuotaLimitItem[] }) {
       )}
 
       {grouped.length === 0 ? (
-        <div style={{ fontSize: 13.5, color: "var(--description)" }}>暂无额度数据。</div>
+        <div style={{ fontSize: 13.5, color: "var(--description)" }}>{emptyText}</div>
       ) : (
         grouped.map(group => (
           <section key={group.runtime} data-testid={`quota-runtime:${group.runtime}`} className="bosun-quota-group">
@@ -1103,6 +1104,7 @@ export function UsageTab({
   void sourceRev;
   const machines = source.machines();
   const data = source.usage({ range, machineId, runtime });
+  const quotaEmpty = quotaEmptyText(machineId ? machines.filter(m => m.id === machineId) : machines, runtime);
   const unfilteredSnapshot =
     runtime !== null || machineId !== null
       ? source.usage({ range, machineId: null, runtime: null })
@@ -1325,7 +1327,7 @@ export function UsageTab({
                 <DesktopDetailTable data={data} metric={metric} range={range} />
               </div>
             ) : (
-              <DesktopLimitsView limits={data.limits} />
+              <DesktopLimitsView limits={data.limits} emptyText={quotaEmpty} />
             )}
           </div>
         </div>
@@ -1560,7 +1562,7 @@ export function UsageTab({
               </div>
 
               {data.limits.length === 0 && (
-                <div style={{ fontSize: 13.5, color: "var(--description)" }}>暂无额度数据。</div>
+                <div style={{ fontSize: 13.5, color: "var(--description)" }}>{quotaEmpty}</div>
               )}
               {data.limits.map(lim => {
                 const isLow = lim.kind === "percent" && (lim.limited || (lim.remainingPct ?? 100) <= 15);

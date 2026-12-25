@@ -29,3 +29,18 @@ export function quotaFailures(machines: readonly Machine[], now: number, only?: 
       return [{ text: `${why}。显示的是${times.length ? ` ${pastClockText(Math.min(...times), now)} 的` : ""}缓存数据。`, cached: true }];
     }));
 }
+
+/** Why no quota at all can be shown, as far as the machines tell. */
+export function quotaEmptyText(machines: readonly Machine[], only?: RuntimeLabel | null): string {
+  const reachable = machines.filter(machine => machine.online && !machine.presenceUnknown);
+  const names = (list: readonly Machine[]) => list.map(machine => `“${machine.name}”`).join("、");
+  if (machines.length && !reachable.length) return `暂无额度数据：${names(machines)} 离线，上线后才能读取。`;
+  const wanted = (id: string) => {
+    const meta = runtimeById(id);
+    return !!meta?.liveQuota && isVisibleRuntime(id) && (!only || meta.label === only);
+  };
+  if (reachable.length && !reachable.some(machine => (machine.runtimes ?? []).some(runtime => wanted(runtime.id)))) {
+    return `暂无额度数据：${names(reachable)} 上没有找到${only ? ` ${only}` : "可以读取额度的 agent"}。`;
+  }
+  return "暂无额度数据。";
+}

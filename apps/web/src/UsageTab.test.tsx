@@ -37,6 +37,13 @@ describe.each([["desktop", true], ["phone", false]] as const)("usage page on %s"
     expect(source.machines().find(m => m.id === id)?.usageConsent).toMatchObject({ decided: true, revision: 1 });
   });
 
+  it("does not claim that an offline machine was never allowed", () => {
+    const { source, id } = undecided();
+    source.machines().find(m => m.id === id)!.online = false;
+    show(source, desktop);
+    expect(screen.getByTestId(`usage-consent:${id}`)).toHaveTextContent("离线，上线后才能确认是否允许读取");
+  });
+
   it("keeps the offer and says why when the machine refuses", async () => {
     const { source } = undecided();
     source.allowUsage = async () => Promise.reject(new Error("规则刚刚改过"));
