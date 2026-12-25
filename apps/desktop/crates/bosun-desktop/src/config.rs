@@ -277,6 +277,14 @@ impl Default for LaunchConfig {
 }
 
 impl LaunchConfig {
+    /// Where the app keeps its files. The demo keeps none.
+    pub fn persistent_data_dir(&self) -> Option<PathBuf> {
+        if self.demo {
+            return None;
+        }
+        self.data_dir.clone().or_else(|| default_data_directory().ok())
+    }
+
     /// Parses command-line arguments and environment variables (`BOSUN_CLIENT_RELAY_URL`,
     /// `BOSUN_CLIENT_DATA_DIR`, `BOSUN_CLIENT_ACCOUNT_ID`, `BOSUN_CLIENT_CREDENTIAL_KEY_FILE`).
     pub fn from_args<I, S>(args: I, env_relay: Option<String>) -> Self
@@ -459,9 +467,7 @@ pub fn init_desktop_engine(config: &LaunchConfig) -> Result<(ClientEngine, bool)
     }
 
     let data_dir = config
-        .data_dir
-        .clone()
-        .or_else(|| default_data_directory().ok())
+        .persistent_data_dir()
         .ok_or_else(|| {
             EngineError::InvalidInput("Could not resolve persistent desktop data directory".into())
         })?;

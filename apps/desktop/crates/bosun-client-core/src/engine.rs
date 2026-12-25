@@ -445,7 +445,7 @@ pub enum ClientAction {
         runtime: RuntimeId,
         enabled: bool,
     },
-    /// Changes one of a machine's own settings. `command` is one of `MACHINE_SETTING_OPS`, complete with its revision.
+    /// Changes what a machine keeps, or lists it. `command` is one of `MACHINE_OPS`, complete with its revision.
     ChangeMachine {
         machine_id: String,
         command: Value,
@@ -1061,6 +1061,8 @@ pub enum ActionOutcome {
     /// A file, or a list of files as canonical JSON. A binary file has no bytes.
     ProjectFile { format: String, bytes: Vec<u8>, truncated: bool },
     ProjectRegistered { project_id: String },
+    /// What a machine answered to a change, or to a question about what it keeps, as it sent it.
+    MachineAnswer(Value),
     /// What the old machine answered to a move, as it sent it. Null when it had nothing to add.
     ThreadMove(Value),
     ApprovalSigned { request_id: String, decision_id: String },
@@ -5768,8 +5770,7 @@ impl ClientEngine {
             }
 
             ClientAction::ChangeMachine { machine_id, command } => {
-                self.change_machine(&machine_id, &command).await?;
-                Ok(ActionOutcome::Ok)
+                self.change_machine(&machine_id, &command).await.map(ActionOutcome::MachineAnswer)
             }
 
             ClientAction::RemoveDevice { device_id } => self.remove_device(&device_id).await,
@@ -8720,8 +8721,8 @@ impl ClientEngine {
     }
 
     /// The command names what the user sees now, so it reaches only a machine that is online, and is never sent again.
-    async fn change_machine(&self, machine_id: &str, command: &Value) -> Result<(), EngineError> {
-        if !command["op"].as_str().is_some_and(|op| MACHINE_SETTING_OPS.contains(&op)) {
+    async fn change_machine(&self, machine_id: &str, command: &Value) -> Result<Value, EngineError> {
+        if !command["op"].as_str().is_some_and(|op| MACHINE_OPS.contains(&op)) {
             return Err(EngineError::InvalidInput("not a machine setting".into()));
         }
         {
@@ -8739,8 +8740,8 @@ impl ClientEngine {
                 return Err(EngineError::CommandRejected("target_offline".into()));
             }
         }
-        self.send_live_command_and_await_ack_opts(machine_id, command, false).await?;
-        Ok(())
+        let (_, answer) = self.send_live_command_and_await_ack_opts(machine_id, command, false).await?;
+        Ok(answer)
     }
 
     async fn send_live_command_and_await_ack(
@@ -12092,14 +12093,27 @@ fn read_thread_identity(summary: &mut ThreadSummaryView, header: &Value) {
     }
 }
 
-/// The settings a user may change on a machine, each a signed command of its own.
-const MACHINE_SETTING_OPS: &[&str] = &[
+/// What a user may change or list on a machine from its settings, each a signed command of its own.
+const MACHINE_OPS: &[&str] = &[
     "machine_runtime_set",
     "machine_rename",
     "machine_usage_consent_set",
     "machine_task_policy_set",
     "runtime_update_checks_set",
     "development_ports_set",
+    "machine_usage_source_add",
+    "machine_usage_source_refresh",
+    "machine_usage_source_remove",
+    "usage_history_import",
+    "permission_rule_list",
+    "permission_rule_revoke",
+    "mcp_tool_setting",
+    "mcp_rule_revoke",
+    "project_remove",
+    "project_workspaces",
+    "workspace_action",
+    "scratch_list",
+    "scratch_remove",
 ];
 const MACHINE_SETTING_TTL_MS: i64 = 30_000;
 
@@ -12112,6 +12126,12 @@ const MACHINE_REPORT_KEYS: &[&str] = &[
     "ownTaskDecision",
     "taskPolicyPeerReset",
     "usageImport",
+    "workspaceCleanup",
+    "workspaceAttach",
+    "scratchDirectoryManagement",
+    "projectRemoval",
+    "mcpServers",
+    "permissionCaps",
 ];
 
 const RUNTIME_REPORT_KEYS: &[&str] = &["accountCount", "privacy", "update", "buildState", "relaysQuestions"];
@@ -12491,6 +12511,7 @@ fn apply_verified_record_body(
             let listed = d.state.threads.iter_mut().find(|t| t.id == thread_id);
             for sum in detail.into_iter().chain(listed) {
                 sum.workspace_mode = WorkspaceMode::Worktree;
+                sum.project.workspace_record = Some(json!({ "kind": kind, "data": data }));
                 if let Some(local_changes) = local_changes {
                     sum.project.local_changes = local_changes;
                 }

@@ -577,23 +577,102 @@ pub(crate) fn new_interaction_id(prefix: &str) -> String {
     format!("{prefix}_{}", base32_encode(&bytes))
 }
 
+/// The changed lines with up to three unchanged ones around them. The texts can be parts of a file, so the
+/// hunks carry no line numbers.
 pub(crate) fn unified_diff_hunk(old_text: &str, new_text: &str) -> String {
-    let mut out = String::from("@@\n");
-    if !old_text.is_empty() {
-        for line in old_text.split('\n') {
-            out.push('-');
+    const CONTEXT: usize = 3;
+    let lines = |text: &'_ str| -> Vec<String> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        text.strip_suffix('\n').unwrap_or(text).split('\n').map(str::to_owned).collect()
+    };
+    let (old, new) = (lines(old_text), lines(new_text));
+    let rows = line_changes(&old, &new);
+    let changed: Vec<usize> = (0..rows.len()).filter(|&at| rows[at].0 != ' ').collect();
+    let mut out = String::new();
+    let mut shown_to = 0;
+    for at in changed {
+        let from = at.saturating_sub(CONTEXT);
+        if out.is_empty() || from > shown_to {
+            out.push_str("@@\n");
+            shown_to = from;
+        }
+        // The lines after this one are context until a later change claims them.
+        let to = (at + 1 + CONTEXT).min(rows.len());
+        for (sign, line) in &rows[shown_to.min(to)..to] {
+            out.push(*sign);
             out.push_str(line);
             out.push('\n');
         }
+        shown_to = shown_to.max(to);
     }
-    if !new_text.is_empty() {
-        for line in new_text.split('\n') {
-            out.push('+');
-            out.push_str(line);
-            out.push('\n');
+    if out.is_empty() { "@@\n".to_owned() } else { out }
+}
+
+/// Each line with ' ', '-' or '+'. Texts too large to compare line by line give their whole middle as replaced.
+fn line_changes<'a>(old: &'a [String], new: &'a [String]) -> Vec<(char, &'a str)> {
+    const MAX_CELLS: usize = 4_000_000;
+    let head = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let tail = old[head..].iter().rev().zip(new[head..].iter().rev()).take_while(|(a, b)| a == b).count();
+    let (a, b) = (&old[head..old.len() - tail], &new[head..new.len() - tail]);
+    let mut rows: Vec<(char, &str)> = old[..head].iter().map(|line| (' ', line.as_str())).collect();
+    let (mut i, mut j) = (0, 0);
+    let width = b.len() + 1;
+    if !a.is_empty() && !b.is_empty() && (a.len() + 1).saturating_mul(width) <= MAX_CELLS {
+        // The longest common part of what follows each pair of positions.
+        let mut common = vec![0u32; (a.len() + 1) * width];
+        for i in (0..a.len()).rev() {
+            for j in (0..b.len()).rev() {
+                common[i * width + j] = if a[i] == b[j] {
+                    common[(i + 1) * width + j + 1] + 1
+                } else {
+                    common[(i + 1) * width + j].max(common[i * width + j + 1])
+                };
+            }
+        }
+        while i < a.len() && j < b.len() {
+            if a[i] == b[j] {
+                rows.push((' ', &a[i]));
+                (i, j) = (i + 1, j + 1);
+            } else if common[(i + 1) * width + j] >= common[i * width + j + 1] {
+                rows.push(('-', &a[i]));
+                i += 1;
+            } else {
+                rows.push(('+', &b[j]));
+                j += 1;
+            }
         }
     }
-    out
+    rows.extend(a[i..].iter().map(|line| ('-', line.as_str())));
+    rows.extend(b[j..].iter().map(|line| ('+', line.as_str())));
+    rows.extend(old[old.len() - tail..].iter().map(|line| (' ', line.as_str())));
+    rows
+}
+
+#[cfg(test)]
+mod diff_tests {
+    use super::unified_diff_hunk;
+
+    #[test]
+    fn only_changed_lines_count() {
+        assert_eq!(unified_diff_hunk("# a\n\none\ntwo\nthree\n", "# a\n\none\n2\nthree\n"), "@@\n # a\n \n one\n-two\n+2\n three\n");
+        assert_eq!(unified_diff_hunk("first", "first\nsecond\n"), "@@\n first\n+second\n");
+        assert_eq!(unified_diff_hunk("", "new\n"), "@@\n+new\n");
+        assert_eq!(unified_diff_hunk("gone\n", ""), "@@\n-gone\n");
+        assert_eq!(unified_diff_hunk("same\n", "same\n"), "@@\n");
+    }
+
+    #[test]
+    fn distant_changes_get_their_own_hunk() {
+        let old: Vec<String> = (1..=20).map(|n| n.to_string()).collect();
+        let mut new = old.clone();
+        (new[0], new[5], new[19]) = ("a".into(), "b".into(), "c".into());
+        assert_eq!(
+            unified_diff_hunk(&old.join("\n"), &new.join("\n")),
+            "@@\n-1\n+a\n 2\n 3\n 4\n 5\n-6\n+b\n 7\n 8\n 9\n@@\n 17\n 18\n 19\n-20\n+c\n",
+        );
+    }
 }
 
 pub(crate) fn build_unified_diff(path: &str, kind: &str, old_text: &str, new_text: &str) -> String {

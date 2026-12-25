@@ -26,6 +26,7 @@ import { SegmentedControl } from "../components/Primitives.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
 import { linkableThreads, LinkThreadsDialog } from "../components/ThreadLinks.tsx";
 import { rememberModel, startingModel } from "../state/last-model.ts";
+import { usePreferences } from "../state/preferences.tsx";
 
 /** The first line of what the user asked for names the Thread. */
 export function threadTitle(text: string, attachments: readonly PendingAttachment[] = []): string {
@@ -161,13 +162,15 @@ export function NewThreadScreen({
     return defaultMachine(members, machines, lastUsed) ?? null;
   }, [machines, members, lastUsed, selectedMachineId, kept]);
   const [projectId, setProjectId] = useState<string>(activeMachine?.projects[0]?.id ?? "");
-  const [pickedMode, setWorkspaceMode] = useState<WorkspaceMode | null>(null);
+  const [pickedWorkspace, setWorkspaceMode] = useState<WorkspaceMode | null>(null);
   /** Nothing to pick: a machine without a repository starts a session outside of one. */
   const noRepository = Boolean(!scope && activeMachine && activeMachine.projects.length === 0 && !kept?.projectId);
   const workspaceMode: WorkspaceMode = noRepository
     ? "scratch"
-    : pickedMode ?? (project ? "main" : kept?.scratch || scope?.members.length === 0 ? "scratch" : "worktree");
-  const [permissionMode, setPermissionMode] = useState<PermissionMode>("auto_edit");
+    : pickedWorkspace ?? (project ? "main" : kept?.scratch || scope?.members.length === 0 ? "scratch" : "worktree");
+  const { defaultMode } = usePreferences();
+  const [pickedMode, setPermissionMode] = useState<PermissionMode>();
+  const permissionMode = pickedMode ?? defaultMode;
 
   const catalogs = useMemo(() => runtimeCatalogs(activeMachine), [activeMachine]);
   const [customChoice, setCustomChoice] = useState<ModelChoice | null>(null);

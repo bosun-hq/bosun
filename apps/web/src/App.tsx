@@ -1730,6 +1730,10 @@ function BosunShell({
             }}
             onSwitchToSignIn={() => void handleSignOut()}
             onOpenConnectMachine={openConnectMachine}
+            onOpenThread={id => {
+              setDesktopSettings(null);
+              openThread(id);
+            }}
             {...(pushEnvOverride ? { pushEnvOverride } : {})}
           />
           {moveDialogs}

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useMemo, useState } from "react";
 import {
   extractRuntimeQuotaGroups, isRuntimeSignedIn, formatResetFull, isVisibleRuntime, RUNTIME_CREDENTIAL_STATEMENT, runtimeBlock, runtimeMeta,
   runtimeSetup, runtimeUpdateRow, updateAgo, updateChecksState, VISIBLE_RUNTIMES, visibleMachineRuntimes,
@@ -8,8 +8,7 @@ import { Button, CopyButton, ErrorLine, Toggle } from "../components/kit.tsx";
 import { Icon } from "../components/Icon.tsx";
 import { RuntimeTile } from "../components/RuntimeLogo.tsx";
 import { useStoredState } from "../components/useStoredState.ts";
-import { DesktopSegGroup } from "../screens/UsageTab.tsx";
-import { Row, Section, StateDot } from "./parts.tsx";
+import { MachineTabs, reachable, Row, Section, StateDot, useNow } from "./parts.tsx";
 import "../styles/settings.css";
 
 const WINDOWS: Record<RuntimeSummary["limits"][number]["window"], string> = {
@@ -17,17 +16,7 @@ const WINDOWS: Record<RuntimeSummary["limits"][number]["window"], string> = {
 };
 const signedIn = (rt: RuntimeSummary) =>
   rt.apiKeyAuth ? "API 密钥授权" : rt.login === "logged_in" ? "已登录" : rt.login === "logged_out" ? "未登录" : "登录状态未知";
-const reachable = (machine: Machine) => machine.online && !machine.presenceUnknown;
 const openDocs = (url: string) => { window.open(url, "_blank", "noopener,noreferrer"); };
-
-function useNow(): number {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 60_000);
-    return () => clearInterval(timer);
-  }, []);
-  return now;
-}
 
 /** 运行时: the agents of one machine, whether each is signed in, and its switch. */
 export function RuntimesPage({ source, machine, onSelectMachine, onOpenUsage }: {
@@ -41,10 +30,7 @@ export function RuntimesPage({ source, machine, onSelectMachine, onOpenUsage }: 
     <div className="set-page" data-flush data-testid="settings-runtimes-page">
       <div className="set-intro">
         <p>只有已开启且已登录的运行时，才会出现在首页和模型选择器中。</p>
-        {machine && machines.length > 1 && (
-          <DesktopSegGroup label="选择机器" testId="runtime-machine" role="tablist" value={machine.id}
-            options={machines.map(m => ({ id: m.id, label: m.name }))} onChange={onSelectMachine} />
-        )}
+        {machine && <MachineTabs id="runtime-machine" machines={machines} value={machine.id} onChange={onSelectMachine} />}
       </div>
       {machine ? <>
         <RuntimeRows key={machine.id} source={source} machine={machine} onOpenUsage={onOpenUsage} />
@@ -303,7 +289,7 @@ function UpdateLines({ runtime, now }: { runtime: RuntimeSummary; now: number })
   );
 }
 
-/** The switch for looking up new CLI versions, with an offer to turn it on that is made once per machine. */
+/** The switch for looking up new CLI versions, which an offer to turn it on replaces until the user answers it once per machine. */
 export function UpdateChecks({ source, machine, phone = false }: { source: BosunDataSource; machine: Machine; phone?: boolean }) {
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -322,8 +308,8 @@ export function UpdateChecks({ source, machine, phone = false }: { source: Bosun
     finally { setBusy(false); }
   };
   const disabled = busy || !reachable(machine);
-  return <>
-    {state === "off" && !dismissed && (
+  if (state === "off" && !dismissed) {
+    return (
       <div className="set-suggestion" data-testid="runtime-update-suggestion">
         <p>
           {`在 ${machine.name} 上检查 CLI 的新版本吗？这台机器会向公共 npm 源（registry.npmjs.org）和 Homebrew（formulae.brew.sh）查询它装的 CLI，`
@@ -333,8 +319,11 @@ export function UpdateChecks({ source, machine, phone = false }: { source: Bosun
           <Button label="开启" compact busy={busy} disabled={disabled} onClick={() => void change(true)} />
           <Button label="以后再说" compact variant="tertiary" onClick={dismiss} />
         </div>
+        {failed && <ErrorLine>未能保存，请重试。</ErrorLine>}
       </div>
-    )}
+    );
+  }
+  return <>
     <Row last label="检查运行时更新" detail={phone ? undefined : "向公共 npm 源和 Homebrew 查询这台机器上 CLI 的新版本。"}>
       <Toggle testId="settings-runtime-updates" label="检查运行时更新" checked={state === "on"} disabled={disabled}
         onChange={enabled => void change(enabled)} />

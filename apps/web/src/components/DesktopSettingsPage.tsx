@@ -2,12 +2,9 @@ import React, { useEffect, useRef, useState } from "react";
 import { ChevronLeft, PanelLeft, Plus, X } from "lucide-react";
 import {
   detectWebPushEnvironment,
-  PERMISSION_MODE_META,
   type BosunDataSource,
   type Machine,
   type ThreadId,
-  type UsageChartStyle,
-  type WorkspaceCleanupAfter,
 } from "@bosun/client-core";
 import { DesktopSegGroup } from "../screens/UsageTab.tsx";
 import { DEFAULT_CHAT, usePreferences } from "../state/preferences.tsx";
@@ -16,10 +13,14 @@ import { isMacDesktopBridge, handleWindowDragDoubleClick, handleWindowDragMouseD
 import { ChoiceSelect, SearchInput } from "./FormControls.tsx";
 import { AccountPage } from "../settings/AccountPage.tsx";
 import { StateDot } from "../settings/parts.tsx";
-import { CLEANUP_CHOICES, MachinePage } from "../settings/MachinePage.tsx";
+import { MachinePage } from "../settings/MachinePage.tsx";
 import { ChatPage } from "../settings/ChatPage.tsx";
 import { GeneralPage } from "../settings/GeneralPage.tsx";
 import { NotificationsPage } from "../settings/NotificationsPage.tsx";
+import { McpPage } from "../settings/McpPage.tsx";
+import { PermissionsPage } from "../settings/PermissionsPage.tsx";
+import { ProjectsPage } from "../settings/ProjectsPage.tsx";
+import { UsageSourcesPage } from "../settings/UsageSourcesPage.tsx";
 import { RuntimesPage } from "../settings/RuntimesPage.tsx";
 import { localMachinePending, ThisComputer } from "../settings/ThisComputer.tsx";
 import { LoginMethodsPage } from "../settings/LoginMethodsPage.tsx";
@@ -41,6 +42,7 @@ export type DesktopSettingsPageId =
 export type DesktopSettingsSection =
   | DesktopSettingsPageId
   | "appearance"
+  | "mcp"
   | "notifications"
   | "about";
 
@@ -67,11 +69,16 @@ const NAVIGATION: readonly NavItem[] = [
 
 const PARENT_OF: Partial<Record<DesktopSettingsSection, DesktopSettingsPageId>> = {
   appearance: "general",
+  mcp: "permissions",
   notifications: "chat",
   about: "privacy",
 };
 
 const SUB_TABS: Partial<Record<DesktopSettingsPageId, readonly { id: DesktopSettingsSection; label: string }[]>> = {
+  permissions: [
+    { id: "permissions", label: "审批规则" },
+    { id: "mcp", label: "MCP 服务器" },
+  ],
   chat: [
     { id: "chat", label: "对话" },
     { id: "notifications", label: "通知与锁屏" },
@@ -152,6 +159,7 @@ export function DesktopSettingsPage({
   onOpenUsage,
   onSwitchToSignIn,
   onOpenConnectMachine,
+  onOpenThread,
   pushEnvOverride,
 }: {
   source: BosunDataSource;
@@ -163,9 +171,10 @@ export function DesktopSettingsPage({
   onOpenUsage: () => void;
   onSwitchToSignIn: () => void;
   onOpenConnectMachine?: () => void;
+  onOpenThread?: (id: ThreadId) => void;
   pushEnvOverride?: ReturnType<typeof detectWebPushEnvironment>;
 }) {
-  const { usageChartStyle, setUsageChartStyle, relayUrl, setRelayUrl, setDuringRun, setChat } = usePreferences();
+  const { relayUrl, setRelayUrl, setDuringRun, setChat } = usePreferences();
 
   const machines = source.machines();
   const macInset = isMacDesktopBridge();
@@ -175,8 +184,6 @@ export function DesktopSettingsPage({
   const [navOpen, setNavOpen] = useState(true);
   const [showLoginMethods, setShowLoginMethods] = useState(false);
   const [search, setSearch] = useState("");
-  const [cleanupBusyId, setCleanupBusyId] = useState<string | null>(null);
-  const [cleanupError, setCleanupError] = useState<string | null>(null);
   const [windowWidth, setWindowWidth] = useState<number>(() =>
     typeof window !== "undefined" ? window.innerWidth : 1440,
   );
@@ -253,18 +260,6 @@ export function DesktopSettingsPage({
     const { toolDisplay, executionLocation, announce } = DEFAULT_CHAT;
     setDuringRun("queue");
     setChat({ toolDisplay, executionLocation, announce });
-  };
-
-  const handleCleanupChange = async (machineId: string, after: WorkspaceCleanupAfter) => {
-    setCleanupBusyId(machineId);
-    setCleanupError(null);
-    try {
-      await source.setWorkspaceCleanup(machineId, after);
-    } catch {
-      setCleanupError("未能保存自动清理设置，请重试。");
-    } finally {
-      setCleanupBusyId(null);
-    }
   };
 
   const isDesktopBridge = isMacDesktopBridge();
@@ -632,84 +627,11 @@ export function DesktopSettingsPage({
               </div>
             )}
 
-            {/* ---- 4. 项目与工作区 (`ProjectsPage.tsx`) ---- */}
             {currentPage === "projects" && (
-              <div data-testid="settings-projects-page" className="bosun-settings-body">
-                <SettingSection title="已登记项目">
-                  {machines.every(m => m.projects.length === 0) ? (
-                    <div style={{ fontSize: 13, color: "var(--description)", padding: "8px 0" }}>
-                      暂无已登记项目。
-                    </div>
-                  ) : (
-                    machines.flatMap(m =>
-                      m.projects.map(p => ({ machine: m, project: p })),
-                    ).map(({ machine: m, project: p }, idx, arr) => (
-                      <SettingRow
-                        key={`${m.id}:${p.id}`}
-                        label={p.name}
-                        detail={[m.name, p.path].filter(Boolean).join(" · ")}
-                        last={idx === arr.length - 1}
-                      >
-                        <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                          {p.branch && <span className="badge badge--neutral mono">{p.branch}</span>}
-                          {p.dirty && <span className="badge badge--warning">未提交改动</span>}
-                        </div>
-                      </SettingRow>
-                    ))
-                  )}
-                </SettingSection>
-
-                <SettingSection title="隔离工作区自动清理">
-                  {machines.map((m, idx) => (
-                    <SettingRow
-                      key={m.id}
-                      label={m.name}
-                      detail={m.online ? `${m.os} · 在线` : `${m.os} · 离线`}
-                      last={idx === machines.length - 1}
-                    >
-                      <ChoiceSelect<WorkspaceCleanupAfter>
-                        ariaLabel={`${m.name} 自动清理隔离工作区`}
-                        testId={`settings-project-cleanup:${m.id}`}
-                        disabled={!m.online || cleanupBusyId === m.id}
-                        value={m.workspaceCleanup ?? "24h"}
-                        options={CLEANUP_CHOICES}
-                        onChange={val => void handleCleanupChange(m.id, val)}
-                      />
-                    </SettingRow>
-                  ))}
-                </SettingSection>
-              </div>
+              <ProjectsPage source={source} machineId={activeMachine?.id} onSelectMachine={setSelectedMachineId} onOpenThread={onOpenThread} />
             )}
-
-            {/* ---- 5. 权限与 MCP (`PermissionsPage.tsx`) ---- */}
-            {currentPage === "permissions" && (
-              <div data-testid="settings-permissions-page" className="bosun-settings-body">
-                <SettingSection title="机器权限上限">
-                  {machines.length === 0 ? (
-                    <div style={{ fontSize: 13, color: "var(--description)" }}>暂无机器权限策略数据。</div>
-                  ) : (
-                    machines.map((m, idx) => (
-                      <SettingRow
-                        key={m.id}
-                        label={m.name}
-                        detail={m.online ? `${m.os} · 在线` : `${m.os} · 离线`}
-                        last={idx === machines.length - 1}
-                      >
-                        <span className="badge badge--neutral">
-                          {m.permissionCap ? PERMISSION_MODE_META[m.permissionCap].label : "完全放行"}
-                        </span>
-                      </SettingRow>
-                    ))
-                  )}
-                </SettingSection>
-
-                <SettingSection title="审批规则与 MCP 服务器">
-                  <p style={{ margin: 0, fontSize: 13, lineHeight: 1.55, color: "var(--description)" }}>
-                    单条自定义审批规则与 MCP 工具权限配置当前由各机器本地守护进程策略控制，尚未接入当前 Web/桌面桥接协议接口；日常线程默认使用 Auto 自动编辑并严格受上述机器与运行时权限上限约束。
-                  </p>
-                </SettingSection>
-              </div>
-            )}
+            {section === "permissions" && <PermissionsPage source={source} />}
+            {section === "mcp" && <McpPage source={source} machineId={activeMachine?.id} onSelectMachine={setSelectedMachineId} />}
 
             {currentPage === "general" && <GeneralPage />}
             {section === "chat" && <ChatPage />}
@@ -717,35 +639,8 @@ export function DesktopSettingsPage({
               <NotificationsPage source={source} accountKey={accountKey} activeThreadId={activeThreadId} pushEnv={pushEnvOverride} />
             )}
 
-            {/* ---- 8. 用量与来源 (`UsageSources.tsx`) ---- */}
             {currentPage === "usage-sources" && (
-              <div data-testid="settings-usage-sources-page" className="bosun-settings-body">
-                <SettingSection title="图表显示">
-                  <SettingRow
-                    label="用量图表样式"
-                    detail="控制用量页历史趋势图的呈现方式。"
-                    last
-                  >
-                    <DesktopSegGroup<UsageChartStyle>
-                      label="用量图表样式"
-                      testId="chart-style-segments"
-                      value={usageChartStyle}
-                      options={[
-                        { id: "swimlanes", label: "多 Agent 泳道" },
-                        { id: "stacked", label: "交互堆叠细柱" },
-                        { id: "cumulative_matrix", label: "累计与活跃矩阵" },
-                      ]}
-                      onChange={setUsageChartStyle}
-                    />
-                  </SettingRow>
-                </SettingSection>
-
-                <SettingSection title="外部用量来源">
-                  <p style={{ margin: 0, fontSize: 13, lineHeight: 1.55, color: "var(--description)" }}>
-                    自定义中转站 / HTTP JSON 用量来源的新增与删除由守护进程 `machineSettings.usageSources` 命令管理，当前 Web/桌面桥接接口暂未开放该写入操作。
-                  </p>
-                </SettingSection>
-              </div>
+              <UsageSourcesPage source={source} machineId={activeMachine?.id} onSelectMachine={setSelectedMachineId} />
             )}
 
             {/* ---- 9. 隐私、存储与导入 (`PrivacyPage.tsx` + `AboutPage.tsx`) ---- */}

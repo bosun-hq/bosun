@@ -25,6 +25,7 @@ mod imp {
 
     use super::EditAction;
     use gpui::Window;
+    use objc2::encode::{Encode, Encoding};
     use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
     use objc2::{msg_send, sel};
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest};
@@ -46,6 +47,18 @@ mod imp {
     unsafe extern "C" {
         fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
     }
+
+    /// A block argument left out.
+    #[repr(transparent)]
+    struct NoBlock(*const c_void);
+    unsafe impl Encode for NoBlock {
+        const ENCODING: Encoding = Encoding::Block;
+    }
+
+    /// What the page puts before a new title for the window.
+    const WINDOW_TITLE_PREFIX: &str = "title:";
+    /// ⌘. as the page would have got it.
+    const PRESS_COMMAND_PERIOD: &str = "(document.activeElement||document.body).dispatchEvent(new KeyboardEvent('keydown',{key:'.',code:'Period',metaKey:true,bubbles:true,cancelable:true}))";
 
     const RTLD_LAZY: c_int = 0x1;
     const RTLD_GLOBAL: c_int = 0x8;
@@ -174,6 +187,12 @@ mod imp {
                                         return Bool::YES;
                                     }
                                 }
+                            }
+                            // AppKit turns ⌘. into "cancel", which never reaches the page.
+                            if !has_shift && key == "." {
+                                let script = NSString::from_str(PRESS_COMMAND_PERIOD);
+                                let _: () = msg_send![this, evaluateJavaScript: &*script, completionHandler: NoBlock(std::ptr::null())];
+                                return Bool::YES;
                             }
                             let edit_action = match (has_shift, key.to_ascii_lowercase().as_str()) {
                                 (false, "a") => Some(EditAction::SelectAll),
@@ -308,6 +327,10 @@ mod imp {
                             }
                         }
                     }
+                }
+                named if named.starts_with(WINDOW_TITLE_PREFIX) => {
+                    let title = NSString::from_str(&named[WINDOW_TITLE_PREFIX.len()..]);
+                    let _: () = msg_send![ns_window, setTitle: &*title];
                 }
                 "zoom" => {
                     let nil: *mut AnyObject = std::ptr::null_mut();
