@@ -1344,11 +1344,6 @@ pub(crate) fn handle_list_targets(shared: &EngineShared) -> Value {
     if let Some(orch) = shared.current_orchestrator() {
         let current_account = shared.current_account_id();
         let active_list = shared.terminal_device_list.lock().ok().map(|l| l.clone());
-        let allow_legacy = shared.active_route() == crate::upgrade::DirectRouteTarget::Local;
-        let expected_key = active_list
-            .as_ref()
-            .and_then(|l| l.account_key_for_publication(allow_legacy))
-            .map(str::to_owned);
         let peer_inventories = shared.peer_inventories.lock().unwrap().clone();
         let now_ms = Utc::now().timestamp_millis();
         let (_auto, _cap, known) = orch.policy_snapshot();
@@ -1356,18 +1351,13 @@ pub(crate) fn handle_list_targets(shared: &EngineShared) -> Value {
             if peer.device_id == shared.identity.device || !peer.active {
                 continue;
             }
-            // Only advertise remote peers with a verified, published DiscoveryEnvelope matching
-            // the active account and key (parity with TS `InventoryPublisher::taskTargets`).
+            // Only machines whose signed inventory is here. It may be from before the account changed its key, which
+            // it does when a device is removed: the machine is as active as before, and its signature counts.
             let Some(peer_inv) = peer_inventories.get(&peer.device_id) else {
                 continue;
             };
             if peer_inv.account != current_account {
                 continue;
-            }
-            if let Some(ref exp_key) = expected_key {
-                if &peer_inv.key != exp_key {
-                    continue;
-                }
             }
             if let Some(ref list) = active_list {
                 if list
@@ -1897,7 +1887,6 @@ pub(crate) struct TargetChecks<'a> {
     local_ask: bool,
     local_reject: bool,
     device_list: crate::identity_ext::DeviceList,
-    expected_key: Option<String>,
     peer_inventories: HashMap<String, crate::engine::PeerDiscoveryInventory>,
 }
 
@@ -1916,14 +1905,12 @@ impl<'a> TargetChecks<'a> {
         let config = shared.config.lock().unwrap().clone();
         let local = config.own_task_decision();
         let device_list = shared.terminal_device_list.lock().unwrap().clone();
-        let allow_legacy = shared.active_route() == crate::upgrade::DirectRouteTarget::Local;
         Self {
             shared,
             orch,
             parent_project,
             local_ask: local == "ask",
             local_reject: local == "reject",
-            expected_key: device_list.account_key_for_publication(allow_legacy).map(str::to_owned),
             device_list,
             peer_inventories: shared.peer_inventories.lock().unwrap().clone(),
             config,
@@ -1972,11 +1959,6 @@ impl<'a> TargetChecks<'a> {
                 }
                 if peer_inv.account != account {
                     return Err(("unknown_target", "remote target machine belongs to a different account"));
-                }
-                if let Some(ref exp_key) = self.expected_key {
-                    if &peer_inv.key != exp_key {
-                        return Err(("unknown_target", "remote target discovery key does not match active account key"));
-                    }
                 }
                 let peer_dec = peer_policy_decision(&peer_inv.inventory, &shared.identity.device);
                 match peer_dec {

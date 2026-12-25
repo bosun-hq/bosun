@@ -166,6 +166,16 @@ describe("GitHub links", () => {
     expect(await screen.findByTestId("pr-title")).toHaveTextContent("Web Push");
   });
 
+  it("open the pull request of a subtask beside the main thread", async () => {
+    const child = (source as unknown as { threadsMap: Map<string, ThreadSnapshot> }).threadsMap.get("thr_sub_sw_verify")!;
+    child.summary.pullRequest = snapshot.summary.pullRequest!;
+    delete snapshot.summary.pullRequest;
+    openThread();
+    fireEvent.click(document.querySelector(".subtask-card__prs a")!);
+    expect(await screen.findByTestId("pr-title")).toHaveTextContent("Web Push");
+    expect(document.querySelector(".subtask-card__prs a")).toBeInTheDocument();
+  });
+
   it("go to GitHub where the machine cannot read it", () => {
     Object.defineProperty(source, "githubPreviews", { value: undefined });
     openThread();

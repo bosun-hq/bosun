@@ -8,8 +8,8 @@ export interface PanelOpeners {
   openDiff?: (threadId: ThreadId, path?: string) => void;
   /** Opens the page of a server that the thread runs. */
   openServer?: (threadId: ThreadId, port: number) => void;
-  /** Opens a pull request or an issue that the thread's machine can read. */
-  openGitHub?: (threadId: ThreadId, target: github.GitHubTarget) => void;
+  /** Opens a pull request or an issue that the machine of `threadId` can read. It shows beside `inThread` when that is another one. */
+  openGitHub?: (threadId: ThreadId, target: github.GitHubTarget, inThread?: ThreadId) => void;
 }
 
 const Openers = createContext<PanelOpeners>({});

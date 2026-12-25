@@ -19,7 +19,7 @@ export const lanes = {
   "replica-tests": ["apps/api", "apps/relay", "apps/bosund", "packages", "tests/integration/replicas", "tests/integration/web-session.ts"],
   // These two start daemons, relays and clients together. The second also needs the desktop client and the built page.
   "integration-tests": [
-    "tests/integration", "apps/bosund", "apps/api", "apps/client", "packages", "crates/bosund", "scripts/acceptance",
+    "tests/integration", "apps/bosund", "apps/api", "apps/relay", "apps/client", "packages", "crates/bosund", "scripts/acceptance",
     "scripts/bosund-artifact.ts", "scripts/build-bosund.ts", "scripts/local-blob-store.ts", "scripts/macos-signing.ts",
     "scripts/release-tools.ts",
   ],

@@ -17,7 +17,7 @@ import {
 } from "../components/AutomationPanels.tsx";
 import { SkeletonRows, useLoadPhase } from "../components/Loading.tsx";
 import { Button } from "../components/kit.tsx";
-import { OrchestrationMapView, TaskViewSwitch, type TaskBoardViewMode } from "../components/OrchestrationMapView.tsx";
+import { OrchestrationMapView, TaskViewSwitch, type MapPlace, type TaskBoardViewMode } from "../components/OrchestrationMapView.tsx";
 import { orchestrationReadiness, TaskList } from "../components/TaskList.tsx";
 import { TaskOrchestratorModal } from "../components/TaskOrchestratorModal.tsx";
 import { useWorkTasks } from "../components/TaskRow.tsx";
@@ -76,6 +76,7 @@ export function TasksTab({
   source,
   desktop = false,
   requestedTool,
+  requestedPlace,
   onOpenThread,
   onOpenSubtask,
   onCreatedUnsent,
@@ -86,6 +87,8 @@ export function TasksTab({
   source: BosunDataSource;
   desktop?: boolean;
   requestedTool?: { tool: ProjectTool; seq: number } | null;
+  /** Opens the map at this card. */
+  requestedPlace?: MapPlace | null;
   onOpenThread: (threadId: ThreadId, itemId?: string) => void;
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
   onCreatedUnsent?: (unsent: UnsentStart) => void;
@@ -101,6 +104,11 @@ export function TasksTab({
   useWakeListReconciler(source, source.wakeJobs?.() ?? []);
 
   const [view, setView] = useStoredState<TaskBoardViewMode>("bosun.web.task-view.v1", "list", isTaskView);
+  useEffect(() => {
+    if (!requestedPlace) return;
+    setTool(null);
+    setView("map");
+  }, [requestedPlace, setView]);
   const [orchestrating, setOrchestrating] = useState(false);
   const { ready, reason } = orchestrationReadiness(source);
   const tasks = useWorkTasks(source);
@@ -168,6 +176,7 @@ export function TasksTab({
         <div className="bosun-task-shell" data-testid="tasks-desktop-root">
           <OrchestrationMapView
             source={source}
+            {...(requestedPlace ? { focus: requestedPlace } : {})}
             view="map"
             onViewChange={setView}
             canOrchestrate={ready}

@@ -1127,8 +1127,57 @@ pub struct SettingsView {
     /// Absent until the settings of the account were read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_limit: Option<UsageLimitChoice>,
+    /// Absent until the settings of the account were read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<StorageView>,
     pub default_workspace_mode: WorkspaceMode,
     pub default_permission_mode: PermissionMode,
+}
+
+/// Where the files of the account go.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageView {
+    pub mode: StorageMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<StorageConfigView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_success_at: Option<u64>,
+    /// The code of the newest failure. A success clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StorageMode {
+    #[serde(rename = "server")]
+    Server,
+    #[serde(rename = "user_s3")]
+    UserS3,
+    #[serde(rename = "user_s3_paused")]
+    UserS3Paused,
+    /// A newer version wrote the setting.
+    #[serde(rename = "unsupported")]
+    Unsupported,
+}
+
+/// The settings of the account's own bucket, without its keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageConfigView {
+    pub storage_id: String,
+    pub enabled: bool,
+    pub provider: String,
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub prefix: String,
+    pub access_key_id_mask: String,
+    pub force_path_style: bool,
+    pub allow_insecure_local: bool,
+    pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_rotated_at: Option<u64>,
 }
 
 /// What the account wants to happen when work reaches a usage limit.
@@ -1161,6 +1210,9 @@ pub struct PendingAccountView {
     /// A device of the account answered, and the keys are on their way.
     #[serde(default)]
     pub joining: bool,
+    /// The digits that both sides show. Only an earlier version of the app asks its person to compare them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

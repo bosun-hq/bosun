@@ -153,6 +153,8 @@ import type {
   WorkspaceChanges,
   WorkspaceFileDiff,
 } from "./types.ts";
+import { DesktopUserS3Storage, type DesktopStorageView } from "./desktop-storage.ts";
+import type { EditorHost, EditorPort } from "./editors.ts";
 import { DesktopDirect, type DesktopDirectEvent } from "./desktop-direct.ts";
 import type { TerminalTransport } from "./terminal.ts";
 import type { NativeHistoryPort, NativeHistoryStatus } from "./native-history-consent.ts";
@@ -169,6 +171,10 @@ export interface DesktopBridgeConfig {
   readonly machineInvites?: boolean;
   /** The host can ask the daemon on this computer about sessions to import. */
   readonly nativeHistory?: boolean;
+  /** The host can find editors on this computer and open projects in them. */
+  readonly editors?: boolean;
+  /** The host can keep files in the account's own S3 bucket. */
+  readonly storage?: boolean;
   /** The host passes live messages to machines and back. Older ones cannot, so they offer no terminals. */
   readonly directMessages?: boolean;
   /** Of the app. The build is missing outside a bundle. */
@@ -499,6 +505,7 @@ interface RustAppState {
     pendingAccount?: PendingAccount | null;
     accountSwitch?: AccountSwitch;
     usageLimit?: UsageLimitChoice | null;
+    storage?: DesktopStorageView | null;
   };
   removedMachineIds?: string[];
   deletedThreadIds?: string[];
@@ -521,6 +528,8 @@ export interface PendingAccount {
   active: boolean;
   /** A device of the account answered, and the keys are on their way. */
   joining?: boolean;
+  /** The digits that both sides show. Only an earlier version of the app asks its person to compare them. */
+  code?: string;
 }
 
 export type DesktopAuthStateKind = "signed_out" | "signed_in" | "local_only";
@@ -645,6 +654,7 @@ const ATTACHMENT_ERROR_TEXT: Record<string, string> = {
   timeout: "附件上传超时，请重试。",
   transfer: "附件上传失败，请检查网络后重试。",
   rejected: "服务器拒绝了这次附件上传，请重试。",
+  own_storage: "附件没能存进你的 S3 存储，消息没有发出。请在“设置 → 存储”里测试连接。",
 };
 
 /** The Rust core reports `Attachment upload failed (<code>): …`; show the person a plain sentence. */
@@ -678,7 +688,7 @@ const ARTIFACT_ERROR_CODE: Record<string, string> = {
 /**
  * The Rust core reports `Artifact unavailable (<code>): …`; show the person the sentence the web
  * client uses for the same failure. `unsupported` has two causes the code does not tell apart: a
- * site has no inline preview, anything else is content kept in the user's own object storage.
+ * site has no inline preview, anything else is content in an S3 bucket that the account no longer names.
  */
 function localizeArtifactError(err: unknown, siteWithoutInlinePreview = false): unknown {
   const raw = err instanceof Error ? err.message : "";
@@ -687,7 +697,7 @@ function localizeArtifactError(err: unknown, siteWithoutInlinePreview = false): 
   const text = code === "unsupported"
     ? siteWithoutInlinePreview
       ? "站点类产物暂不支持在此内联预览，请在浏览器中打开"
-      : "该产物存储在个人对象存储中，桌面端暂无法读取"
+      : "该产物存放在账号现在没有配置的 S3 存储中，无法读取"
     : ARTIFACT_ERROR_TEXT[code] ?? "产物下载失败";
   return new ProtocolError(ARTIFACT_ERROR_CODE[code] ?? "unavailable", text);
 }
@@ -1062,6 +1072,29 @@ export class DesktopBridgeDataSource implements BosunDataSource {
 
   get nativeHistory(): NativeHistoryPort | undefined {
     return this.config.nativeHistory && this.accountId && !this.isDemo() ? this.history : undefined;
+  }
+
+  private readonly editorPort: EditorPort = {
+    discover: async () => (await this.dispatchAction({ kind: "editors" })).host as EditorHost,
+    openLocally: async request => void (await this.dispatchAction({ kind: "openLocally", request })),
+    openRemote: async url => void (await this.dispatchAction({ kind: "openRemoteEditor", url })),
+    saveCommand: async command => void (await this.dispatchAction({ kind: "saveCustomEditor", command })),
+  };
+
+  get editors(): EditorPort | undefined {
+    return this.config.editors && !this.isDemo() ? this.editorPort : undefined;
+  }
+
+  private readonly ownStorage = new DesktopUserS3Storage({
+    view: () => this.snapshot?.state.settings?.storage ?? undefined,
+    connected: () => this.connection() === "connected",
+    devices: () => this.devices(),
+    dispatch: action => this.dispatchAction(action),
+    subscribe: listener => this.subscribe(listener),
+  });
+
+  get storage(): DesktopUserS3Storage | undefined {
+    return this.config.storage && this.accountId && !this.isDemo() ? this.ownStorage : undefined;
   }
 
   /** Absent when the host is too old, or when no account is signed in that a machine could join. */
@@ -3286,7 +3319,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
    * Gets the account's keys from one of its devices that is online. Resolves once this app is signed in,
    * and throws if the keys did not arrive.
    */
-  async joinDesktopAccount(account: Pick<PendingAccount, "serviceUrl" | "accountId" | "email">): Promise<void> {
+  async joinDesktopAccount(
+    account: Pick<PendingAccount, "serviceUrl" | "accountId" | "email">,
+    onCode?: (code: string) => void,
+  ): Promise<void> {
     await this.dispatchAction({
       kind: "startDevicePairing",
       serviceUrl: account.serviceUrl,
@@ -3295,7 +3331,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     });
     await new Promise<void>((resolve, reject) => {
       let unsubscribe = () => {};
+      let told: string | undefined;
       const check = () => {
+        const code = this.pendingAccount()?.code;
+        if (code && code !== told) onCode?.(told = code);
         if (this.authStateKind() === "signed_in") resolve();
         else if (!this.pendingAccount()?.joining) reject(new ProtocolError("handover_failed", "没能收到账号密钥"));
         else return false;

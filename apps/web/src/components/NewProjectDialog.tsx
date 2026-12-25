@@ -16,6 +16,7 @@ import { createProjectChat } from "./createProjectChat.ts";
 import { ChoiceSelect, type ChoiceOption } from "./FormControls.tsx";
 import { useModalFocus } from "./useModalFocus.ts";
 import { ActionButton } from "./kit.tsx";
+import { machinesInUse } from "../state/machine-roster.ts";
 
 const NAME_MAX = 60;
 
@@ -33,7 +34,7 @@ export function NewProjectDialog({
   onOpenProject: (key: string) => void;
   onCreated: (threadId: ThreadId) => void;
 }) {
-  const all = source.machines();
+  const all = machinesInUse(source);
   const machines = all.filter(m => m.online);
   const [name, setName] = useState("");
   const [goal, setGoal] = useState("");

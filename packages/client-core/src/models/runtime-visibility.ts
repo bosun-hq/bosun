@@ -183,6 +183,16 @@ export function isRuntimeVisibleOnMachine(
   return true;
 }
 
+/** Agents that are there, but whose sign-in the machine could not read. They stay out of the lists until it can. */
+export function unreadRuntimes(
+  machine: Pick<Machine, "runtimes" | "disabledRuntimes" | "blockedRuntimes"> | null | undefined,
+): RuntimeSummary[] {
+  return (machine?.runtimes ?? []).filter(row =>
+    !row.apiKeyAuth
+    && (row.login === "unknown" ? row.loginProbeFailed === true : row.login === "logged_in" && row.healthy === false)
+    && isRuntimeVisibleOnMachine({ ...row, login: "logged_in", healthy: true }, machine!));
+}
+
 export function visibleMachineRuntimes(
   machine: Pick<Machine, "runtimes" | "disabledRuntimes" | "blockedRuntimes"> | null | undefined,
 ): RuntimeSummary[] {

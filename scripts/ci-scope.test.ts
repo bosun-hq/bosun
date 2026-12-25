@@ -13,7 +13,7 @@ test("a change runs the jobs that read it", () => {
   expect(selectLanes(["apps/desktop/Cargo.lock"])).toEqual(["desktop-sync-tests", "desktop-rust"]);
   expect(selectLanes(["apps/ios/project.yml"])).toEqual(["ios-app"]);
   expect(selectLanes(["scripts/package-linux.ts", ".github/workflows/release.yml", "docs/protocol.md"])).toEqual([]);
-  expect(selectLanes(["apps/web/README.md", "apps/relay/src/main.ts"])).toEqual(["api-tests", "replica-tests"]);
+  expect(selectLanes(["apps/web/README.md", "apps/relay/src/main.ts"])).toEqual(["api-tests", "replica-tests", "integration-tests"]);
 });
 
 test("a change that may matter to every job runs every job", () => {

@@ -19,7 +19,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bosun_client_core::bosun_protocol::{PermissionMode, RuntimeId, WorkspaceMode};
-use bosun_client_core::editor::native_history;
+use bosun_client_core::editor::{
+    EditorError, LocalOpenRequest, discover_editors, native_history, open_remote_editor, open_via_local_daemon, save_custom_editor,
+};
 use bosun_client_core::{
     ActionOutcome, ApprovalDecision, ClientAction, ClientEngine, CreateThreadRequest, DirectEvent, DirectRequest, DirectoryAction,
     EngineError, PendingAttachment, PlanDecision, QuestionAnswer, QuestionReply, RelayError,
@@ -592,6 +594,8 @@ async fn serve_html_entry(
         // Without this the page says that the app cannot invite machines.
         "machineInvites": true,
         "nativeHistory": true,
+        "editors": true,
+        "storage": true,
         "directMessages": true,
         "version": env!("CARGO_PKG_VERSION"),
         "build": bundle_build(),
@@ -1280,6 +1284,21 @@ enum DesktopBridgeAction {
         #[serde(default)]
         subtasks: Option<bool>,
     },
+    TestStorage {
+        #[serde(default)]
+        draft: Option<bosun_client_core::S3Draft>,
+        #[serde(rename = "rotateOnly")]
+        rotate_only: bool,
+    },
+    SaveStorage {
+        draft: bosun_client_core::S3Draft,
+        #[serde(rename = "rotateOnly")]
+        rotate_only: bool,
+    },
+    SwitchStorage {
+        enabled: bool,
+    },
+    DeleteStorage,
     AnswerAccountSwitch {
         accept: bool,
     },
@@ -1301,6 +1320,17 @@ enum DesktopBridgeAction {
         account_id: String,
         device: String,
         enabled: bool,
+    },
+    /// The editors on this computer, and the daemon that opens files in them.
+    Editors,
+    OpenLocally {
+        request: LocalOpenRequest,
+    },
+    OpenRemoteEditor {
+        url: String,
+    },
+    SaveCustomEditor {
+        command: Vec<String>,
     },
 }
 
@@ -2023,6 +2053,10 @@ async fn handle_bridge_action(
         DesktopBridgeAction::LeaveAccountForLocalUse => ClientAction::LeaveAccountForLocalUse,
         DesktopBridgeAction::UnlockEarlierSignIn => ClientAction::UnlockEarlierSignIn,
         DesktopBridgeAction::SetUsageLimitChoice { on_limit, subtasks } => ClientAction::SetUsageLimitChoice { on_limit, subtasks },
+        DesktopBridgeAction::TestStorage { draft, rotate_only } => ClientAction::TestStorage { draft, rotate_only },
+        DesktopBridgeAction::SaveStorage { draft, rotate_only } => ClientAction::SaveStorage { draft, rotate_only },
+        DesktopBridgeAction::SwitchStorage { enabled } => ClientAction::SwitchStorage { enabled },
+        DesktopBridgeAction::DeleteStorage => ClientAction::DeleteStorage,
         DesktopBridgeAction::ResumeLimit(resume) => ClientAction::ResumeLimit(resume),
         DesktopBridgeAction::ForkThread(fork) => ClientAction::ForkThread(fork),
         DesktopBridgeAction::SettleFork(settlement) => ClientAction::SettleFork(settlement),
@@ -2062,6 +2096,18 @@ async fn handle_bridge_action(
         DesktopBridgeAction::SetNativeHistory { account_id, device, enabled } => {
             return write_native_history(stream, Some((account_id, device, enabled))).await;
         }
+        DesktopBridgeAction::Editors => {
+            return write_editor_outcome(stream, || Ok(json!({ "kind": "editors", "host": discover_editors() }))).await;
+        }
+        DesktopBridgeAction::OpenLocally { request } => {
+            return write_editor_outcome(stream, move || open_via_local_daemon(&request).map(|()| Value::Null)).await;
+        }
+        DesktopBridgeAction::OpenRemoteEditor { url } => {
+            return write_editor_outcome(stream, move || open_remote_editor(&url).map(|()| Value::Null)).await;
+        }
+        DesktopBridgeAction::SaveCustomEditor { command } => {
+            return write_editor_outcome(stream, move || save_custom_editor(&command).map(|()| Value::Null)).await;
+        }
     };
 
     let signs_in = matches!(
@@ -2095,6 +2141,11 @@ async fn handle_bridge_action(
                 ActionOutcome::Workspace(result) => {
                     json!({ "kind": "workspace", "workspace": result })
                 }
+                ActionOutcome::StorageTested { checked_at, failed } => json!({
+                    "kind": "storageTested",
+                    "checkedAt": checked_at,
+                    "failed": failed.map(|(step, code)| json!({ "step": step, "code": code })),
+                }),
                 ActionOutcome::ProjectFile { format, bytes, truncated } => json!({
                     "kind": "projectFile",
                     "file": { "format": format, "data": bosun_crypto::b64u(&bytes), "truncated": truncated },
@@ -2316,6 +2367,26 @@ async fn write_native_history(
         _ => {
             let body = json!({ "ok": false, "error": "the daemon on this computer did not answer" });
             write_json_response(stream, 503, "Service Unavailable", &body).await
+        }
+    }
+}
+
+/// Editors are found on disk and asked over sockets, which would hold up the other requests.
+async fn write_editor_outcome(
+    stream: &mut TcpStream,
+    ask: impl FnOnce() -> Result<Value, EditorError> + Send + 'static,
+) -> Result<(), std::io::Error> {
+    let answer = tokio::task::spawn_blocking(ask).await.unwrap_or_else(|err| Err(EditorError::Io(err.to_string())));
+    match answer {
+        Ok(outcome) => write_json_response(stream, 200, "OK", &json!({ "ok": true, "outcome": outcome })).await,
+        Err(err) => {
+            let code = match err {
+                EditorError::DaemonUnavailable => "bosund_unavailable",
+                EditorError::WrongMachine => "editor_wrong_machine",
+                EditorError::PathUnavailable => "editor_path_unavailable",
+                _ => "editor_failed",
+            };
+            write_json_response(stream, 422, "Unprocessable Content", &json!({ "ok": false, "code": code, "error": err.to_string() })).await
         }
     }
 }
@@ -2731,7 +2802,7 @@ mod tests {
             assert!(body.contains("MARKER_V1"));
             assert!(body.contains("__BOSUN_DESKTOP_BRIDGE__"));
             assert!(body.contains("\"artifactExternalBrowser\":true"));
-            assert!(body.contains("\"accountSettings\":true"));
+            assert!(body.contains("\"accountSettings\":true") && body.contains("\"storage\":true"));
             assert!(body.contains("\"machineInvites\":true"));
             assert!(body.contains(token.as_str()));
             assert!(body.contains("history.replaceState"), "the spent secret must leave the address bar");
@@ -3609,6 +3680,21 @@ mod tests {
             (200, json!({ "ok": true, "outcome": { "kind": "accountSetting", "value": notes } }))
         );
         assert_eq!(run(json!({ "kind": "accountSetting", "accountId": "acc_notes", "key": "sync.grants" }), true).0, 400);
+
+        // Without a connection nothing can be saved for the account, and a refusal repeats no key.
+        let draft = json!({
+            "provider": "aws", "endpoint": "http://s3.example.com", "region": "us-east-1", "bucket": "files", "prefix": "",
+            "accessKeyId": "AKIAEXAMPLE1", "secretAccessKey": "bucket-secret", "forcePathStyle": true, "allowInsecureLocal": false,
+        });
+        let (status, tested) = run(json!({ "kind": "testStorage", "draft": draft, "rotateOnly": false }), true);
+        assert_eq!((status, &tested["outcome"]["failed"]), (200, &json!({ "step": "put", "code": "insecure_http" })));
+        let mut good = draft;
+        good["endpoint"] = json!("https://s3.example.com");
+        let (status, refused) = run(json!({ "kind": "saveStorage", "draft": good, "rotateOnly": false }), true);
+        assert_eq!((status, &refused["code"]), (400, &json!("offline")));
+        assert_eq!(run(json!({ "kind": "switchStorage", "enabled": true }), true).1["code"], "invalid_config");
+        assert_eq!(run(json!({ "kind": "deleteStorage" }), true).1["code"], "offline");
+        assert!(![tested, refused].iter().any(|answer| answer.to_string().contains("bucket-secret")));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

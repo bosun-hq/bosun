@@ -1,4 +1,4 @@
-import React, { useEffect, useState, type ReactNode } from "react";
+import React, { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { ActionButton } from "../kit.tsx";
 import { Icon } from "../Icon.tsx";
 import { RuntimeLogo } from "../RuntimeLogo.tsx";
@@ -13,6 +13,9 @@ export interface CardOrigin {
   runtime?: string | undefined;
 }
 
+/** Set where a request stands inside another card, which has the frame and says who asks. */
+export const InsideCard = createContext(false);
+
 /** A card in the conversation that asks the person for something. Its border has a color while it waits. */
 export function Card({ id, testId, ring, icon, origin, badge, highlighted, label, children }: {
   /** The item, so that a link can jump to the card. Without it the card is not the item's place in the conversation. */
@@ -26,6 +29,8 @@ export function Card({ id, testId, ring, icon, origin, badge, highlighted, label
   label: string;
   children: ReactNode;
 }) {
+  const inside = useContext(InsideCard);
+  if (inside) return <div className="ask__inside" role="group" data-testid={testId} aria-label={label}>{children}</div>;
   const from = [origin.what, origin.machine].filter(Boolean).join(" · ");
   return (
     <section {...(id ? { id: `timeline-item-${id}` } : {})} className="ask" data-testid={testId} data-ring={ring} data-highlight={highlighted || undefined} aria-label={label}>

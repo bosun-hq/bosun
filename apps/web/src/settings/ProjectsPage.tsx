@@ -11,6 +11,7 @@ import { CLEANUP_CHOICES } from "./MachinePage.tsx";
 import { ScratchSection } from "./ScratchSection.tsx";
 import { MachineTabs, reachable, Row, Section } from "./parts.tsx";
 import { WorkspaceList } from "./WorkspaceList.tsx";
+import { machinesInUse } from "../state/machine-roster.ts";
 import "../styles/settings.css";
 
 /** 项目与工作区: the repositories the machines know, and the working trees and folders that threads left there. */
@@ -19,7 +20,7 @@ export function ProjectsPage({ source, machineId, onSelectMachine, onOpenThread 
 }) {
   const [adding, setAdding] = useState(false);
   const [removing, setRemoving] = useState<{ name: string; entry: RemoveEntry }>();
-  const machines = source.machines();
+  const machines = machinesInUse(source);
   const rows = projectRows(machines);
   const hosts = machines.filter(machine => machine.workspaceCleanup);
   const withScratch = source.machineTools ? machines.filter(machine => machine.supportsScratchDirectories) : [];

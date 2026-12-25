@@ -91,6 +91,7 @@ import { ProjectGroupEntry, projectActivity, ProjectRow } from "./ProjectNav.tsx
 import { useStoredState } from "./useStoredState.ts";
 import { shortcutHint } from "../state/shortcuts.ts";
 import { ActionButton } from "./kit.tsx";
+import { useMachineRoster } from "../state/machine-roster.ts";
 
 declare global {
   interface Window {
@@ -355,10 +356,12 @@ export function DesktopSidebar({
     return map;
   }, [subtasks]);
 
+  // An old machine that is hidden is not counted or offered. Its threads stay.
+  const { active: listedMachines, inactiveOf } = useMachineRoster(source);
+  const onlineMachines = listedMachines.filter(m => m.online).length;
   const lowQuotaWarning = usage.limits.some(
-    l => l.limited || (l.kind === "percent" && l.remainingPct !== undefined && l.remainingPct <= 15),
+    l => !inactiveOf(l.machineId) && (l.limited || (l.kind === "percent" && l.remainingPct !== undefined && l.remainingPct <= 15)),
   );
-  const onlineMachines = machines.filter(m => m.online).length;
 
   const activeThreads = useMemo(() => threads.filter(t => !t.archived && !t.parentThreadId && !homes.ofChat(t.id)), [threads, homes]);
   const archivedThreads = useMemo(() => threads.filter(t => t.archived && !t.parentThreadId), [threads]);
@@ -875,7 +878,7 @@ export function DesktopSidebar({
                     <span className="tabular" style={{ fontSize: 11, color: "var(--description)" }}>{activeThreads.length}</span>
                     {machineFilter === null && <Check size={12} />}
                   </button>
-                  {machines.map(m => {
+                  {listedMachines.map(m => {
                     const mCount = activeThreads.filter(t => t.location.machineId === m.id).length;
                     return (
                       <button
@@ -1165,10 +1168,10 @@ export function DesktopSidebar({
             type="button"
             data-testid="sidebar-machines-btn"
             className="bosun-chrome-icon-btn"
-            aria-label={`机器与设备，${onlineMachines} 台在线，共 ${machines.length} 台`}
-            title={`机器与设备（${onlineMachines}/${machines.length} 在线）`}
+            aria-label={`机器与设备，${onlineMachines} 台在线，共 ${listedMachines.length} 台`}
+            title={`机器与设备（${onlineMachines}/${listedMachines.length} 在线）`}
             onClick={() => {
-              if (machines[0]) onOpenMachineSettings(machines[0].id);
+              if (listedMachines[0]) onOpenMachineSettings(listedMachines[0].id);
               else onOpenMachineSettings();
             }}
           >
@@ -1563,7 +1566,7 @@ export function DesktopStatusBar({
     setPopover(null);
   }, []);
 
-  const machines = source.machines();
+  const { active: machines, all: knownMachines } = useMachineRoster(source);
   const threads = source.threads();
   const attention = source.attentionItems();
   const connection = source.connection();
@@ -1585,8 +1588,8 @@ export function DesktopStatusBar({
   }, [popover, quotaRefresh.nextRetryAt, currentTime]);
 
   const machineLabel = useCallback(
-    (id: MachineId) => machines.find(m => m.id === id)?.name ?? id,
-    [machines],
+    (id: MachineId) => knownMachines.find(m => m.id === id)?.name ?? id,
+    [knownMachines],
   );
 
   // Verbatim `origin/main` `statusReadings` + `buildPopoverQuotaView` pipeline.
@@ -1678,12 +1681,14 @@ export function DesktopStatusBar({
     .slice(visibleSlots)
     .map(row => `${runtimeShort(row.runtime)} · ${row.value}${row.period ? ` ${row.period}` : ""}`)
     .join("\n");
+  const lost = useLoadPhase(connection === "reconnecting" || connection === "offline");
+  // Right after a sign-in the first connection is made anew, which is no trouble to tell of.
   const relayChipText =
     connection === "reconnecting"
-      ? "中继断开 · 重连中"
+      ? lost === "slow" ? "中继断开 · 重连中" : lost === "loading" ? "正在连接…" : null
       : connection === "needs_recovery"
         ? "需要恢复同步"
-        : connection === "offline"
+        : connection === "offline" && lost !== "idle"
           ? "中继断开"
           : null;
 

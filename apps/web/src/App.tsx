@@ -54,6 +54,7 @@ import {
   type DesktopRoute,
 } from "./components/DesktopChrome.tsx";
 import { detailsFitBeside, DetailsPanel } from "./components/DetailsPanel.tsx";
+import { otherTaskView, type MapPlace } from "./components/OrchestrationMapView.tsx";
 import { ArtifactPreviewPane } from "./components/ArtifactPreviewPane.tsx";
 import { ConnectMachineDialog } from "./components/ConnectMachineDialog.tsx";
 import {
@@ -102,7 +103,7 @@ import { clearFilePreviews } from "./files/useFilePreview.ts";
 import { clearRecentFiles } from "./state/recent-files.ts";
 import { clearDiffNotes, moveDiffNotes, openDiffNotes, threadsWithDiffNotes } from "./state/diff-notes.ts";
 import { OpeningThreads } from "./components/Loading.tsx";
-import { useDefaultThread } from "./state/default-thread.ts";
+import { useDefaultThread, useMissingThread } from "./state/default-thread.ts";
 import { isShortcut, type ShortcutId } from "./state/shortcuts.ts";
 import { useWindowStatus } from "./state/useWindowStatus.ts";
 import { PrPage } from "./components/pr-panel/PrPage.tsx";
@@ -352,6 +353,7 @@ function BosunShell({
   const [inAppBanners, setInAppBanners] = useState<LocalNotificationBanner[]>([]);
   const seenAttentionIdsRef = useRef<Set<string> | null>(null);
   const [settingsSubpage, setSettingsSubpage] = useState<SettingsSubpage>({ kind: "root" });
+  const [mapPlace, setMapPlace] = useState<MapPlace | null>(null);
   const [taskCenterRequest, setTaskCenterRequest] = useState<{ tool: ProjectTool; seq: number } | null>(null);
   const [desktopSettings, setDesktopSettings] = useState<{
     section: DesktopSettingsSection;
@@ -518,6 +520,8 @@ function BosunShell({
   const workspaceAccountKey = activeIdentityKey || (isNativeLocal ? "native_local" : "anon");
   const workspace = useWorkspaceLayout(workspaceAccountKey);
   const defaultThread = useDefaultThread(auth.status === "authenticated" ? auth.source : null);
+  const chosenThreadId = workspace.focusedPane.threadId ?? activeThreadId;
+  const chosenThreadMissing = useMissingThread(auth.status === "authenticated" ? auth.source : null, chosenThreadId);
 
   const changePanel = useCallback((threadId: ThreadId, change: (panel: PanelLayout) => PanelLayout) => {
     setPanels(prev => ({ ...prev, [threadId]: change(prev[threadId] ?? CLOSED_PANEL) }));
@@ -1012,6 +1016,12 @@ function BosunShell({
       } else if (pressed("find") && inThread) {
         e.preventDefault();
         setFindOpen(true);
+      } else if (pressed("task-view") && !desktopSettings) {
+        const other = otherTaskView();
+        if (other) {
+          e.preventDefault();
+          other.click();
+        }
       } else if (pressed("model") && !desktopSettings) {
         open("model-trigger");
       } else if (pressed("project-picker") && creatingThread && !desktopSettings) {
@@ -1582,6 +1592,7 @@ function BosunShell({
   openNewThreadRef.current = openNewThread;
 
   const navigateDesktop = (route: DesktopRoute) => {
+    setMapPlace(null);
     if (route === "settings") {
       setPaletteOpen(false);
       setDesktopSettings({ section: "chat" });
@@ -1603,7 +1614,7 @@ function BosunShell({
   };
 
   const openGitHub: Pick<PanelOpeners, "openGitHub"> = source.githubPreviews
-    ? { openGitHub: (threadId, target) => (isDesktop ? openInPanel(threadId, { ...target, threadId }) : setGitHubPage({ threadId, target })) }
+    ? { openGitHub: (threadId, target, inThread = threadId) => (isDesktop ? openInPanel(inThread, { ...target, threadId }) : setGitHubPage({ threadId, target })) }
     : {};
   const panelOpeners: PanelOpeners = isDesktop
     ? {
@@ -1761,7 +1772,7 @@ function BosunShell({
     const focusedPane = workspace.focusedPane;
     const isMultiPane = activeDesktop.panes.length > 1;
     const showWorkspaceStrip = workspace.layout.desktops.length > 1 || isMultiPane;
-    const resolvedFocusedThreadId = focusedPane.threadId ?? activeThreadId ?? defaultThreadId;
+    const resolvedFocusedThreadId = (chosenThreadMissing ? null : chosenThreadId) ?? defaultThreadId;
     const emptyProject = emptyProjectKey ? homes.byKey.get(emptyProjectKey) : undefined;
     const effectiveThreadId = emptyProject
       ? null
@@ -2069,8 +2080,10 @@ function BosunShell({
                   focusItemId={focusedPane.focusItemId ?? focusItemId}
                   showBackButton={false}
                   desktop
+                  detailsShown={showsDetails}
                   findOpen={findOpen}
                   activeRightArtifactId={activeRightArtifactId}
+                  activeRightChildId={activeRightChildId}
                   {...paneDraftProps(focusedPane.id, effectiveThreadId)}
                   onCloseFind={() => setFindOpen(false)}
                   onBack={() => setActiveThreadId(null)}
@@ -2115,8 +2128,10 @@ function BosunShell({
                             focusItemId={pane.focusItemId ?? null}
                             showBackButton={false}
                             desktop
+                            detailsShown={showsDetails && paneFocused}
                             findOpen={findOpen && paneFocused}
                             activeRightArtifactId={paneFocused ? activeRightArtifactId : null}
+                            activeRightChildId={paneFocused ? activeRightChildId : null}
                             {...paneDraftProps(pane.id, paneThreadId)}
                             paneId={pane.id}
                             paneFocused={paneFocused}
@@ -2168,6 +2183,7 @@ function BosunShell({
                   source={source}
                   desktop
                   requestedTool={taskCenterRequest}
+                  requestedPlace={mapPlace}
                   onOpenProjectTool={openProjectTool}
                   onCreatedUnsent={openUnsent}
                   onOpenThread={openThreadAt}
@@ -2201,6 +2217,10 @@ function BosunShell({
                   onOpenArtifact={artifact => openArtifactPreview(activeSnapshot.summary.id, artifact.id)}
                   onOpenMachineSettings={openMachineSettings}
                   onOpenSubtask={openSubtaskSplit}
+                  onOpenMap={place => {
+                    navigateDesktop("tasks");
+                    setMapPlace(place);
+                  }}
                 />
               )}
 
@@ -2250,6 +2270,7 @@ function BosunShell({
                     secondary
                     focusSeq={rightChildFocusSeq}
                     activeRightArtifactId={activeRightArtifactId}
+                    activeRightChildId={activeRightChildId}
                     {...paneDraftProps("right-split", child.threadId)}
                     onBack={() => changePanel(activeSnapshot.summary.id, cur => closeTab(cur, `child:${child.threadId}`))}
                     onOpenThread={id => openThread(id)}

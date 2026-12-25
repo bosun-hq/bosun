@@ -7,6 +7,7 @@ import { ChoiceSelect } from "../components/FormControls.tsx";
 import { Button, ErrorLine } from "../components/kit.tsx";
 import { usePreferences } from "../state/preferences.tsx";
 import { reachable, Row, Section } from "./parts.tsx";
+import { machinesInUse } from "../state/machine-roster.ts";
 import "../styles/settings.css";
 
 type Loaded = { rules?: readonly ManagedPermissionRule[]; failed?: boolean };
@@ -29,7 +30,7 @@ function useMachineRules(tools: MachineTools | undefined, machines: readonly Mac
 export function PermissionsPage({ source }: { source: BosunDataSource }) {
   const { defaultMode, setDefaultMode } = usePreferences();
   const tools = source.machineTools;
-  const machines = source.machines();
+  const machines = machinesInUse(source);
   const modes = offeredModes(machines);
   const ruled = tools ? ruleMachines(machines) : [];
   const { loaded, read, drop } = useMachineRules(tools, ruled);

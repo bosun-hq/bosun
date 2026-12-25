@@ -13,6 +13,7 @@ import { directoryError, FolderPicker, useFolders } from "./FolderPicker.tsx";
 import { SegmentedControl } from "./Primitives.tsx";
 import { useModalFocus } from "./useModalFocus.ts";
 import { ActionButton } from "./kit.tsx";
+import { machinesInUse } from "../state/machine-roster.ts";
 
 type Way = "folder" | "clone";
 
@@ -59,7 +60,7 @@ export function AddRepositoryDialog({
   onAdded: (machineId: MachineId, projectId: string) => void;
 }) {
   const connected = source.connection() === "connected";
-  const machines = source.machines();
+  const machines = machinesInUse(source);
   const [machineId, setMachineId] = useState(
     () => firstMachine ?? (machines.find(m => m.isLocal && m.online) ?? machines.find(m => m.online) ?? machines[0])?.id ?? "",
   );

@@ -1208,6 +1208,7 @@ a:focus-visible,
 }
 
 .bosun-notes__toggle {
+  margin-right: auto;
   min-width: 0;
   min-height: 32px;
   display: inline-flex;
@@ -2041,6 +2042,15 @@ a:focus-visible,
   padding-right: 364px;
 }
 
+.bosun-details__head {
+  display: flex;
+  align-items: center;
+}
+
+.bosun-details__head > .bosun-chrome-icon-btn {
+  margin-right: 12px;
+}
+
 .bosun-details__machine {
   display: flex;
   align-items: center;
@@ -2125,6 +2135,23 @@ a:focus-visible,
   white-space: nowrap;
 }
 
+.bosun-details__editor {
+  padding: 0 14px 8px;
+}
+
+.bosun-details__editor > div {
+  display: flex;
+  align-items: center;
+}
+
+.bosun-details__editor .bosun-details__row {
+  flex: 1;
+  min-width: 0;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--body);
+}
+
 .bosun-details__section {
   margin: 0 14px;
   padding: 12px 0;
@@ -2140,6 +2167,60 @@ a:focus-visible,
   font-size: 12px;
   line-height: 16px;
   font-weight: 400;
+  color: var(--description);
+}
+
+.bosun-details__section > h3:has(> button) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.bosun-details__section > h3 > button {
+  padding: 2px 6px;
+  border-radius: 6px;
+  color: var(--subtitle);
+}
+
+.bosun-details__section > h3 > button:hover {
+  background: var(--fill-weak);
+}
+
+.bosun-details__dependency {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 4px;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--fill-weak);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--description);
+}
+
+.bosun-details__dependency > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bosun-details__dependency > div + div {
+  padding-left: 8px;
+}
+
+.bosun-details__dependency > div > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+
+.bosun-details__dependency b {
+  font-weight: 500;
+  color: var(--title);
+}
+
+.bosun-details__servers {
+  font-size: 13px;
   color: var(--description);
 }
 
@@ -2161,6 +2242,12 @@ button.bosun-details__row:hover {
   font-size: 12px;
   line-height: 20px;
   color: var(--subtitle);
+  text-align: left;
+}
+
+button.bosun-details__file:hover {
+  color: var(--title);
+  text-decoration: underline;
 }
 
 .bosun-context,
@@ -5818,6 +5905,22 @@ button.bosun-details__row:hover {
 
 .bosun-model-empty-box {
   padding: 10px 8px;
+}
+
+.bosun-model-unread {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 4px 12px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--description);
+}
+
+.bosun-model-unread > span {
+  flex: 1;
+  min-width: 0;
 }
 
 /* The thinking level: Bosun's own control, drawn by ThinkingLevel.tsx */

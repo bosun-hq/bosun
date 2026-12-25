@@ -20,6 +20,7 @@ pub mod profiles;
 pub mod relay;
 mod secret_answer;
 pub mod state;
+mod user_s3;
 
 // Top-level ergonomic re-exports for `bosun-desktop` (GPUI) consumers.
 pub use account_http::{
@@ -42,8 +43,9 @@ pub use credentials::{
 pub use editor::resolve_local_socket_dir;
 pub use editor::{
     EditorDiscovery, EditorError, EditorId, EditorPrograms, LocalDaemonInfo, LocalDaemonStatus,
-    LocalOpenRequest, PickedProjectDirectory, bundled_helper_manifest_path, discover_editors,
-    inspect_local_daemon, locate_bundled_bosun_cli, open_in_editor, open_via_local_daemon,
+    LocalOpenRequest, LocalOpener, PickedProjectDirectory, bundled_helper_manifest_path, discover_editors,
+    inspect_local_daemon, locate_bundled_bosun_cli, open_in_editor, open_remote_editor,
+    open_via_local_daemon, save_custom_editor,
     probe_local_daemon, start_bundled_bosun_daemon, start_local_daemon_service,
 };
 pub use engine::{
@@ -76,10 +78,11 @@ pub use relay::{
     open_signed_command, parse_relay_message, provision_first_device_ws,
     provision_staged_first_device_ws, recover_joined_device_ws, verify_device_on_relay_ws,
 };
+pub use user_s3::S3Draft;
 pub use state::{
     AppState, ApprovalDecision, ApprovalStatus, AttentionItem, AttentionKind, AuthState, IncomingTaskView,
     ConnectionState, FileChangeEntryView, MachineView, ModelOptionView, NoticeTone,
-    PendingAttachment, PlanDecision, PlanDecisionForkView,
+    PendingAttachment, PlanDecision, StorageConfigView, StorageMode, StorageView, PlanDecisionForkView,
     PlanReviewStatus, ProjectView, QuestionAnswer, QuestionOption, QuestionReply, QueuedMessageView, QuotaBarView,
     LocalMachineOffer, RuntimeStatusView, SearchHit, SecretDelivery, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView,
     ThemeMode, ThreadBadge, ThreadDetailView, ThreadMoveState, ThreadMoveView, ThreadProjectView, ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage,

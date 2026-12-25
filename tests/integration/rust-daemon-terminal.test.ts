@@ -48,7 +48,7 @@ async function openTerminal(terminals: TerminalTransport, threadId: string, mach
     handle.onOutput(bytes => { text += decoder.decode(bytes, { stream: true }); });
     await until(() => states.some(state => state === "live" || state === "lost"), 12_000, `a terminal, ${states}`);
     if (states.at(-1) === "live") return { handle, states, text: () => text };
-    if (attempt === 20) throw new Error("no terminal");
+    if (attempt === 20) throw new Error(`no terminal: ${states}`);
     await Bun.sleep(250);
   }
 }

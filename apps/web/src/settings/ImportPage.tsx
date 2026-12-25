@@ -5,13 +5,14 @@ import {
 import { ErrorLine, Toggle } from "../components/kit.tsx";
 import { Group } from "./phone-kit.tsx";
 import { Row, Section } from "./parts.tsx";
+import { machinesInUse } from "../state/machine-roster.ts";
 import "../styles/settings.css";
 
 const TITLE = "导入 Claude Code 与 Codex 的会话";
 
 /** 导入: the sessions of Claude Code and Codex from before Bosun, which each machine brings in by itself once that is allowed on it. */
 export function ImportPage({ source, phone = false }: { source: BosunDataSource; phone?: boolean }) {
-  const machines = source.machines().filter(machine => machine.nativeImportConsent !== undefined);
+  const machines = machinesInUse(source).filter(machine => machine.nativeImportConsent !== undefined);
   const local = source.nativeHistory;
   const parts = machines.map(machine => ({
     machine,

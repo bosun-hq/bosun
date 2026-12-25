@@ -26,11 +26,12 @@ import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
 import { ActionButton } from "./kit.tsx";
 import { GitHubAnchor } from "./pr-panel/GitHubAnchor.tsx";
 
-/** With `threadId` it opens beside that thread. */
-export function PullRequestLink({ pr, threadId }: { pr: WorkTaskPullRequest; threadId?: ThreadId | undefined }) {
+/** With `threadId` it opens beside that thread, or beside `inThread`. */
+export function PullRequestLink({ pr, threadId, inThread }: { pr: WorkTaskPullRequest; threadId?: ThreadId | undefined; inThread?: ThreadId | undefined }) {
   return (
     <GitHubAnchor
       threadId={threadId}
+      inThread={inThread}
       href={pr.url}
       data-testid={`task-pr:${pr.number}`}
       className="bosun-pr-row"
@@ -188,7 +189,7 @@ export function TaskAsks({
 }
 
 /** The conversations of the attempts before the current one. */
-function EarlierAttempts({ task, onOpenThread }: { task: WorkTask; onOpenThread: (threadId: ThreadId) => void }) {
+export function EarlierAttempts({ task, onOpenThread }: { task: WorkTask; onOpenThread: (threadId: ThreadId) => void }) {
   const [open, setOpen] = useState(false);
   const attempts = task.earlierAttempts ?? [];
   if (attempts.length === 0) return null;

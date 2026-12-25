@@ -297,14 +297,18 @@ impl ClientEngine {
                 }
                 (LocalDaemon::of(&d), local_only)
             };
-            let asked = daemon.clone();
-            if !matches!(blocking(move || Ok(asked.inspect().silent)).await, Ok(true)) {
-                continue;
-            }
-            if !local_only {
-                let _ = self.reconcile_local_machine_and_offer(false).await;
-            } else if let Err(err) = self.restart_for_local_use(daemon).await {
+            // One that is about to end gives no answer for a moment either, and is not to be started again.
+            let restarted = match self.stop_if_silent(&daemon).await {
+                Ok(false) => continue,
+                Ok(true) if !local_only => self.reconcile_local_machine_and_offer(false).await.map(|_| ()),
+                Ok(true) => self.restart_for_local_use(daemon).await,
+                Err(err) => Err(err),
+            };
+            if let Err(err) = restarted {
                 let _ = self.mutate(|d| {
+                    if let Some(local) = d.state.settings.local_machine.as_mut() {
+                        local.step = None;
+                    }
                     push_dedup_local_machine_notice(
                         d,
                         &err.to_string(),

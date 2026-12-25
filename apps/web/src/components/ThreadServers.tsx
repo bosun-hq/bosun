@@ -15,7 +15,13 @@ import { isPhone, keyOf, messageOf, ServerPage, useServerPage, useServers, type 
 import { useModalFocus } from "./useModalFocus.ts";
 
 /** The web servers that this thread's agent started and that still run. */
-export function ThreadServers({ source, thread, machine }: { source: BosunDataSource; thread: ThreadSummary; machine: Machine | null | undefined }) {
+export function ThreadServers({ source, thread, machine, inDetails = false }: {
+  source: BosunDataSource;
+  thread: ThreadSummary;
+  machine: Machine | null | undefined;
+  /** As a group of the details card. */
+  inDetails?: boolean;
+}) {
   const active = Boolean(source.developmentServers) && source.reachesDevelopmentServers !== false && listsDevelopmentServers(thread, machine);
   const { servers, refresh } = useServers(source, thread.id, active);
   const { openServer } = usePanelOpeners();
@@ -43,7 +49,8 @@ export function ThreadServers({ source, thread, machine }: { source: BosunDataSo
   const links = !isPhone();
 
   return (
-    <section className="bosun-thread-servers" aria-label="正在运行的服务" data-testid="thread-servers">
+    <section className={inDetails ? "bosun-details__section bosun-details__servers" : "bosun-thread-servers"} aria-label="正在运行的服务" data-testid={inDetails ? "details-servers" : "thread-servers"}>
+      {inDetails && <h3>服务器</h3>}
       {servers.map(server => {
         const confirm = stopping?.key === keyOf(server);
         return (

@@ -84,7 +84,7 @@ function RotationNotice({ status, onRotate }: { status: S3StorageStatus; onRotat
 }
 
 /** 存储: where attachments go. By default to Bosun's server, or to an S3 bucket of the account's own. */
-export function StoragePage({ port, desktopApp = false }: { port: UserS3StoragePort | undefined; desktopApp?: boolean }) {
+export function StoragePage({ port }: { port: UserS3StoragePort | undefined }) {
   if (port) return <OwnStorage port={port} />;
   return (
     <div data-testid="settings-storage-page" className="bosun-settings-body">
@@ -93,7 +93,6 @@ export function StoragePage({ port, desktopApp = false }: { port: UserS3StorageP
           <span className="set-relay"><StateDot on={false} /><span className="set-value">服务端内部默认存储（默认）</span></span>
         </Row>
       </Section>
-      {desktopApp && <p className="set-note">账号自己的 S3 存储在网页版的同一页里设置。桌面版上传的附件目前仍放在服务端内部存储。</p>}
     </div>
   );
 }

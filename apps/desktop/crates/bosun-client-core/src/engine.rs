@@ -76,6 +76,7 @@ use crate::relay::{
     verify_device_on_relay_ws,
 };
 use crate::secret_answer::seal_secret_answer;
+use crate::user_s3::S3Draft;
 use crate::state::{
     AppState, ApprovalDecision, ApprovalStatus, AuthState, ConnectionState, FileChangeEntryView,
     IncomingTaskView, MachineView, ModelOptionView, NoticeTone, PendingAttachment,
@@ -103,6 +104,7 @@ mod login_methods;
 mod machine_invite;
 mod snapshots;
 mod thread_changes;
+mod user_storage;
 
 pub use direct::{DirectEvent, DirectRequest};
 pub use machine_invite::MachineInviteStage;
@@ -158,7 +160,7 @@ pub enum EngineError {
     OAuthSignIn { code: String, message: String },
     /// An attachment could not be encrypted and stored. `code` is machine-readable:
     /// `missing_bytes`, `too_large`, `too_many`, `storage_unavailable`, `quota`, `offline`,
-    /// `rejected`, `timeout` or `transfer`.
+    /// `rejected`, `timeout`, `transfer`, or `own_storage` when the account's own bucket refused it.
     #[error("Attachment upload failed ({code}): {message}")]
     AttachmentUpload { code: String, message: String },
     /// An artifact's content could not be fetched and verified. `code` is machine-readable:
@@ -726,6 +728,12 @@ pub enum ClientAction {
     MoveSubtask(SubtaskMove),
     /// What the account wants to happen at a usage limit. A field that is absent stays as it is.
     SetUsageLimitChoice { on_limit: Option<String>, subtasks: Option<bool> },
+    /// Writes, reads and deletes a small object in the bucket of `draft`, or in the saved one.
+    TestStorage { draft: Option<S3Draft>, rotate_only: bool },
+    /// Keeps files in this bucket from now on. With `rotate_only`, only its keys change.
+    SaveStorage { draft: S3Draft, rotate_only: bool },
+    SwitchStorage { enabled: bool },
+    DeleteStorage,
     /// The answer to `SettingsView::account_switch`.
     AnswerAccountSwitch { accept: bool },
     StartLocalDaemon,
@@ -1078,6 +1086,10 @@ impl std::fmt::Debug for ClientAction {
                 .field("on_limit", on_limit)
                 .field("subtasks", subtasks)
                 .finish(),
+            Self::TestStorage { .. } => f.write_str("TestStorage"),
+            Self::SaveStorage { .. } => f.write_str("SaveStorage"),
+            Self::SwitchStorage { enabled } => f.debug_struct("SwitchStorage").field("enabled", enabled).finish(),
+            Self::DeleteStorage => f.write_str("DeleteStorage"),
             Self::ResumeLimit(resume) => f.debug_tuple("ResumeLimit").field(resume).finish(),
             Self::ForkThread(fork) => f.debug_tuple("ForkThread").field(fork).finish(),
             Self::SettleFork(settlement) => f.debug_tuple("SettleFork").field(settlement).finish(),
@@ -1260,6 +1272,8 @@ pub enum ActionOutcome {
     ApprovalBatchSigned { count: usize, decision_ids: Vec<String> },
     /// `remember_skipped`: the target's rules changed meanwhile, so the decision counts for this task only.
     IncomingTaskDecided { remember_skipped: bool },
+    /// `failed` names the step that failed, and why.
+    StorageTested { checked_at: u64, failed: Option<(&'static str, &'static str)> },
     /// Whether the paused work goes on right now.
     LimitResumed { goes_on: bool },
     /// The context that would go along with a subtask, as its machine sent it. Null for any other move.
@@ -2217,6 +2231,7 @@ struct EngineData {
     switch_answer: Option<oneshot::Sender<bool>>,
     device_profiles: device_profiles::DeviceProfiles,
     account_choices: account_choices::AccountChoices,
+    storage_log: user_storage::StorageLog,
     /// The single in-progress browser OAuth sign-in, if any.
     pending_oauth: Option<PendingOAuthSignIn>,
     /// The HTTP session that changes sign-in methods. Lives in memory only.
@@ -2394,6 +2409,7 @@ impl ClientEngine {
                 snapshots: Default::default(),
                 device_profiles: Default::default(),
                 account_choices: Default::default(),
+            storage_log: Default::default(),
                 pending_account_session: None,
                 switch_answer: None,
                 pending_oauth: None,
@@ -2723,6 +2739,7 @@ impl ClientEngine {
                 agent_setup_done: first_run.agent_setup_done,
                 account_switch: None,
                 usage_limit: None,
+                storage: None,
                 pending_account: first_run.pending_account,
                 default_workspace_mode: WorkspaceMode::Worktree,
                 default_permission_mode: PermissionMode::AutoEdit,
@@ -2794,6 +2811,7 @@ impl ClientEngine {
             snapshots: Default::default(),
             device_profiles: Default::default(),
             account_choices: Default::default(),
+            storage_log: Default::default(),
             pending_account_session: None,
             switch_answer: None,
             pending_oauth: None,
@@ -3348,6 +3366,7 @@ impl ClientEngine {
                     service_url: http_origin.clone(),
                     active: true,
                     joining: false,
+                    code: None,
                 }))?;
                 return Ok(ActionOutcome::EnrollmentRequired {
                     account_id: existing.account_id,
@@ -6533,7 +6552,7 @@ impl ClientEngine {
                             )
                             .is_err()
                             {
-                                engine.set_joining(false);
+                                engine.set_joining(None);
                                 let _ = engine.mutate(|d| {
                                     push_toast(
                                         &mut d.state,
@@ -6562,7 +6581,7 @@ impl ClientEngine {
                 }
 
                 let answer = sas_rx.await;
-                self.set_joining(matches!(answer, Ok(Ok(_))));
+                self.set_joining(answer.as_ref().ok().and_then(|a| a.as_ref().ok()).map(|prompt| prompt.sas.clone()));
                 match answer {
                     Ok(Ok(prompt)) => Ok(ActionOutcome::PairingStarted {
                         pairing_id: prompt.pairing_id,
@@ -6597,7 +6616,7 @@ impl ClientEngine {
                     active.handle.abort();
                 }
                 drop(guard);
-                self.set_joining(false);
+                self.set_joining(None);
                 Ok(ActionOutcome::Ok)
             }
 
@@ -6665,6 +6684,19 @@ impl ClientEngine {
             }
             ClientAction::SetUsageLimitChoice { on_limit, subtasks } => {
                 self.set_usage_limit_choice(on_limit.as_deref(), subtasks).await?;
+                Ok(ActionOutcome::Ok)
+            }
+            ClientAction::TestStorage { draft, rotate_only } => Ok(self.test_storage(draft, rotate_only).await),
+            ClientAction::SaveStorage { draft, rotate_only } => {
+                self.save_storage(draft, rotate_only).await?;
+                Ok(ActionOutcome::Ok)
+            }
+            ClientAction::SwitchStorage { enabled } => {
+                self.switch_storage(enabled).await?;
+                Ok(ActionOutcome::Ok)
+            }
+            ClientAction::DeleteStorage => {
+                self.delete_storage().await?;
                 Ok(ActionOutcome::Ok)
             }
             ClientAction::ResumeLimit(resume) => {
@@ -6914,6 +6946,8 @@ impl ClientEngine {
             d.device_profiles = Default::default();
             d.account_choices = Default::default();
             d.state.settings.usage_limit = None;
+            d.storage_log = Default::default();
+            d.state.settings.storage = None;
             d.state.removed_machine_ids.clear();
             d.state.deleted_thread_ids.clear();
             d.last_grants_after = None;
@@ -8041,6 +8075,9 @@ impl ClientEngine {
         thread_id: &str,
         plaintext: &[u8],
     ) -> Result<BlobReference, EngineError> {
+        if let Some(stored) = self.upload_to_own_storage(plaintext).await {
+            return stored;
+        }
         let (reference, ciphertext) = seal_blob(plaintext)
             .map_err(|e| attachment_error("too_large", e.to_string()))?;
         let blob = reference.blob.clone();
@@ -8303,12 +8340,8 @@ impl ClientEngine {
         thread_id: &str,
         reference: &BlobReference,
     ) -> Result<Vec<u8>, EngineError> {
-        // The user's own object storage needs credentials this client does not hold.
-        if reference.storage_id.is_some() {
-            return Err(artifact_error(
-                "unsupported",
-                "the object is kept in the account's own object storage, which this client cannot read",
-            ));
+        if let Some(storage_id) = &reference.storage_id {
+            return self.download_from_own_storage(storage_id, reference).await;
         }
         let ciphertext_len = blob_ciphertext_bytes(reference.size)
             .map_err(|_| artifact_error("too_large", "the object exceeds the size limit"))?;
@@ -8890,14 +8923,15 @@ impl ClientEngine {
         if entry["writerLocal"] == true {
             return Err(refused("attachment_writer_local"));
         }
-        if !entry["storageId"].is_null() {
+        let storage_id = entry["storageId"].as_str().map(str::to_owned);
+        if storage_id.is_none() && !entry["storageId"].is_null() {
             return Err(refused("unsupported_storage"));
         }
         let reference = BlobReference {
             blob: entry["blob"].as_str().unwrap_or_default().to_owned(),
             file_key: entry["fileKey"].as_str().unwrap_or_default().to_owned(),
             size: entry["size"].as_u64().and_then(|size| usize::try_from(size).ok()).unwrap_or(0),
-            storage_id: None,
+            storage_id,
         };
         if !is_blob_id(&reference.blob) {
             return Err(refused("attachment_corrupted"));
@@ -8906,6 +8940,7 @@ impl ClientEngine {
             EngineError::ArtifactLoad { code, .. } => refused(match code.as_str() {
                 "not_found" => "attachment_expired",
                 "integrity" | "too_large" => "attachment_corrupted",
+                "unsupported" => "unsupported_storage",
                 _ => "attachment_not_synced",
             }),
             other => other,
@@ -11373,6 +11408,8 @@ fn apply_verified_meta_update(
 
 /// The `title` metadata value, or the title from the thread's record when there is none.
 /// Stands in until the thread's own title or its first message has been read.
+/// What a machine is called until its own name is here.
+const UNNAMED_MACHINE: &str = "电脑";
 const UNREAD_TITLE: &str = "正在读取的会话";
 /// A thread that nobody has written to yet.
 const EMPTY_TITLE: &str = "新会话";
@@ -11842,7 +11879,7 @@ fn restore_verified_state_from_store(
                     .and_then(Value::as_str)
                     .map(str::to_owned)
             })
-            .unwrap_or_else(|| writer_id.clone());
+            .unwrap_or_else(|| UNNAMED_MACHINE.to_owned());
         let rt = stored
             .header
             .get("runtime")
@@ -12230,6 +12267,8 @@ const MACHINE_REPORT_KEYS: &[&str] = &[
     "nativeImport",
     "mcpServers",
     "permissionCaps",
+    "sshHost",
+    "homeDirectory",
 ];
 
 const RUNTIME_REPORT_KEYS: &[&str] = &["accountCount", "privacy", "update", "buildState", "relaysQuestions"];
@@ -12319,7 +12358,7 @@ fn apply_verified_record_body(
         .iter()
         .find(|m| m.id == writer_id)
         .map(|m| m.name.clone())
-        .unwrap_or_else(|| writer_id.to_owned());
+        .unwrap_or_else(|| UNNAMED_MACHINE.to_owned());
 
     if !d.thread_details.contains_key(thread_id) {
         let initial_rt = data
@@ -12903,7 +12942,7 @@ fn apply_verified_record_body(
                 .iter()
                 .find(|m| m.id == target_machine)
                 .map(|m| m.name.clone())
-                .unwrap_or_else(|| target_machine.clone());
+                .unwrap_or_else(|| UNNAMED_MACHINE.to_owned());
             let target_online = d
                 .state
                 .machines

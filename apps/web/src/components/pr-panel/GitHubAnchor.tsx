@@ -6,7 +6,7 @@ import { usePanelOpeners } from "../../state/panel-openers.ts";
 export const isPlainPress = (event: MouseEvent) => event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
 
 /** The pull request of a thread. It opens beside the thread where its machine can read it, and on GitHub otherwise. */
-export function GitHubAnchor({ threadId, href, onClick, ...rest }: AnchorHTMLAttributes<HTMLAnchorElement> & { threadId?: ThreadId | undefined; href: string; [data: `data-${string}`]: unknown }) {
+export function GitHubAnchor({ threadId, inThread, href, onClick, ...rest }: AnchorHTMLAttributes<HTMLAnchorElement> & { threadId?: ThreadId | undefined; inThread?: ThreadId | undefined; href: string; [data: `data-${string}`]: unknown }) {
   const { openGitHub } = usePanelOpeners();
   const target = threadId && openGitHub && github.githubLink(href);
   return (
@@ -19,7 +19,7 @@ export function GitHubAnchor({ threadId, href, onClick, ...rest }: AnchorHTMLAtt
         onClick?.(event);
         if (!target || event.defaultPrevented || !isPlainPress(event)) return;
         event.preventDefault();
-        openGitHub(threadId, target);
+        openGitHub(threadId, target, inThread);
       }}
     />
   );

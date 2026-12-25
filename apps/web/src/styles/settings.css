@@ -217,3 +217,15 @@
 .set-warning p { margin: 0; font-size: 12px; line-height: 20px; color: var(--body); }
 .set-warning .kit-btn { margin-top: 8px; }
 .set-policy { margin: 8px 0 0; padding: 12px 14px; overflow-x: auto; border: 1px solid var(--hairline); border-radius: 12px; background: var(--bg); font-family: var(--font-mono); font-size: 12px; line-height: 20px; color: var(--body); }
+
+/* Machines that the lists leave out: hidden by the user, or back under another id. */
+.set-old-machines { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--hairline); display: flex; flex-direction: column; gap: 2px; }
+.set-old-machines h3 { margin: 0; padding: 0 8px 2px; font-size: 11px; line-height: 16px; font-weight: 400; color: var(--helper); }
+.set-old-machines .truncate { flex: 1; min-width: 0; text-align: left; color: var(--description); }
+.set-old-machines small { flex: none; font-size: 10.5px; color: var(--helper); }
+.set-old { display: flex; align-items: center; gap: 12px; margin-top: 16px; padding: 12px 14px; border: 1px solid var(--hairline); border-radius: 12px; background: var(--fill-weak); }
+.set-old > div { flex: 1; min-width: 0; }
+.set-old b { font-size: 13px; line-height: 18px; font-weight: 500; color: var(--title); }
+.set-old p { margin: 2px 0 0; font-size: 12px; line-height: 17px; color: var(--description); }
+.settings-old { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding: 12px 14px; }
+.settings-old p { margin: 0; font-size: 14px; line-height: 20px; color: var(--subtitle); }

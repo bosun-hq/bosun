@@ -122,7 +122,7 @@ fn take(d: &mut EngineData, raw: Value) {
     }
     d.account_choices.take(&raw, &envelope.author, &envelope.key, secret);
     if d.device_profiles.read {
-        d.state.settings.usage_limit = Some(d.account_choices.view(list));
+        account_choices::show(d);
     }
 }
 
@@ -138,7 +138,7 @@ pub(super) fn settle(
     if !d.device_profiles.read || d.local_device_revoked {
         return;
     }
-    d.state.settings.usage_limit = d.device_list.as_ref().map(|list| d.account_choices.view(list));
+    account_choices::show(d);
     let (Some(list), Some(keyring), Some(rh)) =
         (d.device_list.as_ref(), d.keyring.as_ref(), d.relay_handle.clone())
     else {

@@ -363,7 +363,7 @@ pub(super) fn mark_removed_machines(d: &mut EngineData) {
         return;
     }
     let rename = |summary: &mut ThreadSummaryView| {
-        if summary.machine_name == summary.machine_id {
+        if summary.machine_name == UNNAMED_MACHINE || summary.machine_name == summary.machine_id {
             summary.machine_name = "已移除的机器".into();
         }
     };

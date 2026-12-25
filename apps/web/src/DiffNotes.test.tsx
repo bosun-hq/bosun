@@ -394,3 +394,44 @@ describe("notes on this device", () => {
     }
   });
 });
+
+it("sends the notes on a subtask to its main thread when the person wants that", async () => {
+  const parent = source.threads().find(t => t.id !== threadId && !t.parentThreadId)!;
+  snapshot.summary.parentThreadId = parent.id;
+  source.thread(parent.id)!.summary.running = false;
+  (source as unknown as { threadsMap: Map<string, ThreadSnapshot> }).threadsMap.get(parent.id)!.summary.running = false;
+  const send = vi.spyOn(source, "sendMessage").mockRejectedValueOnce(new Error("断开了")).mockResolvedValue();
+  render(<Screen />);
+  fireEvent.click(line(openDiff(), 1));
+  write("留着这一行");
+  expect(screen.getByTestId("diff-notes")).toHaveTextContent("随下一条消息发送");
+  fireEvent.click(screen.getByTestId("diff-notes-recipient"));
+  fireEvent.click(screen.getByText("发给主线程"));
+  expect(screen.getByTestId("diff-notes")).toHaveTextContent("不随这里的消息发送");
+
+  // A message to the subtask leaves them where they are.
+  fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "继续" } });
+  await act(async () => fireEvent.click(screen.getByTestId("send-btn")));
+  expect(send.mock.calls[0]!.slice(0, 2)).toEqual([threadId, "继续"]);
+  expect(diffNotesOf(threadId)).toHaveLength(1);
+
+  await act(async () => fireEvent.click(screen.getByTestId("diff-notes-send")));
+  const [to, text] = send.mock.calls.at(-1)!;
+  expect(to).toBe(parent.id);
+  expect(text).toContain(`关于子任务“${snapshot.summary.title}”的改动`);
+  expect(text).toContain("留着这一行");
+  expect(await screen.findByTestId("diff-notes-sent")).toHaveTextContent("1 条批注已发给主线程");
+  expect(diffNotesOf(threadId)).toHaveLength(0);
+});
+
+it("starts with the recipient from the settings, and asks nobody in a thread of its own", () => {
+  localStorage.setItem("bosun.web.ui-prefs.v1", JSON.stringify({ chat: { subtaskReplies: "parent" } }));
+  saveDiffNote(threadId, { id: "n1", path: "src/a.ts", at: 1, lines: [lines[1]!], text: "留着" });
+  const { rerender } = render(<Screen />);
+  expect(screen.queryByTestId("diff-notes-recipient")).toBeNull();
+  expect(screen.getByTestId("diff-notes")).toHaveTextContent("随下一条消息发送");
+  snapshot.summary.parentThreadId = source.threads().find(t => t.id !== threadId && !t.parentThreadId)!.id;
+  rerender(<Screen />);
+  expect(screen.getByTestId("diff-notes-recipient")).toHaveTextContent("发给主线程");
+  localStorage.removeItem("bosun.web.ui-prefs.v1");
+});

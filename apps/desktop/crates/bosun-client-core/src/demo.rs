@@ -974,6 +974,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             pending_account: None,
             account_switch: None,
             usage_limit: None,
+            storage: None,
             default_workspace_mode: WorkspaceMode::Worktree,
             default_permission_mode: PermissionMode::AutoEdit,
         },

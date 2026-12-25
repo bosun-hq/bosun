@@ -47,10 +47,11 @@ import { useThreadActions } from "../components/ThreadActions.tsx";
 import { Notice, Warnings } from "../components/Notices.tsx";
 import { filterToolSteps, settleStops, switchesInPlace, timelineRows, turnAnswers, type TimelineRow } from "../timeline/work.ts";
 import { PromptNav } from "../components/PromptNav.tsx";
-import { usePreferences } from "../state/preferences.tsx";
+import { type SubtaskReplyTarget, usePreferences } from "../state/preferences.tsx";
 import { MessageLinksContext } from "../markdown/context.ts";
 import { canBrowseFiles } from "../files/paths.ts";
 import { usePanelOpeners } from "../state/panel-openers.ts";
+import { machinesInUse } from "../state/machine-roster.ts";
 import "../styles/timeline.css";
 import type { ProjectTool } from "./TasksTab.tsx";
 import { LinkedThreads } from "../components/ThreadLinks.tsx";
@@ -114,6 +115,7 @@ export function ThreadScreen({
   focusItemId,
   showBackButton,
   desktop = false,
+  detailsShown = false,
   secondary = false,
   focusSeq = 0,
   findOpen = false,
@@ -128,6 +130,7 @@ export function ThreadScreen({
   canClosePane = false,
   availableThreads,
   activeRightArtifactId,
+  activeRightChildId,
   parentBreadcrumb,
   onFocusPane,
   onClosePane,
@@ -151,6 +154,8 @@ export function ThreadScreen({
   focusItemId?: string | null;
   showBackButton: boolean;
   desktop?: boolean;
+  /** The details of this thread are open, and list its servers. */
+  detailsShown?: boolean;
   secondary?: boolean;
   focusSeq?: number;
   findOpen?: boolean;
@@ -165,6 +170,7 @@ export function ThreadScreen({
   canClosePane?: boolean;
   availableThreads?: readonly ThreadSummary[];
   activeRightArtifactId?: string | null;
+  activeRightChildId?: ThreadId | null;
   parentBreadcrumb?: { title: string; onBackToParent: () => void };
   onFocusPane?: () => void;
   onClosePane?: () => void;
@@ -190,6 +196,8 @@ export function ThreadScreen({
   const snapshot = source.thread(threadId);
   const [highlightedId, setHighlightedId] = useState<string | null>(focusItemId ?? null);
   const [batchBusy, setBatchBusy] = useState(false);
+  /** Where the person sends the notes on this subtask, when not to the usual place. */
+  const [pickedNotesTo, setPickedNotesTo] = useState<{ threadId: ThreadId; to: SubtaskReplyTarget }>();
   const [findQuery, setFindQuery] = useState("");
   const { path: projectRoot = "", workspaceMode, machineName = "" } = snapshot?.summary.location ?? {};
   // The openers are new functions on every render of the app, and each link and each tool row reads this context.
@@ -327,6 +335,8 @@ export function ThreadScreen({
   const [focusOnQuote, setFocusOnQuote] = useState(0);
   const quotes = keptQuotes ?? ownQuotes;
   const setQuotes = onQuotesChange ?? setOwnQuotes;
+  /** The subtask that the next message goes to. */
+  const [replyTo, setReplyTo] = useState<string>();
   const preparing = usePreparing(snapshot);
   const limits = useLimitStrip(source, snapshot?.summary, machine, snapshot?.queued.length ?? 0);
   const runtimeSwitch = useRuntimeSwitch(source, snapshot?.summary, snapshot?.queued.length ?? 0);
@@ -496,7 +506,7 @@ export function ThreadScreen({
       {summary.pullRequest && (
         <ThreadPullRequest pr={summary.pullRequest} threadId={threadId} {...(canSend ? { fixIn: { source, threadId } } : {})} />
       )}
-      <ThreadServers source={source} thread={summary} machine={machine} />
+      {!detailsShown && <ThreadServers source={source} thread={summary} machine={machine} />}
       <LinkedThreads source={source} threadId={threadId} {...(onOpenThread ? { onOpenThread } : {})} />
 
       {!desktop && parentBreadcrumb && (
@@ -577,14 +587,26 @@ export function ThreadScreen({
         setFocusOnQuote(n => n + 1);
       }
     : undefined;
+  const noteParent = source.threads().find(t => t.id === summary.parentThreadId)?.id;
+  const notesTo = noteParent ? (pickedNotesTo?.threadId === threadId ? pickedNotesTo.to : chat.subtaskReplies) : "child";
   /** Sends with the notes on the diff, and shows the message until the thread has it. */
-  const deliver = (text: string, attachments: PendingAttachment[], send: (full: string) => Promise<void>) =>
-    sendWithDiffNotes(threadId, text, full =>
+  const deliver = (text: string, attachments: PendingAttachment[], send: (full: string) => Promise<void>) => {
+    const post = (full: string) =>
       track(full, attachments, async () => {
         await sendKept(threadId, full, attachments.map(a => a.name), () => send(full));
         // The mark was about the work before this message.
         if (summary.workStatus) void source.setThreadWorkStatus?.(threadId, null).catch(() => {});
-      }));
+      });
+    // Notes for the main thread wait for their own button.
+    return notesTo === "parent" ? post(text) : sendWithDiffNotes(threadId, text, post);
+  };
+
+  const replyTask = items.find((item): item is SubtaskItem => item.kind === "subtask" && item.id === replyTo);
+  const reply = replyTask && (async (text: string, files: readonly PendingAttachment[]) => {
+    if (files.length > 0) throw new Error("回复子任务时不能带附件，请先移除附件。");
+    await source.replyToSubtask(replyTask.id, text);
+    setReplyTo(undefined);
+  });
 
   const canFork = canSend && threadActions !== null && source.forkThread !== undefined && forkMachine(summary, source.machines()) !== undefined;
   const points = canFork ? forkPoints(items, summary.running) : undefined;
@@ -704,6 +726,8 @@ export function ThreadScreen({
             onOpenTarget={openTaskTarget}
             onOpenThread={openTaskThread}
             {...(onOpenSubtask ? { onOpenSubtask } : {})}
+            besideId={activeRightChildId}
+            onReply={canSend ? task => { setReplyTo(task.id); setFocusOnQuote(n => n + 1); } : undefined}
           />
         );
       }
@@ -931,7 +955,10 @@ export function ThreadScreen({
 
       <MachineOfflineNotice source={source} threadId={threadId} {...(onMoveThread ? { onMove: () => onMoveThread(threadId) } : {})} />
 
-      {canSend && <DiffNotesBar key={threadId} source={source} threadId={threadId} desktop={desktop} />}
+      {canSend && <DiffNotesBar key={threadId} source={source} threadId={threadId} desktop={desktop} recipient={noteParent === undefined ? undefined : {
+        parentId: noteParent, title: summary.title, value: notesTo, onChange: to => setPickedNotesTo({ threadId, to }),
+        onOpenParent: onOpenThread && (() => onOpenThread(noteParent)),
+      }} />}
 
       <ForkLines header={forkHeader} reattach={items.some(item => item.kind === "user") ? undefined : threadActions?.reattach(threadId)} />
 
@@ -963,7 +990,7 @@ export function ThreadScreen({
         desktop={desktop}
         files={projectFiles}
         subtask={Boolean(summary.parentThreadId)}
-        sendsFiles={Boolean(source.sendsFiles)}
+        sendsFiles={Boolean(source.sendsFiles) && !replyTask}
         pendingApprovalCount={pendingApprovals.length}
         {...(chat.executionLocation
           ? {
@@ -991,7 +1018,7 @@ export function ThreadScreen({
               },
             }
           : {})}
-        dispatchTo={desktop && machine?.runsSubtasks && location.workspaceMode !== "scratch" ? dispatchTargets(machine.id, source.machines()) : undefined}
+        dispatchTo={desktop && machine?.runsSubtasks && location.workspaceMode !== "scratch" ? dispatchTargets(machine.id, machinesInUse(source)) : undefined}
         running={summary.running}
         {...(draft !== undefined ? { draft } : {})}
         {...(onDraftChange ? { onDraftChange } : {})}
@@ -1009,16 +1036,19 @@ export function ThreadScreen({
         }}
         onModeChange={modeRequest.send}
         clearsAtOnce
+        replyTo={replyTask && { runtime: replyTask.runtime, label: `回复子任务 · ${replyTask.machine} · ${replyTask.runtime}`, onRemove: () => setReplyTo(undefined) }}
         onSend={(text, attachments) => {
+          if (reply) return reply(text, attachments);
           goToNewest();
           return deliver(text, attachments, full => source.sendMessage(threadId, full, attachments));
         }}
-        onSteer={(text, attachments) => deliver(text, attachments, full => source.steer(threadId, full, attachments))}
-        onQueue={(text, attachments) => deliver(text, attachments, full => source.queueMessage(threadId, full, attachments))}
+        onSteer={(text, attachments) => reply ? reply(text, attachments) : deliver(text, attachments, full => source.steer(threadId, full, attachments))}
+        onQueue={(text, attachments) => reply ? reply(text, attachments) : deliver(text, attachments, full => source.queueMessage(threadId, full, attachments))}
         onInterrupt={() => source.interrupt(threadId)}
         {...(onNewThread ? { onNewThread } : {})}
         {...(onToggleTerminal ? { onToggleTerminal } : {})}
         onOpenMachineSettings={() => onOpenMachineSettings(summary.location.machineId)}
+        onRecheckRuntimes={source.refreshRuntimes ? () => source.refreshRuntimes!(summary.location.machineId) : undefined}
         {...(limits.strip
           ? {
               strip: (

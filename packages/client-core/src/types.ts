@@ -6,6 +6,7 @@ import type { WorkTaskPullRequest } from "./models/pull-requests.ts";
 import type { DiscoveredProject, NativeImportReport, RuntimeSummary, UsageSummary } from "@bosun/identity";
 import type { MachineTools } from "./machine-tools.ts";
 import type { TerminalTransport } from "./terminal.ts";
+import type { EditorPort } from "./editors.ts";
 import type { NativeHistoryPort } from "./native-history-consent.ts";
 import type { UserS3StoragePort } from "./s3-storage.ts";
 import type { McpServerSummary } from "./models/mcp-inventory.ts";
@@ -88,6 +89,8 @@ export interface ProjectInfo {
 export interface Machine {
   id: MachineId;
   name: string;
+  /** Its own name, when the shown one has a tag to tell it from another machine. */
+  rawName?: string;
   os: "macOS" | "Linux";
   /** True when this machine is the verified local Bosun daemon running on the current host. */
   isLocal?: boolean;
@@ -126,6 +129,9 @@ export interface Machine {
   mcpServers?: readonly McpServerSummary[];
   /** What each agent there offers: modes, and whether it obeys rules. */
   modeCaps?: Readonly<Partial<Record<RuntimeId, PermissionCaps>>>;
+  /** How this machine is reached over SSH, as it says itself. */
+  sshHost?: string;
+  homeDirectory?: string;
   supportsWorktree?: boolean;
   supportsScratch?: boolean;
   /** True when the machine can run the main chat of a project. */
@@ -1174,6 +1180,8 @@ export interface BosunDataSource {
   readonly storage?: UserS3StoragePort | undefined;
   /** The daemon on this computer. Absent where there is none to ask. */
   readonly nativeHistory?: NativeHistoryPort | undefined;
+  /** Opens projects in the editors of this computer. Absent outside of the desktop app. */
+  readonly editors?: EditorPort | undefined;
   /** Absent without an account. */
   readonly machineTools?: MachineTools | undefined;
   renameMachine?(machineId: MachineId, name: string): Promise<void>;

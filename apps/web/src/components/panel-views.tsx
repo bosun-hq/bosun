@@ -271,7 +271,7 @@ function TerminalTab({ terminals, snapshot, onClose }: PanelViewProps<"terminal"
 export function GitHubTab({ source, snapshot, tab }: PanelViewProps<"pr" | "issue">) {
   if (!source) return null;
   const { kind, repo, number } = tab;
-  return <PrPanel key={`${kind}:${repo}#${number}`} source={source} snapshot={snapshot} target={{ kind, repo, number }} ask={tab.kind === "pr" ? tab.view : undefined} request={tab} />;
+  return <PrPanel key={`${kind}:${repo}#${number}`} source={source} snapshot={source.thread(tab.threadId) ?? snapshot} target={{ kind, repo, number }} ask={tab.kind === "pr" ? tab.view : undefined} request={tab} />;
 }
 
 /** The pull request that 打开面板 opens: the one of the thread's branch, or the first it opened. */
