@@ -33,7 +33,9 @@ export function subtaskDotTone(state: SubtaskState): TaskDotTone {
     case "done":
       return "ended";
     case "failed":
+    case "not_started":
       return "failed";
+    case "declined":
     case "cancelled":
     case "paused":
       return "idle";
@@ -56,6 +58,10 @@ export function subtaskStateLabel(state: SubtaskState): string {
       return "已完成";
     case "failed":
       return "失败";
+    case "declined":
+      return "已拒绝";
+    case "not_started":
+      return "没有启动";
     case "cancelled":
       return "已取消";
   }
@@ -102,7 +108,7 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
   const canRetry =
     !offline &&
     Boolean(source.retrySubtask) &&
-    (task.state === "failed" || task.state === "cancelled") &&
+    (task.state === "failed" || task.state === "not_started" || task.state === "cancelled") &&
     task.canRetry !== false;
 
   const runAction = async (fn: () => Promise<void>) => {

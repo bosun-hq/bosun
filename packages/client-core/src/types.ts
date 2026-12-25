@@ -192,6 +192,8 @@ export interface ThreadLocation {
 export interface ThreadSummary {
   id: ThreadId;
   parentThreadId?: ThreadId;
+  /** The task this thread runs. A task that no thread asked for has no parent. */
+  taskId?: string;
   /** `project` marks a session made to be the main chat of its project. */
   role?: "project";
   /** The main chat of the project that the user opened this Thread in. */
@@ -504,6 +506,10 @@ export type SubtaskState =
   | "running"
   | "done"
   | "failed"
+  /** The user said no before it started. */
+  | "declined"
+  /** It ended before it started, for another reason than the user's no. */
+  | "not_started"
   | "cancelled"
   | "paused";
 

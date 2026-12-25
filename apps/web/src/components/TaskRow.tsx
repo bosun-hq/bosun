@@ -208,7 +208,7 @@ export function TaskRow({
   return (
     <div data-testid={`task-row:${task.id}`} className="bosun-task-row">
       <div className="bosun-task-row__thread">
-        <TaskStatusIcon status={task.status} />
+        <TaskStatusIcon status={task.status} unfinished={task.unfinished ?? false} />
         <button type="button" data-testid={`task-open:${task.id}`} className="bosun-task-row__link" onClick={taskOpener(task, onOpenThread, onOpenSubtask)}>
           <span className="bosun-task-row__top">
             <span className="truncate bosun-task-row__title">{task.title}</span>

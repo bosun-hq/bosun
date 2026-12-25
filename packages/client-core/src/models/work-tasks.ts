@@ -56,6 +56,8 @@ export interface WorkTask {
   status: WorkTaskStatus;
   /** Why the task is in this state, when the state alone does not say it. */
   note?: string;
+  /** Set for a task that is over without a result: declined, cancelled, not started or failed. */
+  unfinished?: true;
   /** What only the user can answer. Each request belongs to exactly one task. */
   requests: WorkTaskRequest[];
   pullRequests: WorkTaskPullRequest[];
@@ -108,6 +110,7 @@ export function subtaskWorkStatus(state: SubtaskItem["state"]): WorkTaskStatus {
     case "waiting_approval":
     case "waiting_input":
     case "failed":
+    case "not_started":
       return "needs_you";
     case "queued":
     case "running":
@@ -115,6 +118,7 @@ export function subtaskWorkStatus(state: SubtaskItem["state"]): WorkTaskStatus {
       return "running";
     // The result goes back to the parent session, which is where the user reviews it.
     case "done":
+    case "declined":
     case "cancelled":
       return "done";
   }
@@ -124,6 +128,8 @@ const SUBTASK_NOTE: Readonly<Partial<Record<SubtaskItem["state"], string>>> = {
   waiting_approval: "等待批准",
   waiting_input: "等待回复",
   failed: "失败",
+  declined: "已拒绝",
+  not_started: "没有启动",
   queued: "排队中",
   paused: "已暂停",
   cancelled: "已取消",
@@ -290,7 +296,8 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
     const child = subtask.childThreadId ? threadById.get(subtask.childThreadId) : undefined;
     const location = child?.location ?? parent?.location;
     // Like any failure, a failed subtask stops asking for the user once its parent session has moved on after it.
-    const settled = subtask.state === "failed" && parent !== undefined && parent.updatedAt > subtask.updatedAt;
+    const failed = subtask.state === "failed" || subtask.state === "not_started";
+    const settled = failed && parent !== undefined && parent.updatedAt > subtask.updatedAt;
     const own = settled ? "done" : subtaskWorkStatus(subtask.state);
     const inChild = child ? attentionByThread.get(child.id) ?? [] : [];
     const waiting = subtask.state === "waiting_approval" || subtask.state === "waiting_input";
@@ -302,7 +309,7 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
       openSubtasksByParent.set(owner, (openSubtasksByParent.get(owner) ?? 0) + 1);
     }
     const note = SUBTASK_NOTE[subtask.state];
-    const latest = (subtask.state === "failed" ? subtask.errorDetail : undefined) ?? subtask.currentAction ?? subtask.summary;
+    const latest = (failed ? subtask.errorDetail : undefined) ?? subtask.currentAction ?? subtask.summary;
     const ownPullRequests = new Map(
       [...(child ? pullRequestsOf(child) : []), ...(pullRequests.get(subtask.id) ?? [])].map(pr => [pr.url, pr]),
     );
@@ -315,6 +322,7 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
       title: subtask.title,
       status,
       ...(note ? { note } : {}),
+      ...(status === "done" && (failed || subtask.state === "declined" || subtask.state === "cancelled") ? { unfinished: true as const } : {}),
       requests: status === "done" ? [] : requests,
       pullRequests: [...ownPullRequests.values()],
       ...(latest ? { latest } : {}),

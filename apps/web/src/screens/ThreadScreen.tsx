@@ -56,8 +56,19 @@ import {
   ToolRunCard,
 } from "../components/TimelineCards.tsx";
 
-function subtaskResultTitle(items: readonly TimelineItem[], { taskId, failed }: NonNullable<UserItem["subtaskResult"]>): string {
-  const task = items.find((i): i is SubtaskItem => i.kind === "subtask" && i.id === taskId);
+function subtaskOf(items: readonly TimelineItem[], { taskId }: NonNullable<UserItem["subtaskResult"]>): SubtaskItem | undefined {
+  return items.find((i): i is SubtaskItem => i.kind === "subtask" && i.id === taskId);
+}
+
+/** The text of a message. The result of a subtask that never ran is written for the agent, in English. */
+function userText(items: readonly TimelineItem[], { md, subtaskResult }: UserItem): string {
+  const task = subtaskResult && subtaskOf(items, subtaskResult);
+  return task && (task.state === "declined" || task.state === "not_started") ? task.summary : md;
+}
+
+function subtaskResultTitle(items: readonly TimelineItem[], result: NonNullable<UserItem["subtaskResult"]>): string {
+  const { failed } = result;
+  const task = subtaskOf(items, result);
   return `子任务${task ? `“${task.title}”` : ""}${failed ? "没有完成" : "的结果"}`;
 }
 
@@ -531,7 +542,7 @@ export function ThreadScreen({
                         </div>
                       )}
                       <div style={{ fontSize: 14 }}>
-                        <MarkdownBody markdown={item.md} />
+                        <MarkdownBody markdown={userText(items, item)} />
                       </div>
                       {item.attachments && item.attachments.length > 0 && (
                         <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 }}>

@@ -8322,6 +8322,10 @@ button.settings-row:hover {
   color: var(--success);
 }
 
+.bosun-task-icon--unfinished {
+  color: var(--description);
+}
+
 .bosun-task-icon--needs_you {
   color: var(--warning);
 }
