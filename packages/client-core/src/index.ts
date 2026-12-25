@@ -42,6 +42,7 @@ export * from "./web-device-keys.ts";
 export * from "./indexeddb-local-store.ts";
 export * from "./diff-note-store.ts";
 export * from "./web-account.ts";
+export * from "./login-methods.ts";
 export * from "./web-session-auth.ts";
 export * from "./thread-mover.ts";
 export * from "./live-session.ts";

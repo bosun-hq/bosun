@@ -1,3 +1,4 @@
+import type { AccountProfile, LoginMethodsPort } from "./login-methods.ts";
 import type { IncomingTask, IncomingTaskDecision, IncomingTaskOutcome } from "./models/incoming-tasks.ts";
 import type { WorkTaskPullRequest } from "./models/pull-requests.ts";
 import type { DiscoveredProject, RuntimeSummary, UsageSummary } from "@bosun/identity";
@@ -922,6 +923,10 @@ export interface BosunDataSource {
   decideIncomingTask?(id: string, decision: IncomingTaskDecision, remember: boolean): Promise<IncomingTaskOutcome>;
   usage(filter: UsageFilter): UsageSnapshot;
   devices(): DeviceRosterItem[];
+  /** What this client knows about the person who signed in. */
+  account?(): AccountProfile;
+  /** Lists and changes the ways to sign in. Absent where nobody signed in. */
+  readonly loginMethods?: LoginMethodsPort | undefined;
   pendingDeviceJoins?(): PendingDeviceJoin[];
   respondDeviceJoin?(id: string, approve: boolean): Promise<void>;
   /** Set in the desktop app while this computer could run tasks for the account and does not yet. */

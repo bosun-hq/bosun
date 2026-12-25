@@ -111,6 +111,7 @@ import type {
   WorkspaceChanges,
   WorkspaceFileDiff,
 } from "./types.ts";
+import { loginMethodsOf, loginMethodsPort, profileOf, type AccountProfile, type LoginMethodsPort } from "./login-methods.ts";
 
 export interface DesktopBridgeConfig {
   readonly baseUrl: string;
@@ -2100,6 +2101,40 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         ...(notes.length > 0 ? { notes } : {}),
       },
     };
+  }
+
+  private known: { account: string; profile: AccountProfile } | undefined;
+  private readonly loginPort = loginMethodsPort({
+    request: async (operation, body) => {
+      const { status, body: reply } = await this.dispatchAction({ kind: "loginMethods", operation, body: body ?? null });
+      return { status: Number(status), body: reply };
+    },
+    email: () => this.account().email,
+    opensLinks: true,
+    close: () => void this.dispatchAction({ kind: "loginMethods", operation: "close" }).catch(() => {}),
+    seen: list => this.remember(profileOf(list)),
+  });
+
+  get loginMethods(): LoginMethodsPort | undefined {
+    return this.accountId && !this.isDemo() ? this.loginPort : undefined;
+  }
+
+  private remember(profile: AccountProfile): void {
+    if (!this.accountId) return;
+    this.known = { account: this.accountId, profile };
+    this.emit({ type: "devices" });
+  }
+
+  account(): AccountProfile {
+    const account = this.accountId;
+    if (account && !this.isDemo() && this.known?.account !== account) {
+      this.known = { account, profile: {} };
+      // The engine keeps the list it read when this device signed in.
+      void this.dispatchAction({ kind: "loginMethods", operation: "known" })
+        .then(reply => { if (reply.status === 200 && this.accountId === account) this.remember(profileOf(loginMethodsOf(reply.body))); })
+        .catch(() => {});
+    }
+    return { ...this.known?.profile, ...(this.email && { email: this.email }) };
   }
 
   devices(): DeviceRosterItem[] {
