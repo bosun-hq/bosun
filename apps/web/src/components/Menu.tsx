@@ -13,6 +13,8 @@ export interface MenuEntry {
   icon?: string;
   /** A shortcut, at the end of the row. */
   hint?: string;
+  /** A second line under the label. */
+  note?: string;
   danger?: boolean;
   /** Looks unavailable but can be pressed, for an entry that says why. */
   dim?: boolean;
@@ -172,7 +174,7 @@ export function Menu({ label, items, anchor, align = "end", width, testId, onClo
       onClick={() => choose(item)}
     >
       {busy === item.id ? <Spinner size={14} /> : item.icon && <Icon name={item.icon} size={14} />}
-      <span className="kit-menu__label">{item.label}</span>
+      <span className="kit-menu__label">{item.label}{item.note && <small>{item.note}</small>}</span>
       {item.hint && <span className="kit-menu__hint">{item.hint}</span>}
       {item.items && <Icon name={expanded === item.id ? "chevron-down" : "chevron-right"} size={14} />}
     </button>

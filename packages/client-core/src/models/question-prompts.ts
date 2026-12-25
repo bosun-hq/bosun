@@ -16,6 +16,7 @@ export function parseQuestionPrompts(raw: unknown): QuestionPrompt[] {
             label: typeof o.label === "string" ? o.label : "",
             ...(typeof o.description === "string" ? { description: o.description } : {}),
             ...(o.recommended === true ? { recommended: true } : {}),
+            ...(typeof o.preview === "string" && o.preview ? { preview: o.preview } : {}),
           }))
         : [],
     }));

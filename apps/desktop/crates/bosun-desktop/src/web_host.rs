@@ -1561,7 +1561,10 @@ async fn handle_bridge_action(
             let parsed_dec = match decision.as_str() {
                 "approve_once" | "allow_once" => ApprovalDecision::AllowOnce,
                 "approve_session" | "allow_for_session" => ApprovalDecision::AllowForSession,
+                "approve_project" => ApprovalDecision::AllowForProject,
+                "approve_machine" => ApprovalDecision::AllowForMachine,
                 "decline" | "deny" => ApprovalDecision::Deny,
+                "cancel" => ApprovalDecision::StopTurn,
                 other => {
                     write_json_response(
                         stream,
