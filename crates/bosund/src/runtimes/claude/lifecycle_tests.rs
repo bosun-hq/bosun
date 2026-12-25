@@ -456,6 +456,51 @@ result u1 ok
     }
 }
 
+#[tokio::test]
+async fn a_cli_that_cannot_start_keeps_the_session_and_says_why() {
+    let f = Fixture::new(r#"say '{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"session_id":"never-opened","errors":["Configuration error in /home/me/.claude.json: JSON Parse error"],"startup_failure_reason":"config_file_invalid"}'
+exit 1
+"#, Some("mine")).await;
+    let (result, events) = f.run().await;
+    let failure = failure(result);
+    assert_eq!((failure.class, failure.retryable), (FailureClass::RuntimeUnavailable, false));
+    assert_eq!(failure.message, "Claude Code could not start (config_file_invalid)");
+    assert_eq!(f.adapter.native_session_id().await.as_deref(), Some("mine"));
+    assert!(!events.iter().any(|e| matches!(e, TurnEvent::SessionStarted { .. })));
+}
+
+#[tokio::test]
+async fn an_error_claude_recovers_from_does_not_fail_the_turn() {
+    let f = Fixture::new(r#"begin
+say '{"type":"assistant","error":"server_error","message":{"model":"<synthetic>","content":[{"type":"text","text":"API Error: Overloaded"}]}}'
+text fine
+result u1 fine
+"#, None).await;
+    assert_eq!(f.run().await.0.unwrap().text, "fine");
+}
+
+#[tokio::test]
+async fn text_cut_off_by_a_retry_is_a_record_of_its_own() {
+    // Recorded: a stream that breaks off sends no complete copy of its text.
+    let f = Fixture::new(r#"begin
+delta() { say "{\"type\":\"stream_event\",\"parent_tool_use_id\":null,\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"$1\"}}}"; }
+delta half
+say '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}'
+say '{"type":"stream_event","event":{"type":"message_stop"},"abandoned_blocks":{"from_block_index":0}}'
+say '{"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":1,"error_status":null,"error":"unknown"}'
+text whole
+result u1 whole
+"#, None).await;
+    let (result, events) = f.run().await;
+    assert_eq!(result.unwrap().text, "whole");
+    let shown: Vec<&str> = events.iter().filter_map(|e| match e {
+        TurnEvent::TextDelta { text } => Some(text.as_str()),
+        TurnEvent::AssistantMessageCompleted { .. } => Some("|"),
+        _ => None,
+    }).collect();
+    assert_eq!(shown, ["half", "|", "whole"]);
+}
+
 #[test]
 fn plan_mode_asks_bosun_instead_of_a_classifier() {
     let config = RuntimeSessionConfig {

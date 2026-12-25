@@ -72,11 +72,11 @@ pub(super) struct Ending {
 }
 
 impl Ending {
+    /// A result without an error also settles an error that Claude recovered from.
     pub(super) fn is_clean(&self) -> bool {
         self.result.as_ref().is_some_and(|r| {
             r["is_error"] != true && !r["subtype"].as_str().is_some_and(|s| s.starts_with("error"))
-        }) && self.assistant_error.is_none()
-            && self.rejected.is_none()
+        }) && self.rejected.is_none()
     }
 
     fn result_text(&self) -> String {
@@ -94,9 +94,17 @@ impl Ending {
 
     /// The CLI refused to continue the session before the model saw the message.
     pub(super) fn session_loss(&self) -> Option<SessionLoss> {
+        if self.startup_failure() == Some("resume_target_not_found") {
+            return Some(SessionLoss::ResumeFailed);
+        }
         let refused = self.assistant_error.as_ref()
             .is_none_or(|(code, _)| matches!(code.as_str(), "invalid_request" | "model_not_found"));
         (!self.executed && self.rejected.is_none() && refused).then(|| session_loss(&self.text(), None)).flatten()
+    }
+
+    /// Why the CLI could not start at all.
+    fn startup_failure(&self) -> Option<&str> {
+        self.result.as_ref()?["startup_failure_reason"].as_str()
     }
 
     pub(super) fn is_auth(&self) -> bool {
@@ -129,7 +137,7 @@ impl Ending {
                 "max_output_tokens" => {
                     explain(FailureClass::ProviderError, false, "Claude reached the output token limit")
                 }
-                _ => explain(FailureClass::Unknown, true, "Claude reported an error"),
+                _ => explain(FailureClass::Unknown, false, "Claude reported an error"),
             };
         }
         let Some(result) = &self.result else {
@@ -140,6 +148,10 @@ impl Ending {
                 ),
             };
         };
+        if let Some(reason) = self.startup_failure() {
+            let fallback = format!("Claude Code could not start ({reason})");
+            return explain(FailureClass::RuntimeUnavailable, false, &fallback);
+        }
         let subtype = result["subtype"].as_str().unwrap_or("success");
         if subtype == "error_max_budget_usd" {
             return limit(false, None, &text);
@@ -271,6 +283,7 @@ mod tests {
             ("overloaded", ProviderError, true),
             ("model_not_found", ValidationError, false),
             ("max_output_tokens", ProviderError, false),
+            ("unknown", Unknown, false),
         ] {
             let failure = ending(code, "x");
             assert_eq!((failure.class, failure.retryable), (class, retryable), "{code}");
