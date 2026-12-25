@@ -1118,6 +1118,9 @@ pub struct PendingAccountView {
     /// A device of the account answered, and the keys are on their way.
     #[serde(default)]
     pub joining: bool,
+    /// The digits that both sides show. Only an earlier version of the app asks its person to compare them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

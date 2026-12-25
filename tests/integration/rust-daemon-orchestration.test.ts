@@ -855,6 +855,23 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       }
     }, 90_000);
 
+    test("tasks go on right after a device is removed and the account has a new key", async () => {
+      await start();
+      const assign = async (text: string) => {
+        await source.send(parent, run({ call: "spawn_task", args: job(text) }, { say: `spawned ${text}` }));
+        await until(() => results(source).some(result => result.includes(`ok: ${text}`)), 15_000, `the result of ${text}`);
+      };
+      const browser = await source.addClient();
+      await assign("before");
+      const seen = source.client.inbox.length;
+      await source.removeClient(browser);
+      await assign("after");
+      // Both machines have said what they have under the new key.
+      const key = source.client.list.activeAccountKey;
+      const published = () => new Set(source.client.inbox.slice(seen).filter(m => m.t === "disc" && m.key === key).map(m => m.author)).size;
+      await until(() => { source.client.ws!.send(JSON.stringify({ v: 0, t: "discs", account: source.account })); return published() === 2; }, 5_000, "both inventories");
+    }, 90_000);
+
     test("a request outlives a restart of the target, and every end of it reaches the parent", async () => {
       await start({ target: asking });
       const offer = async (text: string) => {

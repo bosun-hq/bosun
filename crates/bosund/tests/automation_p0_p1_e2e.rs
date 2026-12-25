@@ -2887,6 +2887,22 @@ async fn p0_p1_production_daemon_encrypted_dispatch_wake_plan_decision_webhook_w
         )
         .unwrap();
 
+    // The owner wants to be asked about this machine.
+    let policy = send_encrypted_cmd(
+        &mut client_conn,
+        &client_id,
+        &daemon_id,
+        "cmd_ask_for_peer",
+        json!({
+            "op": "machine_task_policy_set",
+            "patch": { "peer": { "source": peer_machine.device, "decision": "ask" } },
+            "ifRevision": 0,
+            "expiresAt": chrono::Utc::now().timestamp_millis() + 30_000,
+        }),
+    )
+    .await;
+    assert_eq!(policy["outcome"], "accepted", "{policy}");
+
     let dec_spoof = send_encrypted_cmd(
         &mut client_conn,
         &client_id,

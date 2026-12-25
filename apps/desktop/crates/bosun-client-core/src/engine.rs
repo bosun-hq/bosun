@@ -3298,6 +3298,7 @@ impl ClientEngine {
                     service_url: http_origin.clone(),
                     active: true,
                     joining: false,
+                    code: None,
                 }))?;
                 return Ok(ActionOutcome::EnrollmentRequired {
                     account_id: existing.account_id,
@@ -6474,7 +6475,7 @@ impl ClientEngine {
                             )
                             .is_err()
                             {
-                                engine.set_joining(false);
+                                engine.set_joining(None);
                                 let _ = engine.mutate(|d| {
                                     push_toast(
                                         &mut d.state,
@@ -6503,7 +6504,7 @@ impl ClientEngine {
                 }
 
                 let answer = sas_rx.await;
-                self.set_joining(matches!(answer, Ok(Ok(_))));
+                self.set_joining(answer.as_ref().ok().and_then(|a| a.as_ref().ok()).map(|prompt| prompt.sas.clone()));
                 match answer {
                     Ok(Ok(prompt)) => Ok(ActionOutcome::PairingStarted {
                         pairing_id: prompt.pairing_id,
@@ -6538,7 +6539,7 @@ impl ClientEngine {
                     active.handle.abort();
                 }
                 drop(guard);
-                self.set_joining(false);
+                self.set_joining(None);
                 Ok(ActionOutcome::Ok)
             }
 

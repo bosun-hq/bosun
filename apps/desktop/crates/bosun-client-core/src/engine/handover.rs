@@ -126,15 +126,16 @@ impl ClientEngine {
             d.active_pairing_join = None;
             Ok(())
         });
-        self.set_joining(false);
+        self.set_joining(None);
     }
 
     /// Whether the keys are on their way, unless they arrived already.
-    pub(super) fn set_joining(&self, joining: bool) {
+    pub(super) fn set_joining(&self, code: Option<String>) {
         let _ = self.mutate(|d| {
-            let joining = joining && d.active_pairing_join.is_some();
+            let code = code.filter(|_| d.active_pairing_join.is_some());
             if let Some(account) = d.state.settings.pending_account.as_mut() {
-                account.joining = joining;
+                account.joining = code.is_some();
+                account.code = code;
             }
             Ok(())
         });

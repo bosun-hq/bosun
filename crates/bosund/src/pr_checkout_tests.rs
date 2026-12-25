@@ -199,6 +199,7 @@ cat answer
             list: shared.local_list().unwrap(),
             account_keys: HashMap::new(),
             last_disc_seq: 0,
+            published_key: None,
             relay_tx,
             disable_background_probes: true,
             runtime_probe_override: None,

@@ -503,6 +503,8 @@ export interface PendingAccount {
   active: boolean;
   /** A device of the account answered, and the keys are on their way. */
   joining?: boolean;
+  /** The digits that both sides show. Only an earlier version of the app asks its person to compare them. */
+  code?: string;
 }
 
 export type DesktopAuthStateKind = "signed_out" | "signed_in" | "local_only";
@@ -3169,7 +3171,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
    * Gets the account's keys from one of its devices that is online. Resolves once this app is signed in,
    * and throws if the keys did not arrive.
    */
-  async joinDesktopAccount(account: Pick<PendingAccount, "serviceUrl" | "accountId" | "email">): Promise<void> {
+  async joinDesktopAccount(
+    account: Pick<PendingAccount, "serviceUrl" | "accountId" | "email">,
+    onCode?: (code: string) => void,
+  ): Promise<void> {
     await this.dispatchAction({
       kind: "startDevicePairing",
       serviceUrl: account.serviceUrl,
@@ -3178,7 +3183,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     });
     await new Promise<void>((resolve, reject) => {
       let unsubscribe = () => {};
+      let told: string | undefined;
       const check = () => {
+        const code = this.pendingAccount()?.code;
+        if (code && code !== told) onCode?.(told = code);
         if (this.authStateKind() === "signed_in") resolve();
         else if (!this.pendingAccount()?.joining) reject(new ProtocolError("handover_failed", "没能收到账号密钥"));
         else return false;
