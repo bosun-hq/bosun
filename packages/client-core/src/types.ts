@@ -2,7 +2,7 @@ import type { AccountProfile, LoginMethodsPort } from "./login-methods.ts";
 import type { IncomingTask, IncomingTaskDecision, IncomingTaskOutcome } from "./models/incoming-tasks.ts";
 import type { WorkTaskPullRequest } from "./models/pull-requests.ts";
 import type { DiscoveredProject, RuntimeSummary, UsageSummary } from "@bosun/identity";
-import type { DevelopmentPortsState, FolderNavigation, MachineTaskPolicy, PermissionMode, ProjectFolders, UsageConsentState, WorkspaceCleanupAfter } from "@bosun/protocol";
+import type { DevelopmentPortsState, FolderNavigation, MachineTaskPolicy, PermissionMode, ProjectFolders, RuntimeBillingSnapshot, RuntimeUpdateChecksSnapshot, UsageConsentState, WorkspaceCleanupAfter } from "@bosun/protocol";
 import type { TaskPolicyEdit } from "./models/task-policy.ts";
 import type {
   BrowserShareSessionRecord,
@@ -126,6 +126,14 @@ export interface Machine {
   supportsTaskPolicyReset?: boolean;
   /** Whether the user's devices may see and open the servers that threads start there. */
   developmentPorts?: DevelopmentPortsState;
+  /** Whether the machine looks for new versions of its agents' CLIs. */
+  runtimeUpdateChecks?: RuntimeUpdateChecksSnapshot;
+  /** How Claude Code and Codex are paid for there: a subscription or an API key. */
+  runtimeBilling?: RuntimeBillingSnapshot;
+  /** What a change of `disabledRuntimes` or of `name` builds on. Without it the machine takes no such change. */
+  runtimePreferencesRevision?: number;
+  labelRevision?: number;
+  daemonVersion?: string;
   /** Directories the machine's agents used lately that are not registered. */
   discovered?: DiscoveredProject[];
 }
@@ -933,8 +941,7 @@ export interface BosunDataSource {
   account?(): AccountProfile;
   /** Lists and changes the ways to sign in. Absent where nobody signed in. */
   readonly loginMethods?: LoginMethodsPort | undefined;
-  /** Gives a device of the account another name. */
-  renameDevice?(device: string, name: string): Promise<void>;
+  renameMachine?(machineId: MachineId, name: string): Promise<void>;
   /** Signs a device out of the account for good. */
   removeDevice?(device: string): Promise<DeviceRemovalOutcome>;
   pendingDeviceJoins?(): PendingDeviceJoin[];
@@ -1038,6 +1045,9 @@ export interface BosunDataSource {
   /** Lets a machine read the history and quota of these agents, on top of those it may read already. */
   allowUsage?(machineId: MachineId, runtimes: readonly RuntimeId[]): Promise<void>;
   refreshRuntimes?(machineId: MachineId): Promise<void>;
+  /** Switches an agent on or off on a machine, for every device of the account. */
+  setRuntimeEnabled?(machineId: MachineId, runtime: RuntimeId, enabled: boolean): Promise<void>;
+  setRuntimeUpdateChecks?(machineId: MachineId, enabled: boolean): Promise<void>;
   getWebPushCapability?(): { supported: boolean; vapidPublicKey?: string };
   getRegisteredWebPush?(): WebPushRegistrationPayload | null;
   isWebPushSessionStale?(): boolean;

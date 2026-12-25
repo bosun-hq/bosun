@@ -3542,14 +3542,17 @@ describe("Bosun Mobile Web PWA", () => {
       // 3. Settings defaults to local machine, shows subtle 本机 tag, and Runtimes guides logged-out & absent providers!
       fireEvent.click(screen.getByTestId("sidebar-settings-btn"));
       fireEvent.click(screen.getByTestId("settings-nav:machines"));
-      expect(screen.getByTestId("settings-local-machine-tag")).toHaveTextContent("本机");
+      expect(screen.getByTestId("settings-machine-status")).toHaveTextContent("本机");
       expect(screen.getByTestId(`settings-machine-local:${localSecond.id}`)).toHaveTextContent("本机");
 
       fireEvent.click(screen.getByTestId("settings-nav:runtimes"));
       // Logged-out Codex shows exact login command copy action
       expect(screen.getByTestId("settings-runtime-row:codex")).toHaveTextContent("未登录");
-      expect(screen.getByTestId("runtime-copy-signin:codex")).toHaveTextContent("codex login");
+      fireEvent.click(screen.getByTestId("settings-runtime:codex"));
+      expect(screen.getByTestId("runtime-detail:codex")).toHaveTextContent("codex login");
+      expect(screen.getByTestId("runtime-copy-signin:codex")).toHaveTextContent("复制");
       // Absent Claude & Antigravity show actionable install command / official docs
+      fireEvent.click(screen.getByTestId("settings-runtimes-missing"));
       expect(screen.getByTestId("settings-runtime-missing:claude")).toHaveTextContent("Claude Code");
       expect(screen.getByTestId("runtime-copy-install:claude")).toBeInTheDocument();
       expect(screen.getByTestId("settings-runtime-missing:agy")).toHaveTextContent("Antigravity");

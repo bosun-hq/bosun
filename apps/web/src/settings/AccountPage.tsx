@@ -1,4 +1,4 @@
-import React, { useReducer, useState } from "react";
+import React, { useState } from "react";
 import {
   maskEmail, shortDate, SOCIAL_NAMES, validateRelayUrl,
   type BosunDataSource, type ConnectionState, type DeviceRosterItem, type LoginMethod,
@@ -6,7 +6,8 @@ import {
 import { Bullets, Button, ErrorLine, Field, Modal, MoreMenu, TextButton, type MenuEntry } from "../components/kit.tsx";
 import { Icon } from "../components/Icon.tsx";
 import { Section, StateDot } from "./parts.tsx";
-import { runRemoval, type RemovalState } from "./removal.ts";
+import { RemoveDialog, RenameDialog, useRemovals } from "./device-dialogs.tsx";
+import type { RemovalState } from "./removal.ts";
 import "../styles/settings.css";
 
 const CONNECTION: Record<ConnectionState, string> = {
@@ -18,9 +19,6 @@ export function methodsLine(methods: readonly LoginMethod[]): string {
   const names = methods.map(method => method.kind === "email" ? "邮箱" : method.kind === "passkey" ? "通行密钥" : SOCIAL_NAMES[method.kind]);
   return [...new Set(names)].join("、");
 }
-
-/** Removal states outlive the page, so that leaving it and coming back keeps a warning. */
-const removals = new WeakMap<BosunDataSource, Map<string, RemovalState>>();
 
 type Overlay = { kind: "rename" | "security" | "remove"; device: DeviceRosterItem } | { kind: "signout" | "server" };
 
@@ -35,7 +33,6 @@ export function AccountPage({ source, onSignOut, onAddDevice, onOpenLoginMethods
   allowInsecureServer?: boolean;
 }) {
   const [overlay, setOverlay] = useState<Overlay | null>(null);
-  const [, redraw] = useReducer((n: number) => n + 1, 0);
   const demo = source.mode === "demo";
   const profile = source.account?.() ?? {};
   const devices = source.devices();
@@ -44,14 +41,7 @@ export function AccountPage({ source, onSignOut, onAddDevice, onOpenLoginMethods
   const close = () => setOverlay(null);
   const name = profile.name || profile.email?.split("@")[0]?.trim() || (demo ? "Demo" : "Bosun 账号");
 
-  let states = removals.get(source);
-  if (!states) removals.set(source, (states = new Map()));
-  const known = states;
-  const remove = (device: DeviceRosterItem) => runRemoval({
-    remove: () => source.removeDevice!(device.device),
-    current: () => known.get(device.device),
-    set: state => { known.set(device.device, state); redraw(); },
-  });
+  const { removalOf, remove } = useRemovals(source);
 
   const groups = [
     { id: "clients", title: "客户端", items: devices.filter(d => d.role === "client" && d.revokedAt === undefined) },
@@ -115,8 +105,8 @@ export function AccountPage({ source, onSignOut, onAddDevice, onOpenLoginMethods
                 key={device.device}
                 device={device}
                 lastSeen={machines.find(machine => machine.id === device.device)?.lastSeen}
-                removal={known.get(device.device)}
-                onRename={source.renameDevice && (() => setOverlay({ kind: "rename", device }))}
+                removal={removalOf(device.device)}
+                onRename={source.renameMachine && device.role === "machine" ? (() => setOverlay({ kind: "rename", device })) : undefined}
                 onSecurityCode={device.securityCode.length > 0 ? () => setOverlay({ kind: "security", device }) : undefined}
                 onRemove={source.removeDevice && !device.current ? () => setOverlay({ kind: "remove", device }) : undefined}
               />
@@ -132,7 +122,7 @@ export function AccountPage({ source, onSignOut, onAddDevice, onOpenLoginMethods
         <Button testId="switch-signin-btn" label={demo ? "登录账号" : "退出登录"} variant="tertiary" onClick={demo ? onSignOut : () => setOverlay({ kind: "signout" })} />
       </div>
 
-      {overlay?.kind === "rename" && <RenameDialog device={overlay.device} onClose={close} rename={next => source.renameDevice!(overlay.device.device, next)} />}
+      {overlay?.kind === "rename" && <RenameDialog name={overlay.device.name} onClose={close} rename={next => source.renameMachine!(overlay.device.device, next)} />}
       {overlay?.kind === "security" && (
         <Modal id="settings-security-dialog" title={`${overlay.device.name} 的安全码`} onClose={close}
           footer={request => <Button testId="settings-security-close" label="完成" variant="primary" onClick={request} />}>
@@ -143,19 +133,7 @@ export function AccountPage({ source, onSignOut, onAddDevice, onOpenLoginMethods
         </Modal>
       )}
       {overlay?.kind === "remove" && (
-        <Modal id="settings-remove-dialog" title={`移除 ${overlay.device.name}？`} onClose={close}
-          footer={request => <>
-            <Button testId="settings-remove-cancel" label="取消" variant="tertiary" onClick={request} />
-            <Button testId="settings-remove-confirm" label={`移除 ${overlay.device.name}`} variant="danger-soft"
-              onClick={() => { close(); void remove(overlay.device); }} />
-          </>}>
-          <Bullets lines={[
-            `${overlay.device.name} 将立即断开，之后的新内容它无法解密`,
-            "它已经下载的旧内容不会被重新加密",
-            overlay.device.role === "machine" ? "它写入的线程将变为只读" : undefined,
-            "相关会话密钥会自动轮换",
-          ]} />
-        </Modal>
+        <RemoveDialog name={overlay.device.name} machine={overlay.device.role === "machine"} onClose={close} onConfirm={() => void remove(overlay.device.device)} />
       )}
       {overlay?.kind === "signout" && (
         <Modal id="settings-signout-dialog" title="退出登录？" onClose={close}
@@ -220,36 +198,6 @@ function DeviceRow({ device, lastSeen, removal, onRename, onSecurityCode, onRemo
         ? <MoreMenu testId={`settings-device-menu:${device.device}`} label={`${device.name} 的更多操作`} items={entries} />
         : <span className="set-row__gap" />}
     </div>
-  );
-}
-
-function RenameDialog({ device, rename, onClose }: { device: DeviceRosterItem; rename: (name: string) => Promise<void>; onClose: () => void }) {
-  const [value, setValue] = useState(device.name);
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
-  const next = value.trim();
-  const ready = !busy && next !== "" && next !== device.name;
-  const save = async () => {
-    if (!ready) return;
-    setBusy(true);
-    setFailed(false);
-    try {
-      await rename(next);
-      onClose();
-    } catch {
-      setFailed(true);
-      setBusy(false);
-    }
-  };
-  return (
-    <Modal id="settings-rename-dialog" title="重命名" onClose={onClose} busy={busy} dirty={next !== device.name} discardTitle="放弃修改?"
-      footer={request => <>
-        <Button testId="settings-rename-cancel" label="取消" variant="tertiary" disabled={busy} onClick={request} />
-        <Button testId="settings-rename-save" label="保存" busyLabel="正在保存…" variant="primary" busy={busy} disabled={!ready} onClick={() => void save()} />
-      </>}>
-      <Field id="settings-rename-input" label="名称" autoFocus value={value} onChange={setValue} onSubmit={() => void save()} disabled={busy} />
-      {failed && <ErrorLine>名称未能保存，请重试。</ErrorLine>}
-    </Modal>
   );
 }
 

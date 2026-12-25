@@ -216,3 +216,37 @@ export function MoreMenu({ label, testId, items }: { label: string; testId?: str
     </div>
   );
 }
+
+export function Toggle({ label, checked, disabled = false, testId, onChange }: {
+  label: string; checked: boolean; disabled?: boolean; testId?: string; onChange: (checked: boolean) => void;
+}) {
+  return (
+    <button type="button" role="switch" aria-checked={checked} aria-label={label} data-testid={testId} disabled={disabled}
+      className={`bosun-toggle${checked ? " bosun-toggle--on" : ""}`} onClick={() => onChange(!checked)}>
+      <span className="bosun-toggle__thumb" />
+    </button>
+  );
+}
+
+/** Says for a moment whether the text was copied. `inline` draws the word alone. */
+export function CopyButton({ text, label = "复制", name, inline = false, testId }: {
+  text: string; label?: string; name?: string; inline?: boolean; testId?: string;
+}) {
+  const [result, setResult] = useState<"copied" | "failed">();
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => clearTimeout(timer.current), []);
+  const copy = async () => {
+    const next = await navigator.clipboard.writeText(text).then(() => "copied" as const, () => "failed" as const);
+    setResult(next);
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => setResult(undefined), 1400);
+  };
+  const said = result === "copied" ? "已复制" : result === "failed" ? "复制失败" : label;
+  return (
+    <button type="button" data-testid={testId} aria-label={name && !result ? name : said} 
+      className={inline ? "kit-copy" : "kit-btn kit-btn--secondary kit-btn--compact"} data-result={result} onClick={() => void copy()}>
+      {!inline && <Icon name={result === "copied" ? "check" : "copy"} size={14} />}
+      {said}
+    </button>
+  );
+}

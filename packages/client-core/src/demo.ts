@@ -2854,6 +2854,20 @@ export function deriveWebPushCekAndNonce(
     this.emit({ type: "machines" });
   }
 
+  async setRuntimeEnabled(machineId: MachineId, runtime: RuntimeId, enabled: boolean): Promise<void> {
+    const machine = this.machinesList.find(m => m.id === machineId);
+    if (!machine) return;
+    const others = (machine.disabledRuntimes ?? []).filter(id => id !== runtime);
+    machine.disabledRuntimes = enabled ? others : [...others, runtime];
+    this.emit({ type: "machines" });
+  }
+
+  async setRuntimeUpdateChecks(machineId: MachineId, enabled: boolean): Promise<void> {
+    const machine = this.machinesList.find(m => m.id === machineId);
+    if (machine?.runtimeUpdateChecks) machine.runtimeUpdateChecks = { ...machine.runtimeUpdateChecks, enabled };
+    this.emit({ type: "machines" });
+  }
+
   async setDevelopmentPorts(machineId: MachineId, enabled: boolean): Promise<void> {
     const machine = this.machinesList.find(m => m.id === machineId);
     if (machine) machine.developmentPorts = { enabled };

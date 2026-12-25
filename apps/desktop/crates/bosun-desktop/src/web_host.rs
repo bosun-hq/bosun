@@ -921,6 +921,11 @@ enum DesktopBridgeAction {
         runtime_id: String,
         enabled: bool,
     },
+    ChangeMachine {
+        #[serde(rename = "machineId")]
+        machine_id: String,
+        command: Value,
+    },
     SetThemeMode {
         mode: String,
     },
@@ -1577,6 +1582,9 @@ async fn handle_bridge_action(
                 runtime,
                 enabled,
             }
+        }
+        DesktopBridgeAction::ChangeMachine { machine_id, command } => {
+            ClientAction::ChangeMachine { machine_id, command }
         }
         DesktopBridgeAction::SetThemeMode { mode } => {
             let parsed_mode = match mode.as_str() {
