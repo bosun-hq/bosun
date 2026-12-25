@@ -103,6 +103,8 @@ describe.skipIf(!existsSync(BOSUND))("Rust bosund join", () => {
     // Only the inventory of the daemon tells which programs it can run.
     await waitUntil(() => session.machines()[0]!.runtimes.length > 0, 5_000, "inventory");
 
+    await waitUntil(() => session.machines()[0]!.taskPolicy !== undefined, 5_000, "task rules");
+    await session.setTaskPolicy(machine.device, { default: { decision: "ask" } });
     // The daemon's own command line acts for the account that it joined, and the web app gets its question.
     const spawn = Bun.spawnSync([BOSUND, "task", "spawn", "--runtime", "codex", "--mode", "read_only", "--prompt", "写测试"], { env: env() });
     expect(JSON.parse(spawn.stdout.toString())).toMatchObject({ ok: true, data: { task: { state: "pending_policy" } } });
