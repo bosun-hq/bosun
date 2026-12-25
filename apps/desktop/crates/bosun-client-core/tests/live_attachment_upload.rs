@@ -7,7 +7,9 @@
 //!    back to the original bytes;
 //! 2. names the thread in blob exchanges exactly when the relay's `welcome` asked for it;
 //! 3. sends nothing when any attachment cannot be stored (quota, no storage, foreign upload URL,
-//!    missing content) — a message never goes out with its file silently dropped.
+//!    missing content) — a message never goes out with its file silently dropped;
+//! 4. keeps files in the account's own S3 bucket once that is set up, reads them back from there, and never
+//!    shows or sends the keys of that bucket.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -15,7 +17,7 @@ use std::time::Duration;
 
 use bosun_client_core::{
     ActionOutcome, ClientAction, ClientEngine, ConnectionState,
-    CreateThreadRequest, EngineError, LiveEngineConfig, PendingAttachment, TimelineItemView,
+    CreateThreadRequest, EngineError, LiveEngineConfig, PendingAttachment, S3Draft, StorageMode, TimelineItemView,
     build_signed_command, open_signed_command,
 };
 use bosun_crypto::{
@@ -56,6 +58,57 @@ struct BlobServer {
     objects: HashMap<String, Vec<u8>>,
     /// Requests the HTTP side refused (wrong ticket, wrong path, ...).
     refused_puts: usize,
+}
+
+/// A bucket on this computer. `answer` replaces the answer to one kind of request.
+#[derive(Default)]
+struct Bucket {
+    objects: HashMap<String, Vec<u8>>,
+    requests: Vec<String>,
+    answer: Option<(&'static str, &'static str)>,
+}
+
+async fn serve_bucket(bucket: Arc<Mutex<Bucket>>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut http, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let (head, body) = loop {
+                let n = http.read(&mut chunk).await.unwrap();
+                request.extend_from_slice(&chunk[..n]);
+                let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                let length = head.split("content-length: ").nth(1).map_or(0, |rest| rest.lines().next().unwrap().parse().unwrap());
+                if request.len() >= end + 4 + length {
+                    break (String::from_utf8_lossy(&request[..end]).into_owned(), request[end + 4..].to_vec());
+                }
+            };
+            assert!(head.contains("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE1/"));
+            let mut line = head.split(' ');
+            let (method, path) = (line.next().unwrap().to_owned(), line.next().unwrap().to_owned());
+            let (status, answer) = {
+                let mut bucket = bucket.lock().unwrap();
+                bucket.requests.push(format!("{method} {path}"));
+                match bucket.answer {
+                    Some((only, status)) if only == method => (status, Vec::new()),
+                    _ if method == "PUT" => {
+                        bucket.objects.insert(path, body);
+                        ("200 OK", Vec::new())
+                    }
+                    _ if method == "DELETE" => {
+                        bucket.objects.remove(&path);
+                        ("204 No Content", Vec::new())
+                    }
+                    _ => bucket.objects.get(&path).map_or(("404 Not Found", Vec::new()), |object| ("200 OK", object.clone())),
+                }
+            };
+            let head = format!("HTTP/1.1 {status}\r\nLocation: /elsewhere\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", answer.len());
+            let _ = http.write_all(&[head.as_bytes(), &answer].concat()).await;
+        }
+    });
+    origin
 }
 
 async fn wait_until<F>(what: &str, mut pred: F)
@@ -106,6 +159,8 @@ async fn run_attachment_flow(thread_scoped: bool) {
     let blob_server: Arc<Mutex<BlobServer>> = Arc::new(Mutex::new(BlobServer::default()));
     let blob_server_ws = Arc::clone(&blob_server);
     let blob_server_http = Arc::clone(&blob_server);
+    let account_rows: Arc<Mutex<Vec<String>>> = Arc::default();
+    let account_rows_srv = Arc::clone(&account_rows);
     let storage: Arc<Mutex<Storage>> = Arc::new(Mutex::new(Storage::Available));
     let storage_srv = Arc::clone(&storage);
 
@@ -304,6 +359,18 @@ async fn run_attachment_flow(thread_scoped: bool) {
                 ws.send(Message::Text(reply.to_string().into())).await.unwrap();
                 continue;
             }
+            if frame_type == "devs" {
+                let known = server_entries.len();
+                let end = json!({ "v": 0, "t": "devs_end", "account": server_account, "after": known, "count": 0, "next": known, "more": false, "head": known });
+                ws.send(Message::Text(end.to_string().into())).await.unwrap();
+            }
+            if frame_type == "accts" {
+                let end = json!({ "v": 0, "t": "accts_end", "account": server_account, "count": 0, "next": "AAAAAAAAAAE", "more": false });
+                ws.send(Message::Text(end.to_string().into())).await.unwrap();
+            }
+            if frame_type == "acct" {
+                account_rows_srv.lock().unwrap().push(text.to_string());
+            }
             if frame_type != "cmd" {
                 continue;
             }
@@ -422,6 +489,7 @@ async fn run_attachment_flow(thread_scoped: bool) {
                         status: "completed".into(),
                         data: json!({
                             "text": body["text"], "origin": "user", "delivery": delivery,
+                            "attachments": body.get("attachments").cloned().unwrap_or_else(|| json!([])),
                         }),
                         native: None,
                     });
@@ -795,6 +863,100 @@ async fn run_attachment_flow(thread_scoped: bool) {
     assert_eq!(sent[4]["delivery"], "steer");
     assert_eq!(sent[4]["expectedRun"], "run_live_1");
     assert_eq!(sent[4]["attachments"][0]["name"], "steer.txt");
+
+    // 6. The account's own bucket.
+    let bucket: Arc<Mutex<Bucket>> = Arc::default();
+    let origin = serve_bucket(Arc::clone(&bucket)).await;
+    let secret = "a-secret/that+never=leaves";
+    let draft = |allow_local: bool| -> S3Draft {
+        serde_json::from_value(json!({
+            "provider": "minio", "endpoint": format!("{origin}/"), "region": "us-east-1", "bucket": "my-files", "prefix": "bosun/",
+            "accessKeyId": " AKIAEXAMPLE1 ", "secretAccessKey": secret, "forcePathStyle": true, "allowInsecureLocal": allow_local,
+        }))
+        .unwrap()
+    };
+    let storage_view = || engine.state().settings.storage.expect("the settings of the account were read");
+    wait_until("the account settings", || engine.state().settings.storage.is_some()).await;
+    assert_eq!(storage_view().mode, StorageMode::Server);
+    let test = async |draft| match engine.dispatch(ClientAction::TestStorage { draft, rotate_only: false }).await.unwrap() {
+        ActionOutcome::StorageTested { failed, .. } => failed,
+        other => panic!("{other:?}"),
+    };
+    let answer = |answer| bucket.lock().unwrap().answer = answer;
+    assert_eq!(test(None).await, Some(("put", "invalid_config")));
+    assert_eq!(test(Some(draft(false))).await, Some(("put", "insecure_http")));
+    assert!(bucket.lock().unwrap().requests.is_empty());
+    answer(Some(("GET", "403 Forbidden")));
+    assert_eq!(test(Some(draft(true))).await, Some(("get", "access_denied")));
+    answer(Some(("DELETE", "403 Forbidden")));
+    assert_eq!(test(Some(draft(true))).await, Some(("delete", "access_denied")));
+    answer(Some(("PUT", "307 Temporary Redirect")));
+    assert_eq!(test(Some(draft(true))).await, Some(("put", "redirect_blocked")));
+    answer(None);
+    bucket.lock().unwrap().objects.clear();
+    assert_eq!(test(Some(draft(true))).await, None);
+    assert!(bucket.lock().unwrap().objects.is_empty(), "a test leaves nothing behind");
+
+    engine.dispatch(ClientAction::SaveStorage { draft: draft(true), rotate_only: false }).await.unwrap();
+    let saved = storage_view();
+    assert_eq!((saved.mode, saved.last_failure.as_ref()), (StorageMode::UserS3, None));
+    let config = saved.config.unwrap();
+    assert_eq!((config.endpoint.as_str(), config.access_key_id_mask.as_str()), (origin.as_str(), "AKIA••••PLE1"));
+
+    let relay_frames = blob_server.lock().unwrap().frames.len();
+    let send = |text: &str, name: &str, bytes: &[u8]| ClientAction::SendMessage {
+        thread_id: thread_id.clone(),
+        text: text.into(),
+        attachments: vec![attachment(name, "text/plain", bytes)],
+    };
+    engine.dispatch(send("in my bucket", "own.txt", &log_bytes)).await.unwrap();
+    assert_eq!(blob_server.lock().unwrap().frames.len(), relay_frames, "the server is not asked for storage");
+    let sent = sends();
+    let reference = &sent[5]["attachments"][0];
+    assert_eq!(reference["storageId"], config.storage_id);
+    {
+        let bucket = bucket.lock().unwrap();
+        let (path, stored) = bucket.objects.iter().next().unwrap();
+        assert!(path.starts_with("/my-files/bosun/"), "{path}");
+        assert!(!stored.windows(24).any(|part| part == &log_bytes[..24]));
+    }
+    let item = || {
+        engine.all_thread_details().get(&thread_id)?.timeline.iter().find_map(|item| match item {
+            TimelineItemView::UserMessage { id, text, .. } if text == "in my bucket" && id.starts_with("itm_daemon") => Some(id.clone()),
+            _ => None,
+        })
+    };
+    wait_until("the message", || item().is_some()).await;
+    let read = || ClientAction::ReadAttachment { thread_id: thread_id.clone(), item_id: item().unwrap(), attachment_id: "att_own.txt".into() };
+    let ActionOutcome::ProjectFile { bytes, .. } = engine.dispatch(read()).await.unwrap() else { panic!("expected a file") };
+    assert_eq!(bytes, log_bytes);
+
+    // Nothing is sent when the bucket refuses the file, and the settings say why.
+    answer(Some(("PUT", "403 Forbidden")));
+    assert_eq!(upload_error_code(engine.dispatch(send("refused", "no.txt", b"no")).await.unwrap_err()), "own_storage");
+    assert_eq!(sends().len(), 6);
+    assert_eq!(storage_view().last_failure.as_deref(), Some("access_denied"));
+    answer(None);
+
+    // While it is paused, new files go to the server and old ones still open.
+    engine.dispatch(ClientAction::SwitchStorage { enabled: false }).await.unwrap();
+    assert_eq!(storage_view().mode, StorageMode::UserS3Paused);
+    engine.dispatch(send("on the server", "server.txt", b"server")).await.unwrap();
+    assert!(sends()[6]["attachments"][0].get("storageId").is_none());
+    engine.dispatch(read()).await.unwrap();
+    assert_eq!(storage_view().last_failure, None);
+
+    let shown = serde_json::to_string(&engine.state()).unwrap();
+    let rows = account_rows.lock().unwrap().join("\n");
+    for private in [secret, "AKIAEXAMPLE1"] {
+        assert!(!shown.contains(private) && !rows.contains(private));
+        assert!(!format!("{:?}", ClientAction::SaveStorage { draft: draft(true), rotate_only: false }).contains(private));
+    }
+
+    engine.dispatch(ClientAction::DeleteStorage).await.unwrap();
+    assert_eq!((storage_view().mode, storage_view().config), (StorageMode::Server, None));
+    let gone = engine.dispatch(read()).await.unwrap_err();
+    assert!(matches!(gone, EngineError::CommandRejected(ref code) if code == "unsupported_storage"));
 
     server_task.abort();
     drop(engine);

@@ -270,7 +270,6 @@ export function DesktopSettingsPage({
     setChat({ subtaskReplies, toolDisplay, executionLocation, announce });
   };
 
-  const isDesktopBridge = isMacDesktopBridge();
   const connectionState = source.connection();
   const isDemo = source.mode === "demo";
   const accountProfile = source.account?.();
@@ -674,7 +673,7 @@ export function DesktopSettingsPage({
 
             {/* ---- 9. 隐私、存储与导入 (`PrivacyPage.tsx` + `AboutPage.tsx`) ---- */}
             {section === "privacy" && <PrivacyPage source={source} relayUrl={relayUrl} />}
-            {section === "storage" && <StoragePage port={source.storage} desktopApp={isDesktopBridge} />}
+            {section === "storage" && <StoragePage port={source.storage} />}
             {section === "import" && <ImportPage source={source} />}
             {section === "about" && <AboutPage source={source} />}
           </div>

@@ -269,7 +269,7 @@ describe("desktop bridge artifacts", () => {
     });
     expect(await load("art_html", "Artifact unavailable (unsupported): x")).toEqual({
       code: "unsupported",
-      message: "该产物存储在个人对象存储中，桌面端暂无法读取",
+      message: "该产物存放在账号现在没有配置的 S3 存储中，无法读取",
     });
     // Anything else is passed through untouched.
     expect((await load("art_html", "Thread not found: thr_art")).message).toBe("Thread not found: thr_art");
@@ -280,7 +280,7 @@ describe("desktop bridge artifacts", () => {
     expect((opened as ProtocolError).message).toBe("产物内容完整性校验失败，已阻止显示");
     failure = "Artifact unavailable (unsupported): x";
     const byos = await bridge.openArtifactExternal(THREAD, "art_site").catch(e => e);
-    expect((byos as ProtocolError).message).toBe("该产物存储在个人对象存储中，桌面端暂无法读取");
+    expect((byos as ProtocolError).message).toBe("该产物存放在账号现在没有配置的 S3 存储中，无法读取");
     bridge.close();
   });
 });

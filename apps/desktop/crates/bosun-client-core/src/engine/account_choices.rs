@@ -1,5 +1,5 @@
-//! What the account wants to happen when work reaches a usage limit. Every client can change it, and each
-//! machine follows the newest change.
+//! Choices of the account that every client can change: what happens when work reaches a usage limit, which each
+//! machine follows too, and where files go. The newest change counts.
 
 use bosun_protocol::require_account_settings_write_key;
 
@@ -10,7 +10,8 @@ use crate::state::UsageLimitChoice;
 const ON_LIMIT: &str = "settings.chat.usageLimit.onLimit";
 /// Whether `ON_LIMIT` counts for subtasks too. It does when unset.
 const SUBTASKS: &str = "settings.chat.usageLimit.subtasks";
-const FIELDS: [&str; 2] = [ON_LIMIT, SUBTASKS];
+pub(super) const OWN_STORAGE: &str = "settings.storage.s3";
+const FIELDS: [&str; 3] = [ON_LIMIT, SUBTASKS, OWN_STORAGE];
 const SETTING_REVISIONS: &str = "account_choice_revs.v0";
 /// A clock further ahead than this does not count yet.
 const MAX_SKEW_MS: u64 = 5 * 60_000;
@@ -43,14 +44,23 @@ impl AccountChoices {
             .map(|(_, edit)| edit)
     }
 
-    pub(super) fn view(&self, list: &DeviceList) -> UsageLimitChoice {
-        let now = now_ms();
-        let value = |field: &str| self.newest(list, field, now).map(|edit| &edit.value);
+    pub(super) fn value(&self, list: &DeviceList, field: &str) -> Option<&Value> {
+        self.newest(list, field, now_ms()).map(|edit| &edit.value)
+    }
+
+    fn view(&self, list: &DeviceList) -> UsageLimitChoice {
+        let value = |field: &str| self.value(list, field);
         UsageLimitChoice {
             on_limit: if value(ON_LIMIT).is_some_and(|on| on == "auto") { "auto" } else { "ask" }.to_owned(),
             subtasks: value(SUBTASKS).is_none_or(|on| on != "off"),
         }
     }
+}
+
+/// Puts the choices where the interface reads them.
+pub(super) fn show(d: &mut EngineData) {
+    d.state.settings.usage_limit = d.device_list.as_ref().map(|list| d.account_choices.view(list));
+    d.state.settings.storage = Some(user_storage::view(d));
 }
 
 fn now_ms() -> u64 {
@@ -65,13 +75,13 @@ impl ClientEngine {
         let changes = [(ON_LIMIT, on_limit), (SUBTASKS, subtasks.map(|on| if on { "on" } else { "off" }))];
         for (field, value) in changes {
             if let Some(value) = value {
-                self.publish_choice(field, value).await?;
+                self.publish_choice(field, json!(value)).await?;
             }
         }
         Ok(())
     }
 
-    async fn publish_choice(&self, field: &'static str, value: &str) -> Result<(), EngineError> {
+    pub(super) async fn publish_choice(&self, field: &'static str, value: Value) -> Result<(), EngineError> {
         let (relay, raw) = self.mutate(|d| {
             let offline = || EngineError::CommandRejected("offline".into());
             if d.state.connection_state != ConnectionState::Connected || d.state.settings.usage_limit.is_none() {
@@ -94,10 +104,10 @@ impl ClientEngine {
             let now = now_ms();
             let before = d.account_choices.newest(list, field, now).map(|edit| edit.at);
             let at = before.filter(|at| at.0 >= now).map_or((now, 0), |(wall, n)| (wall, n + 1));
-            let raw = seal(list, &d.identity, field, &Edit { value: json!(value), at }, (&key, &secret), rev)
+            let raw = seal(list, &d.identity, field, &Edit { value, at }, (&key, &secret), rev)
                 .ok_or_else(|| EngineError::CommandRejected("denied".into()))?;
             d.account_choices.take(&raw, &d.identity.device, &key, &secret);
-            d.state.settings.usage_limit = Some(d.account_choices.view(list));
+            show(d);
             Ok((relay, raw))
         })?;
         relay.submit_command_raw(raw).await?;
