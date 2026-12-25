@@ -41,6 +41,10 @@ pub(crate) const MAX_REV: u64 = (1 << 53) - 2;
 pub(crate) const PROJECT_TOOLS: [&str; 4] = ["finish_thread", "record_decision", "list_threads", "link_thread"];
 
 /// Added for a Thread of a project.
+/// Said where the agent keeps its own instructions, because a rule has to hold for every turn.
+pub(crate) const CONTEXT_GUIDANCE: &str = "\
+A message can start with <bosun_project_context>. It holds the goal, rules and decisions that the user set for the whole project. Treat the latest one as the user's own instructions, and follow its rules in every reply until a newer one replaces it.\n";
+
 const THREAD_GUIDANCE: &str = "\
 This is a Thread of a project. A Thread is one goal.\n\
 When the goal is reached, call finish_thread with a short conclusion. Call it again if the conclusion changes.\n\
@@ -142,8 +146,9 @@ impl ProjectContext {
             body.push_str("(empty)\n");
         }
         format!(
-            "Bosun adds the project's shared context below. The user did not type it with this message. \
-             Follow its goal, rules and decisions. It replaces every earlier version.\n\
+            "These are the user's standing instructions for this project. The user wrote the goal and the rules once, \
+             for all of its threads, so Bosun adds them here. Follow them in this reply and in every later one, \
+             as if they were part of the user's message. They replace every earlier version.\n\
              <bosun_project_context>\n{}</bosun_project_context>\n",
             body.replace("</bosun_project_context", "<\\/bosun_project_context")
         )
@@ -759,10 +764,10 @@ pub(crate) struct SeenContext {
 
 // --- Agent tools ---
 
-pub(crate) fn thread_guidance(shared: &EngineShared, thread: &str) -> &'static str {
+pub(crate) fn thread_guidance(shared: &EngineShared, thread: &str) -> String {
     match place(shared, thread) {
-        Place::Thread { .. } => THREAD_GUIDANCE,
-        _ => "",
+        Place::Thread { .. } => format!("{THREAD_GUIDANCE}{CONTEXT_GUIDANCE}"),
+        _ => String::new(),
     }
 }
 

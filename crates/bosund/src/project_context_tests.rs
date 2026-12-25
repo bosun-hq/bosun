@@ -295,7 +295,11 @@ async fn threads_get_the_context_first_and_again_only_when_it_changed() {
     assert_eq!(f.turn(&chat, "你好").await, "你好");
     f.set(&chat, 0, "降到 200 毫秒").await;
 
+    // The agent has to take the rules for the user's own words, in its instructions and in the message.
+    assert!(crate::project_context::thread_guidance(&f.daemon.shared, &thread).contains("the user's own instructions"));
+    assert_eq!(crate::project_context::thread_guidance(&f.daemon.shared, &plain), "");
     let first = f.turn(&thread, "开始").await;
+    assert!(first.starts_with("These are the user's standing instructions"), "{first}");
     for part in [TAG, "降到 200 毫秒", "先写测试", "- 用 Redis"] {
         assert!(first.contains(part), "{first}");
     }

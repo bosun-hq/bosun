@@ -5711,7 +5711,7 @@ a:focus-visible,
   display: flex;
   flex-direction: column;
   gap: 2px;
-  overflow: hidden;
+  overflow: hidden auto;
 }
 
 .bosun-mode-popover--below {
@@ -5926,6 +5926,21 @@ a:focus-visible,
   background: var(--popover);
   box-shadow: var(--shadow-modal);
   z-index: 55;
+  display: flex;
+  flex-direction: column;
+}
+
+.bosun-model-popover--below {
+  bottom: auto;
+  top: calc(100% + 8px);
+}
+
+.bosun-model-popover .bosun-model-content {
+  min-height: 0;
+}
+
+.bosun-model-popover .bosun-model-content > :not(.bosun-model-list) {
+  flex-shrink: 0;
 }
 
 .bosun-model-content {
@@ -6035,6 +6050,7 @@ a:focus-visible,
 
 .bosun-model-row {
   width: 100%;
+  flex-shrink: 0;
   min-height: 40px;
   padding: 6px 10px;
   border-radius: 8px;

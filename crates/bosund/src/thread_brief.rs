@@ -62,7 +62,7 @@ impl Brief {
     fn render(&self) -> String {
         let text = self.text.trim();
         format!(
-            "Bosun adds this Thread's brief below, rev {}. The user did not type it with this message. \
+            "This is this Thread's brief, rev {}. Bosun adds it to the message. \
              It says what this Thread has to do and why. It replaces every earlier version.\n\
              <bosun_thread_brief>\n{}\n</bosun_thread_brief>\n",
             self.rev,

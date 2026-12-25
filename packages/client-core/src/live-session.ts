@@ -104,7 +104,7 @@ import {
 } from "./models/diff-parser.ts";
 import { formatRelativeTime } from "./models/format.ts";
 import { isRuntimeSignedIn, runtimeMeta } from "./models/runtime-visibility.ts";
-import { followUpReply, readSubtaskResult, settleFollowUps } from "./models/thread-messages.ts";
+import { followUpReply, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
 import { MemoryLocalStore, type ProjectionBatch, type WebLocalStore } from "./indexeddb-local-store.ts";
 import type {
   BrowserShareSessionRecord,
@@ -4540,7 +4540,7 @@ export class WebLiveSession implements BosunDataSource {
       i.kind === "question" && (i.id === itemId || i.requestId === itemId),
     );
     if (item?.followUp) {
-      if (answer) await this.sendMessage(threadId, followUpReply(item, answer));
+      if (answer) await sendFollowUpReply(this, threadId, snap!.summary.running, followUpReply(item, answer));
       return;
     }
     await this.signDispatchAndAwaitAck(this.writerOf(threadId), {

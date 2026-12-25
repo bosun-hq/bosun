@@ -51,7 +51,7 @@ import {
   type IncomingTaskOutcome,
 } from "./models/incoming-tasks.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
-import { followUpReply, readSubtaskResult } from "./models/thread-messages.ts";
+import { followUpReply, readSubtaskResult, sendFollowUpReply } from "./models/thread-messages.ts";
 import type {
   ApprovalDecision,
   ApprovalItem,
@@ -2215,9 +2215,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   }
 
   async answerQuestion(threadId: ThreadId, itemId: string, answer: QuestionAnswer | null): Promise<void> {
-    const item = this.thread(threadId)?.items.find((i): i is QuestionItem => i.kind === "question" && i.id === itemId);
+    const snap = this.thread(threadId);
+    const item = snap?.items.find((i): i is QuestionItem => i.kind === "question" && i.id === itemId);
     if (item?.followUp) {
-      if (answer) await this.sendMessage(threadId, followUpReply(item, answer));
+      if (answer) await sendFollowUpReply(this, threadId, snap!.summary.running, followUpReply(item, answer));
       return;
     }
     await this.dispatchAction({

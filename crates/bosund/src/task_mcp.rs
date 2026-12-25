@@ -270,7 +270,11 @@ impl TaskMcpServer {
             auth_header: format!("Bearer {}", slot.token),
             catalog_id: slot.catalog_id.clone(),
             guidance: if project_chat {
-                format!("{ORCHESTRATION_GUIDANCE}{PROJECT_CHAT_GUIDANCE}{}", project_tickets::GUIDANCE)
+                format!(
+                    "{ORCHESTRATION_GUIDANCE}{PROJECT_CHAT_GUIDANCE}{}{}",
+                    project_context::CONTEXT_GUIDANCE,
+                    project_tickets::GUIDANCE,
+                )
             } else {
                 format!(
                     "{ORCHESTRATION_GUIDANCE}{}{}",
