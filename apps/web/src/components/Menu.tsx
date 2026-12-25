@@ -13,6 +13,8 @@ export interface MenuEntry {
   icon?: string;
   /** A shortcut, at the end of the row. */
   hint?: string;
+  /** Words at the end of the row in a sheet. */
+  detail?: string;
   /** A second line under the label. */
   note?: string;
   danger?: boolean;
@@ -25,8 +27,8 @@ export interface MenuEntry {
   onSelect?: () => unknown;
 }
 
-/** `null`, `false` and `undefined` are left out, and a rule is drawn only between entries. */
-export type MenuItems = readonly (MenuEntry | "rule" | null | false | undefined)[];
+/** Empty values are left out, and a rule is drawn only between entries. */
+export type MenuItems = readonly (MenuEntry | "rule" | null | false | "" | undefined)[];
 
 export type MenuAnchor = RefObject<HTMLElement | null> | { x: number; y: number };
 
@@ -34,7 +36,7 @@ const GAP = 4;
 const EDGE = 8;
 const LEAVE_MS = 130;
 
-const tidy = (items: MenuItems): (MenuEntry | "rule")[] => {
+export const tidyMenu = (items: MenuItems): (MenuEntry | "rule")[] => {
   const kept: (MenuEntry | "rule")[] = [];
   for (const item of items) {
     if (!item || (item === "rule" && (kept.length === 0 || kept.at(-1) === "rule"))) continue;
@@ -43,6 +45,20 @@ const tidy = (items: MenuItems): (MenuEntry | "rule")[] => {
   if (kept.at(-1) === "rule") kept.pop();
   return kept;
 };
+
+/** Lets through only presses that began inside. A finger that opens a menu by a long press lifts over it. */
+export function useOwnPresses() {
+  const began = useRef(false);
+  return {
+    onPointerDownCapture: () => { began.current = true; },
+    onClickCapture: (event: MouseEvent<HTMLElement>) => {
+      // A press of the keyboard has no pointer, and counts as 0.
+      if (began.current || event.detail === 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+    },
+  };
+}
 
 const failure = (error: unknown) => (error instanceof Error && error.message ? error.message : "没有成功，请重试。");
 
@@ -65,6 +81,7 @@ export function Menu({ label, items, anchor, align = "end", width, testId, onClo
   const [error, setError] = useState<string>();
   const [came] = useState(() => document.activeElement as HTMLElement | null);
   const button = "current" in anchor ? anchor : undefined;
+  const own = useOwnPresses();
   const latest = useRef(onClose);
   latest.current = onClose;
 
@@ -186,12 +203,13 @@ export function Menu({ label, items, anchor, align = "end", width, testId, onClo
       data-up={place?.up || undefined} data-closing={closing || undefined}
       style={{ width, left: place?.left ?? 0, top: place?.top ?? 0, maxHeight: place?.maxHeight, transformOrigin: place?.origin }}
       onPointerLeave={() => light(null)}
+      {...own}
       // The press belongs to the menu, not to the row that it opened from.
       onClick={event => event.stopPropagation()} onPointerDown={event => event.stopPropagation()}
       onContextMenu={event => { event.preventDefault(); event.stopPropagation(); }}
     >
       <div ref={glide} className="kit-menu__glide" aria-hidden="true" />
-      {tidy(items).map((item, index) => item === "rule"
+      {tidyMenu(items).map((item, index) => item === "rule"
         ? <div key={`rule-${index}`} className="kit-menu__rule" role="separator" />
         : item.items && expanded === item.id
           ? <div key={item.id} role="none">{row(item)}<div className="kit-menu__sub" role="group" aria-label={item.label}>{item.items.map(row)}</div></div>
@@ -231,43 +249,72 @@ export function MoreMenu({ label, testId, items, size = 18, className = "kit-mor
 const HOLD_MS = 500;
 const HOLD_SLOP = 10;
 
+/** Whether text inside the element is selected. */
+const hasSelection = (element: HTMLElement) => {
+  const selection = document.getSelection();
+  return !!selection && !selection.isCollapsed && element.contains(selection.anchorNode);
+};
+
 /**
  * The menu of a right-click, and of a long press on a touch screen. Spread `on` over the row and draw `menu` next to it.
- * `items` is read when the menu opens and while it is open.
+ * `items` is read when the menu opens and while it is open, with what was pressed.
  */
-export function useContextMenu({ label, items, width, testId }: { label: string; items: () => MenuItems; width?: number; testId?: string }): {
+export function useContextMenu({ label, items, width, testId, links, render }: {
+  label: string;
+  items: (pressed: HTMLElement) => MenuItems;
+  width?: number;
+  testId?: string;
+  /** The menu has entries for a link, so links do not keep the browser's own. */
+  links?: boolean;
+  /** Draws the menu another way, as in a sheet. */
+  render?: ((menu: { items: MenuItems; onClose: () => void }) => ReactNode) | undefined;
+}): {
   on: Pick<HTMLAttributes<HTMLElement>, "onContextMenu" | "onPointerDown" | "onPointerMove" | "onPointerUp" | "onPointerCancel" | "onClickCapture">;
   open: boolean;
   menu: ReactNode;
 } {
-  const [at, setAt] = useState<{ x: number; y: number }>();
+  const [at, setAt] = useState<{ x: number; y: number; pressed: HTMLElement; time: number }>();
   const hold = useRef<{ timer: ReturnType<typeof setTimeout>; x: number; y: number }>(undefined);
   const held = useRef(false);
   const drop = () => { clearTimeout(hold.current?.timer); hold.current = undefined; };
   useEffect(() => drop, []);
-  const openAt = (x: number, y: number) => { drop(); if (tidy(items()).length > 0) setAt({ x, y }); };
+  const openAt = (x: number, y: number, pressed: HTMLElement) => { drop(); if (tidyMenu(items(pressed)).length > 0) setAt({ x, y, pressed, time: performance.now() }); };
   const on = {
     onContextMenu: (event: MouseEvent<HTMLElement>) => {
       // A link or a field keeps the browser's own menu.
-      if ((event.target as HTMLElement).closest("input, textarea, a[href]")) return;
+      const pressed = event.target as HTMLElement;
+      if (pressed.closest(links ? "input, textarea, img" : "input, textarea, a[href]")) return;
+      // A finger on selected text moves the selection.
+      if ((event.nativeEvent as globalThis.PointerEvent).pointerType === "touch" && hasSelection(event.currentTarget)) return;
       event.preventDefault();
       event.stopPropagation();
       // The keyboard's menu key has no pointer.
       const box = event.currentTarget.getBoundingClientRect();
-      if (!held.current) openAt(event.clientX || box.left + 16, event.clientY || box.bottom);
+      if (!held.current) openAt(event.clientX || box.left + 16, event.clientY || box.bottom, pressed);
     },
     onPointerDown: (event: PointerEvent<HTMLElement>) => {
       held.current = false;
       drop();
       if (event.pointerType !== "touch") return;
-      const { clientX: x, clientY: y } = event;
-      hold.current = { x, y, timer: setTimeout(() => { held.current = true; navigator.vibrate?.(10); openAt(x, y); }, HOLD_MS) };
+      const { clientX: x, clientY: y, currentTarget: row } = event;
+      const pressed = event.target as HTMLElement;
+      if (pressed.closest("input, textarea")) return;
+      hold.current = {
+        x, y,
+        timer: setTimeout(() => {
+          if (hasSelection(row)) return;
+          held.current = true;
+          navigator.vibrate?.(10);
+          openAt(x, y, pressed);
+        }, HOLD_MS),
+      };
     },
     onPointerMove: (event: PointerEvent<HTMLElement>) => {
       const start = hold.current;
       if (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) > HOLD_SLOP) drop();
     },
-    onPointerUp: drop,
+    // The press of the finger that lifts comes right after this. A later one is another press.
+    onPointerUp: () => { drop(); setTimeout(() => { held.current = false; }, 300); },
     onPointerCancel: drop,
     // The finger that opened the menu must not also press the row.
     onClickCapture: (event: MouseEvent<HTMLElement>) => {
@@ -277,6 +324,9 @@ export function useContextMenu({ label, items, width, testId }: { label: string;
       event.stopPropagation();
     },
   };
-  const menu = at && <Menu key={`${at.x},${at.y}`} label={label} items={items()} anchor={at} width={width} testId={testId} onClose={() => setAt(undefined)} />;
+  const onClose = () => setAt(undefined);
+  const menu = at && (render
+    ? render({ items: items(at.pressed), onClose })
+    : <Menu key={at.time} label={label} items={items(at.pressed)} anchor={at} width={width} testId={testId} onClose={onClose} />);
   return { on, open: at !== undefined, menu };
 }

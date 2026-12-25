@@ -9,6 +9,7 @@ import { MessageFiles } from "./Pictures.tsx";
 import { MarkdownBody } from "./MarkdownBody.tsx";
 import { Original } from "./Notices.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
+import { selectedIn, selectionQuote, useMessageMenu } from "./message-menu.tsx";
 import { ThinkingLine } from "./ToolCalls.tsx";
 
 function CopyAction({ md }: { md: string }) {
@@ -57,12 +58,7 @@ function ForkActions({ itemId, onFork, restarts }: { itemId: string; onFork: OnF
 function QuoteSelection({ itemId, within, onQuote }: { itemId: string; within: RefObject<HTMLElement | null>; onQuote: OnQuote }) {
   const [text, setText] = useState("");
   useEffect(() => {
-    const read = () => {
-      const selection = document.getSelection();
-      const { anchorNode, focusNode } = selection ?? {};
-      const inside = !!anchorNode && !!focusNode && !!within.current?.contains(anchorNode) && within.current.contains(focusNode);
-      setText(inside ? selection!.toString().trim() : "");
-    };
+    const read = () => setText(selectedIn(within.current));
     document.addEventListener("selectionchange", read);
     return () => document.removeEventListener("selectionchange", read);
   }, [within]);
@@ -74,7 +70,7 @@ function QuoteSelection({ itemId, within, onQuote }: { itemId: string; within: R
       // A press would otherwise take the selection away first.
       onMouseDown={event => event.preventDefault()}
       onClick={() => {
-        onQuote({ ...messageQuote({ id: itemId, md: text }), id: `text:${itemId}:${text.length}:${text.slice(0, 32)}` });
+        onQuote(selectionQuote(itemId, text));
         document.getSelection()?.removeAllRanges();
       }}
     >
@@ -89,10 +85,12 @@ const Time = ({ ts, from }: { ts: number; from?: string }) => {
 };
 
 /** What the user said, on the right. `last`: the newest message keeps its actions in view. */
-export function UserMessage({ item, last, onQuote, onFork }: { item: UserItem; last: boolean; onQuote?: OnQuote | undefined; onFork?: OnFork | undefined }) {
+export function UserMessage({ item, last, phone = false, onQuote, onFork }: { item: UserItem; last: boolean; phone?: boolean; onQuote?: OnQuote | undefined; onFork?: OnFork | undefined }) {
   const text = useRef<HTMLDivElement>(null);
+  const { on, menu } = useMessageMenu({ item, phone, onQuote, onFork, restarts: true });
   return (
-    <div className="msg msg--user">
+    <div className="msg msg--user" data-testid={`msg-body:${item.id}`} {...on}>
+      {menu}
       {item.steer && <span className="msg-chip msg-chip--steer">插话</span>}
       {item.md && <div className="user-bubble" ref={text}><MarkdownBody markdown={item.md} /></div>}
       {onQuote && <QuoteSelection itemId={item.id} within={text} onQuote={onQuote} />}
@@ -113,13 +111,15 @@ export function UserMessage({ item, last, onQuote, onFork }: { item: UserItem; l
  * What the agent said. Only the answer that ends a turn has a footer (`footer`); while the turn goes on (`open`) its line is
  * reserved, so nothing moves when it ends.
  */
-export function AssistantMessage({ item, live, footer, open, last, meta, warning, onQuote, onFork }: {
+export function AssistantMessage({ item, live, footer, open, last, phone = false, meta, warning, onQuote, onFork }: {
   item: AssistantItem;
   /** The text still arrives. */
   live: boolean;
   footer: boolean;
   open: boolean;
   last: boolean;
+  /** The menu opens as a sheet. */
+  phone?: boolean;
   /** "Mac mini · Claude Code" */
   meta?: string;
   warning?: ReactNode;
@@ -129,8 +129,11 @@ export function AssistantMessage({ item, live, footer, open, last, meta, warning
   const text = useRef<HTMLDivElement>(null);
   const empty = !item.md.trim();
   const notes = <>{item.interrupted && <span className="msg-warning">已停止生成</span>}{warning && <span className="msg-warning">{warning}</span>}</>;
+  // Only the answer that ends a turn has the actions of a message.
+  const { on, menu } = useMessageMenu({ item, live: live || open, phone, onQuote, onFork });
   return (
-    <div ref={text} className="msg msg--assistant" {...(live ? { "data-testid": `assistant-streaming:${item.id}` } : {})}>
+    <div ref={text} className="msg msg--assistant" data-testid={`${live ? "assistant-streaming" : "msg-body"}:${item.id}`} {...on}>
+      {menu}
       {live && !empty && <span className="msg-live" aria-hidden="true" />}
       {empty && live ? <ThinkingLine /> : <MarkdownBody markdown={item.md} streaming={live} />}
       {onQuote && !live && <QuoteSelection itemId={item.id} within={text} onQuote={onQuote} />}
@@ -156,7 +159,7 @@ const FOLD_LINES = 10;
 export const folds = (md: string) => md.split("\n").length > FOLD_LINES || md.length > 800;
 
 /** The outcome of a subtask. It reaches the agent as a message, but the user did not write it. */
-export function TaskResult({ item, md, original, title, task, onOpenThread }: {
+export function TaskResult({ item, md, original, title, task, phone = false, onOpenThread }: {
   item: UserItem;
   md: string;
   /** What the program wrote, when `md` explains it. */
@@ -164,9 +167,11 @@ export function TaskResult({ item, md, original, title, task, onOpenThread }: {
   /** "子任务“…”的结果" */
   title: string;
   task?: SubtaskItem;
+  phone?: boolean;
   onOpenThread?: (id: ThreadId) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const { on, menu } = useMessageMenu({ item: { id: item.id, md, ts: item.ts }, phone });
   const thread = task?.childThreadId;
   const place = task ? [task.machine, task.runtime].filter(Boolean).join(" · ") : "";
   const head = (
@@ -178,7 +183,8 @@ export function TaskResult({ item, md, original, title, task, onOpenThread }: {
     </>
   );
   return (
-    <div className="task-result" data-testid={`task-result:${item.id}`}>
+    <div className="task-result" data-testid={`task-result:${item.id}`} {...on}>
+      {menu}
       {thread && onOpenThread
         ? <button type="button" className="task-result__head" onClick={() => onOpenThread(thread)}>{head}</button>
         : <div className="task-result__head">{head}</div>}

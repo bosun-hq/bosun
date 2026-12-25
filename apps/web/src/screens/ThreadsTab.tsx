@@ -15,6 +15,9 @@ import {
 import { ThreadListState } from "../components/Loading.tsx";
 import { projectActivity, ProjectRow } from "../components/ProjectNav.tsx";
 import { SearchInput } from "../components/FormControls.tsx";
+import { useContextMenu } from "../components/Menu.tsx";
+import { MenuSheet } from "../components/MenuSheet.tsx";
+import { useThreadMenu } from "../components/ThreadMenu.tsx";
 import { EmptyState, StatusDot } from "../components/Primitives.tsx";
 import { RuntimeLogo } from "../components/RuntimeLogo.tsx";
 import { TaskStatusIcon } from "../components/TaskStatusIcon.tsx";
@@ -64,7 +67,17 @@ function threadRow(thread: ThreadSummary, requests: readonly AttentionItem[] = [
   };
 }
 
-function ListRow({ row, active, onOpen }: { row: Row; active: boolean; onOpen: () => void }) {
+/** A row of a thread. A long press opens the thread's menu. */
+function ThreadListRow({ thread, ...props }: { thread: ThreadSummary; row: Row; active: boolean; onOpen: () => void }) {
+  const { on, menu } = useContextMenu({
+    label: `${thread.title} 的更多操作`,
+    items: useThreadMenu({ thread }),
+    render: menu => <MenuSheet title={thread.title} testId="thread-actions-sheet" {...menu} />,
+  });
+  return <><ListRow {...props} on={on} />{menu}</>;
+}
+
+function ListRow({ row, active, onOpen, on }: { row: Row; active: boolean; onOpen: () => void; on?: ReturnType<typeof useContextMenu>["on"] }) {
   const { thread, requests } = row;
   const waiting = Math.max(requests.length, thread?.waiting.length ?? 0);
   const kind = requests[0]?.kind ?? thread?.waiting[0];
@@ -75,6 +88,7 @@ function ListRow({ row, active, onOpen }: { row: Row; active: boolean; onOpen: (
       data-testid={row.testId}
       className={`bosun-home-row${active ? " bosun-home-row--active" : ""}`}
       onClick={onOpen}
+      {...on}
     >
       <span className="bosun-home-row__main">
         <span className="bosun-home-row__top">
@@ -315,14 +329,10 @@ export function ThreadsTab({
                         onOpen={() => onOpenProject(home.key)}
                       />
                     ))}
-                    {group.rows.map(row => (
-                      <ListRow
-                        key={row.key}
-                        row={row}
-                        active={row.threadId === activeThreadId}
-                        onOpen={() => onSelectThread(row.threadId, row.requests[0]?.itemId)}
-                      />
-                    ))}
+                    {group.rows.map(row => {
+                      const props = { row, active: row.threadId === activeThreadId, onOpen: () => onSelectThread(row.threadId, row.requests[0]?.itemId) };
+                      return row.thread ? <ThreadListRow key={row.key} thread={row.thread} {...props} /> : <ListRow key={row.key} {...props} />;
+                    })}
                   </div>
                 )}
               </section>
