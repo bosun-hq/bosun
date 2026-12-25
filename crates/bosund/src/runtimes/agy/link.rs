@@ -616,13 +616,13 @@ impl Link {
     /// The CLI decides what it asks (§10.5), so the person is told, once per turn, that it did not.
     fn tell_unasked(&self, call_id: &str, merged: &Value) {
         if ended(merged) == Some(true)
-            && matches!(merged["kind"].as_str(), Some("edit" | "execute"))
+            && matches!(merged["kind"].as_str(), Some("edit" | "delete" | "move" | "execute"))
             && !guard(&self.integrity).has_asked(call_id)
             && !self.told_unasked.swap(true, Ordering::SeqCst)
         {
             self.warn(
                 "agy_action_not_asked",
-                "Antigravity edited a file or ran a command without asking for approval. It decides by its own rules which actions ask; Bosun can only show the ones that do not",
+                "Antigravity changed files or ran a command without asking for approval. It decides by its own rules which actions ask; Bosun can only show the ones that do not",
             );
         }
     }
