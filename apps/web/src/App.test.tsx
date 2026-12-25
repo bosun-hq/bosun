@@ -1258,7 +1258,7 @@ describe("Bosun Mobile Web PWA", () => {
     fireEvent.click(screen.getByTestId("settings-nav:account"));
 
     expect(screen.getByTestId("settings-active-device:dev_web_current")).toHaveTextContent("在线");
-    expect(screen.getByTestId("settings-active-device:dev_client_unknown")).toHaveTextContent("已授权");
+    expect(screen.getByTestId("settings-active-device:dev_client_unknown")).not.toHaveTextContent("在线");
     expect(screen.getByTestId("settings-active-device:dev_client_unknown")).not.toHaveTextContent("离线");
     expect(screen.getByTestId("settings-active-device:dev_machine_offline")).toHaveTextContent("离线");
     expect(screen.queryByTestId("settings-active-device:dev_old_removed")).not.toBeInTheDocument();

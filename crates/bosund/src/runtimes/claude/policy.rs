@@ -89,7 +89,9 @@ pub(super) fn pre_tool_use(
         return json!({}); // Claude Code allows only the plan of this session.
     }
     let root = ctx.project_root.as_deref().unwrap_or(cwd);
-    let (action, ..) = build_claude_policy_and_binding(tool, input, cwd, root, ctx.project_id.as_deref());
+    let (action, ..) = build_claude_policy_and_binding(
+        tool, input, cwd, root, ctx.project_id.as_deref(), ctx.permissions.attachments_dir(thread).as_deref(),
+    );
     let effect = decide(ctx, thread, runtime_gen, tool, input, &action);
     if planning && effect != RuleEffect::Deny && action.kind != Some(ActionKind::Read) && !manages_session(tool) {
         if let Some(id) = hook["tool_use_id"].as_str() {
@@ -231,6 +233,38 @@ mod tests {
             let answer = pre_tool_use(&self.ctx, "thr", self.dir.path(), "gen", true, &self.checks, &hook);
             answer["hookSpecificOutput"]["permissionDecision"].as_str().unwrap_or("none").to_owned()
         }
+    }
+
+    #[test]
+    fn files_attached_to_this_conversation_are_read_without_a_question() {
+        let mut s = setup(PermissionMode::AutoEdit);
+        let home = s.dir.path().canonicalize().unwrap();
+        let project = home.join("project");
+        std::fs::create_dir(&project).unwrap();
+        s.ctx.project_root = Some(project);
+        for thread in ["thr", "thr_other"] {
+            std::fs::create_dir_all(home.join("attachments").join(thread)).unwrap();
+            std::fs::write(home.join("attachments").join(thread).join("build.log"), "x").unwrap();
+        }
+        let own = home.join("attachments/thr");
+        std::os::unix::fs::symlink(home.join("a.txt"), own.join("link")).unwrap();
+        let read = |s: &Setup, path: &Path| s.hook("Read", json!({ "file_path": path }), json!({}));
+        assert_eq!(read(&s, &own.join("build.log")), "allow");
+        assert_eq!(s.hook("Grep", json!({ "path": own.join("build.log"), "pattern": "x" }), json!({})), "allow");
+        for path in [
+            home.join("attachments/thr_other/build.log"),
+            own.join("../thr_other/build.log"),
+            own.join("link"),
+            own.join("missing"),
+            home.join("a.txt"),
+        ] {
+            assert_eq!(read(&s, &path), "ask", "{}", path.display());
+        }
+        let edit = json!({ "file_path": own.join("build.log"), "old_string": "x", "new_string": "y" });
+        assert_eq!(s.hook("Edit", edit, json!({})), "ask");
+        s.ctx.mode = PermissionMode::ReadOnly;
+        assert_eq!(read(&s, &own.join("build.log")), "allow");
+        assert_eq!(read(&s, &home.join("a.txt")), "deny");
     }
 
     #[test]

@@ -1,3 +1,6 @@
+import { AccountPage } from "../settings/AccountPage.tsx";
+import { LoginMethodsPage } from "../settings/LoginMethodsPage.tsx";
+import { isLoopbackBrowserOrigin } from "./SignInScreen.tsx";
 import React, { useMemo, useState } from "react";
 import {
   Bell,
@@ -35,6 +38,7 @@ import { usePushNotifications } from "../state/useMobilePush.ts";
 export type SettingsSubpage =
   | { kind: "root" }
   | { kind: "account" }
+  | { kind: "login-methods" }
   | { kind: "machine"; machineId: string }
   | { kind: "notifications" }
   | { kind: "appearance" };
@@ -318,139 +322,25 @@ export function SettingsTab({
     );
   }
 
-  if (subpage.kind === "account") {
+  if (subpage.kind === "login-methods" && source.loginMethods) {
     return (
-      <SettingsPage testId="settings-account-page" title="账号与设备" onBack={() => onNavigate({ kind: "root" })}>
-        <section>
-          <div className="section-label"><span>当前会话</span></div>
-          <div className="settings-group">
-            <div className="settings-row">
-              <span className="settings-row__title">运行模式</span>
-              <span className="badge badge--neutral">
-                {source.mode === "demo"
-                  ? "演示模式（本地模拟）"
-                  : source.connection() === "connected"
-                    ? "实时中继会话"
-                    : "本机工作区"}
-              </span>
-            </div>
-            <div className="settings-row">
-              <span className="settings-row__title">账号 ID</span>
-              <span className="mono truncate" style={{ fontSize: 13, color: "var(--description)", maxWidth: 200 }}>
-                {source.accountId ?? "—"}
-              </span>
-            </div>
-            <div className="settings-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
-              <span className="settings-row__title">中继地址</span>
-              <div style={{ display: "flex", gap: 8 }}>
-                <input
-                  type="url"
-                  className="field mono"
-                  value={relayDraft}
-                  onChange={e => setRelayDraft(e.target.value)}
-                />
-                <button
-                  type="button"
-                  className="btn btn--secondary btn--sm"
-                  onClick={() => setRelayUrl(relayDraft.trim())}
-                >
-                  保存
-                </button>
-              </div>
-            </div>
-          </div>
-        </section>
+      <SettingsPage testId="settings-login-methods" title="登录方式" onBack={() => onNavigate({ kind: "account" })}>
+        <LoginMethodsPage port={source.loginMethods} heading={false} />
+      </SettingsPage>
+    );
+  }
 
-        <section>
-          <div className="section-label">
-            <span>已授权设备</span>
-            <span className="tabular">{activeDevices.length}</span>
-          </div>
-          <div className="settings-group">
-            {activeDevices.map(dev => (
-              <div key={dev.device} className="settings-row" data-testid={`settings-active-device:${dev.device}`}>
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <span className="settings-row__title">{dev.name}</span>
-                    {dev.current && <span className="badge badge--info">当前设备</span>}
-                  </div>
-                  <div className="settings-row__sub mono">
-                    {dev.platform}
-                    {dev.securityCode.length > 0 ? ` · 安全码 ${dev.securityCode.slice(0, 4).join(" ")}` : ""}
-                  </div>
-                </div>
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--description)", flexShrink: 0 }}>
-                  {dev.online === true ? (
-                    <>
-                      <StatusDot tone="success" />
-                      <span>在线</span>
-                    </>
-                  ) : dev.online === false ? (
-                    <>
-                      <StatusDot tone="neutral" />
-                      <span>离线</span>
-                    </>
-                  ) : (
-                    <span>已授权</span>
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
-        </section>
-
-        {removedDevices.length > 0 && (
-          <section>
-            <div className="section-label">
-              <span>已移除设备</span>
-              <span className="tabular">{removedDevices.length}</span>
-            </div>
-            <div className="settings-group">
-              {removedDevices.map(dev => (
-                <div key={dev.device} className="settings-row" data-testid={`settings-removed-device:${dev.device}`}>
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 16, color: "var(--helper)" }}>{dev.name}</div>
-                    <div className="mono" style={{ fontSize: 12, color: "var(--helper)", marginTop: 2 }}>
-                      {dev.platform}
-                    </div>
-                  </div>
-                  <span style={{ fontSize: 12, color: "var(--helper)" }}>已移除</span>
-                </div>
-              ))}
-            </div>
-          </section>
-        )}
-
-        <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <div
-            className="surface-card"
-            data-testid="settings-pairing-guidance"
-            style={{ padding: 12, fontSize: 13, color: "var(--description)", lineHeight: 1.5 }}
-          >
-            要在其他设备上使用此账号，请在新设备登录同一邮箱并按提示完成授权。
-          </div>
-
-          <button
-            type="button"
-            className="btn btn--danger"
-            data-testid="switch-signin-btn"
-            onClick={onSwitchToSignIn}
-          >
-            <LogOut size={16} strokeWidth={1.8} />
-            <span>退出登录</span>
-          </button>
-        </section>
-
-        <section
-          className="surface-card"
-          style={{ padding: 14, display: "flex", gap: 10, alignItems: "flex-start" }}
-        >
-          <ShieldCheck size={18} strokeWidth={1.8} style={{ color: "var(--success-fg)", flexShrink: 0, marginTop: 2 }} />
-          <div style={{ fontSize: 13, color: "var(--description)", lineHeight: 1.55 }}>
-            <strong style={{ color: "var(--title)" }}>端到端加密说明：</strong>
-            对话内容与操作审批仅在已授权设备间加密传输，中继服务器无法读取明文。浏览器访问受当前部署站点安全边界保护。
-          </div>
-        </section>
+  if (subpage.kind === "account" || subpage.kind === "login-methods") {
+    return (
+      <SettingsPage testId="settings-account" title="账号与设备" onBack={() => onNavigate({ kind: "root" })}>
+        <AccountPage
+          source={source}
+          onSignOut={onSwitchToSignIn}
+          onAddDevice={onOpenConnectMachine}
+          onOpenLoginMethods={() => onNavigate({ kind: "login-methods" })}
+          onServerChange={source.mode === "demo" ? undefined : setRelayUrl}
+          allowInsecureServer={isLoopbackBrowserOrigin()}
+        />
       </SettingsPage>
     );
   }
