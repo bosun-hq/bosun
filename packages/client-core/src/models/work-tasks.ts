@@ -21,16 +21,20 @@ import { buildProjectIndex, type LogicalProject } from "./project-index.ts";
 import { pullRequestsByOwner, type WorkTaskPullRequest } from "./pull-requests.ts";
 import { openTickets, type ProjectTicket } from "./thread-brief.ts";
 
-/** The five states a user sees. Everything more specific is a note beside the state. */
-export type WorkTaskStatus = "needs_you" | "review" | "running" | "todo" | "done";
+/**
+ * The states a user sees. Everything more specific is a note beside the state. `ended` is a task that is over
+ * without a result: declined, cancelled, not started or failed.
+ */
+export type WorkTaskStatus = "needs_you" | "review" | "running" | "todo" | "ended" | "done";
 
-export const WORK_TASK_STATUS_ORDER: readonly WorkTaskStatus[] = ["needs_you", "review", "running", "todo", "done"];
+export const WORK_TASK_STATUS_ORDER: readonly WorkTaskStatus[] = ["needs_you", "review", "running", "todo", "ended", "done"];
 
 export const WORK_TASK_STATUS_LABEL: Readonly<Record<WorkTaskStatus, string>> = {
   needs_you: "等你处理",
   review: "待验收",
   running: "进行中",
   todo: "待做",
+  ended: "没有完成",
   done: "已完成",
 };
 
@@ -56,8 +60,6 @@ export interface WorkTask {
   status: WorkTaskStatus;
   /** Why the task is in this state, when the state alone does not say it. */
   note?: string;
-  /** Set for a task that is over without a result: declined, cancelled, not started or failed. */
-  unfinished?: true;
   /** What only the user can answer. Each request belongs to exactly one task. */
   requests: WorkTaskRequest[];
   pullRequests: WorkTaskPullRequest[];
@@ -118,9 +120,10 @@ export function subtaskWorkStatus(state: SubtaskItem["state"]): WorkTaskStatus {
       return "running";
     // The result goes back to the parent session, which is where the user reviews it.
     case "done":
+      return "done";
     case "declined":
     case "cancelled":
-      return "done";
+      return "ended";
   }
 }
 
@@ -298,12 +301,13 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
     // Like any failure, a failed subtask stops asking for the user once its parent session has moved on after it.
     const failed = subtask.state === "failed" || subtask.state === "not_started";
     const settled = failed && parent !== undefined && parent.updatedAt > subtask.updatedAt;
-    const own = settled ? "done" : subtaskWorkStatus(subtask.state);
+    const own = settled ? "ended" : subtaskWorkStatus(subtask.state);
     const inChild = child ? attentionByThread.get(child.id) ?? [] : [];
     const waiting = subtask.state === "waiting_approval" || subtask.state === "waiting_input";
     // An escalated decision repeats what a waiting subtask already asks.
     const requests = waiting || inChild.length > 0 ? inChild : decisionsBySubtask.get(subtask.id) ?? [];
-    const status = parent?.archived ? "done" : requests.length > 0 ? "needs_you" : own;
+    const over: WorkTaskStatus = failed || own === "ended" ? "ended" : "done";
+    const status = parent?.archived ? over : requests.length > 0 ? "needs_you" : own;
     if (status === "needs_you" || status === "running") {
       const owner = parent?.id ?? subtask.parentThreadId;
       openSubtasksByParent.set(owner, (openSubtasksByParent.get(owner) ?? 0) + 1);
@@ -322,8 +326,7 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
       title: subtask.title,
       status,
       ...(note ? { note } : {}),
-      ...(status === "done" && (failed || subtask.state === "declined" || subtask.state === "cancelled") ? { unfinished: true as const } : {}),
-      requests: status === "done" ? [] : requests,
+      requests: status === over ? [] : requests,
       pullRequests: [...ownPullRequests.values()],
       ...(latest ? { latest } : {}),
       threadId: child?.id ?? subtask.childThreadId ?? parent?.id ?? subtask.parentThreadId,

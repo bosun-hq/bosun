@@ -26,6 +26,9 @@ import type { UnsentStart } from "../screens/NewThreadScreen.tsx";
 
 const DONE_PAGE = 20;
 
+/** These groups only grow, so they show a page at a time and start closed. */
+const isOver = (status: WorkTaskStatus) => status === "done" || status === "ended";
+
 type StatusFilter = "all" | WorkTaskStatus;
 
 const isStatusList = (value: unknown): value is string[] =>
@@ -68,7 +71,7 @@ function StatusGroup({
   children: (task: WorkTask) => React.ReactNode;
 }) {
   const [limit, setLimit] = useState(DONE_PAGE);
-  const shown = status === "done" ? tasks.slice(0, limit) : tasks;
+  const shown = isOver(status) ? tasks.slice(0, limit) : tasks;
   const heading = (
     <>
       <TaskStatusIcon status={status} size={16} still />
@@ -219,7 +222,7 @@ export function TaskList({
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [query, setQuery] = useState("");
   const [machineFilter, setMachineFilter] = useState("all");
-  const [collapsed, setCollapsed] = useStoredState<string[]>("bosun.web.task-groups.v1", ["done"], isStatusList);
+  const [collapsed, setCollapsed] = useStoredState<string[]>("bosun.web.task-groups.v1", ["done", "ended"], isStatusList);
   const toggle = (group: string) =>
     setCollapsed(collapsed.includes(group) ? collapsed.filter(g => g !== group) : [...collapsed, group]);
   const tasks = useWorkTasks(source);
@@ -391,8 +394,8 @@ export function TaskList({
               key={status}
               status={status}
               tasks={byStatus.get(status)!}
-              collapsible={!narrowed && (desktop || status === "done")}
-              open={narrowed || !collapsed.includes(status) || (!desktop && status !== "done")}
+              collapsible={!narrowed && (desktop || isOver(status))}
+              open={narrowed || !collapsed.includes(status) || (!desktop && !isOver(status))}
               onToggle={() => toggle(status)}
             >
               {task => task.ticket ? ticketRow(task, task.ticket) : (

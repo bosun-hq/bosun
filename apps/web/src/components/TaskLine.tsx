@@ -51,7 +51,7 @@ export function TaskLine({
           <span className="bosun-task-line__code" data-testid={`task-code:${task.id}`}>
             {task.code}
           </span>
-          <TaskStatusIcon status={task.status} size={16} unfinished={task.unfinished ?? false} />
+          <TaskStatusIcon status={task.status} size={16} />
           <span className="truncate bosun-task-line__title">{task.title}</span>
           {!request && task.note && (
             <span data-testid={`task-status:${task.id}`} className="truncate bosun-task-line__note">

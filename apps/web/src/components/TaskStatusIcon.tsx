@@ -3,19 +3,17 @@ import { WORK_TASK_STATUS_LABEL, type WorkTaskStatus } from "@bosun/client-core"
 
 /**
  * The round status mark of a task. It moves only while the task is running, and never in a `still` group heading.
- * An `unfinished` task is over without a result, so it gets a dash instead of the check.
+ * A task that ended without a result gets a dash instead of the check.
  */
-export function TaskStatusIcon({ status, size = 18, still = false, unfinished = false }: {
+export function TaskStatusIcon({ status, size = 18, still = false }: {
   status: WorkTaskStatus;
   size?: number;
   still?: boolean;
-  unfinished?: boolean;
 }) {
-  const label = unfinished ? "已结束，没有完成" : WORK_TASK_STATUS_LABEL[status];
   return (
     <svg
-      className={`bosun-task-icon bosun-task-icon--${status}${still ? " bosun-task-icon--still" : ""}${unfinished ? " bosun-task-icon--unfinished" : ""}`}
-      {...(still ? { "aria-hidden": true } : { "data-testid": `task-icon:${status}`, role: "img", "aria-label": label })}
+      className={`bosun-task-icon bosun-task-icon--${status}${still ? " bosun-task-icon--still" : ""}`}
+      {...(still ? { "aria-hidden": true } : { "data-testid": `task-icon:${status}`, role: "img", "aria-label": WORK_TASK_STATUS_LABEL[status] })}
       width={size}
       height={size}
       viewBox="0 0 18 18"
@@ -36,8 +34,8 @@ export function TaskStatusIcon({ status, size = 18, still = false, unfinished = 
       {status === "needs_you" && (
         <circle className="bosun-task-icon__dot" cx="9" cy="9" r="1.5" strokeWidth="3" />
       )}
-      {unfinished && <path d="M6 9h6" strokeWidth="1.75" strokeLinecap="round" />}
-      {!unfinished && (status === "done" || status === "review") && (
+      {status === "ended" && <path d="M6 9h6" strokeWidth="1.75" strokeLinecap="round" />}
+      {(status === "done" || status === "review") && (
         <path
           className="bosun-task-icon__check"
           d="M5.9 9.2l2.1 2.1 4.2-4.4"

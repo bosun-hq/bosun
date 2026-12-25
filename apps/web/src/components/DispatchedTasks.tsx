@@ -43,7 +43,7 @@ export function DispatchedTasks({
   const [showAll, setShowAll] = useState(false);
   const byId = new Map(useWorkTasks(source).map(t => [t.id, t]));
   const tasks = subtasks.flatMap(s => byId.get(s.id) ?? []);
-  const finished = tasks.filter(t => t.status === "done");
+  const finished = tasks.filter(t => t.status === "done" || t.status === "ended");
   const folded = showAll || finished.length <= FINISHED_SHOWN ? new Set() : new Set(finished.slice(FINISHED_SHOWN));
 
   return (
@@ -68,7 +68,7 @@ export function DispatchedTasks({
         ))}
       {folded.size > 0 && (
         <button type="button" className="btn btn--ghost btn--sm" data-testid="dispatched-more" onClick={() => setShowAll(true)}>
-          还有 {folded.size} 个已完成
+          还有 {folded.size} 个已结束
         </button>
       )}
     </div>

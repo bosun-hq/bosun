@@ -57,7 +57,7 @@ export const STATUS_SECTION_TITLE: Readonly<Record<TaskStatus, string>> = {
   review: "待验收",
   running: "进行中",
   todo: "待做",
-  idle: "已完成",
+  idle: "已结束",
 };
 
 // Exact non-ticket prefix guard ported from `apps/client/src/data/sidebar-tasks.ts`.

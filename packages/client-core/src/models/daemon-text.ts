@@ -103,6 +103,8 @@ const EXACT_TEXT: Readonly<Record<string, string>> = {
   "Run interrupted by user": "你停止了这次运行",
   "Interrupted during previous shutdown.": "因上次关闭而中断",
   "Cancelled by user": "已由你取消",
+  Cancelled: "已取消",
+  cancelled: "已取消",
   "Authentication failed. The runtime is retrying.": "登录验证失败，运行时正在重试。",
 };
 
@@ -151,6 +153,11 @@ export function daemonText(raw: string, nameOf: MachineNameOf = () => undefined)
   if (resumed) return "收到回答后继续";
   const retrying = /^Retrying attempt \S+$/.exec(value);
   if (retrying) return "正在重试";
+  const cancelled = /^Cancelled: ([\s\S]+)$/.exec(value);
+  if (cancelled) {
+    const why = daemonText(cancelled[1]!, nameOf);
+    return why.startsWith("已") ? why : `已取消：${why}`;
+  }
   const blocked = /^Blocked: ([\s\S]+)$/.exec(value);
   if (blocked) return `等待回答：${blocked[1]}`;
   return raw;
