@@ -10,14 +10,16 @@ import {
   type ProjectHome,
 } from "@bosun/client-core";
 import { AddRepositoryDialog, canAddRepository, canCloneOn } from "./AddRepositoryDialog.tsx";
+import { useMachineRoster } from "../state/machine-roster.ts";
 
 /** The project's repository on every machine, with a way to get it where it is missing. */
 export function ProjectMachines({ source, home }: { source: BosunDataSource; home: ProjectHome }) {
   const [adding, setAdding] = useState<{ machineId?: MachineId; repository?: string } | null>(null);
   const connected = source.connection() === "connected";
   const machines = source.machines();
+  const { active } = useMachineRoster(source);
   const remote = projectRemote(home.members, machines);
-  const places = projectPlaces(home.members, machines).filter(p => remote || p.projectId);
+  const places = projectPlaces(home.members, active).filter(p => remote || p.projectId);
   const bound = places.some(p => p.projectId);
 
   return (

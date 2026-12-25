@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { removalNote, type BosunDataSource, type Machine, type WorkspaceCleanupAfter } from "@bosun/client-core";
+import { removalNote, type BosunDataSource, type InactiveMachine, type Machine, type WorkspaceCleanupAfter } from "@bosun/client-core";
 import { ChoiceSelect, type ChoiceOption } from "../components/FormControls.tsx";
 import { Button, ErrorLine } from "../components/kit.tsx";
 import { Icon } from "../components/Icon.tsx";
@@ -7,6 +7,7 @@ import { MachinePermissions } from "../components/MachinePermissions.tsx";
 import { RemoveDialog, RenameDialog, useRemovals } from "./device-dialogs.tsx";
 import { RestartService } from "./ThisComputer.tsx";
 import { Row, Section, StateDot } from "./parts.tsx";
+import { useMachineRoster } from "../state/machine-roster.ts";
 import "../styles/settings.css";
 
 export const CLEANUP_CHOICES: readonly ChoiceOption<WorkspaceCleanupAfter>[] = [
@@ -24,7 +25,10 @@ export function MachinePage({ source, machine }: { source: BosunDataSource; mach
   const [dialog, setDialog] = useState<"rename" | "remove">();
   const { removalOf, remove } = useRemovals(source);
   const removal = removalOf(machine.id);
+  const { inactiveOf, hide, restore } = useMachineRoster(source);
+  const old = inactiveOf(machine.id);
   const reachable = machine.online && !machine.presenceUnknown;
+  const canHide = !machine.online && !machine.presenceUnknown && !old;
   const close = () => setDialog(undefined);
   return <>
     <header className="set-machine">
@@ -41,21 +45,46 @@ export function MachinePage({ source, machine }: { source: BosunDataSource; mach
         <Button testId="settings-machine-rename" label="重命名" variant="tertiary" compact disabled={!reachable} onClick={() => setDialog("rename")} />
       )}
     </header>
+    {old && <OldMachine old={old} onRestore={() => restore(machine.id)} />}
     {machine.isLocal && !machine.online && !machine.presenceUnknown && <RestartService source={source} />}
     <WorkspaceCleanup key={machine.id} source={source} machine={machine} />
     <MachinePermissions source={source} machine={machine} />
-    {source.removeDevice && (
-      <div className="set-divided">
+    {(canHide || source.removeDevice) && <div className="set-divided">
+      {canHide && (
+        <Row last={!source.removeDevice} label="停用此离线设备" detail="从在线统计与额度视图中隐藏此旧设备，保留历史对话与用量，随时可恢复。">
+          <Button testId="settings-machine-retire" label="停用并隐藏" compact onClick={() => hide(machine.id)} />
+        </Row>
+      )}
+      {source.removeDevice && (
         <Row last label="移除这台机器" detail="签发撤销记录并轮换所有线程密钥。已发出的旧内容不会重新加密。"
           note={removal?.state === "failed" && <ErrorLine testId="settings-machine-remove-error">{removal.text}</ErrorLine>}>
           <Button testId="settings-machine-remove" label={removal?.state === "failed" && removal.retry ? "重试" : "移除…"} busyLabel="正在移除…"
             busy={removal?.state === "pending"} compact onClick={() => setDialog("remove")} />
         </Row>
-      </div>
-    )}
-    {dialog === "rename" && <RenameDialog name={machine.name} onClose={close} rename={name => source.renameMachine!(machine.id, name)} />}
+      )}
+    </div>}
+    {dialog === "rename" && <RenameDialog name={machine.rawName ?? machine.name} onClose={close} rename={name => source.renameMachine!(machine.id, name)} />}
     {dialog === "remove" && <RemoveDialog machine note={removalNote(source.subtasks(), machine.id)} name={machine.name} onClose={close} onConfirm={() => void remove(machine.id)} />}
   </>;
+}
+
+/** Why a machine is left out of the lists, and the way back when the user hid it. */
+function OldMachine({ old, onRestore }: { old: InactiveMachine; onRestore: () => void }) {
+  const joined = old.reason === "superseded" ? old.by.name : undefined;
+  const unknown = old.machine.presenceUnknown;
+  return (
+    <div className="set-old" data-testid={joined ? "settings-machine-superseded-banner" : "settings-machine-retired-banner"}>
+      <div>
+        <b>{joined ? `已自动归并至在线机器 ${joined}` : `此离线设备已停用并隐藏${unknown ? "（在线状态未知）" : ""}`}</b>
+        <p>{joined
+          ? `该离线记录与 ${joined} 共享已校验的物理日志来源，已从在线数量与实时额度中归并；历史对话与用量已保留。`
+          : unknown
+            ? "当前无法确认该设备是否在线；它已从在线数量与实时额度中隐藏，历史对话与用量仍完整保留。"
+            : "该设备不再计入在线数量或实时额度离线提示，历史对话与用量仍完整保留。"}</p>
+      </div>
+      {!joined && <Button testId="settings-machine-restore" label="恢复显示" compact onClick={onRestore} />}
+    </div>
+  );
 }
 
 function WorkspaceCleanup({ source, machine }: { source: BosunDataSource; machine: Machine }) {

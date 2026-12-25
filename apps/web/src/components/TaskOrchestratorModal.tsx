@@ -20,6 +20,7 @@ import { ChoiceSelect } from "./FormControls.tsx";
 import { StatusDot } from "./Primitives.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { ActionButton } from "./kit.tsx";
+import { machinesInUse } from "../state/machine-roster.ts";
 
 export const MAX_ORCHESTRATION_WORKERS = 4;
 
@@ -135,7 +136,7 @@ interface WorkerDraft {
 
 /** The machines and directories a plan may use: those of the project, or all when it has no directory. */
 function planMachines(source: BosunDataSource, home: ProjectHome | undefined): readonly Machine[] {
-  const all = source.machines();
+  const all = machinesInUse(source);
   if (!home || home.members.length === 0) return all;
   return all.flatMap(m => {
     const own = m.projects.filter(p => home.members.some(x => x.machineId === m.id && x.projectId === p.id));

@@ -5,6 +5,7 @@ import { Bullets, Button, ErrorLine, Modal } from "../components/kit.tsx";
 import { DesktopSegGroup } from "../screens/UsageTab.tsx";
 import { MachineTabs, reachable, Section } from "./parts.tsx";
 import { ruleKey, toolKey, useMcpEditor, type McpEditor, type Outcome } from "./useMcpEditor.ts";
+import { machinesInUse } from "../state/machine-roster.ts";
 import "../styles/settings.css";
 
 type Server = NonNullable<Machine["mcpServers"]>[number];
@@ -15,7 +16,7 @@ type Confirming = { kind: "allow"; request: mcp.AllowRequest } | { kind: "revoke
 export function McpPage({ source, machineId, onSelectMachine }: {
   source: BosunDataSource; machineId: string | undefined; onSelectMachine: (id: string) => void;
 }) {
-  const machines = source.machineTools ? source.machines().filter(machine => machine.mcpServers) : [];
+  const machines = source.machineTools ? machinesInUse(source).filter(machine => machine.mcpServers) : [];
   const machine = machines.find(candidate => candidate.id === machineId) ?? machines[0];
   return (
     <div data-testid="settings-mcp-page" className="bosun-settings-body">

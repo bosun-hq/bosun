@@ -26,6 +26,7 @@ import { ChoiceSelect } from "./FormControls.tsx";
 import { StatusDot } from "./Primitives.tsx";
 import { useModalFocus } from "./useModalFocus.ts";
 import { ActionButton } from "./kit.tsx";
+import { machinesInUse } from "../state/machine-roster.ts";
 
 /** Whether this thread can be carried on by another machine. */
 export function canMoveThread(source: BosunDataSource, thread: ThreadSummary | null | undefined): boolean {
@@ -82,7 +83,7 @@ function findTargets(source: BosunDataSource, homes: ProjectHomes, thread: Threa
   const { machineId, projectId } = thread.location;
   const members = [...(homes.ofThread(thread.id)?.members ?? []), ...(projectId ? [{ machineId, projectId }] : [])];
   const remote = projectId ? projectRemote([{ machineId, projectId }], machines) ?? projectRemote(members, machines) : undefined;
-  const targets = projectPlaces(members, machines).filter(p => p.machine.id !== machineId).map(({ machine, projectId: there }): Target => {
+  const targets = projectPlaces(members, machinesInUse(source)).filter(p => p.machine.id !== machineId).map(({ machine, projectId: there }): Target => {
     const able = Boolean(machine.supportsThreadMove && (thread.role !== "project" || machine.supportsProjectChat));
     const online = connected && machine.online;
     // Without a remote address, the whole repository travels with the thread.

@@ -18,6 +18,7 @@ import {
   type SubtaskItem,
 } from "@bosun/client-core";
 import { ActionButton, Bullets, Button, Modal } from "./kit.tsx";
+import { machinesInUse } from "../state/machine-roster.ts";
 import "../styles/limits.css";
 
 /** Moving a subtask to another machine or agent, and giving up an attempt whose machine is gone. */
@@ -109,7 +110,7 @@ function ReassignDialog({ source, offered, onClose, onDone }: {
   const machines = source.machines();
   const offers = offered.map(({ offer }) => offer);
   const group = offered.length > 1;
-  const rows = sharedReassignRows(offers, machines);
+  const rows = sharedReassignRows(offers, machinesInUse(source));
   const row = rows.find(other => other.key === key && other.move);
   const blocked = row && carryBlocked(offers, row, machines);
   const carries = carry && row !== undefined && !blocked;

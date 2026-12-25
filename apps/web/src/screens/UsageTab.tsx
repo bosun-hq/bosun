@@ -28,6 +28,7 @@ import { Summary } from "../usage/Summary.tsx";
 import { TokenReadings } from "../usage/TokenReadings.tsx";
 import { UsageChart } from "../usage/UsageChart.tsx";
 import { UsageHeatmap } from "../usage/UsageHeatmap.tsx";
+import { oldMachineName, useMachineRoster } from "../state/machine-roster.ts";
 import "../styles/usage.css";
 
 export const ALL_USAGE_RANGES: readonly { id: UsageRange; label: string }[] = [
@@ -302,8 +303,12 @@ export function UsageBarLeft({
   availableRuntimes: readonly RuntimeLabel[];
   accounts: NonNullable<UsageSnapshot["accounts"]>;
 }) {
-  const machines = source.machines();
-  const machineOptions = machines.map(m => ({ id: m.id, label: m.name }));
+  const { active, inactive } = useMachineRoster(source);
+  // Old machines have a history, and no quota that counts.
+  const machineOptions = [
+    ...active.map(m => ({ id: m.id, label: m.name })),
+    ...(controller.tab === "limits" ? [] : inactive.map(entry => ({ id: entry.machine.id, label: oldMachineName(entry) }))),
+  ];
   const runtimeOptions = availableRuntimes.map(rt => ({ id: rt, label: rt }));
 
   return (
@@ -315,7 +320,7 @@ export function UsageBarLeft({
       <DesktopFilterMenu
         testId="usage-machine"
         allLabel="所有机器"
-        value={machineFilterSupported ? controller.machineId : null}
+        value={machineFilterSupported && machineOptions.some(m => m.id === controller.machineId) ? controller.machineId : null}
         options={machineOptions}
         disabled={!machineFilterSupported}
         disabledTitle="当前数据源未按单台机器拆分历史用量，显示全部机器合计"
@@ -431,16 +436,20 @@ export function UsageTab({
   }, [source]);
 
   const {
-    tab, setTab, range, setRange, machineId, setMachineId, runtime, setRuntime, account, setAccount, refreshing, refreshError, onRefresh,
+    tab, setTab, range, setRange, machineId: pickedMachineId, setMachineId, runtime, setRuntime, account, setAccount, refreshing, refreshError, onRefresh,
   } = controller ?? {
     ...localRefresh, tab: localTab, setTab: setLocalTab, range: localRange, setRange: setLocalRange,
     machineId: localMachineId, setMachineId: setLocalMachineId, runtime: localRuntime, setRuntime: setLocalRuntime,
     account: localAccount, setAccount: setLocalAccount,
   };
 
-  const machines = source.machines();
+  const { active: machines, inactive } = useMachineRoster(source);
+  const oldMachines = tab === "limits" ? [] : inactive;
+  const machineId = machines.some(m => m.id === pickedMachineId) || oldMachines.some(({ machine }) => machine.id === pickedMachineId) ? pickedMachineId : null;
   const shownMachines = machineId ? machines.filter(m => m.id === machineId) : machines;
   const data = source.usage({ range, machineId, runtime, account });
+  const hidden = new Set(inactive.map(({ machine }) => machine.id));
+  const limitsData = hidden.size > 0 ? { ...data, limits: data.limits.filter(limit => !hidden.has(limit.machineId ?? "")) } : data;
   const caps = data.capabilities ?? {
     ranges: ["24h", "7d", "30d", "90d"] as readonly UsageRange[],
     machineFilter: true,
@@ -456,7 +465,7 @@ export function UsageTab({
   const body = <>
     <UsageNotes source={source} data={data} limits={tab === "limits"} error={refreshError} />
     {tab === "limits" ? (
-      <LimitsView source={source} data={data} machines={shownMachines} emptyText={quotaEmptyText(shownMachines, runtime)}
+      <LimitsView source={source} data={limitsData} machines={shownMachines} emptyText={quotaEmptyText(shownMachines, runtime)}
         phone={!desktop} refreshing={refreshing} onRefresh={onRefresh} />
     ) : (
       <div data-testid={`usage-${metric}`} className={desktop ? "usage-body" : "usage-body usage-body--phone"}>
@@ -505,13 +514,17 @@ export function UsageTab({
       <ChevronDown size={12} strokeWidth={1.8} />
     </button>
   );
+  const machineChoices = [
+    ...machines.map(m => ({ id: m.id, label: m.name, subtitle: m.os })),
+    ...oldMachines.map(entry => ({ id: entry.machine.id, label: oldMachineName(entry), subtitle: entry.machine.os })),
+  ];
   const chosen = (set: (id: string | null) => void) => (id: string) => set(id === ALL ? null : id);
   return (
     <div className="usage-phone" data-testid="usage-tab">
       <header className="top-header usage-phone__head">
         <h1 className="top-header__title">用量</h1>
         <div className="usage-phone__filters">
-          {pill("machine", (caps.machineFilter && shownMachines.length === 1 && machineId && shownMachines[0]!.name) || "所有机器", !caps.machineFilter)}
+          {pill("machine", (caps.machineFilter && machineId && machineChoices.find(m => m.id === machineId)?.label) || "所有机器", !caps.machineFilter)}
           {pill("runtime", runtime ?? "所有运行时")}
           {accounts.length > 0 && pill("account", accounts.find(entry => entry.id === account)?.label ?? "所有账号")}
           {tab !== "limits" && pill("range", ALL_USAGE_RANGES.find(r => r.id === range)!.label)}
@@ -540,7 +553,7 @@ export function UsageTab({
         open={picker === "machine"}
         title="筛选机器"
         selected={machineId ?? ALL}
-        choices={[{ id: ALL, label: "所有机器" }, ...machines.map(m => ({ id: m.id, label: m.name, subtitle: m.os }))]}
+        choices={[{ id: ALL, label: "所有机器" }, ...machineChoices]}
         onSelect={chosen(setMachineId)}
         onClose={() => setPicker(null)}
       />

@@ -27,6 +27,7 @@ import { TicketRow, ticketStart } from "./Tickets.tsx";
 import { orchestratableMachines } from "./TaskOrchestratorModal.tsx";
 import { useStoredState } from "./useStoredState.ts";
 import type { UnsentStart } from "../screens/NewThreadScreen.tsx";
+import { machinesInUse } from "../state/machine-roster.ts";
 
 const DONE_PAGE = 20;
 
@@ -49,7 +50,7 @@ function matches(task: WorkTask, words: readonly string[]): boolean {
 /** Whether tasks can be dispatched now, and if not, why. */
 export function orchestrationReadiness(source: BosunDataSource): { ready: boolean; reason?: string } {
   if (source.connection() !== "connected") return { ready: false, reason: "当前已离线，重新连接后可发起编排。" };
-  const machines = source.machines();
+  const machines = machinesInUse(source);
   if (machines.length === 0) {
     return { ready: false, reason: "还没有已连接的机器，请先连接至少一台机器后再编排任务。" };
   }
@@ -248,7 +249,7 @@ export function TaskList({
 
   const offline = source.connection() !== "connected";
   const machines = source.machines();
-  const hasMachines = machines.length > 0;
+  const hasMachines = machinesInUse(source).length > 0;
   const { ready } = orchestrationReadiness(source);
   const connectAction = hasMachines ? onOpenMachineSettings : (onOpenConnectMachine ?? onOpenMachineSettings);
 

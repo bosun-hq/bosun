@@ -21,7 +21,7 @@ import { MachinePermissions } from "../components/MachinePermissions.tsx";
 import { RuntimeTile } from "../components/RuntimeLogo.tsx";
 import { AccountPage } from "../settings/AccountPage.tsx";
 import { UsageLimitSettings } from "../components/UsageLimits.tsx";
-import { TOOL_DISPLAYS } from "../settings/ChatPage.tsx";
+import { SUBTASK_REPLIES, TOOL_DISPLAYS } from "../settings/ChatPage.tsx";
 import { PERMISSIONS } from "../settings/NotificationsPage.tsx";
 import { LoginMethodsPage } from "../settings/LoginMethodsPage.tsx";
 import { CLEANUP_CHOICES } from "../settings/MachinePage.tsx";
@@ -35,6 +35,7 @@ import { RuntimeDetail, UpdateChecks } from "../settings/RuntimesPage.tsx";
 import { usePreferences, type DuringRunPreference } from "../state/preferences.tsx";
 import { usePushNotifications } from "../state/useMobilePush.ts";
 import { isLoopbackBrowserOrigin } from "./SignInScreen.tsx";
+import { useMachineRoster } from "../state/machine-roster.ts";
 import "../styles/settings.css";
 import "../styles/settings-phone.css";
 
@@ -125,10 +126,12 @@ export function MachineScreen({ source, machine, onBack, onOpenRuntime }: {
   onOpenRuntime: (runtime: RuntimeId) => void;
 }) {
   const [cleanupFailed, setCleanupFailed] = useState(false);
+  const { inactiveOf, hide, restore } = useMachineRoster(source);
   if (!machine) {
     return <SettingsPage title="机器" onBack={onBack}><p className="settings-page__missing">这台机器已不在列表中</p></SettingsPage>;
   }
   const runtimes = visibleMachineRuntimes(machine);
+  const old = inactiveOf(machine.id);
   return (
     <SettingsPage testId="machine-screen" title={machine.name} onBack={onBack}>
       <div className="settings-machine">
@@ -186,6 +189,26 @@ export function MachineScreen({ source, machine, onBack, onOpenRuntime }: {
           ))}
         </Group>
       )}
+
+      {old ? (
+        <Group label="旧设备状态" testId="mobile-machine-inactive-block">
+          <div className="settings-old">
+            <p>{old.reason === "superseded"
+              ? `已与在线机器 ${old.by.name} 自动归并（共享已校验物理日志来源），历史对话与用量已保留。`
+              : machine.presenceUnknown
+                ? "在线状态未知：当前无法确认该设备是否在线；它已停用并隐藏，历史对话与用量已保留。"
+                : "此离线设备已停用并隐藏，不计入在线统计或实时额度离线提示；历史对话与用量已保留。"}</p>
+            {old.reason === "retired" && <Button testId="mobile-machine-restore" label="恢复显示" compact onClick={() => restore(machine.id)} />}
+          </div>
+        </Group>
+      ) : !machine.online && !machine.presenceUnknown && (
+        <Group label="旧设备管理" testId="mobile-machine-retire-block" note="隐藏后不计入在线统计与实时额度离线提示，历史对话与用量已保留，随时可恢复。">
+          <div className="settings-row">
+            <div className="settings-row__title">停用此离线设备</div>
+            <Button testId="mobile-machine-retire" label="停用并隐藏" compact onClick={() => hide(machine.id)} />
+          </div>
+        </Group>
+      )}
     </SettingsPage>
   );
 }
@@ -238,7 +261,8 @@ export function SettingsTab({
   } = usePreferences();
   const notifyShowContent = notifyShowContentForAccount(accountKey);
 
-  const machines = source.machines();
+  const roster = useMachineRoster(source);
+  const machines = roster.all;
   const threads = source.threads();
   const devices = source.devices();
   const push = usePushNotifications(source, relayUrl, pushEnvOverride);
@@ -370,6 +394,8 @@ export function SettingsTab({
       <SettingsPage testId="settings-chat-page" title="聊天" onBack={() => onNavigate({ kind: "root" })}>
         <Group label="回复生成中再发消息">
           <PickerRow testId="settings-during-run" label="默认行为" value={duringRun} choices={DURING_RUN} onChange={setDuringRun} />
+          <PickerRow testId="settings-subtask-replies" label="回复子任务发给" value={chat.subtaskReplies} choices={SUBTASK_REPLIES}
+            onChange={subtaskReplies => setChat({ subtaskReplies })} />
         </Group>
         <Group label="活动">
           <PickerRow testId="settings-tool-display" label="聊天中的工具调用" value={chat.toolDisplay} choices={TOOL_DISPLAYS}
@@ -394,7 +420,7 @@ export function SettingsTab({
   if (more) {
     return (
       <SettingsPage testId={`settings-${more.kind}`} title={more.title} onBack={() => onNavigate({ kind: "root" })}>
-        {more.kind === "usage-access" && source.machineTools && <PhoneUsageAccess machines={machines} tools={source.machineTools} />}
+        {more.kind === "usage-access" && source.machineTools && <PhoneUsageAccess machines={roster.active} tools={source.machineTools} />}
         {more.kind === "privacy" && <PrivacyPage phone source={source} relayUrl={relayUrl} />}
         {more.kind === "storage" && <PhoneStorage port={source.storage} />}
         {more.kind === "import" && <ImportPage phone source={source} />}
@@ -402,7 +428,7 @@ export function SettingsTab({
     );
   }
 
-  const allowedAgents = usageAgents(machines).filter(id => machines.some(machine => machine.usageConsent?.allowedRuntimes.includes(id))).length;
+  const allowedAgents = usageAgents(roster.active).filter(id => roster.active.some(machine => machine.usageConsent?.allowedRuntimes.includes(id))).length;
   const profile = source.account?.() ?? {};
   const demo = source.mode === "demo";
   const name = profile.name || profile.email?.split("@")[0]?.trim() || (demo ? "Demo" : "Bosun 账号");
@@ -423,7 +449,7 @@ export function SettingsTab({
       <Group label="机器" action={onOpenConnectMachine && machines.length > 0 && (
         <button type="button" data-testid="settings-connect-machine-btn" onClick={onOpenConnectMachine}>添加</button>
       )}>
-        {machines.map(machine => (
+        {roster.active.map(machine => (
           <button key={machine.id} type="button" className="settings-row settings-row--icon" data-testid={`settings-machine:${machine.id}`}
             data-offline={!machine.online || undefined} onClick={() => onNavigate({ kind: "machine", machineId: machine.id })}>
             <span className="settings-glyph"><Icon name={phoneGlyph(machine)} size={18} /></span>
@@ -444,6 +470,25 @@ export function SettingsTab({
           </div>
         )}
       </Group>
+
+      {roster.inactive.length > 0 && (
+        <Group label="已停用 / 已合并的旧设备" testId="inactive-machines-group">
+          {roster.inactive.map(entry => (
+            <button key={entry.machine.id} type="button" className="settings-row settings-row--icon" data-testid={`settings-machine:${entry.machine.id}`}
+              data-offline onClick={() => onNavigate({ kind: "machine", machineId: entry.machine.id })}>
+              <span className="settings-glyph"><Icon name={phoneGlyph(entry.machine)} size={18} /></span>
+              <span className="settings-runtime">
+                <b>{entry.machine.name}</b>
+                <span className="truncate">
+                  {entry.reason === "superseded" ? `已自动归并至 ${entry.by.name}`
+                    : entry.machine.presenceUnknown ? "在线状态未知 · 已停用（可恢复）" : "已停用（可恢复）"}
+                </span>
+              </span>
+              <Icon name="chevron-right" size={14} color="var(--helper)" />
+            </button>
+          ))}
+        </Group>
+      )}
 
       <Group label="这台设备">
         <ValueRow testId="settings-row-notifications" label="审批提醒" value={push.pending ? "处理中…" : push.enabled ? "已开启" : "未开启"}

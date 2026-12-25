@@ -1208,6 +1208,7 @@ a:focus-visible,
 }
 
 .bosun-notes__toggle {
+  margin-right: auto;
   min-width: 0;
   min-height: 32px;
   display: inline-flex;
@@ -5904,6 +5905,22 @@ button.bosun-details__file:hover {
 
 .bosun-model-empty-box {
   padding: 10px 8px;
+}
+
+.bosun-model-unread {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 4px 12px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--description);
+}
+
+.bosun-model-unread > span {
+  flex: 1;
+  min-width: 0;
 }
 
 /* The thinking level: Bosun's own control, drawn by ThinkingLevel.tsx */

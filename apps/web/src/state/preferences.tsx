@@ -15,7 +15,11 @@ export type ToolDisplayPreference = "all" | "failures" | "focus";
 export type AnnouncePreference = "status" | "messages" | "off";
 
 /** Settings of this device that are nothing but a value. */
+/** Who gets the notes on a subtask's diff: the subtask itself, or the thread that started it. */
+export type SubtaskReplyTarget = "child" | "parent";
+
 export interface ChatPreferences {
+  subtaskReplies: SubtaskReplyTarget;
   toolDisplay: ToolDisplayPreference;
   /** Shows the machine and the agent under an answer. */
   executionLocation: boolean;
@@ -26,11 +30,12 @@ export interface ChatPreferences {
   remindLimit: boolean;
 }
 
-export const DEFAULT_CHAT: ChatPreferences = { toolDisplay: "all", executionLocation: true, announce: "status", statusInTitle: false, remindLimit: true };
+export const DEFAULT_CHAT: ChatPreferences = { subtaskReplies: "child", toolDisplay: "all", executionLocation: true, announce: "status", statusInTitle: false, remindLimit: true };
 
 function readChat(raw: Partial<ChatPreferences> | undefined): ChatPreferences {
-  const { toolDisplay, executionLocation, announce, statusInTitle, remindLimit } = raw && typeof raw === "object" ? raw : {};
+  const { subtaskReplies, toolDisplay, executionLocation, announce, statusInTitle, remindLimit } = raw && typeof raw === "object" ? raw : {};
   return {
+    subtaskReplies: subtaskReplies === "parent" ? "parent" : "child",
     toolDisplay: toolDisplay === "failures" || toolDisplay === "focus" ? toolDisplay : "all",
     executionLocation: executionLocation !== false,
     announce: announce === "messages" || announce === "off" ? announce : "status",

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { shortcutHint } from "../state/shortcuts.ts";
+import { otherTaskView } from "./OrchestrationMapView.tsx";
 import {
   Archive,
   ArrowUpRight,
@@ -24,6 +25,7 @@ import {
   Sun,
   SunMoon,
   Terminal,
+  Workflow,
   X,
 } from "lucide-react";
 import {
@@ -44,11 +46,13 @@ import { BottomSheet, EmptyState, SegmentedControl, StatusDot } from "./Primitiv
 import { RuntimeLogo, RuntimeTile, type TileStatus } from "./RuntimeLogo.tsx";
 import { taskDisplayTitle, threadTicket } from "./sidebar-model.ts";
 import type { DesktopRoute } from "./DesktopChrome.tsx";
+import { useMachineRoster } from "../state/machine-roster.ts";
 
 export type PaletteCommandId =
   | "next-waiting"
   | "new-thread"
   | "tasks"
+  | "task-view"
   | "machines"
   | "usage"
   | "settings"
@@ -213,6 +217,8 @@ function CommandIcon({ id, size = 15 }: { id: PaletteCommandId; size?: number })
       return <SquarePen size={size} strokeWidth={1.8} />;
     case "tasks":
       return <ListTodo size={size} strokeWidth={1.8} />;
+    case "task-view":
+      return <Workflow size={size} strokeWidth={1.8} />;
     case "machines":
       return <Monitor size={size} strokeWidth={1.8} />;
     case "usage":
@@ -398,6 +404,7 @@ export function CommandPalette({
   const threads = source.threads();
   const attention = source.attentionItems();
   const machines = source.machines();
+  const { active: listedMachines } = useMachineRoster(source);
   const machineMap = useMemo(() => new Map(machines.map(m => [m.id, m])), [machines]);
 
   const trimmedQuery = query.trim();
@@ -741,6 +748,7 @@ export function CommandPalette({
       .slice(0, PROJECT_LIMIT);
   }, [open, isCommandPrefix, allProjects, machineFilter, projectFilter, words]);
 
+  const taskView = open && !isMobile ? otherTaskView() : null;
   const availableCommands = useMemo<PaletteCommand[]>(
     () => [
       ...(attention.length > 0 && onNextAttention
@@ -767,6 +775,17 @@ export function CommandPalette({
         description: "查看跨机器子任务列表与编排图",
         keywords: ["task", "tasks", "board", "任务"],
       },
+      ...(taskView
+        ? [
+            {
+              id: "task-view" as const,
+              label: taskView.dataset.testid === "task-view-map" ? "任务：切换到编排图" : "任务：切换到列表",
+              description: "在列表和编排图之间切换",
+              keywords: ["task", "map", "graph", "orchestration", "list", "任务", "编排图", "列表"],
+              shortcut: shortcutHint("task-view"),
+            },
+          ]
+        : []),
       {
         id: "machines",
         label: "机器与设备",
@@ -864,6 +883,7 @@ export function CommandPalette({
       attention.length,
       onNextAttention,
       isMobile,
+      taskView,
       onToggleSidebar,
       sidebarOpen,
       threadOpen,
@@ -1054,6 +1074,9 @@ export function CommandPalette({
           return;
         case "tasks":
           onNavigate("tasks");
+          return;
+        case "task-view":
+          otherTaskView()?.click();
           return;
         case "machines":
           if (onOpenMachines) onOpenMachines();
@@ -1247,9 +1270,9 @@ export function CommandPalette({
   const machineOptions = useMemo(
     () => [
       { value: "all", label: "全部机器" },
-      ...machines.map(m => ({ value: m.id, label: m.name })),
+      ...listedMachines.map(m => ({ value: m.id, label: m.name })),
     ],
-    [machines],
+    [listedMachines],
   );
 
   const stateOptions: readonly { value: PaletteStateFilter; label: string }[] = [
@@ -1989,7 +2012,7 @@ export function CommandPalette({
             </div>
           </div>
 
-          {machines.length > 0 && (
+          {listedMachines.length > 0 && (
             <div className="bosun-msearch__sheet-group">
               <div className="bosun-msearch__sheet-label">机器</div>
               <div className="bosun-msearch__pill-grid" data-testid="palette-filter-machine">
@@ -2002,7 +2025,7 @@ export function CommandPalette({
                 >
                   全部机器
                 </button>
-                {machines.map(m => (
+                {listedMachines.map(m => (
                   <button
                     key={m.id}
                     type="button"

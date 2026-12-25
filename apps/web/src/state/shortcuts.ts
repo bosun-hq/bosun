@@ -30,6 +30,7 @@ export const SHORTCUTS = [
   { id: "project-picker", label: "新线程页选择项目", chord: "mod+p" },
   { id: "scratch", label: "新线程页选择无项目", chord: "alt+mod+n" },
   { id: "settings", label: "打开设置", chord: "mod+," },
+  { id: "task-view", label: "任务视图：切换列表或编排图", chord: "mod+shift+m" },
   { id: "prompt-previous", label: "上一条提示词", chord: "alt+up" },
   { id: "prompt-next", label: "下一条提示词", chord: "alt+down" },
 ] as const satisfies readonly Shortcut[];
