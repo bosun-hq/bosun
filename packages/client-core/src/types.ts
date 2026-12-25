@@ -943,7 +943,7 @@ export interface BosunDataSource {
   readonly loginMethods?: LoginMethodsPort | undefined;
   renameMachine?(machineId: MachineId, name: string): Promise<void>;
   /** Signs a device out of the account for good. */
-  removeDevice?(device: string): Promise<DeviceRemovalOutcome>;
+  removeDevice?: ((device: string) => Promise<DeviceRemovalOutcome>) | undefined;
   pendingDeviceJoins?(): PendingDeviceJoin[];
   respondDeviceJoin?(id: string, approve: boolean): Promise<void>;
   /** Set in the desktop app while this computer could run tasks for the account and does not yet. */

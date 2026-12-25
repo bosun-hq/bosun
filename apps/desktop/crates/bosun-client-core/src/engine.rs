@@ -85,6 +85,7 @@ use crate::state::{
 };
 
 mod account_settings;
+mod device_removal;
 mod ended_threads;
 mod follow_ups;
 mod login_methods;
@@ -408,6 +409,10 @@ pub enum ClientAction {
     ChangeMachine {
         machine_id: String,
         command: Value,
+    },
+    /// Takes a device or a machine off the account for good. It loses access to everything written later.
+    RemoveDevice {
+        device_id: String,
     },
     CompleteOnboarding,
     SetThemeMode(ThemeMode),
@@ -784,6 +789,10 @@ impl std::fmt::Debug for ClientAction {
                 .debug_struct("ChangeMachine")
                 .field("machine_id", machine_id)
                 .field("op", &command["op"])
+                .finish(),
+            Self::RemoveDevice { device_id } => f
+                .debug_struct("RemoveDevice")
+                .field("device_id", device_id)
                 .finish(),
             Self::CompleteOnboarding => f.write_str("CompleteOnboarding"),
             Self::SetThemeMode(m) => f.debug_tuple("SetThemeMode").field(m).finish(),
@@ -1875,6 +1884,8 @@ struct EngineData {
     pending_records: Vec<(String, Value)>,
     /// Thread IDs subscribed on the current Relay socket connection (cleared on reconnect).
     subscribed_threads: HashSet<String>,
+    /// The subscribed threads whose stored records have all arrived.
+    caught_up_threads: HashSet<String>,
     /// Latest verified `(epoch, seq, hash, frame_key)` applied per thread for chain verification & incremental resume.
     thread_record_heads: HashMap<String, (u64, u64, [u8; 32], String)>,
     /// Highest incoming message/card record position per thread for deterministic unread calculation.
@@ -2022,6 +2033,8 @@ struct EngineInner {
     oauth_returned: Arc<Notify>,
     tx: broadcast::Sender<AppState>,
     watch_tx: watch::Sender<AppState>,
+    /// Held while this device removes another or changes the account key after a removal.
+    device_removal: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Thread-safe, cheaply cloneable Bosun Desktop client engine for GPUI.
@@ -2068,6 +2081,7 @@ impl ClientEngine {
                 pending_discoveries: Vec::new(),
                 pending_records: Vec::new(),
                 subscribed_threads: HashSet::new(),
+                caught_up_threads: HashSet::new(),
                 thread_record_heads: HashMap::new(),
                 thread_latest_incoming_pos: HashMap::new(),
                 frame_replay: FrameReplayWindow::new(),
@@ -2125,6 +2139,7 @@ impl ClientEngine {
                 oauth_returned: Arc::default(),
             tx,
             watch_tx,
+            device_removal: Default::default(),
         };
         Self {
             inner: Arc::new(inner),
@@ -2452,6 +2467,7 @@ impl ClientEngine {
             pending_discoveries: Vec::new(),
             pending_records: Vec::new(),
             subscribed_threads: HashSet::new(),
+            caught_up_threads: HashSet::new(),
             thread_record_heads: HashMap::new(),
             thread_latest_incoming_pos: HashMap::new(),
             frame_replay: FrameReplayWindow::new(),
@@ -2526,6 +2542,7 @@ impl ClientEngine {
                 oauth_returned: Arc::default(),
                 tx,
                 watch_tx,
+                device_removal: Default::default(),
             }),
         })
     }
@@ -2581,19 +2598,23 @@ impl ClientEngine {
                     .unwrap_or_else(|| {
                         if is_current {
                             "当前桌面设备".into()
-                        } else if role == "machine" {
-                            "运行机器".into()
                         } else {
-                            "客户端设备".into()
+                            let kind = if role == "machine" { "机器" } else { "客户端" };
+                            let end = dev_id.char_indices().nth_back(3).map_or(0, |(at, _)| at);
+                            format!("{kind} {}", &dev_id[end..])
                         }
                     });
                 let platform = machine
                     .map(|m| m.platform.clone())
                     .unwrap_or_else(|| {
-                        if is_current {
-                            "macOS".into()
-                        } else {
+                        if !is_current {
                             "Client".into()
+                        } else if cfg!(target_os = "macos") {
+                            "macOS".into()
+                        } else if cfg!(windows) {
+                            "Windows".into()
+                        } else {
+                            "Linux".into()
                         }
                     });
                 let online = machine
@@ -2685,6 +2706,7 @@ impl ClientEngine {
                 old.close();
             }
             d.subscribed_threads.clear();
+            d.caught_up_threads.clear();
             if d.mode == EngineMode::Live {
                 d.state.connection_state = ConnectionState::Disconnected;
             }
@@ -5627,6 +5649,8 @@ impl ClientEngine {
                 Ok(ActionOutcome::Ok)
             }
 
+            ClientAction::RemoveDevice { device_id } => self.remove_device(&device_id).await,
+
             ClientAction::CompleteOnboarding => self.mutate(|d| {
                 d.state.onboarding_completed = true;
                 Ok(ActionOutcome::Ok)
@@ -6257,6 +6281,7 @@ impl ClientEngine {
                 d.state.wake_jobs.clear();
             }
             d.subscribed_threads.clear();
+            d.caught_up_threads.clear();
             d.thread_meta_subs.clear();
             Ok((account_id, d.identity.clone(), d.dev_token.clone()))
         })?;
@@ -6336,6 +6361,7 @@ impl ClientEngine {
             d.pending_discoveries.clear();
             d.pending_records.clear();
             d.subscribed_threads.clear();
+            d.caught_up_threads.clear();
             d.thread_record_heads.clear();
             d.thread_latest_incoming_pos.clear();
             d.thread_streams.clear();
@@ -6915,6 +6941,7 @@ impl ClientEngine {
             d.pending_discoveries.clear();
             d.pending_records.clear();
             d.subscribed_threads.clear();
+            d.caught_up_threads.clear();
             d.thread_meta_subs.clear();
             d.state.settings.account_url = account_url.to_owned();
             d.state.settings.relay_url = relay_url.to_owned();
@@ -6991,6 +7018,7 @@ impl ClientEngine {
             d.pending_discoveries.clear();
             d.pending_records.clear();
             d.subscribed_threads.clear();
+            d.caught_up_threads.clear();
             d.thread_record_heads.clear();
             d.thread_latest_incoming_pos.clear();
             d.thread_streams.clear();
@@ -8899,6 +8927,7 @@ impl ClientEngine {
         let mut outbound: Vec<(RelayHandle, OutboundSyncAction)> = Vec::new();
         let mut hydrate_local_wakes: Option<String> = None;
         let mut trigger_local_reconcile = false;
+        let mut finish_removal = None;
         let _ = self.mutate(|d| {
             retry_deferred_meta(d, &self.inner.store, false);
             match event {
@@ -8926,6 +8955,7 @@ impl ClientEngine {
                     d.devs_synced = false;
                     d.online_devices = online.into_iter().collect();
                     d.subscribed_threads.clear();
+                    d.caught_up_threads.clear();
                     d.thread_meta_subs.clear();
                     d.last_grants_after = None;
                     d.last_discs_after = None;
@@ -8971,6 +9001,7 @@ impl ClientEngine {
                     d.pending_blob_exchanges.clear();
                     d.devs_synced = false;
                     d.subscribed_threads.clear();
+                    d.caught_up_threads.clear();
                     d.thread_meta_subs.clear();
                     d.last_devs_after = None;
                     d.last_grants_after = None;
@@ -9012,6 +9043,7 @@ impl ClientEngine {
                             queue_thread_subscriptions(d, unlocked, &mut outbound);
                             if d.devs_synced {
                                 ended_threads::follow_removed_writers(d, &mut outbound);
+                                finish_removal = device_removal::help_after(d, false);
                             }
                         }
                     }
@@ -9152,6 +9184,7 @@ impl ClientEngine {
                             drain_verified_records(d, &self.inner.store);
                             retry_deferred_meta(d, &self.inner.store, true);
                             queue_thread_subscriptions(d, unlocked, &mut outbound);
+                            finish_removal = device_removal::help_after(d, true);
                         }
                     }
                     RelayWireMessage::Discovery { envelope } => {
@@ -9218,6 +9251,9 @@ impl ClientEngine {
                         // When `more == false` and relay doesn't use `metaResume`, thread is live
                         // for outbound metadata publishing.
                         if !more {
+                            if d.subscribed_threads.contains(&thread) {
+                                d.caught_up_threads.insert(thread.clone());
+                            }
                             ended_threads::finish_read(d, &self.inner.store, &thread, &mut outbound);
                         }
                         snapshots::page_end(d, &thread, epoch, more, &mut outbound);
@@ -9516,6 +9552,9 @@ impl ClientEngine {
                 let _ = engine.refresh_wake_jobs_live(Some(target_machine)).await;
             });
         }
+        if let Some(delay) = finish_removal {
+            self.finish_removal_in(delay);
+        }
         if trigger_local_reconcile {
             let engine = self.clone();
             tokio::spawn(async move {
@@ -9633,6 +9672,7 @@ fn queue_thread_subscriptions(
             continue;
         }
         if thread_id.starts_with("thr_") && d.subscribed_threads.insert(thread_id.clone()) {
+            d.caught_up_threads.remove(&thread_id);
             if let Some(request) = snapshots::first_request(d, &thread_id) {
                 out.push((rh.clone(), request));
                 continue;

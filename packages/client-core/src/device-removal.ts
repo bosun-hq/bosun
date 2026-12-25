@@ -270,6 +270,7 @@ const REFUSALS: Readonly<Record<string, { text: string; retry: boolean }>> = {
   unknown_device: { text: "设备列表里没有这个设备，或它已被移除", retry: false },
   cutoff_unrepresentable: { text: "这台机器写入的历史还不能核对，暂时无法移除。连上这台机器后再试", retry: true },
   unavailable: { text: "这台设备的登录还没准备好，没有移除。稍后再试", retry: true },
+  not_target: { text: "这是你正在使用的设备。要停用它，请退出登录", retry: false },
   revoked_device: THIS_DEVICE,
   not_client: THIS_DEVICE,
 };
