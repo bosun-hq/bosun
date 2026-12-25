@@ -12106,6 +12106,19 @@ pre.bosun-server-preview__frame {
   line-height: 20px;
 }
 
+.bosun-signin__copies {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  color: var(--muted-foreground);
+  font-size: 14px;
+  line-height: 20px;
+}
+
 .bosun-signin__notice-text {
   flex: 1 1 200px;
   min-width: 0;

@@ -1,8 +1,10 @@
 import type { AccountProfile, LoginMethodsPort } from "./login-methods.ts";
 import type { IncomingTask, IncomingTaskDecision, IncomingTaskOutcome } from "./models/incoming-tasks.ts";
 import type { WorkTaskPullRequest } from "./models/pull-requests.ts";
-import type { DiscoveredProject, RuntimeSummary, UsageSummary } from "@bosun/identity";
+import type { DiscoveredProject, NativeImportReport, RuntimeSummary, UsageSummary } from "@bosun/identity";
 import type { MachineTools } from "./machine-tools.ts";
+import type { NativeHistoryPort } from "./native-history-consent.ts";
+import type { UserS3StoragePort } from "./s3-storage.ts";
 import type { McpServerSummary } from "./models/mcp-inventory.ts";
 import type { DevelopmentPortsState, FolderNavigation, MachineTaskPolicy, PermissionMode, ProjectFolders, RuntimeBillingSnapshot, RuntimeUpdateChecksSnapshot, PermissionCaps, UsageConsentState, UsageSourceReport, WorkspaceAttachmentView, WorkspaceCleanupAfter, WorkspaceView } from "@bosun/protocol";
 import type { TaskPolicyEdit } from "./models/task-policy.ts";
@@ -112,6 +114,8 @@ export interface Machine {
   managesUsageSources?: boolean;
   /** Whether Claude Code and Codex sessions from outside Bosun are imported there. */
   nativeImportConsent?: boolean;
+  /** How many of them it imported, by project. */
+  nativeImport?: NativeImportReport;
   /** Absent when the machine does not report its MCP servers. */
   mcpServers?: readonly McpServerSummary[];
   /** What each agent there offers: modes, and whether it obeys rules. */
@@ -991,6 +995,10 @@ export interface BosunDataSource {
   account?(): AccountProfile;
   /** Lists and changes the ways to sign in. Absent where nobody signed in. */
   readonly loginMethods?: LoginMethodsPort | undefined;
+  /** The account's own S3 storage. Absent where this client can't change it. */
+  readonly storage?: UserS3StoragePort | undefined;
+  /** The daemon on this computer. Absent where there is none to ask. */
+  readonly nativeHistory?: NativeHistoryPort | undefined;
   /** Absent without an account. */
   readonly machineTools?: MachineTools | undefined;
   renameMachine?(machineId: MachineId, name: string): Promise<void>;

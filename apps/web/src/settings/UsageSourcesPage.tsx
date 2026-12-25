@@ -6,9 +6,10 @@ import {
 import { ChoiceSelect } from "../components/FormControls.tsx";
 import { Icon } from "../components/Icon.tsx";
 import { Button, ErrorLine, Field, Modal, Toggle } from "../components/kit.tsx";
-import { RuntimeTile } from "../components/RuntimeLogo.tsx";
+import { RuntimeLogo, RuntimeTile } from "../components/RuntimeLogo.tsx";
 import { DesktopSegGroup } from "../screens/UsageTab.tsx";
 import { usePreferences } from "../state/preferences.tsx";
+import { Group } from "./phone-kit.tsx";
 import { MachineTabs, reachable, Row, Section, useNow } from "./parts.tsx";
 import "../styles/settings.css";
 
@@ -91,6 +92,24 @@ export function useUsageAccess(machines: readonly Machine[], tools: MachineTools
 }
 
 export const USAGE_ACCESS_TEXT = "允许 Bosun 从本机全局读取所选 Agent 的会话历史与登录信息，用于统计费用、token 与额度。关闭后立即停止读取并隐藏对应数据。";
+
+/** The same switches on a phone's own page. */
+export function PhoneUsageAccess({ machines, tools }: { machines: readonly Machine[]; tools: MachineTools }) {
+  const access = useUsageAccess(machines, tools);
+  return <>
+    <Group label="Agent 用量访问权限" note={access.available ? USAGE_ACCESS_TEXT : "连接上报用量权限的机器后，可在这里修改。"}>
+      {usageAgents(machines).map(id => (
+        <div key={id} className="settings-row settings-row--icon">
+          <RuntimeLogo runtime={id} size={24} />
+          <span className="settings-runtime"><b>{runtimeMeta(id).label}</b><span>会话历史与登录信息</span></span>
+          <Toggle testId={`settings-usage-consent-toggle:${id}`} label={runtimeMeta(id).label} checked={access.allowed(id)}
+            disabled={access.saving || !access.available} onChange={on => void access.set(id, on)} />
+        </div>
+      ))}
+    </Group>
+    {access.error && <ErrorLine testId="settings-usage-consent-error">{access.error}</ErrorLine>}
+  </>;
+}
 
 function UsageAccess({ machines, tools }: { machines: readonly Machine[]; tools: MachineTools }) {
   const access = useUsageAccess(machines, tools);

@@ -18,6 +18,8 @@ export function firstRunBridge(start: { signsIn?: "needs_approval"; localError?:
     machine: false,
     sponsor: false,
     localError: start.localError,
+    refusal: undefined as string | undefined,
+    threads: [] as Record<string, unknown>[],
     toasts: [] as { id: string; tone: string; title: string; detail?: string }[],
     runtimes: [
       runtime("codex", "Codex", {
@@ -36,7 +38,8 @@ export function firstRunBridge(start: { signsIn?: "needs_approval"; localError?:
             reported: { machineSettings: { daemonVersion: "0.1.0", registeredProjects: 0, labelRevision: 1, runtimePreferences: { disabled: [], revision: 1 } } } }]
         : [],
       projects: [],
-      threads: [],
+      threads: core.threads,
+      ...(core.refusal ? { accountRefusal: core.refusal } : {}),
       attention: [],
       subtasks: [],
       usage: EMPTY_USAGE,
@@ -56,6 +59,11 @@ export function firstRunBridge(start: { signsIn?: "needs_approval"; localError?:
   const refuse = (body: Record<string, unknown>) => new Response(JSON.stringify({ ok: false, error: "refused", ...body }), { status: 400 });
   const act = (action: Record<string, unknown>): Record<string, unknown> | Response => {
     switch (action.kind) {
+      case "deleteAccountCopies":
+        core.auth = { kind: "signed_out" };
+        core.refusal = undefined;
+        core.threads = [];
+        return { kind: "ok" };
       case "startLocalUse":
         if (core.localError) return refuse({ code: core.localError });
         core.auth = { kind: "local_only" };

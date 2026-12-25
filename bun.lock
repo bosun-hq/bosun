@@ -78,7 +78,7 @@
     },
     "apps/web": {
       "name": "@bosun/web",
-      "version": "0.1.0",
+      "version": "0.1.4",
       "dependencies": {
         "@bosun/client-core": "workspace:*",
         "@bosun/crypto": "workspace:*",

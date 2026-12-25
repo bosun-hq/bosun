@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import {
   detectWebPushEnvironment,
+  formatS3StorageSummary,
   RUNTIME_CREDENTIAL_STATEMENT,
   runtimeMeta,
   visibleMachineRuntimes,
@@ -22,7 +23,11 @@ import { TOOL_DISPLAYS } from "../settings/ChatPage.tsx";
 import { PERMISSIONS } from "../settings/NotificationsPage.tsx";
 import { LoginMethodsPage } from "../settings/LoginMethodsPage.tsx";
 import { CLEANUP_CHOICES } from "../settings/MachinePage.tsx";
+import { ImportPage } from "../settings/ImportPage.tsx";
 import { StateDot } from "../settings/parts.tsx";
+import { PrivacyPage } from "../settings/PrivacyPage.tsx";
+import { PhoneStorage } from "../settings/StoragePage.tsx";
+import { PhoneUsageAccess, usageAgents } from "../settings/UsageSourcesPage.tsx";
 import { Group, PickerRow, ValueRow } from "../settings/phone-kit.tsx";
 import { RuntimeDetail, UpdateChecks } from "../settings/RuntimesPage.tsx";
 import { usePreferences, type DuringRunPreference } from "../state/preferences.tsx";
@@ -38,7 +43,15 @@ export type SettingsSubpage =
   | { kind: "machine"; machineId: string }
   | { kind: "runtime"; machineId: string; runtime: RuntimeId }
   | { kind: "notifications" }
-  | { kind: "chat" };
+  | { kind: "chat" }
+  | { kind: "usage-access" | "privacy" | "storage" | "import" };
+
+const MORE_PAGES = [
+  { kind: "usage-access", title: "用量权限" },
+  { kind: "privacy", title: "隐私与加密" },
+  { kind: "storage", title: "存储" },
+  { kind: "import", title: "导入" },
+] as const;
 
 const CHART_STYLES: readonly { id: UsageChartStyle; label: string }[] = [
   { id: "swimlanes", label: "多 Agent 泳道" },
@@ -370,6 +383,19 @@ export function SettingsTab({
     );
   }
 
+  const more = MORE_PAGES.find(({ kind }) => kind === subpage.kind);
+  if (more) {
+    return (
+      <SettingsPage testId={`settings-${more.kind}`} title={more.title} onBack={() => onNavigate({ kind: "root" })}>
+        {more.kind === "usage-access" && source.machineTools && <PhoneUsageAccess machines={machines} tools={source.machineTools} />}
+        {more.kind === "privacy" && <PrivacyPage phone source={source} relayUrl={relayUrl} />}
+        {more.kind === "storage" && <PhoneStorage port={source.storage} />}
+        {more.kind === "import" && <ImportPage phone source={source} />}
+      </SettingsPage>
+    );
+  }
+
+  const allowedAgents = usageAgents(machines).filter(id => machines.some(machine => machine.usageConsent?.allowedRuntimes.includes(id))).length;
   const profile = source.account?.() ?? {};
   const demo = source.mode === "demo";
   const name = profile.name || profile.email?.split("@")[0]?.trim() || (demo ? "Demo" : "Bosun 账号");
@@ -421,7 +447,20 @@ export function SettingsTab({
 
       <Group label="显示偏好">
         <PickerRow testId="settings-theme" label="外观" value={theme} choices={THEMES} onChange={setTheme} />
+        {source.machineTools && machines.length > 0 && (
+          <ValueRow testId="settings-row-usage-access" label="用量权限" value={`已允许 ${allowedAgents} 项`} onClick={() => onNavigate({ kind: "usage-access" })} />
+        )}
         <PickerRow testId="settings-chart-style" label="用量图表样式" value={usageChartStyle} choices={CHART_STYLES} onChange={setUsageChartStyle} />
+      </Group>
+
+      <Group>
+        <ValueRow testId="settings-row-privacy" label="隐私与加密" value="端到端" onClick={() => onNavigate({ kind: "privacy" })} />
+        {source.storage && (
+          <ValueRow testId="settings-row-storage" label="存储" value={formatS3StorageSummary(source.storage.status())} onClick={() => onNavigate({ kind: "storage" })} />
+        )}
+        {machines.some(machine => machine.nativeImportConsent !== undefined) && (
+          <ValueRow testId="settings-row-import" label="导入" onClick={() => onNavigate({ kind: "import" })} />
+        )}
       </Group>
     </SettingsPage>
   );

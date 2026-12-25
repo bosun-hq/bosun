@@ -49,6 +49,7 @@ import {
   type AccountLookupResult,
   type DesktopPairingStarted,
   type DeviceKeyStore,
+  type LeftCopies,
   type FetchLike,
   type OAuthProvider,
   type OtpRetryCooldownRecord,
@@ -59,6 +60,8 @@ import {
 } from "@bosun/client-core";
 import { ProtocolError } from "@bosun/protocol";
 import { SPONSOR_POLL_INTERVAL_MS } from "../components/AccountApproval.tsx";
+import { Bullets, Button, Modal } from "../components/kit.tsx";
+import { LeftCopiesNotice } from "../components/LeftCopiesNotice.tsx";
 import { SignInPoster } from "../components/SignInPoster.tsx";
 import { mobileShell } from "../mobile/shell.ts";
 import { usePreferences } from "../state/preferences.tsx";
@@ -250,6 +253,7 @@ function readReducedMotionPreference(): boolean {
 
 export function SignInScreen({
   notice,
+  leftCopies,
   canRetryRestore,
   onRetryRestore,
   authServices,
@@ -260,6 +264,8 @@ export function SignInScreen({
   onUseLocally,
 }: {
   notice?: string | null;
+  /** Conversations still stored here of an account that took this device out. */
+  leftCopies?: LeftCopies;
   canRetryRestore?: boolean;
   onRetryRestore?: () => void;
   authServices?: WebAuthServices;
@@ -958,6 +964,7 @@ export function SignInScreen({
     );
   };
 
+  const [leaving, setLeaving] = useState(false);
   const handleUseLocally = async () => {
     if (!onUseLocally || busy) return;
     setBusy(true);
@@ -975,7 +982,8 @@ export function SignInScreen({
 
   /** The approval can wait: the person goes on with this computer, unless it cannot be used without the account. */
   const enterLocalOrFallback = async (ctx: ExistingAccountContext) => {
-    if (onUseLocally) {
+    // That would delete the copies of the refused account, which only the person decides.
+    if (onUseLocally && !leftCopies) {
       try {
         await onUseLocally();
         return;
@@ -1786,6 +1794,20 @@ export function SignInScreen({
                 </div>
               )}
 
+              {leaving && (
+                <Modal id="signin-leave-dialog" title="不登录，直接在本机使用？" onClose={() => setLeaving(false)}
+                  footer={request => <>
+                    <Button testId="signin-leave-cancel" label="取消" variant="tertiary" onClick={request} />
+                    <Button testId="signin-leave-confirm" label="删除副本并继续" variant="danger-soft"
+                      onClick={() => { setLeaving(false); void handleUseLocally(); }} />
+                  </>}>
+                  <Bullets lines={["这个账号留在这台电脑上的会话副本会被删除", "在这台电脑上运行过的会话都还在"]} />
+                </Modal>
+              )}
+              {leftCopies && (
+                <LeftCopiesNotice copies={leftCopies} browser={!desktopBridge} busy={busy} />
+              )}
+
               {step === "email" && !finishingOAuth && (
                 <div className="bosun-signin__methods">
                   {hasSocial && (
@@ -1886,7 +1908,7 @@ export function SignInScreen({
                       data-testid="signin-use-locally-btn"
                       aria-busy={startingLocal || undefined}
                       disabled={busy}
-                      onClick={() => void handleUseLocally()}
+                      onClick={() => { if (leftCopies) setLeaving(true); else void handleUseLocally(); }}
                     >
                       {startingLocal ? "正在启动…" : "先在本机使用"}
                     </button>

@@ -8,6 +8,8 @@ use super::*;
 use std::path::Path;
 
 const SETTING_LEAVING: &str = "leaving-account-v0";
+/// The account that refused this app. Its daemon stays in it until the person uses this computer without one.
+const SETTING_REFUSED: &str = "refused-account-v0";
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -85,12 +87,50 @@ impl ClientEngine {
         saved.as_str().map(str::to_owned)
     }
 
-    fn set_leaving_account(&self, account: Value) -> Result<(), EngineError> {
-        let guard = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(store) = guard.as_ref() {
-            store.set_setting(None, SETTING_LEAVING, account)?;
+    /// Forgets the account that refused this app, with every copy the app keeps of its conversations.
+    pub(super) fn delete_account_copies(&self) -> Result<(), EngineError> {
+        let state = self.state();
+        let (Some(_), AuthState::SignedIn { account_id, .. }) = (state.account_refusal, state.auth_state) else {
+            return Err(EngineError::InvalidInput("这台设备还在账号里，请使用退出登录。".into()));
+        };
+        self.save_computer_setting(SETTING_REFUSED, json!(account_id))?;
+        self.sign_out_live()
+    }
+
+    /// Before signing in to `account_id`: the copies of another account, which refused this app, are the person's to delete.
+    pub(super) fn make_room_for(&self, account_id: &str) -> Result<(), EngineError> {
+        let state = self.state();
+        match state.auth_state {
+            AuthState::SignedIn { account_id: old, .. } if state.account_refusal.is_some() && old != account_id => {
+                if !state.threads.is_empty() {
+                    return Err(EngineError::InvalidInput(
+                        "这台电脑上还留着另一个账号的会话副本。请先删除副本，再登录这个账号。".into(),
+                    ));
+                }
+                self.delete_account_copies()
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Before this computer is used without an account: lets go of the one that refused this app.
+    pub(super) async fn leave_refused_account(&self) -> Result<(), EngineError> {
+        if self.state().account_refusal.is_some() {
+            return self.sign_out_here().await;
+        }
+        let refused = {
+            let guard = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().and_then(|store| store.get_setting(None, SETTING_REFUSED).ok().flatten())
+        };
+        if let Some(account) = refused.filter(|account| account.is_string()) {
+            self.set_leaving_account(account)?;
+            self.save_computer_setting(SETTING_REFUSED, Value::Null)?;
         }
         Ok(())
+    }
+
+    fn set_leaving_account(&self, account: Value) -> Result<(), EngineError> {
+        self.save_computer_setting(SETTING_LEAVING, account)
     }
 
     /// Signs the app and this computer's daemon out of the account.

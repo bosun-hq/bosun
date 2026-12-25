@@ -1,7 +1,9 @@
 /// <reference types="vitest/config" />
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { defineConfig, loadEnv, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
+import { version } from "./package.json";
 
 export interface ResolvedBosunApiOrigin {
   httpsOrigin: string;
@@ -234,6 +236,17 @@ function bosunCliReleasePlugin(release: ResolvedBosunCliRelease, verifyOnBuildEn
   };
 }
 
+/** The commit that a build is made from. Empty where there is no repository. */
+function buildCommit(): string {
+  const given = process.env.BOSUN_BUILD_COMMIT;
+  if (given) return given.slice(0, 7);
+  try {
+    return execFileSync("git", ["rev-parse", "--short=7", "HEAD"], { cwd: configDir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch {
+    return "";
+  }
+}
+
 const configDir = fileURLToPath(new URL(".", import.meta.url));
 
 export default defineConfig(({ command, mode }) => {
@@ -254,6 +267,7 @@ export default defineConfig(({ command, mode }) => {
   const cliRelease = resolveBosunCliRelease(rawCliReleaseUrl, rawCliVersion);
 
   return {
+    define: { __BOSUN_WEB_VERSION__: JSON.stringify(version), __BOSUN_WEB_BUILD__: JSON.stringify(buildCommit()) },
     plugins: [
       ...(apiOrigin ? [bosunApiOriginPlugin(apiOrigin, command === "build")] : []),
       ...(cliRelease ? [bosunCliReleasePlugin(cliRelease, command === "build")] : []),

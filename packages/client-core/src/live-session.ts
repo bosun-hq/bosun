@@ -11,6 +11,9 @@ import { S3ClientError, UserS3Client } from "@bosun/crypto/s3-client";
 import {
   AccountSettingsSubscription,
   readUserS3StorageSetting,
+  stageAccountSetting,
+  USER_S3_SETTING_FIELD,
+  type AccountSettingEnvelope,
 } from "@bosun/identity/account-settings";
 import { DeviceProfiles, sealDeviceProfile } from "@bosun/identity/device-profile";
 import {
@@ -71,6 +74,7 @@ import {
   ThreadCursor,
   type ArtifactRecordData,
   type CommandEnvelope,
+  type Hlc,
   type MetaEnvelope,
   type ContextEdit,
   type MetaState,
@@ -227,6 +231,7 @@ import {
   type MoveThreadResult,
   type ThreadMoveStatus,
 } from "./thread-mover.ts";
+import { LiveUserS3Storage } from "./s3-storage.ts";
 import { ProjectContextSync } from "./project-context-sync.ts";
 import { isSnapshotPosition, orderSnapshotItems, snapshotItemPosition } from "./snapshot-start.ts";
 import { buildWebPushRegisterMessage, validateRelayUrl, WebAccountClient, type FetchLike } from "./web-account.ts";
@@ -263,6 +268,7 @@ const SETTING_DELETIONS = "sync.deletions.v0";
 const SETTING_GRANT_CURSOR = "sync.grant_cursor.v0";
 const SETTING_THREAD_MOVES = "thread_moves.v0";
 const REMOVAL_HELP_MS = 10_000;
+const SETTING_ACK_MS = 10_000;
 const SETTING_DEVICE_REMOVAL = "device_removal.v0";
 const SETTING_PENDING_META = "sync.pending_meta.v0";
 const metaCursorSettingKey = (threadId: ThreadId) => `meta.cursor.v0:${threadId}`;
@@ -1015,6 +1021,19 @@ export class WebLiveSession implements BosunDataSource {
   /** This connection has read every row of the account, so a missing own name really is missing. */
   private deviceProfilesRead = false;
   private readonly ownProfile = browserDeviceProfile();
+  /** A setting of the account that the relay has not stored yet. */
+  private pendingSetting: { envelope: AccountSettingEnvelope; settle: (error?: ProtocolError) => void } | null = null;
+  readonly storage = new LiveUserS3Storage({
+    readSnapshot: () => this.state === "connected" ? this.accountSettingsSub?.snapshot() : undefined,
+    publishSetting: (value, hlc) => this.publishStorageSetting(value, hlc),
+    nextHlc: previous => {
+      if (!this.hlcClock) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
+      if (previous) this.hlcClock.observe(previous);
+      return this.hlcClock.tick();
+    },
+    removedDevices: () => this.devices().flatMap(({ name, revokedAt }) => revokedAt === undefined ? [] : [{ name, at: revokedAt }]),
+    blobFetch: ((input, init) => (this.fetchImpl as typeof fetch | undefined ?? fetch)(input, init)) as typeof fetch,
+  });
   private readonly listeners = new Set<(event: DataEvent) => void>();
 
   private device: DeviceIdentity | null = null;
@@ -1724,6 +1743,7 @@ export class WebLiveSession implements BosunDataSource {
   private setState(next: ConnectionState): void {
     if (this.state === next) return;
     this.state = next;
+    this.storage.refresh();
     this.emit({ type: "connection", state: next });
   }
 
@@ -1891,6 +1911,7 @@ export class WebLiveSession implements BosunDataSource {
       this.settlePendingPush(false);
       this.onlineDevices.clear();
       this.hasPresenceRoster = false;
+      this.pendingSetting?.settle(new ProtocolError("offline", "连接中断"));
       this.blobs.disconnect();
       this.ports.disconnected();
       this.followedThreads.clear();
@@ -1930,7 +1951,7 @@ export class WebLiveSession implements BosunDataSource {
       if (closeCode === 4401 || closeCode === 4403) {
         const code = closeCode === 4403 ? (closeReason === "disabled" ? "disabled" : "revoked") : "unauthorized";
         const message = closeCode === 4403
-          ? (closeReason === "disabled" ? "该账号已被停用，请重新登录。" : "此设备授权已被移除，请重新登录。")
+          ? (closeReason === "disabled" ? "该账号已被停用，请重新登录。" : "当前设备已被账号撤权，请重新登录。")
           : "会话授权已失效，请重新登录。";
         this.failAuth(code, message);
         return;
@@ -2030,7 +2051,7 @@ export class WebLiveSession implements BosunDataSource {
           code === "disabled"
             ? "该账号已被停用，请重新登录。"
             : code === "revoked" || code === "revoked_device"
-              ? "此设备授权已被移除，请重新登录。"
+              ? "当前设备已被账号撤权，请重新登录。"
               : "会话授权已失效，请重新登录。";
         this.failAuth(code, message);
       }
@@ -2253,6 +2274,21 @@ export class WebLiveSession implements BosunDataSource {
       } else if (msg.more === false && msg.account === this.accountId) {
         this.deviceProfilesRead = true;
         await this.settleDeviceProfiles();
+      }
+      this.storage.refresh();
+      return;
+    }
+
+    if (type === "acct_stored" || (type === "rejected" && msg.account === this.accountId)) {
+      const pending = this.pendingSetting;
+      if (!pending) return;
+      const { envelope, settle } = pending;
+      if (type === "rejected") {
+        settle(new ProtocolError(typeof msg.code === "string" ? msg.code : "rejected", "中继没有接受这项设置"));
+      } else if (msg.slot === envelope.slot && msg.key === envelope.key && msg.rev === envelope.rev && msg.author === envelope.author) {
+        this.accountSettingsSub?.receive({ ...envelope });
+        settle();
+        this.storage.refresh();
       }
       return;
     }
@@ -4638,7 +4674,9 @@ export class WebLiveSession implements BosunDataSource {
     for (const att of attachments ?? []) {
       if (att.blob) {
         const bytes = new Uint8Array(await att.blob.arrayBuffer());
-        const ref = await this.blobs.upload(this.threadDeleteSupported ? threadId : null, bytes);
+        const ref = this.storage.activeForUpload()
+          ? await this.storage.uploadBlob(bytes)
+          : await this.blobs.upload(this.threadDeleteSupported ? threadId : null, bytes);
         refs.push({ id: att.id, name: att.name, mime: att.mime, ...ref });
       }
     }
@@ -5462,6 +5500,35 @@ export class WebLiveSession implements BosunDataSource {
     this.accountSettingsSub = sub;
     for (const queued of this.pendingAcctMessages.splice(0)) {
       sub.receive(queued);
+    }
+    this.storage.refresh();
+  }
+
+  /** Seals the setting for the account's devices, and waits until the relay has stored it. */
+  private async publishStorageSetting(value: UserS3StorageConfig | null, hlc: Hlc): Promise<void> {
+    const accountKeys = this.keyrings.get(this.accountId);
+    if (!this.device || !accountKeys || this.state !== "connected") throw new ProtocolError("offline", "未连接账号服务");
+    if (this.pendingSetting) throw new ProtocolError("busy", "上一次修改还没有完成");
+    let settle!: (error?: ProtocolError) => void;
+    const stored = new Promise<void>((resolve, reject) => { settle = error => error ? reject(error) : resolve(); });
+    stored.catch(() => {});
+    const envelope = await stageAccountSetting({ list: this.list, accountKeys }, {
+      update: async ({ account, author, field }, stage) => {
+        let staged!: AccountSettingEnvelope;
+        await this.localStore.updateSetting(null, `acct/v0/${account}/${author}/${field}`,
+          previous => staged = stage(previous ?? undefined));
+        return staged;
+      },
+    }, this.device, USER_S3_SETTING_FIELD, { value, hlc });
+    const pending = { envelope, settle };
+    this.pendingSetting = pending;
+    const timer = setTimeout(() => settle(new ProtocolError("timeout", "账号服务没有确认")), SETTING_ACK_MS);
+    try {
+      if (!this.sendWire({ ...envelope })) throw new ProtocolError("offline", "未连接账号服务");
+      await stored;
+    } finally {
+      clearTimeout(timer);
+      if (this.pendingSetting === pending) this.pendingSetting = null;
     }
   }
 

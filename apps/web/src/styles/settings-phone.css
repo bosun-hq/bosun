@@ -88,3 +88,13 @@ button.settings-row:active { background: var(--fill-weak); }
 .settings-actions button { display: block; width: 100%; min-height: 48px; border-bottom: 1px solid var(--hairline); text-align: left; font-size: 17px; color: var(--title); }
 .settings-actions button:last-child { border-bottom: 0; }
 .settings-actions button[data-danger] { color: var(--danger); }
+.settings-row__value .set-relay code { font: inherit; }
+.settings-row__value .set-relay small { font-size: inherit; line-height: inherit; }
+/* A value that does not fit beside its label goes below it. */
+.settings-row[data-wrap] { flex-wrap: wrap; gap: 0 12px; }
+.settings-row[data-wrap] .settings-row__title { flex: 1 0 auto; max-width: 100%; }
+.settings-row[data-wrap] .settings-row__value { overflow-wrap: anywhere; }
+.settings-test { display: flex; flex-direction: column; gap: 12px; padding: 12px 14px; }
+.settings-test .kit-btn { height: 44px; font-size: 16px; font-weight: 600; }
+.settings-page .set-steps { padding: 0; border: 0; background: none; }
+.settings-row:has(> .settings-row__value.truncate) > .settings-row__title:not(.truncate) { min-width: max-content; }

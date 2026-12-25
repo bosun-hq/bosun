@@ -31,7 +31,7 @@ use thiserror::Error;
 #[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{connect_async, tungstenite::{Message, protocol::CloseFrame}};
 use tracing::{debug, warn};
 use url::Url;
 
@@ -61,8 +61,21 @@ pub enum RelayError {
     Protocol(String),
     #[error("Crypto/envelope error: {0}")]
     Crypto(String),
+    /// The server takes this device no more (`revoked`), or nobody of its account (`disabled`).
+    #[error("Relay refused this device: {0}")]
+    Refused(&'static str),
     #[error("Relay channel closed")]
     Closed,
+}
+
+/// What a closed connection means. Close code 4403 is final: another try gets the same answer.
+fn closed_by_relay(frame: Option<CloseFrame>) -> RelayError {
+    match frame {
+        Some(frame) if u16::from(frame.code) == 4403 => {
+            RelayError::Refused(if frame.reason.as_str() == "disabled" { "disabled" } else { "revoked" })
+        }
+        frame => RelayError::Transport(format!("Relay closed connection: {frame:?}")),
+    }
 }
 
 /// Deterministic exponential backoff schedule for relay reconnects.
@@ -348,6 +361,10 @@ pub enum RelayEvent {
     Disconnected {
         reason: String,
         next_retry_ms: u64,
+    },
+    /// The last event: the server refused this device for good, and nothing tries again.
+    Refused {
+        code: &'static str,
     },
 }
 
@@ -992,6 +1009,11 @@ impl RelayClient {
                         // Clean shutdown requested.
                         break;
                     }
+                    Err(RelayError::Refused(code)) => {
+                        warn!(code, "the relay refused this device");
+                        let _ = ev_tx.send(RelayEvent::Refused { code }).await;
+                        break;
+                    }
                     Err(err) => {
                         if established {
                             // A session that authenticated ends the failure streak: restart the
@@ -1053,12 +1075,11 @@ impl RelayClient {
         tokio::spawn(async move {
             let res = pump_session(ws, &mut out_rx, &ev_tx, &mut shut_rx).await;
             if let Err(err) = res {
-                let _ = ev_tx
-                    .send(RelayEvent::Disconnected {
-                        reason: err.to_string(),
-                        next_retry_ms: 0,
-                    })
-                    .await;
+                let event = match err {
+                    RelayError::Refused(code) => RelayEvent::Refused { code },
+                    err => RelayEvent::Disconnected { reason: err.to_string(), next_retry_ms: 0 },
+                };
+                let _ = ev_tx.send(event).await;
             }
         });
 
@@ -1194,9 +1215,7 @@ where
         .map_err(|_| RelayError::Transport("Timed out waiting for relay message".into()))?;
     match frame {
         Some(Ok(Message::Text(text))) => parse_relay_message(text.as_str()),
-        Some(Ok(Message::Close(cf))) => Err(RelayError::Transport(format!(
-            "Relay closed socket during handshake: {cf:?}"
-        ))),
+        Some(Ok(Message::Close(frame))) => Err(closed_by_relay(frame)),
         Some(Err(e)) => Err(RelayError::Transport(e.to_string())),
         None => Err(RelayError::Transport(
             "Relay closed connection unexpectedly".into(),
@@ -1262,9 +1281,7 @@ where
                             .map_err(|e| RelayError::Transport(e.to_string()))?;
                     }
                     Some(Ok(Message::Pong(_))) => {}
-                    Some(Ok(Message::Close(_))) => {
-                        return Err(RelayError::Transport("Relay closed connection".into()));
-                    }
+                    Some(Ok(Message::Close(frame))) => return Err(closed_by_relay(frame)),
                     Some(Err(err)) => {
                         return Err(RelayError::Transport(err.to_string()));
                     }

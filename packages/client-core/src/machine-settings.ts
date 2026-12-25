@@ -1,3 +1,4 @@
+import { readNativeImportReport } from "@bosun/identity";
 import type { RuntimeUpdateChecksSnapshot } from "@bosun/protocol";
 import {
   ProtocolError,
@@ -21,7 +22,7 @@ export const MACHINE_CHANGE_TTL_MS = 30_000;
 export type MachineReport = Pick<Machine,
   | "taskPolicy" | "ownTaskDecision" | "supportsTaskPolicyReset" | "developmentPorts" | "usageConsent" | "usageImport"
   | "runtimeUpdateChecks" | "runtimeBilling" | "runtimePreferencesRevision" | "labelRevision" | "daemonVersion"
-  | "usageSources" | "managesUsageSources" | "nativeImportConsent" | "workspaceCleanup" | "workspaceBytes" | "supportsWorkspaceList"
+  | "usageSources" | "managesUsageSources" | "nativeImportConsent" | "nativeImport" | "workspaceCleanup" | "workspaceBytes" | "supportsWorkspaceList"
   | "supportsScratchDirectories" | "supportsProjectRemoval" | "mcpServers" | "modeCaps">;
 
 /** Reads it from the inventory. Unknown or malformed parts are left out. */
@@ -35,6 +36,7 @@ export function readMachineReport(inventory: Readonly<Record<string, unknown>>):
   const cleanup = readWorkspaceCleanup(inventory.workspaceCleanup);
   const mcpServers = readMcpServerSummaries(inventory.mcpServers);
   const modeCaps = readModeCaps(inventory.permissionCaps);
+  const nativeImport = readNativeImportReport(inventory.nativeImport);
   return {
     ...(settings && { labelRevision: settings.labelRevision, daemonVersion: settings.daemonVersion }),
     ...(settings?.runtimePreferences && { runtimePreferencesRevision: settings.runtimePreferences.revision }),
@@ -49,6 +51,7 @@ export function readMachineReport(inventory: Readonly<Record<string, unknown>>):
     ...(settings?.usageSources && { usageSources: settings.usageSources }),
     ...(settings?.usageSourceActions && { managesUsageSources: true }),
     ...(settings?.nativeImportConsent !== undefined && { nativeImportConsent: settings.nativeImportConsent }),
+    ...(nativeImport && { nativeImport }),
     ...(cleanup && { workspaceCleanup: cleanup.after, workspaceBytes: cleanup.bytes }),
     ...(inventory.workspaceAttach === true && { supportsWorkspaceList: true }),
     ...(inventory.scratchDirectoryManagement === true && { supportsScratchDirectories: true }),

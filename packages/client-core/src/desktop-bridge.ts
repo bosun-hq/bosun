@@ -43,6 +43,7 @@ import {
   parseSingleFileChange,
 } from "./models/diff-parser.ts";
 import { assertAttachmentsFit, titleFromMessage } from "./models/first-message.ts";
+import type { LeftCopies } from "./web-session-auth.ts";
 import { readThreadMove } from "./models/thread-chain.ts";
 import type { TaskPolicyEdit } from "./models/task-policy.ts";
 import { readWorkspaceChanges, readWorkspaceDiff } from "./models/workspace-changes.ts";
@@ -127,6 +128,7 @@ import type {
   WorkspaceChanges,
   WorkspaceFileDiff,
 } from "./types.ts";
+import type { NativeHistoryPort, NativeHistoryStatus } from "./native-history-consent.ts";
 import { loginMethodsOf, loginMethodsPort, profileOf, type AccountProfile, type LoginMethodsPort } from "./login-methods.ts";
 
 export interface DesktopBridgeConfig {
@@ -138,6 +140,11 @@ export interface DesktopBridgeConfig {
   readonly accountSettings?: boolean;
   /** The host can invite machines. Older ones cannot. */
   readonly machineInvites?: boolean;
+  /** The host can ask the daemon on this computer about sessions to import. */
+  readonly nativeHistory?: boolean;
+  /** Of the app. The build is missing outside a bundle. */
+  readonly version?: string;
+  readonly build?: string | null;
 }
 
 declare global {
@@ -440,6 +447,8 @@ interface RustAppState {
   };
   removedMachineIds?: string[];
   deletedThreadIds?: string[];
+  /** The server refused this device for good: it was removed (`revoked`), or the account is closed (`disabled`). */
+  accountRefusal?: string;
   pendingDeviceJoins?: {
     id: string;
     device: string;
@@ -928,6 +937,22 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     return this.config.accountSettings && this.accountId && !this.isDemo() ? this.settings : undefined;
   }
 
+  private historyAccount = "";
+  private readonly history: NativeHistoryPort = {
+    read: () => this.askHistory({ kind: "nativeHistory" }),
+    set: (device, enabled) => this.askHistory({ kind: "setNativeHistory", accountId: this.historyAccount, device, enabled }),
+  };
+
+  private async askHistory(action: Record<string, unknown>): Promise<NativeHistoryStatus> {
+    const status = (await this.dispatchAction(action)).status as NativeHistoryStatus;
+    this.historyAccount = status.account;
+    return status;
+  }
+
+  get nativeHistory(): NativeHistoryPort | undefined {
+    return this.config.nativeHistory && this.accountId && !this.isDemo() ? this.history : undefined;
+  }
+
   /** Absent when the host is too old, or when no account is signed in that a machine could join. */
   get inviteMachine(): ((signal?: AbortSignal) => Promise<MachineInviteHandle>) | undefined {
     if (!this.config.machineInvites || !this.accountId || this.isDemo()) return undefined;
@@ -1048,6 +1073,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   }
 
   private applySnapshot(payload: BridgeSnapshotPayload): void {
+    const refusedBefore = this.accountRefusal() !== undefined;
     this.snapshot = payload;
     this.relayUrl = payload.state.settings?.relayUrl;
     this.accountUrl = payload.state.settings?.accountUrl;
@@ -1098,6 +1124,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     }
     // Previews belong to the signed-in account's verified records.
     if (this._authStateKind === "signed_out") this.artifactPreviewCache.clear();
+    const refusal = this.accountRefusal();
+    if (refusal && !refusedBefore) this.emit({ type: "auth_error", ...refusal });
     this.emit({ type: "connection", state: this.connection() });
     this.emit({ type: "machines" });
     this.emit({ type: "threads" });
@@ -3040,6 +3068,23 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   async reconnect(): Promise<void> {
     if (this._authStateKind !== "signed_in" || !this.relayUrl || this.connection() === "connected") return;
     await this.connectDesktopRelay(this.relayUrl);
+  }
+
+  /** Why the server takes this device no more. The app has stopped connecting by then. */
+  accountRefusal(): { code: string; message: string } | undefined {
+    const code = this.snapshot?.state.accountRefusal;
+    if (!code || this._authStateKind !== "signed_in") return undefined;
+    return {
+      code,
+      message: code === "disabled" ? "该账号已被停用，请重新登录。" : "当前设备已被账号撤权，请重新登录。",
+    };
+  }
+
+  /** What the app still keeps of the account that refused this device. */
+  leftCopies(): LeftCopies | undefined {
+    const threads = this.accountRefusal() ? this.snapshot?.state.threads.length ?? 0 : 0;
+    if (threads === 0) return undefined;
+    return { threads, remove: async () => void (await this.dispatchAction({ kind: "deleteAccountCopies" })) };
   }
 
   async signOutDesktop(): Promise<void> {
