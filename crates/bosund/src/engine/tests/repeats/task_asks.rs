@@ -97,8 +97,8 @@ async fn a_task_from_the_command_line_asks_the_user_and_a_no_reaches_the_parent(
 
 #[tokio::test]
 async fn a_task_that_no_thread_asked_for_gets_a_thread_of_its_own() {
-    let f = Fixture::new().await;
-    let spawn = LocalIpcRequest::TaskSpawn {
+    let mut f = Fixture::new().await;
+    let spawn = || LocalIpcRequest::TaskSpawn {
         runtime: "codex".into(),
         prompt: "BUILD-IT".into(),
         target: None,
@@ -107,7 +107,17 @@ async fn a_task_that_no_thread_asked_for_gets_a_thread_of_its_own() {
         model: None,
         effort: None,
     };
-    let asked = handle_local_ipc_request(&f.daemon.shared, &f.daemon.queue_engine, spawn).await;
+    // After a no, nothing but the thread itself can say why it is empty.
+    let refused = handle_local_ipc_request(&f.daemon.shared, &f.daemon.queue_engine, spawn()).await;
+    let refused = refused.data.unwrap()["task"].clone();
+    let card = f.card(&f.waiting());
+    assert_eq!(f.decide("cmd_no", &card, "decline", json!({})).await["state"], "declined");
+    let (thread, item) = (refused["childThread"].as_str().unwrap(), format!("ntc_{}", refused["attemptId"].as_str().unwrap()));
+    let notice = f.daemon.shared.events.latest_record_of_item(thread, &item).unwrap().unwrap();
+    let notice: RecordBody = serde_json::from_str(&notice).unwrap();
+    assert_eq!((&notice.data["code"], &notice.data["state"]), (&json!("task_not_run"), &json!("declined")));
+
+    let asked = handle_local_ipc_request(&f.daemon.shared, &f.daemon.queue_engine, spawn()).await;
     let task = asked.data.unwrap()["task"].clone();
     let child = task["childThread"].as_str().unwrap().to_owned();
     let card = f.card(&f.waiting());

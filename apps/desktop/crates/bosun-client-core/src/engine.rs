@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bosun_crypto::{
     BlobReference, account_from_entropy, b64u, ed25519_sign, from_b64u_fixed, genesis_hash,
     blob_ciphertext_bytes, is_blob_id, open_blob, random_bytes, recovery_code_of, seal_blob,
@@ -79,13 +80,17 @@ use crate::state::{
     QuestionAnswer, QuestionReply, QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit,
     LocalMachineOffer, SecretDelivery, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode,
     ThreadBadge, ThreadDetailView, ThreadMoveState, ThreadMoveView, ThreadProjectView,
-    ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle,
+    RunUsageView, ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle,
     UsageSnapshotView, WakeJobView, visible_runtimes,
 };
 
+mod account_settings;
 mod ended_threads;
 mod follow_ups;
+mod machine_invite;
 mod snapshots;
+
+pub use machine_invite::MachineInviteStage;
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -142,6 +147,9 @@ pub enum EngineError {
     /// `integrity`, `timeout` or `transfer`.
     #[error("Artifact unavailable ({code}): {message}")]
     ArtifactLoad { code: String, message: String },
+    /// A machine invite could not start, or no longer takes this step. `code` is machine-readable.
+    #[error("Machine invite failed ({code})")]
+    MachineInvite { code: String },
     #[error("Editor/daemon error: {0}")]
     Editor(#[from] EditorError),
 }
@@ -273,6 +281,17 @@ pub enum ClientAction {
     Directory {
         machine_id: String,
         action: DirectoryAction,
+    },
+    /// Lists the uncommitted changes in a thread's folder. With `path`, reads the diff of that file.
+    ReadWorkspace {
+        thread_id: String,
+        path: Option<String>,
+    },
+    /// Reads one file of a thread's project, or with `list` the files below a directory.
+    ReadProjectFile {
+        thread_id: String,
+        path: String,
+        list: bool,
     },
     /// Asks a thread's machine to freeze, close or release it because it moves to another machine.
     MoveThread {
@@ -462,6 +481,22 @@ pub enum ClientAction {
         id: String,
         approve: bool,
     },
+    /// Opens a single-use invite for one machine. It ends any earlier one.
+    CreateMachineInvite,
+    /// Waits for the invite to leave the stage `seen`.
+    PollMachineInvite {
+        id: String,
+        seen: Option<String>,
+    },
+    /// Answers for the digits, or with `machine` for the machine of that device id.
+    AnswerMachineInvite {
+        id: String,
+        machine: Option<String>,
+        accept: bool,
+    },
+    CancelMachineInvite {
+        id: String,
+    },
     SignOut,
     StartLocalDaemon,
     /// Reconciles this host's local Bosun daemon against the signed-in account:
@@ -582,6 +617,14 @@ impl std::fmt::Debug for ClientAction {
                 .finish(),
             Self::SetProjectContext { thread_id, .. } => f
                 .debug_struct("SetProjectContext")
+                .field("thread_id", thread_id)
+                .finish(),
+            Self::ReadWorkspace { thread_id, .. } => f
+                .debug_struct("ReadWorkspace")
+                .field("thread_id", thread_id)
+                .finish(),
+            Self::ReadProjectFile { thread_id, .. } => f
+                .debug_struct("ReadProjectFile")
                 .field("thread_id", thread_id)
                 .finish(),
             Self::Directory { machine_id, .. } => f
@@ -823,6 +866,26 @@ impl std::fmt::Debug for ClientAction {
                 .field("id", id)
                 .field("approve", approve)
                 .finish(),
+            Self::CreateMachineInvite => f.write_str("CreateMachineInvite"),
+            Self::PollMachineInvite { id, seen } => f
+                .debug_struct("PollMachineInvite")
+                .field("id", id)
+                .field("seen", seen)
+                .finish(),
+            Self::AnswerMachineInvite {
+                id,
+                machine,
+                accept,
+            } => f
+                .debug_struct("AnswerMachineInvite")
+                .field("id", id)
+                .field("machine", machine)
+                .field("accept", accept)
+                .finish(),
+            Self::CancelMachineInvite { id } => f
+                .debug_struct("CancelMachineInvite")
+                .field("id", id)
+                .finish(),
             Self::SignOut => f.write_str("SignOut"),
             Self::StartLocalDaemon => f.write_str("StartLocalDaemon"),
             Self::ReconcileLocalMachine => f.write_str("ReconcileLocalMachine"),
@@ -907,6 +970,10 @@ pub enum ActionOutcome {
     ThreadCreated { thread_id: String },
     /// One page of folders, as the machine sent it.
     Folders(Value),
+    /// The uncommitted changes in a thread's folder, or the diff of one file, as the machine sent it.
+    Workspace(Value),
+    /// A file, or a list of files as canonical JSON. A binary file has no bytes.
+    ProjectFile { format: String, bytes: Vec<u8>, truncated: bool },
     ProjectRegistered { project_id: String },
     /// What the old machine answered to a move, as it sent it. Null when it had nothing to add.
     ThreadMove(Value),
@@ -943,6 +1010,14 @@ pub enum ActionOutcome {
         expires_at_ms: u64,
         auto_completing: bool,
     },
+    /// The room is open. `locator` and `relay_url` are what the join command names.
+    MachineInviteCreated {
+        id: String,
+        locator: String,
+        relay_url: String,
+        expires_at_ms: u64,
+    },
+    MachineInvite(MachineInviteStage),
     /// Sign-in methods offered by an account service (`FetchAuthProviders`).
     AuthProviders {
         email: bool,
@@ -1480,6 +1555,72 @@ struct PendingCommand {
     /// same id after a reconnect, and the relay drops the copy it already has.
     resend: Option<Value>,
     created: std::time::Instant,
+    /// Set for a file read, whose content arrives in frames beside the result.
+    file: Option<FileReply>,
+}
+
+const FILE_FRAME_BYTES: usize = 65_536;
+
+/// Hands a reply to the file read that waits for it. Gives back a reply to any other command.
+fn accept_file_reply(d: &mut EngineData, body: Value) -> Option<Value> {
+    let Some(reply_to) = body["replyTo"].as_str().map(str::to_owned) else {
+        return Some(body);
+    };
+    let Some(file) = d.pending_cmd_acks.get_mut(&reply_to).and_then(|p| p.file.as_mut()) else {
+        return Some(body);
+    };
+    if let Some(result) = file.accept(body)
+        && let Some(pending) = d.pending_cmd_acks.remove(&reply_to)
+    {
+        let _ = pending.waiter.send(result);
+    }
+    None
+}
+
+/// Collects the reply to one file read (docs/protocol.md §5.6).
+#[derive(Default)]
+struct FileReply {
+    limit: usize,
+    frames: BTreeMap<usize, Vec<u8>>,
+    result: Option<Value>,
+}
+
+impl FileReply {
+    /// `None` while parts are missing, then the result with its verified content in `file.data`.
+    fn accept(&mut self, body: Value) -> Option<Result<Value, CommandFailure>> {
+        let invalid = || Some(Err(CommandFailure::Rejected("invalid".into())));
+        if body["op"] == "result_frame" {
+            let (Some(seq), Some(data)) = (body["seq"].as_u64(), body["data"].as_str()) else {
+                return None;
+            };
+            let seq = usize::try_from(seq).ok().filter(|seq| *seq < self.limit / FILE_FRAME_BYTES)?;
+            let data = URL_SAFE_NO_PAD.decode(data).ok().filter(|d| d.len() <= FILE_FRAME_BYTES)?;
+            self.frames.entry(seq).or_insert(data);
+        } else if body["outcome"] == "accepted" {
+            self.result = Some(body);
+        } else {
+            return Some(Err(rejection(&body)));
+        }
+        let result = self.result.as_ref()?;
+        let (Some(count), Some(size)) = (result["blob"]["count"].as_u64(), result["blob"]["bytes"].as_u64()) else {
+            return invalid();
+        };
+        if size > self.limit as u64 || count != size.div_ceil(FILE_FRAME_BYTES as u64) {
+            return invalid();
+        }
+        if (self.frames.len() as u64) < count {
+            return None;
+        }
+        let content: Vec<u8> = std::mem::take(&mut self.frames).into_values().flatten().collect();
+        if content.len() as u64 != size
+            || result["blob"]["sha256"].as_str() != Some(b64u(&sha256(&content)).as_str())
+        {
+            return invalid();
+        }
+        let mut result = self.result.take()?;
+        result["file"]["data"] = json!(b64u(&content));
+        Some(Ok(result))
+    }
 }
 
 enum CommandFailure {
@@ -1767,6 +1908,8 @@ struct EngineData {
     active_pairing_join: Option<ActivePairingJoin>,
     /// Active incoming device-approval decision responders (Mac as Sponsor).
     pending_join_responders: HashMap<String, oneshot::Sender<bool>>,
+    /// The open invite for a machine, if any.
+    machine_invite: Option<machine_invite::ActiveMachineInvite>,
     /// Deduplication set of rendezvous IDs already handled on this session.
     seen_join_announcements: HashSet<String>,
     /// Verified local-mode account ID while connected directly to local `bosund` (`LocalOnly`).
@@ -1927,6 +2070,7 @@ impl ClientEngine {
                 pending_oauth: None,
                 active_pairing_join: None,
                 pending_join_responders: HashMap::new(),
+                machine_invite: None,
                 seen_join_announcements: HashSet::new(),
                 local_direct_account_id: None,
                 local_direct_daemon_device: None,
@@ -2309,6 +2453,7 @@ impl ClientEngine {
             pending_oauth: None,
             active_pairing_join: None,
             pending_join_responders: HashMap::new(),
+            machine_invite: None,
             seen_join_announcements: HashSet::new(),
             local_direct_account_id: None,
             local_direct_daemon_device: None,
@@ -3925,6 +4070,7 @@ impl ClientEngine {
                         queued_messages: vec![],
                         context_used_tokens: 0,
                         context_limit_tokens: 200_000,
+                        run_usage: vec![],
                         changed_files: vec![],
                     };
 
@@ -4067,6 +4213,14 @@ impl ClientEngine {
 
             ClientAction::Directory { machine_id, action } => {
                 self.directory_command(&machine_id, action).await
+            }
+
+            ClientAction::ReadWorkspace { thread_id, path } => {
+                self.read_workspace(&thread_id, path).await
+            }
+
+            ClientAction::ReadProjectFile { thread_id, path, list } => {
+                self.read_project_file(&thread_id, path, list).await
             }
 
             ClientAction::DecideApproval {
@@ -5898,6 +6052,23 @@ impl ClientEngine {
                 }
             }
 
+            ClientAction::CreateMachineInvite => self.create_machine_invite().await,
+
+            ClientAction::PollMachineInvite { id, seen } => {
+                self.poll_machine_invite(&id, seen.as_deref()).await
+            }
+
+            ClientAction::AnswerMachineInvite {
+                id,
+                machine,
+                accept,
+            } => self.answer_machine_invite(&id, machine.as_deref(), accept),
+
+            ClientAction::CancelMachineInvite { id } => {
+                self.cancel_machine_invite(&id);
+                Ok(ActionOutcome::Ok)
+            }
+
             ClientAction::SignOut => {
                 self.sign_out_live()?;
                 Ok(ActionOutcome::Ok)
@@ -5934,6 +6105,7 @@ impl ClientEngine {
                 }
                 let world = build_demo_world();
                 d.mode = EngineMode::Demo;
+                d.machine_invite = None;
                 d.local_direct_account_id = None;
                 d.local_direct_daemon_device = None;
                 d.local_machine_device_id = None;
@@ -5967,6 +6139,10 @@ impl ClientEngine {
             d.mode = EngineMode::Live;
             d.local_direct_account_id = None;
             d.local_direct_daemon_device = None;
+            // A reconnect keeps the invite. It has its own socket, but only on the relay it names.
+            if d.state.settings.relay_url != relay_url {
+                d.machine_invite = None;
+            }
             d.state.settings.relay_url = relay_url.clone();
             d.state.connection_state = ConnectionState::Connecting;
             if let Some(old) = d.relay_handle.take() {
@@ -6654,6 +6830,7 @@ impl ClientEngine {
             d.wake_mutation_gen.clear();
             d.state.wake_jobs.clear();
             d.identity = device.clone();
+            d.machine_invite = None;
             d.hlc_clock = HlcClock::new(device.device.clone());
             d.device_list = verified_list;
             d.keyring = Some(Keyring::new(account_id));
@@ -6782,6 +6959,7 @@ impl ClientEngine {
             for (_, tx) in d.pending_join_responders.drain() {
                 let _ = tx.send(false);
             }
+            d.machine_invite = None;
             d.seen_join_announcements.clear();
             d.local_direct_account_id = None;
             d.local_direct_daemon_device = None;
@@ -8353,6 +8531,83 @@ impl ClientEngine {
             .ok_or_else(|| EngineError::CommandRejected("daemon ACK missing project".into()))
     }
 
+    /// Never kept for a later retry: it shows the folder as it is now.
+    async fn read_workspace(
+        &self,
+        thread_id: &str,
+        path: Option<String>,
+    ) -> Result<ActionOutcome, EngineError> {
+        let (mode, machine_id) = {
+            let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let detail = guard
+                .thread_details
+                .get(thread_id)
+                .ok_or_else(|| EngineError::ThreadNotFound(thread_id.to_owned()))?;
+            (guard.mode, detail.summary.machine_id.clone())
+        };
+        if mode != EngineMode::Live {
+            return Err(EngineError::CommandRejected("unsupported".into()));
+        }
+        let payload = match path {
+            Some(path) => {
+                json!({ "op": "git.diff", "thread": thread_id, "path": path, "base": "HEAD" })
+            }
+            None => json!({ "op": "git.status", "thread": thread_id }),
+        };
+        let (_, body) = self
+            .send_live_command_within(&machine_id, &payload, false, COMMAND_ACK_TIMEOUT)
+            .await?;
+        Ok(ActionOutcome::Workspace(body))
+    }
+
+    async fn read_project_file(
+        &self,
+        thread_id: &str,
+        path: String,
+        list: bool,
+    ) -> Result<ActionOutcome, EngineError> {
+        let (machine_id, epoch) = {
+            let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let detail = guard
+                .thread_details
+                .get(thread_id)
+                .ok_or_else(|| EngineError::ThreadNotFound(thread_id.to_owned()))?;
+            if guard.mode != EngineMode::Live {
+                return Err(EngineError::CommandRejected("unsupported".into()));
+            }
+            let epoch = guard
+                .keyring
+                .as_ref()
+                .and_then(|keys| keys.thread_epoch(thread_id))
+                .ok_or_else(|| EngineError::CommandRejected("not_found".into()))?;
+            (detail.summary.machine_id.clone(), epoch)
+        };
+        let (op, limit) = if list {
+            ("fs.listTree", 4 * 1024 * 1024)
+        } else {
+            ("fs.readFile", 1024 * 1024)
+        };
+        let payload = json!({ "op": op, "thread": thread_id, "epoch": epoch, "path": path });
+        let (_, body) = self
+            .send_live_command_expecting(
+                &machine_id,
+                &payload,
+                false,
+                COMMAND_ACK_TIMEOUT,
+                Some(FileReply { limit, ..Default::default() }),
+            )
+            .await?;
+        let bytes = body["file"]["data"]
+            .as_str()
+            .and_then(|data| URL_SAFE_NO_PAD.decode(data).ok())
+            .unwrap_or_default();
+        Ok(ActionOutcome::ProjectFile {
+            format: body["blob"]["format"].as_str().unwrap_or_default().to_owned(),
+            bytes,
+            truncated: body["file"]["truncated"] == true,
+        })
+    }
+
     async fn send_live_command_and_await_ack_opts(
         &self,
         target_machine_id: &str,
@@ -8374,6 +8629,18 @@ impl ClientEngine {
         payload: &Value,
         persist_outbox: bool,
         ack_timeout: Duration,
+    ) -> Result<(String, Value), EngineError> {
+        self.send_live_command_expecting(target_machine_id, payload, persist_outbox, ack_timeout, None)
+            .await
+    }
+
+    async fn send_live_command_expecting(
+        &self,
+        target_machine_id: &str,
+        payload: &Value,
+        persist_outbox: bool,
+        ack_timeout: Duration,
+        file: Option<FileReply>,
     ) -> Result<(String, Value), EngineError> {
         let cmd_id = format!("cmd_{}", b64u(&bosun_crypto::random_bytes::<18>()));
         let (tx, rx) = oneshot::channel::<Result<Value, CommandFailure>>();
@@ -8400,6 +8667,7 @@ impl ClientEngine {
                     waiter: tx,
                     resend: None,
                     created: std::time::Instant::now(),
+                    file,
                 },
             );
             (guard.identity.clone(), box_pk, relay_handle, checkpoint)
@@ -8960,9 +9228,10 @@ impl ClientEngine {
                                     .map(|info| info.sign),
                                 None => d.machine_sign_pks.get(&env.from).copied(),
                             };
-                            if let Some(sender_sign_pk) = sender_sign_pk
-                                && let Ok(body) =
-                                    open_signed_command(&env, &sender_sign_pk, &d.identity)
+                            let body = sender_sign_pk
+                                .and_then(|pk| open_signed_command(&env, &pk, &d.identity).ok())
+                                .and_then(|body| accept_file_reply(d, body));
+                            if let Some(body) = body
                                 && body.get("op").and_then(Value::as_str) == Some("command_result")
                                 && let Some(reply_to) =
                                     body.get("replyTo").and_then(Value::as_str)
@@ -9398,6 +9667,9 @@ fn apply_verified_dev_entries(
         d.local_device_revoked = list
             .get(&d.identity.device)
             .is_some_and(|info| info.revoked_seq.is_some());
+        if d.local_device_revoked {
+            d.machine_invite = None;
+        }
         if d.local_device_revoked && !was_revoked {
             push_toast(
                 &mut d.state,
@@ -9865,6 +10137,8 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
         supports_project_folders: inventory.get("projectFolders").and_then(Value::as_bool)
             == Some(true),
         supports_project_clone: inventory.get("projectClone").and_then(Value::as_bool)
+            == Some(true),
+        supports_workspace_changes: inventory.get("workspaceChanges").and_then(Value::as_bool)
             == Some(true),
         supports_thread_move: inventory.get("threadMove").and_then(Value::as_bool) == Some(true),
         discovered: inventory.get("discovered").cloned(),
@@ -11268,6 +11542,7 @@ fn restore_verified_state_from_store(
                 queued_messages: vec![],
                 context_used_tokens: 0,
                 context_limit_tokens: 200_000,
+                run_usage: vec![],
                 changed_files: vec![],
             },
         );
@@ -11610,6 +11885,7 @@ fn apply_verified_record_body(
                 queued_messages: vec![],
                 context_used_tokens: 0,
                 context_limit_tokens: 200_000,
+                run_usage: vec![],
                 changed_files: vec![],
             },
         );
@@ -12304,6 +12580,33 @@ fn apply_verified_record_body(
                     *slot = view;
                 } else {
                     detail.timeline.push(view);
+                }
+            }
+        }
+        "usage" => {
+            let count = |path: &str| data.pointer(path).and_then(Value::as_u64);
+            if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                if let (Some(used), Some(size)) = (count("/context/used"), count("/context/size"))
+                    && size > 0
+                    && detail.run_usage.last().is_none_or(|run| run.ts_ms <= ts)
+                {
+                    detail.context_used_tokens = used;
+                    detail.context_limit_tokens = size;
+                }
+                if count("/input").is_some() || count("/output").is_some() {
+                    detail.run_usage.retain(|run| run.id != item_id);
+                    detail.run_usage.push(RunUsageView {
+                        id: item_id.clone(),
+                        ts_ms: ts,
+                        input: count("/input").unwrap_or(0),
+                        cached_input: count("/cachedInput").unwrap_or(0),
+                        output: count("/output").unwrap_or(0),
+                        cost_micros: data["costUsd"]
+                            .as_f64()
+                            .filter(|cost| *cost >= 0.0)
+                            .map(|cost| (cost * 1_000_000.0).round() as u64),
+                    });
+                    detail.run_usage.sort_by_key(|run| run.ts_ms);
                 }
             }
         }

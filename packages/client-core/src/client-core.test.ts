@@ -1127,7 +1127,7 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
         if (new URL(req.url).pathname !== "/api/desktop/action") return Response.json({ ok: true });
         dispatched.push((await req.json()) as Record<string, unknown>);
         return refusal
-          ? Response.json({ ok: false, error: refusal }, { status: 400 })
+          ? Response.json({ ok: false, error: refusal, ...(refusal === "not_a_repo" ? { code: refusal } : {}) }, { status: 400 })
           : Response.json({ ok: true, outcome: {} });
       },
     });
@@ -1205,6 +1205,15 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
       expect(dispatched).toEqual([
         { kind: "answerQuestion", threadId: "thr_1", requestId: "req_1", answers: answer },
         { kind: "answerQuestion", threadId: "thr_1", requestId: "req_2", skip: true },
+      ]);
+      dispatched.length = 0;
+      const file = { path: "out.txt", kind: "add" as const };
+      await expect(bridge.workspaceDiff("thr_1", file)).rejects.toMatchObject({ code: "invalid" });
+      refusal = "not_a_repo";
+      expect(await bridge.workspaceChanges("thr_1")).toEqual({ git: false, files: [], truncated: false });
+      expect(dispatched).toEqual([
+        { kind: "readWorkspace", threadId: "thr_1", path: "out.txt" },
+        { kind: "readWorkspace", threadId: "thr_1" },
       ]);
       refusal = "unsupported_op";
       await expect(bridge.declineSecret("thr_1", "sec_1")).rejects.toThrow("unsupported_op");

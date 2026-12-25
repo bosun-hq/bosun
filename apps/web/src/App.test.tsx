@@ -99,6 +99,7 @@ describe("Bosun Mobile Web PWA", () => {
     const agyModelBtn = within(screen.getByTestId("model-sheet"))
       .getAllByTestId(/^model-option:/)[0]!;
     fireEvent.click(agyModelBtn);
+    fireEvent.click(screen.getByLabelText("关闭"));
     expect(screen.getByTestId("mode-trigger")).toHaveTextContent("需确认 · 原生");
     expect(screen.getByTestId("agy-native-profile-notice")).toHaveTextContent("agy_native_default");
     fireEvent.click(screen.getByTestId("mode-trigger"));
@@ -110,12 +111,14 @@ describe("Bosun Mobile Web PWA", () => {
     fireEvent.click(screen.getByTestId("model-trigger"));
     fireEvent.click(within(screen.getByTestId("model-sheet-runtimes")).getByRole("tab", { name: "Claude" }));
     fireEvent.click(within(screen.getByTestId("model-sheet")).getAllByTestId(/^model-option:/)[0]!);
+    fireEvent.click(screen.getByLabelText("关闭"));
     expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动编辑");
 
     // Switch back to Antigravity and create thread -> passes `approval_required` (never `auto_edit`)
     fireEvent.click(screen.getByTestId("model-trigger"));
     fireEvent.click(within(screen.getByTestId("model-sheet-runtimes")).getByRole("tab", { name: "Antigravity" }));
     fireEvent.click(within(screen.getByTestId("model-sheet")).getAllByTestId(/^model-option:/)[0]!);
+    fireEvent.click(screen.getByLabelText("关闭"));
     fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "Verify agy profile thread" } });
     fireEvent.click(screen.getByTestId("send-btn"));
     await waitFor(() => {
@@ -631,26 +634,21 @@ describe("Bosun Mobile Web PWA", () => {
     fireEvent.click(screen.getByTestId("toggle-split"));
     expect(screen.getByTestId("desktop-split-pane")).toBeInTheDocument();
 
-    // Desktop ModePicker trigger keeps "自动编辑", while popover uses compact GPUI style:
-    // Auto first with default marker, no leading row icons, right-side centered check, pending/cap notices intact.
+    // The permission menu lists the modes from strictest to widest, each with its icon, and marks the one in use.
     expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动编辑");
     fireEvent.click(screen.getByTestId("mode-trigger"));
     const modeMenu = screen.getByTestId("mode-menu");
     const menuItems = within(modeMenu).getAllByRole("menuitemradio");
     expect(menuItems.map(el => el.getAttribute("data-testid"))).toEqual([
-      "mode-option:auto_edit",
       "mode-option:read_only",
       "mode-option:approval_required",
+      "mode-option:auto_edit",
       "mode-option:full_access",
     ]);
-    expect(within(modeMenu).getByTestId("mode-option:auto_edit")).toHaveTextContent("Auto 自动编辑（默认）");
-    expect(within(modeMenu).getByTestId("mode-option:read_only")).toHaveTextContent("只读规划");
-    expect(within(modeMenu).getByTestId("mode-option:approval_required")).toHaveTextContent("严格审批");
-    expect(within(modeMenu).getByTestId("mode-option:full_access")).toHaveTextContent("完全访问");
-    // No leading icons on desktop rows: active row has only the 1 right-side check SVG; inactive rows have 0 SVGs
-    expect(within(modeMenu).getByTestId("mode-option:auto_edit").querySelectorAll("svg")).toHaveLength(1);
-    expect(within(modeMenu).getByTestId("mode-option:read_only").querySelectorAll("svg")).toHaveLength(0);
-    expect(within(modeMenu).getByTestId("mode-option:approval_required").querySelectorAll("svg")).toHaveLength(0);
+    for (const [mode, label] of [["read_only", "只读"], ["approval_required", "需审批"], ["auto_edit", "自动编辑"], ["full_access", "完全放行"]]) {
+      expect(within(modeMenu).getByTestId(`mode-option:${mode}`)).toHaveTextContent(label!);
+    }
+    expect(within(modeMenu).getByTestId("mode-option:auto_edit")).toHaveAttribute("aria-checked", "true");
     // Pending approval notice preserved in active thread
     expect(modeMenu).toHaveTextContent("切换仅对后续操作生效");
     // Full access confirmation dialog still required before enabling full_access
@@ -665,9 +663,9 @@ describe("Bosun Mobile Web PWA", () => {
     fireEvent.click(screen.getByTestId("mode-trigger"));
     const draftMenu = screen.getByTestId("mode-menu");
     expect(within(draftMenu).getAllByRole("menuitemradio").map(el => el.getAttribute("data-testid"))).toEqual([
-      "mode-option:auto_edit",
       "mode-option:read_only",
       "mode-option:approval_required",
+      "mode-option:auto_edit",
       "mode-option:full_access",
     ]);
     fireEvent.click(screen.getByTestId("mode-trigger"));
@@ -675,6 +673,7 @@ describe("Bosun Mobile Web PWA", () => {
     fireEvent.click(screen.getByTestId("model-trigger"));
     fireEvent.click(screen.getByTestId("model-runtime:agy"));
     fireEvent.click(screen.getByTestId("model-option:gemini-2.5-pro"));
+    fireEvent.click(screen.getByTestId("model-trigger"));
     fireEvent.click(screen.getByTestId("mode-trigger"));
     expect(screen.getByTestId("mode-native-profile-lock")).toHaveTextContent("agy_native_default");
     expect(screen.queryByTestId("mode-option:auto_edit")).not.toBeInTheDocument();
@@ -685,9 +684,9 @@ describe("Bosun Mobile Web PWA", () => {
     fireEvent.click(screen.getByTestId("mode-trigger"));
     const gpuMenu = screen.getByTestId("mode-menu");
     expect(within(gpuMenu).getAllByRole("menuitemradio").map(el => el.getAttribute("data-testid"))).toEqual([
-      "mode-option:auto_edit",
       "mode-option:read_only",
       "mode-option:approval_required",
+      "mode-option:auto_edit",
       "mode-option:full_access",
     ]);
     fireEvent.click(screen.getByTestId("mode-trigger"));
@@ -699,14 +698,13 @@ describe("Bosun Mobile Web PWA", () => {
     const modelPicker = screen.getByTestId("model-picker");
     expect(within(modelPicker).getByTestId("model-logo:claude")).toBeInTheDocument();
     expect(within(modelPicker).getByTestId("model-option:claude-sonnet-4-6")).toHaveAttribute("aria-selected", "true");
-    // Sonnet 4.6 supports fastOutput -> `快速` checkbox visible
+    // Sonnet 4.6 supports fastOutput -> `快速输出` switch visible
     expect(within(modelPicker).getByTestId("model-fast")).toBeInTheDocument();
-    // Switch to Opus 4.6 (fastOutput = false) -> `快速` checkbox MUST disappear!
+    // Switch to Opus 4.6 (fastOutput = false) -> `快速输出` MUST disappear, with the picker still open
     fireEvent.click(within(modelPicker).getByTestId("model-option:claude-opus-4-6"));
     await waitFor(() => {
-      expect(screen.queryByTestId("model-picker")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("model-fast")).not.toBeInTheDocument();
     });
-    fireEvent.click(screen.getByTestId("model-trigger"));
     expect(screen.queryByTestId("model-fast")).not.toBeInTheDocument();
     expect(screen.getByTestId("model-option:claude-opus-4-6")).toHaveAttribute("aria-selected", "true");
     fireEvent.click(screen.getByTestId("model-trigger"));
@@ -797,13 +795,13 @@ describe("Bosun Mobile Web PWA", () => {
     expect(selectedCalls).toHaveLength(1);
     expect(selectedCalls[0]).toMatchObject({ runtimeId: "claude", model: "claude-opus-4-6" });
 
-    // Desktop ModePicker respects machine permissionCeiling="auto_edit": Auto first, full_access hidden, cap notice visible
+    // Desktop ModePicker respects machine permissionCeiling="auto_edit": full_access hidden, cap notice visible
     fireEvent.click(screen.getByTestId("mode-trigger"));
     const cappedMenu = screen.getByTestId("mode-menu");
     expect(within(cappedMenu).getAllByRole("menuitemradio").map(el => el.getAttribute("data-testid"))).toEqual([
-      "mode-option:auto_edit",
       "mode-option:read_only",
       "mode-option:approval_required",
+      "mode-option:auto_edit",
     ]);
     expect(within(cappedMenu).queryByTestId("mode-option:full_access")).not.toBeInTheDocument();
     expect(cappedMenu).toHaveTextContent("当前机器/运行时策略上限");
@@ -1005,14 +1003,13 @@ describe("Bosun Mobile Web PWA", () => {
 
     render(<App initialSource={wrappedSource} />);
 
-    // Selected pinned unread row: title rendered cleanly, pinned shown by its section (NO duplicated <Pin /> svg inside row head!),
+    // Selected pinned unread row: title rendered cleanly, pinned shown as one word (NO duplicated <Pin /> svg inside row head!),
     // unread + metadata preserved on line 2 and row aria-label, and sibling hover/selected controls remain accessible.
     const selectedShell = screen.getByTestId("thread-row-shell:thr_web_push");
     const selectedRow = screen.getByTestId("thread-row:thr_web_push");
     expect(selectedShell).toHaveClass("bosun-sidebar-thread-shell--active");
     expect(screen.getByTestId("thread-title:thr_web_push")).toHaveTextContent("Build Rust Desktop Core & Client Engine");
-    expect(within(screen.getByTestId("sidebar-pinned")).getByTestId("thread-row:thr_web_push")).toBe(selectedRow);
-    expect(screen.queryByTestId("thread-pinned:thr_web_push")).not.toBeInTheDocument();
+    expect(screen.getByTestId("thread-pinned:thr_web_push")).toHaveTextContent("置顶");
     expect(selectedRow.querySelectorAll("svg.lucide-pin")).toHaveLength(0);
     expect(screen.getByTestId("thread-unread:thr_web_push")).toHaveTextContent("2 未读");
     expect(selectedRow.getAttribute("aria-label")).toContain("2 未读");
@@ -2248,7 +2245,7 @@ describe("Bosun Mobile Web PWA", () => {
     const input = screen.getByTestId("composer-input") as HTMLTextAreaElement;
     fireEvent.change(input, { target: { value: "你好" } });
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(await screen.findByRole("alert")).toHaveTextContent("发送未完成：bad_thread_id");
+    expect(await screen.findByRole("alert")).toHaveTextContent("消息发送失败。bad_thread_id");
     expect(input.value).toBe("你好");
   });
 
@@ -2974,12 +2971,12 @@ describe("Bosun Mobile Web PWA", () => {
     expect(screen.getByTestId("palette-tabs:indicator")).toHaveAttribute("data-gliding-indicator", "true");
     fireEvent.keyDown(window, { key: "Escape" });
 
-    // New Thread desktop workspace rail + ModelPicker provider/effort rails share the same gliding indicator
+    // New Thread desktop workspace rail + ModelPicker provider rail share the same gliding indicator
     fireEvent.click(screen.getByTestId("new-thread-btn"));
     expect(screen.getByTestId("workspace-mode-segments:indicator")).toHaveAttribute("data-gliding-indicator", "true");
     fireEvent.click(screen.getByTestId("model-trigger"));
     expect(screen.getByTestId("model-sheet-runtimes:indicator")).toHaveAttribute("data-gliding-indicator", "true");
-    expect(screen.getByTestId("model-sheet-effort:indicator")).toHaveAttribute("data-gliding-indicator", "true");
+    expect(screen.getByTestId("model-sheet-effort")).toHaveAttribute("role", "slider");
     fireEvent.keyDown(window, { key: "Escape" });
 
     // Project sections, and the `总览` / `编排图` switch on the map

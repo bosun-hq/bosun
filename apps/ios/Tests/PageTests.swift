@@ -31,7 +31,8 @@ final class PageTests: XCTestCase {
         const call = (method, params = {}) => new Promise((resolve, reject) => {
           const id = bosunTest.next++;
           bosunTest.calls.set(id, resolve);
-          setTimeout(() => reject(new Error("No answer: " + method)), 60_000);
+          // The first sign-in sheet starts Safari's service, which has taken over a minute on a busy test machine.
+          setTimeout(() => reject(new Error("No answer: " + method)), 240_000);
           webkit.messageHandlers.bosunShell.postMessage(JSON.stringify({ id, method, params }));
         });
         const event = async match => {

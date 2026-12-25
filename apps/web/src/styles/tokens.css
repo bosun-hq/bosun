@@ -1,6 +1,7 @@
 /* Exact semantic design tokens mapped 1:1 from apps/client/theme.json */
 :root,
 :root[data-theme="light"] {
+  --shadow-md: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -2px rgba(0, 0, 0, 0.1);
   color-scheme: light;
   --radius: 14px;
   --bg: #fbfaf9;
@@ -115,6 +116,7 @@
   --terminal-dim: #a0a6b3;
   --terminal-fill: #ffffff1a;
   --terminal-line: #ffffff14;
+  --thinking-hot: #f56138;
   --shadow-default: 0 1px 3px rgba(0, 0, 0, 0.04);
   --shadow-card: 0 2px 8px rgba(0, 0, 0, 0.02);
   --shadow-popover: 0 12px 24px -4px rgba(0, 0, 0, 0.06), 0 0 1px rgba(0, 0, 0, 0.1);
@@ -235,6 +237,7 @@
   --terminal-dim: #a0a6b3;
   --terminal-fill: #ffffff1a;
   --terminal-line: #ffffff14;
+  --thinking-hot: #f56138;
   --shadow-default: 0 1px 3px rgba(0, 0, 0, 0.2);
   --shadow-card: 0 2px 8px rgba(0, 0, 0, 0.18);
   --shadow-popover: 0 12px 24px -4px rgba(0, 0, 0, 0.32), 0 0 1px rgba(255, 255, 255, 0.08);

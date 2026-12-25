@@ -11,6 +11,7 @@ import {
 } from "@bosun/identity";
 import {
   b64u,
+  fromB64u,
   ProtocolError,
   readProjectFolders,
   WORKSPACE_CLEANUP_DELAYS,
@@ -19,6 +20,9 @@ import {
   type RecordBody,
 } from "@bosun/protocol";
 import type { ScheduleWakeInput, WakeJobRecord } from "./automation.ts";
+import { DesktopAccountSettings } from "./desktop-account-settings.ts";
+import { inviteMachineOnDesktop } from "./desktop-machine-invite.ts";
+import type { AccountSettingsStore } from "./indexeddb-local-store.ts";
 import { formatClock } from "./models/format.ts";
 import {
   collectAuthoritativeFileDiffs,
@@ -30,6 +34,8 @@ import {
 } from "./models/diff-parser.ts";
 import { assertAttachmentsFit, titleFromMessage } from "./models/first-message.ts";
 import { readThreadMove } from "./models/thread-chain.ts";
+import { readWorkspaceChanges, readWorkspaceDiff } from "./models/workspace-changes.ts";
+import { decodeTree, projectFile, type FileNode, type ProjectFile } from "./models/project-files.ts";
 import {
   ThreadCreatedError,
   threadMovedError,
@@ -69,6 +75,7 @@ import type {
   DeviceRosterItem,
   Machine,
   MachineId,
+  MachineInviteHandle,
   ModelChoice,
   PendingAttachment,
   LocalMachineOffer,
@@ -99,6 +106,9 @@ import type {
   WaitingMessage,
   WorkspaceCleanupAfter,
   WorkspaceMode,
+  WorkspaceChange,
+  WorkspaceChanges,
+  WorkspaceFileDiff,
 } from "./types.ts";
 
 export interface DesktopBridgeConfig {
@@ -106,6 +116,10 @@ export interface DesktopBridgeConfig {
   readonly token: string;
   readonly client: "bosun-desktop";
   readonly artifactExternalBrowser?: boolean;
+  /** The host can keep account settings. Older ones cannot. */
+  readonly accountSettings?: boolean;
+  /** The host can invite machines. Older ones cannot. */
+  readonly machineInvites?: boolean;
 }
 
 declare global {
@@ -229,6 +243,7 @@ interface RustMachineView {
   supportsProjectContext?: boolean;
   supportsProjectFolders?: boolean;
   supportsProjectClone?: boolean;
+  supportsWorkspaceChanges?: boolean;
   supportsThreadMove?: boolean;
   discovered?: unknown;
   usage?: unknown;
@@ -314,6 +329,7 @@ interface RustThreadDetail {
   queuedMessages: { id: string; text: string; queuedAtMs: number }[];
   contextUsedTokens?: number;
   contextLimitTokens?: number;
+  runUsage?: { id: string; tsMs: number; input: number; cachedInput: number; output: number; costMicros?: number | null }[];
   changedFiles?: string[];
 }
 
@@ -750,8 +766,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   private abortController: AbortController | null = null;
   private eventsStarted = false;
   private closed = false;
+  private readonly lifetime = new AbortController();
   // The engine holds the keys and sends the commands. The order of the steps is the same as in the browser.
   private readonly mover: ThreadMover;
+  private readonly settings = new DesktopAccountSettings(action => this.dispatchAction(action));
 
   constructor(
     config: DesktopBridgeConfig,
@@ -790,6 +808,21 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     } else {
       void this.bootstrap();
     }
+  }
+
+  /** Where this device keeps settings of the signed-in account. The demo and a local-only app have no account to keep them for. */
+  get accountSettings(): AccountSettingsStore | undefined {
+    return this.config.accountSettings && this.accountId && !this.isDemo() ? this.settings : undefined;
+  }
+
+  /** Absent when the host is too old, or when no account is signed in that a machine could join. */
+  get inviteMachine(): ((signal?: AbortSignal) => Promise<MachineInviteHandle>) | undefined {
+    if (!this.config.machineInvites || !this.accountId || this.isDemo()) return undefined;
+    return signal =>
+      inviteMachineOnDesktop(
+        (action, init) => this.dispatchAction(action, init),
+        signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal,
+      );
   }
 
   authStateKind(): DesktopAuthStateKind {
@@ -959,8 +992,12 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     }
   }
 
-  private async dispatchAction(action: Record<string, unknown>): Promise<Record<string, unknown>> {
+  private async dispatchAction(
+    action: Record<string, unknown>,
+    init?: { keepalive?: boolean },
+  ): Promise<Record<string, unknown>> {
     const resp = await this.fetchImpl(`${this.config.baseUrl}/api/desktop/action`, {
+      ...init,
       method: "POST",
       headers: this.headers({ "Content-Type": "application/json" }),
       body: JSON.stringify(action),
@@ -1050,6 +1087,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         ...(m.supportsProjectContext ? { supportsProjectContext: true } : {}),
         ...(m.supportsProjectFolders ? { supportsProjectFolders: true } : {}),
         ...(m.supportsProjectClone ? { supportsProjectClone: true } : {}),
+        ...(m.supportsWorkspaceChanges ? { supportsWorkspaceChanges: true } : {}),
         ...(m.supportsThreadMove ? { supportsThreadMove: true } : {}),
         ...(discovered.length > 0 ? { discovered } : {}),
         projects: mProjects,
@@ -1739,8 +1777,19 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         text: q.text,
         createdAt: q.queuedAtMs,
       })),
-      ...(typeof detail.contextUsedTokens === "number" ? { contextUsedTokens: detail.contextUsedTokens } : {}),
-      ...(typeof detail.contextLimitTokens === "number" ? { contextLimitTokens: detail.contextLimitTokens } : {}),
+      // Zero says that no run has reported how full its context is.
+      ...(detail.contextUsedTokens && detail.contextLimitTokens
+        ? { contextUsedTokens: detail.contextUsedTokens, contextLimitTokens: detail.contextLimitTokens }
+        : {}),
+      ...(detail.runUsage?.length
+        ? {
+            runUsage: detail.runUsage.map(({ tsMs, costMicros, ...run }) => ({
+              ...run,
+              ts: tsMs,
+              ...(costMicros != null ? { costUsd: costMicros / 1_000_000 } : {}),
+            })),
+          }
+        : {}),
       ...(mergedChangedFiles.length > 0 ? { changedFiles: mergedChangedFiles } : {}),
       ...(fileDiffs.length > 0 ? { fileDiffs } : {}),
     };
@@ -2447,6 +2496,40 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     return page;
   }
 
+  async workspaceChanges(threadId: ThreadId): Promise<WorkspaceChanges> {
+    try {
+      const outcome = await this.dispatchAction({ kind: "readWorkspace", threadId });
+      return readWorkspaceChanges(outcome.workspace);
+    } catch (err) {
+      if (err instanceof ProtocolError && err.code === "not_a_repo") return { git: false, files: [], truncated: false };
+      throw err;
+    }
+  }
+
+  async workspaceDiff(threadId: ThreadId, file: WorkspaceChange): Promise<WorkspaceFileDiff> {
+    const outcome = await this.dispatchAction({ kind: "readWorkspace", threadId, path: file.path });
+    return readWorkspaceDiff(outcome.workspace, file);
+  }
+
+  private async readProjectFile(threadId: ThreadId, path: string, list: boolean) {
+    const { file } = await this.dispatchAction({ kind: "readProjectFile", threadId, path, list });
+    const { format, data, truncated } = (file ?? {}) as Record<string, unknown>;
+    if (typeof format !== "string" || typeof data !== "string" || typeof truncated !== "boolean") {
+      throw new ProtocolError("invalid", "机器返回的文件无法识别");
+    }
+    return { format, bytes: fromB64u(data), truncated };
+  }
+
+  async listFiles(threadId: ThreadId, path = ""): Promise<FileNode[]> {
+    const { bytes, truncated } = await this.readProjectFile(threadId, path, true);
+    return decodeTree(bytes, truncated, path);
+  }
+
+  async readFile(threadId: ThreadId, path: string): Promise<ProjectFile> {
+    const { format, bytes, truncated } = await this.readProjectFile(threadId, path, false);
+    return projectFile(format, bytes, truncated);
+  }
+
   async addFolder(machineId: MachineId, folder: string): Promise<string> {
     const outcome = await this.dispatchAction({ kind: "addFolder", machineId, folder });
     return String(outcome.projectId);
@@ -2764,6 +2847,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   close(): void {
     this.mover.close();
     this.closed = true;
+    this.lifetime.abort();
     this.abortController?.abort();
     this.listeners.clear();
     this.artifactPreviewCache.clear();

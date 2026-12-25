@@ -201,6 +201,10 @@ export function noticeText(kind: "notice" | "error", data: Record<string, unknow
       };
     case "agy_silent":
       return { title: "Antigravity 很久没有任何进展", body: "它可能仍在工作。如果这一轮卡住了，你可以停止它。" };
+    case "task_not_run": {
+      const state = data.state === "declined" || data.state === "cancelled" ? data.state : "not_started";
+      return { title: state === "cancelled" ? "这个任务已取消，没有运行。" : unstartedText(state, data.reason, nameOf)!, body: "" };
+    }
     case "task_result_delivered":
       return { title: "子任务的结果已交回这个线程", body: "" };
     default:

@@ -43,12 +43,12 @@ import {
   DesktopSplitPane,
   DesktopStatusBar,
   DesktopTopBar,
-  DetailsPopover,
   TerminalDock,
   type DesktopRoute,
   type RightSplitArtifactTab,
   type RightSplitChildTab,
 } from "./components/DesktopChrome.tsx";
+import { detailsFitBeside, DetailsPanel } from "./components/DetailsPanel.tsx";
 import { ArtifactPreviewPane } from "./components/ArtifactPreviewPane.tsx";
 import { ConnectMachineDialog } from "./components/ConnectMachineDialog.tsx";
 import {
@@ -85,6 +85,7 @@ import {
   usageToolbarLayout,
   type UsageController,
 } from "./screens/UsageTab.tsx";
+import { clearRecentFiles } from "./state/recent-files.ts";
 import { clearDiffNotes, moveDiffNotes, openDiffNotes, threadsWithDiffNotes } from "./state/diff-notes.ts";
 import { PreferencesProvider, usePreferences } from "./state/preferences.tsx";
 import { useWorkspaceLayout } from "./state/workspace-layout.tsx";
@@ -515,10 +516,17 @@ function BosunShell({
   }, [activeIdentityKey, workspace.clearDrafts]);
 
   // A rejected session keeps its notes, like its history. Only signing out erases them.
-  const accountStore = auth.status === "authenticated" ? auth.dataStore : undefined;
+  const accountStore =
+    activeSource instanceof DesktopBridgeDataSource
+      ? activeSource.accountSettings
+      : auth.status === "authenticated"
+        ? auth.dataStore
+        : undefined;
+  // The desktop app can sign in or out while its source stays the same.
+  const notesAccount = activeSource?.accountId ?? "";
   useEffect(
-    () => (activeSource ? openDiffNotes(activeSource.accountId ?? "", accountStore) : undefined),
-    [activeSource, accountStore],
+    () => (activeSource ? openDiffNotes(notesAccount, accountStore) : undefined),
+    [activeSource, notesAccount, accountStore],
   );
 
   // A thread that moved has no composer any more, whoever moved it. What was typed for it belongs to its successor.
@@ -621,6 +629,7 @@ function BosunShell({
     const current = auth.status === "authenticated" ? auth : null;
     resetTransientUi();
     clearDiffNotes();
+    clearRecentFiles();
     setActiveThreadId(null);
     setFocusItemId(null);
     setTab("threads");
@@ -1694,6 +1703,8 @@ function BosunShell({
     // Details of the chat take the place of the list.
     const fitsBeside = Boolean(openHome?.chat) && !isMultiPane && !splitOpen && mainW >= PROJECT_BESIDE_MIN_WIDTH;
     const beside = fitsBeside && !besideHidden;
+    const detailsBeside = !beside && !isMultiPane && !splitOpen && detailsFitBeside(mainW);
+    const showsDetails = desktopRoute === "threads" && detailsOpen && Boolean(activeSnapshot);
     const usageStacked = usageToolbarLayout(mainW, sidebarOpen) === "stacked";
     const usageBaseSnap =
       desktopRoute === "usage"
@@ -1849,7 +1860,7 @@ function BosunShell({
 
           <div className="bosun-desktop-workspace-row">
             {/* Floating rounded-[24px] surface card (`apps/client/src/AppShell.tsx`) */}
-            <main className="bosun-workspace-card" data-testid="desktop-workspace-card">
+            <main className={`bosun-workspace-card${showsDetails && detailsBeside ? " bosun-workspace-card--details" : ""}`} data-testid="desktop-workspace-card">
               {/* Quiet on-demand Multi-Desktop & Split-Pane strip (hidden in default 1-desktop 1-pane view) */}
               {desktopRoute === "threads" && showWorkspaceStrip && (
                 <div className="bosun-workspace-strip" data-testid="workspace-desktop-strip">
@@ -2089,13 +2100,16 @@ function BosunShell({
                 />
               )}
 
-              {/* Floating DetailsPopover over top-right of workspace card */}
-              {desktopRoute === "threads" && detailsOpen && activeSnapshot && (
-                <DetailsPopover
+              {showsDetails && activeSnapshot && (
+                <DetailsPanel
+                  source={source}
+                  beside={detailsBeside}
                   snapshot={activeSnapshot}
                   machine={activeMachine}
                   subtasks={activeThreadSubtasks}
                   onClose={() => setDetailsOpen(false)}
+                  onOpenThread={openThreadAt}
+                  onOpenArtifact={artifact => openArtifactPreview(activeSnapshot.summary.id, artifact.id)}
                   onOpenMachineSettings={openMachineSettings}
                   onOpenSubtask={openSubtaskSplit}
                 />
@@ -2110,6 +2124,7 @@ function BosunShell({
             {/* Collapsible docked right SplitPane (files/diff, subtasks, artifacts, HTML previews, AND linked child conversations) */}
             {desktopRoute === "threads" && splitOpen && activeSnapshot && (
               <DesktopSplitPane
+                source={source}
                 snapshot={activeSnapshot}
                 subtasks={activeThreadSubtasks}
                 activeTab={activeRightSplit?.activeTab ?? "files"}

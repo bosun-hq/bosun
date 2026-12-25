@@ -563,6 +563,10 @@ async fn serve_html_entry(
         "token": ctx.token.as_str(),
         "client": "bosun-desktop",
         "artifactExternalBrowser": true,
+        // The page only uses the account setting actions when the host says that it has them.
+        "accountSettings": true,
+        // Without this the page says that the app cannot invite machines.
+        "machineInvites": true,
     }))
     .unwrap_or_else(|_| "{}".to_owned());
     let tidy_url = if opening {
@@ -860,6 +864,17 @@ enum DesktopBridgeAction {
         thread_id: String,
         context: Value,
     },
+    ReadWorkspace {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        path: Option<String>,
+    },
+    ReadProjectFile {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        path: String,
+        list: bool,
+    },
     BrowseFolders {
         #[serde(rename = "machineId")]
         machine_id: String,
@@ -971,6 +986,19 @@ enum DesktopBridgeAction {
         id: String,
         approve: bool,
     },
+    CreateMachineInvite,
+    PollMachineInvite {
+        id: String,
+        seen: Option<String>,
+    },
+    AnswerMachineInvite {
+        id: String,
+        machine: Option<String>,
+        accept: bool,
+    },
+    CancelMachineInvite {
+        id: String,
+    },
     ConnectLiveRelay {
         #[serde(rename = "relayUrl")]
         relay_url: String,
@@ -1039,6 +1067,18 @@ enum DesktopBridgeAction {
     ReconcileLocalMachine,
     DeclineLocalMachine,
     SignOut,
+    AccountSetting {
+        #[serde(rename = "accountId")]
+        account_id: String,
+        key: String,
+    },
+    ReplaceAccountSetting {
+        #[serde(rename = "accountId")]
+        account_id: String,
+        key: String,
+        previous: Value,
+        value: Value,
+    },
 }
 
 /// A secret value as it arrives on the bridge. It is never printed: `Debug` is redacted, and a
@@ -1445,6 +1485,12 @@ async fn handle_bridge_action(
         DesktopBridgeAction::SetProjectContext { thread_id, context } => {
             ClientAction::SetProjectContext { thread_id, context }
         }
+        DesktopBridgeAction::ReadWorkspace { thread_id, path } => {
+            ClientAction::ReadWorkspace { thread_id, path }
+        }
+        DesktopBridgeAction::ReadProjectFile { thread_id, path, list } => {
+            ClientAction::ReadProjectFile { thread_id, path, list }
+        }
         DesktopBridgeAction::BrowseFolders {
             machine_id,
             folder,
@@ -1601,6 +1647,22 @@ async fn handle_bridge_action(
         DesktopBridgeAction::RespondDeviceJoin { id, approve } => {
             ClientAction::RespondDeviceJoin { id, approve }
         }
+        DesktopBridgeAction::CreateMachineInvite => ClientAction::CreateMachineInvite,
+        DesktopBridgeAction::PollMachineInvite { id, seen } => {
+            ClientAction::PollMachineInvite { id, seen }
+        }
+        DesktopBridgeAction::AnswerMachineInvite {
+            id,
+            machine,
+            accept,
+        } => ClientAction::AnswerMachineInvite {
+            id,
+            machine,
+            accept,
+        },
+        DesktopBridgeAction::CancelMachineInvite { id } => {
+            ClientAction::CancelMachineInvite { id }
+        }
         DesktopBridgeAction::ConnectLiveRelay { relay_url } => {
             ClientAction::ConnectLiveRelay { relay_url }
         }
@@ -1657,6 +1719,25 @@ async fn handle_bridge_action(
         DesktopBridgeAction::ReconcileLocalMachine => ClientAction::ReconcileLocalMachine,
         DesktopBridgeAction::DeclineLocalMachine => ClientAction::DeclineLocalMachine,
         DesktopBridgeAction::SignOut => ClientAction::SignOut,
+        DesktopBridgeAction::AccountSetting { account_id, key } => {
+            let outcome = ctx
+                .engine
+                .account_setting(&account_id, &key)
+                .map(|value| json!({ "kind": "accountSetting", "value": value }));
+            return write_account_setting_outcome(stream, outcome).await;
+        }
+        DesktopBridgeAction::ReplaceAccountSetting {
+            account_id,
+            key,
+            previous,
+            value,
+        } => {
+            let outcome = ctx
+                .engine
+                .replace_account_setting(&account_id, &key, &previous, value)
+                .map(|replaced| json!({ "kind": "accountSettingReplaced", "replaced": replaced }));
+            return write_account_setting_outcome(stream, outcome).await;
+        }
     };
 
     match ctx.engine.dispatch(client_action).await {
@@ -1670,6 +1751,13 @@ async fn handle_bridge_action(
                 ActionOutcome::Folders(page) => {
                     json!({ "kind": "folders", "projectFolders": page })
                 }
+                ActionOutcome::Workspace(result) => {
+                    json!({ "kind": "workspace", "workspace": result })
+                }
+                ActionOutcome::ProjectFile { format, bytes, truncated } => json!({
+                    "kind": "projectFile",
+                    "file": { "format": format, "data": bosun_crypto::b64u(&bytes), "truncated": truncated },
+                }),
                 ActionOutcome::ProjectRegistered { project_id } => {
                     json!({ "kind": "projectRegistered", "projectId": project_id })
                 }
@@ -1738,6 +1826,22 @@ async fn handle_bridge_action(
                     "expiresAt": expires_at_ms,
                     "autoCompleting": auto_completing,
                 }),
+                ActionOutcome::MachineInviteCreated {
+                    id,
+                    locator,
+                    relay_url,
+                    expires_at_ms,
+                } => json!({
+                    "kind": "machineInviteCreated",
+                    "id": id,
+                    "locator": locator,
+                    "relayUrl": relay_url,
+                    "expiresAt": expires_at_ms,
+                }),
+                ActionOutcome::MachineInvite(stage) => json!({
+                    "kind": "machineInvite",
+                    "invite": stage,
+                }),
                 ActionOutcome::WakeJob(job) => json!({
                     "kind": "wakeJob",
                     "job": job,
@@ -1792,6 +1896,7 @@ async fn handle_bridge_action(
                     body["code"] = json!(code);
                     body["to"] = json!(to);
                 }
+                EngineError::MachineInvite { code } => body["code"] = json!(code),
                 EngineError::DeliveryUnknown => body["code"] = json!("delivery_unknown"),
                 EngineError::Relay(RelayError::Closed) => body["code"] = json!("offline"),
                 EngineError::DeviceRevoked(_) => body["code"] = json!("device_revoked"),
@@ -1803,6 +1908,19 @@ async fn handle_bridge_action(
             }
             write_json_response(stream, 400, "Bad Request", &body)
             .await
+        }
+    }
+}
+
+/// Carries no snapshot: a setting changes nothing in it, and a note is saved with every key press.
+async fn write_account_setting_outcome(
+    stream: &mut TcpStream,
+    outcome: Result<Value, EngineError>,
+) -> Result<(), std::io::Error> {
+    match outcome {
+        Ok(outcome) => write_json_response(stream, 200, "OK", &json!({ "ok": true, "outcome": outcome })).await,
+        Err(err) => {
+            write_json_response(stream, 400, "Bad Request", &json!({ "ok": false, "error": err.to_string() })).await
         }
     }
 }
@@ -2114,6 +2232,8 @@ mod tests {
             assert!(body.contains("MARKER_V1"));
             assert!(body.contains("__BOSUN_DESKTOP_BRIDGE__"));
             assert!(body.contains("\"artifactExternalBrowser\":true"));
+            assert!(body.contains("\"accountSettings\":true"));
+            assert!(body.contains("\"machineInvites\":true"));
             assert!(body.contains(token.as_str()));
             assert!(body.contains("history.replaceState"), "the spent secret must leave the address bar");
             let cookie_line = head
@@ -2940,6 +3060,53 @@ mod tests {
     }
 
     #[test]
+    fn desktop_web_host_keeps_account_settings_for_the_next_run() {
+        let tmp = std::env::temp_dir().join(format!("bosun_web_host_settings_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("index.html"), "<!doctype html>").unwrap();
+        let credentials = Arc::new(bosun_client_core::MemoryCredentialStore::new());
+        // Every run has a new port and a new token.
+        let run = |action: Value, with_token: bool| {
+            let engine = ClientEngine::new_live(bosun_client_core::LiveEngineConfig {
+                data_dir: Some(tmp.join("data")),
+                credentials: credentials.clone(),
+                account_id: Some("acc_notes".into()),
+                email: Some("notes@example.test".into()),
+                ..Default::default()
+            })
+            .unwrap();
+            let bridge = RuntimeBridge::new(engine).unwrap();
+            let host = DesktopWebHost::start(&bridge, tmp.clone()).unwrap();
+            let body = action.to_string();
+            let token = if with_token { host.token_for_test() } else { "wrong" };
+            let request = format!(
+                "POST /api/desktop/action HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Bosun-Desktop-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                host.addr().port(),
+                body.len()
+            );
+            let (status, _, body) = bridge.block_on(raw_http(host.addr(), &request));
+            (status, serde_json::from_str::<Value>(&body).unwrap())
+        };
+        let read = json!({ "kind": "accountSetting", "accountId": "acc_notes", "key": "diff_notes.v0" });
+        let notes = json!([{ "threadId": "thr_a", "note": { "id": "n1", "path": "a.ts", "at": 0, "lines": [], "text": "hi" } }]);
+        let replace = |previous: Value| {
+            json!({ "kind": "replaceAccountSetting", "accountId": "acc_notes", "key": "diff_notes.v0", "previous": previous, "value": notes })
+        };
+        assert_eq!(run(replace(Value::Null), false).0, 401);
+        assert_eq!(
+            run(replace(Value::Null), true),
+            (200, json!({ "ok": true, "outcome": { "kind": "accountSettingReplaced", "replaced": true } }))
+        );
+        assert_eq!(run(replace(Value::Null), true).1["outcome"]["replaced"], false);
+        assert_eq!(
+            run(read, true),
+            (200, json!({ "ok": true, "outcome": { "kind": "accountSetting", "value": notes } }))
+        );
+        assert_eq!(run(json!({ "kind": "accountSetting", "accountId": "acc_notes", "key": "sync.grants" }), true).0, 400);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn desktop_web_host_starts_a_project_and_reports_a_stale_context_as_conflict() {
         let tmp = std::env::temp_dir().join(format!("bosun_web_host_project_{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&tmp).unwrap();
@@ -3192,6 +3359,50 @@ mod tests {
             assert!(bridge_bodies.iter().all(|body| !body.contains(&secrets[0])));
         });
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn machine_invite_actions_need_the_token_an_account_and_a_live_invite() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bosun_web_host_invite_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        std::fs::write(tmp.join("index.html"), "<!doctype html><html></html>").expect("write index");
+        let bridge = RuntimeBridge::new(ClientEngine::new_demo()).unwrap();
+        let host = DesktopWebHost::start(&bridge, tmp.clone()).unwrap();
+        let addr = host.addr();
+        bridge.block_on(async {
+            let act = async |payload: Value, token: &str| -> (u16, Value) {
+                let body = payload.to_string();
+                let (status, _, resp) = raw_http(
+                    addr,
+                    &format!(
+                        "POST /api/desktop/action HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Bosun-Desktop-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        addr.port(),
+                        body.len()
+                    ),
+                )
+                .await;
+                (status, serde_json::from_str(&resp).unwrap_or(Value::Null))
+            };
+            let token = host.token_for_test();
+            assert_eq!(act(json!({ "kind": "createMachineInvite" }), "wrong").await.0, 401);
+            for (action, code) in [
+                (json!({ "kind": "createMachineInvite" }), "disconnected"),
+                (json!({ "kind": "pollMachineInvite", "id": "gone", "seen": "waiting" }), "cancelled"),
+                (json!({ "kind": "answerMachineInvite", "id": "gone", "accept": true }), "cancelled"),
+            ] {
+                let (status, resp) = act(action, token).await;
+                assert_eq!((status, &resp["code"]), (400, &json!(code)));
+            }
+            // An answer has to be a plain yes or no.
+            let unclear = json!({ "kind": "answerMachineInvite", "id": "gone", "accept": "yes" });
+            assert_eq!(act(unclear, token).await.0, 400);
+            let cancel = json!({ "kind": "cancelMachineInvite", "id": "gone" });
+            assert_eq!(act(cancel, token).await.0, 200);
+        });
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

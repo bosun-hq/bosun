@@ -1,27 +1,22 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowRight,
-  ArrowUp,
-  FileText,
-  Folder,
-  GitBranch,
-  Image as ImageIcon,
-  ListEnd,
-  Paperclip,
-  Plus,
-  Square,
-  X,
-} from "lucide-react";
-import {
+  buildFileMenuEntries,
   buildLocalCommands,
   clearCommandTrigger,
+  collectDirectoryPaths,
+  composerPlaceholder,
   createPendingAttachmentFromFile,
   detectComposerTrigger,
-  filterFileMenuEntries,
   filterLocalCommands,
-  formatBytes,
+  firstEnabledIndex,
+  inferCursorAfterEdit,
+  insertDirectoryPrefix,
   insertFileMention,
+  navigateParentDirectoryPrefix,
+  nextEnabledIndex,
   processPastedText,
+  reconcileMentionEdit,
+  removeMentionToken,
   runtimeCatalogs,
   type FileMenuEntry,
   type FilteredCommand,
@@ -34,12 +29,20 @@ import {
   type WorkspaceMode,
 } from "@bosun/client-core";
 import { usePreferences } from "../state/preferences.tsx";
+import { recentFiles, recordRecentFile } from "../state/recent-files.ts";
+import { AttachmentTray } from "./AttachmentTray.tsx";
+import { caretPosition } from "./caretPosition.ts";
 import { ComposerMentionChips, ComposerMenuPopup } from "./ComposerMenu.tsx";
+import { Icon } from "./Icon.tsx";
 import { ModePicker } from "./ModePicker.tsx";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { ChoiceSheet } from "./Sheets.tsx";
+import { useProjectFiles, type ProjectFiles } from "./useProjectFiles.ts";
 
 type ActionMode = "send" | "steer" | "queue" | "stop";
+
+const ACTION_ICON: Record<ActionMode, string> = { send: "arrow-up", steer: "arrow-right", queue: "queue", stop: "stop" };
+const ACTION_MODES = Object.keys(ACTION_ICON) as ActionMode[];
 
 const ACTION_LABEL: Record<ActionMode, string> = {
   send: "发送",
@@ -135,15 +138,11 @@ function ActionSlot({
         else if (ready) onPrimary();
       }}
     >
-      {mode === "stop" ? (
-        <Square size={11} fill="currentColor" strokeWidth={0} />
-      ) : mode === "steer" ? (
-        <ArrowRight size={16} strokeWidth={2} />
-      ) : mode === "queue" ? (
-        <ListEnd size={15} strokeWidth={2} />
-      ) : (
-        <ArrowUp size={16} strokeWidth={2} />
-      )}
+      {ACTION_MODES.map(face => (
+        <span key={face} className={`bosun-action-slot__face${face === mode ? " bosun-action-slot__face--shown" : ""}`}>
+          <Icon name={ACTION_ICON[face]} />
+        </span>
+      ))}
     </button>
   );
 }
@@ -168,8 +167,10 @@ export interface MobileComposerProps {
     branch?: string;
     workspaceMode?: WorkspaceMode;
   };
-  /** Optional files for `@` mention popup. */
-  mentionFiles?: readonly string[];
+  /** The project's files for the `@` menu. Absent where there is no project to read. */
+  files?: ProjectFiles | undefined;
+  /** The thread was started by another thread. */
+  subtask?: boolean;
   /** Pending approval count shown as informational note in ModePicker. */
   pendingApprovalCount?: number;
   running?: boolean;
@@ -226,7 +227,8 @@ export function MobileComposer({
   inThread = false,
   desktop = false,
   meta,
-  mentionFiles = [],
+  files,
+  subtask = false,
   pendingApprovalCount = 0,
   running = false,
   placeholder,
@@ -350,50 +352,89 @@ export function MobileComposer({
     [hasVisibleRuntimes, nativeProfileLocked, onNewThread, inThread, running, desktop, onToggleTerminal],
   );
 
-  const canMentionFiles = mentionFiles.length > 0;
+  const canMentionFiles = files !== undefined;
+  const [composing, setComposing] = useState(false);
+  /** Where the `@` of the directory that is being browsed stands. Its name can contain spaces. */
+  const [browsedFrom, setBrowsedFrom] = useState<number | null>(null);
+  const [directories, setDirectories] = useState<readonly string[]>([]);
   const rawTrigger = useMemo(() => {
-    if (!focused || !text) return null;
-    return detectComposerTrigger(text, cursor, {
+    if (!focused || composing || !text) return null;
+    return detectComposerTrigger(text, Math.min(cursor, text.length), {
       allowFiles: canMentionFiles,
       allowCommands: localCommands.length > 0,
       mentions,
+      activeFileStart: browsedFrom,
+      knownDirectories: directories,
     });
-  }, [focused, text, cursor, canMentionFiles, localCommands.length, mentions]);
+  }, [focused, composing, text, cursor, canMentionFiles, localCommands.length, mentions, browsedFrom, directories]);
 
   const triggerSignature = rawTrigger ? `${rawTrigger.kind}:${rawTrigger.start}:${rawTrigger.query}` : null;
   const activeTrigger = triggerSignature && triggerSignature !== dismissedTrigger ? rawTrigger : null;
+  const fileQuery = activeTrigger?.kind === "file" ? activeTrigger.query : null;
 
   const filteredCommands = useMemo<FilteredCommand[]>(
     () => (activeTrigger?.kind === "command" ? filterLocalCommands(localCommands, activeTrigger.query) : []),
     [activeTrigger, localCommands],
   );
-  const filteredFiles = useMemo<FileMenuEntry[]>(
-    () => (activeTrigger?.kind === "file" ? filterFileMenuEntries(mentionFiles, activeTrigger.query) : []),
-    [activeTrigger, mentionFiles],
+  const browsed = fileQuery?.endsWith("/") ? fileQuery.slice(0, -1) : "";
+  const [cutShort, setCutShort] = useState<string | null>(null);
+  const projectFiles = useProjectFiles(files, fileQuery !== null, browsed && cutShort === browsed ? browsed : null);
+  const listing = useMemo(
+    () => buildFileMenuEntries(projectFiles.tree, fileQuery ?? "", files ? recentFiles(files.scope) : [], projectFiles.subtrees),
+    // The list of recent files is read again whenever the menu opens or its text changes.
+    [projectFiles.tree, projectFiles.subtrees, fileQuery, files?.scope],
+  );
+  const needsDirectory = listing.needsSubtreeFetch ? listing.directory : null;
+  useEffect(() => setCutShort(needsDirectory), [needsDirectory]);
+  useEffect(
+    () => setDirectories(collectDirectoryPaths(projectFiles.tree, projectFiles.subtrees)),
+    [projectFiles.tree, projectFiles.subtrees],
   );
 
-  const menuMode = activeTrigger
-    ? activeTrigger.kind === "command"
+  const menuItems =
+    activeTrigger?.kind === "command"
+      ? filteredCommands.map(entry => ({ disabled: Boolean(entry.command.disabled) }))
+      : fileQuery !== null
+        ? listing.items.map(() => ({ disabled: false }))
+        : [];
+  const quiet = projectFiles.status === "idle" || (projectFiles.status === "loading" && !projectFiles.waited);
+  const menuMode = !activeTrigger
+    ? null
+    : activeTrigger.kind === "command"
       ? filteredCommands.length > 0
         ? "command"
         : null
-      : "file"
-    : null;
+      : quiet
+        ? null
+        : "file";
+  const firstChoice = firstEnabledIndex(menuItems);
+  useEffect(() => setHighlightIdx(firstChoice), [triggerSignature, firstChoice, menuItems.length]);
 
-  const menuItemCount = menuMode === "command" ? filteredCommands.length : menuMode === "file" ? filteredFiles.length : 0;
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  const [menuPosition, setMenuPosition] = useState<React.CSSProperties>({});
+  const menuStart = menuMode && activeTrigger ? activeTrigger.start : null;
+  // On a desktop the menu stands above the line that is typed, else it is as wide as the composer.
+  useLayoutEffect(() => {
+    const field = textareaRef.current;
+    const box = boxRef.current;
+    if (menuStart === null || !field || !box) return;
+    const outer = box.getBoundingClientRect();
+    if (!desktop) return setMenuPosition({ width: outer.width });
+    const inner = field.getBoundingClientRect();
+    const caret = caretPosition(field, cursor);
+    const width = Math.max(220, Math.min(380, outer.width));
+    const left = Math.min(inner.left - outer.left + caret.left, window.innerWidth - 8 - width - outer.left);
+    setMenuPosition({ width, left: Math.max(8 - outer.left, left), bottom: outer.bottom - inner.top - Math.max(0, caret.top) + 6 });
+  }, [menuStart, cursor, desktop, text]);
 
-  // Exact original placeholders (`apps/client/src/data/composer-menu.ts`)
   const resolvedPlaceholder =
     placeholder ??
-    (desktop
-      ? [
-          inThread ? "回复" : "描述任务",
-          ...(canMentionFiles ? ["@ 引用文件"] : []),
-          ...(localCommands.length > 0 ? ["/ 命令"] : []),
-        ].join("，")
-      : inThread
-        ? "回复"
-        : "描述任务");
+    composerPlaceholder({
+      kind: desktop ? (inThread ? (subtask ? "subtask" : "thread") : "new") : inThread ? "mobile" : "mobile-new",
+      canMentionFiles,
+      canSlashCommands: localCommands.length > 0,
+      working: running,
+    });
 
   const hasContent = text.trim().length > 0 || attachments.length > 0;
   const canSubmit = hasContent && !sending && !submitDisabled;
@@ -448,38 +489,58 @@ export function MobileComposer({
     }
   };
 
-  const acceptCommand = (entry: FilteredCommand) => {
-    if (entry.command.disabled || !activeTrigger || activeTrigger.kind !== "command") return;
-    const next = clearCommandTrigger(text, activeTrigger);
-    setText(next.text);
-    setCursor(next.cursor);
-    setDismissedTrigger(null);
-    setHighlightIdx(0);
-    runLocalCommand(entry.command.id);
-  };
-
-  const acceptFile = (entry: FileMenuEntry) => {
-    if (!activeTrigger || activeTrigger.kind !== "file") return;
-    const next = insertFileMention(text, activeTrigger, entry.path, mentions);
+  const commitDraft = (next: { text: string; cursor: number; tokens: MentionToken[] }) => {
     setText(next.text);
     setCursor(next.cursor);
     setMentions(next.tokens);
     setDismissedTrigger(null);
-    setHighlightIdx(0);
     requestAnimationFrame(() => {
-      textareaRef.current?.focus();
-      textareaRef.current?.setSelectionRange(next.cursor, next.cursor);
+      const el = textareaRef.current;
+      el?.focus();
+      el?.setSelectionRange(next.cursor, next.cursor);
+      autoResize(el);
     });
   };
 
-  const removeMention = (token: MentionToken) => {
-    const before = text.slice(0, token.start);
-    const after = text.slice(token.end).replace(/^ /, "");
-    const nextText = `${before}${after}`;
-    setText(nextText);
-    setMentions(prev =>
-      prev.filter(t => !(t.start === token.start && t.path === token.path)),
-    );
+  const acceptCommand = (entry: FilteredCommand) => {
+    if (entry.command.disabled || activeTrigger?.kind !== "command") return;
+    commitDraft(clearCommandTrigger(text, activeTrigger, mentions));
+    runLocalCommand(entry.command.id);
+  };
+
+  const acceptFile = (entry: FileMenuEntry) => {
+    if (activeTrigger?.kind !== "file") return;
+    if (entry.kind === "directory") {
+      setBrowsedFrom(activeTrigger.start);
+      commitDraft(insertDirectoryPrefix(text, activeTrigger, entry.path, mentions));
+      return;
+    }
+    setBrowsedFrom(null);
+    if (files) recordRecentFile(files.scope, entry.path);
+    commitDraft(insertFileMention(text, activeTrigger, entry.path, mentions));
+  };
+
+  const openParentDirectory = () => {
+    if (activeTrigger?.kind !== "file" || !listing.directory) return;
+    const { parentDir, ...next } = navigateParentDirectoryPrefix(text, activeTrigger, listing.directory, mentions);
+    setBrowsedFrom(parentDir ? activeTrigger.start : null);
+    commitDraft(next);
+  };
+
+  const removeMention = (token: MentionToken) => commitDraft(removeMentionToken(text, mentions, token));
+
+  const handleChange = (el: HTMLTextAreaElement) => {
+    setDismissedTrigger(null);
+    const edited = reconcileMentionEdit(text, el.value, mentions, { composing, prevCursor: cursor });
+    // Deleting into a file name removes the whole name.
+    if (edited.collapsed && edited.cursor !== undefined) {
+      commitDraft({ text: edited.text, tokens: edited.tokens, cursor: edited.cursor });
+      return;
+    }
+    setText(edited.text);
+    setMentions(edited.tokens);
+    setCursor(el.selectionStart ?? inferCursorAfterEdit(text, edited.text, cursor));
+    autoResize(el);
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -497,7 +558,6 @@ export function MobileComposer({
         added.push(createPendingAttachmentFromFile(file, "clipboard-image.png"));
       }
       setAttachments(prev => [...prev, ...added]);
-      setPasteNotice(`已添加 ${added.length} 个剪贴板附件`);
       return;
     }
 
@@ -507,7 +567,6 @@ export function MobileComposer({
     if (processed.converted) {
       e.preventDefault();
       setAttachments(prev => [...prev, processed.attachment]);
-      setPasteNotice(processed.notice);
     }
   };
 
@@ -577,33 +636,22 @@ export function MobileComposer({
         setDismissedTrigger(triggerSignature);
         return;
       }
-      if (e.key === "ArrowDown" && menuItemCount > 0) {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
-        setHighlightIdx(prev => (prev + 1) % menuItemCount);
+        setHighlightIdx(idx => nextEnabledIndex(menuItems, idx, e.key === "ArrowDown" ? 1 : -1));
         return;
       }
-      if (e.key === "ArrowUp" && menuItemCount > 0) {
+      const choice = menuItems[highlightIdx]?.disabled === false;
+      if ((e.key === "Tab" || e.key === "Enter") && choice) {
         e.preventDefault();
-        setHighlightIdx(prev => (prev - 1 + menuItemCount) % menuItemCount);
+        if (menuMode === "command") acceptCommand(filteredCommands[highlightIdx]!);
+        else acceptFile(listing.items[highlightIdx]!);
         return;
       }
-      if ((e.key === "Tab" || e.key === "Enter") && menuItemCount > 0) {
-        const idx = Math.min(highlightIdx, menuItemCount - 1);
-        if (menuMode === "command") {
-          const item = filteredCommands[idx];
-          if (item && !item.command.disabled) {
-            e.preventDefault();
-            acceptCommand(item);
-            return;
-          }
-        } else if (menuMode === "file") {
-          const item = filteredFiles[idx];
-          if (item) {
-            e.preventDefault();
-            acceptFile(item);
-            return;
-          }
-        }
+      // Nothing to pick: Enter must not send a half-typed name, but it may still start a new line.
+      if (e.key === "Enter" && !e.shiftKey && (sendKey === "enter" || e.metaKey || e.ctrlKey)) {
+        e.preventDefault();
+        return;
       }
     }
 
@@ -642,95 +690,35 @@ export function MobileComposer({
       data-testid="mobile-composer"
     >
       <div className="composer-inner">
-        {sendError && (
-          <div role="alert" className="bosun-paste-notice">
-            <span>发送未完成：{sendError}</span>
-            <button
-              type="button"
-              aria-label="关闭提示"
-              style={{ color: "var(--info-fg)", padding: 4 }}
-              onClick={() => setSendError(null)}
-            >
-              <X size={14} strokeWidth={1.8} />
-            </button>
-          </div>
-        )}
-        {pasteNotice && (
-          <div data-testid="paste-notice" className="bosun-paste-notice">
-            <span>{pasteNotice}</span>
-            <button
-              type="button"
-              aria-label="关闭提示"
-              style={{ color: "var(--info-fg)", padding: 4 }}
-              onClick={() => setPasteNotice(null)}
-            >
-              <X size={14} strokeWidth={1.8} />
-            </button>
-          </div>
-        )}
-
         <div className="composer-box-wrap">
           <ComposerMenuPopup
             mode={menuMode}
             commands={filteredCommands}
-            files={filteredFiles}
+            files={projectFiles}
+            listing={listing}
             highlightIndex={highlightIdx}
             query={activeTrigger?.query ?? ""}
             onHover={setHighlightIdx}
             onSelectCommand={acceptCommand}
             onSelectFile={acceptFile}
+            onUp={openParentDirectory}
+            position={menuPosition}
           />
 
           <div
+            ref={boxRef}
             className={`${desktop ? "composer-box composer-box--desktop" : "composer-box"}${focused ? " composer-box--focused" : ""}${focusPulse ? " composer-box--focus-pulse" : ""}`}
             data-testid="composer-card"
             data-focused={focused ? "true" : "false"}
             data-focus-pulse={focusPulse ? "true" : "false"}
           >
+            <AttachmentTray
+              attachments={attachments}
+              state={sending ? "sending" : sendError ? "failed" : "idle"}
+              onRemove={id => setAttachments(prev => prev.filter(a => a.id !== id))}
+            />
+            {pasteNotice && <p className="bosun-composer-note" role="status">{pasteNotice}</p>}
             <ComposerMentionChips mentions={mentions} onRemove={removeMention} />
-
-            {attachments.length > 0 && (
-              <div
-                data-testid="attachment-tray"
-                style={{ display: "flex", gap: 8, overflowX: "auto", padding: "6px 12px 2px" }}
-              >
-                {attachments.map(att => (
-                  <div
-                    key={att.id}
-                    data-testid={`attachment-chip:${att.name}`}
-                    className="bosun-att-chip"
-                  >
-                    {att.kind === "image" && att.previewUrl ? (
-                      <img
-                        src={att.previewUrl}
-                        alt={att.name}
-                        style={{ width: 26, height: 26, borderRadius: 6, objectFit: "cover" }}
-                      />
-                    ) : att.kind === "image" ? (
-                      <ImageIcon size={15} strokeWidth={1.8} style={{ color: "var(--description)" }} />
-                    ) : (
-                      <FileText size={15} strokeWidth={1.8} style={{ color: "var(--description)" }} />
-                    )}
-                    <div style={{ minWidth: 0 }}>
-                      <div className="truncate mono" style={{ fontSize: 12, color: "var(--title)" }}>
-                        {att.name}
-                      </div>
-                      <div className="tabular" style={{ fontSize: 11, color: "var(--description)" }}>
-                        {formatBytes(att.bytes)}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      aria-label={`移除附件 ${att.name}`}
-                      style={{ padding: 4, color: "var(--description)" }}
-                      onClick={() => setAttachments(prev => prev.filter(a => a.id !== att.id))}
-                    >
-                      <X size={13} strokeWidth={1.8} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
 
             <div className={desktop ? "composer-input-wrap composer-input-wrap--desktop" : "composer-input-wrap"}>
               <textarea
@@ -745,15 +733,9 @@ export function MobileComposer({
                 onPaste={handlePaste}
                 onKeyDown={handleKeyDown}
                 onSelect={e => setCursor(e.currentTarget.selectionStart ?? e.currentTarget.value.length)}
-                onChange={e => {
-                  const nextVal = e.target.value;
-                  setText(nextVal);
-                  setCursor(e.target.selectionStart ?? nextVal.length);
-                  setDismissedTrigger(null);
-                  setHighlightIdx(0);
-                  setMentions(prev => prev.filter(m => nextVal.slice(m.start, m.end) === `@${m.path}`));
-                  autoResize(e.target);
-                }}
+                onCompositionStart={() => setComposing(true)}
+                onCompositionEnd={() => setComposing(false)}
+                onChange={e => handleChange(e.currentTarget)}
               />
             </div>
 
@@ -778,9 +760,9 @@ export function MobileComposer({
                     onClick={() => fileInputRef.current?.click()}
                   >
                     {attachIcon === "paperclip" ? (
-                      <Paperclip size={15} strokeWidth={1.8} />
+                      <Icon name="paperclip" />
                     ) : (
-                      <Plus size={desktop ? 17 : 20} strokeWidth={1.8} />
+                      <Icon name="plus" size={desktop ? 16 : 20} />
                     )}
                   </button>
                 </>
@@ -822,28 +804,32 @@ export function MobileComposer({
           </div>
         </div>
 
+        {sendError && (
+          <p role="alert" data-testid="composer-send-error" className="bosun-composer-error">
+            消息发送失败。{sendError}
+          </p>
+        )}
+
         {/* Quiet metadata strip directly below desktop composer card (`apps/client/src/ui/Composer.tsx:545-578`) */}
         {desktop && meta && (
           <div className="bosun-composer-meta" data-testid="composer-meta">
             <span className="bosun-composer-meta__item">
               <span
                 className="status-dot"
-                style={{ background: meta.machineOnline ? "var(--success)" : "var(--helper)" }}
+                style={{ background: meta.machineOnline ? "var(--success)" : "var(--fill-strong)" }}
               />
               <span>{meta.machineName}</span>
             </span>
             <span className="bosun-composer-meta__item">
-              <Folder size={13} strokeWidth={1.8} />
+              <Icon name="folder" size={13} />
               <span className="truncate">{meta.projectName}</span>
             </span>
             {meta.branch && (
-              <span className="bosun-composer-meta__item mono">
-                <GitBranch size={13} strokeWidth={1.8} />
+              <span className="bosun-composer-meta__item">
+                <Icon name="branch" size={13} />
                 <span className="truncate">{meta.branch}</span>
                 {meta.workspaceMode && (
-                  <span style={{ color: "var(--helper)", fontFamily: "var(--font-sans)" }}>
-                    · {workspaceModeLabel}
-                  </span>
+                  <span className="bosun-composer-meta__mode">· {workspaceModeLabel}</span>
                 )}
               </span>
             )}

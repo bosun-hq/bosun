@@ -28,26 +28,30 @@ export function ProjectRow({
   activity,
   selected = false,
   source,
+  nested = false,
   onOpen,
 }: {
   home: ProjectHome;
   activity: ProjectActivity | undefined;
   selected?: boolean;
   source: BosunDataSource;
+  /** Under its own heading, which already shows the name. */
+  nested?: boolean;
   onOpen: () => void;
 }) {
   const { chat } = home;
   return (
-    <div className={`bosun-project-row${selected ? " bosun-project-row--active" : ""}`}>
+    <div className={`bosun-project-row${nested ? " bosun-project-row--nested" : ""}${selected ? " bosun-project-row--active" : ""}`}>
       <button
         type="button"
         data-testid={`project-row:${home.key}`}
         className="bosun-project-row__open"
+        aria-label={nested ? `打开项目 ${home.name}` : undefined}
         aria-current={selected ? "page" : undefined}
         onClick={onOpen}
       >
-        <Folder size={16} strokeWidth={1.8} />
-        <span className="truncate">{home.name}</span>
+        <Folder size={nested ? 14 : 16} strokeWidth={1.8} />
+        <span className="truncate">{nested ? "项目主页" : home.name}</span>
         {activity && activity.needsYou > 0 ? (
           <span className="bosun-attention-count tabular" aria-label={`${activity.needsYou} 个等你处理`}>
             {activity.needsYou}
@@ -72,4 +76,9 @@ export function ProjectRow({
       )}
     </div>
   );
+}
+
+/** The first line under a project in the sidebar: its page, with the main chat, tasks and context. */
+export function ProjectGroupEntry(props: Parameters<typeof ProjectRow>[0]) {
+  return <ProjectRow {...props} nested />;
 }

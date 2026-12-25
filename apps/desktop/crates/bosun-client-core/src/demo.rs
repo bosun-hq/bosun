@@ -36,6 +36,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             supports_project_context: true,
             supports_project_folders: false,
             supports_project_clone: false,
+            supports_workspace_changes: false,
             supports_thread_move: false,
             discovered: None,
             permission_cap: Some(PermissionMode::AutoEdit),
@@ -180,6 +181,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             supports_project_context: true,
             supports_project_folders: false,
             supports_project_clone: false,
+            supports_workspace_changes: false,
             supports_thread_move: false,
             discovered: None,
             permission_cap: Some(PermissionMode::AutoEdit),
@@ -497,6 +499,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         }],
         context_used_tokens: 72_513,
         context_limit_tokens: 200_000,
+        run_usage: vec![],
         changed_files: vec![
             "apps/desktop/Cargo.toml".into(),
             "apps/desktop/crates/bosun-crypto/src/primitives.rs".into(),
@@ -555,6 +558,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         queued_messages: vec![],
         context_used_tokens: 41_200,
         context_limit_tokens: 272_000,
+        run_usage: vec![],
         changed_files: vec!["apps/web/src/components/Composer.tsx".into()],
     };
 
@@ -608,6 +612,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         queued_messages: vec![],
         context_used_tokens: 18_900,
         context_limit_tokens: 200_000,
+        run_usage: vec![],
         changed_files: vec![],
     };
 
@@ -652,6 +657,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         queued_messages: vec![],
         context_used_tokens: 4_120,
         context_limit_tokens: 200_000,
+        run_usage: vec![],
         changed_files: vec![],
     };
 

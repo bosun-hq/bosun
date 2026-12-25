@@ -4,10 +4,10 @@ import {
   clearStoredDiffNotes,
   loadDiffNotes,
   withDiffNotes,
+  type AccountSettingsStore,
   type DiffNote,
   type StoredDiffNote,
   type ThreadId,
-  type WebLocalStore,
 } from "@bosun/client-core";
 
 type NotesByThread = Readonly<Record<ThreadId, readonly DiffNote[]>>;
@@ -15,7 +15,7 @@ type NotesByThread = Readonly<Record<ThreadId, readonly DiffNote[]>>;
 interface Scope {
   account: string;
   /** The account's own store on this device. Signing out erases it. */
-  store?: WebLocalStore | undefined;
+  store?: AccountSettingsStore | undefined;
   /** Tells the other tabs that the store changed. It never carries a note. */
   channel?: BroadcastChannel | undefined;
   /** A write failed, so the store no longer has what the screen shows. */
@@ -58,7 +58,7 @@ function show(next: NotesByThread): void {
   for (const listener of listeners) listener();
 }
 
-function write(at: Scope, action: (store: WebLocalStore) => Promise<void>): void {
+function write(at: Scope, action: (store: AccountSettingsStore) => Promise<void>): void {
   changes += 1;
   if (!at.store) return writeSession();
   lastWrite = action(at.store)
@@ -102,7 +102,7 @@ async function refresh(): Promise<void> {
 }
 
 /** Shows the notes of the account that is signed in. The result takes them off the screen, but not off the device. */
-export function openDiffNotes(account: string, store?: WebLocalStore): () => void {
+export function openDiffNotes(account: string, store?: AccountSettingsStore): () => void {
   const channel =
     store && typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(`bosun.web.diff-notes:${account}`) : undefined;
   if (channel) channel.onmessage = () => void refresh();

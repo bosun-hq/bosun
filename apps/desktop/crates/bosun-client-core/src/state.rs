@@ -139,6 +139,9 @@ pub struct MachineView {
     pub supports_project_folders: bool,
     #[serde(default)]
     pub supports_project_clone: bool,
+    /// The daemon lists the uncommitted changes in the folder of a thread.
+    #[serde(default)]
+    pub supports_workspace_changes: bool,
     /// The daemon hands threads over to other machines, and takes them over.
     #[serde(default)]
     pub supports_thread_move: bool,
@@ -746,6 +749,22 @@ pub struct ThreadDetailView {
     pub context_used_tokens: u64,
     pub context_limit_tokens: u64,
     pub changed_files: Vec<String>,
+    /// What each run used, oldest first.
+    #[serde(default)]
+    pub run_usage: Vec<RunUsageView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunUsageView {
+    pub id: String,
+    pub ts_ms: i64,
+    /// All input tokens. `cached_input` is the part of them that was read from the cache.
+    pub input: u64,
+    pub cached_input: u64,
+    pub output: u64,
+    /// Millionths of a US dollar. Absent when the agent reports no cost.
+    pub cost_micros: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

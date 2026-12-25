@@ -112,6 +112,20 @@ fn pairing_context_sas(
     canonical_bytes(&obj).map_err(|e| RelayError::Crypto(e.to_string()))
 }
 
+/// The account and the joiner stay open: the machine does not know the account yet.
+fn pairing_context_invite(relay_ws_url: &str, rv: &[u8; 16]) -> Result<Vec<u8>, RelayError> {
+    canonical_bytes(&json!({
+        "v": 0,
+        "t": "pair_ci",
+        "mode": "sponsor_invite",
+        "relay": relay_origin_of(relay_ws_url)?,
+        "rv": b64u(rv),
+        "account": null,
+        "joiner": null,
+    }))
+    .map_err(|e| RelayError::Crypto(e.to_string()))
+}
+
 fn is_safe_display_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 256
@@ -901,13 +915,432 @@ pub async fn run_pair_joiner_ws(
     verified_entries
 }
 
-/// Verified result of sponsoring a same-host local Bosun daemon over `pair.sock`.
+/// Verified result of sponsoring a machine: this host's daemon over `pair.sock`, or a machine that
+/// took an invitation.
 #[derive(Debug, Clone)]
 pub struct LocalMachinePairOutcome {
     pub machine_device_id: String,
     pub machine_name: String,
     pub machine_platform: String,
     pub updated_entries: Vec<Value>,
+}
+
+type RelayWs =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Opens the account keys that a machine gets (`scope == account_id` only, never a thread key).
+/// Fails when the sponsor lacks one of them, because the machine could not read the account.
+fn committed_account_keys(
+    list: &DeviceList,
+    account_id: &str,
+    sponsor_device: &DeviceIdentity,
+    raw_grants: &[Value],
+) -> Result<Vec<CommittedKey>, RelayError> {
+    let mut held: BTreeMap<String, CommittedKey> = BTreeMap::new();
+    for raw_g in raw_grants {
+        if let Ok(opened) = open_grant(raw_g, list, sponsor_device)
+            && opened.scope == account_id
+        {
+            held.entry(opened.key.clone()).or_insert(CommittedKey {
+                account: opened.account.clone(),
+                scope: opened.scope.clone(),
+                key: opened.key.clone(),
+                secret: opened.secret,
+                from_epoch: opened.from_epoch,
+                commit: opened.commit.clone(),
+                authority: opened.authority.clone(),
+            });
+        }
+    }
+    list.entries()
+        .iter()
+        .filter(|entry| entry.get("op").and_then(Value::as_str) == Some("key"))
+        .filter_map(|entry| entry.get("key").and_then(Value::as_str))
+        .map(|key_id| {
+            held.get(key_id).cloned().ok_or_else(|| {
+                RelayError::Crypto(
+                    "missing_key: sponsor does not hold committed account key".into(),
+                )
+            })
+        })
+        .collect()
+}
+
+/// Adds a machine whose request was verified and approved, and grants it the account keys.
+/// A machine that an earlier attempt already added only gets its grants again.
+async fn publish_machine_join(
+    dev_ws: &mut RelayWs,
+    account_id: &str,
+    sponsor_device: &DeviceIdentity,
+    mut current: DeviceList,
+    jr: &JoinRequest,
+    joiner_box: &[u8; 32],
+    timeout: Duration,
+) -> Result<DeviceList, RelayError> {
+    let crypto = |e: bosun_protocol::IdentityError| RelayError::Crypto(e.to_string());
+    let joiner_sign: [u8; 32] =
+        from_b64u_fixed::<32>(&jr.sign).map_err(|e| RelayError::Crypto(e.to_string()))?;
+    let mut attempt = 0;
+    let keys = loop {
+        current.require_open().map_err(crypto)?;
+        current
+            .require_active(&sponsor_device.device, Some(DeviceRole::Client))
+            .map_err(crypto)?;
+        // Before the add: a machine must not be left in the list without its keys.
+        let raw_grants =
+            fetch_all_grants_ws(dev_ws, account_id, &sponsor_device.device, timeout).await?;
+        let keys = committed_account_keys(&current, account_id, sponsor_device, &raw_grants)?;
+
+        if let Some(existing) = current.get(&jr.device) {
+            if existing.revoked_seq.is_some() {
+                return Err(RelayError::Protocol("revoked".into()));
+            }
+            if existing.role != DeviceRole::Machine
+                || existing.sign != joiner_sign
+                || existing.box_pub != *joiner_box
+            {
+                return Err(RelayError::Protocol("duplicate_device".into()));
+            }
+            break keys;
+        }
+
+        let add = build_add_entry(
+            &current,
+            &sponsor_device.device,
+            &sponsor_device.sign_seed,
+            jr,
+            chrono::Utc::now().timestamp_millis().max(0) as u64,
+        )
+        .map_err(crypto)?;
+        match append_dev_entry_ws(dev_ws, account_id, &add, timeout).await {
+            Ok(()) => {
+                current.append(&add).map_err(crypto)?;
+                break keys;
+            }
+            Err(RelayError::Protocol(code)) if code == "seq_conflict" && attempt < 3 => {
+                attempt += 1;
+                let ckpt = current.checkpoint().map_err(crypto)?;
+                let refreshed = fetch_all_devs_ws(dev_ws, account_id, timeout).await?;
+                current =
+                    DeviceList::verify(account_id, &refreshed, Some(&ckpt)).map_err(crypto)?;
+            }
+            Err(err) => return Err(err),
+        }
+    };
+    for key in &keys {
+        let grant_env =
+            build_grant(key, &jr.device, joiner_box, sponsor_device, &current).map_err(crypto)?;
+        send_grant_ws(dev_ws, &grant_env, timeout).await?;
+    }
+    Ok(current)
+}
+
+/// An open single-use room that one machine can enter with `bosun join --invite <locator>`
+/// (§11.8, `sponsor_invite`). Dropping it closes the socket, and the relay then burns the room.
+pub struct MachineInvite {
+    link: RendezvousWs,
+    rv: [u8; 16],
+    ws_url: String,
+    expires_at_ms: u64,
+}
+
+impl MachineInvite {
+    pub async fn open(ws_url: &str) -> Result<Self, RelayError> {
+        let deadline = chrono::Utc::now().timestamp_millis().max(0) as u64 + PAIR_TTL_MS;
+        let mut attempt = 0;
+        loop {
+            let rv = random_bytes::<16>();
+            // Version 0, like the browser: version 1 lets the joining side skip its own question
+            // about the digits, and here both people must answer it.
+            let opened = RendezvousWs::open_or_join(
+                ws_url,
+                "pair_open",
+                &b64u(&rv),
+                0,
+                Duration::from_secs(20),
+            )
+            .await;
+            match opened {
+                Ok(link) => {
+                    return Ok(Self {
+                        expires_at_ms: link.expires_at_ms.min(deadline),
+                        link,
+                        rv,
+                        ws_url: ws_url.to_owned(),
+                    });
+                }
+                Err(RelayError::Protocol(code)) if code == "rv_busy" && attempt < 3 => attempt += 1,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// The public room id. It gives no authority: the digits and the approval do.
+    pub fn locator(&self) -> &str {
+        &self.link.rv_b64
+    }
+
+    pub fn expires_at_ms(&self) -> u64 {
+        self.expires_at_ms
+    }
+}
+
+/// What the person must answer before the sponsor goes on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MachineInviteQuestion {
+    /// Whether the machine's terminal shows the same six digits.
+    Digits(String),
+    /// Whether exactly this machine, which proved its keys, joins the account.
+    Machine {
+        device: String,
+        name: String,
+        platform: String,
+    },
+}
+
+fn has_exact_fields(value: &Value, fields: &[&str]) -> bool {
+    value.as_object().is_some_and(|object| {
+        object.len() == fields.len() && fields.iter().all(|field| object.contains_key(*field))
+    })
+}
+
+/// Waits for the person's answer. The machine may abort or disconnect meanwhile, and may send
+/// nothing else.
+async fn ask_person(
+    link: &mut RendezvousWs,
+    channel: &mut PairChannel,
+    answer: oneshot::Receiver<bool>,
+) -> Result<(), RelayError> {
+    tokio::select! {
+        biased;
+        peer = link.receive_encrypted(channel, Duration::from_millis(PAIR_TTL_MS)) => {
+            Err(peer.err().unwrap_or_else(|| RelayError::Protocol("invalid".into())))
+        }
+        answer = answer => match answer {
+            Ok(true) => Ok(()),
+            _ => Err(RelayError::Protocol("declined".into())),
+        },
+    }
+}
+
+/// Sponsors the one machine that enters `invite`. `ask` puts each question to the person: nothing is
+/// sent to the machine before the first yes, and nothing is added or granted before the second.
+/// The invite ends when `cancel` fires or is dropped, when it expires, and after any failure.
+pub async fn run_machine_invite_sponsor(
+    invite: MachineInvite,
+    account_id: &str,
+    sponsor_device: &DeviceIdentity,
+    trusted_list: DeviceList,
+    cancel: oneshot::Receiver<()>,
+    ask: impl FnMut(MachineInviteQuestion) -> oneshot::Receiver<bool>,
+) -> Result<LocalMachinePairOutcome, RelayError> {
+    let MachineInvite {
+        mut link,
+        rv,
+        ws_url,
+        expires_at_ms,
+    } = invite;
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let remaining = Duration::from_millis(expires_at_ms.saturating_sub(now_ms));
+    let mut channel = None;
+    let mut result = tokio::select! {
+        biased;
+        _ = cancel => Err(RelayError::Protocol("cancelled".into())),
+        res = tokio::time::timeout(remaining, sponsor_invited_machine(
+            &mut link,
+            &mut channel,
+            &rv,
+            &ws_url,
+            account_id,
+            sponsor_device,
+            trusted_list,
+            ask,
+        )) => res.unwrap_or_else(|_| Err(RelayError::Protocol("expired".into()))),
+    };
+    // The relay closes the room at the same moment, which must not read as a lost connection.
+    if matches!(result, Err(RelayError::Transport(_)))
+        && chrono::Utc::now().timestamp_millis().max(0) as u64 >= expires_at_ms
+    {
+        result = Err(RelayError::Protocol("expired".into()));
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        if let (Err(err), Some(channel)) = (&result, channel.as_mut()) {
+            let reason = pair_error_code(err);
+            let _ = link
+                .send_encrypted(channel, &json!({ "t": "pair_abort", "reason": reason }))
+                .await;
+        }
+        link.close().await;
+    })
+    .await;
+    result
+}
+
+/// A short code for a failed pairing. Error texts can quote the relay or the peer, so they are not
+/// passed on.
+pub fn pair_error_code(err: &RelayError) -> &str {
+    match err {
+        RelayError::Protocol(code)
+            if (1..=64).contains(&code.len())
+                && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') =>
+        {
+            code
+        }
+        RelayError::Transport(_) | RelayError::Closed => "pair_closed",
+        _ => "failed",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sponsor_invited_machine(
+    link: &mut RendezvousWs,
+    channel: &mut Option<PairChannel>,
+    rv: &[u8; 16],
+    ws_url: &str,
+    account_id: &str,
+    sponsor_device: &DeviceIdentity,
+    trusted_list: DeviceList,
+    mut ask: impl FnMut(MachineInviteQuestion) -> oneshot::Receiver<bool>,
+) -> Result<LocalMachinePairOutcome, RelayError> {
+    // The caller holds the deadline of the whole invite.
+    let whole_invite = Duration::from_millis(PAIR_TTL_MS);
+    let step_timeout = Duration::from_secs(30);
+    let crypto = |e: bosun_protocol::IdentityError| RelayError::Crypto(e.to_string());
+
+    link.wait_for_peer(whole_invite).await?;
+
+    // The machine must get a checkpoint of the current list, not of the one from when the person
+    // opened the dialog.
+    let mut dev_ws = connect_raw_auth_ws(
+        ws_url,
+        account_id,
+        &sponsor_device.device,
+        &sponsor_device.sign_seed,
+        RelayAuthMode::Device,
+        step_timeout,
+    )
+    .await?;
+    let entries = fetch_all_devs_ws(&mut dev_ws, account_id, step_timeout).await?;
+    let _ = dev_ws.close(None).await;
+    let trusted = trusted_list.checkpoint().map_err(crypto)?;
+    let list = DeviceList::verify(account_id, &entries, Some(&trusted)).map_err(crypto)?;
+    list.require_open().map_err(crypto)?;
+    list.require_active(&sponsor_device.device, Some(DeviceRole::Client))
+        .map_err(crypto)?;
+
+    // Responder handshake: the machine commits to its share before it sees ours.
+    let ci = pairing_context_invite(ws_url, rv)?;
+    let mut cpace = start_cpace(CPaceRole::Responder, &[], &ci, &pairing_session_id(rv))
+        .map_err(|e| RelayError::Crypto(e.to_string()))?;
+    let bad_share = || RelayError::Protocol("bad_share".into());
+    let commit = link.receive_bytes(whole_invite).await?;
+    if commit.len() != 32 {
+        return Err(bad_share());
+    }
+    link.send_bytes(cpace.share()).await?;
+    let peer_share = link.receive_bytes(whole_invite).await?;
+    if pair_share_commitment(&peer_share).as_slice() != commit.as_slice() {
+        return Err(bad_share());
+    }
+    let isk = cpace.finish(&peer_share, &[]).map_err(|_| bad_share())?;
+    let digits = pair_sas(isk.as_slice());
+    let channel = channel.insert(
+        PairChannel::new(isk.as_slice(), PairChannelRole::Sponsor)
+            .map_err(|e| RelayError::Crypto(e.to_string()))?,
+    );
+    drop(isk);
+
+    ask_person(link, channel, ask(MachineInviteQuestion::Digits(digits))).await?;
+
+    let ckpt = list.checkpoint().map_err(crypto)?;
+    link.send_encrypted(
+        channel,
+        &json!({ "t": "pair_offer", "account": account_id, "ckpt": ckpt, "relay": ws_url }),
+    )
+    .await?;
+
+    // The person at the machine now answers for the digits and for the account.
+    let request = link.receive_encrypted(channel, whole_invite).await?;
+    let field = |name: &str| request.get(name).and_then(Value::as_str).unwrap_or_default();
+    let fields = [
+        "t", "account", "device", "role", "sign", "box", "proof", "name", "platform",
+    ];
+    if !has_exact_fields(&request, &fields)
+        || field("t") != "join_request"
+        || !is_device_id(field("device"))
+        || !is_safe_display_name(field("name"))
+        || !is_safe_display_name(field("platform"))
+    {
+        return Err(RelayError::Protocol("invalid".into()));
+    }
+    if field("account") != account_id {
+        return Err(RelayError::Protocol("wrong_account".into()));
+    }
+    if field("role") != "machine" {
+        return Err(RelayError::Protocol("wrong_role".into()));
+    }
+    let jr = JoinRequest {
+        device: field("device").to_owned(),
+        role: DeviceRole::Machine,
+        sign: field("sign").to_owned(),
+        box_key: field("box").to_owned(),
+        proof: field("proof").to_owned(),
+    };
+    verify_join_request(account_id, &jr).map_err(|_| RelayError::Protocol("bad_proof".into()))?;
+    let bad_box_key = || RelayError::Protocol("bad_box_key".into());
+    let joiner_box = from_b64u_fixed::<32>(&jr.box_key).map_err(|_| bad_box_key())?;
+    if x25519_shared_secret(&[1u8; 32], &joiner_box).is_err() {
+        return Err(bad_box_key());
+    }
+    let (machine_name, machine_platform) = (field("name").to_owned(), field("platform").to_owned());
+
+    let question = MachineInviteQuestion::Machine {
+        device: jr.device.clone(),
+        name: machine_name.clone(),
+        platform: machine_platform.clone(),
+    };
+    ask_person(link, channel, ask(question)).await?;
+
+    // A machine that gives up during the add stops it, like one that gives up before.
+    let current = tokio::select! {
+        biased;
+        peer = link.receive_encrypted(channel, whole_invite) => {
+            return Err(peer.err().unwrap_or_else(|| RelayError::Protocol("invalid".into())));
+        }
+        published = async {
+            let mut dev_ws = connect_raw_auth_ws(
+                ws_url,
+                account_id,
+                &sponsor_device.device,
+                &sponsor_device.sign_seed,
+                RelayAuthMode::Device,
+                step_timeout,
+            )
+            .await?;
+            // The person may have taken minutes, and this device can be removed meanwhile.
+            let entries = fetch_all_devs_ws(&mut dev_ws, account_id, step_timeout).await?;
+            let current = DeviceList::verify(account_id, &entries, Some(&ckpt)).map_err(crypto)?;
+            let published = publish_machine_join(
+                &mut dev_ws, account_id, sponsor_device, current, &jr, &joiner_box, step_timeout,
+            )
+            .await;
+            let _ = dev_ws.close(None).await;
+            published
+        } => published?,
+    };
+
+    let done_ckpt = current.checkpoint().map_err(crypto)?;
+    link.send_encrypted(
+        channel,
+        &json!({ "t": "pair_done", "account": account_id, "ckpt": done_ckpt }),
+    )
+    .await?;
+    Ok(LocalMachinePairOutcome {
+        machine_device_id: jr.device,
+        machine_name,
+        machine_platform,
+        updated_entries: current.entries().to_vec(),
+    })
 }
 
 #[cfg(unix)]
@@ -1012,7 +1445,7 @@ pub async fn run_local_machine_pair_sponsor(
     let flow: Result<LocalMachinePairOutcome, RelayError> = async {
         let initial_ckpt = trusted_list.checkpoint().ok();
         let remote_entries = fetch_all_devs_ws(&mut dev_ws, account_id, timeout).await?;
-        let mut current = DeviceList::verify(account_id, &remote_entries, initial_ckpt.as_ref())
+        let current = DeviceList::verify(account_id, &remote_entries, initial_ckpt.as_ref())
             .map_err(|e| RelayError::Crypto(e.to_string()))?;
         current
             .require_open()
@@ -1107,8 +1540,6 @@ pub async fn run_local_machine_pair_sponsor(
             .await;
             return Err(RelayError::Crypto(err.to_string()));
         }
-        let joiner_sign: [u8; 32] = from_b64u_fixed::<32>(&jr.sign)
-            .map_err(|e| RelayError::Crypto(e.to_string()))?;
         let joiner_box: [u8; 32] = from_b64u_fixed::<32>(&jr.box_key)
             .map_err(|e| RelayError::Crypto(e.to_string()))?;
         if x25519_shared_secret(&[1u8; 32], &joiner_box).is_err() {
@@ -1123,114 +1554,29 @@ pub async fn run_local_machine_pair_sponsor(
             return Err(RelayError::Protocol("bad_box_key".into()));
         }
 
-        // Publish signed `add` entry for the local machine (refusing revoked or conflicting devices).
-        for attempt in 0..4 {
-            if attempt > 0 {
-                let ckpt = current
-                    .checkpoint()
-                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
-                let refreshed = fetch_all_devs_ws(&mut dev_ws, account_id, timeout).await?;
-                current = DeviceList::verify(account_id, &refreshed, Some(&ckpt))
-                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
-            }
-            current
-                .require_open()
-                .map_err(|e| RelayError::Crypto(e.to_string()))?;
-            current
-                .require_active(&sponsor_device.device, Some(DeviceRole::Client))
-                .map_err(|e| RelayError::Crypto(e.to_string()))?;
-
-            if let Some(existing) = current.get(&jr.device) {
-                if existing.revoked_seq.is_some() {
-                    let _ = write_local_pair_json(
-                        &mut write_half,
-                        pair_sock_path,
-                        uid,
-                        inode,
-                        &json!({ "t": "pair_abort", "reason": "revoked" }),
-                    )
-                    .await;
-                    return Err(RelayError::Protocol("revoked".into()));
-                }
-                if existing.role != DeviceRole::Machine
-                    || existing.sign != joiner_sign
-                    || existing.box_pub != joiner_box
-                {
-                    let _ = write_local_pair_json(
-                        &mut write_half,
-                        pair_sock_path,
-                        uid,
-                        inode,
-                        &json!({ "t": "pair_abort", "reason": "duplicate_device" }),
-                    )
-                    .await;
-                    return Err(RelayError::Protocol("duplicate_device".into()));
-                }
-                break;
-            }
-
-            let add = build_add_entry(
-                &current,
-                &sponsor_device.device,
-                &sponsor_device.sign_seed,
-                &jr,
-                chrono::Utc::now().timestamp_millis().max(0) as u64,
+        let published = publish_machine_join(
+            &mut dev_ws,
+            account_id,
+            sponsor_device,
+            current,
+            &jr,
+            &joiner_box,
+            timeout,
+        )
+        .await;
+        if let Err(RelayError::Protocol(code)) = &published
+            && matches!(code.as_str(), "revoked" | "duplicate_device")
+        {
+            let _ = write_local_pair_json(
+                &mut write_half,
+                pair_sock_path,
+                uid,
+                inode,
+                &json!({ "t": "pair_abort", "reason": code }),
             )
-            .map_err(|e| RelayError::Crypto(e.to_string()))?;
-            match append_dev_entry_ws(&mut dev_ws, account_id, &add, timeout).await {
-                Ok(()) => {
-                    current
-                        .append(&add)
-                        .map_err(|e| RelayError::Crypto(e.to_string()))?;
-                    break;
-                }
-                Err(RelayError::Protocol(code)) if code == "seq_conflict" && attempt < 3 => {
-                    continue;
-                }
-                Err(err) => return Err(err),
-            }
+            .await;
         }
-
-        // Open sponsor's committed account keys (`scope == account_id` ONLY for machine role) and grant to local machine.
-        let raw_grants =
-            fetch_all_grants_ws(&mut dev_ws, account_id, &sponsor_device.device, timeout).await?;
-        let mut account_keys: BTreeMap<String, CommittedKey> = BTreeMap::new();
-        for raw_g in &raw_grants {
-            if let Ok(opened) = open_grant(raw_g, &current, sponsor_device)
-                && opened.scope == account_id
-            {
-                account_keys.entry(opened.key.clone()).or_insert(CommittedKey {
-                    account: opened.account.clone(),
-                    scope: opened.scope.clone(),
-                    key: opened.key.clone(),
-                    secret: opened.secret,
-                    from_epoch: opened.from_epoch,
-                    commit: opened.commit.clone(),
-                    authority: opened.authority.clone(),
-                });
-            }
-        }
-        let mut required_keys: Vec<String> = Vec::new();
-        for entry in current.entries() {
-            if entry.get("op").and_then(Value::as_str) == Some("key")
-                && let Some(key_id) = entry.get("key").and_then(Value::as_str)
-            {
-                if !account_keys.contains_key(key_id) {
-                    return Err(RelayError::Crypto(
-                        "missing_key: sponsor does not hold committed account key".into(),
-                    ));
-                }
-                required_keys.push(key_id.to_owned());
-            }
-        }
-        for key_id in &required_keys {
-            if let Some(mat) = account_keys.get(key_id) {
-                let grant_env =
-                    build_grant(mat, &jr.device, &joiner_box, sponsor_device, &current)
-                        .map_err(|e| RelayError::Crypto(e.to_string()))?;
-                send_grant_ws(&mut dev_ws, &grant_env, timeout).await?;
-            }
-        }
+        let current = published?;
 
         let done_ckpt = current
             .checkpoint()

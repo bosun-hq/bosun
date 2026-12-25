@@ -22,6 +22,8 @@ import type {
 } from "./automation.ts";
 import type { ContextEdit } from "@bosun/protocol";
 import type { ProjectContext, ThreadResult } from "./models/project-context.ts";
+import type { RunUsage } from "./models/run-usage.ts";
+import type { FileNode, ProjectFile } from "./models/project-files.ts";
 import type { ProjectTicket, ProjectTicketEdit, ThreadBrief, ThreadBriefEdit } from "./models/thread-brief.ts";
 import type { ThreadMoveRecord } from "./models/thread-chain.ts";
 import type { ThreadLink } from "./models/thread-links.ts";
@@ -107,6 +109,8 @@ export interface Machine {
   supportsProjectTickets?: boolean;
   /** The machine keeps the links between Threads and tells their agents about them. */
   supportsThreadLinks?: boolean;
+  /** The machine lists the uncommitted changes in the folder of a thread. */
+  supportsWorkspaceChanges?: boolean;
   /** The machine lists its folders and registers one that the user picks. */
   supportsProjectFolders?: boolean;
   /** The machine can clone a repository into one of its folders. */
@@ -284,6 +288,26 @@ export interface UnifiedFileDiff {
   added: number;
   removed: number;
   lines: DiffLine[];
+}
+
+/** A file that differs from the last commit in the folder a thread works in, whoever changed it. */
+export interface WorkspaceChange {
+  path: string;
+  kind: UnifiedFileDiff["kind"];
+}
+
+export interface WorkspaceChanges {
+  /** False when the folder does not use Git, so nothing can be compared. */
+  git: boolean;
+  files: WorkspaceChange[];
+  /** There are more files than these. */
+  truncated: boolean;
+}
+
+export interface WorkspaceFileDiff extends UnifiedFileDiff {
+  binary: boolean;
+  /** Only the start of the diff is here. */
+  truncated: boolean;
 }
 
 export interface UserItem {
@@ -612,6 +636,8 @@ export interface ThreadSnapshot {
   queued: QueuedMessage[];
   contextUsedTokens?: number;
   contextLimitTokens?: number;
+  /** What each run used, oldest first. */
+  runUsage?: RunUsage[];
   changedFiles?: string[];
   fileDiffs?: UnifiedFileDiff[];
 }
@@ -865,7 +891,7 @@ export interface BosunDataSource {
   localMachineOffer?(): LocalMachineOffer | null;
   /** `true` installs the background service and adds this computer to the account. */
   answerLocalMachineOffer?(allow: boolean): Promise<void>;
-  inviteMachine?(signal?: AbortSignal): Promise<MachineInviteHandle>;
+  inviteMachine?: ((signal?: AbortSignal) => Promise<MachineInviteHandle>) | undefined;
   refreshMachines?(): Promise<void>;
   subscribe(listener: (event: DataEvent) => void): () => void;
 
@@ -949,6 +975,12 @@ export interface BosunDataSource {
   /** Reads the start page of a server on another computer once. */
   readDevelopmentServer?(threadId: ThreadId, server: DevelopmentServer): Promise<DevelopmentServerPage>;
   stopDevelopmentServer?(threadId: ThreadId, server: DevelopmentServer): Promise<void>;
+  /** The uncommitted changes in the thread's folder, read from the machine now. */
+  workspaceChanges?(threadId: ThreadId): Promise<WorkspaceChanges>;
+  workspaceDiff?(threadId: ThreadId, file: WorkspaceChange): Promise<WorkspaceFileDiff>;
+  /** The files of the thread's project, read from its machine. A `truncated` directory is listed by its own path. */
+  listFiles?(threadId: ThreadId, path?: string): Promise<FileNode[]>;
+  readFile?(threadId: ThreadId, path: string): Promise<ProjectFile>;
   setWorkspaceCleanup(machineId: MachineId, after: WorkspaceCleanupAfter): Promise<void>;
   refreshUsage(machineId?: MachineId): Promise<void>;
   /** Lets a machine read the history and quota of these agents, on top of those it may read already. */

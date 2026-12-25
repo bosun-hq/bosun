@@ -65,6 +65,7 @@ import type {
 } from "./types.ts";
 import { applyContextEdits, diffContext } from "./models/context-edits.ts";
 import { EMPTY_PROJECT_CONTEXT, type ProjectContext } from "./models/project-context.ts";
+import type { FileNode, ProjectFile } from "./models/project-files.ts";
 import { withTicket, type ProjectTicket, type ProjectTicketEdit, type ThreadBriefEdit } from "./models/thread-brief.ts";
 import { parseCloneAddress } from "./models/repositories.ts";
 import { applyTaskPolicyEdit, type TaskPolicyEdit } from "./models/task-policy.ts";
@@ -180,6 +181,33 @@ function nextWeekdayTimeAtFixedOffset(
 export function nextShanghaiWeekdayNineAmMs(nowMs: number): number {
   return nextWeekdayTimeAtFixedOffset(nowMs, 8 * 60, 9, 0);
 }
+
+const file = (path: string, name: string): FileNode => ({ name, path: path + name, kind: "file" });
+const directory = (path: string, name: string, children: FileNode[]): FileNode & { kind: "directory" } => ({ name, path: path + name, kind: "directory", children });
+const DEMO_FILES: FileNode[] = [
+  directory("", "apps", [
+    directory("apps/", "web", [
+      directory("apps/web/", "src", [
+        directory("apps/web/src/", "push", [file("apps/web/src/push/", "register.ts"), file("apps/web/src/push/", "service-worker.ts")]),
+        file("apps/web/src/", "App.tsx"),
+        file("apps/web/src/", "main.tsx"),
+      ]),
+      file("apps/web/", "index.html"),
+      file("apps/web/", "package.json"),
+    ]),
+  ]),
+  directory("", "docs", [file("docs/", "protocol.md"), file("docs/", "push.md")]),
+  file("", "package.json"),
+  file("", "README.md"),
+];
+const DEMO_FILE_TEXT: Record<string, string> = {
+  "README.md": "# Bosun\n\n在自己的机器上运行编程智能体，并在任何设备上继续工作。\n",
+  "apps/web/src/push/register.ts": `export async function registerPush(registration: ServiceWorkerRegistration, key: string) {
+  const subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+  return subscription.toJSON();
+}
+`,
+};
 
 export class DemoDataSource implements BosunDataSource {
   readonly mode = "demo" as const;
@@ -980,6 +1008,10 @@ export class DemoDataSource implements BosunDataSource {
       queued: [],
       contextUsedTokens: 21_400,
       contextLimitTokens: 200_000,
+      runUsage: [
+        { id: "use_1", ts: t - 40 * MINUTE, input: 182_400, cachedInput: 141_000, output: 9_300, costUsd: 0.41 },
+        { id: "use_2", ts: t - 3 * MINUTE, input: 64_200, cachedInput: 51_800, output: 4_120, costUsd: 0.16 },
+      ],
       changedFiles: [],
       items: [
         say("user", "itm_pm_u1", 64, "登录页在小屏上按钮被挡住了，修一下"),
@@ -1082,6 +1114,10 @@ export class DemoDataSource implements BosunDataSource {
       ],
       contextUsedTokens: 64_200,
       contextLimitTokens: 200_000,
+      runUsage: [
+        { id: "use_1", ts: t - 40 * MINUTE, input: 182_400, cachedInput: 141_000, output: 9_300, costUsd: 0.41 },
+        { id: "use_2", ts: t - 3 * MINUTE, input: 64_200, cachedInput: 51_800, output: 4_120, costUsd: 0.16 },
+      ],
       changedFiles: ["apps/push/src/webpush.ts", "apps/push/src/vapid.ts", "packages/identity/src/push.ts"],
       items: [
         {
@@ -1886,6 +1922,7 @@ export function deriveWebPushCekAndNonce(
     const snap = this.threadsMap.get(threadId);
     if (!snap) return undefined;
     return {
+      ...snap,
       summary: { ...snap.summary, location: { ...snap.summary.location }, waiting: [...snap.summary.waiting] },
       items: [...snap.items],
       queued: [...snap.queued],
@@ -2708,6 +2745,16 @@ export function deriveWebPushCekAndNonce(
     snap.summary.location.permissionMode = mode;
     this.emit({ type: "thread", threadId });
     this.emit({ type: "threads" });
+  }
+
+  async listFiles(_threadId: ThreadId, path?: string): Promise<FileNode[]> {
+    let nodes = DEMO_FILES;
+    for (const name of path?.split("/") ?? []) nodes = nodes.flatMap(node => (node.kind === "directory" && node.name === name ? node.children : []));
+    return nodes;
+  }
+
+  async readFile(_threadId: ThreadId, path: string): Promise<ProjectFile> {
+    return { text: DEMO_FILE_TEXT[path] ?? `// ${path}\n`, truncated: false };
   }
 
   async markThreadRead(threadId: ThreadId): Promise<void> {
