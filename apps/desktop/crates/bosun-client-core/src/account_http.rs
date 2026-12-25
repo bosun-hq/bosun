@@ -81,6 +81,14 @@ struct OAuthPollBody<'a> {
     poll_secret: &'a str,
 }
 
+#[derive(Serialize)]
+struct OAuthExchangeBody<'a> {
+    code: &'a str,
+    state: &'a str,
+    #[serde(rename = "pollSecret")]
+    poll_secret: &'a str,
+}
+
 #[derive(Debug, Error)]
 pub enum AccountHttpError {
     #[error("Invalid account base URL: {0}")]
@@ -312,16 +320,39 @@ impl AccountHttpClient {
     }
 
     /// Browser entry point of the native OAuth flow: `GET /v0/auth/oauth/start?provider=..&state=..`.
+    /// `return_port` names the loopback port that receives the one-time code; without it the service
+    /// asks the person to confirm and answers the poll.
     pub fn oauth_start_url(
         &self,
         provider: OAuthProvider,
         state: &str,
+        return_port: Option<u16>,
     ) -> Result<Url, AccountHttpError> {
         let mut url = self.endpoint("/v0/auth/oauth/start")?;
         url.query_pairs_mut()
             .append_pair("provider", provider.as_str())
             .append_pair("state", state);
+        if let Some(port) = return_port {
+            url.query_pairs_mut().append_pair("return", &port.to_string());
+        }
         Ok(url)
+    }
+
+    /// The page a browser rests on once the app holds the code.
+    pub fn oauth_done_url(&self) -> Result<Url, AccountHttpError> {
+        self.endpoint("/v0/auth/oauth/done")
+    }
+
+    /// `POST /v0/auth/oauth/exchange`: redeems the one-time code the browser brought to this machine.
+    pub async fn exchange_oauth_code(
+        &self,
+        code: &str,
+        state: &str,
+        poll_secret: &str,
+    ) -> Result<OAuthPollOutcome, AccountHttpError> {
+        let body = serde_json::to_vec(&OAuthExchangeBody { code, state, poll_secret })
+            .map_err(|e| AccountHttpError::InvalidJson(e.to_string()))?;
+        self.collect_oauth_session("/v0/auth/oauth/exchange", body).await
     }
 
     /// `POST /v0/auth/oauth/poll` with `{ pollSecret }`. The route only answers requests carrying an
@@ -330,9 +361,17 @@ impl AccountHttpClient {
         &self,
         poll_secret: &str,
     ) -> Result<OAuthPollOutcome, AccountHttpError> {
-        let url = self.endpoint("/v0/auth/oauth/poll")?;
         let body = serde_json::to_vec(&OAuthPollBody { poll_secret })
             .map_err(|e| AccountHttpError::InvalidJson(e.to_string()))?;
+        self.collect_oauth_session("/v0/auth/oauth/poll", body).await
+    }
+
+    async fn collect_oauth_session(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+    ) -> Result<OAuthPollOutcome, AccountHttpError> {
+        let url = self.endpoint(path)?;
         let resp = self
             .http
             .post(url)

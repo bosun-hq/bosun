@@ -744,78 +744,111 @@ describe("Shared Web Login UX, Skeleton Session Check & Pending OTP Cooldown", (
     expect(screen.getByTestId("signin-screen").textContent).toContain("alice@example.test");
   });
 
-  it("offers GitHub / Google only when the server enables them, waits in a second tab, and returns to email on failure or cancel", async () => {
+  it("offers GitHub / Google only when the server enables them and leaves for the provider in this tab", async () => {
     setViewportWidth(1280);
-    let pollAnswer: () => Response = () => new Response(JSON.stringify({ status: "pending" }), { status: 202 });
-    const pollBodies: string[] = [];
+    const starts: Record<string, string>[] = [];
+    let startAnswer: () => Response = () => new Response(JSON.stringify({ url: "https://github.example/authorize" }), { status: 200 });
     const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
       if (url.endsWith("/v0/auth/providers")) {
-        return new Response(JSON.stringify({ email: true, github: true, google: false, passkey: true }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
+        return new Response(JSON.stringify({ email: true, github: true, google: false, passkey: true }), { status: 200 });
       }
-      if (url.endsWith("/v0/auth/oauth/poll")) {
-        pollBodies.push(String(init?.body ?? ""));
-        return pollAnswer();
+      if (url.endsWith("/api/auth/sign-in/social")) {
+        starts.push(JSON.parse(String(init?.body)));
+        return startAnswer();
       }
       return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
     });
-    const opened: string[] = [];
-    const openSpy = vi.spyOn(window, "open").mockImplementation((url?: string | URL) => {
-      opened.push(String(url));
-      return null;
-    });
-
+    const navigate = vi.fn();
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
     try {
       render(
         <PreferencesProvider>
-          <SignInScreen onAuthenticated={() => {}} authServices={{ fetchImpl, allowInsecureLoopback: true }} />
+          <SignInScreen onAuthenticated={() => {}} authServices={{ fetchImpl, navigate, allowInsecureLoopback: true }} />
         </PreferencesProvider>,
       );
-
       // Only the provider the server reported shows up; the other never renders as a dead button.
       const githubBtn = await screen.findByTestId("signin-oauth-github-btn");
       expect(screen.queryByTestId("signin-oauth-google-btn")).toBeNull();
 
+      // A refused start stays here and can be tried again.
+      startAnswer = () => new Response(JSON.stringify({ error: "unavailable" }), { status: 404 });
       fireEvent.click(githubBtn);
-      expect(opened).toHaveLength(1);
-      const startUrl = new URL(opened[0]!);
-      expect(startUrl.pathname).toBe("/v0/auth/oauth/start");
-      expect(startUrl.searchParams.get("provider")).toBe("github");
-      const state = startUrl.searchParams.get("state") ?? "";
-      expect(state).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      await waitFor(() => expect(screen.getByTestId("signin-error").textContent).toContain("没有启用 GitHub 登录"));
+      expect(navigate).not.toHaveBeenCalled();
+      expect(window.sessionStorage.getItem("bosun:oauth-return")).toBeNull();
 
-      // Waiting step: the secret is polled in the body, never placed in the URL, and differs from `state`.
-      expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("在浏览器里完成登录");
-      expect(screen.getByTestId("signin-oauth-countdown").textContent).toMatch(/^\d:\d\d 后过期$/);
-      expect((screen.getByTestId("signin-oauth-reopen-btn") as HTMLAnchorElement).href).toBe(opened[0]);
-      await waitFor(() => expect(pollBodies.length).toBeGreaterThan(0));
-      const secret = (JSON.parse(pollBodies[0]!) as { pollSecret: string }).pollSecret;
-      expect(secret).toMatch(/^[A-Za-z0-9_-]{43}$/);
-      expect(secret).not.toBe(state);
-      expect(opened[0]).not.toContain(secret);
-      const stored = [window.localStorage, window.sessionStorage]
-        .flatMap(store => Array.from({ length: store.length }, (_, i) => store.getItem(store.key(i) ?? "") ?? ""))
-        .join("\n");
-      expect(stored).not.toContain(secret);
-      expect(stored).not.toContain(state);
-
-      // Cancel goes back to the email step and stops polling.
-      fireEvent.click(screen.getByTestId("signin-oauth-cancel-btn"));
-      expect(screen.getByTestId("signin-email-input")).toBeTruthy();
-      expect(screen.queryByTestId("signin-oauth-wait")).toBeNull();
-
-      // A provider-side failure lands back on the email step with a plain message.
-      pollAnswer = () => new Response(JSON.stringify({ error: "oauth_failed" }), { status: 400 });
-      fireEvent.click(screen.getByTestId("signin-oauth-github-btn"));
+      // A server that names something other than a web page is never followed.
+      startAnswer = () => new Response(JSON.stringify({ url: "javascript:alert(1)" }), { status: 200 });
+      fireEvent.click(githubBtn);
       await waitFor(() => expect(screen.getByTestId("signin-error").textContent).toContain("GitHub 授权没有完成"));
-      expect(screen.getByTestId("signin-email-input")).toBeTruthy();
-      expect(opened).toHaveLength(2);
-      expect(new URL(opened[1]!).searchParams.get("state")).not.toBe(state);
+      expect(navigate).not.toHaveBeenCalled();
+
+      startAnswer = () => new Response(JSON.stringify({ url: "https://github.example/authorize" }), { status: 200 });
+      fireEvent.click(githubBtn);
+      await waitFor(() => expect(navigate).toHaveBeenCalledWith("https://github.example/authorize"));
+      const home = window.location.origin + window.location.pathname;
+      const marker = JSON.parse(window.sessionStorage.getItem("bosun:oauth-return")!) as { provider: string; attempt: string };
+      expect(marker.attempt).toMatch(/^[0-9a-f]{32}$/);
+      expect(starts.at(-1)).toEqual({
+        provider: "github", callbackURL: `${home}?signin=${marker.attempt}`, errorCallbackURL: `${home}?signin=failed`, disableRedirect: true,
+      });
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(marker.provider).toBe("github");
     } finally {
       openSpy.mockRestore();
+      window.sessionStorage.clear();
+    }
+  });
+
+  it("continues on its own when the provider sends the tab back, and says so when it was refused", async () => {
+    setViewportWidth(1280);
+    const asked: string[] = [];
+    const fetchImpl = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      asked.push(new URL(url).pathname);
+      if (url.endsWith("/api/auth/get-session")) {
+        return new Response(JSON.stringify({ user: { email: "back@example.test" } }), { status: 200 });
+      }
+      // A signed-in person without an account yet.
+      if (url.endsWith("/v0/accounts")) return new Response("null", { status: 200 });
+      return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+    });
+    const back = (query: string) => {
+      window.history.replaceState(null, "", `/${query}`);
+      window.sessionStorage.setItem("bosun:oauth-return", JSON.stringify({ provider: "github", relayUrl: "ws://127.0.0.1:8787/ws", attempt: "a1" }));
+      return render(
+        <PreferencesProvider>
+          <SignInScreen onAuthenticated={() => {}} authServices={{ fetchImpl, allowInsecureLoopback: true }} />
+        </PreferencesProvider>,
+      );
+    };
+    try {
+      // The session is read without a click. Enrolling needs a socket, which this test has not got.
+      const first = back("?signin=a1");
+      expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("正在登录");
+      expect(screen.queryByTestId("signin-email-input")).toBeNull();
+      await waitFor(() => expect(screen.getByTestId("signin-error").textContent).toContain("GitHub 已验证，但完成登录失败"));
+      expect(screen.getByTestId("signin-retry-verified-btn")).toBeTruthy();
+      expect(window.sessionStorage.getItem("bosun:oauth-return")).toBeNull();
+      first.unmount();
+
+      // Back before authorizing: a session left in this browser by someone else is not picked up.
+      asked.length = 0;
+      const second = back("");
+      expect(screen.getByTestId("signin-email-input")).toBeTruthy();
+      expect(asked).not.toContain("/api/auth/get-session");
+      expect(screen.queryByTestId("signin-error")).toBeNull();
+      second.unmount();
+
+      asked.length = 0;
+      back("?signin=failed&error=access_denied");
+      expect(screen.getByTestId("signin-error").textContent).toContain("GitHub 授权没有完成");
+      expect(window.location.search).toBe("");
+      expect(asked).not.toContain("/api/auth/get-session");
+    } finally {
+      window.sessionStorage.clear();
+      window.history.replaceState(null, "", "/");
     }
   });
 

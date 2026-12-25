@@ -310,6 +310,7 @@ describe("Native OAuth (GitHub/Google), same-email linking and email-verified re
 
   test("only the browser that started and confirmed a sign-in releases its session, and an unverified provider email never links", async () => {
     const origin = "http://127.0.0.1:39185";
+    const webOrigin = "http://127.0.0.1:39186";
     const email = "victim@example.test";
     let otp = "";
     const server = startRelay({
@@ -318,6 +319,7 @@ describe("Native OAuth (GitHub/Google), same-email linking and email-verified re
         origin, secret: "managed-sync-test-secret-with-32-chars-minimum", registration: "open", rateLimit: false,
         sendEmail: async message => { otp = message.otp; },
         github: { clientId: "gh-id", clientSecret: "gh-secret" },
+        webOrigins: [webOrigin],
       },
     });
     const realFetch = globalThis.fetch;
@@ -342,10 +344,11 @@ describe("Native OAuth (GitHub/Google), same-email linking and email-verified re
         const secret = new Uint8Array(32).fill(fill);
         const state = createHash("sha256").update("bosun/oauth-state/v1").update(secret).digest("base64url");
         const poll = () => realFetch(`${origin}/v0/auth/oauth/poll`, { method: "POST", headers: json, body: JSON.stringify({ pollSecret: Buffer.from(secret).toString("base64url") }) });
-        const start = () => realFetch(`${origin}/v0/auth/oauth/start?provider=github&state=${state}`, { redirect: "manual" });
+        const start = (more = "", agent = "Macintosh") =>
+          realFetch(`${origin}/v0/auth/oauth/start?provider=github&state=${state}${more}`, { headers: { "User-Agent": agent }, redirect: "manual" });
         const complete = (cookie: string, decision?: string, from = origin) => realFetch(`${origin}/v0/auth/oauth/complete${decision ? "" : `?state=${state}`}`, decision
           ? { method: "POST", headers: { Cookie: cookie, Origin: from, "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ state, decision }).toString() }
-          : { headers: { Cookie: cookie } });
+          : { headers: { Cookie: cookie }, redirect: "manual" });
         return { poll, start, complete };
       };
 
@@ -371,6 +374,48 @@ describe("Native OAuth (GitHub/Google), same-email linking and email-verified re
       await declined.complete(`${session}; ${cookiePairs(await declined.start()).join("; ")}`, "cancel");
       expect((await declined.poll()).status).toBe(400);
 
+      // An app that receives the browser's return skips the confirmation. Holding the poll secret is then not enough:
+      // a forwarded start link sends the code to the device that opened it, and the sender's poll stays pending.
+      for (const [fill, returns, target] of [[7, "app", "bosun://auth/callback"], [8, "45123", "http://127.0.0.1:45123/oauth/callback"]] as const) {
+        const secret = Buffer.from(new Uint8Array(32).fill(fill)).toString("base64url");
+        const direct = attempt(fill);
+        const start = await direct.start(`&return=${returns}`);
+        const done = await direct.complete(`${session}; ${cookiePairs(start).join("; ")}`);
+        expect(done.status).toBe(303);
+        const location = new URL(done.headers.get("Location")!);
+        expect(location.href.startsWith(target + "?")).toBe(true);
+        expect((await direct.poll()).status).toBe(202);
+        const redeem = (code: string, pollSecret: string) => realFetch(`${origin}/v0/auth/oauth/exchange`, {
+          method: "POST", headers: json, body: JSON.stringify({ code, state: location.searchParams.get("state"), pollSecret }),
+        });
+        const code = location.searchParams.get("code")!;
+        expect((await redeem("A".repeat(43), secret)).status).toBe(400);
+        expect((await redeem(code, Buffer.from(new Uint8Array(32).fill(99)).toString("base64url"))).status).toBe(400);
+        expect((await redeem(code, secret)).status).toBe(200);
+        expect((await redeem(code, secret)).status).toBe(400);
+      }
+      // Any phone app can listen on a port, and on Android claim the link, so those starts still ask.
+      for (const [fill, returns, agent, status] of [
+        [12, "app", "iPhone", 303], [13, "45123", "iPhone", 200], [14, "app", "Android", 200], [15, "45123", "Android", 200],
+      ] as const) {
+        const phone = attempt(fill);
+        const start = await phone.start(`&return=${returns}`, agent);
+        expect((await phone.complete(`${session}; ${cookiePairs(start).join("; ")}`)).status).toBe(status);
+      }
+      // The return is signed into the start cookie, so it cannot be changed on the way back.
+      const tampered = attempt(9);
+      const asked = cookiePairs(await tampered.start()).join("; ").replace("=ask.", "=app.");
+      expect((await tampered.complete(`${session}; ${asked}`)).status).toBe(200);
+      expect((await tampered.poll()).status).toBe(202);
+      for (const returns of ["80", "70000", "https://evil.example", ""]) {
+        expect((await attempt(10).start(`&return=${encodeURIComponent(returns)}`)).status).toBe(400);
+      }
+      // A refused authorization goes back to the app as well, and the poll reports it to a desktop client.
+      const refused = attempt(11);
+      const refusal = await refused.complete(cookiePairs(await refused.start("&return=app")).join("; "));
+      expect(refusal.headers.get("Location")).toMatch(/^bosun:\/\/auth\/callback\?state=[\w-]+&error=oauth_failed$/);
+      expect((await refused.poll()).status).toBe(400);
+
       // GitHub reports the victim's address as unverified: no session for the existing user. Verified, it links.
       const github = async (fill: number) => {
         const start = await attempt(fill).start();
@@ -381,6 +426,31 @@ describe("Native OAuth (GitHub/Google), same-email linking and email-verified re
       expect(await github(5)).toBe(false);
       verified = true;
       expect(await github(6)).toBe(true);
+
+      // The web client uses Better Auth's redirect: straight back to its own origin, signed in, with no page in between.
+      const web = (callbackURL: string) => realFetch(`${origin}/api/auth/sign-in/social`, {
+        method: "POST", headers: { ...json, Origin: webOrigin },
+        body: JSON.stringify({ provider: "github", callbackURL, errorCallbackURL: `${callbackURL}?signin=failed`, disableRedirect: true }),
+      });
+      const begun = await web(`${webOrigin}/`);
+      expect(begun.headers.get("Access-Control-Allow-Origin")).toBe(webOrigin);
+      const { url } = await begun.json() as { url: string };
+      const back = (query: Record<string, string>, cookie: string) => realFetch(
+        `${origin}/api/auth/callback/github?${new URLSearchParams({ state: new URL(url).searchParams.get("state")!, ...query })}`,
+        { headers: { Cookie: cookie }, redirect: "manual" });
+      // Another browser that is handed the provider link has no state cookie, so it gets no session from it.
+      const elsewhere = await back({ code: "c" }, "");
+      expect(cookiePairs(elsewhere).some(c => /session_token=./.test(c))).toBe(false);
+      expect(elsewhere.headers.get("Location")).toBe(`${webOrigin}/?signin=failed&error=state_mismatch`);
+      const unknown = await realFetch(`${origin}/api/auth/callback/github?state=unknown&code=c`, { redirect: "manual" });
+      expect(unknown.headers.get("Location")).toStartWith(`${origin}/v0/auth/oauth/failed`);
+      const again = await web(`${webOrigin}/`);
+      const { url: secondUrl } = await again.json() as { url: string };
+      const home = await realFetch(
+        `${origin}/api/auth/callback/github?${new URLSearchParams({ state: new URL(secondUrl).searchParams.get("state")!, code: "c" })}`,
+        { headers: { Cookie: cookiePairs(again).join("; ") }, redirect: "manual" });
+      expect(home.headers.get("Location")).toBe(`${webOrigin}/`);
+      expect(cookiePairs(home).some(c => /session_token=./.test(c))).toBe(true);
     } finally {
       spy.mockRestore();
       await server.stop();

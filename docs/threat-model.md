@@ -44,7 +44,7 @@ Deployment verification covers TLS, isolation of service backends, trusted ingre
 
 ### OAuth sign-in and same-email linking
 
-A verified GitHub or Google email links to the existing user with that email. Control of either provider account therefore lets an attacker sign in, but not read synchronized history, join a device without approval, or reset the account: reset needs a fresh email code. The relay never holds a recovery code or other decrypting key. The native deep link carries a single-use code that is useless without the poll secret held by the client that started the flow.
+A verified GitHub or Google email links to the existing user with that email. Control of either provider account therefore lets an attacker sign in, but not read synchronized history, join a device without approval, or reset the account: reset needs a fresh email code. The relay never holds a recovery code or other decrypting key. The native deep link carries a single-use code that is useless without the poll secret held by the client that started the flow. A forwarded start link sends that code to the device that opened it, so its sender gets nothing.
 
 ### Email-authorized destructive reset
 

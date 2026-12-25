@@ -11,7 +11,7 @@ permissions:
 jobs:
   daemon:
     runs-on: macos-26-intel
-    timeout-minutes: 40
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -35,4 +35,23 @@ jobs:
           path: |
             dist/bosun-darwin-arm64.tar.gz
             dist/SHA256SUMS
+          if-no-files-found: error
+      - name: Cross-build the desktop app for the sign-in check
+        env:
+          CARGO_BUILD_TARGET: aarch64-apple-darwin
+        run: |
+          set -euo pipefail
+          # The packager reads target/release; cargo puts a cross build under target/<triple>/release.
+          mkdir -p apps/desktop/target/release
+          ln -s ../aarch64-apple-darwin/release/bosun-desktop apps/desktop/target/release/bosun-desktop
+          version="$(bun -p 'require("./apps/bosund/package.json").version')"
+          bun scripts/package-desktop-gpui.ts --target macos --out dist/app --codesign - \
+            --bosun-cli-bin dist/bosun --version "$version" --build 1 --channel rc --release-label "$version-pr48"
+          test "$(lipo -archs dist/app/Bosun.app/Contents/MacOS/bosun-desktop)" = arm64
+          test "$(lipo -archs dist/app/Bosun.app/Contents/Helpers/bosun)" = arm64
+          ditto -c -k --keepParent dist/app/Bosun.app dist/Bosun-pr48-macOS-arm64.zip
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bosun-app-test-macos-arm64
+          path: dist/Bosun-pr48-macOS-arm64.zip
           if-no-files-found: error
