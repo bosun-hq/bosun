@@ -11,7 +11,7 @@ const SETTING_LEAVING: &str = "leaving-account-v0";
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Left {
+pub(super) enum Left {
     Done,
     /// The daemon is in another account, or in none.
     NotIn,
@@ -28,7 +28,7 @@ fn stopped_daemon_account(home: Option<&Path>) -> Option<String> {
 }
 
 #[cfg(unix)]
-fn ask_daemon(client: &mut editor::LocalPairClient, message: &Value, answer: &str) -> Result<Value, String> {
+pub(super) fn ask_daemon(client: &mut editor::LocalPairClient, message: &Value, answer: &str) -> Result<Value, String> {
     client.send_line(&message.to_string()).map_err(|err| err.to_string())?;
     let line = client.recv_line(ANSWER_TIMEOUT).map_err(|err| err.to_string())?;
     let reply: Value = serde_json::from_str(&line.ok_or("the daemon closed the connection")?).map_err(|err| err.to_string())?;
@@ -41,7 +41,7 @@ fn ask_daemon(client: &mut editor::LocalPairClient, message: &Value, answer: &st
 
 /// Blocks until this computer's daemon has left `account`.
 #[cfg(unix)]
-fn leave(account: &str, sockets: Option<&Path>, home: Option<&Path>, cli: Option<&Path>) -> Result<Left, String> {
+pub(super) fn leave(account: &str, sockets: Option<&Path>, home: Option<&Path>, cli: Option<&Path>) -> Result<Left, String> {
     let socket = editor::resolve_local_socket_dir(sockets).map(|dir| dir.join("local-relay.sock"));
     if let Some(mut client) = socket.and_then(|path| editor::LocalPairClient::connect_path(&path, 2 * 1024 * 1024).ok()) {
         let status = ask_daemon(&mut client, &json!({ "v": 0, "t": "local_status" }), "local_status_result")?;
@@ -74,7 +74,7 @@ fn leave(account: &str, sockets: Option<&Path>, home: Option<&Path>, cli: Option
 }
 
 #[cfg(not(unix))]
-fn leave(_: &str, _: Option<&Path>, _: Option<&Path>, _: Option<&Path>) -> Result<Left, String> {
+pub(super) fn leave(_: &str, _: Option<&Path>, _: Option<&Path>, _: Option<&Path>) -> Result<Left, String> {
     Ok(Left::NotIn)
 }
 

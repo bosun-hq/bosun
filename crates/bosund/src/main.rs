@@ -226,7 +226,11 @@ enum Commands {
         action: ArtifactCommand,
     },
     /// Print version string (`bosun <VERSION>`).
-    Version,
+    Version {
+        /// Print it as JSON, with the commit it was built from.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -574,8 +578,12 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
 
-    if matches!(command, Commands::Version) {
-        println!("bosun {}", bosund::VERSION);
+    if let Commands::Version { json } = command {
+        if json {
+            println!("{}", json!({ "version": bosund::VERSION, "commit": bosund::BUILD_COMMIT }));
+        } else {
+            println!("bosun {}", bosund::VERSION);
+        }
         return ExitCode::SUCCESS;
     }
 
@@ -683,10 +691,7 @@ fn main() -> ExitCode {
             } => cmd_quota(paths, &runtime, manual, json).await.map(done),
             Commands::Task { action } => cmd_task(paths, action).await.map(done),
             Commands::Artifact { action } => cmd_artifact(paths, action).await.map(done),
-            Commands::Version => {
-                println!("bosun {}", bosund::VERSION);
-                Ok(ExitCode::SUCCESS)
-            }
+            Commands::Version { .. } => unreachable!("answered above"),
         }
     });
 

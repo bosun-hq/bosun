@@ -1269,7 +1269,7 @@ async fn write_local_pair_json(
     msg: &Value,
 ) -> Result<(), RelayError> {
     editor::verify_local_relay_inode(socket_path, uid, inode)
-        .map_err(|e| RelayError::Transport(e.to_string()))?;
+        .map_err(|e| RelayError::LocalSocket(e.to_string()))?;
     let bytes = canonical_bytes(msg).map_err(|e| RelayError::Crypto(e.to_string()))?;
     if bytes.len() > PAIR_MAX_BYTES || bytes.contains(&b'\n') {
         return Err(RelayError::Protocol("pair_limit".into()));
@@ -1277,15 +1277,15 @@ async fn write_local_pair_json(
     write_half
         .write_all(&bytes)
         .await
-        .map_err(|e| RelayError::Transport(e.to_string()))?;
+        .map_err(|e| RelayError::LocalSocket(e.to_string()))?;
     write_half
         .write_all(b"\n")
         .await
-        .map_err(|e| RelayError::Transport(e.to_string()))?;
+        .map_err(|e| RelayError::LocalSocket(e.to_string()))?;
     write_half
         .flush()
         .await
-        .map_err(|e| RelayError::Transport(e.to_string()))
+        .map_err(|e| RelayError::LocalSocket(e.to_string()))
 }
 
 #[cfg(unix)]
@@ -1296,10 +1296,10 @@ async fn read_local_pair_json(
     let mut line = String::new();
     let n = tokio::time::timeout(timeout, reader.read_line(&mut line))
         .await
-        .map_err(|_| RelayError::Transport("Timed out waiting for local pairing message".into()))?
-        .map_err(|e| RelayError::Transport(e.to_string()))?;
+        .map_err(|_| RelayError::LocalSocket("Timed out waiting for local pairing message".into()))?
+        .map_err(|e| RelayError::LocalSocket(e.to_string()))?;
     if n == 0 {
-        return Err(RelayError::Transport("Local pairing socket closed".into()));
+        return Err(RelayError::LocalSocket("Local pairing socket closed".into()));
     }
     if line.len() > PAIR_MAX_BYTES + 1 {
         return Err(RelayError::Protocol("pair_limit".into()));
@@ -1339,12 +1339,12 @@ pub async fn run_local_machine_pair_sponsor(
     let _ = relay_origin_of(ws_url)?;
 
     let (std_stream, inode, uid) = editor::connect_verified_unix_stream(pair_sock_path)
-        .map_err(|e| RelayError::Transport(e.to_string()))?;
+        .map_err(|e| RelayError::LocalSocket(e.to_string()))?;
     std_stream
         .set_nonblocking(true)
-        .map_err(|e| RelayError::Transport(e.to_string()))?;
+        .map_err(|e| RelayError::LocalSocket(e.to_string()))?;
     let unix_stream = tokio::net::UnixStream::from_std(std_stream)
-        .map_err(|e| RelayError::Transport(e.to_string()))?;
+        .map_err(|e| RelayError::LocalSocket(e.to_string()))?;
     let (read_half, mut write_half) = unix_stream.into_split();
     let mut reader = BufReader::new(read_half);
 

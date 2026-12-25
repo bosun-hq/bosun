@@ -1028,6 +1028,9 @@ pub struct SettingsView {
     /// Set while this computer could run tasks for the account and does not yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_machine_offer: Option<LocalMachineOffer>,
+    /// The computer that this app runs on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_machine: Option<LocalMachineView>,
     /// The person has seen the page with the agents of this computer.
     #[serde(default)]
     pub agent_setup_done: bool,
@@ -1049,6 +1052,29 @@ pub struct PendingAccountView {
     /// A device of the account answered, and the keys are on their way.
     #[serde(default)]
     pub joining: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalMachineView {
+    pub name: String,
+    pub platform: String,
+    /// Set only while the computer is being connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<LocalMachineStep>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LocalMachineStep {
+    /// The background service is installed, or replaced by the one of this app.
+    Installing,
+    /// It runs, and is not ready yet.
+    Starting,
+    /// It joins the account.
+    Pairing,
+    /// It is in the account, and comes online.
+    Connecting,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -134,6 +134,9 @@ pub struct LocalDaemonStatus {
     /// The daemon waits on `pair.sock` for an account to join.
     #[serde(default)]
     pub can_pair: bool,
+    /// What the daemon was built from.
+    #[serde(default)]
+    pub commit: Option<String>,
     pub socket_path: Option<PathBuf>,
 }
 
@@ -571,6 +574,26 @@ pub fn locate_bundled_bosun_cli(explicit_override: Option<&Path>) -> Option<Path
         .and_then(|path| canonicalize_valid_cli(&path))
 }
 
+/// Whether the daemon of this computer is a `launchd` service of the installed app.
+pub(crate) fn is_service_managed(cli: &Path, bosun_home: Option<&Path>, socket_dir: Option<&Path>) -> bool {
+    cfg!(target_os = "macos")
+        && is_app_bundle_helper_cli(cli)
+        && !should_skip_launchd_for_daemon(
+            cli,
+            bosun_home,
+            socket_dir,
+            env::var_os("BOSUN_HOME").as_deref(),
+            env::var_os("BOSUN_LOCAL_SOCKET_DIR").as_deref(),
+        )
+}
+
+/// What the daemon in this app was built from. Unknown for a development build.
+pub(crate) fn bundled_commit(cli: &Path) -> Option<String> {
+    let output = Command::new(cli).args(["version", "--json"]).stdin(Stdio::null()).output().ok()?;
+    let version: Value = serde_json::from_slice(&output.stdout).ok()?;
+    version["commit"].as_str().map(str::to_owned)
+}
+
 /// Starts the bundled Bosun daemon.
 ///
 /// - In packaged macOS app runs (no isolated `bosun_home` / `socket_dir` overrides, no
@@ -587,29 +610,21 @@ pub fn start_bundled_bosun_daemon(
 ) -> Result<Option<std::process::Child>, EditorError> {
     let resolved_cli = canonicalize_valid_cli(cli_path).ok_or(EditorError::DaemonUnavailable)?;
     let is_ts_script = resolved_cli.extension().and_then(|e| e.to_str()) == Some("ts");
-    let env_bosun_home = env::var_os("BOSUN_HOME");
-    let env_socket_dir = env::var_os("BOSUN_LOCAL_SOCKET_DIR");
-    let skip_launchd = should_skip_launchd_for_daemon(
-        &resolved_cli,
-        bosun_home,
-        socket_dir,
-        env_bosun_home.as_deref(),
-        env_socket_dir.as_deref(),
-    );
 
-    #[cfg(target_os = "macos")]
-    if !skip_launchd && is_app_bundle_helper_cli(&resolved_cli) {
-        let status = Command::new(&resolved_cli)
-            .arg("service")
-            .arg("install")
-            .arg("--bin")
+    if is_service_managed(&resolved_cli, bosun_home, socket_dir) {
+        let installed = Command::new(&resolved_cli)
+            .args(["service", "install", "--bin"])
             .arg(&resolved_cli)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if status.is_ok_and(|s| s.success()) {
-            return Ok(None);
+            .output();
+        match installed {
+            Ok(output) if output.status.success() => return Ok(None),
+            // It still runs until the computer restarts, and this app starts it again then.
+            Ok(output) => tracing::warn!(
+                reason = %String::from_utf8_lossy(&output.stderr).trim(),
+                "the background service was not installed, so the daemon starts without it"
+            ),
+            Err(err) => tracing::warn!(%err, "the background service was not installed, so the daemon starts without it"),
         }
     }
 
@@ -705,6 +720,7 @@ pub fn inspect_local_daemon(
                     status.running = true;
                     status.socket_path = Some(sock_path);
                     status.can_pair = sock_dir.join("pair.sock").exists();
+                    status.commit = val.get("commit").and_then(Value::as_str).map(str::to_owned);
                     status.device_id = val
                         .get("device")
                         .and_then(Value::as_str)

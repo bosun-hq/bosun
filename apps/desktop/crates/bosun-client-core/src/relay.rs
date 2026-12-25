@@ -63,6 +63,9 @@ pub enum RelayError {
     Crypto(String),
     #[error("Relay channel closed")]
     Closed,
+    /// The daemon of this computer could not be reached or ended the talk.
+    #[error("Local socket error: {0}")]
+    LocalSocket(String),
 }
 
 /// Deterministic exponential backoff schedule for relay reconnects.

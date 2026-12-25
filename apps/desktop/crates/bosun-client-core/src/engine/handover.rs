@@ -3,9 +3,10 @@
 //! signing in again does not add another device, and lends them to its own daemon, which answers
 //! sign-ins while the app is closed.
 
+use super::local_machine::{LocalDaemon, blocking, local_error};
+use super::local_sign_out::{ask_daemon, leave};
 use super::*;
 
-const LOCAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// As many as the account service accepts announcements in an hour.
 const HANDOVERS_PER_HOUR: usize = 5;
 
@@ -23,23 +24,6 @@ impl AnsweredSignIns {
             self.0.push_back(now);
         }
         admitted
-    }
-}
-
-fn local_error(code: &str) -> EngineError {
-    EngineError::LocalMachine { code: code.to_owned() }
-}
-
-/// One request to the daemon of this computer.
-#[cfg(unix)]
-fn ask_daemon(client: &mut editor::LocalPairClient, message: &Value, answer: &str) -> Result<Value, String> {
-    client.send_line(&message.to_string()).map_err(|err| err.to_string())?;
-    let line = client.recv_line(LOCAL_TIMEOUT).map_err(|err| err.to_string())?.ok_or("closed")?;
-    let reply: Value = serde_json::from_str(&line).map_err(|err| err.to_string())?;
-    if reply["t"] == answer {
-        Ok(reply)
-    } else {
-        Err(reply["code"].as_str().unwrap_or("unexpected_answer").to_owned())
     }
 }
 
@@ -144,7 +128,7 @@ impl ClientEngine {
             Outcome::ReusedExisting { .. } | Outcome::AutoEnrolled { .. } => self.lend_identity(),
             Outcome::RefusedForeignAccount { .. } => {
                 // Someone who said no is not asked again; Settings still offers it.
-                let declined = self.local_machine_declined();
+                let declined = self.local_machine_allowed() == Some(false);
                 let _ = self.mutate(|d| {
                     d.state.settings.local_machine_offer =
                         Some(if declined { LocalMachineOffer::Available } else { LocalMachineOffer::OtherAccount });
@@ -153,17 +137,6 @@ impl ClientEngine {
             }
             _ => {}
         }
-    }
-
-    fn local_machine_declined(&self) -> bool {
-        let AuthState::SignedIn { account_id, .. } = &self.state().auth_state else {
-            return false;
-        };
-        let store = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
-        store.as_ref()
-            .and_then(|store| store.get_setting(Some(account_id), SETTING_LOCAL_MACHINE_ALLOWED).ok().flatten())
-            .and_then(|allowed| allowed.as_bool())
-            == Some(false)
     }
 
     /// Best effort: a daemon from before this does not know the message.
@@ -214,75 +187,22 @@ impl ClientEngine {
     /// The person agreed: this computer leaves the account it is in, and joins the one signed in to.
     /// Its conversations stay on it, and those of the old account never go to the new one.
     pub(super) async fn switch_local_machine_account(&self) -> Result<ActionOutcome, EngineError> {
-        #[cfg(not(unix))]
-        return Err(local_error("local_switch_failed"));
-        #[cfg(unix)]
-        {
-            let (account, socket_dir, home, cli) = {
-                let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-                let AuthState::SignedIn { account_id, .. } = &d.state.auth_state else {
-                    return Err(local_error("local_switch_failed"));
-                };
-                (account_id.clone(), d.local_socket_dir.clone(), d.local_daemon_home.clone(), d.bundled_cli_bin.clone())
+        let daemon = LocalDaemon::of(&self.inner.data.lock().unwrap_or_else(|e| e.into_inner()));
+        blocking(move || {
+            let status = daemon.inspect();
+            let Some(old) = status.account_id.filter(|_| status.paired) else {
+                return Ok(());
             };
-            tokio::task::spawn_blocking(move || {
-                let reached = connect_daemon(socket_dir.as_deref());
-                let (mut daemon, status) = match reached {
-                    Ok(reached) => reached,
-                    // It has to run to leave its account.
-                    Err(_) => {
-                        let cli = editor::locate_bundled_bosun_cli(cli.as_deref()).ok_or("local_cli_missing")?;
-                        editor::start_bundled_bosun_daemon(&cli, home.as_deref(), socket_dir.as_deref())
-                            .map_err(|_| "local_service_failed")?;
-                        let deadline = std::time::Instant::now() + Duration::from_secs(8);
-                        loop {
-                            if let Ok(reached) = connect_daemon(socket_dir.as_deref()) {
-                                break reached;
-                            }
-                            if std::time::Instant::now() >= deadline {
-                                return Err("local_service_timeout");
-                            }
-                            std::thread::sleep(Duration::from_millis(100));
-                        }
-                    }
-                };
-                let Some(old) = status["pairedAccount"].as_str().filter(|old| *old != account) else {
-                    return Ok(());
-                };
-                let leave = json!({
-                    "v": 0, "t": "local_upgrade_account", "action": "detach", "account": old,
-                    "relay": status["pairedRelay"], "daemonInstanceId": status["daemonInstanceId"],
-                });
-                ask_daemon(&mut daemon, &leave, "local_upgrade_account_result")
-                    .map(|_| ())
-                    .map_err(|_| "local_switch_failed")
-            })
-            .await
-            .map_err(|_| local_error("local_switch_failed"))?
-            .map_err(local_error)?;
-            // After it left, the daemon takes a moment until it can join again.
-            use LocalMachineReconcileOutcome as Outcome;
-            let deadline = std::time::Instant::now() + Duration::from_secs(20);
-            loop {
-                let outcome = self.reconcile_local_machine().await?;
-                match outcome {
-                    Outcome::ReusedExisting { .. } | Outcome::AutoEnrolled { .. } => {
-                        self.local_machine_checked(&outcome);
-                        return Ok(ActionOutcome::LocalMachineReconciled(outcome));
-                    }
-                    Outcome::PreservedLocalOnly { .. } | Outcome::RefusedForeignAccount { .. }
-                        if std::time::Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(500)).await,
-                    Outcome::RefusedRevoked { .. } => return Err(local_error("local_removed")),
-                    _ => {
-                        // The offer stays, so that the person can try again.
-                        let _ = self.mutate(|d| {
-                            d.state.settings.local_machine_offer = Some(LocalMachineOffer::Available);
-                            Ok(())
-                        });
-                        return Err(local_error("local_switch_failed"));
-                    }
-                }
-            }
+            leave(&old, daemon.sockets.as_deref(), daemon.home.as_deref(), daemon.cli.as_deref()).map_err(|err| {
+                tracing::warn!(%err, "this computer did not leave the account it is in");
+                "local_switch_failed"
+            })?;
+            Ok(())
+        })
+        .await?;
+        match self.connect_local_machine().await? {
+            LocalMachineReconcileOutcome::RefusedForeignAccount { .. } => Err(local_error("local_switch_failed")),
+            outcome => Ok(ActionOutcome::LocalMachineReconciled(outcome)),
         }
     }
 }

@@ -1,0 +1,489 @@
+//! Adds this computer to the account: starts its daemon if none runs, and enrolls it over `pair.sock`.
+//!
+//! Everything that starts or enrolls needs the person's yes, once per account. The steps shown are the ones
+//! being taken, and each way to fail has a code that the app explains (`local-machine-text.ts`).
+
+use super::*;
+use crate::state::{LocalMachineStep, LocalMachineView};
+use LocalMachineReconcileOutcome as Outcome;
+
+/// How long a daemon that was just started, or that just left an account, may take to be ready.
+const READY_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a computer that joined may take to come online for the account.
+const ONLINE_TIMEOUT: Duration = Duration::from_secs(30);
+const PAIR_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub(super) fn local_error(code: &str) -> EngineError {
+    EngineError::LocalMachine { code: code.to_owned() }
+}
+
+/// This computer as settings show it.
+pub(super) fn this_computer() -> LocalMachineView {
+    LocalMachineView {
+        name: crate::device_name::computer_name(),
+        platform: std::env::consts::OS.to_owned(),
+        step: None,
+    }
+}
+
+/// Asks until there is an answer, less and less often: a daemon that refuses this app would refuse every try.
+fn ask_until<T>(limit: Duration, mut ask: impl FnMut() -> Result<Option<T>, &'static str>) -> Result<T, &'static str> {
+    let waits = BackoffSchedule { initial_ms: 50, max_ms: 1_000 };
+    let deadline = std::time::Instant::now() + limit;
+    let mut attempt = 0;
+    loop {
+        if let Some(answer) = ask()? {
+            return Ok(answer);
+        }
+        attempt += 1;
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err("local_service_timeout");
+        }
+        std::thread::sleep(waits.delay_for_attempt(attempt).min(left));
+    }
+}
+
+/// Where the daemon of this computer is found.
+#[derive(Clone)]
+pub(super) struct LocalDaemon {
+    pub(super) sockets: Option<PathBuf>,
+    pub(super) home: Option<PathBuf>,
+    pub(super) cli: Option<PathBuf>,
+}
+
+impl LocalDaemon {
+    pub(super) fn of(d: &EngineData) -> Self {
+        Self { sockets: d.local_socket_dir.clone(), home: d.local_daemon_home.clone(), cli: d.bundled_cli_bin.clone() }
+    }
+
+    pub(super) fn inspect(&self) -> editor::LocalDaemonStatus {
+        editor::inspect_local_daemon(self.sockets.as_deref(), self.home.as_deref())
+    }
+
+    /// Installs or starts the service. It also replaces a running daemon that came with an earlier app.
+    pub(super) fn start(&self) -> Result<Option<std::process::Child>, &'static str> {
+        let cli = editor::locate_bundled_bosun_cli(self.cli.as_deref()).ok_or("local_cli_missing")?;
+        editor::start_bundled_bosun_daemon(&cli, self.home.as_deref(), self.sockets.as_deref()).map_err(|err| {
+            tracing::warn!(%err, "the daemon of this computer did not start");
+            "local_service_failed"
+        })
+    }
+
+    /// Waits until `ready` says so. A process that ended without getting there will not get there later.
+    pub(super) fn wait(
+        &self,
+        mut child: Option<std::process::Child>,
+        ready: impl Fn(&editor::LocalDaemonStatus) -> bool,
+    ) -> Result<editor::LocalDaemonStatus, &'static str> {
+        ask_until(READY_TIMEOUT, || {
+            let ended = child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))));
+            let status = self.inspect();
+            match ready(&status) {
+                true => Ok(Some(status)),
+                false if ended => Err("local_service_failed"),
+                false => Ok(None),
+            }
+        })
+    }
+
+    /// Whether the daemon that runs is the one of an earlier version of this app.
+    pub(super) fn is_outdated(&self, status: &editor::LocalDaemonStatus) -> bool {
+        status.running
+            && editor::locate_bundled_bosun_cli(self.cli.as_deref()).is_some_and(|cli| {
+                editor::is_service_managed(&cli, self.home.as_deref(), self.sockets.as_deref())
+                    && editor::bundled_commit(&cli).is_some_and(|commit| status.commit.as_ref() != Some(&commit))
+            })
+    }
+}
+
+/// Runs what blocks (sockets, processes) off the async threads.
+pub(super) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, &'static str> + Send + 'static,
+) -> Result<T, EngineError> {
+    tokio::task::spawn_blocking(work).await.map_err(|_| local_error("local_service_failed"))?.map_err(local_error)
+}
+
+/// Whose the daemon of this computer is, by verified account, relay and device list, never by its name.
+enum Found {
+    Ours(String),
+    Foreign(Outcome),
+    Removed(String),
+    /// It is in no account, or there is none yet.
+    Free,
+}
+
+/// What the account and this app are while the daemon joins.
+struct Target {
+    account: String,
+    relay: String,
+    own: DeviceIdentity,
+    list: DeviceList,
+    daemon: LocalDaemon,
+}
+
+impl Target {
+    fn classify(&self, status: &editor::LocalDaemonStatus) -> Found {
+        let foreign = || {
+            Found::Foreign(Outcome::RefusedForeignAccount {
+                existing_account: status.account_id.clone(),
+                existing_relay: status.paired_relay.clone(),
+            })
+        };
+        if !status.paired {
+            let other = status.account_id.as_ref().is_some_and(|account| *account != self.account);
+            return if other && !status.local_mode { foreign() } else { Found::Free };
+        }
+        if status.account_id.as_ref() != Some(&self.account)
+            || !status.paired_relay.as_deref().is_some_and(|relay| relay_origins_match(relay, &self.relay))
+        {
+            return foreign();
+        }
+        match status.device_id.as_ref().and_then(|id| Some((id, self.list.get(id)?))) {
+            Some((id, info)) if info.revoked_seq.is_some() => Found::Removed(id.clone()),
+            Some((id, info)) if info.role == DeviceRole::Machine => Found::Ours(id.clone()),
+            _ => foreign(),
+        }
+    }
+}
+
+/// Lets the next look at the daemon happen, however this one ends.
+struct InFlight(ClientEngine);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let _ = self.0.mutate(|d| {
+            d.local_machine_reconcile_in_flight = false;
+            if let Some(local) = d.state.settings.local_machine.as_mut() {
+                local.step = None;
+            }
+            Ok(())
+        });
+    }
+}
+
+impl ClientEngine {
+    /// The person agreed to run tasks on this computer. Starts its daemon and adds it to the account.
+    pub async fn reconcile_local_machine(&self) -> Result<LocalMachineReconcileOutcome, EngineError> {
+        self.set_local_machine_allowed(true);
+        self.reconcile_local_machine_and_offer(true).await
+    }
+
+    /// The same, and it ends only when the computer is there for the account, or with the reason why not.
+    pub(super) async fn connect_local_machine(&self) -> Result<Outcome, EngineError> {
+        // The app may be looking at the daemon by itself just now.
+        let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
+        let outcome = loop {
+            match self.reconcile_local_machine().await? {
+                Outcome::Skipped if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                outcome => break outcome,
+            }
+        };
+        self.local_machine_checked(&outcome);
+        let device = match &outcome {
+            Outcome::ReusedExisting { device_id } | Outcome::AutoEnrolled { device_id } => device_id.clone(),
+            // The question whether the computer changes accounts follows.
+            Outcome::RefusedForeignAccount { .. } => return Ok(outcome),
+            Outcome::RefusedRevoked { .. } => return Err(local_error("local_removed")),
+            Outcome::NotSignedIn => return Err(local_error("account_unreachable")),
+            Outcome::Skipped | Outcome::AwaitingConsent => return Err(local_error("local_service_timeout")),
+        };
+        self.local_machine_step(LocalMachineStep::Connecting);
+        let deadline = tokio::time::Instant::now() + ONLINE_TIMEOUT;
+        let online = loop {
+            if self.state().machines.iter().any(|m| m.id == device && m.is_local && m.online) {
+                break true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break false;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let _ = self.mutate(|d| {
+            if let Some(local) = d.state.settings.local_machine.as_mut() {
+                local.step = None;
+            }
+            if !online {
+                d.state.settings.local_machine_offer = Some(LocalMachineOffer::Available);
+            }
+            Ok(())
+        });
+        if online { Ok(outcome) } else { Err(local_error("local_not_online")) }
+    }
+
+    fn local_machine_step(&self, step: LocalMachineStep) {
+        let _ = self.mutate(|d| {
+            d.state.settings.local_machine.get_or_insert_with(this_computer).step = Some(step);
+            Ok(())
+        });
+    }
+
+    pub(super) fn set_local_machine_allowed(&self, allowed: bool) {
+        if let AuthState::SignedIn { account_id, .. } = &self.state().auth_state {
+            persist_account_setting(&self.inner.store, account_id, SETTING_LOCAL_MACHINE_ALLOWED, Value::Bool(allowed));
+        }
+    }
+
+    pub(super) fn local_machine_allowed(&self) -> Option<bool> {
+        let AuthState::SignedIn { account_id, .. } = &self.state().auth_state else {
+            return None;
+        };
+        let store = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
+        store.as_ref()?.get_setting(Some(account_id), SETTING_LOCAL_MACHINE_ALLOWED).ok()??.as_bool()
+    }
+
+    /// With `agreed` false, which is the check after each connection, it starts or enrolls the daemon only if the
+    /// person agreed before; otherwise it offers to.
+    pub(super) async fn reconcile_local_machine_and_offer(&self, agreed: bool) -> Result<Outcome, EngineError> {
+        let result = self.reconcile_local_machine_if_allowed(agreed).await;
+        let offer = match &result {
+            // These leave the offer as it is.
+            Ok(Outcome::AwaitingConsent | Outcome::Skipped | Outcome::NotSignedIn) => return result,
+            Ok(Outcome::RefusedRevoked { .. }) | Err(_) => Some(LocalMachineOffer::Available),
+            Ok(_) => None,
+        };
+        let _ = self.mutate(|d| {
+            d.state.settings.local_machine_offer = offer;
+            Ok(())
+        });
+        result
+    }
+
+    #[cfg(not(unix))]
+    async fn reconcile_local_machine_if_allowed(&self, _agreed: bool) -> Result<Outcome, EngineError> {
+        Ok(Outcome::Skipped)
+    }
+
+    #[cfg(unix)]
+    async fn reconcile_local_machine_if_allowed(&self, agreed: bool) -> Result<Outcome, EngineError> {
+        let (target, relay_handle) = {
+            let mut d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            if d.mode != EngineMode::Live || d.local_device_revoked || d.local_machine_reconcile_in_flight {
+                return Ok(Outcome::Skipped);
+            }
+            let AuthState::SignedIn { account_id, .. } = &d.state.auth_state else {
+                return Ok(Outcome::NotSignedIn);
+            };
+            let Some(list) = d.device_list.as_ref().filter(|list| {
+                list.head().is_some() && list.require_active(&d.identity.device, Some(DeviceRole::Client)).is_ok()
+            }) else {
+                return Ok(Outcome::NotSignedIn);
+            };
+            let target = Target {
+                account: account_id.clone(),
+                relay: d.state.settings.relay_url.clone(),
+                own: d.identity.clone(),
+                list: list.clone(),
+                daemon: LocalDaemon::of(&d),
+            };
+            d.local_machine_reconcile_in_flight = true;
+            (target, d.relay_handle.clone())
+        };
+        let _in_flight = InFlight(self.clone());
+        let outcome = self.look_at_local_machine(&target, agreed).await;
+        match &outcome {
+            Ok(Outcome::AwaitingConsent) => {}
+            Ok(done) => {
+                let device = match done {
+                    Outcome::ReusedExisting { device_id } | Outcome::AutoEnrolled { device_id } => Some(device_id),
+                    _ => None,
+                };
+                let _ = self.mutate(|d| {
+                    d.local_machine_device_id = device.cloned();
+                    d.local_machine_reconciled_key = Some((target.account.clone(), target.relay.clone()));
+                    for m in &mut d.state.machines {
+                        m.is_local = Some(&m.id) == device;
+                    }
+                    Ok(())
+                });
+                if device.is_some() && let Some(relay) = relay_handle {
+                    let _ = relay.subscribe_discovery_after(target.account.clone(), None).await;
+                }
+            }
+            // Who pressed the button reads the reason there. Otherwise a notice says it once.
+            Err(err) if !agreed => {
+                let _ = self.mutate(|d| {
+                    push_dedup_local_machine_notice(
+                        d,
+                        &err.to_string(),
+                        NoticeTone::Warning,
+                        "这台电脑没有接入".into(),
+                        Some("可以到“设置 → 机器与服务”里重试。".into()),
+                    );
+                    Ok(())
+                });
+            }
+            Err(_) => {}
+        }
+        outcome
+    }
+
+    #[cfg(unix)]
+    async fn look_at_local_machine(&self, target: &Target, agreed: bool) -> Result<Outcome, EngineError> {
+        let inspect = || {
+            let daemon = target.daemon.clone();
+            blocking(move || {
+                let status = daemon.inspect();
+                Ok((daemon.is_outdated(&status), status))
+            })
+        };
+        let set_running = |running: bool| {
+            let _ = self.mutate(|d| {
+                d.state.settings.local_daemon_running = running;
+                Ok(())
+            });
+        };
+        let (outdated, mut status) = inspect().await?;
+        set_running(status.running);
+        let mut found = target.classify(&status);
+        if let Found::Foreign(outcome) = found {
+            return Ok(outcome);
+        }
+        let device = match &found {
+            Found::Ours(id) | Found::Removed(id) => Some(id.clone()),
+            _ => None,
+        };
+        // A new daemon ends the work of the old one, so that waits for the next start of the app.
+        let replace = outdated && !status.device_id.as_ref().is_some_and(|id| self.has_running_threads(id));
+        if matches!(found, Found::Ours(_)) && status.running && !replace {
+            return Ok(Outcome::ReusedExisting { device_id: device.unwrap_or_default() });
+        }
+        if !agreed {
+            let allowed = self.local_machine_allowed();
+            if let Found::Removed(device_id) = found {
+                return Ok(Outcome::RefusedRevoked { device_id });
+            }
+            if allowed != Some(true) {
+                self.mutate(|d| {
+                    d.state.settings.local_machine_offer = Some(match allowed {
+                        Some(_) => LocalMachineOffer::Available,
+                        None => LocalMachineOffer::Ask,
+                    });
+                    if let Some(device) = &device {
+                        for m in &mut d.state.machines {
+                            m.is_local = m.id == *device;
+                        }
+                        d.local_machine_device_id = Some(device.clone());
+                    }
+                    Ok(())
+                })?;
+                return Ok(Outcome::AwaitingConsent);
+            }
+        }
+        if let Found::Removed(_) = found {
+            // It leaves the account that took it out, and comes back as a new device.
+            self.local_machine_step(LocalMachineStep::Starting);
+            let (daemon, account) = (target.daemon.clone(), target.account.clone());
+            blocking(move || {
+                local_sign_out::leave(&account, daemon.sockets.as_deref(), daemon.home.as_deref(), daemon.cli.as_deref())
+                    .map_err(|err| {
+                        tracing::warn!(%err, "the daemon did not leave the account");
+                        "local_removed"
+                    })
+            })
+            .await?;
+            let old = device.clone();
+            let daemon = target.daemon.clone();
+            // The old one takes a moment to stop.
+            let _ = blocking(move || daemon.wait(None, |status| !status.running || status.device_id != old)).await;
+            status = inspect().await?.1;
+            found = target.classify(&status);
+            if let Found::Removed(device_id) = found {
+                return Ok(Outcome::RefusedRevoked { device_id });
+            }
+        }
+        let ready = |status: &editor::LocalDaemonStatus| status.paired || status.can_pair;
+        if replace || !status.running || !(status.paired || status.can_pair) {
+            if replace || !status.running {
+                self.local_machine_step(LocalMachineStep::Installing);
+                let daemon = target.daemon.clone();
+                let child = blocking(move || daemon.start()).await?;
+                self.local_machine_step(LocalMachineStep::Starting);
+                let daemon = target.daemon.clone();
+                let old = status.commit.clone();
+                status = blocking(move || {
+                    daemon.wait(child, |status| status.running && ready(status) && (!replace || status.commit != old))
+                })
+                    .await
+                    .inspect_err(|_| set_running(false))?;
+            } else {
+                // One that just left an account opens its door again. A daemon of an earlier version does not.
+                self.local_machine_step(LocalMachineStep::Starting);
+                let daemon = target.daemon.clone();
+                status = blocking(move || {
+                    daemon.wait(None, ready).or_else(|_| {
+                        let child = daemon.start()?;
+                        daemon.wait(child, ready).map_err(|_| "local_app_refused")
+                    })
+                })
+                .await?;
+            }
+            set_running(status.running);
+            found = target.classify(&status);
+        }
+        match found {
+            Found::Foreign(outcome) => return Ok(outcome),
+            Found::Removed(device_id) => return Ok(Outcome::RefusedRevoked { device_id }),
+            Found::Ours(device_id) => return Ok(Outcome::ReusedExisting { device_id }),
+            Found::Free => {}
+        }
+
+        self.local_machine_step(LocalMachineStep::Pairing);
+        let socket = editor::resolve_local_socket_dir(target.daemon.sockets.as_deref())
+            .map(|dir| dir.join("pair.sock"))
+            .ok_or_else(|| local_error("local_service_failed"))?;
+        let paired = run_local_machine_pair_sponsor(
+            &socket, &target.relay, &target.account, &target.own, target.list.clone(), PAIR_TIMEOUT,
+        )
+        .await;
+        match paired {
+            Ok(joined) => {
+                let device_id = joined.machine_device_id;
+                self.mutate(|d| {
+                    apply_verified_dev_entries(d, joined.updated_entries, &self.inner.store);
+                    d.local_machine_last_notice_key = None;
+                    Ok(())
+                })?;
+                Ok(Outcome::AutoEnrolled { device_id })
+            }
+            Err(RelayError::Protocol(code)) if code == "revoked" => {
+                Ok(Outcome::RefusedRevoked { device_id: status.device_id.unwrap_or_default() })
+            }
+            Err(err) => {
+                tracing::warn!(%err, "this computer did not join the account");
+                Err(local_error(match err {
+                    RelayError::LocalSocket(_) => "local_app_refused",
+                    RelayError::Transport(_) => "account_unreachable",
+                    _ => "local_pair_failed",
+                }))
+            }
+        }
+    }
+
+    /// As far as this app knows. It read that from the daemon or the account before.
+    pub(super) fn has_running_threads(&self, device: &str) -> bool {
+        let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+        d.thread_details.values().any(|t| t.is_running && t.summary.machine_id == device)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_daemon_that_refuses_is_not_asked_all_the_time() {
+        let mut asked = 0;
+        let refused = ask_until::<()>(Duration::from_secs(2), || {
+            asked += 1;
+            Ok(None)
+        });
+        assert_eq!(refused, Err("local_service_timeout"));
+        assert!((4..=8).contains(&asked), "{asked}");
+        let mut answers = [None, None, Some(7)].into_iter();
+        assert_eq!(ask_until(Duration::from_secs(2), || Ok(answers.next().unwrap())), Ok(7));
+        assert_eq!(ask_until::<()>(Duration::from_secs(2), || Err("local_service_failed")), Err("local_service_failed"));
+    }
+}

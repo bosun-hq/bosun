@@ -2,20 +2,12 @@
 //! first run: whether it was used this way, whether the agent page was done, and which account still
 //! waits for the keys of its account.
 
+use super::local_machine::{LocalDaemon, blocking, local_error};
 use super::*;
 
 const SETTING_LOCAL_USE: &str = "local-use-v0";
 const SETTING_AGENT_SETUP_DONE: &str = "agent-setup-done-v0";
 const SETTING_PENDING_ACCOUNT: &str = "pending-account-v0";
-/// How long a daemon that was just started may take to open its socket.
-const START_TIMEOUT: Duration = Duration::from_secs(8);
-
-fn local_error(code: &str) -> EngineError {
-    EngineError::LocalMachine {
-        code: code.to_owned(),
-    }
-}
-
 pub(super) struct FirstRun {
     pub(super) local_use: bool,
     pub(super) agent_setup_done: bool,
@@ -76,22 +68,6 @@ pub(super) fn clear_local_workspace(d: &mut EngineData) {
     d.state.incoming_tasks.clear();
 }
 
-/// Asks until the daemon answers, less and less often: one that refuses this app would refuse every try.
-fn wait_for_daemon(limit: Duration, mut answers: impl FnMut() -> bool) -> Result<(), &'static str> {
-    let waits = BackoffSchedule { initial_ms: 50, max_ms: 1_000 };
-    let deadline = std::time::Instant::now() + limit;
-    let mut attempt = 0;
-    while !answers() {
-        attempt += 1;
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        if left.is_zero() {
-            return Err("local_service_timeout");
-        }
-        std::thread::sleep(waits.delay_for_attempt(attempt).min(left));
-    }
-    Ok(())
-}
-
 impl ClientEngine {
     fn save_computer_setting(&self, key: &str, value: Value) -> Result<(), EngineError> {
         let guard = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -103,45 +79,39 @@ impl ClientEngine {
 
     /// Starts the bundled daemon if none runs, and works with it directly.
     pub(super) async fn start_local_use(&self) -> Result<(), EngineError> {
-        let (socket_dir, home, cli) = {
+        let daemon = {
             let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
             match d.state.auth_state {
                 AuthState::SignedIn { .. } => return Err(local_error("local_signed_in")),
                 AuthState::LocalOnly if d.relay_handle.is_some() => return Ok(()),
                 _ => {}
             }
-            (
-                d.local_socket_dir.clone(),
-                d.local_daemon_home.clone(),
-                d.bundled_cli_bin.clone(),
-            )
+            LocalDaemon::of(&d)
         };
-        let socket = editor::resolve_local_socket_dir(socket_dir.as_deref())
+        let socket = editor::resolve_local_socket_dir(daemon.sockets.as_deref())
             .map(|dir| dir.join("local-relay.sock"))
             .ok_or_else(|| local_error("local_service_failed"))?;
 
         // A sign-out may have been cut off before the daemon heard of it.
         self.finish_leaving_account().await;
-        // The probes and the service install block, so they stay off the async threads.
-        let started = tokio::task::spawn_blocking(move || {
-            let status = editor::inspect_local_daemon(socket_dir.as_deref(), home.as_deref());
+        let engine = self.clone();
+        blocking(move || {
+            let status = daemon.inspect();
             if status.paired {
                 return Err("local_in_use");
             }
-            if status.running && status.socket_path.is_some() {
+            // A new daemon ends the work of the old one, so that waits for the next start of the app.
+            let replace = daemon.is_outdated(&status)
+                && !status.device_id.as_ref().is_some_and(|id| engine.has_running_threads(id));
+            if status.running && status.socket_path.is_some() && !replace {
                 return Ok(());
             }
-            let cli = editor::locate_bundled_bosun_cli(cli.as_deref()).ok_or("local_cli_missing")?;
-            editor::start_bundled_bosun_daemon(&cli, home.as_deref(), socket_dir.as_deref())
-                .map_err(|_| "local_service_failed")?;
-            wait_for_daemon(START_TIMEOUT, || {
-                editor::inspect_local_daemon(socket_dir.as_deref(), home.as_deref()).socket_path.is_some()
-            })?;
-            Ok(())
+            let child = daemon.start()?;
+            daemon
+                .wait(child, |new| new.socket_path.is_some() && (!replace || new.commit != status.commit))
+                .map(|_| ())
         })
-        .await
-        .map_err(|_| local_error("local_service_failed"))?;
-        started.map_err(local_error)?;
+        .await?;
 
         self.connect_local_relay_internal(Some(socket))
             .await
@@ -237,23 +207,5 @@ impl ClientEngine {
             let _ = client.sign_out(&session.session_cookie).await;
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_daemon_that_refuses_is_not_asked_all_the_time() {
-        let mut asked = 0;
-        let refused = wait_for_daemon(Duration::from_secs(2), || {
-            asked += 1;
-            false
-        });
-        assert_eq!(refused, Err("local_service_timeout"));
-        assert!((4..=8).contains(&asked), "{asked}");
-        let mut answers = [false, false, true].into_iter();
-        assert_eq!(wait_for_daemon(Duration::from_secs(2), || answers.next().unwrap()), Ok(()));
     }
 }

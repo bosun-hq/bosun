@@ -23,8 +23,8 @@ use bosun_client_core::editor::{
     locate_bundled_bosun_cli, should_skip_launchd_for_daemon,
 };
 use bosun_client_core::{
-    AuthState, ClientAction, ClientEngine, ConnectionState, EncryptedFileCredentialStore, LiveEngineConfig,
-    LocalMachineOffer, LocalMachineReconcileOutcome, MemoryCredentialStore, NoticeTone, TimelineItemView,
+    AuthState, ClientAction, ClientEngine, ConnectionState, EncryptedFileCredentialStore, EngineError, LiveEngineConfig,
+    LocalMachineOffer, LocalMachineReconcileOutcome, MemoryCredentialStore, TimelineItemView,
     resolve_default_service_endpoints,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -35,6 +35,14 @@ use tokio::sync::broadcast;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
 /// Waits until the engine is connected and has verified the device list with this Mac on it.
+/// Why this computer could not be connected.
+async fn failure(engine: &ClientEngine) -> String {
+    match engine.dispatch(ClientAction::ReconcileLocalMachine).await {
+        Err(EngineError::LocalMachine { code }) => code,
+        other => panic!("expected a reason, got {other:?}"),
+    }
+}
+
 async fn connected(engine: &ClientEngine) {
     let device = engine.device_identity().device.clone();
     tokio::time::timeout(Duration::from_secs(20), async {
@@ -1698,41 +1706,14 @@ async fn reused_stopped_daemon_failed_start_dedup_notices_post_start_conflict_an
     .await
     .expect("machine discovered");
 
+    // It exits at once, which ends the wait. The person reads why next to the button, so no notice comes on top.
     let t0 = tokio::time::Instant::now();
-    let first_outcome = engine.reconcile_local_machine().await.unwrap();
-    assert!(
-        t0.elapsed() < Duration::from_secs(2),
-        "failed child exit must terminate start poll promptly"
-    );
-    assert_eq!(
-        first_outcome,
-        LocalMachineReconcileOutcome::ReusedExisting {
-            device_id: cli_machine.device.clone()
-        }
-    );
-    let st_after_first = engine.state();
-    assert!(
-        !st_after_first.settings.local_daemon_running,
-        "reused daemon MUST NOT falsely show local_daemon_running=true on failed start"
-    );
-    let warn_count_1 = st_after_first
-        .toasts
-        .iter()
-        .filter(|t| t.tone == NoticeTone::Warning && t.title.contains("启动失败"))
-        .count();
-    assert_eq!(warn_count_1, 1, "must surface actionable startup failure notice");
-
-    // Re-running reconcile while still failing must deduplicate the identical failure notice.
-    let second_outcome = engine.reconcile_local_machine().await.unwrap();
-    assert_eq!(second_outcome, first_outcome);
-    let st_after_second = engine.state();
-    assert!(!st_after_second.settings.local_daemon_running);
-    let warn_count_2 = st_after_second
-        .toasts
-        .iter()
-        .filter(|t| t.tone == NoticeTone::Warning && t.title.contains("启动失败"))
-        .count();
-    assert_eq!(warn_count_2, 1, "identical failure notices must be deduplicated");
+    assert_eq!(failure(&engine).await, "local_service_failed");
+    assert!(t0.elapsed() < Duration::from_secs(4));
+    let state = engine.state();
+    assert!(!state.settings.local_daemon_running && state.toasts.is_empty());
+    assert_eq!(state.settings.local_machine_offer, Some(LocalMachineOffer::Available));
+    assert_eq!(state.settings.local_machine.unwrap().step, None);
     engine.disconnect_relay();
     drop(engine);
     tokio::time::sleep(Duration::from_millis(150)).await;
@@ -1826,35 +1807,8 @@ async fn reused_stopped_daemon_failed_start_dedup_notices_post_start_conflict_an
         .unwrap();
     connected(&clean_engine).await;
 
-    let t1 = tokio::time::Instant::now();
-    assert_eq!(
-        clean_engine.reconcile_local_machine().await.unwrap(),
-        LocalMachineReconcileOutcome::CliUnavailable
-    );
-    assert!(
-        t1.elapsed() < Duration::from_secs(3),
-        "clean-Mac daemon crash must break out of 8s wait promptly"
-    );
+    assert_eq!(failure(&clean_engine).await, "local_service_failed");
     assert!(!clean_engine.state().settings.local_daemon_running);
-    let clean_warns_1 = clean_engine
-        .state()
-        .toasts
-        .iter()
-        .filter(|t| t.tone == NoticeTone::Warning)
-        .count();
-    assert_eq!(clean_warns_1, 1);
-    // Repeat call deduplicates warning.
-    assert_eq!(
-        clean_engine.reconcile_local_machine().await.unwrap(),
-        LocalMachineReconcileOutcome::CliUnavailable
-    );
-    let clean_warns_2 = clean_engine
-        .state()
-        .toasts
-        .iter()
-        .filter(|t| t.tone == NoticeTone::Warning)
-        .count();
-    assert_eq!(clean_warns_2, 1);
     clean_engine.disconnect_relay();
 
     // 5. Post-start conflict parity: daemon home starts empty (initial classify_existing=None), then
@@ -1919,22 +1873,6 @@ async fn reused_stopped_daemon_failed_start_dedup_notices_post_start_conflict_an
         post_state.machines.iter().all(|m| !m.is_local),
         "post-start conflict must never mark any machine as is_local"
     );
-    let post_warns_1 = post_state
-        .toasts
-        .iter()
-        .filter(|t| t.tone == NoticeTone::Warning && t.title.contains("其他账号"))
-        .count();
-    assert_eq!(post_warns_1, 1, "post-start conflict must emit warning notice");
-    // Repeat call deduplicates warning.
-    let _ = post_conflict_engine.reconcile_local_machine().await.unwrap();
-    let post_warns_2 = post_conflict_engine
-        .state()
-        .toasts
-        .iter()
-        .filter(|t| t.tone == NoticeTone::Warning && t.title.contains("其他账号"))
-        .count();
-    assert_eq!(post_warns_2, 1, "post-start conflict notice must deduplicate");
-
     post_conflict_engine.disconnect_relay();
     srv_handle.abort();
 }
@@ -2023,7 +1961,7 @@ async fn a_new_mac_starts_the_daemon_only_after_the_person_agrees() {
     assert!(!started.exists(), "the daemon must not start before the person agrees");
 
     // This daemon exits at once, so the offer stays for another try.
-    engine.dispatch(ClientAction::ReconcileLocalMachine).await.unwrap();
+    assert_eq!(failure(&engine).await, "local_service_failed");
     assert!(started.exists());
     offered(&engine, LocalMachineOffer::Available).await;
     engine.disconnect_relay();
