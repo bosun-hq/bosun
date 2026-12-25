@@ -980,6 +980,16 @@ impl DeviceList {
         self.last_revoke_seq > act_seq
     }
 
+    /// The account key that was made after the last removal and is not active yet, with the time of its entry.
+    pub fn pending_account_key(&self) -> Option<(&str, u64)> {
+        let (key, seq) = self.latest_account_key.as_ref()?;
+        if !self.account_key_publication_suspended() || *seq <= self.last_revoke_seq {
+            return None;
+        }
+        let entry = self.entries.get(usize::try_from(*seq).ok()?.checked_sub(1)?)?;
+        Some((key, entry.get("at")?.as_u64()?))
+    }
+
     pub fn account_key_for_publication(&self, allow_legacy: bool) -> Option<&str> {
         if self.account_key_publication_suspended() {
             return None;
@@ -2346,6 +2356,21 @@ impl Keyring {
             .get(thread)?
             .iter()
             .find_map(|e| e.writer.as_deref())
+    }
+
+    /// The keys of a thread, as the revocation of its writer names them.
+    pub fn cutoff_keys(&self, thread: &str) -> Vec<CutoffKey> {
+        let entries = self.scopes.get(thread).map(Vec::as_slice).unwrap_or_default();
+        let mut keys: Vec<CutoffKey> = entries
+            .iter()
+            .map(|e| CutoffKey {
+                key: e.key_id.clone(),
+                commit: key_commit(&e.secret),
+                from_epoch: e.from_epoch,
+            })
+            .collect();
+        keys.sort_by_key(|k| key_number(&k.key).unwrap_or(0));
+        keys
     }
 
     pub fn known_threads(&self) -> Vec<String> {

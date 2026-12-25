@@ -76,6 +76,8 @@ export async function createAccountHarness() {
   const received: { from: string; msg: Wire }[] = [];
   const mailbox = new Map<string, Wire>();
   const deletions: Wire[] = [];
+  /** Grants of the account's own keys, which its clients made. */
+  const accountGrants: Wire[] = [];
   const blobs = new Map<string, Uint8Array>();
   /** What the relay sent of the thread's log. */
   const delivered: { epoch: number; seq: number }[] = [];
@@ -109,7 +111,7 @@ export async function createAccountHarness() {
         case "hello":
           return this.push({ v: 0, t: "challenge", nonce: b64u(new Uint8Array(32).fill(7)), relay: "ws://127.0.0.1:49997", at: Date.now() });
         case "auth":
-          this.push({ v: 0, t: "welcome", online: [this.device.device, machine.device], threadDelete: true });
+          this.push({ v: 0, t: "welcome", device: this.device.device, online: [this.device.device, machine.device], threadDelete: true });
           for (const envelope of mailbox.values()) if (envelope.to === this.device.device) this.push(envelope);
           return;
         case "ack":
@@ -117,12 +119,23 @@ export async function createAccountHarness() {
           return;
         case "devs":
           for (const entry of list.entries) this.push(entry as unknown as Wire);
-          return this.push({ v: 0, t: "devs_end", more: false });
+          return this.push({ v: 0, t: "devs_end", account: keys.account, head: list.checkpoint(), more: false });
         case "grants": {
           const after = msg.after as number;
           for (const material of grantedKeys.slice(after)) this.push(grantFor(material, this.device));
-          return this.push({ v: 0, t: "grants_end", next: grantedKeys.length, more: false });
+          for (const grant of accountGrants) if (grant.to === this.device.device) this.push(grant);
+          return this.push({ v: 0, t: "grants_end", to: this.device.device, next: grantedKeys.length, more: false });
         }
+        case "dev": {
+          if (h.refuseAppend) return this.push({ v: 0, t: "rejected", code: h.refuseAppend });
+          list.appendFromRelay(msg);
+          this.push({ v: 0, t: "dev_appended", account: keys.account, seq: msg.seq });
+          return broadcast(msg);
+        }
+        case "grant":
+          accountGrants.push(msg);
+          this.push({ v: 0, t: "granted", scope: msg.scope, key: msg.key, to: msg.to });
+          return broadcast(msg);
         case "thread_deletions": {
           const after = msg.after as number;
           const entries = deletions.slice(after);
@@ -179,6 +192,9 @@ export async function createAccountHarness() {
     blobs,
     /** A relay that wants an epoch in every subscription, so that a device reads the whole history. */
     needsEpoch: false,
+    list,
+    /** The relay turns down new entries of the device list, with this code. */
+    refuseAppend: undefined as string | undefined,
     /** Appends to the relay log without delivering, as when the reader is offline or the delivery is lost. */
     append(body: Partial<RecordBody> & { item: string; kind: string }) {
       seq += 1;

@@ -926,6 +926,9 @@ enum DesktopBridgeAction {
         machine_id: String,
         command: Value,
     },
+    RemoveDevice {
+        device: String,
+    },
     SetThemeMode {
         mode: String,
     },
@@ -1582,6 +1585,7 @@ async fn handle_bridge_action(
         DesktopBridgeAction::ChangeMachine { machine_id, command } => {
             ClientAction::ChangeMachine { machine_id, command }
         }
+        DesktopBridgeAction::RemoveDevice { device } => ClientAction::RemoveDevice { device_id: device },
         DesktopBridgeAction::SetThemeMode { mode } => {
             let parsed_mode = match mode.as_str() {
                 "dark" => ThemeMode::Dark,

@@ -1,0 +1,90 @@
+/* The settings of a phone: `screens/SettingsTab.tsx` */
+.settings-page { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: var(--bg); }
+.settings-page__bar { flex-shrink: 0; display: flex; align-items: center; height: calc(52px + var(--safe-top)); padding: var(--safe-top) 8px 0; }
+.settings-page__bar[data-root] { padding: var(--safe-top) 20px 0; }
+.settings-page__bar h1 { min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: center; font-size: 17px; line-height: 22px; font-weight: 600; color: var(--title); }
+.settings-page__bar[data-root] h1 { font-size: 22px; line-height: 28px; font-weight: 700; }
+/* Both sides are as wide as each other, so the title stays in the middle. */
+.settings-page__bar > button, .settings-page__bar > div { flex: 1 0 88px; min-width: 0; max-width: 50%; display: flex; align-items: center; height: 44px; }
+.settings-page__bar > button { font-size: 17px; color: var(--title); }
+.settings-page__bar > button:active { opacity: 0.6; }
+.settings-page__bar > button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.settings-page__bar > div { justify-content: flex-end; }
+.settings-page__bar > div button { display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; color: var(--title); }
+.settings-page__body { max-width: 712px; margin: 0 auto; padding: 8px 20px max(32px, var(--safe-bottom)); display: flex; flex-direction: column; gap: 24px; }
+[data-testid="settings-tab"] .settings-page__body { padding-top: 0; gap: 16px; }
+.settings-page__missing { margin: 0; padding: 40px 0; text-align: center; font-size: 15px; color: var(--description); }
+
+.settings-page .section-label { display: flex; justify-content: space-between; min-height: 18px; margin: 0; padding: 0 4px 6px; font-size: 13px; line-height: 18px; font-weight: 400; color: var(--description); }
+.settings-page .section-label button { margin: -13px 0; min-width: 44px; height: 44px; text-align: right; font-size: 13px; font-weight: 600; color: var(--title); }
+.settings-note { margin: 0; padding: 0 4px; font-size: 13px; line-height: 18px; color: var(--description); }
+.settings-group + .settings-note { padding-top: 6px; }
+.settings-group { overflow: hidden; border: 1px solid var(--hairline); border-radius: 16px; background: var(--surface); }
+.settings-group > .kit-error { padding: 0 14px 12px; font-size: 15px; }
+.settings-empty { margin: 0; padding: 16px 14px; font-size: 14px; line-height: 20px; color: var(--description); }
+.settings-empty b { font-weight: 500; color: var(--title); }
+.settings-empty p { margin: 4px 0 12px; }
+
+.settings-row { position: relative; display: flex; align-items: center; gap: 12px; width: 100%; min-height: 48px; padding: 8px 14px; text-align: left; }
+button.settings-row:active { background: var(--fill-weak); }
+.settings-row:disabled { opacity: 0.45; }
+.settings-row + .settings-row { min-height: 49px; }
+.settings-row + .settings-row::before { content: ""; position: absolute; top: 0; left: 14px; right: 0; height: 1px; background: var(--hairline); }
+.settings-row--icon + .settings-row--icon::before { left: 58px; }
+.settings-row > div:first-child { min-width: 0; flex: 1; }
+.settings-row__title { flex: 1; min-width: 0; font-size: 17px; line-height: 22px; color: var(--body); }
+.settings-row__sub { margin-top: 2px; font-size: 13px; line-height: 18px; color: var(--description); }
+.settings-row__value { flex-shrink: 1; min-width: 0; font-size: 17px; line-height: 22px; color: var(--description); }
+.settings-row > svg { flex-shrink: 0; }
+
+.settings-account { min-height: 68px; }
+[data-testid="settings-account-page"] .settings-account { min-height: 64px; }
+.settings-account > span { flex-shrink: 0; display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; border-radius: 50%; background: var(--fill); font-size: 17px; font-weight: 600; color: var(--title); }
+.settings-account > div { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.settings-account b { font-size: 17px; line-height: 22px; font-weight: 600; color: var(--title); }
+.settings-account small { font-size: 13px; line-height: 18px; color: var(--description); }
+
+.settings-row--icon { min-height: 60px; }
+.settings-glyph { flex-shrink: 0; display: flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: 8px; background: var(--fill); color: var(--body); }
+[data-offline] .settings-glyph { background: var(--fill-weak); color: var(--description); }
+.settings-runtime { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.settings-runtime b { display: flex; align-items: center; gap: 6px; font-size: 17px; line-height: 22px; font-weight: 600; color: var(--title); }
+[data-offline] .settings-runtime b { color: var(--subtitle); }
+.settings-runtime small { padding: 0 4px; border-radius: 4px; background: var(--fill-weak); font-size: 11px; line-height: 16px; font-weight: 400; color: var(--description); }
+.settings-runtime > span { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 13px; line-height: 18px; font-variant-numeric: tabular-nums; color: var(--description); }
+[data-testid="machine-screen"] .settings-runtime b { font-size: 15px; line-height: 20px; font-weight: 500; }
+[data-testid="machine-screen"] .settings-runtime > span { font-size: 12.5px; line-height: 16px; }
+.settings-runtime code { flex: 1; text-align: right; font-family: var(--font-mono); font-size: 12px; font-weight: 400; color: var(--description); }
+
+.settings-machine { display: flex; flex-direction: column; align-items: center; gap: 8px; padding-top: 4px; text-align: center; }
+.settings-machine > span { display: flex; align-items: center; justify-content: center; width: 64px; height: 64px; border: 1px solid var(--hairline); border-radius: 16px; background: var(--surface); color: var(--body); }
+.settings-machine h2 { max-width: 100%; margin: 0; overflow-wrap: anywhere; font-size: 22px; line-height: 28px; font-weight: 700; color: var(--title); }
+.settings-machine p { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 15px; line-height: 20px; color: var(--description); }
+.settings-updates { display: flex; flex-direction: column; gap: 24px; }
+.settings-updates:empty { display: none; }
+.settings-updates p { margin: 0; color: var(--description); }
+.settings-push-error { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 0 4px; }
+
+/* Rows that the settings of a computer share. */
+.settings-page .bosun-setting-row { min-height: 60px; padding: 8px 14px; border: 1px solid var(--hairline); border-radius: 16px; background: var(--surface); }
+.settings-page .bosun-setting-row__label { font-size: 17px; line-height: 22px; color: var(--body); }
+.settings-page .bosun-toggle { width: 51px; height: 31px; }
+.settings-page .bosun-toggle__thumb { width: 27px; height: 27px; }
+.settings-page .bosun-toggle--on .bosun-toggle__thumb { transform: translateX(20px); }
+.settings-page .set-runtime-detail { margin: -8px 0 0; }
+.settings-page .set-runtime-detail .kit-btn { align-self: stretch; }
+
+.settings-row[data-danger] .settings-row__title { color: var(--danger); }
+.settings-account-page { display: flex; flex-direction: column; gap: 24px; }
+.settings-device-row + .settings-device-row > .settings-row::before { content: ""; position: absolute; top: 0; left: 58px; right: 0; height: 1px; background: var(--hairline); }
+.settings-runtime em { flex-shrink: 0; padding: 2px 8px; border-radius: 999px; background: var(--fill-weak); font-size: 12px; line-height: 16px; font-weight: 500; font-style: normal; color: var(--subtitle); }
+.settings-runtime > .settings-device { flex-wrap: wrap; gap: 2px 8px; }
+.settings-device > span { display: flex; align-items: center; gap: 6px; }
+.settings-device small { padding: 0; background: none; font-size: 12px; line-height: 18px; }
+.settings-runtime > .set-row__failure { color: var(--danger); }
+.settings-row[data-removed] .settings-glyph { background: var(--fill-weak); color: var(--helper); }
+.settings-row[data-removed] b, .settings-row[data-removed] .settings-device { color: var(--helper); }
+.settings-server .settings-row__title { font-size: 15px; overflow-wrap: anywhere; }
+.settings-actions button { display: block; width: 100%; min-height: 48px; border-bottom: 1px solid var(--hairline); text-align: left; font-size: 17px; color: var(--title); }
+.settings-actions button:last-child { border-bottom: 0; }
+.settings-actions button[data-danger] { color: var(--danger); }

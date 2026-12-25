@@ -341,17 +341,16 @@ describe("Bosun Mobile Web PWA", () => {
 
     // Switch chart style to stacked in Settings -> Appearance, then return to Usage
     fireEvent.click(screen.getByTestId("tab:settings"));
-    fireEvent.click(screen.getByTestId("settings-row-appearance"));
-    const chartSeg = screen.getByTestId("chart-style-segments");
-    fireEvent.click(within(chartSeg).getByRole("tab", { name: "交互堆叠细柱" }));
+    fireEvent.click(screen.getByTestId("settings-chart-style"));
+    fireEvent.click(screen.getByTestId("settings-chart-style-sheet:stacked"));
+    expect(screen.getByTestId("settings-chart-style")).toHaveTextContent("交互堆叠细柱");
 
     // Also verify dark theme token switch
-    const themeSeg = screen.getByTestId("theme-segments");
-    fireEvent.click(within(themeSeg).getByRole("tab", { name: "深色" }));
+    fireEvent.click(screen.getByTestId("settings-theme"));
+    fireEvent.click(screen.getByTestId("settings-theme-sheet:dark"));
     expect(document.documentElement.dataset.theme).toBe("dark");
 
     // Return to Usage tab -> stacked chart should render
-    fireEvent.click(screen.getByLabelText("返回设置"));
     fireEvent.click(screen.getByTestId("tab:usage"));
     const usageSeg2 = screen.getByTestId("usage-view-segments");
     fireEvent.click(within(usageSeg2).getByRole("tab", { name: "费用" }));
@@ -383,6 +382,10 @@ describe("Bosun Mobile Web PWA", () => {
     expect(within(runtimesSection).queryByTestId("machine-runtime-row:grok")).not.toBeInTheDocument();
     expect(within(runtimesSection).queryByRole("switch")).not.toBeInTheDocument();
     expect(runtimesSection).toHaveTextContent("运行时启停与用量来源请在该电脑的桌面端设置中管理。");
+    fireEvent.click(within(runtimesSection).getByTestId("machine-runtime-row:claude"));
+    expect(screen.getByTestId("runtime-detail:claude")).toHaveTextContent("Claude Code");
+    fireEvent.click(screen.getByTestId("settings-back-btn"));
+    expect(screen.getByTestId("machine-screen")).toBeInTheDocument();
 
     // Open Notifications -> verify iOS Safari home screen guidance
     fireEvent.click(screen.getByLabelText("返回设置"));

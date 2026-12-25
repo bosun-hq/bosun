@@ -14,7 +14,7 @@ use bosun_crypto::{
     parse_recovery_code, random_bytes,
 };
 use bosun_protocol::{
-    CommandEnvelope, CommittedKey, DeviceIdentity, DeviceList, DeviceRole, JoinRequest,
+    CommandEnvelope, CommittedKey, CutoffItem, DeviceIdentity, DeviceList, DeviceRole, JoinRequest,
     ListCheckpoint, MetaEnvelope, MetaStreamCursor, RelayAuthChallenge, RelayAuthMode,
     StoredDevice, build_add_entry, build_command, build_genesis_entry, build_grant,
     build_key_active_entry, build_key_entry, build_revoke_entry, committed_account_key,
@@ -2261,158 +2261,184 @@ fn next_account_key_id(current: Option<&str>) -> String {
     format!("k{}", current_num + 1)
 }
 
-async fn retire_stale_self_devices_and_rotate<S>(
+/// Another device that made the next account key and never granted it has this long, then the key is made again.
+const ROTATION_ABANDONED_AFTER_MS: u64 = 10 * 60_000;
+
+fn crypto(e: impl std::fmt::Display) -> RelayError {
+    RelayError::Crypto(e.to_string())
+}
+
+/// Revokes devices that are still active, each with the cutoff of the threads it wrote, then makes the account key
+/// that they never get. Without a device to revoke it finishes a rotation that was cut short. `current` ends up as
+/// the list that the relay holds, also after an error. Publication stays suspended while another device rotates.
+async fn revoke_and_rotate<S>(
     dev_ws: &mut tokio_tungstenite::WebSocketStream<S>,
-    account_id: &str,
     device: &DeviceIdentity,
-    mut current: DeviceList,
-    retire_self_devices: &[String],
+    current: &mut DeviceList,
+    revoke: &[(String, Vec<CutoffItem>)],
     now_ms: u64,
     timeout: Duration,
-) -> Result<DeviceList, RelayError>
+) -> Result<(), RelayError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    let account_id = current.account().to_owned();
+    // The next account key, made here and not yet active.
+    let mut candidate: Option<CommittedKey> = None;
     for attempt in 0..6 {
-        let step_result: Result<DeviceList, RelayError> = async {
+        let step: Result<(), RelayError> = async {
             if attempt > 0 {
-                let ckpt = current
-                    .checkpoint()
-                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
-                let entries = fetch_all_devs_ws(dev_ws, account_id, timeout).await?;
-                current = DeviceList::verify(account_id, &entries, Some(&ckpt))
-                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                let trusted = current.checkpoint().map_err(crypto)?;
+                let entries = fetch_all_devs_ws(dev_ws, &account_id, timeout).await?;
+                *current = DeviceList::verify(&account_id, &entries, Some(&trusted)).map_err(crypto)?;
             }
             current
                 .require_active(&device.device, Some(DeviceRole::Client))
-                .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                .map_err(crypto)?;
 
-            // 1. Revoke each tracked stale self-enrollment client while guaranteeing another active client remains.
-            for stale_id in retire_self_devices {
-                if stale_id == &device.device {
+            for (target, cutoff) in revoke {
+                if !current.is_active(target) {
                     continue;
                 }
-                let Some(info) = current.get(stale_id) else {
-                    continue;
-                };
-                if info.role != DeviceRole::Client || info.revoked_seq.is_some() {
-                    continue;
-                }
-                let has_other_active_client = current
-                    .active_devices(Some(DeviceRole::Client))
-                    .iter()
-                    .any(|member| member.device != *stale_id);
-                if !has_other_active_client {
-                    continue;
-                }
-                let rev = build_revoke_entry(
-                    &current,
+                let entry = build_revoke_entry(
+                    current,
                     &device.device,
                     &device.sign_seed,
-                    stale_id,
+                    target,
                     now_ms,
-                    Vec::new(),
+                    cutoff.clone(),
                 )
-                .map_err(|e| RelayError::Crypto(e.to_string()))?;
-                append_dev_entry_ws(dev_ws, account_id, &rev, timeout).await?;
-                current
-                    .append(&rev)
-                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                .map_err(crypto)?;
+                append_dev_entry_ws(dev_ws, &account_id, &entry, timeout).await?;
+                current.append(&entry).map_err(crypto)?;
+            }
+            if !current.account_key_publication_suspended() {
+                return Ok(());
             }
 
-            // 2. Rotate account key whenever a revocation suspended publication.
-            if current.account_key_publication_suspended() {
+            let pending = current
+                .pending_account_key()
+                .map(|(key, at)| (key.to_owned(), at));
+            if let Some((key, made_at)) = &pending
+                && candidate
+                    .as_ref()
+                    .is_none_or(|made| current.account_key_commit(key) != Some(&made.commit))
+            {
+                candidate = fetch_all_grants_ws(dev_ws, &account_id, &device.device, timeout)
+                    .await?
+                    .iter()
+                    .filter_map(|raw| open_grant(raw, current, device).ok())
+                    .find(|opened| opened.scope == account_id && opened.key == *key)
+                    .map(|opened| committed_account_key(&account_id, key, opened.secret))
+                    .transpose()
+                    .map_err(crypto)?;
+                if candidate.is_none() && now_ms < made_at.saturating_add(ROTATION_ABANDONED_AFTER_MS) {
+                    return Ok(());
+                }
+            }
+            if pending.is_none() {
+                candidate = None;
+            }
+            if candidate.is_none() {
                 let next_key = next_account_key_id(current.current_account_key());
                 let mut secret = random_bytes::<32>();
-                let committed = committed_account_key(account_id, &next_key, secret)
-                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                let made = committed_account_key(&account_id, &next_key, secret).map_err(crypto)?;
                 secret.zeroize();
-
-                let key_entry = build_key_entry(
-                    &current,
+                let entry = build_key_entry(
+                    current,
                     &device.device,
                     &device.sign_seed,
                     &next_key,
-                    &committed.commit,
+                    &made.commit,
                     now_ms,
                 )
-                .map_err(|e| RelayError::Crypto(e.to_string()))?;
-                append_dev_entry_ws(dev_ws, account_id, &key_entry, timeout).await?;
-                current
-                    .append(&key_entry)
-                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                .map_err(crypto)?;
+                candidate = Some(made);
+                append_dev_entry_ws(dev_ws, &account_id, &entry, timeout).await?;
+                current.append(&entry).map_err(crypto)?;
+            }
+            let Some(committed) = candidate.as_ref() else {
+                return Err(RelayError::Crypto("missing_key: no account key to activate".into()));
+            };
 
-                let rbox = current
-                    .account_rbox()
-                    .ok_or_else(|| RelayError::Crypto("Missing account rbox".into()))?;
-                let escrow_g = build_grant(&committed, account_id, &rbox, device, &current)
-                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
-                send_grant_ws(dev_ws, &escrow_g, timeout).await?;
-
-                for peer in current.active_devices(None) {
-                    let g = build_grant(&committed, &peer.device, &peer.box_pub, device, &current)
-                        .map_err(|e| RelayError::Crypto(e.to_string()))?;
-                    send_grant_ws(dev_ws, &g, timeout).await?;
-                }
-
-                let active_entry = build_key_active_entry(
-                    &current,
-                    &device.device,
-                    &device.sign_seed,
-                    &next_key,
-                    now_ms,
-                )
-                .map_err(|e| RelayError::Crypto(e.to_string()))?;
-                append_dev_entry_ws(dev_ws, account_id, &active_entry, timeout).await?;
-                current
-                    .append(&active_entry)
-                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
-
-                if current.account_key_publication_suspended()
-                    || current.active_account_key() != Some(next_key.as_str())
-                {
-                    return Err(RelayError::Crypto(
-                        "enrollment_failed: rotated account key did not activate".into(),
-                    ));
-                }
-
-                let verify_grants =
-                    fetch_all_grants_ws(dev_ws, account_id, &device.device, timeout).await?;
-                let mut verified_new = false;
-                for raw_g in &verify_grants {
-                    if let Ok(opened) = open_grant(raw_g, &current, device)
-                        && opened.scope == current.account()
-                        && opened.key == next_key
-                    {
-                        verified_new = true;
-                        break;
-                    }
-                }
-                if !verified_new {
-                    return Err(RelayError::Crypto(
-                        "missing_key: could not read back rotated account key grant".into(),
-                    ));
-                }
+            let rbox = current
+                .account_rbox()
+                .ok_or_else(|| RelayError::Crypto("Missing account rbox".into()))?;
+            let escrow = build_grant(committed, &account_id, &rbox, device, current).map_err(crypto)?;
+            send_grant_ws(dev_ws, &escrow, timeout).await?;
+            for peer in current.active_devices(None) {
+                let grant = build_grant(committed, &peer.device, &peer.box_pub, device, current)
+                    .map_err(crypto)?;
+                send_grant_ws(dev_ws, &grant, timeout).await?;
+            }
+            // A key that this device cannot read back would lock it out once it is active.
+            let readable = fetch_all_grants_ws(dev_ws, &account_id, &device.device, timeout)
+                .await?
+                .iter()
+                .filter_map(|raw| open_grant(raw, current, device).ok())
+                .any(|opened| opened.scope == account_id && opened.key == committed.key);
+            if !readable {
+                return Err(RelayError::Crypto(
+                    "missing_key: could not read back rotated account key grant".into(),
+                ));
             }
 
-            Ok(current.clone())
+            let active = build_key_active_entry(
+                current,
+                &device.device,
+                &device.sign_seed,
+                &committed.key,
+                now_ms,
+            )
+            .map_err(crypto)?;
+            append_dev_entry_ws(dev_ws, &account_id, &active, timeout).await?;
+            current.append(&active).map_err(crypto)
         }
         .await;
 
-        match step_result {
-            Ok(updated) => return Ok(updated),
+        match step {
             Err(RelayError::Protocol(code))
                 if matches!(
                     code.as_str(),
-                    "seq_conflict" | "prev_mismatch" | "superseded" | "list_behind"
+                    "seq_conflict" | "prev_mismatch" | "superseded" | "list_behind" | "revoked_device"
                 ) && attempt < 5 =>
             {
                 continue;
             }
-            Err(err) => return Err(err),
+            done => return done,
         }
     }
-    Ok(current)
+    Ok(())
+}
+
+/// Removes a device from the account, or finishes the key rotation of an earlier removal when `revoke` is empty.
+pub(crate) async fn revoke_devices_ws(
+    ws_url: &str,
+    device: &DeviceIdentity,
+    current: &mut DeviceList,
+    revoke: &[(String, Vec<CutoffItem>)],
+    now_ms: u64,
+) -> Result<(), RelayError> {
+    let timeout = Duration::from_secs(15);
+    let account_id = current.account().to_owned();
+    let mut ws = connect_raw_auth_ws(
+        ws_url,
+        &account_id,
+        &device.device,
+        &device.sign_seed,
+        RelayAuthMode::Device,
+        timeout,
+    )
+    .await?;
+    let done = async {
+        let trusted = current.checkpoint().map_err(crypto)?;
+        let entries = fetch_all_devs_ws(&mut ws, &account_id, timeout).await?;
+        *current = DeviceList::verify(&account_id, &entries, Some(&trusted)).map_err(crypto)?;
+        revoke_and_rotate(&mut ws, device, current, revoke, now_ms, timeout).await
+    }
+    .await;
+    let _ = ws.close(None).await;
+    done
 }
 
 /// Joins a new client device to an existing account using a verified recovery code
@@ -2609,22 +2635,15 @@ pub async fn recover_joined_device_ws(
                         .into(),
                 ));
             }
-            let final_list = if !retire_self_devices.is_empty()
-                || current.account_key_publication_suspended()
-            {
-                retire_stale_self_devices_and_rotate(
-                    &mut dev_ws,
-                    account_id,
-                    device,
-                    current,
-                    retire_self_devices,
-                    now_ms,
-                    timeout,
-                )
-                .await?
-            } else {
-                current
-            };
+            // Only clients of this installation. Another active client remains, because this device is one.
+            let retired: Vec<(String, Vec<CutoffItem>)> = retire_self_devices
+                .iter()
+                .filter(|id| **id != device.device)
+                .filter(|id| current.get(id).is_some_and(|info| info.role == DeviceRole::Client))
+                .map(|id| (id.clone(), Vec::new()))
+                .collect();
+            let mut final_list = current;
+            revoke_and_rotate(&mut dev_ws, device, &mut final_list, &retired, now_ms, timeout).await?;
             Ok(final_list.entries().to_vec())
         }
         .await;

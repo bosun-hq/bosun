@@ -2502,6 +2502,7 @@ function BosunShell({
               onNavigate={setSettingsSubpage}
               onSwitchToSignIn={() => void handleSignOut()}
               onOpenConnectMachine={openConnectMachine}
+              onOpenUsage={() => setTab("usage")}
               {...(pushEnvOverride ? { pushEnvOverride } : {})}
             />
           </div>

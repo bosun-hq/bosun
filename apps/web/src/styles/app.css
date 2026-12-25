@@ -6986,65 +6986,6 @@ button.bosun-details__row:hover {
   opacity: 0.65;
 }
 
-/* Settings Rows */
-.settings-page {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-}
-
-.settings-page__body {
-  max-width: 712px;
-  margin: 0 auto;
-  padding: 8px 16px calc(32px + var(--safe-bottom));
-  display: flex;
-  flex-direction: column;
-  gap: 24px;
-}
-
-.settings-page .section-label {
-  min-height: 36px;
-  margin: 0;
-  padding: 0;
-  font-size: 14px;
-}
-
-.settings-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  width: 100%;
-  min-height: 60px;
-  padding: 10px 0;
-  text-align: left;
-  border-top: 1px solid var(--hairline);
-  transition: background-color 100ms var(--ease-out);
-}
-
-.settings-row__title {
-  font-size: 16px;
-  line-height: 22px;
-  color: var(--title);
-}
-
-.settings-row__sub {
-  margin-top: 2px;
-  font-size: 13px;
-  line-height: 18px;
-  color: var(--description);
-}
-
-.settings-row:first-child {
-  border-top: none;
-}
-
-button.settings-row:hover {
-  background: var(--fill-weak);
-}
-
 /* ---- Desktop UsageBar & UsageView (`apps/client/src/ui/usage/`) ---- */
 .bosun-usage-bar-left {
   min-width: 0;

@@ -38,6 +38,7 @@ import { assertAttachmentsFit, titleFromMessage } from "./models/first-message.t
 import { readThreadMove } from "./models/thread-chain.ts";
 import type { TaskPolicyEdit } from "./models/task-policy.ts";
 import { readWorkspaceChanges, readWorkspaceDiff } from "./models/workspace-changes.ts";
+import { removalOutcome } from "./device-removal.ts";
 import { decodeTree, projectFile, type FileNode, type ProjectFile } from "./models/project-files.ts";
 import {
   ThreadCreatedError,
@@ -76,6 +77,7 @@ import type {
   ConnectionState,
   CreateThreadInput,
   DataEvent,
+  DeviceRemovalOutcome,
   DeviceRosterItem,
   Machine,
   MachineId,
@@ -2673,6 +2675,12 @@ export class DesktopBridgeDataSource implements BosunDataSource {
 
   allowUsage(machineId: MachineId, runtimes: readonly RuntimeId[]): Promise<void> {
     return this.machineChanges.allowUsage(machineId, runtimes);
+  }
+
+  /** Absent without an account: a local-only app and the demo have no list of devices to change. */
+  get removeDevice(): ((device: string) => Promise<DeviceRemovalOutcome>) | undefined {
+    if (!this.accountId || this.isDemo()) return undefined;
+    return device => removalOutcome(async () => void (await this.dispatchAction({ kind: "removeDevice", device })));
   }
 
   async setWorkspaceCleanup(machineId: MachineId, after: WorkspaceCleanupAfter): Promise<void> {
