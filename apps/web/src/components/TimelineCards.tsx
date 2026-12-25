@@ -1,111 +1,77 @@
 import React, { useState } from "react";
-import { ExternalLink, FileText } from "lucide-react";
 import { formatBytes, type ArtifactItem } from "@bosun/client-core";
-import { ActionButton } from "./kit.tsx";
+import { Icon } from "./Icon.tsx";
+import { Button, ErrorLine } from "./kit.tsx";
+import "../styles/artifact-card.css";
 
-export function ArtifactCard({
-  item,
-  isOpen = false,
-  onOpenPreview,
-  onOpenExternal,
-}: {
+const KIND: Record<ArtifactItem["artifactKind"], string> = { html: "HTML", site: "站点", markdown: "Markdown", text: "文本", image: "图片" };
+
+/** "站点 · 6 个文件 · 已更新 v2 · 14.5 KB" */
+export function artifactMeta(item: ArtifactItem): string {
+  return [
+    KIND[item.artifactKind],
+    item.artifactKind === "site" && item.files !== undefined && `${item.files} 个文件`,
+    item.version > 1 ? `已更新 v${item.version}` : "v1",
+    item.bytes > 0 && formatBytes(item.bytes),
+  ].filter(Boolean).join(" · ");
+}
+
+export function ArtifactCard({ item, isOpen = false, onOpenPreview, onOpenExternal }: {
   item: ArtifactItem;
   isOpen?: boolean;
   onOpenPreview?: (artifactId: string) => void;
   onOpenExternal?: (artifactId: string) => Promise<void>;
 }) {
-  const [openingExternal, setOpeningExternal] = useState(false);
+  const [opening, setOpening] = useState(false);
+  const [error, setError] = useState<string>();
+  const icon = item.artifactKind === "site" ? "globe" : "file";
 
   if (item.state === "deleted") {
     return (
-      <div
-        className="bosun-artifact-card bosun-artifact-card--deleted"
-        data-testid={`artifact-card-deleted:${item.id}`}
-      >
-        <div className="bosun-artifact-card__icon bosun-artifact-card__icon--deleted">
-          <FileText size={16} strokeWidth={1.8} />
-        </div>
-        <div className="bosun-artifact-card__info">
-          <div className="truncate bosun-artifact-card__title bosun-artifact-card__title--deleted">
-            {item.title}
-          </div>
-          <div className="tabular bosun-artifact-card__meta">已删除</div>
-        </div>
+      <div className="artifact-card artifact-card--deleted" data-testid={`artifact-card-deleted:${item.id}`}>
+        <Icon name={icon} size={15} />
+        <span className="truncate">{item.title}</span>
+        <small>已删除</small>
       </div>
     );
   }
 
-  const canPreview = Boolean(onOpenPreview);
-
+  const openInBrowser = async () => {
+    setOpening(true);
+    setError(undefined);
+    try {
+      await onOpenExternal!(item.id);
+    } catch (failure) {
+      setError(failure instanceof Error && failure.message ? failure.message : "无法在系统浏览器打开此产物，请稍后重试。");
+    } finally {
+      setOpening(false);
+    }
+  };
+  const text = (
+    <>
+      <span className="artifact-card__icon"><Icon name={icon} size={16} /></span>
+      <span className="artifact-card__text">
+        <b className="truncate">{item.title}</b>
+        <small className="truncate tabular">{artifactMeta(item)}</small>
+      </span>
+      {onOpenPreview && (
+        <span className="artifact-card__open">
+          {isOpen ? <><Icon name="panel-right" size={14} />已打开</> : <>打开<Icon name="chevron-right" size={14} /></>}
+        </span>
+      )}
+    </>
+  );
   return (
-    <div
-      className={`surface-card bosun-artifact-card${isOpen ? " bosun-artifact-card--open" : ""}${canPreview ? " bosun-artifact-card--interactive" : ""}`}
-      data-testid={`artifact-card:${item.id}`}
-      data-artifact-open={isOpen ? "true" : "false"}
-      role={canPreview ? "button" : undefined}
-      tabIndex={canPreview ? 0 : undefined}
-      aria-label={canPreview ? `预览产物 ${item.title}` : item.title}
-      onClick={canPreview ? () => onOpenPreview?.(item.id) : undefined}
-      onKeyDown={
-        canPreview
-          ? e => {
-              if (e.target !== e.currentTarget) return;
-              if (e.key === "Enter" || e.key === " ") {
-                e.preventDefault();
-                onOpenPreview?.(item.id);
-              }
-            }
-          : undefined
-      }
-    >
-      <div className="bosun-artifact-card__lead">
-        <div className="bosun-artifact-card__icon">
-          <FileText size={17} strokeWidth={1.8} />
-        </div>
-        <div className="bosun-artifact-card__info">
-          <div className="truncate bosun-artifact-card__title">{item.title}</div>
-          <div className="tabular bosun-artifact-card__meta">
-            v{item.version} · {formatBytes(item.bytes)} · {item.artifactKind.toUpperCase()}
-          </div>
-        </div>
-      </div>
-
-      <div className="bosun-artifact-card__actions">
+    <>
+      <div className="artifact-card" data-artifact-open={isOpen ? "true" : "false"}>
+        {onOpenPreview ? (
+          <button type="button" className="artifact-card__main" aria-label={`打开产物 ${item.title}`} data-testid={`artifact-card:${item.id}`} onClick={() => onOpenPreview(item.id)}>{text}</button>
+        ) : <div className="artifact-card__main" data-testid={`artifact-card:${item.id}`}>{text}</div>}
         {onOpenExternal && (
-          <ActionButton
-            type="button"
-            className="btn btn--ghost btn--sm"
-            data-testid={`artifact-open-browser:${item.id}`}
-            disabled={openingExternal}
-            aria-label="在系统浏览器打开"
-            onClick={async e => {
-              e.stopPropagation();
-              setOpeningExternal(true);
-              try {
-                await onOpenExternal(item.id);
-              } finally {
-                setOpeningExternal(false);
-              }
-            }}
-          >
-            <ExternalLink size={13} strokeWidth={1.8} />
-            <span>浏览器打开</span>
-          </ActionButton>
-        )}
-        {canPreview && (
-          <button
-            type="button"
-            className={`btn btn--sm ${isOpen ? "btn--primary" : "btn--secondary"}`}
-            data-testid={`artifact-preview-btn:${item.id}`}
-            onClick={e => {
-              e.stopPropagation();
-              onOpenPreview?.(item.id);
-            }}
-          >
-            {isOpen ? "已打开" : "预览"}
-          </button>
+          <Button testId={`artifact-open-browser:${item.id}`} label="浏览器打开" ariaLabel="在系统浏览器打开" variant="tertiary" compact busy={opening} onClick={() => void openInBrowser()} />
         )}
       </div>
-    </div>
+      {error && <ErrorLine>{error}</ErrorLine>}
+    </>
   );
 }

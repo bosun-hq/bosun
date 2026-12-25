@@ -774,6 +774,8 @@ export interface ArtifactItem {
   artifactKind: "html" | "site" | "markdown" | "text" | "image";
   version: number;
   bytes: number;
+  /** How many files a site has. */
+  files?: number;
   mime: string;
   state: "active" | "deleted";
   previewHtml?: string;

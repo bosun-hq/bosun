@@ -993,6 +993,7 @@ function recordBodyToTimelineItem(
         artifactKind: d.artifactKind,
         version: d.version,
         bytes: d.bytes,
+        ...(d.files !== undefined ? { files: d.files } : {}),
         mime,
         state: "active",
         ts: d.updatedAt,

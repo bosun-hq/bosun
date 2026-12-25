@@ -725,6 +725,8 @@ pub enum TimelineItemView {
         title: String,
         artifact_kind: ArtifactKind,
         entry: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        files: Option<u64>,
         byte_len: u64,
         preview_url: Option<String>,
         #[serde(default = "default_artifact_version")]

@@ -1971,6 +1971,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           artifactKind,
           version,
           bytes: deleted || !Number.isFinite(rawBytes) || rawBytes < 0 ? 0 : rawBytes,
+          ...(typeof raw.files === "number" ? { files: raw.files } : {}),
           mime,
           state: deleted ? "deleted" : "active",
           ...(previewHtml !== undefined ? { previewHtml } : {}),

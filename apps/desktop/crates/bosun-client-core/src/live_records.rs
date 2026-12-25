@@ -44,6 +44,8 @@ pub struct ActiveArtifact {
     pub storage_id: Option<String>,
     /// `site` only: the HTML file to open.
     pub entry: Option<String>,
+    /// `site` only: how many files it has.
+    pub files: Option<u64>,
     pub updated_at: i64,
 }
 
@@ -193,6 +195,7 @@ pub fn parse_artifact_record(body: &Value) -> Option<ArtifactRecord> {
                 file_key: file_key.to_owned(),
                 storage_id,
                 entry,
+                files: d.get("files").and_then(Value::as_u64),
                 updated_at,
             }))
         }
