@@ -9323,10 +9323,9 @@ async fn bootstrap_in_process_session(
         let more = loop {
             let msg = recv_or_shutdown(client, shutdown_rx).await?;
             match msg.get("t").and_then(Value::as_str).unwrap_or_default() {
+                // The others see the list once it is whole. Until then a device could seem to be missing.
                 "dev" => {
-                    if list.append(&msg).is_ok() {
-                        shared.sync_terminal_device_list(&list);
-                    }
+                    let _ = list.append(&msg);
                 }
                 "cmd" => buffered_cmds.push(msg),
                 "devs_end" => {
