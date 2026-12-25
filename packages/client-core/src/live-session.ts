@@ -191,6 +191,7 @@ import {
   type IncomingTaskDecision,
   type IncomingTaskOutcome,
 } from "./models/incoming-tasks.ts";
+import { readRunContext, readRunUsage, withRunUsage } from "./models/run-usage.ts";
 import { PULL_REQUEST_ITEM, readPullRequest } from "./models/pull-requests.ts";
 import type { TaskPolicyEdit } from "./models/task-policy.ts";
 import { readProjectContext, readThreadResult, type ProjectContext } from "./models/project-context.ts";
@@ -1049,6 +1050,8 @@ export class WebLiveSession implements BosunDataSource {
   private readonly threadHeads = new Map<ThreadId, ThreadHead>();
   private readonly itemPositions = new Map<ThreadId, Map<string, ItemPosition>>();
   private readonly headerPositions = new Map<ThreadId, ReadPosition>();
+  /** When the run ended whose context reading a thread shows. */
+  private readonly contextReadAt = new Map<ThreadId, number>();
   private readonly recordTitles = new Map<ThreadId, string>();
   /** Threads whose next record does not open yet. They are fetched again after a grant or device-list entry. */
   private readonly blockedThreads = new Set<ThreadId>();
@@ -3819,6 +3822,17 @@ export class WebLiveSession implements BosunDataSource {
     } else if (body.kind === THREAD_MOVED_KIND) {
       const move = readThreadMove(body.data, body.ts);
       if (move && this.admitItemPosition(threadId, body.item, pos, first)) snap.summary.move = move;
+    } else if (body.kind === "usage") {
+      if (!this.admitItemPosition(threadId, body.item, pos, first)) return;
+      const run = readRunUsage(body);
+      if (run) snap.runUsage = withRunUsage(snap.runUsage ?? [], run);
+      const context = readRunContext(body);
+      const newest = this.contextReadAt.get(threadId);
+      if (context && (newest === undefined || body.ts >= newest)) {
+        this.contextReadAt.set(threadId, body.ts);
+        snap.contextUsedTokens = context.used;
+        snap.contextLimitTokens = context.size;
+      }
     } else if (body.item === PULL_REQUEST_ITEM && body.kind === "notice") {
       if (!this.admitItemPosition(threadId, body.item, pos, first)) return;
       const pullRequest = readPullRequest((body.data ?? {}) as Record<string, unknown>);

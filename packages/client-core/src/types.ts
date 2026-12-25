@@ -22,6 +22,7 @@ import type {
 } from "./automation.ts";
 import type { ContextEdit } from "@bosun/protocol";
 import type { ProjectContext, ThreadResult } from "./models/project-context.ts";
+import type { RunUsage } from "./models/run-usage.ts";
 import type { FileNode, ProjectFile } from "./models/project-files.ts";
 import type { ProjectTicket, ProjectTicketEdit, ThreadBrief, ThreadBriefEdit } from "./models/thread-brief.ts";
 import type { ThreadMoveRecord } from "./models/thread-chain.ts";
@@ -635,6 +636,8 @@ export interface ThreadSnapshot {
   queued: QueuedMessage[];
   contextUsedTokens?: number;
   contextLimitTokens?: number;
+  /** What each run used, oldest first. */
+  runUsage?: RunUsage[];
   changedFiles?: string[];
   fileDiffs?: UnifiedFileDiff[];
 }

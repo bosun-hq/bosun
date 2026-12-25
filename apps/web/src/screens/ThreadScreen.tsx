@@ -447,6 +447,7 @@ export function ThreadScreen({
   return (
     <div
       ref={rootRef}
+      className="bosun-thread"
       tabIndex={secondary ? -1 : undefined}
       style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, minWidth: 0, outline: "none" }}
       data-testid={secondary ? "secondary-thread-screen" : "thread-screen"}

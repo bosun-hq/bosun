@@ -14,6 +14,7 @@ export * from "./models/quota-view-model.ts";
 export * from "./models/quota-error.ts";
 export { usageConsentRequests } from "./models/usage-history.ts";
 export * from "./models/status.ts";
+export * from "./models/run-usage.ts";
 export * from "./models/approval-batch.ts";
 export * from "./models/daemon-text.ts";
 export * from "./models/thread-messages.ts";

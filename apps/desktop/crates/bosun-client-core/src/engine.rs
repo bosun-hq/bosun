@@ -80,7 +80,7 @@ use crate::state::{
     QuestionAnswer, QuestionReply, QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit,
     LocalMachineOffer, SecretDelivery, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode,
     ThreadBadge, ThreadDetailView, ThreadMoveState, ThreadMoveView, ThreadProjectView,
-    ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle,
+    RunUsageView, ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle,
     UsageSnapshotView, WakeJobView, visible_runtimes,
 };
 
@@ -4070,6 +4070,7 @@ impl ClientEngine {
                         queued_messages: vec![],
                         context_used_tokens: 0,
                         context_limit_tokens: 200_000,
+                        run_usage: vec![],
                         changed_files: vec![],
                     };
 
@@ -11541,6 +11542,7 @@ fn restore_verified_state_from_store(
                 queued_messages: vec![],
                 context_used_tokens: 0,
                 context_limit_tokens: 200_000,
+                run_usage: vec![],
                 changed_files: vec![],
             },
         );
@@ -11883,6 +11885,7 @@ fn apply_verified_record_body(
                 queued_messages: vec![],
                 context_used_tokens: 0,
                 context_limit_tokens: 200_000,
+                run_usage: vec![],
                 changed_files: vec![],
             },
         );
@@ -12577,6 +12580,33 @@ fn apply_verified_record_body(
                     *slot = view;
                 } else {
                     detail.timeline.push(view);
+                }
+            }
+        }
+        "usage" => {
+            let count = |path: &str| data.pointer(path).and_then(Value::as_u64);
+            if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                if let (Some(used), Some(size)) = (count("/context/used"), count("/context/size"))
+                    && size > 0
+                    && detail.run_usage.last().is_none_or(|run| run.ts_ms <= ts)
+                {
+                    detail.context_used_tokens = used;
+                    detail.context_limit_tokens = size;
+                }
+                if count("/input").is_some() || count("/output").is_some() {
+                    detail.run_usage.retain(|run| run.id != item_id);
+                    detail.run_usage.push(RunUsageView {
+                        id: item_id.clone(),
+                        ts_ms: ts,
+                        input: count("/input").unwrap_or(0),
+                        cached_input: count("/cachedInput").unwrap_or(0),
+                        output: count("/output").unwrap_or(0),
+                        cost_micros: data["costUsd"]
+                            .as_f64()
+                            .filter(|cost| *cost >= 0.0)
+                            .map(|cost| (cost * 1_000_000.0).round() as u64),
+                    });
+                    detail.run_usage.sort_by_key(|run| run.ts_ms);
                 }
             }
         }

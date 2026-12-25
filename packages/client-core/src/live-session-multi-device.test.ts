@@ -25,6 +25,23 @@ describe("record log across devices", () => {
     expect(h.items(session)).toEqual(["a1", "a2", "a3"]);
   });
 
+  test("what each run used and how full the context is come from the thread's records", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    const usage = (item: string, ts: number, data: Record<string, unknown>) => ({ item, kind: "usage" as const, ts, status: "completed" as const, data });
+    h.append(usage("use_1", 1_000, { input: 100, cachedInput: 40, output: 10, costUsd: 0.02, context: { used: 110, size: 1000 } }));
+    const session = await h.connect(h.phone);
+    await until(() => session.thread(h.thread)?.runUsage?.length === 1);
+    h.publish(usage("use_2", 2_000, { input: 300, output: 20, context: { used: 320, size: 1000 } }));
+    await until(() => session.thread(h.thread)?.runUsage?.length === 2);
+    expect(session.thread(h.thread)).toMatchObject({
+      contextUsedTokens: 320,
+      contextLimitTokens: 1000,
+      runUsage: [{ id: "use_1", input: 100, cachedInput: 40, output: 10, costUsd: 0.02 }, { id: "use_2", input: 300, output: 20 }],
+    });
+    expect(session.thread(h.thread)!.items).toEqual([]);
+  });
+
   test("records that arrive before their new key are fetched once the grant lands", async () => {
     const h = await createAccountHarness();
     h.header();

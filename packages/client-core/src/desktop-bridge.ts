@@ -329,6 +329,7 @@ interface RustThreadDetail {
   queuedMessages: { id: string; text: string; queuedAtMs: number }[];
   contextUsedTokens?: number;
   contextLimitTokens?: number;
+  runUsage?: { id: string; tsMs: number; input: number; cachedInput: number; output: number; costMicros?: number | null }[];
   changedFiles?: string[];
 }
 
@@ -1776,8 +1777,19 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         text: q.text,
         createdAt: q.queuedAtMs,
       })),
-      ...(typeof detail.contextUsedTokens === "number" ? { contextUsedTokens: detail.contextUsedTokens } : {}),
-      ...(typeof detail.contextLimitTokens === "number" ? { contextLimitTokens: detail.contextLimitTokens } : {}),
+      // Zero says that no run has reported how full its context is.
+      ...(detail.contextUsedTokens && detail.contextLimitTokens
+        ? { contextUsedTokens: detail.contextUsedTokens, contextLimitTokens: detail.contextLimitTokens }
+        : {}),
+      ...(detail.runUsage?.length
+        ? {
+            runUsage: detail.runUsage.map(({ tsMs, costMicros, ...run }) => ({
+              ...run,
+              ts: tsMs,
+              ...(costMicros != null ? { costUsd: costMicros / 1_000_000 } : {}),
+            })),
+          }
+        : {}),
       ...(mergedChangedFiles.length > 0 ? { changedFiles: mergedChangedFiles } : {}),
       ...(fileDiffs.length > 0 ? { fileDiffs } : {}),
     };

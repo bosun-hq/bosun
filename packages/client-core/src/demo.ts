@@ -1008,6 +1008,10 @@ export class DemoDataSource implements BosunDataSource {
       queued: [],
       contextUsedTokens: 21_400,
       contextLimitTokens: 200_000,
+      runUsage: [
+        { id: "use_1", ts: t - 40 * MINUTE, input: 182_400, cachedInput: 141_000, output: 9_300, costUsd: 0.41 },
+        { id: "use_2", ts: t - 3 * MINUTE, input: 64_200, cachedInput: 51_800, output: 4_120, costUsd: 0.16 },
+      ],
       changedFiles: [],
       items: [
         say("user", "itm_pm_u1", 64, "登录页在小屏上按钮被挡住了，修一下"),
@@ -1110,6 +1114,10 @@ export class DemoDataSource implements BosunDataSource {
       ],
       contextUsedTokens: 64_200,
       contextLimitTokens: 200_000,
+      runUsage: [
+        { id: "use_1", ts: t - 40 * MINUTE, input: 182_400, cachedInput: 141_000, output: 9_300, costUsd: 0.41 },
+        { id: "use_2", ts: t - 3 * MINUTE, input: 64_200, cachedInput: 51_800, output: 4_120, costUsd: 0.16 },
+      ],
       changedFiles: ["apps/push/src/webpush.ts", "apps/push/src/vapid.ts", "packages/identity/src/push.ts"],
       items: [
         {
@@ -1914,6 +1922,7 @@ export function deriveWebPushCekAndNonce(
     const snap = this.threadsMap.get(threadId);
     if (!snap) return undefined;
     return {
+      ...snap,
       summary: { ...snap.summary, location: { ...snap.summary.location }, waiting: [...snap.summary.waiting] },
       items: [...snap.items],
       queued: [...snap.queued],

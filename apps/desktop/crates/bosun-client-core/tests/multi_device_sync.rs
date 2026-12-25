@@ -731,6 +731,25 @@ async fn a_thread_shows_the_changes_in_its_folder_as_the_machine_reads_them() {
 }
 
 #[tokio::test]
+async fn what_each_run_used_is_read_from_the_records() {
+    let mut h = Harness::new().await;
+    h.append(
+        "use_1",
+        "usage",
+        "completed",
+        json!({ "input": 100, "cachedInput": 40, "output": 10, "costUsd": 0.02, "context": { "used": 110, "size": 1000 } }),
+    );
+    let engine = h.connect().await;
+    let detail = || engine.all_thread_details().get(&h.thread).cloned();
+    wait_until(|| detail().is_some_and(|d| d.run_usage.len() == 1)).await;
+    let detail = detail().unwrap();
+    let run = &detail.run_usage[0];
+    assert_eq!((run.input, run.cached_input, run.output, run.cost_micros), (100, 40, 10, Some(20_000)));
+    assert_eq!((detail.context_used_tokens, detail.context_limit_tokens), (110, 1000));
+    assert!(detail.timeline.is_empty());
+}
+
+#[tokio::test]
 async fn a_project_file_is_put_together_from_its_frames_and_checked() {
     let h = Harness::new().await;
     let engine = h.connect().await;

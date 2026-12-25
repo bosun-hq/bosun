@@ -43,12 +43,12 @@ import {
   DesktopSplitPane,
   DesktopStatusBar,
   DesktopTopBar,
-  DetailsPopover,
   TerminalDock,
   type DesktopRoute,
   type RightSplitArtifactTab,
   type RightSplitChildTab,
 } from "./components/DesktopChrome.tsx";
+import { detailsFitBeside, DetailsPanel } from "./components/DetailsPanel.tsx";
 import { ArtifactPreviewPane } from "./components/ArtifactPreviewPane.tsx";
 import { ConnectMachineDialog } from "./components/ConnectMachineDialog.tsx";
 import {
@@ -1703,6 +1703,8 @@ function BosunShell({
     // Details of the chat take the place of the list.
     const fitsBeside = Boolean(openHome?.chat) && !isMultiPane && !splitOpen && mainW >= PROJECT_BESIDE_MIN_WIDTH;
     const beside = fitsBeside && !besideHidden;
+    const detailsBeside = !beside && !isMultiPane && !splitOpen && detailsFitBeside(mainW);
+    const showsDetails = desktopRoute === "threads" && detailsOpen && Boolean(activeSnapshot);
     const usageStacked = usageToolbarLayout(mainW, sidebarOpen) === "stacked";
     const usageBaseSnap =
       desktopRoute === "usage"
@@ -1858,7 +1860,7 @@ function BosunShell({
 
           <div className="bosun-desktop-workspace-row">
             {/* Floating rounded-[24px] surface card (`apps/client/src/AppShell.tsx`) */}
-            <main className="bosun-workspace-card" data-testid="desktop-workspace-card">
+            <main className={`bosun-workspace-card${showsDetails && detailsBeside ? " bosun-workspace-card--details" : ""}`} data-testid="desktop-workspace-card">
               {/* Quiet on-demand Multi-Desktop & Split-Pane strip (hidden in default 1-desktop 1-pane view) */}
               {desktopRoute === "threads" && showWorkspaceStrip && (
                 <div className="bosun-workspace-strip" data-testid="workspace-desktop-strip">
@@ -2098,13 +2100,16 @@ function BosunShell({
                 />
               )}
 
-              {/* Floating DetailsPopover over top-right of workspace card */}
-              {desktopRoute === "threads" && detailsOpen && activeSnapshot && (
-                <DetailsPopover
+              {showsDetails && activeSnapshot && (
+                <DetailsPanel
+                  source={source}
+                  beside={detailsBeside}
                   snapshot={activeSnapshot}
                   machine={activeMachine}
                   subtasks={activeThreadSubtasks}
                   onClose={() => setDetailsOpen(false)}
+                  onOpenThread={openThreadAt}
+                  onOpenArtifact={artifact => openArtifactPreview(activeSnapshot.summary.id, artifact.id)}
                   onOpenMachineSettings={openMachineSettings}
                   onOpenSubtask={openSubtaskSplit}
                 />
