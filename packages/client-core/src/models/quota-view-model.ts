@@ -20,6 +20,7 @@ import {
   VISIBLE_RUNTIMES,
   visibleMachineRuntimes,
 } from "./runtime-visibility.ts";
+import { isUsageAllowed } from "./usage-history.ts";
 import type { ConnectionState, Machine, MachineId, RuntimeLabel, ThreadId } from "../types.ts";
 
 /** Remaining-share warning threshold unified across every quota surface (<= 15% remaining or limited). */
@@ -625,7 +626,7 @@ export function buildPopoverQuotaView(
               slot.groups.push(group);
             }
           }
-        } else if (meta.liveQuota) {
+        } else if (meta.liveQuota && isUsageAllowed(machine, rt.id)) {
           const slot = slotOf(runtime);
           slot.missingMachines.add(machine.id);
         }

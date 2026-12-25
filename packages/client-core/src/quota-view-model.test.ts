@@ -13,11 +13,13 @@ import {
   parseNativeUsageQuotaGroups,
   quotaObservationDigest,
   resetIn,
+  runtimeCatalogs,
   runtimeRemaining,
   shortWindowLabel,
   statusDensity,
   statusReadings,
   statusSlots,
+  threadContext,
   type Machine,
   type StatusAccount,
 } from "./index.ts";
@@ -563,5 +565,45 @@ describe("DesktopBridgeDataSource honest quota projection (no invented five_hour
     );
     const err503 = await failingBridge.refreshUsage().then(() => null, e => e);
     expect(err503).toBeInstanceOf(ProtocolError);
+  });
+});
+
+describe("quota of a live machine", () => {
+  const limits = [
+    { window: "five_hour" as const, remaining: 0.9, resetAt: NOW - MIN, observedAt: NOW - 2 * MIN, limited: false },
+    { window: "weekly" as const, remaining: 0.3, resetAt: NOW + DAY, observedAt: NOW - MIN, limited: false },
+  ];
+
+  test("the model menu shows the tightest window that still runs, and counts groups", () => {
+    const pct = (over: Partial<RuntimeSummary>, id: RuntimeSummary["id"] = "codex") => {
+      const [catalog] = runtimeCatalogs(baseMachine({ runtimes: [baseRuntime(id, over)] }), NOW);
+      return [catalog?.remainingPct, catalog?.limited];
+    };
+    expect(pct({ limits })).toEqual([30, undefined]);
+    expect(pct({ limits: limits.slice(0, 1) })).toEqual([null, undefined]);
+    expect(pct({ quotaGroups: agyGroups() }, "agy")).toEqual([22, undefined]);
+    // One group of models at its limit leaves the other usable.
+    const [gemini, other] = agyGroups();
+    const full = (group: RuntimeQuotaGroup) => ({ ...group, windows: group.windows.map(w => ({ ...w, limited: true })) });
+    expect(pct({ quotaGroups: [full(gemini!), other!] }, "agy")).toEqual([22, undefined]);
+    expect(pct({ quotaGroups: [full(gemini!), full(other!)] }, "agy")).toEqual([0, true]);
+  });
+
+  test("a runtime that nobody allowed to read asks for that, and is not missing its numbers", () => {
+    const usageConsent = { decided: false, allowedRuntimes: [], revision: 0 };
+    const machine = baseMachine({ runtimes: [baseRuntime("codex", { contextUsage: { used: 50, size: 100, at: NOW } })], usageConsent });
+    expect(buildPopoverQuotaView([machine], "connected", NOW).sections).toEqual([]);
+    expect(statusReadings([machine], [], NOW).rows.map(row => row.value)).toEqual(["待允许"]);
+    // The context used is not a share of the quota.
+    const allowed = { ...machine, usageConsent: { decided: true, allowedRuntimes: ["codex" as const], revision: 1 } };
+    expect(statusReadings([allowed], [], NOW).rows.map(row => row.value)).toEqual(["—"]);
+  });
+
+  test("a thread's context comes from its machine, and is unknown until its agent says", () => {
+    const contextUsages = [{ threadId: "thr_1", used: 48_000, size: 258_400, at: NOW }];
+    const machine = baseMachine({ runtimes: [baseRuntime("codex", { contextUsages })] });
+    const thread = (id: string) => ({ summary: { id } }) as Parameters<typeof threadContext>[0];
+    expect(threadContext(thread("thr_1"), machine)).toMatchObject({ used: 48_000, size: 258_400 });
+    expect(threadContext(thread("thr_2"), machine)).toBeNull();
   });
 });

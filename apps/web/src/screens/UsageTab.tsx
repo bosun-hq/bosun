@@ -12,7 +12,6 @@ import {
   type QuotaLimitItem,
   type RuntimeLabel,
   type UsageChartStyle,
-  type UsageConsentRequest,
   type UsageMetric,
   type UsageRange,
   type UsageSnapshot,
@@ -21,6 +20,7 @@ import {
 import { RuntimeDot, SegmentedControl } from "../components/Primitives.tsx";
 import { RuntimeLogo } from "../components/RuntimeLogo.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
+import { UsageConsentNote } from "../components/UsageConsentNote.tsx";
 import { usePreferences } from "../state/preferences.tsx";
 
 export const ALL_USAGE_RANGES: readonly { id: UsageRange; label: string }[] = [
@@ -1010,37 +1010,8 @@ function UsageNotes({ source, data }: { source: BosunDataSource; data: UsageSnap
   if (notes.length === 0 && consent.length === 0) return null;
   return (
     <div className="bosun-usage-notes" data-testid="usage-capability-notes">
-      {consent.map(request => <ConsentNote key={request.machineId} source={source} request={request} />)}
+      {consent.map(request => <UsageConsentNote key={request.machineId} source={source} request={request} />)}
       {notes.map(note => <div key={note} className="bosun-usage-note">{note}</div>)}
-    </div>
-  );
-}
-
-function ConsentNote({ source, request }: { source: BosunDataSource; request: UsageConsentRequest }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const agents = request.runtimes.map(id => runtimeMeta(id).label).join("、");
-  const allow = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      await source.allowUsage!(request.machineId, request.runtimes);
-    } catch (err) {
-      setError(err instanceof Error && err.message ? err.message : "没有保存成功，请重试。");
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <div className="bosun-usage-note bosun-usage-note--consent" data-testid={`usage-consent:${request.machineId}`}>
-      <span>
-        “{request.machineName}”还没有允许读取 {agents} 的会话记录和登录信息。
-        {!request.online && "等它上线后可以允许。"}
-        {error && <span role="alert" style={{ color: "var(--danger)" }}>{error}</span>}
-      </span>
-      <button type="button" className="btn btn--secondary btn--sm" disabled={busy || !request.online} onClick={() => void allow()}>
-        允许
-      </button>
     </div>
   );
 }
@@ -1565,6 +1536,9 @@ export function UsageTab({
                 </span>
               </div>
 
+              {data.limits.length === 0 && (
+                <div style={{ fontSize: 13.5, color: "var(--description)" }}>暂无额度数据。</div>
+              )}
               {data.limits.map(lim => {
                 const isLow = lim.kind === "percent" && (lim.limited || (lim.remainingPct ?? 100) <= 15);
                 const meta = runtimeMeta(lim.runtime);

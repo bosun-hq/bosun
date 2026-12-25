@@ -104,6 +104,7 @@ import {
 } from "./models/diff-parser.ts";
 import { formatRelativeTime } from "./models/format.ts";
 import { isRuntimeSignedIn, RUNTIME_REGISTRY, runtimeMeta } from "./models/runtime-visibility.ts";
+import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { isUsageAllowed, usageHistory } from "./models/usage-history.ts";
 import { followUpReply, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
 import { toolRunOf } from "./models/tool-runs.ts";
@@ -1477,7 +1478,8 @@ export class WebLiveSession implements BosunDataSource {
 
   usage(filter: UsageFilter): UsageSnapshot {
     const machines = this.machines().filter(m => !filter.machineId || m.id === filter.machineId);
-    const history = usageHistory(machines, filter, Date.now());
+    const now = Date.now();
+    const history = usageHistory(machines, filter, now);
     const activeRuntimes = new Set<RuntimeLabel>(history.activeRuntimes);
     const limits: UsageSnapshot["limits"] = [];
     for (const machine of machines) {
@@ -1486,15 +1488,17 @@ export class WebLiveSession implements BosunDataSource {
         const meta = runtimeMeta(rt.id);
         if (filter.runtime && meta.label !== filter.runtime) continue;
         if (isUsageAllowed(machine, rt.id)) activeRuntimes.add(meta.label);
-        for (const win of rt.limits) {
+        const groups = extractRuntimeQuotaGroups(machine, rt, now);
+        for (const [group, win] of groups.flatMap(g => g.windows.map(w => [g, w] as const))) {
           if (win.remaining === null && !win.limited) continue;
+          const name = win.window === "five_hour" ? "5 小时窗口" : win.window === "weekly" ? "周额度" : "用量窗口";
           limits.push({
-            id: `${machine.id}:${rt.id}:${win.window}`,
+            id: `${machine.id}:${rt.id}:${group.label ? `${group.key}:` : ""}${win.window}`,
             machineId: machine.id,
             machineName: machine.name,
             runtimeId: rt.id,
             runtime: meta.label,
-            windowLabel: win.window === "five_hour" ? "5 小时窗口" : win.window === "weekly" ? "周额度" : "用量窗口",
+            windowLabel: group.label ? `${group.label} · ${name}` : name,
             kind: "percent",
             remainingPct: win.remaining != null ? Math.round(win.remaining * 100) : 0,
             limited: win.limited,
@@ -1509,7 +1513,7 @@ export class WebLiveSession implements BosunDataSource {
       // The history does not say how many sessions it covers.
       sessions: 0,
       activeRuntimes: RUNTIME_REGISTRY.map(r => r.label).filter(label => activeRuntimes.has(label)),
-      limits: limits.sort((a, b) => (a.remainingPct ?? 100) - (b.remainingPct ?? 100)),
+      limits: limits.sort((a, b) => Number(b.limited) - Number(a.limited) || (a.remainingPct ?? 100) - (b.remainingPct ?? 100)),
     };
   }
 
@@ -5272,19 +5276,12 @@ export class WebLiveSession implements BosunDataSource {
     if (targets.length === 0) {
       throw new ProtocolError("offline", "机器离线");
     }
-    let succeeded = 0;
-    let firstError: unknown = null;
-    for (const machine of targets) {
-      try {
-        await this.signDispatchAndAwaitAck(machine.id, { op: "quota_refresh" });
-        succeeded += 1;
-      } catch (err) {
-        if (firstError === null) firstError = err;
-      }
-    }
-    if (succeeded === 0 && firstError !== null) {
-      throw firstError;
-    }
+    // One slow machine must not hold back the others.
+    const results = await Promise.allSettled(
+      targets.map(machine => this.signDispatchAndAwaitAck(machine.id, { op: "quota_refresh" })),
+    );
+    const failed = results.find(result => result.status === "rejected");
+    if (failed && results.every(result => result.status === "rejected")) throw failed.reason;
   }
 
   async allowUsage(machineId: MachineId, runtimes: readonly RuntimeId[]): Promise<void> {

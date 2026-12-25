@@ -293,19 +293,18 @@ pub fn parse_codex_rate_limits(raw: &Value, observed_at_ms: i64) -> Vec<RuntimeL
         return Vec::new();
     };
 
-    // Prefer account-wide `"codex"` bucket in `rateLimitsByLimitId`, then `rateLimits`, then first bucket.
-    let bucket: Option<&serde_json::Map<String, Value>> =
-        if let Some(by_id) = root.get("rateLimitsByLimitId").and_then(Value::as_object) {
-            by_id
-                .get("codex")
-                .and_then(Value::as_object)
-                .or_else(|| root.get("rateLimits").and_then(Value::as_object))
-                .or_else(|| by_id.values().find_map(Value::as_object))
-        } else if let Some(legacy) = root.get("rateLimits").and_then(Value::as_object) {
-            Some(legacy)
-        } else {
-            Some(root)
-        };
+    // The account's own bucket is `"codex"`. A bucket of one model says nothing about the account.
+    let account_wide = |bucket: &&serde_json::Map<String, Value>| {
+        let id = bucket.get("limitId").or_else(|| bucket.get("limit_id")).and_then(Value::as_str);
+        id.is_none_or(|id| id == "codex")
+    };
+    let by_id = root.get("rateLimitsByLimitId").and_then(Value::as_object);
+    let nested = by_id.is_some() || root.contains_key("rateLimits");
+    let bucket = by_id
+        .and_then(|by_id| by_id.get("codex"))
+        .and_then(Value::as_object)
+        .or_else(|| root.get("rateLimits").and_then(Value::as_object).filter(account_wide))
+        .or_else(|| (!nested).then_some(root).filter(account_wide));
 
     let Some(bucket) = bucket else {
         return Vec::new();
@@ -342,6 +341,19 @@ pub fn parse_codex_rate_limits(raw: &Value, observed_at_ms: i64) -> Vec<RuntimeL
             reset_at,
             observed_at: Some(observed_at_ms),
             limited: used_pct >= 100.0,
+        });
+    }
+    // Codex can stop an account while its windows still have room, for example at a spending limit.
+    let blocked = root.get("ordinaryUsageAllowed") == Some(&Value::Bool(false))
+        || bucket.get("spendControlReached") == Some(&Value::Bool(true))
+        || bucket.get("rateLimitReachedType").is_some_and(Value::is_string);
+    if blocked && !out.iter().any(|limit| limit.limited) {
+        out.push(RuntimeLimitSummary {
+            window: LimitWindowKind::Unknown,
+            remaining: None,
+            reset_at: None,
+            observed_at: Some(observed_at_ms),
+            limited: true,
         });
     }
     out
@@ -1307,6 +1319,37 @@ done
         assert_eq!(limits[1].window, LimitWindowKind::Weekly);
         assert!((limits[1].remaining.unwrap() - 0.68).abs() < 1e-6);
         assert!(!limits[1].limited);
+    }
+
+    #[test]
+    fn codex_windows_follow_their_length_and_ignore_other_buckets() {
+        let weekly = json!({ "usedPercent": 32, "windowDurationMins": 10080, "resetsAt": 1_800_500_000 });
+        let kinds = |raw: &Value| {
+            parse_codex_rate_limits(raw, 1_799_000_000_000)
+                .into_iter()
+                .map(|limit| (limit.window, limit.remaining, limit.limited))
+                .collect::<Vec<_>>()
+        };
+        // A plan with only a weekly window has it in the first slot.
+        let weekly_first = json!({ "rateLimits": { "limitId": "codex", "primary": weekly, "secondary": null } });
+        assert_eq!(kinds(&weekly_first), [(LimitWindowKind::Weekly, Some(0.6799999999999999), false)]);
+
+        let other = json!({ "limitId": "codex_other", "primary": weekly });
+        assert_eq!(kinds(&json!({ "rateLimits": other })), []);
+        assert_eq!(kinds(&json!({ "rateLimits": other, "rateLimitsByLimitId": { "codex_other": other } })), []);
+    }
+
+    #[test]
+    fn a_codex_account_stopped_with_room_in_its_windows_is_limited() {
+        let read = |raw: Value| parse_codex_rate_limits(&raw, 1_799_000_000_000);
+        let bucket = json!({ "limitId": "codex", "primary": { "usedPercent": 10, "windowDurationMins": 300 } });
+        assert!(read(json!({ "ordinaryUsageAllowed": true, "rateLimits": bucket })).iter().all(|limit| !limit.limited));
+        for (key, value) in [("spendControlReached", json!(true)), ("rateLimitReachedType", json!("rate_limit_reached"))] {
+            let mut stopped = bucket.clone();
+            stopped[key] = value;
+            assert!(read(json!({ "rateLimits": stopped })).iter().any(|limit| limit.limited), "{key}");
+        }
+        assert!(read(json!({ "ordinaryUsageAllowed": false, "rateLimits": bucket })).iter().any(|limit| limit.limited));
     }
 
     #[cfg(unix)]

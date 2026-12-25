@@ -36,6 +36,11 @@ impl SignIn {
         std::mem::replace(&mut self.codex, now.clone()) != now
     }
 
+    /// Whether the sign-in file changed after Codex's last answer.
+    pub(crate) fn codex_signed_in_again(&self, auth_file: &Path) -> bool {
+        self.codex.as_ref().is_some_and(|(_, _, seen)| *seen != stamp(auth_file))
+    }
+
     pub(crate) fn agy_answered(&mut self, probe: &AgyCatalogProbe) -> bool {
         std::mem::replace(&mut self.agy_signed_out, probe.signed_out) != probe.signed_out
     }
@@ -142,5 +147,8 @@ mod tests {
         // `codex login` in a terminal writes the file again.
         std::fs::write(&file, "{\"tokens\":1}").unwrap();
         assert_eq!(show(&state, LoginState::LoggedIn), (LoginState::LoggedIn, None, None));
+        assert!(state.codex_signed_in_again(&file));
+        state.codex_answered(&probe(Some(LoginState::LoggedIn), false), &file);
+        assert!(!state.codex_signed_in_again(&file));
     }
 }

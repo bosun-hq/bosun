@@ -668,6 +668,7 @@ pub async fn start_daemon(
         usage_last_scanned_at: Mutex::new(None),
         cached_local_usage: Mutex::new(None),
         cached_live_limits: Mutex::new(HashMap::new()),
+        quota_clock: Mutex::default(),
         cached_active_accounts: Mutex::new(HashMap::new()),
         cached_runtime_turn_usage: Mutex::new(HashMap::new()),
         cached_discovered_projects: Mutex::new(Vec::new()),
@@ -1576,6 +1577,7 @@ pub(crate) struct EngineShared {
     /// Secret-independent freshest live rate limits per runtime, strictly bound to the issuing
     /// provider account ID (`acct_*`) so cross-account misattribution can never occur.
     pub(crate) cached_live_limits: Mutex<HashMap<RuntimeId, BoundLiveLimits>>,
+    pub(crate) quota_clock: Mutex<crate::quota::QuotaClock>,
     pub(crate) cached_active_accounts: Mutex<HashMap<RuntimeId, String>>,
     pub(crate) cached_runtime_turn_usage: Mutex<HashMap<RuntimeId, Vec<RuntimeTurnUsageEntry>>>,
     pub(crate) cached_discovered_projects: Mutex<Vec<Value>>,
@@ -6775,41 +6777,12 @@ impl EngineTurnDispatcher {
                                     .cloned()
                                     .filter(|id| is_local_account_id(id))
                             };
-                            let existing = stream_shared
-                                .usage_store
-                                .load_bound_limits(rt)
-                                .unwrap_or_default();
-                            // Never mix windows across two different provider accounts.
-                            let mut limits = if existing.account_id == issuing_account {
-                                existing.limits
-                            } else {
-                                Vec::new()
-                            };
-                            let updated = RuntimeLimitSummary {
-                                window,
-                                remaining,
-                                reset_at,
-                                observed_at: Some(now_ms),
-                                limited,
-                            };
-                            if let Some(slot) = limits.iter_mut().find(|l| l.window == window) {
-                                *slot = updated;
-                            } else {
-                                limits.push(updated);
-                            }
-                            if stream_shared
-                                .usage_store
-                                .save_bound_limits(rt, issuing_account.as_deref(), &limits, now_ms)
-                                .is_ok()
-                            {
-                                record_live_limits_for_discovery(
-                                    &stream_shared,
-                                    rt,
-                                    issuing_account.as_deref(),
-                                    &limits,
-                                );
-                                stream_shared.discovery_notify.notify_one();
-                            }
+                            crate::quota::turn_reported(
+                                &stream_shared,
+                                rt,
+                                issuing_account.as_deref(),
+                                RuntimeLimitSummary { window, remaining, reset_at, observed_at: Some(now_ms), limited },
+                            );
                         }
                         TurnEvent::Notice { level, code, text } => {
                             if has_thread_key {
@@ -7091,6 +7064,7 @@ impl EngineTurnDispatcher {
                         .supervisor
                         .mark_turn_finished(thread_id, turn.native_session_id)
                         .await;
+                    crate::quota::turn_ended(&self.shared, runtime);
                     if has_thread_key {
                         if !emitted_any_assistant && !turn.text.is_empty() {
                             let _ = self.shared.emit_thread_record(
@@ -7471,7 +7445,13 @@ impl EngineSession {
                     };
                     if matches_active {
                         rt.summary.limits = bound.limits;
+                        rt.summary.limits.retain(|limit| {
+                            crate::usage_history::runtime_limit_is_current(limit.reset_at, limit.observed_at, now_ms)
+                        });
                     }
+                }
+                if let (RuntimeId::Claude, Some(groups)) = (rt.id, rt.summary.quota_groups.as_mut()) {
+                    crate::quota::update_account_group(groups, &rt.summary.limits);
                 }
             } else {
                 rt.summary.quota_groups = None;
@@ -8541,6 +8521,9 @@ async fn run_in_process_engine(
             }
             _ = automation_interval.tick() => {
                 crate::thread_move::mailbox_tick(&shared, Utc::now().timestamp_millis());
+                if !disable_background_probes {
+                    ask_for_due_quotas(&shared);
+                }
                 let _ = shared.tick_automation(Utc::now().timestamp_millis());
             }
             _ = checkpoint_interval.tick() => {
@@ -9848,7 +9831,7 @@ fn prune_pending_task_status_receipts_for_run(
     }
 }
 
-fn current_active_accounts(shared: &EngineShared) -> HashMap<RuntimeId, String> {
+pub(crate) fn current_active_accounts(shared: &EngineShared) -> HashMap<RuntimeId, String> {
     let allowed = shared.config.lock().unwrap().usage_allowed_runtimes();
     let mut active_accounts = if shared.disable_background_probes || allowed.is_empty() {
         HashMap::new()
@@ -10076,326 +10059,334 @@ fn trim_allocator_after_scan() {
 #[cfg(not(target_os = "macos"))]
 fn trim_allocator_after_scan() {}
 
+fn cached_runtime_version(shared: &EngineShared, runtime: RuntimeId) -> Option<String> {
+    let cached = shared.cached_runtimes.lock().unwrap();
+    let version = cached.iter().find(|d| d.id == runtime)?.summary.version.clone();
+    version.filter(|v| !v.is_empty() && v != "0.0.0")
+}
+
+/// Asks one agent for its models and, if allowed, its quota. Returns whether it told its quota, or none if it has none to tell.
+pub(crate) async fn ask_agent(shared: Arc<EngineShared>, runtime: RuntimeId, manual: bool) -> Option<bool> {
+    shared.quota_clock.lock().unwrap().asked(runtime, Utc::now().timestamp_millis());
+    let answered = match runtime {
+        RuntimeId::Agy => ask_agy(Arc::clone(&shared), manual).await,
+        RuntimeId::Codex => ask_codex(Arc::clone(&shared), manual).await,
+        RuntimeId::Claude => ask_claude(Arc::clone(&shared), manual).await,
+    };
+    let limits = shared.usage_store.load_bound_limits(runtime).unwrap_or_default().limits;
+    let groups = shared.usage_store.load_quota(runtime).ok().flatten().map(|cached| cached.quota_groups).unwrap_or_default();
+    let resets: Vec<i64> = limits
+        .iter()
+        .filter_map(|limit| limit.reset_at)
+        .chain(groups.iter().flat_map(|group| &group.windows).filter_map(|window| window.reset_at))
+        .collect();
+    let now = Utc::now().timestamp_millis();
+    shared.quota_clock.lock().unwrap().answered(runtime, answered.unwrap_or(true), &resets, now);
+    answered
+}
+
+/// Short intervals between these checks catch a wake from sleep, a window's reset and a new sign-in.
+fn ask_for_due_quotas(shared: &Arc<EngineShared>) {
+    let allowed = shared.config.lock().unwrap().usage_allowed_runtimes();
+    for runtime in allowed {
+        let due = {
+            let clock = shared.quota_clock.lock().unwrap();
+            clock.due(runtime, Utc::now().timestamp_millis())
+                || (runtime == RuntimeId::Codex
+                    && !clock.asking(runtime)
+                    && shared.runtime_sign_in.lock().unwrap().codex_signed_in_again(&crate::runtimes::sign_in::codex_auth_file()))
+        };
+        if due {
+            tokio::spawn(ask_agent(Arc::clone(shared), runtime, false));
+        }
+    }
+}
+
+/// Serializes `agy --version`, the `agy acp` model catalog probe and `agy usage --json` behind
+/// `agy_probe_gate`, so startup, periodic ticks and manual refreshes never spawn competing `agy` processes.
+async fn ask_agy(shared: Arc<EngineShared>, manual: bool) -> Option<bool> {
+    let known_ver = if manual { None } else { cached_runtime_version(&shared, RuntimeId::Agy) };
+    let _gate = shared.agy_probe_gate.lock().await;
+    let home = user_home();
+    let Some(bin) = find_runtime_binary(RuntimeId::Agy, &home) else {
+        return None;
+    };
+    let probed_ver = match known_ver {
+        Some(v) => Some(v),
+        None => probe_cli_version(RuntimeId::Agy, &bin).await,
+    };
+    // On a cold miss, Rust 2021 keeps an `if let` scrutinee guard alive through
+    // the else branch. Resolve the fallback and record the miss under one lock.
+    let version = {
+        let mut state = shared.agy_probe_state.lock().unwrap();
+        state.resolve_version(probed_ver, Utc::now().timestamp_millis())
+    };
+    let Some(ver) = version else {
+        warn!(runtime = "agy", "agy --version probe returned no version");
+        shared.discovery_notify.notify_one();
+        return None;
+    };
+
+    let mut catalog_verified = false;
+    let need_models = manual
+        || shared
+            .usage_store
+            .load_models(RuntimeId::Agy, Some(&ver))
+            .ok()
+            .flatten()
+            .is_none();
+    if need_models {
+        let res = probe_agy_catalog(&bin, AGY_CATALOG_PROBE_TIMEOUT_SECS).await;
+        let effective_ver = res.version.as_deref().unwrap_or(&ver);
+        if shared.runtime_sign_in.lock().unwrap().agy_answered(&res) {
+            shared.discovery_notify.notify_one();
+        }
+        if let Some(ref reported) = res.version {
+            shared.agy_probe_state.lock().unwrap().last_good_version = Some(reported.clone());
+        }
+        if res.logged_in {
+            catalog_verified = true;
+            let ok_at = Utc::now().timestamp_millis();
+            shared.agy_probe_state.lock().unwrap().record_verified_login(ok_at);
+        }
+        if let Some(ref models) = res.models {
+            if !models.is_empty()
+                && shared
+                    .usage_store
+                    .save_models(RuntimeId::Agy, effective_ver, models)
+                    .is_ok()
+            {
+                info!(runtime = "agy", version = %effective_ver, count = models.len(), "cached agy model catalog");
+                shared.discovery_notify.notify_one();
+            }
+        } else if catalog_verified {
+            shared.discovery_notify.notify_one();
+        }
+    }
+
+    if !shared.config.lock().unwrap().is_usage_allowed(RuntimeId::Agy) {
+        return None;
+    }
+    let outcome = fetch_agy_quota(&bin, &ver, &shared.usage_store, manual, None).await;
+    let answered = !matches!(outcome, AgyQuotaOutcome::ErrorRetainedCache { .. });
+    match outcome {
+        AgyQuotaOutcome::Fresh { observed_at, .. } => {
+            shared.agy_probe_state.lock().unwrap().record_verified_login(observed_at);
+            info!(runtime = "agy", version = %ver, "cached agy quota groups");
+            shared.discovery_notify.notify_one();
+        }
+        AgyQuotaOutcome::Cooldown { cached_groups, .. } => {
+            let now_ms = Utc::now().timestamp_millis();
+            let has_current = !filter_current_quota_groups(&cached_groups, now_ms).is_empty();
+            if has_current {
+                let mut st = shared.agy_probe_state.lock().unwrap();
+                st.last_verified_login_at.get_or_insert(now_ms);
+                st.last_probe_failed = false;
+            }
+        }
+        AgyQuotaOutcome::ErrorRetainedCache { error, .. } => {
+            warn!(runtime = "agy", version = %ver, error = %error, "agy quota probe failed");
+            if !catalog_verified {
+                let fail_at = Utc::now().timestamp_millis();
+                let mut st = shared.agy_probe_state.lock().unwrap();
+                st.last_probe_failed = true;
+                st.last_probe_failed_at = Some(fail_at);
+                shared.discovery_notify.notify_one();
+            }
+        }
+        AgyQuotaOutcome::Turned { .. } | AgyQuotaOutcome::CircuitBreakerTripped { .. } => {
+            if !catalog_verified {
+                let fail_at = Utc::now().timestamp_millis();
+                let mut st = shared.agy_probe_state.lock().unwrap();
+                st.last_probe_failed = true;
+                st.last_probe_failed_at = Some(fail_at);
+                shared.discovery_notify.notify_one();
+            }
+        }
+    }
+    Some(answered)
+}
+
+/// Codex `codex app-server`: live `model/list` and consent-gated `account/rateLimits/read`.
+async fn ask_codex(shared: Arc<EngineShared>, manual: bool) -> Option<bool> {
+    let known_ver = if manual { None } else { cached_runtime_version(&shared, RuntimeId::Codex) };
+    let home = user_home();
+    let Some(bin) = find_runtime_binary(RuntimeId::Codex, &home) else {
+        return None;
+    };
+    let Some(ver) = (match known_ver {
+        Some(v) => Some(v),
+        None => probe_cli_version(RuntimeId::Codex, &bin).await,
+    }) else {
+        return None;
+    };
+    let codex_usage_allowed = shared
+        .config
+        .lock()
+        .unwrap()
+        .is_usage_allowed(RuntimeId::Codex);
+    let live = probe_codex_live_with_usage(&bin, CODEX_PROBE_TIMEOUT_SECS, codex_usage_allowed).await;
+    let codex_usage_allowed = codex_usage_allowed
+        && shared.config.lock().unwrap().is_usage_allowed(RuntimeId::Codex);
+    let sign_in_changed = shared
+        .runtime_sign_in
+        .lock()
+        .unwrap()
+        .codex_answered(&live, &crate::runtimes::sign_in::codex_auth_file());
+    // Without an answer, the account known so far still holds.
+    if codex_usage_allowed && live.login.is_some() {
+        let mut cached = shared.cached_active_accounts.lock().unwrap();
+        match live.account_id.as_ref().filter(|id| is_local_account_id(id)) {
+            Some(id) => cached.insert(RuntimeId::Codex, id.clone()),
+            None => cached.remove(&RuntimeId::Codex),
+        };
+    }
+    let mut changed = sign_in_changed;
+    if let Some(ref models) = live.models {
+        if !models.is_empty()
+            && shared
+                .usage_store
+                .save_models(RuntimeId::Codex, &ver, models)
+                .is_ok()
+        {
+            info!(runtime = "codex", version = %ver, count = models.len(), "cached codex model catalog");
+            changed = true;
+        }
+    }
+    if codex_usage_allowed && !live.limits.is_empty() {
+        let now_ms = Utc::now().timestamp_millis();
+        if crate::quota::agent_answered(&shared, RuntimeId::Codex, live.account_id.as_deref(), &live.limits, now_ms) {
+            info!(runtime = "codex", windows = live.limits.len(), "cached codex rate limits");
+            changed = true;
+        }
+    }
+    if changed {
+        shared.discovery_notify.notify_one();
+    }
+    let has_quota = live.login != Some(LoginState::LoggedOut) && !live.api_key_auth;
+    (codex_usage_allowed && has_quota).then_some(!live.limits.is_empty())
+}
+
+/// Claude Code SDK `initialize` model catalog and consent-gated `get_usage` rate limits.
+async fn ask_claude(shared: Arc<EngineShared>, manual: bool) -> Option<bool> {
+    let known_ver = if manual { None } else { cached_runtime_version(&shared, RuntimeId::Claude) };
+    let home = user_home();
+    let Some(bin) = find_runtime_binary(RuntimeId::Claude, &home) else {
+        return None;
+    };
+    let Some(ver) = (match known_ver {
+        Some(v) => Some(v),
+        None => probe_cli_version(RuntimeId::Claude, &bin).await,
+    }) else {
+        return None;
+    };
+    let claude_usage_allowed = shared
+        .config
+        .lock()
+        .unwrap()
+        .is_usage_allowed(RuntimeId::Claude);
+    let mut changed = false;
+    let mut models_saved = false;
+    let mut answered = None;
+    // When usage is allowed, `probe_claude_usage` already sends `initialize` and receives
+    // `models` in the same Claude CLI process, saving a full redundant CLI startup!
+    if claude_usage_allowed {
+        answered = Some(false);
+        if let Ok((usage_probe, disk_backed)) = probe_local_claude_usage(
+            &bin,
+            &claude_metadata_path(&home),
+            CLAUDE_USAGE_PROBE_TIMEOUT_SECS,
+        ).await
+        {
+            // Without a plan, there is no quota to tell.
+            answered = usage_probe.plan.is_some().then_some(usage_probe.rate_limits_available && !usage_probe.rate_limited);
+            if let Some(ref models) = usage_probe.models {
+                if !models.is_empty()
+                    && shared
+                        .usage_store
+                        .save_models(RuntimeId::Claude, &ver, models)
+                        .is_ok()
+                {
+                    info!(runtime = "claude", version = %ver, count = models.len(), "cached claude model catalog");
+                    models_saved = true;
+                    changed = true;
+                }
+            }
+            if shared.config.lock().unwrap().is_usage_allowed(RuntimeId::Claude) {
+                // Disk-backed logins are re-read at discovery time. Retain a
+                // CLI-only identity only when there is no metadata file.
+                {
+                    let mut cached = shared.cached_active_accounts.lock().unwrap();
+                    cached.remove(&RuntimeId::Claude);
+                    if !disk_backed {
+                        if let Some(id) = usage_probe.account_id.as_ref().filter(|id| is_local_account_id(id)) {
+                            cached.insert(RuntimeId::Claude, id.clone());
+                        }
+                    }
+                }
+                if !usage_probe.limits.is_empty()
+                    && crate::quota::agent_answered(
+                        &shared,
+                        RuntimeId::Claude,
+                        usage_probe.account_id.as_deref(),
+                        &usage_probe.limits,
+                        usage_probe.observed_at,
+                    )
+                {
+                    info!(runtime = "claude", windows = usage_probe.limits.len(), "cached claude rate limits");
+                    changed = true;
+                }
+                if !usage_probe.quota_groups.is_empty() {
+                    let _ = shared.usage_store.save_quota_good(
+                        RuntimeId::Claude,
+                        usage_probe.account_id.as_deref().unwrap_or(""),
+                        &usage_probe.quota_groups,
+                        usage_probe.observed_at,
+                    );
+                    changed = true;
+                }
+                if usage_probe.limits.is_empty() && usage_probe.quota_groups.is_empty() {
+                    debug!(
+                        runtime = "claude",
+                        rate_limits_available = usage_probe.rate_limits_available,
+                        rate_limited = usage_probe.rate_limited,
+                        has_plan = usage_probe.plan.is_some(),
+                        "claude usage probe returned no rate limits"
+                    );
+                }
+            }
+        }
+    }
+    if !models_saved {
+        if let Some(models) = probe_claude_models(&bin, CLAUDE_PROBE_TIMEOUT_SECS).await {
+            if !models.is_empty()
+                && shared
+                    .usage_store
+                    .save_models(RuntimeId::Claude, &ver, &models)
+                    .is_ok()
+            {
+                info!(runtime = "claude", version = %ver, count = models.len(), "cached claude model catalog");
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        shared.discovery_notify.notify_one();
+    }
+    answered
+}
+
 pub(crate) fn spawn_background_runtime_probes(shared: Arc<EngineShared>, manual: bool) {
     // 0. Refresh bounded worktrees disk usage asynchronously so `DiscoveryExtras::collect`
     //    never stalls the async runtime walking tens of thousands of worktree files.
     shared.refresh_worktrees_bytes_async();
 
-    // Helper: reuse already-discovered CLI versions from `cached_runtimes` before spawning `--version`.
-    let cached_version = |rt: RuntimeId| -> Option<String> {
-        shared
-            .cached_runtimes
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|d| d.id == rt)
-            .and_then(|d| d.summary.version.clone())
-            .filter(|v| !v.is_empty() && v != "0.0.0")
-    };
-
-    // 1. Antigravity: serialize official `agy --version`, `agy acp` model catalog probe,
-    //    and `agy usage --json` quota probe behind `agy_probe_gate` so startup, periodic
-    //    ticks, and manual refreshes never spawn competing `agy` processes.
-    {
-        let shared = Arc::clone(&shared);
-        let known_ver = if manual { None } else { cached_version(RuntimeId::Agy) };
-        tokio::spawn(async move {
-            let _gate = shared.agy_probe_gate.lock().await;
-            let home = user_home();
-            let Some(bin) = find_runtime_binary(RuntimeId::Agy, &home) else {
-                return;
-            };
-            let probed_ver = match known_ver {
-                Some(v) => Some(v),
-                None => probe_cli_version(RuntimeId::Agy, &bin).await,
-            };
-            // On a cold miss, Rust 2021 keeps an `if let` scrutinee guard alive through
-            // the else branch. Resolve the fallback and record the miss under one lock.
-            let version = {
-                let mut state = shared.agy_probe_state.lock().unwrap();
-                state.resolve_version(probed_ver, Utc::now().timestamp_millis())
-            };
-            let Some(ver) = version else {
-                warn!(runtime = "agy", "agy --version probe returned no version");
-                shared.discovery_notify.notify_one();
-                return;
-            };
-
-            let mut catalog_verified = false;
-            let need_models = manual
-                || shared
-                    .usage_store
-                    .load_models(RuntimeId::Agy, Some(&ver))
-                    .ok()
-                    .flatten()
-                    .is_none();
-            if need_models {
-                let res = probe_agy_catalog(&bin, AGY_CATALOG_PROBE_TIMEOUT_SECS).await;
-                let effective_ver = res.version.as_deref().unwrap_or(&ver);
-                if shared.runtime_sign_in.lock().unwrap().agy_answered(&res) {
-                    shared.discovery_notify.notify_one();
-                }
-                if let Some(ref reported) = res.version {
-                    shared.agy_probe_state.lock().unwrap().last_good_version = Some(reported.clone());
-                }
-                if res.logged_in {
-                    catalog_verified = true;
-                    let ok_at = Utc::now().timestamp_millis();
-                    shared.agy_probe_state.lock().unwrap().record_verified_login(ok_at);
-                }
-                if let Some(ref models) = res.models {
-                    if !models.is_empty()
-                        && shared
-                            .usage_store
-                            .save_models(RuntimeId::Agy, effective_ver, models)
-                            .is_ok()
-                    {
-                        info!(runtime = "agy", version = %effective_ver, count = models.len(), "cached agy model catalog");
-                        shared.discovery_notify.notify_one();
-                    }
-                } else if catalog_verified {
-                    shared.discovery_notify.notify_one();
-                }
-            }
-
-            if !shared.config.lock().unwrap().is_usage_allowed(RuntimeId::Agy) {
-                return;
-            }
-            let outcome = fetch_agy_quota(&bin, &ver, &shared.usage_store, manual, None).await;
-            match outcome {
-                AgyQuotaOutcome::Fresh { observed_at, .. } => {
-                    shared.agy_probe_state.lock().unwrap().record_verified_login(observed_at);
-                    info!(runtime = "agy", version = %ver, "cached agy quota groups");
-                    shared.discovery_notify.notify_one();
-                }
-                AgyQuotaOutcome::Cooldown { cached_groups, .. } => {
-                    let now_ms = Utc::now().timestamp_millis();
-                    let has_current = !filter_current_quota_groups(&cached_groups, now_ms).is_empty();
-                    if has_current {
-                        let mut st = shared.agy_probe_state.lock().unwrap();
-                        st.last_verified_login_at.get_or_insert(now_ms);
-                        st.last_probe_failed = false;
-                    }
-                }
-                AgyQuotaOutcome::ErrorRetainedCache { error, .. } => {
-                    warn!(runtime = "agy", version = %ver, error = %error, "agy quota probe failed");
-                    if !catalog_verified {
-                        let fail_at = Utc::now().timestamp_millis();
-                        let mut st = shared.agy_probe_state.lock().unwrap();
-                        st.last_probe_failed = true;
-                        st.last_probe_failed_at = Some(fail_at);
-                        shared.discovery_notify.notify_one();
-                    }
-                }
-                AgyQuotaOutcome::Turned { .. } | AgyQuotaOutcome::CircuitBreakerTripped { .. } => {
-                    if !catalog_verified {
-                        let fail_at = Utc::now().timestamp_millis();
-                        let mut st = shared.agy_probe_state.lock().unwrap();
-                        st.last_probe_failed = true;
-                        st.last_probe_failed_at = Some(fail_at);
-                        shared.discovery_notify.notify_one();
-                    }
-                }
-            }
-        });
+    // 1. Models and quota of each agent.
+    for runtime in RuntimeId::ALL {
+        tokio::spawn(ask_agent(Arc::clone(&shared), runtime, manual));
     }
 
-    // 2. Codex `codex app-server`: live `model/list` + consent-gated `account/rateLimits/read`.
-    {
-        let shared = Arc::clone(&shared);
-        let known_ver = if manual { None } else { cached_version(RuntimeId::Codex) };
-        tokio::spawn(async move {
-            let home = user_home();
-            let Some(bin) = find_runtime_binary(RuntimeId::Codex, &home) else {
-                return;
-            };
-            let Some(ver) = (match known_ver {
-                Some(v) => Some(v),
-                None => probe_cli_version(RuntimeId::Codex, &bin).await,
-            }) else {
-                return;
-            };
-            let codex_usage_allowed = shared
-                .config
-                .lock()
-                .unwrap()
-                .is_usage_allowed(RuntimeId::Codex);
-            let live = probe_codex_live_with_usage(&bin, CODEX_PROBE_TIMEOUT_SECS, codex_usage_allowed).await;
-            let codex_usage_allowed = codex_usage_allowed
-                && shared.config.lock().unwrap().is_usage_allowed(RuntimeId::Codex);
-            let sign_in_changed = shared
-                .runtime_sign_in
-                .lock()
-                .unwrap()
-                .codex_answered(&live, &crate::runtimes::sign_in::codex_auth_file());
-            if codex_usage_allowed {
-                let mut cached = shared.cached_active_accounts.lock().unwrap();
-                if let Some(ref acct_id) = live.account_id {
-                    if is_local_account_id(acct_id) {
-                        cached.insert(RuntimeId::Codex, acct_id.clone());
-                    } else {
-                        cached.remove(&RuntimeId::Codex);
-                    }
-                } else {
-                    cached.remove(&RuntimeId::Codex);
-                }
-            }
-            let mut changed = sign_in_changed;
-            if let Some(ref models) = live.models {
-                if !models.is_empty()
-                    && shared
-                        .usage_store
-                        .save_models(RuntimeId::Codex, &ver, models)
-                        .is_ok()
-                {
-                    info!(runtime = "codex", version = %ver, count = models.len(), "cached codex model catalog");
-                    changed = true;
-                }
-            }
-            if codex_usage_allowed && !live.limits.is_empty() {
-                let now_ms = Utc::now().timestamp_millis();
-                if shared
-                    .usage_store
-                    .save_bound_limits(
-                        RuntimeId::Codex,
-                        live.account_id.as_deref(),
-                        &live.limits,
-                        now_ms,
-                    )
-                    .is_ok()
-                {
-                    record_live_limits_for_discovery(
-                        &shared,
-                        RuntimeId::Codex,
-                        live.account_id.as_deref(),
-                        &live.limits,
-                    );
-                    info!(runtime = "codex", windows = live.limits.len(), "cached codex rate limits");
-                    changed = true;
-                }
-            }
-            if changed {
-                shared.discovery_notify.notify_one();
-            }
-        });
-    }
-
-    // 3. Claude Code SDK `initialize` model catalog + consent-gated `get_usage` rate limits.
-    {
-        let shared = Arc::clone(&shared);
-        let known_ver = if manual { None } else { cached_version(RuntimeId::Claude) };
-        tokio::spawn(async move {
-            let home = user_home();
-            let Some(bin) = find_runtime_binary(RuntimeId::Claude, &home) else {
-                return;
-            };
-            let Some(ver) = (match known_ver {
-                Some(v) => Some(v),
-                None => probe_cli_version(RuntimeId::Claude, &bin).await,
-            }) else {
-                return;
-            };
-            let claude_usage_allowed = shared
-                .config
-                .lock()
-                .unwrap()
-                .is_usage_allowed(RuntimeId::Claude);
-            let mut changed = false;
-            let mut models_saved = false;
-            // When usage is allowed, `probe_claude_usage` already sends `initialize` and receives
-            // `models` in the same Claude CLI process, saving a full redundant CLI startup!
-            if claude_usage_allowed {
-                if let Ok((usage_probe, disk_backed)) = probe_local_claude_usage(
-                    &bin,
-                    &claude_metadata_path(&home),
-                    CLAUDE_USAGE_PROBE_TIMEOUT_SECS,
-                ).await
-                {
-                    if let Some(ref models) = usage_probe.models {
-                        if !models.is_empty()
-                            && shared
-                                .usage_store
-                                .save_models(RuntimeId::Claude, &ver, models)
-                                .is_ok()
-                        {
-                            info!(runtime = "claude", version = %ver, count = models.len(), "cached claude model catalog");
-                            models_saved = true;
-                            changed = true;
-                        }
-                    }
-                    if shared.config.lock().unwrap().is_usage_allowed(RuntimeId::Claude) {
-                        // Disk-backed logins are re-read at discovery time. Retain a
-                        // CLI-only identity only when there is no metadata file.
-                        {
-                            let mut cached = shared.cached_active_accounts.lock().unwrap();
-                            cached.remove(&RuntimeId::Claude);
-                            if !disk_backed {
-                                if let Some(id) = usage_probe.account_id.as_ref().filter(|id| is_local_account_id(id)) {
-                                    cached.insert(RuntimeId::Claude, id.clone());
-                                }
-                            }
-                        }
-                        if !usage_probe.limits.is_empty()
-                            && shared
-                                .usage_store
-                                .save_bound_limits(
-                                    RuntimeId::Claude,
-                                    usage_probe.account_id.as_deref(),
-                                    &usage_probe.limits,
-                                    usage_probe.observed_at,
-                                )
-                                .is_ok()
-                        {
-                            record_live_limits_for_discovery(
-                                &shared,
-                                RuntimeId::Claude,
-                                usage_probe.account_id.as_deref(),
-                                &usage_probe.limits,
-                            );
-                            info!(runtime = "claude", windows = usage_probe.limits.len(), "cached claude rate limits");
-                            changed = true;
-                        }
-                        if !usage_probe.quota_groups.is_empty() {
-                            let _ = shared.usage_store.save_quota_good(
-                                RuntimeId::Claude,
-                                usage_probe.account_id.as_deref().unwrap_or(""),
-                                &usage_probe.quota_groups,
-                                usage_probe.observed_at,
-                            );
-                            changed = true;
-                        }
-                        if usage_probe.limits.is_empty() && usage_probe.quota_groups.is_empty() {
-                            debug!(
-                                runtime = "claude",
-                                rate_limits_available = usage_probe.rate_limits_available,
-                                rate_limited = usage_probe.rate_limited,
-                                has_plan = usage_probe.plan.is_some(),
-                                "claude usage probe returned no rate limits"
-                            );
-                        }
-                    }
-                }
-            }
-            if !models_saved {
-                if let Some(models) = probe_claude_models(&bin, CLAUDE_PROBE_TIMEOUT_SECS).await {
-                    if !models.is_empty()
-                        && shared
-                            .usage_store
-                            .save_models(RuntimeId::Claude, &ver, &models)
-                            .is_ok()
-                    {
-                        info!(runtime = "claude", version = %ver, count = models.len(), "cached claude model catalog");
-                        changed = true;
-                    }
-                }
-            }
-            if changed {
-                shared.discovery_notify.notify_one();
-            }
-        });
-    }
-
-    // 4. Background MCP server disk discovery (Claude + Codex + registered projects).
+    // 2. Background MCP server disk discovery (Claude + Codex + registered projects).
     {
         let shared = Arc::clone(&shared);
         tokio::spawn(async move {
