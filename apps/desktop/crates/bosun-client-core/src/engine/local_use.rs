@@ -1,6 +1,6 @@
 //! Use of this computer without an account (§11.15), and what the app keeps per computer for its
 //! first run: whether it was used this way, whether the agent page was done, and which account still
-//! waits for an approval from a device that is signed in.
+//! waits for the keys of its account.
 
 use super::*;
 
@@ -180,7 +180,7 @@ impl ClientEngine {
         })
     }
 
-    /// Shows which account waits for an approval, also after a restart.
+    /// Shows which account waits for its keys, also after a restart.
     pub(super) fn set_pending_account(
         &self,
         account: Option<PendingAccountView>,
@@ -207,7 +207,7 @@ impl ClientEngine {
         });
     }
 
-    /// Gives up a sign-in that waits for an approval.
+    /// Gives up a sign-in that waits for the keys.
     pub(super) async fn forget_pending_account(&self) -> Result<(), EngineError> {
         let session = {
             let mut d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());

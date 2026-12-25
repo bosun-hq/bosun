@@ -191,15 +191,54 @@ export interface FirstDevicePrepared {
 }
 
 export interface SecondaryPairingHandle {
-  sas: string;
   expiresAt: number;
   device: DeviceIdentity;
-  /** True when pairV1 single-step protocol negotiated: joiner completes automatically when sponsor approves. */
-  autoCompleting: boolean;
-  /** Resolves once the sponsor approves and the new device's active account key grant is verified. */
+  /** Resolves once the account lists this device and its active account key can be read. */
   waitForCompletion(): Promise<PairResult>;
-  confirm(matches: boolean): Promise<PairResult | undefined>;
   cancel(): void;
+}
+
+/** Slot with the client keys that this browser uses in an account of a relay. */
+function accountDeviceSlotFor(relaySocketUrl: string, accountId: string): string {
+  const normalized = `${relaySocketUrl.trim()}\0${accountId.trim()}`;
+  return `device-keys-v1:${b64u(sha256(new TextEncoder().encode("bosun/account-device/v1"), new TextEncoder().encode(normalized)))}`;
+}
+
+/**
+ * The keys stay in this browser after a sign-out, so that signing in again does not add another
+ * device to the account. They give access only while the account still lists the device.
+ */
+export async function loadAccountDevice(
+  sync: RecoverySyncKeyStore, relaySocketUrl: string, accountId: string,
+): Promise<DeviceIdentity | null> {
+  try {
+    const raw = await sync.get(accountDeviceSlotFor(relaySocketUrl, accountId));
+    const device = raw ? importDevice(JSON.parse(raw)) : null;
+    return device?.role === "client" ? device : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveAccountDevice(
+  sync: RecoverySyncKeyStore, relaySocketUrl: string, accountId: string, device: DeviceIdentity,
+): Promise<void> {
+  await sync.set(accountDeviceSlotFor(relaySocketUrl, accountId), JSON.stringify(exportDevice(device)));
+}
+
+/** The keys this browser used in the account before, or new ones that it keeps from now on. */
+export async function accountDeviceFor(
+  sync: RecoverySyncKeyStore, relaySocketUrl: string, accountId: string,
+): Promise<DeviceIdentity> {
+  const known = await loadAccountDevice(sync, relaySocketUrl, accountId);
+  if (known) return known;
+  const device = createDevice("client");
+  await saveAccountDevice(sync, relaySocketUrl, accountId, device);
+  return device;
+}
+
+export async function forgetAccountDevice(sync: RecoverySyncKeyStore, relaySocketUrl: string, accountId: string): Promise<void> {
+  await sync.delete(accountDeviceSlotFor(relaySocketUrl, accountId));
 }
 
 export interface WebPushEnvironment {
@@ -1108,6 +1147,33 @@ export class WebAccountClient {
   }
 
   /**
+   * Takes a device out of the account that the person chose, and rotates the account key (§11.9), so that
+   * the device can read nothing that is written from now on.
+   */
+  async removeDevice(input: {
+    accountId: string;
+    device: DeviceIdentity;
+    trusted: Checkpoint | null;
+    remove: string;
+    signal: AbortSignal;
+  }): Promise<DeviceList> {
+    const { accountId, device, signal } = input;
+    const socket = await this.openProvisioningSocket(accountId, device, signal);
+    try {
+      const remote = await socket.devices();
+      const list = DeviceList.verify(remote.entries, { account: accountId, trusted: input.trusted });
+      if (!list.head || list.checkRemoteHead(remote.head)) {
+        throw new ProtocolError("list_behind", "设备列表还没有同步好，请重试。");
+      }
+      return await this.retireStaleSelfDevicesAndRotate({
+        socket, accountId, device, initialList: list, staleCandidates: [input.remove], chosen: true, signal,
+      });
+    } finally {
+      socket.close();
+    }
+  }
+
+  /**
    * Retires stale self-enrollment client devices owned strictly by this browser via signed protocol
    * `revoke` entries, then completes standard account key rotation (`k{N+1}` commitment, recipient +
    * machine + recovery escrow grants, and `key_active`) so account key publication stays open.
@@ -1123,9 +1189,11 @@ export class WebAccountClient {
     device: DeviceIdentity;
     initialList: DeviceList;
     staleCandidates: readonly string[];
+    /** The person chose the devices, so a machine may be among them. */
+    chosen?: boolean;
     signal: AbortSignal;
   }): Promise<DeviceList> {
-    const { socket, accountId, device, staleCandidates, signal } = input;
+    const { socket, accountId, device, staleCandidates, chosen = false, signal } = input;
     let list = input.initialList;
     const signer = deviceSigner(device);
 
@@ -1145,7 +1213,7 @@ export class WebAccountClient {
         for (const staleId of staleCandidates) {
           if (staleId === device.device) continue;
           const info = list.get(staleId);
-          if (!info || info.role !== "client" || info.revokedSeq !== undefined) continue;
+          if (!info || (info.role !== "client" && !chosen) || info.revokedSeq !== undefined) continue;
           const otherActiveClients = list.active("client").filter(m => m.device !== staleId);
           if (otherActiveClients.length === 0) continue;
           const rev = revokeEntry(list, signer, staleId, Date.now(), []);
@@ -1288,11 +1356,21 @@ export class WebAccountClient {
     }
   }
 
+  /** Whether the account lists this device, never did, or removed it. Throws when the relay cannot tell. */
+  async accountDeviceState(accountId: string, device: DeviceIdentity, signal: AbortSignal): Promise<"active" | "unknown" | "removed"> {
+    try {
+      (await this.openProvisioningSocket(accountId, device, signal)).close();
+      return "active";
+    } catch (err) {
+      if (err instanceof ProtocolError && err.code === "revoked_device") return "removed";
+      if (err instanceof ProtocolError && err.code === "unauthorized") return "unknown";
+      throw err;
+    }
+  }
+
   /**
-   * Starts secondary-device pairing to join an existing Bosun account.
-   * Announces the joiner on the account service (HTTP 204), negotiates a 6-digit
-   * confirmation code over `WebSocketRendezvous` (`proto: 1` single-step with `proto: 0`
-   * fallback), and verifies the newly enrolled device can read back the active account key grant.
+   * Joins an account that has devices already (§11.8.1). The account service announces this sign-in to
+   * the account's devices, and one that is online hands over the keys. Resolves once one of them answers.
    */
   async startSecondaryPairing(input: {
     accountId: string;
@@ -1331,14 +1409,9 @@ export class WebAccountClient {
       throw err;
     }
 
-    let autoCompleting = false;
-    let resolveSas!: (digits: string) => void;
-    const sasPromise = new Promise<string>(resolve => {
-      resolveSas = resolve;
-    });
-    let resolveCompare!: (ok: boolean) => void;
-    const comparePromise = new Promise<boolean>(resolve => {
-      resolveCompare = resolve;
+    let answered!: () => void;
+    const answer = new Promise<void>(resolve => {
+      answered = resolve;
     });
 
     const profile = browserDeviceProfile();
@@ -1362,14 +1435,11 @@ export class WebAccountClient {
         claimed.add(id);
         return true;
       },
-      onSas: digits => {
-        autoCompleting = true;
-        resolveSas(digits);
-      },
-      compareSas: digits => {
-        autoCompleting = false;
-        resolveSas(digits);
-        return comparePromise;
+      onSas: () => answered(),
+      // A device from before the one-step exchange waits for this side to agree.
+      compareSas: () => {
+        answered();
+        return true;
       },
       fetchList: async (expectedAccount, abortSignal, endpoint) => {
         const sock = await this.openDeviceProvisioningSocket(expectedAccount, device, abortSignal, endpoint);
@@ -1420,32 +1490,18 @@ export class WebAccountClient {
     });
     done.catch(() => {});
 
-    const sas = await Promise.race([
-      sasPromise,
+    await Promise.race([
+      answer,
       done.then(() => {
         throw new ProtocolError("pairing_failed", "配对流程提前结束");
       }),
     ]);
 
     return {
-      sas,
       expiresAt,
       device,
-      autoCompleting,
       waitForCompletion: () => done,
-      async confirm(matches: boolean): Promise<PairResult | undefined> {
-        if (!matches) {
-          resolveCompare(false);
-          controller.abort();
-          return undefined;
-        }
-        if (!autoCompleting) {
-          resolveCompare(true);
-        }
-        return done;
-      },
       cancel() {
-        resolveCompare(false);
         controller.abort();
         link.close();
       },
@@ -1473,6 +1529,8 @@ export class WebAccountClient {
     grants(): Promise<unknown[]>;
     append(entry: DeviceEntry): Promise<void>;
     grant(envelope: GrantEnvelope): Promise<void>;
+    /** Sends all of them before it waits for the answers. */
+    grantAll(envelopes: readonly GrantEnvelope[]): Promise<void>;
     close(): void;
   }> {
     const isRecovery = "root" in identity;
@@ -1684,6 +1742,14 @@ export class WebAccountClient {
         await exchange(
           () => send(entry),
           msg => (msg.t === "dev_appended" && msg.account === accountId && msg.seq === entry.seq ? true : undefined),
+        );
+      },
+      async grantAll(envelopes) {
+        const left = new Set(envelopes.map(({ scope, key, to }) => JSON.stringify([scope, key, to])));
+        if (left.size === 0) return;
+        await exchange(
+          () => envelopes.forEach(send),
+          msg => (msg.t === "granted" && left.delete(JSON.stringify([msg.scope, msg.key, msg.to])) && left.size === 0 ? true : undefined),
         );
       },
       async grant(envelope) {

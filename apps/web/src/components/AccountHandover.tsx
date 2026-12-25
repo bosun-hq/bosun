@@ -1,0 +1,144 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { Loader2, X } from "lucide-react";
+import { accountErrorText, type DesktopBridgeDataSource, type PendingAccount } from "@bosun/client-core";
+import { useKeyHandover, type HandoverState } from "../state/key-handover.ts";
+
+export interface AccountHandover {
+  account: PendingAccount;
+  state: HandoverState;
+  forget: () => Promise<void>;
+}
+
+/** Finishes a sign-in beside the local workspace: the keys come from another device of the account. */
+export function useAccountHandover(bridge: DesktopBridgeDataSource | null): AccountHandover | null {
+  const account = bridge?.pendingAccount?.() ?? null;
+  const active = bridge && account?.active ? account : null;
+  const handover = useMemo(
+    () => ({
+      online: async () => {
+        const found = await bridge!.checkDesktopSponsors();
+        return found.sponsorOnline || found.sponsorReachable;
+      },
+      join: async () => {
+        const target = bridge!.pendingAccount();
+        if (target?.active) await bridge!.joinDesktopAccount(target);
+      },
+    }),
+    [bridge],
+  );
+  const { state } = useKeyHandover(active?.accountId ?? null, handover);
+  if (!bridge || !account) return null;
+  return {
+    account,
+    state: active ? state : "expired",
+    forget: () => bridge.forgetPendingAccount(),
+  };
+}
+
+export function accountHandoverSummary(state: HandoverState): string {
+  switch (state) {
+    case "expired":
+      return "登录没有完成，请重新登录";
+    case "waiting":
+      return "正在等你的其他设备上线";
+    case "retrying":
+      return "还没连上你的账号，会自动再试";
+    default:
+      return "正在完成登录…";
+  }
+}
+
+export function AccountHandoverDialog({
+  handover,
+  onSignIn,
+  onClose,
+}: {
+  handover: AccountHandover;
+  onSignIn: () => void;
+  onClose: () => void;
+}) {
+  const { account, state } = handover;
+  const [leaving, setLeaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      onClose();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [onClose]);
+
+  const forget = async () => {
+    setLeaving(true);
+    setError(null);
+    try {
+      await handover.forget();
+    } catch (err) {
+      setError(accountErrorText(err, "没能取消，请重试。"));
+    } finally {
+      setLeaving(false);
+    }
+  };
+
+  return (
+    <div className="bosun-account-dialog__backdrop" onClick={event => event.target === event.currentTarget && onClose()}>
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="account-handover-title"
+        data-testid="account-handover-dialog"
+        className="surface-card bosun-account-dialog"
+      >
+        <div className="bosun-account-dialog__head">
+          <div style={{ minWidth: 0 }}>
+            <h2 id="account-handover-title">{state === "expired" ? "登录没有完成" : "正在完成登录"}</h2>
+            <p className="bosun-account-dialog__email">{account.email}</p>
+          </div>
+          <button type="button" className="bosun-chrome-icon-btn" aria-label="关闭" onClick={onClose}>
+            <X size={15} strokeWidth={1.8} />
+          </button>
+        </div>
+
+        {state === "expired" ? (
+          <p>请重新登录。</p>
+        ) : (
+          <p role="status" className="bosun-account-dialog__wait" data-testid="account-handover-state">
+            <Loader2 size={14} strokeWidth={2} className="bosun-spin" aria-hidden="true" />
+            <span>{accountHandoverSummary(state)}</span>
+          </p>
+        )}
+        {(state === "waiting" || state === "retrying") && (
+          <p>打开一台登录过这个账号的电脑、手机或网页，这里就会自动完成。现在可以先继续用这台电脑。</p>
+        )}
+        <p className="bosun-account-dialog__note">完成之前，这里的会话只在这台电脑上。</p>
+
+        {error && (
+          <div role="alert" className="bosun-account-dialog__error">
+            {error}
+          </div>
+        )}
+
+        <div className="bosun-account-dialog__actions">
+          <button
+            type="button"
+            className="btn btn--ghost btn--sm"
+            data-testid="account-handover-forget"
+            disabled={leaving}
+            aria-busy={leaving || undefined}
+            onClick={() => void forget()}
+          >
+            {leaving && <Loader2 size={14} strokeWidth={2} className="bosun-spin" aria-hidden="true" />}
+            不登录了
+          </button>
+          {state === "expired" && (
+            <button type="button" className="btn btn--primary" data-testid="account-handover-sign-in" onClick={onSignIn}>
+              重新登录
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

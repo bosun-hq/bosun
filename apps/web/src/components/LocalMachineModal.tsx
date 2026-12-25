@@ -79,10 +79,13 @@ export function LocalMachineError({ text }: { text: string }) {
 
 export function LocalMachineModal({
   step,
+  otherAccount = false,
   onAnswer,
   onOpenChange,
 }: {
   step: LocalMachineStep | undefined;
+  /** This computer is in another account, and would leave it. */
+  otherAccount?: boolean;
   onAnswer: (allow: boolean) => Promise<void>;
   /** `true` from the first answer on, so that progress and errors stay visible; `false` when it is settled. */
   onOpenChange: (open: boolean) => void;
@@ -128,14 +131,18 @@ export function LocalMachineModal({
           </span>
           <div style={{ minWidth: 0, flex: 1 }}>
             <h2 id="local-machine-title" style={{ margin: 0, fontSize: 15, fontWeight: 600, color: "var(--title)" }}>
-              {connecting ? "正在接入这台电脑" : "在这台电脑上运行任务？"}
+              {connecting ? "正在接入这台电脑" : otherAccount ? "把这台电脑换到这个账号？" : "在这台电脑上运行任务？"}
             </h2>
             {connecting ? (
               <LocalMachineSteps step={step} />
+            ) : otherAccount ? (
+              <p style={{ margin: "4px 0 0", fontSize: 12.5, lineHeight: 1.6, color: "var(--description)" }}>
+                这台电脑现在在另一个账号里，一台电脑同时只能在一个账号里。换过来后它会退出原来的账号；原来的会话不会带到这个账号，也不会从这台电脑上删除。
+              </p>
             ) : (
               <>
                 <p style={{ margin: "4px 0 0", fontSize: 12.5, lineHeight: 1.6, color: "var(--description)" }}>
-                  Bosun 会安装一个后台服务，并把这台电脑加入你的账号。之后你的其他设备也可以让智能体在这里工作，退出 Bosun 后服务仍会运行。接入后还会读取本机智能体的用量，显示在用量页。
+                  Bosun 会安装一个后台服务，并把这台电脑加入你的账号。之后你的其他设备也可以让智能体在这里工作，退出 Bosun 后服务仍会运行。这台电脑上已有的会话也会同步到账号。接入后还会读取本机智能体的用量，显示在用量页。
                 </p>
                 <p style={{ margin: "6px 0 0", fontSize: 12.5, lineHeight: 1.6, color: "var(--description)" }}>
                   不接入也可以查看和操作其他机器上的任务，以后可在“设置 → 机器与服务”里接入。
@@ -157,7 +164,7 @@ export function LocalMachineModal({
               disabled={busy !== null}
               onClick={() => void choose(true)}
             >
-              {error ? "重试" : "接入这台电脑"}
+              {error ? "重试" : otherAccount ? "换到这个账号" : "接入这台电脑"}
             </button>
             <button
               type="button"
@@ -166,7 +173,7 @@ export function LocalMachineModal({
               disabled={busy !== null}
               onClick={() => void choose(false)}
             >
-              暂不接入
+              {otherAccount ? "先不换" : "暂不接入"}
             </button>
           </div>
         )}

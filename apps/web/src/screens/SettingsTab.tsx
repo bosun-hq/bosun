@@ -24,7 +24,9 @@ import {
   type ThreadId,
   type UsageChartStyle,
   type WorkspaceCleanupAfter,
+  type DeviceRosterItem,
 } from "@bosun/client-core";
+import { OldDevices, RemoveDeviceButton, splitDevices } from "../components/AccountDevices.tsx";
 import { MobileHeader } from "../components/MobileHeader.tsx";
 import { RuntimeDot, SegmentedControl, StatusDot } from "../components/Primitives.tsx";
 import { MachinePermissions } from "../components/MachinePermissions.tsx";
@@ -298,7 +300,37 @@ export function SettingsTab({
   const threads = source.threads();
   const devices = source.devices();
   const activeDevices = devices.filter(d => d.revokedAt === undefined);
+  const { shown: shownDevices, old: oldDevices } = splitDevices(activeDevices);
   const removedDevices = devices.filter(d => d.revokedAt !== undefined);
+  const deviceRow = (dev: DeviceRosterItem) => (
+    <div key={dev.device} className="settings-row" data-testid={`settings-active-device:${dev.device}`}>
+      <div style={{ minWidth: 0 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <span className="settings-row__title">{dev.name}</span>
+          {dev.current && <span className="badge badge--info">当前设备</span>}
+        </div>
+        <div className="settings-row__sub mono">
+          {[dev.platform, dev.securityCode.length > 0 && `安全码 ${dev.securityCode.slice(0, 4).join(" ")}`].filter(Boolean).join(" · ")}
+        </div>
+      </div>
+      <div style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--description)", flexShrink: 0 }}>
+        {dev.online === true ? (
+          <>
+            <StatusDot tone="success" />
+            <span>在线</span>
+          </>
+        ) : dev.online === false ? (
+          <>
+            <StatusDot tone="neutral" />
+            <span>离线</span>
+          </>
+        ) : (
+          <span>已登录</span>
+        )}
+        <RemoveDeviceButton source={source} device={dev} />
+      </div>
+    </div>
+  );
   const push = usePushNotifications(source, relayUrl, pushEnvOverride);
   const activeThreadForMute = activeThreadId ? threads.find(t => t.id === activeThreadId) ?? null : null;
   const mutedThreadEntries = mutedThreadsForAccount(accountKey).map(id => ({
@@ -363,40 +395,15 @@ export function SettingsTab({
 
         <section>
           <div className="section-label">
-            <span>已授权设备</span>
-            <span className="tabular">{activeDevices.length}</span>
+            <span>已登录的设备</span>
+            <span className="tabular">{shownDevices.length}</span>
           </div>
           <div className="settings-group">
-            {activeDevices.map(dev => (
-              <div key={dev.device} className="settings-row" data-testid={`settings-active-device:${dev.device}`}>
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <span className="settings-row__title">{dev.name}</span>
-                    {dev.current && <span className="badge badge--info">当前设备</span>}
-                  </div>
-                  <div className="settings-row__sub mono">
-                    {dev.platform}
-                    {dev.securityCode.length > 0 ? ` · 安全码 ${dev.securityCode.slice(0, 4).join(" ")}` : ""}
-                  </div>
-                </div>
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--description)", flexShrink: 0 }}>
-                  {dev.online === true ? (
-                    <>
-                      <StatusDot tone="success" />
-                      <span>在线</span>
-                    </>
-                  ) : dev.online === false ? (
-                    <>
-                      <StatusDot tone="neutral" />
-                      <span>离线</span>
-                    </>
-                  ) : (
-                    <span>已授权</span>
-                  )}
-                </div>
-              </div>
-            ))}
+            {shownDevices.map(deviceRow)}
           </div>
+          <OldDevices count={oldDevices.length}>
+            <div className="settings-group">{oldDevices.map(deviceRow)}</div>
+          </OldDevices>
         </section>
 
         {removedDevices.length > 0 && (
@@ -427,7 +434,7 @@ export function SettingsTab({
             data-testid="settings-pairing-guidance"
             style={{ padding: 12, fontSize: 13, color: "var(--description)", lineHeight: 1.5 }}
           >
-            要在其他设备上使用此账号，请在新设备登录同一邮箱并按提示完成授权。
+            要在其他设备上使用，在那里登录同一个账号就行。
           </div>
 
           <button
@@ -447,8 +454,8 @@ export function SettingsTab({
         >
           <ShieldCheck size={18} strokeWidth={1.8} style={{ color: "var(--success-fg)", flexShrink: 0, marginTop: 2 }} />
           <div style={{ fontSize: 13, color: "var(--description)", lineHeight: 1.55 }}>
-            <strong style={{ color: "var(--title)" }}>端到端加密说明：</strong>
-            对话内容与操作审批仅在已授权设备间加密传输，中继服务器无法读取明文。浏览器访问受当前部署站点安全边界保护。
+            <strong style={{ color: "var(--title)" }}>对话加密：</strong>
+            对话和审批加密后才离开你的设备，服务器上没有可读的内容，也没有密钥。但能登录你账号的人，或控制服务器的人，可以加入一台新设备来读取；有新设备加入时，这里会提醒你。
           </div>
         </section>
       </SettingsPage>
@@ -746,7 +753,7 @@ export function SettingsTab({
             <div style={{ minWidth: 0 }}>
               <div className="settings-row__title">账号与设备</div>
               <div className="settings-row__sub truncate">
-                {devices.length} 台设备 · 端到端加密
+                {shownDevices.length} 台设备 · 对话已加密
               </div>
             </div>
           </div>

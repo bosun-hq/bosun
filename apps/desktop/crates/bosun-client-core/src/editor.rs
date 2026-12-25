@@ -33,7 +33,7 @@ use {
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const LOCAL_PAIR_MAX_BYTES: usize = 65_536;
-const LOCAL_RELAY_MAX_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const LOCAL_RELAY_MAX_BYTES: usize = 2 * 1024 * 1024;
 const COMMAND_FILE: &str = "editor-command.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

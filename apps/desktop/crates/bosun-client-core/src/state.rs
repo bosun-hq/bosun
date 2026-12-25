@@ -913,7 +913,7 @@ pub struct SettingsView {
     /// The person has seen the page with the agents of this computer.
     #[serde(default)]
     pub agent_setup_done: bool,
-    /// The account of a sign-in that waits for an approval from a device that is signed in.
+    /// The account of a sign-in that waits for the keys from a device of the account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_account: Option<PendingAccountView>,
     pub default_workspace_mode: WorkspaceMode,
@@ -928,6 +928,9 @@ pub struct PendingAccountView {
     pub service_url: String,
     /// False once the session is gone, after a restart for example. The person signs in again then.
     pub active: bool,
+    /// A device of the account answered, and the keys are on their way.
+    #[serde(default)]
+    pub joining: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -937,6 +940,8 @@ pub enum LocalMachineOffer {
     Ask,
     /// The person said no, or starting it failed. Settings can still do it.
     Available,
+    /// This computer is in another account. It changes accounts only if the person says so.
+    OtherAccount,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -957,18 +962,6 @@ pub struct SearchHit {
     pub item_id: String,
     pub snippet: String,
     pub ts_ms: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PendingDeviceJoinView {
-    pub id: String,
-    pub device: String,
-    pub role: String,
-    pub name: String,
-    pub platform: String,
-    pub sas: String,
-    pub expires_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1063,8 +1056,6 @@ pub struct AppState {
     pub usage: UsageSnapshotView,
     pub settings: SettingsView,
     pub toasts: Vec<ToastMessage>,
-    #[serde(default)]
-    pub pending_device_joins: Vec<PendingDeviceJoinView>,
     /// Machines that were removed from the account. Their threads stay readable.
     #[serde(default)]
     pub removed_machine_ids: Vec<String>,

@@ -771,18 +771,11 @@ export interface DeviceRosterItem {
   securityCode: string[];
 }
 
-export interface PendingDeviceJoin {
-  id: string;
-  device: string;
-  role: "client" | "machine";
-  name: string;
-  platform: string;
-  sas: string;
-  expiresAt: number;
-}
-
-/** `ask` until the person has answered; `available` once they said no or starting it failed. */
-export type LocalMachineOffer = "ask" | "available";
+/**
+ * `ask` until the person has answered; `available` once they said no or starting it failed;
+ * `otherAccount` when this computer is in another account.
+ */
+export type LocalMachineOffer = "ask" | "available" | "otherAccount";
 
 /** The computer that the desktop app runs on. `step` is set only while it is being connected. */
 export interface LocalMachineInfo {
@@ -869,7 +862,6 @@ export type DataEvent =
   | { type: "subtasks" }
   | { type: "usage" }
   | { type: "devices" }
-  | { type: "device_joins" }
   | { type: "automation" };
 
 export interface BosunDataSource {
@@ -893,13 +885,15 @@ export interface BosunDataSource {
   decideIncomingTask?(id: string, decision: IncomingTaskDecision, remember: boolean): Promise<IncomingTaskOutcome>;
   usage(filter: UsageFilter): UsageSnapshot;
   devices(): DeviceRosterItem[];
-  pendingDeviceJoins?(): PendingDeviceJoin[];
-  respondDeviceJoin?(id: string, approve: boolean): Promise<void>;
+  /** Takes another device out of the account, and gives the account new keys that it does not get. */
+  removeDevice?(device: string): Promise<void>;
   /** Set in the desktop app while this computer could run tasks for the account and does not yet. */
   localMachineOffer?(): LocalMachineOffer | null;
   localMachine?(): LocalMachineInfo | null;
   /** `true` installs the background service and adds this computer to the account. */
   answerLocalMachineOffer?(allow: boolean): Promise<void>;
+  /** Takes this computer out of the account it is in, and adds it to the one signed in to here. */
+  switchLocalMachineAccount?(): Promise<void>;
   /** The desktop app has not shown the agents of this computer yet. */
   agentSetupPending?(): boolean;
   finishAgentSetup?(): Promise<void>;

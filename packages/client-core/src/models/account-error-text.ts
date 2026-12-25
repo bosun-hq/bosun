@@ -1,8 +1,8 @@
 import { ProtocolError } from "@bosun/protocol";
 
 /**
- * What went wrong while signing in, by the code of the account service, of the approval between two
- * devices, or of the desktop core. Better Auth sends sentences instead of codes; `codeOf` turns those
+ * What went wrong while signing in, by the code of the account service, of the exchange with
+ * another device, or of the desktop core. Better Auth sends sentences instead of codes; `codeOf` turns those
  * into the same form.
  */
 const ACCOUNT_ERROR_TEXT: Readonly<Record<string, string>> = {
@@ -26,12 +26,12 @@ const ACCOUNT_ERROR_TEXT: Readonly<Record<string, string>> = {
   reauth_required: "登录会话已过期，请重新登录。",
   account_changed: "登录会话已变更，请重新登录。",
   forbidden: "服务器拒绝了这次请求，请确认服务器地址后重新登录。",
-  // Approval by another device
-  no_sponsor: "没有检测到在线的已登录设备。",
-  no_answer: "另一台设备没有回应，请在那台设备上打开 Bosun 后重新请求。",
+  // Keys from another device
+  no_sponsor: "你的其他设备都不在线。",
+  no_answer: "另一台设备没有回应，请在那台设备上打开 Bosun。",
   declined: "已登录设备拒绝了此次登录请求。",
-  expired: "设备批准请求已过期，请重新发起。",
-  rv_busy: "服务器正忙，请稍后重新请求批准。",
+  expired: "这次登录等了太久，请重试。",
+  rv_busy: "服务器正忙，请稍后重试。",
   revoked: "这台设备已被账号移除，请重新登录。",
   verification_failed: "没能核对这个账号的设备记录，为安全起见已停止。请重试。",
 };
@@ -64,7 +64,7 @@ export function accountErrorText(err: unknown, fallback: string): string {
   return fallback;
 }
 
-/** No signed-in device is there to approve this one. That is a state to wait out, not a failure. */
+/** No device of the account is there to hand over the keys. That is a state to wait out, not a failure. */
 export function isNoSponsorError(err: unknown): boolean {
   return err instanceof ProtocolError && (codeOf(err.code) === "no_sponsor" || codeOf(err.message) === "no_sponsor");
 }

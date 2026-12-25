@@ -1,0 +1,74 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import type { BosunDataSource, DeviceRosterItem } from "@bosun/client-core";
+
+interface Seen {
+  since: number;
+  devices: string[];
+}
+
+/** Clocks of two devices may differ by this much. */
+const CLOCK_SKEW_MS = 3_600_000;
+const slotFor = (accountId: string) => `bosun:seen-devices:v1:${accountId}`;
+
+function load(accountId: string): Seen | null {
+  try {
+    const seen = JSON.parse(window.localStorage.getItem(slotFor(accountId)) ?? "null") as Seen | null;
+    return seen && typeof seen.since === "number" && Array.isArray(seen.devices) ? seen : null;
+  } catch {
+    return null;
+  }
+}
+
+function save(accountId: string, seen: Seen): void {
+  try {
+    window.localStorage.setItem(slotFor(accountId), JSON.stringify(seen));
+  } catch {
+    // The notice then comes back after a reload.
+  }
+}
+
+/** Devices that got into the account since this one is in it, until the person has seen them. */
+export function useNewDevices(source: BosunDataSource): { devices: DeviceRosterItem[]; acknowledge: (device: string) => void } {
+  const accountId = source.mode === "live" ? source.accountId : undefined;
+  const roster = source.devices();
+  const synced = roster.some(d => d.current);
+  const [seen, setSeen] = useState<{ accountId: string; seen: Seen } | null>(null);
+
+  useEffect(() => {
+    if (!accountId || !synced || seen?.accountId === accountId) return;
+    const known = load(accountId) ?? { since: Date.now(), devices: roster.map(d => d.device) };
+    save(accountId, known);
+    setSeen({ accountId, seen: known });
+    // The first list of an account counts as seen.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accountId, synced, seen]);
+
+  const local = source.machines().find(m => m.isLocal)?.id;
+  const devices = useMemo(() => {
+    if (!accountId || seen?.accountId !== accountId) return [];
+    return roster.filter(
+      d =>
+        d.revokedAt === undefined &&
+        !d.current &&
+        d.device !== local &&
+        d.addedAt > seen.seen.since - CLOCK_SKEW_MS &&
+        !seen.seen.devices.includes(d.device),
+    );
+  }, [accountId, roster, seen, local]);
+
+  const acknowledge = useCallback(
+    (device: string) => {
+      if (!accountId) return;
+      setSeen(prev => {
+        if (prev?.accountId !== accountId) return prev;
+        // Another window may have added to it.
+        const devices = new Set([...prev.seen.devices, ...(load(accountId)?.devices ?? []), device]);
+        const next = { ...prev.seen, devices: [...devices] };
+        save(accountId, next);
+        return { accountId, seen: next };
+      });
+    },
+    [accountId],
+  );
+  return { devices, acknowledge };
+}

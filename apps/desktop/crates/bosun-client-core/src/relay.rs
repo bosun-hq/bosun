@@ -2032,6 +2032,32 @@ where
     }
 }
 
+/// Sends grants to one device without waiting for each answer.
+pub(crate) async fn send_grants_ws<S>(
+    ws: &mut tokio_tungstenite::WebSocketStream<S>,
+    grants: &[Value],
+    timeout: Duration,
+) -> Result<(), RelayError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    for grant in grants {
+        ws.send(Message::Text(grant.to_string().into()))
+            .await
+            .map_err(|e| RelayError::Transport(e.to_string()))?;
+    }
+    let mut left = grants.len();
+    while left > 0 {
+        let msg = read_raw_json_msg(ws, timeout).await?;
+        if msg["t"] == "granted" && grants.iter().any(|grant| {
+            ["scope", "key", "to"].iter().all(|field| grant[*field] == msg[*field])
+        }) {
+            left -= 1;
+        }
+    }
+    Ok(())
+}
+
 /// Verifies an already-enrolled device identity can complete challenge-response authentication
 /// against the target relay (`mode: "device"`).
 pub async fn verify_device_on_relay_ws(
@@ -2261,12 +2287,14 @@ fn next_account_key_id(current: Option<&str>) -> String {
     format!("k{}", current_num + 1)
 }
 
-async fn retire_stale_self_devices_and_rotate<S>(
+pub(crate) async fn retire_stale_self_devices_and_rotate<S>(
     dev_ws: &mut tokio_tungstenite::WebSocketStream<S>,
     account_id: &str,
     device: &DeviceIdentity,
     mut current: DeviceList,
     retire_self_devices: &[String],
+    // The person chose the devices, so a machine may be among them.
+    chosen: bool,
     now_ms: u64,
     timeout: Duration,
 ) -> Result<DeviceList, RelayError>
@@ -2295,7 +2323,7 @@ where
                 let Some(info) = current.get(stale_id) else {
                     continue;
                 };
-                if info.role != DeviceRole::Client || info.revoked_seq.is_some() {
+                if (info.role != DeviceRole::Client && !chosen) || info.revoked_seq.is_some() {
                     continue;
                 }
                 let has_other_active_client = current
@@ -2618,6 +2646,7 @@ pub async fn recover_joined_device_ws(
                     device,
                     current,
                     retire_self_devices,
+                    false,
                     now_ms,
                     timeout,
                 )

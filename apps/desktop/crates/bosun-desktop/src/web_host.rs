@@ -983,9 +983,9 @@ enum DesktopBridgeAction {
     },
     CancelDevicePairing,
     CheckDeviceSponsors,
-    RespondDeviceJoin {
-        id: String,
-        approve: bool,
+    SwitchLocalMachineAccount,
+    RemoveDevice {
+        device: String,
     },
     CreateMachineInvite,
     PollMachineInvite {
@@ -1644,9 +1644,8 @@ async fn handle_bridge_action(
         },
         DesktopBridgeAction::CancelDevicePairing => ClientAction::CancelDevicePairing,
         DesktopBridgeAction::CheckDeviceSponsors => ClientAction::CheckDeviceSponsors,
-        DesktopBridgeAction::RespondDeviceJoin { id, approve } => {
-            ClientAction::RespondDeviceJoin { id, approve }
-        }
+        DesktopBridgeAction::SwitchLocalMachineAccount => ClientAction::SwitchLocalMachineAccount,
+        DesktopBridgeAction::RemoveDevice { device } => ClientAction::RemoveDevice { device },
         DesktopBridgeAction::CreateMachineInvite => ClientAction::CreateMachineInvite,
         DesktopBridgeAction::PollMachineInvite { id, seen } => {
             ClientAction::PollMachineInvite { id, seen }

@@ -602,7 +602,7 @@ export function ConnectMachineDialog({
             </div>
             <div className="bosun-connect-modal__scope-note">
               <ShieldCheck size={14} strokeWidth={1.8} style={{ flexShrink: 0, marginTop: 1 }} />
-              <span>仅授予当前账号的端到端加密同步与任务执行权限，不会共享你的登录凭据。</span>
+              <span>这台机器只会同步当前账号的会话并执行任务，不会拿到你的登录凭据。</span>
             </div>
           </div>
           <div className="bosun-connect-modal__action-row">
@@ -818,7 +818,7 @@ export function ConnectMachineDialog({
               连接机器
             </h3>
             <p className="bosun-connect-modal__desc">
-              在运行代理的 Linux 或 macOS 机器上执行一次性配对命令，完成端到端加密授权。
+              在运行代理的 Linux 或 macOS 机器上执行一次性配对命令，就能把它加入账号。
             </p>
           </div>
           <button

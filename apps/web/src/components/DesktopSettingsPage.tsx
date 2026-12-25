@@ -37,7 +37,9 @@ import {
   type ThreadId,
   type UsageChartStyle,
   type WorkspaceCleanupAfter,
+  type DeviceRosterItem,
 } from "@bosun/client-core";
+import { OldDevices, RemoveDeviceButton, splitDevices } from "./AccountDevices.tsx";
 import { LocalMachineError, LocalMachineSteps, useLocalMachineAnswer } from "./LocalMachineModal.tsx";
 import { DesktopSegGroup } from "../screens/UsageTab.tsx";
 import { usePreferences, type DuringRunPreference } from "../state/preferences.tsx";
@@ -385,6 +387,7 @@ function MachineCard({
   const { busy, error, answer } = useLocalMachineAnswer(allow => source.answerLocalMachineOffer!(allow));
   const local = isThisComputer ? source.localMachine?.() ?? null : null;
   const canConnect = isThisComputer && Boolean(source.localMachineOffer?.() && source.answerLocalMachineOffer);
+  const otherAccount = canConnect && source.localMachineOffer?.() === "otherAccount";
   const connecting = isThisComputer && (busy === true || local?.step !== undefined);
   const platform = machine?.os ?? (local?.platform === "macos" ? "macOS" : local?.platform === "linux" ? "Linux" : local?.platform);
   const stopped = canConnect && machine !== undefined;
@@ -394,7 +397,7 @@ function MachineCard({
       ? "后台服务没有运行"
       : machine
         ? machine.online ? "在线" : "离线"
-        : canConnect ? "还没有接入" : "正在等它上线";
+        : otherAccount ? "在另一个账号里" : canConnect ? "还没有接入" : "正在等它上线";
   const runtimes = machine && !connecting && !stopped ? machine : undefined;
   const missing = runtimes ? VISIBLE_RUNTIMES.filter(meta => !runtimes.runtimes.some(rt => rt.id === meta.id)) : [];
 
@@ -591,7 +594,7 @@ export function DesktopSettingsPage({
   onOpenUsage,
   onSwitchToSignIn,
   onOpenConnectMachine,
-  accountApproval,
+  accountHandover,
   pushEnvOverride,
 }: {
   source: BosunDataSource;
@@ -603,8 +606,8 @@ export function DesktopSettingsPage({
   onOpenUsage: () => void;
   onSwitchToSignIn: () => void;
   onOpenConnectMachine?: () => void;
-  /** A sign-in that waits for another device: its state, and the dialog that carries on. */
-  accountApproval?: { summary: string; onOpen: () => void };
+  /** A sign-in that has not finished: its state, and the dialog about it. */
+  accountHandover?: { summary: string; onOpen: () => void };
   pushEnvOverride?: ReturnType<typeof detectWebPushEnvironment>;
 }) {
   const {
@@ -630,6 +633,45 @@ export function DesktopSettingsPage({
   const threads = source.threads();
   const devices = source.devices();
   const activeDevices = devices.filter(d => d.revokedAt === undefined);
+  const deviceRow = (dev: DeviceRosterItem, last: boolean) => (
+    <SettingRow
+      key={dev.device}
+      label={`${dev.name}${dev.current ? "（当前设备）" : ""}`}
+      detail={[
+        dev.platform,
+        dev.securityCode.length > 0
+          ? `${source.mode === "live" ? "安全码" : "示例指纹"} ${dev.securityCode.slice(0, 4).join(" ")}`
+          : null,
+        dev.addedAt > 0 ? `${new Date(dev.addedAt).toLocaleDateString("zh-CN")} 添加` : null,
+      ]
+        .filter(Boolean)
+        .join(" · ")}
+      last={last}
+    >
+      <div style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
+        <div
+          data-testid={`settings-active-device:${dev.device}`}
+          style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "var(--description)" }}
+        >
+          {dev.online === true ? (
+            <>
+              <StatusDot tone="success" />
+              <span>在线</span>
+            </>
+          ) : dev.online === false ? (
+            <>
+              <StatusDot tone="neutral" />
+              <span>离线</span>
+            </>
+          ) : (
+            <span>已登录</span>
+          )}
+        </div>
+        <RemoveDeviceButton source={source} device={dev} />
+      </div>
+    </SettingRow>
+  );
+  const { shown: shownDevices, old: oldDevices } = splitDevices(activeDevices);
   const removedDevices = devices.filter(d => d.revokedAt !== undefined);
   const push = usePushNotifications(source, relayUrl, pushEnvOverride);
   const macInset = isMacDesktopBridge();
@@ -1092,17 +1134,17 @@ export function DesktopSettingsPage({
             {/* ---- 1. 账号与设备 ---- */}
             {currentPage === "account" && (
               <div data-testid="settings-account-page" className="bosun-settings-body">
-                {accountApproval && (
-                  <SettingSection title="等待批准">
-                    <SettingRow label="其他设备的会话" detail={accountApproval.summary} last>
+                {accountHandover && (
+                  <SettingSection title="登录">
+                    <SettingRow label="你的账号" detail={accountHandover.summary} last>
                       <button
                         type="button"
                         className="btn btn--secondary btn--sm"
                         style={{ minHeight: 34 }}
-                        data-testid="settings-account-approval"
-                        onClick={accountApproval.onOpen}
+                        data-testid="settings-account-handover"
+                        onClick={accountHandover.onOpen}
                       >
-                        继续
+                        查看
                       </button>
                     </SettingRow>
                   </SettingSection>
@@ -1163,53 +1205,22 @@ export function DesktopSettingsPage({
                   </SettingRow>
                 </SettingSection>
 
-                <SettingSection title={`${isDemo ? "示例设备列表" : "已授权设备"} (${activeDevices.length})`}>
-                  {activeDevices.length === 0 ? (
+                <SettingSection title={`${isDemo ? "示例设备列表" : "已登录的设备"} (${shownDevices.length})`}>
+                  {shownDevices.length === 0 ? (
                     <div style={{ fontSize: 13, color: "var(--description)", padding: "8px 0" }}>
-                      暂无已授权设备。
+                      还没有设备。
                     </div>
                   ) : (
-                    activeDevices.map((dev, idx) => (
-                      <SettingRow
-                        key={dev.device}
-                        label={`${dev.name}${dev.current ? "（当前设备）" : ""}`}
-                        detail={[
-                          dev.platform,
-                          dev.securityCode.length > 0
-                            ? `${isDemo ? "示例指纹" : "安全码"} ${dev.securityCode.slice(0, 4).join(" ")}`
-                            : null,
-                          dev.addedAt > 0 ? `${new Date(dev.addedAt).toLocaleDateString("zh-CN")} 添加` : null,
-                        ]
-                          .filter(Boolean)
-                          .join(" · ")}
-                        last={idx === activeDevices.length - 1}
-                      >
-                        <div
-                          data-testid={`settings-active-device:${dev.device}`}
-                          style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "var(--description)" }}
-                        >
-                          {dev.online === true ? (
-                            <>
-                              <StatusDot tone="success" />
-                              <span>在线</span>
-                            </>
-                          ) : dev.online === false ? (
-                            <>
-                              <StatusDot tone="neutral" />
-                              <span>离线</span>
-                            </>
-                          ) : (
-                            <span>已授权</span>
-                          )}
-                        </div>
-                      </SettingRow>
-                    ))
+                    shownDevices.map((dev, idx) => deviceRow(dev, idx === shownDevices.length - 1 && oldDevices.length === 0))
                   )}
+                  <OldDevices count={oldDevices.length}>
+                    {oldDevices.map((dev, idx) => deviceRow(dev, idx === oldDevices.length - 1))}
+                  </OldDevices>
                   <p
                     data-testid="settings-pairing-guidance"
                     style={{ margin: "10px 0 0", fontSize: 12.5, lineHeight: 1.5, color: "var(--description)" }}
                   >
-                    要在其他设备上使用此账号，请在新设备登录同一邮箱并按提示完成授权。
+                    要在其他设备上使用，在那里登录同一个账号就行。
                   </p>
                 </SettingSection>
 
@@ -1236,7 +1247,7 @@ export function DesktopSettingsPage({
                 <SettingSection title="会话操作">
                   <SettingRow
                     label={isDemo ? "切换到实时中继登录" : localUse ? "登录账号" : "退出当前账号"}
-                    detail={localUse ? "登录后可以看到其他设备的会话。本机的会话只留在这台电脑上，不会同步。" : "切换登录不会删除远端机器上的工作区文件。"}
+                    detail={localUse ? "登录后可以看到其他设备的会话，这台电脑上的会话也会同步到你的账号。" : "切换登录不会删除远端机器上的工作区文件。"}
                     last
                   >
                     <button
@@ -1823,7 +1834,7 @@ export function DesktopSettingsPage({
                         : isDesktopBridge
                           ? "本机桌面宿主桥接（127.0.0.1 令牌鉴权）"
                           : connectionState === "connected"
-                            ? "已连接中继（端到端加密）"
+                            ? "已连接服务器（内容已加密）"
                             : CONNECTION_LABELS[connectionState] ?? connectionState}
                     </span>
                   </SettingRow>
@@ -1850,8 +1861,8 @@ export function DesktopSettingsPage({
                     <span style={{ fontSize: 13.5, color: "var(--subtitle)" }}>不发送</span>
                   </SettingRow>
                   <SettingRow
-                    label="端到端加密"
-                    detail="对话内容与操作审批仅在已授权设备间加密传输，中继服务器无法读取明文。浏览器访问受当前站点安全边界保护。"
+                    label="对话加密"
+                    detail="对话和审批加密后才离开你的设备，服务器上没有可读的内容，也没有密钥。但能登录你账号的人，或控制服务器的人，可以加入一台新设备来读取；有新设备加入时，这里会提醒你。"
                     last
                   >
                     <span style={{ fontSize: 13, color: "var(--subtitle)" }}>已启用</span>

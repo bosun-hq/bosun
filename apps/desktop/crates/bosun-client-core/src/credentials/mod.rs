@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::RwLock;
+use bosun_protocol::{DeviceIdentity, DeviceRole, export_device, import_device};
 use thiserror::Error;
 pub use zeroize::Zeroizing;
 
@@ -40,6 +41,9 @@ pub enum CredentialKey {
     /// `(relay, account)` pair, used to cleanly revoke stale self-enrollments on re-login without
     /// ever touching other devices.
     SelfDevices(String),
+    /// The client keys that this computer uses in an account. They stay after a sign-out, so that
+    /// signing in again does not add another device to the account.
+    AccountDevice(String),
     /// Signed-out local-mode client keys, isolated from cloud enrollment credentials.
     LocalModeDevice(String),
     WebsitePublish(String),
@@ -77,6 +81,11 @@ impl CredentialKey {
                 "dev.bosun.self-devices",
                 "dev.bosun.dev.self-devices",
                 "dev.bosun.staging.self-devices",
+            ),
+            Self::AccountDevice(_) => (
+                "dev.bosun.account-device-keys",
+                "dev.bosun.dev.account-device-keys",
+                "dev.bosun.staging.account-device-keys",
             ),
             Self::LocalModeDevice(_) => (
                 "dev.bosun.local-device-keys",
@@ -121,6 +130,7 @@ impl CredentialKey {
             | Self::RecoverySync(k)
             | Self::LocalRecoverySync(k)
             | Self::SelfDevices(k)
+            | Self::AccountDevice(k)
             | Self::LocalModeDevice(k)
             | Self::WebsitePublish(k) => k.as_str(),
             Self::Notification => "notification-key",
@@ -406,6 +416,29 @@ pub fn add_self_device(
         ids.push(device_id.to_owned());
         set_self_devices(creds, relay_url, account_id, &ids);
     }
+}
+
+/// The client identity that this computer uses in `account_id`, if it was in that account before.
+pub fn load_account_device(creds: &dyn CredentialStore, relay_url: &str, account_id: &str) -> Option<DeviceIdentity> {
+    let slot = self_devices_slot(relay_url, account_id);
+    let bytes = creds.get_bytes(&CredentialKey::AccountDevice(slot)).ok().flatten()?;
+    let device = import_device(&serde_json::from_slice(&bytes).ok()?).ok()?;
+    (device.role == DeviceRole::Client).then_some(device)
+}
+
+pub fn save_account_device(
+    creds: &dyn CredentialStore,
+    relay_url: &str,
+    account_id: &str,
+    device: &DeviceIdentity,
+) -> Result<(), CredentialError> {
+    let bytes = Zeroizing::new(serde_json::to_vec(&export_device(device)).map_err(|_| CredentialError::Unreadable)?);
+    creds.set_bytes(&CredentialKey::AccountDevice(self_devices_slot(relay_url, account_id)), &bytes)
+}
+
+/// The account removed this identity, so it can never be used there again.
+pub fn forget_account_device(creds: &dyn CredentialStore, relay_url: &str, account_id: &str) {
+    let _ = creds.delete(&CredentialKey::AccountDevice(self_devices_slot(relay_url, account_id)));
 }
 
 /// Thread-safe in-memory credential store with zeroized values (for unit/integration tests and demo mode).

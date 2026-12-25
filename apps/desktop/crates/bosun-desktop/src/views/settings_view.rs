@@ -1022,11 +1022,11 @@ impl BosunApp {
             .gap(px(20.))
             .child(page_header(
                 "隐私、存储与导入",
-                "零知识端到端加密保障、SQLCipher 本地加密存储与客户端版本信息。",
+                "对话加密、SQLCipher 本地加密存储与客户端版本信息。",
                 theme,
             ))
             .child(setting_row(
-                "端到端加密（E2EE）",
+                "对话加密",
                 "所有线程记录与命令均在客户端使用 X25519 + ChaCha20-Poly1305 加密，Ed25519 签名验证",
                 neutral_chip("已启用", theme),
                 theme,

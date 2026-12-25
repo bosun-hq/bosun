@@ -155,7 +155,6 @@ import type {
   MachineInviteSasPrompt,
   ModelChoice,
   PendingAttachment,
-  PendingDeviceJoin,
   PlanDecisionFork,
   PlanReviewItem,
   QuestionAnswer,
@@ -407,6 +406,8 @@ function isListBehind(err: unknown): boolean {
 /** Commands whose fate is unknown must not read as failed: sending again could run them twice. */
 /** Folder commands must reach the machine within a minute. This leaves room for a clock that is off. */
 const DIRECTORY_COMMAND_TTL_MS = 30_000;
+/** As many as the account service accepts announcements in an hour. */
+const HANDOVERS_PER_HOUR = 5;
 /** The machine answers a clone when it is done, which takes minutes for a large repository. */
 const CLONE_TIMEOUT_MS = 10 * 60_000;
 /** How often listeners hear about changed threads while many relay messages wait. */
@@ -1001,8 +1002,8 @@ export class WebLiveSession implements BosunDataSource {
     }
   });
   private hasPresenceRoster = false;
-  private readonly pendingDeviceJoinsMap = new Map<string, PendingDeviceJoin>();
-  private readonly pendingJoinResponders = new Map<string, (approve: boolean) => void>();
+  /** When this session answered sign-ins. */
+  private readonly handovers: number[] = [];
   private readonly seenJoinAnnouncements = new Set<string>();
   private readonly claimedSponsorInvitations = new Set<string>();
   private readonly activeSponsorControllers = new Set<AbortController>();
@@ -1339,14 +1340,6 @@ export class WebLiveSession implements BosunDataSource {
       ctrl.abort();
     }
     this.activeSponsorControllers.clear();
-    for (const responder of this.pendingJoinResponders.values()) {
-      responder(false);
-    }
-    this.pendingJoinResponders.clear();
-    if (this.pendingDeviceJoinsMap.size > 0) {
-      this.pendingDeviceJoinsMap.clear();
-      this.emit({ type: "device_joins" });
-    }
     this.clearAllAutomationCaches();
     this.verifiedArtifacts.clear();
     this.artifactPreviewLoads.clear();
@@ -1581,17 +1574,42 @@ export class WebLiveSession implements BosunDataSource {
     return [...out.values()];
   }
 
-  pendingDeviceJoins(): PendingDeviceJoin[] {
-    return [...this.pendingDeviceJoinsMap.values()];
+  async removeDevice(device: string): Promise<void> {
+    const own = this.device;
+    if (!own || this.closed || !this.list.head) throw new ProtocolError("disconnected", "还没有连上服务器，请稍后重试。");
+    const info = this.list.get(device);
+    if (!info || info.revokedSeq !== undefined || device === own.device) return;
+    // Removing it here would make what it wrote unreadable (§11.9.1).
+    if (info.role === "machine" && [...this.threadsMap.values()].some(snap => snap.summary.location.machineId === device)) {
+      throw new ProtocolError("machine_in_use", "这台电脑上有会话，请在那台电脑上退出登录。");
+    }
+    const client = new WebAccountClient({
+      relayUrl: this.socketUrl,
+      allowInsecureLoopback: this.allowInsecureLoopback,
+      ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+      openSocket: this.openSocket,
+    });
+    const updated = await client.removeDevice({
+      accountId: this.accountId,
+      device: own,
+      trusted: this.list.checkpoint(),
+      remove: device,
+      signal: AbortSignal.timeout(60_000),
+    });
+    this.adoptDeviceEntries(updated.entries);
   }
 
-  async respondDeviceJoin(id: string, approve: boolean): Promise<void> {
-    const responder = this.pendingJoinResponders.get(id);
-    if (!responder) return;
-    this.pendingJoinResponders.delete(id);
-    this.pendingDeviceJoinsMap.delete(id);
-    this.emit({ type: "device_joins" });
-    responder(approve);
+  /** Takes over entries that this session wrote on another connection. */
+  private adoptDeviceEntries(entries: DeviceList["entries"]): void {
+    for (const entry of entries) {
+      try {
+        this.list.appendFromRelay(entry);
+      } catch {
+        // Already present.
+      }
+    }
+    void this.saveSetting(SETTING_DEVS_CACHE, [...this.list.entries]);
+    this.emit({ type: "devices" });
   }
 
   subscribe(listener: (event: DataEvent) => void): () => void {
@@ -1853,7 +1871,7 @@ export class WebLiveSession implements BosunDataSource {
       if (closeCode === 4401 || closeCode === 4403) {
         const code = closeCode === 4403 ? (closeReason === "disabled" ? "disabled" : "revoked") : "unauthorized";
         const message = closeCode === 4403
-          ? (closeReason === "disabled" ? "该账号已被停用，请重新登录。" : "此设备授权已被移除，请重新登录。")
+          ? (closeReason === "disabled" ? "该账号已被停用，请重新登录。" : "这台设备已被移出账号，请重新登录。")
           : "会话授权已失效，请重新登录。";
         this.failAuth(code, message);
         return;
@@ -1945,7 +1963,7 @@ export class WebLiveSession implements BosunDataSource {
           code === "disabled"
             ? "该账号已被停用，请重新登录。"
             : code === "revoked" || code === "revoked_device"
-              ? "此设备授权已被移除，请重新登录。"
+              ? "这台设备已被移出账号，请重新登录。"
               : "会话授权已失效，请重新登录。";
         this.failAuth(code, message);
       }
@@ -2037,10 +2055,11 @@ export class WebLiveSession implements BosunDataSource {
     if (type === "join_announce") {
       if (
         this.device &&
-        msg.role === "client" &&
+        (msg.role === "client" || msg.role === "machine") &&
         typeof msg.rv === "string" &&
         typeof msg.device === "string" &&
         isDeviceId(msg.device) &&
+        msg.device !== this.device.device &&
         typeof msg.expiresAt === "number" &&
         Number.isSafeInteger(msg.expiresAt) &&
         !this.seenJoinAnnouncements.has(msg.rv) &&
@@ -2048,7 +2067,7 @@ export class WebLiveSession implements BosunDataSource {
         this.list.isActive(this.device.device)
       ) {
         this.seenJoinAnnouncements.add(msg.rv);
-        void this.handleJoinAnnouncement(msg.rv, msg.device, msg.expiresAt);
+        void this.answerSignIn(msg.rv, msg.device, msg.role, msg.expiresAt);
       }
       return;
     }
@@ -2665,9 +2684,15 @@ export class WebLiveSession implements BosunDataSource {
     if (changed) this.emit({ type: "threads" });
   }
 
-  private async handleJoinAnnouncement(rvB64: string, joinerDeviceId: string, expiresAt: number): Promise<void> {
+  /**
+   * Hands the account's keys to a device that signed in to it (§11.8.1). Nobody is asked: the account
+   * service announced the sign-in, and the key exchange is bound to that announcement.
+   */
+  private async answerSignIn(rvB64: string, joinerDeviceId: string, role: "client" | "machine", expiresAt: number): Promise<void> {
     const sponsorDevice = this.device;
-    if (!sponsorDevice || this.closed || expiresAt <= Date.now()) return;
+    const lifetime = expiresAt - Date.now();
+    // The clocks of two devices may differ by a minute.
+    if (!sponsorDevice || this.closed || lifetime <= 0 || lifetime > PAIR_TTL_MS + 60_000) return;
     let rvBytes: Uint8Array;
     try {
       rvBytes = fromB64u(rvB64);
@@ -2676,36 +2701,16 @@ export class WebLiveSession implements BosunDataSource {
       return;
     }
 
+    const hourAgo = Date.now() - 3_600_000;
+    while (this.handovers.length > 0 && this.handovers[0]! <= hourAgo) this.handovers.shift();
+    if (this.handovers.length >= HANDOVERS_PER_HOUR) return;
+    this.handovers.push(Date.now());
+
     const controller = new AbortController();
     this.activeSponsorControllers.add(controller);
     const remainingMs = Math.max(1_000, Math.min(PAIR_TTL_MS, expiresAt - Date.now()));
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(remainingMs)]);
     const rendezvous = new WebSocketRendezvous(this.socketUrl, this.openSocket);
-
-    const awaitUserDecision = (
-      prompt: Omit<PendingDeviceJoin, "id">,
-      abortSignal: AbortSignal,
-    ): Promise<boolean> => {
-      return new Promise<boolean>(resolve => {
-        if (abortSignal.aborted || this.closed) {
-          resolve(false);
-          return;
-        }
-        const finish = (ok: boolean) => {
-          abortSignal.removeEventListener("abort", onAbort);
-          this.pendingJoinResponders.delete(rvB64);
-          if (this.pendingDeviceJoinsMap.delete(rvB64)) {
-            this.emit({ type: "device_joins" });
-          }
-          resolve(ok);
-        };
-        const onAbort = () => finish(false);
-        abortSignal.addEventListener("abort", onAbort, { once: true });
-        this.pendingJoinResponders.set(rvB64, finish);
-        this.pendingDeviceJoinsMap.set(rvB64, { id: rvB64, ...prompt });
-        this.emit({ type: "device_joins" });
-      });
-    };
 
     const acctClient = new WebAccountClient({
       relayUrl: this.socketUrl,
@@ -2741,6 +2746,8 @@ export class WebLiveSession implements BosunDataSource {
           // Ignore already-applied entries.
         }
       }
+      // The account removed it, and a removed id never comes back.
+      if (workingList.get(joinerDeviceId)?.revokedSeq !== undefined) return;
       const rawGrants = await sock.grants();
       for (const rawGrant of rawGrants) {
         try {
@@ -2761,6 +2768,7 @@ export class WebLiveSession implements BosunDataSource {
           rv: rvBytes,
           account: this.accountId,
           joiner: joinerDeviceId,
+          role,
           expiresAt,
         },
         link,
@@ -2786,54 +2794,21 @@ export class WebLiveSession implements BosunDataSource {
           const s = await getProvSocket(abortSig);
           await s.grant(envelope);
         },
-        confirmPreview: (preview, abortSig) =>
-          awaitUserDecision(
-            {
-              device: preview.device,
-              role: preview.role,
-              name: preview.name,
-              platform: preview.platform,
-              sas: preview.sas,
-              expiresAt,
-            },
-            abortSig,
-          ),
-        compareSas: (digits, abortSig) =>
-          awaitUserDecision(
-            {
-              device: joinerDeviceId,
-              role: "client",
-              name: "新设备",
-              platform: "Bosun",
-              sas: digits,
-              expiresAt,
-            },
-            abortSig,
-          ),
-        confirm: () => true,
-        persistList: () => {
-          for (const entry of workingList.entries) {
-            try {
-              this.list.appendFromRelay(entry);
-            } catch {
-              // Already present.
-            }
-          }
-          void this.saveSetting(SETTING_DEVS_CACHE, [...this.list.entries]);
-          this.emit({ type: "devices" });
+        grants: async (envelopes, abortSig) => {
+          const s = await getProvSocket(abortSig);
+          await s.grantAll(envelopes);
         },
+        compareSas: () => true,
+        confirm: () => true,
+        persistList: () => this.adoptDeviceEntries(workingList.entries),
       });
     } catch {
-      // Declined, expired, aborted, or peer disconnected: clean up quietly.
+      // The joining device tells its person how it goes, and asks again.
     } finally {
       for (const m of freshKeyMaterials) m.secret.fill(0);
       closeProvSocket();
       link?.close();
       this.activeSponsorControllers.delete(controller);
-      this.pendingJoinResponders.delete(rvB64);
-      if (this.pendingDeviceJoinsMap.delete(rvB64)) {
-        this.emit({ type: "device_joins" });
-      }
     }
   }
 

@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
-  Check,
   CircleAlert,
   ExternalLink,
   Loader2,
@@ -12,6 +11,7 @@ import {
 } from "lucide-react";
 import {
   AccountHttpError,
+  accountDeviceFor,
   accountErrorText,
   clearActiveOtpRetryCooldown,
   clearActivePendingOtp,
@@ -21,9 +21,10 @@ import {
   createPendingOtpRecord,
   DEFAULT_RELAY_URL,
   DesktopBridgeDataSource,
+  forgetAccountDevice,
   IndexedDbLocalStore,
-  isNoSponsorError,
   localMachineErrorText,
+  loadAccountDevice,
   loadDeviceKeys,
   loadOtpRetryCooldown,
   loadPendingOtp,
@@ -35,6 +36,7 @@ import {
   remainingCooldownSeconds,
   remainingRetryCooldownSeconds,
   retirePendingOtp,
+  saveAccountDevice,
   saveDeviceKeys,
   saveOtpRetryCooldown,
   savePendingOtp,
@@ -47,20 +49,18 @@ import {
   WebLiveSession,
   WebRecoverySyncStore,
   type AccountLookupResult,
-  type DesktopPairingStarted,
   type DeviceKeyStore,
   type FetchLike,
   type OAuthProvider,
   type OtpRetryCooldownRecord,
   type PendingOtpRecord,
   type RecoverySyncKeyStore,
-  type SecondaryPairingHandle,
   type WebLocalStore,
 } from "@bosun/client-core";
 import { ProtocolError } from "@bosun/protocol";
-import { SPONSOR_POLL_INTERVAL_MS } from "../components/AccountApproval.tsx";
 import { SignInPoster } from "../components/SignInPoster.tsx";
 import { mobileShell } from "../mobile/shell.ts";
+import { useKeyHandover } from "../state/key-handover.ts";
 import { usePreferences } from "../state/preferences.tsx";
 
 export interface WebAuthServices {
@@ -101,7 +101,6 @@ interface ExistingAccountContext {
   email: string;
   sponsorOnline: boolean;
   sponsorReachable: boolean;
-  pairV1: boolean;
 }
 
 type SignInStep = "email" | "otp" | "oauth" | "existing-account";
@@ -177,8 +176,6 @@ function oauthErrorMessage(err: unknown, provider: OAuthProvider): string {
   return accountErrorText(err, `${label} 登录失败，请重试。`);
 }
 
-const NO_SPONSOR_STATUS = "还是没有检测到在线的设备。";
-
 const STALE_RECOVERY_CODES = new Set([
   "invalid_recovery",
   "wrong_account",
@@ -211,8 +208,8 @@ function readPendingDeviceAuthHint(): PendingDeviceAuthHint | null {
 }
 
 /**
- * Stores ONLY the non-secret relay origin marker in `sessionStorage` while awaiting cross-device
- * authorization so refreshing the current tab can safely re-verify via `GET /v0/accounts` using the
+ * Stores ONLY the non-secret relay origin marker in `sessionStorage` while waiting for the account's
+ * keys so refreshing the current tab can safely re-verify via `GET /v0/accounts` using the
  * browser's HTTP-only session cookie. Never stores credentials, tokens, email, accountId, or OTP.
  */
 function savePendingDeviceAuthHint(relayUrl: string): void {
@@ -321,10 +318,6 @@ export function SignInScreen({
   const [providers, setProviders] = useState<{ github: boolean; google: boolean } | null>(null);
   const [oauth, setOauth] = useState<OAuthFlow | null>(null);
   const oauthPollBusyRef = useRef(false);
-  const autoPairRef = useRef(false);
-  const [pairingHandle, setPairingHandle] = useState<SecondaryPairingHandle | null>(null);
-  const [desktopPairing, setDesktopPairing] = useState<DesktopPairingStarted | null>(null);
-  const desktopPairingToastIdsRef = useRef<Set<string>>(new Set());
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(() =>
     oauthReturn?.failed ? oauthErrorMessage(new Error("oauth_failed"), oauthReturn.provider) : null,
@@ -509,41 +502,6 @@ export function SignInScreen({
     return createAccountLocalStore(accountId);
   };
 
-  useEffect(() => {
-    return () => {
-      pairingHandle?.cancel();
-    };
-  }, [pairingHandle]);
-
-  useEffect(() => {
-    if (!desktopBridge || !desktopPairing) return;
-    const checkBridgeState = () => {
-      if (desktopBridge.authStateKind() === "signed_in") {
-        setDesktopPairing(null);
-        setStatusMsg(null);
-        setErrorMsg(null);
-        onDesktopAuthenticated?.(desktopBridge);
-        return;
-      }
-      const newErrorToast = desktopBridge
-        .toasts()
-        .find(
-          t =>
-            t.tone === "error" &&
-            !desktopPairingToastIdsRef.current.has(t.id) &&
-            (t.title.includes("批准") || t.title.includes("拒绝") || t.title.includes("初始化")),
-        );
-      if (newErrorToast) {
-        desktopPairingToastIdsRef.current.add(newErrorToast.id);
-        setDesktopPairing(null);
-        setStatusMsg(null);
-        setErrorMsg(newErrorToast.detail ? `${newErrorToast.title}：${newErrorToast.detail}` : newErrorToast.title);
-      }
-    };
-    checkBridgeState();
-    return desktopBridge.subscribe(checkBridgeState);
-  }, [desktopBridge, desktopPairing, onDesktopAuthenticated]);
-
   const validatedServerOrError = (): { socketUrl: string; httpOrigin: string } | null => {
     try {
       const validated = validateRelayUrl(urlInput, allowLoopback);
@@ -554,17 +512,6 @@ export function SignInScreen({
       setErrorMsg(accountErrorText(err, "服务地址无效"));
       return null;
     }
-  };
-
-  const clientOrError = (): WebAccountClient | null => {
-    const validated = validatedServerOrError();
-    if (!validated) return null;
-    return new WebAccountClient({
-      relayUrl: validated.socketUrl,
-      allowInsecureLoopback: allowLoopback,
-      ...(authServices?.fetchImpl ? { fetchImpl: authServices.fetchImpl } : {}),
-      ...(authServices?.openSocket ? { openSocket: authServices.openSocket } : {}),
-    });
   };
 
   const openAndVerifySession = async (params: {
@@ -602,6 +549,10 @@ export function SignInScreen({
         },
         allowLoopback,
       );
+      // The next sign-in to this account in this browser is the same device again.
+      await loadDeviceKeys(keyStore, true)
+        .then(device => saveAccountDevice(getRecoverySync(), params.socketUrl, params.accountId, device))
+        .catch(() => {});
       clearAllPendingOtp();
       clearPendingDeviceAuthHint();
       setPendingOtp(null);
@@ -621,7 +572,7 @@ export function SignInScreen({
 
   const enterExistingAccountFallback = (
     ctx: ExistingAccountContext,
-    opts?: { relayUrl?: string; verifiedEmail?: string; requestApproval?: boolean },
+    opts?: { relayUrl?: string; verifiedEmail?: string },
   ) => {
     if (!desktopBridge) {
       const relay = opts?.relayUrl ?? urlInput;
@@ -637,14 +588,12 @@ export function SignInScreen({
     setVerifiedSessionRetry(null);
     setExistingCtx(ctx);
     setOauth(null);
-    // A fresh sign-in asks the other device straight away; a reload of this step waits for a click.
-    autoPairRef.current = Boolean(opts?.requestApproval) && (ctx.sponsorReachable || ctx.sponsorOnline);
     setStep("existing-account");
     setStatusMsg(null);
   };
 
   // On reload after verified OTP entered `existing-account` (with consumed pending OTP retired),
-  // safely verify the live server session via `GET /v0/accounts`: resume device authorization when
+  // safely verify the live server session via `GET /v0/accounts`: go on waiting for the keys when
   // the session is still valid, otherwise clear the hint and remain cleanly at the email step.
   useEffect(() => {
     if (desktopBridge || initialPending) return;
@@ -684,7 +633,6 @@ export function SignInScreen({
             email: resolvedEmail,
             sponsorOnline: lookup.sponsorOnline,
             sponsorReachable: lookup.sponsorReachable,
-            pairV1: lookup.pairV1,
           },
           { relayUrl: validated.socketUrl },
         );
@@ -698,7 +646,7 @@ export function SignInScreen({
       cancelled = true;
       controller.abort();
     };
-    // Mount-only resume check when reloading while awaiting device authorization.
+    // Mount-only resume check when reloading while waiting for the keys.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -849,6 +797,39 @@ export function SignInScreen({
     setStep("otp");
   };
 
+  const enterWithDevice = async (
+    client: WebAccountClient,
+    accountId: string,
+    verifiedEmail: string,
+    device: Parameters<typeof saveDeviceKeys>[1],
+    entries?: readonly unknown[],
+  ) => {
+    const keyStore = getKeyStore();
+    await keyStore.clear?.();
+    await saveDeviceKeys(keyStore, device);
+    await openAndVerifySession({
+      socketUrl: client.socketUrl,
+      accountId,
+      deviceId: device.device,
+      email: verifiedEmail,
+      ...(entries ? { initialDeviceEntries: entries } : {}),
+    });
+  };
+
+  /** Signs in as the device that this browser already is in the account. */
+  const enterAsKnownDevice = async (client: WebAccountClient, accountId: string, verifiedEmail: string): Promise<boolean> => {
+    const known = await loadAccountDevice(getRecoverySync(), client.socketUrl, accountId);
+    if (!known) return false;
+    const state = await client.accountDeviceState(accountId, known, AbortSignal.timeout(15_000));
+    if (state === "active") {
+      await enterWithDevice(client, accountId, verifiedEmail, known);
+      return true;
+    }
+    // A removed device never comes back under the same id.
+    if (state === "removed") await forgetAccountDevice(getRecoverySync(), client.socketUrl, accountId);
+    return false;
+  };
+
   const completeVerifiedWebSignIn = async (
     client: WebAccountClient,
     validatedSocketUrl: string,
@@ -907,8 +888,11 @@ export function SignInScreen({
       // Active device keys missing (e.g., after explicit sign-out) or rotated/revoked.
     }
 
-    // 3. Existing account re-login via isolated client-side encrypted recovery-sync store:
-    //    enrolls a fresh device on the EXACT SAME accountId and enters workspace directly.
+    // 3. The keys this browser had in the account before its last sign-out.
+    if (await enterAsKnownDevice(client, lookup.accountId, resolvedEmail)) return;
+
+    // 4. Existing account re-login via isolated client-side encrypted recovery-sync store:
+    //    enrolls this browser's device on the EXACT SAME accountId and enters workspace directly.
     const syncSlot = recoverySyncSlotFor(lookup.accountId);
     const syncedRecoveryCode = await recoverySync.get(syncSlot);
     if (syncedRecoveryCode) {
@@ -917,6 +901,7 @@ export function SignInScreen({
           accountId: lookup.accountId,
           recoveryCode: syncedRecoveryCode,
           recoverySync,
+          device: await accountDeviceFor(recoverySync, client.socketUrl, lookup.accountId),
         });
         try {
           await keyStore.clear?.();
@@ -943,18 +928,15 @@ export function SignInScreen({
       }
     }
 
-    // 4. Cross-device / non-managed legacy account with no local keys or recovery-sync slot:
-    //    retire the consumed OTP for this identity and offer ONLY real account-preserving
-    //    authorization options.
+    // 5. A browser that is new to the account gets the keys from one of the account's devices.
     enterExistingAccountFallback(
       {
         accountId: lookup.accountId,
         email: resolvedEmail,
         sponsorOnline: lookup.sponsorOnline,
         sponsorReachable: lookup.sponsorReachable,
-        pairV1: lookup.pairV1,
       },
-      { relayUrl: validatedSocketUrl, verifiedEmail: submittedEmail, requestApproval: true },
+      { relayUrl: validatedSocketUrl, verifiedEmail: submittedEmail },
     );
   };
 
@@ -973,17 +955,17 @@ export function SignInScreen({
     }
   };
 
-  /** The approval can wait: the person goes on with this computer, unless it cannot be used without the account. */
+  /** With none of the account's devices there, the person goes on with this computer meanwhile. */
   const enterLocalOrFallback = async (ctx: ExistingAccountContext) => {
-    if (onUseLocally) {
+    if (onUseLocally && !ctx.sponsorOnline) {
       try {
         await onUseLocally();
         return;
       } catch {
-        // The approval is the only way in then.
+        // This computer cannot be used without the account then.
       }
     }
-    enterExistingAccountFallback(ctx, { requestApproval: true });
+    enterExistingAccountFallback(ctx);
   };
 
   const handleRetryVerifiedSession = async () => {
@@ -1097,7 +1079,6 @@ export function SignInScreen({
           email: outcome.email || trimmedEmail,
           sponsorOnline: outcome.sponsorOnline,
           sponsorReachable: outcome.sponsorReachable,
-          pairV1: outcome.pairV1,
         });
         return;
       }
@@ -1142,140 +1123,9 @@ export function SignInScreen({
     }
   };
 
-  /** The device that was there is gone: back to waiting for one. */
-  const noteNoSponsor = (err: unknown): boolean => {
-    if (!isNoSponsorError(err)) return false;
-    setExistingCtx(ctx => ctx && { ...ctx, sponsorOnline: false, sponsorReachable: false });
-    setStatusMsg(NO_SPONSOR_STATUS);
-    return true;
-  };
-
-  const handleStartPairing = async () => {
-    if (!existingCtx) return;
-    const validated = validatedServerOrError();
-    if (!validated) return;
-    setBusy(true);
-    setErrorMsg(null);
-    setStatusMsg(null);
-
-    if (desktopBridge) {
-      try {
-        desktopPairingToastIdsRef.current = new Set(desktopBridge.toasts().map(t => t.id));
-        const started = await desktopBridge.startDesktopPairing(
-          validated.httpOrigin,
-          existingCtx.accountId,
-          existingCtx.email,
-        );
-        setDesktopPairing(started);
-      } catch (err) {
-        setDesktopPairing(null);
-        if (!noteNoSponsor(err)) setErrorMsg(accountErrorText(err, "未能联系到已登录设备，请确认另一台设备保持在线后重试。"));
-      } finally {
-        setBusy(false);
-      }
-      return;
-    }
-
-    const client = new WebAccountClient({
-      relayUrl: validated.socketUrl,
-      allowInsecureLoopback: allowLoopback,
-      ...(authServices?.fetchImpl ? { fetchImpl: authServices.fetchImpl } : {}),
-      ...(authServices?.openSocket ? { openSocket: authServices.openSocket } : {}),
-    });
-    try {
-      pairingHandle?.cancel();
-      const handle = await client.startSecondaryPairing({
-        accountId: existingCtx.accountId,
-        recoverySync: getRecoverySync(),
-      });
-      setPairingHandle(handle);
-      if (handle.autoCompleting) {
-        setBusy(false);
-        void handle
-          .waitForCompletion()
-          .then(async result => {
-            const keyStore = getKeyStore();
-            await keyStore.clear?.();
-            await saveDeviceKeys(keyStore, handle.device);
-            setPairingHandle(null);
-            await openAndVerifySession({
-              socketUrl: client.socketUrl,
-              accountId: existingCtx.accountId,
-              deviceId: handle.device.device,
-              email: existingCtx.email,
-              initialDeviceEntries: result.list.entries,
-            });
-          })
-          .catch(err => {
-            setPairingHandle(prev => (prev === handle ? null : prev));
-            const code = err instanceof ProtocolError ? err.code : "";
-            if (code === "cancelled") return;
-            setStatusMsg(null);
-            setErrorMsg(accountErrorText(err, "设备批准失败，请重试。"));
-          });
-      } else {
-        setBusy(false);
-      }
-    } catch (err) {
-      if (!noteNoSponsor(err)) {
-        setErrorMsg(accountErrorText(err, "未能联系到已登录设备，请确认另一台设备保持在线后重试。"));
-      }
-      setBusy(false);
-    }
-  };
-
-  const handleCancelDesktopPairing = async () => {
-    setDesktopPairing(null);
-    setStatusMsg(null);
-    if (desktopBridge) {
-      await desktopBridge.cancelDesktopPairing().catch(() => {});
-    }
-  };
-
-  const handleConfirmPairing = async (matches: boolean) => {
-    if (!pairingHandle || !existingCtx || desktopBridge) return;
-    const handle = pairingHandle;
-    if (!matches) {
-      handle.cancel();
-      setPairingHandle(null);
-      setStatusMsg(null);
-      setErrorMsg("已取消设备批准，安全码不一致时切勿继续。");
-      return;
-    }
-    const client = clientOrError();
-    if (!client) return;
-    setBusy(true);
-    setErrorMsg(null);
-    try {
-      const result = await handle.confirm(true);
-      if (!result) {
-        setErrorMsg("设备批准未完成，请重试。");
-        return;
-      }
-      const keyStore = getKeyStore();
-      await keyStore.clear?.();
-      await saveDeviceKeys(keyStore, handle.device);
-      setPairingHandle(null);
-      await openAndVerifySession({
-        socketUrl: client.socketUrl,
-        accountId: existingCtx.accountId,
-        deviceId: handle.device.device,
-        email: existingCtx.email,
-        initialDeviceEntries: result.list.entries,
-      });
-    } catch (err) {
-      setPairingHandle(null);
-      setErrorMsg(accountErrorText(err, "设备批准失败，请重试。"));
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const resetToEmailStep = () => {
     userInteractedRef.current = true;
-    pairingHandle?.cancel();
-    setPairingHandle(null);
-    if (desktopPairing && desktopBridge) {
+    if (existingCtx && desktopBridge) {
       void desktopBridge.cancelDesktopPairing().catch(() => {});
     }
     if (!desktopBridge) {
@@ -1283,13 +1133,11 @@ export function SignInScreen({
       clearActiveOtpRetryCooldown();
       clearPendingDeviceAuthHint();
     }
-    setDesktopPairing(null);
     setExistingCtx(null);
     setVerifiedSessionRetry(null);
     if (oauth && desktopBridge) {
       void desktopBridge.cancelDesktopOAuth().catch(() => {});
     }
-    autoPairRef.current = false;
     setOauth(null);
     setOtp("");
     setStatusMsg(null);
@@ -1504,7 +1352,6 @@ export function SignInScreen({
           email: outcome.email,
           sponsorOnline: outcome.sponsorOnline,
           sponsorReachable: outcome.sponsorReachable,
-          pairV1: outcome.pairV1,
         });
       } catch (err) {
         // The core already reports a dropped connection or a throttled poll as "pending", so any error ends the attempt.
@@ -1531,97 +1378,43 @@ export function SignInScreen({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [step, oauth, desktopBridge]);
 
-  // Straight after a fresh sign-in on a new device, send the approval request without a second click.
-  useEffect(() => {
-    if (step !== "existing-account" || !existingCtx || busy || !autoPairRef.current) return;
-    autoPairRef.current = false;
-    if (pairingHandle || desktopPairing) return;
-    void handleStartPairing();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [step, existingCtx, busy, pairingHandle, desktopPairing]);
-
-  /** Whether a device that can approve this one is there now. Throws when this sign-in no longer holds. */
-  const lookupSponsors = async (ctx: ExistingAccountContext): Promise<ExistingAccountContext> => {
-    if (desktopBridge) return { ...ctx, ...(await desktopBridge.checkDesktopSponsors()) };
-    const validated = validateRelayUrl(urlInput, allowLoopback);
-    const lookup = await new WebAccountClient({
-      relayUrl: validated.socketUrl,
-      allowInsecureLoopback: allowLoopback,
-      ...(authServices?.fetchImpl ? { fetchImpl: authServices.fetchImpl } : {}),
-      ...(authServices?.openSocket ? { openSocket: authServices.openSocket } : {}),
-    }).lookupAccount();
-    if (!lookup.accountId || lookup.accountId !== ctx.accountId) {
-      throw new ProtocolError("account_changed", "登录会话已变更，请重新登录。");
-    }
-    return {
-      ...ctx,
-      sponsorOnline: lookup.sponsorOnline,
-      sponsorReachable: lookup.sponsorReachable,
-      pairV1: lookup.pairV1,
-    };
-  };
-
-  const applySponsors = (next: ExistingAccountContext): boolean => {
-    const found = next.sponsorReachable || next.sponsorOnline;
-    if (found) {
-      autoPairRef.current = true;
-      setStatusMsg(null);
-      setExistingCtx(next);
-    }
-    return found;
-  };
-
-  const handleRecheckDevices = async () => {
-    if (!existingCtx || busy) return;
-    setBusy(true);
-    setErrorMsg(null);
-    setStatusMsg(null);
-    try {
-      if (!applySponsors(await lookupSponsors(existingCtx))) setStatusMsg(NO_SPONSOR_STATUS);
-    } catch (err) {
-      setErrorMsg(accountErrorText(err, "检查失败，请稍后重试。"));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  // While no device can approve this one, look again on its own: opening Bosun elsewhere is then enough.
-  const waitingForSponsor =
-    step === "existing-account" &&
-    Boolean(existingCtx) &&
-    !existingCtx?.sponsorOnline &&
-    !existingCtx?.sponsorReachable &&
-    !pairingHandle &&
-    !desktopPairing;
-  useEffect(() => {
-    if (!waitingForSponsor || busy || !existingCtx) return;
-    let cancelled = false;
-    let asking = false;
-    const id = window.setInterval(() => {
-      // Also while hidden: the person is in the other window, opening Bosun there.
-      if (asking) return;
-      asking = true;
-      lookupSponsors(existingCtx)
-        .then(next => {
-          if (!cancelled && applySponsors(next)) setErrorMsg(null);
-        })
-        .catch(err => {
-          // A dropped connection stays quiet here; the button reports it.
-          if (!cancelled && err instanceof AccountHttpError && err.status === 401) {
-            setErrorMsg(accountErrorText(err, "登录会话已过期，请重新登录。"));
-          }
-        })
-        .finally(() => {
-          asking = false;
-        });
-    }, SPONSOR_POLL_INTERVAL_MS);
-    return () => {
-      cancelled = true;
-      window.clearInterval(id);
-    };
-    // The timer uses the handlers of the render that started it; the server cannot change on this step.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [waitingForSponsor, busy, existingCtx]);
+  // A device that is new to the account gets its keys from one that is there, without anyone's help.
+  const { state: handover, retry: retryHandover } = useKeyHandover(
+    step === "existing-account" && existingCtx ? existingCtx.accountId : null,
+    {
+      online: async () => {
+        if (!existingCtx) return false;
+        if (desktopBridge) {
+          const found = await desktopBridge.checkDesktopSponsors();
+          return found.sponsorOnline || found.sponsorReachable;
+        }
+        const lookup = await webClientFor(validateRelayUrl(urlInput, allowLoopback).socketUrl).lookupAccount();
+        if (lookup.accountId !== existingCtx.accountId) {
+          throw new ProtocolError("account_changed", "登录会话已变更，请重新登录。");
+        }
+        return lookup.sponsorOnline || lookup.sponsorReachable;
+      },
+      join: async signal => {
+        if (!existingCtx) return;
+        const { accountId, email: accountEmail } = existingCtx;
+        const validated = validateRelayUrl(urlInput, allowLoopback);
+        if (desktopBridge) {
+          await desktopBridge.joinDesktopAccount({ serviceUrl: validated.httpOrigin, accountId, email: accountEmail });
+          if (!signal.aborted) onDesktopAuthenticated?.(desktopBridge);
+          return;
+        }
+        const client = webClientFor(validated.socketUrl);
+        const recoverySync = getRecoverySync();
+        // An earlier try may have got this browser into the account already.
+        if (await enterAsKnownDevice(client, accountId, accountEmail)) return;
+        const device = await accountDeviceFor(recoverySync, client.socketUrl, accountId);
+        const joining = await client.startSecondaryPairing({ accountId, device, recoverySync, signal });
+        const result = await joining.waitForCompletion();
+        signal.throwIfAborted();
+        await enterWithDevice(client, accountId, accountEmail, device, result.list.entries);
+      },
+    },
+  );
 
   const customServerActive = !isDefaultServerUrl(urlInput);
   const serverLabel = (() => {
@@ -1639,7 +1432,7 @@ export function SignInScreen({
       : step === "oauth"
         ? "在浏览器里完成登录"
         : step === "existing-account"
-          ? "授权这台设备"
+          ? "正在登录"
           : finishingOAuth
             ? "正在登录"
             : "登录 Bosun";
@@ -1653,8 +1446,6 @@ export function SignInScreen({
   const nextTheme = resolvedTheme === "dark" ? "light" : "dark";
   const themeToggleLabel = resolvedTheme === "dark" ? "切换浅色模式" : "切换深色模式";
   const hasSocial = Boolean(providers?.github || providers?.google);
-  const sponsorAvailable = Boolean(existingCtx && (existingCtx.sponsorReachable || existingCtx.sponsorOnline));
-  const activeSas = desktopPairing?.sas ?? pairingHandle?.sas ?? null;
   const oauthLabel = oauth ? OAUTH_PROVIDER_LABEL[oauth.provider] : "";
   const oauthSecondsLeft = oauth ? Math.max(0, Math.ceil((oauth.expiresAtMs - nowMs) / 1000)) : 0;
   const oauthCountdown = `${Math.floor(oauthSecondsLeft / 60)}:${String(oauthSecondsLeft % 60).padStart(2, "0")}`;
@@ -2015,126 +1806,68 @@ export function SignInScreen({
               )}
 
               {step === "existing-account" && existingCtx && (
-                <div data-testid="signin-existing-account" className="bosun-signin__stack">
-                  {activeSas ? (
-                    <div className="bosun-signin__card bosun-signin__card--pad">
-                      <p className="bosun-signin__card-text">
-                        已向你的其他设备发出请求。在那台设备上核对这组数字，一致再点批准。
-                      </p>
-                      <div data-testid="signin-pair-sas" className="bosun-signin__sas mono tabular" aria-label={`确认码 ${activeSas}`}>
-                        {activeSas}
-                      </div>
-                      {pairingHandle && !pairingHandle.autoCompleting && !desktopPairing ? (
-                        <div className="bosun-signin__actions">
-                          <button
-                            type="button"
-                            className="bosun-signin__submit bosun-signin__submit--grow"
-                            data-testid="signin-pair-confirm-btn"
-                            aria-busy={busy || undefined}
-                            disabled={busy}
-                            onClick={() => void handleConfirmPairing(true)}
-                          >
-                            {busy ? (
-                              <Loader2 size={16} strokeWidth={1.8} className="bosun-spin" aria-hidden="true" />
-                            ) : (
-                              <Check size={16} strokeWidth={1.8} aria-hidden="true" />
-                            )}
-                            <span>{busy ? "正在加入…" : "数字一致，完成授权"}</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="bosun-signin__ghost-btn"
-                            data-testid="signin-pair-cancel-btn"
-                            disabled={busy}
-                            onClick={() => void handleConfirmPairing(false)}
-                          >
-                            取消
-                          </button>
-                        </div>
+                <div data-testid="signin-existing-account" data-state={handover} className="bosun-signin__stack">
+                  <div className="bosun-signin__card bosun-signin__card--pad">
+                    <div className="bosun-signin__device" role="status">
+                      {handover === "waiting" ? (
+                        <Smartphone size={18} strokeWidth={1.8} aria-hidden="true" />
+                      ) : handover === "expired" ? (
+                        <CircleAlert size={18} strokeWidth={1.8} aria-hidden="true" />
                       ) : (
-                        <div className="bosun-signin__wait">
-                          <span role="status" className="bosun-signin__wait-text">
-                            <span className="bosun-signin__pulse" aria-hidden="true" />
-                            等待另一台设备批准…
-                          </span>
-                          <button
-                            type="button"
-                            className="bosun-signin__ghost-btn"
-                            data-testid="signin-pair-cancel-btn"
-                            disabled={busy}
-                            onClick={() =>
-                              void (desktopPairing ? handleCancelDesktopPairing() : handleConfirmPairing(false))
-                            }
-                          >
-                            取消
-                          </button>
-                        </div>
+                        <Loader2 size={18} strokeWidth={1.8} className="bosun-spin" aria-hidden="true" />
                       )}
-                    </div>
-                  ) : sponsorAvailable ? (
-                    <div className="bosun-signin__card bosun-signin__card--pad">
-                      <div className="bosun-signin__device">
-                        <Smartphone size={18} strokeWidth={1.8} aria-hidden="true" />
-                        <div className="bosun-signin__device-text">
-                          <span className="bosun-signin__device-title">用已登录的设备批准</span>
-                          <span className="bosun-signin__device-sub">
-                            <span className="bosun-signin__dot" aria-hidden="true" />
-                            有设备在线
-                          </span>
-                        </div>
+                      <div className="bosun-signin__device-text">
+                        <span className="bosun-signin__device-title">
+                          {handover === "waiting"
+                            ? "正在等你的其他设备上线"
+                            : handover === "retrying"
+                              ? "还没连上，会自动再试"
+                              : handover === "expired"
+                                ? "登录已过期"
+                                : "马上就好"}
+                        </span>
+                        <span className="bosun-signin__device-sub">
+                          {handover === "waiting" || handover === "retrying"
+                            ? "打开一台登录过这个账号的电脑、手机或网页，这里会自动继续。"
+                            : handover === "expired"
+                              ? "请重新登录。"
+                              : "正在打开你的会话。"}
+                        </span>
                       </div>
-                      <button
-                        type="button"
-                        className="bosun-signin__submit"
-                        data-testid="signin-pair-start-btn"
-                        aria-busy={busy || undefined}
-                        disabled={busy}
-                        onClick={() => void handleStartPairing()}
-                      >
-                        {busy && <Loader2 size={16} strokeWidth={1.8} className="bosun-spin" aria-hidden="true" />}
-                        <span>{busy ? "正在联系已登录设备…" : "请求批准"}</span>
-                      </button>
                     </div>
-                  ) : (
-                    <div className="bosun-signin__card bosun-signin__card--pad" data-testid="signin-no-online-sponsor">
-                      <div className="bosun-signin__device">
-                        <Smartphone size={18} strokeWidth={1.8} aria-hidden="true" />
-                        <div className="bosun-signin__device-text">
-                          <span className="bosun-signin__device-title">没有在线的已登录设备</span>
-                          <span className="bosun-signin__device-sub">
-                            {desktopBridge || mobileShell() || !/^https?:$/.test(window.location.protocol)
-                              ? "在登录过的浏览器里打开 Bosun 网页版"
-                              : `在登录过的浏览器里打开 ${window.location.host}`}
-                            ，或打开已登录的手机、电脑应用，并保持打开。检测到后会自动发出请求，在那边批准就行。
-                          </span>
-                        </div>
-                      </div>
-                      <div className="bosun-signin__rule" />
-                      <div className="bosun-signin__actions bosun-signin__actions--end">
-                        <button
-                          type="button"
-                          className="bosun-signin__secondary-btn"
-                          data-testid="signin-recheck-btn"
-                          aria-busy={busy || undefined}
-                          disabled={busy}
-                          onClick={() => void handleRecheckDevices()}
-                        >
-                          {busy ? (
-                            <Loader2 size={16} strokeWidth={1.8} className="bosun-spin" aria-hidden="true" />
-                          ) : (
-                            <RefreshCw size={16} strokeWidth={1.8} aria-hidden="true" />
+                    {(handover === "retrying" || handover === "expired" || (handover === "waiting" && onUseLocally)) && (
+                      <>
+                        <div className="bosun-signin__rule" />
+                        <div className="bosun-signin__actions bosun-signin__actions--end">
+                          {onUseLocally && handover !== "expired" && (
+                            <button
+                              type="button"
+                              className="bosun-signin__ghost-btn"
+                              data-testid="signin-use-locally-btn"
+                              aria-busy={startingLocal || undefined}
+                              disabled={busy}
+                              onClick={() => void handleUseLocally()}
+                            >
+                              {startingLocal ? "正在启动…" : "先在本机使用"}
+                            </button>
                           )}
-                          <span>重新检查</span>
-                        </button>
-                      </div>
-                    </div>
-                  )}
+                          {handover !== "waiting" && (
+                            <button
+                              type="button"
+                              className="bosun-signin__secondary-btn"
+                              data-testid="signin-handover-retry-btn"
+                              onClick={handover === "expired" ? resetToEmailStep : retryHandover}
+                            >
+                              <RefreshCw size={16} strokeWidth={1.8} aria-hidden="true" />
+                              <span>{handover === "expired" ? "重新登录" : "现在重试"}</span>
+                            </button>
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </div>
                   {messages}
-                  <p className="bosun-signin__note">
-                    这个账号的记录是端到端加密的，新设备要由已登录的设备批准一次才能解密。
-                    {desktopBridge ? "批准之后，再选择要不要接入这台电脑、使用上面的智能体。" : ""}
-                    {activeSas ? "数字对不上就不要批准。" : ""}
-                  </p>
+                  <p className="bosun-signin__note">会话是加密的，由你自己的设备交给新设备，服务器上没有可读的内容。</p>
                 </div>
               )}
             </section>
@@ -2170,7 +1903,7 @@ export function SignInScreen({
                   placeholder="https://relay.bosun.sh"
                 />
                 <p data-testid="signin-advanced-privacy-note" className="bosun-signin__note">
-                  对话和审批只在已授权的设备之间加密传输，服务器读不到明文。自建服务器填它的地址即可。
+                  对话加密保存，服务器上没有可读的内容。能登录你账号的人可以加入新设备，请保管好邮箱和登录方式。自建服务器填它的地址即可。
                 </p>
               </div>
             )}
