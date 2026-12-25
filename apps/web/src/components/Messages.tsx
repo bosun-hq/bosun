@@ -7,6 +7,7 @@ import { copyText, useFlash } from "../markdown/CodeBlock.tsx";
 import { Icon } from "./Icon.tsx";
 import { MessageFiles } from "./Pictures.tsx";
 import { MarkdownBody } from "./MarkdownBody.tsx";
+import { Original } from "./Notices.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { ThinkingLine } from "./ToolCalls.tsx";
 
@@ -155,9 +156,11 @@ const FOLD_LINES = 10;
 const folds = (md: string) => md.split("\n").length > FOLD_LINES || md.length > 800;
 
 /** The outcome of a subtask. It reaches the agent as a message, but the user did not write it. */
-export function TaskResult({ item, md, title, task, onOpenThread }: {
+export function TaskResult({ item, md, original, title, task, onOpenThread }: {
   item: UserItem;
   md: string;
+  /** What the program wrote, when `md` explains it. */
+  original?: string;
   /** "子任务“…”的结果" */
   title: string;
   task?: SubtaskItem;
@@ -181,6 +184,7 @@ export function TaskResult({ item, md, title, task, onOpenThread }: {
         : <div className="task-result__head">{head}</div>}
       <div className="task-result__body" data-folded={(folds(md) && !open) || undefined}>
         <MarkdownBody markdown={md || "（没有返回内容）"} size="card" />
+        {original && <Original text={original} />}
       </div>
       <div className="msg-footer">
         {folds(md) && <button type="button" className="msg-more" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? "收起" : "展开"}</button>}

@@ -49,13 +49,15 @@ export function readAttemptPause(limit: unknown, attempt: string | undefined, si
 /** The row of a run that stopped at a usage limit, or null for any other run. */
 export function usageLimitNotice(record: Pick<RecordBody, "item" | "run" | "status" | "data" | "ts">): NoticeItem | null {
   if (record.status !== "failed" || record.data?.failure === undefined) return null;
+  // The thread can go on with another agent, so the row keeps the one that was stopped.
+  const runtime = runtimeById(record.data.runtime)?.label;
   try {
     const failure = parseFailure(record.data.failure);
     if (failure.class !== "usage_limit") return null;
     const { endedAt } = record.data;
     const at = typeof endedAt === "number" && Number.isFinite(endedAt) ? endedAt : record.ts;
     return {
-      kind: "notice", id: `${record.item}:limit`, code: "usage_limited", tone: "warning", title: "已达到用量上限，这一轮已暂停", body: "", quiet: true, ts: at,
+      kind: "notice", id: `${record.item}:limit`, code: "usage_limited", tone: "warning", title: "已达到用量上限，这一轮已暂停", body: "", quiet: true, ts: at, ...(runtime && { runtime }),
       limit: {
         run: record.run ?? record.item, account: failure.account, window: windowOf(failure.window), resetAt: failure.resetAt,
         ...(failure.message.trim() && { message: failure.message }),
@@ -76,12 +78,12 @@ const windowShort = (window: UsageLimitWindow): string =>
   ({ five_hour: "5 小时窗口", weekly: "每周", primary: "主窗口", secondary: "次窗口", unknown: "" })[window];
 
 /** `16:19 因 Claude 用量上限暂停 · 已排定 18:00 自动继续`. `live` is the pause of the thread now: its schedule is the current one. */
-export function limitNoticeLine(item: NoticeItem, runtime: string, live: UsagePause | undefined, now: number): string {
+export function limitNoticeLine(item: NoticeItem, threadRuntime: string, live: UsagePause | undefined, now: number): string {
   const current = live && live.run === item.limit?.run ? live : undefined;
   const resetAt = current ? current.resetAt : item.limit?.resetAt ?? null;
   const next = resetAt === null ? "重置时间未知，不会自动继续"
     : current?.autoResume ? `已排定 ${resetText(resetAt, now)} 自动继续` : `${resetText(resetAt, now)} 重置`;
-  return `${clockText(item.ts)} 因 ${runtimeShort(runtime)} 用量上限暂停 · ${next}`;
+  return `${clockText(item.ts)} 因 ${runtimeShort(item.runtime ?? threadRuntime)} 用量上限暂停 · ${next}`;
 }
 
 /** What else the same account paused, here and in other threads. */

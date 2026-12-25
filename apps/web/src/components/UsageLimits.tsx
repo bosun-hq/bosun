@@ -198,7 +198,8 @@ const Detail = ({ label, children, mono = false }: { label: string; children: Re
 export function LimitNotice({ item, source, thread }: { item: NoticeItem; source: BosunDataSource; thread: ThreadSummary }) {
   const [open, setOpen] = useState(false);
   const now = useNow();
-  const { runtime, machineName } = thread.location;
+  const { machineName } = thread.location;
+  const runtime = item.runtime ?? thread.location.runtime;
   const limit = item.limit!;
   return (
     <div className="limit-notice-group">

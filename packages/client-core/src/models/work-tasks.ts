@@ -74,6 +74,8 @@ export interface WorkTask {
   updatedAt: number;
   /** Set when the task was dispatched by another session. */
   subtask?: SubtaskItem;
+  /** The threads of its earlier attempts, oldest first. They ask for nothing any more. */
+  earlierAttempts?: { threadId: ThreadId; attempt?: number }[];
   /** Set while a task from another machine waits to be accepted. It has no session yet. */
   incoming?: IncomingTask;
   /** The person's own group for it. */
@@ -194,6 +196,14 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
   // Subtasks of a thread that moved belong to the one that carries on.
   const threadById = new Map(input.threads.flatMap(t => [t, ...(t.earlier ?? [])].map(e => [e.id, t] as const)));
   const subtaskByChild = new Map(input.subtasks.flatMap(s => (s.childThreadId ? [[s.childThreadId, s] as const] : [])));
+
+  // Each attempt of a subtask has a thread of its own, and only the last one is still work.
+  const earlierAttempts = new Map<string, ThreadSummary[]>();
+  const known = new Map(input.subtasks.map(s => [s.id, s]));
+  for (const thread of input.threads) {
+    const task = thread.taskId ? known.get(thread.taskId) : undefined;
+    if (task && ![...(thread.earlier ?? []), thread].some(({ id }) => id === task.childThreadId)) push(earlierAttempts, task.id, thread);
+  }
 
   const attentionByThread = new Map<ThreadId, WorkTaskRequest[]>();
   const subtaskIds = new Set(input.subtasks.map(s => s.id));
@@ -328,8 +338,10 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
     const note = SUBTASK_NOTE[subtask.state];
     const group = (child && groupOf(child)) ?? (parent && groupOf(parent));
     const latest = (failed ? subtask.errorDetail : undefined) ?? subtask.currentAction ?? subtask.summary;
+    const attempts = (earlierAttempts.get(subtask.id) ?? [])
+      .sort((a, b) => (a.taskAttempt ?? 0) - (b.taskAttempt ?? 0) || (a.createdAt ?? a.updatedAt) - (b.createdAt ?? b.updatedAt));
     const ownPullRequests = new Map(
-      [...(child ? pullRequestsOf(child) : []), ...(pullRequests.get(subtask.id) ?? [])].map(pr => [pr.url, pr]),
+      [...attempts.flatMap(pullRequestsOf), ...(child ? pullRequestsOf(child) : []), ...(pullRequests.get(subtask.id) ?? [])].map(pr => [pr.url, pr]),
     );
     tasks.push({
       id: subtask.id,
@@ -351,6 +363,8 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
       runtime: subtask.runtime,
       updatedAt: subtask.updatedAt,
       subtask,
+      ...(attempts.length > 0
+        ? { earlierAttempts: attempts.map(t => ({ threadId: t.id, ...(t.taskAttempt ? { attempt: t.taskAttempt } : {}) })) } : {}),
     });
   }
 
@@ -378,7 +392,7 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
   }
 
   for (const thread of input.threads) {
-    if (chainIds(thread).some(id => subtaskByChild.has(id))) continue;
+    if (chainIds(thread).some(id => subtaskByChild.has(id)) || (thread.taskId && known.has(thread.taskId))) continue;
     const running = thread.running || thread.badge === "running";
     const requests = [...(attentionByThread.get(thread.id) ?? []), ...(recordsByThread.get(thread.id) ?? [])];
     // A main chat hands out work and is not work itself, so it only shows up when it asks for something.

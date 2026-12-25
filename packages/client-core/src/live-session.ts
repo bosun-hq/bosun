@@ -223,7 +223,7 @@ import { commandFailure } from "./models/command-failure.ts";
 import { readRetryOffer } from "./models/task-offers.ts";
 import { readSubtaskMoves } from "./models/reassign.ts";
 import { readAttemptPause, readThreadPause, usageLimitNotice } from "./models/usage-limits.ts";
-import { daemonReason, daemonText, isRejectionCode, rejectionText, unstartedText, type MachineNameOf } from "./models/daemon-text.ts";
+import { daemonText, isRejectionCode, rejectionText, subtaskText, taskAttemptNumber, unstartedText, type MachineNameOf } from "./models/daemon-text.ts";
 import {
   assertIncomingDecision,
   incomingTaskAttention,
@@ -873,8 +873,7 @@ function recordBodyToTimelineItem(
       const machineEntry = targetMachineId ? ctx?.machinesMap?.get(targetMachineId) : undefined;
       const taskRuntimeId = normalizeLiveRuntimeId(target.runtime ?? data.runtime);
       const phase = parseSubtaskPhase(data.phase);
-      const attemptNumMatch = attemptId?.match(/\.a(\d+)$/);
-      const attemptNum = attemptNumMatch ? Number(attemptNumMatch[1]) : undefined;
+      const attemptNum = taskAttemptNumber(attemptId);
       const dependsOn = Array.isArray(data.dependsOn)
         ? (data.dependsOn as unknown[]).filter((d): d is string => typeof d === "string")
         : undefined;
@@ -896,11 +895,11 @@ function recordBodyToTimelineItem(
         ...(typeof data.mode === "string" ? { permissionMode: normalizeLiveMode(data.mode) } : {}),
         state: taskState,
         ...(phase ? { phase } : {}),
-        ...(currentAction ? { currentAction: daemonText(currentAction, nameOf) } : {}),
+        ...(currentAction ? { currentAction: subtaskText(taskState, currentAction, nameOf) } : {}),
         ...(dependsOn && dependsOn.length > 0 ? { dependsOn } : {}),
         ...(typeof data.blockingReason === "string" ? { blockingReason: data.blockingReason } : {}),
-        ...(errorDetail ? { errorDetail: daemonReason(errorDetail, nameOf) } : {}),
-        ...(resultSummary ? { resultSummary } : {}),
+        ...(errorDetail ? { errorDetail: subtaskText(taskState, errorDetail, nameOf) } : {}),
+        ...(resultSummary ? { resultSummary: subtaskText(taskState, resultSummary, nameOf) } : {}),
         ...(pendingPrompt ? { pendingPrompt } : {}),
         ...(attemptNum !== undefined ? { attempt: attemptNum } : {}),
         ...(attemptId ? { attemptId } : {}),
@@ -908,7 +907,7 @@ function recordBodyToTimelineItem(
         ...(taskState === "failed" || taskState === "not_started" || taskState === "cancelled" ? { canRetry: retry !== undefined } : {}),
         ...(retry ? { retryOffer: retry } : {}),
         ...(moves ? { moves } : {}),
-        summary: daemonText(firstText(resultSummary, data.summary, data.text) ?? "", nameOf),
+        summary: subtaskText(taskState, firstText(resultSummary, data.summary, data.text) ?? "", nameOf),
         updatedAt: typeof data.updatedAt === "number" ? data.updatedAt : ts,
         ts,
       };
@@ -1019,18 +1018,20 @@ function recordBodyToTimelineItem(
  * protocol (`hello`/challenge-auth, `devs_get`, `grants`, `disc`, thread `sub`/`rec`/`frm`,
  * signed `cmd` envelopes, encrypted blob transfer, and `push_register_web`).
  */
-type ThreadIdentity = Pick<ThreadSummary, "role" | "createdAt" | "imported" | "homeThreadId" | "ticketId" | "parentThreadId" | "taskId" | "continues">;
+type ThreadIdentity = Pick<ThreadSummary, "role" | "createdAt" | "imported" | "homeThreadId" | "ticketId" | "parentThreadId" | "taskId" | "taskAttempt" | "continues">;
 
 /** The parts of a thread header that never change after the thread was created. */
 function readThreadIdentity(threadId: ThreadId, header: Record<string, unknown>): ThreadIdentity {
   const other = (id: unknown) => (typeof id === "string" && id.trim() && id.trim() !== threadId ? id.trim() : undefined);
   const nested = header.parent && typeof header.parent === "object" ? (header.parent as Record<string, unknown>).thread : undefined;
   const parentThreadId = other(header.parentThread) ?? other(nested);
+  const attempt = taskAttemptNumber(header.attempt ?? (nested === undefined ? undefined : (header.parent as Record<string, unknown>).attempt));
   const homeThreadId = other(header.home);
   const continues = other(header.continues);
   return {
     ...(parentThreadId ? { parentThreadId } : {}),
     ...(typeof header.task === "string" ? { taskId: header.task } : {}),
+    ...(attempt ? { taskAttempt: attempt } : {}),
     ...(homeThreadId ? { homeThreadId } : {}),
     ...(typeof header.ticket === "string" ? { ticketId: header.ticket } : {}),
     ...(continues ? { continues } : {}),
