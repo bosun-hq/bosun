@@ -312,7 +312,11 @@ describe("ConnectMachineDialog & all onboarding entry points", () => {
     setConnected(true);
     fireEvent.click(screen.getByTestId("connect-machine-retry-btn"));
     expect(await screen.findByTestId("connect-machine-waiting")).toBeTruthy();
-    expect(screen.getByTestId("connect-release-unhosted-note")).toBeTruthy();
+    // Without a download, the note still says how to get Bosun on that machine.
+    fireEvent.click(screen.getByTestId("connect-platform:darwin-arm64"));
+    expect(screen.getByTestId("connect-release-unhosted-note").textContent).toContain("/Applications/Bosun.app/Contents/Helpers/bosun");
+    fireEvent.click(screen.getByTestId("connect-platform:linux-x64"));
+    expect(screen.getByTestId("connect-release-unhosted-note").textContent).toContain("Linux (x86_64)");
     expect(screen.queryByTestId("connect-verified-downloads")).toBeNull();
     expect(screen.queryByTestId("connect-command-mode")).toBeNull();
   });

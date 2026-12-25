@@ -43,6 +43,9 @@ type OnboardingStage =
 
 type InstallMode = "install_and_join" | "existing_cli";
 
+/** The app brings the command line program along, but not in the shell's search path. */
+const MACOS_APP_CLI = "/Applications/Bosun.app/Contents/Helpers/bosun";
+
 function defaultPlatform(): MachineCliPlatform {
   if (typeof navigator !== "undefined") {
     const ua = `${navigator.platform ?? ""} ${navigator.userAgent ?? ""}`.toLowerCase();
@@ -505,7 +508,18 @@ export function ConnectMachineDialog({
 
           {!cliRelease && (
             <p className="bosun-connect-modal__subtext" data-testid="connect-release-unhosted-note">
-              当前构建未配置公开 CLI 下载地址。如目标机器尚未安装，请先安装对应平台的 Bosun CLI（{platformInfo.shortLabel}），再运行上方一次性配对命令。
+              {platform === "darwin-arm64" ? (
+                <>
+                  那台 Mac 还没有 Bosun？在上面安装 Bosun 桌面应用并登录这个账号（服务器地址要和这里一样），应用会询问是否连接那台 Mac，不需要运行命令。
+                  如果更想用命令，安装应用后把开头的 <code className="mono">bosun</code> 换成{" "}
+                  <code className="mono">{MACOS_APP_CLI}</code>。
+                </>
+              ) : (
+                <>
+                  运行前，那台机器上要先装好 Bosun 命令行程序（{platformInfo.shortLabel}）。
+                  你的服务器没有提供下载，请向部署它的人要安装包。
+                </>
+              )}
             </p>
           )}
 

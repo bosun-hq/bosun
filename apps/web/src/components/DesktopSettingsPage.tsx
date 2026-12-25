@@ -535,6 +535,8 @@ export function DesktopSettingsPage({
   const isDesktopBridge = isMacDesktopBridge();
   const connectionState = source.connection();
   const isDemo = source.mode === "demo";
+  // The desktop app connects by itself. The address saved for the web page never reaches it.
+  const ownServer = isDesktopBridge && !isDemo ? source.relayUrl : undefined;
   const accountInitial = (source.accountId ?? "B").slice(0, 1).toUpperCase();
   const runtimeModeLabel = isDemo
     ? "演示模式（本地模拟）"
@@ -851,34 +853,42 @@ export function DesktopSettingsPage({
                     detail={
                       isDemo
                         ? "当前为演示模式，保存的地址仅在切换到账号登录时生效。"
-                        : "修改后将在下次重新连接时生效。"
+                        : ownServer
+                          ? "要换服务器，请先退出登录，再在登录页填写新地址。"
+                          : "修改后将在下次重新连接时生效。"
                     }
                     last
                   >
-                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      <input
-                        type="url"
-                        aria-label="中继地址"
-                        className="field mono"
-                        style={{ width: 260, minHeight: 34, fontSize: 12.5 }}
-                        value={relayDraft}
-                        onChange={e => {
-                          setRelayDraft(e.target.value);
-                          setRelaySavedNote(false);
-                        }}
-                      />
-                      <button
-                        type="button"
-                        className="btn btn--secondary btn--sm"
-                        style={{ minHeight: 34 }}
-                        onClick={() => {
-                          setRelayUrl(relayDraft.trim());
-                          setRelaySavedNote(true);
-                        }}
-                      >
-                        {relaySavedNote ? "已保存" : "保存"}
-                      </button>
-                    </div>
+                    {ownServer ? (
+                      <span className="mono" data-testid="settings-server-address" style={{ fontSize: 13, color: "var(--subtitle)" }}>
+                        {ownServer}
+                      </span>
+                    ) : (
+                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        <input
+                          type="url"
+                          aria-label="中继地址"
+                          className="field mono"
+                          style={{ width: 260, minHeight: 34, fontSize: 12.5 }}
+                          value={relayDraft}
+                          onChange={e => {
+                            setRelayDraft(e.target.value);
+                            setRelaySavedNote(false);
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn--secondary btn--sm"
+                          style={{ minHeight: 34 }}
+                          onClick={() => {
+                            setRelayUrl(relayDraft.trim());
+                            setRelaySavedNote(true);
+                          }}
+                        >
+                          {relaySavedNote ? "已保存" : "保存"}
+                        </button>
+                      </div>
+                    )}
                   </SettingRow>
                 </SettingSection>
 
