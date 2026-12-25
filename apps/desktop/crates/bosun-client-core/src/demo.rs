@@ -60,6 +60,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     limits: vec![],
                     quota_groups: vec![],
                     native_usage: vec![],
+                    quota_error: None,
                     login_probe_failed: false,
                     api_key_auth: false,
                     models: vec![
@@ -104,6 +105,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     limits: vec![],
                     quota_groups: vec![],
                     native_usage: vec![],
+                    quota_error: None,
                     login_probe_failed: false,
                     api_key_auth: false,
                     models: vec![
@@ -149,6 +151,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     limits: vec![],
                     quota_groups: vec![],
                     native_usage: vec![],
+                    quota_error: None,
                     login_probe_failed: false,
                     api_key_auth: false,
                     models: vec![ModelOptionView {
@@ -201,6 +204,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     limits: vec![],
                     quota_groups: vec![],
                     native_usage: vec![],
+                    quota_error: None,
                     login_probe_failed: false,
                     api_key_auth: false,
                     models: vec![ModelOptionView {
@@ -233,6 +237,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     limits: vec![],
                     quota_groups: vec![],
                     native_usage: vec![],
+                    quota_error: None,
                     login_probe_failed: false,
                     api_key_auth: false,
                     models: vec![],

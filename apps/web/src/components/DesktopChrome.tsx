@@ -54,6 +54,7 @@ import {
   isThreadHandedOver,
   PERMISSION_MODE_META,
   runtimeShort,
+  quotaFailures,
   statusReadings,
   threadContext,
   usageConsentRequests,
@@ -2558,6 +2559,9 @@ export function DesktopStatusBar({
     ? usageConsentRequests(machines.filter(m => m.online), { range: "30d", machineId: null, runtime: null })
     : [];
 
+  // Groups with numbers say it themselves.
+  const failures = quotaFailures(machines, now).filter(failure => !failure.cached);
+
   const runningThreads = threads.filter(t => t.running && !t.archived);
   const onlineMachines = machines.filter(m => m.online).length;
 
@@ -2684,8 +2688,9 @@ export function DesktopStatusBar({
               now={now}
               view={popoverView}
               quotaRefresh={quotaRefresh}
-              notes={consent.length > 0 && (
+              notes={(consent.length > 0 || failures.length > 0) && (
                 <div className="bosun-usage-notes">
+                  {failures.map(({ text }) => <div key={text} className="bosun-usage-note">{text}</div>)}
                   {consent.map(request => <UsageConsentNote key={request.machineId} source={source} request={request} />)}
                 </div>
               )}

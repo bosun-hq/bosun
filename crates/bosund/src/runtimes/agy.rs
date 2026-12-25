@@ -11,6 +11,7 @@
 //!   and `notStarted` sliding-window detection.
 
 use chrono::{DateTime, Utc};
+use futures_util::future::OptionFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -31,6 +32,7 @@ use crate::approvals::{
     QuestionDef, QuestionOptionDef,
 };
 use crate::config::user_home;
+use crate::quota::QuotaErrorReason;
 use crate::protocol::{
     LimitWindowKind, ModelEffort, PermissionMode, RuntimeId, RuntimeQuotaGroup, RuntimeQuotaWindow,
 };
@@ -52,8 +54,10 @@ mod link;
 mod outcome;
 mod quarantine;
 pub(crate) mod questions;
+mod silence;
 
 use link::{AcpProcess, AgyHooks, Halt};
+pub(crate) use outcome::SIGN_IN;
 
 pub const AGY_DISABLE_AUTO_UPDATE_ENV: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
 pub const AGY_MINIMUM_VERSION: &str = "1.5.25";
@@ -223,6 +227,7 @@ pub enum AgyQuotaOutcome {
         cached_groups: Vec<RuntimeQuotaGroup>,
     },
     ErrorRetainedCache {
+        reason: QuotaErrorReason,
         error: String,
         cached_groups: Vec<RuntimeQuotaGroup>,
     },
@@ -441,6 +446,9 @@ pub fn parse_agy_usage_output(
         }
     }
 
+    if out_groups.is_empty() {
+        return AgyUsageReading::Drift(format!("no readable quota group: {}", unparseable.join("; ")));
+    }
     AgyUsageReading::Landed {
         quota_groups: out_groups,
         unparseable,
@@ -473,11 +481,7 @@ pub async fn fetch_agy_quota(
         let error = format!(
             "agy version {agy_version} is below minimum {AGY_USAGE_MINIMUM_VERSION} for `agy usage --json`"
         );
-        let _ = usage_store.record_quota_error(RuntimeId::Agy, &error, now);
-        return AgyQuotaOutcome::ErrorRetainedCache {
-            error,
-            cached_groups,
-        };
+        return keep_cache(usage_store, QuotaErrorReason::Failed, error, now);
     }
 
     // 2. Zero-turn circuit breaker gate.
@@ -505,48 +509,57 @@ pub async fn fetch_agy_quota(
     }
 
     // 4. Execute official `agy usage --json` with 30s timeout and auto-update disabled.
-    let env = agy_launch_env();
-    let mut cmd = Command::new(binary);
-    cmd.args(["usage", "--json"])
-        .env_clear()
-        .envs(&env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let output = match tokio::time::timeout(
-        Duration::from_secs(AGY_USAGE_TIMEOUT_SECS),
-        cmd.output(),
-    )
-    .await
-    {
-        Ok(Ok(out)) => out,
-        Ok(Err(err)) => {
-            let msg = format!("failed to spawn `agy usage --json`: {err}");
-            let _ = usage_store.record_quota_error(RuntimeId::Agy, &msg, now);
-            return AgyQuotaOutcome::ErrorRetainedCache {
-                error: msg,
-                cached_groups,
-            };
-        }
-        Err(_) => {
-            let msg = format!("`agy usage --json` timed out after {AGY_USAGE_TIMEOUT_SECS}s");
-            let _ = usage_store.record_quota_error(RuntimeId::Agy, &msg, now);
-            return AgyQuotaOutcome::ErrorRetainedCache {
-                error: msg,
-                cached_groups,
-            };
-        }
+    let output = match run_agy_usage(binary, Duration::from_secs(AGY_USAGE_TIMEOUT_SECS)).await {
+        Ok(output) => output,
+        Err((reason, error)) => return keep_cache(usage_store, reason, error, now),
     };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let reading = parse_agy_usage_output(&stdout, output.status.code(), now);
+    let reading = match parse_agy_usage_output(&stdout, output.status.code(), now) {
+        AgyUsageReading::Drift(_) if !output.status.success() => {
+            let told = serde_json::from_str::<Value>(&stdout).ok().and_then(|v| v["error"].as_str().map(str::to_owned));
+            let said = told.unwrap_or_else(|| String::from_utf8_lossy(&output.stderr).trim().to_owned());
+            AgyUsageReading::Failed(if said.is_empty() {
+                format!("agy usage command exited with {:?}", output.status.code())
+            } else {
+                said
+            })
+        }
+        reading => reading,
+    };
     let outcome = apply_agy_usage_reading(agy_version, reading, usage_store, now);
     if manual && matches!(outcome, AgyQuotaOutcome::Fresh { .. } | AgyQuotaOutcome::Turned { .. }) {
         let _ = usage_store.record_manual_refresh_ms(RuntimeId::Agy, now);
     }
     outcome
+}
+
+async fn run_agy_usage(binary: &Path, limit: Duration) -> Result<std::process::Output, (QuotaErrorReason, String)> {
+    let mut cmd = Command::new(binary);
+    cmd.args(["usage", "--json"])
+        .env_clear()
+        .envs(&agy_launch_env())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    match tokio::time::timeout(limit, cmd.output()).await {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(err)) => Err((QuotaErrorReason::Failed, format!("failed to spawn `agy usage --json`: {err}"))),
+        Err(_) => Err((QuotaErrorReason::Timeout, format!("`agy usage --json` timed out after {}s", limit.as_secs()))),
+    }
+}
+
+fn keep_cache(usage_store: &UsageStore, reason: QuotaErrorReason, error: String, at_ms: i64) -> AgyQuotaOutcome {
+    if let Err(err) = usage_store.record_quota_error(RuntimeId::Agy, reason.as_str(), at_ms) {
+        warn!(error = %err, "the failed agy quota reading was not saved");
+    }
+    let cached = usage_store.load_quota(RuntimeId::Agy).ok().flatten();
+    AgyQuotaOutcome::ErrorRetainedCache {
+        reason,
+        error,
+        cached_groups: cached.map(|c| c.quota_groups).unwrap_or_default(),
+    }
 }
 
 /// Applies a parsed `AgyUsageReading` to `UsageStore`, enforcing circuit breaker & cache retention.
@@ -592,7 +605,7 @@ pub fn apply_agy_usage_reading(
             let _ = usage_store.trip_agy_circuit_breaker(agy_version, &counters_json, observed_ms);
             let _ = usage_store.record_quota_error(
                 RuntimeId::Agy,
-                &format!("usage_turned on agy {agy_version}"),
+                QuotaErrorReason::Stopped.as_str(),
                 observed_ms,
             );
             AgyQuotaOutcome::Turned {
@@ -601,13 +614,10 @@ pub fn apply_agy_usage_reading(
                 cached_groups,
             }
         }
-        AgyUsageReading::Failed(error) | AgyUsageReading::Drift(error) => {
-            let _ = usage_store.record_quota_error(RuntimeId::Agy, &error, observed_ms);
-            AgyQuotaOutcome::ErrorRetainedCache {
-                error,
-                cached_groups,
-            }
+        AgyUsageReading::Failed(error) => {
+            keep_cache(usage_store, QuotaErrorReason::of_message(&error), error, observed_ms)
         }
+        AgyUsageReading::Drift(error) => keep_cache(usage_store, QuotaErrorReason::Unreadable, error, observed_ms),
     }
 }
 
@@ -1198,6 +1208,8 @@ fn usage_row(result: Option<&Value>, model: Option<&str>, context: Option<(u64, 
 
 /// Time a stopped turn gets to end by itself before its process is ended.
 const FORCE_STOP: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 10_000 });
+/// Time the command loop waits until a stop is written. After it, the stop is still on its way.
+const CANCEL_LIMIT: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 1_000 });
 /// Time the CLI gets to show that it received a prompt.
 const RECEIPT_LIMIT: Duration = Duration::from_millis(if cfg!(test) { 1_500 } else { 60_000 });
 
@@ -1253,18 +1265,21 @@ impl AgyAcpAdapter {
         self.hooks.lock().unwrap_or_else(|e| e.into_inner()).extras.effort
     }
 
-    /// Waits for the prompt's result. There is no limit on a turn that has begun: it may be waiting
-    /// for the person.
-    async fn wait_for_result(
-        &self,
-        proc: &AcpProcess,
-        mut answer: oneshot::Receiver<link::Reply>,
-        receipts: u64,
-    ) -> link::Reply {
-        let receipt = tokio::time::Instant::now() + RECEIPT_LIMIT;
+    /// Sends the prompt and waits for its result. There is no limit on a turn that has begun: it may be waiting
+    /// for the person, or for a tool that runs for hours. A long silence only gets a notice.
+    async fn prompt(&self, proc: &AcpProcess, prompt: Value) -> link::Reply {
+        let receipts = proc.link.receipts();
+        let mut sending = Box::pin(proc.link.send("session/prompt", prompt));
+        let mut answer: Option<oneshot::Receiver<link::Reply>> = None;
+        let mut receipt = tokio::time::Instant::now() + RECEIPT_LIMIT;
         let mut received = false;
         let mut limit: Option<tokio::time::Instant> = None;
+        let mut look = tokio::time::Instant::now();
         loop {
+            // The stop may have come before this turn listened to the signal.
+            if limit.is_none() && (self.interrupted.load(Ordering::SeqCst) || proc.link.halted().is_some()) {
+                limit = Some(tokio::time::Instant::now() + FORCE_STOP);
+            }
             let expired = async {
                 match limit {
                     Some(at) => tokio::time::sleep_until(at).await,
@@ -1272,24 +1287,27 @@ impl AgyAcpAdapter {
                 }
             };
             tokio::select! {
-                answer = &mut answer => return answer.unwrap_or_else(|_| Err(outcome::gone())),
+                sent = &mut sending, if answer.is_none() => {
+                    answer = Some(sent?);
+                    receipt = tokio::time::Instant::now() + RECEIPT_LIMIT;
+                }
+                Some(answer) = OptionFuture::from(answer.as_mut()) => {
+                    return answer.unwrap_or_else(|_| Err(outcome::gone()));
+                }
                 () = self.signal.notified() => {
                     if self.closing.load(Ordering::SeqCst) {
                         return Err(outcome::gone());
-                    }
-                    if limit.is_none()
-                        && (self.interrupted.load(Ordering::SeqCst) || proc.link.halted().is_some())
-                    {
-                        limit = Some(tokio::time::Instant::now() + FORCE_STOP);
                     }
                 }
                 () = expired => {
                     proc.shutdown().await;
                     return Err(outcome::gone());
                 }
+                () = tokio::time::sleep_until(look) => look = proc.link.watch_silence(),
                 () = tokio::time::sleep_until(receipt), if !received => {
                     received = true;
-                    if proc.link.receipts() == receipts {
+                    // Without an answer to wait for, the CLI stopped reading in the middle of the line.
+                    if answer.is_none() || proc.link.receipts() == receipts {
                         proc.shutdown().await;
                         return Err(unconfirmed());
                     }
@@ -1553,16 +1571,7 @@ impl RuntimeAdapter for AgyAcpAdapter {
             });
 
             let prompt = json!({ "sessionId": sid, "prompt": prompt_blocks });
-            let receipts = link.receipts();
-            let res = match tokio::time::timeout(RECEIPT_LIMIT, link.send("session/prompt", prompt)).await {
-                Ok(Ok(answer)) => self.wait_for_result(&proc, answer, receipts).await,
-                Ok(Err(error)) => Err(error),
-                // The CLI stopped reading in the middle of the line.
-                Err(_) => {
-                    proc.shutdown().await;
-                    Err(unconfirmed())
-                }
-            };
+            let res = self.prompt(&proc, prompt).await;
 
             let stopped = self.interrupted.load(Ordering::SeqCst);
             let reason = match (&res, stopped) {
@@ -1625,11 +1634,15 @@ impl RuntimeAdapter for AgyAcpAdapter {
         Box::pin(async move {
             self.interrupted.store(true, Ordering::SeqCst);
             let proc = self.state.lock().await.process.clone();
+            // First, since a CLI that stopped reading holds up what follows.
+            self.signal.notify_one();
             if let Some(proc) = proc {
-                proc.link.cancel_turn().await;
+                let link = Arc::clone(&proc.link);
+                // A prompt that is still being written holds the input.
+                let cancel = tokio::spawn(async move { link.cancel_turn().await });
+                let _ = tokio::time::timeout(CANCEL_LIMIT, cancel).await;
                 proc.link.close_cards("interrupted");
             }
-            self.signal.notify_one();
             Ok(())
         })
     }
@@ -2065,11 +2078,11 @@ if [ "$1" = "acp" ]; then
         ;;
       *'"method":"session/new"'*)
         id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy_sess_1"}}}}\n' "$id"
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy_sess_1","modes":{{"currentModeId":"default","availableModes":[]}}}}}}\n' "$id"
         ;;
       *'"method":"session/resume"'*)
         id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy_sess_1"}}}}\n' "$id"
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy_sess_1","modes":{{"currentModeId":"default","availableModes":[]}}}}}}\n' "$id"
         ;;
       *'"method":"session/prompt"'*)
         id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
@@ -2216,7 +2229,7 @@ while IFS= read -r line; do
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentInfo":{{"name":"agy","version":"1.5.25"}},"agentCapabilities":{{"promptCapabilities":{{"image":true}},"sessionCapabilities":{{"resume":{{}}}}}}}}}}\n' "$id"
       ;;
     *'"method":"session/new"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy_int_1"}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy_int_1","modes":{{"currentModeId":"default","availableModes":[]}}}}}}\n' "$id"
       ;;
     *'"method":"session/set_config_option"'*)
       case "$line" in
@@ -2423,7 +2436,7 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"agy","version":"1.5.25"},"agentCapabilities":{"promptCapabilities":{"image":true},"sessionCapabilities":{"resume":{}}}}}\n' "$id"
       ;;
     *'"method":"session/new"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy_decl_1"}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy_decl_1","modes":{"currentModeId":"default","availableModes":[]}}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
       printf '{"jsonrpc":"2.0","id":801,"method":"session/request_permission","params":{"sessionId":"agy_decl_1","toolCall":{"toolCallId":"tc_d1","name":"run_command","kind":"execute","rawInput":{"CommandLine":"rm -rf build"}},"options":[{"kind":"allow_once","name":"allow_once","optionId":"once_1"},{"kind":"reject_once","name":"reject_once","optionId":"no_1"}]}}\n'
@@ -2557,11 +2570,11 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"agy","version":"1.5.30"},"agentCapabilities":{"promptCapabilities":{"image":true},"sessionCapabilities":{"resume":{}}}}}\n' "$id"
       ;;
     *'"method":"session/new"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy_usage_sess_1","configOptions":[{"id":"model","category":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]}]}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy_usage_sess_1","modes":{"currentModeId":"default","availableModes":[]},"configOptions":[{"id":"model","category":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]}]}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update","used":12000,"size":1000000}}}\n'
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"pong"}}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy_usage_sess_1","update":{"sessionUpdate":"usage_update","used":12000,"size":1000000}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy_usage_sess_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"pong"}}}}\n'
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":12780,"outputTokens":23,"cachedReadTokens":10000,"cachedWriteTokens":0,"thoughtTokens":21,"totalTokens":12803}}}\n' "$id"
       ;;
   esac
@@ -2807,5 +2820,59 @@ exit 0
                 ..
             }
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_failed_reading_keeps_the_last_numbers_and_says_why() {
+        use std::os::unix::fs::PermissionsExt;
+        use QuotaErrorReason::*;
+        let dir = tempfile::tempdir().unwrap();
+        let usage = UsageStore::open_in_memory().unwrap();
+        let now_ms = 1_734_000_000_000i64;
+        let good = parse_agy_usage_output(&sample_agy_usage_json(now_ms / 1000, 0, 0, 0.91, 86_400), Some(0), now_ms);
+        apply_agy_usage_reading("1.5.25", good, &usage, now_ms);
+        let reading = |groups: Value| json!({
+            "status": "SUCCESS", "num_turns": 0,
+            "usage": { "input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 0 },
+            "command": { "name": "usage", "data": { "groups": groups } }
+        });
+        let cases = [
+            ("echo 'dial tcp: lookup example.test: no such host' >&2; exit 1".to_owned(), Network),
+            ("echo '{\"status\":\"ERROR\",\"error\":\"connection refused\"}'; exit 1".to_owned(), Network),
+            ("echo 'context deadline exceeded' >&2; exit 1".to_owned(), Timeout),
+            ("exit 3".to_owned(), Failed),
+            ("echo 'Not JSON'".to_owned(), Unreadable),
+            (format!("echo '{}'", reading(json!([{ "name": "Gemini", "buckets": "?" }]))), Unreadable),
+            (format!("echo '{}'", reading(json!([]))), Unreadable),
+        ];
+        let mut at = now_ms;
+        let check = |outcome: AgyQuotaOutcome, expected: QuotaErrorReason, at: i64| {
+            let AgyQuotaOutcome::ErrorRetainedCache { reason, cached_groups, .. } = outcome else {
+                panic!("{expected:?}: {outcome:?}");
+            };
+            assert_eq!(reason, expected);
+            assert_eq!(cached_groups[0].windows[0].remaining, Some(0.91));
+            let saved = usage.load_quota(RuntimeId::Agy).unwrap().unwrap();
+            assert_eq!((saved.last_error.as_deref(), saved.last_error_at), (Some(expected.as_str()), Some(at)));
+            assert_eq!((saved.observed_at, saved.quota_groups), (now_ms, cached_groups));
+        };
+        for (i, (script, expected)) in cases.into_iter().enumerate() {
+            at += 1_000;
+            let stub = dir.path().join(format!("agy{i}"));
+            std::fs::write(&stub, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            check(fetch_agy_quota(&stub, "1.5.25", &usage, true, Some(at)).await, expected, at);
+        }
+        let silent = dir.path().join("silent");
+        std::fs::write(&silent, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&silent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (reason, _) = run_agy_usage(&silent, Duration::from_millis(200)).await.unwrap_err();
+        assert_eq!(reason, Timeout);
+        check(fetch_agy_quota(Path::new("/nonexistent/agy"), "1.5.25", &usage, true, Some(at + 1)).await, Failed, at + 1);
+
+        let turned = parse_agy_usage_output(&sample_agy_usage_json(at / 1000, 0, 12, 0.8, 3600), Some(0), at + 2);
+        apply_agy_usage_reading("1.5.25", turned, &usage, at + 2);
+        assert_eq!(usage.load_quota(RuntimeId::Agy).unwrap().unwrap().last_error.as_deref(), Some("stopped"));
     }
 }

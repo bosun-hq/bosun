@@ -1902,6 +1902,14 @@ impl UsageStore {
         Ok(())
     }
 
+    pub fn clear_quota_error(&self, runtime: RuntimeId) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE quota_cache SET last_error = NULL, last_error_at = NULL WHERE runtime = ?1",
+            params![runtime.as_str()],
+        )?;
+        Ok(())
+    }
+
     pub fn load_quota(&self, runtime: RuntimeId) -> Result<Option<CachedQuota>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let row = conn

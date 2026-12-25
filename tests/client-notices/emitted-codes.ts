@@ -64,6 +64,8 @@ export const DYNAMIC: readonly { file: string; proof: RegExp; codes: readonly st
   // `reject(reason)` of a Claude plan review.
   { file: "apps/bosund/src/adapters/claude/adapter.ts", proof: /reason: "plan_unavailable" \| "record_too_large"/,
     codes: ["plan_unavailable", "record_too_large"] },
+  // Only the Rust daemon writes these.
+  { file: "crates/bosund/src/runtimes/agy/link.rs", proof: /"agy_silent",[\s\S]*"agy_action_not_asked",/, codes: ["agy_silent", "agy_action_not_asked"] },
   // The size-limit notice of a snapshot: `code: snapshot.notice`.
   { file: "packages/protocol/src/snapshot.ts", proof: /notice\?: "snapshot_too_large"/, codes: ["snapshot_too_large"] },
   // The standard managed-ACP dialect names its notices after the runtime: `${id}_mode_changed` and the rest.

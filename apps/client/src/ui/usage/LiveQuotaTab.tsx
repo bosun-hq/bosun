@@ -6,6 +6,7 @@ import { computed, effect, signal, Text, View } from "nsh";
 import { USAGE_STALE_MS } from "@bosun/identity";
 import { pct, windowLabel } from "../../data/limits";
 import { quotaGapMessage } from "../../data/loading-copy";
+import { quotaFailures } from "../../data/quota-error";
 import { resetText } from "../settings/machine-model";
 import { quotaUpdatedText } from "../../data/status";
 import { isLowRemaining } from "../../data/quota-view-model";
@@ -170,6 +171,8 @@ export function LiveQuotaTab(props: { store: Store; account: () => string | null
   const refresh = () => store.quotaRefresh();
   const discoveryPhase = createLoadPhase(() => store.discoveryPending() && machines().some(m => m.state === "inventory_unknown"));
   const showQuotaSkeleton = () => refresh().loading && (refresh().phase === "loading" || refresh().phase === "slow");
+  const failures = () => quotaFailures(
+    store.usageConsent.machinesForUsage().filter(machine => !limits.usageMachine() || machine.id === limits.usageMachine()), now(), limits.usageRuntime()).map(failure => failure.text);
   const retryQuota = () => {
     if (!store.usageConsent.canReadUsage()) return;
     limits.refreshUsage();
@@ -192,6 +195,7 @@ export function LiveQuotaTab(props: { store: Store; account: () => string | null
           slowText="正在等待机器返回额度，已超过 10 秒…"
         />
       </If>
+      <Each of={failures()} key={note => note}>{note => <Text testID="quota-failure" class="text-sm text-description">{note()}</Text>}</Each>
       <Each of={rows()} key={row => row.key}>{row => <>
         <If when={row().section}>{section => <RuntimeUsageReadings sections={() => [section()]} quota />}</If>
         <If when={row().live}>{group => (

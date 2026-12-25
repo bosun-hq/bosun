@@ -89,6 +89,11 @@ describe("a task from another machine", () => {
     expect(command).toMatchObject({ profile: "agy_native_default", decision: "decline" });
     expect(command).not.toHaveProperty("remember");
   });
+
+  test("is decided once when the machine asks for itself", () => {
+    expect(read(request()).onceOnly).toBe(false);
+    expect(read(request({ source: "dev_target" })).onceOnly).toBe(true);
+  });
 });
 
 /** What both the browser and the desktop client have to show. */
@@ -142,6 +147,10 @@ describe("data sources", () => {
     expect(await session.decideIncomingTask("thr_in:req_1", "accept", true)).toEqual({ rememberSkipped: true });
     expect(sent).toEqual([["dev_target", expect.objectContaining({ op: "task_decide", remember: true }), undefined, { persistOutbox: false }]]);
 
+    write(request({ source: "dev_target" }), 3);
+    await session.decideIncomingTask("thr_in:req_1", "accept", true);
+    expect(sent.pop()![1]).not.toHaveProperty("remember");
+
     write(request({ textPreview: "改".repeat(341) }), 3);
     // What the source machine says its task is does not count: only the target knows what it would run.
     inner.threadsMap.set("thr_src", inner.emptySnapshot("thr_src", "dev_source"));
@@ -152,6 +161,11 @@ describe("data sources", () => {
     await expect(session.decideIncomingTask("thr_in:req_1", "accept", false)).rejects.toMatchObject({ code: "not_sent" });
     expect(sent).toHaveLength(1);
     inner.threadsMap.delete("thr_src");
+    const parent = inner.emptySnapshot("thr_par", "dev_source") as { items: unknown[] };
+    inner.projectRecord(parent, {
+      item: "itm_t", kind: "task", ts: 1, status: "waiting", data: { task: "tsk_1", attempt: "tsk_1.a1", state: "pending_policy" },
+    } as unknown as RecordBody, { epoch: 0, seq: 1 }, { epoch: 0, seq: 1 }, "dev_source");
+    expect(parent.items).toMatchObject([{ kind: "subtask", state: "queued", currentAction: "等待在目标机器上接受" }]);
     write(request({ decision: "accept", decidedBy: "dev_x", at: 1 }, "completed"), 4);
     expect(session.incomingTasks()).toEqual([]);
     expect(session.attentionItems()).toEqual([]);
@@ -190,6 +204,9 @@ describe("data sources", () => {
     expectShown(bridge);
     expect(await bridge.decideIncomingTask("thr_in:req_1", "decline", true)).toEqual({});
     expect(actions).toEqual([{ kind: "decideIncomingTask", threadId: "thr_in", requestId: "req_1", accept: false, remember: true }]);
+    snapshot.state.incomingTasks![0]!.record = request({ source: "dev_target" });
+    await bridge.decideIncomingTask("thr_in:req_1", "accept", true);
+    expect(actions[1]).toMatchObject({ accept: true, remember: false });
     refuse = "stale_task";
     await expect(bridge.decideIncomingTask("thr_in:req_1", "accept", false)).rejects.toMatchObject({
       code: "stale_task", message: rejectionText("stale_task"),
@@ -217,6 +234,8 @@ describe("texts from the machine", () => {
   test("a notice with a code says something", () => {
     expect(noticeText("notice", { code: "task_result_delivered" }).title).toContain("子任务");
     expect(noticeText("notice", { code: "interrupt_requested", text: "Interrupt requested" }).title).toBe("已请求停止");
+    expect(noticeText("notice", { code: "agy_action_not_asked", text: "Antigravity edited a file" }).title).toContain("未经询问");
+    expect(noticeText("notice", { code: "agy_silent", text: "Antigravity has reported nothing" }).body).toContain("停止");
     expect(noticeText("notice", { code: "runtime_auth_retry", text: "Authentication failed. The runtime is retrying." })).toEqual({
       title: "登录验证失败，运行时正在重试。", body: "",
     });

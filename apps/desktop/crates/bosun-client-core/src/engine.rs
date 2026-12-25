@@ -1032,6 +1032,14 @@ const MAX_PENDING_BLOB_EXCHANGES: usize = 32;
 /// A message carries at most this many attachments (the daemon materializes each one).
 const MAX_ATTACHMENTS_PER_MESSAGE: usize = 16;
 
+/// Reads a device key from the credential store. This app stores the 32 raw bytes; the old desktop
+/// client stored them as base64url text under the same name.
+fn stored_device_key(value: &[u8]) -> Option<[u8; 32]> {
+    value.try_into().ok().or_else(|| {
+        bosun_crypto::from_b64u_fixed(std::str::from_utf8(value).ok()?).ok()
+    })
+}
+
 fn attachment_error(code: &str, message: impl Into<String>) -> EngineError {
     EngineError::AttachmentUpload {
         code: code.to_owned(),
@@ -1958,19 +1966,20 @@ impl ClientEngine {
     /// thread record cursors/timelines, and `meta` state so offline viewing works immediately and
     /// reconnecting fetches only incremental deltas from verified cursors.
     pub fn new_live(config: LiveEngineConfig) -> Result<Self, EngineError> {
-        let mut store = match &config.data_dir {
-            Some(dir) => LocalStore::open(dir, config.credentials.as_ref())?,
-            None => LocalStore::open_in_memory()?,
+        let (mut store, old_client_backup) = match &config.data_dir {
+            Some(dir) => LocalStore::open_replacing_old_client(dir, config.credentials.as_ref())?,
+            None => (LocalStore::open_in_memory()?, None),
         };
 
         // 1. Inspect existing persisted profile, account binding, and credential store BEFORE
         // writing any credentials or mutating SQLCipher settings.
         let stored_profile: Option<StoredAccountProfile> =
             match store.get_setting(None, SETTING_ACCOUNT_PROFILE)? {
+                // Signing out can leave an explicit null behind.
+                None | Some(Value::Null) => None,
                 Some(raw) => Some(serde_json::from_value::<StoredAccountProfile>(raw).map_err(
                     |e| EngineError::InvalidInput(format!("corrupted local account profile: {e}")),
                 )?),
-                None => None,
             };
         let bound_account: Option<String> = store
             .get_setting(None, "projection-account-v0")?
@@ -1982,14 +1991,10 @@ impl ClientEngine {
             .get_bytes(&CredentialKey::DeviceEncryption)?;
         let stored_identity: Option<DeviceIdentity> = match (stored_sign, stored_box) {
             (Some(s), Some(b)) => {
-                let sign_seed: [u8; 32] = s
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| EngineError::Credential(CredentialError::Unreadable))?;
-                let box_secret: [u8; 32] = b
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| EngineError::Credential(CredentialError::Unreadable))?;
+                let sign_seed = stored_device_key(&s)
+                    .ok_or(EngineError::Credential(CredentialError::Unreadable))?;
+                let box_secret = stored_device_key(&b)
+                    .ok_or(EngineError::Credential(CredentialError::Unreadable))?;
                 Some(device_from_secrets(DeviceRole::Client, sign_seed, box_secret))
             }
             (None, None) => None,
@@ -2125,6 +2130,15 @@ impl ClientEngine {
         }
 
         let mut startup_warnings: Vec<(String, String)> = Vec::new();
+        if let Some(backup) = &old_client_backup {
+            startup_warnings.push((
+                "Sign in again".into(),
+                format!(
+                    "This version can't read the data of the previous Bosun app. It was moved to {}.",
+                    backup.display()
+                ),
+            ));
+        }
         if let Some(ref acc_id) = effective_account_id {
             if !store.bind_account(acc_id)? {
                 let existing = store
@@ -2719,9 +2733,7 @@ impl ClientEngine {
                     .flatten();
                 match (s, b) {
                     (Some(sign), Some(box_k)) => {
-                        let sign_arr: Option<[u8; 32]> = sign.as_slice().try_into().ok();
-                        let box_arr: Option<[u8; 32]> = box_k.as_slice().try_into().ok();
-                        match (sign_arr, box_arr) {
+                        match (stored_device_key(&sign), stored_device_key(&box_k)) {
                             (Some(sa), Some(ba)) => {
                                 Some(device_from_secrets(DeviceRole::Client, sa, ba))
                             }
@@ -5110,10 +5122,10 @@ impl ClientEngine {
                         "spawnDigest": data["spawnDigest"],
                         "decision": if accept { "accept" } else { "decline" },
                     });
-                    // The target never remembers a decision about a task with its own permission profile.
+                    // The target remembers no decision about its own tasks or one with its own permission profile.
                     if let Some(profile) = data.get("profile") {
                         payload["profile"] = profile.clone();
-                    } else if remember {
+                    } else if remember && data["source"] != task.machine_id.as_str() {
                         payload["remember"] = json!(true);
                     }
                     (task.machine_id.clone(), payload)
@@ -9791,6 +9803,7 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
                         limits: raw_limits,
                         quota_groups: raw_quota_groups,
                         native_usage: raw_native_usage,
+                        quota_error: rt.get("quotaError").cloned(),
                         login_probe_failed,
                         api_key_auth,
                         models,

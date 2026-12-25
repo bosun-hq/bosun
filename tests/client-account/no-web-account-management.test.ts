@@ -8,7 +8,7 @@ import { accountDetails } from "../../apps/client/src/enrollment/account";
 import { provisioningRelay } from "../../apps/client/src/enrollment/provisioning-relay";
 
 const root = join(import.meta.dir, "../../apps/client");
-const skipped = /(^|\/)(node_modules|\.nsh|target|screenshots|android|ext|ios-widget)\//;
+const skipped = /(^|\/)(node_modules|\.nsh|target|screenshots|ext)\//;
 
 async function sources() {
   const files: { path: string; text: string }[] = [];

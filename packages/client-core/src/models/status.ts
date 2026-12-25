@@ -1,6 +1,6 @@
 // StatusBar readings, duration/reset formatting, and responsive density/slot math
 // ported verbatim from `apps/client/src/data/status.ts` (origin/main b57ea271).
-import { runtimeLimitIsCurrent, USAGE_CLOCK_SKEW_MS, USAGE_STALE_MS } from "@bosun/identity";
+import { runtimeLimitIsCurrent, USAGE_CLOCK_SKEW_MS, USAGE_STALE_MS, type RuntimeSummary } from "@bosun/identity";
 import { compactNumber } from "./format.ts";
 import { formatLimitReset } from "./limit-reset.ts";
 import {
@@ -53,6 +53,11 @@ export function staleObservation(at: number | null | undefined, now: number): bo
   if (at == null || !Number.isFinite(at) || !Number.isFinite(now)) return true;
   const age = now - at;
   return age > USAGE_STALE_MS || age < -USAGE_CLOCK_SKEW_MS;
+}
+
+/** An old reading, or one from before a failed one. */
+function isCached(runtime: Pick<RuntimeSummary, "quotaError">, at: number, now: number): boolean {
+  return staleObservation(at, now) || (runtime.quotaError !== undefined && at <= runtime.quotaError.at);
 }
 
 export function quotaState(account: StatusAccount): "normal" | "warning" | "limited" | "unknown" {
@@ -428,7 +433,7 @@ export function statusReadings(
           for (const w of group.windows) {
             if (!isWindowCurrent(w, now)) continue;
             const remaining = w.remaining === null ? null : clampShare(w.remaining);
-            const stale = !w.limited && w.observedAt !== undefined && staleObservation(w.observedAt, now);
+            const stale = !w.limited && w.observedAt !== undefined && isCached(rt, w.observedAt, now);
             const period = stale
               ? "上次"
               : w.notStarted
@@ -461,7 +466,7 @@ export function statusReadings(
             if (w.observedAt > now || !runtimeLimitIsCurrent(w, now)) continue;
             sawAccountWindow = true;
             const remaining = w.remaining === null ? null : clampShare(w.remaining);
-            const stale = !w.limited && staleObservation(w.observedAt, now);
+            const stale = !w.limited && isCached(rt, w.observedAt, now);
             const period = stale
               ? "上次"
               : w.limited || w.resetAt != null
@@ -487,7 +492,7 @@ export function statusReadings(
           for (const w of rt.limits) {
             if (!isWindowCurrent(w, now)) continue;
             const remaining = w.remaining === null ? null : clampShare(w.remaining);
-            const stale = !w.limited && w.observedAt !== undefined && staleObservation(w.observedAt, now);
+            const stale = !w.limited && w.observedAt !== undefined && isCached(rt, w.observedAt, now);
             const period = stale
               ? "上次"
               : w.limited || w.resetAt != null

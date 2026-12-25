@@ -83,6 +83,7 @@ use crate::protocol::{
 };
 use crate::prs::MachinePreferencesStore;
 use crate::push;
+use crate::quota::{Answer, QuotaErrorReason};
 use crate::queue::{BoxFuture, DispatchOutcome, QueueEngine, TurnDispatcher};
 use crate::record_size;
 use crate::relay::{LocalIpcHandler, LocalIpcRequest, LocalIpcResponse, LocalPeerServer};
@@ -100,6 +101,7 @@ use crate::direct_lan::{
 use crate::runtimes::discovery::{
     discover_active_runtimes, find_runtime_binary, probe_cli_version, probe_one, DiscoveredRuntime,
 };
+use crate::runtimes::sign_in::AgyProof;
 use crate::runtimes::{
     AdapterError, IdleSupervisor, RuntimeInteractionCtx, RuntimeRegistry, RuntimeSessionConfig,
     RuntimeSessionExtras, SessionLoss, TurnEvent, TurnRequest, TurnResult,
@@ -823,6 +825,7 @@ pub async fn start_daemon(
                 if let Some(orch) = shared.current_orchestrator().filter(|_| !shared.is_stopping()) {
                     crate::task_peers::deliver_waiting(&shared, &orch);
                     crate::task_watch::check_targets(&shared, &orch, &mut away);
+                    crate::task_ask::close_all_over(&shared);
                 }
             }
         });
@@ -1393,6 +1396,11 @@ impl AgyProbeState {
         self.last_good_version.clone()
     }
 
+    fn record_failure(&mut self) {
+        self.last_probe_failed = true;
+        self.last_probe_failed_at = Some(Utc::now().timestamp_millis());
+    }
+
     fn record_verified_login(&mut self, at: i64) {
         self.last_verified_login_at = Some(at);
         self.last_probe_failed = false;
@@ -1425,7 +1433,7 @@ pub(crate) fn reconcile_agy_discovery_summary(
         }
     }
 
-    if rt.summary.build_state.is_some() || rt.summary.login == LoginState::LoggedOut {
+    if rt.summary.build_state.is_some() {
         rt.summary.quota_groups = None;
         return;
     }
@@ -1634,6 +1642,27 @@ impl EngineShared {
                 self.discovery_notify.notify_one();
             }
         }
+    }
+
+    /// The CLI proved that it is signed in, or that it is not.
+    pub(crate) fn agy_told(&self, signed_in: bool, by: AgyProof) {
+        let (changed, signed_out) = {
+            let mut state = self.runtime_sign_in.lock().unwrap();
+            (state.agy_told(signed_in, by), state.agy_signed_out())
+        };
+        if !signed_out {
+            self.agy_probe_state.lock().unwrap().record_verified_login(Utc::now().timestamp_millis());
+        }
+        if changed {
+            info!(runtime = "agy", signed_in, "the sign-in changed");
+            self.discovery_notify.notify_one();
+        }
+    }
+
+    /// Whether a session opens, or none if the CLI did not tell.
+    pub(crate) async fn ask_agy_sign_in(&self) -> Option<bool> {
+        let _gate = self.agy_probe_gate.lock().await;
+        ask_agy_catalog(self, &find_runtime_binary(RuntimeId::Agy, &user_home())?, None).await
     }
 
     pub(crate) fn apply_sign_in(&self, runtime: &mut DiscoveredRuntime) {
@@ -2632,8 +2661,18 @@ impl EngineShared {
         &self,
         session: &EngineSession,
     ) -> Result<String, &'static str> {
-        let key = (session.account.clone(), session.route);
-        let head_seq = session.list.head().map(|(s, _)| s).unwrap_or(0);
+        self.ensure_inbox(&session.account, session.route, &session.list, |grants| session.send_thread_grants(self, grants))
+    }
+
+    fn ensure_inbox(
+        &self,
+        account: &str,
+        route: DirectRouteTarget,
+        list: &DeviceList,
+        send_grants: impl Fn(&[Value]),
+    ) -> Result<String, &'static str> {
+        let key = (account.to_owned(), route);
+        let head_seq = list.head().map(|(s, _)| s).unwrap_or(0);
         if let Some((existing_tid, granted_seq)) =
             self.incoming_tasks_threads.lock().unwrap().get(&key).cloned()
         {
@@ -2642,7 +2681,7 @@ impl EngineShared {
                 if head_seq > granted_seq {
                     if let Some(ref tnonce) = st.nonce {
                         if let Ok(committed) = commit_thread_key(
-                            &session.account,
+                            account,
                             &existing_tid,
                             tnonce,
                             &st.key_id,
@@ -2651,9 +2690,9 @@ impl EngineShared {
                             &self.identity,
                         ) {
                             if let Ok(grants) =
-                                build_thread_grant(&committed, &session.list, &self.identity)
+                                build_thread_grant(&committed, list, &self.identity)
                             {
-                                session.send_thread_grants(self, &grants);
+                                send_grants(&grants);
                                 self.incoming_tasks_threads
                                     .lock()
                                     .unwrap()
@@ -2667,12 +2706,12 @@ impl EngineShared {
         }
 
         let tnonce = b64u(&random_bytes::<16>());
-        let thread_id = thread_id_of(&session.account, &self.identity.device, &tnonce)
+        let thread_id = thread_id_of(account, &self.identity.device, &tnonce)
             .map_err(|_| "unavailable")?;
         let k1 = random_bytes::<32>();
-        if session.list.head().is_some() {
+        if list.head().is_some() {
             let committed = commit_thread_key(
-                &session.account,
+                account,
                 &thread_id,
                 &tnonce,
                 "k1",
@@ -2681,9 +2720,9 @@ impl EngineShared {
                 &self.identity,
             )
             .map_err(|_| "unavailable")?;
-            let grants = build_thread_grant(&committed, &session.list, &self.identity)
+            let grants = build_thread_grant(&committed, list, &self.identity)
                 .map_err(|_| "unavailable")?;
-            session.send_thread_grants(self, &grants);
+            send_grants(&grants);
         }
 
         let now_ms = Utc::now().timestamp_millis();
@@ -2730,7 +2769,7 @@ impl EngineShared {
                 frame_counter: 0,
                 has_workspace_record: false,
                 hydrated_clean_at: None,
-                route: session.route,
+                route,
             },
         );
 
@@ -3189,8 +3228,13 @@ pub(crate) fn provision_child_thread_for_subtask(
     shared: &EngineShared,
     input: &ChildThreadProvisionInput<'_>,
 ) -> Result<(), &'static str> {
-    if shared.threads.lock().unwrap().contains_key(input.child_thread) {
-        return Ok(());
+    if let Some(child) = shared.threads.lock().unwrap().get(input.child_thread) {
+        // Its id can come from outside, and must not name a thread that is there for something else.
+        let is_own = child.task_id.as_deref() == Some(input.task_id);
+        return if is_own { Ok(()) } else { Err("thread_exists") };
+    }
+    if shared.events.is_retired(input.child_thread).unwrap_or(true) {
+        return Err("unknown_thread");
     }
     if crate::thread_move::is_blocked(shared, input.parent_thread) {
         return Err("moving");
@@ -3670,13 +3714,14 @@ fn settle_tasks_after_restart(shared: &EngineShared) {
         return;
     };
     crate::task_pause::recover(shared, &orch);
-    let settled = orch.settle_after_restart(|child_thread| {
+    let mut settled = orch.settle_after_restart(|child_thread| {
         // An unreadable queue must not make a task look dead.
         shared
             .queue_store
             .list_pending(child_thread)
             .map_or(true, |(_, items)| !items.is_empty())
     });
+    settled.extend(crate::task_ask::end_unasked(shared, &orch));
     for task in settled.iter().filter(|t| t.state == TaskState::NotStarted) {
         let summary = "Bosun restarted before the subtask started.";
         if task.source_machine == shared.identity.device {
@@ -3700,6 +3745,7 @@ fn settle_tasks_after_restart(shared: &EngineShared) {
 /// Catches a hydrated parent thread up with its tasks: re-emits cards that changed while the thread
 /// could not be written, then hands over results that were still waiting for it.
 pub(crate) fn resume_thread_tasks(shared: &EngineShared, thread_id: &str) {
+    crate::task_ask::reopen_cards(shared, thread_id);
     let Some(orch) = shared.current_orchestrator() else {
         return;
     };
@@ -4357,7 +4403,8 @@ fn flush_unsettled_turn_state(
     for segment in unfinished {
         flush_reasoning_segment(Some(segment), has_thread_key, shared, thread_id, run_id);
     }
-    let assistant_status = if turn_interrupted {
+    // The agent that ended with the daemon was cut off too.
+    let assistant_status = if turn_interrupted || (turn_failed && shared.is_stopping()) {
         "interrupted"
     } else {
         "completed"
@@ -5208,6 +5255,7 @@ impl EngineTurnDispatcher {
                     }
                 }
                 if let Err(err) = started {
+                    crate::runtimes::sign_in::turn_told(&self.shared, runtime, AgyProof::Session, Some(&err));
                     if let Some(mat) = materialized {
                         mat.cleanup();
                     }
@@ -5308,6 +5356,9 @@ impl EngineTurnDispatcher {
                 crate::thread_brief::for_turn(&self.shared, thread_id, runtime, native_session.as_deref(), &prompt);
             let mut linked =
                 crate::thread_links::for_turn(&self.shared, thread_id, runtime, native_session.as_deref(), &prompt);
+            let cut_off = (handoff.is_none() && history.is_none())
+                .then(|| crate::interrupted_reply::for_turn(&self.shared, thread_id, runtime, native_session.as_deref()))
+                .flatten();
             let compacted = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mut carried =
                 payload["attemptId"].as_str().and_then(|attempt| crate::task_carry::waiting(&self.shared, attempt));
@@ -6954,10 +7005,11 @@ impl EngineTurnDispatcher {
             let turn_request = |context: Option<&String>,
                                 project: Option<&crate::project_context::TurnContext>,
                                 brief: Option<&crate::thread_brief::TurnBrief>,
-                                linked: Option<&crate::thread_links::LinksContext>| TurnRequest {
+                                linked: Option<&crate::thread_links::LinksContext>,
+                                cut_off: Option<&crate::interrupted_reply::InterruptedReply>| TurnRequest {
                 prompt: self.shared.seed_prompt(
                     thread_id, payload["item"].as_str(), &run_id,
-                    [history.as_ref(), carried_text.as_ref(), context, project.map(|project| &project.text), brief.map(|brief| &brief.text), linked.map(|linked| &linked.text), header.as_ref(), Some(&prompt)]
+                    [history.as_ref(), carried_text.as_ref(), context, project.map(|project| &project.text), brief.map(|brief| &brief.text), linked.map(|linked| &linked.text), cut_off.map(|reply| &reply.text), header.as_ref(), Some(&prompt)]
                         .into_iter().flatten().map(String::as_str).collect::<Vec<_>>().join("\n"),
                 ),
                 model: model.clone(),
@@ -6968,10 +7020,16 @@ impl EngineTurnDispatcher {
             } else if let Err(err) = self.shared.queue_store.mark_sent(thread_id) {
                 Err(AdapterError::Unavailable(runtime, format!("the message queue can't be written: {err}")))
             } else {
+                if let Some(reply) = &cut_off {
+                    reply.sent(&self.shared, thread_id);
+                }
                 adapter
-                    .send_turn(turn_request(handoff.as_ref(), project_context.as_ref(), brief.as_ref(), linked.as_ref()), Some(ev_tx.clone()))
+                    .send_turn(turn_request(handoff.as_ref(), project_context.as_ref(), brief.as_ref(), linked.as_ref(), cut_off.as_ref()), Some(ev_tx.clone()))
                     .await
             };
+            if let Some(reply) = &cut_off {
+                reply.turn_ended(&self.shared, thread_id, &res);
+            }
             // The provider refused before the turn ran, so sending it again can't repeat work.
             if let Err(AdapterError::SessionLost(_, reason)) = res {
                 let _ = self.shared.events.clear_native_session(thread_id);
@@ -6991,13 +7049,16 @@ impl EngineTurnDispatcher {
                             );
                         }
                         adapter
-                            .send_turn(turn_request(handoff.as_ref(), project_context.as_ref(), brief.as_ref(), linked.as_ref()), Some(ev_tx.clone()))
+                            .send_turn(turn_request(handoff.as_ref(), project_context.as_ref(), brief.as_ref(), linked.as_ref(), None), Some(ev_tx.clone()))
                             .await
                     }
                     Err(err) => Err(err),
                 };
             }
             drop(ev_tx);
+            if !matches!(&res, Ok(turn) if turn.interrupted) {
+                crate::runtimes::sign_in::turn_told(&self.shared, runtime, AgyProof::Use, res.as_ref().err());
+            }
             let turn_cancel_reason = match &res {
                 Ok(t) if t.interrupted => "interrupted",
                 Err(_) => "turn_failed",
@@ -7490,6 +7551,7 @@ impl EngineSession {
             shared.native_imports.note_account(&self.account, &secret);
         }
         crate::context_usage::describe(shared, &mut inventory);
+        crate::quota::describe(shared, &mut inventory);
         shared.use_account_ids(self.route, &mut inventory);
 
         self.last_disc_seq += 1;
@@ -10072,14 +10134,18 @@ fn cached_runtime_version(shared: &EngineShared, runtime: RuntimeId) -> Option<S
     version.filter(|v| !v.is_empty() && v != "0.0.0")
 }
 
-/// Asks one agent for its models and, if allowed, its quota. Returns whether it told its quota, or none if it has none to tell.
-pub(crate) async fn ask_agent(shared: Arc<EngineShared>, runtime: RuntimeId, manual: bool) -> Option<bool> {
+/// Asks one agent for its models and, if allowed, its quota.
+pub(crate) async fn ask_agent(shared: Arc<EngineShared>, runtime: RuntimeId, manual: bool) -> Answer {
     shared.quota_clock.lock().unwrap().asked(runtime, Utc::now().timestamp_millis());
     let answered = match runtime {
         RuntimeId::Agy => ask_agy(Arc::clone(&shared), manual).await,
         RuntimeId::Codex => ask_codex(Arc::clone(&shared), manual).await,
         RuntimeId::Claude => ask_claude(Arc::clone(&shared), manual).await,
     };
+    // `ask_agy` saves its own errors, with their reason.
+    if runtime != RuntimeId::Agy {
+        crate::quota::asked(&shared, runtime, answered);
+    }
     let limits = shared.usage_store.load_bound_limits(runtime).unwrap_or_default().limits;
     let groups = shared.usage_store.load_quota(runtime).ok().flatten().map(|cached| cached.quota_groups).unwrap_or_default();
     let resets: Vec<i64> = limits
@@ -10088,14 +10154,18 @@ pub(crate) async fn ask_agent(shared: Arc<EngineShared>, runtime: RuntimeId, man
         .chain(groups.iter().flat_map(|group| &group.windows).filter_map(|window| window.reset_at))
         .collect();
     let now = Utc::now().timestamp_millis();
-    shared.quota_clock.lock().unwrap().answered(runtime, answered.unwrap_or(true), &resets, now);
+    shared.quota_clock.lock().unwrap().answered(runtime, matches!(answered, Answer::Told | Answer::NoQuota), &resets, now);
     answered
 }
 
 /// Short intervals between these checks catch a wake from sleep, a window's reset and a new sign-in.
 fn ask_for_due_quotas(shared: &Arc<EngineShared>) {
-    let allowed = shared.config.lock().unwrap().usage_allowed_runtimes();
-    for runtime in allowed {
+    let mut runtimes = shared.config.lock().unwrap().usage_allowed_runtimes();
+    // Nothing else tells that the person signed in again.
+    if shared.runtime_sign_in.lock().unwrap().agy_signed_out() && !runtimes.contains(&RuntimeId::Agy) {
+        runtimes.push(RuntimeId::Agy);
+    }
+    for runtime in runtimes {
         let due = {
             let clock = shared.quota_clock.lock().unwrap();
             clock.due(runtime, Utc::now().timestamp_millis())
@@ -10111,12 +10181,12 @@ fn ask_for_due_quotas(shared: &Arc<EngineShared>) {
 
 /// Serializes `agy --version`, the `agy acp` model catalog probe and `agy usage --json` behind
 /// `agy_probe_gate`, so startup, periodic ticks and manual refreshes never spawn competing `agy` processes.
-async fn ask_agy(shared: Arc<EngineShared>, manual: bool) -> Option<bool> {
+async fn ask_agy(shared: Arc<EngineShared>, manual: bool) -> Answer {
     let known_ver = if manual { None } else { cached_runtime_version(&shared, RuntimeId::Agy) };
     let _gate = shared.agy_probe_gate.lock().await;
     let home = user_home();
     let Some(bin) = find_runtime_binary(RuntimeId::Agy, &home) else {
-        return None;
+        return Answer::NoQuota;
     };
     let probed_ver = match known_ver {
         Some(v) => Some(v),
@@ -10131,56 +10201,31 @@ async fn ask_agy(shared: Arc<EngineShared>, manual: bool) -> Option<bool> {
     let Some(ver) = version else {
         warn!(runtime = "agy", "agy --version probe returned no version");
         shared.discovery_notify.notify_one();
-        return None;
+        return Answer::NoQuota;
     };
 
-    let mut catalog_verified = false;
-    let need_models = manual
-        || shared
-            .usage_store
-            .load_models(RuntimeId::Agy, Some(&ver))
-            .ok()
-            .flatten()
-            .is_none();
-    if need_models {
-        let res = probe_agy_catalog(&bin, AGY_CATALOG_PROBE_TIMEOUT_SECS).await;
-        let effective_ver = res.version.as_deref().unwrap_or(&ver);
-        if shared.runtime_sign_in.lock().unwrap().agy_answered(&res) {
-            shared.discovery_notify.notify_one();
-        }
-        if let Some(ref reported) = res.version {
-            shared.agy_probe_state.lock().unwrap().last_good_version = Some(reported.clone());
-        }
-        if res.logged_in {
-            catalog_verified = true;
-            let ok_at = Utc::now().timestamp_millis();
-            shared.agy_probe_state.lock().unwrap().record_verified_login(ok_at);
-        }
-        if let Some(ref models) = res.models {
-            if !models.is_empty()
-                && shared
-                    .usage_store
-                    .save_models(RuntimeId::Agy, effective_ver, models)
-                    .is_ok()
-            {
-                info!(runtime = "agy", version = %effective_ver, count = models.len(), "cached agy model catalog");
-                shared.discovery_notify.notify_one();
-            }
-        } else if catalog_verified {
-            shared.discovery_notify.notify_one();
-        }
+    let signed_out = shared.runtime_sign_in.lock().unwrap().agy_signed_out();
+    let ask_catalog = manual
+        || signed_out
+        || shared.usage_store.load_models(RuntimeId::Agy, Some(&ver)).ok().flatten().is_none();
+    let mut signed_in = None;
+    if ask_catalog {
+        signed_in = ask_agy_catalog(&shared, &bin, Some(&ver)).await;
     }
 
     if !shared.config.lock().unwrap().is_usage_allowed(RuntimeId::Agy) {
-        return None;
+        return Answer::NoQuota;
     }
-    let outcome = fetch_agy_quota(&bin, &ver, &shared.usage_store, manual, None).await;
-    let answered = !matches!(outcome, AgyQuotaOutcome::ErrorRetainedCache { .. });
+    if signed_in == Some(false) {
+        return Answer::Failed;
+    }
+    // The last manual refresh was with the earlier sign-in, so it holds nothing up.
+    let outcome = fetch_agy_quota(&bin, &ver, &shared.usage_store, manual && !signed_out, None).await;
+    let mut answer = Answer::Told;
     match outcome {
-        AgyQuotaOutcome::Fresh { observed_at, .. } => {
-            shared.agy_probe_state.lock().unwrap().record_verified_login(observed_at);
+        AgyQuotaOutcome::Fresh { .. } => {
+            shared.agy_told(true, AgyProof::Use);
             info!(runtime = "agy", version = %ver, "cached agy quota groups");
-            shared.discovery_notify.notify_one();
         }
         AgyQuotaOutcome::Cooldown { cached_groups, .. } => {
             let now_ms = Utc::now().timestamp_millis();
@@ -10190,46 +10235,71 @@ async fn ask_agy(shared: Arc<EngineShared>, manual: bool) -> Option<bool> {
                 st.last_verified_login_at.get_or_insert(now_ms);
                 st.last_probe_failed = false;
             }
+            let failed = shared.usage_store.load_quota(RuntimeId::Agy).ok().flatten().is_some_and(|q| q.last_error.is_some());
+            if !has_current || failed {
+                answer = Answer::JustRefreshed;
+            }
         }
-        AgyQuotaOutcome::ErrorRetainedCache { error, .. } => {
-            warn!(runtime = "agy", version = %ver, error = %error, "agy quota probe failed");
-            if !catalog_verified {
-                let fail_at = Utc::now().timestamp_millis();
-                let mut st = shared.agy_probe_state.lock().unwrap();
-                st.last_probe_failed = true;
-                st.last_probe_failed_at = Some(fail_at);
-                shared.discovery_notify.notify_one();
+        AgyQuotaOutcome::ErrorRetainedCache { reason, .. } => {
+            answer = Answer::Failed;
+            // The CLI's own words can name the account, so only the kind of failure is logged.
+            warn!(runtime = "agy", version = %ver, reason = reason.as_str(), "agy quota probe failed");
+            // `agy usage` has no code for a missing sign-in. `agy acp` does.
+            if !ask_catalog && !matches!(reason, QuotaErrorReason::Network) {
+                signed_in = ask_agy_catalog(&shared, &bin, Some(&ver)).await;
+            }
+            if signed_in.is_none() {
+                shared.agy_probe_state.lock().unwrap().record_failure();
             }
         }
         AgyQuotaOutcome::Turned { .. } | AgyQuotaOutcome::CircuitBreakerTripped { .. } => {
-            if !catalog_verified {
-                let fail_at = Utc::now().timestamp_millis();
-                let mut st = shared.agy_probe_state.lock().unwrap();
-                st.last_probe_failed = true;
-                st.last_probe_failed_at = Some(fail_at);
-                shared.discovery_notify.notify_one();
+            if signed_in.is_none() {
+                shared.agy_probe_state.lock().unwrap().record_failure();
             }
         }
     }
-    Some(answered)
+    shared.discovery_notify.notify_one();
+    answer
+}
+
+/// Asks `agy acp` for its models. Returns whether the CLI is signed in, or none if it did not tell.
+async fn ask_agy_catalog(shared: &EngineShared, bin: &Path, ver: Option<&str>) -> Option<bool> {
+    let res = probe_agy_catalog(bin, AGY_CATALOG_PROBE_TIMEOUT_SECS).await;
+    if let Some(ref reported) = res.version {
+        shared.agy_probe_state.lock().unwrap().last_good_version = Some(reported.clone());
+    }
+    let signed_in = if res.signed_out { Some(false) } else { res.logged_in.then_some(true) };
+    if let Some(signed_in) = signed_in {
+        shared.agy_told(signed_in, AgyProof::Session);
+    }
+    let effective_ver = res.version.as_deref().or(ver);
+    if let (Some(ver), Some(models)) = (effective_ver, res.models.as_ref().filter(|models| !models.is_empty())) {
+        if shared.usage_store.save_models(RuntimeId::Agy, ver, models).is_ok() {
+            info!(runtime = "agy", version = %ver, count = models.len(), "cached agy model catalog");
+        }
+    }
+    if signed_in == Some(true) {
+        shared.discovery_notify.notify_one();
+    }
+    signed_in
 }
 
 /// Codex `codex app-server`: live `model/list` and consent-gated `account/rateLimits/read`.
-async fn ask_codex(shared: Arc<EngineShared>, manual: bool) -> Option<bool> {
+async fn ask_codex(shared: Arc<EngineShared>, manual: bool) -> Answer {
     let known_ver = if manual { None } else { cached_runtime_version(&shared, RuntimeId::Codex) };
     let home = user_home();
     let unreachable =
         || shared.runtime_sign_in.lock().unwrap().codex_unreachable(&crate::runtimes::sign_in::codex_auth_file());
     let Some(bin) = find_runtime_binary(RuntimeId::Codex, &home) else {
         unreachable();
-        return None;
+        return Answer::NoQuota;
     };
     let Some(ver) = (match known_ver {
         Some(v) => Some(v),
         None => probe_cli_version(RuntimeId::Codex, &bin).await,
     }) else {
         unreachable();
-        return None;
+        return Answer::NoQuota;
     };
     let codex_usage_allowed = shared
         .config
@@ -10274,22 +10344,27 @@ async fn ask_codex(shared: Arc<EngineShared>, manual: bool) -> Option<bool> {
     if changed {
         shared.discovery_notify.notify_one();
     }
-    let has_quota = live.login != Some(LoginState::LoggedOut) && !live.api_key_auth;
-    (codex_usage_allowed && has_quota).then_some(!live.limits.is_empty())
+    if !codex_usage_allowed || (live.login.is_some() && !live.quota_asked) {
+        Answer::NoQuota
+    } else if live.limits.is_empty() {
+        Answer::Failed
+    } else {
+        Answer::Told
+    }
 }
 
 /// Claude Code SDK `initialize` model catalog and consent-gated `get_usage` rate limits.
-async fn ask_claude(shared: Arc<EngineShared>, manual: bool) -> Option<bool> {
+async fn ask_claude(shared: Arc<EngineShared>, manual: bool) -> Answer {
     let known_ver = if manual { None } else { cached_runtime_version(&shared, RuntimeId::Claude) };
     let home = user_home();
     let Some(bin) = find_runtime_binary(RuntimeId::Claude, &home) else {
-        return None;
+        return Answer::NoQuota;
     };
     let Some(ver) = (match known_ver {
         Some(v) => Some(v),
         None => probe_cli_version(RuntimeId::Claude, &bin).await,
     }) else {
-        return None;
+        return Answer::NoQuota;
     };
     let claude_usage_allowed = shared
         .config
@@ -10298,19 +10373,24 @@ async fn ask_claude(shared: Arc<EngineShared>, manual: bool) -> Option<bool> {
         .is_usage_allowed(RuntimeId::Claude);
     let mut changed = false;
     let mut models_saved = false;
-    let mut answered = None;
+    let mut answer = Answer::NoQuota;
     // When usage is allowed, `probe_claude_usage` already sends `initialize` and receives
     // `models` in the same Claude CLI process, saving a full redundant CLI startup!
     if claude_usage_allowed {
-        answered = Some(false);
+        answer = Answer::Failed;
         if let Ok((usage_probe, disk_backed)) = probe_local_claude_usage(
             &bin,
             &claude_metadata_path(&home),
             CLAUDE_USAGE_PROBE_TIMEOUT_SECS,
         ).await
         {
-            // Without a plan, there is no quota to tell.
-            answered = usage_probe.plan.is_some().then_some(usage_probe.rate_limits_available && !usage_probe.rate_limited);
+            answer = match &usage_probe {
+                probe if probe.rate_limited => Answer::RateLimited,
+                // Without a plan, there is no quota to tell.
+                probe if probe.plan.is_none() => Answer::NoQuota,
+                probe if probe.rate_limits_available => Answer::Told,
+                _ => Answer::Failed,
+            };
             if let Some(ref models) = usage_probe.models {
                 if !models.is_empty()
                     && shared
@@ -10384,7 +10464,7 @@ async fn ask_claude(shared: Arc<EngineShared>, manual: bool) -> Option<bool> {
     if changed {
         shared.discovery_notify.notify_one();
     }
-    answered
+    answer
 }
 
 pub(crate) fn spawn_background_runtime_probes(shared: Arc<EngineShared>, manual: bool) {
@@ -10758,6 +10838,7 @@ fn build_discovery_inventory_with_extras(
         None => json!("all"),
     };
     let mut peers = cfg.task_policy_peers.clone();
+    peers.retain(|p| p.source != cfg.device.id);
     peers.sort_by(|a, b| a.source.cmp(&b.source));
     peers.dedup_by(|a, b| a.source == b.source);
 
@@ -10813,7 +10894,7 @@ fn build_discovery_inventory_with_extras(
         }),
     ];
     for peer in &peers {
-        if peer.source == cfg.device.id || peer.source == "default" {
+        if peer.source == "default" {
             continue;
         }
         policy_summaries.push(json!({
@@ -11004,7 +11085,7 @@ async fn handle_local_ipc_request(
                         .unwrap_or_else(|| "acc_localunpaired000000000000".to_owned());
                     let dev = shared.identity.device.clone();
                     let task_id = gen_id("tsk");
-                    let attempt_id = format!("{task_id}.1");
+                    let attempt_id = format!("{task_id}.a1");
                     let tnonce = b64u(&random_bytes::<16>());
                     let child_thread = thread_id_of(&acct, &dev, &tnonce)
                         .unwrap_or_else(|_| gen_id("thr"));
@@ -11013,6 +11094,9 @@ async fn handle_local_ipc_request(
                         return LocalIpcResponse::err("unknown_thread");
                     }
                     let target_machine = target.unwrap_or_else(|| dev.clone());
+                    if target_machine != dev {
+                        return LocalIpcResponse::err("unsupported_target");
+                    }
                     let parsed_mode = mode
                         .as_deref()
                         .and_then(|s| parse_permission_mode_strict(s).ok())
@@ -11042,43 +11126,58 @@ async fn handle_local_ipc_request(
                         return LocalIpcResponse::err(reason);
                     }
 
-                    if target_machine == dev {
-                        let device_list = shared
-                            .local_broker
-                            .lock()
-                            .unwrap()
-                            .as_ref()
-                            .and_then(|b| b.device_list(&acct))
-                            .or_else(|| {
-                                let guard = shared.terminal_device_list.lock().ok()?;
-                                guard.head().is_some().then(|| guard.clone())
-                            });
-                        if let Err(reason) = provision_child_thread_for_subtask(
-                            shared,
-                            &ChildThreadProvisionInput {
-                                account: &acct,
-                                list: device_list.as_ref(),
-                                task_id: &task_id,
-                                attempt_id: &attempt_id,
-                                parent_thread: &parent_tid,
-                                child_thread: &child_thread,
-                                tnonce: Some(&tnonce),
-                                project: "prj_default",
-                                runtime: rt,
-                                mode: parsed_mode,
-                                model: clean_model.as_deref(),
-                                effort: clean_effort.as_deref(),
-                                prompt: &prompt,
-                                thread_key: None,
-                                key_id: None,
-                                route_override: None,
-                            },
-                        ) {
+                    let device_list = shared
+                        .local_broker
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|b| b.device_list(&acct))
+                        .or_else(|| {
+                            let guard = shared.terminal_device_list.lock().ok()?;
+                            guard.head().is_some().then(|| guard.clone())
+                        });
+                    // Without a paired client nobody could answer.
+                    if decision_preview == SpawnPolicyDecision::AskApproval && device_list.is_none() {
+                        return LocalIpcResponse::err("no_client_to_ask");
+                    }
+                    if let Err(reason) = provision_child_thread_for_subtask(
+                        shared,
+                        &ChildThreadProvisionInput {
+                            account: &acct,
+                            list: device_list.as_ref(),
+                            task_id: &task_id,
+                            attempt_id: &attempt_id,
+                            parent_thread: &parent_tid,
+                            child_thread: &child_thread,
+                            tnonce: Some(&tnonce),
+                            project: "prj_default",
+                            runtime: rt,
+                            mode: parsed_mode,
+                            model: clean_model.as_deref(),
+                            effort: clean_effort.as_deref(),
+                            prompt: &prompt,
+                            thread_key: None,
+                            key_id: None,
+                            route_override: None,
+                        },
+                    ) {
+                        return LocalIpcResponse::err(reason);
+                    }
+
+                    let spawned = orch.handle_spawn(req.clone());
+                    if let (Ok((SpawnPolicyDecision::AskApproval, _)), Some(list)) = (&spawned, &device_list) {
+                        let route = shared.thread_route(&child_thread);
+                        let inbox = shared.ensure_inbox(&acct, route, list, |grants| {
+                            shared.keep_thread_grants(route, grants);
+                            for grant in grants {
+                                shared.send_raw_envelope_on(route, grant.to_string());
+                            }
+                        });
+                        if let Err(reason) = crate::task_ask::offer_spawn(shared, &orch, inbox, &req) {
                             return LocalIpcResponse::err(reason);
                         }
                     }
-
-                    match orch.handle_spawn(req) {
+                    match spawned {
                         Ok((decision, record)) => {
                             if let Some(ref rec) = record {
                                 emit_task_card_if_tracked(shared, &orch, rec);
@@ -13940,7 +14039,7 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"agy","version":"1.5.25"},"agentCapabilities":{"promptCapabilities":{"image":true},"sessionCapabilities":{"resume":{}}}}}\n' "$id" ;;
-    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy_reasoning"}}\n' "$id" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy_reasoning","modes":{"currentModeId":"default","availableModes":[]}}}\n' "$id" ;;
     *'"method":"session/prompt"'*)
       printf '%s\n' \
         '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy_reasoning","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Checking "}}}}' \
@@ -22012,6 +22111,11 @@ done
             rt_recovered.summary.quota_groups.as_ref().unwrap()[0].windows[0].remaining,
             Some(0.91)
         );
+
+        // A row that was published as signed out follows the proof too.
+        rt_recovered.summary.login = LoginState::LoggedOut;
+        reconcile_agy_discovery_summary(&mut rt_recovered, Some(&recovered_quota), None, &recovered_state, now_ms);
+        assert_eq!(rt_recovered.summary.login, LoginState::LoggedIn);
 
         // 5. Outdated build_state stays blocked and never emits quota_groups.
         let mut rt_outdated = mk_agy(Some("1.5.0"), false);

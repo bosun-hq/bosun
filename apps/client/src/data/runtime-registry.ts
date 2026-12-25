@@ -327,6 +327,8 @@ const ENTRIES = {
       { code: "agy_rules_changed", tone: "warning", title: "一条适用于此线程的权限规则在这一轮中生效", body: "这一轮已取消；已经执行的操作无法撤销。" },
       { code: "agy_unmediated_action", tone: "danger", title: "Antigravity 报告了未经批准的操作", body: "它报告的操作与批准的不同，或者询问过的操作未经批准就完成、被拒绝后到回合结束时仍被报告为运行中。这台机器上的 Bosun 已停用这个版本的 Antigravity CLI，直到 CLI 换成其他版本，或 Bosun 的新版本解除这次停用。" },
       { code: "agy_quarantined", tone: "danger", title: "这个版本的 Antigravity CLI 已停用", body: "Antigravity 在另一个线程中报告的操作与批准的不同，或者询问过的操作未经批准就完成、被拒绝后到回合结束时仍被报告为运行中。这台机器上的 Bosun 已停用这个版本，直到 CLI 换成其他版本，或 Bosun 的新版本解除这次停用。" },
+      { code: "agy_action_not_asked", tone: "warning", title: "Antigravity 未经询问就修改了文件或运行了命令", body: "哪些操作需要批准由 Antigravity 按自己的规则决定。这个操作已经完成，Bosun 只能显示它，无法事先拦下。" },
+      { code: "agy_silent", tone: "warning", title: "Antigravity 很久没有任何进展", body: "它可能仍在工作。如果这一轮卡住了，你可以停止它。" },
       { code: "agy_config_changed", line: "Antigravity 自行改了模型或思考强度，下一条消息前会改回线程的设置" },
       // Questions (§10.5): neither carries any of the question.
       { code: "agy_question_unavailable", tone: "warning", title: "Antigravity 的提问无法在 Bosun 中显示", body: "已取消这次提问，没有替你回答任何内容。" },
@@ -348,7 +350,7 @@ const ENTRIES = {
       name: "Antigravity 执行配置",
       subtasks: true,
       statement: (machine, relaysQuestions) => [
-        "Antigravity 自己决定哪些操作需要你批准，Bosun 不检查它不经询问就运行的操作。例如它认为安全的命令、读取项目里的文件、网页搜索、它的规划步骤和它自己的子智能体，都可能不经询问就运行。",
+        "Antigravity 自己决定哪些操作需要你批准，Bosun 不检查它不经询问就运行的操作。例如修改文件（包括项目以外的文件）、它认为安全的命令、读取项目里的文件、网页搜索、它的规划步骤和它自己的子智能体，都可能不经询问就运行。",
         "它询问时，每个操作都需要你在自己的设备上签名批准，一次只对一个操作有效。Bosun 会显示你要批准的内容。",
         "如果 Antigravity 报告某个操作与你批准的不一致，或者某个它询问过的操作没有得到批准就完成了、被拒绝后到回合结束时仍被报告为运行中，Bosun 会停用这个版本。Bosun 只能依据 Antigravity 的报告判断，发现时操作可能已经发生。",
         `Bosun 不为它设置沙箱或其他限制。它在 ${machine} 上以你账号的全部权限运行。`,

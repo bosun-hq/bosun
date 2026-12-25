@@ -1285,7 +1285,7 @@ The one item, `itm_links`, with a thread's own half of its links to other thread
 { "item": "itm_n1", "kind": "notice", "status": "completed",
   "data": { "level": "info", "code": "server_restarted", "text": "bosund restarted; the run was cancelled." } }
 ```
-Codes include `session_restarted` (§10.2), `worktree_cleaned` (§5.11), `server_restarted`, `context_recovered` (T3 "Recovered context"), `runtime_updated`, `hash_chain_break`, and for §5.7 `usage_limited`, `limit_postponed`, `limit_resume_stopped`, `limit_resumed`, and, for §10.5, `agy_question_unavailable` and `agy_secret_unsupported` (`{ code, level: "warning", text }`, carrying no question content).
+Codes include `session_restarted` (§10.2), `worktree_cleaned` (§5.11), `server_restarted`, `context_recovered` (T3 "Recovered context"), `runtime_updated`, `hash_chain_break`, and for §5.7 `usage_limited`, `limit_postponed`, `limit_resume_stopped`, `limit_resumed`, and, for §10.5, `agy_question_unavailable` and `agy_secret_unsupported` (`{ code, level: "warning", text }`, carrying no question content), `agy_action_not_asked` and `agy_silent`.
 
 The parent writer appends a completed `notice` once per verified native
 receipt of a final subtask outcome (§8.4). The closed data shape is
@@ -6323,6 +6323,7 @@ Each machine decides what it accepts from each other machine. The policy is loca
   - The target publishes `policy: [{ source, decision }]` in its discovery inventory, without project lists. A target that implements profile subtasks also publishes `taskProfilePolicy` (§11.5).
   - Every change to `profiles`, through `policy_set` or `machine_task_policy_set` (§5.13), moves the same revision.
 - **Admission of `task_spawn`.**
+  - **From another machine.** Only the complete signed form of §8.1 is admitted. Any other body is `invalid`, whatever the policy says. The child thread must be new, or already belong to the same task.
   - **Immediate rejection.** `reject`, or a project or runtime outside the policy, gives `task_ack { state: "not_started", reason: "policy_rejected" | "project_not_allowed" | "runtime_not_allowed" }`. This uses the `requested`/`not_delivered → not_started` edge.
   - **`ask`** gives `pending_policy`. Clients see it on an incoming-task card (below).
   - **`accept`** proceeds.
@@ -6348,6 +6349,7 @@ Each machine decides what it accepts from each other machine. The policy is loca
   - Shape: `{ op: "task_decide", task, attempt, request, spawnDigest, decision: "accept" | "decline", remember?, profile? }`.
   - The target verifies that the card is pending, not expired (`expired` otherwise, checked before anything else, including `remember` and `profile`), and that `spawnDigest` matches the immutable spawn (`stale_task` otherwise).
   - **Profile cards.** On a card with `profile`, the decision must carry `profile` equal to it, for `accept` and `decline`; on a card without one it must be absent; otherwise `invalid`. `remember: true` on a card with a profile is `invalid`: only a signed `profiles` edit permits a profile for later attempts. An accept-once decision on such a card is stored with the card's `policyRevision`, the spawn digest and the profile, never with a later revision, so a policy change since the offer ends it at launch with `policy_changed`.
+  - **Own requests.** A target that asks about a task of its own, started by a client or its command line (§8.1), names itself as `source` on the card. `remember: true` on such a card is `invalid`, and so is a policy rule whose `source` is the target itself. A stored rule of that kind has no effect: only the `default` rule covers the machine's own tasks. A client offers no `remember` when `source` is the target. Deleting the child thread of a waiting own request withdraws the request.
   - In **one durable transaction** it records:
     - the decision for that exact attempt and card;
     - the attempt's transition (`accepted` or `declined`);
@@ -6355,6 +6357,8 @@ Each machine decides what it accepts from each other machine. The policy is loca
   - **`remember: true`.** If the policy revision `R` still equals the card's `policyRevision`, the same transaction updates **only** that source's `decision`, keeping its cap and allowlists, and moves the policy to `R + 1`. The attempt's decision is then recorded with admission revision `R + 1`, so the remember does not invalidate its own decision.
   - **Stale card.** If the revision moved, the transaction applies the decision for this attempt alone, recorded with the current revision `R'`, and returns `rememberSkipped: true`.
   - **Launch check.** Immediately before the native launch, the target rechecks the spawn's `notAfter`. For a profile attempt, at claim and immediately before the start handoff, it also rechecks admission above, the operator setting and the effective cap (`runtime_not_allowed`), and, when the rule's decision for the attempt is `ask`, an accept-once decision naming the profile and the exact spawn digest at the current revision (`policy_changed` otherwise). A revoked deciding client gives `policy_rejected`. These checks never declare an attempt whose start handoff has begun `not_started`; it follows the ordinary launch reconciliation. The child thread records the profile in its header (§3.3) in the transaction that creates it, a reopened child thread whose runtime or profile no longer matches the spawn is not started, and a refusal by the child's own profile gate (§5.3) before handoff ends `not_started` with `runtime_not_allowed`.
+  - **Stale request.** If the target's rules changed so that the attempt may no longer start, an `accept` starts nothing: the card ends `cancelled` with `reason: "withdrawn"`, the command is `rejected: stale_task`, nothing is remembered, and the attempt ends `not_started` with the reason above, or `policy_changed` when its rule, project or cap no longer allows an attempt without a profile. A change that does not concern such an attempt does not end it.
+  - **Interrupted decision.** A target that closed a card and stopped before it stored the decision writes the `pending` card again at its next start. Such an attempt waits for a new decision.
   - **Results (§5.5, closed).**
     - `policy_set`: `accepted: applied` with `{ revision }`.
     - `task_decide`: `accepted: applied` with `{ attempt, state, revision, rememberSkipped? }`.
@@ -7267,7 +7271,15 @@ filesystem, command or network confinement for it.
   conformance run, commands agy considered safe, reads inside the
   project, web searches, its planning steps and its own sub-agents ran
   without a request, and calls with the same tool name, kind and input
-  keys asked or not depending on their input. Bosun configures no
+  keys asked or not depending on their input. File edits are no
+  exception: the run saw edits ask, but the CLI's own allow rules, its
+  settings and the place of the file can let an edit run without a
+  request, also outside the project. `approval_required` therefore means
+  that every request agy sends needs an approval, not that every edit or
+  command sends one. When a call of kind `edit`, `delete`, `move` or `execute` that
+  sent no answerable request is reported `completed`, the Rust writer writes the
+  notice `agy_action_not_asked`, once per turn; the action has already
+  happened, and nothing is stopped for it. Bosun configures no
   confinement. A client that authorizes the profile consents to this.
   Bosun's guarantees are limited to: (a) Bosun grants a request agy
   sends only with a client-device-signed approval bound to that exact
@@ -7436,7 +7448,7 @@ filesystem, command or network confinement for it.
   `unsupported_target` for a switch. A `read_only` ceiling refuses the
   profile. agy is not admitted as a subtask in this version (§§8.4, 8.6).
 - **Native mode.** After every open the adapter confirms native mode
-  `default`. When the open reported another mode it sends
+  `default`. When the open reported another mode or none it sends
   `session/set_mode` and requires its result and a matching mode update;
   before every prompt the tracked mode must be `default`. On a mode change
   Bosun did not request it stops granting, sends `session/cancel`,
@@ -7576,7 +7588,13 @@ filesystem, command or network confinement for it.
   `delivery_unknown` and is never replayed automatically. `end_turn`
   completes; `cancelled` is `interrupted` after an interrupt and
   `cancelled` otherwise; the other stop reasons follow the shared ACP
-  mapping in neutral wording. No agy quota error has been captured, so no
+  mapping in neutral wording. A turn has no time limit. When the CLI has
+  reported nothing for its session for 10 minutes, or for 60 while a tool
+  call runs, the Rust writer writes the notice `agy_silent`, once per
+  silence and never while a request or question is open; it stops
+  nothing. A `session/update` or request that does not carry exactly the
+  adapter's session ID is no receipt and changes nothing; such a request
+  is answered as cancelled or unsupported. No agy quota error has been captured, so no
   failure maps to `usage_limit` (§5.7).
 - **Records.** An `execute` call is a `command` with `{ shell }` source and
   no `exitCode`. An `edit` whose diff carries `oldText` is a `file_change`
@@ -7797,6 +7815,22 @@ The parent machine picks the child thread with the **target as writer** (`thread
   a client says in that runtime's consent statement that questions arrive
   as question cards only for a row that carries it. Older readers ignore
   it.
+- **`runtimes[].quotaError`.** `{ reason, at, retryAt? }` while the writer's last
+  reading of that runtime's quota failed. `at` is the time of the failure,
+  and every window of the row is older. `reason` is `network`, `timeout`,
+  `failed` (the CLI did not start or reported an error of its own),
+  `unreadable`, or `stopped` (reading cost tokens, so the writer reads no
+  more with that version). `retryAt` is present for as long as the writer
+  answers a refresh by the person without asking the runtime, because they
+  refreshed a moment ago; it asks by itself in between. The next good reading removes the field, and so
+  does a window that a turn reports later. It is never on a row with
+  `login: "logged_out"`: a CLI that says it needs a sign-in changes `login`
+  at once, also when a turn found out, and no other failure does. After a
+  turn found out, only a turn that runs or a good reading changes it back.
+  A reader
+  takes an unknown `reason` as `failed`, marks the windows as cached with
+  their `observedAt`, and never shows a missing window as zero. Older
+  readers ignore the field.
 - **`nativeProfiles`.** The writer's local `config.json` setting is
   `true`, `false` or a list of profile ids; absent means every profile the
   writer implements, and any other value disables every profile. It is
@@ -8096,7 +8130,9 @@ to the `disc` envelope, the usage version, or the base bucket keys and limits.
 
 **Refreshing quota.** `{ op: "quota_refresh" }` asks the runtimes that §11.5.1 consent allows for their
 quota. The writer answers `accepted` when at least one of them answered, when none has a quota to tell, or after
-12 seconds. It answers `rejected` with `unavailable` when every one failed. New numbers arrive in the next
+12 seconds. It answers `rejected` when none did: with `unavailable` when one failed, else with `rate_limited` when a
+provider refuses to be asked so often, else with `busy` when the person refreshed a moment ago and there is no good
+number to show. `runtimes[].quotaError` or `login` (§11.5) says why. New numbers arrive in the next
 inventory. A window whose reset has passed is left out of `runtimes[].limits`, and readers skip one that ended since.
 
 #### 11.5.2 Model catalogs and discovered projects (#297, #299)

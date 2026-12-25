@@ -558,7 +558,7 @@ export function NewThreadScreen({
                 data-testid="agy-native-profile-notice"
                 className="bosun-new-thread-desktop__notice"
               >
-                当前运行时已应用原生配置 <span className="mono">agy_native_default</span> · 生效模式：需确认（approval_required）
+                当前运行时已应用原生配置 <span className="mono">agy_native_default</span> · 生效模式：需确认（approval_required）。哪些操作需要批准由 Antigravity 自己决定，修改文件也可能不经询问。
               </div>
             )}
           </div>
@@ -600,7 +600,7 @@ export function NewThreadScreen({
                   border: "1px solid var(--info-border)",
                 }}
               >
-                当前运行时已应用原生配置 <span className="mono">agy_native_default</span> · 生效模式：需确认（approval_required）
+                当前运行时已应用原生配置 <span className="mono">agy_native_default</span> · 生效模式：需确认（approval_required）。哪些操作需要批准由 Antigravity 自己决定，修改文件也可能不经询问。
               </div>
             )}
           </div>

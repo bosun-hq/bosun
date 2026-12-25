@@ -1902,12 +1902,7 @@ pub(crate) struct ResolvedTarget {
 impl<'a> TargetChecks<'a> {
     pub(crate) fn new(shared: &'a EngineShared, orch: &'a Orchestrator, parent_project: Option<String>) -> Self {
         let config = shared.config.lock().unwrap().clone();
-        let local = config
-            .task_policy_peers
-            .iter()
-            .find(|p| p.source == shared.identity.device)
-            .map(|p| p.decision.clone())
-            .or_else(|| config.task_policy_default_decision.clone());
+        let local = config.task_policy_default_decision.clone();
         let device_list = shared.terminal_device_list.lock().unwrap().clone();
         let allow_legacy = shared.active_route() == crate::upgrade::DirectRouteTarget::Local;
         Self {

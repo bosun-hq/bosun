@@ -23,7 +23,7 @@ export interface IncomingTask {
   text: string;
   /** False when the target sent only the beginning. Such a task can only be declined. */
   textComplete: boolean;
-  /** Decided once: the target never remembers a decision about a task with its own permission profile. */
+  /** Decided once: the target remembers no decision about its own tasks or one with its own permission profile. */
   onceOnly: boolean;
   /** This client cannot sign a decision about it. */
   unsupported: boolean;
@@ -117,7 +117,7 @@ export function readIncomingTask(
     mode: data.mode,
     text: data.text ?? data.textPreview,
     textComplete: whole || data.text !== undefined,
-    onceOnly: data.profile !== undefined || unsupported,
+    onceOnly: data.profile !== undefined || unsupported || data.source === owner.target,
     unsupported,
     expiresAt: data.expiresAt,
     state,

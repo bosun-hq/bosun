@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { testAccountAuth } from "../../apps/api/src/access-fixture.ts";
 import { startRelay } from "../../apps/api/src/server.ts";
 import {
-  buildPopoverQuotaView, runtimeCatalogs, statusReadings, threadContext, usageConsentRequests,
+  buildPopoverQuotaView, quotaFailures, runtimeCatalogs, statusReadings, threadContext, usageConsentRequests,
   type RuntimeId, type RuntimeLabel, type WebLiveSession,
 } from "../../packages/client-core/src/index.ts";
 import type { Numbers } from "./rust-daemon-quota.fixture.ts";
@@ -57,6 +57,9 @@ describe.skipIf(!existsSync(BOSUND))("quota and context in the web app with a Ru
   const strip = (runtime: RuntimeLabel) => statusReadings(session.machines(), [], Date.now()).rows.find(row => row.runtime === runtime)?.value;
   const modelMenu = (id: RuntimeId) => runtimeCatalogs(machine()).find(catalog => catalog.runtimeId === id)?.remainingPct;
   const waiting = () => usageConsentRequests(session.machines(), ALL).flatMap(request => request.runtimes);
+  const agy = () => machine().runtimes.find(rt => rt.id === "agy")!;
+  const failures = () => quotaFailures(session.machines(), Date.now()).filter(failure => failure.text.includes("Antigravity"));
+  const cached = () => session.usage({ ...ALL, runtime: "Antigravity" }).limits.map(limit => Boolean(limit.cached));
   const start = async () => {
     daemon = Bun.spawn([BOSUND, "daemon"], { env, stdout: "ignore", stderr: process.env.BOSUND_LOG ? Bun.file(process.env.BOSUND_LOG) : "ignore" });
     await until("the machine with its agents", () => {
@@ -130,7 +133,8 @@ describe.skipIf(!existsSync(BOSUND))("quota and context in the web app with a Ru
     expect([popover("Codex"), limitsTab("Codex"), strip("Codex")]).toEqual([[], "", "待允许"]);
 
     await session.allowUsage(machine().id, ["codex"]);
-    await until("the first numbers", () => shown("Codex") === "five_hour 63%, weekly 42%");
+    // The models and the numbers can come in two inventories.
+    await until("the first numbers", () => shown("Codex") === "five_hour 63%, weekly 42%" && modelMenu("codex") !== null);
     expect(popover("Codex").map(([, reset]) => reset)).toEqual([five, week]);
     expect([limitsTab("Codex"), modelMenu("codex"), waiting().includes("codex")]).toEqual(["5 小时窗口 63%, 周额度 42%", 42, false]);
 
@@ -208,9 +212,63 @@ describe.skipIf(!existsSync(BOSUND))("quota and context in the web app with a Ru
     await until("the first numbers", () => shown("Antigravity").startsWith("Gemini 模型 five_hour 35%, Gemini 模型 weekly 72%"));
     expect(shown("Antigravity")).toContain("weekly 40%");
     expect([limitsTab("Antigravity").split(", ").length, modelMenu("agy")]).toEqual([3, 35]);
+    expect([cached(), failures()]).toEqual([[false, false, false], []]);
+    await session.refreshUsage();
+
+    // The network fails. The sign-in is not in doubt, and what is left of the last reading is marked.
+    set("agy", { asked: null, says: "dial tcp: lookup example.test: no such host" });
+    await until("the failed reading", () => agy().quotaError?.reason === "network", 30_000);
+    expect([agy().login, shown("Antigravity"), cached()]).toEqual(["logged_in", "Gemini 模型 weekly 72%, Claude & GPT 模型 weekly 40%", [true, true]]);
+    expect(agy().quotaError!.retryAt).toBeGreaterThan(Date.now());
+    expect(failures()).toEqual([{ text: expect.stringMatching(/刚刚已刷新，.+ 后可再试。$/), cached: true }]);
+
     set("agy", { asked: groups(0.98, at + 5 * HOUR) });
-    await until("the next window", () => shown("Antigravity").startsWith("Gemini 模型 five_hour 98%"), 30_000);
-  }, 60_000);
+    await until("the next window", () => shown("Antigravity").startsWith("Gemini 模型 five_hour 98%"), 60_000);
+    expect([agy().quotaError, cached(), failures()]).toEqual([undefined, [false, false, false], []]);
+  }, 120_000);
+
+  test("Antigravity: a proven sign-out shows at once and hides the numbers, until the next sign-in", async () => {
+    const before = shown("Antigravity");
+    expect(before).toContain("five_hour 98%");
+
+    // A turn finds out that the sign-in is gone.
+    const send = async () => {
+      const thread = await session.createThread({
+        machineId: machine().id, runtimeId: "agy", permissionMode: "approval_required", workspaceMode: "scratch", title: "登录", text: "你好",
+      });
+      await until("the turn to end", () => session.thread(thread)?.summary.running === false && session.thread(thread)!.items.length > 1);
+    };
+    set("agy", { signedOut: "prompt" });
+    await send();
+    await until("the sign-out", () => agy().login === "logged_out", 5_000);
+    // A session still opens, which proves nothing.
+    await session.refreshUsage().catch(() => {});
+    await session.refreshMachines();
+    expect([shown("Antigravity"), limitsTab("Antigravity"), agy().quotaError]).toEqual(["", "", undefined]);
+    expect(failures()).toEqual([{ text: expect.stringContaining("未登录"), cached: false }]);
+
+    set("agy", { signedOut: "session" });
+    await session.refreshUsage().catch(() => {});
+    expect([agy().login, shown("Antigravity")]).toEqual(["logged_out", ""]);
+
+    // The person signs in again.
+    set("agy", { signedOut: null });
+    await session.refreshUsage().catch(() => {});
+    await until("the sign-in", () => agy().login === "logged_in" && shown("Antigravity") === before);
+    expect(failures()).toEqual([]);
+
+    // With no quota to read, a turn can still be tried, and proves the next sign-in.
+    set("agy", { signedOut: "prompt" });
+    await send();
+    await until("the second sign-out", () => agy().login === "logged_out", 5_000);
+    set("agy", { signedOut: null, asked: null });
+    await send();
+    await until("the second sign-in", () => agy().login === "logged_in", 5_000);
+
+    // A reading that takes too long can be a CLI that waits for a sign-in.
+    set("agy", { signedOut: "session", says: "context deadline exceeded" });
+    await until("the sign-out behind the timeout", () => agy().login === "logged_out", 60_000);
+  }, 150_000);
 
   test("keeps the numbers over a restart", async () => {
     const before = shown("Claude Code");
@@ -220,5 +278,25 @@ describe.skipIf(!existsSync(BOSUND))("quota and context in the web app with a Ru
     await until("the machine to be offline", () => !machine().online);
     await start();
     await until("the saved numbers", () => shown("Claude Code") === before && shown("Codex") === "five_hour 97%");
+  }, 60_000);
+
+  test("an agent without a quota, and one that is asked too often, did not fail", async () => {
+    const errors = () => ["codex", "claude"].map(id => machine().runtimes.find(rt => rt.id === id)!.quotaError?.reason);
+    await until("the failures", () => errors().every(reason => reason === "failed"));
+    const reset = Math.floor(Date.now() / 1000) + HOUR;
+    const claude = { five_hour: { utilization: 10, resets_at: new Date(reset * 1000).toISOString() } };
+    set("codex", { asked: { rateLimits: { limitId: "codex", primary: codexWindow(10, 300, reset), secondary: null } } });
+    set("claude", { asked: claude });
+    await session.refreshUsage();
+    await until("no failures", () => errors().every(reason => !reason));
+
+    set("codex", { asked: "no account" });
+    set("claude", { asked: "rate limited" });
+    set("agy", { signedOut: null, asked: null, says: "" });
+    // Antigravity did fail. The second refresh begins with an inventory that shows what came of the first.
+    await expect(session.refreshUsage()).rejects.toMatchObject({ code: "unavailable" });
+    await session.refreshUsage().catch(() => {});
+    await until("the failure of Antigravity", () => agy().quotaError?.reason === "failed");
+    expect(errors()).toEqual([undefined, undefined]);
   }, 60_000);
 });

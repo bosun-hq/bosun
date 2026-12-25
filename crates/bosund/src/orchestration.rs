@@ -1502,28 +1502,26 @@ impl Orchestrator {
         if matches!(base, SpawnPolicyDecision::Reject { .. }) {
             return base;
         }
-        // Per-peer policy overrides take precedence over the default machine decision.
-        if let Some(peer_dec) = self
-            .peer_decisions
-            .lock()
-            .unwrap()
-            .get(&req.source_machine)
-            .cloned()
-        {
-            return match peer_dec.as_str() {
-                "reject" => SpawnPolicyDecision::Reject {
-                    reason: "policy_rejected".into(),
-                },
-                "accept" => SpawnPolicyDecision::AutoAccept,
-                _ => SpawnPolicyDecision::AskApproval,
-            };
+        // Per-peer policy overrides take precedence over the default machine decision. There are none
+        // for this machine itself.
+        let is_own = req.source_machine == self.local_identity.device;
+        let peer_decision = self.peer_decisions.lock().unwrap().get(&req.source_machine).cloned();
+        let default_decision = self.default_decision.lock().unwrap().clone();
+        let decision = match peer_decision.filter(|_| !is_own).as_deref() {
+            Some("accept") => SpawnPolicyDecision::AutoAccept,
+            Some("reject") => SpawnPolicyDecision::Reject { reason: "policy_rejected".into() },
+            Some(_) => SpawnPolicyDecision::AskApproval,
+            None if default_decision.as_deref() == Some("reject") => {
+                SpawnPolicyDecision::Reject { reason: "policy_rejected".into() }
+            }
+            None => base,
+        };
+        // No rule grants another machine a runtime that needs its profile accepted (§8.6).
+        let needs_profile = !is_own && crate::thread_ops::profile_for_runtime(req.runtime).is_some();
+        if needs_profile && decision == SpawnPolicyDecision::AutoAccept {
+            return SpawnPolicyDecision::AskApproval;
         }
-        if self.default_decision.lock().unwrap().as_deref() == Some("reject") {
-            return SpawnPolicyDecision::Reject {
-                reason: "policy_rejected".into(),
-            };
-        }
-        base
+        decision
     }
 
     /// Admits an incoming `TaskSpawnRequest` under the configured policy, creating a tracked
@@ -2951,7 +2949,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trusted_auto_accept_policy_allows_all_three_runtimes_without_approval_cards() {
+    async fn trusted_auto_accept_never_covers_a_runtime_with_a_profile_from_another_machine() {
         let mac_a = create_device(DeviceRole::Machine);
         let mac_b = create_device(DeviceRole::Machine);
         let account = "acc_3uxtsdietc2wdvs2p3s27sleh3";
@@ -2981,7 +2979,7 @@ mod tests {
         let queue = QueueEngine::new(store, Arc::new(NoopDispatcher));
         let orch = Orchestrator::new(mac_b.clone(), policy, Some(queue));
 
-        // All 3 V1 runtimes (claude, codex, agy) auto-accept when trusted_auto_accept = true!
+        // Runtimes without a profile auto-accept when trusted_auto_accept = true, or by a rule for the machine.
         for (idx, rt) in RuntimeId::ALL.iter().enumerate() {
             let req = make_spawn(
                 &format!("tsk_{idx}"),
@@ -2991,10 +2989,19 @@ mod tests {
                 &mac_b.device,
                 PermissionMode::Auto,
             );
+            let own = TaskSpawnRequest { source_machine: mac_b.device.clone(), ..req.clone() };
+            assert_eq!(orch.evaluate_spawn(&own), SpawnPolicyDecision::AutoAccept);
+            let (expected, state) = match rt {
+                RuntimeId::Agy => (SpawnPolicyDecision::AskApproval, TaskState::PendingPolicy),
+                _ => (SpawnPolicyDecision::AutoAccept, TaskState::Accepted),
+            };
+            orch.set_peer_decision(&mac_a.device, "accept");
+            assert_eq!(orch.evaluate_spawn(&req), expected);
+            orch.clear_peer_decision(&mac_a.device);
             let (decision, rec) = orch.handle_spawn(req).unwrap();
-            assert_eq!(decision, SpawnPolicyDecision::AutoAccept);
+            assert_eq!(decision, expected);
             let rec = rec.unwrap();
-            assert_eq!(rec.state, TaskState::Accepted);
+            assert_eq!(rec.state, state);
             assert_eq!(rec.phase, TaskPhase::Planning);
         }
 

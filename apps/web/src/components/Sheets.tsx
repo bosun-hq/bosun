@@ -274,7 +274,7 @@ export function ModeSheet({
               <span className="badge badge--info">原生配置</span>
             </div>
             <div style={{ fontSize: 12.5, color: "var(--body)", lineHeight: 1.5 }}>
-              Antigravity (agy) 使用受控原生配置文件，建线程时仅支持「需确认（approval_required）」模式；切换到 Claude 或 Codex 即可默认使用 Auto 自动编辑。
+              Antigravity (agy) 使用受控原生配置文件，建线程时仅支持「需确认（approval_required）」模式；哪些操作需要批准由 Antigravity 自己决定，修改文件也可能不经询问。切换到 Claude 或 Codex 即可默认使用 Auto 自动编辑。
             </div>
           </div>
         ) : (

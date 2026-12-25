@@ -103,6 +103,7 @@ import {
   parseRecordFileChanges,
 } from "./models/diff-parser.ts";
 import { formatRelativeTime } from "./models/format.ts";
+import { quotaFailures } from "./models/quota-error.ts";
 import { isRuntimeSignedIn, RUNTIME_REGISTRY, runtimeMeta } from "./models/runtime-visibility.ts";
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { isUsageAllowed, usageHistory } from "./models/usage-history.ts";
@@ -264,6 +265,8 @@ interface ThreadRunEntry {
   status: string;
   pos: ReadPosition;
 }
+
+export type NativePushOutcome = "registered" | "token_in_use" | "unavailable";
 
 interface ThreadRunState {
   runs: Map<string, ThreadRunEntry>;
@@ -772,7 +775,8 @@ function recordBodyToTimelineItem(
       // The daemon nests the target and the result. Older cards kept them flat.
       const target = objectOf(data.target);
       const targetMachineId = firstText(target.machine, data.target, data.machine);
-      const currentAction = firstText(data.now, data.currentAction);
+      const currentAction = firstText(data.now, data.currentAction)
+        ?? (data.state === "pending_policy" ? "Waiting for target approval" : undefined);
       const errorDetail = firstText(data.error, data.errorDetail, data.reason);
       const resultSummary = firstText(objectOf(data.result).summary, data.result, data.resultSummary);
       const pendingPrompt = firstText(objectOf(data.pending).question);
@@ -1105,11 +1109,11 @@ export class WebLiveSession implements BosunDataSource {
   /** Set when a `push_register_web` times out on the current socket without ACK; cleared only on a fresh `welcome`. */
   private pushWireTainted = false;
   private pendingPushAck: {
-    resolve: (ok: boolean) => void;
+    settle: (ok: boolean, code?: string) => void;
     timer: ReturnType<typeof setTimeout>;
-    payload: WebPushRegistrationPayload | null;
     socket: WebSocket;
   } | null = null;
+  private apnsSupported = false;
   private readonly wakeJobsByMachine = new Map<MachineId, WakeJobRecord[]>();
   private readonly webhooksByMachine = new Map<MachineId, WebhookBindingRecord[]>();
   private readonly plansByMachine = new Map<MachineId, PlanLifecycleRecord[]>();
@@ -1239,15 +1243,12 @@ export class WebLiveSession implements BosunDataSource {
     }
   }
 
-  private settlePendingPush(ok: boolean): void {
+  private settlePendingPush(ok: boolean, code?: string): void {
     const pending = this.pendingPushAck;
     if (!pending) return;
     this.pendingPushAck = null;
     clearTimeout(pending.timer);
-    if (ok) {
-      this.registeredWebPush = pending.payload;
-    }
-    pending.resolve(ok);
+    pending.settle(ok, code);
   }
 
   private failAuth(code: string, message: string): void {
@@ -1393,7 +1394,7 @@ export class WebLiveSession implements BosunDataSource {
     assertIncomingDecision(task, decision, this.state === "connected");
     const body = this.incomingRecords.get(task.threadId)!.get(task.requestId)!;
     // Not kept for a retry: the user decides about the request as it is now.
-    const { result } = await this.signDispatchAndAwaitAck(task.targetId, taskDecideCommand(body, decision, remember), undefined, {
+    const { result } = await this.signDispatchAndAwaitAck(task.targetId, taskDecideCommand(body, decision, remember && !task.onceOnly), undefined, {
       persistOutbox: false,
     });
     return result.rememberSkipped === true ? { rememberSkipped: true } : {};
@@ -1503,14 +1504,17 @@ export class WebLiveSession implements BosunDataSource {
             kind: "percent",
             remainingPct: win.remaining != null ? Math.round(win.remaining * 100) : 0,
             limited: win.limited,
+            ...(group.quotaError ? { cached: true } : {}),
             ...(win.resetAt !== null ? { resetAt: win.resetAt } : {}),
           });
         }
       }
     }
+    const limitNotes = quotaFailures(machines, now, filter.runtime).map(failure => failure.text);
     return {
       ...history,
       range: filter.range,
+      ...(limitNotes.length ? { limitNotes } : {}),
       // The history does not say how many sessions it covers.
       sessions: 0,
       activeRuntimes: RUNTIME_REGISTRY.map(r => r.label).filter(label => activeRuntimes.has(label)),
@@ -1904,9 +1908,7 @@ export class WebLiveSession implements BosunDataSource {
         await this.followThread(msg.thread as ThreadId);
         return;
       }
-      if (this.pendingPushAck) {
-        this.settlePendingPush(false);
-      }
+      this.settlePendingPush(false, code);
       const fatalAuthCodes = new Set([
         "unauthorized",
         "revoked",
@@ -1948,6 +1950,7 @@ export class WebLiveSession implements BosunDataSource {
       this.lastGrantsAfter = null;
       this.lastDiscsAfter = null;
       this.pushWebSupported = msg.pushWeb === true;
+      this.apnsSupported = msg.push === true;
       this.threadDeleteSupported = msg.threadDelete === true;
       this.pushVapidPublicKey = typeof msg.webPushPublicKey === "string" && msg.webPushPublicKey
         ? msg.webPushPublicKey
@@ -5379,13 +5382,22 @@ export class WebLiveSession implements BosunDataSource {
     if (subscription !== null && this.authenticatedOnce && !this.pushWebSupported) {
       return false;
     }
+    return this.sendPushRegistration(buildWebPushRegisterMessage(subscription), ok => {
+      if (ok) this.registeredWebPush = subscription;
+      return ok;
+    });
+  }
+
+  private sendPushRegistration<T>(
+    message: Record<string, unknown>,
+    outcome: (ok: boolean, code?: string) => T,
+  ): Promise<T> {
     const targetSocket = this.socket;
     this.settlePendingPush(false);
-    const sent = this.sendWire(buildWebPushRegisterMessage(subscription));
-    if (!sent) return false;
-    return new Promise<boolean>(resolve => {
+    if (!targetSocket || !this.sendWire(message)) return Promise.resolve(outcome(false));
+    return new Promise<T>(resolve => {
       const timer = setTimeout(() => {
-        // Because `push_register_web` / `push_registered` lacks a wire correlation ID, taint this
+        // Because a push registration and `push_registered` lack a wire correlation ID, taint this
         // socket until a fresh WebSocket session connects so a late ACK from this timed-out request
         // can NEVER falsely settle a later registration attempt.
         if (this.socket === targetSocket) {
@@ -5393,13 +5405,22 @@ export class WebLiveSession implements BosunDataSource {
         }
         this.settlePendingPush(false);
       }, this.pushAckTimeoutMs);
-      this.pendingPushAck = {
-        resolve,
-        timer,
-        payload: subscription,
-        socket: targetSocket,
-      };
+      this.pendingPushAck = { settle: (ok, code) => resolve(outcome(ok, code)), timer, socket: targetSocket };
     });
+  }
+
+  /** Whether the server can deliver to the installed iOS app. False until the first connection. */
+  nativePushSupported(): boolean {
+    return this.apnsSupported;
+  }
+
+  /** Replaces this device's APNs registration. Null takes the device off the server's list. */
+  async registerNativePush(token: string | null): Promise<NativePushOutcome> {
+    if (this.closed || this.state !== "connected" || this.pushWireTainted || !this.socket) return "unavailable";
+    return this.sendPushRegistration(
+      { v: 0, t: "push_register", notification: token, activity: null, update: null },
+      (ok, code) => (ok ? "registered" : code === "push_token_in_use" ? "token_in_use" : "unavailable"),
+    );
   }
 
   // ---- P0 (1)-(4) & P1 (5), (8): Encrypted Automation & Browser Share Commands ----
