@@ -157,6 +157,9 @@ pub struct MachineView {
     /// A main chat on this machine keeps work for later.
     #[serde(default)]
     pub supports_project_tickets: bool,
+    /// The daemon says why it refused to check out a pull request.
+    #[serde(default)]
+    pub supports_checkout_details: bool,
     /// The daemon lists the uncommitted changes in the folder of a thread.
     #[serde(default)]
     pub supports_workspace_changes: bool,
@@ -273,6 +276,9 @@ pub struct ThreadProjectView {
     /// `{run, status, data, ts}` of the newest `limit` record: `waiting` while the thread is paused at a usage limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<serde_json::Value>,
+    /// `{data, ts}` of the newest record about the pull request of its branch, as its machine wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<serde_json::Value>,
     /// The thread on another machine that this one says it carries on. It proves nothing by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continues: Option<String>,

@@ -35,7 +35,8 @@ import type { ForkNotice } from "./models/thread-fork.ts";
 import type { ProjectContext, ThreadResult } from "./models/project-context.ts";
 import type { RunUsage } from "./models/run-usage.ts";
 import type { FileNode, ProjectFile } from "./models/project-files.ts";
-import type { TicketMark, WorkStatus } from "@bosun/protocol";
+import type { PrCheckoutResult, PrDiffTarget, TicketMark, WorkStatus } from "@bosun/protocol";
+import type { GitHubPreviewSource } from "./github/previews.ts";
 import type { ProjectTicket, ProjectTicketEdit, ThreadBrief, ThreadBriefEdit } from "./models/thread-brief.ts";
 import type { ThreadMoveRecord } from "./models/thread-chain.ts";
 import type { ThreadLink } from "./models/thread-links.ts";
@@ -160,6 +161,8 @@ export interface Machine {
   supportsProjectClone?: boolean;
   /** The machine can hand a thread over to another machine, and take one over. */
   supportsThreadMove?: boolean;
+  /** The machine says why it cannot check a pull request out in a repository. */
+  supportsCheckoutDetails?: boolean;
   /** The machine can start a new thread from a message of one of its threads. */
   supportsFork?: boolean;
   /** What the machine does with tasks from other machines. */
@@ -1328,6 +1331,12 @@ export interface BosunDataSource {
   /** Reads the start page of a server on another computer once. */
   readonly readDevelopmentServer?: ((threadId: ThreadId, server: DevelopmentServer) => Promise<DevelopmentServerPage>) | undefined;
   readonly stopDevelopmentServer?: ((threadId: ThreadId, server: DevelopmentServer) => Promise<void>) | undefined;
+  /** Pull requests and issues of the thread's repository, read by its machine. */
+  readonly githubPreviews?: GitHubPreviewSource | undefined;
+  /** Squash merges the pull request at this commit. False when the thread's own record of it does not allow that. */
+  mergePullRequest?(threadId: ThreadId, target: PrDiffTarget): Promise<boolean>;
+  /** Switches the thread's folder to the pull request at this commit. `machineId` is the machine the person confirmed. */
+  checkoutPullRequest?(threadId: ThreadId, machineId: MachineId, target: PrDiffTarget): Promise<PrCheckoutResult>;
   /** The uncommitted changes in the thread's folder, read from the machine now. */
   workspaceChanges?(threadId: ThreadId): Promise<WorkspaceChanges>;
   workspaceDiff?(threadId: ThreadId, file: WorkspaceChange): Promise<WorkspaceFileDiff>;

@@ -1,4 +1,8 @@
 import { createDemoTerminals } from "./demo-terminal.ts";
+import { DEMO_PULL_REQUEST_SHA, demoGitHubPreview } from "./demo-github.ts";
+import { canMerge } from "./github/commands.ts";
+import { LiveGitHubPreviews } from "./github/previews.ts";
+import type { PrCheckoutResult, PrDiffTarget } from "@bosun/protocol";
 import { DemoMachineTools } from "./demo-machine-tools.ts";
 import type { MachineTools } from "./machine-tools.ts";
 import { ed25519Sign, sha256 } from "@bosun/crypto";
@@ -1151,6 +1155,14 @@ export class DemoDataSource implements BosunDataSource {
         waiting: ["approval"],
         pinned: true,
         running: true,
+        pullRequest: {
+          repo: "bosun/bosun",
+          number: 412,
+          url: "https://github.com/bosun/bosun/pull/412",
+          title: "Web Push 改用 aes128gcm",
+          state: "checks_running",
+          record: { headSha: DEMO_PULL_REQUEST_SHA, state: "open", draft: false, checksPassed: false, checks: { passed: 3, total: 4 }, syncFailed: false },
+        },
         lastPreview: "等待批准运行测试命令、写入 apps/push/src/webpush.ts 及评论 PR",
       },
       queued: [
@@ -3068,6 +3080,28 @@ export function deriveWebPushCekAndNonce(
       else delete machine.terminalInstance;
     }
     this.emit({ type: "machines" });
+  }
+
+  private readonly mergedPullRequests = new Set<number>();
+  readonly githubPreviews = new LiveGitHubPreviews("demo", undefined, async threadId => {
+    const { machineId, projectId = "" } = this.getThreadOrThrow(threadId).summary.location;
+    return { machine: machineId, project: projectId, epoch: 0, online: this.machinesList.find(({ id }) => id === machineId)?.online === true };
+  }, {
+    githubPreview: (_machine, request) => demoGitHubPreview(request, this.now(), this.mergedPullRequests.has(request.number)),
+  });
+
+  async mergePullRequest(threadId: ThreadId, target: PrDiffTarget): Promise<boolean> {
+    const { summary } = this.getThreadOrThrow(threadId);
+    if (!canMerge(summary.pullRequest, target)) return false;
+    this.mergedPullRequests.add(target.number);
+    summary.pullRequest = { ...summary.pullRequest!, state: "merged", record: { ...summary.pullRequest!.record!, state: "merged" } };
+    this.emit({ type: "thread", threadId });
+    this.emit({ type: "threads" });
+    return true;
+  }
+
+  async checkoutPullRequest(_threadId: ThreadId, _machineId: MachineId, { repo, number, expectedHeadSha }: PrDiffTarget): Promise<PrCheckoutResult> {
+    return { repo, number, headSha: expectedHeadSha };
   }
 
   async developmentServers(threadId: ThreadId): Promise<DevelopmentServer[]> {

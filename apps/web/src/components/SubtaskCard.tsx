@@ -242,7 +242,7 @@ export function SubtaskCard({ work, task, siblings, source, shownBeside = false,
                   className={`bosun-pr-connector${work.status === "running" || pr.state === "checks_running" ? " bosun-pr-connector--active" : ""}`}
                   style={{ "--rows-below": work.pullRequests.length - 1 - index } as React.CSSProperties} aria-hidden="true"
                 />
-                <PullRequestLink pr={pr} />
+                <PullRequestLink pr={pr} threadId={childId} inThread={child?.summary.parentThreadId} />
               </React.Fragment>
             ))}
           </div>

@@ -2234,6 +2234,10 @@ a:focus-visible,
   text-align: left;
 }
 
+.bosun-details__pr { display: flex; align-items: center; gap: 8px; }
+.bosun-details__pr > .bosun-details__row { flex: 1 1 auto; min-width: 0; text-decoration: none; }
+.bosun-details__pr > .kit-btn { flex: none; }
+
 button.bosun-details__row:hover {
   background: var(--fill-weak);
 }

@@ -128,6 +128,9 @@ pub enum EngineError {
     InvalidInput(String),
     #[error("Command rejected by daemon: {0}")]
     CommandRejected(String),
+    /// A refusal that also says when to ask again, or why.
+    #[error("Command rejected by daemon: {code}")]
+    CommandRefused { code: String, retry_at: Option<i64>, detail: Option<String> },
     /// The thread is moving (`moving`) or was moved (`closed`), and `to` carries it on.
     #[error("Command rejected by daemon: {code}")]
     ThreadMoved { code: String, to: String },
@@ -466,6 +469,12 @@ pub enum ClientAction {
     ReadWorkspace {
         thread_id: String,
         path: Option<String>,
+    },
+    /// Reads a pull request or issue of a thread's repository from GitHub on the thread's machine, or merges it or checks
+    /// it out there. `command` is one of `github_command_timeout`, complete with the commit it is about.
+    GitHubCommand {
+        thread_id: String,
+        command: Value,
     },
     /// Reads one file of a thread's project, or with `list` the files below a directory. With `whole`, the file comes
     /// as it is, up to 32 MB, and not as text.
@@ -857,6 +866,11 @@ impl std::fmt::Debug for ClientAction {
             Self::ReadWorkspace { thread_id, .. } => f
                 .debug_struct("ReadWorkspace")
                 .field("thread_id", thread_id)
+                .finish(),
+            Self::GitHubCommand { thread_id, command } => f
+                .debug_struct("GitHubCommand")
+                .field("thread_id", thread_id)
+                .field("op", &command["op"])
                 .finish(),
             Self::ReadProjectFile { thread_id, .. } => f
                 .debug_struct("ReadProjectFile")
@@ -1952,6 +1966,7 @@ impl FileReply {
 
 enum CommandFailure {
     Rejected(String),
+    Refused { code: String, retry_at: Option<i64>, detail: Option<String> },
     Moved { code: String, to: String },
     Unknown,
 }
@@ -4726,6 +4741,9 @@ impl ClientEngine {
                 self.directory_command(&machine_id, action).await
             }
 
+            ClientAction::GitHubCommand { thread_id, command } => {
+                self.github_command(&thread_id, &command).await.map(ActionOutcome::MachineAnswer)
+            }
             ClientAction::ReadWorkspace { thread_id, path } => {
                 self.read_workspace(&thread_id, path).await
             }
@@ -8852,6 +8870,32 @@ impl ClientEngine {
     }
 
     /// Never kept for a later retry: it shows the folder as it is now.
+    /// The command names what the user sees now, so it is never sent again. One without an answer is a `timeout`.
+    async fn github_command(&self, thread_id: &str, command: &Value) -> Result<Value, EngineError> {
+        let timeout = command["op"].as_str().and_then(github_command_timeout);
+        let Some(timeout) = timeout.filter(|_| command["thread"] == thread_id) else {
+            return Err(EngineError::InvalidInput("not a GitHub command of this thread".into()));
+        };
+        let machine_id = {
+            let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let detail =
+                d.thread_details.get(thread_id).ok_or_else(|| EngineError::ThreadNotFound(thread_id.to_owned()))?;
+            if d.mode != EngineMode::Live {
+                return Err(EngineError::CommandRejected("unsupported_op".into()));
+            }
+            let machine_id = detail.summary.machine_id.clone();
+            if !d.state.machines.iter().any(|machine| machine.id == machine_id && machine.online) {
+                return Err(EngineError::CommandRejected("target_offline".into()));
+            }
+            machine_id
+        };
+        match self.send_live_command_within(&machine_id, command, false, timeout).await {
+            Ok((_, answer)) => Ok(answer),
+            Err(EngineError::Relay(RelayError::Transport(_))) => Err(EngineError::CommandRejected("timeout".into())),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn read_workspace(
         &self,
         thread_id: &str,
@@ -9096,6 +9140,9 @@ impl ClientEngine {
                 cleanup_failed(&cmd_id);
                 Err(match failure {
                     CommandFailure::Rejected(reason) => EngineError::CommandRejected(reason),
+                    CommandFailure::Refused { code, retry_at, detail } => {
+                        EngineError::CommandRefused { code, retry_at, detail }
+                    }
                     CommandFailure::Moved { code, to } => EngineError::ThreadMoved { code, to },
                     CommandFailure::Unknown => EngineError::DeliveryUnknown,
                 })
@@ -10505,6 +10552,7 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
         supports_thread_brief: inventory.get("threadBrief").and_then(Value::as_bool) == Some(true),
         supports_pause_actions: inventory.get("pauseActions").and_then(Value::as_bool) == Some(true),
         supports_project_tickets: inventory.get("projectTickets").and_then(Value::as_bool) == Some(true),
+        supports_checkout_details: inventory.get("prCheckoutRefusalDetails").and_then(Value::as_bool) == Some(true),
         supports_workspace_changes: inventory.get("workspaceChanges").and_then(Value::as_bool)
             == Some(true),
         supports_thread_move: inventory.get("threadMove").and_then(Value::as_bool) == Some(true),
@@ -12127,12 +12175,12 @@ fn rejection(result: &Value) -> CommandFailure {
         .and_then(Value::as_str)
         .unwrap_or("rejected")
         .to_owned();
-    match result.get("to").and_then(Value::as_str) {
-        Some(to) if matches!(code.as_str(), "moving" | "closed") => CommandFailure::Moved {
-            code,
-            to: to.to_owned(),
-        },
-        _ => CommandFailure::Rejected(code),
+    if let Some(to) = result["to"].as_str().filter(|_| matches!(code.as_str(), "moving" | "closed")) {
+        return CommandFailure::Moved { code, to: to.to_owned() };
+    }
+    match (result["retryAt"].as_i64(), result["detail"].as_str().map(str::to_owned)) {
+        (None, None) => CommandFailure::Rejected(code),
+        (retry_at, detail) => CommandFailure::Refused { code, retry_at, detail },
     }
 }
 
@@ -12189,6 +12237,18 @@ fn read_thread_identity(summary: &mut ThreadSummaryView, header: &Value) {
 
 /// Live messages that wait for a window. One that is further behind misses the oldest.
 const DIRECT_EVENTS: usize = 1024;
+
+/// How long to wait for the machine's answer, or nothing for a command that is not about GitHub.
+fn github_command_timeout(op: &str) -> Option<Duration> {
+    let seconds = match op {
+        "github.preview" | "github.previewPage" => 60,
+        "pr.mergeTarget" => 20,
+        "pr.merge" => 60,
+        "pr.checkout" => 90,
+        _ => return None,
+    };
+    Some(Duration::from_secs(seconds))
+}
 
 /// What a user may change or list on a machine from its settings, each a signed command of its own.
 const MACHINE_OPS: &[&str] = &[
@@ -12438,6 +12498,14 @@ fn apply_verified_record_body(
                 let newer = summary.project.limit.as_ref().and_then(|limit| limit["ts"].as_i64()).is_none_or(|old| old <= ts);
                 if newer {
                     summary.project.limit = Some(limit.clone());
+                }
+            });
+        }
+        "notice" if item_id == "itm_pr_snapshot" => {
+            update_thread_summary(d, thread_id, |summary| {
+                let known = &mut summary.project.pull_request;
+                if known.as_ref().and_then(|known| known["ts"].as_i64()).is_none_or(|old| old <= ts) {
+                    *known = Some(json!({ "data": data, "ts": ts }));
                 }
             });
         }
