@@ -1,0 +1,154 @@
+import { daemonText, unstartedText, type MachineNameOf } from "./daemon-text.ts";
+import type { NoticeItem } from "../types.ts";
+
+/**
+ * How a `notice` or `error` record is shown. The daemon writes an English text next to each code; here every code has words of
+ * its own. Something that only happened is one quiet line. Something that stopped the work, or that the person has to act on, is
+ * a card. What another row already shows, or what only carries state, is not shown.
+ */
+
+type Data = Readonly<Record<string, unknown>>;
+type Shown = Pick<NoticeItem, "tone" | "title" | "body" | "quiet"> | null;
+
+const line = (title: string, tone: NoticeItem["tone"] = "neutral"): Shown => ({ tone, title, body: "", quiet: true });
+const card = (tone: NoticeItem["tone"], title: string, body = ""): Shown => ({ tone, title, body });
+const text = (value: unknown) => (typeof value === "string" ? value : "");
+const count = (value: unknown) => (Number.isSafeInteger(value) && (value as number) >= 0 ? (value as number) : undefined);
+const grouped = (n: number) => n.toLocaleString("en-US");
+
+const RESTARTED: Record<string, string> = {
+  resume_failed: "无法恢复原会话，已开启新的原生会话继续",
+  session_size: "会话历史过长，已开启新的原生会话继续",
+  user_requested: "已按你的要求开启新的原生会话",
+};
+
+const BY_CODE: Record<string, Shown | ((data: Data, nameOf?: MachineNameOf) => Shown)> = {
+  interrupt_requested: line("已请求停止"),
+  server_restarted: card("neutral", "Bosun 在那台机器上重启了", "进行中的运行已停止。"),
+  session_restarted: data => (data.reason === "model_changed" ? null : line(RESTARTED[text(data.reason)] ?? "已开启新的原生会话继续此线程")),
+  context_recovered: line("已恢复上下文"),
+  runtime_updated: line("运行时已更新"),
+  runtime_handoff: data => (data.workspace === "same" || (!data.workspace && data.level !== "warning" && data.level !== "warn")
+    ? line("已切换运行时")
+    : card("warning", "已切换运行时", "新的运行时不在原来的工作目录里，请先确认改动还在。")),
+  worktree_cleaned: data => {
+    const freed = count(data.freedBytes);
+    return line(freed === undefined ? "工作区已清理" : `工作区已清理 · 已释放 ${grouped(freed)} 字节`);
+  },
+  worktree_missing: card("danger", "隔离工作区已丢失", "这个线程无法继续运行，未发送的消息已取消。"),
+  hash_chain_break: card("danger", "记录链校验失败"),
+  snapshot_too_large: line("快照超过大小限制，完整历史仍可查看", "warning"),
+  runtime_unavailable: card("danger", "原会话已不可用", "无法接着暂停的会话继续。"),
+  usage_limited: line("已达到用量上限，这一轮已暂停", "warning"),
+  limit_resumed: line("用量已重置，已自动继续"),
+  limit_ended: data => (data.reason === "runtime_switched" ? null : line("这一轮不再续跑")),
+  task_not_run: (data, nameOf) => {
+    if (data.state === "cancelled") return line("这个任务已取消，没有运行。");
+    return card("neutral", unstartedText(data.state === "declined" ? "declined" : "not_started", data.reason, nameOf)!);
+  },
+  task_handoff: data => {
+    const entries = count(data.entries);
+    const dropped = count(data.dropped);
+    if (data.delivered === "") return line("上下文未送入：超出该运行时的预算");
+    return line(entries !== undefined && dropped !== undefined && dropped <= entries
+      ? `上下文已送入（${entries - dropped} 段，略去 ${dropped} 段）` : "上下文已送入");
+  },
+  task_abandoned: card("warning", "已放弃一个子任务的原尝试", "没有确认它已停止，它之后的结果会被拒收。"),
+  task_dispatched: line("前置任务已完成，任务已派发"),
+  dependency_failed: card("warning", "前置任务失败", "这个任务不会开始。"),
+  peer_message: line("收到协作子任务消息"),
+  runtime_auth_retry: card("warning", "运行时登录验证失败，正在重试", "请检查这台机器上的登录状态或代理凭据。可以停止当前任务，重新登录后再发送。"),
+  runtime_provider_key_missing: card("warning", "当前模型缺少 API 密钥", "请在这台机器上配置所选服务的密钥，或切换到已配置的模型后重试。"),
+  native_secret_unsupported: card("warning", "已拒绝直接索要机密", "请让智能体改用 request_secret 工具。"),
+  mcp_elicitation_unsupported: card("warning", "已取消一个 MCP 输入请求", "Bosun 无法显示它。"),
+  unsupported_tool_input: card("warning", "已拒绝一次无法确认的调用", "Bosun 看不清它要做什么，没有批准。"),
+  plan_changed: card("warning", "计划已变化或无法读取", "请让智能体重新提交审阅。"),
+  plan_unavailable: card("warning", "无法读取这个会话的计划", "请让智能体写出可读的计划再提交。"),
+  record_too_large: card("warning", "计划太长，无法完整显示", "请让智能体提交更短的计划。"),
+  thread_writer_conflict: card("warning", "此线程在另一个 Codex 客户端中打开", "先在那里关闭，再重试。"),
+  agy_action_not_asked: card("warning", "Antigravity 未经询问就修改了文件或运行了命令",
+    "哪些操作需要批准由 Antigravity 按自己的规则决定。这个操作已经完成，Bosun 只能显示它，无法事先拦下。"),
+  agy_silent: card("warning", "Antigravity 很久没有任何进展", "它可能仍在工作。如果这一轮卡住了，你可以停止它。"),
+  // The settings themselves, the task's own card or the project's pages show these.
+  settings_changed: null,
+  task_result_delivered: null,
+  limit_postponed: null,
+  limit_resume_stopped: null,
+  import_project_changed: null,
+  pr_snapshot: null,
+  recall_audit: null,
+  recall_denied: null,
+};
+
+const AGENTS: Record<string, string> = {
+  agy: "Antigravity", cursor: "Cursor", opencode: "OpenCode", grok: "Grok", kiro: "Kiro", muse: "Muse Code", fx: "fx", pi: "Pi", dsh: "DSH",
+};
+
+/** What every agent that is driven over the same protocol can report: `<agent>_<what>`. */
+function agentNotice(code: string): Shown | undefined {
+  const [, id = "", what] = /^([a-z]+)_(.+)$/.exec(code) ?? [];
+  const name = Object.hasOwn(AGENTS, id) ? AGENTS[id]! : undefined;
+  if (!name) return undefined;
+  switch (what) {
+    case "permission_unavailable":
+      return card("warning", `${name} 的权限请求无法显示`, "已取消这次请求，没有授予任何权限。");
+    case "mode_changed":
+      return card("warning", `${name} 自行切换了模式`, "Bosun 没有要求这次切换，这一轮已停止。");
+    case "rules_changed":
+      return card("warning", "一条适用于此线程的权限规则在这一轮中生效", "这一轮已取消；已经执行的操作无法撤销。");
+    case "unmediated_action":
+      return card("danger", `${name} 报告了未经批准的操作`,
+        `它报告的操作与批准的不同，或者询问过的操作未经批准就完成。这台机器上的 Bosun 已停用这个版本的 ${name} CLI。`);
+    case "quarantined":
+      return card("danger", `这个版本的 ${name} CLI 已停用`,
+        `${name} 在另一个线程中报告了未经批准的操作。这台机器上的 Bosun 已停用这个版本的 ${name} CLI。`);
+    case "config_changed":
+      return line(`${name} 自行改了模型或思考强度，下一条消息前会改回线程的设置`);
+    default:
+      return undefined;
+  }
+}
+
+function shownByCode(code: string, data: Data, nameOf?: MachineNameOf): Shown | undefined {
+  if (!Object.hasOwn(BY_CODE, code)) return agentNotice(code);
+  const entry = BY_CODE[code]!;
+  return typeof entry === "function" ? entry(data, nameOf) : entry;
+}
+
+const ERRORS: Record<string, string> = {
+  provider_error: "模型服务出错",
+  transport_error: "与运行时的连接中断",
+  permission_error: "没有权限",
+  validation_error: "请求无效",
+  runtime_unavailable: "运行时不可用",
+  usage_limit: "已达到用量上限",
+};
+
+const LIMIT = 500;
+
+/** A runtime's own words as one line of plain text, without characters that could disguise it. */
+function plain(value: string): string {
+
+  const clean = value.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g, " ").replace(/\s+/g, " ").trim();
+  const chars = Array.from(clean);
+  return chars.length > LIMIT ? `${chars.slice(0, LIMIT - 1).join("")}…` : clean;
+}
+
+/** The row of a record, or null when it says nothing the person has to see. */
+export function noticeItem(kind: "notice" | "error", id: string, data: Data, ts: number, nameOf?: MachineNameOf): NoticeItem | null {
+  const code = text(data.code);
+  const failure = text(data.class);
+  const words = plain(daemonText(text(data.body) || text(data.message) || text(data.text), nameOf));
+  const own = plain(daemonText(text(data.title), nameOf));
+  const item = (shown: Shown): NoticeItem | null => shown && { kind: "notice", id, ts, ...(code && { code }), ...shown };
+
+  // The run went on, so it is not a failure.
+  if (data.willRetry === true) return item({ tone: "neutral", title: "运行时遇到临时错误，已自动重试", body: words });
+  const known = failure ? undefined : shownByCode(code, data, nameOf);
+  if (known !== undefined) return item(known);
+  if (kind === "error") return item(card("danger", (Object.hasOwn(ERRORS, failure) && ERRORS[failure]) || own || "出错了", words));
+  if (!own && !words) return null;
+  const level = text(data.level);
+  const tone = level === "error" ? "danger" : level === "warn" || level === "warning" ? "warning" : "neutral";
+  return item(own ? card(tone, own, words) : card(tone, words));
+}

@@ -29,6 +29,7 @@ import {
   type WorkspaceMode,
 } from "@bosun/client-core";
 import { usePreferences } from "../state/preferences.tsx";
+import { shortcutHint } from "../state/shortcuts.ts";
 import { recentFiles, recordRecentFile } from "../state/recent-files.ts";
 import { AttachmentTray } from "./AttachmentTray.tsx";
 import { caretPosition } from "./caretPosition.ts";
@@ -89,11 +90,12 @@ function ActionSlot({
           ? "queue-btn"
           : "send-btn";
   const label = mode === "send" && submitLabel ? submitLabel : ACTION_LABEL[mode];
+  const alternate = shortcutHint("alternate-send", { modEnter: usePreferences().sendKey === "mod_enter" });
   const tooltip =
     mode === "steer"
-      ? "插话 · 立即参考（⇧⌘↵ 排队）"
+      ? `插话 · 立即参考（${alternate} 排队）`
       : mode === "queue"
-        ? "排队 · 本轮后发（⇧⌘↵ 插话）"
+        ? `排队 · 本轮后发（${alternate} 插话）`
         : label;
 
   const clearTimer = () => {

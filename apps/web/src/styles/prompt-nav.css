@@ -1,0 +1,11 @@
+.bosun-thread-view { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; }
+.prompt-nav { position: absolute; left: 12px; z-index: 2; width: 24px; }
+.prompt-nav__view { position: absolute; left: -4px; width: 2px; border-radius: 2px; background: var(--fill-strong); }
+.prompt-nav button { position: absolute; left: 0; display: flex; align-items: center; width: 24px; height: 12px; padding: 0; }
+.prompt-nav i { width: 8px; height: 2px; border-radius: 2px; background: var(--border); }
+.prompt-nav button:hover i { background: var(--helper); }
+.prompt-nav button[aria-current] i { width: 14px; background: var(--title); }
+.prompt-nav b { position: absolute; left: 18px; width: 6px; height: 6px; border-radius: 50%; background: var(--warning); }
+.prompt-nav__tip { position: absolute; left: 32px; width: 300px; padding: 10px 12px; border: 1px solid var(--hairline); border-radius: 16px; background: var(--popover); box-shadow: var(--shadow-popover); transform: translateY(calc(-50% + 6px)); pointer-events: none; }
+.prompt-nav__tip small { display: block; margin-bottom: 4px; font-size: 12px; line-height: 16px; color: var(--description); }
+.prompt-nav__tip p { display: -webkit-box; overflow: hidden; margin: 0; font-size: 13px; line-height: 20px; color: var(--title); overflow-wrap: anywhere; white-space: pre-wrap; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }

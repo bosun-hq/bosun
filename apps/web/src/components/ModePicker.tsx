@@ -107,9 +107,12 @@ export function ModePicker({
       }
     };
     document.addEventListener("mousedown", onPointerDown);
+    // A menu opened from the keyboard has no mouse press, but it still replaces this one.
+    document.addEventListener("click", onPointerDown, true);
     document.addEventListener("keydown", onKeyDown);
     return () => {
       document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("click", onPointerDown, true);
       document.removeEventListener("keydown", onKeyDown);
     };
   }, [open, isNarrow]);

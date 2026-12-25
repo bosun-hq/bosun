@@ -109,6 +109,7 @@ import {
 } from "./sidebar-model.ts";
 import { ProjectGroupEntry, projectActivity, ProjectRow } from "./ProjectNav.tsx";
 import { useStoredState } from "./useStoredState.ts";
+import { shortcutHint } from "../state/shortcuts.ts";
 import { subtaskStateLabel } from "./OrchestrationMapView.tsx";
 
 declare global {
@@ -294,7 +295,7 @@ export function ThreadMenuButton({
             >
               <Search size={14} strokeWidth={1.8} />
               <span style={{ flex: 1 }}>在会话中查找</span>
-              <span className="mono" style={{ fontSize: 11, color: "var(--helper)" }}>⌘F</span>
+              <span className="mono" style={{ fontSize: 11, color: "var(--helper)" }}>{shortcutHint("find")}</span>
             </button>
           )}
           {onMarkRead && thread.unread > 0 && (
@@ -1085,9 +1086,9 @@ export function DesktopSidebar({
         <button
           type="button"
           className="bosun-chrome-icon-btn bosun-chrome-icon-btn--active"
-          aria-label="隐藏侧边栏 ⌘B"
+          aria-label={`隐藏侧边栏 ${shortcutHint("sidebar")}`}
           aria-pressed
-          title="隐藏侧边栏 (⌘B)"
+          title={`隐藏侧边栏 (${shortcutHint("sidebar")})`}
           data-testid="sidebar-collapse-btn"
           onClick={onCollapse}
         >
@@ -1123,13 +1124,13 @@ export function DesktopSidebar({
           type="button"
           className="bosun-new-thread-pill"
           data-testid="new-thread-btn"
-          aria-label="新线程 ⌘N"
-          title="新线程 (⌘N)"
+          aria-label={`新线程 ${shortcutHint("new-thread")}`}
+          title={`新线程 (${shortcutHint("new-thread")})`}
           onClick={onNewThread}
         >
           <SquarePen size={14} strokeWidth={1.8} style={{ color: "var(--title)", flexShrink: 0 }} />
           <span className="truncate" style={{ flex: 1, textAlign: "left" }}>新线程</span>
-          <span className="mono" style={{ fontSize: 11, color: "var(--description)", flexShrink: 0 }}>⌘N</span>
+          <span className="mono" style={{ fontSize: 11, color: "var(--description)", flexShrink: 0 }}>{shortcutHint("new-thread")}</span>
         </button>
         <button
           type="button"
@@ -1144,13 +1145,13 @@ export function DesktopSidebar({
         <button
           type="button"
           className="bosun-sidebar-k-btn"
-          aria-label="搜索线程、消息和命令 ⌘K"
-          title="搜索线程、消息和命令 (⌘K)"
+          aria-label={`搜索线程、消息和命令 ${shortcutHint("search")}`}
+          title={`搜索线程、消息和命令 (${shortcutHint("search")})`}
           data-testid="desktop-search-btn"
           onClick={onOpenSearch}
         >
           <Search size={12} strokeWidth={1.8} />
-          <span className="mono" style={{ fontSize: 11, fontWeight: 500 }}>⌘K</span>
+          <span className="mono" style={{ fontSize: 11, fontWeight: 500 }}>{shortcutHint("search")}</span>
         </button>
       </div>
 
@@ -1556,8 +1557,8 @@ export function DesktopSidebar({
           <button
             type="button"
             className={`bosun-chrome-icon-btn${activeRoute === "settings" ? " bosun-chrome-icon-btn--active" : ""}`}
-            aria-label="设置 ⌘,"
-            title="设置 (⌘,)"
+            aria-label={`设置 ${shortcutHint("settings")}`}
+            title={`设置 (${shortcutHint("settings")})`}
             data-testid="sidebar-settings-btn"
             onClick={() => onNavigate("settings")}
           >

@@ -156,3 +156,20 @@ button.work-line[aria-expanded="true"]:not([data-thought]) { background: var(--f
   .thinking-dot, .work-state svg, .work-opened, .work-detail, .work-ticker { animation: none !important; }
   .work-chevron { transition: none; }
 }
+
+.notice-line { display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 24px; padding: 0; font-size: 14px; line-height: 20px; color: var(--description); text-align: left; }
+.notice-line > span { min-width: 0; }
+.notice-line:not([data-tone="warning"]):not(button) { padding-left: 18px; }
+.notice-line > svg, .notice-line > .icon { flex-shrink: 0; }
+.notice-card { display: flex; align-items: flex-start; gap: 10px; padding: 10px 14px; border-radius: 12px; background: var(--fill-weak); font-size: 13px; line-height: 20px; color: var(--subtitle); }
+.notice-card[data-tone="danger"] { background: var(--danger-bg); color: var(--danger); }
+.notice-card[data-tone="warning"] { background: var(--warning-bg); color: var(--warning-fg); }
+.notice-card[data-tone="info"] { background: var(--info-bg); color: var(--info-fg); }
+.notice-card > :first-child { flex-shrink: 0; margin-top: 2px; }
+.notice-card > div { min-width: 0; overflow-wrap: anywhere; }
+.notice-card b { display: block; font-weight: 600; color: var(--title); }
+.notice-card p { margin: 0; color: var(--subtitle); }
+.notice-warnings ul { display: flex; flex-direction: column; gap: 10px; margin: 6px 0 0; padding: 10px 14px; border: 1px solid var(--hairline); border-radius: 12px; list-style: none; font-size: 13px; line-height: 20px; color: var(--subtitle); }
+.notice-warnings li { overflow-wrap: anywhere; user-select: text; }
+.notice-warnings small { margin-left: 8px; padding: 1px 6px; border-radius: 6px; background: var(--fill-weak); font-size: 11.5px; color: var(--description); }
+.timeline--phone .notice-line { min-height: 32px; font-size: 15px; color: var(--subtitle); }

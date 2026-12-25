@@ -3855,13 +3855,16 @@ impl ClientEngine {
                     }
                     d.thread_streams.remove(&thread_id);
                     d.active_run_items.remove(&thread_id);
-                    detail.timeline.push(TimelineItemView::Notice {
-                        id: format!("itm_int_{}", Uuid::new_v4().simple()),
-                        tone: NoticeTone::Warning,
-                        text: "你停止了这次运行".into(),
-                        ts_ms: now_ms(),
-                        data: None,
-                    });
+                    // The machine writes its own notice.
+                    if mode != EngineMode::Live {
+                        detail.timeline.push(TimelineItemView::Notice {
+                            id: format!("itm_int_{}", Uuid::new_v4().simple()),
+                            tone: NoticeTone::Info,
+                            text: "Interrupt requested".into(),
+                            ts_ms: now_ms(),
+                            data: Some(json!({ "code": "interrupt_requested" })),
+                        });
+                    }
                     recompute_attention(&mut d.state, &d.thread_details);
                     sync_selected_if_matches(d, &thread_id);
                     if !d.thread_details.values().any(|t| t.is_running) {

@@ -87,6 +87,8 @@ import {
 } from "./screens/UsageTab.tsx";
 import { clearRecentFiles } from "./state/recent-files.ts";
 import { clearDiffNotes, moveDiffNotes, openDiffNotes, threadsWithDiffNotes } from "./state/diff-notes.ts";
+import { isShortcut, type ShortcutId } from "./state/shortcuts.ts";
+import { useWindowStatus } from "./state/useWindowStatus.ts";
 import { PreferencesProvider, usePreferences } from "./state/preferences.tsx";
 import { useWorkspaceLayout } from "./state/workspace-layout.tsx";
 import { mobileLinkRoute } from "@bosun/client-core/mobile";
@@ -228,6 +230,7 @@ function BosunShell({
     notifyShowContentForAccount,
     isThreadMuted,
     toggleThreadMuted,
+    chat,
   } = usePreferences();
 
   const initialDeepLink = useMemo<ParsedDeepLink>(() => {
@@ -794,31 +797,37 @@ function BosunShell({
   const openNewThreadRef = useRef<() => void>(() => {});
   const afterMoveRef = useRef<(from: ThreadId, to: ThreadId, follow: boolean) => void>(() => {});
 
-  // Global shortcuts (`apps/client/src/data/shortcuts.ts`):
-  // ⌘K works on both desktop and mobile; remaining shortcuts apply on desktop shell.
+  // The search works in every layout, the other keys where there is a window with panes.
   useEffect(() => {
     if (!activeSource) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      const mod = e.metaKey || e.ctrlKey;
-      if (!mod) return;
-      const key = e.key.toLowerCase();
-      if (key === "k" && !desktopSettings) {
+      const pressed = (id: ShortcutId) => isShortcut(e, id);
+      const inThread = !desktopSettings && tab === "threads" && !creatingThread;
+      /** Opens a menu that belongs to the page on the screen by its own button. */
+      const open = (testId: string) => {
+        const pane = document.querySelector(`[data-thread-id="${workspace.focusedPane.threadId ?? activeThreadId}"]`) ?? document;
+        const button = pane.querySelector<HTMLButtonElement>(`[data-testid="${testId}"]`);
+        if (!button || button.disabled) return;
+        e.preventDefault();
+        button.click();
+      };
+      if (pressed("search") && !desktopSettings) {
         e.preventDefault();
         setPaletteOpen(v => !v);
         return;
       }
       if (!isDesktop) return;
-      if (key === "n") {
+      if (pressed("new-thread")) {
         e.preventDefault();
         openNewThreadRef.current();
-      } else if (key === ",") {
+      } else if (pressed("settings")) {
         e.preventDefault();
         setPaletteOpen(false);
         setDesktopSettings(prev => (prev ? null : { section: "chat" }));
-      } else if (key === "b" && !desktopSettings) {
+      } else if (pressed("sidebar") && !desktopSettings) {
         e.preventDefault();
         setSidebarOpen(v => !v);
-      } else if (key === "\\" && !desktopSettings && tab === "threads" && !creatingThread) {
+      } else if (pressed("split") && inThread) {
         const allT = activeSource.threads();
         const topT = allT.filter(t => !t.parentThreadId);
         const targetId =
@@ -835,10 +844,10 @@ function BosunShell({
             return { ...prev, [targetId]: { ...cur, open: !cur.open } };
           });
         }
-      } else if (key === "j" && !desktopSettings && tab === "threads" && !creatingThread) {
+      } else if (pressed("terminal") && inThread) {
         e.preventDefault();
         setTerminalOpen(v => !v);
-      } else if (key === "w" && !desktopSettings && tab === "threads" && !creatingThread) {
+      } else if (pressed("close-split") && inThread) {
         const allT = activeSource.threads();
         const topT = allT.filter(t => !t.parentThreadId);
         const targetId =
@@ -911,10 +920,16 @@ function BosunShell({
             return { ...prev, [targetId]: { ...cur, open: false } };
           });
         }
-      } else if (key === "f" && !desktopSettings && tab === "threads" && !creatingThread) {
+      } else if (pressed("find") && inThread) {
         e.preventDefault();
         setFindOpen(true);
-      } else if (key === "a" && e.shiftKey && !desktopSettings) {
+      } else if (pressed("model") && !desktopSettings) {
+        open("model-trigger");
+      } else if (pressed("project-picker") && creatingThread && !desktopSettings) {
+        open("new-thread-project-btn");
+      } else if (pressed("scratch") && creatingThread && !desktopSettings) {
+        open("new-thread-workspace:scratch");
+      } else if (pressed("next-waiting") && !desktopSettings) {
         const next = activeSource.attentionItems()[0];
         const incoming = next && incomingTaskAt(activeSource, next.threadId, next.itemId);
         if (incoming) {
@@ -941,6 +956,12 @@ function BosunShell({
     workspace.focusedPane.threadId,
     activeThreadId,
   ]);
+
+  useWindowStatus(activeSource, tab === "threads" && !creatingThread ? workspace.focusedPane.threadId ?? activeThreadId : null, {
+    showStatus: chat.statusInTitle,
+    announcing: chat.announce,
+    quiet: Boolean(desktopSettings) || paletteOpen,
+  });
 
   const closeIncomingTask = useCallback(() => setIncomingTaskId(null), []);
 

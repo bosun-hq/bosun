@@ -18,6 +18,8 @@ import { Button, ErrorLine, Spinner, Toggle } from "../components/kit.tsx";
 import { MachinePermissions } from "../components/MachinePermissions.tsx";
 import { RuntimeTile } from "../components/RuntimeLogo.tsx";
 import { AccountPage } from "../settings/AccountPage.tsx";
+import { TOOL_DISPLAYS } from "../settings/ChatPage.tsx";
+import { PERMISSIONS } from "../settings/NotificationsPage.tsx";
 import { LoginMethodsPage } from "../settings/LoginMethodsPage.tsx";
 import { CLEANUP_CHOICES } from "../settings/MachinePage.tsx";
 import { StateDot } from "../settings/parts.tsx";
@@ -84,9 +86,6 @@ function SettingsPage({ title, back = "设置", testId, onBack, trailing, childr
   );
 }
 
-const PERMISSION: Record<ReturnType<typeof detectWebPushEnvironment>["permission"], string> = {
-  granted: "已允许", denied: "已拒绝", default: "未询问", unsupported: "当前环境不支持",
-};
 const LIMIT_WINDOWS: Record<RuntimeSummary["limits"][number]["window"], string> = {
   five_hour: "会话（5 小时）", weekly: "每周", primary: "主窗口", secondary: "次窗口", unknown: "用量",
 };
@@ -216,8 +215,9 @@ export function SettingsTab({
     notifyShowContentForAccount,
     setNotifyShowContentForAccount,
     mutedThreadsForAccount,
-    isThreadMuted,
     toggleThreadMuted,
+    chat,
+    setChat,
   } = usePreferences();
   const notifyShowContent = notifyShowContentForAccount(accountKey);
 
@@ -315,7 +315,7 @@ export function SettingsTab({
           </div>
           <div className="settings-row">
             <span className="settings-row__title">系统通知</span>
-            <span className="settings-row__value" data-testid="web-push-permission">{PERMISSION[permission]}</span>
+            <span className="settings-row__value" data-testid="web-push-permission">{PERMISSIONS[permission]}</span>
             {canAsk && <Button testId="notify-permission-btn" label="允许" compact busy={push.pending} onClick={() => void push.requestPermission()} />}
           </div>
         </Group>
@@ -353,6 +353,15 @@ export function SettingsTab({
       <SettingsPage testId="settings-chat-page" title="聊天" onBack={() => onNavigate({ kind: "root" })}>
         <Group label="回复生成中再发消息">
           <PickerRow testId="settings-during-run" label="默认行为" value={duringRun} choices={DURING_RUN} onChange={setDuringRun} />
+        </Group>
+        <Group label="活动">
+          <PickerRow testId="settings-tool-display" label="聊天中的工具调用" value={chat.toolDisplay} choices={TOOL_DISPLAYS}
+            onChange={toolDisplay => setChat({ toolDisplay })} />
+          <div className="settings-row">
+            <span className="settings-row__title">显示执行位置</span>
+            <Toggle testId="settings-execution-location" label="显示执行位置" checked={chat.executionLocation}
+              onChange={executionLocation => setChat({ executionLocation })} />
+          </div>
         </Group>
         <Group label="键盘">
           <PickerRow testId="settings-send-key" label="发送快捷键" value={sendKey} choices={SEND_KEYS} onChange={setSendKey} />

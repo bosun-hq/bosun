@@ -1,44 +1,26 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
-import {
-  BarChart3,
-  ChevronLeft,
-  Cpu,
-  Folder,
-  LogOut,
-  MessageSquare,
-  Monitor,
-  Palette,
-  PanelLeft,
-  Plus,
-  RefreshCw,
-  Share,
-  Shield,
-  ShieldCheck,
-  User,
-  X,
-} from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import { ChevronLeft, PanelLeft, Plus, X } from "lucide-react";
 import {
   detectWebPushEnvironment,
   PERMISSION_MODE_META,
   type BosunDataSource,
   type Machine,
-  type RuntimeId,
-  type SendKeyPreference,
-  type ThemePreference,
   type ThreadId,
   type UsageChartStyle,
   type WorkspaceCleanupAfter,
 } from "@bosun/client-core";
 import { useLocalMachineAnswer } from "./LocalMachineModal.tsx";
 import { DesktopSegGroup } from "../screens/UsageTab.tsx";
-import { usePreferences, type DuringRunPreference } from "../state/preferences.tsx";
-import { usePushNotifications } from "../state/useMobilePush.ts";
+import { DEFAULT_CHAT, usePreferences } from "../state/preferences.tsx";
+import { isShortcut, shortcutHint } from "../state/shortcuts.ts";
 import { isMacDesktopBridge, handleWindowDragDoubleClick, handleWindowDragMouseDown } from "./DesktopChrome.tsx";
 import { ChoiceSelect, SearchInput } from "./FormControls.tsx";
-import { MachinePermissions } from "./MachinePermissions.tsx";
 import { AccountPage } from "../settings/AccountPage.tsx";
 import { StateDot } from "../settings/parts.tsx";
 import { CLEANUP_CHOICES, MachinePage } from "../settings/MachinePage.tsx";
+import { ChatPage } from "../settings/ChatPage.tsx";
+import { GeneralPage } from "../settings/GeneralPage.tsx";
+import { NotificationsPage } from "../settings/NotificationsPage.tsx";
 import { RuntimesPage } from "../settings/RuntimesPage.tsx";
 import { LoginMethodsPage } from "../settings/LoginMethodsPage.tsx";
 import { isLoopbackBrowserOrigin } from "../screens/SignInScreen.tsx";
@@ -183,97 +165,6 @@ function LocalMachineSection({ onAnswer }: { onAnswer: (allow: boolean) => Promi
   );
 }
 
-function SettingToggle({
-  testId,
-  label,
-  checked,
-  disabled = false,
-  onToggle,
-}: {
-  testId: string;
-  label: string;
-  checked: boolean;
-  disabled?: boolean;
-  onToggle: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      data-testid={testId}
-      disabled={disabled}
-      className={`bosun-toggle${checked ? " bosun-toggle--on" : ""}`}
-      onClick={onToggle}
-    >
-      <span className="bosun-toggle__thumb" />
-    </button>
-  );
-}
-
-/** Exact port of `apps/client/src/ui/settings/AppearancePage.tsx` 3-card visual theme picker. */
-function ThemePreviewCards({
-  value,
-  onChange,
-}: {
-  value: ThemePreference;
-  onChange: (next: ThemePreference) => void;
-}) {
-  const modes: { id: ThemePreference; label: string }[] = [
-    { id: "light", label: "浅色" },
-    { id: "dark", label: "深色" },
-    { id: "system", label: "跟随系统" },
-  ];
-
-  const renderHalf = (dark: boolean) => (
-    <span
-      className="bosun-theme-card__half"
-      style={{
-        background: dark ? "#1d1d1c" : "#fbfaf9",
-      }}
-    >
-      <span
-        className="bosun-theme-card__bar"
-        style={{ width: "66%", background: dark ? "#fbfaf9" : "#1d1d1c" }}
-      />
-      <span
-        className="bosun-theme-card__bar"
-        style={{ width: "100%", background: dark ? "rgba(255,255,255,0.28)" : "rgba(0,0,0,0.22)" }}
-      />
-      <span
-        className="bosun-theme-card__bar"
-        style={{ width: "50%", background: dark ? "rgba(255,255,255,0.16)" : "rgba(0,0,0,0.14)" }}
-      />
-    </span>
-  );
-
-  return (
-    <div role="radiogroup" aria-label="配色" data-testid="appearance-mode" className="bosun-theme-cards">
-      {modes.map(m => {
-        const active = value === m.id;
-        return (
-          <button
-            key={m.id}
-            type="button"
-            role="radio"
-            aria-checked={active}
-            data-testid={`appearance-mode:${m.id}`}
-            className={`bosun-theme-card${active ? " bosun-theme-card--active" : ""}`}
-            onClick={() => onChange(m.id)}
-          >
-            <span className={`bosun-theme-card__preview${active ? " bosun-theme-card__preview--active" : ""}`}>
-              {m.id !== "dark" && renderHalf(false)}
-              {m.id !== "light" && renderHalf(true)}
-            </span>
-            <span className="bosun-theme-card__label">{m.label}</span>
-          </button>
-        );
-      })}
-    </div>
-  );
-}
-
 /**
  * Exact desktop port of `apps/client/src/ui/settings/SettingsPage.tsx`.
  * Replaces the main workspace + thread sidebar with a searchable 248px grouped nav,
@@ -302,31 +193,9 @@ export function DesktopSettingsPage({
   onOpenConnectMachine?: () => void;
   pushEnvOverride?: ReturnType<typeof detectWebPushEnvironment>;
 }) {
-  const {
-    theme,
-    setTheme,
-    usageChartStyle,
-    setUsageChartStyle,
-    sendKey,
-    setSendKey,
-    duringRun,
-    setDuringRun,
-    relayUrl,
-    setRelayUrl,
-    notifyShowContentForAccount,
-    setNotifyShowContentForAccount,
-    mutedThreadsForAccount,
-    isThreadMuted,
-    toggleThreadMuted,
-  } = usePreferences();
-  const notifyShowContent = notifyShowContentForAccount(accountKey);
+  const { usageChartStyle, setUsageChartStyle, relayUrl, setRelayUrl, setDuringRun, setChat } = usePreferences();
 
   const machines = source.machines();
-  const threads = source.threads();
-  const devices = source.devices();
-  const activeDevices = devices.filter(d => d.revokedAt === undefined);
-  const removedDevices = devices.filter(d => d.revokedAt !== undefined);
-  const push = usePushNotifications(source, relayUrl, pushEnvOverride);
   const macInset = isMacDesktopBridge();
 
   const [section, setSection] = useState<DesktopSettingsSection>(initialSection);
@@ -334,8 +203,6 @@ export function DesktopSettingsPage({
   const [navOpen, setNavOpen] = useState(true);
   const [showLoginMethods, setShowLoginMethods] = useState(false);
   const [search, setSearch] = useState("");
-  const [relayDraft, setRelayDraft] = useState(relayUrl);
-  const [relaySavedNote, setRelaySavedNote] = useState(false);
   const [cleanupBusyId, setCleanupBusyId] = useState<string | null>(null);
   const [cleanupError, setCleanupError] = useState<string | null>(null);
   const [windowWidth, setWindowWidth] = useState<number>(() =>
@@ -372,7 +239,7 @@ export function DesktopSettingsPage({
       if (e.key === "Escape") {
         e.preventDefault();
         onClose();
-      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
+      } else if (isShortcut(e, "settings-search")) {
         e.preventDefault();
         setNavOpen(true);
         searchInputRef.current?.focus();
@@ -409,8 +276,9 @@ export function DesktopSettingsPage({
   };
 
   const handleResetChat = () => {
-    setSendKey("enter");
+    const { toolDisplay, executionLocation, announce } = DEFAULT_CHAT;
     setDuringRun("queue");
+    setChat({ toolDisplay, executionLocation, announce });
   };
 
   const handleCleanupChange = async (machineId: string, after: WorkspaceCleanupAfter) => {
@@ -425,38 +293,11 @@ export function DesktopSettingsPage({
     }
   };
 
-  const activeThreadForMute = activeThreadId ? threads.find(t => t.id === activeThreadId) ?? null : null;
-  const mutedThreadEntries = mutedThreadsForAccount(accountKey).map(id => ({
-    id,
-    title: threads.find(t => t.id === id)?.title ?? id,
-  }));
-
-  const shortcutRows = useMemo(
-    () => [
-      { id: "send", label: "发送消息", keys: sendKey === "mod_enter" ? "⌘↵" : "Enter" },
-      { id: "newline", label: "换行", keys: sendKey === "mod_enter" ? "Enter" : "⇧Enter" },
-      { id: "alternate-send", label: "运行中切换排队 / 插话", keys: "⇧⌘↵" },
-      { id: "search", label: "命令面板与全局搜索", keys: "⌘K" },
-      { id: "new-thread", label: "新建线程", keys: "⌘N" },
-      { id: "find", label: "在当前对话中查找", keys: "⌘F" },
-      { id: "next-attention", label: "跳转到下一项待处理", keys: "⇧⌘A" },
-      { id: "settings", label: "打开 / 关闭设置", keys: "⌘," },
-    ],
-    [sendKey],
-  );
-
   const isDesktopBridge = isMacDesktopBridge();
   const connectionState = source.connection();
   const isDemo = source.mode === "demo";
-  // The desktop app connects by itself. The address saved for the web page never reaches it.
-  const ownServer = isDesktopBridge && !isDemo ? source.relayUrl : undefined;
   const accountProfile = source.account?.();
   const accountInitial = (accountProfile?.name || accountProfile?.email || source.accountId || "B").slice(0, 1).toUpperCase();
-  const runtimeModeLabel = isDemo
-    ? "演示模式（本地模拟）"
-    : connectionState === "connected"
-      ? "实时中继会话"
-      : CONNECTION_LABELS[connectionState] ?? connectionState;
 
   return (
     <div className="bosun-settings-shell" data-testid="chat-settings">
@@ -504,7 +345,7 @@ export function DesktopSettingsPage({
             onChange={setSearch}
             trailing={
               <span className="mono" style={{ fontSize: 11, color: "var(--helper)", flexShrink: 0 }}>
-                ⌘F
+                {shortcutHint("settings-search")}
               </span>
             }
           />
@@ -898,260 +739,10 @@ export function DesktopSettingsPage({
               </div>
             )}
 
-            {/* ---- 6. 通用与外观 (`AppearancePage.tsx` + `GeneralPage.tsx`) ---- */}
-            {currentPage === "general" && (
-              <div data-testid="settings-general-page" className="bosun-settings-body">
-                <SettingSection title="主题">
-                  <ThemePreviewCards value={theme} onChange={setTheme} />
-                </SettingSection>
-
-                <SettingSection title="通用">
-                  <SettingRow
-                    label="发送快捷键"
-                    detail={sendKey === "mod_enter" ? "⌘↵ 发送，Enter 换行" : "Enter 发送，⇧Enter 换行"}
-                    last
-                  >
-                    <DesktopSegGroup<SendKeyPreference>
-                      label="发送快捷键"
-                      testId="chat-setting:sendShortcut"
-                      value={sendKey}
-                      options={[
-                        { id: "enter", label: "Enter 发送" },
-                        { id: "mod_enter", label: "⌘↵ 发送" },
-                      ]}
-                      onChange={setSendKey}
-                    />
-                  </SettingRow>
-                </SettingSection>
-
-                <SettingSection title="快捷键">
-                  {shortcutRows.map((row, idx) => (
-                    <SettingRow key={row.id} label={row.label} last={idx === shortcutRows.length - 1}>
-                      <span data-testid={`shortcut:${row.id}`} className="mono" style={{ fontSize: 13, color: "var(--subtitle)" }}>
-                        {row.keys}
-                      </span>
-                    </SettingRow>
-                  ))}
-                </SettingSection>
-              </div>
-            )}
-
-            {/* ---- 7. 对话与通知 (`ChatPage.tsx` + `Notifications`) ---- */}
-            {section === "chat" && (
-              <div data-testid="settings-chat-page" className="bosun-settings-body">
-                <SettingSection title="回复生成中再发消息">
-                  <SettingRow
-                    label="默认行为"
-                    detail="插话会让当前回复立刻参考新消息；排队会等这轮结束再发。按 ⇧⌘↵ 对单条消息用另一种。"
-                    last
-                  >
-                    <DesktopSegGroup<DuringRunPreference>
-                      label="默认行为"
-                      testId="chat-setting:duringRun"
-                      value={duringRun}
-                      options={[
-                        { id: "steer", label: "插话" },
-                        { id: "queue", label: "排队" },
-                      ]}
-                      onChange={setDuringRun}
-                    />
-                  </SettingRow>
-                </SettingSection>
-              </div>
-            )}
-
+            {currentPage === "general" && <GeneralPage />}
+            {section === "chat" && <ChatPage />}
             {section === "notifications" && (
-              <div data-testid="settings-notifications-page" className="bosun-settings-body">
-                {push.env.needsIosHomeScreenInstall && (
-                  <div
-                    data-testid="ios-pwa-guide"
-                    style={{
-                      padding: "12px 14px",
-                      borderRadius: 12,
-                      background: "var(--info-bg)",
-                      border: "1px solid var(--info-border)",
-                      color: "var(--info-fg)",
-                      display: "flex",
-                      alignItems: "flex-start",
-                      gap: 10,
-                    }}
-                  >
-                    <Share size={16} strokeWidth={1.8} style={{ flexShrink: 0, marginTop: 2 }} />
-                    <span style={{ fontSize: 13, lineHeight: 1.5 }}>
-                      在 Safari 点击分享 → 添加到主屏幕即可接收审批推送
-                    </span>
-                  </div>
-                )}
-
-                <SettingSection
-                  title="通知"
-                  action={
-                    <button
-                      type="button"
-                      data-testid="web-push-refresh"
-                      className="btn btn--ghost btn--sm"
-                      style={{ minHeight: 28, padding: "0 8px", fontSize: 12 }}
-                      disabled={push.checking || push.pending}
-                      onClick={() => void push.refresh()}
-                    >
-                      <RefreshCw size={12} strokeWidth={1.8} />
-                      <span>{push.checking ? "检查中…" : "刷新状态"}</span>
-                    </button>
-                  }
-                >
-                  <SettingRow
-                    label="审批通知推送"
-                    detail={
-                      !push.transportSupported
-                        ? "当前桌面客户端由系统通知负责提醒，无需单独开启网页推送。"
-                        : !push.serverSupported
-                          ? "当前服务暂未开启推送通知。"
-                          : !push.online
-                            ? "连接已断开，恢复连接后可修改推送设置。"
-                            : push.env.permission === "denied"
-                              ? "通知权限已被拒绝；请在系统或浏览器设置中允许后点击刷新。"
-                              : push.env.permission === "default" && source.mode !== "demo"
-                                ? "尚未允许系统通知；开启时将请求通知权限。仅发送固定提醒，不含对话或命令内容。"
-                                : "仅发送固定提醒，推送服务无法读取任何对话或命令内容。"
-                    }
-                  >
-                    <div style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-                      {push.env.permission === "default" && push.env.supported && push.transportSupported && source.mode !== "demo" && (
-                        <button
-                          type="button"
-                          data-testid="notify-permission-btn"
-                          className="btn btn--secondary btn--sm"
-                          style={{ minHeight: 30, padding: "0 10px", fontSize: 12.5 }}
-                          disabled={push.pending}
-                          onClick={() => void push.requestPermission()}
-                        >
-                          允许系统通知
-                        </button>
-                      )}
-                      <SettingToggle
-                        testId="web-push-toggle"
-                        label="审批通知推送"
-                        checked={push.enabled}
-                        disabled={
-                          push.pending ||
-                          !push.transportSupported ||
-                          !push.serverSupported ||
-                          (!push.online && !push.enabled) ||
-                          (source.mode !== "demo" && (!push.env.supported || push.env.permission === "denied"))
-                        }
-                        onToggle={() => void push.toggle()}
-                      />
-                    </div>
-                  </SettingRow>
-
-                  <SettingRow
-                    label="通知权限"
-                    {...(push.env.permission === "denied"
-                      ? { detail: "已在浏览器或系统设置中拦截通知；修改后点击「刷新状态」。" }
-                      : {})}
-                  >
-                    <span data-testid="web-push-permission" style={{ fontSize: 13, color: "var(--subtitle)" }}>
-                      {push.env.permission === "granted"
-                        ? "已允许"
-                        : push.env.permission === "denied"
-                          ? "已拒绝"
-                          : push.env.permission === "default"
-                            ? "未询问"
-                            : "当前环境不支持"}
-                    </span>
-                  </SettingRow>
-
-                  <SettingRow
-                    label="窗口内提醒显示内容"
-                    detail="仅控制本窗口内提醒是否显示摘要；推送通知始终仅发送固定提醒，不传输对话内容。"
-                    last
-                  >
-                    <SettingToggle
-                      testId="notify-content-toggle"
-                      label="窗口内提醒显示内容"
-                      checked={notifyShowContent}
-                      onToggle={() => setNotifyShowContentForAccount(accountKey, !notifyShowContent)}
-                    />
-                  </SettingRow>
-                </SettingSection>
-
-                {(push.errorMessage || push.statusMessage) && (
-                  <div
-                    data-testid={push.errorMessage ? "web-push-error" : "web-push-status"}
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                      padding: "10px 12px",
-                      borderRadius: 10,
-                      fontSize: 12.5,
-                      background: push.errorMessage ? "var(--danger-bg)" : "var(--fill-weak)",
-                      border: `1px solid ${push.errorMessage ? "var(--danger-border)" : "var(--hairline)"}`,
-                      color: push.errorMessage ? "var(--danger)" : "var(--subtitle)",
-                    }}
-                  >
-                    <span>{push.errorMessage ?? push.statusMessage}</span>
-                    {push.failedAction && (
-                      <button
-                        type="button"
-                        data-testid="web-push-retry"
-                        className="btn btn--secondary btn--sm"
-                        style={{ minHeight: 28, padding: "0 10px", fontSize: 12, flexShrink: 0 }}
-                        disabled={push.pending}
-                        onClick={() => void push.retry()}
-                      >
-                        重试
-                      </button>
-                    )}
-                  </div>
-                )}
-
-                {(activeThreadForMute || mutedThreadEntries.length > 0) && (
-                  <SettingSection title="静音">
-                    {activeThreadForMute && (
-                      <SettingRow
-                        label="静音当前对话"
-                        detail={activeThreadForMute.title}
-                        last={mutedThreadEntries.length === 0}
-                      >
-                        <SettingToggle
-                          testId="notify-mute-current"
-                          label={`静音「${activeThreadForMute.title}」`}
-                          checked={isThreadMuted(accountKey, activeThreadForMute.id)}
-                          onToggle={() => toggleThreadMuted(accountKey, activeThreadForMute.id)}
-                        />
-                      </SettingRow>
-                    )}
-                    {mutedThreadEntries.map((entry, idx) => (
-                      <SettingRow
-                        key={entry.id}
-                        label={entry.title}
-                        last={idx === mutedThreadEntries.length - 1}
-                      >
-                        <button
-                          type="button"
-                          data-testid={`unmute:${entry.id}`}
-                          className="btn btn--secondary btn--sm"
-                          style={{ minHeight: 30, padding: "0 10px", fontSize: 12.5 }}
-                          onClick={() => toggleThreadMuted(accountKey, entry.id)}
-                        >
-                          取消静音
-                        </button>
-                      </SettingRow>
-                    ))}
-                  </SettingSection>
-                )}
-
-                <SettingSection title="锁屏与系统提醒">
-                  <p
-                    data-testid="notify-lockscreen-note"
-                    style={{ margin: 0, fontSize: 12.5, lineHeight: 1.6, color: "var(--description)" }}
-                  >
-                    锁屏预览与勿扰模式由系统通知设置管理，应用内不提供系统锁屏开关。
-                  </p>
-                </SettingSection>
-              </div>
+              <NotificationsPage source={source} accountKey={accountKey} activeThreadId={activeThreadId} pushEnv={pushEnvOverride} />
             )}
 
             {/* ---- 8. 用量与来源 (`UsageSources.tsx`) ---- */}
