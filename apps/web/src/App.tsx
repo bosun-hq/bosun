@@ -680,7 +680,7 @@ function BosunShell({
         }
         setAuth({
           status: "unauthenticated",
-          notice: signOutError ?? "已退出登录。",
+          notice: signOutError ?? "已退出登录。这台电脑上的会话都还在，不登录也能继续使用，换一个账号登录不会看到它们。",
           canRetryRestore: false,
         });
         return;

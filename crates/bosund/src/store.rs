@@ -158,6 +158,16 @@ impl EventStore {
                envelope  TEXT NOT NULL,
                PRIMARY KEY (thread_id, epoch, seq)
              ) WITHOUT ROWID;
+             -- What the relay has confirmed lately, for an app on this computer while the relay is away.
+             CREATE TABLE IF NOT EXISTS uplink_sent (
+               n         INTEGER PRIMARY KEY AUTOINCREMENT,
+               thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+               epoch     INTEGER NOT NULL,
+               seq       INTEGER NOT NULL,
+               bytes     INTEGER NOT NULL,
+               envelope  TEXT NOT NULL,
+               UNIQUE (thread_id, epoch, seq)
+             );
              CREATE TABLE IF NOT EXISTS uplink_cursor (
                thread_id TEXT PRIMARY KEY REFERENCES threads(thread_id) ON DELETE CASCADE,
                epoch     INTEGER NOT NULL,
@@ -619,10 +629,47 @@ impl EventStore {
             params![thread_id, epoch as i64, seq as i64],
         )?;
         tx.execute(
+            "INSERT OR REPLACE INTO uplink_sent (thread_id, epoch, seq, bytes, envelope)
+             SELECT thread_id, epoch, seq, length(envelope), envelope FROM uplink_outbox
+             WHERE thread_id = ?1 AND (epoch, seq) <= (?2, ?3) ORDER BY epoch, seq",
+            params![thread_id, epoch as i64, seq as i64],
+        )?;
+        tx.execute(
             "DELETE FROM uplink_outbox WHERE thread_id = ?1 AND (epoch, seq) <= (?2, ?3)",
             params![thread_id, epoch as i64, seq as i64],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Sealed records after a position, whether the relay has them or not. The oldest may be gone.
+    pub(crate) fn sealed_after(
+        &self,
+        thread_id: &str,
+        (epoch, seq): (u64, u64),
+        limit: usize,
+    ) -> Result<Vec<(u64, u64, String)>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "SELECT epoch, seq, envelope FROM uplink_sent WHERE thread_id = ?1 AND (epoch, seq) > (?2, ?3)
+             UNION ALL
+             SELECT epoch, seq, envelope FROM uplink_outbox WHERE thread_id = ?1 AND (epoch, seq) > (?2, ?3)
+             ORDER BY epoch, seq LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(params![thread_id, epoch as i64, seq as i64, limit as i64], |r| {
+            Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64, r.get(2)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Forgets the oldest sealed records that the relay has, down to `max_bytes`.
+    pub(crate) fn trim_sent(&self, max_bytes: u64) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "DELETE FROM uplink_sent WHERE n <= (
+               SELECT n FROM (SELECT n, SUM(bytes) OVER (ORDER BY n DESC) AS total FROM uplink_sent)
+               WHERE total > ?1 ORDER BY n DESC LIMIT 1)",
+            [max_bytes as i64],
+        )?;
         Ok(())
     }
 

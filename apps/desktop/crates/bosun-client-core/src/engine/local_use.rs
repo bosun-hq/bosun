@@ -104,6 +104,8 @@ impl ClientEngine {
             .map(|dir| dir.join("local-relay.sock"))
             .ok_or_else(|| local_error("local_service_failed"))?;
 
+        // A sign-out may have been cut off before the daemon heard of it.
+        self.finish_leaving_account().await;
         // The probes and the service install block, so they stay off the async threads.
         let started = tokio::task::spawn_blocking(move || {
             let status = editor::inspect_local_daemon(socket_dir.as_deref(), home.as_deref());

@@ -8975,8 +8975,11 @@ barrier. Closing one client does not authorize wiping that daemon.
   thread keys, staged enrollment and rotation data, and Bosun-owned local
   account state. This includes projections, cursors, drafts, pending commands,
   receipts, cached attachments, local profile and any associated database
-  sidecars. A daemon purges its own Bosun-owned enrollment data when locally
-  signed out. Preserve other enrollments, device-wide preferences, user project
+  sidecars. A daemon removes its credentials and account keys, and keeps the
+  conversations of its machine for local use as §11.15.3 says. It erases them
+  only when the operator asks for that by a separate, confirmed command
+  (`bosun sign-out --erase-conversations`). A wipe marker says which of the two
+  it is, and a marker that does not say so keeps them. Preserve other enrollments, device-wide preferences, user project
   files and external runtime data. Release in-memory references to signing and
   decryption state. If cleanup abandons a pending key, remaining eligible
   holders follow the abandoned-key rule (§11.9). Key material, grants and wipe
@@ -10403,6 +10406,12 @@ A desktop app running on the same host as its bundled `bosund` MAY operate witho
   4. **Protocol challenge-response**: after OS-level checks succeed, the socket executes the standard `hello` → `challenge` → `auth` → `welcome` exchange (§11.10) bound to a synthetic local endpoint URI (`unix://local-relay/<instanceId>`), verifying both devices against the signed `DeviceList`.
 - Framing: UTF-8 newline-delimited JSON (`\n`), max frame size matching §11.13 (`MAX_ENVELOPE_BYTES` / `MAX_DIRECT_BYTES`).
 - **Dual-path preference and deduplication**: when signed in to a remote account, the client prefers the same-host Unix socket for its local `bosund` even while the remote relay is offline. Both client and `bosund` deduplicate identical records by `(thread, epoch, seq)` and identical commands/results by `(from, id)`.
+- **The user's account on the socket**: `local_status_result` carries `accountPath: true` once `bosund` serves the threads of its `pairedAccount` here. A client MUST NOT sign in with that account without it. `bosund` accepts every device that the account's device list has, and disconnects one that is removed. It closes these sessions when the machine leaves the account. The rules of this way are:
+  - `bosund` serves `devs`, `grants` and `discs` with what it holds. Positions are its own, so `grants` returns everything for the device, and `grants_end.next` repeats the `after` of the request.
+  - `cmd` is accepted for this machine only. `sub` serves the sealed envelopes that this machine writes for the account, byte for byte those that go to the relay, and then every new one and the live frames. With `recent: true` a backlog of 200 records or more is left out, because the relay sends it anyway.
+  - Everything else is answered with the error `unavailable` and belongs to the relay.
+  - A client that has both ways sends a command for this machine to the socket. It sends it to the relay as well if the socket closes before the command was `queued`. The lists, ends and presence of the relay count while the relay is connected.
+  - `bosund` MAY drop the oldest sealed envelopes that the relay has confirmed. A client then has them from its own store or from the relay.
 - **Instance fencing**: the local socket `welcome` includes `daemonInstanceId` (opaque random UUID per daemon start) and `generation` (monotonic integer from the local takeover manifest). A client rejects frames from a superseded `daemonInstanceId` so a shutting-down daemon cannot clobber or duplicate work after an atomic takeover.
 
 #### 11.15.3 Sign-in upgrade and sign-out
@@ -10411,7 +10420,10 @@ A desktop app running on the same host as its bundled `bosund` MAY operate witho
   - For a new or existing account, once the desktop client itself is verified on that account (via first-device genesis, recovery code, or cross-device 6-digit SAS approval), the client MAY automatically enroll the same-host bundled `bosund` over the verified local socket without a second approval prompt.
   - Cross-device enrollment (another Mac or iPhone) STILL requires explicit 6-digit SAS verification and user approval (§11.8).
   - Pre-sign-in local threads remain stored locally under the local identity ("local threads"), remain usable, and MUST NOT be uploaded to the remote account by default.
-- On sign-out, account credentials, remote device lists, and account caches are cleared, and the desktop client returns to local mode without deleting local-mode threads or data belonging to other accounts.
+- On sign-out, account credentials, remote device lists, and account caches are cleared, and the desktop client and `bosund` return to local mode without deleting local-mode threads or data belonging to other accounts.
+- The machine's conversations stay readable and usable after it leaves an account. For each thread of that account that the machine wrote, `bosund` opens the records it holds, and seals them again in a local thread of its own. The id and key of that thread are derived from the machine's own secret, the local account and the thread it was made from, so a repeated or interrupted sign-out makes no second one. It continues the same native session in the same folder.
+- These local threads are kept for the account they came from. They MUST NOT be copied to or shown under another account. While the machine is in another account they stay on its disk and are not served. When the machine is back in the account they came from, what was added to them is carried into the original threads, and the local ones are no longer served.
+- A client that has no key for the local account of its machine, for example after its app data was removed, MAY send `local_bootstrap` with `replace` set to the id of the existing local account. `bosund` accepts it only over the verified socket of §11.15.2, only while it is in no account, and only when `replace` names the account it has. It then starts the new local account and keeps the conversations.
 
 ## 12. Open questions
 

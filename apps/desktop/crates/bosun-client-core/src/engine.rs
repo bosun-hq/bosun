@@ -67,7 +67,7 @@ use crate::pairing::{
 };
 use crate::power;
 #[cfg(unix)]
-use crate::relay::{prepare_local_direct_relay, spawn_local_unix_relay};
+use crate::relay::{prepare_local_direct_relay, spawn_account_link, spawn_local_unix_relay};
 use crate::relay::{
     BLOB_EXCHANGE_ID_PREFIX, BackoffSchedule, RelayClient, RelayClientConfig, RelayError,
     RelayEvent, RelayHandle, RelayOutbound, RelayWireMessage, build_signed_command, build_signed_command_with_checkpoint,
@@ -90,6 +90,7 @@ mod account_settings;
 mod device_profiles;
 mod ended_threads;
 mod follow_ups;
+mod local_sign_out;
 mod local_use;
 mod machine_invite;
 mod snapshots;
@@ -2059,6 +2060,8 @@ struct EngineInner {
     oauth_returned: Arc<Notify>,
     tx: broadcast::Sender<AppState>,
     watch_tx: watch::Sender<AppState>,
+    /// Held while this computer is taken out of an account.
+    leaving: tokio::sync::Mutex<()>,
 }
 
 /// Thread-safe, cheaply cloneable Bosun Desktop client engine for GPUI.
@@ -2079,6 +2082,7 @@ impl ClientEngine {
         let hlc_clock = HlcClock::new(identity.device.clone());
 
         let inner = EngineInner {
+            leaving: Default::default(),
             data: Mutex::new(EngineData {
                 mode: EngineMode::Demo,
                 state: world.state,
@@ -2559,6 +2563,7 @@ impl ClientEngine {
 
         Ok(Self {
             inner: Arc::new(EngineInner {
+                leaving: Default::default(),
                 data: Mutex::new(engine_data),
                 store: Mutex::new(Some(store)),
                 credentials: config.credentials,
@@ -6274,7 +6279,7 @@ impl ClientEngine {
             }
 
             ClientAction::SignOut => {
-                self.sign_out_live()?;
+                self.sign_out_here().await?;
                 Ok(ActionOutcome::Ok)
             }
 
@@ -6410,7 +6415,21 @@ impl ClientEngine {
             backoff: BackoffSchedule::default(),
             handshake_timeout: Duration::from_secs(10),
         };
-        let (handle, mut events) = RelayClient::spawn(cfg)?;
+        #[cfg(unix)]
+        let socket = {
+            let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let signed_in = matches!(d.state.auth_state, AuthState::SignedIn { .. });
+            editor::resolve_local_socket_dir(d.local_socket_dir.as_deref())
+                .filter(|_| signed_in)
+                .map(|dir| dir.join("local-relay.sock"))
+        };
+        #[cfg(not(unix))]
+        let socket: Option<PathBuf> = None;
+        let (handle, mut events) = match socket {
+            #[cfg(unix)]
+            Some(socket) => spawn_account_link(cfg, socket)?,
+            _ => RelayClient::spawn(cfg)?,
+        };
         {
             let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
             guard.relay_handle = Some(handle);
@@ -9646,6 +9665,7 @@ impl ClientEngine {
         if trigger_local_reconcile {
             let engine = self.clone();
             tokio::spawn(async move {
+                engine.finish_leaving_account().await;
                 let _ = engine.reconcile_local_machine_and_offer(false).await;
             });
         }

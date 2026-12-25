@@ -6,6 +6,8 @@ pub const VERSION: &str = env!("BOSUN_VERSION");
 pub const BUILD_COMMIT: Option<&str> = option_env!("BOSUN_BUILD_COMMIT");
 
 mod account_copies;
+mod account_door;
+mod kept_threads;
 mod account_store;
 mod agent_session;
 pub mod approvals;

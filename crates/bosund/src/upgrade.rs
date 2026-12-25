@@ -1668,6 +1668,8 @@ pub struct UpgradeContext {
     pub on_upgraded: Option<Arc<dyn Fn(UpgradedAccountInfo) + Send + Sync>>,
     /// Optional notification fired after a durable `detach` completes.
     pub on_detached: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    /// Stops the daemon after it left an account that had removed this device.
+    pub on_new_device: Option<Arc<dyn Fn() + Send + Sync>>,
     serialize: Arc<AsyncMutex<()>>,
 }
 
@@ -1684,6 +1686,7 @@ impl UpgradeContext {
             migrate_local_store: true,
             on_upgraded: None,
             on_detached: None,
+            on_new_device: None,
             serialize: Arc::new(AsyncMutex::new(())),
         }
     }
@@ -1833,6 +1836,7 @@ fn persist_upgrade_commit(
 
 fn persist_upgrade_detach(
     ctx: &UpgradeContext,
+    account: &str,
     stored_origin_account: Option<&str>,
     fallback_local_account: &str,
 ) -> Result<(), IdentityError> {
@@ -1847,8 +1851,12 @@ fn persist_upgrade_detach(
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| IdentityError::invalid(e.to_string()))?;
-        for k in ["local_attached_account", "pair_relay", "pair_checkpoint"] {
+        for k in ["local_attached_account", "pair_relay", "pair_checkpoint", crate::sign_out::REFUSED] {
             tx.execute("DELETE FROM local_relay_state WHERE k = ?1", [k])
+                .map_err(|e| IdentityError::invalid(e.to_string()))?;
+        }
+        if account != restore_account {
+            tx.execute("DELETE FROM local_relay_devs WHERE account = ?1", [account])
                 .map_err(|e| IdentityError::invalid(e.to_string()))?;
         }
         if is_account_id(restore_account) {
@@ -1969,13 +1977,31 @@ pub async fn perform_local_account_upgrade(
                 "account relay changed",
             ));
         }
+        let new_device = crate::sign_out::is_removed_by_account(&ctx.paths);
+        if new_device {
+            crate::sign_out::ask_for_new_device(&ctx.paths)
+                .map_err(|e| IdentityError::invalid(format!("save sign-out failed: {e}")))?;
+        }
         persist_upgrade_detach(
             ctx,
+            &req.account,
             stored.local_origin_account.as_deref(),
             &req.local_account,
         )?;
+        crate::sign_out::remove_account_credentials(&ctx.paths);
         if let Some(ref cb) = ctx.on_detached {
             cb(&req.account);
+        }
+        if new_device {
+            // The account no longer takes this device, so the daemon starts again as a new one.
+            if let Some(restart) = ctx.on_new_device.clone() {
+                tokio::spawn(async move {
+                    // The answer goes out first.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    restart();
+                });
+            }
+            return Ok(json!({ "device": ctx.identity.device, "restarts": true }));
         }
         return Ok(json!({ "device": ctx.identity.device }));
     }
