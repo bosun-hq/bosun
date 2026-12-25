@@ -22,8 +22,9 @@ concurrency:
 jobs:
   macos:
     if: github.event_name == 'push' && github.event.deleted == false || github.event_name == 'pull_request' && !github.event.pull_request.draft
-    runs-on: macos-26
-    timeout-minutes: 60
+    # Apple Silicon runners are often unavailable, so this cross-compiles on Intel.
+    runs-on: macos-26-intel
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -49,8 +50,7 @@ jobs:
       - run: bun install --frozen-lockfile
       - name: Install the pinned Rust toolchain
         run: |
-          test "$(uname -m)" = arm64
-          rustup toolchain install 1.100.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal --target aarch64-apple-darwin
           echo 'RUSTUP_TOOLCHAIN=1.100.0' >> "$GITHUB_ENV"
       - name: Build the daemon
         run: |
@@ -78,7 +78,9 @@ jobs:
           for binary in "$app/Contents/MacOS/bosun-desktop" "$app/Contents/Helpers/bosun"; do
             test "$(lipo -archs "$binary")" = arm64
           done
-          test "$("$app/Contents/Helpers/bosun" version)" = "bosun $VERSION"
+          # An Intel runner cannot start the arm64 binaries, so check their signatures instead.
+          codesign --verify --strict "$app/Contents/Helpers/bosun"
+          codesign --verify --deep --strict "$app"
           test "$(plutil -extract BosunReleaseLabel raw "$app/Contents/Info.plist")" = "$LABEL"
           ditto -c -k --keepParent "$app" "dist/upload/Bosun-$LABEL-macOS-arm64.zip"
           cd dist/upload
