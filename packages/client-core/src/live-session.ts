@@ -269,6 +269,8 @@ export interface WebLiveSessionOptions {
 }
 
 const SETTING_WAITING_MESSAGES = "waiting_messages.v0";
+/** Stands in until the conversation's own title or its first message has been read. */
+const UNREAD_TITLE = "正在读取的会话";
 const SETTING_DEVS_CACHE = "sync.devs.v0";
 const SETTING_DEVICE_PROFILE_REV = "device_profile_rev.v0";
 const SETTING_GRANTS_CACHE = "sync.grants.v0";
@@ -3764,7 +3766,7 @@ export class WebLiveSession implements BosunDataSource {
     return {
       summary: {
         id: threadId,
-        title: threadId,
+        title: UNREAD_TITLE,
         location: {
           machineId,
           machineName: this.machinesMap.get(machineId)?.name ?? machineId,
@@ -4082,8 +4084,8 @@ export class WebLiveSession implements BosunDataSource {
       }
       if (this.projectQueuedMessage(snap, body)) return;
       const text = (body.data as Record<string, unknown> | undefined)?.text;
-      if (snap.summary.title === threadId && typeof text === "string") {
-        snap.summary.title = titleFromMessage(text) || threadId;
+      if (snap.summary.title === UNREAD_TITLE && typeof text === "string") {
+        snap.summary.title = titleFromMessage(text) || UNREAD_TITLE;
       }
     }
     if (body.kind === "workspace" || body.kind === "workspace_attachment") {

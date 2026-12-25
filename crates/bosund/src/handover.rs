@@ -2,13 +2,16 @@
 //! app of this computer is closed.
 //!
 //! Only a client may add a device to the account's list (§11.2). The app therefore gives its own client
-//! identity to the daemon of the same computer, over the verified local socket, at each of its starts. The
-//! daemon keeps it in memory only, connects with it only while the app does not, does nothing with it but
+//! identity to the daemon of the same computer, over the verified local socket, at each of its starts. A
+//! daemon that started without it, as after a restart of the computer, runs the app without a window, which
+//! reads the identity from where only the app can and hands it over. The daemon keeps it in memory only, connects with it only while the app does not, does nothing with it but
 //! answer sign-ins, and forgets it when it stops, when this machine leaves the account or when the account
 //! removed that client.
 
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Notify};
@@ -35,6 +38,11 @@ const CLOCK_SKEW_MS: i64 = 60_000;
 const GRANTS_AT_ONCE: usize = 16;
 /// The joiner waits 30 seconds for the end. Older conversations' keys may follow it.
 const GRANT_TIME: Duration = Duration::from_secs(12);
+
+/// The app may be locked out for a moment, or open and about to hand its identity over.
+const APP_TRIES: u32 = 5;
+const APP_PAUSE: Duration = Duration::from_secs(30);
+const APP_TIME: Duration = Duration::from_secs(40);
 
 type Socket = RemoteUpgradeSocket;
 
@@ -91,11 +99,19 @@ pub(crate) struct Handover {
     key: Mutex<Option<Key>>,
     answered: Mutex<Answered>,
     changed: Notify,
+    /// The desktop app that this daemon came with.
+    app: Option<PathBuf>,
 }
 
 impl Handover {
     pub(crate) fn new(machine: &str) -> Arc<Self> {
-        Arc::new(Self { machine: machine.to_owned(), key: Mutex::default(), answered: Mutex::default(), changed: Notify::new() })
+        Arc::new(Self {
+            machine: machine.to_owned(),
+            key: Mutex::default(),
+            answered: Mutex::default(),
+            changed: Notify::new(),
+            app: std::env::current_exe().and_then(|path| path.canonicalize()).ok().and_then(|path| app_of(&path)),
+        })
     }
 
     /// Takes the app's identity. The caller has verified that the message came from this user's app.
@@ -128,9 +144,29 @@ impl Handover {
 
     pub(crate) async fn run(self: Arc<Self>, broker: Arc<LocalRelayBroker>, bridge: Arc<DeviceDirectBridge>, mut shutdown: watch::Receiver<bool>) {
         let mut backoff = POLL;
+        let mut app = self.app.clone();
+        let mut tries = 0;
+        let mut next_try = Instant::now();
         loop {
             let key = self.key.lock().unwrap().clone();
             let mut wait = POLL;
+            if key.is_some() {
+                // Whoever withdraws it later meant that, so the app is not asked again.
+                app = None;
+            } else if let Some(path) = &app {
+                if broker.attached_account().is_some() && bridge.is_remote_connected() && Instant::now() >= next_try {
+                    let given = tokio::select! {
+                        given = ask_app(path) => given,
+                        _ = shutdown.wait_for(|stop| *stop) => return,
+                    };
+                    tries += 1;
+                    next_try = Instant::now() + APP_PAUSE;
+                    if given || tries == APP_TRIES {
+                        info!(given, "asked the app for the keys to answer sign-ins with");
+                        app = None;
+                    }
+                }
+            }
             if let Some(key) = key {
                 if broker.attached_account().as_deref() != Some(key.account.as_str()) {
                     self.forget();
@@ -257,6 +293,23 @@ impl Handover {
         current.trusted = list.checkpoint()?;
         Ok(())
     }
+}
+
+/// `Bosun.app/Contents/Helpers/bosun` belongs to `Bosun.app/Contents/MacOS/bosun-desktop`. Elsewhere they are neighbours.
+fn app_of(daemon: &Path) -> Option<PathBuf> {
+    let folder = daemon.parent()?;
+    [folder.parent()?.join("MacOS/bosun-desktop"), folder.join("bosun-desktop")].into_iter().find(|path| path.is_file())
+}
+
+async fn ask_app(app: &Path) -> bool {
+    let run = tokio::process::Command::new(app)
+        .arg("--hand-over")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status();
+    matches!(tokio::time::timeout(APP_TIME, run).await, Ok(Ok(status)) if status.success())
 }
 
 fn announced(key: &Key, machine: &str, message: &Value, now: i64) -> Option<Announced> {

@@ -9,7 +9,7 @@ use std::io::{self, BufRead, Write};
 use bosun_client_core::ClientAction;
 use bosun_client_core::bosun_protocol::join_request;
 use bosun_desktop::{
-    DesktopWebHost, LaunchConfig, RuntimeBridge, init_desktop_engine, resolve_web_dist_dir,
+    DesktopWebHost, LaunchConfig, RuntimeBridge, hand_over, init_desktop_engine, resolve_web_dist_dir,
 };
 use serde_json::{Value, json};
 
@@ -22,6 +22,9 @@ fn main() {
         std::env::var("BOSUN_CLIENT_CREDENTIAL_KEY_FILE").ok(),
     );
 
+    if config.hand_over {
+        std::process::exit(i32::from(!hand_over(&config)));
+    }
     let (engine, should_auto_connect) = match init_desktop_engine(&config) {
         Ok(res) => res,
         Err(err) => {

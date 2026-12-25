@@ -113,6 +113,24 @@ pub fn open_readable_profile(
     credentials: Arc<dyn CredentialStore>,
     config: impl Fn(PathBuf, Arc<dyn CredentialStore>) -> LiveEngineConfig,
 ) -> Result<ClientEngine, EngineError> {
+    open_profile(root, credentials, config, true)
+}
+
+/// The same for work without a window, where nobody could sign in: it never starts a new profile.
+pub fn open_existing_profile(
+    root: &Path,
+    credentials: Arc<dyn CredentialStore>,
+    config: impl Fn(PathBuf, Arc<dyn CredentialStore>) -> LiveEngineConfig,
+) -> Result<ClientEngine, EngineError> {
+    open_profile(root, credentials, config, false)
+}
+
+fn open_profile(
+    root: &Path,
+    credentials: Arc<dyn CredentialStore>,
+    config: impl Fn(PathBuf, Arc<dyn CredentialStore>) -> LiveEngineConfig,
+    may_start_new: bool,
+) -> Result<ClientEngine, EngineError> {
     let open = |profile: u32| {
         let directory = if profile == 1 { root.to_owned() } else { root.join(format!("{FOLDER}{profile}")) };
         let own = Arc::new(ProfileCredentials {
@@ -130,7 +148,7 @@ pub fn open_readable_profile(
     let known = profiles(root);
     for profile in &known {
         match open(*profile) {
-            Err(error) if is_unreadable(&error) => {
+            Err(error) if may_start_new && is_unreadable(&error) => {
                 tracing::warn!(%error, profile, "this build can't read the profile and leaves it as it is");
             }
             opened => return opened,

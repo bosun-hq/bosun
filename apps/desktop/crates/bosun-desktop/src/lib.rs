@@ -24,7 +24,7 @@ pub use app::{
 };
 pub use config::{
     AppView, LaunchConfig, SettingsPage, ShortcutIntent, ShortcutOutcome, UiShellMode,
-    init_desktop_engine,
+    hand_over, init_desktop_engine,
 };
 pub use runtime_bridge::RuntimeBridge;
 #[cfg(feature = "gui")]

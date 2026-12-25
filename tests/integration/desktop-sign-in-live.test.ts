@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createDevice, runPairJoiner, WebSocketRendezvous, type DeviceIdentity } from "@bosun/identity";
@@ -239,66 +239,81 @@ describe("signing in is the only step", () => {
     expect(active(a.live)).toEqual(before);
   }, 60_000);
 
+  /** A computer with the app and its daemon. */
+  const computer = () => {
+    const root = mkdtempSync(join(tmpdir(), "bosun-handover-"));
+    cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    const [home, run, dist, bin, codex] = ["home", "run", "dist", "bin", ".codex"].map(name => join(root, name)) as [string, string, string, string, string];
+    for (const dir of [home, run, dist, bin, codex]) Bun.spawnSync(["mkdir", "-m", "700", dir]);
+    writeFileSync(join(dist, "index.html"), "<html><head></head><body></body></html>");
+    writeFileSync(join(root, "cred.key"), new Uint8Array(32).fill(7), { mode: 0o600 });
+    writeFileSync(join(codex, "auth.json"), "{}");
+    // As in the installed app, where the daemon finds the app beside it.
+    const daemonBin = join(root, "bosun");
+    copyFileSync(BOSUND_BIN, daemonBin);
+    symlinkSync(PROBE_BIN, join(root, "bosun-desktop"));
+    symlinkSync(join(import.meta.dir, "rust-daemon.fixture.ts"), join(bin, "codex"));
+    const daemons = () => Bun.spawnSync(["pgrep", "-f", `${daemonBin} daemon`]).stdout.toString().split("\n").map(Number).filter(Boolean);
+    cleanup.push(() => daemons().forEach(id => process.kill(id)));
+
+    const env = { ...process.env, HOME: root, CODEX_HOME: codex, PATH: `${bin}:${process.env.PATH}`, BOSUN_HOME: home, BOSUN_LOCAL_SOCKET_DIR: run, BOSUN_CLIENT_CREDENTIAL_KEY_FILE: join(root, "cred.key") };
+
+    const openApp = async (data = "app") => {
+      const proc = Bun.spawn(
+        [PROBE_BIN, "--relay", wsUrl, "--data-dir", join(root, data), "--credential-key-file", join(root, "cred.key"), "--web-dist", dist],
+        {
+          stdin: "pipe", stdout: "pipe", stderr: "inherit",
+          env: { ...env, BOSUN_BUNDLED_CLI_BIN: daemonBin, BOSUN_CLIENT_DATA_DIR: join(root, data), BOSUN_ALLOW_UNSIGNED_LOCAL_PEER: "1" },
+        },
+      );
+      const reader = proc.stdout.getReader();
+      let text = "";
+      while (!text.includes("\n")) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error("the app stopped");
+        text += new TextDecoder().decode(value);
+      }
+      const ready = JSON.parse(text.split("\n")[0]!) as { webHostUrl: string; webBootstrapUrl: string };
+      const html = await (await fetch(ready.webBootstrapUrl)).text();
+      const { token } = JSON.parse(/__BOSUN_DESKTOP_BRIDGE__\s*=\s*(?:Object\.freeze\()?(\{[^)]+\})/.exec(html)![1]!) as { token: string };
+      const fetchImpl: FetchLike = (input, init = {}) => {
+        const headers = new Headers(init.headers);
+        headers.set("Origin", ready.webHostUrl);
+        headers.set("X-Bosun-Desktop-Token", token);
+        return fetch(input, { ...init, headers });
+      };
+      const state = await (await fetchImpl(`${ready.webHostUrl}/api/desktop/state`)).json();
+      const app = new DesktopBridgeDataSource({ baseUrl: ready.webHostUrl, token, client: "bosun-desktop" }, state as never, { fetchImpl });
+      app.startEvents();
+      const quit = async () => {
+        app.close();
+        proc.kill();
+        await proc.exited;
+      };
+      cleanup.push(quit);
+      return { app, quit };
+    };
+    const signInApp = async (app: DesktopBridgeDataSource, email: string) => {
+      await app.sendDesktopEmailOtp(origin, email);
+      const outcome = await app.signInDesktopEmailOtp(origin, email, auth.sent.get(email)!);
+      expect(outcome.kind).toBe("signedIn");
+      await waitFor(() => app.connection() === "connected");
+      return outcome.accountId;
+    };
+    /** What a restart of the computer does: the app stays closed, and the daemon starts by itself. */
+    const restart = async () => {
+      const before = daemons();
+      before.forEach(id => process.kill(id));
+      await waitFor(() => daemons().length === 0);
+      Bun.spawn([daemonBin, "daemon"], { env: { ...env, BOSUN_CLIENT_DATA_DIR: join(root, "app") }, stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+    };
+    return { openApp, signInApp, restart };
+  };
+
   test.skipIf(!existsSync(PROBE_BIN) || !existsSync(BOSUND_BIN))(
     "with the app closed, the daemon of a joined computer lets a phone in; one entry after signing in again; the computer changes accounts on request",
     async () => {
-      const root = mkdtempSync(join(tmpdir(), "bosun-handover-"));
-      cleanup.push(() => rmSync(root, { recursive: true, force: true }));
-      const [home, run, dist, bin, codex] = ["home", "run", "dist", "bin", ".codex"].map(name => join(root, name)) as [string, string, string, string, string];
-      for (const dir of [home, run, dist, bin, codex]) Bun.spawnSync(["mkdir", "-m", "700", dir]);
-      writeFileSync(join(dist, "index.html"), "<html><head></head><body></body></html>");
-      writeFileSync(join(root, "cred.key"), new Uint8Array(32).fill(7), { mode: 0o600 });
-      writeFileSync(join(codex, "auth.json"), "{}");
-      symlinkSync(join(import.meta.dir, "rust-daemon.fixture.ts"), join(bin, "codex"));
-      cleanup.push(() => {
-        const pid = Bun.spawnSync(["pgrep", "-f", BOSUND_BIN]).stdout.toString().split("\n").map(Number).filter(Boolean)
-          .filter(id => { try { return readFileSync(`/proc/${id}/environ`, "utf8").includes(home); } catch { return false; } });
-        for (const id of pid) process.kill(id);
-      });
-
-      const openApp = async (data = "app") => {
-        const proc = Bun.spawn(
-          [PROBE_BIN, "--relay", wsUrl, "--data-dir", join(root, data), "--credential-key-file", join(root, "cred.key"), "--web-dist", dist],
-          {
-            stdin: "pipe", stdout: "pipe", stderr: "inherit",
-            env: { ...process.env, HOME: root, CODEX_HOME: codex, PATH: `${bin}:${process.env.PATH}`, BOSUN_HOME: home, BOSUN_LOCAL_SOCKET_DIR: run, BOSUN_BUNDLED_CLI_BIN: BOSUND_BIN, BOSUN_ALLOW_UNSIGNED_LOCAL_PEER: "1" },
-          },
-        );
-        const reader = proc.stdout.getReader();
-        let text = "";
-        while (!text.includes("\n")) {
-          const { value, done } = await reader.read();
-          if (done) throw new Error("the app stopped");
-          text += new TextDecoder().decode(value);
-        }
-        const ready = JSON.parse(text.split("\n")[0]!) as { webHostUrl: string; webBootstrapUrl: string };
-        const html = await (await fetch(ready.webBootstrapUrl)).text();
-        const { token } = JSON.parse(/__BOSUN_DESKTOP_BRIDGE__\s*=\s*(?:Object\.freeze\()?(\{[^)]+\})/.exec(html)![1]!) as { token: string };
-        const fetchImpl: FetchLike = (input, init = {}) => {
-          const headers = new Headers(init.headers);
-          headers.set("Origin", ready.webHostUrl);
-          headers.set("X-Bosun-Desktop-Token", token);
-          return fetch(input, { ...init, headers });
-        };
-        const state = await (await fetchImpl(`${ready.webHostUrl}/api/desktop/state`)).json();
-        const app = new DesktopBridgeDataSource({ baseUrl: ready.webHostUrl, token, client: "bosun-desktop" }, state as never, { fetchImpl });
-        app.startEvents();
-        const quit = async () => {
-          app.close();
-          proc.kill();
-          await proc.exited;
-        };
-        cleanup.push(quit);
-        return { app, quit };
-      };
-      const signInApp = async (app: DesktopBridgeDataSource, email: string) => {
-        await app.sendDesktopEmailOtp(origin, email);
-        const outcome = await app.signInDesktopEmailOtp(origin, email, auth.sent.get(email)!);
-        expect(outcome.kind).toBe("signedIn");
-        await waitFor(() => app.connection() === "connected");
-        return outcome.accountId;
-      };
-
+      const { openApp, signInApp } = computer();
       const email = "handover-mac@example.test";
       const { app, quit } = await openApp();
       // A conversation from before there was an account.
@@ -393,5 +408,38 @@ describe("signing in is the only step", () => {
       await waitFor(() => live.machines().every(m => !m.online));
     },
     180_000,
+  );
+
+  test.skipIf(!existsSync(PROBE_BIN) || !existsSync(BOSUND_BIN))(
+    "after a restart of the computer, a phone gets in without the app being opened",
+    async () => {
+      const mac = computer();
+      const { app, quit } = await mac.openApp();
+      const email = "handover-restart@example.test";
+      const account = await mac.signInApp(app, email);
+      await app.answerLocalMachineOffer(true);
+      const machine = await waitFor(() => app.machines().find(m => m.online)?.id);
+      const phone = browser();
+      await signIn(phone.client, email);
+      const sponsorOnline = async () => (await phone.client.lookupAccount()).sponsorOnline;
+
+      // While the app is open it holds its data for itself, and tells a daemon that starts again by itself.
+      await mac.restart();
+      await waitFor(() => app.machines().some(m => m.id === machine && !m.online));
+      await waitFor(() => app.machines().some(m => m.id === machine && m.online), 30_000);
+      await Bun.sleep(1_000);
+      await quit();
+      await waitFor(async () => !(await sponsorOnline()));
+      await waitFor(sponsorOnline, 20_000);
+
+      await mac.restart();
+      await waitFor(async () => !(await sponsorOnline()));
+      await waitFor(sponsorOnline, 20_000);
+      const joining = await phone.client.startSecondaryPairing({ accountId: account });
+      const { live } = await openSession(account, joining.device, (await joining.waitForCompletion()).list.entries);
+      await waitFor(() => live.machines().some(m => m.id === machine && m.online));
+      expect(active(live)).toHaveLength(3);
+    },
+    120_000,
   );
 });

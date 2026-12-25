@@ -30,6 +30,7 @@ export function AccountSwitchDialog({ bridge }: { bridge: DesktopBridgeDataSourc
       <Bullets lines={[
         `这台电脑会离开 ${question.from}${question.to ? `，加入 ${question.to}` : "，加入新账号"}`,
         question.threads > 0 ? `原来账号留在这台电脑上的 ${question.threads} 个会话副本会被删除` : undefined,
+        `${question.from} 里还会列出这台电脑，显示离线。以后不用了，可以在那个账号的“账号与设备”里移除`,
         "在这台电脑上运行过的会话都还在，新账号里看不到它们",
       ]} />
     </Modal>

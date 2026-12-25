@@ -36,6 +36,26 @@ fn connect_daemon(socket_dir: Option<&std::path::Path>) -> Result<(editor::Local
     Ok((client, status))
 }
 
+#[cfg(unix)]
+fn lend(mut message: Value, account: &str, sockets: Option<&std::path::Path>) -> bool {
+    // A daemon that just joined takes a moment to say which account it is in.
+    for _ in 0..60 {
+        let Ok((mut daemon, status)) = connect_daemon(sockets) else {
+            return false;
+        };
+        match status["pairedAccount"].as_str() {
+            Some(paired) if paired == account => {
+                message["daemonInstanceId"] = status["daemonInstanceId"].clone();
+                return ask_daemon(&mut daemon, &message, "local_handover_key_ok").is_ok();
+            }
+            // Never to a daemon of another account.
+            Some(_) => return false,
+            None => std::thread::sleep(Duration::from_millis(500)),
+        }
+    }
+    false
+}
+
 impl ClientEngine {
     /// Hands the account's keys to a device that signed in. The relay repeats an open announcement on
     /// every connection, so each is answered once.
@@ -139,49 +159,39 @@ impl ClientEngine {
         }
     }
 
+    /// The keys of this app, as the daemon takes them. None while this app has no place in an account.
+    #[cfg(unix)]
+    fn identity_to_lend(&self) -> Option<(Value, String, Option<PathBuf>)> {
+        let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+        let AuthState::SignedIn { account_id, .. } = &d.state.auth_state else {
+            return None;
+        };
+        let list = d.device_list.as_ref().filter(|list| {
+            list.account() == account_id && list.require_active(&d.identity.device, Some(DeviceRole::Client)).is_ok()
+        })?;
+        let message = json!({
+            "v": 0, "t": "local_handover_key", "account": account_id, "relay": d.state.settings.relay_url,
+            "key": export_device(&d.identity), "ckpt": list.checkpoint().ok()?,
+        });
+        Some((message, account_id.clone(), d.local_socket_dir.clone()))
+    }
+
     /// Best effort: a daemon from before this does not know the message.
-    fn lend_identity(&self) {
+    pub(super) fn lend_identity(&self) {
         #[cfg(unix)]
-        {
-            let (message, account, socket_dir) = {
-                let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-                let AuthState::SignedIn { account_id, .. } = &d.state.auth_state else {
-                    return;
-                };
-                let Some(list) = d.device_list.as_ref().filter(|list| {
-                    list.account() == account_id && list.require_active(&d.identity.device, Some(DeviceRole::Client)).is_ok()
-                }) else {
-                    return;
-                };
-                let Ok(checkpoint) = list.checkpoint() else {
-                    return;
-                };
-                let message = json!({
-                    "v": 0, "t": "local_handover_key", "account": account_id, "relay": d.state.settings.relay_url,
-                    "key": export_device(&d.identity), "ckpt": checkpoint,
-                });
-                (message, account_id.clone(), d.local_socket_dir.clone())
-            };
-            tokio::task::spawn_blocking(move || {
-                let mut message = message;
-                // A daemon that just joined takes a moment to say which account it is in.
-                for _ in 0..60 {
-                    let Ok((mut daemon, status)) = connect_daemon(socket_dir.as_deref()) else {
-                        return;
-                    };
-                    match status["pairedAccount"].as_str() {
-                        Some(paired) if paired == account => {
-                            message["daemonInstanceId"] = status["daemonInstanceId"].clone();
-                            let _ = ask_daemon(&mut daemon, &message, "local_handover_key_ok");
-                            return;
-                        }
-                        // Never to a daemon of another account.
-                        Some(_) => return,
-                        None => std::thread::sleep(Duration::from_millis(500)),
-                    }
-                }
-            });
+        if let Some((message, account, sockets)) = self.identity_to_lend() {
+            tokio::task::spawn_blocking(move || lend(message, &account, sockets.as_deref()));
         }
+    }
+
+    /// For the daemon, which starts the app without a window when it has started without the app's keys,
+    /// as after a restart of the computer. Whether the daemon took them.
+    pub fn lend_identity_and_wait(&self) -> bool {
+        #[cfg(unix)]
+        if let Some((message, account, sockets)) = self.identity_to_lend() {
+            return lend(message, &account, sockets.as_deref());
+        }
+        false
     }
 
     /// The person agreed: this computer leaves the account it is in, and joins the one signed in to.

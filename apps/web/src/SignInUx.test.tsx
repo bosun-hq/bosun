@@ -133,12 +133,14 @@ describe("Shared Web Login UX, Skeleton Session Check & Pending OTP Cooldown", (
     expect(resendBtn.disabled).toBe(true);
     expect(resendBtn.textContent).toMatch(/^\d+\s*秒后可重新发送$/);
 
-    // Paste with spaces/non-digits & full-width digits sanitizes cleanly to 6 digits and enables Verify.
+    // Paste with spaces/non-digits & full-width digits sanitizes cleanly to 6 digits, which submit by themselves.
     const verifyBtn = screen.getByTestId("signin-verify-otp-btn") as HTMLButtonElement;
     expect(verifyBtn.disabled).toBe(true);
     fireEvent.paste(otpInput, { clipboardData: { getData: () => "验证码：１２３ 456" } });
     expect(otpInput.value).toBe("123456");
-    expect(verifyBtn.disabled).toBe(false);
+    expect(verifyBtn).toHaveAttribute("aria-busy", "true");
+    await waitFor(() => expect(verifyBtn.disabled).toBe(false));
+    expect(fetchImpl.mock.calls.filter(([url]) => String(url).endsWith("/sign-in/email-otp"))).toHaveLength(1);
 
     // Storage must NEVER contain OTP digits!
     const persistedRaw = window.localStorage.getItem(PENDING_OTP_STORAGE_KEY) ?? "";

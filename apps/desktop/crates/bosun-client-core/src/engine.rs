@@ -8889,6 +8889,7 @@ impl ClientEngine {
         let mut outbound: Vec<(RelayHandle, OutboundSyncAction)> = Vec::new();
         let mut hydrate_local_wakes: Option<String> = None;
         let mut trigger_local_reconcile = false;
+        let mut lend_identity = false;
         let mut finish_removal = None;
         let _ = self.mutate(|d| {
             if !d.relay_handle.as_ref().is_some_and(|current| current.is_same(from)) {
@@ -9336,6 +9337,8 @@ impl ClientEngine {
                             if d.local_direct_daemon_device.as_deref() == Some(device.as_str()) {
                                 hydrate_local_wakes = Some(device.clone());
                             }
+                            // It may have started again, without the keys to answer sign-ins with.
+                            lend_identity |= d.local_machine_device_id.as_deref() == Some(device.as_str());
                         } else {
                             d.online_devices.remove(&device);
                         }
@@ -9425,6 +9428,9 @@ impl ClientEngine {
         }
         if let Some(delay) = finish_removal {
             self.finish_removal_in(delay);
+        }
+        if lend_identity {
+            self.lend_identity();
         }
         if trigger_local_reconcile {
             let engine = self.clone();
@@ -11037,6 +11043,9 @@ fn apply_verified_meta_update(
 }
 
 /// The `title` metadata value, or the title from the thread's record when there is none.
+/// Stands in until the thread's own title or its first message has been read.
+const UNREAD_TITLE: &str = "正在读取的会话";
+
 /// Title of a thread that was never named. Every client derives the same one from the first message.
 fn title_from_message(text: &str) -> String {
     text.trim().chars().take(48).collect()
@@ -11048,12 +11057,12 @@ fn title_unnamed_thread(d: &mut EngineData, thread_id: &str, first_message: &str
         return;
     }
     if let Some(detail) = d.thread_details.get_mut(thread_id)
-        && detail.summary.title == thread_id
+        && detail.summary.title == UNREAD_TITLE
     {
         detail.summary.title = title.clone();
     }
     if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id)
-        && sum.title == thread_id
+        && sum.title == UNREAD_TITLE
     {
         sum.title = title;
     }
@@ -11487,7 +11496,7 @@ fn restore_verified_state_from_store(
             .get("title")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&tid)
+            .unwrap_or(UNREAD_TITLE)
             .to_owned();
         let machine_name = d
             .state
@@ -11961,7 +11970,7 @@ fn apply_verified_record_body(
                 .get("title")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or(thread_id)
+                .unwrap_or(UNREAD_TITLE)
                 .to_owned(),
             machine_id: writer_id.to_owned(),
             machine_name: machine_name.clone(),
