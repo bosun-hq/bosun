@@ -58,6 +58,7 @@ import {
   quotaFailures,
   statusReadings,
   threadContext,
+  threadUsage,
   usageConsentRequests,
   type ArtifactItem,
   type AttentionItem,

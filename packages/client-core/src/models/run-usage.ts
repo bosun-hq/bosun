@@ -1,4 +1,5 @@
 import type { RecordBody } from "@bosun/protocol";
+import type { Machine, ThreadId } from "../types.ts";
 
 /** What one run used, as its agent reported it. */
 export interface RunUsage {
@@ -65,4 +66,17 @@ export function threadUsage(runs: readonly RunUsage[] | undefined): { last: Usag
     { input: 0, cachedInput: 0, output: 0 },
   );
   return { last, total };
+}
+
+/** The same numbers as the thread's machine reports them, for a thread whose run records carry none. */
+export function reportedThreadUsage(
+  threadId: ThreadId,
+  machine: Pick<Machine, "runtimes"> | null | undefined,
+): { last: UsageTotal; total: UsageTotal } | null {
+  const row = (machine?.runtimes ?? []).flatMap(rt => rt.threadUsages ?? [])
+    .filter(usage => usage.threadId === threadId)
+    .sort((a, b) => b.at - a.at)[0];
+  const read = ({ input, output, cached, costUsd }: { input: number; output: number; cached: number; costUsd: number | null }): UsageTotal =>
+    ({ input, output, cachedInput: cached, ...(costUsd !== null ? { costUsd } : {}) });
+  return row ? { last: read(row.turn), total: read(row.total) } : null;
 }

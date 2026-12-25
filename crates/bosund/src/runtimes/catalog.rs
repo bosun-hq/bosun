@@ -22,6 +22,7 @@ use crate::config::user_home;
 use crate::protocol::{
     LimitWindowKind, LoginState, ModelEffort, RuntimeId, RuntimeLimitSummary, RuntimeModel,
 };
+use crate::quota::QuotaErrorReason;
 use crate::runtimes::agy::{agy_launch_env, agy_version_is_supported};
 use crate::runtimes::codex::{codex_launch_env, CODEX_NO_TELEMETRY_ARGS};
 use crate::service::uuid_v4;
@@ -367,6 +368,8 @@ pub struct CodexLiveProbe {
     pub models: Option<Vec<RuntimeModel>>,
     /// Codex was asked for its limits, which only a subscription with a known identity is.
     pub quota_asked: bool,
+    /// Why Codex could not be asked, or gave no limits.
+    pub failure: Option<QuotaErrorReason>,
     pub limits: Vec<RuntimeLimitSummary>,
 }
 
@@ -418,7 +421,7 @@ pub async fn probe_codex_live_with_usage(
         Ok(res) => res,
         Err(_) => {
             debug!("codex app-server live catalog probe timed out");
-            CodexLiveProbe::default()
+            CodexLiveProbe { failure: Some(QuotaErrorReason::Timeout), ..Default::default() }
         }
     }
 }
@@ -509,6 +512,8 @@ async fn probe_codex_live_inner(binary: &Path, read_usage: bool) -> CodexLivePro
         } else {
             probe.login = Some(LoginState::LoggedIn);
             if read_usage && acc_type == "chatgpt" {
+                // Earlier versions do not tell whose limits they would report.
+                probe.failure = Some(QuotaErrorReason::Outdated);
                 let user_id = acc_res
                     .get("userId")
                     .and_then(Value::as_str)
@@ -519,6 +524,7 @@ async fn probe_codex_live_inner(binary: &Path, read_usage: bool) -> CodexLivePro
                     .filter(|s| !s.is_empty());
                 if let (Some(u), Some(w)) = (user_id, workspace) {
                     verified_workspace = Some(w.to_owned());
+                    probe.failure = None;
                     probe.account_id = Some(crate::usage_history::account_id(
                         RuntimeId::Codex,
                         &crate::usage_history::codex_account_key(u, w),
@@ -611,13 +617,21 @@ async fn probe_codex_live_inner(binary: &Path, read_usage: bool) -> CodexLivePro
                 };
                 if !same_user(&after) {
                     probe.account_id = None;
-                } else if let Ok(rl) = limits {
-                    let now_ms = Utc::now().timestamp_millis();
-                    probe.limits = parse_bound_codex_rate_limits(
-                        &rl,
-                        verified_workspace.as_deref(),
-                        now_ms,
-                    );
+                } else {
+                    match limits {
+                        Ok(rl) => {
+                            let now_ms = Utc::now().timestamp_millis();
+                            probe.limits = parse_bound_codex_rate_limits(
+                                &rl,
+                                verified_workspace.as_deref(),
+                                now_ms,
+                            );
+                            if probe.limits.is_empty() {
+                                probe.failure = Some(QuotaErrorReason::Unreadable);
+                            }
+                        }
+                        Err(said) => probe.failure = Some(QuotaErrorReason::of_message(&said)),
+                    }
                 }
             }
         }
@@ -629,7 +643,10 @@ async fn probe_codex_live_inner(binary: &Path, read_usage: bool) -> CodexLivePro
     drop(stdin);
     let _ = child.kill().await;
     let _ = child.wait().await;
-    result.unwrap_or_default()
+    result.unwrap_or_else(|said| CodexLiveProbe {
+        failure: Some(QuotaErrorReason::of_message(&said)),
+        ..Default::default()
+    })
 }
 
 // ---------------------------------------------------------------------------

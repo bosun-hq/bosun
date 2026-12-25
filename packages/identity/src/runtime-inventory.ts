@@ -43,13 +43,22 @@ export interface RuntimeQuotaGroup {
   windows: RuntimeQuotaWindow[];
 }
 
-export const QUOTA_ERROR_REASONS = ["network", "timeout", "failed", "unreadable", "stopped"] as const;
+export const QUOTA_ERROR_REASONS = ["network", "timeout", "failed", "unreadable", "stopped", "outdated", "rate_limited"] as const;
 /** The last reading of the quota failed, so every number of the row is older than `at` (§11.5). */
 export interface RuntimeQuotaError {
   reason: typeof QUOTA_ERROR_REASONS[number];
   at: number;
   /** The person refreshed a moment ago, and the machine does not ask again for them before this time. */
   retryAt?: number;
+}
+
+export interface SpentTokens {
+  /** With the cached part. */
+  input: number;
+  output: number;
+  cached: number;
+  /** Null when one of the models has no known price. */
+  costUsd: number | null;
 }
 
 export interface RuntimeSummary {
@@ -66,6 +75,8 @@ export interface RuntimeSummary {
   /** Latest reading per thread, most recent first. */
   contextUsages?: { threadId: string; used: number; size: number; at: number }[];
   /** Empty thread denotes the daily total across all threads. */
+  /** What each thread and its last turn used, most recent first. */
+  threadUsages?: { threadId: string; at: number; total: SpentTokens; turn: SpentTokens }[];
   turnUsage?: { thread: string; day: string; at: number; input: number; output: number; cached: number }[];
   accountCount: number | null;
   /** Result of the local availability probe, when the machine reports it. */
@@ -77,6 +88,8 @@ export interface RuntimeSummary {
   /** Structured per-model-group quota windows (e.g. Antigravity Gemini vs Claude & GPT). */
   quotaGroups?: RuntimeQuotaGroup[];
   quotaError?: RuntimeQuotaError;
+  /** The sign-in has no plan with a quota, for example because it is an API key. */
+  quotaNone?: true;
   models?: RuntimeModel[];
   /** Native-mediated profiles (§5.3) the writer executes for this runtime now; only ids known for the runtime are kept. */
   profiles?: ProfileId[];
@@ -180,6 +193,12 @@ export function readRuntimeSummaries(raw: unknown, at?: number): RuntimeSummary[
       ? row.buildState as AgyBuildState : undefined;
     const version = runtimeVersion(row.version);
     const validCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+    const readSpent = (value: unknown): SpentTokens | undefined => {
+      const spent = object(value);
+      if (!spent || !validCount(spent.input) || !validCount(spent.output) || !validCount(spent.cached)) return;
+      const { input, output, cached, costUsd } = spent;
+      return { input, output, cached, costUsd: typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd >= 0 ? costUsd : null };
+    };
     const readContext = (value: unknown) => {
       const context = object(value);
       if (!context || !validCount(context.used) || !validCount(context.size) || !context.size || !validCount(context.at)) return;
@@ -221,6 +240,7 @@ export function readRuntimeSummaries(raw: unknown, at?: number): RuntimeSummary[
     return [{ id, version, login, accountCount: count, limits,
       ...(quotaGroups && quotaGroups.length > 0 && { quotaGroups }),
       ...(quotaError && { quotaError }),
+      ...(row.quotaNone === true && login !== "logged_out" && { quotaNone: true as const }),
       ...(id === "codex" && row.login === "unknown" && row.healthy === true && row.apiKeyAuth === true && { apiKeyAuth: true as const }),
       ...(id === "codex" && row.login === "unknown" && row.apiKeyAuth !== true && row.loginProbeFailed === true &&
         { loginProbeFailed: true as const }),
@@ -228,6 +248,12 @@ export function readRuntimeSummaries(raw: unknown, at?: number): RuntimeSummary[
       ...(Array.isArray(row.contextUsages) && {contextUsages: row.contextUsages.slice(0, 128).flatMap(entry => {
         const context = readContext(entry);
         return context?.threadId ? [{ ...context, threadId: context.threadId }] : [];
+      })}),
+      ...(Array.isArray(row.threadUsages) && {threadUsages: row.threadUsages.slice(0, 64).flatMap(entry => {
+        const v = object(entry);
+        const [total, turn] = [readSpent(v?.total), readSpent(v?.turn)];
+        if (!v || !total || !turn || typeof v.threadId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(v.threadId) || !validCount(v.at)) return [];
+        return [{ threadId: v.threadId, at: v.at, total, turn }];
       })}),
       ...(Array.isArray(row.nativeUsage) && {nativeUsage: row.nativeUsage.slice(0,64).flatMap(entry => {
         const v = object(entry);

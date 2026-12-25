@@ -125,3 +125,23 @@ it("asks for a new sign-in when the waiting one did not survive", async () => {
   expect(kinds(calls)).toContain("forgetPendingAccount");
   bridge.close();
 });
+
+it("lets the person turn off reading the usage of one agent", async () => {
+  const { bridge, calls } = firstRunBridge();
+  render(<App initialSource={bridge} initialSignedIn={false} />);
+  fireEvent.click(screen.getByTestId("signin-use-locally-btn"));
+  fireEvent.click(await screen.findByTestId("agent-setup-start"));
+  fireEvent.click(await screen.findByTestId("sidebar-settings-btn"));
+  fireEvent.click(screen.getByTestId("settings-nav:usage-sources"));
+  const codex = () => screen.getByTestId("settings-usage-consent-toggle:codex");
+  const toggle = codex();
+  expect(toggle).toHaveAttribute("aria-checked", "true");
+  fireEvent.click(toggle);
+  await waitFor(() => expect(codex()).toHaveAttribute("aria-checked", "false"));
+  expect(calls.at(-1)).toMatchObject({
+    kind: "changeMachine",
+    machineId: NEW_MAC,
+    command: { op: "machine_usage_consent_set", allowedRuntimes: ["claude", "agy"], ifRevision: 0 },
+  });
+  bridge.close();
+});

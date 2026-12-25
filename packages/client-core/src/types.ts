@@ -1106,7 +1106,7 @@ export interface BosunDataSource {
   setWorkspaceCleanup(machineId: MachineId, after: WorkspaceCleanupAfter): Promise<void>;
   refreshUsage(machineId?: MachineId): Promise<void>;
   /** Lets a machine read the history and quota of these agents, on top of those it may read already. */
-  allowUsage?(machineId: MachineId, runtimes: readonly RuntimeId[]): Promise<void>;
+  allowUsage?(machineId: MachineId, runtimes: readonly RuntimeId[], allowed?: boolean): Promise<void>;
   refreshRuntimes?(machineId: MachineId): Promise<void>;
   /** Switches an agent on or off on a machine, for every device of the account. */
   setRuntimeEnabled?(machineId: MachineId, runtime: RuntimeId, enabled: boolean): Promise<void>;

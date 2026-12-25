@@ -272,7 +272,8 @@ impl UsageMeter {
         self.usage = None;
     }
 
-    pub(super) fn observe(&mut self, raw: &Value) {
+    /// False when Codex only repeats the total it told last.
+    pub(super) fn observe(&mut self, raw: &Value) -> bool {
         let sample = |value: &Value| -> Option<Counts> {
             let mut counts = [0; 4];
             for (slot, (name, _)) in counts.iter_mut().zip(FIELDS) {
@@ -287,9 +288,9 @@ impl UsageMeter {
             }
             Some(counts)
         };
-        let (Some(total), Some(last)) = (sample(&raw["total"]), sample(&raw["last"])) else { return };
+        let (Some(total), Some(last)) = (sample(&raw["total"]), sample(&raw["last"])) else { return true };
         if self.total.replace(total) == Some(total) {
-            return;
+            return false;
         }
         let used = self.baseline.and_then(|base| since(total, base));
         if used.is_none() {
@@ -303,6 +304,7 @@ impl UsageMeter {
             usage[name] = json!(count);
         }
         self.usage = Some(usage);
+        true
     }
 
     pub(super) fn finish(&mut self, turn: &str, own: &str) -> Option<TurnEvent> {

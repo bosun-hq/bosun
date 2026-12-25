@@ -18,6 +18,7 @@ import {
   fromB64u,
   ProtocolError,
   readProjectFolders,
+  readUsageConsent,
   WORKSPACE_CLEANUP_DELAYS,
   type FolderNavigation,
   type ProjectFolders,
@@ -71,6 +72,8 @@ import {
   type IncomingTaskOutcome,
 } from "./models/incoming-tasks.ts";
 import { quotaFailures } from "./models/quota-error.ts";
+import { withUsageAllowed } from "./models/usage-history.ts";
+import { usageSnapshot } from "./models/usage-snapshot.ts";
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
 import { followUpReply, messageAttachments, readSubtaskResult, sendFollowUpReply } from "./models/thread-messages.ts";
@@ -242,6 +245,8 @@ interface RustRuntimeStatus {
   quotaGroups?: unknown[];
   nativeUsage?: RuntimeSummary["nativeUsage"];
   quotaError?: unknown;
+  /** The parts of the machine's own row about usage, as it sent them. */
+  reportedUsage?: Record<string, unknown> | null;
   loginProbeFailed?: boolean;
   apiKeyAuth?: boolean;
   /** `RUNTIME_REPORT_KEYS` of the runtime, as the daemon sent them. */
@@ -1242,6 +1247,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           const parsedLimits = rt.loggedIn ? parseBridgeLimits(rt.limits) : [];
           const parsedQuotaGroups = rt.loggedIn ? parseBridgeQuotaGroups(rt.quotaGroups) : undefined;
           const quotaError = readRuntimeQuotaError(rt.quotaError);
+          const login = rt.loggedIn ? "logged_in" : rt.loginProbeFailed ? "unknown" : "logged_out";
+          const usageReport = rt.reportedUsage
+            ? readRuntimeSummaries([{ ...rt.reportedUsage, id: rtId, version: rt.version, login }])?.[0]
+            : undefined;
           let limits: RuntimeLimitSummary[] = parsedLimits;
           if (rt.loggedIn && limits.length === 0 && !parsedQuotaGroups?.length) {
             const quotaMatch = singleMachine
@@ -1269,7 +1278,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           return {
             id: rtId,
             version: rt.version ?? "",
-            login: rt.loggedIn ? "logged_in" : rt.loginProbeFailed ? "unknown" : "logged_out",
+            login,
             ...(rt.loginProbeFailed ? { loginProbeFailed: true as const } : {}),
             ...(rt.apiKeyAuth ? { apiKeyAuth: true as const } : {}),
             healthy: rt.healthy,
@@ -1278,6 +1287,11 @@ export class DesktopBridgeDataSource implements BosunDataSource {
             limits,
             ...(parsedQuotaGroups ? { quotaGroups: parsedQuotaGroups } : {}),
             ...(quotaError ? { quotaError } : {}),
+            ...(usageReport?.quotaNone ? { quotaNone: true as const } : {}),
+            ...(usageReport?.turnUsage ? { turnUsage: usageReport.turnUsage } : {}),
+            ...(usageReport?.threadUsages ? { threadUsages: usageReport.threadUsages } : {}),
+            ...(usageReport?.contextUsage ? { contextUsage: usageReport.contextUsage } : {}),
+            ...(usageReport?.contextUsages ? { contextUsages: usageReport.contextUsages } : {}),
             ...(Array.isArray(rt.nativeUsage) && rt.nativeUsage.length > 0 ? { nativeUsage: rt.nativeUsage } : {}),
             models: (rt.models ?? []).map(mod => {
               const ctxText = typeof mod.contextWindow === "number" && mod.contextWindow > 0
@@ -2028,6 +2042,9 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   }
 
   usage(filter: { range: UsageRange; machineId: MachineId | null; runtime: RuntimeLabel | null }): UsageSnapshot {
+    const reporting = this.machines();
+    // An app of an earlier version hands over only totals.
+    if (reporting.some(machine => machine.usage || machine.usageConsent)) return usageSnapshot(reporting, filter, Date.now());
     const u = this.snapshot?.state.usage;
     const allDaily = u?.daily ?? [];
     const supportedRanges: UsageRange[] =
@@ -2872,8 +2889,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     return this.machineChanges.setRuntimeUpdateChecks(machineId, enabled);
   }
 
-  allowUsage(machineId: MachineId, runtimes: readonly RuntimeId[]): Promise<void> {
-    return this.machineChanges.allowUsage(machineId, runtimes);
+  allowUsage(machineId: MachineId, runtimes: readonly RuntimeId[], allowed = true): Promise<void> {
+    return this.machineChanges.allowUsage(machineId, runtimes, allowed);
   }
 
   /** Absent without an account: a local-only app and the demo have no list of devices to change. */

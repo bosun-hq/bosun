@@ -5,7 +5,7 @@ import {
   formatMoney,
   PULL_REQUEST_STATE_LABEL,
   threadContext,
-  threadUsage,
+  reportedThreadUsage, threadUsage,
   type ArtifactItem,
   type BosunDataSource,
   type Machine,
@@ -124,7 +124,7 @@ export function DetailsPanel({ source, snapshot, machine, subtasks, beside, onCl
   const { summary } = snapshot;
   const { location, pullRequest } = summary;
   const context = threadContext(snapshot, machine);
-  const usage = threadUsage(snapshot.runUsage);
+  const usage = threadUsage(snapshot.runUsage) ?? reportedThreadUsage(summary.id, machine);
   const artifacts = snapshot.items.filter((item): item is ArtifactItem => item.kind === "artifact");
   const running = subtasks.filter(task => task.state === "running" || task.state.startsWith("waiting")).length;
   const earlier = summary.earlier ?? [];

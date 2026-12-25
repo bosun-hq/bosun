@@ -22,7 +22,7 @@ use crate::approvals::{
     ApprovalChoice, PermissionCommandResponse, PermissionResult, NATIVE_RULE_REVOKE_OP,
 };
 use crate::automation_dispatch::{handle_automation_command, is_automation_op};
-use crate::config::{save_config, user_home, TaskPolicyPeer, UsageConsentConfig};
+use crate::config::{save_config, user_home, TaskPolicyPeer};
 use crate::crypto::{
     b64u, base32_encode, build_command, command_digest, from_b64u, genesis_hash, is_device_id,
     is_spawn_digest, random_bytes, result_command_id, thread_id_of, user_message_item_id,
@@ -3429,6 +3429,7 @@ async fn handle_machine_usage_consent_set(
     }
     allowed.sort();
 
+    let known = shared.cached_runtimes.lock().unwrap().clone();
     let any_allowed = {
         let mut cfg = shared.config.lock().unwrap();
         let current = cfg.usage_consent_state();
@@ -3437,11 +3438,7 @@ async fn handle_machine_usage_consent_set(
                 return session.send_rejected(shared, sender, cmd_id, "stale_revision");
             }
         }
-        cfg.usage_consent = Some(UsageConsentConfig {
-            decided: true,
-            allowed_runtimes: allowed,
-            revision: current.revision + 1,
-        });
+        cfg.usage_consent = Some(current.choose(allowed, |id| known.iter().find(|rt| rt.id == id).is_none_or(|rt| rt.installed)));
         if let Err(err) = save_config(&shared.paths, &cfg) {
             warn!(error = %err, "failed to persist machine_usage_consent_set");
             return session.send_rejected(shared, sender, cmd_id, "unavailable");

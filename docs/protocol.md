@@ -7925,7 +7925,9 @@ The parent machine picks the child thread with the **target as writer** (`thread
   reading of that runtime's quota failed. `at` is the time of the failure,
   and every window of the row is older. `reason` is `network`, `timeout`,
   `failed` (the CLI did not start or reported an error of its own),
-  `unreadable`, or `stopped` (reading cost tokens, so the writer reads no
+  `unreadable`, `outdated` (this version of the CLI cannot tell its quota),
+  `rate_limited` (the provider refuses to be asked so often, and no number
+  is known), or `stopped` (reading cost tokens, so the writer reads no
   more with that version). `retryAt` is present for as long as the writer
   answers a refresh by the person without asking the runtime, because they
   refreshed a moment ago; it asks by itself in between. The next good reading removes the field, and so
@@ -7937,6 +7939,17 @@ The parent machine picks the child thread with the **target as writer** (`thread
   takes an unknown `reason` as `failed`, marks the windows as cached with
   their `observedAt`, and never shows a missing window as zero. Older
   readers ignore the field.
+- **`runtimes[].quotaNone`.** `true` while the runtime answered that its
+  sign-in has no plan with a quota, such as an API key, and no window is
+  known. A client then says so instead of that it waits for numbers.
+- **`runtimes[].threadUsages`.** What at most 64 threads used that ran a
+  turn with this runtime most recently, newest first:
+  `{ threadId, at, total, turn }`. `total` covers the thread since the
+  writer began to count it, and `turn` its last turn, also while that turn
+  runs. Each is `{ input, output, cached, costUsd }`, where `input` holds
+  the cached part and `costUsd` is an estimate, or null when a model
+  has no known price. Only for a runtime that consent allows. Readers drop
+  a malformed entry, and older readers ignore the field.
 - **`nativeProfiles`.** The writer's local `config.json` setting is
   `true`, `false` or a list of profile ids; absent means every profile the
   writer implements, and any other value disables every profile. It is
@@ -8235,6 +8248,11 @@ to the `disc` envelope, the usage version, or the base bucket keys and limits.
   rows and model prefix must match the projection built without premiums.
   A candidate that fits exactly retains every eligible premium. One that
   exceeds the limit by one byte retains none.
+
+**Consent.** `usageConsent` is `{ decided, allowedRuntimes, revision }`. A writer reads the usage of every runtime
+until a person refuses it, also of one that is installed later. It keeps what was refused, publishes
+`decided: true` and lists each runtime that nobody refused. `machine_usage_consent_set` with a new `allowedRuntimes`
+refuses the runtimes known to that machine that the list leaves out.
 
 **Refreshing quota.** `{ op: "quota_refresh" }` asks the runtimes that §11.5.1 consent allows for their
 quota. The writer answers `accepted` when at least one of them answered, when none has a quota to tell, or after

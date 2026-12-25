@@ -1,7 +1,7 @@
 // Totals of the token history that machines publish (protocol §11.5.1). The merge follows apps/client/src/data/usage-history.ts.
 import { shiftUsageDay, USAGE_CLOCK_SKEW_MS, USAGE_HOUR_MS, USAGE_HOURS, USAGE_RUNTIMES, USAGE_STALE_MS, type UsageRuntime } from "@bosun/identity";
 import { estimateCacheSavingsUsd, estimateUsageBucketCosts, estimateUsageBucketUsd, type CostByType } from "@bosun/identity/usage-pricing";
-import type { Machine, RuntimeLabel, UsageBucket, UsageConsentRequest, UsageFilter, UsageModelRow, UsageRange, UsageSnapshot, UsageTokenCosts } from "../types.ts";
+import type { Machine, RuntimeId, RuntimeLabel, UsageBucket, UsageConsentRequest, UsageFilter, UsageModelRow, UsageRange, UsageSnapshot, UsageTokenCosts } from "../types.ts";
 import { isRuntimeSignedIn, RUNTIME_REGISTRY, runtimeMeta, VISIBLE_RUNTIMES } from "./runtime-visibility.ts";
 
 const RANGE_LENGTH: Record<UsageRange, number> = { "24h": USAGE_HOURS, "7d": 7, "30d": 30, "90d": 90 };
@@ -32,6 +32,12 @@ const hourKey = (at: number) => new Date(at).toISOString();
 export function isUsageAllowed(machine: Machine, runtime: string): boolean {
   const consent = machine.usageConsent;
   return !consent || (consent.decided && consent.allowedRuntimes.includes(runtime));
+}
+
+/** The list to send so that `runtimes` are read from now on, or no longer. */
+export function withUsageAllowed(now: readonly string[], runtimes: readonly RuntimeId[], allowed: boolean): string[] {
+  const others = now.filter(id => !runtimes.some(runtime => runtime === id));
+  return allowed ? [...others, ...runtimes] : others;
 }
 
 /** What each type of token cost in one model row. Older daemons do not say it, so their rows are split by list price. */

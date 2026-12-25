@@ -18,6 +18,7 @@ export function firstRunBridge(start: { signsIn?: "needs_approval"; localError?:
     machine: false,
     sponsor: false,
     localError: start.localError,
+    usageConsent: { decided: true, allowedRuntimes: ["claude", "codex", "agy"], revision: 0 },
     toasts: [] as { id: string; tone: string; title: string; detail?: string }[],
     runtimes: [
       runtime("codex", "Codex", {
@@ -33,7 +34,7 @@ export function firstRunBridge(start: { signsIn?: "needs_approval"; localError?:
       authState: core.auth,
       machines: core.machine
         ? [{ id: NEW_MAC, name: "Mac mini", platform: "macOS", online: true, isLocal: true, lastSeenMs: Date.now(), runtimes: core.runtimes,
-            reported: { machineSettings: { daemonVersion: "0.1.0", registeredProjects: 0, labelRevision: 1, runtimePreferences: { disabled: [], revision: 1 } } } }]
+            reported: { machineSettings: { daemonVersion: "0.1.0", registeredProjects: 0, labelRevision: 1, runtimePreferences: { disabled: [], revision: 1 }, usageConsent: core.usageConsent } } }]
         : [],
       projects: [],
       threads: [],
@@ -78,7 +79,11 @@ export function firstRunBridge(start: { signsIn?: "needs_approval"; localError?:
         core.setupDone = true;
         return { kind: "ok" };
       case "changeMachine": {
-        const { runtime, enabled } = action.command as { runtime: string; enabled: boolean };
+        const { op, runtime, enabled, allowedRuntimes } = action.command as { op: string; runtime: string; enabled: boolean; allowedRuntimes: string[] };
+        if (op === "machine_usage_consent_set") {
+          core.usageConsent = { decided: true, allowedRuntimes, revision: core.usageConsent.revision + 1 };
+          return { kind: "ok" };
+        }
         core.runtimes = core.runtimes.map(rt => (rt.id === runtime ? { ...rt, enabled } : rt));
         return { kind: "ok" };
       }

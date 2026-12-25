@@ -126,6 +126,7 @@ export {
   checkMachineSettingsDeadline, MACHINE_SETTINGS_NETWORK_OPS, MACHINE_SETTINGS_TTL_MS,
   parseMachineSettingsCommand, readMachineSettings,
   type UsageConsentState, type UsageSourceReport, type MachineSettings, type MachineSettingsCommand, type MachineSettingsReadOptions, type MachineTaskPolicy, type MachineTaskPolicyPatch,
+  readUsageConsent,
 } from "./machine-settings.ts";
 
 export { MAX_PROJECT_REMOVAL_TTL_MS, PROJECT_REMOVE, parseProjectRemove, parseProjectRemoveResult,

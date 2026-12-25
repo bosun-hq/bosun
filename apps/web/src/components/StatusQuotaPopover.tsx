@@ -454,7 +454,7 @@ export function QuotaGroupBlock({
               ? checking === group.machineId
                 ? "正在重新检测…"
                 : "暂时无法确认登录状态"
-              : statusBarQuotaFallback(quotaRefresh, { now })}
+              : (!quotaRefresh.loading && group.emptyReason) || statusBarQuotaFallback(quotaRefresh, { now })}
           </StatusText>
           {!checking && !quotaRefresh.loading && onRetry && (
             <QuotaSmallButton

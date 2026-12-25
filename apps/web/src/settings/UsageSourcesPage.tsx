@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import {
-  compactNumber, runtimeMeta, updateAgo, VISIBLE_RUNTIMES, visibleMachineRuntimes,
+  compactNumber, isUsageAllowed, runtimeMeta, updateAgo, VISIBLE_RUNTIMES, visibleMachineRuntimes,
   type BosunDataSource, type Machine, type MachineTools, type RuntimeId, type UsageChartStyle,
 } from "@bosun/client-core";
 import { ChoiceSelect } from "../components/FormControls.tsx";
@@ -71,7 +71,7 @@ export function useUsageAccess(machines: readonly Machine[], tools: MachineTools
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const asked = machines.filter(machine => machine.usageConsent);
-  const allows = (machine: Machine, id: RuntimeId) => machine.usageConsent!.decided && machine.usageConsent!.allowedRuntimes.includes(id);
+  const allows = (machine: Machine, id: RuntimeId) => isUsageAllowed(machine, id);
   const allowed = (id: RuntimeId) => asked.some(machine => allows(machine, id));
   const set = async (id: RuntimeId, on: boolean) => {
     const targets = asked.filter(machine => allows(machine, id) !== on);

@@ -12,7 +12,7 @@ import {
   type IncomingTaskOutcome,
 } from "./models/incoming-tasks.ts";
 import { PERMISSION_MODE_META, runtimeMeta, startingMode } from "./models/runtime-visibility.ts";
-import { usageConsentRequests } from "./models/usage-history.ts";
+import { usageConsentRequests, withUsageAllowed } from "./models/usage-history.ts";
 import type {
   BrowserShareSessionRecord,
   ChildDecisionRecord,
@@ -2920,10 +2920,10 @@ export function deriveWebPushCekAndNonce(
     this.emit({ type: "machines" });
   }
 
-  async allowUsage(machineId: MachineId, runtimes: readonly RuntimeId[]): Promise<void> {
+  async allowUsage(machineId: MachineId, runtimes: readonly RuntimeId[], allowed = true): Promise<void> {
     const consent = this.machinesList.find(m => m.id === machineId)?.usageConsent;
     if (!consent) return;
-    consent.allowedRuntimes = [...new Set([...consent.allowedRuntimes, ...runtimes])];
+    consent.allowedRuntimes = withUsageAllowed(consent.allowedRuntimes, runtimes, allowed);
     consent.decided = true;
     consent.revision += 1;
     this.emit({ type: "machines" });

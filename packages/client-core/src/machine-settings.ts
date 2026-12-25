@@ -9,6 +9,7 @@ import {
   readWorkspaceCleanup,
   type PermissionCaps,
 } from "@bosun/protocol";
+import { withUsageAllowed } from "./models/usage-history.ts";
 import { readMcpServerSummaries } from "./models/mcp-inventory.ts";
 import type { TaskPolicyEdit } from "./models/task-policy.ts";
 import type { Machine, MachineId, RuntimeId } from "./types.ts";
@@ -102,11 +103,11 @@ export class MachineChanges {
     await this.change(id, this.online(id).labelRevision, { op: "machine_rename", name });
   }
 
-  async allowUsage(id: MachineId, runtimes: readonly RuntimeId[]): Promise<void> {
+  async allowUsage(id: MachineId, runtimes: readonly RuntimeId[], allowed = true): Promise<void> {
     const consent = this.online(id).usageConsent;
     await this.change(id, consent?.revision, {
       op: "machine_usage_consent_set",
-      allowedRuntimes: [...new Set([...consent?.allowedRuntimes ?? [], ...runtimes])],
+      allowedRuntimes: withUsageAllowed(consent?.allowedRuntimes ?? [], runtimes, allowed),
     });
   }
 

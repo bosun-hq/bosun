@@ -121,5 +121,5 @@ export function statusBarQuotaFallback(
     const retryIn = retryCountdownText(refresh.nextRetryAt, options?.now ?? Date.now());
     return retryIn ? `${refresh.error} · ${retryIn}` : refresh.error;
   }
-  return "暂未获取额度";
+  return "机器还没有返回额度";
 }

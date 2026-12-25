@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { testAccountAuth } from "../../apps/api/src/access-fixture.ts";
 import { startRelay } from "../../apps/api/src/server.ts";
 import {
-  buildPopoverQuotaView, quotaFailures, runtimeCatalogs, statusReadings, threadContext, usageConsentRequests,
+  buildPopoverQuotaView, quotaFailures, runtimeCatalogs, statusReadings, threadContext, threadUsage, usageConsentRequests,
   type RuntimeId, type RuntimeLabel, type WebLiveSession,
 } from "../../packages/client-core/src/index.ts";
 import type { Numbers } from "./rust-daemon-quota.fixture.ts";
@@ -38,6 +38,11 @@ describe.skipIf(!existsSync(BOSUND))("quota and context in the web app with a Ru
   let session: WebLiveSession;
   let daemon: Bun.Subprocess | undefined;
 
+  const install = (agent: string) => {
+    const file = join(root, "bin", agent);
+    writeFileSync(file, `#!/bin/sh\nexec '${process.execPath}' '${join(import.meta.dir, "rust-daemon-quota.fixture.ts")}' ${agent} "$@"\n`);
+    chmodSync(file, 0o755);
+  };
   const set = (agent: keyof Numbers, value: Partial<Numbers["codex"]>) => {
     Object.assign(numbers[agent], value);
     writeFileSync(join(root, "quota.json"), JSON.stringify(numbers));
@@ -83,11 +88,8 @@ describe.skipIf(!existsSync(BOSUND))("quota and context in the web app with a Ru
     for (const dir of ["bin", ".codex", "run"]) mkdirSync(join(root, dir), { recursive: true });
     writeFileSync(join(root, ".codex/auth.json"), "{}");
     writeFileSync(join(root, ".claude.json"), JSON.stringify({ oauthAccount: { accountUuid: "11111111-1111-4111-8111-111111111111", emailAddress: "fake@example.test" } }));
-    for (const agent of ["codex", "claude", "agy"]) {
-      const file = join(root, "bin", agent);
-      writeFileSync(file, `#!/bin/sh\nexec '${process.execPath}' '${join(import.meta.dir, "rust-daemon-quota.fixture.ts")}' ${agent} "$@"\n`);
-      chmodSync(file, 0o755);
-    }
+    install("codex");
+    install("claude");
     set("codex", {});
     ({ session } = await createSignedInWebSession(relay.port!, "quota@example.test", auth.sent));
     const invite = await session.inviteMachine();
@@ -118,7 +120,7 @@ describe.skipIf(!existsSync(BOSUND))("quota and context in the web app with a Ru
 
   const codexWindow = (usedPercent: number, windowDurationMins: number, resetsAt: number) => ({ usedPercent, windowDurationMins, resetsAt });
 
-  test("Codex: asks for consent first, then follows every turn", async () => {
+  test("Codex: needs no permission first, and follows every turn", async () => {
     const [five, week] = [now + 2 * HOUR, now + 90 * HOUR];
     const bucket = { limitId: "codex", primary: codexWindow(37, 300, five), secondary: codexWindow(58, 10_080, week) };
     set("codex", {
@@ -129,10 +131,8 @@ describe.skipIf(!existsSync(BOSUND))("quota and context in the web app with a Ru
         { limitId: "codex_other", primary: codexWindow(99, 300, five), secondary: null },
       ],
     });
-    expect(waiting()).toContain("codex");
-    expect([popover("Codex"), limitsTab("Codex"), strip("Codex")]).toEqual([[], "", "待允许"]);
-
-    await session.allowUsage(machine().id, ["codex"]);
+    expect(waiting()).toEqual([]);
+    await session.refreshUsage();
     // The models and the numbers can come in two inventories.
     await until("the first numbers", () => shown("Codex") === "five_hour 63%, weekly 42%" && modelMenu("codex") !== null);
     expect(popover("Codex").map(([, reset]) => reset)).toEqual([five, week]);
@@ -144,6 +144,8 @@ describe.skipIf(!existsSync(BOSUND))("quota and context in the web app with a Ru
     expect([limitsTab("Codex"), modelMenu("codex"), strip("Codex")]).toEqual(["5 小时窗口 29%, 周额度 42%", 29, expect.any(String)]);
     const context = await until("the context", () => threadContext(session.thread(thread)!, machine()));
     expect(context).toMatchObject({ used: 47_000, size: 258_400 });
+    const used = await until("what the thread used", () => threadUsage({ id: thread }, machine()));
+    expect(used.turn).toBe(used.total);
 
     set("codex", { turn: [{ limitId: "codex", primary: codexWindow(100, 300, five), secondary: codexWindow(60, 10_080, week) }] });
     await turn("codex", thread);
@@ -184,7 +186,7 @@ describe.skipIf(!existsSync(BOSUND))("quota and context in the web app with a Ru
         { status: "allowed", rateLimitType: "seven_day_opus", utilization: 0.88, resetsAt: week },
       ],
     });
-    await session.allowUsage(machine().id, ["claude"]);
+    await session.refreshUsage();
     const first = "five_hour 76%, weekly 49%, Claude Opus weekly 12%";
     await until("the first numbers", () => shown("Claude Code") === first);
     expect(limitsTab("Claude Code")).toBe("5 小时窗口 76%, Claude Opus · 周额度 12%, 周额度 49%");
@@ -198,6 +200,18 @@ describe.skipIf(!existsSync(BOSUND))("quota and context in the web app with a Ru
     await until("the numbers of the turn", () => shown("Claude Code") === "five_hour 19%, weekly 49%, Claude Opus weekly 12%", 5_000);
   }, 90_000);
 
+  test("Antigravity: installed later, it shows up signed out by itself, and so does the sign-in", async () => {
+    expect(agy()).toBeUndefined();
+    set("agy", { signedOut: "session" });
+    install("agy");
+    await until("the new agent", () => agy()?.login === "logged_out", 30_000);
+    expect(failures()).toEqual([{ text: expect.stringContaining("未登录"), cached: false }]);
+
+    const reset_time = new Date((now + 80 * HOUR) * 1000).toISOString();
+    set("agy", { signedOut: null, asked: [{ name: "Gemini", buckets: [{ id: "gemini-weekly", window: "weekly", remaining_fraction: 0.72, reset_time }] }] });
+    await until("the sign-in and the first numbers", () => agy().login === "logged_in" && shown("Antigravity").includes("weekly 72%"), 40_000);
+  }, 90_000);
+
   test("Antigravity: shows both groups, and asks again when a window ends", async () => {
     const at = Math.floor(Date.now() / 1000);
     const groups = (left: number, reset: number) => [
@@ -208,7 +222,11 @@ describe.skipIf(!existsSync(BOSUND))("quota and context in the web app with a Ru
       { name: "Claude & GPT", buckets: [{ id: "3p-weekly", window: "weekly", remaining_fraction: 0.4, reset_time: new Date((at + 70 * HOUR) * 1000).toISOString() }] },
     ];
     set("agy", { asked: groups(0.35, at + 10) });
+    // Reads again, as a refresh by hand would, but without its waiting time.
+    await session.allowUsage(machine().id, ["agy"], false);
+    await until("nothing to show", () => shown("Antigravity") === "" && waiting().includes("agy"));
     await session.allowUsage(machine().id, ["agy"]);
+    expect(waiting()).toEqual([]);
     await until("the first numbers", () => shown("Antigravity").startsWith("Gemini 模型 five_hour 35%, Gemini 模型 weekly 72%"));
     expect(shown("Antigravity")).toContain("weekly 40%");
     expect([limitsTab("Antigravity").split(", ").length, modelMenu("agy")]).toEqual([3, 35]);

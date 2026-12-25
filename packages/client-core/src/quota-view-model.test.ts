@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { USAGE_STALE_MS, type RuntimeQuotaGroup, type RuntimeSummary } from "@bosun/identity";
+import { shiftUsageDay, USAGE_STALE_MS, type RuntimeQuotaGroup, type RuntimeSummary } from "@bosun/identity";
 import { ProtocolError } from "@bosun/protocol";
 import {
   buildPopoverQuotaView,
@@ -22,6 +22,7 @@ import {
   statusReadings,
   statusSlots,
   threadContext,
+  reportedThreadUsage,
   type Machine,
   type StatusAccount,
 } from "./index.ts";
@@ -692,5 +693,75 @@ describe("a quota that could not be read again", () => {
     const group = (observedAt: number) => [{ key: "gemini", windows: [{ window: "weekly", remaining: 0.97, resetAt: null, observedAt, limited: false }] }];
     expect(usageAt(group(Date.now() - 2 * MIN)).limits[0]!.cached).toBe(true);
     expect(usageAt(group(Date.now())).limits[0]!.cached).toBeUndefined();
+  });
+
+  test("a missing quota says why, from the machine's words", () => {
+    const text = (over: Partial<RuntimeSummary>) =>
+      buildPopoverQuotaView([agy(over)], "connected", NOW).sections[0]!.groups[0]!.emptyReason;
+    expect(text({ quotaError: { reason: "outdated", at: NOW } })).toContain("版本太旧");
+    expect(text({ quotaError: { reason: "timeout", at: NOW } })).toContain("读取超时");
+    expect(text({ quotaNone: true })).toBe("当前登录方式没有套餐额度");
+    expect(text({})).toBeUndefined();
+  });
+
+  test("the desktop app shows the same usage and context as the web, and can turn the reading off", async () => {
+    const at = Date.now();
+    const day = new Date(at).toISOString().slice(0, 10);
+    const actions: Record<string, unknown>[] = [];
+    const bridge = new DesktopBridgeDataSource(
+      { baseUrl: "http://127.0.0.1:41234", token: "tok_q10", client: "bosun-desktop" },
+      {
+        state: {
+          connectionState: { kind: "connected" }, authState: { kind: "local_only" },
+          machines: [{
+            id: "dev_mac", name: "Mac mini", platform: "macOS", online: true, isLocal: true, lastSeenMs: at,
+            reported: { machineSettings: { daemonVersion: "0.1.0", registeredProjects: 0, labelRevision: 1, usageConsent: { decided: true, allowedRuntimes: ["claude", "codex", "agy"], revision: 3 } } },
+            usage: {
+              v: 1, accounts: [],
+              history: { at, from: shiftUsageDay(day, -13), through: day, foldedAccounts: false, days: [
+                { day, runtime: "codex", account: null, input: 100, output: 20, requests: 1, unpriced: 0, costUsd: 0.5 },
+              ] },
+            },
+            runtimes: [{
+              id: "codex", displayName: "Codex", installed: true, enabled: true, loggedIn: true, healthy: true,
+              limits: [{ window: "five_hour", remaining: 0.4, resetAt: at + 60 * MIN, observedAt: at, limited: false }],
+              reportedUsage: {
+                turnUsage: [{ thread: "", day, at, input: 7, output: 3, cached: 0 }],
+                contextUsages: [{ threadId: "thr_1", used: 10, size: 100, at }],
+                threadUsages: [
+                  { threadId: "thr_1", at, total: { input: 14_000, output: 1_000, cached: 9_000, costUsd: 0.42 }, turn: { input: 900, output: 100, cached: 0, costUsd: null } },
+                  { threadId: "thr_2", at, total: { input: -1 } },
+                ],
+              },
+            }],
+          }],
+          projects: [], threads: [], attention: [], subtasks: [],
+          usage: { totalTokens: 0, totalCostUsd: 0, activeSessions: 0, daily: [], byRuntime: [], quotas: [] },
+        },
+        threadDetails: {},
+      } as unknown as ConstructorParameters<typeof DesktopBridgeDataSource>[1],
+      { fetchImpl: async (_url, init) => {
+        actions.push(JSON.parse(String(init?.body)));
+        return new Response(JSON.stringify({ ok: true, outcome: { kind: "ok" } }), { status: 200 });
+      } },
+    );
+    const usage = bridge.usage({ range: "7d", machineId: "dev_mac", runtime: null });
+    expect([usage.totalTokens, usage.totalCostUsd]).toEqual([120, 0.5]);
+    expect(usage.limits).toMatchObject([{ machineId: "dev_mac", remainingPct: 40, resetAt: at + 60 * MIN }]);
+    const machine = bridge.machines()[0]!;
+    expect(machine.runtimes[0]!.turnUsage).toMatchObject([{ input: 7, output: 3 }]);
+    expect(threadContext({ summary: { id: "thr_1" } } as Parameters<typeof threadContext>[0], machine)).toMatchObject({ used: 10, size: 100 });
+    expect(reportedThreadUsage("thr_1", machine)).toEqual({
+      last: { input: 900, output: 100, cachedInput: 0 },
+      total: { input: 14_000, output: 1_000, cachedInput: 9_000, costUsd: 0.42 },
+    });
+    expect(reportedThreadUsage("thr_2", machine)).toBeNull();
+
+    await bridge.allowUsage("dev_mac", ["codex"], false);
+    expect(actions.at(-1)).toMatchObject({
+      kind: "changeMachine",
+      machineId: "dev_mac",
+      command: { op: "machine_usage_consent_set", allowedRuntimes: ["claude", "agy"], ifRevision: 3 },
+    });
   });
 });

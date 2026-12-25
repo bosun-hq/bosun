@@ -10408,6 +10408,15 @@ fn effective_cap_for(
     cap
 }
 
+fn reported_usage(row: &Value) -> Option<Value> {
+    let parts: serde_json::Map<String, Value> =
+        ["turnUsage", "threadUsages", "contextUsage", "contextUsages", "quotaNone"]
+            .into_iter()
+            .filter_map(|key| Some((key.to_owned(), row.get(key)?.clone())))
+            .collect();
+    (!parts.is_empty()).then_some(Value::Object(parts))
+}
+
 fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inventory: &Value) {
     let name = inventory
         .get("name")
@@ -10638,6 +10647,7 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
                         quota_groups: raw_quota_groups,
                         native_usage: raw_native_usage,
                         quota_error: rt.get("quotaError").cloned(),
+                        reported_usage: reported_usage(rt),
                         login_probe_failed,
                         api_key_auth,
                         reported: report_of(rt, RUNTIME_REPORT_KEYS),
