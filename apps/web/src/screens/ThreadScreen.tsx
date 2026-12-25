@@ -35,7 +35,7 @@ import {
   runStageText,
   type ThreadSummary,
   forkMachine, forkOrigin, forkPoints, provenFork,
-  github,
+  github, pullRequestsOpenedIn,
 } from "@bosun/client-core";
 import { ApprovalBatchBar, ApprovalReviewControl } from "../components/ApprovalControls.tsx";
 import { ActiveBrowserShareBanner, ThreadWakeBar } from "../components/AutomationPanels.tsx";
@@ -223,7 +223,18 @@ export function ThreadScreen({
         return target !== undefined;
       },
     } : {}),
-  }), [onOpenThread, source, threadId, projectRoot, workspaceMode, machineName, opensFiles, opensDiff, opensGitHub]);
+    pullRequest: (url: string) => {
+      const known = source.thread(threadId);
+      const target = github.githubLink(url);
+      return known && target && {
+        repo: target.repo, number: target.number,
+        known: pullRequestsOpenedIn(known).find(pr => pr.number === target.number && pr.repo.toLowerCase() === target.repo),
+        here: opensGitHub && github.githubLinkIn(known, url) !== undefined,
+        offline: source.connection() !== "connected",
+      };
+    },
+    phone: !desktop,
+  }), [onOpenThread, source, threadId, projectRoot, workspaceMode, machineName, opensFiles, opensDiff, opensGitHub, desktop]);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);

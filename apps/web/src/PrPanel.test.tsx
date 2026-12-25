@@ -212,3 +212,45 @@ describe("GitHub links", () => {
     expect(screen.getByTestId("thread-pr")).toBeInTheDocument();
   });
 });
+
+describe("the address of a pull request in a message", () => {
+  const links = () => screen.getAllByTestId("pr-link");
+
+  it("shows what the thread knows of it while the pointer rests on it, and opens it beside the thread", async () => {
+    say(`看 [这个 PR](${url})，还有 [别的](https://github.com/acme/api/pull/9) 和 [issue](https://github.com/bosun/bosun/issues/7)`);
+    openThread();
+    expect(links()).toHaveLength(2);
+    fireEvent.pointerEnter(links()[0]!);
+    expect(screen.queryByTestId("pr-link-preview")).toBeNull();
+    const card = await screen.findByTestId("pr-link-preview", {}, { timeout: 2000 });
+    expect(card).toHaveTextContent("bosun/bosun #412Web Push 改用 aes128gcm打开检查中 3/4来自线程机器的快照");
+    fireEvent.pointerLeave(links()[0]!);
+    expect(screen.queryByTestId("pr-link-preview")).toBeNull();
+
+    fireEvent.pointerEnter(links()[1]!);
+    expect(await screen.findByText("此线程没有该 PR 的快照", {}, { timeout: 2000 })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("pr-link-preview")).toBeNull();
+    expect(links()[1]).toHaveAttribute("href", "https://github.com/acme/api/pull/9");
+    expect(fireEvent.click(links()[1]!)).toBe(true);
+    expect(screen.queryByTestId("pr-panel")).toBeNull();
+
+    expect(fireEvent.click(links()[0]!)).toBe(false);
+    expect(await screen.findByTestId("pr-panel")).toBeInTheDocument();
+  });
+
+  it("shows it after a tap on the phone, with a button that opens it", async () => {
+    setWidth(390);
+    snapshot.summary.pullRequest!.record!.syncFailed = true;
+    say(`看 [这个 PR](${url})，还有 [别的](https://github.com/acme/api/pull/9)`);
+    openThread();
+    fireEvent.click(links()[1]!, { detail: 1 });
+    expect(screen.getByTestId("pr-link-preview-open")).toHaveTextContent("在 GitHub 中打开");
+    fireEvent.pointerDown(document.body);
+    fireEvent.click(links()[0]!, { detail: 1 });
+    expect(screen.getByTestId("pr-link-preview")).toHaveTextContent("同步失败 · 已存快照");
+    fireEvent.click(screen.getByRole("link", { name: "查看 PR" }));
+    expect(screen.queryByTestId("pr-link-preview")).toBeNull();
+    expect(await screen.findByTestId("pr-panel")).toBeInTheDocument();
+  });
+});

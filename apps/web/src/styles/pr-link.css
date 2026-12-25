@@ -1,0 +1,22 @@
+/* What a thread knows of a pull request, next to its address in a message. */
+.pr-link-card {
+  position: fixed;
+  z-index: 1200;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: max-content;
+  max-width: min(286px, calc(100vw - 16px));
+  padding: 12px;
+  border: 1px solid var(--hairline);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: var(--shadow-popover);
+}
+.pr-link-card[role="tooltip"] { pointer-events: none; }
+.pr-link-card p { margin: 0; overflow-wrap: anywhere; }
+.pr-link-card__repo { color: var(--description); font-size: 12px; line-height: 16px; }
+.pr-link-card__title { color: var(--title); font-size: 14px; font-weight: 500; line-height: 20px; }
+.pr-link-card__none { color: var(--description); font-size: 14px; line-height: 20px; }
+.pr-link-card__badges { display: flex; flex-wrap: wrap; gap: 6px; }
+.pr-link-card__open { align-self: flex-start; text-decoration: none; }

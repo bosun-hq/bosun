@@ -1,6 +1,17 @@
 import { createContext, useContext } from "react";
+import type { WorkTaskPullRequest } from "@bosun/client-core";
 import type { PictureSource } from "../state/pictures.ts";
 import type { Formula } from "./math.ts";
+
+export interface PullRequestPreview {
+  repo: string;
+  number: number;
+  /** What the thread's machine last read of it. */
+  known?: WorkTaskPullRequest | undefined;
+  /** It opens inside the app. */
+  here: boolean;
+  offline: boolean;
+}
 
 export interface MessageLinks {
   /** Opens a thread that a `bosun://thread/…` link names. */
@@ -13,6 +24,10 @@ export interface MessageLinks {
   openDiff?: (path: string) => void;
   /** Opens a pull request or issue of the thread's repository. False when the address is none of those. */
   openGitHub?: (url: string) => boolean;
+  /** What to show of a pull request before it is opened. */
+  pullRequest?: (url: string) => PullRequestPreview | undefined;
+  /** There is no pointer that could rest on a link. */
+  phone?: boolean;
 }
 
 /** What the links of a message can open inside the app. */
