@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { ChevronDown, ChevronRight, ListTodo, Search } from "lucide-react";
+import { ChevronDown, ChevronRight, ListTodo } from "lucide-react";
 import {
   WORK_TASK_STATUS_LABEL,
   WORK_TASK_STATUS_ORDER,
@@ -11,7 +11,7 @@ import {
   type WorkTaskStatus,
   type WorkTaskTarget,
 } from "@bosun/client-core";
-import { ChoiceSelect } from "./FormControls.tsx";
+import { ChoiceSelect, SearchInput } from "./FormControls.tsx";
 import { EmptyState } from "./Primitives.tsx";
 import { ChoiceSheet } from "./Sheets.tsx";
 import { TaskLine } from "./TaskLine.tsx";
@@ -19,6 +19,7 @@ import { TaskRow, useWorkTasks } from "./TaskRow.tsx";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
 import { orchestratableMachines } from "./TaskOrchestratorModal.tsx";
 import { useStoredState } from "./useStoredState.ts";
+import type { UnsentStart } from "../screens/NewThreadScreen.tsx";
 
 const DONE_PAGE = 20;
 
@@ -182,9 +183,11 @@ export function TaskList({
   desktop,
   homes,
   actions,
+  renderHits,
   onOpenTarget,
   onOpenThread,
   onOpenSubtask,
+  onCreatedUnsent,
   onOpenMachineSettings,
   onOpenConnectMachine,
 }: {
@@ -193,9 +196,15 @@ export function TaskList({
   homes?: ProjectHomes;
   /** Buttons beside the search field. */
   actions?: React.ReactNode;
+  /**
+   * Draws what a search finds inside the threads. `only` has the threads that the filters leave, if any is set, and
+   * `listed` the ones that the list shows already.
+   */
+  renderHits?: (query: string, only: ReadonlySet<ThreadId> | null, listed: ReadonlySet<ThreadId>) => React.ReactNode;
   onOpenTarget: (target: WorkTaskTarget) => void;
   onOpenThread: (threadId: ThreadId, itemId?: string) => void;
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
+  onCreatedUnsent?: (unsent: UnsentStart) => void;
   onOpenMachineSettings?: () => void;
   onOpenConnectMachine?: () => void;
 }) {
@@ -241,6 +250,15 @@ export function TaskList({
   const visibleStatuses = WORK_TASK_STATUS_ORDER.filter(
     s => count(s) > 0 && (statusFilter === "all" || statusFilter === s),
   );
+
+  const filtered = onMachine !== "all" || statusFilter !== "all";
+  const only = filtered
+    ? new Set(inProject.filter(t =>
+        !t.ticket && (onMachine === "all" || t.machineId === onMachine) && (statusFilter === "all" || t.status === statusFilter),
+      ).map(t => t.threadId))
+    : null;
+  const listed = new Set(visibleStatuses.flatMap(s => byStatus.get(s)!).map(t => t.ticket?.id ?? t.threadId));
+  const hits = words.length > 0 && renderHits?.(query.trim(), only, listed);
 
   const filters: StatusOption[] = [
     { id: "all", label: "全部状态", count: scoped.length },
@@ -311,17 +329,17 @@ export function TaskList({
           )}
 
           <div className="bosun-task-toolbar">
-            <label className="bosun-task-search">
-              <Search size={16} strokeWidth={1.8} aria-hidden="true" />
-              <input
-                type="search"
-                data-testid="tasks-search"
-                aria-label="搜索线程"
-                placeholder="搜索编号或标题"
-                value={query}
-                onChange={e => setQuery(e.target.value)}
-              />
-            </label>
+            <SearchInput
+              variant={desktop ? "compact" : "mobile"}
+              className="bosun-task-search"
+              testId="tasks-search"
+              clearTestId="tasks-search-clear"
+              clearLabel="清空搜索"
+              ariaLabel="搜索线程"
+              placeholder={renderHits ? "搜索编号、标题和消息" : "搜索编号或标题"}
+              value={query}
+              onChange={setQuery}
+            />
             <StatusSelect desktop={desktop} value={statusFilter} filters={filters} onChange={setStatusFilter} />
             {desktop && machineNames.size > 1 && (
               <ChoiceSelect
@@ -342,7 +360,7 @@ export function TaskList({
             {actions}
           </div>
 
-          {visibleStatuses.length === 0 && (
+          {visibleStatuses.length === 0 && !hits && (
             <EmptyState compact icon={<ListTodo size={24} strokeWidth={1.8} />} message="没有符合条件的线程。" />
           )}
           {visibleStatuses.map(status => (
@@ -362,10 +380,12 @@ export function TaskList({
                   onOpenTarget={onOpenTarget}
                   onOpenThread={onOpenThread}
                   {...(onOpenSubtask ? { onOpenSubtask } : {})}
+                  {...(onCreatedUnsent ? { onCreatedUnsent } : {})}
                 />
               )}
             </StatusGroup>
           ))}
+          {hits}
         </>
       )}
     </div>

@@ -191,7 +191,7 @@ bosun="/absolute/path/to/bosun"
 
 On macOS, install from a logged-in GUI session. The installer writes `~/Library/LaunchAgents/dev.bosun.bosund.plist`. On Linux, run from a session with a working systemd user manager. It writes `bosund.service` under `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user`. If the daemon should run on headless Linux before login and after logout, explicitly run `loginctl enable-linger "$USER"` under the desired account. Lingering affects all that account's user services.
 
-To opt in to thread-owned development port discovery on a paired writer, run `BOSUN_DEV_PORTS=1 "$bosun" service install`. The installer writes the setting into the managed service. Supply it again on upgrades to keep discovery enabled. Start a new Bosun runtime session and bind the server to a literal loopback address such as `127.0.0.1`.
+A person can turn on thread-owned development port discovery in the machine's settings in the web app. To turn it on for the operator instead, run `BOSUN_DEV_PORTS=1 "$bosun" service install`. The installer writes the setting into the managed service. Supply it again on upgrades to keep discovery enabled. Start a new Bosun runtime session and bind the server to a literal loopback address such as `127.0.0.1`.
 
 To upgrade, run the same commands with the new executable. If you installed with a custom `BOSUN_HOME`, supply that same absolute path during upgrades. A modified or unrelated unit at the destination is preserved and the command exits with an error. To adopt an unchanged unit made by the previous installer, use the **new** executable with the previous binary path and the original environment. Then install with the new path:
 

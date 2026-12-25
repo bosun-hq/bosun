@@ -4,10 +4,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::PathBuf;
 
 const MAX_PROCESSES: usize = 4096;
 const MAX_SELECTED: usize = 128;
 const MAX_ANCESTORS: usize = 64;
+const MAX_NAME: usize = 64;
 
 /// The first process of an agent. The start time tells it from a later process with the same pid.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +67,18 @@ impl Listener {
 pub(crate) fn capture_launch(pid: u32, thread: &str) -> Option<Launch> {
     let root = lookup(pid)?;
     (root.parent == std::process::id()).then(|| Launch { thread: thread.to_owned(), pid, start: root.start })
+}
+
+/// The file name of the program that a process runs, for display.
+pub(super) fn name(process: &Process) -> Option<String> {
+    let path = program(process.pid)?;
+    if lookup(process.pid)?.start != process.start {
+        return None;
+    }
+    // Linux marks a program whose file was replaced since it started.
+    let name = path.file_name()?.to_string_lossy();
+    let name: String = name.trim_end_matches(" (deleted)").chars().filter(|c| !c.is_control()).take(MAX_NAME).collect();
+    Some(name).filter(|name| !name.is_empty())
 }
 
 fn owns(root: &Process, owner: &Process) -> bool {
@@ -189,6 +203,10 @@ mod os {
             return None;
         }
         stat(pid, &directory).ok().filter(|(_, state)| *state != 'Z').map(|(process, _)| process)
+    }
+
+    pub(super) fn program(pid: u32) -> Option<PathBuf> {
+        fs::read_link(Path::new("/proc").join(pid.to_string()).join("exe")).ok()
     }
 
     pub(super) fn parents() -> io::Result<HashMap<u32, u32>> {
@@ -395,6 +413,14 @@ mod os {
         })
     }
 
+    pub(super) fn program(pid: u32) -> Option<PathBuf> {
+        let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        // SAFETY: the buffer is as long as the size given.
+        let read = unsafe { libc::proc_pidpath(pid as libc::c_int, path.as_mut_ptr().cast(), path.len() as u32) };
+        let path = path.get(..usize::try_from(read).ok()?)?;
+        Some(PathBuf::from(String::from_utf8_lossy(path).into_owned()))
+    }
+
     fn tool(argv: &[&str]) -> io::Result<String> {
         let output = Command::new(argv[0])
             .args(&argv[1..])
@@ -489,6 +515,9 @@ mod os {
     pub(super) fn lookup(_: u32) -> Option<Process> {
         None
     }
+    pub(super) fn program(_: u32) -> Option<PathBuf> {
+        None
+    }
     pub(super) fn parents() -> io::Result<HashMap<u32, u32>> {
         Ok(HashMap::new())
     }
@@ -500,7 +529,7 @@ mod os {
     }
 }
 
-use os::{lookup, parents, sockets};
+use os::{lookup, parents, program, sockets};
 pub(super) use os::stop_group;
 
 #[cfg(all(test, target_os = "linux"))]

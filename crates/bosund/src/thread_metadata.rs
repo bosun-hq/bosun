@@ -68,7 +68,7 @@ impl MetadataReader {
 
 fn known_field(field: &str, author: &str) -> bool {
     matches!(field, "title" | "ticket" | "workStatus" | "pinned" | "archived" | "movedTo" | "readUpTo")
-        || field.strip_prefix("draft:") == Some(author)
+        || field.strip_prefix("draft:").or(field.strip_prefix("contextEdits:")) == Some(author)
 }
 
 /// Whether a snapshot keeps this envelope. One that cannot be opened yet is kept: its key or epoch may

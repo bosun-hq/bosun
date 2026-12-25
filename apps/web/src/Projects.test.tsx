@@ -11,6 +11,7 @@ import {
   type ThreadSnapshot,
   type TimelineItem,
   type WorkTaskRequest,
+  taskCode,
 } from "@bosun/client-core";
 import { App } from "./App.tsx";
 import { groupDispatched } from "./components/DispatchedTasks.tsx";
@@ -133,7 +134,31 @@ describe("the list beside the main chat", () => {
     search("cors");
     expect(within(list()).getByTestId("task-row:itm_sub_2")).toBeInTheDocument();
     search("没有这个");
-    expect(within(list()).getByText("没有符合条件的线程。")).toBeInTheDocument();
+    expect(within(list()).getByTestId("project-search-results")).toHaveTextContent("没有找到");
+  });
+
+  it("lists what threads contain under the ones it names, within the filters", () => {
+    openProject();
+    fireEvent.change(screen.getByTestId("tasks-search"), { target: { value: "推送" } });
+    expect(within(list()).getByTestId("task-row:thr_web_push")).toBeInTheDocument();
+    expect(within(list()).queryByTestId("project-search-hit:title:thr_web_push")).not.toBeInTheDocument();
+    expect(within(list()).getAllByTestId(/^project-search-hit:thr_web_push:/).length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByTestId("tasks-filter"));
+    fireEvent.click(screen.getByRole("option", { name: /^待做/ }));
+    expect(within(list()).getByTestId("ticket:tkt_demo_quiet_hours")).toBeInTheDocument();
+    expect(within(list()).queryByTestId(/^project-search-hit:/)).not.toBeInTheDocument();
+  });
+
+  it("keeps the number of a ticket when it starts", async () => {
+    openProject();
+    const ticket = within(list()).getByTestId("ticket:tkt_demo_quiet_hours");
+    const code = taskCode("tkt_demo_quiet_hours");
+    expect(ticket).toHaveTextContent(code);
+    fireEvent.click(within(ticket).getByTestId("ticket-start:tkt_demo_quiet_hours"));
+    await waitFor(() => expect(demo.threads().some(t => t.ticketId === "tkt_demo_quiet_hours")).toBe(true));
+    const started = demo.threads().find(t => t.ticketId === "tkt_demo_quiet_hours")!;
+    fireEvent.click(screen.getByTestId(`project-row:${BOSUN}`));
+    expect(await within(list()).findByTestId(`task-code:${started.id}`)).toHaveTextContent(code);
   });
 });
 
@@ -229,6 +254,37 @@ describe("project context", () => {
     expect(screen.getByTestId("project-decision:dec_tabs")).toHaveTextContent("刚在别处删除");
     fireEvent.click(screen.getByTestId("project-context-save"));
     await waitFor(() => expect(current().decisions.map(d => d.text)).toContain("我的版本"));
+  });
+
+  it("keeps an edit for a machine that is offline, and lets the person settle a conflict", async () => {
+    const chat = () => demo.threads().find(t => t.id === "thr_bosun_main")!;
+    const machine = demo.machines().find(m => m.id === chat().location.machineId)!;
+    machine.online = false;
+    openContext();
+    type("project-context-goal", "离线写的目标");
+    expect(screen.getByTestId("project-context-save")).toHaveTextContent("上线后保存");
+    fireEvent.click(screen.getByTestId("project-context-save"));
+    expect(await screen.findByTestId("project-context-waiting")).toHaveTextContent(`等 ${machine.name} 上线后保存`);
+    expect(screen.getByTestId("project-context-goal")).toHaveValue("离线写的目标");
+    expect(current().goal).not.toBe("离线写的目标");
+
+    // Another device wrote the goal at the same time.
+    const { goal } = current();
+    act(() => {
+      const inner = demo as unknown as { threadsMap: Map<string, ThreadSnapshot>; emit: (event: DataEvent) => void };
+      inner.threadsMap.get("thr_bosun_main")!.summary.contextEdits!.push({ dev: "dev_b", at: Date.now() * 2, goal: { from: goal, to: "另一台的目标" } });
+      inner.emit({ type: "threads" });
+    });
+    const conflict = screen.getByRole("group", { name: "没有保存的修改" });
+    expect(conflict).toHaveTextContent("另一台的目标");
+    fireEvent.click(within(conflict).getByRole("button", { name: "改用这一份" }));
+    expect(screen.getByTestId("project-context-goal")).toHaveValue("另一台的目标");
+    expect(conflict).not.toBeInTheDocument();
+    machine.online = true;
+    fireEvent.click(screen.getByTestId("project-context-save"));
+    await waitFor(() => expect(current().goal).toBe("另一台的目标"));
+    expect(current().conflicts).toBeUndefined();
+    expect(screen.queryByTestId("project-context-waiting")).not.toBeInTheDocument();
   });
 
   it("lists an added decision once when the save that looked failed had arrived", async () => {

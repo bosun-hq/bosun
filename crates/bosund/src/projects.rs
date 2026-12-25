@@ -6,6 +6,7 @@
 use chrono::Utc;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -19,6 +20,7 @@ use tracing::warn;
 use crate::service::{
     atomic_write_private, create_private_dir, sha256_bytes_hex, try_private_file_lock, FileLockGuard,
 };
+use crate::ssh_alias::{alias_target, remote_identity};
 
 const PROJECTS_FILE_NAME: &str = "projects.json";
 const MAX_PROJECT_NAME_LEN: usize = 120;
@@ -361,22 +363,25 @@ fn run_git_once(
     timeout: Duration,
     ignore_global_config: bool,
 ) -> Result<String, (Option<i32>, String)> {
-    use std::os::fd::AsRawFd;
-
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(dir)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .env("GIT_OPTIONAL_LOCKS", "0");
     if ignore_global_config {
         cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1");
     }
+    run_bounded(cmd, timeout)
+}
 
+/// The output of a command, or its exit code and its messages.
+#[cfg(unix)]
+pub(crate) fn run_bounded(mut cmd: Command, timeout: Duration) -> Result<String, (Option<i32>, String)> {
+    use std::os::fd::AsRawFd;
+
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|_| (None, String::new()))?;
     let mut stdout = child.stdout.take().ok_or((None, String::new()))?;
     let mut stderr = child.stderr.take().ok_or((None, String::new()))?;
@@ -537,7 +542,7 @@ fn run_git_with_timeout(dir: &Path, args: &[&str], _timeout: Duration) -> Option
 fn probe_git_remote(dir: &Path) -> Option<String> {
     if let Some(raw) = run_git_with_timeout(dir, &["remote", "get-url", "origin"], GIT_PROBE_TIMEOUT)
     {
-        if let Some(norm) = normalize_git_remote(&raw) {
+        if let Some(norm) = remote_identity(&raw) {
             return Some(norm);
         }
     }
@@ -547,7 +552,7 @@ fn probe_git_remote(dir: &Path) -> Option<String> {
         return None;
     }
     let raw = run_git_with_timeout(dir, &["remote", "get-url", "--", first], GIT_PROBE_TIMEOUT)?;
-    normalize_git_remote(&raw)
+    remote_identity(&raw)
 }
 
 fn probe_git_dirty(dir: &Path) -> Option<bool> {
@@ -699,6 +704,34 @@ impl ProjectRegistry {
             };
             doc.projects.push(entry.clone());
             Ok(((entry, false), true))
+        })
+    }
+
+    /// Gives projects that were registered under an SSH alias the name of the real host. Returns whether one changed.
+    pub(crate) fn resolve_aliases(&self) -> Result<bool, String> {
+        let mut aliases: HashMap<String, bool> = HashMap::new();
+        let mut found: HashMap<String, String> = HashMap::new();
+        for entry in self.list() {
+            let Some((host, _)) = entry.remote.as_deref().and_then(|remote| remote.split_once('/')) else { continue };
+            // The entry doesn't tell whether its address is an SSH one, so Git is asked again.
+            if !*aliases.entry(host.to_owned()).or_insert_with(|| alias_target(host).is_some()) {
+                continue;
+            }
+            let remote = probe_git_remote(Path::new(&entry.path));
+            if let Some(remote) = remote.filter(|remote| Some(remote) != entry.remote.as_ref()) {
+                found.insert(entry.id, remote);
+            }
+        }
+        if found.is_empty() {
+            return Ok(false);
+        }
+        self.change(|doc| {
+            for entry in &mut doc.projects {
+                if let Some(remote) = found.remove(&entry.id) {
+                    entry.remote = Some(remote);
+                }
+            }
+            Ok((true, true))
         })
     }
 
@@ -905,6 +938,21 @@ mod tests {
         assert!(reloaded.remove(&entry.id).unwrap());
         assert!(!reloaded.remove(&entry.id).unwrap());
         assert!(ProjectRegistry::load(&bosun_home).list().is_empty());
+    }
+
+    #[test]
+    fn only_an_alias_is_looked_up_again() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("app");
+        fs::create_dir_all(&repo).unwrap();
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", "git@github.com:acme/app.git"]] {
+            assert!(Command::new("git").args(args).current_dir(&repo).status().unwrap().success());
+        }
+        let registry = ProjectRegistry::load(&dir.path().join(".bosun"));
+        let (entry, _) = registry.add_path(&repo, None).unwrap();
+        assert_eq!(entry.remote.as_deref(), Some("github.com/acme/app"));
+        assert_eq!(registry.resolve_aliases(), Ok(false));
+        assert_eq!(registry.list(), [entry]);
     }
 
     #[test]

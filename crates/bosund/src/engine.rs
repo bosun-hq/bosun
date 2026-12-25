@@ -599,6 +599,7 @@ pub async fn start_daemon(
         task_store: Arc::clone(&task_store),
         task_queue: Mutex::new(()),
         peer_answers: Mutex::new(HashMap::new()),
+        decision_outbox: Default::default(),
         commands: Arc::new(Commands::new(CommandLedger::open(&paths.commands_db)?)),
         uplink: Default::default(),
         secrets: crate::secrets::Secrets::open(&paths.home)?,
@@ -717,6 +718,7 @@ pub async fn start_daemon(
     }
 
     crate::files::purge_removed_scratch(&shared.paths.home);
+    resolve_project_aliases(&shared);
     crate::memory_watch::start(shutdown_rx.clone());
     crate::ports::start(&shared, development_token.is_some(), shutdown_rx.clone());
 
@@ -1115,6 +1117,16 @@ pub async fn start_daemon(
     })
 }
 
+/// Looks up projects that were registered under an SSH alias, without holding up the start.
+fn resolve_project_aliases(shared: &Arc<EngineShared>) {
+    let shared = Arc::clone(shared);
+    tokio::task::spawn_blocking(move || match shared.projects.resolve_aliases() {
+        Ok(true) => shared.discovery_notify.notify_one(),
+        Ok(false) => {}
+        Err(error) => warn!(%error, "could not update the remotes of the projects"),
+    });
+}
+
 fn spawn_remote_relay_bridge(
     shared: Arc<EngineShared>,
     relay_url: String,
@@ -1489,6 +1501,7 @@ pub(crate) struct EngineShared {
     pub(crate) task_queue: Mutex<()>,
     /// Callers waiting for another machine's answer, by command id.
     pub(crate) peer_answers: Mutex<HashMap<String, crate::peer_commands::Waiter>>,
+    pub(crate) decision_outbox: Arc<crate::decision_outbox::DecisionOutbox>,
     pub(crate) commands: Arc<Commands>,
     pub(crate) uplink: crate::uplink::Uplink,
     pub(crate) secrets: crate::secrets::Secrets,
@@ -2439,8 +2452,9 @@ impl EngineShared {
         )
         .map_err(|_| "unavailable")?;
         let raw = serde_json::to_string(&env).map_err(|_| "unavailable")?;
-        if matches!(body["op"].as_str(), Some("task_ack" | "read_ref" | "project_threads" | "project_context")) {
-            // The incoming task keeps its last report and repeats it. A read is not worth repeating.
+        if matches!(body["op"].as_str(), Some("task_ack" | "read_ref" | "project_threads" | "project_context" | "project_decision")) {
+            // The incoming task keeps its last report and repeats it, and `decision_outbox` its decisions.
+            // A read is not worth repeating.
             self.send_raw_envelope_on(route, raw);
         } else {
             crate::peer_commands::send(self, route, target_machine, cmd_id, raw);
@@ -5271,10 +5285,17 @@ impl EngineTurnDispatcher {
             let results = Arc::new(results);
             let stream_results = Arc::clone(&results);
             let native_session = adapter.native_session_id().await;
-            crate::project_context::refresh(&self.shared, thread_id).await;
+            tokio::join!(
+                crate::project_context::refresh(&self.shared, thread_id),
+                crate::thread_links::refresh(&self.shared, thread_id),
+            );
             let mut project_context = crate::project_context::for_turn(
                 &self.shared, thread_id, runtime, native_session.as_deref(), &prompt,
             );
+            let mut brief =
+                crate::thread_brief::for_turn(&self.shared, thread_id, runtime, native_session.as_deref(), &prompt);
+            let mut linked =
+                crate::thread_links::for_turn(&self.shared, thread_id, runtime, native_session.as_deref(), &prompt);
             let compacted = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mut carried =
                 payload["attemptId"].as_str().and_then(|attempt| crate::task_carry::waiting(&self.shared, attempt));
@@ -6946,10 +6967,13 @@ impl EngineTurnDispatcher {
             let carried_text = carried_text.filter(|_| !goes_on);
             let (header, prompt) =
                 if goes_on { (None, RESTART_CONTINUE_TEXT.to_owned()) } else { (header, results.prompt(&prompt)) };
-            let turn_request = |context: Option<&String>, project: Option<&crate::project_context::TurnContext>| TurnRequest {
+            let turn_request = |context: Option<&String>,
+                                project: Option<&crate::project_context::TurnContext>,
+                                brief: Option<&crate::thread_brief::TurnBrief>,
+                                linked: Option<&crate::thread_links::LinksContext>| TurnRequest {
                 prompt: self.shared.seed_prompt(
                     thread_id, payload["item"].as_str(), &run_id,
-                    [history.as_ref(), carried_text.as_ref(), context, project.map(|project| &project.text), header.as_ref(), Some(&prompt)]
+                    [history.as_ref(), carried_text.as_ref(), context, project.map(|project| &project.text), brief.map(|brief| &brief.text), linked.map(|linked| &linked.text), header.as_ref(), Some(&prompt)]
                         .into_iter().flatten().map(String::as_str).collect::<Vec<_>>().join("\n"),
                 ),
                 model: model.clone(),
@@ -6961,7 +6985,7 @@ impl EngineTurnDispatcher {
                 Err(AdapterError::Unavailable(runtime, format!("the message queue can't be written: {err}")))
             } else {
                 adapter
-                    .send_turn(turn_request(handoff.as_ref(), project_context.as_ref()), Some(ev_tx.clone()))
+                    .send_turn(turn_request(handoff.as_ref(), project_context.as_ref(), brief.as_ref(), linked.as_ref()), Some(ev_tx.clone()))
                     .await
             };
             // The provider refused before the turn ran, so sending it again can't repeat work.
@@ -6972,6 +6996,8 @@ impl EngineTurnDispatcher {
                 // The new session has none of the project's context.
                 project_context =
                     crate::project_context::for_turn(&self.shared, thread_id, runtime, None, &prompt);
+                brief = crate::thread_brief::for_turn(&self.shared, thread_id, runtime, None, &prompt);
+                linked = crate::thread_links::for_turn(&self.shared, thread_id, runtime, None, &prompt);
                 res = match adapter.start_or_resume(session_config(None)).await {
                     Ok(_) => {
                         emit_session_restarted(&self.shared, thread_id, &run_id, reason);
@@ -6981,7 +7007,7 @@ impl EngineTurnDispatcher {
                             );
                         }
                         adapter
-                            .send_turn(turn_request(handoff.as_ref(), project_context.as_ref()), Some(ev_tx.clone()))
+                            .send_turn(turn_request(handoff.as_ref(), project_context.as_ref(), brief.as_ref(), linked.as_ref()), Some(ev_tx.clone()))
                             .await
                     }
                     Err(err) => Err(err),
@@ -7024,13 +7050,17 @@ impl EngineTurnDispatcher {
                 return DispatchOutcome::RetryLater("daemon_shutdown".into());
             }
 
+            let session = res.as_ref().ok().and_then(|turn| turn.native_session_id.as_deref()).or(native_session.as_deref());
+            let completed = res.as_ref().is_ok_and(|turn| !turn.interrupted) && !emitted_error;
+            let compacted = compacted.load(std::sync::atomic::Ordering::SeqCst);
             crate::project_context::after_turn(
-                &self.shared,
-                thread_id,
-                project_context.as_ref(),
-                res.as_ref().ok().and_then(|turn| turn.native_session_id.as_deref()).or(native_session.as_deref()),
-                res.as_ref().is_ok_and(|turn| !turn.interrupted) && !emitted_error,
-                compacted.load(std::sync::atomic::Ordering::SeqCst),
+                &self.shared, thread_id, project_context.as_ref(), session, completed, compacted,
+            );
+            crate::thread_brief::after_turn(
+                &self.shared, thread_id, &run_id, brief.as_ref(), session, completed, compacted,
+            );
+            crate::thread_links::after_turn(
+                &self.shared, thread_id, linked.as_ref(), session, completed, compacted,
             );
 
             match res {
@@ -8320,6 +8350,7 @@ async fn run_in_process_engine(
     crate::native_import::spawn(&shared);
     crate::worktree_cleanup::spawn(&shared);
     crate::pr_watch::spawn(&shared);
+    crate::decision_outbox::spawn(&shared);
 
     let mut checkpoint_interval = tokio::time::interval(Duration::from_secs(WAL_CHECKPOINT_SECS));
     checkpoint_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -10495,6 +10526,9 @@ async fn handle_inbound_message(
         }
         "welcome" | "presence" | "direct_presence" => {
             shared.direct_bridge.observe_presence(source, msg);
+            if msg["online"] != false {
+                crate::decision_outbox::machine_online(shared);
+            }
             crate::ports::observe(shared, msg, source.into());
             if t == "presence" || t == "direct_presence" {
                 if let (Some(dev), Some(false)) = (
@@ -10548,7 +10582,7 @@ struct DiscoveryExtras {
     runtime_billing: Option<Value>,
     runtime_update_checks: Option<Value>,
     runtime_updates: HashMap<RuntimeId, Value>,
-    development_ports: bool,
+    development_ports: Option<Value>,
     direct_lan: Option<DirectLanInventory>,
     permission_caps: Option<Value>,
     mcp_servers: Option<Value>,
@@ -10638,7 +10672,7 @@ impl DiscoveryExtras {
             runtime_billing: Some(shared.machine_prefs.runtime_billing_snapshot_json()),
             runtime_update_checks: Some(shared.machine_prefs.runtime_update_checks_snapshot_json()),
             runtime_updates: HashMap::new(),
-            development_ports: shared.ports.get().is_some(),
+            development_ports: crate::ports::inventory(shared),
             direct_lan: Some(shared.direct_lan.inventory()),
             permission_caps: Some(
                 shared
@@ -10808,6 +10842,10 @@ fn build_discovery_inventory_with_extras(
         "scratchThreads": true,
         "projectChat": true,
         "projectContext": true,
+        "projectContextEdits": true,
+        "threadBrief": true,
+        "projectTickets": true,
+        "threadLinks": true,
         "scratchDirectoryManagement": true,
         "projectRemoval": true,
         "sendNotAfter": true,
@@ -10825,10 +10863,14 @@ fn build_discovery_inventory_with_extras(
         "threadFork": true,
         "prCheckoutRefusalDetails": true,
         "clientTaskSend": true,
+        "taskPolicyPeerReset": true,
     });
     let map = inv.as_object_mut().unwrap();
-    if extras.development_ports {
-        map.insert("developmentPortPreviews".into(), json!(true));
+    if let Some(ref ports) = extras.development_ports {
+        if ports["enabled"] == true {
+            map.insert("developmentPortPreviews".into(), json!(true));
+        }
+        map.insert("developmentPorts".into(), ports.clone());
     }
     if let Some(ref tp) = extras.terminal_policy {
         map.insert("terminalPolicy".into(), tp.clone());
@@ -11962,10 +12004,34 @@ pub(crate) mod tests {
             "accept"
         );
 
+        // `default` forgets a machine's own rule.
+        let peer = format!("dev_{}", "a".repeat(26));
+        let mut peers = Vec::new();
+        for (revision, decision) in [(1, "reject"), (2, "default")] {
+            let (res, disc, inv) = call_and_await_disc(
+                &mut client,
+                &bundle,
+                &daemon,
+                &format!("cmd_peer_{decision}"),
+                json!({
+                    "op": "machine_task_policy_set",
+                    "patch": { "peer": { "source": peer, "decision": decision } },
+                    "ifRevision": revision,
+                    "expiresAt": expires_at,
+                }),
+                last_seq,
+            )
+            .await;
+            assert_eq!(res["outcome"], "accepted");
+            last_seq = disc.seq;
+            peers.push(inv["machineSettings"]["taskPolicy"]["peers"].clone());
+        }
+        assert_eq!(peers, [json!([{ "source": peer, "decision": "reject" }]), json!([])]);
+
         // Verify persisted config.json updated trusted_auto_accept = true.
         let persisted_cfg = crate::config::read_config(&daemon.paths).unwrap().unwrap();
         assert!(persisted_cfg.trusted_auto_accept);
-        assert_eq!(persisted_cfg.task_policy_revision, 1);
+        assert_eq!(persisted_cfg.task_policy_revision, 3);
 
         // 2. machine_rename -> "Studio Mac M4"
         let (res2, disc2, inv2) = call_and_await_disc(
@@ -12559,6 +12625,10 @@ pub(crate) mod tests {
             "scratchThreads",
             "projectChat",
             "projectContext",
+            "projectContextEdits",
+            "threadBrief",
+            "projectTickets",
+            "threadLinks",
             "scratchDirectoryManagement",
             "projectRemoval",
             "sendNotAfter",
@@ -12571,11 +12641,13 @@ pub(crate) mod tests {
             "threadFork",
             "prCheckoutRefusalDetails",
             "clientTaskSend",
+            "taskPolicyPeerReset",
         ] {
             assert_eq!(inv[flag], json!(true), "missing discovery flag {flag}");
         }
-        // Only with BOSUN_DEV_PORTS=1.
+        // Off until the person or the operator turns it on.
         assert!(inv.get("developmentPortPreviews").is_none());
+        assert_eq!(inv["developmentPorts"], json!({ "enabled": false }));
 
         // Parity structured inventory sections
         assert_eq!(inv["terminalPolicy"]["mode"], "account");

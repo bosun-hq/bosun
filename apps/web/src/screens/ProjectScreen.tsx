@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { ArrowLeft, ChevronDown, Network, PanelRightClose, Plus, Split } from "lucide-react";
+import { ArrowLeft, ChevronDown, ListPlus, Network, PanelRightClose, Plus, Split } from "lucide-react";
 import {
   projectSource,
   type BosunDataSource,
@@ -12,10 +12,12 @@ import {
 import { OrchestrationMapView } from "../components/OrchestrationMapView.tsx";
 import { ProjectContextPanel } from "../components/ProjectContextPanel.tsx";
 import { ProjectMachines } from "../components/ProjectMachines.tsx";
+import { ProjectSearch } from "../components/ProjectSearch.tsx";
 import { SegmentedControl } from "../components/Primitives.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
 import { orchestrationReadiness, TaskList } from "../components/TaskList.tsx";
 import { TaskOrchestratorModal } from "../components/TaskOrchestratorModal.tsx";
+import { TicketDialog } from "../components/Tickets.tsx";
 import type { UnsentStart } from "./NewThreadScreen.tsx";
 import { PROJECT_TOOL_TITLE, ProjectToolPanel, type ProjectTool } from "./TasksTab.tsx";
 
@@ -142,6 +144,7 @@ export function ProjectScreen({
     if (view !== "tasks") onViewChange("tasks");
   };
   const [orchestratorOpen, setOrchestratorOpen] = useState(false);
+  const [ticketOpen, setTicketOpen] = useState(false);
 
   const tabs = tabsInPage && (
     <div className="bosun-project-tabs">
@@ -156,8 +159,13 @@ export function ProjectScreen({
     else onViewChange(target.type);
   };
 
-  const orchestrator = orchestratorOpen && (
-    <TaskOrchestratorModal source={source} home={home} onClose={() => setOrchestratorOpen(false)} onCreated={onOpenThread} onCreatedUnsent={onCreatedUnsent} />
+  const dialogs = (
+    <>
+      {ticketOpen && <TicketDialog source={source} home={home} onClose={() => setTicketOpen(false)} />}
+      {orchestratorOpen && (
+        <TaskOrchestratorModal source={source} home={home} onClose={() => setOrchestratorOpen(false)} onCreated={onOpenThread} onCreatedUnsent={onCreatedUnsent} />
+      )}
+    </>
   );
   const newThread = starting && renderNewThread(beside ? null : tabs, () => setStarting(false));
   const showsMap = mapOpen && desktop && (view === "tasks" || beside);
@@ -180,6 +188,20 @@ export function ProjectScreen({
     <button type="button" data-testid="project-new-thread" className="btn btn--primary btn--sm" onClick={start}>
       <Plus size={16} strokeWidth={1.8} aria-hidden="true" />
       <span>新线程</span>
+    </button>
+  );
+
+  const newTicketButton = source.saveTicket && (
+    <button
+      type="button"
+      data-testid="project-new-ticket"
+      className={beside ? "bosun-icon-btn" : "btn btn--secondary btn--sm"}
+      aria-haspopup="dialog"
+      {...(beside ? { "aria-label": "记到待做", title: "记到待做" } : {})}
+      onClick={() => setTicketOpen(true)}
+    >
+      <ListPlus size={16} strokeWidth={1.8} aria-hidden="true" />
+      {!beside && <span>记到待做</span>}
     </button>
   );
 
@@ -211,11 +233,24 @@ export function ProjectScreen({
                     <Split size={16} strokeWidth={1.8} />
                   </button>
                 )}
+                {!beside && newTicketButton}
                 {!beside && newThreadButton}
               </>
             }
             onOpenTarget={openTarget}
             onOpenThread={onOpenThread}
+            onCreatedUnsent={onCreatedUnsent}
+            renderHits={(query, only, listed) => (
+              <ProjectSearch
+                key={query}
+                source={scoped}
+                query={query}
+                only={only}
+                listed={listed}
+                onOpenThread={onOpenThread}
+                onOpenContext={() => onViewChange("context")}
+              />
+            )}
             {...(onOpenSubtask ? { onOpenSubtask } : {})}
             {...(onOpenMachineSettings ? { onOpenMachineSettings } : {})}
             {...(onOpenConnectMachine ? { onOpenConnectMachine } : {})}
@@ -248,6 +283,7 @@ export function ProjectScreen({
             <div className="bosun-project-beside__head">
               <ProjectTabs view={shown} narrow beside touch={false} onViewChange={onViewChange} />
               <span className="bosun-project-beside__actions">
+              {newTicketButton}
               {newThreadButton}
               {onHideBeside && (
                 <button type="button" className="bosun-icon-btn" data-testid="project-beside-hide" aria-label="收起右侧列表" title="收起右侧列表" onClick={onHideBeside}>
@@ -259,7 +295,7 @@ export function ProjectScreen({
             {section(shown)}
           </aside>
         )}
-        {orchestrator}
+        {dialogs}
       </div>
     );
   }
@@ -280,7 +316,7 @@ export function ProjectScreen({
       )}
       {tabs}
       {map || section(view)}
-      {orchestrator}
+      {dialogs}
     </div>
   );
 }

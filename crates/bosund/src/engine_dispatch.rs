@@ -116,6 +116,9 @@ pub(crate) async fn dispatch_command(
             | "project_threads"
             | "project_context"
             | "project_decision"
+            | "project_links"
+            | "project_link"
+            | "project_recall"
             | "command_result"
     ) || (op == "task_cancel" && !is_client_task_cancellation(body));
     if !is_peer_op && sender.role != DeviceRole::Client {
@@ -168,6 +171,12 @@ pub(crate) async fn dispatch_command(
         "answer" => handle_answer(session, shared, sender, cmd_id, body),
         "interrupt" => handle_interrupt(session, shared, sender, cmd_id, body).await,
         "project_context_set" => crate::project_context::handle_set(session, shared, sender, cmd_id, body),
+        "project_context_edit" => crate::project_context::handle_edit(session, shared, sender, cmd_id, body),
+        "thread_brief_set" => crate::thread_brief::handle_set(session, shared, sender, cmd_id, body),
+        "project_ticket_set" | "project_ticket_close" => {
+            crate::project_tickets::handle(session, shared, sender, cmd_id, body)
+        }
+        "thread_link" => crate::thread_links::handle_link(session, shared, sender, cmd_id, body),
         "thread_settings" => handle_thread_settings(session, shared, sender, cmd_id, body).await,
         "thread_runtime_switch" => {
             handle_thread_runtime_switch(session, shared, sender, cmd_id, body).await
@@ -234,6 +243,14 @@ pub(crate) async fn dispatch_command(
                 Err(code) => session.send_rejected(shared, sender, cmd_id, code),
             }
         }
+        "project_links" | "project_link" => match crate::thread_links::answer_machine(shared, sender, body) {
+            Ok(extra) => session.send_accepted(shared, sender, cmd_id, "applied", extra),
+            Err(code) => session.send_rejected(shared, sender, cmd_id, code),
+        },
+        "project_recall" => match shared.answer_recall(sender, body).await {
+            Ok(extra) => session.send_accepted(shared, sender, cmd_id, "applied", extra),
+            Err(code) => session.send_rejected(shared, sender, cmd_id, code),
+        },
         "capture_ref" => handle_capture_ref(session, shared, sender, cmd_id, body),
 
         // --- Permissions & MCP Ops ---
@@ -262,6 +279,14 @@ pub(crate) async fn dispatch_command(
         MACHINE_DIRECT_SET => {
             handle_machine_direct_set(session, shared, sender, cmd_id, body).await
         }
+        "development_ports_set" => match crate::ports::handle_set(shared, body) {
+            Ok(()) => {
+                let _ = session.publish_discovery(shared, false).await;
+                shared.discovery_notify.notify_one();
+                session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
+            }
+            Err(code) => session.send_rejected(shared, sender, cmd_id, code),
+        },
         CODEX_RESET_CREDIT_DETAILS => {
             handle_codex_reset_credit_details(session, shared, sender, cmd_id, body).await
         }
@@ -828,6 +853,9 @@ fn create_thread(
     if let Some(ref home) = parsed.home {
         data.insert("home".into(), json!(home));
     }
+    if let Some(ref ticket) = parsed.ticket {
+        data.insert("ticket".into(), json!(ticket));
+    }
     if let Some(ref m) = parsed.model {
         data.insert("model".into(), json!(m));
     }
@@ -899,6 +927,15 @@ fn create_thread(
     }
     if let Some(ref context) = parsed.context {
         crate::project_context::save_snapshot(shared, &parsed.thread, context);
+    }
+    if let Some(ref brief) = parsed.brief {
+        crate::thread_brief::save_first(shared, &parsed.thread, brief);
+    }
+    crate::project_tickets::save_moved(shared, &parsed.thread, &parsed.tickets);
+    if !parsed.links.is_empty() {
+        if let Err(reason) = crate::thread_links::save(shared, &parsed.thread, &parsed.links) {
+            warn!(thread = %parsed.thread, reason, "failed to link a new thread");
+        }
     }
 
     match ws_meta {
@@ -1028,6 +1065,9 @@ async fn handle_send(
     let _guard = queue_engine.lock_mutation(thread).await;
     if parsed.not_after.is_some_and(|n| n <= Utc::now().timestamp_millis()) {
         return session.send_rejected(shared, sender, cmd_id, "expired");
+    }
+    if let Some(context) = body.get("context") {
+        crate::project_context::take_from_client(shared, thread, context);
     }
     let limited = shared.limits.is_waiting(thread);
     if limited && parsed.delivery == SendDelivery::Steer {
@@ -2062,6 +2102,7 @@ async fn handle_thread_fork(
     shared.announce_fork(&parsed.thread, &fork);
 
     crate::project_context::copy_snapshot(shared, &parsed.source_thread, &parsed.thread);
+    crate::thread_brief::copy(shared, &parsed.source_thread, &parsed.thread);
 
     if let Some((branch, base_commit)) = fork_ws_meta {
         if !base_commit.is_empty() {
@@ -3477,11 +3518,14 @@ async fn handle_machine_task_policy_set(
             let Some(dec) = peer_obj
                 .get("decision")
                 .and_then(Value::as_str)
-                .filter(|s| matches!(*s, "accept" | "ask" | "reject"))
+                .filter(|s| matches!(*s, "accept" | "ask" | "reject" | "default"))
             else {
                 return session.send_rejected(shared, sender, cmd_id, "invalid");
             };
-            if let Some(existing) = cfg.task_policy_peers.iter_mut().find(|p| p.source == source) {
+            // `default` forgets the machine's own rule.
+            if dec == "default" {
+                cfg.task_policy_peers.retain(|p| p.source != source);
+            } else if let Some(existing) = cfg.task_policy_peers.iter_mut().find(|p| p.source == source) {
                 existing.decision = dec.to_owned();
             } else {
                 cfg.task_policy_peers.push(TaskPolicyPeer {
@@ -3519,7 +3563,11 @@ async fn handle_machine_task_policy_set(
             orch.set_allowed_projects(projs);
         }
         if let Some((source, dec)) = new_peer_policy {
-            orch.set_peer_decision(source, dec);
+            if dec == "default" {
+                orch.clear_peer_decision(&source);
+            } else {
+                orch.set_peer_decision(source, dec);
+            }
         }
     }
 

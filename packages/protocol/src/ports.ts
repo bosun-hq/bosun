@@ -19,6 +19,19 @@ export interface DiscoveredPort {
   listener: string;
   port: number;
   expiresAt: number;
+  /** Only in the answer to a list with `details`. */
+  process?: { name: string; pid: number };
+}
+
+/** The machine's switch for §5.8. `locked` when only its operator can change it. */
+export interface DevelopmentPortsState {
+  enabled: boolean;
+  locked?: true;
+}
+
+export function readDevelopmentPorts(value: unknown): DevelopmentPortsState | undefined {
+  if (!value || typeof value !== "object" || !("enabled" in value) || typeof value.enabled !== "boolean") return undefined;
+  return { enabled: value.enabled, ...("locked" in value && value.locked === true && { locked: true }) };
 }
 
 export interface PortLease {
@@ -32,7 +45,7 @@ export type PortPreviewLease = PortLease & { hostFamily?: "ipv4" | "ipv6" };
 export type PortError = "denied" | "stale" | "busy" | "unavailable";
 type ThreadBody = { thread: string };
 export type PortRequest = ThreadBody & (
-  { op: "ports_list" } |
+  { op: "ports_list"; details?: true } |
   { op: "port_open" | "port_stop" | "port_preview_start"; listener: string; expiresAt: number } |
   { op: "port_preview_connect" | "port_preview_close"; preview: string; expiresAt: number }
 );
@@ -75,10 +88,16 @@ function uint(value: unknown): value is number {
 
 function listener(value: unknown): DiscoveredPort {
   const row = object(value);
-  exact(row, "listener", "port", "expiresAt");
+  const named = Object.hasOwn(row, "process");
+  exact(row, "listener", "port", "expiresAt", ...(named ? ["process"] : []));
   const { listener, port, expiresAt } = row;
   if (!isDirectHandle(listener) || !uint(port) || port < 1 || port > 65_535 || !uint(expiresAt)) return invalid();
-  return { listener, port, expiresAt };
+  if (!named) return { listener, port, expiresAt };
+  const process = object(row.process);
+  exact(process, "name", "pid");
+  const { name, pid } = process;
+  if (typeof name !== "string" || !name || name.length > 128 || !uint(pid)) return invalid();
+  return { listener, port, expiresAt, process: { name, pid } };
 }
 
 /** Shared closed payload schema. The caller verifies the signed checkpoint before performing work. */
@@ -89,6 +108,10 @@ export function parsePortBody(value: unknown): PortBody {
   const common = ["op", "ckpt", "thread"];
   switch (op) {
     case "ports_list":
+      if (body.details === true) {
+        exact(body, ...common, "details");
+        return { op, thread, details: true };
+      }
       exact(body, ...common);
       return { op, thread };
     case "port_open":

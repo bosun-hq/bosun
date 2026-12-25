@@ -785,6 +785,18 @@ pub struct ParsedThreadCreate {
     pub home: Option<String>,
     /// The project's context, for when the main chat is on another machine.
     pub context: Option<crate::project_context::ProjectContext>,
+    /// The document that says what this Thread has to do.
+    #[serde(default)]
+    pub brief: Option<crate::thread_brief::Brief>,
+    /// The ticket that this Thread was started from.
+    #[serde(default)]
+    pub ticket: Option<String>,
+    /// The open tickets of a main chat that moves here.
+    #[serde(default)]
+    pub tickets: Vec<crate::project_tickets::Ticket>,
+    /// The Threads it is linked to from the start.
+    #[serde(default)]
+    pub(crate) links: Vec<crate::thread_links::LinkChange>,
 }
 
 /// The longest `continues.history`, in bytes.
@@ -862,12 +874,34 @@ impl ParsedThreadCreate {
             }
             Some(value) => Some(crate::project_context::ProjectContext::parse_snapshot(value)?),
         };
+        let brief = match map.get("brief").filter(|v| !v.is_null()) {
+            None => None,
+            Some(_) if home.is_none() => return Err(ThreadOpError::invalid("brief requires home")),
+            Some(value) => Some(crate::thread_brief::Brief::parse_first(value)?),
+        };
+        let ticket = match map.get("ticket").filter(|v| !v.is_null()).map(Value::as_str) {
+            None => None,
+            Some(Some(id)) if home.is_some() && crate::project_tickets::is_ticket_id(id) => Some(id.to_owned()),
+            Some(_) => return Err(ThreadOpError::invalid("ticket must be a tkt_ id and requires home")),
+        };
+        let tickets = match map.get("tickets").filter(|v| !v.is_null()) {
+            None => Vec::new(),
+            Some(value) if project_chat && map.contains_key("continues") => crate::project_tickets::parse_moved(value)?,
+            Some(_) => return Err(ThreadOpError::invalid("tickets belong to a main chat that moves")),
+        };
+
+        let links = match map.get("links").filter(|v| !v.is_null()) {
+            None => Vec::new(),
+            Some(_) if project_chat => return Err(ThreadOpError::invalid("a main chat has no links")),
+            Some(value) => crate::thread_links::parse_changes(value, &thread)?,
+        };
 
         let scratch = matches!(map.get("project"), Some(Value::Null));
         if scratch {
             let mut allowed = vec![
                 "op", "thread", "nonce", "project", "runtime", "model", "effort", "fast", "mode",
                 "ckpt", "profile", "role", "continues", "expiresAt", "home", "context",
+                "brief", "ticket", "tickets", "links",
             ];
             if project_chat || home.is_some() {
                 allowed.push("title");
@@ -972,6 +1006,10 @@ impl ParsedThreadCreate {
             expires_at,
             home,
             context,
+            brief,
+            ticket,
+            tickets,
+            links,
         })
     }
 

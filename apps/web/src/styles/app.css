@@ -1310,6 +1310,176 @@ a:focus-visible,
   white-space: pre;
 }
 
+/* Notes on diff lines */
+.diff-line--note {
+  cursor: pointer;
+}
+
+.diff-line--note:hover .diff-gutter,
+.diff-line--picked .diff-gutter {
+  background: var(--fill-strong);
+  color: var(--title);
+}
+
+.diff-line--note:focus-visible {
+  outline: 2px solid var(--focus-ink);
+  outline-offset: -2px;
+}
+
+/* Stays in view while the code scrolls sideways. */
+.diff-note {
+  position: sticky;
+  left: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 10px;
+  border-block: 1px solid var(--hairline);
+  background: var(--surface);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.diff-note--open {
+  /* Leaves room for the button that leads to the newest message. */
+  scroll-margin-bottom: 52px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.diff-note__text {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  color: var(--title);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.diff-note__input {
+  width: 100%;
+  min-height: 52px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--title);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 20px;
+  resize: vertical;
+}
+
+.diff-note__input:focus-visible {
+  outline-offset: -1px;
+}
+
+.diff-note__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--description);
+}
+
+.bosun-thread-pr__row .btn,
+.bosun-notes .btn,
+.diff-note .btn {
+  min-height: 28px;
+  padding: 0 10px;
+  flex-shrink: 0;
+  font-size: 12px;
+}
+
+.bosun-notes {
+  gap: 4px;
+  font-size: 13px;
+  color: var(--description);
+}
+
+.bosun-notes__row,
+.bosun-notes li {
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bosun-notes__row {
+  justify-content: space-between;
+}
+
+.bosun-notes__toggle {
+  min-width: 0;
+  min-height: 32px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--title);
+}
+
+.bosun-notes__hint {
+  color: var(--description);
+}
+
+.bosun-notes ul {
+  max-height: 200px;
+  margin: 0;
+  padding: 0 0 0 20px;
+  list-style: none;
+  overflow-y: auto;
+}
+
+.bosun-notes__at {
+  flex: 0 1 auto;
+  max-width: 45%;
+  font-size: 12px;
+}
+
+.bosun-notes__text {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  color: var(--title);
+}
+
+@media (max-width: 767px) {
+  .diff-line--note {
+    padding-block: 4px;
+  }
+
+  /* Smaller text makes iOS zoom in. */
+  .diff-note__input {
+    font-size: 16px;
+  }
+
+  .bosun-notes__row,
+  .bosun-notes__toggle,
+  .bosun-notes li {
+    min-height: 40px;
+  }
+
+  .bosun-notes .btn,
+  .bosun-thread-pr__row .btn,
+  .diff-note .btn {
+    min-height: 36px;
+  }
+
+  .diff-note__text {
+    padding-block: 8px;
+  }
+
+  .diff-note .bosun-queued-icon-btn,
+  .bosun-notes .bosun-queued-icon-btn {
+    width: 36px;
+    height: 36px;
+    flex-shrink: 0;
+  }
+}
+
 /* Interactive Signed Cards — container-aware header adapts to actual card width */
 .action-card {
   width: 100%;
@@ -7554,6 +7724,23 @@ button.settings-row:hover {
   color: var(--subtitle);
 }
 
+.bosun-project-search__note {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 12px;
+  font-size: 13px;
+}
+
+.bosun-project-search__snippet {
+  overflow-wrap: anywhere;
+}
+
+.bosun-task-group mark {
+  background: none;
+  color: var(--title);
+  font-weight: 600;
+}
+
 .bosun-task-actions {
   display: flex;
   flex-direction: column;
@@ -8257,17 +8444,194 @@ button.settings-row:hover {
 .bosun-thread-pr {
   --pr-row: 32px;
   flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  gap: 10px;
   padding: 0 16px;
   border-bottom: 1px solid var(--hairline);
   font-size: 13px;
   color: var(--description);
 }
 
+.bosun-thread-pr__row {
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.bosun-thread-pr__row + .bosun-thread-pr__row {
+  padding-bottom: 4px;
+}
+
+.bosun-thread-pr__sent {
+  flex-shrink: 0;
+}
+
+.bosun-thread-pr__row a {
+  color: var(--title);
+}
+
+.bosun-thread-pr__row a:hover {
+  text-decoration: underline;
+}
+
 .bosun-thread-pr .bosun-pr-row {
   flex-shrink: 0;
+}
+
+.bosun-thread-servers {
+  flex-shrink: 0;
+  max-height: 168px;
+  overflow-y: auto;
+  padding: 4px 16px;
+  border-bottom: 1px solid var(--hairline);
+  font-size: 13px;
+  color: var(--description);
+}
+
+.bosun-thread-servers__row {
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bosun-thread-servers__row a {
+  text-decoration: none;
+}
+
+.bosun-thread-servers__port {
+  color: var(--title);
+}
+
+.bosun-thread-servers__process {
+  flex: 1;
+  min-width: 0;
+}
+
+.bosun-thread-servers__note {
+  padding-bottom: 4px;
+  font-size: 12px;
+}
+
+.bosun-modal.bosun-server-preview {
+  width: 960px;
+}
+
+.bosun-server-preview__note {
+  margin: 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--description);
+}
+
+.bosun-server-preview__frame {
+  width: 100%;
+  height: 60dvh;
+  margin: 0;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  font-size: 13px;
+}
+
+pre.bosun-server-preview__frame {
+  padding: 12px;
+}
+
+/* The line that opens a Thread's brief, in the same place and form */
+.bosun-brief-bar {
+  width: 100%;
+  min-width: 0;
+  min-height: 32px;
+  text-align: left;
+}
+
+.bosun-brief-bar:hover {
+  background: var(--fill-weak);
+}
+
+.bosun-brief-bar svg,
+.bosun-brief-bar__label {
+  flex-shrink: 0;
+}
+
+.bosun-brief-bar__label {
+  color: var(--title);
+}
+
+.bosun-brief-bar__when {
+  flex-shrink: 0;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+/* The threads linked to this one, under the thread's header */
+.bosun-thread-links {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--hairline);
+  font-size: 13px;
+  color: var(--description);
+}
+
+.bosun-thread-links > span {
+  flex-shrink: 0;
+}
+
+.bosun-thread-links ul {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.bosun-thread-links li {
+  flex-shrink: 0;
+  max-width: min(280px, 100%);
+}
+
+.bosun-thread-links button {
+  max-width: 100%;
+  min-height: 32px;
+  padding: 0 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--title);
+}
+
+.bosun-thread-links button:hover .truncate {
+  text-decoration: underline;
+}
+
+.bosun-thread-links svg,
+.bosun-thread-links small {
+  flex-shrink: 0;
+}
+
+.bosun-thread-links small {
+  font-size: 12px;
+  color: var(--description);
+}
+
+.bosun-link-threads__search {
+  display: flex;
+  padding: 8px 8px 0;
+}
+
+/* What a search result or a request led to */
+.bosun-jumped-to {
+  border-radius: 8px;
+  outline: 2px solid var(--focus);
+  outline-offset: 4px;
 }
 
 .bosun-pr-row:hover .bosun-pr-row__number {
@@ -8465,38 +8829,6 @@ button.settings-row:hover {
 .bosun-task-search {
   flex: 1 1 112px;
   min-width: 0;
-  height: 32px;
-  padding: 0 10px;
-  border: 1px solid var(--hairline);
-  border-radius: 8px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  color: var(--helper);
-}
-
-.bosun-task-search:focus-within {
-  border-color: var(--primary);
-}
-
-.bosun-task-search input {
-  flex: 1 1 auto;
-  width: 100%;
-  min-width: 0;
-  border: 0;
-  outline: none;
-  background: none;
-  font: inherit;
-  font-size: 14px;
-  color: var(--title);
-}
-
-.bosun-task-search input::-webkit-search-cancel-button {
-  display: none;
-}
-
-.bosun-task-search input::placeholder {
-  color: var(--helper);
 }
 
 .bosun-task-toolbar .bosun-ghost-select {
@@ -8514,13 +8846,7 @@ button.settings-row:hover {
 }
 
 .bosun-overview-mobile .bosun-task-search {
-  height: 44px;
   flex-basis: 60%;
-}
-
-/* iOS zooms in on a focused field with smaller text. */
-.bosun-overview-mobile .bosun-task-search input {
-  font-size: 16px;
 }
 
 .bosun-task-list--compact .bosun-task-group {
@@ -8634,6 +8960,15 @@ button.settings-row:hover {
   white-space: nowrap;
   font-size: 12px;
   color: var(--description);
+}
+
+.bosun-task-line .bosun-ticket__actions {
+  flex: none;
+}
+
+.bosun-task-line .bosun-ticket__actions .btn {
+  height: 28px;
+  min-height: 28px;
 }
 
 .bosun-task-line__expand {
@@ -11440,6 +11775,12 @@ button.settings-row:hover {
   display: inline-flex;
 }
 
+.bosun-project-context__choice {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 .bosun-project-context__foot {
   display: flex;
   justify-content: flex-end;
@@ -12207,5 +12548,94 @@ button.settings-row:hover {
 
   .bosun-offline__message {
     padding-block: 4px;
+  }
+}
+
+/* The brief of a Thread, and tickets for later */
+.bosun-brief {
+  width: 640px;
+}
+
+.bosun-brief__note {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.bosun-brief__note button {
+  flex-shrink: 0;
+  color: var(--title);
+}
+
+.bosun-brief__body {
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+/* Headings stay smaller than the window's title. */
+.bosun-brief__body :is(h1, h2, h3, h4) {
+  margin: 16px 0 6px;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+}
+
+.bosun-brief__body .md-body > :first-child {
+  margin-top: 0;
+}
+
+.bosun-modal textarea.bosun-brief__text {
+  height: 360px;
+  max-height: none;
+}
+
+.bosun-modal textarea.bosun-ticket__text {
+  height: 160px;
+}
+
+/* A document has long lines of prose. */
+.bosun-brief .diff-line {
+  min-width: 0;
+}
+
+.bosun-brief .diff-code {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.bosun-task-row__thread.bosun-ticket {
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+}
+
+.bosun-ticket__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.bosun-ticket__delete {
+  margin-right: auto;
+}
+
+@media (max-width: 767px) {
+  .bosun-modal textarea.bosun-brief__text {
+    height: 45dvh;
+  }
+
+  .bosun-task-row__thread.bosun-ticket {
+    grid-template-columns: 18px minmax(0, 1fr);
+  }
+
+  .bosun-ticket__actions {
+    grid-column: 2;
+    margin-top: 8px;
+    justify-content: flex-end;
+  }
+}
+
+@media (max-width: 639px) {
+  .bosun-ticket__delete {
+    margin-right: 0;
   }
 }

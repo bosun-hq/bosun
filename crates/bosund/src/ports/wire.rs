@@ -39,6 +39,8 @@ impl Request {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Body {
     List,
+    /// A list that also names the process of each listener.
+    Details,
     /// `target` is a listener handle, or a preview id for the two operations on a lease.
     Request { request: Request, target: String, expires_at: i64 },
     Stream { listener: String, stream: String, frame: Frame },
@@ -71,6 +73,7 @@ fn parse(body: &Map<String, Value>) -> Option<(String, Body)> {
     };
     let op = body.get("op")?.as_str()?;
     let request = match op {
+        "ports_list" if exact(&["details"]) => return (body["details"] == true).then_some((thread, Body::Details)),
         "ports_list" => return exact(&[]).then_some((thread, Body::List)),
         "port_stream" => {
             let kind = body.get("kind")?.as_str()?;
@@ -155,6 +158,8 @@ mod tests {
         let read = |body: Value| parse(body.as_object().unwrap()).map(|(_, body)| body);
         assert_eq!(read(json!({ "op": "ports_list", "ckpt": {}, "thread": thread })), Some(Body::List));
         assert_eq!(read(json!({ "op": "ports_list", "ckpt": {}, "thread": thread, "port": 80 })), None);
+        assert_eq!(read(json!({ "op": "ports_list", "ckpt": {}, "thread": thread, "details": true })), Some(Body::Details));
+        assert_eq!(read(json!({ "op": "ports_list", "ckpt": {}, "thread": thread, "details": 1 })), None);
         assert_eq!(read(json!({ "op": "ports_list", "ckpt": {}, "thread": "thr_1" })), None);
         let open = json!({ "op": "port_open", "ckpt": {}, "thread": thread, "listener": handle, "expiresAt": 5 });
         assert_eq!(read(open.clone()), Some(Body::Request { request: Request::Open, target: handle.clone(), expires_at: 5 }));

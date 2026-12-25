@@ -1,0 +1,58 @@
+[
+  {
+    "name": "what nobody else changed is saved",
+    "context": { "rev": 3, "goal": "a", "rules": "r", "decisions": [{ "id": "d1", "text": "one", "ts": 1 }, { "id": "d2", "text": "two", "ts": 2, "thread": "thr_1" }] },
+    "edits": [{
+      "dev": "dev_a", "at": 10, "goal": { "from": "a", "to": "b" },
+      "decisions": { "d1": { "from": "one", "to": "" }, "d2": { "from": "two", "to": "zwei" } },
+      "added": [{ "id": "d3", "text": "three", "ts": 9 }]
+    }],
+    "result": {
+      "rev": 3, "goal": "b", "rules": "r", "settled": { "dev_a": 10 },
+      "decisions": [{ "id": "d2", "text": "zwei", "ts": 2, "thread": "thr_1" }, { "id": "d3", "text": "three", "ts": 9 }]
+    }
+  },
+  {
+    "name": "two devices wrote another goal, and the later one becomes a conflict",
+    "context": { "rev": 1, "goal": "a", "rules": "", "decisions": [] },
+    "edits": [
+      { "dev": "dev_b", "at": 12, "goal": { "from": "a", "to": "c" }, "rules": { "from": "", "to": "r" } },
+      { "dev": "dev_a", "at": 10, "goal": { "from": "a", "to": "b" } }
+    ],
+    "result": {
+      "rev": 1, "goal": "b", "rules": "r", "decisions": [], "settled": { "dev_a": 10, "dev_b": 12 },
+      "conflicts": [{ "id": "dev_b:12", "at": 12, "goal": { "from": "a", "to": "c" } }]
+    }
+  },
+  {
+    "name": "an edit counts once, and the same text twice is no conflict",
+    "context": { "rev": 1, "goal": "b", "rules": "", "decisions": [], "settled": { "dev_a": 10 } },
+    "edits": [
+      { "dev": "dev_a", "at": 10, "added": [{ "id": "d1", "text": "deleted since", "ts": 1 }] },
+      { "dev": "dev_b", "at": 11, "goal": { "from": "a", "to": "b" } }
+    ],
+    "result": { "rev": 1, "goal": "b", "rules": "", "decisions": [], "settled": { "dev_a": 10, "dev_b": 11 } }
+  },
+  {
+    "name": "a decision changed on both sides waits for the person, and one removed elsewhere comes back with the new text",
+    "context": { "rev": 1, "goal": "", "rules": "", "decisions": [{ "id": "d1", "text": "theirs", "ts": 1 }] },
+    "edits": [{
+      "dev": "dev_a", "at": 10,
+      "decisions": { "d1": { "from": "one", "to": "" }, "d2": { "from": "two", "to": "mine" }, "d3": { "from": "three", "to": "" } }
+    }],
+    "result": {
+      "rev": 1, "goal": "", "rules": "", "settled": { "dev_a": 10 },
+      "decisions": [{ "id": "d1", "text": "theirs", "ts": 1 }, { "id": "d2", "text": "mine", "ts": 10 }],
+      "conflicts": [{ "id": "dev_a:10", "at": 10, "decisions": { "d1": { "from": "one", "to": "" } } }]
+    }
+  },
+  {
+    "name": "the person decides a conflict",
+    "context": {
+      "rev": 1, "goal": "b", "rules": "", "decisions": [], "settled": { "dev_b": 12 },
+      "conflicts": [{ "id": "dev_b:12", "at": 12, "goal": { "from": "a", "to": "c" } }]
+    },
+    "edits": [{ "dev": "dev_a", "at": 13, "goal": { "from": "b", "to": "c" }, "resolves": ["dev_b:12"] }],
+    "result": { "rev": 1, "goal": "c", "rules": "", "decisions": [], "settled": { "dev_a": 13, "dev_b": 12 } }
+  }
+]

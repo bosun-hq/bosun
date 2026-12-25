@@ -13,6 +13,8 @@ import { IncomingTaskCard } from "./IncomingTaskCard.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { PullRequestLink, TaskAsks, taskMeta, taskOffline, taskOpener } from "./TaskRow.tsx";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
+import { TicketRow } from "./Tickets.tsx";
+import type { UnsentStart } from "../screens/NewThreadScreen.tsx";
 
 /** One task on one line. What it asks for, and what it is doing now, unfolds under it. */
 export function TaskLine({
@@ -22,6 +24,7 @@ export function TaskLine({
   onOpenTarget,
   onOpenThread,
   onOpenSubtask,
+  onCreatedUnsent,
 }: {
   task: WorkTask;
   showProject?: boolean;
@@ -29,9 +32,23 @@ export function TaskLine({
   onOpenTarget: (target: WorkTaskTarget) => void;
   onOpenThread: (threadId: ThreadId, itemId?: string) => void;
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
+  onCreatedUnsent?: (unsent: UnsentStart) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const detailId = useId();
+  if (task.ticket) {
+    return (
+      <TicketRow
+        source={source}
+        chatId={task.threadId}
+        ticket={task.ticket}
+        code={task.code}
+        {...(showProject ? { projectName: task.project.name } : {})}
+        onOpenThread={onOpenThread}
+        {...(onCreatedUnsent ? { onCreatedUnsent } : {})}
+      />
+    );
+  }
   if (task.incoming) return <IncomingTaskCard task={task.incoming} source={source} />;
   const offline = taskOffline(task, source);
   const [request] = task.requests;

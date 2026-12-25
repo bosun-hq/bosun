@@ -19,6 +19,7 @@ import type {
 import { incomingTaskTitle, type IncomingTask } from "./incoming-tasks.ts";
 import { buildProjectIndex, type LogicalProject } from "./project-index.ts";
 import { pullRequestsByOwner, type WorkTaskPullRequest } from "./pull-requests.ts";
+import { openTickets, type ProjectTicket } from "./thread-brief.ts";
 
 /** The five states a user sees. Everything more specific is a note beside the state. */
 export type WorkTaskStatus = "needs_you" | "review" | "running" | "todo" | "done";
@@ -70,6 +71,8 @@ export interface WorkTask {
   subtask?: SubtaskItem;
   /** Set while a task from another machine waits to be accepted. It has no session yet. */
   incoming?: IncomingTask;
+  /** Set for work that was only written down. `threadId` is the main chat that keeps it. */
+  ticket?: ProjectTicket;
 }
 
 export interface WorkTaskInput {
@@ -137,6 +140,12 @@ function withoutSubtask({ subtaskId: _, ...watch }: DeliveryWatchRecord): Delive
  */
 export function taskCode(id: string): string {
   return id.replace(/^[a-z]+_/, "").replace(/[^A-Za-z0-9]/g, "").slice(0, 5).toUpperCase();
+}
+
+/** A Thread keeps the code of the ticket it was started from, and of the machine it was first on. */
+function threadCode(thread: ThreadSummary): string {
+  const chain = [...(thread.earlier ?? []), thread];
+  return taskCode(chain.find(t => t.ticketId)?.ticketId ?? chain[0]!.id);
 }
 
 function push<K, V>(map: Map<K, V[]>, key: K, value: V): void {
@@ -299,7 +308,7 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
     );
     tasks.push({
       id: subtask.id,
-      code: taskCode(child ? chainIds(child)[0]! : subtask.childThreadId ?? subtask.id),
+      code: child ? threadCode(child) : taskCode(subtask.childThreadId ?? subtask.id),
       project: location
         ? projects.resolve(location)
         : { key: "project:", name: "无项目", scratch: false, members: [] },
@@ -317,6 +326,26 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
       updatedAt: subtask.updatedAt,
       subtask,
     });
+  }
+
+  for (const chat of input.threads) {
+    if (chat.role !== "project" || chat.archived) continue;
+    for (const ticket of openTickets(chat, input.threads)) {
+      tasks.push({
+        id: ticket.id,
+        code: taskCode(ticket.id),
+        project: projects.resolve(chat.location),
+        title: ticket.title,
+        status: "todo",
+        requests: [],
+        pullRequests: [],
+        threadId: chat.id,
+        machineName: chat.location.machineName,
+        runtime: chat.location.runtime,
+        updatedAt: ticket.updatedAt,
+        ticket,
+      });
+    }
   }
 
   for (const thread of input.threads) {
@@ -355,7 +384,7 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
     const parentTitle = thread.parentThreadId ? threadById.get(thread.parentThreadId)?.title : undefined;
     tasks.push({
       id: thread.id,
-      code: taskCode(chainIds(thread)[0]!),
+      code: threadCode(thread),
       project: projects.resolve(thread.location),
       title: thread.title,
       status,

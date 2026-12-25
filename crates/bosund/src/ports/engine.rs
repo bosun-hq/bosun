@@ -2,10 +2,11 @@
 
 use std::sync::{Arc, Weak};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use tracing::warn;
 
 use super::{Host, Launch, Ports, Route, Target, SCAN_INTERVAL};
+use crate::config::save_config;
 use crate::engine::{EngineShared, SharedPorts};
 use crate::identity_ext::is_direct_id;
 use crate::upgrade::{extract_direct_unavailable_id, DirectRouteTarget};
@@ -64,19 +65,26 @@ impl Host for EngineHost {
     }
 }
 
-/// Starts the scan when the operator asked for it. A shared token can't tell clients apart, so ports stay off with it.
+/// The operator's choice, which a client can't change.
+fn forced() -> bool {
+    std::env::var("BOSUN_DEV_PORTS").as_deref() == Ok("1")
+}
+
+/// Scans while the machine's setting or the operator turns it on. A shared token can't tell clients apart, so ports stay
+/// off with it.
 pub(crate) fn start(shared: &Arc<EngineShared>, shared_token: bool, mut shutdown: tokio::sync::watch::Receiver<bool>) {
-    if std::env::var("BOSUN_DEV_PORTS").as_deref() != Ok("1") {
-        return;
-    }
     if shared_token {
-        warn!("development ports are off with a shared relay token");
+        if forced() {
+            warn!("development ports are off with a shared relay token");
+        }
         return;
     }
     let ports: SharedPorts = Ports::new(EngineHost(Arc::downgrade(shared)), shared.identity.clone(), Arc::clone(&shared.terminal_device_list));
+    ports.set_on(forced() || shared.config.lock().unwrap().development_ports);
     if shared.ports.set(Arc::clone(&ports)).is_err() {
         return;
     }
+    let mut on = ports.on.subscribe();
     let bridge = Arc::clone(&shared.direct_bridge);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(SCAN_INTERVAL);
@@ -84,7 +92,10 @@ pub(crate) fn start(shared: &Arc<EngineShared>, shared_token: bool, mut shutdown
         loop {
             let stop = tokio::select! {
                 _ = shutdown.wait_for(|stop| *stop) => true,
-                _ = tick.tick() => false,
+                _ = async {
+                    let _ = on.wait_for(|on| *on).await;
+                    tick.tick().await;
+                } => false,
             };
             if stop {
                 break;
@@ -96,6 +107,34 @@ pub(crate) fn start(shared: &Arc<EngineShared>, shared_token: bool, mut shutdown
         }
         ports.stop();
     });
+}
+
+/// What the inventory says about it: nothing where the machine can't offer ports.
+pub(crate) fn inventory(shared: &EngineShared) -> Option<Value> {
+    let on = shared.ports.get()?.is_on();
+    let mut state = json!({ "enabled": on });
+    if forced() {
+        state["locked"] = json!(true);
+    }
+    Some(state)
+}
+
+/// `development_ports_set { enabled }`: lets the person's devices see and open the servers of threads on this machine.
+pub(crate) fn handle_set(shared: &EngineShared, body: &Value) -> Result<(), &'static str> {
+    let closed = body.as_object().is_some_and(|map| map.keys().all(|key| matches!(key.as_str(), "op" | "ckpt" | "enabled")));
+    let enabled = body["enabled"].as_bool().filter(|_| closed).ok_or("invalid")?;
+    let ports = shared.ports.get().filter(|_| !forced()).ok_or("unavailable")?;
+    let mut cfg = shared.config.lock().unwrap();
+    if cfg.development_ports != enabled {
+        cfg.development_ports = enabled;
+        if let Err(error) = save_config(&shared.paths, &cfg) {
+            warn!(%error, "failed to persist development_ports_set");
+            cfg.development_ports = !enabled;
+            return Err("unavailable");
+        }
+    }
+    ports.set_on(enabled);
+    Ok(())
 }
 
 /// Takes a message meant for the ports. Everything else is left to the terminals.

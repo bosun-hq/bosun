@@ -1164,6 +1164,40 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       expect(await list(2)).toEqual({ threads, incomplete: [target.device.device] });
     }, 90_000);
 
+    test("the agents of a project link, search and read its Threads on every machine", async () => {
+      await start();
+      const chat = await source.createThread("full_access", { role: "project", title: "Bosun" });
+      const here = await source.createThread("full_access", { home: chat, title: "Cache" });
+      const there = await target.createThread("full_access", { home: chat, title: "Load test", context: { goal: "Ship", rules: "", decisions: [] } });
+      const outside = await target.createThread("full_access", { title: "Private" });
+      await target.send(outside, "the harbour is Trieste too");
+      await target.waitFor(outside, r => r.kind === "assistant_message", "other project");
+      await target.send(there, run({ call: "finish_thread", args: { summary: "The harbour is Trieste" } }, { say: "done" }));
+      await target.waitFor(there, r => r.kind === "run" && r.status === "completed", "finished Thread");
+
+      await source.send(here, run(
+        { call: "link_thread", args: { to: there } },
+        { call: "bosun_search", args: { query: "harbour is trieste" } },
+        { call: "bosun_thread_read", args: { thread: there, range: { start: 0, limit: 10 } } },
+        { say: "looked" },
+      ));
+      await source.waitFor(here, r => r.kind === "assistant_message" && r.data.text === "looked", "recall");
+      expect(answers(source, "link_thread")[0].error).toBeUndefined();
+      const found = answers(source, "bosun_search")[0].items.filter((item: any) => item.thread !== here);
+      expect(found.some((item: any) => item.thread === there && item.role === "conclusion")).toBe(true);
+      expect(found.every((item: any) => item.thread === there)).toBe(true);
+      expect(answers(source, "bosun_thread_read")[0].items.map((item: any) => item.role)).toContain("conclusion");
+      // Its own next turn starts with the conclusion, and the other side has the link too.
+      await source.send(here, run({ say: "next" }));
+      await until(() => source.prompts().at(-1)!.includes("Conclusion: The harbour is Trieste"), 20_000, "linked Thread");
+      const other = await target.waitFor(there, r => r.kind === "thread_links", "the other half");
+      expect(other.data.links).toMatchObject([{ thread: here }]);
+      await target.stop("SIGKILL");
+      await source.send(here, run({ call: "bosun_search", args: { query: "harbour is trieste" } }, { say: "again" }));
+      await until(() => source.tools("bosun_search").length === 2, 30_000, "search without the machine");
+      expect(answers(source, "bosun_search")[1].incomplete).toEqual([target.device.device]);
+    }, 90_000);
+
     test("a Thread on another machine writes a decision to its main chat", async () => {
       await start();
       const chat = await source.createThread("full_access", { role: "project", title: "Bosun" });
@@ -1179,8 +1213,23 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       await until(() => target.prompts().at(-1)!.includes("- Use k6"), 20_000, "context");
       await source.stop("SIGKILL");
       await target.send(there, decide("Stop at 10k"));
-      await until(() => target.tools("record_decision").length === 2, 20_000, "refusal");
-      expect(answers(target, "record_decision").at(-1).error.error).toBe("remote_main_chat");
+      await until(() => target.tools("record_decision").length === 2, 20_000, "decision that waits");
+      expect(answers(target, "record_decision").at(-1)).toMatchObject({ ok: true, saved: "later" });
+      await target.waitFor(there, r => r.kind === "run" && r.status === "completed", "end of the turn");
+      // The Thread works with it at once, and it survives a restart on either side.
+      await target.stop("SIGKILL");
+      await target.start();
+      await target.send(there, run({ say: "go on" }));
+      await until(() => target.prompts().at(-1)!.includes("- Stop at 10k"), 20_000, "own decision");
+      await source.start();
+      const both = await source.waitFor(chat, r => r.kind === "project_context" && (r.data.decisions as unknown[]).length === 2, "late decision", 40_000);
+      expect(both.data.decisions).toMatchObject([{ text: "Use k6" }, { text: "Stop at 10k", thread: there }]);
+      // Nothing is left to deliver after another restart.
+      await target.stop();
+      await target.start();
+      await target.send(there, run({ say: "and on" }));
+      await target.waitFor(there, r => r.kind === "assistant_message" && JSON.stringify(r.data).includes("and on"), "last turn");
+      expect(source.client.items(chat).findLast(r => r.kind === "project_context")!.data.decisions).toHaveLength(2);
     }, 90_000);
 
     test("a follow-up shows a passage to children on both machines", async () => {

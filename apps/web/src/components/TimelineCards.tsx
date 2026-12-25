@@ -39,6 +39,7 @@ import {
   type SecretDelivery,
   type SecretItem,
   type SubtaskItem,
+  type ThreadId,
   type ToolRunItem,
 } from "@bosun/client-core";
 import { DiffView } from "./DiffView.tsx";
@@ -74,7 +75,7 @@ export function ReasoningRow({ item }: { item: ReasoningItem }) {
   );
 }
 
-export function ToolRunCard({ item }: { item: ToolRunItem }) {
+export function ToolRunCard({ item, notesFor }: { item: ToolRunItem; notesFor?: ThreadId }) {
   const hasFailure = item.steps.some(s => s.status === "failed");
   const [groupOpen, setGroupOpen] = useState(hasFailure);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>(() => {
@@ -194,7 +195,7 @@ export function ToolRunCard({ item }: { item: ToolRunItem }) {
                         {step.output}
                       </pre>
                     )}
-                    {step.diff && <DiffView diff={step.diff} />}
+                    {step.diff && <DiffView diff={step.diff} {...(notesFor ? { notesFor } : {})} />}
                   </div>
                 )}
               </div>

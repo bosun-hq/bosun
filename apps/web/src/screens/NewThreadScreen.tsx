@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { ArrowLeft, ChevronDown, ChevronRight, Folder, GitBranch, Laptop } from "lucide-react";
+import { ArrowLeft, ChevronDown, ChevronRight, Folder, GitBranch, Laptop, Link2 } from "lucide-react";
 import {
   buildModelChoice,
   buildProjectHomes,
@@ -21,6 +21,7 @@ import { AddRepositoryDialog, canAddRepository, canCloneOn } from "../components
 import { MobileComposer } from "../components/MobileComposer.tsx";
 import { SegmentedControl } from "../components/Primitives.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
+import { linkableThreads, LinkThreadsDialog } from "../components/ThreadLinks.tsx";
 
 /** The first line of what the user asked for names the Thread. */
 export function threadTitle(text: string, attachments: readonly PendingAttachment[] = []): string {
@@ -105,7 +106,8 @@ export function NewThreadScreen({
 }) {
   const allMachines = source.machines();
   const allThreads = source.threads();
-  const homes = useMemo(() => buildProjectHomes(allMachines, allThreads).list, [allMachines, allThreads]);
+  const allHomes = useMemo(() => buildProjectHomes(allMachines, allThreads), [allMachines, allThreads]);
+  const homes = allHomes.list;
   const [pickedKey, setPickedKey] = useState(startIn?.key);
   // Follows the project over all machines, so that one without its repository can offer to clone it.
   const picked = project || home ? undefined : homes.find(h => h.key === pickedKey);
@@ -167,6 +169,8 @@ export function NewThreadScreen({
   const [machineSheetOpen, setMachineSheetOpen] = useState(false);
   const [projectSheetOpen, setProjectSheetOpen] = useState(false);
   const [adding, setAdding] = useState(false);
+  const [linksOpen, setLinksOpen] = useState(false);
+  const [pickedLinks, setPickedLinks] = useState<readonly ThreadId[]>([]);
 
   const connection = source.connection();
   const hasMachines = machines.length > 0 && activeMachine !== null;
@@ -195,6 +199,9 @@ export function NewThreadScreen({
   const ownHome = home ?? (picked && picked.members.length === 0 ? picked : undefined)
     ?? (workspaceMode === "scratch" || project ? undefined : picked ?? homeOf(activeMachine?.id, activeProject?.id));
   const inProject = Boolean(ownHome?.chat && activeMachine?.supportsProjectContext);
+  const linkable = inProject && activeMachine?.supportsThreadLinks ? linkableThreads(source, allHomes, ownHome) : [];
+  // Another project can be picked after them.
+  const links = pickedLinks.filter(id => linkable.some(t => t.id === id));
   const chatUnsupported = Boolean(project && activeMachine && !activeMachine.supportsProjectChat);
   const machineOffline = isMachineOffline(activeMachine ?? undefined, connection === "connected");
   const canStart = Boolean(activeMachine && effectiveChoice && hasTarget && !chatUnsupported && !machineOffline && !machineGone);
@@ -228,6 +235,7 @@ export function NewThreadScreen({
       permissionMode: effectivePermissionMode,
       ...(project ? { role: "project" as const, title: project.name } : {}),
       ...(inProject ? { home: ownHome!.chat!.id, title: threadTitle(text, attachments) } : {}),
+      ...(links.length > 0 ? { links } : {}),
       text,
       attachments,
     }).catch((err: unknown) => {
@@ -342,6 +350,16 @@ export function NewThreadScreen({
             if (!home) setPickedKey(homeOf(activeMachine.id, id)?.key);
           }}
           onClose={() => setProjectSheetOpen(false)}
+        />
+      )}
+
+      {linksOpen && (
+        <LinkThreadsDialog
+          source={source}
+          choices={linkable}
+          linked={new Set(links)}
+          onChange={(id, on) => setPickedLinks(prev => (on ? [...prev, id] : prev.filter(other => other !== id)))}
+          onClose={() => setLinksOpen(false)}
         />
       )}
 
@@ -495,6 +513,13 @@ export function NewThreadScreen({
                       )}
                     </>
                   )}
+
+                  {linkable.length > 0 && (
+                    <button type="button" className="bosun-new-thread-pill" data-testid="new-thread-links-btn" onClick={() => setLinksOpen(true)}>
+                      <Link2 size={13} strokeWidth={1.8} />
+                      <span>{links.length > 0 ? `关联 ${links.length} 个线程` : "关联线程"}</span>
+                    </button>
+                  )}
                 </>
               ) : (
                 <button
@@ -636,6 +661,18 @@ export function NewThreadScreen({
                     }
                   >
                     <span>{workspaceMode === "scratch" ? "临时对话" : "使用临时对话"}</span>
+                  </button>
+                )}
+                {linkable.length > 0 && (
+                  <button
+                    type="button"
+                    className="trigger-pill"
+                    style={{ minHeight: 44, padding: "0 12px" }}
+                    data-testid="new-thread-links-btn"
+                    onClick={() => setLinksOpen(true)}
+                  >
+                    <Link2 size={14} strokeWidth={1.8} />
+                    <span>{links.length > 0 ? `关联 ${links.length} 个线程` : "关联线程"}</span>
                   </button>
                 )}
               </>

@@ -26,6 +26,7 @@ import {
   type WorkspaceCleanupAfter,
 } from "@bosun/client-core";
 import { RuntimeDot, SegmentedControl, StatusDot } from "../components/Primitives.tsx";
+import { MachinePermissions } from "../components/MachinePermissions.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
 import { usePreferences } from "../state/preferences.tsx";
 import { useWebPush } from "../state/useWebPush.ts";
@@ -64,10 +65,12 @@ const THEME_LABELS: Record<ThemePreference, string> = {
  * - Footnote strictly says: 「运行时启停与用量来源请在该电脑的桌面端设置中管理。」
  */
 export function MachineScreen({
+  source,
   machine,
   onBack,
   onSetCleanup,
 }: {
+  source: BosunDataSource;
   machine: Machine | undefined;
   onBack: () => void;
   onSetCleanup: (machineId: string, after: WorkspaceCleanupAfter) => Promise<void>;
@@ -192,6 +195,8 @@ export function MachineScreen({
             </div>
           </section>
 
+          <MachinePermissions source={source} machine={machine} phone />
+
           {/* Registered Projects */}
           <section>
             <div className="section-label">
@@ -283,6 +288,7 @@ export function SettingsTab({
     const machine = machines.find(m => m.id === subpage.machineId);
     return (
       <MachineScreen
+        source={source}
         machine={machine}
         onBack={() => onNavigate({ kind: "root" })}
         onSetCleanup={(id, after) => source.setWorkspaceCleanup(id, after)}

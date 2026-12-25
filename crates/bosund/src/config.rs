@@ -209,6 +209,9 @@ pub struct BosunConfig {
     pub task_policy_projects: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task_policy_peers: Vec<TaskPolicyPeer>,
+    /// The person's devices may see and open the servers that threads start here (protocol §5.8).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub development_ports: bool,
 }
 
 const DEFAULTS_REVISION: u32 = 1;
@@ -252,6 +255,7 @@ impl BosunConfig {
             task_policy_default_decision: None,
             task_policy_projects: None,
             task_policy_peers: Vec::new(),
+            development_ports: false,
         }
     }
 

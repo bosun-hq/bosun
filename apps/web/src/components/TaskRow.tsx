@@ -1,4 +1,4 @@
-import React, { useMemo, useRef } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import { GitMerge, GitPullRequest } from "lucide-react";
 import {
   buildWorkTasks,
@@ -8,6 +8,7 @@ import {
   pullRequestsOpenedIn,
   workTaskInput,
   type BosunDataSource,
+  type PullRequestFix,
   type SubtaskItem,
   type ThreadId,
   type ThreadSummary,
@@ -15,11 +16,14 @@ import {
   type WorkTaskPullRequest,
   type WorkTaskTarget,
 } from "@bosun/client-core";
+import { useSendText } from "./DiffNotesBar.tsx";
 import { IncomingTaskCard } from "./IncomingTaskCard.tsx";
 import { SharedTaskActions } from "./OrchestrationMapView.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { TaskRequestRow } from "./TaskRequestRow.tsx";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
+import { TicketRow } from "./Tickets.tsx";
+import type { UnsentStart } from "../screens/NewThreadScreen.tsx";
 
 export function PullRequestLink({ pr }: { pr: WorkTaskPullRequest }) {
   return (
@@ -40,12 +44,64 @@ export function PullRequestLink({ pr }: { pr: WorkTaskPullRequest }) {
   );
 }
 
-/** The pull request of a thread's branch, under the thread's header. */
-export function ThreadPullRequest({ pr }: { pr: WorkTaskPullRequest }) {
+/** The pull request of a thread's branch, under the thread's header. With `fixIn`, its agent can be asked to fix it. */
+export function ThreadPullRequest({ pr, fixIn }: { pr: WorkTaskPullRequest; fixIn?: { source: BosunDataSource; threadId: ThreadId } }) {
   return (
     <div className="bosun-thread-pr" data-testid="thread-pr">
-      <PullRequestLink pr={pr} />
-      {pr.title && <span className="truncate">{pr.title}</span>}
+      <div className="bosun-thread-pr__row">
+        <PullRequestLink pr={pr} />
+        {pr.title && <span className="truncate">{pr.title}</span>}
+      </div>
+      {fixIn && pr.fixes?.map(fix => <PullRequestFixRow key={fix.key} fix={fix} {...fixIn} />)}
+    </div>
+  );
+}
+
+/** The conversation itself says whether it was sent, so every device knows. */
+function wasSent(source: BosunDataSource, threadId: ThreadId, { key }: PullRequestFix): boolean {
+  const earlier = source.threads().find(t => t.id === threadId)?.earlier ?? [];
+  return [threadId, ...earlier.map(t => t.id)].some(id => {
+    const snapshot = source.thread(id);
+    return (
+      snapshot?.items.some(i => i.kind === "user" && i.md.includes(key)) ||
+      snapshot?.queued.some(q => q.text.includes(key)) ||
+      source.waitingMessages?.(id).some(m => !m.failed && m.text.includes(key))
+    );
+  });
+}
+
+function PullRequestFixRow({ fix, source, threadId }: { fix: PullRequestFix; source: BosunDataSource; threadId: ThreadId }) {
+  const sendText = useSendText(source, threadId);
+  const [state, setState] = useState<"sending" | "sent" | { error: string } | null>(null);
+  const sent = state === "sent" || wasSent(source, threadId, fix);
+
+  const send = async () => {
+    setState("sending");
+    try {
+      await sendText(fix.message);
+      setState("sent");
+    } catch (err) {
+      setState({ error: err instanceof Error && err.message ? err.message : "请稍后重试。" });
+    }
+  };
+
+  return (
+    <div className="bosun-thread-pr__row" data-testid={`thread-pr-fix:${fix.kind}`}>
+      <span className="truncate" title={fix.names.map(({ name }) => name).join("、")}>
+        {fix.kind === "checks" ? "未通过：" : ""}
+        {fix.names.map(({ name, url }, i) => (
+          <React.Fragment key={name}>
+            {i > 0 && "、"}
+            {url ? <a href={url} target="_blank" rel="noreferrer">{name}</a> : name}
+          </React.Fragment>
+        ))}
+        {fix.kind === "review" ? " 要求修改" : ""}
+      </span>
+      {typeof state === "object" && state && <span role="alert" className="truncate" style={{ color: "var(--danger)" }}>发送未完成：{state.error}</span>}
+      {sent && state !== "sending" && <span className="bosun-thread-pr__sent">已发给 Agent</span>}
+      <button type="button" className="btn btn--secondary btn--sm" disabled={state === "sending"} onClick={() => void send()}>
+        {state === "sending" ? "发送中…" : sent ? "再发一次" : fix.kind === "checks" ? "让 Agent 修复" : "让 Agent 修改"}
+      </button>
     </div>
   );
 }
@@ -139,6 +195,7 @@ export function TaskRow({
   onOpenTarget,
   onOpenThread,
   onOpenSubtask,
+  onCreatedUnsent,
 }: {
   task: WorkTask;
   showProject?: boolean;
@@ -147,7 +204,20 @@ export function TaskRow({
   onOpenTarget: (target: WorkTaskTarget) => void;
   onOpenThread: (threadId: ThreadId, itemId?: string) => void;
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
+  onCreatedUnsent?: (unsent: UnsentStart) => void;
 }) {
+  if (task.ticket) {
+    return (
+      <TicketRow
+        source={source}
+        chatId={task.threadId}
+        ticket={task.ticket}
+        {...(showProject ? { projectName: task.project.name } : {})}
+        onOpenThread={onOpenThread}
+        {...(onCreatedUnsent ? { onCreatedUnsent } : {})}
+      />
+    );
+  }
   if (task.incoming) return <IncomingTaskCard task={task.incoming} source={source} />;
   const offline = taskOffline(task, source);
 

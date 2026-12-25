@@ -19,6 +19,7 @@ use thiserror::Error;
 use crate::config::BosunPaths;
 use crate::crypto::{base32_encode, random_bytes};
 use crate::project_context::SeenContext;
+use crate::thread_brief::SeenBrief;
 use crate::protocol::{
     QueueAck, QueueItem, QueueStatus, QueueVia, RuntimeId, RuntimeLimitSummary, RuntimeModel,
     RuntimeQuotaGroup,
@@ -174,6 +175,11 @@ impl EventStore {
                thread_id TEXT PRIMARY KEY REFERENCES threads(thread_id) ON DELETE CASCADE,
                session   TEXT NOT NULL,
                source    TEXT NOT NULL,
+               rev       INTEGER NOT NULL
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS thread_brief_seen (
+               thread_id TEXT PRIMARY KEY REFERENCES threads(thread_id) ON DELETE CASCADE,
+               session   TEXT NOT NULL,
                rev       INTEGER NOT NULL
              ) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS parked_sessions (
@@ -739,6 +745,19 @@ impl EventStore {
             .optional()?)
     }
 
+    /// Every stored record of `kind`, oldest first.
+    pub(crate) fn records_of_kind(&self, thread_id: &str, kind: &str) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        // `instr` skips parsing large bodies that cannot match.
+        let mut found = conn.prepare(
+            "SELECT payload_json FROM records
+             WHERE thread_id = ?1 AND instr(payload_json, ?2) > 0 AND json_extract(payload_json, '$.kind') = ?2
+             ORDER BY epoch, seq",
+        )?;
+        let rows = found.query_map(params![thread_id, kind], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Returns the status of the newest stored record of `kind`, across epochs.
     pub(crate) fn latest_status_of_kind(
         &self,
@@ -784,6 +803,31 @@ impl EventStore {
                 "INSERT OR REPLACE INTO project_context_seen (thread_id, session, source, rev)
                  VALUES (?1, ?2, ?3, ?4)",
                 params![thread_id, seen.session, seen.source, seen.rev],
+            )?,
+        };
+        Ok(())
+    }
+
+    pub(crate) fn seen_thread_brief(&self, thread_id: &str) -> Result<Option<SeenBrief>, StoreError> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT session, rev FROM thread_brief_seen WHERE thread_id = ?1",
+                params![thread_id],
+                |r| Ok(SeenBrief { session: r.get(0)?, rev: r.get(1)? }),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn set_seen_thread_brief(&self, thread_id: &str, seen: Option<&SeenBrief>) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        match seen {
+            None => conn.execute("DELETE FROM thread_brief_seen WHERE thread_id = ?1", params![thread_id])?,
+            Some(seen) => conn.execute(
+                "INSERT OR REPLACE INTO thread_brief_seen (thread_id, session, rev) VALUES (?1, ?2, ?3)",
+                params![thread_id, seen.session, seen.rev],
             )?,
         };
         Ok(())
