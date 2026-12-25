@@ -1292,6 +1292,9 @@ The parent writer appends a completed `notice` once per verified native
 receipt of a final subtask outcome (§8.4). The closed data shape is
 `{ code: "task_result_delivered", level: "info", task, attempt }`.
 
+A task without a parent thread that ends before it starts leaves a completed `notice` in its own thread:
+`{ code: "task_not_run", level: "info", state, reason, text }`, with the `state` and `reason` of its `task_ack`.
+
 The native import writer uses `import_project_changed` with `data.project` for a
 machine-local regrouping. It is a sealed timeline notice, not a command result.
 

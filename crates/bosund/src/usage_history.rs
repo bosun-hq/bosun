@@ -75,7 +75,7 @@ const USAGE_SCAN_WORKERS: usize = 4;
 /// Bounded file batch size for low-RSS streaming SQLite-cached scans.
 const USAGE_SCAN_BATCH_SIZE: usize = 64;
 /// Cached files are read again when this or the price table changes.
-const USAGE_CACHE_SCHEMA_VERSION: &str = "v5";
+const USAGE_CACHE_SCHEMA_VERSION: &str = "v6";
 /// Older versions did not record which requests a file counts.
 const USAGE_CACHE_FIRST_WITH_CLAIMS: u32 = 3;
 const USAGE_CLAIM_BATCH: usize = 512;
@@ -2423,6 +2423,9 @@ pub struct CodexFileContext {
     pub account_linked_custom_provider: bool,
     pub turn: Option<String>,
     pub turn_started: bool,
+    /// The file is of a subagent that starts with a part of another session's history.
+    pub starts_with_history: bool,
+    pub task_started: bool,
     pub has_usage: bool,
     pub first_count: Option<CodexFirstCount>,
     pub pending_speed: Option<CodexPendingSpeed>,
@@ -2443,6 +2446,7 @@ pub fn codex_line_may_matter(line: &str) -> bool {
         || line.contains("\"token_usage_record\"")
         || line.contains("\"session_meta\"")
         || line.contains("\"turn_context\"")
+        || line.contains("\"task_started\"")
         || line.contains("\"model_reroute\"")
 }
 
@@ -2490,6 +2494,8 @@ struct CodexRawPayload {
     #[serde(default)]
     turn_id: Option<Value>,
     #[serde(default)]
+    subagent_history_start_ordinal: Option<Value>,
+    #[serde(default)]
     to_model: Option<Value>,
     #[serde(default)]
     rate_limits: Option<Value>,
@@ -2532,6 +2538,7 @@ pub fn parse_codex_line(line: &str, ctx: &mut CodexFileContext) -> ParsedLine {
             return ParsedLine::default();
         }
         ctx.meta_read = true;
+        ctx.starts_with_history = payload.subagent_history_start_ordinal.is_some();
         ctx.model_provider_is_openai =
             payload.model_provider.as_ref().and_then(Value::as_str) == Some("openai");
         if let Some(cwd) = non_empty_str(payload.cwd.as_ref()) {
@@ -2577,6 +2584,11 @@ pub fn parse_codex_line(line: &str, ctx: &mut CodexFileContext) -> ParsedLine {
         }
         ctx.turn_started = true;
         ctx.turn = turn;
+        return ParsedLine::default();
+    }
+
+    if kind == Some("event_msg") && payload.kind.as_ref().and_then(Value::as_str) == Some("task_started") {
+        ctx.task_started = true;
         return ParsedLine::default();
     }
 
@@ -2800,7 +2812,9 @@ pub fn parse_codex_line(line: &str, ctx: &mut CodexFileContext) -> ParsedLine {
             None => false,
         };
     if !usage_record && !ctx.has_usage {
-        ctx.first_count = Some(if ctx.turn_started {
+        // The history of a subagent can bring its turn along, but the subagent's own turns start with a task.
+        let in_history = ctx.starts_with_history && !ctx.task_started;
+        ctx.first_count = Some(if ctx.turn_started && !in_history {
             CodexFirstCount::InTurn(turn.clone())
         } else {
             CodexFirstCount::BeforeAnyTurn
@@ -10461,6 +10475,13 @@ echo '{{"type":"control_response","response":{{"request_id":"bosun_usage_get","s
             let resumed = [&[turn(old_turn), carried.clone(), turn(Some("t1"))][..], &own].concat();
             assert_eq!(codex_counted(meta(), &resumed), (39_000, 200, 2));
         }
+        // A subagent can also get the turn that the request was in. Its own turns start with a task.
+        let started = json!({ "type": "event_msg", "payload": { "type": "task_started", "turn_id": "t1" } });
+        let subagent = || json!({ "id": "review-2", "model_provider": "openai", "subagent_history_start_ordinal": 5 });
+        let history = [&[turn(Some("t0")), carried.clone(), started.clone(), turn(Some("t1"))][..], &own].concat();
+        assert_eq!(codex_counted(subagent(), &history), (3_000, 67, 1));
+        let own_first = [&[started, turn(Some("t0")), carried.clone(), turn(Some("t1"))][..], &own].concat();
+        assert_eq!(codex_counted(subagent(), &own_first), (39_000, 200, 2));
         // Some requests have a record only.
         let recorded = [turn(Some("t1")), own[0].clone(), record(5, "t1", (40_000, 210), (1_000, 10))];
         assert_eq!(codex_counted(meta(), &recorded), (4_000, 77, 2));
