@@ -1206,6 +1206,7 @@ enum DesktopBridgeAction {
     ReconcileLocalMachine,
     DeclineLocalMachine,
     SignOut,
+    DeleteAccountCopies,
     AccountSetting {
         #[serde(rename = "accountId")]
         account_id: String,
@@ -1879,6 +1880,7 @@ async fn handle_bridge_action(
             ClientAction::RefreshRuntimes { machine_id }
         }
         DesktopBridgeAction::StartLocalUse => ClientAction::StartLocalUse,
+        DesktopBridgeAction::DeleteAccountCopies => ClientAction::DeleteAccountCopies,
         DesktopBridgeAction::FinishAgentSetup => ClientAction::FinishAgentSetup,
         DesktopBridgeAction::ForgetPendingAccount => ClientAction::ForgetPendingAccount,
         DesktopBridgeAction::ReconcileLocalMachine => ClientAction::ReconcileLocalMachine,

@@ -1947,7 +1947,7 @@ export class WebLiveSession implements BosunDataSource {
       if (closeCode === 4401 || closeCode === 4403) {
         const code = closeCode === 4403 ? (closeReason === "disabled" ? "disabled" : "revoked") : "unauthorized";
         const message = closeCode === 4403
-          ? (closeReason === "disabled" ? "该账号已被停用，请重新登录。" : "此设备授权已被移除，请重新登录。")
+          ? (closeReason === "disabled" ? "该账号已被停用，请重新登录。" : "当前设备已被账号撤权，请重新登录。")
           : "会话授权已失效，请重新登录。";
         this.failAuth(code, message);
         return;
@@ -2047,7 +2047,7 @@ export class WebLiveSession implements BosunDataSource {
           code === "disabled"
             ? "该账号已被停用，请重新登录。"
             : code === "revoked" || code === "revoked_device"
-              ? "此设备授权已被移除，请重新登录。"
+              ? "当前设备已被账号撤权，请重新登录。"
               : "会话授权已失效，请重新登录。";
         this.failAuth(code, message);
       }

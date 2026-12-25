@@ -12,6 +12,7 @@ import {
 
 export const WEB_AUTH_SESSION_KEY = "web.auth.session.v1";
 export const WEB_STORE_OWNER_ACCOUNT_KEY = "web.store.owner_account.v1";
+const WEB_LEFT_ACCOUNT_KEY = "web.auth.left_account.v1";
 export const WEB_SESSION_HINT_KEY = "bosun.web.hasSessionHint.v1";
 
 /**
@@ -121,6 +122,9 @@ export async function savePersistedWebSession(
     savedAt: session.savedAt ?? Date.now(),
   };
   await authStore.setSetting(null, WEB_AUTH_SESSION_KEY, record);
+  if (await authStore.getSetting(null, WEB_LEFT_ACCOUNT_KEY) === record.accountId) {
+    await authStore.setSetting(null, WEB_LEFT_ACCOUNT_KEY, null);
+  }
   setPersistedSessionHint(true);
   return record;
 }
@@ -149,6 +153,36 @@ export async function loadPersistedWebSession(
 export async function clearPersistedSessionPointer(authStore: WebLocalStore): Promise<void> {
   setPersistedSessionHint(false);
   await authStore.setSetting(null, WEB_AUTH_SESSION_KEY, null).catch(() => {});
+}
+
+/** What this device still keeps of an account that it can no longer use. */
+export interface LeftCopies {
+  threads: number;
+  remove: () => Promise<void>;
+}
+
+/** After the server refused this device: signs it out, and remembers whose conversations are still stored here. */
+export async function leaveRefusedAccount(authStore: WebLocalStore, accountId: string | undefined): Promise<void> {
+  if (accountId) await authStore.setSetting(null, WEB_LEFT_ACCOUNT_KEY, accountId).catch(() => {});
+  await clearPersistedSessionPointer(authStore);
+}
+
+export async function loadLeftCopies(
+  authStore: WebLocalStore,
+  resolveAccountStore: (accountId: string) => WebLocalStore = createAccountLocalStore,
+): Promise<LeftCopies | null> {
+  const accountId = await authStore.getSetting(null, WEB_LEFT_ACCOUNT_KEY);
+  if (!isAccountId(accountId)) return null;
+  const dataStore = resolveAccountStore(accountId);
+  const threads = (await dataStore.listThreads()).length;
+  if (threads === 0) return null;
+  return {
+    threads,
+    remove: async () => {
+      await dataStore.clearAll();
+      await authStore.setSetting(null, WEB_LEFT_ACCOUNT_KEY, null);
+    },
+  };
 }
 
 /**
@@ -336,7 +370,7 @@ export async function restoreValidatedWebSession(options: {
     if (FATAL_AUTH_CODES.has(code)) {
       // Explicit relay rejection (4401/4403/revoked/disabled): clear session pointer so reload stays at gate,
       // without destructively wiping unrelated offline cache/outbox.
-      await clearPersistedSessionPointer(options.authStore);
+      await leaveRefusedAccount(options.authStore, record.accountId);
       return { ok: false, reason: "auth_rejected", canRetry: false, message };
     }
     return { ok: false, reason: "unreachable", canRetry: true, message };

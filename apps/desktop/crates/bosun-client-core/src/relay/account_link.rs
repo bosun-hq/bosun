@@ -332,6 +332,11 @@ impl Link {
                 }
             }
             RelayEvent::Message(message) => self.on_message(Way::Relay, message).await,
+            // This device is out of the account, so the way over the socket ends with it.
+            RelayEvent::Refused { .. } => {
+                self.emit(event).await?;
+                None
+            }
         }
     }
 

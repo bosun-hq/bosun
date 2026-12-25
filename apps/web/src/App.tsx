@@ -5,7 +5,9 @@ import {
   buildWorkTasks,
   workTaskInput,
   clearAllPendingOtp,
-  clearPersistedSessionPointer,
+  leaveRefusedAccount,
+  loadLeftCopies,
+  type LeftCopies,
   clearPersistedWebSession,
   DesktopBridgeDataSource,
   getDesktopBridgeConfig,
@@ -417,6 +419,12 @@ function BosunShell({
             setAuth({ status: "unauthenticated", notice: null, canRetryRestore: false });
             return;
           }
+          const refusal = ds.accountRefusal();
+          if (refusal) {
+            nativeBridgeSourceRef.current = null;
+            setAuth({ status: "unauthenticated", notice: refusal.message, canRetryRestore: false });
+            return;
+          }
           const isLocalOnly = authKind === "local_only";
           nativeBridgeSourceRef.current = isLocalOnly ? ds : null;
           setAuth({ status: "authenticated", source: ds, nativeLocal: isLocalOnly });
@@ -751,30 +759,48 @@ function BosunShell({
     setAuth({ status: "unauthenticated", notice: "已退出登录。", canRetryRestore: false });
   }, [auth, initialSource, resetTransientUi, getAuthStore, getKeyStore, getRecoverySync, authServices]);
 
+  const [leftCopies, setLeftCopies] = useState<LeftCopies | null>(null);
+  const refreshLeftCopies = useCallback(async () => {
+    const desktop = desktopBridgeRef.current;
+    setLeftCopies(desktop
+      ? desktop.leftCopies() ?? null
+      : await loadLeftCopies(getAuthStore(), authServices?.resolveAccountStore).catch(() => null));
+  }, [getAuthStore, authServices]);
+  const signedOut = auth.status === "unauthenticated";
+  useEffect(() => {
+    if (signedOut && (!initialSource || desktopBridgeRef.current)) void refreshLeftCopies();
+  }, [signedOut, initialSource, refreshLeftCopies]);
+
   // Subscribe to active source data updates AND runtime auth rejections (`4401`/`4403`/`revoked`/`disabled`).
   useEffect(() => {
     if (!activeSource) return;
     return activeSource.subscribe(event => {
       if (event.type === "auth_error") {
-        activeSource.close?.();
+        // The desktop app keeps its window connected to itself, and signs in again over the same connection.
+        const desktop = activeSource instanceof DesktopBridgeDataSource;
+        if (desktop) {
+          desktopBridgeRef.current = activeSource;
+          nativeBridgeSourceRef.current = null;
+        } else {
+          activeSource.close?.();
+        }
         resetTransientUi();
         setActiveThreadId(null);
         setFocusItemId(null);
         setTab("threads");
-        if (!initialSource) {
-          // Clear ONLY the rejected session pointer; preserve local history/outbox on unexpected error.
-          void clearPersistedSessionPointer(getAuthStore());
-        }
-        setAuth({
+        const showSignIn = () => setAuth({
           status: "unauthenticated",
           notice: event.message || "登录授权已失效，请重新登录。",
           canRetryRestore: false,
         });
+        showSignIn();
+        // Only the login ends here. What is stored of the account stays until the person deletes it.
+        if (!initialSource && !desktop) void leaveRefusedAccount(getAuthStore(), activeSource.accountId).then(refreshLeftCopies);
         return;
       }
       setTick(t => t + 1);
     });
-  }, [activeSource, initialSource, resetTransientUi, getAuthStore]);
+  }, [activeSource, initialSource, resetTransientUi, getAuthStore, refreshLeftCopies]);
 
   useEffect(() => (activeSource ? attachMobilePush(activeSource) : undefined), [activeSource]);
 
@@ -1026,6 +1052,15 @@ function BosunShell({
     return (
       <SignInScreen
         notice={auth.notice}
+        {...(leftCopies ? {
+          leftCopies: {
+            threads: leftCopies.threads,
+            remove: async () => {
+              await leftCopies.remove();
+              setLeftCopies(null);
+            },
+          },
+        } : {})}
         canRetryRestore={auth.canRetryRestore}
         {...(auth.canRetryRestore && !initialSource
           ? {
