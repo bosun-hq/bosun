@@ -1678,12 +1678,14 @@ export function DesktopStatusBar({
     .slice(visibleSlots)
     .map(row => `${runtimeShort(row.runtime)} · ${row.value}${row.period ? ` ${row.period}` : ""}`)
     .join("\n");
+  const lost = useLoadPhase(connection === "reconnecting" || connection === "offline");
+  // Right after a sign-in the first connection is made anew, which is no trouble to tell of.
   const relayChipText =
     connection === "reconnecting"
-      ? "中继断开 · 重连中"
+      ? lost === "slow" ? "中继断开 · 重连中" : lost === "loading" ? "正在连接…" : null
       : connection === "needs_recovery"
         ? "需要恢复同步"
-        : connection === "offline"
+        : connection === "offline" && lost !== "idle"
           ? "中继断开"
           : null;
 

@@ -72,7 +72,7 @@ test("the desktop app keeps the request of a fork that got no answer, and trusts
   const summary = { machineId: "dev_a", machineName: "A", runtime: "claude", permissionMode: "auto_edit", workspaceMode: "main_dir", updatedAtMs: 1 };
   const notice = (data: object) => ({ kind: "notice", id: "itm_thread_forked", tone: "info", text: "", ts_ms: 1, data: { code: "thread_forked", ...data } });
   const detail = (id: string, forkedFrom: unknown, timeline: unknown[], turns = {}) => ({ summary: { ...summary, id, title: id, forkedFrom }, timeline, queuedMessages: [], turns });
-  const bridge = new DesktopBridgeDataSource("http://127.0.0.1:1", {
+  const bridge = new DesktopBridgeDataSource({ baseUrl: "http://127.0.0.1:1", token: "t", client: "bosun-desktop" }, {
     state: { machines: [], threads: [], projects: [], subtasks: [] },
     threadDetails: {
       thr_f: detail("thr_f", lineage, [notice({ ...lineage, changesNotCopied: true })]),

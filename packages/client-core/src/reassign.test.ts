@@ -114,6 +114,9 @@ test("a place that cannot take the subtask says why", () => {
     "dev_empty:claude": "该机器上没有这个项目", "dev_off:codex": "该机器现在不能使用这个运行时",
   });
 
+  expect(new Map(reassignRows({ ...offer, mode: "read_only" }, machines).map(row => [row.key, row])).get("dev_b:agy"))
+    .toMatchObject({ disabled: "Antigravity 不能只读运行，这个子任务只允许读" });
+
   const second = { ...offer, action: actionOf("thr_1", "dev_b", { project: "prj_dev_b" }) };
   const shared = new Map(sharedReassignRows([offer, second], machines).map(row => [row.key, row]));
   expect(shared.get("dev_b:codex")!.move).toBeDefined();

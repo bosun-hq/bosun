@@ -285,6 +285,8 @@ export interface WebLiveSessionOptions {
   requireExistingKeys?: boolean;
 }
 
+/** What a machine is called until its own name is here. */
+const UNNAMED_MACHINE = "电脑";
 const SETTING_WAITING_MESSAGES = "waiting_messages.v0";
 /** Stands in until the conversation's own title or its first message has been read. */
 const UNREAD_TITLE = "正在读取的会话";
@@ -890,7 +892,7 @@ function recordBodyToTimelineItem(
             ? data.summary
             : taskId,
         ...(targetMachineId ? { machineId: targetMachineId } : {}),
-        machine: machineEntry?.name ?? (typeof data.machineName === "string" ? data.machineName : targetMachineId ?? machineName),
+        machine: machineEntry?.name ?? (typeof data.machineName === "string" ? data.machineName : targetMachineId ? UNNAMED_MACHINE : machineName),
         ...(machineEntry ? { machineOnline: machineEntry.online } : {}),
         runtime: runtimeMeta(taskRuntimeId).label,
         ...(typeof data.mode === "string" ? { permissionMode: normalizeLiveMode(data.mode) } : {}),
@@ -2626,7 +2628,7 @@ export class WebLiveSession implements BosunDataSource {
     const snap = this.threadsMap.get(threadId);
     if (!snap) return;
     snap.summary.location.machineRemoved = true;
-    if (snap.summary.location.machineName === snap.summary.location.machineId) {
+    if (snap.summary.location.machineName === UNNAMED_MACHINE) {
       snap.summary.location.machineName = "已移除的机器";
     }
     // Nobody is left to answer an approval or a question.
@@ -2800,7 +2802,7 @@ export class WebLiveSession implements BosunDataSource {
         ...(inv.threadMove === true && this.list.get(opened.envelope.author)?.role === "machine" ? { supportsThreadMove: true } : {}),
         ...(discovered.length > 0 ? { discovered } : {}),
       };
-      const previousName = this.machinesMap.get(machine.id)?.name ?? machine.id;
+      const previousName = this.machinesMap.get(machine.id)?.name ?? UNNAMED_MACHINE;
       this.machinesMap.set(machine.id, machine);
       this.emit({ type: "machines" });
       if (machine.name !== previousName) this.renameMachineInThreads(machine.id, previousName, machine.name);
@@ -3866,7 +3868,7 @@ export class WebLiveSession implements BosunDataSource {
         title: UNREAD_TITLE,
         location: {
           machineId,
-          machineName: this.machinesMap.get(machineId)?.name ?? machineId,
+          machineName: this.machinesMap.get(machineId)?.name ?? UNNAMED_MACHINE,
           runtimeId: "claude",
           runtime: "Claude Code",
           project: "项目",
@@ -5097,7 +5099,7 @@ export class WebLiveSession implements BosunDataSource {
           title: input.title || titleFromMessage(input.text) || EMPTY_TITLE,
           location: {
             machineId: input.machineId,
-            machineName: machine?.name ?? input.machineId,
+            machineName: machine?.name ?? UNNAMED_MACHINE,
             runtimeId: input.runtimeId,
             runtime: runtimeMeta(input.runtimeId).label,
             project: isScratch ? "临时会话" : (projectObj?.name ?? input.projectId!),

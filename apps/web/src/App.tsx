@@ -102,7 +102,7 @@ import { clearFilePreviews } from "./files/useFilePreview.ts";
 import { clearRecentFiles } from "./state/recent-files.ts";
 import { clearDiffNotes, moveDiffNotes, openDiffNotes, threadsWithDiffNotes } from "./state/diff-notes.ts";
 import { OpeningThreads } from "./components/Loading.tsx";
-import { useDefaultThread } from "./state/default-thread.ts";
+import { useDefaultThread, useMissingThread } from "./state/default-thread.ts";
 import { isShortcut, type ShortcutId } from "./state/shortcuts.ts";
 import { useWindowStatus } from "./state/useWindowStatus.ts";
 import { TerminalDock } from "./components/TerminalPanel.tsx";
@@ -517,6 +517,8 @@ function BosunShell({
   const workspaceAccountKey = activeIdentityKey || (isNativeLocal ? "native_local" : "anon");
   const workspace = useWorkspaceLayout(workspaceAccountKey);
   const defaultThread = useDefaultThread(auth.status === "authenticated" ? auth.source : null);
+  const chosenThreadId = workspace.focusedPane.threadId ?? activeThreadId;
+  const chosenThreadMissing = useMissingThread(auth.status === "authenticated" ? auth.source : null, chosenThreadId);
 
   const changePanel = useCallback((threadId: ThreadId, change: (panel: PanelLayout) => PanelLayout) => {
     setPanels(prev => ({ ...prev, [threadId]: change(prev[threadId] ?? CLOSED_PANEL) }));
@@ -1754,7 +1756,7 @@ function BosunShell({
     const focusedPane = workspace.focusedPane;
     const isMultiPane = activeDesktop.panes.length > 1;
     const showWorkspaceStrip = workspace.layout.desktops.length > 1 || isMultiPane;
-    const resolvedFocusedThreadId = focusedPane.threadId ?? activeThreadId ?? defaultThreadId;
+    const resolvedFocusedThreadId = (chosenThreadMissing ? null : chosenThreadId) ?? defaultThreadId;
     const emptyProject = emptyProjectKey ? homes.byKey.get(emptyProjectKey) : undefined;
     const effectiveThreadId = emptyProject
       ? null

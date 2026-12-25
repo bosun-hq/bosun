@@ -11320,6 +11320,8 @@ fn apply_verified_meta_update(
 
 /// The `title` metadata value, or the title from the thread's record when there is none.
 /// Stands in until the thread's own title or its first message has been read.
+/// What a machine is called until its own name is here.
+const UNNAMED_MACHINE: &str = "电脑";
 const UNREAD_TITLE: &str = "正在读取的会话";
 /// A thread that nobody has written to yet.
 const EMPTY_TITLE: &str = "新会话";
@@ -12250,7 +12252,7 @@ fn apply_verified_record_body(
         .iter()
         .find(|m| m.id == writer_id)
         .map(|m| m.name.clone())
-        .unwrap_or_else(|| writer_id.to_owned());
+        .unwrap_or_else(|| UNNAMED_MACHINE.to_owned());
 
     if !d.thread_details.contains_key(thread_id) {
         let initial_rt = data
@@ -12826,7 +12828,7 @@ fn apply_verified_record_body(
                 .iter()
                 .find(|m| m.id == target_machine)
                 .map(|m| m.name.clone())
-                .unwrap_or_else(|| target_machine.clone());
+                .unwrap_or_else(|| UNNAMED_MACHINE.to_owned());
             let target_online = d
                 .state
                 .machines
