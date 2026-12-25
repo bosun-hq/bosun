@@ -25,7 +25,9 @@ export type MachineReport = Pick<Machine,
   | "runtimeUpdateChecks" | "runtimeBilling" | "runtimePreferencesRevision" | "labelRevision" | "daemonVersion"
   | "usageSources" | "managesUsageSources" | "nativeImportConsent" | "nativeImport" | "workspaceCleanup" | "workspaceBytes" | "supportsWorkspaceList"
   | "supportsScratchDirectories" | "supportsProjectRemoval" | "supportsThreadDeletion" | "mcpServers" | "modeCaps"
-  | "runsSubtasks" | "runsSubtaskProfiles">;
+  | "runsSubtasks" | "runsSubtaskProfiles" | "sshHost" | "homeDirectory">;
+
+const SSH_HOST = /^(?:[a-z\d_][a-z\d_.-]*@)?[a-z\d_][a-z\d_.-]*$/i;
 
 /** Reads it from the inventory. Unknown or malformed parts are left out. */
 export function readMachineReport(inventory: Readonly<Record<string, unknown>>): MachineReport {
@@ -39,6 +41,7 @@ export function readMachineReport(inventory: Readonly<Record<string, unknown>>):
   const mcpServers = readMcpServerSummaries(inventory.mcpServers);
   const modeCaps = readModeCaps(inventory.permissionCaps);
   const nativeImport = readNativeImportReport(inventory.nativeImport);
+  const { sshHost, homeDirectory } = inventory;
   return {
     ...(settings && { labelRevision: settings.labelRevision, daemonVersion: settings.daemonVersion }),
     ...(settings?.runtimePreferences && { runtimePreferencesRevision: settings.runtimePreferences.revision }),
@@ -54,6 +57,8 @@ export function readMachineReport(inventory: Readonly<Record<string, unknown>>):
     ...(settings?.usageSourceActions && { managesUsageSources: true }),
     ...(settings?.nativeImportConsent !== undefined && { nativeImportConsent: settings.nativeImportConsent }),
     ...(nativeImport && { nativeImport }),
+    ...(typeof sshHost === "string" && sshHost.length <= 255 && SSH_HOST.test(sshHost) && { sshHost }),
+    ...(typeof homeDirectory === "string" && /^\/(?!\/)/.test(homeDirectory) && { homeDirectory }),
     ...(cleanup && { workspaceCleanup: cleanup.after, workspaceBytes: cleanup.bytes }),
     ...(inventory.workspaceAttach === true && { supportsWorkspaceList: true }),
     ...(inventory.scratchDirectoryManagement === true && { supportsScratchDirectories: true }),

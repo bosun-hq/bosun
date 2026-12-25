@@ -54,6 +54,7 @@ import {
   type DesktopRoute,
 } from "./components/DesktopChrome.tsx";
 import { detailsFitBeside, DetailsPanel } from "./components/DetailsPanel.tsx";
+import type { MapPlace } from "./components/OrchestrationMapView.tsx";
 import { ArtifactPreviewPane } from "./components/ArtifactPreviewPane.tsx";
 import { ConnectMachineDialog } from "./components/ConnectMachineDialog.tsx";
 import {
@@ -349,6 +350,7 @@ function BosunShell({
   const [inAppBanners, setInAppBanners] = useState<LocalNotificationBanner[]>([]);
   const seenAttentionIdsRef = useRef<Set<string> | null>(null);
   const [settingsSubpage, setSettingsSubpage] = useState<SettingsSubpage>({ kind: "root" });
+  const [mapPlace, setMapPlace] = useState<MapPlace | null>(null);
   const [taskCenterRequest, setTaskCenterRequest] = useState<{ tool: ProjectTool; seq: number } | null>(null);
   const [desktopSettings, setDesktopSettings] = useState<{
     section: DesktopSettingsSection;
@@ -1562,6 +1564,7 @@ function BosunShell({
   openNewThreadRef.current = openNewThread;
 
   const navigateDesktop = (route: DesktopRoute) => {
+    setMapPlace(null);
     if (route === "settings") {
       setPaletteOpen(false);
       setDesktopSettings({ section: "chat" });
@@ -2036,6 +2039,7 @@ function BosunShell({
                   focusItemId={focusedPane.focusItemId ?? focusItemId}
                   showBackButton={false}
                   desktop
+                  detailsShown={showsDetails}
                   findOpen={findOpen}
                   activeRightArtifactId={activeRightArtifactId}
                   {...paneDraftProps(focusedPane.id, effectiveThreadId)}
@@ -2082,6 +2086,7 @@ function BosunShell({
                             focusItemId={pane.focusItemId ?? null}
                             showBackButton={false}
                             desktop
+                            detailsShown={showsDetails && paneFocused}
                             findOpen={findOpen && paneFocused}
                             activeRightArtifactId={paneFocused ? activeRightArtifactId : null}
                             {...paneDraftProps(pane.id, paneThreadId)}
@@ -2135,6 +2140,7 @@ function BosunShell({
                   source={source}
                   desktop
                   requestedTool={taskCenterRequest}
+                  requestedPlace={mapPlace}
                   onOpenProjectTool={openProjectTool}
                   onCreatedUnsent={openUnsent}
                   onOpenThread={openThreadAt}
@@ -2168,6 +2174,10 @@ function BosunShell({
                   onOpenArtifact={artifact => openArtifactPreview(activeSnapshot.summary.id, artifact.id)}
                   onOpenMachineSettings={openMachineSettings}
                   onOpenSubtask={openSubtaskSplit}
+                  onOpenMap={place => {
+                    navigateDesktop("tasks");
+                    setMapPlace(place);
+                  }}
                 />
               )}
 

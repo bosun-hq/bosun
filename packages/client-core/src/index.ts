@@ -79,5 +79,6 @@ export * from "./models/project-picker.ts";
 export * from "./models/workspace-chip.ts";
 export * from "./desktop-bridge.ts";
 export * from "./s3-storage.ts";
+export * from "./editors.ts";
 export * from "./native-history-consent.ts";
 export * from "./models/native-import.ts";

@@ -35,6 +35,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const LOCAL_PAIR_MAX_BYTES: usize = 65_536;
 pub(crate) const LOCAL_RELAY_MAX_BYTES: usize = 2 * 1024 * 1024;
 const COMMAND_FILE: &str = "editor-command.json";
+const COMMAND_MAX_BYTES: u64 = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum EditorError {
@@ -58,6 +59,7 @@ pub enum EditorError {
 #[serde(rename_all = "snake_case")]
 pub enum EditorId {
     Cursor,
+    #[serde(rename = "vscode")]
     VsCode,
     Zed,
     Xcode,
@@ -155,9 +157,26 @@ pub struct EditorDiscovery {
 #[serde(rename_all = "camelCase")]
 pub struct LocalOpenRequest {
     pub machine_id: String,
-    pub editor: EditorId,
+    pub editor: LocalOpener,
+    /// The folder of the project. `path` is this folder or something inside it.
+    pub root: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<u32>,
+}
+
+/// What the daemon on this computer opens a path with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LocalOpener {
+    VsCode,
+    Cursor,
+    Zed,
+    Xcode,
+    /// The command in `COMMAND_FILE`.
+    Custom,
+    /// Finder or the file manager.
+    Reveal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,7 +213,7 @@ pub fn discover_editors() -> EditorDiscovery {
     let daemon = probe_local_daemon();
     let custom_command = state_home
         .as_deref()
-        .and_then(|dir| read_owner_file(&dir.join(COMMAND_FILE), 16 * 1024));
+        .and_then(|dir| read_owner_file(&dir.join(COMMAND_FILE), COMMAND_MAX_BYTES));
 
     let xcode = if cfg!(target_os = "macos") {
         locate_program(&[], "Xcode.app/Contents/Developer/usr/bin/xed")
@@ -294,12 +313,7 @@ pub fn open_via_local_daemon(request: &LocalOpenRequest) -> Result<(), EditorErr
         }
         let stream = connect_editor_socket(&info.state_dir, info.pid)
             .ok_or(EditorError::DaemonUnavailable)?;
-        let body = json!({
-            "machineId": request.machine_id,
-            "editor": request.editor,
-            "path": request.path,
-            "line": request.line,
-        });
+        let body = serde_json::to_value(request).map_err(|err| EditorError::Io(err.to_string()))?;
         match post_open(stream, &body, Duration::from_secs(5)) {
             Some(204) => Ok(()),
             Some(403) => Err(EditorError::WrongMachine),
@@ -315,6 +329,64 @@ pub fn open_via_local_daemon(request: &LocalOpenRequest) -> Result<(), EditorErr
         let _ = request;
         Err(EditorError::DaemonUnavailable)
     }
+}
+
+/// Keeps the user's own command for opening files, where the daemon reads it.
+pub fn save_custom_editor(command: &[String]) -> Result<(), EditorError> {
+    let dir = daemon_state_home().ok_or(EditorError::DaemonUnavailable)?;
+    save_custom_editor_in(&dir, command)
+}
+
+fn save_custom_editor_in(dir: &Path, command: &[String]) -> Result<(), EditorError> {
+    let failed = |err: std::io::Error| EditorError::Io(err.to_string());
+    let bytes = serde_json::to_vec(command).map_err(|err| EditorError::Io(err.to_string()))?;
+    if command.is_empty() || bytes.len() as u64 > COMMAND_MAX_BYTES {
+        return Err(EditorError::Io("the command is empty or too long".into()));
+    }
+    // The daemon made its folder private. Without one there is nothing that would run the command.
+    if !fs::symlink_metadata(dir).map_err(failed)?.is_dir() {
+        return Err(EditorError::DaemonUnavailable);
+    }
+    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(failed)?;
+    file.write_all(&bytes).map_err(failed)?;
+    file.persist(dir.join(COMMAND_FILE)).map_err(|err| failed(err.error))?;
+    Ok(())
+}
+
+/// The addresses that make an editor open a project over SSH. No other address goes to the system from here.
+const REMOTE_EDITOR_ADDRESSES: [&str; 4] = [
+    "vscode://vscode-remote/ssh-remote+",
+    "cursor://vscode-remote/ssh-remote+",
+    "zed://ssh/",
+    "jetbrains-gateway://connect#type=ssh&",
+];
+
+fn is_remote_editor_address(url: &str) -> bool {
+    url.len() <= 8192
+        && url.bytes().all(|byte| byte.is_ascii_graphic())
+        && REMOTE_EDITOR_ADDRESSES.iter().any(|start| url.starts_with(start))
+}
+
+/// Hands the address of a project on another machine to the editor that is registered for it.
+pub fn open_remote_editor(url: &str) -> Result<(), EditorError> {
+    if !is_remote_editor_address(url) {
+        return Err(EditorError::PathUnavailable);
+    }
+    let mut command = if cfg!(target_os = "macos") {
+        let mut open = Command::new("/usr/bin/open");
+        open.arg("--");
+        open
+    } else {
+        Command::new("xdg-open")
+    };
+    let status = command
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|err| EditorError::LaunchFailed(err.to_string()))?;
+    if status.success() { Ok(()) } else { Err(EditorError::LaunchFailed("no program opens this address".into())) }
 }
 
 /// Starts (or kickstarts) the local `bosund` user service if installed.
@@ -1389,5 +1461,52 @@ mod tests {
             ]
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_the_daemon_is_asked_to_open() {
+        let mut request = LocalOpenRequest {
+            machine_id: "m".into(),
+            editor: LocalOpener::VsCode,
+            root: "/work".into(),
+            path: "/work/a.rs".into(),
+            line: None,
+        };
+        // The daemon refuses a line that is null.
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            json!({ "machineId": "m", "editor": "vscode", "root": "/work", "path": "/work/a.rs" })
+        );
+        request.editor = LocalOpener::Reveal;
+        request.line = Some(3);
+        let sent = serde_json::to_value(&request).unwrap();
+        assert_eq!((&sent["editor"], &sent["line"]), (&json!("reveal"), &json!(3)));
+    }
+
+    #[test]
+    fn the_custom_command_is_private_and_replaces_the_one_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = |name: &str| vec![name.to_owned(), "--".into(), "{path}".into()];
+        save_custom_editor_in(dir.path(), &command("/bin/one")).unwrap();
+        save_custom_editor_in(dir.path(), &command("/bin/two")).unwrap();
+        let file = dir.path().join(COMMAND_FILE);
+        assert_eq!(read_owner_file(&file, COMMAND_MAX_BYTES).unwrap(), r#"["/bin/two","--","{path}"]"#);
+        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+        assert!(save_custom_editor_in(dir.path(), &[]).is_err());
+        assert!(save_custom_editor_in(&dir.path().join("missing"), &command("/bin/one")).is_err());
+    }
+
+    #[test]
+    fn only_addresses_of_remote_projects_go_to_the_system() {
+        for good in [
+            "vscode://vscode-remote/ssh-remote+dev-vm/home/a/b.rs:1:1",
+            "zed://ssh/dev-vm/home/a",
+            "jetbrains-gateway://connect#type=ssh&host=dev-vm&projectPath=%2Fa",
+        ] {
+            assert!(is_remote_editor_address(good), "{good}");
+        }
+        for bad in ["https://example.com", "file:///etc/passwd", "vscode://extension/run", "zed://ssh/a b", "--help"] {
+            assert!(!is_remote_editor_address(bad), "{bad}");
+        }
     }
 }

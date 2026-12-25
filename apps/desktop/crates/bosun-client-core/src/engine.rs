@@ -11979,6 +11979,8 @@ const MACHINE_REPORT_KEYS: &[&str] = &[
     "nativeImport",
     "mcpServers",
     "permissionCaps",
+    "sshHost",
+    "homeDirectory",
 ];
 
 const RUNTIME_REPORT_KEYS: &[&str] = &["accountCount", "privacy", "update", "buildState", "relaysQuestions"];

@@ -355,6 +355,35 @@ interface MapEdge {
   runningTarget: boolean;
 }
 
+/** Where a thread stands in the map: its orchestration, and its card there. */
+export interface MapPlace { rootId: ThreadId; nodeId: string }
+
+const leadNodeId = (rootId: ThreadId) => `lead:${rootId}`;
+const taskNodeId = (task: SubtaskItem) => `task:${task.id}`;
+
+/** Nothing for a thread that neither sent out tasks nor is one. */
+export function mapPlaceOf(threadId: ThreadId, subtasks: readonly SubtaskItem[]): MapPlace | undefined {
+  const taskOf = new Map(subtasks.flatMap(task => (task.childThreadId ? [[task.childThreadId, task] as const] : [])));
+  const seen = new Set<ThreadId>();
+  let rootId = threadId;
+  for (let task = taskOf.get(rootId); task && !seen.has(rootId); task = taskOf.get(rootId)) {
+    seen.add(rootId);
+    rootId = task.parentThreadId;
+  }
+  if (!subtasks.some(task => task.parentThreadId === rootId)) return;
+  const own = taskOf.get(threadId);
+  return { rootId, nodeId: own ? taskNodeId(own) : leadNodeId(rootId) };
+}
+
+/** The task that `dependsOn` names, by its id or title, among the tasks of the same thread. */
+export function dependencyOf<T extends SubtaskItem>(name: string, self: T, tasks: readonly T[]): T | undefined {
+  const needle = name.trim().toLowerCase();
+  return tasks.find(task => {
+    const title = task.title.toLowerCase();
+    return task.id !== self.id && (task.id.toLowerCase() === needle || title === needle || title.includes(needle));
+  });
+}
+
 interface OrchestrationGraph {
   rootId: ThreadId;
   leadId: string;
@@ -408,7 +437,7 @@ function buildOrchestrationGraphs(
   for (const rootId of rootIds) {
     const rootThread = threadById.get(rootId);
     const firstSub = subtasksByParent.get(rootId)?.[0];
-    const leadId = `lead:${rootId}`;
+    const leadId = leadNodeId(rootId);
     const leadMachineId = rootThread?.location.machineId ?? "";
     const leadMachine = machineById.get(leadMachineId);
     const leadNeedsYou = (rootThread?.waiting.length ?? 0) > 0;
@@ -442,7 +471,7 @@ function buildOrchestrationGraphs(
       const items = [...(subtasksByParent.get(threadId) ?? [])].sort((a, b) => a.ts - b.ts);
       const list: TaskMapNode[] = [];
       for (const st of items) {
-        const nodeId = `task:${st.id}`;
+        const nodeId = taskNodeId(st);
         if (taskNodes.has(nodeId)) continue;
         const m = (st.machineId ? machineById.get(st.machineId) : undefined) ?? machineByName.get(st.machine);
         const needsYou = st.state === "waiting_approval" || st.state === "waiting_input";
@@ -481,23 +510,13 @@ function buildOrchestrationGraphs(
     const incomingByNode = new Map<string, string[]>();
 
     for (const [dispatcher, list] of childrenByDispatcher) {
-      // Match `dependsOn` entries by subtask id OR subtask title prefix/exact match within the same dispatcher
-      const matchSibling = (dep: string, self: TaskMapNode): TaskMapNode | undefined => {
-        const needle = dep.trim().toLowerCase();
-        return list.find(
-          other =>
-            other.id !== self.id &&
-            (other.task.id.toLowerCase() === needle ||
-              other.title.toLowerCase() === needle ||
-              other.title.toLowerCase().includes(needle)),
-        );
-      };
-
+      const tasks = list.map(node => node.task);
       const depMap = new Map<string, TaskMapNode[]>();
       for (const node of list) {
         const resolved: TaskMapNode[] = [];
         for (const dep of node.task.dependsOn ?? []) {
-          const hit = matchSibling(dep, node);
+          const task = dependencyOf(dep, node.task, tasks);
+          const hit = task && taskNodes.get(taskNodeId(task));
           if (hit) {
             if (!resolved.includes(hit)) resolved.push(hit);
           } else {
@@ -700,6 +719,7 @@ export function TaskViewSwitch({
  */
 export function OrchestrationMapView({
   source,
+  focus,
   view,
   onViewChange,
   canOrchestrate,
@@ -711,6 +731,8 @@ export function OrchestrationMapView({
   onOpenConnectMachine,
 }: {
   source: BosunDataSource;
+  /** Shows this card. A new object shows it again. */
+  focus?: MapPlace | null;
   view: TaskBoardViewMode;
   onViewChange: (next: TaskBoardViewMode) => void;
   canOrchestrate: boolean;
@@ -745,6 +767,11 @@ export function OrchestrationMapView({
 
   const [chosenRootId, setChosenRootId] = useState<ThreadId | null>(null);
   const [chosenNodeId, setChosenNodeId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!focus) return;
+    setChosenRootId(focus.rootId);
+    setChosenNodeId(focus.nodeId);
+  }, [focus]);
 
   const activeRootId =
     chosenRootId && byRoot.has(chosenRootId) ? chosenRootId : roots[0]?.threadId ?? null;

@@ -16,9 +16,15 @@ import {
   type ThreadSnapshot,
   type UsageTotal,
 } from "@bosun/client-core";
+import { revealLabel, useEditors } from "../editors/editors.ts";
+import type { EditorPlace } from "../editors/targets.ts";
+import { usePanelOpeners } from "../state/panel-openers.ts";
 import { Icon } from "./Icon.tsx";
-import { subtaskStateLabel } from "./OrchestrationMapView.tsx";
+import { ActionButton, ErrorLine } from "./kit.tsx";
+import { OpenInEditor } from "./OpenInEditor.tsx";
+import { dependencyOf, mapPlaceOf, subtaskStateLabel, type MapPlace } from "./OrchestrationMapView.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
+import { ThreadServers } from "./ThreadServers.tsx";
 import { WorkspaceSection } from "./WorkspaceChip.tsx";
 
 /** The card, its distance to the edge and the gap to the thread. */
@@ -41,10 +47,10 @@ const SUBTASK_TONE: Partial<Record<SubtaskState, string>> = {
 
 const grouped = (value: number) => Math.round(value).toLocaleString("en-US");
 
-function Section({ title, testId, children }: { title?: string; testId?: string; children: React.ReactNode }) {
+function Section({ title, action, testId, children }: { title?: string; action?: React.ReactNode; testId?: string; children: React.ReactNode }) {
   return (
     <section className="bosun-details__section" data-testid={testId}>
-      {title && <h3>{title}</h3>}
+      {title && <h3>{title}{action}</h3>}
       {children}
     </section>
   );
@@ -103,6 +109,33 @@ function Spend({ usage, runtime }: { usage: { last: UsageTotal; total: UsageTota
   );
 }
 
+const TaskState = ({ state }: { state: SubtaskState }) => (
+  <span className={`badge badge--${SUBTASK_TONE[state] ?? "neutral"}`}>{subtaskStateLabel(state)}</span>
+);
+
+/** Which subtasks wait for which others. */
+function Dependencies({ tasks }: { tasks: readonly SubtaskItem[] }) {
+  if (!tasks.some(task => task.dependsOn?.length)) return null;
+  return (
+    <Section title="任务依赖" testId="task-dependency-graph">
+      {tasks.map(task => (
+        <div key={task.id} className="bosun-details__dependency">
+          <div><b>{task.title}</b><TaskState state={task.state} /></div>
+          {task.dependsOn?.map(name => {
+            const before = dependencyOf(name, task, tasks);
+            return (
+              <div key={name} data-testid={`task-edge:${task.id}:${name}`}>
+                <span>↳ {before?.title ?? name}</span>
+                {before ? <TaskState state={before.state} /> : <span className="badge badge--muted">状态未知</span>}
+              </div>
+            );
+          })}
+        </div>
+      ))}
+    </Section>
+  );
+}
+
 function machineState(machine: Machine | null): string {
   if (!machine) return "离线";
   if (machine.presenceUnknown) return "在线状态未知";
@@ -111,7 +144,7 @@ function machineState(machine: Machine | null): string {
 }
 
 /** What the open thread runs on, what it used and what belongs to it. */
-export function DetailsPanel({ source, snapshot, machine, subtasks, beside, onClose, onOpenMachineSettings, onOpenSubtask, onOpenThread, onOpenArtifact }: {
+export function DetailsPanel({ source, snapshot, machine, subtasks, beside, onClose, onOpenMachineSettings, onOpenSubtask, onOpenThread, onOpenArtifact, onOpenMap }: {
   source: BosunDataSource;
   snapshot: ThreadSnapshot;
   machine: Machine | null;
@@ -122,6 +155,7 @@ export function DetailsPanel({ source, snapshot, machine, subtasks, beside, onCl
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
   onOpenThread: (threadId: ThreadId) => void;
   onOpenArtifact: (artifact: ArtifactItem) => void;
+  onOpenMap?: (place: MapPlace) => void;
 }) {
   const { summary } = snapshot;
   const { location, pullRequest } = summary;
@@ -131,7 +165,16 @@ export function DetailsPanel({ source, snapshot, machine, subtasks, beside, onCl
   const running = subtasks.filter(task => task.state === "running" || task.state.startsWith("waiting")).length;
   const earlier = summary.earlier ?? [];
   const [earlierOpen, setEarlierOpen] = useState(false);
-  useEffect(() => setEarlierOpen(false), [summary.id]);
+  const editors = useEditors(source);
+  const place: EditorPlace | undefined = machine ? { machine, root: location.path } : undefined;
+  const [revealError, setRevealError] = useState<string>();
+  useEffect(() => {
+    setEarlierOpen(false);
+    setRevealError(undefined);
+  }, [summary.id]);
+  const { openDiff } = usePanelOpeners();
+  const mapPlace = onOpenMap && mapPlaceOf(summary.id, source.subtasks());
+  const changed = snapshot.changedFiles ?? [];
 
   useEffect(() => {
     if (beside) return;
@@ -146,18 +189,33 @@ export function DetailsPanel({ source, snapshot, machine, subtasks, beside, onCl
     <>
       {!beside && <div className="bosun-details-scrim" onClick={onClose} />}
       <aside className={`bosun-details${beside ? "" : " bosun-details--overlay"}`} aria-label="线程详情" data-testid="details-popover">
-        <button type="button" className="bosun-details__machine" title="打开机器设置" onClick={() => onOpenMachineSettings(location.machineId)}>
-          <span><Icon name="monitor" color="var(--description)" /><i data-online={machine?.online || undefined} /></span>
-          <span className="bosun-details__text">
-            <strong style={{ fontWeight: 500 }}>{location.machineName}</strong>
-            <small>{machineState(machine)}</small>
-          </span>
-        </button>
+        <div className="bosun-details__head">
+          <button type="button" className="bosun-details__machine" title="打开机器设置" onClick={() => onOpenMachineSettings(location.machineId)}>
+            <span><Icon name="monitor" color="var(--description)" /><i data-online={machine?.online || undefined} /></span>
+            <span className="bosun-details__text">
+              <strong style={{ fontWeight: 500 }}>{location.machineName}</strong>
+              <small>{machineState(machine)}</small>
+            </span>
+          </button>
+          {editors?.canReveal(place) && (
+            <ActionButton
+              className="bosun-chrome-icon-btn" data-testid="reveal-folder" aria-label={revealLabel()} title={revealLabel()}
+              onClick={async () => {
+                setRevealError(undefined);
+                await editors.reveal(place!).catch((err: Error) => setRevealError(err.message));
+              }}
+            >
+              <Icon name="folder" size={15} />
+            </ActionButton>
+          )}
+        </div>
+        {revealError && <div className="bosun-details__facts"><ErrorLine>{revealError}</ErrorLine></div>}
         <div className="bosun-details__facts">
           <div><RuntimeLogo runtime={location.runtime} size={14} /><span>{location.runtime} · {location.model || "默认模型"}</span></div>
           {location.branch && !workspaceKind(summary) && <div><Icon name="branch" size={14} /><span>{location.branch}</span></div>}
           <WorkspaceSection key={summary.id} source={source} thread={summary} onOpenThread={onOpenThread} />
         </div>
+        {editors && <OpenInEditor key={`editor:${summary.id}`} editors={editors} place={place} />}
 
         <Section>
           {context && <ContextUse context={context} runtime={location.runtime} />}
@@ -177,11 +235,15 @@ export function DetailsPanel({ source, snapshot, machine, subtasks, beside, onCl
           </Section>
         )}
 
-        {(snapshot.changedFiles?.length ?? 0) > 0 && (
-          <Section title={`变更文件 · ${snapshot.changedFiles!.length}`}>
-            {snapshot.changedFiles!.slice(0, 6).map(path => <span key={path} className="mono truncate bosun-details__file" title={path}>{path}</span>)}
+        {changed.length > 0 && (
+          <Section title={`变更文件 · ${changed.length}`}>
+            {changed.slice(0, 6).map(path => openDiff
+              ? <button key={path} type="button" className="mono truncate bosun-details__file" title={path} onClick={() => openDiff(summary.id, path)}>{path}</button>
+              : <span key={path} className="mono truncate bosun-details__file" title={path}>{path}</span>)}
           </Section>
         )}
+
+        <Dependencies tasks={subtasks} />
 
         {artifacts.length > 0 && (
           <Section title="产物">
@@ -198,7 +260,12 @@ export function DetailsPanel({ source, snapshot, machine, subtasks, beside, onCl
           </Section>
         )}
 
-        <Section title={running ? `会话关系 · ${running} 个运行中` : "会话关系"} testId="thread-relationships">
+        <ThreadServers source={source} thread={summary} machine={machine} inDetails />
+
+        <Section
+          title={running ? `会话关系 · ${running} 个运行中` : "会话关系"} testId="thread-relationships"
+          action={mapPlace && <button type="button" data-testid="open-orchestration-map" onClick={() => onOpenMap!(mapPlace)}>在编排图中查看</button>}
+        >
           {subtasks.length === 0 && <span style={{ fontSize: 13, color: "var(--helper)" }}>没有子任务</span>}
           {subtasks.map(task => (
             <button key={task.id} type="button" className="bosun-details__row" data-testid={`details-subtask:${task.id}`} onClick={() => onOpenSubtask?.(summary.id, task)}>
@@ -207,7 +274,7 @@ export function DetailsPanel({ source, snapshot, machine, subtasks, beside, onCl
                 <span>{task.title}</span>
                 <small>{task.machine} · {task.runtime}</small>
               </span>
-              <span className={`badge badge--${SUBTASK_TONE[task.state] ?? "neutral"}`}>{subtaskStateLabel(task.state)}</span>
+              <TaskState state={task.state} />
               <Icon name="chevron-right" color="var(--subtitle)" />
             </button>
           ))}
