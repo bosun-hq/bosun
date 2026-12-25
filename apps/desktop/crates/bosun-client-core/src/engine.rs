@@ -610,6 +610,10 @@ pub enum ClientAction {
     },
     /// Use this computer without an account.
     StartLocalUse,
+    /// The same on a computer that is in an account, which it leaves first. Its conversations stay on it.
+    LeaveAccountForLocalUse,
+    /// Finishes the sign-in that waits for a device with the keys an earlier build kept. The system asks the person.
+    UnlockEarlierSignIn,
     /// The person is done with the page that lists the agents of this computer.
     FinishAgentSetup,
     /// Give up a sign-in that waits for an approval from another device.
@@ -1020,6 +1024,8 @@ impl std::fmt::Debug for ClientAction {
                 .field("machine_id", machine_id)
                 .finish(),
             Self::StartLocalUse => f.write_str("StartLocalUse"),
+            Self::LeaveAccountForLocalUse => f.write_str("LeaveAccountForLocalUse"),
+            Self::UnlockEarlierSignIn => f.write_str("UnlockEarlierSignIn"),
             Self::AnswerAccountSwitch { accept } => f
                 .debug_struct("AnswerAccountSwitch")
                 .field("accept", accept)
@@ -1353,7 +1359,7 @@ const MAX_ATTACHMENTS_PER_MESSAGE: usize = 16;
 
 /// Reads a device key from the credential store. This app stores the 32 raw bytes; the old desktop
 /// client stored them as base64url text under the same name.
-fn stored_device_key(value: &[u8]) -> Option<[u8; 32]> {
+pub(crate) fn stored_device_key(value: &[u8]) -> Option<[u8; 32]> {
     value.try_into().ok().or_else(|| {
         bosun_crypto::from_b64u_fixed(std::str::from_utf8(value).ok()?).ok()
     })
@@ -2663,6 +2669,7 @@ impl ClientEngine {
                 thread_deletion: false,
                 local_machine: Some(local_machine::this_computer()),
                 earlier_sign_in_unreadable: false,
+                earlier_sign_in_locked: false,
                 agent_setup_done: first_run.agent_setup_done,
                 account_switch: None,
                 usage_limit: None,
@@ -6191,8 +6198,11 @@ impl ClientEngine {
                 Ok(ActionOutcome::Ok)
             }
 
-            ClientAction::StartLocalUse => {
-                self.start_local_use().await?;
+            ClientAction::UnlockEarlierSignIn => self.unlock_earlier_sign_in().await,
+
+            ClientAction::StartLocalUse | ClientAction::LeaveAccountForLocalUse => {
+                let leave = matches!(action, ClientAction::LeaveAccountForLocalUse);
+                self.start_local_use(leave).await?;
                 Ok(ActionOutcome::Ok)
             }
 

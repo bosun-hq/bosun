@@ -300,14 +300,18 @@ describe("signing in is the only step", () => {
       await waitFor(() => app.connection() === "connected");
       return outcome.accountId;
     };
+    const stopDaemon = async () => {
+      daemons().forEach(id => process.kill(id));
+      await waitFor(() => daemons().length === 0);
+    };
     /** What a restart of the computer does: the app stays closed, and the daemon starts by itself. */
     const restart = async () => {
-      const before = daemons();
-      before.forEach(id => process.kill(id));
-      await waitFor(() => daemons().length === 0);
+      await stopDaemon();
       Bun.spawn([daemonBin, "daemon"], { env: { ...env, BOSUN_CLIENT_DATA_DIR: join(root, "app") }, stdin: "ignore", stdout: "ignore", stderr: "ignore" });
     };
-    return { openApp, signInApp, restart };
+    /** What an update does to a build with another signature: the data of the app stays, and can't be read. */
+    const makeUnreadable = () => writeFileSync(join(root, "app", "client.sqlite"), crypto.getRandomValues(new Uint8Array(8192)));
+    return { openApp, signInApp, restart, stopDaemon, makeUnreadable };
   };
 
   test.skipIf(!existsSync(PROBE_BIN) || !existsSync(BOSUND_BIN))(
@@ -439,6 +443,57 @@ describe("signing in is the only step", () => {
       const { live } = await openSession(account, joining.device, (await joining.waitForCompletion()).list.entries);
       await waitFor(() => live.machines().some(m => m.id === machine && m.online));
       expect(active(live)).toHaveLength(3);
+    },
+    120_000,
+  );
+
+  test.skipIf(!existsSync(PROBE_BIN) || !existsSync(BOSUND_BIN))(
+    "after an update that cannot read the earlier sign-in, the computer goes on without any other device",
+    async () => {
+      const mac = computer();
+      const email = "handover-update@example.test";
+      // The account comes from a browser, so this computer never had its recovery key.
+      const web = await firstDevice(email);
+      const first = await mac.openApp();
+      await first.app.sendDesktopEmailOtp(origin, email);
+      await first.app.signInDesktopEmailOtp(origin, email, auth.sent.get(email)!);
+      await first.app.joinDesktopAccount(first.app.pendingAccount()!);
+      await waitFor(() => first.app.connection() === "connected");
+      const [account, device] = [web.account, first.app.deviceId];
+      await first.app.answerLocalMachineOffer(true);
+      const machine = await waitFor(() => first.app.machines().find(m => m.online && m.runtimes.some(rt => rt.id === "codex" && rt.login === "logged_in"))?.id, 30_000);
+      await first.app.createThread({ machineId: machine, runtimeId: "codex", permissionMode: "auto_edit", workspaceMode: "scratch", text: "更新之前的会话" });
+      const kept = (app: DesktopBridgeDataSource) => app.threads().filter(t => t.title.includes("更新之前的会话"));
+      await waitFor(() => kept(first.app).length === 1);
+      await waitFor(() => first.app.connection() === "connected");
+      await Bun.sleep(1_000);
+      await first.quit();
+      web.live.close();
+
+      // The new app can't open the data of the old one. The daemon can't let it in either.
+      mac.makeUnreadable();
+      await mac.stopDaemon();
+      const { app } = await mac.openApp();
+      expect(app.earlierSignInLocked()).toBe(true);
+      await app.sendDesktopEmailOtp(origin, email);
+      const outcome = await app.signInDesktopEmailOtp(origin, email, auth.sent.get(email)!);
+      expect(outcome).toMatchObject({ kind: "enrollmentRequired", sponsorOnline: false });
+
+      // Without the earlier keys: the conversations are on this computer once it has left the account.
+      await expect(app.startLocalUse()).rejects.toMatchObject({ code: "local_in_use" });
+      await app.leaveAccountForLocalUse();
+      await waitFor(() => app.machines().some(m => m.id === machine && m.online), 30_000);
+      await waitFor(() => kept(app).length === 1);
+
+      // With them: the sign-in is finished, as the device that the account knows, and nothing is there twice.
+      await app.unlockEarlierSignIn();
+      expect(app.accountId).toBe(account);
+      expect(app.deviceId).toBe(device);
+      await waitFor(() => app.connection() === "connected");
+      await app.answerLocalMachineOffer(true);
+      await waitFor(() => app.machines().some(m => m.id === machine && m.online), 30_000);
+      await waitFor(() => kept(app).length === 1);
+      expect(app.devices().filter(d => d.revokedAt === undefined)).toHaveLength(3);
     },
     120_000,
   );

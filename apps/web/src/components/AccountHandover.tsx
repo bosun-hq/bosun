@@ -1,13 +1,16 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Loader2, X } from "lucide-react";
-import { accountErrorText, type DesktopBridgeDataSource, type PendingAccount } from "@bosun/client-core";
+import { accountErrorText, localMachineErrorText, type DesktopBridgeDataSource, type PendingAccount } from "@bosun/client-core";
 import { useKeyHandover, type HandoverState } from "../state/key-handover.ts";
+import { EarlierSignInDialog } from "./EarlierSignIn.tsx";
 import { ActionButton } from "./kit.tsx";
 
 export interface AccountHandover {
   account: PendingAccount;
   state: HandoverState;
   forget: () => Promise<void>;
+  /** There when an earlier build of the app left a sign-in that the person can release. */
+  unlock?: () => Promise<void>;
 }
 
 /** Finishes a sign-in beside the local workspace: the keys come from another device of the account. */
@@ -33,6 +36,7 @@ export function useAccountHandover(bridge: DesktopBridgeDataSource | null): Acco
     account,
     state: active ? state : "expired",
     forget: () => bridge.forgetPendingAccount(),
+    ...(active && bridge.earlierSignInLocked?.() ? { unlock: () => bridge.unlockEarlierSignIn() } : {}),
   };
 }
 
@@ -70,6 +74,20 @@ export function AccountHandoverDialog({
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [onClose]);
+
+  const [confirmUnlock, setConfirmUnlock] = useState(false);
+  const [unlocking, setUnlocking] = useState(false);
+  const unlock = async () => {
+    setUnlocking(true);
+    setError(null);
+    try {
+      await handover.unlock?.();
+    } catch (err) {
+      setError(localMachineErrorText((err as { code?: string }).code) ?? accountErrorText(err, "没能登录，请重试。"));
+    } finally {
+      setUnlocking(false);
+    }
+  };
 
   const forget = async () => {
     setLeaving(true);
@@ -126,12 +144,24 @@ export function AccountHandoverDialog({
             type="button"
             className="btn btn--ghost btn--sm"
             data-testid="account-handover-forget"
-            disabled={leaving}
+            disabled={leaving || unlocking}
             busy={leaving}
             onClick={() => forget()}
           >
             不登录了
           </ActionButton>
+          {handover.unlock && state !== "expired" && (
+            <ActionButton
+              type="button"
+              className="btn btn--primary"
+              data-testid="account-handover-unlock"
+              busy={unlocking}
+              disabled={leaving || unlocking}
+              onClick={() => setConfirmUnlock(true)}
+            >
+              {unlocking ? "请在系统提示里选择始终允许…" : "用这台电脑上原来的登录"}
+            </ActionButton>
+          )}
           {state === "expired" && (
             <button type="button" className="btn btn--primary" data-testid="account-handover-sign-in" onClick={onSignIn}>
               重新登录
@@ -139,6 +169,7 @@ export function AccountHandoverDialog({
           )}
         </div>
       </div>
+      {confirmUnlock && <EarlierSignInDialog onConfirm={unlock} onClose={() => setConfirmUnlock(false)} />}
     </div>
   );
 }

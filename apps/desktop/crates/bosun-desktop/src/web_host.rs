@@ -1217,6 +1217,8 @@ enum DesktopBridgeAction {
         machine_id: String,
     },
     StartLocalUse,
+    LeaveAccountForLocalUse,
+    UnlockEarlierSignIn,
     FinishAgentSetup,
     ForgetPendingAccount,
     ReconcileLocalMachine,
@@ -1967,6 +1969,8 @@ async fn handle_bridge_action(
             ClientAction::RefreshRuntimes { machine_id }
         }
         DesktopBridgeAction::StartLocalUse => ClientAction::StartLocalUse,
+        DesktopBridgeAction::LeaveAccountForLocalUse => ClientAction::LeaveAccountForLocalUse,
+        DesktopBridgeAction::UnlockEarlierSignIn => ClientAction::UnlockEarlierSignIn,
         DesktopBridgeAction::SetUsageLimitChoice { on_limit, subtasks } => ClientAction::SetUsageLimitChoice { on_limit, subtasks },
         DesktopBridgeAction::ResumeLimit(resume) => ClientAction::ResumeLimit(resume),
         DesktopBridgeAction::MoveSubtask { command } => ClientAction::MoveSubtask(command),

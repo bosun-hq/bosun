@@ -18,6 +18,8 @@ export function firstRunBridge(start: { signsIn?: "needs_keys"; localError?: str
     machine: false,
     sponsor: false,
     localError: start.localError,
+    earlierLocked: false,
+    unlockError: undefined as string | undefined,
     usageConsent: { decided: true, allowedRuntimes: ["claude", "codex", "agy"], revision: 0 },
     refusal: undefined as string | undefined,
     switching: undefined as { from: string; to: string; threads: number } | undefined,
@@ -49,6 +51,7 @@ export function firstRunBridge(start: { signsIn?: "needs_keys"; localError?: str
         relayUrl: "ws://127.0.0.1:41237/ws",
         accountUrl: "http://127.0.0.1:41237",
         agentSetupDone: core.setupDone,
+        ...(core.earlierLocked ? { earlierSignInLocked: true } : {}),
         ...(core.switching ? { accountSwitch: core.switching } : {}),
         ...(core.pending ? { pendingAccount: core.pending } : {}),
         ...(core.offer ? { localMachineOffer: core.offer } : {}),
@@ -74,6 +77,15 @@ export function firstRunBridge(start: { signsIn?: "needs_keys"; localError?: str
         core.auth = { kind: "local_only" };
         core.machine = true;
         return { kind: "ok" };
+      case "leaveAccountForLocalUse":
+        core.auth = { kind: "local_only" };
+        core.machine = true;
+        return { kind: "ok" };
+      case "unlockEarlierSignIn":
+        if (core.unlockError) return refuse({ code: core.unlockError });
+        core.auth = { kind: "signed_in", accountId: "acc_first", deviceId: "dev_client", email: "user@example.test" };
+        core.pending = null;
+        return { kind: "signedIn", accountId: "acc_first", email: "user@example.test" };
       case "signInEmailOtp":
         if (start.signsIn !== "needs_keys") return { kind: "ok" };
         core.pending = { accountId: "acc_first", email: "user@example.test", serviceUrl: "http://127.0.0.1:41237", active: true };

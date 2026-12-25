@@ -54,14 +54,44 @@ it("goes from the sign-in page to a first conversation on this computer without 
 });
 
 it("keeps the person on the sign-in page and says why when this computer cannot start", async () => {
-  const { bridge, report } = firstRunBridge({ localError: "local_in_use" });
+  const { bridge, report } = firstRunBridge({ localError: "local_service_timeout" });
   render(<App initialSource={bridge} initialSignedIn={false} />);
   fireEvent.click(screen.getByTestId("signin-use-locally-btn"));
-  expect(await screen.findByText(/已经在用别的登录/)).toBeInTheDocument();
+  expect(await screen.findByText(/后台服务启动太久/)).toBeInTheDocument();
 
   report({ localError: undefined });
   fireEvent.click(screen.getByTestId("signin-use-locally-btn"));
   expect(await screen.findByTestId("agent-setup-page")).toBeInTheDocument();
+  bridge.close();
+});
+
+it("goes on without the account's other devices after an update that cannot read the earlier sign-in", async () => {
+  const { bridge, calls, report } = firstRunBridge({ signsIn: "needs_keys", localError: "local_in_use" });
+  report({ earlierLocked: true, unlockError: "earlier_sign_in_declined" });
+  render(<App initialSource={bridge} initialSignedIn={false} />);
+  await signIn();
+
+  // The person hears what the system will ask before it asks. Declining changes nothing.
+  fireEvent.click(await screen.findByTestId("signin-unlock-earlier-btn"));
+  expect(await screen.findByTestId("earlier-sign-in-dialog")).toHaveTextContent("始终允许");
+  expect(kinds(calls)).not.toContain("unlockEarlierSignIn");
+  fireEvent.click(screen.getByTestId("earlier-sign-in-confirm"));
+  expect(await screen.findByText(/没有读到这台电脑上原来的登录/)).toBeInTheDocument();
+
+  // This computer is in the account, and leaves it only when the person says so.
+  fireEvent.click(screen.getByTestId("signin-use-locally-btn"));
+  expect(await screen.findByTestId("signin-leave-account-dialog")).toHaveTextContent("会话都留在这台电脑上");
+  expect(kinds(calls)).not.toContain("leaveAccountForLocalUse");
+  fireEvent.click(screen.getByTestId("signin-leave-account-confirm"));
+  fireEvent.click(await screen.findByTestId("agent-setup-start"));
+
+  // From there the sign-in can still be finished with the earlier keys.
+  report({ unlockError: undefined });
+  fireEvent.click(await screen.findByText("正在等你的其他设备上线"));
+  fireEvent.click(screen.getByTestId("account-handover-unlock"));
+  fireEvent.click(await screen.findByTestId("earlier-sign-in-confirm"));
+  await waitFor(() => expect(bridge.accountId).toBe("acc_first"));
+  await waitFor(() => expect(screen.queryByTestId("account-handover-dialog")).not.toBeInTheDocument());
   bridge.close();
 });
 

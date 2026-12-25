@@ -470,6 +470,7 @@ interface RustAppState {
     threadDeletion?: boolean;
     localMachine?: LocalMachineInfo;
     earlierSignInUnreadable?: boolean;
+    earlierSignInLocked?: boolean;
     agentSetupDone?: boolean;
     pendingAccount?: PendingAccount | null;
     accountSwitch?: AccountSwitch;
@@ -2417,6 +2418,21 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   /** Works on this computer without an account; starts its daemon if none runs. */
   async startLocalUse(): Promise<void> {
     await this.dispatchAction({ kind: "startLocalUse" });
+  }
+
+  /** The same on a computer that is in an account. It leaves the account and keeps its conversations. */
+  async leaveAccountForLocalUse(): Promise<void> {
+    await this.dispatchAction({ kind: "leaveAccountForLocalUse" });
+  }
+
+  /** The app was replaced by another build, and the system keeps the keys of the earlier one for the person to release. */
+  earlierSignInLocked(): boolean {
+    return this.snapshot?.state.settings?.earlierSignInLocked === true;
+  }
+
+  /** Finishes the waiting sign-in with those keys. The system asks the person first. */
+  async unlockEarlierSignIn(): Promise<void> {
+    await this.dispatchAction({ kind: "unlockEarlierSignIn" });
   }
 
   pendingAccount(): PendingAccount | null {

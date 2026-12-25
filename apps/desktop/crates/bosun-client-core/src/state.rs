@@ -1055,6 +1055,8 @@ pub struct SettingsView {
     /// This version of the app can't read the sign-in of an earlier one, so the person signs in again.
     #[serde(default)]
     pub earlier_sign_in_unreadable: bool,
+    /// An earlier build signed in on this computer, and its keys can be read if the person allows it.
+    pub earlier_sign_in_locked: bool,
     /// The person has seen the page with the agents of this computer.
     #[serde(default)]
     pub agent_setup_done: bool,

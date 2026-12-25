@@ -955,6 +955,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             thread_deletion: false,
             local_machine: None,
             earlier_sign_in_unreadable: false,
+            earlier_sign_in_locked: false,
             agent_setup_done: true,
             pending_account: None,
             account_switch: None,

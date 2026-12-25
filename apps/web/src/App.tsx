@@ -1146,8 +1146,9 @@ function BosunShell({
                   nativeLocal: false,
                 });
               },
-              onUseLocally: async () => {
-                await activeDesktopBridge.startLocalUse();
+              onUseLocally: async (leaveAccount = false) => {
+                if (leaveAccount) await activeDesktopBridge.leaveAccountForLocalUse();
+                else await activeDesktopBridge.startLocalUse();
                 authEpochRef.current += 1;
                 nativeBridgeSourceRef.current = activeDesktopBridge;
                 setAuth({ status: "authenticated", source: activeDesktopBridge, nativeLocal: true });

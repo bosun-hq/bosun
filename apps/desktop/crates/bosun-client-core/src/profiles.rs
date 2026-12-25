@@ -8,10 +8,11 @@ use std::sync::Arc;
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
-use crate::credentials::{CredentialError, CredentialKey, CredentialStore, add_self_device};
-use crate::engine::{ClientEngine, EngineError, LiveEngineConfig};
+use crate::credentials::{CredentialError, CredentialKey, CredentialStore, add_self_device, parse_account_device, self_devices_slot};
+use crate::engine::{ClientEngine, EngineError, LiveEngineConfig, stored_device_key};
 use crate::local_store::LocalStoreError;
 use crate::state::AuthState;
+use bosun_protocol::{DeviceIdentity, DeviceRole, device_from_secrets};
 
 const FOLDER: &str = "profile-";
 /// The ids of this computer in each account. They are public, and every build has to read them: the next sign-in
@@ -27,11 +28,15 @@ struct ProfileCredentials {
 
 impl ProfileCredentials {
     fn key(&self, key: &CredentialKey) -> CredentialKey {
+        Self::key_in(self.profile, key)
+    }
+
+    fn key_in(profile: u32, key: &CredentialKey) -> CredentialKey {
         // The synced recovery code belongs to the account, not to a build.
-        if self.profile == 1 || key.is_synchronizable() {
+        if profile == 1 || key.is_synchronizable() {
             return key.clone();
         }
-        let account = format!("{}.profile-{}", key.account(), self.profile);
+        let account = format!("{}.profile-{}", key.account(), profile);
         CredentialKey::InProfile { key: Box::new(key.clone()), account }
     }
 
@@ -80,6 +85,32 @@ impl CredentialStore for ProfileCredentials {
             }
         }
         self.inner.delete(&self.key(key))
+    }
+
+    fn get_bytes_asking(&self, key: &CredentialKey) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialError> {
+        self.inner.get_bytes_asking(&self.key(key))
+    }
+
+    fn earlier_device(
+        &self,
+        relay_url: &str,
+        account_id: &str,
+        before: Option<u32>,
+    ) -> Result<Option<(u32, DeviceIdentity)>, CredentialError> {
+        let secret = |profile, key: CredentialKey| self.inner.get_bytes_asking(&Self::key_in(profile, &key));
+        for profile in (1..before.unwrap_or(self.profile)).rev() {
+            // The system asks once for each secret that is there, so the one that is enough by itself goes first.
+            let kept = secret(profile, CredentialKey::AccountDevice(self_devices_slot(relay_url, account_id)))?;
+            if let Some(device) = kept.and_then(|raw| parse_account_device(&raw)) {
+                return Ok(Some((profile, device)));
+            }
+            let Some(sign) = secret(profile, CredentialKey::DeviceSigning)?.and_then(|raw| stored_device_key(&raw)) else { continue };
+            let own_box = secret(profile, CredentialKey::DeviceEncryption)?.and_then(|raw| stored_device_key(&raw));
+            if let Some(own_box) = own_box {
+                return Ok(Some((profile, device_from_secrets(DeviceRole::Client, sign, own_box))));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -143,6 +174,9 @@ fn open_profile(
         if let AuthState::SignedIn { account_id, .. } = &state.auth_state {
             add_self_device(own.as_ref(), &state.settings.relay_url, account_id, &engine.device_identity().device);
         }
+        if profile > 1 {
+            engine.say_that_earlier_profiles_exist();
+        }
         Ok(engine)
     };
     let known = profiles(root);
@@ -171,6 +205,7 @@ mod tests {
         secrets: MemoryCredentialStore,
         owners: std::sync::Mutex<std::collections::HashMap<String, u32>>,
         build: AtomicU32,
+        asked: AtomicU32,
         locked: std::sync::atomic::AtomicBool,
     }
 
@@ -193,6 +228,10 @@ mod tests {
         }
         fn get_bytes(&self, key: &CredentialKey) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialError> {
             self.check(key)?;
+            self.secrets.get_bytes(key)
+        }
+        fn get_bytes_asking(&self, key: &CredentialKey) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialError> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
             self.secrets.get_bytes(key)
         }
         fn set_bytes(&self, key: &CredentialKey, value: &[u8]) -> Result<(), CredentialError> {
@@ -240,11 +279,13 @@ mod tests {
         let second = open(root.path(), &keychain, 2, None).unwrap();
         assert_eq!(second.state().auth_state, AuthState::SignedOut);
         assert!(second.state().settings.earlier_sign_in_unreadable);
+        assert!(second.state().settings.earlier_sign_in_locked);
         assert_ne!(second.device_identity().device, device);
         drop(second);
         // It keeps its profile from then on, and says so once.
         let again = open(root.path(), &keychain, 2, None).unwrap();
         assert!(!again.state().settings.earlier_sign_in_unreadable);
+        assert!(again.state().settings.earlier_sign_in_locked);
         drop(again);
         assert_eq!(profiles(root.path()), [2, 1]);
 
@@ -257,7 +298,12 @@ mod tests {
         // The new build knows which entry of the account this computer had, and keeps its own secrets.
         keychain.build.store(2, Ordering::SeqCst);
         let own = ProfileCredentials { inner: keychain.clone(), profile: 2, own_devices: root.path().join(OWN_DEVICES) };
-        assert_eq!(load_self_devices(&own, &relay, account), [device]);
+        assert_eq!(load_self_devices(&own, &relay, account), [device.clone()]);
+        // Nothing asked the person so far. When they allow it, it gets the keys of the first build.
+        assert_eq!(keychain.asked.load(Ordering::SeqCst), 0);
+        let (profile, earlier) = own.earlier_device(&relay, account, None).unwrap().unwrap();
+        assert_eq!((profile, &earlier.device), (1, &device));
+        assert!(own.earlier_device(&relay, account, Some(profile)).unwrap().is_none());
         save_account_device(&own, &relay, account, &bosun_protocol::create_device(bosun_protocol::DeviceRole::Client)).unwrap();
     }
 

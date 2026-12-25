@@ -61,6 +61,7 @@ import {
 } from "@bosun/client-core";
 import { ProtocolError } from "@bosun/protocol";
 import { ActionButton, Bullets, Button, Modal } from "../components/kit.tsx";
+import { EarlierSignInDialog } from "../components/EarlierSignIn.tsx";
 import { AccountSwitchDialog } from "../components/AccountSwitchDialog.tsx";
 import { LeftCopiesNotice } from "../components/LeftCopiesNotice.tsx";
 import { SignInPoster } from "../components/SignInPoster.tsx";
@@ -278,7 +279,8 @@ export function SignInScreen({
   /** ONLY provided when an already-validated packaged Mac native local bridge opened sign-in. Never set on standalone Web. */
   onReturnToNativeLocal?: () => void;
   /** Works on this computer without an account, or while a sign-in waits for another device. Desktop only. */
-  onUseLocally?: () => Promise<void>;
+  /** With `leaveAccount`, which the person confirmed, this computer leaves the account it is in. */
+  onUseLocally?: (leaveAccount?: boolean) => Promise<void>;
 }) {
   const { relayUrl, setRelayUrl, resolvedTheme, setTheme } = usePreferences();
   const initialServerUrl = desktopBridge?.relayUrl || relayUrl || DEFAULT_RELAY_URL;
@@ -949,16 +951,35 @@ export function SignInScreen({
   };
 
   const [leaving, setLeaving] = useState(false);
-  const handleUseLocally = async () => {
+  const [confirmLeaveAccount, setConfirmLeaveAccount] = useState(false);
+  const [confirmUnlock, setConfirmUnlock] = useState(false);
+  const [unlocking, setUnlocking] = useState(false);
+  const handleUnlockEarlier = async () => {
+    if (!desktopBridge || busy) return;
+    setBusy(true);
+    setUnlocking(true);
+    setErrorMsg(null);
+    try {
+      await desktopBridge.unlockEarlierSignIn();
+      onDesktopAuthenticated?.(desktopBridge);
+    } catch (err) {
+      setErrorMsg(localMachineErrorText((err as { code?: string }).code) ?? accountErrorText(err, "没能登录，请重试。"));
+    } finally {
+      setBusy(false);
+      setUnlocking(false);
+    }
+  };
+  const handleUseLocally = async (leaveAccount = false) => {
     if (!onUseLocally || busy) return;
     setBusy(true);
     setStartingLocal(true);
     setErrorMsg(null);
     setStatusMsg(null);
     try {
-      await onUseLocally();
+      await onUseLocally(leaveAccount);
     } catch (err) {
-      setErrorMsg(localMachineErrorText((err as { code?: string }).code) ?? "没能在这台电脑上启动，请重试。");
+      if ((err as { code?: string }).code === "local_in_use") setConfirmLeaveAccount(true);
+      else setErrorMsg(localMachineErrorText((err as { code?: string }).code) ?? "没能在这台电脑上启动，请重试。");
       setBusy(false);
       setStartingLocal(false);
     }
@@ -1608,6 +1629,21 @@ export function SignInScreen({
                   <Bullets lines={["这个账号留在这台电脑上的会话副本会被删除", "在这台电脑上运行过的会话都还在"]} />
                 </Modal>
               )}
+              {confirmLeaveAccount && (
+                <Modal id="signin-leave-account-dialog" title="先退出账号，在本机使用？" onClose={() => setConfirmLeaveAccount(false)}
+                  footer={request => <>
+                    <Button testId="signin-leave-account-cancel" label="取消" variant="tertiary" onClick={request} />
+                    <Button testId="signin-leave-account-confirm" label="退出并在本机使用" variant="primary"
+                      onClick={() => { setConfirmLeaveAccount(false); return handleUseLocally(true); }} />
+                  </>}>
+                  <Bullets lines={[
+                    "这台电脑现在接入了一个账号，会先从账号退出",
+                    "会话都留在这台电脑上，云端的也不会删除",
+                    "以后登录同一个账号并接入这台电脑，会接着同步",
+                  ]} />
+                </Modal>
+              )}
+              {confirmUnlock && <EarlierSignInDialog onConfirm={handleUnlockEarlier} onClose={() => setConfirmUnlock(false)} />}
               {desktopBridge && <AccountSwitchDialog bridge={desktopBridge} />}
               {leftCopies && (
                 <LeftCopiesNotice copies={leftCopies} browser={!desktopBridge} busy={busy} />
@@ -1872,6 +1908,23 @@ export function SignInScreen({
                         </span>
                       </div>
                     </div>
+                    {handover !== "expired" && (unlocking || desktopBridge?.earlierSignInLocked()) && (
+                      <>
+                        <div className="bosun-signin__rule" />
+                        <div className="bosun-signin__actions">
+                          <ActionButton
+                            type="button"
+                            className="bosun-signin__secondary-btn"
+                            data-testid="signin-unlock-earlier-btn"
+                            busy={unlocking}
+                            disabled={busy}
+                            onClick={() => setConfirmUnlock(true)}
+                          >
+                            {unlocking ? "请在系统提示里选择始终允许…" : "用这台电脑上原来的登录"}
+                          </ActionButton>
+                        </div>
+                      </>
+                    )}
                     {(handover === "retrying" || handover === "expired" || (handover === "waiting" && onUseLocally)) && (
                       <>
                         <div className="bosun-signin__rule" />
