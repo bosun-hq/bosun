@@ -631,6 +631,8 @@ export function CommandPalette({
 
       for (const item of items) {
         if (item.kind === "secret" || item.kind === "artifact") continue;
+        // The commands an agent ran share one card, so a single one cannot be shown.
+        if (item.kind === "tool_run" && item.quiet) continue;
 
         let senderLabel = "系统";
         let haystack = "";

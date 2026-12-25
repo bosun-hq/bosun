@@ -8816,6 +8816,11 @@ pre.bosun-server-preview__frame {
   flex-basis: 60%;
 }
 
+/* Two filters share the line below the search. */
+.bosun-overview-mobile .bosun-task-toolbar:has(> button ~ button) .bosun-task-search {
+  flex-basis: 100%;
+}
+
 .bosun-task-list--compact .bosun-task-group {
   gap: 2px;
 }

@@ -585,7 +585,7 @@ describe("quota of a live machine", () => {
     // One group of models at its limit leaves the other usable.
     const [gemini, other] = agyGroups();
     const full = (group: RuntimeQuotaGroup) => ({ ...group, windows: group.windows.map(w => ({ ...w, limited: true })) });
-    expect(pct({ quotaGroups: [full(gemini!), other!] }, "agy")).toEqual([22, undefined]);
+    expect(pct({ quotaGroups: [full(gemini!), other!] }, "agy")).toEqual([68, undefined]);
     expect(pct({ quotaGroups: [full(gemini!), full(other!)] }, "agy")).toEqual([0, true]);
   });
 

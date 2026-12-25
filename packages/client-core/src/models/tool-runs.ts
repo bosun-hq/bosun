@@ -79,19 +79,22 @@ export function toolRunOf(body: RecordBody, ts: number): ToolRunItem | null {
  */
 export function groupToolRuns(items: readonly TimelineItem[], running: boolean): TimelineItem[] {
   const out: TimelineItem[] = [];
+  // The card that still grows. Its steps are its own array, so adding to it does not touch `items`.
+  let group: ToolRunItem | null = null;
   for (const item of items) {
     if (item.kind === "reasoning" && !item.text.trim()) continue;
     if (item.kind !== "tool_run" || !item.quiet) {
       out.push(item);
+      group = null;
       continue;
     }
     const steps = running ? item.steps : item.steps.map(s => (s.status === "running" ? { ...s, status: "interrupted" as const } : s));
-    const last = out.at(-1);
-    if (last?.kind === "tool_run" && last.quiet) {
-      const all = [...last.steps, ...steps];
-      out[out.length - 1] = { ...last, steps: all, summary: `执行了 ${all.length} 步` };
+    if (group) {
+      group.steps.push(...steps);
+      group.summary = `执行了 ${group.steps.length} 步`;
     } else {
-      out.push({ ...item, steps });
+      group = { ...item, steps: [...steps] };
+      out.push(group);
     }
   }
   return out;

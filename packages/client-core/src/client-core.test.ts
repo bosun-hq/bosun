@@ -2079,4 +2079,40 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
     expect(session.threads().find(t => t.id === remote)?.homeThreadId).toBe(chat);
     session.close();
   });
+
+  test.each([true, false])("a ticket is closed only once its text is safe (machine keeps briefs: %s)", async keepsBrief => {
+    const session = new WebLiveSession({
+      relayUrl: "ws://127.0.0.1:8787/ws",
+      accountId: createAccount().keys.account,
+      keyStore: new MemoryDeviceKeyStore(),
+      localStore: new MemoryLocalStore(),
+    });
+    const ops: string[] = [];
+    let fail = true;
+    Object.assign(session, {
+      machinesMap: new Map([["dev_a", { id: "dev_a", name: "a", projects: [], supportsThreadBrief: keepsBrief }]]),
+      signDispatchAndAwaitAck: async (_machine: string, body: { op: string }) => void ops.push(body.op),
+      writerOf: () => "dev_a",
+      followThread: async () => {},
+      sendMessage: async (_thread: string, text: string) => {
+        ops.push(text);
+        if (fail) throw new Error("offline");
+      },
+    });
+    const input = {
+      machineId: "dev_a", workspaceMode: "scratch", runtimeId: "claude", permissionMode: "auto_edit",
+      home: "thr_chat", ticket: "tkt_1", title: "导出", text: "导出", brief: { text: "财务要用", by: "user" },
+    } as const;
+    const failure = await session.createThread(input).catch((err: unknown) => err as { threadId: string });
+    const created = session.threads().find(t => t.id === (failure as { threadId: string }).threadId)!;
+    expect(ops).toEqual(keepsBrief ? ["thread_create", "project_ticket_close", "导出"] : ["thread_create", "导出\n\n财务要用"]);
+    // A thread that names the ticket hides it from the list.
+    expect(created.ticketId).toBe(keepsBrief ? "tkt_1" : undefined);
+
+    fail = false;
+    ops.length = 0;
+    await session.createThread(input);
+    expect(ops.toSorted()).toEqual(["thread_create", "project_ticket_close", keepsBrief ? "导出" : "导出\n\n财务要用"].toSorted());
+    session.close();
+  });
 });
