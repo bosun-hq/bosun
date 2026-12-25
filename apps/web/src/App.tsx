@@ -349,6 +349,7 @@ function BosunShell({
   const [usageRange, setUsageRange] = useState<UsageRange>("30d");
   const [usageMachineId, setUsageMachineId] = useState<MachineId | null>(null);
   const [usageRuntime, setUsageRuntime] = useState<RuntimeLabel | null>(null);
+  const [usageAccount, setUsageAccount] = useState<string | null>(null);
   const usageRefresh = useUsageRefresh("source" in auth ? auth.source : null);
 
   // Desktop-specific workspace chrome states (`apps/client/src/AppShell.tsx` & `apps/client/src/data/split.ts`)
@@ -1958,6 +1959,8 @@ function BosunShell({
       setMachineId: setUsageMachineId,
       runtime: usageRuntime,
       setRuntime: setUsageRuntime,
+      account: usageBaseSnap?.accounts?.some(entry => entry.id === usageAccount) ? usageAccount : null,
+      setAccount: setUsageAccount,
       ...usageRefresh,
       onClose: () => {
         setCreatingThread(false);
@@ -2069,6 +2072,7 @@ function BosunShell({
                       controller={usageController}
                       machineFilterSupported={usageCaps.machineFilter}
                       availableRuntimes={usageAvailableRuntimes}
+                      accounts={usageBaseSnap?.accounts ?? []}
                     />
                   ),
                   usageActions: (
@@ -2321,6 +2325,7 @@ function BosunShell({
                   availableWidth={mainW}
                   sidebarOpen={sidebarOpen}
                   dataVersion={tick}
+                  onOpenUsageSettings={() => setDesktopSettings({ section: "usage-sources" })}
                 />
               )}
 

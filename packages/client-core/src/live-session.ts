@@ -124,6 +124,7 @@ import { followUpReply, messageAttachments, parseQuestionAnswer, readSubtaskResu
 import { answerChildApproval } from "./child-approval.ts";
 import { checkThreadDeleted, threadDeleteCommand } from "./models/thread-actions.ts";
 import { applyTaskMeta, type TaskMetaBody } from "./models/task-marks.ts";
+import { usageCalendar } from "./models/usage-history.ts";
 import { usageSnapshot } from "./models/usage-snapshot.ts";
 import { toolRunOf } from "./models/tool-runs.ts";
 import { forgetDiffNotes } from "./diff-note-store.ts";
@@ -192,6 +193,7 @@ import type {
   LimitResumeInput,
   UsageFilter,
   UsageLimitChoice,
+  UsageCalendarDay,
   UsageSnapshot,
   WebPushRegistrationPayload,
   CloneProjectInput,
@@ -1591,6 +1593,10 @@ export class WebLiveSession implements BosunDataSource {
 
   usage(filter: UsageFilter): UsageSnapshot {
     return usageSnapshot(this.machines(), filter, Date.now());
+  }
+
+  usageCalendar(filter: Omit<UsageFilter, "range">): UsageCalendarDay[] {
+    return usageCalendar(this.machines(), filter, Date.now());
   }
 
   private profile: AccountProfile | undefined;
