@@ -10,6 +10,8 @@ import {
   type RetryAction, type RetryActionV2,
 } from "./task-orchestration.ts";
 import { parseTaskRequest } from "./task-policy.ts";
+import type { RecordBody } from "./types.ts";
+import { parseRecordBody } from "./validate.ts";
 
 describe("profile ids", () => {
   test("each profile belongs to one runtime; native runtimes are implemented, DSH and Antigravity are child-capable", () => {
@@ -118,6 +120,14 @@ describe("task request profile", () => {
     expect(() => parseTaskRequest(record({ runtime: "cursor", profile: "cursor_native_default" }), { profiles: true })).toThrow();
     expect(() => parseTaskRequest(record({ runtime: "codex", profile: "dsh_native_default" }), { profiles: true })).toThrow();
     expect(() => parseTaskRequestProfile("dsh", undefined)).toThrow();
+  });
+
+  test("reaches a client with the thread record, as does a withdrawn request", () => {
+    const agy = record({ runtime: "agy", profile: "agy_native_default" }) as RecordBody;
+    expect(parseRecordBody(agy)).toEqual(agy);
+    const withdrawn: RecordBody = { ...agy, status: "cancelled", data: { ...agy.data, reason: "withdrawn" } };
+    expect(parseRecordBody(withdrawn)).toEqual(withdrawn);
+    expect(() => parseRecordBody(record({ profile: "agy_native_default" }))).toThrow();
   });
 });
 

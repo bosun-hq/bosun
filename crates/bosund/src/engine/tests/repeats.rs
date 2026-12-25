@@ -1,5 +1,7 @@
 //! Commands repeated by their sender after the daemon stopped before it saved the answer.
 
+mod task_asks;
+
 use super::*;
 use crate::command_ledger::Admission;
 use crate::crypto::{command_digest, DeviceRole};

@@ -823,6 +823,7 @@ pub async fn start_daemon(
                 if let Some(orch) = shared.current_orchestrator().filter(|_| !shared.is_stopping()) {
                     crate::task_peers::deliver_waiting(&shared, &orch);
                     crate::task_watch::check_targets(&shared, &orch, &mut away);
+                    crate::task_ask::close_all_over(&shared);
                 }
             }
         });
@@ -2632,8 +2633,18 @@ impl EngineShared {
         &self,
         session: &EngineSession,
     ) -> Result<String, &'static str> {
-        let key = (session.account.clone(), session.route);
-        let head_seq = session.list.head().map(|(s, _)| s).unwrap_or(0);
+        self.ensure_inbox(&session.account, session.route, &session.list, |grants| session.send_thread_grants(self, grants))
+    }
+
+    fn ensure_inbox(
+        &self,
+        account: &str,
+        route: DirectRouteTarget,
+        list: &DeviceList,
+        send_grants: impl Fn(&[Value]),
+    ) -> Result<String, &'static str> {
+        let key = (account.to_owned(), route);
+        let head_seq = list.head().map(|(s, _)| s).unwrap_or(0);
         if let Some((existing_tid, granted_seq)) =
             self.incoming_tasks_threads.lock().unwrap().get(&key).cloned()
         {
@@ -2642,7 +2653,7 @@ impl EngineShared {
                 if head_seq > granted_seq {
                     if let Some(ref tnonce) = st.nonce {
                         if let Ok(committed) = commit_thread_key(
-                            &session.account,
+                            account,
                             &existing_tid,
                             tnonce,
                             &st.key_id,
@@ -2651,9 +2662,9 @@ impl EngineShared {
                             &self.identity,
                         ) {
                             if let Ok(grants) =
-                                build_thread_grant(&committed, &session.list, &self.identity)
+                                build_thread_grant(&committed, list, &self.identity)
                             {
-                                session.send_thread_grants(self, &grants);
+                                send_grants(&grants);
                                 self.incoming_tasks_threads
                                     .lock()
                                     .unwrap()
@@ -2667,12 +2678,12 @@ impl EngineShared {
         }
 
         let tnonce = b64u(&random_bytes::<16>());
-        let thread_id = thread_id_of(&session.account, &self.identity.device, &tnonce)
+        let thread_id = thread_id_of(account, &self.identity.device, &tnonce)
             .map_err(|_| "unavailable")?;
         let k1 = random_bytes::<32>();
-        if session.list.head().is_some() {
+        if list.head().is_some() {
             let committed = commit_thread_key(
-                &session.account,
+                account,
                 &thread_id,
                 &tnonce,
                 "k1",
@@ -2681,9 +2692,9 @@ impl EngineShared {
                 &self.identity,
             )
             .map_err(|_| "unavailable")?;
-            let grants = build_thread_grant(&committed, &session.list, &self.identity)
+            let grants = build_thread_grant(&committed, list, &self.identity)
                 .map_err(|_| "unavailable")?;
-            session.send_thread_grants(self, &grants);
+            send_grants(&grants);
         }
 
         let now_ms = Utc::now().timestamp_millis();
@@ -2730,7 +2741,7 @@ impl EngineShared {
                 frame_counter: 0,
                 has_workspace_record: false,
                 hydrated_clean_at: None,
-                route: session.route,
+                route,
             },
         );
 
@@ -3670,13 +3681,14 @@ fn settle_tasks_after_restart(shared: &EngineShared) {
         return;
     };
     crate::task_pause::recover(shared, &orch);
-    let settled = orch.settle_after_restart(|child_thread| {
+    let mut settled = orch.settle_after_restart(|child_thread| {
         // An unreadable queue must not make a task look dead.
         shared
             .queue_store
             .list_pending(child_thread)
             .map_or(true, |(_, items)| !items.is_empty())
     });
+    settled.extend(crate::task_ask::end_unasked(shared, &orch));
     for task in settled.iter().filter(|t| t.state == TaskState::NotStarted) {
         let summary = "Bosun restarted before the subtask started.";
         if task.source_machine == shared.identity.device {
@@ -11004,7 +11016,7 @@ async fn handle_local_ipc_request(
                         .unwrap_or_else(|| "acc_localunpaired000000000000".to_owned());
                     let dev = shared.identity.device.clone();
                     let task_id = gen_id("tsk");
-                    let attempt_id = format!("{task_id}.1");
+                    let attempt_id = format!("{task_id}.a1");
                     let tnonce = b64u(&random_bytes::<16>());
                     let child_thread = thread_id_of(&acct, &dev, &tnonce)
                         .unwrap_or_else(|_| gen_id("thr"));
@@ -11013,6 +11025,9 @@ async fn handle_local_ipc_request(
                         return LocalIpcResponse::err("unknown_thread");
                     }
                     let target_machine = target.unwrap_or_else(|| dev.clone());
+                    if target_machine != dev {
+                        return LocalIpcResponse::err("unsupported_target");
+                    }
                     let parsed_mode = mode
                         .as_deref()
                         .and_then(|s| parse_permission_mode_strict(s).ok())
@@ -11042,43 +11057,58 @@ async fn handle_local_ipc_request(
                         return LocalIpcResponse::err(reason);
                     }
 
-                    if target_machine == dev {
-                        let device_list = shared
-                            .local_broker
-                            .lock()
-                            .unwrap()
-                            .as_ref()
-                            .and_then(|b| b.device_list(&acct))
-                            .or_else(|| {
-                                let guard = shared.terminal_device_list.lock().ok()?;
-                                guard.head().is_some().then(|| guard.clone())
-                            });
-                        if let Err(reason) = provision_child_thread_for_subtask(
-                            shared,
-                            &ChildThreadProvisionInput {
-                                account: &acct,
-                                list: device_list.as_ref(),
-                                task_id: &task_id,
-                                attempt_id: &attempt_id,
-                                parent_thread: &parent_tid,
-                                child_thread: &child_thread,
-                                tnonce: Some(&tnonce),
-                                project: "prj_default",
-                                runtime: rt,
-                                mode: parsed_mode,
-                                model: clean_model.as_deref(),
-                                effort: clean_effort.as_deref(),
-                                prompt: &prompt,
-                                thread_key: None,
-                                key_id: None,
-                                route_override: None,
-                            },
-                        ) {
+                    let device_list = shared
+                        .local_broker
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|b| b.device_list(&acct))
+                        .or_else(|| {
+                            let guard = shared.terminal_device_list.lock().ok()?;
+                            guard.head().is_some().then(|| guard.clone())
+                        });
+                    // Without a paired client nobody could answer.
+                    if decision_preview == SpawnPolicyDecision::AskApproval && device_list.is_none() {
+                        return LocalIpcResponse::err("no_client_to_ask");
+                    }
+                    if let Err(reason) = provision_child_thread_for_subtask(
+                        shared,
+                        &ChildThreadProvisionInput {
+                            account: &acct,
+                            list: device_list.as_ref(),
+                            task_id: &task_id,
+                            attempt_id: &attempt_id,
+                            parent_thread: &parent_tid,
+                            child_thread: &child_thread,
+                            tnonce: Some(&tnonce),
+                            project: "prj_default",
+                            runtime: rt,
+                            mode: parsed_mode,
+                            model: clean_model.as_deref(),
+                            effort: clean_effort.as_deref(),
+                            prompt: &prompt,
+                            thread_key: None,
+                            key_id: None,
+                            route_override: None,
+                        },
+                    ) {
+                        return LocalIpcResponse::err(reason);
+                    }
+
+                    let spawned = orch.handle_spawn(req.clone());
+                    if let (Ok((SpawnPolicyDecision::AskApproval, _)), Some(list)) = (&spawned, &device_list) {
+                        let route = shared.thread_route(&child_thread);
+                        let inbox = shared.ensure_inbox(&acct, route, list, |grants| {
+                            shared.keep_thread_grants(route, grants);
+                            for grant in grants {
+                                shared.send_raw_envelope_on(route, grant.to_string());
+                            }
+                        });
+                        if let Err(reason) = crate::task_ask::offer_spawn(shared, &orch, inbox, &req) {
                             return LocalIpcResponse::err(reason);
                         }
                     }
-
-                    match orch.handle_spawn(req) {
+                    match spawned {
                         Ok((decision, record)) => {
                             if let Some(ref rec) = record {
                                 emit_task_card_if_tracked(shared, &orch, rec);
