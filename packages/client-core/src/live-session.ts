@@ -104,6 +104,12 @@ import {
   parseHandoffPreview,
   type HandoffPreview,
   type TaskClientCommand,
+  GITHUB_REQUEST_MS,
+  parseGitHubPreviewRequest,
+  type GitHubPreview,
+  type GitHubPreviewRequest,
+  type PrCheckoutResult,
+  type PrDiffTarget,
 } from "@bosun/protocol";
 import {
   compileStaticSiteBundle,
@@ -236,6 +242,9 @@ import {
 } from "./models/incoming-tasks.ts";
 import { readRunContext, readRunUsage, withRunUsage } from "./models/run-usage.ts";
 import { PULL_REQUEST_ITEM, readPullRequest } from "./models/pull-requests.ts";
+import { CommandRejection } from "./command-rejection.ts";
+import { checkoutPullRequest, githubPreviewOf, mergePullRequest } from "./github/commands.ts";
+import { LiveGitHubPreviews, type GitHubPreviewAccess } from "./github/previews.ts";
 import type { TaskPolicyEdit } from "./models/task-policy.ts";
 import { readProjectContext, readThreadResult, type ProjectContext } from "./models/project-context.ts";
 import {
@@ -1090,6 +1099,7 @@ export class WebLiveSession implements BosunDataSource {
       return false;
     }
   });
+  readonly githubPreviews: LiveGitHubPreviews;
   readonly terminals = new LiveTerminalTransport({
     resolve: ({ threadId, machineId, instance }) => {
       if (this.link.issue) throw new ProtocolError(this.link.issue, "这台服务器没有可用的实时连接");
@@ -1289,6 +1299,9 @@ export class WebLiveSession implements BosunDataSource {
       onMessage: message => this.receiveDirect(message),
       onChange: () => this.terminals.recheck(true),
     });
+    this.githubPreviews = new LiveGitHubPreviews(this.accountId, this.localStore, async id => this.githubAccess(id), {
+      githubPreview: (machineId, request) => this.readGitHub(machineId, request),
+    });
     this.commandAckTimeoutMs = options.commandAckTimeoutMs ?? 15_000;
     this.pushAckTimeoutMs = options.pushAckTimeoutMs ?? 5_000;
     this.requireExistingKeys = options.requireExistingKeys ?? false;
@@ -1436,6 +1449,7 @@ export class WebLiveSession implements BosunDataSource {
 
   close(): void {
     this.closed = true;
+    this.githubPreviews.close();
     this.mover.close();
     this.projectContexts.close();
     this.removal?.close();
@@ -2682,6 +2696,7 @@ export class WebLiveSession implements BosunDataSource {
     await this.localStore.removeThreads(fresh).catch(() => {});
     await forgetDiffNotes(this.localStore, this.accountId, fresh).catch(() => {});
     await forgetDrafts(this.localStore, this.accountId, fresh).catch(() => {});
+    for (const id of fresh) this.githubPreviews.retireThread(id);
     for (const threadId of fresh) this.emit({ type: "thread", threadId });
     this.emit({ type: "threads" });
   }
@@ -2800,6 +2815,7 @@ export class WebLiveSession implements BosunDataSource {
         ...(inv.projectFolders ? { supportsProjectFolders: true } : {}),
         ...(inv.projectClone ? { supportsProjectClone: true } : {}),
         ...(inv.threadMove === true && this.list.get(opened.envelope.author)?.role === "machine" ? { supportsThreadMove: true } : {}),
+        ...(inv.prCheckoutRefusalDetails === true ? { supportsCheckoutDetails: true } : {}),
         ...(discovered.length > 0 ? { discovered } : {}),
       };
       const previousName = this.machinesMap.get(machine.id)?.name ?? machine.id;
@@ -3837,7 +3853,7 @@ export class WebLiveSession implements BosunDataSource {
         waiter.reject(deliveryUnknown());
       } else {
         const reason = typeof body.reason === "string" && body.reason ? body.reason : "rejected";
-        waiter.reject(threadMovedError(body) ?? new ProtocolError(reason, rejectionText(reason)));
+        waiter.reject(threadMovedError(body) ?? new CommandRejection(reason, rejectionText(reason), body));
       }
     }
   }
@@ -5619,6 +5635,47 @@ export class WebLiveSession implements BosunDataSource {
     const request: FileRequest = { op, thread: threadId, epoch, path };
     const { result } = await this.signDispatchAndAwaitAck(machine.id, { ...request }, undefined, { persistOutbox: false, file: request });
     return result.file as VerifiedFileResult;
+  }
+
+  /** Null when this device or the machine may no longer read it, undefined while the thread is not known. */
+  private githubAccess(threadId: ThreadId): GitHubPreviewAccess | null | undefined {
+    if (this.deletedThreads.has(threadId)) return null;
+    const summary = this.threadsMap.get(threadId)?.summary;
+    const epoch = this.keyrings.get(threadId)?.current?.fromEpoch;
+    if (!summary || epoch === undefined) return undefined;
+    const { machineId, projectId = "" } = summary.location;
+    if (this.device && this.devsSynced) {
+      try {
+        this.list.requireActive(this.device.device, "client");
+        this.list.requireActive(machineId, "machine");
+      } catch {
+        return null;
+      }
+    }
+    return { machine: machineId, project: projectId, epoch, online: this.online && this.machinesMap.get(machineId)?.online === true };
+  }
+
+  private async readGitHub(machineId: MachineId, request: GitHubPreviewRequest): Promise<GitHubPreview> {
+    const { result } = await this.signDispatchAndAwaitAck(machineId, { ...parseGitHubPreviewRequest({ ...request }) }, undefined, {
+      persistOutbox: false,
+      ackTimeoutMs: Math.min(GITHUB_REQUEST_MS, Math.max(0, request.expiresAt - Date.now())),
+    });
+    return githubPreviewOf(result, request);
+  }
+
+  async mergePullRequest(threadId: ThreadId, target: PrDiffTarget): Promise<boolean> {
+    return mergePullRequest(threadId, target, {
+      pullRequest: () => this.threadsMap.get(threadId)?.summary.pullRequest,
+      command: async (body, ackTimeoutMs) =>
+        (await this.signDispatchAndAwaitAck(this.onlineMachine(this.writerOf(threadId)).id, body, undefined, { persistOutbox: false, ackTimeoutMs })).result,
+    });
+  }
+
+  async checkoutPullRequest(threadId: ThreadId, machineId: MachineId, target: PrDiffTarget): Promise<PrCheckoutResult> {
+    if (this.writerOf(threadId) !== machineId) throw new ProtocolError("stale", rejectionText("stale"));
+    const machine = this.onlineMachine(machineId);
+    return checkoutPullRequest(threadId, target, machine.supportsCheckoutDetails === true, async (body, ackTimeoutMs) =>
+      (await this.signDispatchAndAwaitAck(machineId, body, undefined, { persistOutbox: false, ackTimeoutMs })).result);
   }
 
   async listFiles(threadId: ThreadId, path = ""): Promise<FileNode[]> {
