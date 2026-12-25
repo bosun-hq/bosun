@@ -335,11 +335,14 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     ).toBe(parentPendingBefore);
 
     // 4. Right split keeps Files/Diff, Subtasks, and Artifacts tabs working; opening a 2nd child from right Subtasks works!
-    fireEvent.click(screen.getByTestId("split-pane-tab:files"));
+    fireEvent.click(screen.getByTestId("split-pane-add"));
+    fireEvent.click(screen.getByTestId("launcher:diff"));
     expect(screen.queryByTestId("subtask-right-pane")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("split-pane-tab:artifacts"));
+    fireEvent.click(screen.getByTestId("split-pane-add"));
+    fireEvent.click(screen.getByTestId("launcher:artifacts"));
     expect(within(screen.getByTestId("desktop-split-pane")).getByText("Web Push 协议校验报告.html")).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("split-pane-tab:subtasks"));
+    fireEvent.click(screen.getByTestId("split-pane-add"));
+    fireEvent.click(screen.getByTestId("launcher:subtasks"));
     fireEvent.click(screen.getByTestId("split-subtask-open:itm_sub_2"));
     expect(screen.getByTestId("subtask-right-pane")).toHaveAttribute("data-child-thread", "thr_sub_cors_check");
 
@@ -355,9 +358,11 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     expect(screen.getByTestId("subtask-right-pane")).toHaveAttribute("data-child-thread", "thr_sub_cors_check");
 
     // 7. Closing child tabs returns cleanly to parent on the left
-    fireEvent.click(screen.getByTestId("subtask-right-close"));
+    fireEvent.click(screen.getByTestId("split-pane-tab-close:child:thr_sub_cors_check"));
+    expect(screen.getByTestId("split-pane-tab:subtasks")).toHaveAttribute("aria-selected", "true");
+    for (const key of ["subtasks", "artifacts", "diff"]) fireEvent.click(screen.getByTestId(`split-pane-tab-close:${key}`));
     expect(screen.getByTestId("subtask-right-pane")).toHaveAttribute("data-child-thread", "thr_sub_sw_verify");
-    fireEvent.click(screen.getByTestId("subtask-right-close"));
+    fireEvent.click(screen.getByTestId("split-pane-tab-close:child:thr_sub_sw_verify"));
     expect(screen.queryByTestId("desktop-split-pane")).not.toBeInTheDocument();
     expect((within(leftWorkspace).getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("父会话未发送草稿");
 
@@ -520,15 +525,13 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     try {
       const { unmount } = render(<App initialSource={demo} />);
 
+      fireEvent.click(screen.getByTestId("toggle-split"));
+      fireEvent.click(screen.getByTestId("launcher:diff"));
       // Open linked subtask `itm_sub_1` -> appends & activates child tab on the right of the strip
       fireEvent.click(screen.getByTestId("task-open:itm_sub_1"));
 
-      const tablist = screen.getByTestId("split-pane-tabs");
-      const scroller = tablist.parentElement?.classList.contains("segmented-scroll-wrap")
-        ? tablist.parentElement
-        : tablist;
-      const filesTab = screen.getByTestId("split-pane-tab:files");
-      const childTab = screen.getByTestId("split-pane-tab:child:thr_sub_sw_verify");
+      const scroller = screen.getByTestId("split-pane-tabs");
+      const childTab = screen.getByTestId("split-pane-tab:child:thr_sub_sw_verify").parentElement!;
       const parentScroll = within(screen.getByTestId("desktop-workspace-card"))
         .getByTestId("thread-screen")
         .querySelector<HTMLElement>(".scroll-body");
@@ -544,8 +547,6 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
         },
         configurable: true,
       });
-      Object.defineProperty(filesTab, "offsetLeft", { value: 4, configurable: true });
-      Object.defineProperty(filesTab, "offsetWidth", { value: 88, configurable: true });
       Object.defineProperty(childTab, "offsetLeft", { value: 290, configurable: true });
       Object.defineProperty(childTab, "offsetWidth", { value: 115, configurable: true });
 
@@ -562,8 +563,8 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
         expect(parentScroll.scrollLeft).toBe(0);
       }
 
-      // Switching back to the left-most `files` tab (`4..92`) scrolls cleanly back to `0`
-      fireEvent.click(filesTab);
+      // Switching back to the left-most tab scrolls cleanly back to `0`
+      fireEvent.click(screen.getByTestId("split-pane-tab:diff"));
       expect(currentScrollLeft).toBe(0);
 
       // Re-selecting child tab from sidebar scrolls it back into view again cleanly
