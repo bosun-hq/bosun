@@ -48,6 +48,8 @@ export interface WorkTaskRequest {
 /** One piece of work: a session the user started, or a dispatched subtask with all of its attempts. */
 export interface WorkTask {
   id: string;
+  /** A short name to refer to the task by. It is the same on every device and never changes. */
+  code: string;
   project: LogicalProject;
   title: string;
   status: WorkTaskStatus;
@@ -127,6 +129,14 @@ const SUBTASK_NOTE: Readonly<Partial<Record<SubtaskItem["state"], string>>> = {
 /** A check for a subtask the client does not know belongs to the parent session. */
 function withoutSubtask({ subtaskId: _, ...watch }: DeliveryWatchRecord): DeliveryWatchRecord {
   return watch;
+}
+
+/**
+ * The first characters of the ID, which are random. A count would need one place that hands out the numbers, and
+ * several machines create Threads while the others are offline.
+ */
+export function taskCode(id: string): string {
+  return id.replace(/^[a-z]+_/, "").replace(/[^A-Za-z0-9]/g, "").slice(0, 5).toUpperCase();
 }
 
 function push<K, V>(map: Map<K, V[]>, key: K, value: V): void {
@@ -250,6 +260,7 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
     if (incoming.state !== "pending") continue;
     tasks.push({
       id: incoming.id,
+      code: taskCode(incoming.id),
       project: projects.resolve(incoming.location),
       title: incomingTaskTitle(incoming),
       status: "needs_you",
@@ -288,6 +299,7 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
     );
     tasks.push({
       id: subtask.id,
+      code: taskCode(child ? chainIds(child)[0]! : subtask.childThreadId ?? subtask.id),
       project: location
         ? projects.resolve(location)
         : { key: "project:", name: "无项目", scratch: false, members: [] },
@@ -343,6 +355,7 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
     const parentTitle = thread.parentThreadId ? threadById.get(thread.parentThreadId)?.title : undefined;
     tasks.push({
       id: thread.id,
+      code: taskCode(chainIds(thread)[0]!),
       project: projects.resolve(thread.location),
       title: thread.title,
       status,
