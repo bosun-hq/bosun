@@ -132,6 +132,11 @@ button.work-line[aria-expanded="true"]:not([data-thought]) { background: var(--f
 .work-file .work-quiet { align-self: center; }
 .work-quiet:hover { background: var(--fill-weak); }
 .work-quiet:active { background: var(--fill); }
+.work-icon { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 24px; height: 24px; border-radius: 6px; color: var(--description); }
+.work-icon:hover { background: var(--fill); }
+.work-icon:active { background: var(--fill-medium); }
+.work-step__row { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.work-step__row > .work-line { flex: 1; width: auto; }
 .work-diff { margin: 0 10px 6px 34px; min-width: 0; }
 
 /* Phone */

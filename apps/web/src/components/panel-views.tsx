@@ -10,14 +10,19 @@ import {
   type ThreadSnapshot,
   type UnifiedFileDiff,
 } from "@bosun/client-core";
+import { usePanelOpeners } from "../state/panel-openers.ts";
 import type { PanelKind, PanelTab } from "../state/right-panel.ts";
 import type { Terminals } from "../state/terminals.ts";
 import { ArtifactKindGlyph } from "./ArtifactPreviewPane.tsx";
-import { DiffView } from "./DiffView.tsx";
+import { canBrowseFiles, pathInProject } from "../files/paths.ts";
+import { DiffView, type DiffLayout } from "./DiffView.tsx";
+import { FilePanel } from "./FilePanel.tsx";
 import { ActionButton } from "./kit.tsx";
+import { SegmentedControl } from "./Primitives.tsx";
 import { subtaskStateLabel } from "./OrchestrationMapView.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { TerminalUnavailable, TerminalView } from "./TerminalPanel.tsx";
+import { useStoredState } from "./useStoredState.ts";
 import { WorkspaceChangesSection } from "./WorkspaceChanges.tsx";
 
 /** The thread that the panel stands beside, and what its views can do. */
@@ -78,36 +83,49 @@ function changesOf(snapshot: ThreadSnapshot) {
   return { diffs: [...byPath.values()], extraChangedFiles: (snapshot.changedFiles ?? []).filter(path => path && !byPath.has(path)) };
 }
 
+const isLayout = (value: unknown): value is DiffLayout => value === "unified" || value === "split";
+const LAYOUTS = [{ id: "unified", label: "统一" }, { id: "split", label: "并排" }] as const;
+
 function DiffPanel({ source, snapshot, tab }: PanelViewProps<"diff">) {
   const { diffs, extraChangedFiles } = useMemo(() => changesOf(snapshot), [snapshot]);
   const totalChangedCount = diffs.length + extraChangedFiles.length;
   const canNote = !isThreadHandedOver(snapshot.summary) && !snapshot.summary.location.machineRemoved;
+  const [layout, setLayout] = useStoredState<DiffLayout>("bosun.web.diff-layout.v1", "unified", isLayout);
+  const { id: threadId, location } = snapshot.summary;
+  const { openFile } = usePanelOpeners();
+  /** What the button of a file does. It is missing for a file that cannot be read here. */
+  const openerOf = (path: string, gone: boolean) => {
+    const place = openFile && !gone && canBrowseFiles(source, snapshot.summary) ? pathInProject(path, location.path) : undefined;
+    return place ? { onOpenFile: (line?: number) => openFile!(threadId, place, line) } : {};
+  };
   const body = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!tab.path || !body.current) return;
-    const file = [...body.current.querySelectorAll<HTMLElement>("[data-panel-file]")].find(entry => entry.dataset.panelFile === tab.path);
+    const asked = pathInProject(tab.path, location.path) ?? tab.path;
+    const file = [...body.current.querySelectorAll<HTMLElement>("[data-panel-file]")].find(({ dataset }) => dataset.panelFile === tab.path || dataset.panelFile === asked);
     if (file) body.current.scrollTop = file.offsetTop - body.current.offsetTop;
-  }, [tab]);
+  }, [tab, location.path]);
   return (
     <div ref={body} className="bosun-split-pane__body">
+      <div className="diff-panel__bar">
+        <SegmentedControl items={LAYOUTS} value={layout} onChange={setLayout} label="差异的排列方式" role="radiogroup" size="sm" />
+      </div>
       {totalChangedCount > 0 ? (
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           {diffs.map(d => (
-            <DiffView key={d.path} diff={d} {...(canNote ? { notesFor: snapshot.summary.id } : {})} />
+            <div key={d.path} data-panel-file={d.path}>
+              <DiffView diff={d} layout={layout} {...(canNote ? { notesFor: threadId } : {})} {...openerOf(d.movedTo ?? d.path, d.kind === "delete")} />
+            </div>
           ))}
           {extraChangedFiles.length > 0 && (
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              {extraChangedFiles.map(path => (
-                <div
-                  key={path}
-                  data-panel-file={path}
-                  data-testid={`split-changed-file:${path}`}
-                  className="mono"
-                  style={{ fontSize: 12, padding: "6px 8px", borderRadius: 8, background: "var(--fill-weak)" }}
-                >
-                  {path}
-                </div>
-              ))}
+              {extraChangedFiles.map(path => {
+                const { onOpenFile } = openerOf(path, false);
+                const row = { "data-panel-file": path, "data-testid": `split-changed-file:${path}`, className: "mono diff-panel__file", title: path };
+                return onOpenFile
+                  ? <button key={path} type="button" {...row} aria-label={`查看文件 ${path}`} onClick={() => onOpenFile()}>{path}</button>
+                  : <div key={path} {...row}>{path}</div>;
+              })}
             </div>
           )}
         </div>
@@ -116,7 +134,7 @@ function DiffPanel({ source, snapshot, tab }: PanelViewProps<"diff">) {
           本线程还没有用编辑工具改过文件。
         </div>
       )}
-      {source && <WorkspaceChangesSection key={snapshot.summary.id} source={source} thread={snapshot.summary} />}
+      {source && <WorkspaceChangesSection key={snapshot.summary.id} source={source} thread={snapshot.summary} layout={layout} openerOf={openerOf} />}
     </div>
   );
 }
@@ -259,6 +277,15 @@ export const PANEL_VIEWS: readonly PanelView[] = [
     available: ({ terminals, snapshot }) => terminals?.offered(snapshot.summary) ?? false,
     open: () => ({ kind: "terminal" }),
     View: TerminalTab,
+  }),
+  view({
+    kind: "files",
+    label: "文件",
+    icon: "file",
+    shortcut: "f",
+    available: ({ source, snapshot }) => canBrowseFiles(source, snapshot.summary),
+    open: ({ snapshot }) => ({ kind: "files", threadId: snapshot.summary.id }),
+    View: FilePanel,
   }),
   view({
     kind: "diff",

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { fileListErrorMessage, sanitizeFileTree, type ConnectionState, type FileNode } from "@bosun/client-core";
 
-/** Where a composer's `@` menu gets its files. */
+/** Where a list of the project's files comes from: a composer's `@` menu, or 文件 in the right panel. */
 export interface ProjectFiles {
   /** Another scope is another list. */
   scope: string;
@@ -9,6 +9,8 @@ export interface ProjectFiles {
   machineOnline: boolean;
   connection: ConnectionState;
   list: (path?: string) => Promise<FileNode[]>;
+  /** What the files are for, in the words of an error: "引用" unless it says otherwise. */
+  verb?: string;
 }
 
 type ListError = { message: string; retryable: boolean };
@@ -27,7 +29,7 @@ const IDLE: Loaded = { status: "idle", tree: [], subtrees: new Map() };
 const LOADING_DELAY_MS = 300;
 const SLOW_LOADING_MS = 10_000;
 
-/** Reads the project's files once the `@` menu asks for them, and keeps them until the scope changes. */
+/** Reads the project's files once they are wanted, and keeps them until the scope changes. */
 export function useProjectFiles(files: ProjectFiles | undefined, wanted: boolean, directory: string | null) {
   const [state, setState] = useState<Loaded>(IDLE);
   const [waited, setWaited] = useState<"" | "long" | "slow">("");
@@ -43,8 +45,8 @@ export function useProjectFiles(files: ProjectFiles | undefined, wanted: boolean
   }, [scope]);
 
   const failure = (error: unknown): ListError => {
-    const { machineName = "", machineOnline = true, connection = "connected" } = latest.current ?? {};
-    return fileListErrorMessage(error, { machineName, machineOnline, connection });
+    const { machineName = "", machineOnline = true, connection = "connected", verb } = latest.current ?? {};
+    return fileListErrorMessage(error, { machineName, machineOnline, connection, ...(verb ? { verb } : {}) });
   };
 
   const load = useCallback(() => {

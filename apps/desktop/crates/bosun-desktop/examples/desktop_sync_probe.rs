@@ -33,6 +33,7 @@ fn main() {
         }
     };
     let bridge = RuntimeBridge::new(engine.clone()).expect("failed to start RuntimeBridge");
+    bridge.watch_local_machine();
 
     let web_dist = resolve_web_dist_dir(config.web_dist_dir.as_deref())
         .expect("could not resolve web dist directory");

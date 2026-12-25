@@ -20,6 +20,7 @@ export const SHORTCUTS = [
   { id: "new-thread", label: "新线程", chord: "mod+n" },
   { id: "next-waiting", label: "下一个等你处理的事项", chord: "mod+shift+a" },
   { id: "find", label: "在当前线程中查找", chord: "mod+f" },
+  { id: "file-search", label: "在文件面板中按文件名搜索", chord: "mod+shift+f" },
   { id: "settings-search", label: "在设置中搜索", chord: "mod+f" },
   { id: "sidebar", label: "显示或隐藏侧边栏", chord: "mod+b" },
   { id: "split", label: "显示或隐藏右侧分栏", chord: "mod+\\" },

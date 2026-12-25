@@ -1,0 +1,42 @@
+/* A thread that goes on from a message of another one. */
+[data-testid="fork-sheet"] .kit-modal__body { gap: 12px; }
+.fork-source { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border-radius: 12px; background: var(--fill-weak); font-size: 13px; line-height: 20px; }
+.fork-source b { font-weight: 600; color: var(--title); }
+.fork-source p { margin: 0; overflow-wrap: anywhere; color: var(--subtitle); }
+.fork-source > span { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.fork-source small { font-size: 12px; line-height: 16px; color: var(--description); }
+.fork-source em { padding: 2px 8px; border-radius: 999px; background: var(--info-bg); font-size: 12px; line-height: 16px; font-style: normal; color: var(--info-fg); }
+.kit-modal__body > .fork-line, .fork-line { margin: 0; font-size: 13px; line-height: 20px; color: var(--subtitle); }
+.fork-line[data-tone="warning"] { color: var(--warning-fg); }
+.fork-group { display: flex; flex-direction: column; gap: 6px; }
+.fork-group > small { font-size: 12px; line-height: 16px; font-weight: 500; color: var(--description); }
+.fork-choices { display: flex; flex-wrap: wrap; gap: 8px; }
+.fork-choices button { flex-shrink: 0; height: 28px; padding: 0 12px; border-radius: 999px; background: var(--fill-weak); font-size: 13px; color: var(--subtitle); }
+.fork-choices button:hover { background: var(--fill); }
+.fork-choices button[aria-checked="true"] { background: var(--fill-medium); font-weight: 500; color: var(--title); }
+.fork-archive { display: flex; align-items: flex-start; gap: 10px; padding: 4px 0; text-align: left; }
+.fork-archive__box { flex-shrink: 0; display: flex; align-items: center; justify-content: center; width: 16px; height: 16px; margin-top: 2px; border: 1px solid var(--hairline); border-radius: 4px; color: var(--title); }
+.fork-archive[aria-checked="true"] .fork-archive__box { background: var(--fill-medium); }
+.fork-archive b { display: block; font-size: 13px; line-height: 20px; font-weight: 500; color: var(--title); }
+.fork-archive small { display: block; margin-top: 2px; font-size: 12px; line-height: 18px; color: var(--description); }
+
+.fork-lines { display: flex; flex-direction: column; width: 100%; max-width: 808px; margin: 0 auto; padding: 0 24px; font-size: 12px; line-height: 16px; }
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .fork-lines { padding: 0 16px; }
+.fork-lines > div { display: flex; align-items: center; gap: 8px; min-width: 0; padding-bottom: 8px; color: var(--subtitle); }
+.fork-lines small { flex-shrink: 0; font-size: 12px; color: var(--description); }
+.fork-lines button { flex-shrink: 0; height: 24px; padding: 0 8px; border-radius: 999px; font-size: 12px; font-weight: 500; color: var(--title); }
+.fork-lines button:hover { background: var(--fill); }
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .fork-lines button { height: 44px; }
+.fork-lines p { margin: 0; padding-bottom: 8px; line-height: 18px; color: var(--warning-fg); }
+
+.fork-card { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 10px 14px; border-radius: 12px; background: var(--fill-weak); font-size: 13px; line-height: 20px; color: var(--subtitle); }
+.fork-card[data-tone="warning"] { gap: 8px; background: var(--warning-bg); }
+.fork-card > div:first-child { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.fork-card b { min-width: 0; font-weight: 600; overflow-wrap: anywhere; color: var(--title); }
+.fork-card > div:first-child small { font-size: 12px; line-height: 16px; color: var(--description); }
+.fork-card p { margin: 0; }
+.fork-card p[data-tone="warning"] { color: var(--warning-fg); }
+.fork-card .fork-card__choice { display: flex; flex-direction: column; flex-wrap: nowrap; align-items: flex-start; gap: 4px; }
+.fork-card .fork-card__choice small { font-size: 12px; line-height: 18px; color: var(--subtitle); }
+
+@media (max-width: 559px) { .fork-choices button { min-height: 44px; } }

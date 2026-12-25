@@ -31,6 +31,7 @@ import {
   runStage,
   runStageText,
   type ThreadSummary,
+  forkMachine, forkOrigin, forkPoints, provenFork,
 } from "@bosun/client-core";
 import { ApprovalBatchBar, ApprovalReviewControl } from "../components/ApprovalControls.tsx";
 import { ActiveBrowserShareBanner, ThreadWakeBar } from "../components/AutomationPanels.tsx";
@@ -39,11 +40,15 @@ import { FileChangesCard, TurnFiles } from "../components/FileChanges.tsx";
 import { AssistantMessage, TaskResult, UserMessage } from "../components/Messages.tsx";
 import { GeneratedImage } from "../components/GeneratedImage.tsx";
 import { ThinkingLine, ThoughtLine, ToolRunRow } from "../components/ToolCalls.tsx";
+import { ForkedCard, ForkLines, ForkUncertainCard } from "../components/Fork.tsx";
+import { useThreadActions } from "../components/ThreadActions.tsx";
 import { Notice, Warnings } from "../components/Notices.tsx";
 import { filterToolSteps, settleStops, switchesInPlace, timelineRows, turnAnswers, type TimelineRow } from "../timeline/work.ts";
 import { PromptNav } from "../components/PromptNav.tsx";
 import { usePreferences } from "../state/preferences.tsx";
 import { MessageLinksContext } from "../markdown/context.ts";
+import { canBrowseFiles } from "../files/paths.ts";
+import { usePanelOpeners } from "../state/panel-openers.ts";
 import "../styles/timeline.css";
 import type { ProjectTool } from "./TasksTab.tsx";
 import { LinkedThreads } from "../components/ThreadLinks.tsx";
@@ -185,10 +190,18 @@ export function ThreadScreen({
   const [batchBusy, setBatchBusy] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const { path: projectRoot = "", workspaceMode, machineName = "" } = snapshot?.summary.location ?? {};
+  // The openers are new functions on every render of the app, and each link and each tool row reads this context.
+  const openers = usePanelOpeners();
+  const latestOpeners = useRef(openers);
+  latestOpeners.current = openers;
+  const opensFiles = Boolean(openers.openFile && snapshot && canBrowseFiles(source, snapshot.summary));
+  const opensDiff = Boolean(openers.openDiff);
   const messageLinks = useMemo(() => ({
     ...(onOpenThread ? { openThread: (id: string) => onOpenThread(id as ThreadId) } : {}),
     pictures: { source, threadId, projectRoot, scratch: workspaceMode === "scratch", machine: machineName },
-  }), [onOpenThread, source, threadId, projectRoot, workspaceMode, machineName]);
+    ...(opensFiles ? { openFile: (path: string, line?: number) => latestOpeners.current.openFile?.(threadId, path, line) } : {}),
+    ...(opensDiff ? { openDiff: (path: string) => latestOpeners.current.openDiff?.(threadId, path) } : {}),
+  }), [onOpenThread, source, threadId, projectRoot, workspaceMode, machineName, opensFiles, opensDiff]);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
@@ -297,6 +310,7 @@ export function ThreadScreen({
     return () => document.removeEventListener("visibilitychange", read);
   }, [source, threadId, unread]);
 
+  const threadActions = useThreadActions();
   const { sending, track } = useSendingMessages(threadId, snapshot);
   const [ownQuotes, setOwnQuotes] = useState<DraftQuote[]>([]);
   const [focusOnQuote, setFocusOnQuote] = useState(0);
@@ -561,6 +575,18 @@ export function ThreadScreen({
         if (summary.workStatus) void source.setThreadWorkStatus?.(threadId, null).catch(() => {});
       }));
 
+  const canFork = canSend && threadActions !== null && source.forkThread !== undefined && forkMachine(summary, source.machines()) !== undefined;
+  const points = canFork ? forkPoints(items, summary.running) : undefined;
+  const forkFrom = (itemId: string) => (points?.has(itemId)
+    ? (item: string, restart: boolean) => threadActions!.fork({ thread: summary, item, restart })
+    : undefined);
+  const origin = summary.forkedFrom && forkOrigin(summary, source.threads());
+  const forkHeader = origin && {
+    title: origin.title,
+    chip: origin.chip,
+    open: origin.source && onOpenThread ? () => onOpenThread(origin.source!.id, origin.anchor) : undefined,
+  };
+
   const rowContent = (item: TimelineRow): React.ReactNode => {
     switch (item.kind) {
       case "user":
@@ -576,7 +602,7 @@ export function ThreadScreen({
             />
           );
         }
-        return <UserMessage item={item} last={item.id === lastMessage} onQuote={quote} />;
+        return <UserMessage item={item} last={item.id === lastMessage} onQuote={quote} onFork={forkFrom(item.id)} />;
 
       case "assistant": {
         const live = !!item.streaming && summary.running;
@@ -588,6 +614,7 @@ export function ThreadScreen({
             open={live || (item.id === answers.tail && summary.running)}
             last={item.id === lastMessage}
             onQuote={quote}
+            onFork={forkFrom(item.id)}
             {...(chat.executionLocation && item.id === answers.tail ? { meta: `${summary.location.machineName} · ${item.runtime ?? summary.location.runtime}` } : {})}
             {...(item.streaming && offline ? { warning: "联系不上，可能还在继续" } : {})}
           />
@@ -687,10 +714,22 @@ export function ThreadScreen({
           <ThreadResultCard md={item.md} ts={item.ts} />
         );
 
-      case "notice":
+      case "notice": {
         if (item.limit) return <LimitNotice item={item} source={source} thread={summary} />;
         if (item.code === "limit_resumed") return <LimitDivider item={item} />;
+        const fork = provenFork(item.fork, summary.forkedFrom);
+        if (fork?.code === "thread_forked") return <ForkedCard item={item} fork={fork} header={forkHeader} />;
+        if (fork?.code === "fork_seed_uncertain") {
+          return (
+            <ForkUncertainCard
+              item={item}
+              settled={items.some(entry => entry.kind === "notice" && entry.fork?.code === "fork_seed_settled" && entry.fork.attempt === fork.attempt)}
+              onSettle={canFork && source.settleFork ? choice => source.settleFork!(threadId, fork.item, fork.attempt, choice) : undefined}
+            />
+          );
+        }
         return <Notice item={item} working={summary.running} />;
+      }
 
       case "drawing":
         return <GeneratedImage row={item} />;
@@ -880,6 +919,8 @@ export function ThreadScreen({
       <MachineOfflineNotice source={source} threadId={threadId} {...(onMoveThread ? { onMove: () => onMoveThread(threadId) } : {})} />
 
       {canSend && <DiffNotesBar key={threadId} source={source} threadId={threadId} desktop={desktop} />}
+
+      <ForkLines header={forkHeader} reattach={items.some(item => item.kind === "user") ? undefined : threadActions?.reattach(threadId)} />
 
       {movedOrMoving ? (
         <ThreadMoveNotice

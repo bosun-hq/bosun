@@ -9,7 +9,7 @@ import {
   type WorkspaceChanges,
   type WorkspaceFileDiff,
 } from "@bosun/client-core";
-import { DiffView } from "./DiffView.tsx";
+import { DiffView, type DiffLayout } from "./DiffView.tsx";
 import { ActionButton } from "./kit.tsx";
 
 const KIND_LABEL: Record<WorkspaceChange["kind"], string> = { add: "新增", update: "修改", delete: "删除" };
@@ -37,7 +37,13 @@ function useAnswer<T>(ask: () => Promise<T>, active: boolean) {
   return { ...answer, load };
 }
 
-function FileDiff({ source, threadId, file }: { source: BosunDataSource; threadId: ThreadId; file: WorkspaceChange }) {
+interface Shown {
+  layout?: DiffLayout;
+  /** What the button of a file does, unless there is no file to show. */
+  openerOf?: (path: string, gone: boolean) => { onOpenFile?: (line?: number) => void };
+}
+
+function FileDiff({ source, threadId, file, layout, openerOf }: Shown & { source: BosunDataSource; threadId: ThreadId; file: WorkspaceChange }) {
   const ask = useCallback((): Promise<WorkspaceFileDiff> => source.workspaceDiff!(threadId, file), [source, threadId, file]);
   const { value: diff, error } = useAnswer(ask, true);
   if (error) return <div role="alert">{error}</div>;
@@ -46,14 +52,14 @@ function FileDiff({ source, threadId, file }: { source: BosunDataSource; threadI
   if (diff.lines.length === 0) return <div>没有可显示的文字改动。</div>;
   return (
     <>
-      <DiffView diff={diff} />
+      <DiffView diff={diff} {...(layout ? { layout } : {})} {...openerOf?.(file.path, file.kind === "delete")} />
       {diff.truncated && <div>改动太长，这里只显示开头。</div>}
     </>
   );
 }
 
 /** What Git says about the folder now. It includes files that commands wrote, but not who changed them. */
-export function WorkspaceChangesSection({ source, thread }: { source: BosunDataSource; thread: ThreadSummary }) {
+export function WorkspaceChangesSection({ source, thread, ...shown }: Shown & { source: BosunDataSource; thread: ThreadSummary }) {
   const machine = source.machines().find(m => m.id === thread.location.machineId);
   const active = Boolean(source.workspaceChanges && source.workspaceDiff) && listsWorkspaceChanges(thread, machine);
   const { id, running } = thread;
@@ -104,7 +110,7 @@ export function WorkspaceChangesSection({ source, thread }: { source: BosunDataS
                 <span className="mono truncate" style={{ flex: 1, color: "var(--title)" }}>{file.path}</span>
                 <span>{KIND_LABEL[file.kind]}</span>
               </button>
-              {open.has(file.path) && <FileDiff source={source} threadId={id} file={file} />}
+              {open.has(file.path) && <FileDiff source={source} threadId={id} file={file} {...shown} />}
             </React.Fragment>
           ))}
           {changes.truncated && <div>改动的文件太多，这里只列出一部分。</div>}

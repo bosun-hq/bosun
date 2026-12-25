@@ -85,6 +85,18 @@ export function resolveLanguage(tag: string | undefined): string | undefined {
   return lowlight.registered(name) ? name : undefined;
 }
 
+/** The highlight.js language of a file, by its name. */
+export function languageOfPath(path: string): string | undefined {
+  const name = path.slice(path.lastIndexOf("/") + 1).toLowerCase();
+  if (/^(?:dockerfile|containerfile)(?:\.|$)/.test(name)) return "dockerfile";
+  if (/^\.(?:bash|zsh)(?:rc|_profile|env)$|^\.profile$/.test(name)) return "bash";
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? resolveLanguage(FILE_TAG[name.slice(dot + 1)] ?? name.slice(dot + 1)) : undefined;
+}
+
+/** The endings that highlight.js does not know. */
+const FILE_TAG: Record<string, string> = { htm: "xml", cfg: "ini", conf: "ini", env: "ini" };
+
 const LABELS: Record<string, string> = {
   ts: "TypeScript", typescript: "TypeScript", mts: "TypeScript", cts: "TypeScript", tsx: "TSX",
   js: "JavaScript", javascript: "JavaScript", mjs: "JavaScript", cjs: "JavaScript", node: "JavaScript", jsx: "JSX",
@@ -340,4 +352,16 @@ export function countLines(code: string): number {
   let n = 1;
   for (let at = code.indexOf("\n"); at >= 0; at = code.indexOf("\n", at + 1)) n++;
   return n;
+}
+
+/** The runs of each line. A run that goes over a line break is in both lines. */
+export function runsByLine(runs: readonly CodeRun[]): CodeRun[][] {
+  const lines: CodeRun[][] = [[]];
+  for (const { text, kind } of runs) {
+    for (const [index, part] of text.split("\n").entries()) {
+      if (index > 0) lines.push([]);
+      if (part) lines[lines.length - 1]!.push({ text: part, kind });
+    }
+  }
+  return lines;
 }

@@ -1,0 +1,357 @@
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { formatBytes, type BosunDataSource, type ThreadId } from "@bosun/client-core";
+import { changedFiles, findFiles, visibleRows, type FileMark } from "../files/paths.ts";
+import { saveBlob } from "../files/save.ts";
+import { isMarkdown, previewKind, useFilePreview } from "../files/useFilePreview.ts";
+import { countLines, highlightCode, languageOfPath, runsByLine, type CodeRun } from "../markdown/code-highlight.ts";
+import { useFlash } from "../markdown/CodeBlock.tsx";
+import { MessageLinksContext, type MessageLinks } from "../markdown/context.ts";
+import { isShortcut, shortcutHint } from "../state/shortcuts.ts";
+import { usePicture, type Picture } from "../state/pictures.ts";
+import { Icon } from "./Icon.tsx";
+import { ActionButton, Button, Spinner } from "./kit.tsx";
+import { Lightbox } from "./Lightbox.tsx";
+import { MarkdownBody } from "./MarkdownBody.tsx";
+import type { PanelViewProps } from "./panel-views.tsx";
+import { useProjectFiles } from "./useProjectFiles.ts";
+import "../styles/files.css";
+
+const MARK_LABEL: Record<FileMark, string> = { M: "已修改", A: "新建" };
+const nameOf = (path: string) => path.slice(path.lastIndexOf("/") + 1);
+const folderOf = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf("/")));
+
+/** A file that the person asked for. It is a new object each time, so asking again reads the file again. */
+interface Asked { path: string; line?: number }
+
+/** The lines are drawn in groups, so that the browser can leave out the ones that are far away. */
+const GROUP = 200;
+const LINE_HEIGHT = 22;
+
+const CodeLines = React.memo(function CodeLines({ lines, first, marked, digits }: {
+  lines: readonly CodeRun[][]; first: number; marked: number | undefined; digits: number;
+}) {
+  return (
+    <div className="file-code__group" style={{ containIntrinsicSize: `auto ${lines.length * LINE_HEIGHT}px` }}>
+      {lines.map((runs, index) => {
+        const number = first + index;
+        return (
+          <div key={number} className="file-line" {...(marked === number ? { "data-marked": true, "data-testid": `file-line-highlight:${number}` } : {})}>
+            <span className="file-line__number" style={{ width: digits * 8 }}>{number}</span>
+            <code>{runs.map((run, at) => run.kind ? <span key={at} className={`syntax-${run.kind}`}>{run.text}</span> : run.text)}</code>
+          </div>
+        );
+      })}
+    </div>
+  );
+});
+
+function CodeView({ path, text, asked }: { path: string; text: string; asked: Asked }) {
+  const box = useRef<HTMLDivElement>(null);
+  const groups = useMemo(() => {
+    const lines = runsByLine(highlightCode(text.replaceAll("\r\n", "\n").replace(/\n$/, ""), languageOfPath(path)));
+    return Array.from({ length: Math.ceil(lines.length / GROUP) }, (_, index) => lines.slice(index * GROUP, (index + 1) * GROUP));
+  }, [path, text]);
+  const digits = Math.max(3, String(countLines(text)).length);
+  useLayoutEffect(() => {
+    if (asked.line) box.current?.querySelector("[data-marked]")?.scrollIntoView?.({ block: "center" });
+  }, [asked, groups]);
+  return (
+    <div ref={box} className="file-code">
+      {groups.map((lines, index) => {
+        const first = index * GROUP + 1;
+        const { line } = asked;
+        return <CodeLines key={first} lines={lines} first={first} digits={digits} marked={line && line >= first && line < first + GROUP ? line : undefined} />;
+      })}
+    </div>
+  );
+}
+
+interface PreviewProps {
+  source: BosunDataSource;
+  threadId: ThreadId;
+  asked: Asked;
+  machineName: string;
+  reachable: boolean;
+  onClose: () => void;
+}
+
+/** The head over a file. Its download is the whole file, also when only the start of it is shown. */
+function Head({ path, badge, save, onClose }: { path: string; badge?: string; save?: () => Promise<boolean>; onClose: () => void }) {
+  const [said, say] = useFlash<string>();
+  return (
+    <div className="file-preview__head">
+      <span className="mono file-preview__title" data-testid="file-preview-title" title={path}>
+        {path.includes("/") && <span>{folderOf(path)}/</span>}
+        <span>{nameOf(path)}</span>
+      </span>
+      {badge && <span className="file-preview__badge" data-testid="file-preview-badge">{badge}</span>}
+      <span className="file-preview__said" role="status">{said}</span>
+      {save && (
+        <ActionButton
+          className="bosun-chrome-icon-btn"
+          data-testid="file-preview-download"
+          aria-label="保存"
+          title="保存"
+          onClick={() => save().then(here => { if (here) say("已保存"); }, () => say("保存失败"))}
+        >
+          <Icon name="download" size={14} />
+        </ActionButton>
+      )}
+      <button type="button" className="bosun-chrome-icon-btn" aria-label="关闭预览" title="关闭预览" onClick={onClose}><Icon name="x" size={13} /></button>
+    </div>
+  );
+}
+
+function Loading() {
+  return <div className="file-preview__state" data-testid="file-preview-loading" role="status"><Spinner size={18} /><small>读取中…</small></div>;
+}
+
+function Failed({ message, retry, again }: { message: string; retry: boolean; again: () => void }) {
+  return (
+    <div className="file-preview__state" data-testid="file-preview-error" role="alert">
+      <Icon name="alert" size={18} />
+      <span>{message}</span>
+      {retry && <Button compact label="重试" testId="file-preview-retry" onClick={again} />}
+    </div>
+  );
+}
+
+function ImagePreview({ source, threadId, asked: { path }, onClose }: PreviewProps) {
+  const box = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState<Picture>();
+  const state = usePicture(box, `${threadId}\nproject\n${path}`, path, () => source.readProjectImage!(threadId, path));
+  const picture = state.phase === "ready" ? state.picture : undefined;
+  return (
+    <>
+      <Head path={path} onClose={onClose} {...(picture ? { badge: `${picture.width}×${picture.height}`, save: () => saveBlob(source, nameOf(path), picture.blob) } : {})} />
+      <div ref={box} className="file-preview__body">
+        {state.phase === "loading" && <Loading />}
+        {state.phase === "error" && <Failed {...state} />}
+        {picture && (
+          <button type="button" className="file-preview__image" aria-label={`查看大图 ${path}`} data-testid="file-preview-open-lightbox" onClick={() => setOpen(picture)}>
+            <img src={picture.url} alt={nameOf(path)} draggable={false} />
+          </button>
+        )}
+      </div>
+      {open && <Lightbox shown={[{ id: path, name: nameOf(path), picture: open }]} at={0} source={source} onClose={() => setOpen(undefined)} />}
+    </>
+  );
+}
+
+function PdfView({ blob, name }: { blob: Blob; name: string }) {
+  const [url, setUrl] = useState<string>();
+  useEffect(() => {
+    const made = URL.createObjectURL(blob);
+    setUrl(made);
+    return () => URL.revokeObjectURL(made);
+  }, [blob]);
+  return url ? <iframe className="file-preview__pdf" title={name} src={url} /> : null;
+}
+
+function TextPreview({ source, threadId, asked, machineName, reachable, onClose }: PreviewProps) {
+  const { path } = asked;
+  const state = useFilePreview({ source, threadId, path, asked, machineName, reachable });
+  const content = state.phase === "ready" ? state.content : undefined;
+  const whole = async () => {
+    if (content?.blob) return content.blob;
+    if (content?.text !== undefined && !content.truncated) return new Blob([content.text], { type: "text/plain" });
+    return new Blob([await source.readProjectImage!(threadId, path) as Uint8Array<ArrayBuffer>], { type: "application/octet-stream" });
+  };
+  const canSave = content && (content.blob || (content.text !== undefined && !content.truncated) || (source.readProjectImage && reachable));
+  const save = canSave ? async () => saveBlob(source, nameOf(path), await whole()) : undefined;
+  const [said, say] = useFlash<string>();
+  const binary = content && !content.blob && content.text === undefined;
+  return (
+    <>
+      <Head path={path} onClose={onClose} {...(state.phase === "ready" ? { badge: state.badge } : {})} {...(save && !binary ? { save } : {})} />
+      <div className="file-preview__body" data-testid="file-preview">
+        {state.phase === "loading" && <Loading />}
+        {state.phase === "error" && <Failed {...state} />}
+        {content?.blob && <PdfView blob={content.blob} name={nameOf(path)} />}
+        {binary && (
+          <div className="file-preview__binary" data-testid="file-preview-binary">
+            <strong>{nameOf(path)}</strong>
+            <span>此文件类型不支持内嵌预览</span>
+            {save && (
+              <Button
+                compact
+                label={said ?? "保存到本机"}
+                testId="file-preview-save"
+                onClick={() => save().then(here => { if (here) say("已保存"); }, () => say("保存失败"))}
+              />
+            )}
+          </div>
+        )}
+        {content?.text !== undefined && (
+          <>
+            {content.truncated && <p className="file-preview__note">文件较大，这里只显示开头 {formatBytes(new Blob([content.text]).size)}</p>}
+            {/\.(?:svg|html?)$/i.test(path) && <p className="file-preview__note">这里显示源码，不会作为网页运行</p>}
+            {isMarkdown(path) && !asked.line
+              ? <div className="file-preview__markdown"><MarkdownBody markdown={content.text} /></div>
+              : <CodeView path={path} text={content.text} asked={asked} />}
+          </>
+        )}
+      </div>
+    </>
+  );
+}
+
+/** 文件 in the right panel: the tree of the thread's project beside the file that was chosen or that a link asked for. */
+export function FilePanel({ source, snapshot, tab }: PanelViewProps<"files">) {
+  const { id: threadId, location } = snapshot.summary;
+  const machine = source?.machines().find(entry => entry.id === location.machineId);
+  const connection = source?.connection() ?? "offline";
+  const machineOnline = machine?.online ?? true;
+  const reachable = machineOnline && connection === "connected";
+  const files = useProjectFiles(source?.listFiles ? {
+    scope: `${location.machineId}:${location.projectId}:${threadId}`,
+    machineName: location.machineName,
+    machineOnline,
+    connection,
+    verb: "查看",
+    list: path => source.listFiles!(threadId, path),
+  } : undefined, true, null);
+  const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
+  const [asked, setAsked] = useState<Asked>();
+  const [query, setQuery] = useState<string>();
+  const search = useRef<HTMLInputElement>(null);
+  const marks = changedFiles(snapshot);
+
+  useEffect(() => {
+    if (tab.path) setAsked({ path: tab.path, ...(tab.line ? { line: tab.line } : {}) });
+  }, [tab]);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || !isShortcut(event, "file-search") || document.querySelector('[aria-modal="true"]')) return;
+      event.preventDefault();
+      setQuery(now => now ?? "");
+      search.current?.focus();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const links = useMemo((): MessageLinks => source && asked ? {
+    pictures: {
+      source, threadId, projectRoot: location.path, folder: folderOf(asked.path),
+      scratch: location.workspaceMode === "scratch", machine: location.machineName,
+    },
+    openFile: (path, line) => setAsked({ path, ...(line ? { line } : {}) }),
+  } : {}, [source, threadId, asked, location.path, location.workspaceMode, location.machineName]);
+
+  if (!source) return null;
+  const toggle = (path: string, cut: boolean) => {
+    if (cut && !open.has(path) && !files.subtrees.has(path)) files.retryDirectory(path);
+    setOpen(now => {
+      const next = new Set(now);
+      if (!next.delete(path)) next.add(path);
+      return next;
+    });
+  };
+  const searching = query?.trim() ? findFiles(files.tree, query, files.subtrees) : undefined;
+  const preview = asked && { source, threadId, asked, machineName: location.machineName, reachable, onClose: () => setAsked(undefined) };
+
+  return (
+    <div className="files-panel" data-testid="files-panel" data-preview={asked ? true : undefined}>
+      <div className="files-panel__tree">
+        {query !== undefined && (
+          <div className="files-panel__search">
+            <input
+              ref={search}
+              autoFocus
+              data-testid="file-search"
+              aria-label="按文件名搜索"
+              placeholder="按文件名搜索"
+              value={query}
+              onChange={event => setQuery(event.target.value)}
+              onKeyDown={event => {
+                if (event.nativeEvent.isComposing) return;
+                if (event.key === "Escape") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setQuery(undefined);
+                } else if (event.key === "Enter" && searching?.paths[0]) setAsked({ path: searching.paths[0] });
+              }}
+            />
+            <button type="button" className="bosun-chrome-icon-btn" data-testid="file-search-close" aria-label="关闭搜索" title="关闭搜索" onClick={() => setQuery(undefined)}>
+              <Icon name="x" size={13} />
+            </button>
+          </div>
+        )}
+        <div className="files-panel__rows">
+          {(files.status === "loading" || files.status === "idle") && <p className="files-panel__status" role="status">正在加载文件…</p>}
+          {files.status === "error" && (
+            <div className="files-panel__status" role="alert">
+              <p>{files.error?.message ?? "文件列表加载失败"}</p>
+              {files.error?.retryable && <Button compact label="重试文件列表" onClick={files.retry} />}
+            </div>
+          )}
+          {files.status === "loaded" && !searching && files.tree.length === 0 && <p className="files-panel__status">没有文件</p>}
+          {files.status === "loaded" && !searching && visibleRows(files.tree, open, files.subtrees).map(({ node, depth }) => {
+            const folder = node.kind === "directory";
+            const mark = folder ? undefined : marks.get(node.path);
+            const cut = folder && node.truncated === true;
+            const reading = cut && open.has(node.path) && !files.subtrees.has(node.path) && files.subtree?.dir === node.path ? files.subtree : undefined;
+            const indent = { paddingLeft: 10 + Math.min(depth, 6) * 14 };
+            return (
+              <React.Fragment key={node.path}>
+                <button
+                  type="button"
+                  className="files-panel__row"
+                  data-testid={`file-node:${node.path}`}
+                  data-selected={asked?.path === node.path || undefined}
+                  title={node.path}
+                  style={indent}
+                  {...(folder ? { "aria-expanded": open.has(node.path) } : {})}
+                  onClick={() => folder ? toggle(node.path, cut) : setAsked({ path: node.path })}
+                >
+                  <Icon name={folder ? "folder" : "file"} size={14} />
+                  <span className="truncate">{node.name}</span>
+                  {mark && <span className="mono files-panel__mark" data-mark={mark} data-testid={`file-status:${mark}:${node.path}`} role="img" aria-label={MARK_LABEL[mark]} title={MARK_LABEL[mark]}>{mark}</span>}
+                </button>
+                {reading && (
+                  <div className="files-panel__status" style={{ paddingLeft: indent.paddingLeft + 14 }} role={reading.error ? "alert" : "status"}>
+                    <p>{reading.error?.message ?? "正在加载…"}</p>
+                    {reading.error?.retryable && <Button compact label="重试" onClick={() => files.retryDirectory(node.path)} />}
+                  </div>
+                )}
+              </React.Fragment>
+            );
+          })}
+          {searching?.paths.map(path => (
+            <button
+              key={path}
+              type="button"
+              className="mono files-panel__match"
+              data-testid={`file-match:${path}`}
+              data-selected={asked?.path === path || undefined}
+              title={path}
+              onClick={() => setAsked({ path })}
+            >
+              {path}
+            </button>
+          ))}
+          {searching?.paths.length === 0 && <p className="files-panel__status">没有匹配的文件</p>}
+          {searching?.partial && <p className="files-panel__status">有的文件夹太大，没有列全。在文件列表里打开它，再搜索。</p>}
+        </div>
+        {query === undefined && files.status === "loaded" && files.tree.length > 0 && (
+          <button type="button" className="files-panel__find" onClick={() => setQuery("")}>
+            <Icon name="search" size={13} />
+            <span className="truncate">按文件名搜索</span>
+            <kbd aria-hidden="true">{shortcutHint("file-search")}</kbd>
+          </button>
+        )}
+      </div>
+      {preview && (
+        <div className="file-preview">
+          <MessageLinksContext.Provider value={links}>
+            {previewKind(preview.asked.path) === "image" && source.readProjectImage
+              ? <ImagePreview key={preview.asked.path} {...preview} />
+              : <TextPreview key={preview.asked.path} {...preview} />}
+          </MessageLinksContext.Provider>
+        </div>
+      )}
+    </div>
+  );
+}

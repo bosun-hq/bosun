@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type PointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { formatBytes, type BosunDataSource } from "@bosun/client-core";
 
+import { saveBlob } from "../files/save.ts";
 import { useFlash } from "../markdown/CodeBlock.tsx";
 import type { Picture } from "../state/pictures.ts";
 import { Icon } from "./Icon.tsx";
@@ -24,19 +25,6 @@ async function copyPicture({ blob }: Picture): Promise<void> {
   });
   // Safari takes the promise only while the press is still being handled.
   await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
-}
-
-/** Returns whether the app itself saved it. A browser shows its own downloads. */
-async function savePicture(source: BosunDataSource, { name, picture }: Shown): Promise<boolean> {
-  if (source.saveFile) {
-    await source.saveFile(name, new Uint8Array(await picture.blob.arrayBuffer()));
-    return true;
-  }
-  const link = document.createElement("a");
-  link.href = picture.url;
-  link.download = name;
-  link.click();
-  return false;
 }
 
 /** The pictures of one message over the whole window: the next and the one before, larger and smaller, copy and save. */
@@ -134,7 +122,7 @@ export function Lightbox({ shown, at, source, onClose }: { shown: readonly Shown
         <ActionButton aria-label="复制图片" title="复制图片" onClick={() => copyPicture(picture).then(() => say("已复制图片"), () => say("无法复制"))}>
           <Icon name="copy" size={15} />
         </ActionButton>
-        <ActionButton aria-label="保存" title="保存" onClick={() => savePicture(source, current).then(here => { if (here) say("已保存到“下载”"); }, () => say("保存失败"))}>
+        <ActionButton aria-label="保存" title="保存" onClick={() => saveBlob(source, name, picture.blob).then(here => { if (here) say("已保存到“下载”"); }, () => say("保存失败"))}>
           <Icon name="download" size={15} />
         </ActionButton>
         <button type="button" aria-label="关闭" title="关闭" onClick={onClose}><Icon name="x" size={14} /></button>

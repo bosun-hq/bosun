@@ -1263,6 +1263,8 @@ enum DesktopBridgeAction {
     SignOut,
     DeleteAccountCopies,
     ResumeLimit(bosun_client_core::LimitResume),
+    ForkThread(bosun_client_core::ThreadFork),
+    SettleFork(bosun_client_core::ForkSettlement),
     MoveSubtask {
         command: bosun_client_core::SubtaskMove,
     },
@@ -2013,6 +2015,8 @@ async fn handle_bridge_action(
         DesktopBridgeAction::UnlockEarlierSignIn => ClientAction::UnlockEarlierSignIn,
         DesktopBridgeAction::SetUsageLimitChoice { on_limit, subtasks } => ClientAction::SetUsageLimitChoice { on_limit, subtasks },
         DesktopBridgeAction::ResumeLimit(resume) => ClientAction::ResumeLimit(resume),
+        DesktopBridgeAction::ForkThread(fork) => ClientAction::ForkThread(fork),
+        DesktopBridgeAction::SettleFork(settlement) => ClientAction::SettleFork(settlement),
         DesktopBridgeAction::MoveSubtask { command } => ClientAction::MoveSubtask(command),
         DesktopBridgeAction::AnswerAccountSwitch { accept } => ClientAction::AnswerAccountSwitch { accept },
         DesktopBridgeAction::DeleteAccountCopies => ClientAction::DeleteAccountCopies,
