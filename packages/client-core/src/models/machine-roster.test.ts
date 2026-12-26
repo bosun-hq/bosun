@@ -44,3 +44,9 @@ test("stored ids are read without what is not one", () => {
   expect(readRetiredMachines(["dev_a", " dev_a ", 3, "", "dev_b"])).toEqual(["dev_a", "dev_b"]);
   expect(readRetiredMachines({})).toEqual([]);
 });
+
+test("a computer that left the account is an old one until it is back", () => {
+  const left = machine("dev_a", "a", false, undefined, { leftAccount: true });
+  expect(partitionMachines([left], new Set())).toMatchObject({ active: [], inactive: [{ machine: { id: "dev_a" }, reason: "left" }] });
+  expect(ids(partitionMachines([{ ...left, online: true }], new Set()).active)).toEqual(["dev_a"]);
+});

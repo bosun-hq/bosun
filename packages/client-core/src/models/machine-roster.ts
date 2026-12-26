@@ -8,7 +8,8 @@ const MAX_RETIRED_MACHINES = 200;
 
 export type InactiveMachineReason =
   | { reason: "superseded"; by: Machine }
-  | { reason: "retired" };
+  | { reason: "retired" }
+  | { reason: "left" };
 
 export type InactiveMachine = { machine: Machine } & InactiveMachineReason;
 
@@ -162,12 +163,16 @@ export function partitionMachines(
   const supersededBy = supersededMachines(machines);
 
   const rawActive: Machine[] = [];
-  const rawInactive: { raw: Machine; reason: "superseded" | "retired"; byId?: MachineId }[] = [];
+  const rawInactive: { raw: Machine; reason: "superseded" | "retired" | "left"; byId?: MachineId }[] = [];
 
   for (const raw of machines) {
     const supersedingId = supersededBy.get(raw.id);
     if (supersedingId) {
       rawInactive.push({ raw, reason: "superseded", byId: supersedingId });
+      continue;
+    }
+    if (raw.leftAccount && (!raw.online || raw.presenceUnknown)) {
+      rawInactive.push({ raw, reason: "left" });
       continue;
     }
     if (isMachineRetired(raw, retiredIds)) {
@@ -193,7 +198,7 @@ export function partitionMachines(
         continue;
       }
     }
-    inactive.push({ machine: inactiveMachine, reason: "retired" });
+    inactive.push({ machine: inactiveMachine, reason: entry.reason === "left" ? "left" : "retired" });
   }
 
   const all = machines.map(raw => byIdActive.get(raw.id) ?? byIdCollided.get(raw.id) ?? raw);

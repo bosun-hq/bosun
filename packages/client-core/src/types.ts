@@ -160,6 +160,8 @@ export interface Machine {
   supportsProjectFolders?: boolean;
   /** The machine can clone a repository into one of its folders. */
   supportsProjectClone?: boolean;
+  /** The computer left this account, for another one or for use without one. */
+  leftAccount?: boolean;
   /** The machine can hand a thread over to another machine, and take one over. */
   supportsThreadMove?: boolean;
   /** The machine says why it cannot check a pull request out in a repository. */

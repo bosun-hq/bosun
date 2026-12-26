@@ -195,6 +195,8 @@ export function MachineScreen({ source, machine, onBack, onOpenRuntime }: {
           <div className="settings-old">
             <p>{old.reason === "superseded"
               ? `已与在线机器 ${old.by.name} 自动归并（共享已校验物理日志来源），历史对话与用量已保留。`
+              : old.reason === "left"
+              ? "这台电脑已经退出这个账号，历史会话和用量都还在。它重新加入后会恢复显示。"
               : machine.presenceUnknown
                 ? "在线状态未知：当前无法确认该设备是否在线；它已停用并隐藏，历史对话与用量已保留。"
                 : "此离线设备已停用并隐藏，不计入在线统计或实时额度离线提示；历史对话与用量已保留。"}</p>
@@ -488,6 +490,7 @@ export function SettingsTab({
                 <b>{entry.machine.name}</b>
                 <span className="truncate">
                   {entry.reason === "superseded" ? `已自动归并至 ${entry.by.name}`
+                    : entry.reason === "left" ? "已退出账号"
                     : entry.machine.presenceUnknown ? "在线状态未知 · 已停用（可恢复）" : "已停用（可恢复）"}
                 </span>
               </span>

@@ -28,7 +28,7 @@ export type MachineReport = Pick<Machine,
   | "runtimeUpdateChecks" | "runtimeBilling" | "runtimePreferencesRevision" | "labelRevision" | "daemonVersion"
   | "usageSources" | "managesUsageSources" | "nativeImportConsent" | "nativeImport" | "workspaceCleanup" | "workspaceBytes" | "supportsWorkspaceList"
   | "supportsScratchDirectories" | "supportsProjectRemoval" | "supportsThreadDeletion" | "mcpServers" | "modeCaps"
-  | "runsSubtasks" | "runsSubtaskProfiles" | "terminalInstance" | "terminalPolicy" | "sshHost" | "homeDirectory">;
+  | "runsSubtasks" | "runsSubtaskProfiles" | "terminalInstance" | "terminalPolicy" | "sshHost" | "homeDirectory" | "leftAccount">;
 
 const SSH_HOST = /^(?:[a-z\d_][a-z\d_.-]*@)?[a-z\d_][a-z\d_.-]*$/i;
 
@@ -67,6 +67,7 @@ export function readMachineReport(inventory: Readonly<Record<string, unknown>>):
     ...(typeof sshHost === "string" && sshHost.length <= 255 && SSH_HOST.test(sshHost) && { sshHost }),
     ...(typeof homeDirectory === "string" && /^\/(?!\/)/.test(homeDirectory) && { homeDirectory }),
     ...(cleanup && { workspaceCleanup: cleanup.after, workspaceBytes: cleanup.bytes }),
+    ...(inventory.leftAccount === true && { leftAccount: true }),
     ...(inventory.workspaceAttach === true && { supportsWorkspaceList: true }),
     ...(inventory.scratchDirectoryManagement === true && { supportsScratchDirectories: true }),
     ...(inventory.projectRemoval === true && { supportsProjectRemoval: true }),

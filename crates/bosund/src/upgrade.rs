@@ -2473,6 +2473,7 @@ pub struct RemoteRelayHandle {
     session_reset_rx: watch::Receiver<u64>,
     reset_tx: watch::Sender<u64>,
     shutdown_tx: watch::Sender<bool>,
+    farewell: Arc<Mutex<Option<String>>>,
     task: JoinHandle<()>,
 }
 
@@ -2512,6 +2513,12 @@ impl RemoteRelayHandle {
         let _ = self.shutdown_tx.send(true);
         let _ = self.task.await;
     }
+
+    /// The same, with one last message if the relay is connected.
+    pub async fn shutdown_with(self, farewell: String) {
+        *self.farewell.lock().unwrap() = Some(farewell);
+        self.shutdown().await;
+    }
 }
 
 /// Persistent auto-reconnecting remote WSS relay transport speaking the exact same
@@ -2541,6 +2548,9 @@ impl RemoteRelaySession {
         let (reset_tx, reset_rx) = watch::channel(0u64);
         let (local_shutdown_tx, local_shutdown_rx) = watch::channel(false);
 
+        let farewell = Arc::new(Mutex::new(None));
+        let last_message = Arc::clone(&farewell);
+
         let loop_parsed = parsed.clone();
         let task = tokio::spawn(async move {
             run_remote_session_loop(
@@ -2553,6 +2563,7 @@ impl RemoteRelaySession {
                 reset_rx,
                 local_shutdown_rx,
                 external_shutdown_rx,
+                last_message,
             )
             .await;
         });
@@ -2564,6 +2575,7 @@ impl RemoteRelaySession {
             session_reset_rx,
             reset_tx,
             shutdown_tx: local_shutdown_tx,
+            farewell,
             task,
         };
 
@@ -2739,6 +2751,8 @@ fn observe_direct(bridge: Option<&DeviceDirectBridge>, text: &str) -> Value {
     message
 }
 
+const FAREWELL_TIMEOUT: Duration = Duration::from_secs(2);
+
 #[allow(clippy::too_many_arguments)]
 async fn run_remote_session_loop(
     opts: RemoteRelayOptions,
@@ -2750,6 +2764,7 @@ async fn run_remote_session_loop(
     mut reset_rx: watch::Receiver<u64>,
     mut local_shutdown_rx: watch::Receiver<bool>,
     mut external_shutdown_rx: watch::Receiver<bool>,
+    farewell: Arc<Mutex<Option<String>>>,
 ) {
     let endpoint = parsed.endpoint();
     let expected_origin_str = parsed.origin();
@@ -2852,6 +2867,10 @@ async fn run_remote_session_loop(
                                 biased;
                                 _ = local_shutdown_rx.changed() => {
                                     if *local_shutdown_rx.borrow() {
+                                        let farewell = farewell.lock().unwrap().take();
+                                        if let Some(text) = farewell {
+                                            let _ = tokio::time::timeout(FAREWELL_TIMEOUT, ws_tx.send(Message::Text(text))).await;
+                                        }
                                         let _ = ws_tx.send(Message::Close(Some(CloseFrame {
                                             code: CloseCode::Normal,
                                             reason: Cow::Borrowed("bye"),

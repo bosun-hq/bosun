@@ -87,8 +87,8 @@ export function useMachineRoster(source: BosunDataSource): MachineRoster {
 
 /** What a list says next to an old machine. */
 export const inactiveLabel = (entry: InactiveMachine): string =>
-  entry.reason === "superseded" ? "已合并" : entry.machine.presenceUnknown ? "状态未知 · 已停用" : "已停用";
+  entry.reason === "superseded" ? "已合并" : entry.reason === "left" ? "已退出账号" : entry.machine.presenceUnknown ? "状态未知 · 已停用" : "已停用";
 
 /** Its name in a list that also has machines in use. */
 export const oldMachineName = (entry: InactiveMachine): string =>
-  `${entry.machine.name}（${entry.reason === "superseded" ? "已合并" : "已停用"}）`;
+  `${entry.machine.name}（${entry.reason === "superseded" ? "已合并" : entry.reason === "left" ? "已退出账号" : "已停用"}）`;

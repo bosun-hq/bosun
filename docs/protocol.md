@@ -8338,6 +8338,10 @@ Git configuration does not change.
 **Project context edits.** A machine advertising `projectContextEdits: true` accepts `project_context_edit` and
 the `context` of a `send` (§5.18). Only literal boolean `true` from a machine counts.
 
+**A machine that left.** A machine that leaves the account while it is connected publishes one last inventory with
+`leftAccount: true`. Clients leave it out of the lists of machines in use, and keep its entry and its threads. The
+next inventory, which the machine publishes when it is back in the account, no longer has the field.
+
 **Moving threads.** A machine advertising `threadMove: true` accepts `thread_move` and the
 `continues` field of `thread_create` (§5.17). Only literal boolean `true` from a machine counts.
 
@@ -10522,7 +10526,7 @@ A desktop app running on the same host as its bundled `bosund` MAY operate witho
   - Conversations that the daemon made before it was in any account are copied to the account it joins, so that they stay in sight after the sign-in. The app says so before the sign-in. The originals stay on the computer.
 - **One account per computer.** If the daemon is in another account, the client asks once: "把这台电脑换到这个账号？". After a yes it detaches the daemon (`local_upgrade_account` with `action: "detach"`), and enrolls it in the new account. After a no nothing changes, and Settings still offers it.
   - Conversations of the old account stay in the daemon's store on this computer. They MUST NOT be copied to the new account, and return when the computer goes back to the old one.
-  - The machine stays in the old account's device list, without access to new content, until a client of that account removes it.
+  - Its last inventory says that it left (`leftAccount`, §11.5). The machine stays in the old account's device list, without access to new content, until a client of that account removes it.
 - On sign-out, account credentials, remote device lists, and account caches are cleared, except the client's device keys for the next sign-in to the same account (§11.8.1), and the desktop client and `bosund` return to local mode without deleting local-mode threads or data belonging to other accounts.
 - The machine's conversations stay readable and usable after it leaves an account. For each thread of that account that the machine wrote, `bosund` opens the records it holds, and seals them again in a local thread of its own. The id and key of that thread are derived from the machine's own secret, the local account and the thread it was made from, so a repeated or interrupted sign-out makes no second one. It continues the same native session in the same folder.
 - These local threads are kept for the account they came from. They MUST NOT be copied to or shown under another account. While the machine is in another account they stay on its disk and are not served. When the machine is back in the account they came from, what was added to them is carried into the original threads, and the local ones are no longer served.

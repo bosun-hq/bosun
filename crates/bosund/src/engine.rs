@@ -7365,6 +7365,8 @@ pub(crate) struct EngineSession {
     pub(crate) last_disc_seq: u64,
     /// The account key that the last inventory of this machine was sealed with.
     pub(crate) published_key: Option<String>,
+    /// This machine is leaving the account, and its inventory says so.
+    pub(crate) left: bool,
     pub(crate) relay_tx: mpsc::UnboundedSender<String>,
     pub(crate) disable_background_probes: bool,
     pub(crate) runtime_probe_override: Option<Vec<DiscoveredRuntime>>,
@@ -7677,6 +7679,9 @@ impl EngineSession {
         crate::context_usage::describe(shared, &mut inventory);
         crate::quota::describe(shared, &mut inventory);
         shared.use_account_ids(self.route, &mut inventory);
+        if self.left {
+            inventory["leftAccount"] = json!(true);
+        }
 
         self.last_disc_seq += 1;
         let seal = |inv: &Value, seq: u64| -> Option<String> {
@@ -7701,6 +7706,16 @@ impl EngineSession {
             return true;
         }
         false
+    }
+
+    /// The last inventory for an account that this machine leaves. It replaces the one that every device of the
+    /// account would otherwise show as a machine that is offline.
+    async fn farewell(&mut self, shared: &EngineShared) -> Option<String> {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        self.relay_tx = tx;
+        self.left = true;
+        self.publish_discovery(shared, false).await;
+        rx.try_recv().ok()
     }
 
     pub(crate) fn send_command_result_value(
@@ -8354,6 +8369,7 @@ fn activate_remote_session(
         account_keys: HashMap::new(),
         last_disc_seq: 0,
         published_key: None,
+        left: false,
         relay_tx: remote_tx,
         disable_background_probes,
         runtime_probe_override,
@@ -8711,7 +8727,14 @@ async fn run_in_process_engine(
                 }
                 let prev_remote = shared.remote_relay.lock().unwrap().take();
                 if let Some(prev) = prev_remote {
-                    prev.shutdown().await;
+                    let farewell = match &mut remote_session {
+                        Some(left) if prev.is_connected() => left.farewell(&shared).await,
+                        _ => None,
+                    };
+                    match farewell {
+                        Some(farewell) => prev.shutdown_with(farewell).await,
+                        None => prev.shutdown().await,
+                    }
                 }
                 *shared.remote_relay_tx.lock().unwrap() = None;
                 shared.account_door.close();
@@ -9507,6 +9530,7 @@ async fn bootstrap_in_process_session(
             account_keys,
             last_disc_seq,
             published_key: None,
+            left: false,
             relay_tx,
             disable_background_probes,
             runtime_probe_override,
@@ -15909,6 +15933,7 @@ done
             account_keys: HashMap::new(),
             last_disc_seq: 0,
             published_key: None,
+            left: false,
             relay_tx,
             disable_background_probes: true,
             runtime_probe_override: None,

@@ -72,6 +72,16 @@ export function MachinePage({ source, machine }: { source: BosunDataSource; mach
 function OldMachine({ old, onRestore }: { old: InactiveMachine; onRestore: () => void }) {
   const joined = old.reason === "superseded" ? old.by.name : undefined;
   const unknown = old.machine.presenceUnknown;
+  if (old.reason === "left") {
+    return (
+      <div className="set-old" data-testid="settings-machine-left-banner">
+        <div>
+          <b>这台电脑已经退出这个账号</b>
+          <p>它的历史会话和用量都还在。它重新加入这个账号后会恢复显示，以后不用了可以移除。</p>
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="set-old" data-testid={joined ? "settings-machine-superseded-banner" : "settings-machine-retired-banner"}>
       <div>

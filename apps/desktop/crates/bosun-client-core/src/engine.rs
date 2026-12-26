@@ -12330,6 +12330,7 @@ const MAX_SITE_PREVIEW_BYTES: u64 = 32 * 1024 * 1024;
 
 /// What the clients read of a machine's inventory with the readers they share (`machine-settings.ts` in client-core).
 const MACHINE_REPORT_KEYS: &[&str] = &[
+    "leftAccount",
     "machineSettings",
     "runtimeUpdateChecks",
     "runtimeBilling",
