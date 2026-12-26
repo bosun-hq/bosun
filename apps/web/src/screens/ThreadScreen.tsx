@@ -199,6 +199,8 @@ export function ThreadScreen({
   const { chat } = usePreferences();
   const snapshot = source.thread(threadId);
   const [highlightedId, setHighlightedId] = useState<string | null>(focusItemId ?? null);
+  const highlightEnds = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => clearTimeout(highlightEnds.current), []);
   const [batchBusy, setBatchBusy] = useState(false);
   /** Where the person sends the notes on this subtask, when not to the usual place. */
   const [pickedNotesTo, setPickedNotesTo] = useState<{ threadId: ThreadId; to: SubtaskReplyTarget }>();
@@ -289,9 +291,8 @@ export function ThreadScreen({
       follow(!view || top >= view.scrollHeight - view.clientHeight - 2);
       el.scrollIntoView({ behavior: "smooth", block: "center" });
     }
-    setTimeout(() => {
-      setHighlightedId(prev => (prev === itemId ? null : prev));
-    }, 2400);
+    clearTimeout(highlightEnds.current);
+    highlightEnds.current = setTimeout(() => setHighlightedId(null), 2400);
   };
 
   const jumpTarget = (itemId: string, className = "") => ({
