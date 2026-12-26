@@ -23,6 +23,7 @@ pub fn explain(error: &EngineError) -> String {
 /// Shows the problem and waits. True if the person wants another try.
 pub fn ask_again(reason: &str) -> bool {
     eprintln!("Bosun Desktop did not start: {reason}");
+    tracing::error!("did not start: {reason}");
     show("Bosun 没能打开", reason)
 }
 

@@ -5,6 +5,7 @@
 pub mod app;
 #[cfg(feature = "gui")]
 pub mod components;
+pub mod app_log;
 pub mod config;
 mod page_storage;
 pub mod runtime_bridge;

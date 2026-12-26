@@ -8,7 +8,7 @@ use bosun_client_core::{AuthState, ClientAction};
 use bosun_desktop::{
     BosunApp, CopyAction, CutAction, DesktopWebHost, LaunchConfig, PasteAction, QuitAppAction,
     RedoAction, RuntimeBridge, SelectAllAction, SwitchModelAction, UndoAction, bind_global_keys, hand_over, init_desktop_engine,
-    resolve_web_dist_dir, startup_problem, traffic_lights, webview,
+    app_log, resolve_web_dist_dir, startup_problem, traffic_lights, webview,
     window_place::{Keeper, Rect, Screen, WindowPlace},
 };
 use gpui::{
@@ -30,6 +30,9 @@ fn main() {
     if config.hand_over {
         std::process::exit(i32::from(!hand_over(&config)));
     }
+    if let Some(dir) = config.persistent_data_dir() {
+        app_log::start(&dir);
+    }
     let (engine, should_auto_connect) = loop {
         match init_desktop_engine(&config) {
             Ok(opened) => break opened,
@@ -44,7 +47,7 @@ fn main() {
         if let Err(err) = bridge.block_on(engine.dispatch(ClientAction::ConnectLiveRelay {
             relay_url,
         })) {
-            eprintln!("Bosun Desktop failed to initiate live relay auto-connect: {err}");
+            tracing::warn!("failed to initiate live relay auto-connect: {err}");
         }
     } else if !config.offline
         && !config.demo

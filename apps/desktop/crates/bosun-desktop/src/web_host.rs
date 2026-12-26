@@ -2200,6 +2200,8 @@ async fn handle_bridge_action(
             | ClientAction::StartDevicePairing { .. }
             | ClientAction::CheckDeviceSponsors
     );
+    // The name only: what an action carries can be private.
+    let action: String = format!("{client_action:?}").chars().take_while(char::is_ascii_alphanumeric).collect();
     match ctx.engine.dispatch(client_action).await {
         Ok(outcome) => {
             let outcome_json = match outcome {
@@ -2380,6 +2382,7 @@ async fn handle_bridge_action(
             write_json_response(stream, 200, "OK", &val).await
         }
         Err(err) => {
+            tracing::warn!(action, %err, "an action failed");
             let (err, code_used) = match err {
                 EngineError::SignInUnfinished(reason) => (*reason, true),
                 err => (err, false),
