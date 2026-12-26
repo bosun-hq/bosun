@@ -67,13 +67,14 @@ jobs:
           if-no-files-found: error
       - name: Build the desktop app with the daemon inside
         env:
-          # Higher than the builds uploaded by hand, the last of which was 61.
+          # Above the last release and below the next one: `build` in nsh.json grows by 1000 with each release.
           BUILD_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
+          release_build="$(bun -p 'require("./apps/client/nsh.json").build')"
           bun scripts/package-desktop-gpui.ts --target macos --out dist/app --codesign - \
             --bosun-cli-bin dist/daemon/bosun-darwin-arm64 \
-            --version "$VERSION" --build "$((BUILD_NUMBER + 100))" --channel rc --release-label "$LABEL"
+            --version "$VERSION" --build "$((release_build - 900 + BUILD_NUMBER))" --channel rc --release-label "$LABEL"
           app=dist/app/Bosun.app
           for binary in "$app/Contents/MacOS/bosun-desktop" "$app/Contents/Helpers/bosun"; do
             test "$(lipo -archs "$binary")" = arm64

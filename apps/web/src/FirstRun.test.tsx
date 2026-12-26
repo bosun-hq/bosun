@@ -132,6 +132,17 @@ it("finishes a sign-in by itself beside the local workspace, without asking for 
   await act(() => vi.advanceTimersByTimeAsync(10_000));
   await waitFor(() => expect(kinds(calls).filter(kind => kind === "startDevicePairing")).toHaveLength(2));
 
+  // The keys came and could not be stored: another try can't help, and it says what can.
+  const pending = bridge.pendingAccount()!;
+  act(() => report({ pending: { ...pending, active: false, notSaved: true, joining: false } }));
+  fireEvent.click(await screen.findByText("登录没有完成，请重新登录"));
+  expect(screen.getByTestId("account-handover-expired")).toHaveTextContent("没能保存登录信息");
+  expect(screen.getByTestId("account-handover-sign-in")).toBeEnabled();
+  await act(() => vi.advanceTimersByTimeAsync(20_000));
+  expect(kinds(calls).filter(kind => kind === "startDevicePairing")).toHaveLength(2);
+  fireEvent.click(screen.getByLabelText("关闭"));
+  act(() => report({ pending }));
+
   act(() =>
     report({
       auth: { kind: "signed_in", accountId: "acc_first", deviceId: "dev_client", email: "user@example.test" },

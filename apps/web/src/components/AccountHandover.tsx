@@ -131,7 +131,11 @@ export function AccountHandoverDialog({
         </div>
 
         {state === "expired" ? (
-          <p>请重新登录。</p>
+          <p data-testid="account-handover-expired">
+            {account.notSaved
+              ? "这台电脑没能保存登录信息。请确认磁盘还有空间，并在系统询问时允许 Bosun 使用钥匙串，然后重新登录。"
+              : "请重新登录。"}
+          </p>
         ) : (
           <p role="status" className="bosun-account-dialog__wait" data-testid="account-handover-state">
             <Loader2 size={14} strokeWidth={2} className="bosun-spin" aria-hidden="true" />

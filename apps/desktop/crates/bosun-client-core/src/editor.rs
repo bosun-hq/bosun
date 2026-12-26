@@ -16,6 +16,9 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 #[cfg(unix)]
+use crate::state::LocalDaemonWork;
+
+#[cfg(unix)]
 use {
     socket2::{Domain, SockAddr, Socket, Type},
     std::{
@@ -885,6 +888,60 @@ pub fn inspect_local_daemon(
     status
 }
 
+/// The turns and terminals of the daemon, which its end would cut off. This comes from its files and processes,
+/// so an earlier version tells it too, and before this app has caught up with it. None if it has no work.
+#[cfg(unix)]
+pub(crate) fn daemon_work(bosun_home: Option<&Path>) -> Option<LocalDaemonWork> {
+    let home = bosun_home.map(Path::to_path_buf).or_else(daemon_state_home)?;
+    let terminals = daemon_pid(&home).is_some_and(has_terminals);
+    match open_turns(&home) {
+        Ok(threads) => (terminals || !threads.is_empty()).then_some(LocalDaemonWork { threads, terminals }),
+        Err(err) => {
+            tracing::warn!(%err, "whether the daemon has open turns is unknown, so it is left alone");
+            Some(LocalDaemonWork { threads: Vec::new(), terminals })
+        }
+    }
+}
+
+/// The threads with a turn. A message stays in delivery until its turn has ended.
+#[cfg(unix)]
+fn open_turns(home: &Path) -> rusqlite::Result<Vec<String>> {
+    let queue = home.join("queue.sqlite");
+    if !queue.exists() {
+        return Ok(Vec::new());
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = rusqlite::Connection::open_with_flags(&queue, flags)?;
+    conn.busy_timeout(Duration::from_millis(500))?;
+    conn.prepare("SELECT DISTINCT thread_id FROM message_queue WHERE status = 'delivering' ORDER BY thread_id")?
+        .query_map([], |row| row.get(0))?
+        .collect()
+}
+
+#[cfg(unix)]
+fn daemon_pid(home: &Path) -> Option<u64> {
+    let record: Value = serde_json::from_str(&read_owner_file(&home.join("bosund.pid"), 8192)?).ok()?;
+    record["pid"].as_u64()
+}
+
+/// Only what the daemon runs in a terminal has one. Its agents do not.
+#[cfg(unix)]
+fn has_terminals(daemon: u64) -> bool {
+    let Ok(output) = Command::new("ps").args(["-A", "-o", "ppid=", "-o", "tty="]).stdin(Stdio::null()).output() else {
+        return true;
+    };
+    lists_terminal_of(daemon, &String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(unix)]
+fn lists_terminal_of(daemon: u64, processes: &str) -> bool {
+    processes.lines().any(|line| {
+        let mut columns = line.split_whitespace();
+        columns.next().and_then(|parent| parent.parse().ok()) == Some(daemon)
+            && columns.next().is_some_and(|tty| !tty.starts_with('?') && tty != "-")
+    })
+}
+
 #[cfg(unix)]
 struct DiskDaemonState {
     device_id: Option<String>,
@@ -1478,6 +1535,33 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn a_daemon_with_a_turn_or_a_terminal_has_work() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(daemon_work(Some(home.path())), None);
+        let queue = rusqlite::Connection::open(home.path().join("queue.sqlite")).unwrap();
+        queue
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE message_queue (thread_id TEXT, status TEXT);
+                 INSERT INTO message_queue VALUES ('thr_done', 'delivered'), ('thr_next', 'queued');",
+            )
+            .unwrap();
+        assert_eq!(daemon_work(Some(home.path())), None, "a message that waits is kept for the new daemon");
+        queue.execute("INSERT INTO message_queue VALUES ('thr_now', 'delivering')", []).unwrap();
+        let work = daemon_work(Some(home.path())).unwrap();
+        assert_eq!((work.threads.as_slice(), work.terminals), (["thr_now".to_owned()].as_slice(), false));
+
+        // Unknown counts as work.
+        queue.execute("DROP TABLE message_queue", []).unwrap();
+        assert!(daemon_work(Some(home.path())).is_some());
+
+        let mac = "    1 ??      \n  501 ??      \n  501 ttys004 \n  900 ttys001 \n";
+        assert!(lists_terminal_of(501, mac) && lists_terminal_of(900, mac));
+        assert!(!lists_terminal_of(1, mac) && !lists_terminal_of(4, mac));
+        assert!(!lists_terminal_of(7, "7 ?\n8 pts/0\n"));
+    }
 
     #[test]
     fn an_app_in_a_place_that_goes_away_installs_no_service() {

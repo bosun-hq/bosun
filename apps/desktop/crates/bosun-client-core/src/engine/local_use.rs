@@ -2,7 +2,7 @@
 //! first run: whether it was used this way, whether the agent page was done, and which account still
 //! waits for the keys of its account.
 
-use super::local_machine::{LocalDaemon, blocking, local_error};
+use super::local_machine::{DaemonUpdate, LocalDaemon, blocking, local_error};
 use super::*;
 use crate::state::LocalMachineFault;
 
@@ -167,9 +167,9 @@ impl ClientEngine {
                     })?;
                 status = daemon.wait(None, |new| !new.paired)?;
             }
-            // A new daemon ends the work of the old one, so that waits for the next start of the app.
-            let replace = daemon.is_outdated(&status)
-                && !status.device_id.as_ref().is_some_and(|id| engine.has_running_threads(id));
+            let update = daemon.update(&status);
+            engine.note_daemon_update(&update);
+            let replace = update == DaemonUpdate::Due;
             if status.running && status.socket_path.is_some() && !replace {
                 return Ok(());
             }
@@ -242,6 +242,20 @@ impl ClientEngine {
             d.pending_account_session = None;
             if let Some(account) = d.state.settings.pending_account.as_mut() {
                 account.active = false;
+            }
+            Ok(())
+        });
+    }
+
+    /// The keys of the account came, but this computer could not store them. Its session was closed with
+    /// their arrival, so another try needs a new sign-in.
+    pub(super) fn sign_in_not_saved(&self) {
+        let _ = self.mutate(|d| {
+            if let Some(account) = d.state.settings.pending_account.as_mut() {
+                account.active = false;
+                account.not_saved = true;
+                account.joining = false;
+                account.code = None;
             }
             Ok(())
         });

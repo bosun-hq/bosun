@@ -245,7 +245,7 @@ The **macOS release candidate** run uploads the app for Apple Silicon with the R
 
 ## Tag release candidates
 
-Use a protected, immutable release tag `vMAJOR.MINOR.PATCH` on the first-parent history of `main`. Before tagging, set the same version in `apps/client/nsh.json`, `apps/bosund/package.json` and `apps/desktop/Cargo.toml`, increment the client's build number, and refresh and commit the Bun lockfile if it changes.
+Use a protected, immutable release tag `vMAJOR.MINOR.PATCH` on the first-parent history of `main`. Before tagging, set the same version in `apps/client/nsh.json`, `apps/bosund/package.json` and `apps/desktop/Cargo.toml`, add 1000 to `build` in `apps/client/nsh.json` (release candidates use the numbers in between, so that macOS always takes the newer app), and refresh and commit the Bun lockfile if it changes.
 
 - Require reviewed pull requests for updates to `main`, including the release workflows, live-tag action and packaging scripts. Block force pushes and branch deletion.
 - Restrict creation of matching release tags to designated release maintainers. Block tag updates and deletion in a separate ruleset that also applies to creators.

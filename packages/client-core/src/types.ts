@@ -1082,7 +1082,9 @@ export interface LocalMachineInfo {
   platform: string;
   step?: LocalMachineStep;
   /** Set only while the background service that should run here has a fault. */
-  fault?: "silent" | "restarting" | "failed" | "misplaced";
+  fault?: "silent" | "restarting" | "failed" | "misplaced" | "updateWaits";
+  /** Set with `updateWaits`: the threads with a turn, and whether a terminal is open. */
+  waitsFor?: { threads: ThreadId[]; terminals: boolean };
 }
 
 export type LocalMachineStep = "installing" | "starting" | "pairing" | "connecting";
@@ -1216,6 +1218,8 @@ export interface BosunDataSource {
   localMachine?(): LocalMachineInfo | null;
   /** `true` installs the background service and adds this computer to the account. */
   answerLocalMachineOffer?(allow: boolean): Promise<void>;
+  /** Updates the background service at once, which ends its turns and terminals. */
+  updateLocalMachine?(): Promise<void>;
   /** Takes this computer out of the account it is in, and adds it to the one signed in to here. */
   switchLocalMachineAccount?(): Promise<void>;
   /** The desktop app has not shown the agents of this computer yet. */

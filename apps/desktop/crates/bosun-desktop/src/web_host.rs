@@ -1300,6 +1300,7 @@ enum DesktopBridgeAction {
     FinishAgentSetup,
     ForgetPendingAccount,
     ReconcileLocalMachine,
+    UpdateLocalMachine,
     DeclineLocalMachine,
     SignOut,
     DeleteAccountCopies,
@@ -2107,6 +2108,7 @@ async fn handle_bridge_action(
         DesktopBridgeAction::FinishAgentSetup => ClientAction::FinishAgentSetup,
         DesktopBridgeAction::ForgetPendingAccount => ClientAction::ForgetPendingAccount,
         DesktopBridgeAction::ReconcileLocalMachine => ClientAction::ReconcileLocalMachine,
+        DesktopBridgeAction::UpdateLocalMachine => ClientAction::UpdateLocalMachine,
         DesktopBridgeAction::DeclineLocalMachine => ClientAction::DeclineLocalMachine,
         DesktopBridgeAction::SignOut => ClientAction::SignOut,
         DesktopBridgeAction::AccountSetting { account_id, key } => {

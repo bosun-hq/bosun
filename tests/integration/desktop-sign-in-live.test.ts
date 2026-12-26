@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { copyFileSync, existsSync, mkdtempSync, rmSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, copyFileSync, existsSync, mkdtempSync, rmSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createDevice, runPairJoiner, WebSocketRendezvous, type DeviceIdentity } from "@bosun/identity";
@@ -318,7 +318,18 @@ describe("signing in is the only step", () => {
       return ids;
     };
     const hideDaemonProgram = (hidden: boolean) => renameSync(...(hidden ? [daemonBin, `${daemonBin}.off`] : [`${daemonBin}.off`, daemonBin]) as [string, string]);
-    return { openApp, signInApp, restart, stopDaemon, freezeDaemon, hideDaemonProgram, daemons, makeUnreadable };
+    /** What a full disk or a refused Keychain does: nothing can be stored among the keys. */
+    const refuseKeys = (refused: boolean) => {
+      const [keys, kept] = [join(root, "app", "credentials.enc"), join(root, "app", "credentials.off")];
+      if (refused) {
+        if (existsSync(keys)) renameSync(keys, kept);
+        mkdirSync(keys);
+      } else {
+        rmSync(keys, { recursive: true });
+        if (existsSync(kept)) renameSync(kept, keys);
+      }
+    };
+    return { openApp, refuseKeys, signInApp, restart, stopDaemon, freezeDaemon, hideDaemonProgram, daemons, makeUnreadable };
   };
 
   test.skipIf(!existsSync(PROBE_BIN) || !existsSync(BOSUND_BIN))(
@@ -450,6 +461,41 @@ describe("signing in is the only step", () => {
       const { live } = await openSession(account, joining.device, (await joining.waitForCompletion()).list.entries);
       await waitFor(() => live.machines().some(m => m.id === machine && m.online));
       expect(active(live)).toHaveLength(3);
+    },
+    120_000,
+  );
+
+  test.skipIf(!existsSync(PROBE_BIN) || !existsSync(BOSUND_BIN))(
+    "a sign-in that this computer cannot store says so, and a new one works",
+    async () => {
+      const mac = computer();
+      const email = "handover-not-saved@example.test";
+      const web = await firstDevice(email);
+      const { app } = await mac.openApp();
+      const signIn = async () => {
+        await app.sendDesktopEmailOtp(origin, email);
+        return (await app.signInDesktopEmailOtp(origin, email, auth.sent.get(email)!)).kind;
+      };
+      expect(await signIn()).toBe("enrollmentRequired");
+      const first = app.pendingAccount()!;
+      // The keys are asked for already, and only their storing fails.
+      const stop = app.subscribe(() => {
+        if (!app.pendingAccount()?.joining) return;
+        stop();
+        mac.refuseKeys(true);
+      });
+      await expect(app.joinDesktopAccount(first)).rejects.toMatchObject({ code: "handover_failed" });
+      expect(app.pendingAccount()).toMatchObject({ email, active: false, notSaved: true, joining: false });
+
+      mac.refuseKeys(false);
+      // The account took this device already, and its keys were kept from before.
+      expect(await signIn()).toBe("signedIn");
+      await waitFor(() => app.connection() === "connected");
+      expect(app.accountId).toBe(web.account);
+      expect(app.pendingAccount()).toBeNull();
+      // The browser and this app: the attempt that failed left no entry behind.
+      await waitFor(() => active(web.live).length === 2);
+      web.live.close();
     },
     120_000,
   );

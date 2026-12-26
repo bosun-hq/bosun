@@ -1225,6 +1225,9 @@ pub struct PendingAccountView {
     pub service_url: String,
     /// False once the session is gone, after a restart for example. The person signs in again then.
     pub active: bool,
+    /// The keys came, but this computer could not store them. The session is used up then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_saved: bool,
     /// A device of the account answered, and the keys are on their way.
     #[serde(default)]
     pub joining: bool,
@@ -1244,6 +1247,18 @@ pub struct LocalMachineView {
     /// Set only while the daemon that should run here has a fault.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fault: Option<LocalMachineFault>,
+    /// Set with `UpdateWaits`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits_for: Option<LocalDaemonWork>,
+}
+
+/// What the end of the daemon would cut off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalDaemonWork {
+    /// The threads with a turn. Empty with no terminals if the daemon did not tell.
+    pub threads: Vec<String>,
+    pub terminals: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1257,6 +1272,8 @@ pub enum LocalMachineFault {
     Failed,
     /// macOS runs the app from a place that is gone later, so no service can be installed from there.
     Misplaced,
+    /// The new version of the daemon waits until the turns and terminals of the running one have ended.
+    UpdateWaits,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

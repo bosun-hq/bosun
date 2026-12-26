@@ -37,13 +37,14 @@ function setup(start: { offer?: LocalMachineOffer | null; local?: LocalMachineIn
     localMachine: () => state.local,
     answerLocalMachineOffer: (allow: boolean) =>
       new Promise<void>((resolve, reject) => calls.push({ allow, resolve, reject })),
+    updateLocalMachine: () => new Promise<void>((resolve, reject) => calls.push({ allow: true, resolve, reject })),
     subscribe: (fn: (ev: DataEvent) => void) => {
       listeners.add(fn);
       return () => listeners.delete(fn);
     },
   });
   render(<App initialSource={source} />);
-  return { calls, change };
+  return { calls, change, source };
 }
 
 const openMachines = () => {
@@ -149,4 +150,27 @@ it("says on every page that the background service gives no answer, and offers a
 
   change({ local: { ...MAC, fault: "misplaced" } });
   expect(screen.getByTestId("local-machine-fault")).toHaveTextContent("应用程序");
+});
+
+it("names what the update of the background service waits for, and asks before it interrupts that", async () => {
+  const { calls, change, source } = setup({ local: MAC, machines: [own] } as Parameters<typeof setup>[0]);
+  const thread = source.threads()[0]!;
+  change({ local: { ...MAC, fault: "updateWaits", waitsFor: { threads: [thread.id], terminals: true } } });
+  const notice = screen.getByTestId("local-machine-fault");
+  expect(notice).toHaveTextContent(`等会话“${thread.title}”和打开的终端结束后会自动更新`);
+
+  fireEvent.click(within(notice).getByTestId("local-machine-update"));
+  const dialog = screen.getByRole("dialog");
+  expect(dialog).toHaveTextContent(`会中断会话“${thread.title}”和打开的终端`);
+  expect(calls).toHaveLength(0);
+  fireEvent.click(within(dialog).getByTestId("local-machine-update-confirm"));
+  await waitFor(() => expect(calls).toHaveLength(1));
+  expect(screen.getByTestId("local-machine-update")).toBeDisabled();
+  await act(async () => calls[0]!.reject(new ProtocolError("local_service_failed", "x")));
+  expect(notice).toHaveTextContent("后台服务没能启动。");
+
+  // A thread that this app has not got yet, and a daemon that did not tell.
+  change({ local: { ...MAC, fault: "updateWaits", waitsFor: { threads: ["thr_new"], terminals: false } } });
+  change({ local: { ...MAC, fault: "updateWaits", waitsFor: { threads: [], terminals: false } } });
+  expect(screen.getByTestId("local-machine-update")).toBeEnabled();
 });

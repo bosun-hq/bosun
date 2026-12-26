@@ -542,6 +542,8 @@ export interface PendingAccount {
   serviceUrl: string;
   /** False once the session is gone; only a new sign-in helps then. */
   active: boolean;
+  /** The keys came, but this computer could not store them. */
+  notSaved?: boolean;
   /** A device of the account answered, and the keys are on their way. */
   joining?: boolean;
   /** The digits that both sides show. Only an earlier version of the app asks its person to compare them. */
@@ -2560,6 +2562,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
 
   async answerLocalMachineOffer(allow: boolean): Promise<void> {
     await this.dispatchAction({ kind: allow ? "reconcileLocalMachine" : "declineLocalMachine" });
+  }
+
+  async updateLocalMachine(): Promise<void> {
+    await this.dispatchAction({ kind: "updateLocalMachine" });
   }
 
   /** Takes this computer out of the account it is in, and adds it to the one signed in to here. */

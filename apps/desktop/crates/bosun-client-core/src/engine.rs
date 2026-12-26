@@ -755,6 +755,8 @@ pub enum ClientAction {
     /// or provisions & enrolls a fresh Mac via the bundled daemon over `pair.sock`.
     /// Sending it is the person's consent to the background daemon.
     ReconcileLocalMachine,
+    /// Updates the daemon of this computer at once, which ends its turns and terminals.
+    UpdateLocalMachine,
     /// The person does not want this computer to run tasks. Nothing is installed or paired.
     DeclineLocalMachine,
     SwitchToDemo,
@@ -1197,6 +1199,7 @@ impl std::fmt::Debug for ClientAction {
             Self::StartLocalDaemon => f.write_str("StartLocalDaemon"),
             Self::SwitchLocalMachineAccount => f.write_str("SwitchLocalMachineAccount"),
             Self::ReconcileLocalMachine => f.write_str("ReconcileLocalMachine"),
+            Self::UpdateLocalMachine => f.write_str("UpdateLocalMachine"),
             Self::DeclineLocalMachine => f.write_str("DeclineLocalMachine"),
             Self::SwitchToDemo => f.write_str("SwitchToDemo"),
             Self::DismissToast { toast_id } => f
@@ -2366,6 +2369,8 @@ struct EngineInner {
     oauth_returned: Arc<Notify>,
     /// Held by who replaces a daemon that gives no answer, until the new one runs.
     daemon_replacement: tokio::sync::Mutex<()>,
+    /// A newer daemon waits for the work of the running one.
+    daemon_update_waits: std::sync::atomic::AtomicBool,
     tx: broadcast::Sender<AppState>,
     watch_tx: watch::Sender<AppState>,
     direct: broadcast::Sender<DirectEvent>,
@@ -2482,6 +2487,7 @@ impl ClientEngine {
             oauth_browser_opener: Mutex::new(Arc::new(open_in_system_browser) as BrowserOpener),
                 oauth_returned: Arc::default(),
                 daemon_replacement: tokio::sync::Mutex::default(),
+                daemon_update_waits: Default::default(),
             tx,
             watch_tx,
             device_removal: Default::default(),
@@ -2903,6 +2909,7 @@ impl ClientEngine {
             oauth_browser_opener: Mutex::new(Arc::new(open_in_system_browser) as BrowserOpener),
                 oauth_returned: Arc::default(),
                 daemon_replacement: tokio::sync::Mutex::default(),
+                daemon_update_waits: Default::default(),
                 tx,
                 watch_tx,
                 device_removal: Default::default(),
@@ -3406,6 +3413,7 @@ impl ClientEngine {
                     email: session.email.clone(),
                     service_url: http_origin.clone(),
                     active: true,
+                    not_saved: false,
                     joining: false,
                     code: None,
                 }))?;
@@ -6613,16 +6621,7 @@ impl ClientEngine {
                             )
                             .is_err()
                             {
-                                engine.set_joining(None);
-                                let _ = engine.mutate(|d| {
-                                    push_toast(
-                                        &mut d.state,
-                                        NoticeTone::Error,
-                                        "新设备初始化失败".into(),
-                                        Some("请退出 Bosun 再打开，然后重新登录。".into()),
-                                    );
-                                    Ok(())
-                                });
+                                engine.sign_in_not_saved();
                                 return;
                             }
                             engine.replace_own_devices(&bg_ws_url, &bg_account, &active_dev_id).await;
@@ -6812,6 +6811,11 @@ impl ClientEngine {
 
             ClientAction::ReconcileLocalMachine => {
                 Ok(ActionOutcome::LocalMachineReconciled(self.connect_local_machine().await?))
+            }
+
+            ClientAction::UpdateLocalMachine => {
+                self.update_local_machine().await?;
+                Ok(ActionOutcome::Ok)
             }
 
             ClientAction::DeclineLocalMachine => {

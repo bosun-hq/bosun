@@ -7,7 +7,7 @@ import {
   type LocalMachineStep,
 } from "@bosun/client-core";
 import { ProtocolError } from "@bosun/protocol";
-import { ActionButton } from "./kit.tsx";
+import { ActionButton, Bullets, Button, Modal } from "./kit.tsx";
 
 /** Runs one answer at a time and keeps its error, for the first question and for Settings. */
 export function useLocalMachineAnswer(onAnswer: (allow: boolean) => Promise<void>) {
@@ -86,11 +86,59 @@ const FAULTS = {
   misplaced: "Bosun 还没有放进“应用程序”文件夹。请退出 Bosun，把它拖进“应用程序”，再从那里打开。",
 } as const;
 
+/** What the update of the background service waits for, as a part of a sentence. */
+function waitsForText(source: BosunDataSource): string {
+  const { threads = [], terminals = false } = source.localMachine?.()?.waitsFor ?? {};
+  const titles = source.threads().filter(thread => threads.includes(thread.id)).map(thread => `“${thread.title}”`);
+  const named = titles.slice(0, 2).join("、");
+  const turns = !threads.length ? "" : named && titles.length === threads.length && threads.length <= 2
+    ? `会话${named}` : `${named ? `会话${named}等 ` : ""}${threads.length} 个会话`;
+  return [turns, terminals && "打开的终端"].filter(Boolean).join("和") || "正在运行的会话或终端";
+}
+
+function UpdateWaitsNotice({ source }: { source: BosunDataSource }) {
+  const [asking, setAsking] = useState(false);
+  const { busy, error, answer } = useLocalMachineAnswer(() => source.updateLocalMachine!());
+  const what = waitsForText(source);
+  return (
+    <div className="bosun-subtask-notice" role="status" data-testid="local-machine-fault">
+      <span style={{ flex: 1, minWidth: 0 }}>{error ?? `后台服务有新版本，等${what}结束后会自动更新。`}</span>
+      {source.updateLocalMachine && (
+        <ActionButton className="btn btn--secondary btn--sm" data-testid="local-machine-update" busy={busy !== null} onClick={() => setAsking(true)}>
+          现在更新
+        </ActionButton>
+      )}
+      {asking && (
+        <Modal
+          id="local-machine-update-dialog"
+          title="现在更新后台服务？"
+          onClose={() => setAsking(false)}
+          footer={request => (
+            <>
+              <Button testId="local-machine-update-cancel" label="取消" variant="tertiary" onClick={request} />
+              <Button testId="local-machine-update-confirm" label="中断并更新" variant="primary" onClick={() => { setAsking(false); void answer(true); }} />
+            </>
+          )}
+        >
+          <Bullets
+            lines={[
+              `会中断${what}`,
+              "正在进行的回复会停在当前位置，会话和已有内容都不会丢，发一条消息就能继续",
+              "终端会关闭，里面正在运行的命令会停止",
+            ]}
+          />
+        </Modal>
+      )}
+    </div>
+  );
+}
+
 /** Says that the background service of this computer has a fault, on every page. */
 export function LocalMachineFaultNotice({ source }: { source: BosunDataSource }) {
   const fault = source.localMachine?.()?.fault;
   const { busy, error, answer } = useLocalMachineAnswer(allow => source.answerLocalMachineOffer!(allow));
   if (!fault) return null;
+  if (fault === "updateWaits") return <UpdateWaitsNotice source={source} />;
   return (
     <div className="bosun-subtask-notice" role="status" data-testid="local-machine-fault">
       <span style={{ flex: 1, minWidth: 0 }}>{error && fault === "failed" ? error : FAULTS[fault]}</span>

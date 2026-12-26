@@ -4,7 +4,7 @@
 //! being taken, and each way to fail has a code that the app explains (`local-machine-text.ts`).
 
 use super::*;
-use crate::state::{LocalMachineFault, LocalMachineStep, LocalMachineView};
+use crate::state::{LocalDaemonWork, LocalMachineFault, LocalMachineStep, LocalMachineView};
 use LocalMachineReconcileOutcome as Outcome;
 
 /// How long a daemon that was just started, or that just left an account, may take to be ready.
@@ -29,6 +29,7 @@ pub(super) fn this_computer() -> LocalMachineView {
         platform: std::env::consts::OS.to_owned(),
         step: None,
         fault: None,
+        waits_for: None,
     }
 }
 
@@ -105,14 +106,31 @@ impl LocalDaemon {
         })
     }
 
+    pub(super) fn update(&self, status: &editor::LocalDaemonStatus) -> DaemonUpdate {
+        if !self.is_outdated(status) {
+            DaemonUpdate::Current
+        } else {
+            editor::daemon_work(self.home.as_deref()).map_or(DaemonUpdate::Due, DaemonUpdate::Waits)
+        }
+    }
+
     /// Whether the daemon that runs is the one of an earlier version of this app.
-    pub(super) fn is_outdated(&self, status: &editor::LocalDaemonStatus) -> bool {
+    fn is_outdated(&self, status: &editor::LocalDaemonStatus) -> bool {
         status.running
             && editor::locate_bundled_bosun_cli(self.cli.as_deref()).filter(|cli| !editor::is_misplaced(cli)).is_some_and(|cli| {
                 editor::is_service_managed(&cli, self.home.as_deref(), self.sockets.as_deref())
                     && editor::bundled_commit(&cli).is_some_and(|commit| status.commit.as_ref() != Some(&commit))
             })
     }
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum DaemonUpdate {
+    /// The one of this app runs, or none.
+    Current,
+    /// An earlier one runs and has work, which a new one would end.
+    Waits(LocalDaemonWork),
+    Due,
 }
 
 /// Runs what blocks (sockets, processes) off the async threads.
@@ -334,22 +352,89 @@ impl ClientEngine {
                 (LocalDaemon::of(&d), local_only)
             };
             // One that is about to end gives no answer for a moment either, and is not to be started again.
-            match self.replace_if_silent(&daemon).await {
-                Ok(true) if !local_only => {
-                    let _ = self.reconcile_local_machine_and_offer(false).await;
-                }
-                Ok(false) if self.has_local_machine_fault() => {
-                    if blocking(move || Ok(daemon.inspect().running)).await.unwrap_or(false) {
+            let replaced = match self.replace_if_silent(&daemon).await {
+                Ok(false) => {
+                    let asked = daemon.clone();
+                    if self.has_local_machine_fault() && blocking(move || Ok(asked.inspect().running)).await.unwrap_or(false) {
                         self.local_machine_fault(None);
                     }
+                    self.finish_daemon_update(&daemon, false).await
                 }
-                _ => {}
+                replaced => replaced,
+            };
+            if matches!(replaced, Ok(true)) && !local_only {
+                let _ = self.reconcile_local_machine_and_offer(false).await;
             }
         }
     }
 
+    /// Updates the daemon although that ends its turns and terminals. The person agreed to it.
+    pub(super) async fn update_local_machine(&self) -> Result<(), EngineError> {
+        #[cfg(unix)]
+        {
+            let (daemon, local_only) = {
+                let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                (LocalDaemon::of(&d), matches!(d.state.auth_state, AuthState::LocalOnly))
+            };
+            if self.finish_daemon_update(&daemon, true).await? && !local_only {
+                self.reconcile_local_machine_and_offer(false).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts the daemon of this app once the earlier one has no work left, or with `now` also before. Whether it did.
+    #[cfg(unix)]
+    async fn finish_daemon_update(&self, daemon: &LocalDaemon, now: bool) -> Result<bool, EngineError> {
+        if !self.inner.daemon_update_waits.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let _alone = self.inner.daemon_replacement.lock().await;
+        let asked = daemon.clone();
+        let (update, status) = blocking(move || {
+            let status = asked.inspect();
+            Ok((asked.update(&status), status))
+        })
+        .await?;
+        if update == DaemonUpdate::Current || !now && update != DaemonUpdate::Due {
+            self.note_daemon_update(&update);
+            return Ok(false);
+        }
+        let new = daemon.clone();
+        let started = blocking(move || {
+            let child = new.start()?;
+            new.wait(child, |new| new.socket_path.is_some() && new.commit != status.commit)
+        })
+        .await;
+        self.note_daemon_update(&DaemonUpdate::Current);
+        if started.is_err() {
+            self.local_machine_fault(Some(LocalMachineFault::Failed));
+        }
+        started.map(|_| true)
+    }
+
+    pub(super) fn note_daemon_update(&self, update: &DaemonUpdate) {
+        let work = match update {
+            DaemonUpdate::Waits(work) => Some(work.clone()),
+            _ => None,
+        };
+        self.inner.daemon_update_waits.store(work.is_some(), std::sync::atomic::Ordering::Relaxed);
+        if work.is_some() {
+            self.local_machine_fault(Some(LocalMachineFault::UpdateWaits));
+        } else {
+            self.clear_local_machine_fault(LocalMachineFault::UpdateWaits);
+        }
+        if work.is_some() || self.state().settings.local_machine.is_some_and(|local| local.waits_for.is_some()) {
+            let _ = self.mutate(|d| {
+                d.state.settings.local_machine.get_or_insert_with(this_computer).waits_for = work;
+                Ok(())
+            });
+        }
+    }
+
+    /// A postponed update is none: it goes when the update is done.
     fn has_local_machine_fault(&self) -> bool {
-        self.state().settings.local_machine.is_some_and(|local| local.fault.is_some())
+        self.state().settings.local_machine.and_then(|local| local.fault).is_some_and(|fault| fault != LocalMachineFault::UpdateWaits)
     }
 
     pub(super) fn local_machine_fault(&self, fault: Option<LocalMachineFault>) {
@@ -483,7 +568,7 @@ impl ClientEngine {
             let daemon = target.daemon.clone();
             blocking(move || {
                 let status = daemon.inspect();
-                Ok((daemon.is_outdated(&status), status))
+                Ok((daemon.update(&status), status))
             })
         };
         let set_running = |running: bool| {
@@ -492,10 +577,10 @@ impl ClientEngine {
                 Ok(())
             });
         };
-        let (mut outdated, mut status) = inspect().await?;
+        let (mut update, mut status) = inspect().await?;
         if status.silent {
             Box::pin(self.replace_if_silent(&target.daemon)).await?;
-            (outdated, status) = inspect().await?;
+            (update, status) = inspect().await?;
         }
         set_running(status.running);
         let mut found = target.classify(&status);
@@ -520,8 +605,8 @@ impl ClientEngine {
                 self.set_local_machine_allowed(true);
             }
         }
-        // A new daemon ends the work of the old one, so that waits for the next start of the app.
-        let replace = outdated && !status.device_id.as_ref().is_some_and(|id| self.has_running_threads(id));
+        self.note_daemon_update(&update);
+        let replace = update == DaemonUpdate::Due;
         if matches!(found, Found::Ours(_)) && status.running && !replace {
             return Ok(Outcome::ReusedExisting { device_id: device.unwrap_or_default() });
         }
@@ -640,12 +725,6 @@ impl ClientEngine {
                 }))
             }
         }
-    }
-
-    /// As far as this app knows. It read that from the daemon or the account before.
-    pub(super) fn has_running_threads(&self, device: &str) -> bool {
-        let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-        d.thread_details.values().any(|t| t.is_running && t.summary.machine_id == device)
     }
 }
 
