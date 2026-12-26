@@ -107,6 +107,7 @@ mod publish_website;
 mod snapshots;
 mod thread_changes;
 mod user_storage;
+mod waiting_records;
 
 pub use direct::{DirectEvent, DirectRequest};
 pub use machine_invite::MachineInviteStage;
@@ -2217,7 +2218,7 @@ struct EngineData {
     /// Buffered `disc` envelopes awaiting account key grants in `Keyring`.
     pending_discoveries: Vec<Value>,
     /// Buffered `rec` envelopes awaiting thread key grants in `Keyring`.
-    pending_records: Vec<(String, Value)>,
+    pending_records: waiting_records::WaitingRecords,
     /// Thread IDs subscribed on the current Relay socket connection (cleared on reconnect).
     subscribed_threads: HashSet<String>,
     /// The subscribed threads whose stored records have all arrived.
@@ -2430,7 +2431,7 @@ impl ClientEngine {
                 pending_dev_entries: Vec::new(),
                 pending_grants: Vec::new(),
                 pending_discoveries: Vec::new(),
-                pending_records: Vec::new(),
+                pending_records: Default::default(),
                 subscribed_threads: HashSet::new(),
                 caught_up_threads: HashSet::new(),
                 thread_record_heads: HashMap::new(),
@@ -2834,7 +2835,7 @@ impl ClientEngine {
             pending_dev_entries: Vec::new(),
             pending_grants: Vec::new(),
             pending_discoveries: Vec::new(),
-            pending_records: Vec::new(),
+            pending_records: Default::default(),
             subscribed_threads: HashSet::new(),
             caught_up_threads: HashSet::new(),
             thread_record_heads: HashMap::new(),
@@ -9335,6 +9336,7 @@ impl ClientEngine {
         let mut trigger_local_reconcile = false;
         let mut lend_identity = false;
         let mut finish_removal = None;
+        let mut local_removed = false;
         let _ = self.mutate(|d| {
             if !d.relay_handle.as_ref().is_some_and(|current| current.is_same(from)) {
                 return Ok(());
@@ -9429,6 +9431,7 @@ impl ClientEngine {
                             drain_verified_records(d, &self.inner.store);
                             retry_deferred_meta(d, &self.inner.store, true);
                             queue_thread_subscriptions(d, unlocked, &mut outbound);
+                            local_removed = local_machine::takes_removal(d);
                             if d.devs_synced {
                                 ended_threads::follow_removed_writers(d, &mut outbound);
                                 finish_removal = device_removal::help_after(d, false);
@@ -9640,11 +9643,10 @@ impl ClientEngine {
                     } => {
                         if !ended_threads::collect_record(d, &thread, &envelope)
                             && !snapshots::take_record(self, d, &thread, &envelope, &mut outbound)
-                            && d.pending_records.len() < 4096
                         {
-                            d.pending_records.push((thread, envelope));
+                            d.pending_records.add(thread.clone(), envelope);
+                            drain_thread_records(d, &self.inner.store, &thread);
                         }
-                        drain_verified_records(d, &self.inner.store);
                     }
                     RelayWireMessage::PageEnd { thread, epoch, more } => {
                         // Note: `apps/account` sends all catch-up pages automatically on a single
@@ -9886,6 +9888,9 @@ impl ClientEngine {
         }
         if lend_identity {
             self.lend_identity();
+        }
+        if local_removed {
+            self.offer_to_join_again();
         }
         if trigger_local_reconcile {
             let engine = self.clone();
@@ -10741,111 +10746,81 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
 /// Strictly verifies & decrypts buffered `rec` envelopes using `parse_record_envelope`,
 /// `Keyring::thread_writer`, `DeviceList::require_known` + revocation cutoff enforcement,
 /// `Keyring::thread_key`, `open_record`, and hash-chain + reconnect `(epoch, seq)` dedup.
+/// Applies what can be applied after a new key or a change of the device list.
 fn drain_verified_records(d: &mut EngineData, store_mutex: &Mutex<Option<LocalStore>>) {
-    if d.device_list.as_ref().and_then(|l| l.head()).is_none() || d.keyring.is_none() {
-        return;
+    for thread in d.pending_records.threads() {
+        drain_thread_records(d, store_mutex, &thread);
     }
+}
 
+fn drain_thread_records(d: &mut EngineData, store_mutex: &Mutex<Option<LocalStore>>, thread: &str) {
     let mut applied_any = false;
-    loop {
+    // Without the thread's key its records wait for the grant.
+    while d.device_list.as_ref().is_some_and(|list| list.head().is_some())
+        && d.keyring.as_ref().is_some_and(|keyring| keyring.thread_writer(thread).is_some())
+    {
+        // Only the first record of all starts a thread here. `snapshots` starts it at a later epoch.
+        let last = d.thread_record_heads.get(thread).map(|(epoch, seq, ..)| (*epoch, *seq));
         let mut progressed = false;
-        let mut remaining = Vec::new();
-        let batch = std::mem::take(&mut d.pending_records);
-        let mut parsed: Vec<(String, Value, bosun_protocol::RecordEnvelope)> = Vec::new();
-        for (outer_thread, raw) in batch {
-            let Ok(env) = parse_record_envelope(&raw) else {
-                continue;
-            };
-            if !outer_thread.is_empty() && env.thread != outer_thread {
-                continue;
+        let mut waiting = Vec::new();
+        for raw in d.pending_records.take_next(thread, last) {
+            match open_next_record(d, thread, &raw) {
+                NextRecord::Opened(record) if !progressed => {
+                    progressed = true;
+                    apply_opened_record(d, store_mutex, *record);
+                }
+                NextRecord::Waits => waiting.push(raw),
+                _ => {}
             }
-            parsed.push((outer_thread, raw, env));
         }
-        parsed.sort_by_key(|(_, _, env)| (env.epoch, env.seq));
-
-        for (outer_thread, raw, env) in parsed {
-            let (list, keyring) = (d.device_list.as_ref().unwrap(), d.keyring.as_ref().unwrap());
-
-            // Missing thread key -> buffer until verified thread grant arrives.
-            let Some(thread_key) = keyring.thread_key(&env.thread, &env.key, env.epoch) else {
-                remaining.push((outer_thread, raw));
-                continue;
-            };
-
-            // Preserve strict writer authorization from verified grant's `ThreadKeyAuthority`.
-            if keyring.thread_writer(&env.thread) != Some(env.author.as_str()) {
-                continue;
-            }
-
-            // Preserve strict `DeviceList` membership & machine role check.
-            let Ok(author) = list.require_known(&env.author, Some(DeviceRole::Machine)) else {
-                continue;
-            };
-
-            // `ended_threads` checks the records of a removed machine against the signed cutoff.
-            if author.revoked_seq.is_some() {
-                continue;
-            }
-
-            // Verify Ed25519 signature + XChaCha20-Poly1305 AEAD & AAD.
-            let Ok((body, hash)) = open_record::<RecordBody>(&env, &author.sign, thread_key) else {
-                continue;
-            };
-
-            // Hash-chain continuity & reconnect deduplication (0 duplicate cards on replay!).
-            if let Some((last_epoch, last_seq, last_hash, _)) =
-                d.thread_record_heads.get(&env.thread)
-            {
-                let (last_epoch, last_seq, last_hash) = (*last_epoch, *last_seq, *last_hash);
-                if (env.epoch, env.seq) <= (last_epoch, last_seq) {
-                    continue;
-                }
-                if env.epoch == last_epoch {
-                    if env.seq > last_seq + 1 {
-                        // Out-of-order future record in same epoch -> hold until gap fills.
-                        remaining.push((outer_thread, raw));
-                        continue;
-                    }
-                    if env.prev != b64u(&last_hash) {
-                        continue;
-                    }
-                } else if env.epoch == last_epoch + 1 {
-                    // Epoch switch (§7): seq == 1 of epoch+1 chains to head hash of `last_epoch`.
-                    if env.seq > 1 {
-                        remaining.push((outer_thread, raw));
-                        continue;
-                    }
-                    if env.prev != b64u(&last_hash) {
-                        continue;
-                    }
-                } else {
-                    remaining.push((outer_thread, raw));
-                    continue;
-                }
-            } else {
-                // Only the first record of all starts a thread here. `snapshots` starts it at a later epoch.
-                if (env.epoch, env.seq) != (0, 1) {
-                    remaining.push((outer_thread, raw));
-                    continue;
-                }
-                if env.prev != b64u(&genesis_hash()) {
-                    continue;
-                }
-            }
-
-            progressed = true;
-            let record = OpenedRecord { envelope: env, body, hash };
-            apply_opened_record(d, store_mutex, record);
-        }
-
-        d.pending_records = remaining;
         if !progressed {
+            waiting.into_iter().for_each(|raw| d.pending_records.add(thread.to_owned(), raw));
             break;
         }
         applied_any = true;
     }
+    d.pending_records.trim();
     if applied_any {
         let _ = sync_keep_awake(d);
+    }
+}
+
+enum NextRecord {
+    Opened(Box<OpenedRecord>),
+    /// Its key or the last records of the epoch before it have not come yet.
+    Waits,
+    Refused,
+}
+
+/// Checks a record whose position follows the thread's last one.
+fn open_next_record(d: &EngineData, thread: &str, raw: &Value) -> NextRecord {
+    let (Some(list), Some(keyring), Ok(env)) = (&d.device_list, &d.keyring, parse_record_envelope(raw)) else {
+        return NextRecord::Refused;
+    };
+    // Preserve strict writer authorization from verified grant's `ThreadKeyAuthority`.
+    if env.thread != thread || keyring.thread_writer(thread) != Some(env.author.as_str()) {
+        return NextRecord::Refused;
+    }
+    let Some(thread_key) = keyring.thread_key(thread, &env.key, env.epoch) else {
+        return NextRecord::Waits;
+    };
+    // Preserve strict `DeviceList` membership & machine role check.
+    // `ended_threads` checks the records of a removed machine against the signed cutoff.
+    let Some(author) =
+        list.require_known(&env.author, Some(DeviceRole::Machine)).ok().filter(|author| author.revoked_seq.is_none())
+    else {
+        return NextRecord::Refused;
+    };
+    // Hash chain. Seq 1 of a new epoch (§7) follows the last record of the epoch before.
+    let prev = d.thread_record_heads.get(thread).map_or_else(genesis_hash, |(_, _, hash, _)| *hash);
+    if env.prev != b64u(&prev) {
+        let (epoch, seq) = d.thread_record_heads.get(thread).map_or((0, 0), |(epoch, seq, ..)| (*epoch, *seq));
+        return if (env.epoch, env.seq) == (epoch, seq + 1) { NextRecord::Refused } else { NextRecord::Waits };
+    }
+    // Verify Ed25519 signature + XChaCha20-Poly1305 AEAD & AAD.
+    match open_record::<RecordBody>(&env, &author.sign, thread_key) {
+        Ok((body, hash)) => NextRecord::Opened(Box::new(OpenedRecord { envelope: env, body, hash })),
+        Err(_) => NextRecord::Refused,
     }
 }
 

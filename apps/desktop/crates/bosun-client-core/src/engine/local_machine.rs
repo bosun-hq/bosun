@@ -232,6 +232,16 @@ impl Target {
     }
 }
 
+/// Whether the account no longer has this computer. True once for each removal.
+pub(super) fn takes_removal(d: &mut EngineData) -> bool {
+    let (Some(local), Some(list)) = (&d.local_machine_device_id, &d.device_list) else { return false };
+    let removed = list.get(local).is_some_and(|device| device.revoked_seq.is_some());
+    if removed {
+        d.local_machine_device_id = None;
+    }
+    removed
+}
+
 /// Lets the next look at the daemon happen, however this one ends.
 struct InFlight(ClientEngine);
 
@@ -578,6 +588,21 @@ impl ClientEngine {
 
     /// With `agreed` false, which is the check after each connection, it starts or enrolls the daemon only if the
     /// person agreed before; otherwise it offers to.
+    /// This computer was just taken out of the account. It can come back at once, but only when the person asks.
+    pub(super) fn offer_to_join_again(&self) {
+        self.set_local_machine_allowed(false);
+        let engine = self.clone();
+        tokio::spawn(async move {
+            // The app may be looking at the daemon just now.
+            for _ in 0..50 {
+                match engine.reconcile_local_machine_and_offer(false).await {
+                    Ok(Outcome::Skipped) => tokio::time::sleep(Duration::from_millis(200)).await,
+                    _ => return,
+                }
+            }
+        });
+    }
+
     pub(super) async fn reconcile_local_machine_and_offer(&self, agreed: bool) -> Result<Outcome, EngineError> {
         let result = self.reconcile_local_machine_if_allowed(agreed).await;
         let offer = match &result {

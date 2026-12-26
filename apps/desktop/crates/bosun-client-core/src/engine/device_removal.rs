@@ -52,7 +52,7 @@ fn cutoff(d: &EngineData, writer: &str) -> Result<Vec<CutoffItem>, EngineError> 
             continue;
         }
         if !d.caught_up_threads.contains(&thread)
-            || d.pending_records.iter().any(|(waiting, _)| *waiting == thread)
+            || d.pending_records.contains(&thread)
         {
             return Err(unverified());
         }
@@ -170,9 +170,11 @@ impl ClientEngine {
     async fn take_device_list(&self, change: ListChange) {
         let ListChange { device, list, .. } = change;
         let mut outbound = Vec::new();
+        let mut local_removed = false;
         let _ = self.mutate(|d| {
             if active_account_id(d) == list.account() && d.identity.device == device.device {
                 apply_verified_dev_entries(d, list.entries().to_vec(), &self.inner.store);
+                local_removed = local_machine::takes_removal(d);
                 ended_threads::follow_removed_writers(d, &mut outbound);
                 if let Some(rh) = d.relay_handle.clone() {
                     outbound.push((rh, OutboundSyncAction::RequestGrants { after: d.grant_cursor }));
@@ -181,6 +183,9 @@ impl ClientEngine {
             Ok(())
         });
         send_outbound(outbound).await;
+        if local_removed {
+            self.offer_to_join_again();
+        }
     }
 }
 

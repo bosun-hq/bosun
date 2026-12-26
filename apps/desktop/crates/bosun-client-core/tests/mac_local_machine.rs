@@ -1523,6 +1523,30 @@ async fn first_run_enrolls_the_daemon_and_a_restart_reuses_it(cli: PathBuf, used
         return;
     }
 
+    // Taken out of the account, the computer is offered again while the app stays open, and comes back as a new device.
+    if !stopped {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while restarted.dispatch(ClientAction::RemoveDevice { device_id: enrolled_device_id.clone() }).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            while restarted.state().settings.local_machine_offer != Some(LocalMachineOffer::Available) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the app offers to join again");
+        let joined = restarted.reconcile_local_machine().await.expect("the computer comes back");
+        let LocalMachineReconcileOutcome::AutoEnrolled { device_id } = joined else { panic!("{joined:?}") };
+        assert_ne!(device_id, enrolled_device_id);
+        tokio::time::timeout(Duration::from_secs(12), async {
+            while !restarted.state().machines.iter().any(|m| m.id == device_id && m.online && m.is_local) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("it is online again");
+    }
+
     // 3. Signing out takes the daemon out of the account, and the computer goes on in local use.
     if stopped {
         drop(LocalDaemonShutdownGuard(sock_dir.0.clone()));

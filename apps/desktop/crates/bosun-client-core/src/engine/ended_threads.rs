@@ -195,8 +195,7 @@ fn drop_threads(
     d.state.threads.retain(|t| !gone.contains(&t.id));
     d.state.subtasks.retain(|t| !gone.contains(&t.thread_id));
     d.state.incoming_tasks.retain(|t| !gone.contains(&t.thread_id));
-    d.pending_records
-        .retain(|(thread, _)| !gone.contains(thread));
+    d.pending_records.retain(|thread| !gone.contains(thread));
     d.pending_outbound_meta
         .retain(|entry| !gone.contains(&entry.thread_id));
     let cached = d.verified_grant_envelopes.len();
