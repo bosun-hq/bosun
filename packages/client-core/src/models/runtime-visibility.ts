@@ -234,7 +234,16 @@ export function runtimeCatalogs(
   machine: Pick<Machine, "runtimes" | "disabledRuntimes" | "blockedRuntimes"> | null | undefined,
   now = Date.now(),
 ): ModelCatalog[] {
-  return visibleMachineRuntimes(machine).map(row => {
+  return catalogsOf(visibleMachineRuntimes(machine), now);
+}
+
+/** The models of `unreadRuntimes`, to name what is picked already. */
+export function unreadCatalogs(machine: Parameters<typeof runtimeCatalogs>[0]): ModelCatalog[] {
+  return catalogsOf(unreadRuntimes(machine), Date.now());
+}
+
+function catalogsOf(rows: readonly RuntimeSummary[], now: number): ModelCatalog[] {
+  return rows.map(row => {
     const meta = runtimeMeta(row.id);
     const models: ModelOption[] = (row.models ?? []).map(m => ({
       id: m.id,

@@ -8970,6 +8970,15 @@ async fn run_in_process_engine(
                         info!("an agent's CLI or sign-in changed");
                         refresh_interval.reset_immediately();
                     }
+                    // Antigravity has a check of its own, which can stay without an answer for good.
+                    let is_unread = shared.cached_runtimes.lock().unwrap().iter().any(|rt| {
+                        rt.installed && rt.id != RuntimeId::Agy && rt.summary.login == LoginState::Unknown
+                            && rt.summary.api_key_auth != Some(true)
+                    });
+                    if shared.runtime_watch.lock().unwrap().read_again(is_unread, Utc::now().timestamp_millis()) {
+                        info!("reading an agent's sign-in again");
+                        refresh_interval.reset_immediately();
+                    }
                 }
                 let _ = shared.tick_automation(Utc::now().timestamp_millis());
             }

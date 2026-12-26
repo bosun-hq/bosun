@@ -17,6 +17,9 @@ const SIGN_IN_MS: i64 = 25_000;
 /// The same when nothing about it changed for `RECENT_MS`.
 const IDLE_SIGN_IN_MS: i64 = 2 * 60_000;
 const RECENT_MS: i64 = 15 * 60_000;
+/// How soon a sign-in that could not be read is read again. Each further try waits twice as long.
+const UNREAD_MS: i64 = 10_000;
+const MAX_UNREAD_MS: i64 = 10 * 60_000;
 
 type Stamp = Option<(SystemTime, u64, u64, i64)>;
 
@@ -39,6 +42,8 @@ pub(crate) struct Watch {
     checked_at: i64,
     again_at: Option<i64>,
     agy_changed_at: i64,
+    /// When to read a sign-in again that could not be read, and how long the wait was.
+    unread: Option<(i64, i64)>,
 }
 
 #[derive(PartialEq)]
@@ -107,6 +112,21 @@ impl Watch {
         before.claude_account != after.claude_account || before.claude_signed_in != after.claude_signed_in
     }
 
+    /// Whether to read the sign-ins again, because one of them `is_unread`.
+    pub(crate) fn read_again(&mut self, is_unread: bool, now: i64) -> bool {
+        if !is_unread {
+            self.unread = None;
+            return false;
+        }
+        let (at, wait) = *self.unread.get_or_insert((now + UNREAD_MS, UNREAD_MS));
+        if now < at {
+            return false;
+        }
+        let wait = (wait * 2).min(MAX_UNREAD_MS);
+        self.unread = Some((now + wait, wait));
+        true
+    }
+
     /// How long to wait before asking Antigravity again whether the person signed in.
     pub(crate) fn agy_sign_in_interval(&self, now: i64) -> i64 {
         if now - self.agy_changed_at < RECENT_MS { SIGN_IN_MS } else { IDLE_SIGN_IN_MS }
@@ -162,6 +182,17 @@ mod tests {
             assert!(check(&mut watch));
             assert!(!check(&mut watch));
         }
+    }
+
+    #[test]
+    fn a_sign_in_that_could_not_be_read_is_read_again_soon_and_then_less_often() {
+        let mut watch = Watch::default();
+        let mut tries = |is_unread: bool, from: i64, seconds: i64| -> Vec<i64> {
+            (0..seconds).filter(|second| watch.read_again(is_unread, (from + second) * 1000)).collect()
+        };
+        assert_eq!(tries(true, 0, 100), [10, 30, 70]);
+        assert!(tries(false, 100, 10).is_empty());
+        assert_eq!(tries(true, 110, 20), [10], "a new failure starts over");
     }
 
     #[test]

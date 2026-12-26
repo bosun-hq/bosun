@@ -6,6 +6,7 @@ import {
   modelChoiceParts,
   runtimeCatalogs,
   runtimeMeta,
+  unreadCatalogs,
   unreadRuntimes,
   type Machine,
   type ModelCatalog,
@@ -187,9 +188,11 @@ export function ModelPicker({
     return () => clearTimeout(timer);
   }, [draftEffort, reportedEffort, busy, error]);
 
-  const visibleChoice = Boolean(value && catalogs.some(c => c.runtimeId === value.runtimeId));
-  const triggerParts = value && visibleChoice ? modelChoiceParts(value, catalogs) : null;
-  const triggerLabel = value && visibleChoice ? formatModelChoiceLabel(value, catalogs) : "选择模型";
+  // What is picked keeps its name while its agent's sign-in cannot be read.
+  const named = useMemo(() => [...catalogs, ...unreadCatalogs(machine)], [catalogs, machine]);
+  const visibleChoice = Boolean(value && named.some(c => c.runtimeId === value.runtimeId));
+  const triggerParts = value && visibleChoice ? modelChoiceParts(value, named) : null;
+  const triggerLabel = value && visibleChoice ? formatModelChoiceLabel(value, named) : "选择模型";
 
   const applyChoice = (choice: ModelChoice, closeAfter: boolean): Promise<void> | undefined => {
     if (inFlight.current) return;

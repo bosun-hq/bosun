@@ -216,6 +216,7 @@ it("keeps the agent used last while the machine cannot tell whether it is signed
   const create = vi.spyOn(demo, "createThread");
   open();
   write("看一下测试");
+  expect(screen.getByTestId("model-trigger")).toHaveTextContent(/opus/i);
   await act(async () => void fireEvent.click(screen.getByTestId("send-btn")));
   expect(create).toHaveBeenCalledWith(expect.objectContaining({ runtimeId: "claude", model: "opus" }));
 });

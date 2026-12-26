@@ -119,6 +119,14 @@ impl RuntimeStatusView {
     pub fn is_visible(&self) -> bool {
         self.installed && self.enabled && self.is_signed_in() && self.healthy
     }
+
+    /// Whether a thread may start on it. The machine could not read the sign-in of some that are not visible, and
+    /// tells by itself when they turn out to be signed out. One it stopped (`buildState`) starts nothing.
+    pub fn may_start(&self) -> bool {
+        let stopped = self.reported.as_ref().is_some_and(|row| row.get("buildState").is_some());
+        self.is_visible()
+            || (self.installed && self.enabled && !stopped && (self.is_signed_in() || self.login_probe_failed))
+    }
 }
 
 /// Enforces the Bosun runtime visibility rule (`installed && enabled && logged_in && healthy`).

@@ -85,7 +85,7 @@ use crate::state::{
     LocalMachineOffer, PendingAccountView, SecretDelivery, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode,
     ThreadBadge, ThreadDetailView, ThreadMoveState, ThreadMoveView, ThreadProjectView,
     RunUsageView, TurnView, ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle,
-    UsageSnapshotView, WakeJobView, visible_runtimes,
+    UsageSnapshotView, WakeJobView,
 };
 
 mod account_choices;
@@ -119,7 +119,8 @@ pub enum EngineError {
     ThreadNotFound(String),
     #[error("Machine not found: {0}")]
     MachineNotFound(String),
-    #[error("Runtime '{0:?}' is not available/visible on machine '{1}'")]
+    /// With the name of the machine.
+    #[error("{agent} 在 {machine} 上现在不能用：没有安装、没有登录，或者已停用。请到“设置 → 运行时”查看。", agent = .0.metadata().display_name, machine = .1)]
     RuntimeUnavailable(RuntimeId, String),
     #[error("Request not found: {0}")]
     RequestNotFound(String),
@@ -4430,13 +4431,11 @@ impl ClientEngine {
                         .ok_or_else(|| EngineError::MachineNotFound(req.machine_id.clone()))?
                         .clone();
 
-                    // Enforce Bosun iron rule: only visible runtimes may be used to start a thread.
-                    let rt = visible_runtimes(&machine)
-                        .into_iter()
-                        .find(|r| r.id == req.runtime)
-                        .ok_or_else(|| {
-                            EngineError::RuntimeUnavailable(req.runtime, req.machine_id.clone())
-                        })?;
+                    let rt = machine
+                        .runtimes
+                        .iter()
+                        .find(|r| r.id == req.runtime && r.may_start())
+                        .ok_or_else(|| EngineError::RuntimeUnavailable(req.runtime, machine.name.clone()))?;
 
                     let model = req
                         .model
@@ -6204,7 +6203,7 @@ impl ClientEngine {
                         .runtimes
                         .iter_mut()
                         .find(|r| r.id == runtime)
-                        .ok_or_else(|| EngineError::RuntimeUnavailable(runtime, machine_id.clone()))?;
+                        .ok_or_else(|| EngineError::RuntimeUnavailable(runtime, machine.name.clone()))?;
                     rt.enabled = enabled;
                     Ok(ActionOutcome::Ok)
                 })

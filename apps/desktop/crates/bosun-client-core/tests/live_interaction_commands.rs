@@ -106,10 +106,16 @@ async fn live_answers_batch_approvals_and_messages_reach_the_daemon_without_loca
             "runtimes": [{
                 "id": "claude",
                 "installed": true,
-                "login": "logged_in",
+                // The machine could not read it. A thread starts all the same.
+                "login": "unknown",
                 "healthy": true,
                 "version": "2.1.48",
                 "models": [{ "id": "claude-sonnet-4-6", "label": "Claude Sonnet 4.6", "default": true }]
+            }, {
+                "id": "codex",
+                "installed": true,
+                "login": "logged_out",
+                "healthy": true,
             }],
             "projects": [],
         }),
@@ -457,14 +463,14 @@ async fn live_answers_batch_approvals_and_messages_reach_the_daemon_without_loca
     })
     .await;
 
-    let created = engine
-        .dispatch(ClientAction::CreateThread(CreateThreadRequest {
+    let create = |runtime| {
+        engine.dispatch(ClientAction::CreateThread(CreateThreadRequest {
             machine_id: machine_id.device.clone(),
             project_id: None,
             workspace_mode: WorkspaceMode::Scratch,
             base: None,
             worktree: None,
-            runtime: RuntimeId::Claude,
+            runtime,
             model: None,
             permission_mode: PermissionMode::AutoEdit,
             title: Some("Live Interaction Thread".into()),
@@ -477,8 +483,10 @@ async fn live_answers_batch_approvals_and_messages_reach_the_daemon_without_loca
             ticket: None,
             tickets: vec![],
         }))
-        .await
-        .unwrap();
+    };
+    let refused = create(RuntimeId::Codex).await.unwrap_err().to_string();
+    assert!(refused.starts_with("Codex 在 Live Interaction Mac 上现在不能用"), "{refused}");
+    let created = create(RuntimeId::Claude).await.unwrap();
     let ActionOutcome::ThreadCreated { thread_id } = created else {
         panic!("expected ThreadCreated");
     };
