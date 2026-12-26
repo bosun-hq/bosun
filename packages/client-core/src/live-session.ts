@@ -114,6 +114,7 @@ import {
 } from "@bosun/protocol";
 import {
   compileStaticSiteBundle,
+  rememberSite,
   MAX_WEB_SINGLE_ARTIFACT_BYTES,
   MAX_WEB_SITE_ARCHIVE_BYTES,
 } from "./artifact-bundle.ts";
@@ -183,6 +184,7 @@ import type {
   ApprovalItem,
   ApprovalReceipt,
   ArtifactItem,
+  ArtifactSite,
   AttentionItem,
   BosunDataSource,
   ConnectionState,
@@ -1132,6 +1134,7 @@ export class WebLiveSession implements BosunDataSource {
     { threadId: ThreadId; data: Extract<ArtifactRecordData, { state: "active" }> }
   >();
   private readonly artifactPreviewLoads = new Map<string, Promise<void>>();
+  private readonly artifactSites = new Map<string, ArtifactSite>();
   private threadDeleteSupported = false;
   private readonly verifiedThreadHeaders = new Map<
     ThreadId,
@@ -1487,6 +1490,7 @@ export class WebLiveSession implements BosunDataSource {
     this.clearAllAutomationCaches();
     this.verifiedArtifacts.clear();
     this.artifactPreviewLoads.clear();
+    this.artifactSites.clear();
     this.threadDeleteSupported = false;
     this.onlineDevices.clear();
     this.hasPresenceRoster = false;
@@ -5861,6 +5865,10 @@ export class WebLiveSession implements BosunDataSource {
       ?? new UserS3Client(config, { ...(this.fetchImpl ? { fetch: this.fetchImpl as typeof fetch } : {}) });
   }
 
+  artifactSite(threadId: ThreadId, artifactId: string): ArtifactSite | undefined {
+    return this.artifactSites.get(`${threadId}:${artifactId}`);
+  }
+
   async loadArtifactPreview(threadId: ThreadId, artifactId: string): Promise<void> {
     const artKey = `${threadId}:${artifactId}`;
     const snap = this.threadsMap.get(threadId);
@@ -5971,6 +5979,7 @@ export class WebLiveSession implements BosunDataSource {
           ...(data.entry ? { entry: data.entry } : {}),
         });
         previewHtml = compiled.html;
+        rememberSite(this.artifactSites, artKey, { version: data.version, archive: plaintext, entry: compiled.entry });
       } else if (isHtml) {
         previewHtml = new TextDecoder("utf-8", { fatal: false }).decode(plaintext);
       } else {

@@ -15,6 +15,7 @@ import { AboutPage } from "../settings/AboutPage.tsx";
 import { AccountPage } from "../settings/AccountPage.tsx";
 import { ImportPage } from "../settings/ImportPage.tsx";
 import { PrivacyPage } from "../settings/PrivacyPage.tsx";
+import { PublishPage } from "../settings/PublishPage.tsx";
 import { StoragePage } from "../settings/StoragePage.tsx";
 import { StateDot } from "../settings/parts.tsx";
 import { MachinePage } from "../settings/MachinePage.tsx";
@@ -49,6 +50,7 @@ export type DesktopSettingsSection =
   | "mcp"
   | "notifications"
   | "storage"
+  | "publish"
   | "import"
   | "about";
 
@@ -70,7 +72,7 @@ const NAVIGATION: readonly NavItem[] = [
   { id: "general", label: "通用与外观", group: 2, keywords: "主题 配色 深色 浅色 跟随系统 发送快捷键 快捷键" },
   { id: "chat", label: "对话与通知", group: 2, keywords: "聊天 排队 插话 通知 Web Push 推送 锁屏" },
   { id: "usage-sources", label: "用量与来源", group: 3, keywords: "用量 图表样式 泳道 堆叠 累计 矩阵 来源" },
-  { id: "privacy", label: "隐私、存储与导入", group: 3, keywords: "隐私与加密 端到端加密 中继 存储 S3 附件 导入 历史会话 关于 版本" },
+  { id: "privacy", label: "隐私、存储与导入", group: 3, keywords: "隐私与加密 端到端加密 中继 存储 S3 附件 发布网站 导入 历史会话 关于 版本" },
 ];
 
 const PARENT_OF: Partial<Record<DesktopSettingsSection, DesktopSettingsPageId>> = {
@@ -78,6 +80,7 @@ const PARENT_OF: Partial<Record<DesktopSettingsSection, DesktopSettingsPageId>> 
   mcp: "permissions",
   notifications: "chat",
   storage: "privacy",
+  publish: "privacy",
   import: "privacy",
   about: "privacy",
 };
@@ -94,6 +97,7 @@ const SUB_TABS: Partial<Record<DesktopSettingsPageId, readonly { id: DesktopSett
   privacy: [
     { id: "privacy", label: "隐私与加密" },
     { id: "storage", label: "存储" },
+    { id: "publish", label: "发布网站" },
     { id: "import", label: "导入" },
     { id: "about", label: "关于" },
   ],
@@ -246,7 +250,8 @@ export function DesktopSettingsPage({
   const localPending = localMachinePending(source);
   const compact = windowWidth < 768;
   const pageTitle = NAVIGATION.find(item => item.id === currentPage)?.label ?? "设置";
-  const subTabs = SUB_TABS[currentPage] ?? [];
+  // 发布网站 is only there where the client can do it.
+  const subTabs = (SUB_TABS[currentPage] ?? []).filter(tab => tab.id !== "publish" || source.websites);
 
   const q = search.trim().toLowerCase();
   const matches = (text: string) => text.toLowerCase().includes(q);
@@ -259,7 +264,7 @@ export function DesktopSettingsPage({
   const nothingListed = Boolean(q) && !NAVIGATION.some(isListed);
 
   const selectNav = (item: NavItem) => {
-    const hitTab = q ? SUB_TABS[item.id]?.find(t => matches(t.label)) : undefined;
+    const hitTab = q ? SUB_TABS[item.id]?.find(t => matches(t.label) && (t.id !== "publish" || source.websites)) : undefined;
     setShowLoginMethods(false);
     setSection(hitTab ? hitTab.id : item.id);
   };
@@ -674,6 +679,7 @@ export function DesktopSettingsPage({
             {/* ---- 9. 隐私、存储与导入 (`PrivacyPage.tsx` + `AboutPage.tsx`) ---- */}
             {section === "privacy" && <PrivacyPage source={source} relayUrl={relayUrl} />}
             {section === "storage" && <StoragePage port={source.storage} />}
+            {section === "publish" && source.websites && <PublishPage port={source.websites} />}
             {section === "import" && <ImportPage source={source} />}
             {section === "about" && <AboutPage source={source} />}
           </div>

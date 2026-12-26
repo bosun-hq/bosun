@@ -2260,6 +2260,7 @@ function BosunShell({
                   const owner = threadId === activeSnapshot.summary.id ? activeSnapshot : allowed ? source.thread(threadId) : undefined;
                   return owner?.items.find((i): i is ArtifactItem => i.kind === "artifact" && i.id === artifactId);
                 }}
+                onOpenPublishSettings={() => setDesktopSettings({ section: "publish" })}
                 artifactLoadState={(tid, aid) => artifactLoadByKey[`${tid}:${aid}`] ?? { loading: false, error: null }}
                 {...(source.loadArtifactPreview
                   ? { onRetryArtifactLoad: (tid, aid) => triggerArtifactPreviewLoad(tid, aid) }

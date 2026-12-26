@@ -51,7 +51,7 @@ import {
   type ArtifactReply,
   type ArtifactReplyReceipt,
 } from "./models/artifact-actions.ts";
-import { compileStaticSiteBundle } from "./artifact-bundle.ts";
+import { compileStaticSiteBundle, rememberSite } from "./artifact-bundle.ts";
 import { MachineTools } from "./machine-tools.ts";
 import { readThreadWorkspace } from "./models/workspace-chip.ts";
 import type { AccountSettingsStore } from "./indexeddb-local-store.ts";
@@ -115,6 +115,7 @@ import type {
   ApprovalItem,
   ApprovalReceipt,
   ArtifactItem,
+  ArtifactSite,
   AttentionItem,
   BosunDataSource,
   CloneProjectInput,
@@ -166,6 +167,7 @@ import type {
   WorkspaceFileDiff,
 } from "./types.ts";
 import { DesktopUserS3Storage, type DesktopStorageView } from "./desktop-storage.ts";
+import { DesktopWebsitePublisher } from "./models/website-publish.ts";
 import type { EditorHost, EditorPort } from "./editors.ts";
 import { DesktopDirect, type DesktopDirectEvent } from "./desktop-direct.ts";
 import type { TerminalTransport } from "./terminal.ts";
@@ -187,6 +189,7 @@ export interface DesktopBridgeConfig {
   readonly editors?: boolean;
   /** The host can keep files in the account's own S3 bucket. */
   readonly storage?: boolean;
+  readonly websitePublishing?: boolean;
   /** The host passes live messages to machines and back. Older ones cannot, so they offer no terminals. */
   readonly directMessages?: boolean;
   /** The host can keep this computer awake. */
@@ -950,6 +953,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   /** Verified artifact previews by thread + artifact; an entry only counts for its own version. */
   private readonly artifactPreviewCache = new Map<string, BridgeArtifactPreview>();
   private readonly artifactPreviewLoads = new Map<string, Promise<void>>();
+  private readonly artifactSites = new Map<string, ArtifactSite>();
   private _authStateKind: DesktopAuthStateKind = "signed_out";
   private abortController: AbortController | null = null;
   private eventsStarted = false;
@@ -1105,6 +1109,12 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     dispatch: action => this.dispatchAction(action),
     subscribe: listener => this.subscribe(listener),
   });
+
+  private readonly publisher = new DesktopWebsitePublisher(action => this.dispatchAction(action));
+
+  get websites(): DesktopWebsitePublisher | undefined {
+    return this.config.websitePublishing && this.accountId && !this.isDemo() ? this.publisher : undefined;
+  }
 
   get storage(): DesktopUserS3Storage | undefined {
     return this.config.storage && this.accountId && !this.isDemo() ? this.ownStorage : undefined;
@@ -1287,7 +1297,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       this.email = undefined;
     }
     // Previews belong to the signed-in account's verified records.
-    if (this._authStateKind === "signed_out") this.artifactPreviewCache.clear();
+    if (this._authStateKind === "signed_out") {
+      this.artifactPreviewCache.clear();
+      this.artifactSites.clear();
+    }
     const refusal = this.accountRefusal();
     if (refusal && !refusedBefore) this.emit({ type: "auth_error", ...refusal });
     this.emit({ type: "connection", state: this.connection() });
@@ -2879,6 +2892,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     }
   }
 
+  artifactSite(threadId: ThreadId, artifactId: string): ArtifactSite | undefined {
+    return this.artifactSites.get(artifactPreviewKey(threadId, artifactId));
+  }
+
   /**
    * Asks the Rust core for an artifact's content. The core downloads the encrypted object,
    * authenticates it against the signed record and only then answers, so whatever lands in
@@ -2905,9 +2922,9 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       }
       const version = Number(outcome.version);
       const site = outcome.site as { archive: string; entry?: string | null } | undefined;
-      const html = site
-        ? (await compileStaticSiteBundle(fromB64u(site.archive), site.entry ? { entry: site.entry } : {})).html
-        : typeof outcome.html === "string" ? outcome.html : undefined;
+      const archive = site && fromB64u(site.archive);
+      const compiled = archive && await compileStaticSiteBundle(archive, site.entry ? { entry: site.entry } : {});
+      const html = compiled ? compiled.html : typeof outcome.html === "string" ? outcome.html : undefined;
       const text = typeof outcome.text === "string" ? outcome.text : undefined;
       if (
         this.closed ||
@@ -2918,6 +2935,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       ) {
         return;
       }
+      if (compiled) rememberSite(this.artifactSites, key, { version, archive, entry: compiled.entry });
       this.artifactPreviewCache.delete(key);
       this.artifactPreviewCache.set(key, html !== undefined ? { version, html } : { version, text: text! });
       while (this.artifactPreviewCache.size > MAX_BRIDGE_ARTIFACT_PREVIEWS) {
@@ -3579,6 +3597,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     this.abortController?.abort();
     this.listeners.clear();
     this.artifactPreviewCache.clear();
+    this.artifactSites.clear();
     this.artifactPreviewLoads.clear();
   }
 }

@@ -1,4 +1,5 @@
 import { ProtocolError } from "@bosun/protocol";
+import type { ArtifactSite } from "./types.ts";
 
 export const MAX_WEB_SINGLE_ARTIFACT_BYTES = 16 * 1024 * 1024; // 16 MiB (matches protocol MAX_ARTIFACT_FILE_BYTES)
 export const MAX_WEB_SITE_ARCHIVE_BYTES = 32 * 1024 * 1024; // 32 MiB bounded web archive download cap
@@ -775,6 +776,42 @@ function detectStaticBundleFormat(bytes: Uint8Array): "zip" | "tar" | null {
     return "tar";
   }
   return null;
+}
+
+const MAX_REMEMBERED_SITE_BYTES = 128 * 1024 * 1024;
+
+/** Keeps the archives of the sites that were opened last. */
+export function rememberSite(sites: Map<string, ArtifactSite>, key: string, site: ArtifactSite): void {
+  sites.delete(key);
+  sites.set(key, site);
+  let bytes = 0;
+  for (const { archive } of sites.values()) bytes += archive.byteLength;
+  for (const [oldest, { archive }] of sites) {
+    if (bytes <= MAX_REMEMBERED_SITE_BYTES || oldest === key) break;
+    sites.delete(oldest);
+    bytes -= archive.byteLength;
+  }
+}
+
+/**
+ * Another page of a site, put together like its first one. `address` is what a link on the page `from` says.
+ * `undefined` when the site has no such page.
+ */
+export async function openSitePage(archive: Uint8Array, from: string, address: string): Promise<{ path: string; html: string } | undefined> {
+  const [target = ""] = address.split(/[?#]/, 1);
+  // `./` and `docs/` mean the page that a web server opens there.
+  const folder = /(?:^|\/)\.{0,2}$/.test(target);
+  const path = target === "" ? from : resolveBundleRelativePath(from, folder ? `${target.replace(/\/$/, "")}/index.html` : target);
+  if (!path) return undefined;
+  const candidates = extOf(path) === "" ? [`${path}.html`, `${path}/index.html`] : [path];
+  for (const entry of candidates) {
+    try {
+      return { path: entry, html: (await compileStaticSiteBundle(archive, { entry })).html };
+    } catch {
+      // Not a page, or not there.
+    }
+  }
+  return undefined;
 }
 
 /**

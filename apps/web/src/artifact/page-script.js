@@ -1,6 +1,6 @@
 // Runs first in the page of an artifact. It has no origin and no network, so what it wants goes to the app as messages.
 (() => {
-  const { hosted, kept, pass } = JSON.parse(document.currentScript.dataset.page);
+  const { hosted, kept, pass, at } = JSON.parse(document.currentScript.dataset.page);
   // Taken now, because the page can put something else in their place later.
   const app = window.parent;
   const clock = performance.now.bind(performance);
@@ -121,6 +121,7 @@
       return;
     }
     const href = web(address.startsWith("//") ? `https:${address}` : address);
+    if (!href && !/^[a-z][a-z\d+.-]*:/i.test(address)) return send({ type: "bosun.openPage", address, pass: spend("link") });
     if (href && !hosted) window.open(href, "_blank", "noopener");
     else send(href ? { type: "bosun.openLink", url: href, pass: spend("link") } : { type: "bosun.blocked", what: "page" });
   });
@@ -134,6 +135,8 @@
   document.addEventListener("securitypolicyviolation", event => {
     if (web(event.blockedURI)) send({ type: "bosun.blocked", what: "network" });
   });
+
+  if (at) document.addEventListener("DOMContentLoaded", () => { location.hash = at; });
 
   document.currentScript.remove();
   send({ type: "bosun.ready" });

@@ -211,6 +211,7 @@ export type RightPanelProps = Omit<PanelContext, "openTabs"> & {
   resolveArtifact?: (tab: { threadId: ThreadId; artifactId: string }) => ArtifactItem | undefined;
   artifactLoadState?: (threadId: ThreadId, artifactId: string) => { loading: boolean; error: string | null };
   onRetryArtifactLoad?: (threadId: ThreadId, artifactId: string) => void;
+  onOpenPublishSettings?: () => void;
   renderChildPane?: (child: { threadId: ThreadId }) => React.ReactNode;
   /** Opens a subtask's thread in the main column. */
   onPromote?: (threadId: ThreadId) => void;
@@ -218,7 +219,7 @@ export type RightPanelProps = Omit<PanelContext, "openTabs"> & {
 
 /** The panel beside a thread (`apps/client/src/ui/SplitPane.tsx`): closable tabs, or 打开面板 while no tab shows. */
 export function RightPanel({
-  layout, onChange, drawer = false, theme = "light", revealKey, resolveArtifact, artifactLoadState, onRetryArtifactLoad, renderChildPane, onPromote, ...rest
+  layout, onChange, drawer = false, theme = "light", revealKey, resolveArtifact, artifactLoadState, onRetryArtifactLoad, onOpenPublishSettings, renderChildPane, onPromote, ...rest
 }: RightPanelProps) {
   const panel = useRef<HTMLElement>(null);
   const [width, setWidth] = useStoredState("bosun.web.right-panel-width.v1", DEFAULT_PANEL_WIDTH, isWidth);
@@ -265,6 +266,7 @@ export function RightPanel({
             source={rest.source}
             threadId={threadId}
             {...(onRetryArtifactLoad ? { onRetryLoad: () => onRetryArtifactLoad(threadId, artifactId) } : {})}
+            onOpenPublishSettings={onOpenPublishSettings}
             onClose={() => close(tabKey(tab))}
             {...(external && item?.state === "active" ? { onOpenExternal: () => external(threadId, artifactId) } : {})}
           />

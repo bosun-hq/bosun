@@ -33,7 +33,7 @@ function bridge(reply: (reply: ArtifactReply) => Promise<{ disposition: "dispatc
   const side = new ArtifactBridge({
     item: { ...item, replies }, pass: "pressed", reply, kept: {}, now: () => now,
     post: message => posted.push(message), onReply: status => said.push(status), onKept: values => kept.push(values), onStorageFull: full,
-    onReady: () => {}, onBlocked: () => {}, onOpenLink: url => opened.push(url) > 0,
+    onReady: () => {}, onBlocked: () => {}, onOpenPage: () => {}, onOpenLink: url => opened.push(url) > 0,
   });
   return { side, posted, said, kept, opened, full, later: (ms: number) => { now += ms; } };
 }
