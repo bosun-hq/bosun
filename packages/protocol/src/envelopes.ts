@@ -74,7 +74,7 @@ export const RESULT_REASONS = [
   "bad_thread_id", "missing_checkpoint", "list_behind", "wrong_account", "fork",
   "limited", "not_limited", "no_reset_time", "dispatch_unknown", "probe_unknown",
   "stale_secret", "stale_task", "stale_rule", "unknown_rule", "stale_revision", "expired", "already_resolved", "not_target", "delivery_not_offered",
-  "not_found", "denied", "invalid_path", "invalid_ref", "invalid_range", "unavailable", "unsupported_content",
+  "not_found", "denied", "disk_full", "invalid_path", "invalid_ref", "invalid_range", "unavailable", "unsupported_content",
   "gh_missing", "gh_not_logged_in", "github_no_access",
   "unauthorized", "auth", "not_installed", "rate_limited", "stale", "conflict", "checks_required", "refused",
   "oauth_expired", "oauth_used", "oauth_unavailable", "oauth_state_mismatch",

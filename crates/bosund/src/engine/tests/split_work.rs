@@ -50,6 +50,8 @@ impl RuntimeAdapter for Worker {
             let interrupted = req.prompt.contains("NEVER-ENDS");
             if interrupted {
                 self.stop.notified().await;
+                // An agent may take a while to stop.
+                tokio::time::sleep(Duration::from_millis(700)).await;
             }
             let text = if interrupted { String::new() } else { format!("{} is done", self.runtime.as_str()) };
             if let Some(events) = events {
@@ -203,6 +205,8 @@ async fn split_work_runs_on_three_runtimes_and_every_outcome_reaches_the_main_ag
     })).await;
     assert_eq!(stopped["outcome"], "accepted", "{stopped}");
     until("the stopped task", || (state(&endless.task_id) == TaskState::Cancelled).then_some(())).await;
+    let stopping = latest_item(&daemon, &parent, &format!("itm_{}", endless.task_id)).unwrap();
+    assert_eq!((stopping.status.as_str(), &stopping.data["state"], &stopping.data["now"]), ("running", &json!("cancelling"), &json!("正在停止")));
     until("the stopped row", || (row(&endless.task_id).as_deref() == Some("cancelled")).then_some(())).await;
     assert_eq!(state(&build.task_id), TaskState::Done);
 

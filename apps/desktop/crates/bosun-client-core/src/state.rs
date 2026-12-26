@@ -780,6 +780,13 @@ pub enum TimelineItemView {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         compaction: Option<String>,
     },
+    /// A `plan` record: the steps an agent works through. The clients read its `data` themselves.
+    StepList {
+        id: String,
+        status: String,
+        data: serde_json::Value,
+        ts_ms: i64,
+    },
     ThreadResult {
         id: String,
         markdown: String,
@@ -803,6 +810,7 @@ impl TimelineItemView {
             | Self::SubagentCard { id, .. }
             | Self::ArtifactCard { id, .. }
             | Self::Notice { id, .. }
+            | Self::StepList { id, .. }
             | Self::ThreadResult { id, .. } => id,
         }
     }
@@ -861,6 +869,10 @@ impl TimelineItemView {
             } => format!("{agent_name} {role} {summary}"),
             Self::ArtifactCard { title, .. } => title.clone(),
             Self::Notice { text, .. } => text.clone(),
+            Self::StepList { data, .. } => {
+                let steps = data["steps"].as_array().into_iter().flatten().filter_map(|step| step["text"].as_str());
+                data["text"].as_str().into_iter().chain(steps).collect::<Vec<_>>().join("\n")
+            }
         }
     }
 }

@@ -46,6 +46,33 @@ pub enum StoreError {
     QueueItemBusy(String),
 }
 
+impl StoreError {
+    /// The disk has no room for it.
+    pub(crate) fn is_full(&self) -> bool {
+        matches!(self, Self::Sqlite(err) if err.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull))
+    }
+}
+
+/// Whether nothing more fits on the disk of `folder`.
+pub(crate) fn disk_is_full(folder: &Path) -> bool {
+    const ROOM: u64 = 1024 * 1024;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(folder) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else { return false };
+        // SAFETY: `folder` ends in a zero byte, and `stat` is a valid zeroed struct that the call fills.
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        #[allow(clippy::useless_conversion)]
+        return unsafe { libc::statvfs(folder.as_ptr(), &mut stat) } == 0
+            && u64::from(stat.f_bavail) * u64::from(stat.f_frsize) < ROOM;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (folder, ROOM);
+        false
+    }
+}
+
 pub(crate) fn configure_connection(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(&format!(
         "PRAGMA journal_mode = WAL;

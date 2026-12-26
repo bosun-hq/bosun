@@ -343,13 +343,12 @@ async fn apply(
         if let Some(fields) = operation.as_object_mut() {
             fields.remove("ckpt");
         }
-        let admission = command_digest(&operation).map_err(|err| err.to_string()).and_then(|digest| {
-            shared
-                .commands
-                .ledger
-                .admit(&sender.device, id, &digest, session.route, Utc::now().timestamp_millis())
-                .map_err(|err| err.to_string())
-        });
+        let digest = match command_digest(&operation) {
+            Ok(digest) => digest,
+            Err(err) => return error!(command = id, error = %err, "failed to record a command"),
+        };
+        let now = Utc::now().timestamp_millis();
+        let admission = shared.commands.ledger.admit(&sender.device, id, &digest, session.route, now);
         match admission {
             Ok(Admission::New) => {}
             Ok(Admission::Done(result)) => {
@@ -367,6 +366,11 @@ async fn apply(
                 if settle_interrupted(session, shared, queue, sender, id, op, body).await {
                     return acknowledge(session, &sender.device, id);
                 }
+            }
+            Err(err) if err.is_full() => {
+                error!(command = id, "refused a command, the disk is full");
+                engine_dispatch::send_op_rejection(session, shared, sender, id, op, "disk_full");
+                return acknowledge(session, &sender.device, id);
             }
             Err(err) => {
                 // Without a record the command could run twice. The relay delivers it again.

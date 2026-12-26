@@ -83,6 +83,7 @@ import { DraftElsewhere, DraftRecovery } from "../components/ComposerDrafts.tsx"
 import { ArtifactCard } from "../components/TimelineCards.tsx";
 import { ApprovalCard, type FullAccess } from "../components/cards/ApprovalCard.tsx";
 import { PlanReviewCard } from "../components/cards/PlanReviewCard.tsx";
+import { StepListCard } from "../components/cards/StepListCard.tsx";
 import { approvalPlace } from "../components/cards/approval-place.ts";
 import { docksQuestion, QuestionCard } from "../components/cards/QuestionCard.tsx";
 import { SecretCard } from "../components/cards/SecretCard.tsx";
@@ -529,6 +530,9 @@ export function ThreadScreen({
       if (item.kind === "plan_review") {
         return item.title.toLowerCase().includes(findNeedle) || item.steps.some(s => s.toLowerCase().includes(findNeedle));
       }
+      if (item.kind === "step_list") {
+        return [item.md, ...item.steps.map(step => step.text)].some(text => text.toLowerCase().includes(findNeedle));
+      }
       if (item.kind === "subtask") {
         return item.title.toLowerCase().includes(findNeedle) || item.summary.toLowerCase().includes(findNeedle);
       }
@@ -794,6 +798,9 @@ export function ThreadScreen({
             onReview={(id, dec) => source.reviewPlan(threadId, id, dec)}
           />
         );
+
+      case "step_list":
+        return <StepListCard item={item} highlighted={highlightedId === item.id} />;
 
       case "secret":
         return (

@@ -2875,7 +2875,7 @@ An accepted permission operation returns `applied` and the corresponding inline 
 An accepted `read_ref` has one inline `reference`. The `file` field and `blob` manifest are absent from that result.
 
 `reason` is one of:
-- `invalid`, `unsupported_op`, `not_client`, `too_large`, `unknown_thread`, `thread_exists`, `unknown_project`, `project_removed`, `runtime_unavailable`, `unavailable`, `busy`, `closed`, `stale_run`, `stale_attempt`, `unknown_item`, `already_dispatched`, `cancelled`, `unknown_request`, `bind_mismatch`, `choice_not_offered`, `scope_not_offered`, `unknown_rule`, `stale_rule`, `stale_question`, `invalid_answer`, `runtime_error`, `delivery_unknown`, `internal_error`;
+- `invalid`, `unsupported_op`, `not_client`, `too_large`, `unknown_thread`, `thread_exists`, `unknown_project`, `project_removed`, `runtime_unavailable`, `unavailable`, `disk_full` (nothing more fits on the disk of the writer, and the command did not run), `busy`, `closed`, `stale_run`, `stale_attempt`, `unknown_item`, `already_dispatched`, `cancelled`, `unknown_request`, `bind_mismatch`, `choice_not_offered`, `scope_not_offered`, `unknown_rule`, `stale_rule`, `stale_question`, `invalid_answer`, `runtime_error`, `delivery_unknown`, `internal_error`;
 - the identity outcomes of §11 for authenticated senders: `bad_thread_id`, `missing_checkpoint`, `wrong_account`, `fork`;
 - secret operations: `stale_secret`, `expired`, `already_resolved`, `delivery_not_offered`. Secret and auto-resume commands can also return `not_target`;
 - `send` and `queue_edit` with a signed `notAfter` (§§5.2, 5.4, #918) also use `expired` (when `notAfter <= now`) and `invalid` (malformed `notAfter` or admission deadline more than `604,860,000` ms ahead);
@@ -7916,14 +7916,14 @@ The parent machine picks the child thread with the **target as writer** (`thread
   profile. `permissionCaps` keeps exactly its three keys. Nothing in an
   `agy` row, `taskProfileChildren` or `taskProfilePolicy` implies any
   permission for an `agy` subtask from another machine.
-- **`runtimes[].buildState`.** Only on an `agy` row, and only while the
+- **`runtimes[].buildState`.** Only on an `agy` or `claude` row, and only while the
   installed CLI cannot run: `outdated` when its reported version is below
-  the writer's supported minimum, `quarantined` when this writer stopped
+  the writer's supported minimum, and on an `agy` row `quarantined` when this writer stopped
   that version for its threads (§10.5), and `quarantine_unsaved` when it stopped it but
   could not save the record yet. A CLI whose reported version cannot be
   parsed cannot run and carries no `buildState`. Such a row also reports `healthy: false`
   and carries no `profiles`. A reader drops any other value and the field
-  on any other runtime. Older readers ignore it.
+  on any other runtime, and `quarantined` on a `claude` row. Older readers ignore it.
 - **`runtimes[].relaysQuestions`.** `true` on the `agy` row while the
   writer relays that CLI's questions (§10.5, Questions): `agyQuestions`
   is not turned off, and the version discovery read and the version

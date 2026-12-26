@@ -9,7 +9,10 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{mpsc, LazyLock};
 use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
 
 use crate::config::user_home;
 use crate::node_versions::node_tool_dirs;
@@ -20,7 +23,9 @@ const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 // The frame separates PATH from what startup files print.
 const PRINT_PATH: &str = r#"printf '\000BOSUN_LOGIN_PATH\000%s\000' "$PATH""#;
 const FRAME: &[u8] = b"\0BOSUN_LOGIN_PATH\0";
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the start waits for the shell. A slower one goes on by itself for `PROBE_LIMIT`.
+const START_WAIT: Duration = Duration::from_secs(2);
+const PROBE_LIMIT: Duration = Duration::from_secs(60);
 const MAX_OUTPUT: usize = 64 * 1024;
 
 /// PATH for the daemon: the login shell's directories, the inherited ones, then well-known tool directories.
@@ -29,11 +34,46 @@ pub fn daemon_path(inherited: &OsStr) -> OsString {
     let home = user_home();
     let account = unix_account();
     // Another HOME must not read the operator's startup files.
-    let login = (home == Path::new(&account.homedir))
-        .then(|| probe(&account.shell, &account.homedir, &account.username, PROBE_TIMEOUT))
-        .flatten()
-        .unwrap_or_default();
-    join([login.as_os_str(), inherited], &home)
+    if home != Path::new(&account.homedir) {
+        return join([inherited], &home);
+    }
+    let all = inherited.to_owned();
+    let found = within(START_WAIT, &LATE, move || {
+        let login = probe(&account.shell, &account.homedir, &account.username, PROBE_LIMIT)?;
+        Some(join([login.as_os_str(), &all], &home))
+    });
+    found.unwrap_or_else(|| join([inherited], &user_home()))
+}
+
+/// The PATH of a shell that took longer than the start waits. The environment can't change once threads run.
+static LATE: LazyLock<watch::Sender<Option<OsString>>> = LazyLock::new(|| watch::Sender::new(None));
+
+/// The PATH to find programs with, and to start them with.
+pub(crate) fn current_path() -> Option<OsString> {
+    LATE.borrow().clone().or_else(|| std::env::var_os("PATH"))
+}
+
+/// Changes when a slow shell has answered.
+pub(crate) fn changes() -> watch::Receiver<Option<OsString>> {
+    LATE.subscribe()
+}
+
+/// The answer of `find`. One that takes longer than `wait` goes to `late`.
+fn within(
+    wait: Duration,
+    late: &'static watch::Sender<Option<OsString>>,
+    find: impl FnOnce() -> Option<OsString> + Send + 'static,
+) -> Option<OsString> {
+    let (answer, answered) = mpsc::sync_channel(0);
+    std::thread::spawn(move || {
+        if let Some(path) = find() {
+            // Fails once nobody waits any more.
+            if let Err(mpsc::SendError(path)) = answer.send(path) {
+                late.send_replace(Some(path));
+            }
+        }
+    });
+    answered.recv_timeout(wait).ok()
 }
 
 /// PATH for one-shot commands, which must not wait for a shell.
@@ -121,9 +161,25 @@ mod tests {
         let home = dir.path().to_str().unwrap();
         let sh = shell(dir.path(), "echo welcome; [ -z \"$BOSUN_HOME\" ] || exit 1; PATH=/opt/mine:$PATH; eval \"$4\"; sleep 5 &");
         let started = Instant::now();
-        let path = probe(&sh, home, "me", PROBE_TIMEOUT).unwrap();
+        let path = probe(&sh, home, "me", START_WAIT).unwrap();
         assert_eq!(path.to_str().unwrap(), format!("/opt/mine:{SYSTEM_PATH}"));
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_shell_that_is_slower_than_the_start_is_heard_later() {
+        static SLOW: LazyLock<watch::Sender<Option<OsString>>> = LazyLock::new(|| watch::Sender::new(None));
+        assert_eq!(within(Duration::from_secs(5), &SLOW, || Some("/fast".into())).unwrap(), "/fast");
+        let answer = || {
+            std::thread::sleep(Duration::from_millis(300));
+            Some("/slow".into())
+        };
+        assert_eq!(within(Duration::from_millis(20), &SLOW, answer), None);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while SLOW.borrow().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(SLOW.borrow().as_deref(), Some(OsStr::new("/slow")));
     }
 
     #[test]
@@ -133,8 +189,8 @@ mod tests {
         let started = Instant::now();
         assert_eq!(probe(&shell(dir.path(), "sleep 30"), home, "me", Duration::from_millis(200)), None);
         assert!(started.elapsed() < Duration::from_secs(2));
-        assert_eq!(probe(&shell(dir.path(), "exit 1"), home, "me", PROBE_TIMEOUT), None);
-        assert_eq!(probe("/nonexistent", home, "me", PROBE_TIMEOUT), None);
+        assert_eq!(probe(&shell(dir.path(), "exit 1"), home, "me", START_WAIT), None);
+        assert_eq!(probe("/nonexistent", home, "me", START_WAIT), None);
     }
 
     #[test]

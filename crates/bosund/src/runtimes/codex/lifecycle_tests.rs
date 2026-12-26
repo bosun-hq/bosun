@@ -269,3 +269,26 @@ async fn automatic_mode_shows_risky_commands_once_and_nothing_else() {
     assert_eq!(answers, ["accept", "accept", "accept", "accept", "decline", "decline"]);
     adapter.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn an_mcp_server_that_fails_is_named_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = format!(r#"*'"method":"thread/start"'*) reply '{{"thread":{{"id":"native-1"}}}}'
+        note mcpServer/startupStatus/updated '{{"threadId":"native-1","name":"search","status":"starting"}}'
+        note mcpServer/startupStatus/updated '{{"threadId":"native-1","name":"search","status":"failed","error":"no such file"}}'
+        note mcpServer/startupStatus/updated '{{"threadId":"native-1","name":"files","status":"ready"}}';;
+        *'"method":"turn/start"'*) {START}; note mcpServer/startupStatus/updated '{{"threadId":"native-1","name":"search","status":"failed"}}'; {DONE};;"#);
+    let adapter = started(fake(dir.path(), &cases)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut notices = Vec::new();
+    for _ in 0..2 {
+        let (result, events) = turn(&adapter).await;
+        result.unwrap();
+        notices.extend(events.into_iter().filter_map(|event| match event {
+            TurnEvent::Notice { code, text, .. } => Some((code, text)),
+            _ => None,
+        }));
+    }
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].0 == "mcp_server_failed" && notices[0].1.contains("“search”"), "{notices:?}");
+}

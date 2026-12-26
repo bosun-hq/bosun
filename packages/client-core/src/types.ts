@@ -827,6 +827,17 @@ export interface ThreadResultItem {
   ts: number;
 }
 
+export interface StepListItem {
+  kind: "step_list";
+  id: string;
+  /** Words that come with the steps, or a plan that has none. */
+  md: string;
+  steps: { text: string; state: "pending" | "running" | "done" }[];
+  /** The turn still works on them. */
+  active: boolean;
+  ts: number;
+}
+
 export interface NoticeItem {
   kind: "notice";
   id: string;
@@ -861,6 +872,7 @@ export type TimelineItem =
   | SubtaskItem
   | ArtifactItem
   | NoticeItem
+  | StepListItem
   | ThreadResultItem;
 
 export interface QueuedMessage {

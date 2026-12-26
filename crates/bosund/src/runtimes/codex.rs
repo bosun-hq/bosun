@@ -40,7 +40,7 @@ use crate::runtimes::discovery::find_runtime_binary;
 use crate::runtimes::{
     ensure_loopback_no_proxy, format_attachment_prompt_suffix, is_image_attachment,
     is_native_secret_prompt, merge_extra_env, model_effort_str, new_interaction_id,
-    parse_shell_command_segments, scrubbed_base_env, AdapterError, AdapterFuture, RuntimeAdapter,
+    parse_shell_command_segments, scrubbed_base_env, AdapterError, AdapterFuture, McpFailures, RuntimeAdapter,
     RuntimeInteractionCtx, RuntimeSessionConfig, RuntimeSessionExtras, TaskMcpEndpointConfig,
     TurnEvent, TurnRequest, TurnResult,
 };
@@ -1059,6 +1059,7 @@ struct CodexHooks {
     attachments: Vec<PathBuf>,
     billing: Option<Arc<BillingGate>>,
     children: Option<Arc<NativeChildren>>,
+    mcp: McpFailures,
 }
 
 pub(super) fn codex_approval_outcome(
@@ -1989,6 +1990,7 @@ impl CodexProcess {
             let mut task_calls: HashMap<String, Value> = HashMap::new();
             let mut external_calls = HashMap::new();
             let mut external_turn_thread = None::<String>;
+            let mut early: Vec<TurnEvent> = Vec::new();
             while let Ok(true) = read_json_line(&mut stdout, &mut line).await {
                 if line.trim_ascii().is_empty() {
                     continue;
@@ -2315,6 +2317,16 @@ impl CodexProcess {
                         }
                     }
                     "thread/compacted" => compaction_noted = true,
+                    "mcpServer/startupStatus/updated" => {
+                        let failed = match params["status"].as_str() {
+                            Some("failed") => Some(true),
+                            Some("ready") => Some(false),
+                            _ => None,
+                        };
+                        if let (Some(server), Some(failed)) = (params["name"].as_str(), failed) {
+                            events.extend(reader_hooks.lock().unwrap_or_else(|e| e.into_inner()).mcp.note(server, failed));
+                        }
+                    }
                     "model/rerouted" => {
                         if let Some(model) = params["toModel"].as_str() {
                             usage.model = Some(model.to_owned());
@@ -2423,9 +2435,12 @@ impl CodexProcess {
                 }
                 if !events.is_empty() {
                     if let Some(tx) = reader_turn.lock().await.as_ref() {
-                        for ev in events {
+                        for ev in early.drain(..).chain(events) {
                             let _ = tx.send(ev);
                         }
+                    } else if method == "mcpServer/startupStatus/updated" {
+                        // The servers start with the thread, before its first turn.
+                        early.extend(events);
                     }
                 }
             }

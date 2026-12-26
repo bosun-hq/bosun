@@ -16,11 +16,11 @@ use std::time::Duration;
 use tokio::process::Command;
 
 use crate::config::user_home;
-use crate::protocol::{AgyBuildState, LoginState, RuntimeId, RuntimeSummary};
+use crate::protocol::{RuntimeBuildState, LoginState, RuntimeId, RuntimeSummary};
 use crate::runtimes::agy::{
     agy_version_is_supported, is_canonical_version, filter_current_quota_groups, AGY_DISABLE_AUTO_UPDATE_ENV,
 };
-use crate::runtimes::claude::claude_launch_env;
+use crate::runtimes::claude::{claude_is_outdated, claude_launch_env};
 use crate::runtimes::scrubbed_base_env;
 use crate::store::UsageStore;
 
@@ -98,13 +98,19 @@ pub async fn probe_one(
     let mut healthy = version.is_some();
 
     let (login, api_key_auth) = match runtime {
-        RuntimeId::Claude => probe_claude_login(&home, &bin_path).await,
+        RuntimeId::Claude => {
+            if version.as_deref().is_some_and(claude_is_outdated) {
+                build_state = Some(RuntimeBuildState::Outdated);
+                healthy = false;
+            }
+            probe_claude_login(&home, &bin_path).await
+        }
         RuntimeId::Codex => (probe_codex_login(&home), None),
         RuntimeId::Agy => {
             if let Some(ref v) = version {
                 if !agy_version_is_supported(v) {
                     // One that can't be read is not known to be old.
-                    build_state = is_canonical_version(v).then_some(AgyBuildState::Outdated);
+                    build_state = is_canonical_version(v).then_some(RuntimeBuildState::Outdated);
                     healthy = false;
                 }
             }
@@ -159,7 +165,7 @@ pub fn find_runtime_binary(runtime: RuntimeId, home: &Path) -> Option<PathBuf> {
 /// Every place `find_runtime_binary` looks, in its order.
 pub(crate) fn runtime_binary_candidates(runtime: RuntimeId, home: &Path) -> Vec<PathBuf> {
     let cmd = runtime.binary_name();
-    let mut search_dirs: Vec<PathBuf> = env::var_os("PATH")
+    let mut search_dirs: Vec<PathBuf> = crate::login_path::current_path()
         .map(|paths| env::split_paths(&paths).collect())
         .unwrap_or_default();
 

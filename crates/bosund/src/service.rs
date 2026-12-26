@@ -730,6 +730,29 @@ pub(crate) fn parent_pid(_pid: u32) -> Option<u32> {
     None
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn all_pids() -> Vec<u32> {
+    // SAFETY: without a buffer the call only counts.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    // Processes may start in between.
+    let mut pids = vec![0 as libc::pid_t; usize::try_from(count).unwrap_or(0) + 256];
+    let size = std::mem::size_of_val(pids.as_slice()) as libc::c_int;
+    // SAFETY: the buffer has `size` bytes.
+    let filled = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
+    pids.truncate(usize::try_from(filled).unwrap_or(0));
+    pids.into_iter().filter_map(|pid| u32::try_from(pid).ok().filter(|pid| *pid > 0)).collect()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn all_pids() -> Vec<u32> {
+    fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|entry| entry.file_name().to_str()?.parse().ok()).collect()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn all_pids() -> Vec<u32> {
+    Vec::new()
+}
+
 #[cfg(target_os = "linux")]
 pub fn read_process_uid(pid: u32) -> Option<u32> {
     use std::os::unix::fs::MetadataExt;

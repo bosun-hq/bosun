@@ -4848,6 +4848,8 @@ fn handle_inbound_command_result(
     if body.get("outcome").and_then(Value::as_str) != Some("rejected") {
         return;
     }
+    // The task has already ended there, or never began.
+    crate::task_mcp::stop_confirmed(shared, &sender.device, |_, command| command == reply_to);
 
     let pending = shared
         .take_remote_spawns(|id, p| {
@@ -5119,14 +5121,12 @@ async fn handle_task_cancel(
         Err(code) => return send_cancel_rejected(session, code),
     };
     if record.source_machine != shared.identity.device {
-        let ack = json!({
-            "op": "task_ack",
-            "task": record.task_id,
-            "attempt": record.attempt_id,
-            "state": "cancelled",
-        });
+        let ack = crate::task_outcome::cancelled_ack(&record);
         shared.settle_incoming_task(&record.attempt_id, TaskState::Cancelled, &ack);
-        shared.send_task_ack_to_source(shared.thread_route(&record.child_thread), &record.source_machine, &ack);
+        // A turn that still runs says so when it is over.
+        if !shared.running_attempts.lock().unwrap().contains(&record.attempt_id) {
+            shared.send_task_ack_to_source(shared.thread_route(&record.child_thread), &record.source_machine, &ack);
+        }
     }
     if client_form {
         let parent = parsed.thread.as_deref().unwrap_or(&record.root_thread);
@@ -5455,6 +5455,9 @@ fn handle_task_ack(
         _ => None,
     };
 
+    if target_state.is_ended() {
+        crate::task_mcp::stop_confirmed(shared, &sender.device, |task, _| task.task_id == existing.task_id);
+    }
     if parsed.start_failure.is_some() && !existing.state.is_ended() {
         crate::task_watch::failed_start(shared, &orch, &existing);
         return session.send_accepted(shared, sender, cmd_id, "applied", Map::new());

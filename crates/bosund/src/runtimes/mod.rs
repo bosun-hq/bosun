@@ -434,13 +434,32 @@ fn is_isolated_transport_env_key(key: &str) -> bool {
         || key.starts_with("TS_")
 }
 
+/// The MCP servers of a session that did not start. Each is told once, until it works again.
+#[derive(Default)]
+pub(crate) struct McpFailures(std::collections::HashSet<String>);
+
+impl McpFailures {
+    pub(crate) fn note(&mut self, server: &str, failed: bool) -> Option<TurnEvent> {
+        if !failed {
+            self.0.remove(server);
+            return None;
+        }
+        self.0.insert(server.to_owned()).then(|| TurnEvent::Notice {
+            level: "warning".to_owned(),
+            code: "mcp_server_failed".to_owned(),
+            text: format!("MCP 服务器“{server}”没有启动，这个会话用不了它的工具。请在这台机器上检查它的配置。"),
+        })
+    }
+}
+
 /// Removes wrapper/nested-session and daemon transport/LAN/Tailscale variables
 /// so child CLI runtimes (`claude`, `codex`, `agy`) launch cleanly and remain
 /// strictly isolated from Bosun's private LAN / Tailscale direct transport.
 pub fn scrubbed_base_env() -> HashMap<String, String> {
+    let path = crate::login_path::current_path().map(|path| ("PATH".into(), path));
     // `vars()` panics on a value that isn't UTF-8.
     scrub_env_iter(
-        std::env::vars_os()
+        std::env::vars_os().chain(path)
             .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
     )
 }
