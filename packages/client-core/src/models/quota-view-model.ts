@@ -12,7 +12,7 @@ import {
   type RuntimeSummary,
 } from "@bosun/identity";
 import { formatLimitReset } from "./limit-reset.ts";
-import { cachedQuotaText, QUOTA_ERROR_TEXT } from "./quota-error-text.ts";
+import { cachedQuotaText, QUOTA_ERROR_TEXT, quotaErrorStep } from "./quota-error-text.ts";
 import { pastClockText, resetText } from "./reset-time.ts";
 import {
   isVisibleRuntime,
@@ -803,7 +803,10 @@ export function buildPopoverQuotaView(
 function missingReason(machine: Machine | undefined, id: string): { emptyReason?: string } {
   const runtime = machine?.runtimes?.find(row => row.id === id);
   if (runtime?.quotaNone || runtime?.apiKeyAuth) return { emptyReason: "当前登录方式没有套餐额度" };
-  return runtime?.quotaError ? { emptyReason: `没有读到额度：${QUOTA_ERROR_TEXT[runtime.quotaError.reason]}` } : {};
+  if (!runtime?.quotaError) return {};
+  const { reason } = runtime.quotaError;
+  const step = quotaErrorStep(reason, runtimeById(id)?.label ?? id);
+  return { emptyReason: `没有读到额度：${QUOTA_ERROR_TEXT[reason]}${step && `。${step}`}` };
 }
 
 /** Deterministic digest of current observed quota timestamps/values for auto-clearing transient refresh errors. */

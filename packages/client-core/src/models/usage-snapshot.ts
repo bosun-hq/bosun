@@ -143,7 +143,7 @@ export function usageSnapshot(all: readonly Machine[], filter: UsageFilter, now:
       const listed = meta.visibleInV1 && meta.liveQuota && machine.online && !machine.presenceUnknown && !filter.account
         && isUsageAllowed(machine, rt.id) && !machine.disabledRuntimes?.includes(rt.id) && !machine.blockedRuntimes?.includes(rt.id);
       // A failure and a missing sign-in have a line of their own.
-      if (listed && !windows.length && !rt.quotaError && !rt.quotaNone && !rt.apiKeyAuth && rt.login !== "logged_out") {
+      if (listed && !rt.buildState && !windows.length && !rt.quotaError && !rt.quotaNone && !rt.apiKeyAuth && rt.login !== "logged_out") {
         const state = rt.login === "unknown" || rt.healthy === false ? "login_unknown" : "no_figures";
         limitGaps.push({ machineId: machine.id, machineName: machine.name, runtime: meta.label, state });
       }

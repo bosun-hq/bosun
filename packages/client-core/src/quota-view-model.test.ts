@@ -620,7 +620,7 @@ describe("a quota that could not be read again", () => {
     const groups = buildPopoverQuotaView([machine], "connected", NOW).sections[0]!.groups;
     expect(groups.flatMap(group => group.windows.map(w => [w.percentText, w.stale]))).toEqual([["100%", true], ["22%", true], ["97%", true], ["68%", true]]);
     expect(groups[0]!.staleNote).toMatch(/^缓存数据，更新于 .+ · 刷新失败：网络连接失败$/);
-    expect(quotaFailures([machine], NOW)).toEqual([{ text: expect.stringMatching(/^“Mac mini”的 Antigravity 额度刷新失败：网络连接失败。显示的是 .+ 的缓存数据。$/), cached: true }]);
+    expect(quotaFailures([machine], NOW)).toEqual([{ text: expect.stringMatching(/^“Mac mini”的 Antigravity 额度刷新失败：网络连接失败。显示的是 .+ 的缓存数据。Bosun 会自动重试，也可以点刷新。$/), cached: true }]);
     expect(quotaFailures([machine], NOW, "Codex")).toEqual([]);
     expect(statusReadings([machine], [], NOW).rows[0]).toMatchObject({ period: "上次" });
   });
@@ -641,8 +641,26 @@ describe("a quota that could not be read again", () => {
 
   test("without numbers it says why, and shows no zero", () => {
     const machine = agy({ quotaError: { reason: "timeout", at: NOW } });
-    expect(quotaFailures([machine], NOW)).toEqual([{ text: "“Mac mini”的 Antigravity 额度刷新失败：读取超时。", cached: false }]);
+    expect(quotaFailures([machine], NOW)).toEqual([{ text: "“Mac mini”的 Antigravity 额度刷新失败：读取超时。Bosun 会自动重试，也可以点刷新。", cached: false }]);
     expect(buildPopoverQuotaView([machine], "connected", NOW).sections.flatMap(section => section.groups.flatMap(group => group.windows))).toEqual([]);
+  });
+
+  test("every reason names a way on", () => {
+    const text = (reason: NonNullable<RuntimeSummary["quotaError"]>["reason"]) => quotaFailures([agy({ quotaError: { reason, at: NOW } })], NOW)[0]!.text;
+    expect(text("stopped")).toContain("Antigravity 更新到其他版本后会重新读取");
+    expect(text("failed")).toContain("请在这台机器的终端里确认 Antigravity 能正常使用");
+    expect(text("unreadable")).toContain("请更新 Bosun");
+    expect(text("outdated")).toContain("更新后才能读取");
+    expect(text("rate_limited")).toContain("自动重试");
+  });
+
+  test("an agent that Bosun stopped or that cannot run is not just missing", () => {
+    const text = (over: Partial<RuntimeSummary>) => quotaFailures([agy(over)], NOW).map(failure => failure.text);
+    expect(text({ buildState: "quarantined" })).toEqual([expect.stringMatching(/^没有 Antigravity 的额度：.*已停用这个版本/)]);
+    expect(text({ buildState: "quarantined", quotaError: failed })[0]).toContain("已停用这个版本");
+    expect(text({ healthy: false })[0]).toContain("现在不能使用");
+    expect(text({ healthy: false, quotaError: failed })[0]).toContain("网络连接失败");
+    expect(text({})).toEqual([]);
   });
 
   test("a missing sign-in is named, and a machine that is offline says nothing", () => {
