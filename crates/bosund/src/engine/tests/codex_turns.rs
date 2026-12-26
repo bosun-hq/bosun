@@ -433,6 +433,31 @@ async fn a_command_that_finds_the_disk_full_is_refused_at_once() {
     f.daemon.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_turn_that_ends_while_the_disk_is_full_is_shown_as_ended_once_there_is_room() {
+    let mut f = Fixture::new("auto_edit", &format!(
+        r#"*'"method":"turn/start"'*) begin; while [ ! -e "$dir/go" ]; do sleep 0.05; done
+        item completed '{{"type":"agentMessage","id":"m","text":"{}"}}'; finish completed; echo x > "$dir/ended";;"#,
+        "y".repeat(8192),
+    )).await;
+    f.send("go").await;
+    f.wait(|f| f.of_kind("run").pop()).await;
+    f.daemon.events.fill_up(false);
+    std::fs::write(f.tmp.path().join("go"), "").unwrap();
+    let ended = f.tmp.path().join("ended");
+    f.wait(|_| ended.exists().then_some(())).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(f.of_kind("run").pop().unwrap().status, "running");
+
+    f.daemon.events.fill_up(true);
+    let run = f.ended(1).await;
+    assert_eq!(run.status, "completed");
+    assert_eq!(f.of_kind("run_progress").pop().unwrap().status, "completed");
+    let said = f.of_kind("assistant_message").pop().unwrap();
+    assert_eq!((said.status.as_str(), said.data["text"].as_str().unwrap().len()), ("completed", 8192));
+    f.daemon.shutdown().await;
+}
+
 impl Fixture {
     /// Stores an encrypted file, as a client does before it sends a message.
     fn upload(&self, name: &str, mime: &str, bytes: &[u8]) -> Value {

@@ -12,7 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
 use thiserror::Error;
 
@@ -31,7 +31,7 @@ pub const SQLITE_JOURNAL_SIZE_LIMIT_BYTES: i64 = 33_554_432;
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("sqlite error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(#[source] rusqlite::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("append conflict on {thread}: expected {expected}, got {actual}")]
@@ -46,6 +46,19 @@ pub enum StoreError {
     QueueItemBusy(String),
 }
 
+/// When a write last found no room, in milliseconds.
+static NO_ROOM_AT: AtomicI64 = AtomicI64::new(0);
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(err: rusqlite::Error) -> Self {
+        let err = Self::Sqlite(err);
+        if err.is_full() {
+            NO_ROOM_AT.store(now_ms(), Ordering::Relaxed);
+        }
+        err
+    }
+}
+
 impl StoreError {
     /// The disk has no room for it.
     pub(crate) fn is_full(&self) -> bool {
@@ -53,9 +66,15 @@ impl StoreError {
     }
 }
 
-/// Whether nothing more fits on the disk of `folder`.
+/// Whether nothing more fits on the disk of `folder`. The system can still count some room as free then, so a write
+/// that has just failed says it too.
 pub(crate) fn disk_is_full(folder: &Path) -> bool {
     const ROOM: u64 = 1024 * 1024;
+    // The tests of one process share the time.
+    const JUST_NOW_MS: i64 = if cfg!(test) { 0 } else { 5_000 };
+    if (0..JUST_NOW_MS).contains(&(now_ms() - NO_ROOM_AT.load(Ordering::Relaxed))) {
+        return true;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -328,6 +347,13 @@ impl EventStore {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// SQLite answers like this when the disk is full, until there is `room` again.
+    #[cfg(test)]
+    pub(crate) fn fill_up(&self, room: bool) {
+        let pages = if room { 1_000_000 } else { 1 };
+        self.conn.lock().unwrap().query_row(&format!("PRAGMA max_page_count = {pages}"), [], |_| Ok(())).unwrap();
     }
 
     /// Appends a record, enforcing monotonic `(epoch, seq)` ordering per thread.

@@ -148,6 +148,23 @@ async fn a_turn_that_ignores_the_stop_is_ended() {
 }
 
 #[tokio::test]
+async fn a_repeated_stop_does_not_give_the_turn_more_time() {
+    let f = Fixture::new("begin\nwhile :; do text more; sleep 0.05; done\n", None).await;
+    let (turn, mut rx) = f.start();
+    while !matches!(rx.recv().await.unwrap(), TurnEvent::TextDelta { .. }) {}
+    let again = async {
+        loop {
+            f.adapter.interrupt().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(5), turn) => assert!(result.unwrap().unwrap().unwrap().interrupted),
+        () = again => {}
+    }
+}
+
+#[tokio::test]
 async fn shutdown_ends_a_running_turn() {
     let f = Fixture::new("begin\ntext partial\nexec sleep 60\n", None).await;
     let (turn, mut rx) = f.start();

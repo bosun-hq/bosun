@@ -641,6 +641,7 @@ pub async fn start_daemon(
         late_tools: Default::default(),
         agy_questions: cfg.agy_questions_allowed(),
         run_progress: RunProgress::default(),
+        unsaved_records: Default::default(),
         limits: Limits::load(&events),
         s3_deletes_changed: Arc::new(tokio::sync::Notify::new()),
         blob_renewal: Arc::default(),
@@ -920,6 +921,7 @@ pub async fn start_daemon(
 
         let broker = LocalRelayBroker::new(broker_opts)?;
         tokio::spawn(handover.run(Arc::clone(&broker), Arc::clone(&direct_bridge), shutdown_rx.clone()));
+        tokio::spawn(crate::unsaved_records::run(Arc::clone(&shared), shutdown_rx.clone()));
         if let Some(account) = cfg.account_id.as_deref().filter(|_| development_token.is_some()) {
             // Nothing paired this machine: the operator named the account.
             broker.use_account(account)?;
@@ -1567,6 +1569,7 @@ pub(crate) struct EngineShared {
     /// The `agyQuestions` setting as it was at startup.
     agy_questions: bool,
     pub(crate) run_progress: RunProgress,
+    pub(crate) unsaved_records: crate::unsaved_records::UnsavedRecords,
     pub(crate) limits: Limits,
     pub(crate) s3_deletes_changed: Arc<tokio::sync::Notify>,
     pub(crate) blob_renewal: Arc<crate::blob_renewal::BlobRenewal>,
@@ -3075,7 +3078,10 @@ impl EngineShared {
         body: &RecordBody,
     ) -> Result<crate::protocol::RecordEnvelope, String> {
         for ended in self.run_progress.before(thread_id, body) {
-            self.append_thread_record(thread_id, state, &ended)?;
+            // The end of the run itself counts more.
+            if let Err(err) = self.append_thread_record(thread_id, state, &ended) {
+                warn!(thread = thread_id, item = ended.item, error = %err, "failed to record the end of a turn's part");
+            }
         }
         let described = self.limits.describe(thread_id, body);
         let env = self.append_thread_record(thread_id, state, described.as_ref().unwrap_or(body))?;
@@ -3097,6 +3103,34 @@ impl EngineShared {
         state: &mut ThreadRuntimeState,
         body: &RecordBody,
     ) -> Result<crate::protocol::RecordEnvelope, String> {
+        let saved = self.save_waiting(thread_id, state);
+        let appended = match saved {
+            Ok(()) => self.append_now(thread_id, state, body),
+            Err(err) => Err(AppendError::NoRoom(err)),
+        };
+        appended.map_err(|err| {
+            if self.no_room(&err) {
+                self.unsaved_records.keep(thread_id, body);
+            }
+            err.to_string()
+        })
+    }
+
+    pub(crate) fn no_room(&self, err: &AppendError) -> bool {
+        match err {
+            AppendError::NoRoom(_) => true,
+            AppendError::Store(err) => err.is_full() || crate::store::disk_is_full(&self.paths.home),
+            AppendError::Record(_) => false,
+        }
+    }
+
+    /// Without the records that wait for room. `append_thread_record` writes those first.
+    pub(crate) fn append_now(
+        &self,
+        thread_id: &str,
+        state: &mut ThreadRuntimeState,
+        body: &RecordBody,
+    ) -> Result<crate::protocol::RecordEnvelope, AppendError> {
         let private = self.scratch_privacy(state).map(|privacy| privacy.record(body));
         let body = private.as_ref().unwrap_or(body);
         let next_seq = state.seq + 1;
@@ -3120,21 +3154,21 @@ impl EngineShared {
             let raw = serde_json::to_string(&env).map_err(|e| format!("serialize record failed: {e}"))?;
             Ok::<_, String>((env, hash, raw))
         };
-        let (mut env, mut hash, mut raw) = build(body)?;
+        let (mut env, mut hash, mut raw) = build(body).map_err(AppendError::Record)?;
         let max = record_size::budget(body);
         let shrunk;
         let body = if raw.len() > max {
             let measure = |body: &RecordBody| build(body).map_or(usize::MAX, |(_, _, raw)| raw.len());
             shrunk = record_size::shrink(body, raw.len(), max, measure)
-                .ok_or_else(|| format!("{} record of {} bytes is too large", body.kind, raw.len()))?;
-            (env, hash, raw) = build(&shrunk)?;
+                .ok_or_else(|| AppendError::Record(format!("{} record of {} bytes is too large", body.kind, raw.len())))?;
+            (env, hash, raw) = build(&shrunk).map_err(AppendError::Record)?;
             &shrunk
         } else {
             body
         };
 
         let payload_json =
-            serde_json::to_string(body).map_err(|e| format!("serialize record body failed: {e}"))?;
+            serde_json::to_string(body).map_err(|e| AppendError::Record(format!("serialize record body failed: {e}")))?;
         let hash_b64 = b64u(&hash);
         let synced = state.route == DirectRouteTarget::Remote;
         self.events
@@ -3147,7 +3181,7 @@ impl EngineShared {
                 &payload_json,
                 synced.then_some(raw.as_str()),
             )
-            .map_err(|e| format!("event store append failed: {e}"))?;
+            .map_err(AppendError::Store)?;
 
         state.seq = next_seq;
         state.last_hash = hash;
@@ -3243,6 +3277,18 @@ impl EngineShared {
             self.send_raw_envelope_on(route, raw);
         }
     }
+}
+
+/// Why a record is not in the log.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum AppendError {
+    #[error("{0}")]
+    Record(String),
+    #[error("event store append failed: {0}")]
+    Store(crate::store::StoreError),
+    /// Earlier records of the thread still wait.
+    #[error("{0}")]
+    NoRoom(String),
 }
 
 pub(crate) fn thread_exists(shared: &EngineShared, thread_id: &str) -> bool {

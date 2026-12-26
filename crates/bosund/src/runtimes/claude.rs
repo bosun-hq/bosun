@@ -2042,7 +2042,7 @@ impl ClaudeProcess {
 /// How long a stop waits for a running turn before it ends the agent.
 const TURN_WAIT: Duration = Duration::from_millis(200);
 /// How long an interrupted turn may take to stop by itself.
-const FORCE_STOP: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 10_000 });
+const FORCE_STOP: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 5_000 });
 /// After its last result the CLI only saves the session and leaves.
 const EXIT_LIMIT: Duration = Duration::from_secs(10);
 /// After background work ended, the CLI may start another turn to report it.
@@ -2468,6 +2468,8 @@ impl RuntimeAdapter for ClaudeAdapter {
             let mut control_tasks = tokio::task::JoinSet::new();
             let mut answered = false;
             let mut limit = held.is_some().then(|| tokio::time::Instant::now() + ACCOUNT_LIMIT);
+            // A stop is repeated until the turn is over, and only the first one counts.
+            let mut stop_by = None;
             let mut may_continue = false;
             let mut keep = false;
             loop {
@@ -2495,7 +2497,7 @@ impl RuntimeAdapter for ClaudeAdapter {
                                 may_continue = false;
                                 self.release_stdin(&mut process.stdin, &mut control_tasks).await;
                             }
-                            limit = Some(tokio::time::Instant::now() + FORCE_STOP);
+                            limit = Some(*stop_by.get_or_insert_with(|| tokio::time::Instant::now() + FORCE_STOP));
                         }
                         continue;
                     }

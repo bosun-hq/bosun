@@ -129,6 +129,7 @@ mod test_program;
 pub mod thread_ops;
 pub mod tool_images;
 pub mod upgrade;
+mod unsaved_records;
 mod uplink;
 pub mod usage_history;
 mod watchdog;
