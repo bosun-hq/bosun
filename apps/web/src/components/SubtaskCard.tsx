@@ -145,7 +145,8 @@ export function SubtaskCard({ work, task, siblings, source, shownBeside = false,
   // Whatever is not answered in the card keeps its way there.
   const requests = work.requests.filter(({ target }) => !(target.type === "thread" && target.itemId && shownHere.has(target.itemId)));
   const over = state === "done" || state === "failed" || state === "declined" || state === "cancelled" || state === "not_started";
-  const offline = !over && task.machineOnline === false && machine?.presenceUnknown !== true;
+  const unreachable = task.machineOnline === false && machine?.presenceUnknown !== true;
+  const offline = !over && unreachable;
   const text = state === "waiting_input" ? (asks.length > 0 ? "" : task.pendingPrompt ?? bodyOf(task))
     : state === "waiting_approval" && asks.length > 0 ? "" : bodyOf(task);
   const place = child?.summary.location.project;
@@ -181,8 +182,9 @@ export function SubtaskCard({ work, task, siblings, source, shownBeside = false,
       : action("stop", "停止", "正在停止…", "secondary", () => source.cancelSubtask(id))}</React.Fragment>,
     canRetry && (
       <React.Fragment key="retry">
-        <Button testId={`task-retry:${id}`} label="重试" busyLabel="正在重试…" variant="primary" busy={doing === "retry"} disabled={doing !== undefined || task.machineOnline === false} onClick={() => setConfirming(true)} />
+        <Button testId={`task-retry:${id}`} label="重试" busyLabel="正在重试…" variant="primary" busy={doing === "retry"} disabled={doing !== undefined || unreachable} onClick={() => setConfirming(true)} />
         {retryCount(task) && <small className="tabular">{retryCount(task)}</small>}
+        {unreachable && <small data-testid={`task-retry-offline:${id}`}>{task.machine} 离线，它上线后才能重试。</small>}
       </React.Fragment>
     ),
     connected && canReopenSubtask(source, task) && <React.Fragment key="reopen">{action("reopen", "重新打开", "正在重新打开…", "primary", () => reopenSubtask(source, task))}</React.Fragment>,
@@ -266,7 +268,7 @@ export function SubtaskCard({ work, task, siblings, source, shownBeside = false,
       )}
       {confirming && (
         <SubtaskRetryDialog
-          source={source} task={task} available={canRetry && task.machineOnline !== false} onClose={() => setConfirming(false)}
+          source={source} task={task} available={canRetry && !unreachable} onClose={() => setConfirming(false)}
           onConfirm={() => { setConfirming(false); void run("retry", () => source.retrySubtask!(id)); }}
         />
       )}
