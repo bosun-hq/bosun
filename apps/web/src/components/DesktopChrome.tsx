@@ -22,6 +22,7 @@ import {
   type ThreadId,
   type ThreadSnapshot,
   type ThreadSummary,
+  modelText,
 } from "@bosun/client-core";
 import { Icon } from "./Icon.tsx";
 import { ThreadMenuButton, ThreadRowShell } from "./ThreadMenu.tsx";
@@ -191,7 +192,7 @@ function SidebarHoverCard({
       <div className="bosun-hover-card__row">
         <RuntimeLogo runtime={thread.location.runtime} size={13} />
         <span className="truncate">
-          {`${thread.location.runtime}${thread.location.model ? ` · ${thread.location.model}` : ""} · ${modeLabel}`}
+          {`${thread.location.runtime}${` · ${modelText(thread.location.model)}`} · ${modeLabel}`}
         </span>
       </div>
       <div
@@ -322,13 +323,15 @@ export function DesktopSidebar({
 
   const subtasksByParent = useMemo(() => {
     const map = new Map<ThreadId, SubtaskItem[]>();
+    // A subtask's own thread can wait, for its plan for one, before the parent's record says so.
+    const waits = new Set(threads.filter(t => t.waiting.length > 0).map(t => t.id));
     for (const s of subtasks) {
       const list = map.get(s.parentThreadId) ?? [];
-      list.push(s);
+      list.push(s.state === "running" && s.childThreadId && waits.has(s.childThreadId) ? { ...s, state: "waiting_approval" } : s);
       map.set(s.parentThreadId, list);
     }
     return map;
-  }, [subtasks]);
+  }, [subtasks, threads]);
 
   // An old machine that is hidden is not counted or offered. Its threads stay.
   const { active: listedMachines, inactiveOf } = useMachineRoster(source);

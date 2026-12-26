@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { FileCode2, FileText, Globe, Image as ImageIcon, RefreshCw, ShieldAlert } from "lucide-react";
 import { formatBytes, publishOffered, type ArtifactItem, type BosunDataSource, type ThreadId } from "@bosun/client-core";
 import type { ReplyStatus } from "../artifact/bridge.ts";
@@ -144,6 +144,17 @@ export function ArtifactPreviewPane({
   // The phone app has no tabs. 导出文件 hands the file to other apps there.
   const canOpenTab = !onOpenExternal && !mobileShell() && (html !== undefined || text !== undefined);
   const openLabel = canOpenNativeExternal ? "在系统浏览器打开" : "在新标签打开";
+
+  // A new version arrives without its content.
+  const asked = useRef<string>(undefined);
+  const version = item && `${item.id}:${item.version}`;
+  const bare = isActive && html === undefined && text === undefined;
+  useLayoutEffect(() => {
+    if (!bare || loading || asked.current === version) return;
+    const failed = loadError && asked.current === undefined;
+    asked.current = version;
+    if (!failed) onRetryLoad?.();
+  }, [bare, loading, version]);
 
   const forget = () => {
     setReply(undefined);

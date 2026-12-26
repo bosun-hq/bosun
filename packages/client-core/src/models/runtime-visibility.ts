@@ -281,6 +281,9 @@ export function buildModelChoice(
   };
 }
 
+/** The name of a thread's model. Some agents say "default" when nobody picked one. */
+export const modelText = (model: string | undefined): string => (!model || model === "default" ? "默认模型" : model);
+
 export function modelChoiceParts(
   choice: ModelChoice,
   catalogs: readonly ModelCatalog[],

@@ -18,6 +18,7 @@ import {
   type ThreadId,
   type ThreadSnapshot,
   type UsageTotal,
+  modelText,
 } from "@bosun/client-core";
 import { revealLabel, useEditors } from "../editors/editors.ts";
 import type { EditorPlace } from "../editors/targets.ts";
@@ -224,7 +225,7 @@ export function DetailsPanel({ source, snapshot, machine, subtasks, beside, onCl
         </div>
         {revealError && <div className="bosun-details__facts"><ErrorLine>{revealError}</ErrorLine></div>}
         <div className="bosun-details__facts">
-          <div><RuntimeLogo runtime={location.runtime} size={14} /><span>{location.runtime} · {location.model || "默认模型"}</span></div>
+          <div><RuntimeLogo runtime={location.runtime} size={14} /><span>{location.runtime} · {modelText(location.model)}</span></div>
           {location.branch && !workspaceKind(summary) && <div><Icon name="branch" size={14} /><span>{location.branch}</span></div>}
           <WorkspaceSection key={summary.id} source={source} thread={summary} onOpenThread={onOpenThread} />
         </div>
