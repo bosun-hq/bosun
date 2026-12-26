@@ -24,6 +24,11 @@ describe("the app's fonts", () => {
     for (const face of han) expect(face).toMatch(/unicode-range: U\+2E80/);
   });
 
+  it("leaves the strokes as thick as the system draws them", () => {
+    // `antialiased` makes them about 16% thinner on a Mac.
+    expect(css).not.toContain("font-smoothing");
+  });
+
   it("marks an HTML artifact as Chinese unless its page names a language", () => {
     const page = (html: string) => buildArtifactPage(html, { theme: "light", hosted: false });
     expect(page("<p>直角</p>")).toContain('<html lang="zh-CN"');
