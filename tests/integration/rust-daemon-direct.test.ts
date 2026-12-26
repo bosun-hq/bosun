@@ -88,6 +88,8 @@ describe.skipIf(!hasRustDaemon)("the app next to the daemon of its account", () 
     await until(() => client.keyrings.has(created), 5000, "the key of the new thread");
     client.sub(created);
     await client.waitFor(created, reply("ok: a new one"), "the new thread at the account", 15_000);
+    // The daemon sends what it kept a little at a time, the latest thread first.
+    await until(() => client.records.get(thread)!.length === app.records.get(thread)!.length, 5000, "the last records");
     expect(client.records.get(thread)).toEqual(app.records.get(thread)!);
 
     // The daemon is back at the relay, and the app stays connected here.
