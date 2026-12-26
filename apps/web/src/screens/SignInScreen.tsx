@@ -113,6 +113,8 @@ interface ExistingAccountContext {
 type SignInStep = "email" | "otp" | "oauth" | "existing-account";
 
 const OAUTH_PROVIDER_LABEL: Record<OAuthProvider, string> = { github: "GitHub", google: "Google" };
+/** A server that is there answers a request for a code well before this. */
+const SLOW_CODE_MS = 4_000;
 const OAUTH_POLL_INTERVAL_MS = 2_000;
 
 /** The desktop's attempt as the screen tracks it. The poll secret stays inside the Rust core. */
@@ -334,6 +336,13 @@ export function SignInScreen({
     oauthReturn?.failed ? oauthErrorMessage(new Error("oauth_failed"), oauthReturn.provider) : null,
   );
   const [busy, setBusy] = useState(false);
+  /** A code was asked for, and the server has not answered yet. `slow` once that takes longer than usual. */
+  const [codeRequest, setCodeRequest] = useState<"waiting" | "slow" | null>(null);
+  useEffect(() => {
+    if (codeRequest !== "waiting") return;
+    const timer = setTimeout(() => setCodeRequest("slow"), SLOW_CODE_MS);
+    return () => clearTimeout(timer);
+  }, [codeRequest]);
   const [startingLocal, setStartingLocal] = useState(false);
   const [workflowPaused, setWorkflowPaused] = useState(false);
   const [reducedMotion, setReducedMotion] = useState<boolean>(() => readReducedMotionPreference());
@@ -693,6 +702,7 @@ export function SignInScreen({
     }
 
     setBusy(true);
+    setCodeRequest("waiting");
     setErrorMsg(null);
     setStatusMsg(null);
     try {
@@ -746,6 +756,7 @@ export function SignInScreen({
       }
     } finally {
       setBusy(false);
+      setCodeRequest(null);
     }
   };
 
@@ -755,6 +766,7 @@ export function SignInScreen({
     const validated = validatedServerOrError();
     if (!validated) return;
     setBusy(true);
+    setCodeRequest("waiting");
     setErrorMsg(null);
     setStatusMsg(null);
     try {
@@ -794,6 +806,7 @@ export function SignInScreen({
       }
     } finally {
       setBusy(false);
+      setCodeRequest(null);
     }
   };
 
@@ -1502,6 +1515,11 @@ export function SignInScreen({
         <p id="signin-inline-error" role="alert" data-testid="signin-error" className="bosun-signin__error">
           <CircleAlert size={16} strokeWidth={1.8} aria-hidden="true" />
           <span>{errorMsg}</span>
+        </p>
+      )}
+      {codeRequest === "slow" && (
+        <p role="status" data-testid="signin-slow" className="bosun-signin__status">
+          {serverLabel} 还没有回应，最多等 30 秒。没有等到可以再发一次，也可以检查网络或服务器地址。
         </p>
       )}
       {statusMsg && (

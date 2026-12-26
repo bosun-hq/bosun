@@ -1210,6 +1210,7 @@ export class WebLiveSession implements BosunDataSource {
   private readonly unpersistedThreads = new Set<ThreadId>();
   private readonly deferredMeta = new Map<ThreadId, Map<string, DeferredMeta>>();
   private deferredMetaTimer: ReturnType<typeof setTimeout> | null = null;
+  private devsRequestedForGapAt: number | null = null;
   private devsRequestedForGrantAt: number | null = null;
   /** Replay marks of this session. The stored marks are shared with other tabs that receive the same frames. */
   private readonly frameWindow = new MemoryLocalStore();
@@ -2142,6 +2143,7 @@ export class WebLiveSession implements BosunDataSource {
       this.replayedThreads.clear();
       this.grantsSynced = false;
       this.devsRequestedForGrantAt = null;
+      this.devsRequestedForGapAt = null;
       this.lastGrantsAfter = null;
       this.lastDiscsAfter = null;
       this.pushWebSupported = msg.pushWeb === true;
@@ -2239,6 +2241,13 @@ export class WebLiveSession implements BosunDataSource {
         this.emit({ type: "devices" });
       } catch {
         this.pendingEntries.push(msg);
+        // One before it is missing. Without asking for it, every later entry would wait here until the next connection.
+        const after = this.list.head?.seq ?? 0;
+        if (this.devsSynced && typeof msg.seq === "number" && msg.seq > after + 1 && this.devsRequestedForGapAt !== after) {
+          this.devsRequestedForGapAt = after;
+          this.lastDevsAfter = after;
+          this.sendWire({ v: 0, t: "devs", account: this.accountId, after });
+        }
         return;
       }
       if (this.devsSynced) await this.retryAfterListChange();
@@ -2538,7 +2547,23 @@ export class WebLiveSession implements BosunDataSource {
   }
 
   /** A device entry can make held-back grants, records and metadata verifiable. */
+  /** A removed machine leaves the lists right away. Its inventory is not taken after a reload either. */
+  private dropRemovedMachines(): void {
+    const removed = [...this.machinesMap.keys()].filter(id => this.list.get(id)?.revokedSeq !== undefined);
+    if (removed.length === 0) return;
+    for (const id of removed) {
+      this.machinesMap.delete(id);
+      this.onlineDevices.delete(id);
+    }
+    for (const [threadId, snap] of this.threadsMap) {
+      if (removed.includes(snap.summary.location.machineId)) this.markRemovedMachine(threadId);
+    }
+    this.pruneInactiveAutomationMachines();
+    this.emit({ type: "machines" });
+  }
+
   private async retryAfterListChange(): Promise<void> {
+    this.dropRemovedMachines();
     const grants = this.pendingGrants.splice(0);
     for (const grant of grants) await this.applyGrant(grant);
     if (grants.length > 0) await this.persistGrantCursor();

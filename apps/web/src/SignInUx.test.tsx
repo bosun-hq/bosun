@@ -86,6 +86,31 @@ describe("Shared Web Login UX, Skeleton Session Check & Pending OTP Cooldown", (
     expect(screen.getByTestId("auth-checking")).toHaveClass("bosun-boot-skeleton--mobile");
   });
 
+  it("says within a few seconds that the server does not answer, and lets the person try again", async () => {
+    vi.useFakeTimers();
+    let sends = 0;
+    let fail!: (error: Error) => void;
+    const fetchImpl = vi.fn((input: string | URL | Request) => {
+      if (!String(input).includes("send-verification-otp")) return Promise.resolve(new Response("{}", { status: 404 }));
+      sends += 1;
+      return new Promise<Response>((_, reject) => { fail = reject; });
+    });
+    render(<PreferencesProvider><SignInScreen authServices={{ authStore: new MemoryLocalStore(), keyStore: new MemoryDeviceKeyStore(), fetchImpl: fetchImpl as never, allowInsecureLoopback: true }} onAuthenticated={() => {}} /></PreferencesProvider>);
+    fireEvent.change(screen.getByTestId("signin-email-input"), { target: { value: "dana@example.com" } });
+    const send = screen.getByTestId("signin-send-otp-btn");
+    fireEvent.click(send);
+    await act(async () => { vi.advanceTimersByTime(3_000); });
+    expect(screen.queryByTestId("signin-slow")).toBeNull();
+    await act(async () => { vi.advanceTimersByTime(1_500); });
+    expect(screen.getByTestId("signin-slow")).toHaveTextContent("还没有回应");
+    fireEvent.click(send);
+    expect(sends).toBe(1);
+    await act(async () => { fail(new DOMException("signal timed out", "TimeoutError")); });
+    expect(screen.queryByTestId("signin-slow")).toBeNull();
+    expect(screen.getByTestId("signin-error")).toHaveTextContent("验证码发送失败");
+    expect(send).toBeEnabled();
+  });
+
   it("keeps OTP step visible on reload without flashing skeleton, sanitizes paste, enforces 60s countdown, and never stores OTP digits", async () => {
     setViewportWidth(1280);
     const sendCalls: string[] = [];

@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { DemoDataSource } from "@bosun/client-core";
 import { App } from "./App.tsx";
+import { SubtaskCard } from "./components/SubtaskCard.tsx";
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
@@ -67,4 +68,21 @@ it("shows what the subtask was told", () => {
   fireEvent.click(within(card).getByTestId("task-context:itm_sub_1"));
   expect(card).toHaveTextContent("未携带父对话历史");
   expect(card).toHaveTextContent("多条推送时按 tag 折叠");
+});
+
+it("says why a failed subtask cannot be run again while its machine is offline", () => {
+  const { source } = open();
+  const task = source.subtasks().find(other => other.id === "sub_failed_demo")!;
+  const card = (machineOnline: boolean) => (
+    <SubtaskCard work={{ id: task.id, code: "T1", status: "ended", requests: [], pullRequests: [], attempts: [] } as never} task={{ ...task, machineOnline }} siblings={[]}
+      source={source} onOpen={() => {}} onOpenTarget={() => {}} onOpenThread={() => {}} />
+  );
+  cleanup();
+  const { rerender } = render(card(false));
+  expect(screen.getByTestId("task-retry:sub_failed_demo")).toBeDisabled();
+  expect(screen.getByTestId("task-retry-offline:sub_failed_demo")).toHaveTextContent(`${task.machine} 离线，它上线后才能重试。`);
+  rerender(card(true));
+  expect(screen.queryByTestId("task-retry-offline:sub_failed_demo")).toBeNull();
+  fireEvent.click(screen.getByTestId("task-retry:sub_failed_demo"));
+  expect(screen.getByTestId("subtask-retry-confirm")).toBeEnabled();
 });

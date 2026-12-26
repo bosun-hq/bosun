@@ -1213,12 +1213,17 @@ fn build_claude_policy_and_binding(
         }
     };
 
+    // How long Claude waits for a command is its own guess each time, not part of what the command does.
+    let mut same_action = action.clone();
+    if let Some(options) = same_action.get_mut("options").and_then(Value::as_object_mut) {
+        options.remove("timeout");
+    }
     let exact_key = compute_exact_action_key(
         project_id,
         Some(&cwd_str),
         Some("claude"),
         approval_type,
-        &action,
+        &same_action,
     )
     .ok();
     policy_action.exact_action_key = exact_key.clone();
@@ -2720,6 +2725,37 @@ mod tests {
     use crate::approvals::{InteractionBroker, PermissionPolicyStore};
     use crate::protocol::ModelEffort;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn a_command_that_is_always_allowed_does_not_ask_again() {
+        use crate::approvals::{derive_exact_rule_id, PermissionPolicyStore, PolicyEvalContext, RuleTarget};
+        let home = tempfile::tempdir().unwrap();
+        let store = PermissionPolicyStore::open(home.path(), "dev_machine1", PermissionMode::FullAccess).unwrap();
+        let context = PolicyEvalContext {
+            project: Some("prj_1".into()),
+            thread: Some("thr_1".into()),
+            runtime_gen: Some("gen_1".into()),
+        };
+        let evaluate = |input: Value, cwd: &str| {
+            let cwd = Path::new(cwd);
+            let (action, _, _, _, _, key) =
+                build_claude_policy_and_binding("Bash", &input, cwd, cwd, Some("prj_1"), None);
+            (store.evaluate(PermissionMode::ApprovalRequired, &action, &context), key.unwrap())
+        };
+        // One plain command, and one that can't be split into plain commands.
+        for (n, command) in ["touch notes.txt", "echo \"$(date)\" > notes.txt && sh build.sh"].iter().enumerate() {
+            let (first, key) = evaluate(json!({ "command": command, "description": "Make a note" }), "/work/app");
+            assert_eq!(first, RuleEffect::Ask);
+            let id = derive_exact_rule_id("dev_client1", "dev_machine1", &format!("cmd_{n}")).unwrap();
+            store.remember_exact_approval(id, RuleTarget::Machine, key, Some("Bash".into()), None, "dev_client1", 1).unwrap();
+            // Claude words the same call anew each time.
+            let again = json!({ "command": command, "description": "Write the note", "timeout": 5000 });
+            assert_eq!(evaluate(again, "/work/app").0, RuleEffect::Allow, "{command}");
+            assert_eq!(evaluate(json!({ "command": format!("{command} x") }), "/work/app").0, RuleEffect::Ask);
+            assert_eq!(evaluate(json!({ "command": command }), "/work/other").0, RuleEffect::Ask);
+            assert_eq!(evaluate(json!({ "command": command, "run_in_background": true }), "/work/app").0, RuleEffect::Ask);
+        }
+    }
 
     #[test]
     fn build_claude_args_includes_stream_json_and_resume() {

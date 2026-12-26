@@ -6,7 +6,7 @@ use bosun_client_core::bosun_crypto::{b64u, genesis_hash, random_bytes, thread_i
 use bosun_client_core::bosun_protocol::{
     CommandEnvelope, CommittedKey, CutoffItem, CutoffKey, DeviceIdentity, DeviceList, DeviceRole,
     FrameBody, FrameCounter, Hlc, MetaUpdate, RecordBody, ThreadDeletionHead, WorkspaceMode,
-    build_add_entry, build_frame, build_meta, build_record, build_revoke_entry, build_thread_grant,
+    build_add_entry, build_discovery, build_frame, build_meta, build_record, build_revoke_entry, build_thread_grant,
     commit_thread_key, create_device, create_local_identity_bundle, join_request,
     sign_thread_deleted,
 };
@@ -80,6 +80,7 @@ struct Harness {
     epoch: u64,
     seq: u64,
     prev: [u8; 32],
+    account_key: [u8; 32],
     frames: u64,
     boot: String,
     dir: tempfile::TempDir,
@@ -163,6 +164,7 @@ impl Harness {
             epoch: 0,
             seq: 0,
             prev: genesis_hash(),
+            account_key: bundle.account_key_secret,
             frames: 0,
             boot: b64u(&random_bytes::<16>()),
             dir: tempfile::tempdir().unwrap(),
@@ -960,6 +962,24 @@ async fn a_new_device_reads_a_removed_machine_up_to_the_signed_cutoff() {
         engine.state().removed_machine_ids,
         [h.machine.device.clone()]
     );
+}
+
+#[tokio::test]
+async fn a_machine_that_another_device_removes_leaves_the_lists_at_once() {
+    let mut h = Harness::new().await;
+    let engine = h.connect().await;
+    let inventory = json!({
+        "name": "Mac mini", "os": "macOS", "at": now_ms(), "runtimes": [],
+        "projects": [{ "id": "prj_1", "name": "app", "path": "/work/app" }],
+    });
+    let found = build_discovery(&h.account, &h.machine, 1, "k1", &h.account_key, &inventory, None).unwrap();
+    h.send(&serde_json::to_value(&found).unwrap());
+    wait_until(|| engine.state().machines.len() == 1 && engine.state().projects.len() == 1).await;
+    let entry = h.remove_machine(true);
+    h.send(&entry);
+    wait_until(|| !engine.state().removed_machine_ids.is_empty()).await;
+    let state = engine.state();
+    assert!(state.machines.is_empty() && state.projects.is_empty());
 }
 
 #[tokio::test]

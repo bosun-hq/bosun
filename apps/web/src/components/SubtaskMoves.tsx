@@ -1,6 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
-  ACCOUNT_NOTE,
   carryBlocked,
   carryStatements,
   excerptSize,
@@ -61,14 +60,14 @@ function decidingMachine(source: BosunDataSource, task: SubtaskItem | undefined)
 export function useReassign(source: BosunDataSource, tasks: readonly SubtaskItem[]) {
   const [open, setOpen] = useState(false);
   const [failed, setFailed] = useState<Readonly<Record<string, string>>>({});
-  const { ready } = decidingMachine(source, tasks[0]);
+  const { id: writer, ready } = decidingMachine(source, tasks[0]);
   const offered: Offered[] = ready ? tasks.flatMap(task => (task.moves?.reassign ? [{ task, offer: task.moves.reassign }] : [])) : [];
   return {
     offered: offered.length > 0,
     failed,
     open: () => { setFailed({}); setOpen(true); },
     dialog: open && offered.length > 0 && (
-      <ReassignDialog source={source} offered={offered} onClose={() => setOpen(false)} onDone={errors => { setFailed(errors); setOpen(false); }} />
+      <ReassignDialog source={source} writer={writer} offered={offered} onClose={() => setOpen(false)} onDone={errors => { setFailed(errors); setOpen(false); }} />
     ),
   };
 }
@@ -77,7 +76,7 @@ function Destination({ row, picked, onPick }: { row: ReassignRow; picked: boolea
   return (
     <button type="button" className="move-row" data-testid={`reassign-row:${row.key}`} disabled={!row.move} aria-pressed={picked} onClick={onPick}>
       <span>{row.machine} · {row.runtime}{row.move && !row.online ? " · 离线" : ""}</span>
-      <small>{row.disabled ?? ACCOUNT_NOTE}</small>
+      <small>{row.disabled ?? `项目 ${row.project || "未命名项目"}`}</small>
     </button>
   );
 }
@@ -93,8 +92,10 @@ function ExcerptText({ text, onEnd }: { text: string; onEnd?: () => void }) {
   return <div ref={box} className="move-excerpt" data-testid="reassign-excerpt" tabIndex={0} role="region" aria-label="子会话摘要" onScroll={check}>{text}</div>;
 }
 
-function ReassignDialog({ source, offered, onClose, onDone }: {
+function ReassignDialog({ source, writer, offered, onClose, onDone }: {
   source: BosunDataSource;
+  /** The machine of the parent thread. */
+  writer: string;
   offered: readonly Offered[];
   onClose: () => void;
   onDone: (failed: Record<string, string>) => void;
@@ -110,7 +111,7 @@ function ReassignDialog({ source, offered, onClose, onDone }: {
   const machines = source.machines();
   const offers = offered.map(({ offer }) => offer);
   const group = offered.length > 1;
-  const rows = sharedReassignRows(offers, machinesInUse(source));
+  const rows = sharedReassignRows(offers, machinesInUse(source), writer);
   const row = rows.find(other => other.key === key && other.move);
   const blocked = row && carryBlocked(offers, row, machines);
   const carries = carry && row !== undefined && !blocked;
@@ -145,7 +146,7 @@ function ReassignDialog({ source, offered, onClose, onDone }: {
     const failed: Record<string, string> = {};
     await Promise.all(offered.map(async ({ task, offer }) => {
       try {
-        const { move } = sharedReassignRows([offer], machines).find(other => other.key === row.key)!;
+        const { move } = sharedReassignRows([offer], machines, writer).find(other => other.key === row.key)!;
         await source.moveSubtask!(reassignCommand(task, offer, move!, carries ? previews.get(attemptKey(task)) : undefined));
         if (carries) rememberCarried(task);
       } catch (error) {
