@@ -1,7 +1,7 @@
 // `bosund join` against the web app's "connect a machine" flow, with a real Rust binary in a real terminal.
 // Build it first with `cargo build` in crates/bosund, or name it in BOSUND_RUST_BIN.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { testAccountAuth } from "../../apps/api/src/access-fixture.ts";
@@ -17,7 +17,7 @@ describe.skipIf(!hasRustDaemon)("Rust bosund join", () => {
   let account: string;
   const running = new Set<Bun.Subprocess>();
 
-  const env = () => ({ PATH: process.env.PATH ?? "", HOME: dir, BOSUN_HOME: join(dir, "bosun"), XDG_RUNTIME_DIR: join(dir, "run") });
+  const env = () => ({ PATH: `${join(dir, "bin")}:${process.env.PATH}`, HOME: dir, BOSUN_HOME: join(dir, "bosun"), XDG_RUNTIME_DIR: join(dir, "run") });
 
   function daemon() {
     const proc = Bun.spawn([RUST_BOSUND, "daemon"], { env: env(), stdin: "ignore", stdout: "ignore", stderr: "ignore" });
@@ -52,6 +52,9 @@ describe.skipIf(!hasRustDaemon)("Rust bosund join", () => {
 
   beforeEach(async () => {
     dir = mkdtempSync(join(tmpdir(), "bosund-join-"));
+    // The inventory lists the agents of the computer, and not every computer that runs this has one.
+    mkdirSync(join(dir, "bin"));
+    symlinkSync(join(import.meta.dir, "rust-daemon.fixture.ts"), join(dir, "bin/codex"));
     const auth = testAccountAuth("open");
     relay = startRelay({ dbPath: ":memory:", accountAuth: auth.options, webOrigins: ["http://localhost:5173"] });
     await relay.ready;

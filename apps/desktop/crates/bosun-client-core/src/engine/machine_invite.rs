@@ -9,6 +9,8 @@ use crate::pairing::{
 
 /// How long one poll waits for the next step, so that the page needs no timer of its own.
 const POLL_WAIT: Duration = Duration::from_secs(20);
+/// How long a list of devices that is still coming in may take to reach the entry of this app.
+const LIST_WAIT: Duration = Duration::from_secs(10);
 
 /// How far an invite is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -69,8 +71,22 @@ impl ClientEngine {
         self.inner.data.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Right after connecting, the list can end before the entry of this app. That is not a removal.
+    async fn own_entry_arrived(&self) {
+        let arrives = || {
+            let d = self.lock_data();
+            d.state.connection_state == ConnectionState::Connected
+                && d.device_list.as_ref().is_none_or(|list| list.get(&d.identity.device).is_none())
+        };
+        let deadline = tokio::time::Instant::now() + LIST_WAIT;
+        while arrives() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     /// Opens a room for one machine. An earlier invite ends, so only the newest command works.
     pub(super) async fn create_machine_invite(&self) -> Result<ActionOutcome, EngineError> {
+        self.own_entry_arrived().await;
         let id = b64u(&random_bytes::<16>());
         let (cancel_tx, mut cancel_rx) = oneshot::channel();
         let (account_id, relay_url, device, list) = {
@@ -93,6 +109,9 @@ impl ClientEngine {
             };
             if list.require_open().is_err() {
                 return Err(invite_error("fork"));
+            }
+            if list.get(&d.identity.device).is_none() {
+                return Err(invite_error("disconnected"));
             }
             if list
                 .require_active(&d.identity.device, Some(DeviceRole::Client))
