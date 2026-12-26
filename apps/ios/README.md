@@ -36,7 +36,7 @@ xcrun simctl launch booted dev.bosun.client.dev
 
 `--api-origin` is the HTTPS origin of the `bosun-api` that the app signs in to, without a path. `VITE_BOSUN_API_ORIGIN` works too. Without either, the app uses the default address of the web UI. A development build has no push entitlement, so its settings page reports that notifications are unavailable.
 
-`bash .github/scripts/test-ios-app.sh DIR` builds the app, runs its tests on the newest iPhone simulator, and leaves screenshots in `DIR/screenshots`. CI runs the same script, on pull requests only when they change something that goes into the app (the list is in `scripts/ci-scope.ts`).
+`bash .github/scripts/test-ios-app.sh DIR` builds the app, runs its tests on the newest iPhone simulator, and leaves screenshots in `DIR/screenshots`. CI runs the same script with a page that a Linux job has built, on pull requests only when they change something that goes into the app (the list is in `scripts/ci-scope.ts`).
 
 The app icon is drawn from `apps/client/assets/brand/app-icon-macos.png` during the build. The version and build number come from `apps/client/nsh.json`.
 
