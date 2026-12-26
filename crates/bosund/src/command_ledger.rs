@@ -60,7 +60,9 @@ impl CommandLedger {
                progress TEXT NOT NULL,
                PRIMARY KEY (sender, id)
              ) WITHOUT ROWID;
-             CREATE INDEX IF NOT EXISTS command_ledger_result ON command_ledger (result_id);",
+             CREATE INDEX IF NOT EXISTS command_ledger_result ON command_ledger (result_id);
+             CREATE INDEX IF NOT EXISTS command_ledger_unsent ON command_ledger (route, sender, received_at)
+               WHERE result IS NOT NULL AND result_queued = 0;",
         )?;
         Ok(Self { conn: Mutex::new(conn) })
     }
@@ -144,7 +146,7 @@ impl CommandLedger {
     }
 
     /// Results the relay has not confirmed, oldest first.
-    pub(crate) fn unsent_results(&self, route: DirectRouteTarget, now: i64) -> Result<Vec<String>, StoreError> {
+    pub(crate) fn all_unsent_results(&self, route: DirectRouteTarget, now: i64) -> Result<Vec<String>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT result FROM command_ledger
@@ -155,18 +157,52 @@ impl CommandLedger {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub(crate) fn unsent_result(&self, result_id: &str) -> Result<Option<String>, StoreError> {
-        Ok(self
-            .conn
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT result FROM command_ledger WHERE result_id = ?1 AND result_queued = 0",
-                params![result_id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten())
+    /// The devices that such results are for.
+    pub(crate) fn unsent_recipients(&self, route: DirectRouteTarget, now: i64) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "SELECT DISTINCT sender FROM command_ledger
+             WHERE result IS NOT NULL AND result_queued = 0 AND route = ?1 AND received_at > ?2",
+        )?;
+        let rows = stmt.query_map(params![route_name(route), now - RETENTION_MS], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The latest such results for one device, with their ids.
+    pub(crate) fn unsent_results(
+        &self, route: DirectRouteTarget, recipient: &str, now: i64, limit: usize,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "SELECT result_id, result FROM command_ledger
+             WHERE result IS NOT NULL AND result_queued = 0 AND route = ?1 AND sender = ?2 AND received_at > ?3
+             ORDER BY received_at DESC LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(params![route_name(route), recipient, now - RETENTION_MS, limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Forgets commands that did nothing but this operation.
+    pub(crate) fn forget(&self, digests: &[String]) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("DELETE FROM command_ledger WHERE digest = ?1")?;
+        let mut removed = 0;
+        let transaction = conn.unchecked_transaction()?;
+        for digest in digests {
+            removed += stmt.execute(params![digest])?;
+        }
+        transaction.commit()?;
+        Ok(removed)
+    }
+
+    pub(crate) fn recipient_of(&self, result_id: &str) -> Option<String> {
+        let query = "SELECT sender FROM command_ledger WHERE result_id = ?1";
+        self.conn.lock().unwrap().query_row(query, params![result_id], |r| r.get(0)).ok()
+    }
+
+    pub(crate) fn is_unsent(&self, result_id: &str) -> bool {
+        let query = "SELECT 1 FROM command_ledger WHERE result_id = ?1 AND result_queued = 0";
+        self.conn.lock().unwrap().query_row(query, params![result_id], |_| Ok(())).is_ok()
     }
 
     pub(crate) fn prune(&self, now: i64) {
@@ -229,10 +265,15 @@ mod tests {
         assert_eq!(admit(&ledger, "y"), Admission::Conflict);
         assert_eq!(ledger.admit("dev_b", "cmd_1", "y", DirectRouteTarget::Remote, 10).unwrap(), Admission::New);
 
-        assert_eq!(ledger.unsent_results(DirectRouteTarget::Remote, 11).unwrap(), ["sealed"]);
-        assert!(ledger.unsent_results(DirectRouteTarget::Local, 11).unwrap().is_empty());
+        assert_eq!(ledger.all_unsent_results(DirectRouteTarget::Remote, 11).unwrap(), ["sealed"]);
+        assert!(ledger.all_unsent_results(DirectRouteTarget::Local, 11).unwrap().is_empty());
+        let latest = |device: &str| ledger.unsent_results(DirectRouteTarget::Remote, device, 11, 9).unwrap();
+        assert_eq!(ledger.unsent_recipients(DirectRouteTarget::Remote, 11).unwrap(), ["dev_a"]);
+        assert_eq!((latest("dev_a"), latest("dev_b")), (vec![("res_1".into(), "sealed".into())], vec![]));
+        assert_eq!((ledger.recipient_of("res_1").as_deref(), ledger.is_unsent("res_1")), (Some("dev_a"), true));
         ledger.mark_queued("res_1").unwrap();
-        assert!(ledger.unsent_results(DirectRouteTarget::Remote, 11).unwrap().is_empty());
+        assert!(!ledger.is_unsent("res_1") && latest("dev_a").is_empty());
+        assert!(ledger.all_unsent_results(DirectRouteTarget::Remote, 11).unwrap().is_empty());
 
         ledger.prune(10 + RETENTION_MS);
         assert_eq!(admit(&ledger, "x"), Admission::Done(Some("sealed".into())));

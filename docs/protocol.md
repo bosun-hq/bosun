@@ -2597,6 +2597,8 @@ conveys capability only, never authorization.
   permits it only by a client signature naming the profile for that
   attempt (§8.4); the executing machine only by its accept policy
   `profiles` or a signed accept-once decision naming the profile (§8.6).
+  `agy` under its profile needs neither at the Rust writer: it follows the
+  accept policy and the parent's mode like Claude and Codex.
   Missing permission on either side forbids it. The source writer checks
   the client's consent before dispatch. The target authenticates the
   signed machine-to-machine spawn and checks its own authorization at
@@ -2984,7 +2986,7 @@ The requesting device accepts a result only if all of the following hold:
 - its `replyTo` matches an outstanding command;
 - its envelope id equals the derived `res_…` id.
 
-The target persists the result before it acks the command (§5.1) and re-sends results whose enqueue the service has not confirmed on every new session. In split mode it also retries `mailbox_full` on the current session (§11.13). The `ack` and `queued` messages only acknowledge transport. Results expire with the mailbox (7 days, §9).
+The target persists the result before it acks the command (§5.1) and re-sends results whose enqueue the service has not confirmed on every new session. In split mode it also retries `mailbox_full` on the current session (§11.13). The Rust writer sends unconfirmed results slowly: at most 20 a second in all, and to a mailbox that was full only one at a time, 1 to 60 seconds apart, until one is taken or the device comes back. It does not keep the results of list operations. The `ack` and `queued` messages only acknowledge transport. Results expire with the mailbox (7 days, §9).
 
 
 **Conformance cases for §§3.4 and 5.1–5.5.**
@@ -6090,7 +6092,7 @@ A mode is never widened (hard rule 4).
 
 | Tool | Input | Result |
 |---|---|---|
-| `list_targets` | `{}` | `{ machines: [{ device, name, online, lastSeen, runtimes: [{ id, models, loggedIn, limited }], projects: [{ id, name, remote? }], policy: "accept" \| "ask" \| "reject" \| "unknown" }] }`, from verified discovery records (§11.5). `policy` is the target's published decision toward this machine (§8.6). The calling machine is listed too. A runtime that runs only under a profile (§5.3) is listed only when the target advertises `taskProfileChildren: true` and that runtime's subtask profile in `runtimes[].profiles`, lists a project, publishes a decision of `ask` or `accept` for the source and has no known cap below `approval_required`; its entry adds `profile` (the profile id) and `userApproval: true`, meaning every spawn to it waits for a client's approval in the calling thread (Profile subtasks below). |
+| `list_targets` | `{}` | `{ machines: [{ device, name, online, lastSeen, runtimes: [{ id, models, loggedIn, limited }], projects: [{ id, name, remote? }], policy: "accept" \| "ask" \| "reject" \| "unknown" }] }`, from verified discovery records (§11.5). `policy` is the target's published decision toward this machine (§8.6). The calling machine is listed too. A runtime that runs only under a profile (§5.3) is listed only when the target advertises `taskProfileChildren: true` and that runtime's subtask profile in `runtimes[].profiles`, lists a project, publishes a decision of `ask` or `accept` for the source and has no known cap below `approval_required`; its entry adds `profile` (the profile id) and `userApproval: true`, meaning a spawn to it waits for a client's approval in the calling thread where the thread's mode asks (Profile subtasks below). |
 | `spawn_task` | `{ target, project, runtime, model?, mode?, text, refs?, attachments?, dependsOn?, include?, isolation?, workspace?, base?, returns? }` | `{ task, attempt, state }`, returned at once. The work proceeds asynchronously (§8.1). `project` must be a published target project id. See §8.4.1 for isolation, §8.5 for dependencies, §8.7 for structured results and §8.8 for queueing. |
 | `task_status` | `{ tasks: [task…] (1–32), wait?: { until: "any" \| "all", timeoutSec } }` | `{ tasks: [{ task, attempt, state, reason?, pending?, limit?, result?, resultFormat?, resultOverflow?, failure?, thread, blockedBy?, supersedes?, isolation?, breaker?, queue?, lifecycle?, delivered, reread?, updatedAt }], timedOut? }`. The new fields use the card shapes in §§8.7–8.8. `thread` is null until a child thread id has been assigned. |
 | `submit_task_result` | `{ result }` (one JSON value) | `{ accepted: true }` or the bounded validation error in §8.7. Available only to the structured child. |
@@ -6109,7 +6111,7 @@ A mode is never widened (hard rule 4).
 
 **Approval of delegated actions.**
 - **`read_only` caller.** `spawn_task`, `retry_task` and `send_to_task` are refused with `read_only`. `list_targets`, `task_status`, `read_ref` and `cancel_task` of the caller's own tasks are allowed. Reporting with `submit_task_result` is allowed for the authenticated structured child in every mode.
-- **`auto_edit` caller.** Calls proceed without approval, for every runtime, project, machine and number of subtasks, within the inherited ceiling and the target's accept policy. Three things still ask: a subtask of a runtime that runs only under a profile, the person's own `ask` policy for tasks on this machine, and a retry of a task that the person declined.
+- **`auto_edit` caller.** Calls proceed without approval, for every runtime, project, machine and number of subtasks, within the inherited ceiling and the target's accept policy. Three things still ask: a subtask of `dsh`, the person's own `ask` policy for tasks on the target machine, and a retry of a task that the person declined.
 - **`approval_required` caller.** Each `spawn_task`, `retry_task` or `send_to_task` raises an `approval_request` in the parent thread with `type: "tool"`. Its `action` is `{ server: "bosun", name, input }`, where `input` is the **fully resolved action** as it will be sent:
   - `target`, `attempt`, `project`, `runtime`, `model`;
   - the effective `mode`;
@@ -6421,7 +6423,8 @@ Each machine decides what it accepts from each other machine. The policy is loca
   - **Profile spawns.** A target that implements profile subtasks admits a spawn for a runtime that runs only under a profile (§5.3) only as `orchestrationVersion: 2`, or as `orchestrationVersion: 3` for an exact start (§8.4.1), naming that runtime's subtask profile; this version admits only DSH under `dsh_native_default`; the Rust writer also starts `agy` under `agy_native_default` (§8.4), in any effective mode but `read_only`. A version-2 spawn that names any other runtime, has no `profile`, or names a different profile, a version-3 spawn that names a profile other than its runtime's subtask profile, or a version-1 spawn that names a profile, ends `not_started` with `invalid_schema`. For spawns that pass schema checks, the immediate rejections above apply first. An otherwise eligible version-1 or version-3 DSH spawn without a profile ends `not_started` with `runtime_not_allowed`. The same outcome applies when the operator disabled the profile (§11.5), the spawn mode differs from `approval_required`, or the effective cap is below `approval_required`. After rejecting inactive
     machines, reject rules, disallowed projects or runtimes, unavailable
     profiles and insufficient ceilings, a matching profile entry follows
-    the rule's decision. Without a matching profile entry, an otherwise
+    the rule's decision, and so does an `agy` attempt at the Rust writer
+    without one. Otherwise, without a matching profile entry, an otherwise
     eligible rule whose runtime list contains `dsh` or is `all` may only
     offer `ask`. Launch requires a current signed accept-once decision
     bound to the exact attempt, spawn digest, profile and policy revision,
@@ -6998,7 +7001,7 @@ JSON value from the request, so validate it before using it.
 | `from_mismatch` | The command sender does not match the authenticated device. |
 | `mailbox_full` | The account service declined the command before enqueue. Keep the matching command pending within the sender's retry limits (§11.13). |
 | `meta_upgrade_required` | Use negotiated §6.0.2 metadata subscription and publication for the compacted thread. Preserve pending proof bytes. |
-| `subscription_limit` | This subscription request exceeded the socket's subscription capacity. Keep the existing subscriptions and omit the rejected target from automatic retries. |
+| `subscription_limit` | This subscription request exceeded the socket's subscription capacity. Keep the existing subscriptions and omit the rejected target from automatic retries. A device that follows more threads than one socket takes opens further sockets with the same handshake and spreads its threads over them. Everything about a thread goes over the socket that follows it. The first socket alone handles commands, lists and presence. |
 
 Treat unknown error codes as terminal for that request and keep the socket
 open unless the relay closes it.

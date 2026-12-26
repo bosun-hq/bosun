@@ -93,6 +93,7 @@ mod task_carry;
 mod task_pause;
 mod peer_commands;
 mod repeats;
+mod result_outbox;
 mod task_actions;
 mod task_ask;
 mod task_followup;

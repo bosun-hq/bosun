@@ -25,6 +25,15 @@ use crate::service::{
 type Result<T> = std::result::Result<T, String>;
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(30);
+/// launchd kills a job that has not ended after 20 seconds.
+const LAUNCHD_STOP_TIME: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(30) };
+const LAUNCHD_RETRY_TIME: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(10) };
+const LAUNCHD_PAUSE: Duration = if cfg!(test) { Duration::from_millis(2) } else { Duration::from_millis(200) };
+/// What launchctl exits with: ESRCH, EIO (also while an earlier job of that name still ends), EINPROGRESS, EALREADY.
+const BOOT_NO_JOB: i32 = 3;
+const BOOT_IO_ERROR: i32 = 5;
+const BOOT_IN_PROGRESS: i32 = 36;
+const BOOT_ALREADY: i32 = 37;
 
 #[derive(Debug, Clone, Default)]
 pub struct ExecResult {
@@ -215,7 +224,17 @@ impl ServiceContext {
     }
 
     fn step(&self, argv: &[String]) -> Result<ExecResult> {
-        let result = self.exec(argv);
+        let launchd = argv[0] == "launchctl";
+        let mut result = self.exec(argv);
+        if launchd && argv[1] == "bootout" && matches!(result.code, Some(0 | BOOT_IN_PROGRESS | BOOT_NO_JOB)) {
+            self.wait_until_unloaded()?;
+            return Ok(result);
+        }
+        let deadline = Instant::now() + LAUNCHD_RETRY_TIME;
+        while launchd && argv[1] == "bootstrap" && matches!(result.code, Some(BOOT_IO_ERROR | BOOT_ALREADY)) && Instant::now() < deadline {
+            std::thread::sleep(LAUNCHD_PAUSE);
+            result = self.exec(argv);
+        }
         if result.ok() {
             return Ok(result);
         }
@@ -223,6 +242,18 @@ impl ServiceContext {
         let message = text.trim().lines().next().unwrap_or("");
         let code = result.code.map_or("null".to_owned(), |code| code.to_string());
         Err(format!("{} failed (exit {code}): {message}", argv.join(" ")))
+    }
+
+    /// `launchctl bootout` returns while the job still ends, and a bootstrap before that fails.
+    fn wait_until_unloaded(&self) -> Result<()> {
+        let deadline = Instant::now() + LAUNCHD_STOP_TIME;
+        while self.exec(&argv(&["launchctl", "print", &self.target()])).ok() {
+            if Instant::now() >= deadline {
+                return Err("the running background service did not stop".into());
+            }
+            std::thread::sleep(LAUNCHD_PAUSE);
+        }
+        Ok(())
     }
 
     fn steps(&self, steps: &[Vec<String>]) -> Result<()> {
@@ -845,7 +876,7 @@ fn restore_unit(
     let unit = ctx.systemd_unit();
     if ctx.platform == ServicePlatform::Launchd {
         // A failed bootstrap can still leave a job registered.
-        ctx.exec(&argv(&["launchctl", "bootout", &ctx.target()]));
+        let _ = ctx.step(&argv(&["launchctl", "bootout", &ctx.target()]));
     } else if state.enabled == Enabled::No || (ctx.headless && state.enabled == Enabled::Runtime) {
         ctx.exec(&ctx.systemctl(true, &["disable", "--", &unit]));
     }
@@ -1207,9 +1238,17 @@ mod tests {
             let calls = self.calls.clone();
             let responses: HashMap<String, ExecResult> =
                 responses.iter().map(|(key, value)| ((*key).to_owned(), value.clone())).collect();
+            let stopped = Mutex::new(false);
             Arc::new(move |argv, _| {
                 calls.lock().unwrap().push(argv.to_vec());
                 let key = argv.iter().take(3).cloned().collect::<Vec<_>>().join(" ");
+                let mut stopped = stopped.lock().unwrap();
+                match &*argv[1] {
+                    "bootout" => *stopped = true,
+                    "bootstrap" => *stopped = false,
+                    "print" if *stopped => return reply(113, "", ""),
+                    _ => {}
+                }
                 responses.get(&key).cloned().unwrap_or_else(|| {
                     if key.starts_with("launchctl print ") {
                         reply(113, "", "")
@@ -1319,7 +1358,7 @@ mod tests {
         assert_eq!(uninstall_service(&c).unwrap(), (file.clone(), true));
         assert_eq!(
             f.take(),
-            [query, disabled, argv(&["launchctl", "bootout", "gui/501/dev.bosun.bosund"])]
+            [query.clone(), disabled, argv(&["launchctl", "bootout", "gui/501/dev.bosun.bosund"]), query]
         );
         assert!(!file.exists());
     }
@@ -1336,7 +1375,7 @@ mod tests {
         c.program = f.ctx(ServicePlatform::Launchd).program;
         assert!(remove_own_service(&c).unwrap());
         assert!(!file.exists());
-        assert_eq!(f.take(), [argv(&["launchctl", "bootout", "gui/501/dev.bosun.bosund"])]);
+        assert_eq!(f.take()[0], argv(&["launchctl", "bootout", "gui/501/dev.bosun.bosund"]));
         assert!(!remove_own_service(&c).unwrap());
     }
 
@@ -1348,9 +1387,78 @@ mod tests {
         assert!(install_service(&c).unwrap_err().contains("Bootstrap failed: 5"));
         assert!(!c.unit_path().exists());
         assert_eq!(
-            f.take().last().unwrap(),
+            f.take().iter().rev().find(|step| step[1] != "print").unwrap(),
             &argv(&["launchctl", "bootout", "gui/501/dev.bosun.bosund"])
         );
+    }
+
+    /// As launchd does it: a job that was told to stop is there for a moment, and no other can start under its name.
+    struct Launchd {
+        file: PathBuf,
+        /// The program of the job, and how many more looks find it once it was told to stop.
+        job: Option<(String, Option<u32>)>,
+        /// A program that launchd does not take.
+        refuses: Option<&'static str>,
+        refused: u32,
+    }
+
+    impl Launchd {
+        fn run(&mut self, argv: &[String]) -> ExecResult {
+            if let Some((_, Some(left))) = &mut self.job {
+                *left -= 1;
+                if *left == 0 {
+                    self.job = None;
+                }
+            }
+            match (&*argv[1], &mut self.job) {
+                ("print", Some(_)) => reply(0, &format!("path = {}\n", self.file.display()), ""),
+                ("print", None) => reply(113, "", ""),
+                ("bootout", Some((_, stops))) => {
+                    *stops = Some(5);
+                    reply(BOOT_IN_PROGRESS, "", "Boot-out failed: 36: Operation now in progress")
+                }
+                ("bootstrap", job) => {
+                    let text = fs::read_to_string(&self.file).unwrap();
+                    if job.is_some() || self.refuses.is_some_and(|program| text.contains(program)) {
+                        self.refused += 1;
+                        return reply(BOOT_IO_ERROR, "", "Bootstrap failed: 5: Input/output error");
+                    }
+                    *job = Some((text, None));
+                    reply(0, "", "")
+                }
+                _ => reply(0, "", ""),
+            }
+        }
+    }
+
+    #[test]
+    fn an_update_waits_until_launchd_let_go_of_the_running_service() {
+        let f = Fixture::new();
+        let mut c = f.ctx(ServicePlatform::Launchd);
+        let launchd = Arc::new(Mutex::new(Launchd { file: c.unit_path(), job: None, refuses: None, refused: 0 }));
+        let manager = launchd.clone();
+        c.run = Arc::new(move |argv, _| manager.lock().unwrap().run(argv));
+        let runs = |program: &str| {
+            let launchd = launchd.lock().unwrap();
+            launchd.job.as_ref().is_some_and(|(text, stops)| stops.is_none() && text.contains(program))
+        };
+        install_service(&c).unwrap();
+        c.program = argv(&["/opt/next/bosun", "daemon"]);
+        install_service(&c).unwrap();
+        assert!(runs("/opt/next/bosun"));
+        assert_eq!(launchd.lock().unwrap().refused, 0);
+
+        // One that launchd does not take leaves the service before it running.
+        launchd.lock().unwrap().refuses = Some("/opt/broken/bosun");
+        c.program = argv(&["/opt/broken/bosun", "daemon"]);
+        let failure = install_service(&c).unwrap_err();
+        assert!(failure.contains("Bootstrap failed: 5") && !failure.contains("restoring"), "{failure}");
+        assert!(runs("/opt/next/bosun"));
+
+        c.program = argv(&["/opt/next/bosun", "daemon"]);
+        uninstall_service(&c).unwrap();
+        install_service(&c).unwrap();
+        assert!(runs("/opt/next/bosun"));
     }
 
     #[test]

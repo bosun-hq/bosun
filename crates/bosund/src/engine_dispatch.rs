@@ -4169,8 +4169,8 @@ fn handle_canonical_task_spawn(
     }
     let effective_mode = PermissionMode::strictest(requested_mode, cap);
 
-    // Profile spawns always ask unless explicitly consented; non-profile spawns follow policy.
-    let must_ask = policy_decision == "ask" || profile.is_some();
+    // The same for every runtime: where the parent's mode asks, its person was asked on the machine that sent this.
+    let must_ask = policy_decision == "ask";
 
     crate::task_refs::share(shared, &child_key.thread, refs.iter().cloned());
     if let Some(schema) = obj.get("returns") {

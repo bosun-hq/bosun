@@ -11,6 +11,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 use crate::config::BosunPaths;
@@ -1335,24 +1336,37 @@ pub fn launchctl_bootout(uid: u32, label: &str, plist_path: &Path) {
             .stderr(Stdio::null())
             .status();
     }
+    // It returns while the job still ends, and nothing else can start under that name before it has.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline && launchctl_is_loaded(uid, label).is_some_and(|job| job.loaded) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 pub fn launchctl_bootstrap(uid: u32, label: &str, plist_path: &Path) -> Result<(), ServiceError> {
     let domain = format!("gui/{uid}");
-    let out = Command::new("/bin/launchctl")
-        .args(["bootstrap", &domain])
-        .arg(plist_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|source| ServiceError::Io {
-            path: PathBuf::from("/bin/launchctl"),
-            source,
-        })?;
-    if out.status.success() {
-        return Ok(());
-    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let out = loop {
+        let out = Command::new("/bin/launchctl")
+            .args(["bootstrap", &domain])
+            .arg(plist_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|source| ServiceError::Io {
+                path: PathBuf::from("/bin/launchctl"),
+                source,
+            })?;
+        if out.status.success() {
+            return Ok(());
+        }
+        // EIO and EALREADY also mean that the job before it has not ended.
+        if !matches!(out.status.code(), Some(5 | 37)) || Instant::now() >= deadline {
+            break out;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
     if launchctl_is_loaded(uid, label).is_some_and(|st| st.loaded) {
         return Ok(());
     }

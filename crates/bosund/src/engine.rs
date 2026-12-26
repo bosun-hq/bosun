@@ -11051,6 +11051,9 @@ async fn handle_inbound_message(
         "welcome" | "presence" | "direct_presence" => {
             shared.direct_bridge.observe_presence(source, msg);
             if msg["online"] != false {
+                if let (DirectRouteTarget::Remote, Some(device)) = (source, msg["device"].as_str()) {
+                    shared.commands.outbox.device_online(device);
+                }
                 crate::decision_outbox::machine_online(shared);
             }
             crate::ports::observe(shared, msg, source.into());
