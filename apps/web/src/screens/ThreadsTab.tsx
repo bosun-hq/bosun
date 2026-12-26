@@ -13,6 +13,7 @@ import {
   type ThreadSummary,
 } from "@bosun/client-core";
 import { ThreadListState, useLoadPhase } from "../components/Loading.tsx";
+import { isPutAside, threadTaskStatus, waitingByProject, waitingOf } from "../components/sidebar-model.ts";
 import { projectActivity, ProjectRow } from "../components/ProjectNav.tsx";
 import { SearchInput } from "../components/FormControls.tsx";
 import { useContextMenu } from "../components/Menu.tsx";
@@ -109,7 +110,7 @@ function ListRow({ row, active, onOpen, on }: { row: Row; active: boolean; onOpe
             {waiting > 0 && kind ? (
               <>
                 <StatusDot tone="warning" />
-                <span>{waiting > 1 ? `${waiting} 项待处理` : REQUEST_LABEL[kind]}</span>
+                <span>{waiting > 1 ? `${waiting} 项请求` : REQUEST_LABEL[kind]}</span>
               </>
             ) : thread?.running ? (
               <TaskStatusIcon status="running" size={14} />
@@ -169,7 +170,7 @@ export function ThreadsTab({
   const lost = useLoadPhase(connecting) === "slow" || connection === "offline";
   const threads = source.threads().filter(t => !t.parentThreadId && !homes.ofChat(t.id));
   const archivedCount = threads.filter(t => t.archived).length;
-  const activity = projectActivity(buildWorkTasks(workTaskInput(source)), homes);
+  const activity = projectActivity(buildWorkTasks(workTaskInput(source)), homes, waitingByProject(waitingOf(source), homes, source.incomingTasks?.()));
 
   const needle = query.trim().toLowerCase();
   const project = showArchived || !view.project ? undefined : homes.byKey.get(view.project);
@@ -217,7 +218,8 @@ export function ThreadsTab({
   }
   const waits = (t: ThreadSummary) => requests.has(t.id);
 
-  const rest = shown.filter(t => !waits(t));
+  const later = (t: ThreadSummary) => isPutAside(t, threadTaskStatus(t));
+  const rest = shown.filter(t => !waits(t) && !later(t));
   const projects = showArchived ? [] : homes.list.filter(h => inProject(h) && matches(h.name));
   const rows = (list: readonly ThreadSummary[]) => list.map(t => threadRow(t));
   const groups: { key: string; name: string; projects: readonly ProjectHome[]; rows: readonly Row[] }[] = showArchived
@@ -228,6 +230,7 @@ export function ThreadsTab({
         { key: "running", name: "进行中", projects: [], rows: rows(rest.filter(t => !t.pinned && t.running)) },
         { key: "projects", name: "项目", projects: projects.filter(h => !h.pinned), rows: [] },
         { key: "sessions", name: "最近", projects: [], rows: rows(rest.filter(t => !t.pinned && !t.running)) },
+        { key: "todo", name: "待做", projects: [], rows: rows(shown.filter(t => !waits(t) && later(t))) },
       ];
   const filled = groups.filter(g => g.projects.length + g.rows.length > 0);
 

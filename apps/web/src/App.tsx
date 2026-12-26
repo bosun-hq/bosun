@@ -69,7 +69,7 @@ import {
 import { NewDeviceNotice } from "./components/AccountDevices.tsx";
 import { AgentSetupPage } from "./components/AgentSetupPage.tsx";
 import { LocalMachineFaultNotice, LocalMachineModal } from "./components/LocalMachineModal.tsx";
-import { waitingWord } from "./components/sidebar-model.ts";
+import { waitingOf, waitingWord } from "./components/sidebar-model.ts";
 import { NotificationBanners, type LocalNotificationBanner } from "./components/NotificationBanners.tsx";
 import { MobileDockNav } from "./components/Primitives.tsx";
 import { SessionCheckSkeleton } from "./components/SessionSkeleton.tsx";
@@ -1079,7 +1079,7 @@ function BosunShell({
 
   const attentionCount = useMemo(() => {
     void tick;
-    return activeSource ? activeSource.attentionItems().length : 0;
+    return activeSource ? waitingOf(activeSource).length : 0;
   }, [activeSource, tick]);
 
   const waitingTasksCount = useMemo(() => {

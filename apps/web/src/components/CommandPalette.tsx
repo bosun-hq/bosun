@@ -253,7 +253,7 @@ function stateBadgeInfo(session: Pick<PaletteSession, "archived" | "waitingCount
   tone: "warning" | "success" | "neutral";
 } {
   if (session.archived) return { label: "已归档", tone: "neutral" };
-  if (session.waitingCount > 0) return { label: `等你处理 (${session.waitingCount})`, tone: "warning" };
+  if (session.waitingCount > 0) return { label: session.waitingCount > 1 ? `等你处理 · ${session.waitingCount} 项请求` : "等你处理", tone: "warning" };
   if (session.running) return { label: "运行中", tone: "success" };
   return { label: "空闲", tone: "neutral" };
 }
@@ -265,7 +265,7 @@ function mobileStateBadgeInfo(session: Pick<PaletteSession, "archived" | "waitin
   if (session.archived) return { label: "已归档", tone: "neutral" };
   if (session.waitingCount > 0) {
     return {
-      label: session.waitingCount > 1 ? `待处理 ${session.waitingCount}` : "待处理",
+      label: session.waitingCount > 1 ? `${session.waitingCount} 项请求` : "等你处理",
       tone: "warning",
     };
   }

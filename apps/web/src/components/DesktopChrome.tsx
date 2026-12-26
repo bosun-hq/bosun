@@ -62,7 +62,8 @@ import {
   type SidebarGroupMode,
   type SidebarStatusFilter,
   subtasksOfThreads,
-  waitingRows,
+  waitingByProject,
+  waitingOf,
 } from "./sidebar-model.ts";
 import { StatusMachines, StatusTasks, useKeepAwake } from "./StatusLists.tsx";
 import { ProjectGroupEntry, projectActivity, ProjectRow } from "./ProjectNav.tsx";
@@ -372,7 +373,9 @@ export function DesktopSidebar({
     ? machineMap.get(machineFilter)?.name ?? machineFilter
     : null;
   const tasks = useMemo(() => buildWorkTasks(workTaskInput(source)), [threads, subtasks, machines, attention]);
-  const activity = projectActivity(tasks, homes);
+  const waiting = waitingOf(source);
+  const waitingInProject = waitingByProject(waiting, homes, source.incomingTasks?.());
+  const activity = projectActivity(tasks, homes, waitingInProject);
   const projectQuery = filterText.trim().toLowerCase();
   // Machine and state filters are about sessions, so only a typed filter can match a project.
   const shownProjects =
@@ -391,7 +394,6 @@ export function DesktopSidebar({
   );
 
   const sectionTitle = groupBy === "machine" ? "机器" : null;
-  const waiting = waitingRows(attention, threads, id => source.incomingTasks?.().find(t => t.id === id)?.sourceName);
   const showWaitingTop = attention.length > 0 && !hasActiveFilter && groupBy !== "status";
 
   const toggleGroup = (k: string) =>
@@ -410,7 +412,12 @@ export function DesktopSidebar({
 
   const renderGroup = (group: SidebarGroup) => {
           const collapsed = !filterText.trim() && Boolean(collapsedGroups[group.key]);
-          const badges = group.kind === "status" ? [] : groupSummaryBadges(group.counts);
+          const badges = group.kind === "status" ? [] : groupSummaryBadges(
+            // The whole project or machine, unless the list shows only a part of it.
+            hasActiveFilter || (group.kind === "project" && !group.home) ? group.counts : {
+              ...group.counts,
+              waiting: group.home ? waitingInProject.get(group.home.key) ?? 0 : waiting.filter(row => row.item.machineId === group.machineId).length,
+            });
           const groupExpanded = expandedGroups.has(group.key);
           return (
             <div key={group.key} className="bosun-sidebar-group" data-testid={`thread-group:${group.key}`}>
@@ -1151,8 +1158,8 @@ export function DesktopSidebar({
           <button
             type="button"
             className={`bosun-chrome-icon-btn${activeRoute === "tasks" ? " bosun-chrome-icon-btn--active" : ""}`}
-            aria-label={waitingTasksCount ? `任务，有任务等你处理` : "任务"}
-            title={waitingTasksCount ? `任务（有任务等你处理）` : "任务"}
+            aria-label={waitingTasksCount ? `任务，有任务需要处理` : "任务"}
+            title={waitingTasksCount ? `任务（有任务需要处理）` : "任务"}
             data-testid="sidebar-tasks-btn"
             onClick={() => onNavigate("tasks")}
             style={{ position: "relative" }}
@@ -1586,7 +1593,7 @@ export function DesktopStatusBar({
   const awake = useKeepAwake(source);
   const oldest = attention.reduce<AttentionItem | undefined>((first, item) => (first && first.ts <= item.ts ? first : item), undefined);
   // Counted like in the sidebar: one for each thread that waits or runs, together with its subtasks.
-  const waiting = waitingRows(attention, threads, id => source.incomingTasks?.().find(t => t.id === id)?.sourceName);
+  const waiting = waitingOf(source);
   const homes = useMemo(() => buildProjectHomes(knownMachines, threads), [knownMachines, threads]);
   const subtasksByParent = subtasksOfThreads(source.subtasks(), threads);
   const runningTasks = threads.filter(t => !t.archived && !t.parentThreadId && !homes.ofChat(t.id)

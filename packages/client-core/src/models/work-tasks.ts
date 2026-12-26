@@ -31,7 +31,8 @@ export type WorkTaskStatus = "needs_you" | "review" | "running" | "todo" | "ende
 export const WORK_TASK_STATUS_ORDER: readonly WorkTaskStatus[] = ["needs_you", "review", "running", "todo", "ended", "done"];
 
 export const WORK_TASK_STATUS_LABEL: Readonly<Record<WorkTaskStatus, string>> = {
-  needs_you: "等你处理",
+  /** More than what waits for an answer: a task that failed is here too. */
+  needs_you: "需要处理",
   review: "待验收",
   running: "进行中",
   todo: "待做",

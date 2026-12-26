@@ -9,16 +9,15 @@ export interface ProjectActivity {
   running: number;
 }
 
-/** Counts, for each project, the tasks that wait for the user and the ones that run. */
-export function projectActivity(tasks: readonly WorkTask[], homes: ProjectHomes): Map<string, ProjectActivity> {
-  const byKey = new Map<string, ProjectActivity>();
+/** Counts, for each project, what waits for the user and the tasks that run. */
+export function projectActivity(tasks: readonly WorkTask[], homes: ProjectHomes, waiting: ReadonlyMap<string, number>): Map<string, ProjectActivity> {
+  const byKey = new Map<string, ProjectActivity>([...waiting].map(([key, needsYou]) => [key, { needsYou, running: 0 }]));
   for (const task of tasks) {
-    if (task.status !== "needs_you" && task.status !== "running") continue;
+    if (task.status !== "running") continue;
     const home = task.incoming ? homes.ofLocation(task.incoming.location) : homes.ofThread(task.subtask?.parentThreadId ?? task.threadId);
     if (!home) continue;
     const entry = byKey.get(home.key) ?? { needsYou: 0, running: 0 };
-    if (task.status === "needs_you") entry.needsYou += 1;
-    else entry.running += 1;
+    entry.running += 1;
     byKey.set(home.key, entry);
   }
   return byKey;

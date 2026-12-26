@@ -7,7 +7,7 @@ import {
 } from "@bosun/client-core";
 import { App } from "./App.tsx";
 import { BANNER_MS, NotificationBanners } from "./components/NotificationBanners.tsx";
-import { buildSidebarGroups } from "./components/sidebar-model.ts";
+import { buildSidebarGroups, statusFilterCounts } from "./components/sidebar-model.ts";
 
 beforeEach(() => {
   localStorage.clear();
@@ -106,15 +106,21 @@ it("names the file that is too large to be sent", () => {
   expect(tooLargeText([{ name: "a.txt", type: "text/plain", size: 10 }]).notice).toBeNull();
 });
 
-it("keeps what was put aside for later after the threads that go on", () => {
+it("lists what was put aside for later only when asked for", () => {
   const row = (id: string, updatedAt: number, later: boolean) => ({
     id, title: id, preview: "",  updatedAt, waiting: [], badge: "done", running: false, messageCount: 1, unread: 0,
     location: { machineId: "m", machineName: "Mac", projectName: "p", projectPath: "/p", project: "p", branch: "main", runtime: "Codex" },
     ...(later ? { workStatus: { value: "todo", at: updatedAt } } : {}),
   }) as unknown as ThreadSummary;
-  const [group] = buildSidebarGroups({
-    threads: [row("later", 9, true), row("new", 5, false), row("old", 1, false)], machines: [], subtasksByParent: new Map(),
-    filter: { query: "", machineId: null, status: "all", groupBy: "machine" }, expandedGroups: new Set(), selectedId: null,
-  } as never);
-  expect(group!.threads.map(t => t.id)).toEqual(["new", "old", "later"]);
+  const threads = [row("later", 9, true), row("new", 5, false), row("old", 1, false)];
+  const listed = (status: "all" | "todo", selectedId: string | null = null, query = "") => buildSidebarGroups({
+    threads, machines: [], subtasksByParent: new Map(), filter: { query, machineId: null, status, groupBy: "machine" },
+    expandedGroups: new Set(), selectedId,
+  }).flatMap(group => group.threads.map(t => t.id));
+  expect(listed("all")).toEqual(["new", "old"]);
+  expect(listed("todo")).toEqual(["later"]);
+  expect(listed("all", null, "later")).toEqual(["later"]);
+  // The one that is open does not vanish.
+  expect(listed("all", "later")).toEqual(["new", "old", "later"]);
+  expect(statusFilterCounts(threads, new Map())).toEqual({ all: 2, attention: 0, running: 0, todo: 1 });
 });

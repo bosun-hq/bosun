@@ -27,11 +27,13 @@ const LineText = React.memo(function LineText({ runs }: { runs: readonly DiffRun
 });
 
 /** With `notesFor`, a person can write notes on the lines for that thread. */
-export function DiffView({ diff, notesFor, bare = false, layout = "unified", onOpenFile }: {
+export function DiffView({ diff, notesFor, bare = false, layout = "unified", headless = false, onOpenFile }: {
   diff: UnifiedFileDiff;
   notesFor?: ThreadId;
   /** Only the lines, with their sign and without numbers, in a box that scrolls: for a card with a head of its own. */
   bare?: boolean;
+  /** The card already names the file and counts its lines. */
+  headless?: boolean;
   /** "split" has the old file on the left and the new one on the right. */
   layout?: DiffLayout;
   /** Shows the file itself, at the first line that changed. */
@@ -176,7 +178,7 @@ export function DiffView({ diff, notesFor, bare = false, layout = "unified", onO
 
   return (
     <div className="diff-box" data-bare={bare || undefined} data-layout={split ? "split" : undefined} data-testid={`diff:${diff.path}`}>
-      {!bare && <div className="diff-box__head">
+      {!bare && !headless && <div className="diff-box__head">
         <span className="mono truncate diff-box__path" title={diff.path}>{diff.path}</span>
         <span className="tabular diff-box__counts">
           <span style={{ color: "var(--diff-add-fg)" }}>+{diff.added}</span>

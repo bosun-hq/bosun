@@ -286,6 +286,24 @@ fn file_change_input(tool: &str, input: &Value, cwd: &Path) -> Value {
     input
 }
 
+/// The same `changes` for a card that asks first, with what would hide in the text made visible.
+fn approval_changes(tool: &str, input: &Value, cwd: &Path) -> Option<Value> {
+    if classify_claude_tool(tool) != "file_change" {
+        return None;
+    }
+    let mut change = file_change_input(tool, input, cwd)["changes"][0].take();
+    let kind = change["kind"].take();
+    // The text is a diff for a new file too.
+    change["kind"] = json!("update");
+    let shown = crate::runtimes::approval_display::changes(&json!([change]), cwd)[0].take();
+    change["additions"] = shown["additions"].clone();
+    change["deletions"] = shown["deletions"].clone();
+    change["path"] = json!(crate::runtimes::approval_display::visible(change["path"].as_str().unwrap_or("")));
+    change["diff"] = shown.get("diff").cloned().unwrap_or_else(|| json!(""));
+    change["kind"] = kind;
+    Some(json!([change]))
+}
+
 /// Text of a `tool_result`. Blocks without text are named by their type.
 fn tool_result_text(content: &Value) -> String {
     if let Some(text) = content.as_str() {
@@ -1807,7 +1825,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                 cwd: Some(cwd.to_string_lossy().into_owned()),
                 path: file_tool_path(&input).map(str::to_owned),
                 command: input.get("command").cloned(),
-                changes: None,
+                changes: approval_changes(&tool_name, &input, &cwd),
                 plan_hash: None,
                 plan_modes: Vec::new(),
                 exact_action_key: exact_key,
@@ -3170,6 +3188,24 @@ printf '{{"type":"result","result":"all done","session_id":"claude_int_1","is_er
             }
         )));
         adapter.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn an_edit_that_asks_first_shows_its_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("math.ts");
+        std::fs::write(&file, "old").unwrap();
+        let input = json!({ "file_path": file, "old_string": "old", "new_string": "new\u{202e}" });
+        let shown = approval_changes("Edit", &input, dir.path()).unwrap();
+        assert_eq!((&shown[0]["path"], &shown[0]["kind"]), (&json!("math.ts"), &json!("update")));
+        assert_eq!((&shown[0]["additions"], &shown[0]["deletions"]), (&json!(1), &json!(1)));
+        let diff = shown[0]["diff"].as_str().unwrap();
+        assert!(diff.contains("-old") && diff.contains("+new\\u{202e}"), "{diff}");
+
+        let created = json!({ "file_path": dir.path().join("new.ts"), "content": "a\nb\n" });
+        let shown = approval_changes("Write", &created, dir.path()).unwrap();
+        assert_eq!((&shown[0]["kind"], &shown[0]["additions"]), (&json!("add"), &json!(2)));
+        assert_eq!(approval_changes("Bash", &json!({ "command": "ls" }), dir.path()), None);
     }
 
     #[cfg(unix)]

@@ -1,8 +1,10 @@
 import {
   buildProjectIndex,
   type AttentionItem,
+  type BosunDataSource,
   subtaskWorkStatus,
   type ConnectionState,
+  type IncomingTask,
   type LogicalProject,
   type Machine,
   type MachineId,
@@ -46,7 +48,7 @@ export const GROUP_MODE_LABEL: Readonly<Record<SidebarGroupMode, string>> = {
 
 export const STATUS_FILTER_LABEL: Readonly<Record<SidebarStatusFilter, string>> = {
   all: "全部",
-  attention: "待处理",
+  attention: "待跟进",
   running: "运行中",
   todo: "待做",
 };
@@ -177,6 +179,9 @@ export function threadTaskStatus(
   return "idle";
 }
 
+/** Put aside with 存为待做. It stays out of the list until it goes on, or the user asks for what is to be done. */
+export const isPutAside = (t: ThreadSummary, status: TaskStatus): boolean => status === "todo" && t.workStatus?.value === "todo" && !t.pinned;
+
 export function matchesStatusFilter(status: TaskStatus, filter: SidebarStatusFilter): boolean {
   switch (filter) {
     case "all":
@@ -197,6 +202,8 @@ export function statusFilterCounts(
   const counts: Record<SidebarStatusFilter, number> = { all: threads.length, attention: 0, running: 0, todo: 0 };
   for (const t of threads) {
     const st = threadTaskStatus(t, subtasksByParent.get(t.id) ?? []);
+    // 全部 is the list, which leaves these out.
+    if (isPutAside(t, st)) counts.all -= 1;
     if (st === "waiting" || st === "review") counts.attention += 1;
     else if (st === "running") counts.running += 1;
     else if (st === "todo") counts.todo += 1;
@@ -329,6 +336,7 @@ export function buildSidebarGroups(input: {
     if (filter.machineId && t.location.machineId !== filter.machineId) return false;
     const st = statusOf(t);
     if (!matchesStatusFilter(st, filter.status)) return false;
+    if (filter.status === "all" && filter.groupBy !== "status" && !hasQuery && t.id !== selectedId && isPutAside(t, st)) return false;
     return matchesWords(t, q, machineMap.get(t.location.machineId)?.name, TASK_STATUS_LABEL[st]);
   });
 
@@ -552,6 +560,21 @@ export interface WaitingRow {
   title: string;
   ticket: string | null;
   detail: string;
+}
+
+/** What 等你处理 counts, everywhere: the rows of what waits for the user now. */
+export const waitingOf = (source: BosunDataSource): WaitingRow[] =>
+  waitingRows(source.attentionItems(), source.threads(), id => source.incomingTasks?.().find(t => t.id === id)?.sourceName);
+
+/** The same rows, counted for each project. */
+export function waitingByProject(rows: readonly WaitingRow[], homes: ProjectHomes, incoming: readonly IncomingTask[] = []): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const { item } of rows) {
+    const task = item.kind === "task_request" ? incoming.find(t => t.requestId === item.itemId) : undefined;
+    const home = task ? homes.ofLocation(task.location) : homes.ofThread(item.threadId);
+    if (home) counts.set(home.key, (counts.get(home.key) ?? 0) + 1);
+  }
+  return counts;
 }
 
 /** 等你处理: one row for each session that waits, with what it waits for first and how often. */
