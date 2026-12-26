@@ -4607,18 +4607,8 @@ impl ClientEngine {
                         return Err(err);
                     }
                     first_message = Some((sending, answered));
-                    if let Some(rh) = relay_handle_opt {
-                        let meta_resume = {
-                            let mut guard = self
-                                .inner
-                                .data
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            guard.subscribed_threads.insert(tid.clone());
-                            prepare_meta_resume_for_thread(&mut guard, &tid)
-                        };
-                        let _ = rh.open_thread(tid.clone()).await;
-                        let _ = rh.subscribe_thread_with_meta(tid.clone(), 0, 0, meta_resume).await;
+                    if let Some(relay) = relay_handle_opt {
+                        self.follow_created_thread(relay, &tid).await;
                     }
                     tid
                 } else {
@@ -8662,6 +8652,19 @@ impl ClientEngine {
             .await
     }
 
+    /// The machine's answer can come before the key it made for the thread. The relay refuses a request without the
+    /// key for good, so then the arrival of the key asks for the thread.
+    async fn follow_created_thread(&self, relay: RelayHandle, thread: &str) {
+        let mut outbound = vec![(relay, OutboundSyncAction::OpenThread { thread_id: thread.to_owned() })];
+        {
+            let mut d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            if d.keyring.as_ref().is_some_and(|keyring| keyring.thread_writer(thread).is_some()) {
+                queue_thread_subscriptions(&mut d, vec![thread.to_owned()], &mut outbound);
+            }
+        }
+        send_outbound(outbound).await;
+    }
+
     async fn fork_thread(&self, fork: &ThreadFork) -> Result<String, EngineError> {
         let (account_id, source, header, relay_handle) = {
             let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -8750,13 +8753,7 @@ impl ClientEngine {
             Ok(())
         })?;
         if let Some(relay) = relay_handle {
-            let meta_resume = {
-                let mut d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-                d.subscribed_threads.insert(thread_id.clone());
-                prepare_meta_resume_for_thread(&mut d, &thread_id)
-            };
-            let _ = relay.open_thread(thread_id.clone()).await;
-            let _ = relay.subscribe_thread_with_meta(thread_id.clone(), 0, 0, meta_resume).await;
+            self.follow_created_thread(relay, &thread_id).await;
         }
         Ok(thread_id)
     }

@@ -397,6 +397,11 @@ export async function createAccountHarness() {
     /** The phone was never given the thread's first key. */
     forgetFirstKey: () => void grantedKeys.shift(),
     grantFirst: () => broadcast(grantFor(k1, phone)),
+    /** The machine's key for another thread. */
+    grantThread: (thread: string, nonce: string) => {
+      const material = commitThreadKey(newKey(thread), { account: keys.account, writer: machine.device, nonce }, machine);
+      broadcast(buildGrant(material, { id: phone.device, box: phone.box.publicKey }, machine, list) as unknown as Wire);
+    },
     grantLate: () => broadcast(grantFor(k2, phone)),
     onCommand(handler: typeof onCommand) {
       onCommand = handler;

@@ -89,6 +89,10 @@ async fn live_answers_batch_approvals_and_messages_reach_the_daemon_without_loca
     let executed_ops: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let executed_ops_srv = Arc::clone(&executed_ops);
 
+    // Whether the machine's key for the new thread was out when the app asked for the thread.
+    let asked_with_key: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+    let asked_with_key_srv = Arc::clone(&asked_with_key);
+
     let disc_env = build_discovery(
         &account_id,
         &machine_id,
@@ -187,6 +191,9 @@ async fn live_answers_batch_approvals_and_messages_reach_the_daemon_without_loca
         while let Some(Ok(msg)) = ws.next().await {
             let Message::Text(text) = msg else { continue };
             let frame: Value = serde_json::from_str(text.as_str()).unwrap();
+            if frame["t"] == "sub" && thread_chain.as_ref().is_some_and(|chain| frame["thread"] == chain.0.as_str()) {
+                asked_with_key_srv.lock().unwrap().push(true);
+            }
             if frame["t"] != "cmd" {
                 continue;
             }
@@ -381,6 +388,17 @@ async fn live_answers_batch_approvals_and_messages_reach_the_daemon_without_loca
             let reply = serde_json::to_string(&reply_env).unwrap();
             answered.insert(env.id.clone(), reply.clone());
             ws.send(Message::Text(reply.into())).await.unwrap();
+            if op == "thread_create" {
+                // A busy relay passes the answer on before the key.
+                let early = async {
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        if serde_json::from_str::<Value>(text.as_str()).unwrap()["t"] == "sub" {
+                            asked_with_key_srv.lock().unwrap().push(false);
+                        }
+                    }
+                };
+                let _ = tokio::time::timeout(Duration::from_millis(300), early).await;
+            }
             for g in post_grants {
                 ws.send(Message::Text(g.to_string().into())).await.unwrap();
             }
@@ -464,6 +482,8 @@ async fn live_answers_batch_approvals_and_messages_reach_the_daemon_without_loca
     let ActionOutcome::ThreadCreated { thread_id } = created else {
         panic!("expected ThreadCreated");
     };
+    wait_until("a request for the thread", || !asked_with_key.lock().unwrap().is_empty()).await;
+    assert!(asked_with_key.lock().unwrap().iter().all(|with_key| *with_key), "the relay refuses it without the key");
     wait_until("verified question + approval cards", || {
         engine.all_thread_details().get(&thread_id).is_some_and(|d| {
             d.timeline.iter().any(|it| {

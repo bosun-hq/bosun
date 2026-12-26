@@ -62,6 +62,12 @@ test("forks a thread in the browser, asks again with the same request, and reads
   });
   expect(sent[1]!.nonce).not.toBe(sent[0]!.nonce);
   expect(session.thread(id)!.summary).toMatchObject({ title: "新会话", location: { machineId: h.machine.device, permissionMode: "approval_required" } });
+
+  // The relay refuses a request without the key for good, and the answer can come before the key.
+  const asked = () => h.received.filter(({ msg }) => msg.t === "sub" && msg.thread === id).length;
+  expect(asked()).toBe(0);
+  h.grantThread(id, String(sent[1]!.nonce));
+  await until(() => asked() === 1);
 });
 
 test("the desktop app keeps the request of a fork that got no answer, and trusts a notice only with the header behind it", async () => {

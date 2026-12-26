@@ -3439,6 +3439,17 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     };
   }
 
+  /**
+   * The machine's answer can come before the key it made for the thread. The relay refuses a request without the key
+   * for good, so then the arrival of the key asks for the thread.
+   */
+  private async followCreatedThread(threadId: ThreadId): Promise<void> {
+    this.subscriptions.open(threadId);
+    // Following it a second time would start the catch-up again.
+    const followed = this.activeMetaSubs.has(threadId) && !this.blockedThreads.has(threadId);
+    if (!followed && this.keyrings.has(threadId)) await this.followThread(threadId);
+  }
+
   async followThread(threadId: ThreadId): Promise<void> {
     if (this.deletedThreads.has(threadId)) return;
     this.followedThreads.add(threadId);
@@ -5305,10 +5316,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
       for (const other of linked) void this.linkThread(descriptor.thread, other.id, true).catch(() => {});
     }
     try {
-      // Its key usually comes before the answer. Following it a second time would start the catch-up again.
-      const followed = this.activeMetaSubs.has(descriptor.thread) && !this.blockedThreads.has(descriptor.thread);
-      this.subscriptions.open(descriptor.thread);
-      const following = followed ? Promise.resolve() : this.followThread(descriptor.thread);
+      const following = this.followCreatedThread(descriptor.thread);
       if (early) {
         // The message is on its way whether or not this device can read the thread yet.
         following.catch(() => {});
@@ -5380,11 +5388,8 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
       this.threadsMap.get(descriptor.thread)!.summary.title = EMPTY_TITLE;
     }
     this.emit({ type: "threads" });
-    if (!this.activeMetaSubs.has(descriptor.thread) || this.blockedThreads.has(descriptor.thread)) {
-      this.subscriptions.open(descriptor.thread);
-      // The thread is there, whether or not this device can read it yet.
-      await this.followThread(descriptor.thread).catch(() => {});
-    }
+    // The thread is there, whether or not this device can read it yet.
+    await this.followCreatedThread(descriptor.thread).catch(() => {});
     return descriptor.thread;
   }
 
