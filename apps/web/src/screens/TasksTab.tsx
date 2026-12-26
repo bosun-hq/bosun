@@ -215,7 +215,7 @@ export function TasksTab({
                 </div>
                 {!tool && tasks.length > 0 && (
                   <p className="bosun-task-board__lead" data-testid="task-board-lead">
-                    {count("needs_you", "review")} 个待处理，{count("running")} 个执行中，{count("todo") > 0 && `${count("todo")} 个待做，`}{count("done", "ended")} 个已结束。
+                    {count("needs_you")} 个需要处理，{count("review") > 0 && `${count("review")} 个待验收，`}{count("running")} 个执行中，{count("todo") > 0 && `${count("todo")} 个待做，`}{count("done", "ended")} 个已结束。
                   </p>
                 )}
               </div>

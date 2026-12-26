@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { DemoDataSource, type TimelineItem } from "@bosun/client-core";
 import { beforeEach, expect, it } from "vitest";
+import { waitingOf } from "./components/sidebar-model.ts";
 import { App } from "./App.tsx";
 import { promptsOf } from "./components/PromptNav.tsx";
 import { windowTitle } from "./state/useWindowStatus.ts";
@@ -35,7 +36,7 @@ it("puts the open thread or the state in the window title", () => {
   const source = new DemoDataSource();
   const thread = source.threads()[0]!;
   expect(windowTitle(source, thread.id, false)).toBe(`${thread.title} · Bosun`);
-  expect(windowTitle(source, thread.id, true)).toBe(`Bosun · 等你处理 · ${source.attentionItems().length}`);
+  expect(windowTitle(source, thread.id, true)).toBe(`Bosun · 等你处理 · ${waitingOf(source).length}`);
   expect(windowTitle(Object.assign(source, { connection: () => "offline" }), null, true)).toBe("Bosun · 离线");
   Object.assign(source, { connection: () => "connected", attentionItems: () => [], threads: () => [thread] });
   thread.running = true;

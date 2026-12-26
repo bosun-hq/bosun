@@ -61,7 +61,7 @@ it("saves a mark once however often the button is pressed, and says why it faile
   expect(mark).toHaveBeenCalledTimes(1);
 });
 
-it("lists a Thread that nobody started, also under 待做", async () => {
+it("keeps a Thread that was put aside out of the list, and shows it under 待做", async () => {
   const thread = demo.threads().find(t => !t.parentThreadId && t.role !== "project" && !t.running && t.waiting.length === 0 && !t.archived)!;
   const all = demo.threads.bind(demo);
   vi.spyOn(demo, "subtasks").mockReturnValue([]);
@@ -69,7 +69,8 @@ it("lists a Thread that nobody started, also under 待做", async () => {
   vi.spyOn(demo, "threads").mockImplementation(() =>
     all().map(t => (t.id === thread.id ? { ...bare, badge: null, messageCount: 0, workStatus: { value: "todo" as const, at: Date.now() } } : t)));
   render(<App initialSource={demo} />);
-  expect(screen.getByTestId(`thread-row:${thread.id}`)).toBeInTheDocument();
+  fireEvent.click(screen.getAllByTestId(/^thread-row:/).find(row => row.dataset.testid !== `thread-row:${thread.id}`)!);
+  expect(screen.queryByTestId(`thread-row:${thread.id}`)).not.toBeInTheDocument();
   fireEvent.click(screen.getByTestId("sidebar-status:todo"));
   await waitFor(() => expect(screen.getAllByTestId(/^thread-row:/).map(row => row.dataset.testid)).toEqual([`thread-row:${thread.id}`]));
 });

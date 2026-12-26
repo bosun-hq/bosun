@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import type { BosunDataSource, ThreadId } from "@bosun/client-core";
+import { waitingOf } from "../components/sidebar-model.ts";
 import { announcesStart, replyAnnouncement } from "./announce.ts";
 import type { AnnouncePreference } from "./preferences.tsx";
 
@@ -19,7 +20,7 @@ export function windowTitle(source: BosunDataSource | null, threadId: ThreadId |
   const connection = source.connection();
   if (connection !== "connected") return `Bosun · ${CONNECTION[connection]}`;
   // Only what is live can be trusted, so the rest is read once the connection is up.
-  const waiting = source.attentionItems().length;
+  const waiting = waitingOf(source).length;
   if (waiting) return `Bosun · 等你处理 · ${waiting}`;
   return source.threads().some(thread => thread.running) ? "Bosun · 运行中" : quiet;
 }

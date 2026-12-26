@@ -17,7 +17,7 @@ const openTasks = (source = new DemoDataSource()) => {
 
 it("counts the tasks, opens the dialog that starts them, and switches to the map and back", () => {
   openTasks();
-  expect(screen.getByTestId("task-board-lead")).toHaveTextContent(/^\d+ 个待处理，\d+ 个执行中，/);
+  expect(screen.getByTestId("task-board-lead")).toHaveTextContent(/^\d+ 个需要处理，(\d+ 个待验收，)?\d+ 个执行中，/);
   fireEvent.click(screen.getByTestId("task-view-map"));
   expect(screen.queryByTestId("task-board-lead")).toBeNull();
   fireEvent.click(screen.getByTestId("task-view-list"));

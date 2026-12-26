@@ -213,7 +213,10 @@ function ApprovalBody({ item, place, shownCommand, whole = false }: { item: Appr
         </dl>
       )}
       {item.hosts && item.hosts.length > 0 && <div className="ask__row">{item.hosts.map(host => <span key={host} className="ask__pill">{host}</span>)}</div>}
-      {item.diffs?.map(diff => <DiffView key={diff.path} diff={diff} />)}
+      {item.diffs?.map(diff => diff.lines.length > 0 ? <DiffView key={diff.path} diff={diff} headless={item.diffs!.length === 1} />
+        // Without its lines there is nothing to count either.
+        : item.diffs!.length > 1 && <p key={diff.path} className="ask__small ask__mono">{diff.path}</p>)}
+      {!whole && item.type === "file_change" && !item.diffs?.some(diff => diff.lines.length > 0 || diff.kind === "delete") && <p className="ask__small">这台机器没有报告改动的内容。</p>}
       {reason}
       {item.type !== "command" && item.cwd && item.cwd !== "." && <p className="ask__small ask__mono">目录：{item.cwd}</p>}
       {item.grants && (

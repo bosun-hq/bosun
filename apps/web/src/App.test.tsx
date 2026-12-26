@@ -12,7 +12,7 @@ import {
   type DeviceRosterItem,
   type Machine,
 } from "@bosun/client-core";
-import { NEW_DEVICE_NOTICE_MS } from "./components/AccountDevices.tsx";
+import { NEW_COMPUTER_WAIT_MS, NEW_DEVICE_NOTICE_MS } from "./components/AccountDevices.tsx";
 import { App } from "./App.tsx";
 import { MobileComposer } from "./components/MobileComposer.tsx";
 import { MobileDockNav, SegmentedControl } from "./components/Primitives.tsx";
@@ -596,7 +596,7 @@ describe("Bosun Mobile Web PWA", () => {
     // A session that waits is one row, however many requests it has, and it is in no other group.
     expect(within(needsYou).getAllByTestId("thread-row:thr_web_push")).toHaveLength(1);
     expect(screen.getAllByTestId("thread-row:thr_web_push")).toHaveLength(1);
-    expect(screen.getByTestId("thread-row:thr_web_push")).toHaveTextContent("3 项待处理");
+    expect(screen.getByTestId("thread-row:thr_web_push")).toHaveTextContent("3 项请求");
     expect(screen.getByTestId("thread-row:thr_secret_sync")).toHaveTextContent("待填密钥");
     // Every session names its project.
     expect(screen.getByTestId("thread-row:thr_kv_cache")).toHaveTextContent("inference-engine");
@@ -1278,7 +1278,12 @@ describe("Bosun Mobile Web PWA", () => {
     expect(screen.queryByTestId("new-device-notice")).not.toBeInTheDocument();
     // The background service of the same computer is no second notice of its own.
     join("dev_app", "MacBook");
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     join("dev_service", "MacBook", "machine");
+    // It could still turn out to be this very computer.
+    expect(screen.queryByTestId("new-device-notice")).not.toBeInTheDocument();
+    act(() => vi.advanceTimersByTime(NEW_COMPUTER_WAIT_MS));
+    vi.useRealTimers();
     expect(screen.getAllByTestId("new-device-notice")).toHaveLength(1);
     expect(screen.getByTestId("new-device-notice")).toHaveTextContent("有一台电脑加入了你的账号");
     fireEvent.click(screen.getByTestId("new-device-ok"));
@@ -2909,7 +2914,7 @@ describe("Bosun Mobile Web PWA", () => {
         expect(kvSource.querySelector(".bosun-msearch__source-primary")).not.toBeNull();
         expect(kvSource.querySelector(".bosun-msearch__source-secondary")).not.toBeNull();
         const kvStatus = screen.getByTestId("palette-mobile-status:thread:thr_kv_cache");
-        expect(kvStatus).toHaveTextContent(/^待处理/);
+        expect(kvStatus).toHaveTextContent(/^(等你处理|\d+ 项请求)/);
         expect(kvStatus.textContent).not.toContain("(");
         expect(kvStatus.querySelector(".status-dot--warning")).not.toBeNull();
         expect(kvStatus.closest(".bosun-msearch__row-foot")).not.toBeNull();
@@ -3423,11 +3428,11 @@ describe("Bosun Mobile Web PWA", () => {
           expect(srcEl.querySelector(".bosun-msearch__sub-time")).toBeNull();
         }
 
-        // Row 2 has middle-dot separation between `待处理 2` and `8 分钟前` so digits never collide into `28`
+        // Row 2 has middle-dot separation between `2 项请求` and `8 分钟前` so digits never collide into `28`
         const row2Foot = screen.getByTestId("palette-mobile-status:thread:thr_sample_2").closest(".bosun-msearch__row-foot");
         expect(row2Foot).not.toBeNull();
         expect(row2Foot?.querySelector(".bosun-msearch__meta-sep")).toHaveTextContent("·");
-        expect(screen.getByTestId("palette-mobile-status:thread:thr_sample_2")).toHaveTextContent("待处理 2");
+        expect(screen.getByTestId("palette-mobile-status:thread:thr_sample_2")).toHaveTextContent("2 项请求");
         expect(screen.getByTestId("palette-mobile-time:thread:thr_sample_2")).toHaveTextContent("8 分钟前");
 
         // Row 4 keeps consistent footer rhythm with timestamp + right-aligned preview toggle

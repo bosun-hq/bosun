@@ -386,7 +386,7 @@ export function TaskList({
                 >
                   <span>{p.name}</span>
                   {p.needsYou > 0 && (
-                    <span className="bosun-attention-count tabular" aria-label={`${p.needsYou} 个等你处理`}>
+                    <span className="bosun-attention-count tabular" aria-label={`${p.needsYou} 个需要处理`}>
                       {p.needsYou}
                     </span>
                   )}

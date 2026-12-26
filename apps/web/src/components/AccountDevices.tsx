@@ -58,6 +58,8 @@ export function OldDevices({ count, children }: { count: number; children: React
 
 /** Long enough to read, and it is on the account page afterwards. */
 export const NEW_DEVICE_NOTICE_MS = 12_000;
+/** Right after connecting, the background service of this very computer is not known as such yet. */
+export const NEW_COMPUTER_WAIT_MS = 5_000;
 
 /** Tells the person that a device got into the account, since nobody had to agree to it. One notice for each computer. */
 export function NewDeviceNotice({ source }: { source: BosunDataSource }) {
@@ -70,7 +72,15 @@ export function NewDeviceNotice({ source }: { source: BosunDataSource }) {
   const device = entries.find(d => d.role === "machine") ?? entries[0];
   const ids = entries.map(d => d.device).join(" ");
   const removal = entries.map(d => removalOf(d.device)).find(Boolean);
-  const waits = Boolean(ids) && !asking && !held && !removal;
+  const joined = device?.role === "machine" ? device.device : undefined;
+  const [known, setKnown] = useState<string>();
+  useEffect(() => {
+    if (!joined) return;
+    const timer = setTimeout(() => setKnown(joined), NEW_COMPUTER_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [joined]);
+  const early = joined !== undefined && known !== joined;
+  const waits = Boolean(ids) && !early && !asking && !held && !removal;
   useEffect(() => {
     if (!waits) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -86,7 +96,7 @@ export function NewDeviceNotice({ source }: { source: BosunDataSource }) {
       document.removeEventListener("visibilitychange", start);
     };
   }, [waits, ids, acknowledge]);
-  if (!device) return null;
+  if (!device || early) return null;
   const removing = entries.some(d => removalOf(d.device)?.state === "pending");
   const name = device.name === UNNAMED ? "" : [device.name, device.platform].filter(Boolean).join(" · ");
   return (
