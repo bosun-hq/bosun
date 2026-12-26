@@ -2,7 +2,6 @@ import {
   buildProjectIndex,
   type AttentionItem,
   type BosunDataSource,
-  subtaskWorkStatus,
   type ConnectionState,
   type IncomingTask,
   type LogicalProject,
@@ -164,10 +163,11 @@ export function threadTaskStatus(
   thread: ThreadSummary,
   threadSubtasks: readonly SubtaskItem[] = [],
 ): TaskStatus {
-  const subtaskStatuses = threadSubtasks.map(s => subtaskWorkStatus(s.state));
-  const subWaiting = subtaskStatuses.includes("needs_you");
+  const has = (...states: SubtaskItem["state"][]) => threadSubtasks.some(s => states.includes(s.state));
+  // A failed subtask asks for nothing: its result went to this thread. The task list keeps it.
+  const subWaiting = has("waiting_approval", "waiting_input");
   if (thread.waiting.length > 0 || thread.badge === "waiting_approval" || subWaiting) return "waiting";
-  const subRunning = subtaskStatuses.includes("running");
+  const subRunning = has("queued", "running", "paused");
   if (thread.running || thread.badge === "running" || subRunning) return "running";
   if (thread.imported) return "idle";
   // A reply that came after the mark is something new to look at.

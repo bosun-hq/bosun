@@ -7,7 +7,7 @@ export async function createProjectChat(
   machine: Machine,
   { projectId, title }: { projectId?: string; title: string },
 ): Promise<ThreadId> {
-  const choice = startingModel(runtimeCatalogs(machine));
+  const choice = startingModel(runtimeCatalogs(machine), machine);
   if (!choice) throw new Error(`${machine.name} 上没有可用的运行时。`);
   return source.createThread({
     machineId: machine.id,

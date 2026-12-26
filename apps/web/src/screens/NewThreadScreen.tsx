@@ -186,7 +186,7 @@ export function NewThreadScreen({
       const { id } = signedOut;
       return { runtimeId: id, runtime: runtimeMeta(id).label, ...(wanted?.model ? { model: wanted.model } : {}) };
     }
-    return startingModel(catalogs);
+    return startingModel(catalogs, activeMachine);
   }, [customChoice, catalogs, activeMachine]);
   const signedOut = signedOutRuntime(activeMachine, effectiveChoice?.runtimeId);
   const pickModel = (choice: ModelChoice) => {

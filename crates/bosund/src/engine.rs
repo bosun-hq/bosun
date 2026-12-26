@@ -5472,6 +5472,7 @@ impl EngineTurnDispatcher {
                             AdapterError::Failed(_, ref failure) => failure.clone(),
                             _ => folder_failure(&cwd),
                         };
+                        let failure = crate::unsaved_records::explained(&self.shared, thread_id, run_started_at, failure);
                         let message = failure.message.clone();
                         if failure.class != FailureClass::UsageLimit {
                             let _ = self.shared.emit_thread_record(
@@ -7126,6 +7127,11 @@ impl EngineTurnDispatcher {
                                 && class != FailureClass::UsageLimit.as_str()
                             {
                                 emitted_error = true;
+                                let class = serde_json::from_value(json!(class)).unwrap_or(FailureClass::Unknown);
+                                let failure = crate::unsaved_records::explained(
+                                    &stream_shared, &stream_tid, run_started_at,
+                                    RunFailure::generic(class, retryable, message),
+                                );
                                 let _ = stream_shared.emit_thread_record(
                                     &stream_tid,
                                     &RecordBody {
@@ -7134,11 +7140,7 @@ impl EngineTurnDispatcher {
                                         run: Some(stream_run.clone()),
                                         ts: Utc::now().timestamp_millis(),
                                         status: "completed".to_owned(),
-                                        data: json!({
-                                            "class": class,
-                                            "retryable": retryable,
-                                            "message": message,
-                                        }),
+                                        data: failure.error_data(),
                                         native: None,
                                     },
                                 );
@@ -7382,7 +7384,8 @@ impl EngineTurnDispatcher {
                     DispatchOutcome::Delivered
                 }
                 Err(err) => {
-                    let mut failure = err.failure();
+                    let mut failure =
+                        crate::unsaved_records::explained(&self.shared, thread_id, run_started_at, err.failure());
                     // Claude does not name the account whose limit it reached.
                     if failure.account.as_deref() == Some("unknown") && turn_account.is_some() {
                         failure.account = turn_account;

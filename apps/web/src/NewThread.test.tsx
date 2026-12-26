@@ -206,3 +206,16 @@ it("keeps an agent whose sign-in ended, says what to do, and starts nothing with
   expect(screen.getByTestId("new-thread-machine-note")).toHaveTextContent("Claude Code 在 MacBook Pro 上的登录已失效。在这台机器的终端运行 claude，再输入 /login");
   expect(screen.getByTestId("send-btn")).toBeDisabled();
 });
+
+it("keeps the agent used last while the machine cannot tell whether it is signed in", async () => {
+  localStorage.setItem("bosun.web.last-model.v1", JSON.stringify({ runtimeId: "claude", model: "opus" }));
+  const machines = demo.machines();
+  vi.spyOn(demo, "machines").mockReturnValue(machines.map(m => ({
+    ...m, runtimes: m.runtimes.map(rt => (rt.id === "claude" ? { ...rt, login: "unknown" as const, loginProbeFailed: true as const } : rt)),
+  })));
+  const create = vi.spyOn(demo, "createThread");
+  open();
+  write("看一下测试");
+  await act(async () => void fireEvent.click(screen.getByTestId("send-btn")));
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({ runtimeId: "claude", model: "opus" }));
+});

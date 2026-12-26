@@ -2445,6 +2445,11 @@ async fn handle_bridge_action(
                     body["to"] = json!(to);
                 }
                 EngineError::MachineInvite { code } | EngineError::LocalMachine { code } => body["code"] = json!(code),
+                EngineError::Store(err) => {
+                    if let Some(code) = err.not_saved() {
+                        body["code"] = json!(code);
+                    }
+                }
                 EngineError::DeliveryUnknown => body["code"] = json!("delivery_unknown"),
                 EngineError::Relay(RelayError::Closed) => body["code"] = json!("offline"),
                 EngineError::DeviceRevoked(_) => body["code"] = json!("device_revoked"),

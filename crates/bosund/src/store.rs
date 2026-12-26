@@ -92,6 +92,12 @@ pub(crate) fn disk_is_full(folder: &Path) -> bool {
     }
 }
 
+/// Whether a write found no room since `time`, in milliseconds.
+pub(crate) fn disk_was_full_since(time: i64) -> bool {
+    // The tests of one process share this.
+    !cfg!(test) && NO_ROOM_AT.load(Ordering::Relaxed) >= time
+}
+
 pub(crate) fn configure_connection(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(&format!(
         "PRAGMA journal_mode = WAL;

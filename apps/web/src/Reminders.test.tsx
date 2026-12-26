@@ -124,3 +124,14 @@ it("lists what was put aside for later only when asked for", () => {
   expect(listed("all", "later")).toEqual(["new", "old", "later"]);
   expect(statusFilterCounts(threads, new Map())).toEqual({ all: 2, attention: 0, running: 0, todo: 1 });
 });
+
+it("counts a thread as waiting only while a subtask asks for something", () => {
+  const thread = {
+    id: "t", title: "t", preview: "", updatedAt: 1, waiting: [], badge: "done", running: false, messageCount: 1, unread: 0,
+    location: { machineId: "m", machineName: "Mac", project: "p", branch: "main", runtime: "Codex" },
+  } as unknown as ThreadSummary;
+  const attention = (state: string) =>
+    statusFilterCounts([thread], new Map([["t", [{ id: "s", parentThreadId: "t", state } as never]]])).attention;
+  expect(["waiting_approval", "waiting_input"].map(attention)).toEqual([1, 1]);
+  expect(["failed", "not_started", "declined", "done"].map(attention)).toEqual([0, 0, 0, 0]);
+});

@@ -273,9 +273,8 @@ a:focus-visible,
 
 .segmented__label {
   min-width: 0;
-  display: inline-flex;
-  align-items: center;
-  line-height: 1;
+  /* It cuts what is too wide, so a lower line would cut g, j and y as well. */
+  line-height: 1.5;
 }
 
 .segmented__count {

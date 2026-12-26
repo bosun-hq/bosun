@@ -29,6 +29,18 @@ pub enum LocalStoreError {
     Other(String),
 }
 
+impl LocalStoreError {
+    /// The code for the person when the app could not keep something in its own data.
+    pub fn not_saved(&self) -> Option<&'static str> {
+        let full = match self {
+            Self::Sqlite(err) => err.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull),
+            Self::Io(err) => err.kind() == std::io::ErrorKind::StorageFull,
+            _ => return None,
+        };
+        Some(if full { "app_disk_full" } else { "app_store_failed" })
+    }
+}
+
 impl From<CredentialError> for LocalStoreError {
     fn from(error: CredentialError) -> Self {
         match error {
@@ -302,4 +314,20 @@ pub struct ThreadTombstone {
 pub struct ThreadDeletionState {
     pub after: i64,
     pub tombstones: Vec<ThreadTombstone>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_disk_has_a_code_of_its_own() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.query_row("PRAGMA max_page_count = 2", [], |_| Ok(())).unwrap();
+        let full = db.execute_batch("CREATE TABLE a (b); CREATE TABLE c (d);").unwrap_err();
+        assert_eq!(LocalStoreError::from(full).not_saved(), Some("app_disk_full"));
+        let broken = db.execute_batch("SELECT nothing").unwrap_err();
+        assert_eq!(LocalStoreError::from(broken).not_saved(), Some("app_store_failed"));
+        assert_eq!(LocalStoreError::ThreadDeleted.not_saved(), None);
+    }
 }

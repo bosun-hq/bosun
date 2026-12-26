@@ -458,6 +458,28 @@ async fn a_turn_that_ends_while_the_disk_is_full_is_shown_as_ended_once_there_is
     f.daemon.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_turn_that_fails_while_the_disk_is_full_says_so() {
+    let mut f = Fixture::new("auto_edit", &format!(
+        r#"*'"method":"turn/start"'*) begin; while [ ! -e "$dir/go" ]; do sleep 0.05; done
+        item completed '{{"type":"agentMessage","id":"m","text":"{}"}}'; exit 1;;"#,
+        "y".repeat(8192),
+    )).await;
+    f.send("go").await;
+    f.wait(|f| f.of_kind("run").pop()).await;
+    f.daemon.events.fill_up(false);
+    std::fs::write(f.tmp.path().join("go"), "").unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    f.daemon.events.fill_up(true);
+    let run = f.ended(1).await;
+    assert_eq!(run.status, "failed");
+    let error = f.of_kind("error").pop().unwrap();
+    for text in [&run.data["error"], &error.data["message"]] {
+        assert!(text.as_str().unwrap().contains("磁盘满了"), "{text}");
+    }
+    f.daemon.shutdown().await;
+}
+
 impl Fixture {
     /// Stores an encrypted file, as a client does before it sends a message.
     fn upload(&self, name: &str, mime: &str, bytes: &[u8]) -> Value {

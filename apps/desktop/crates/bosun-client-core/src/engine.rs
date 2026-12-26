@@ -4739,6 +4739,7 @@ impl ClientEngine {
                             EngineError::CommandRejected(reason) => reason.clone(),
                             EngineError::DeliveryUnknown => "delivery_unknown".into(),
                             EngineError::Relay(RelayError::Closed) => "offline".into(),
+                            EngineError::Store(err) => err.not_saved().unwrap_or("internal").into(),
                             _ => "internal".into(),
                         };
                         match (&req.home, &req.ticket) {
