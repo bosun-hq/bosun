@@ -36,8 +36,14 @@ const HOUR: Duration = Duration::from_secs(3_600);
 const CLOCK_SKEW_MS: i64 = 60_000;
 /// The relay holds at most 32 unanswered messages of a connection.
 const GRANTS_AT_ONCE: usize = 16;
-/// The joiner waits 30 seconds for the end. Older conversations' keys may follow it.
-const GRANT_TIME: Duration = Duration::from_secs(12);
+/// All devices of an account share 250 messages a second, and the relay cuts every one of them beyond that. A
+/// conversation has a key for each device that ever left the account, so there can be thousands.
+const GRANTS_EVERY: Duration = Duration::from_millis(200);
+/// How long the joiner waits for the keys of conversations before it is in. The others follow.
+const GRANT_TIME: Duration = Duration::from_secs(3);
+/// How often a connection that the relay cut is opened again, and the pause before that.
+const TRIES: u32 = 4;
+const CUT_PAUSE: Duration = Duration::from_secs(2);
 
 /// The app may be locked out for a moment, or open and about to hand its identity over.
 const APP_TRIES: u32 = 5;
@@ -412,19 +418,44 @@ async fn grant(
     socket: &mut Socket, list: &DeviceList, key: &Key, request: &JoinRequest, recipient: &[u8; 32], keys: &[&CommittedKey],
 ) -> Result<(), IdentityError> {
     for batch in keys.chunks(GRANTS_AT_ONCE) {
-        for held in batch {
-            socket.send_json(&build_grant(held, &request.device, recipient, &key.device, list)?).await?;
-        }
-        for _ in batch {
-            let answer = loop {
-                let answer = socket.receive_types(&["granted", "rejected", "error"]).await?;
-                if answer["t"] == "error" || answer["to"] == request.device.as_str() {
-                    break answer;
-                }
-            };
-            if answer["t"] != "granted" {
-                return Err(IdentityError::new("rejected", "the relay did not take a key"));
+        let next = Instant::now() + GRANTS_EVERY;
+        let grants = batch
+            .iter()
+            .map(|held| build_grant(held, &request.device, recipient, &key.device, list))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut result = send_grants(socket, &request.device, &grants).await;
+        // On a new connection if the relay cut this one. Sending a key again changes nothing.
+        for _ in 1..TRIES {
+            let Err(err) = &result else { break };
+            warn!(code = err.code(), "sending keys to a device that signed in goes on after a moment");
+            tokio::time::sleep(CUT_PAUSE).await;
+            result = async {
+                *socket = Socket::connect(&key.relay.endpoint(), &key.account, &key.device, RPC_TIMEOUT).await?;
+                send_grants(socket, &request.device, &grants).await
             }
+            .await;
+        }
+        result?;
+        if keys.len() >= GRANTS_AT_ONCE {
+            tokio::time::sleep_until(next.into()).await;
+        }
+    }
+    Ok(())
+}
+
+async fn send_grants(socket: &mut Socket, to: &str, grants: &[Value]) -> Result<(), IdentityError> {
+    for grant in grants {
+        socket.send_json(grant).await?;
+    }
+    for _ in grants {
+        let answer = loop {
+            let answer = socket.receive_types(&["granted", "rejected", "error"]).await?;
+            if answer["t"] == "error" || answer["to"] == to {
+                break answer;
+            }
+        };
+        if answer["t"] != "granted" {
+            return Err(IdentityError::new("rejected", "the relay did not take a key"));
         }
     }
     Ok(())

@@ -1936,8 +1936,10 @@ export function SignInScreen({
                             ? <HandoverCode code={handoverCode} />
                             : handover === "limited"
                             ? "服务器限制了这个账号一小时内的登录次数。这个页面可以一直开着。"
-                            : handover === "waiting" || handover === "retrying"
+                            : handover === "waiting"
                             ? "打开一台登录过这个账号的电脑、手机或网页，这里会自动继续。"
+                            : handover === "retrying"
+                            ? "刚才的连接断了。不需要你做什么，接上后会自动继续。"
                             : handover === "expired"
                               ? "请重新登录。"
                               : "正在打开你的会话。"}

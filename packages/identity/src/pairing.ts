@@ -342,6 +342,17 @@ function eligibleKeys(opts: JoinPublisher, role: JoinRequest["role"]): readonly 
 
 /** The relay holds at most 32 unanswered messages of a connection. */
 const GRANTS_AT_ONCE = 16;
+/**
+ * All devices of an account share 250 messages a second, and the relay cuts every one of them beyond that. A
+ * conversation has a key for each device that ever left the account, so there can be thousands.
+ */
+const GRANTS_EVERY_MS = 200;
+/** How long the joiner waits for the keys of conversations before it is in. The others follow. */
+const THREAD_KEYS_FIRST_MS = 3_000;
+/** How long the joiner waits before it looks whether an interrupted sponsor had let it in. */
+const CUT_PAUSE_MS = 2_000;
+/** Why a sponsor does not let a device in, as opposed to what may happen after it did. */
+const REFUSALS = ["declined", "duplicate_device", "revoked", "wrong_account", "wrong_device", "pair_auth"];
 
 async function appendJoin(opts: JoinPublisher, request: JoinRequest, signal: AbortSignal, requireLive?: () => void): Promise<void> {
   const { list, device } = opts;
@@ -385,27 +396,38 @@ function checkJoinRequest(list: DeviceList, request: JoinRequest): void {
   catch { return fail("join request contains an unusable box key", "bad_box_key"); }
 }
 
+const pause = (ms: number, signal: AbortSignal) => waitForPair(new Promise<void>((done) => { setTimeout(done, Math.max(0, ms)); }), signal);
+
 async function publishJoin(
-  opts: JoinPublisher, request: JoinRequest, signal: AbortSignal, requireLive?: () => void,
+  opts: JoinPublisher, request: JoinRequest, signal: AbortSignal, requireLive?: () => void, joined?: (ckpt: Checkpoint) => AbortSignal,
 ): Promise<Checkpoint> {
   const { list, device } = opts;
   await appendJoin(opts, request, signal, requireLive);
   const recipient = { id: request.device, box: fromB64u(request.box) };
   const keys = eligibleKeys(opts, request.role);
   const atOnce = opts.grants ? GRANTS_AT_ONCE : 1;
+  const started = performance.now();
   for (let next = 0; next < keys.length; next += atOnce) {
+    if (joined && next > 0 && keys[next]!.scope !== list.account && performance.now() - started >= THREAD_KEYS_FIRST_MS) {
+      signal = joined(list.checkpoint());
+      joined = undefined;
+    }
+    const sent = performance.now();
     signal.throwIfAborted();
     list.requireActive(device.device, "client");
     list.requireActive(request.device);
     const batch = keys.slice(next, next + atOnce).map((key) => buildGrant(key, recipient, device, list));
     if (opts.grants) await opts.grants(batch, signal);
     else await opts.grant(batch[0]!, signal);
+    if (opts.grants && next + atOnce < keys.length) await pause(sent + GRANTS_EVERY_MS - performance.now(), signal);
   }
   signal.throwIfAborted();
   list.requireOpen();
   list.requireActive(device.device, "client");
   list.requireActive(request.device);
-  return list.checkpoint();
+  const ckpt = list.checkpoint();
+  joined?.(ckpt);
+  return ckpt;
 }
 
 /** Publish a join request from a machine on an already verified same-host connection. */
@@ -502,9 +524,11 @@ export function runPairSponsor(opts: SponsorOptions): Promise<Checkpoint> {
       if (!approvedPreview && !(await waitForPair(Promise.resolve(opts.confirm(request, approval)), approval))) {
         return fail("pairing declined", "declined");
       }
-      const ckpt = await publishJoin(opts, request, approval, requireLive);
-      send({ t: "pair_done", account: list.account, ckpt });
-      return ckpt;
+      return await publishJoin(opts, request, approval, requireLive, (ckpt) => {
+        send({ t: "pair_done", account: list.account, ckpt });
+        // The joiner leaves now, and gets the other keys all the same.
+        return signal;
+      });
     } finally {
       peer.abort();
     }
@@ -591,21 +615,36 @@ export function runPairJoiner(opts: JoinerOptions): Promise<PairResult> {
     const request = joinRequest(opts.device, offer.account);
     send(parsePairMessage({ t: "join_request", account: offer.account, ...request, name: opts.name, platform: opts.platform }));
 
-    const done = await expect("pair_done");
+    const finish = async (sent?: Checkpoint): Promise<PairResult> => {
+      closeLink();
+      const entries = await opts.fetchList(offer.account, signal, relay, sent ?? offer.ckpt);
+      signal.throwIfAborted();
+      const list = DeviceList.verify(entries, { account: offer.account, trusted: sent ?? offer.ckpt });
+      list.acceptCheckpoint(offer.ckpt);
+      const self = list.requireActive(request.device, request.role);
+      const ckpt = sent ?? list.checkpoint();
+      if (self.addedSeq > ckpt.seq || !sameAdd(list.entries[self.addedSeq - 1], request)) {
+        return fail("pairing checkpoint does not include the requested device keys", "bad_add");
+      }
+      const result = { account: offer.account, ckpt, list, relay };
+      requireLive();
+      await opts.persist(result);
+      return result;
+    };
+    let done: Extract<PairMessage, { t: "pair_done" }>;
+    try {
+      done = await expect("pair_done");
+    } catch (error) {
+      // The sponsor added this device, and lost its connection while it sent the keys of the conversations. The
+      // account's own keys came before those, and are enough: `persist` checks that they are there.
+      const refused = error instanceof ProtocolError && REFUSALS.includes(error.code);
+      if (refused || mode.kind !== "sas" || request.role !== "client" || signal.aborted) throw error;
+      closeLink();
+      await pause(CUT_PAUSE_MS, signal);
+      try { return await finish(); } catch { throw error; }
+    }
     if (done.account !== offer.account) return fail("sponsor changed accounts", "wrong_account");
     if (done.ckpt.seq < offer.ckpt.seq) return fail("pairing checkpoint went backwards", "rollback");
-    closeLink();
-    const entries = await opts.fetchList(offer.account, signal, relay, done.ckpt);
-    signal.throwIfAborted();
-    const list = DeviceList.verify(entries, { account: offer.account, trusted: done.ckpt });
-    list.acceptCheckpoint(offer.ckpt);
-    const self = list.requireActive(request.device, request.role);
-    if (self.addedSeq > done.ckpt.seq || !sameAdd(list.entries[self.addedSeq - 1], request)) {
-      return fail("pairing checkpoint does not include the requested device keys", "bad_add");
-    }
-    const result = { account: offer.account, ckpt: done.ckpt, list, relay };
-    requireLive();
-    await opts.persist(result);
-    return result;
+    return await finish(done.ckpt);
   });
 }

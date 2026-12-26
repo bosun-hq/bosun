@@ -285,6 +285,7 @@ import { LiveUserS3Storage } from "./s3-storage.ts";
 import { ProjectContextSync } from "./project-context-sync.ts";
 import { isSnapshotPosition, orderSnapshotItems, snapshotItemPosition } from "./snapshot-start.ts";
 import { SubscriptionPacer } from "./subscription-pacer.ts";
+import { ThreadLane } from "./thread-lane.ts";
 import { buildWebPushRegisterMessage, validateRelayUrl, WebAccountClient, type FetchLike } from "./web-account.ts";
 import { loadDeviceKeys, type DeviceKeyStore } from "./web-device-keys.ts";
 
@@ -321,6 +322,7 @@ const EMPTY_TITLE = "新会话";
 const SETTING_DEVS_CACHE = "sync.devs.v0";
 const SETTING_DEVICE_PROFILE_REV = "device_profile_rev.v0";
 const SETTING_GRANTS_CACHE = "sync.grants.v0";
+const GRANTS_SAVE_MS = 1_000;
 const SETTING_DELETIONS = "sync.deletions.v0";
 const SETTING_GRANT_CURSOR = "sync.grant_cursor.v0";
 const SETTING_THREAD_MOVES = "thread_moves.v0";
@@ -1155,6 +1157,9 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
   private readonly pendingGrants: Record<string, unknown>[] = [];
   private readonly pendingAcctMessages: Record<string, unknown>[] = [];
   private readonly verifiedGrantEnvelopes: Record<string, unknown>[] = [];
+  private grantsUnsaved = false;
+  private grantsSavedAt = 0;
+  private grantsTimer: ReturnType<typeof setTimeout> | undefined;
   private devsSynced = false;
   private lastDevsAfter: number | null = null;
   private grantCursor = 0;
@@ -1227,12 +1232,16 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
 
   private state: ConnectionState = "offline";
   private socket: WebSocket | null = null;
+  /** Further connections that only follow threads, because one takes a limited number of them. */
+  private readonly lanes: ThreadLane[] = [];
+  private laneOverloaded = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
   /** Connections in a row that the relay closed for too many messages. */
   private overloads = 0;
   private readonly subscriptions = new SubscriptionPacer({
     send: message => void this.sendWire(message),
+    openLane: () => this.openLane(),
     rank: threadId => this.threadsMap.get(threadId)?.summary.updatedAt ?? 0,
     held: threadId => {
       if (this.catchingUp.delete(threadId)) this.emit({ type: "threads" });
@@ -1420,6 +1429,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     const err = new ProtocolError(code, message);
     this.authRejectedError = err;
     this.closed = true;
+    this.closeLanes();
     this.rejectPendingCommands("会话授权已失效");
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -1455,6 +1465,8 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
 
   close(): void {
     this.closed = true;
+    clearTimeout(this.grantsTimer);
+    this.closeLanes();
     this.subscriptions.reset();
     this.githubPreviews.close();
     this.mover.close();
@@ -1955,6 +1967,8 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
 
   private connect(): void {
     if (this.closed || !this.device) return;
+    this.closeLanes();
+    this.laneOverloaded = false;
     this.setState(this.reconnectAttempt === 0 ? "connecting" : "reconnecting");
     const ws = this.openSocket(this.socketUrl);
     this.socket = ws;
@@ -1992,6 +2006,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
       this.pendingSetting?.settle(new ProtocolError("offline", "连接中断"));
       this.blobs.disconnect();
       this.link.disconnected();
+      this.closeLanes();
       this.subscriptions.reset();
       this.ports.disconnected();
       this.terminals.disconnect();
@@ -2046,7 +2061,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
       if (this.closed) return;
       this.emit({ type: "devices" });
       this.setState("reconnecting");
-      this.overloads = closeCode === 1013 ? this.overloads + 1 : 0;
+      this.overloads = closeCode === 1013 || this.laneOverloaded ? this.overloads + 1 : 0;
       // All devices of the account share the relay's message rate, so an early retry would be cut off again.
       if (this.overloads > 0) this.subscriptions.slowDown();
       const delay = this.overloads > 0
@@ -2060,6 +2075,42 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     };
   }
 
+  private openLane(): void {
+    const main = this.socket;
+    const device = this.device;
+    if (!main || !device) return;
+    const current = () => this.socket === main && this.lanes.includes(lane);
+    const lane: ThreadLane = new ThreadLane(this.openSocket(this.socketUrl), {
+      hello: { v: 0, t: "hello", mode: "device", account: this.accountId, device: device.device, relayTransportVersion: RELAY_TRANSPORT_VERSION },
+      answer: challenge => relayAuthResponse(challenge, this.socketUrl, this.accountId, device.device, device.sign.seed),
+      opened: limit => { if (current()) this.subscriptions.laneOpened(limit); },
+      failed: () => {
+        if (!current()) return;
+        this.lanes.pop();
+        this.subscriptions.laneFailed();
+      },
+      // Its threads need new requests, and those come with a new connection.
+      closed: code => {
+        if (!current()) return;
+        this.laneOverloaded = code === 1013;
+        main.close();
+      },
+      message: (msg, raw) => this.enqueueInbound(async () => { if (current()) await this.handleMessage(msg, raw, main); }),
+    });
+    this.lanes.push(lane);
+  }
+
+  private closeLanes(): void {
+    for (const lane of this.lanes.splice(0)) lane.close();
+  }
+
+  /** Sends what the relay only accepts on the connection that follows the thread. False if that is the first one. */
+  private sendOnLane(thread: unknown, text: string): boolean {
+    const lane = typeof thread === "string" ? this.lanes[this.subscriptions.laneOf(thread) - 1] : undefined;
+    lane?.send(text);
+    return lane !== undefined;
+  }
+
   /**
    * The relay takes nothing but the signed answer on an open socket until it has welcomed the device, and answers
    * anything else as a failed sign-in.
@@ -2070,13 +2121,15 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
 
   private sendWire(message: Record<string, unknown>): boolean {
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return false;
-    this.socket.send(JSON.stringify(message));
+    const text = JSON.stringify(message);
+    const ofThread = message.t === "sub" || message.t === "meta_page_ack";
+    if (!ofThread || !this.sendOnLane(message.thread, text)) this.socket.send(text);
     return true;
   }
 
-  private sendRawWire(rawText: string): boolean {
+  private sendRawWire(rawText: string, thread?: ThreadId): boolean {
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return false;
-    this.socket.send(rawText);
+    if (!this.sendOnLane(thread, rawText)) this.socket.send(rawText);
     return true;
   }
 
@@ -2768,8 +2821,19 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     this.emit({ type: "threads" });
   }
 
+  /** All are stored together, and an account can have thousands, which arrive one by one. */
+  private async saveGrants(): Promise<void> {
+    clearTimeout(this.grantsTimer);
+    this.grantsTimer = undefined;
+    if (!this.grantsUnsaved || this.closed) return;
+    this.grantsUnsaved = false;
+    this.grantsSavedAt = Date.now();
+    await this.saveSetting(SETTING_GRANTS_CACHE, this.verifiedGrantEnvelopes);
+  }
+
   /** Held-back grants live in memory only, so the stored cursor must not pass them. */
   private async persistGrantCursor(): Promise<void> {
+    await this.saveGrants();
     if (this.pendingGrants.length > 0 || this.settingsFailed) return;
     await this.saveSetting(SETTING_GRANT_CURSOR, this.grantCursor);
   }
@@ -2799,7 +2863,9 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     const sig = typeof msg.sig === "string" ? msg.sig : "";
     if (sig && !this.verifiedGrantEnvelopes.some(g => g.sig === sig)) {
       this.verifiedGrantEnvelopes.push(msg);
-      await this.saveSetting(SETTING_GRANTS_CACHE, this.verifiedGrantEnvelopes);
+      this.grantsUnsaved = true;
+      if (Date.now() - this.grantsSavedAt >= GRANTS_SAVE_MS) await this.saveGrants();
+      else this.grantsTimer ??= setTimeout(() => { void this.saveGrants(); }, GRANTS_SAVE_MS);
     }
     if (material.scope === this.accountId) await this.retryDiscoveries();
     if (material.scope.startsWith("thr_")) {
@@ -3031,8 +3097,17 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
           await s.grant(envelope);
         },
         grants: async (envelopes, abortSig) => {
-          const s = await getProvSocket(abortSig);
-          await s.grantAll(envelopes);
+          for (let tries = 1; ; tries++) {
+            try {
+              const s = await getProvSocket(abortSig);
+              return await s.grantAll(envelopes);
+            } catch (err) {
+              if (tries === 4 || abortSig.aborted) throw err;
+            }
+            // The relay cut this connection. Sending a key again changes nothing.
+            closeProvSocket();
+            await new Promise(done => setTimeout(done, 2_000));
+          }
         },
         compareSas: () => true,
         confirm: () => true,
@@ -3778,7 +3853,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
       });
       const rawJson = JSON.stringify(env);
       const digest = metaEnvelopeDigest(new TextEncoder().encode(rawJson));
-      if (this.sendRawWire(rawJson)) {
+      if (this.sendRawWire(rawJson, threadId)) {
         entry.inFlightDigest = digest;
       }
     }

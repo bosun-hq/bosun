@@ -39,6 +39,7 @@ use url::Url;
 use crate::credentials::{CredentialKey, CredentialStore};
 #[cfg(unix)]
 use crate::editor;
+use lane::LaneEvent;
 use subscription_pacer::SubscriptionPacer;
 
 /// A shorter session with the daemon counts as a failed one.
@@ -47,6 +48,7 @@ const STABLE_AFTER: Duration = Duration::from_secs(10);
 
 #[cfg(unix)]
 mod account_link;
+mod lane;
 mod subscription_pacer;
 #[cfg(unix)]
 pub use account_link::spawn_account_link;
@@ -1111,7 +1113,7 @@ impl RelayClient {
         tokio::spawn(async move {
             let mut pacer = SubscriptionPacer::new();
             pacer.reset(max_subscriptions);
-            let res = pump_session(ws, &mut out_rx, &ev_tx, &mut shut_rx, &mut pacer).await;
+            let res = pump_session(ws, &config, &mut out_rx, &ev_tx, &mut shut_rx, &mut pacer).await;
             if let Err(err) = res {
                 let event = match err {
                     RelayError::Refused(code) => RelayEvent::Refused { code },
@@ -1168,7 +1170,7 @@ async fn run_single_session(
 
     // Higher layers (`ClientEngine`) drive ordered incremental `devs` -> `grants` + `discs` + `sub`
     // paging from verified persisted cursors on receiving `RelayEvent::Connected`.
-    pump_session(ws, out_rx, ev_tx, shut_rx, pacer).await
+    pump_session(ws, config, out_rx, ev_tx, shut_rx, pacer).await
 }
 
 async fn perform_handshake<S>(
@@ -1270,6 +1272,7 @@ where
 
 async fn pump_session<S>(
     mut ws: tokio_tungstenite::WebSocketStream<S>,
+    config: &RelayClientConfig,
     out_rx: &mut mpsc::Receiver<RelayOutbound>,
     ev_tx: &mpsc::Sender<RelayEvent>,
     shut_rx: &mut watch::Receiver<bool>,
@@ -1280,17 +1283,51 @@ where
 {
     let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
     ping_interval.tick().await;
+    let (lane_tx, mut lane_rx) = mpsc::channel(256);
+    // The lane at index n of the pacer is the one at n - 1 here. The last one may still be connecting.
+    let mut lanes: Vec<mpsc::UnboundedSender<String>> = Vec::new();
 
     loop {
+        if pacer.needs_lane() {
+            lanes.push(lane::open(config.clone(), lane_tx.clone()));
+        }
         let due = pacer.due();
         tokio::select! {
             _ = async { tokio::time::sleep_until(due.unwrap()).await }, if due.is_some() => {
-                while let Some(message) = pacer.next() {
-                    ws.send(Message::Text(message.to_wire_json()?.into()))
-                        .await
-                        .map_err(|e| RelayError::Transport(e.to_string()))?;
+                while let Some((lane, message)) = pacer.next() {
+                    let text = message.to_wire_json()?;
+                    match lane.checked_sub(1).and_then(|lane| lanes.get(lane)) {
+                        Some(lane) => drop(lane.send(text)),
+                        None => ws.send(Message::Text(text.into()))
+                            .await
+                            .map_err(|e| RelayError::Transport(e.to_string()))?,
+                    }
                 }
             }
+            Some(event) = lane_rx.recv() => match event {
+                LaneEvent::Opened(limit) => pacer.lane_opened(limit),
+                LaneEvent::Failed(err) => {
+                    warn!(%err, "no further connection for the other threads");
+                    lanes.pop();
+                    pacer.lane_failed();
+                }
+                // The threads of that lane need new requests, and those come with a new session.
+                LaneEvent::Closed(err) => return Err(err),
+                LaneEvent::Message(message, error) => {
+                    pacer.receive(&message);
+                    if let Some(error) = error {
+                        if pacer.refused(&error) {
+                            return Err(RelayError::Transport("No subscription left for an opened thread".into()));
+                        }
+                        if error["code"] == "subscription_limit" {
+                            continue;
+                        }
+                    }
+                    if ev_tx.send(RelayEvent::Message(message)).await.is_err() {
+                        return Ok(());
+                    }
+                }
+            },
             _ = shut_rx.changed() => {
                 if *shut_rx.borrow() {
                     let _ = ws.close(None).await;
@@ -1309,6 +1346,11 @@ where
                 };
                 let Some(msg) = pacer.accept(msg) else { continue };
                 let text = msg.to_wire_json()?;
+                let lane = lane::thread_of(&msg).map_or(0, |thread| pacer.lane_of(&thread));
+                if let Some(lane) = lane.checked_sub(1).and_then(|lane| lanes.get(lane)) {
+                    let _ = lane.send(text);
+                    continue;
+                }
                 ws.send(Message::Text(text.into()))
                     .await
                     .map_err(|e| RelayError::Transport(e.to_string()))?;

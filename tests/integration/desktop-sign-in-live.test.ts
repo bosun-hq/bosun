@@ -17,6 +17,7 @@ import {
 } from "../../packages/client-core/src/index.ts";
 import { testAccountAuth } from "../../apps/api/src/access-fixture.ts";
 import { startRelay } from "../../apps/api/src/server.ts";
+import { accountWithThreads, OLD_LIMITS } from "./many-threads.fixture.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "../..");
 const PROBE_BIN = process.env.BOSUN_DESKTOP_PROBE_BIN ?? join(REPO_ROOT, "apps/desktop/target/debug/examples/desktop_sync_probe");
@@ -438,6 +439,51 @@ describe("signing in is the only step", () => {
       await waitFor(() => live.machines().find(m => m.id === machine)?.leftAccount);
     },
     180_000,
+  );
+
+  test.skipIf(!process.env.CI && !(existsSync(PROBE_BIN) && existsSync(BOSUND_BIN)))(
+    "a new computer gets into an account with hundreds of threads, let in by a browser and by another computer's daemon",
+    async () => {
+      const count = 325;
+      await relay.stop();
+      const { actors: _, ...limits } = OLD_LIMITS;
+      const large = await accountWithThreads(cleanup, count, limits, { port: Number(new URL(origin).port), keysPerThread: 4 });
+      ({ relay, auth } = large);
+      const titled = (source: { threads(): readonly { title: string }[] }) => source.threads().filter(t => t.title.startsWith("Thread ")).length;
+      const { live, sockets } = await openSession(large.account, large.browser, large.list.entries);
+      const closed: number[] = [];
+      sockets.forEach(socket => socket.addEventListener("close", event => { closed.push(event.code); }));
+      /** Signs in on a new computer. It has to be in at the first attempt, while the threads still come. */
+      const getIn = async (app: DesktopBridgeDataSource) => {
+        await app.sendDesktopEmailOtp(origin, large.email);
+        const started = Date.now();
+        const outcome = await app.signInDesktopEmailOtp(origin, large.email, auth.sent.get(large.email)!);
+        if (outcome.kind !== "signedIn") await app.joinDesktopAccount(app.pendingAccount()!);
+        await waitFor(() => app.connection() === "connected");
+        // Two to four seconds with optimised programs.
+        expect(Date.now() - started).toBeLessThan(45_000);
+        await waitFor(() => titled(app) === count, 150_000);
+      };
+
+      const first = computer();
+      const { app, quit } = await first.openApp();
+      await getIn(app);
+      expect(closed).toEqual([]);
+      await app.answerLocalMachineOffer(true);
+      const machine = await waitFor(() => app.machines().find(m => m.online)?.id, 30_000);
+
+      // Only the daemon of the first computer is there now.
+      await quit();
+      live.close();
+      const other = browser();
+      await signIn(other.client, large.email);
+      await waitFor(async () => !(await other.client.lookupAccount()).sponsorOnline);
+      await waitFor(async () => (await other.client.lookupAccount()).sponsorOnline, 30_000);
+      const second = await computer().openApp();
+      await getIn(second.app);
+      expect(second.app.machines().some(m => m.id === machine && m.online)).toBe(true);
+    },
+    420_000,
   );
 
   test.skipIf(!process.env.CI && !(existsSync(PROBE_BIN) && existsSync(BOSUND_BIN)))(

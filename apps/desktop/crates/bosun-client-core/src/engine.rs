@@ -1437,6 +1437,7 @@ const SETTING_ACCOUNT_PROFILE: &str = "account-profile-v0";
 const SETTING_LOCAL_MACHINE_ALLOWED: &str = "local-machine-allowed-v0";
 const SETTING_SYNC_DEVS: &str = "sync.devs.v0";
 const SETTING_SYNC_GRANTS: &str = "sync.grants.v0";
+const GRANTS_SAVE_EVERY: Duration = Duration::from_secs(1);
 const SETTING_SYNC_GRANT_CURSOR: &str = "sync.grant_cursor.v0";
 const SETTING_SYNC_DISCS: &str = "sync.discs.v0";
 const SETTING_SYNC_PENDING_META: &str = "sync.pending_meta.v0";
@@ -2211,6 +2212,10 @@ struct EngineData {
     last_discs_after: Option<String>,
     /// Verified raw `grant` envelopes (sealed boxes, never plaintext keys) persisted for cold restart re-verification.
     verified_grant_envelopes: Vec<Value>,
+    grants_unsaved: bool,
+    grants_saved: Option<std::time::Instant>,
+    /// A task that saves them is waiting.
+    grants_save_due: bool,
     /// Latest verified raw `disc` envelope per machine author persisted for cold restart re-verification.
     verified_disc_envelopes: HashMap<String, Value>,
     /// Buffered out-of-order `dev` entries awaiting genesis/predecessor entries.
@@ -2429,6 +2434,9 @@ impl ClientEngine {
                 last_grants_after: None,
                 last_discs_after: None,
                 verified_grant_envelopes: Vec::new(),
+                grants_unsaved: false,
+                grants_saved: None,
+                grants_save_due: false,
                 verified_disc_envelopes: HashMap::new(),
                 pending_dev_entries: Vec::new(),
                 pending_grants: Vec::new(),
@@ -2833,6 +2841,9 @@ impl ClientEngine {
             last_grants_after: None,
             last_discs_after: None,
             verified_grant_envelopes: Vec::new(),
+            grants_unsaved: false,
+            grants_saved: None,
+            grants_save_due: false,
             verified_disc_envelopes: HashMap::new(),
             pending_dev_entries: Vec::new(),
             pending_grants: Vec::new(),
@@ -6671,6 +6682,7 @@ impl ClientEngine {
                         auto_completing: prompt.auto_completing,
                     }),
                     Ok(Err(err)) => {
+                        tracing::warn!(%err, "no device of the account answered this sign-in");
                         let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
                         guard.active_pairing_join = None;
                         Err(match err {
@@ -9338,6 +9350,7 @@ impl ClientEngine {
         let mut outbound: Vec<(RelayHandle, OutboundSyncAction)> = Vec::new();
         let mut hydrate_local_wakes: Option<String> = None;
         let mut trigger_local_reconcile = false;
+        let mut save_grants_later = false;
         let mut lend_identity = false;
         let mut finish_removal = None;
         let mut local_removed = false;
@@ -9560,10 +9573,12 @@ impl ClientEngine {
                             retry_deferred_meta(d, &self.inner.store, true);
                             queue_thread_subscriptions(d, unlocked, &mut outbound);
                             device_profiles::settle(d, &self.inner.store, &mut outbound);
+                            save_grants_later = d.grants_unsaved && !std::mem::replace(&mut d.grants_save_due, true);
                         }
                     }
                     RelayWireMessage::GrantsEnd { next, more, .. } => {
                         let prev_after = d.last_grants_after.unwrap_or(d.grant_cursor);
+                        save_grants(d, &self.inner.store);
                         if next > d.grant_cursor {
                             d.grant_cursor = next;
                             persist_grant_cursor(d, &self.inner.store);
@@ -9895,6 +9910,18 @@ impl ClientEngine {
         }
         if local_removed {
             self.offer_to_join_again();
+        }
+        if save_grants_later {
+            // The store of an engine that is gone must be free for the next one.
+            let inner = Arc::downgrade(&self.inner);
+            tokio::spawn(async move {
+                tokio::time::sleep(GRANTS_SAVE_EVERY).await;
+                let Some(inner) = inner.upgrade() else { return };
+                let engine = Self { inner };
+                let mut d = engine.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                d.grants_save_due = false;
+                save_grants(&mut d, &engine.inner.store);
+            });
         }
         if trigger_local_reconcile {
             let engine = self.clone();
@@ -10240,16 +10267,25 @@ fn drain_verified_grants(
     }
     d.pending_grants = remaining;
     if persisted_changed {
-        let acc = list.account().to_owned();
-        persist_account_setting(
-            store_mutex,
-            &acc,
-            SETTING_SYNC_GRANTS,
-            Value::Array(d.verified_grant_envelopes.clone()),
-        );
-        persist_grant_cursor(d, store_mutex);
+        d.grants_unsaved = true;
+        if d.grants_saved.is_none_or(|at| at.elapsed() >= GRANTS_SAVE_EVERY) {
+            save_grants(d, store_mutex);
+        }
     }
     unlocked_threads
+}
+
+/// Stores the grants that came since the last time. All are stored together, and an account can have thousands, which
+/// arrive one by one. The cursor must never pass one that is not stored, so that a crash loses none.
+fn save_grants(d: &mut EngineData, store_mutex: &Mutex<Option<LocalStore>>) {
+    if !std::mem::take(&mut d.grants_unsaved) {
+        return;
+    }
+    let Some(account) = d.device_list.as_ref().map(|list| list.account().to_owned()) else { return };
+    let grants = Value::Array(d.verified_grant_envelopes.clone());
+    persist_account_setting(store_mutex, &account, SETTING_SYNC_GRANTS, grants);
+    persist_grant_cursor(d, store_mutex);
+    d.grants_saved = Some(std::time::Instant::now());
 }
 
 /// Strictly verifies & decrypts buffered `disc` envelopes via `bosun_protocol::verify_and_open_discovery`,

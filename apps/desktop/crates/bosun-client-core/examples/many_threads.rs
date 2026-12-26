@@ -1,12 +1,13 @@
 //! The desktop client of an account with many threads, for `tests/integration/rust-daemon-many-threads.test.ts`.
 //!
 //! Arguments: relay URL, account, signing seed, box secret, number of threads, store directory. Waits until every
-//! thread shows its title and prints how often the connection was lost.
+//! thread shows its title and prints how often the connection was lost. Then prints how many threads wait for the
+//! person each time that number changes, until its input ends.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use bosun_client_core::{ClientAction, ClientEngine, ConnectionState, LiveEngineConfig, MemoryCredentialStore};
+use bosun_client_core::{ClientAction, ClientEngine, ConnectionState, LiveEngineConfig, MemoryCredentialStore, ThreadBadge};
 use bosun_crypto::from_b64u_fixed;
 use bosun_protocol::{DeviceRole, device_from_secrets};
 
@@ -41,5 +42,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     println!("{}", serde_json::json!({ "lost": lost, "titled": titled }));
+    let ended = tokio::task::spawn_blocking(|| std::io::copy(&mut std::io::stdin(), &mut std::io::sink()));
+    let mut known = 0;
+    while !ended.is_finished() {
+        let state = engine.state();
+        let waiting = state.threads.iter().filter(|thread| matches!(thread.badge, ThreadBadge::Waiting(_))).count();
+        if waiting != known {
+            println!("{}", serde_json::json!({ "waiting": waiting, "threads": state.threads.len() }));
+            known = waiting;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     Ok(())
 }

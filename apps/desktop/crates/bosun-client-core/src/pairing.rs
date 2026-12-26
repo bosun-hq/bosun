@@ -537,12 +537,13 @@ async fn answer_sign_in(
             }
         }
 
-        // The joiner waits 30 seconds for the end, and the keys of older conversations may follow it.
+        // The joiner is in once it has the account's keys. Those of its conversations may follow.
         let started = std::time::Instant::now();
         let mut done = false;
         for (index, batch) in keys.chunks(GRANTS_AT_ONCE).enumerate() {
+            let next = tokio::time::Instant::now() + GRANTS_EVERY;
             let account_keys_sent = index > 0 && batch.iter().all(|key| key.scope != account_id);
-            if !done && account_keys_sent && started.elapsed() >= Duration::from_secs(12) {
+            if !done && account_keys_sent && started.elapsed() >= THREAD_KEYS_FIRST {
                 done = true;
                 send_pair_done(&mut link, channel, account_id, &current).await?;
             }
@@ -551,7 +552,10 @@ async fn answer_sign_in(
                 .map(|key| build_grant(key, joiner, &joiner_box, sponsor_device, &current))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(crypto)?;
-            send_grants_ws(dev_ws, &grants, step_timeout).await?;
+            send_keys(dev_ws, ws_url, account_id, sponsor_device, &grants, step_timeout).await?;
+            if (index + 1) * GRANTS_AT_ONCE < keys.len() {
+                tokio::time::sleep_until(next).await;
+            }
         }
         if !done {
             send_pair_done(&mut link, channel, account_id, &current).await?;
@@ -572,6 +576,54 @@ async fn answer_sign_in(
 
 /// The relay holds at most 32 unanswered messages of a connection.
 const GRANTS_AT_ONCE: usize = 16;
+/// All devices of an account share 250 messages a second, and the relay cuts every one of them beyond that. A
+/// conversation has a key for each device that ever left the account, so there can be thousands.
+const GRANTS_EVERY: Duration = Duration::from_millis(200);
+/// How long the joiner waits for the keys of conversations before it is in.
+const THREAD_KEYS_FIRST: Duration = Duration::from_secs(3);
+/// How often a connection that the relay cut is opened again, and the pause before that.
+const TRIES: u32 = 4;
+const CUT_PAUSE: Duration = Duration::from_secs(2);
+
+/// Why a device does not let this one in, as opposed to what may happen after it did.
+const REFUSALS: [&str; 6] = ["declined", "duplicate_device", "revoked", "rollback", "wrong_account", "wrong_device"];
+
+/// Whether the connection ended, or had to, for a reason that passes.
+fn is_cut(err: &RelayError) -> bool {
+    match err {
+        RelayError::Transport(_) | RelayError::Overloaded | RelayError::Closed => true,
+        RelayError::Protocol(code) => code == "rate_limited" || code == "overloaded",
+        _ => false,
+    }
+}
+
+/// Sends grants, on a new connection if the relay cuts this one. Sending one again changes nothing.
+async fn send_keys(
+    dev_ws: &mut RelayWs,
+    ws_url: &str,
+    account_id: &str,
+    device: &DeviceIdentity,
+    grants: &[Value],
+    timeout: Duration,
+) -> Result<(), RelayError> {
+    let mut result = send_grants_ws(dev_ws, grants, timeout).await;
+    for _ in 1..TRIES {
+        match &result {
+            Err(err) if is_cut(err) => tracing::warn!(%err, "sending keys to a device that signed in goes on after a moment"),
+            _ => break,
+        }
+        tokio::time::sleep(CUT_PAUSE).await;
+        result = async {
+            *dev_ws = connect_raw_auth_ws(
+                ws_url, account_id, &device.device, &device.sign_seed, RelayAuthMode::Device, timeout,
+            )
+            .await?;
+            send_grants_ws(dev_ws, grants, timeout).await
+        }
+        .await;
+    }
+    result
+}
 
 fn is_abort_code(code: &str) -> bool {
     (1..=64).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
@@ -768,22 +820,52 @@ pub async fn finish_pair_joiner_ws(
     .await?;
 
     // Wait for `pair_done` with updated checkpoint.
-    let done = link.receive_encrypted(&mut channel, Duration::from_secs(30)).await?;
-    if done.get("t").and_then(Value::as_str) != Some("pair_done")
-        || done.get("account").and_then(Value::as_str) != Some(account_id)
-    {
-        link.close().await;
-        return Err(RelayError::Protocol("wrong_account".into()));
+    let done = async {
+        let done = link.receive_encrypted(&mut channel, Duration::from_secs(30)).await?;
+        if done["t"] != "pair_done" || done["account"] != account_id {
+            return Err(RelayError::Protocol("wrong_account".into()));
+        }
+        let ckpt = parse_checkpoint(&done["ckpt"]).map_err(|e| RelayError::Crypto(e.to_string()))?;
+        if ckpt.account != account_id || ckpt.seq < offer_ckpt.seq {
+            return Err(RelayError::Protocol("rollback".into()));
+        }
+        Ok(ckpt)
     }
-    let done_ckpt: ListCheckpoint =
-        parse_checkpoint(&done["ckpt"]).map_err(|e| RelayError::Crypto(e.to_string()))?;
-    if done_ckpt.account != account_id || done_ckpt.seq < offer_ckpt.seq {
-        link.close().await;
-        return Err(RelayError::Protocol("rollback".into()));
-    }
+    .await;
     link.close().await;
+    let trusted = match &done {
+        Ok(ckpt) => ckpt,
+        // The other device added this one, and lost its connection while it sent the keys of the conversations.
+        // The account's own keys came before those, and are enough.
+        Err(err) if !matches!(err, RelayError::Protocol(code) if REFUSALS.contains(&code.as_str())) => {
+            tracing::warn!(%err, "the device that lets this one in was interrupted");
+            tokio::time::sleep(CUT_PAUSE).await;
+            &offer_ckpt
+        }
+        Err(_) => return done.map(|_| Vec::new()),
+    };
 
-    // Verify our device is active in the relay's verified DeviceList AND can read back the active account key grant!
+    let mut result = verify_joined(ws_url, account_id, device, trusted, &offer_ckpt).await;
+    for _ in 1..TRIES {
+        match &result {
+            Err(err) if is_cut(err) => tracing::warn!(%err, "reading the account goes on after a moment"),
+            _ => break,
+        }
+        tokio::time::sleep(CUT_PAUSE).await;
+        result = verify_joined(ws_url, account_id, device, trusted, &offer_ckpt).await;
+    }
+    // What went wrong first says more.
+    result.map_err(|err| done.err().unwrap_or(err))
+}
+
+/// Checks that `device` is active in the relay's verified device list and can read the active account key.
+async fn verify_joined(
+    ws_url: &str,
+    account_id: &str,
+    device: &DeviceIdentity,
+    trusted: &ListCheckpoint,
+    offered: &ListCheckpoint,
+) -> Result<Vec<Value>, RelayError> {
     let verify_timeout = Duration::from_secs(15);
     let mut dev_ws = connect_raw_auth_ws(
         ws_url,
@@ -796,9 +878,9 @@ pub async fn finish_pair_joiner_ws(
     .await?;
     let verified_entries: Result<Vec<Value>, RelayError> = async {
         let entries = fetch_all_devs_ws(&mut dev_ws, account_id, verify_timeout).await?;
-        let list = DeviceList::verify(account_id, &entries, Some(&done_ckpt))
+        let list = DeviceList::verify(account_id, &entries, Some(trusted))
             .map_err(|e| RelayError::Crypto(e.to_string()))?;
-        list.check_trusted(&offer_ckpt)
+        list.check_trusted(offered)
             .map_err(|e| RelayError::Crypto(e.to_string()))?;
         let self_info = list
             .require_active(&device.device, Some(DeviceRole::Client))
@@ -854,7 +936,8 @@ fn committed_account_keys(
     raw_grants: &[Value],
 ) -> Result<Vec<CommittedKey>, RelayError> {
     let mut held: BTreeMap<String, CommittedKey> = BTreeMap::new();
-    for raw_g in raw_grants {
+    // Opening one takes a signature check, and most belong to threads.
+    for raw_g in raw_grants.iter().filter(|grant| grant["scope"] == account_id) {
         if let Ok(opened) = open_grant(raw_g, list, sponsor_device)
             && opened.scope == account_id
         {

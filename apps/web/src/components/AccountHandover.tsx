@@ -145,9 +145,10 @@ export function AccountHandoverDialog({
           </p>
         )}
         {code && <p><HandoverCode code={code} /></p>}
-        {!code && (state === "waiting" || state === "retrying") && (
+        {!code && state === "waiting" && (
           <p>打开一台登录过这个账号的电脑、手机或网页，这里就会自动完成。现在可以先继续用这台电脑。</p>
         )}
+        {!code && state === "retrying" && <p>刚才的连接断了。不需要你做什么，接上后会自动完成。现在可以先继续用这台电脑。</p>}
         <p className="bosun-account-dialog__note">完成之前，这里的会话只在这台电脑上。</p>
 
         {error && (

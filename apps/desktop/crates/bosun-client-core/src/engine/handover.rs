@@ -77,13 +77,16 @@ impl ClientEngine {
         let engine = self.clone();
         tokio::spawn(async move {
             // Nobody waits for this here. The joining device tells its person how it goes.
-            if let Ok(entries) = run_pair_sponsor_ws(&relay, &account, &own, list, &rv, &device, &role, expires_at).await {
-                let _ = engine.mutate(|d| {
-                    if d.identity.device == own.device {
-                        apply_verified_dev_entries(d, entries, &engine.inner.store);
-                    }
-                    Ok(())
-                });
+            match run_pair_sponsor_ws(&relay, &account, &own, list, &rv, &device, &role, expires_at).await {
+                Ok(entries) => {
+                    let _ = engine.mutate(|d| {
+                        if d.identity.device == own.device {
+                            apply_verified_dev_entries(d, entries, &engine.inner.store);
+                        }
+                        Ok(())
+                    });
+                }
+                Err(err) => tracing::warn!(%err, "a device that signed in did not get the account's keys from here"),
             }
         });
     }
@@ -121,6 +124,7 @@ impl ClientEngine {
 
     /// The keys did not arrive. The sign-in page asks again by itself.
     pub(super) fn handover_failed(&self, relay: &str, account: &str, device: &DeviceIdentity, err: &RelayError) {
+        tracing::warn!(%err, "this device signed in and did not get the account's keys");
         self.forget_removed_device(relay, account, device, err);
         let _ = self.mutate(|d| {
             d.active_pairing_join = None;

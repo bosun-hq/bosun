@@ -2,8 +2,11 @@
 //!
 //! The relay cuts a connection that has too many unanswered messages, and all devices of an account share one message
 //! rate. An account with hundreds of threads would lose its connection each time it opens.
+//!
+//! One connection takes a limited number of threads and never gives a place back. An account with more of them gets
+//! further connections ("lanes"), so that each thread is followed. The first lane is the connection itself.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -15,6 +18,10 @@ use super::{RelayOutbound, RelayWireMessage};
 const DEFAULT_LIMIT: usize = 256;
 /// Subscriptions kept free for the account's own lists and for threads the user opens.
 const RESERVED: usize = 24;
+/// Connections of one device, the first one included.
+const MAX_LANES: usize = 8;
+/// After a further connection failed, the next try waits this long.
+const LANE_RETRY: Duration = Duration::from_secs(20);
 /// The oldest supported relay allows 32 unanswered messages, and other requests need room too.
 const MAX_IN_FLIGHT: usize = 12;
 /// Each thread also costs a second request and an acknowledgement, so one device stays far below the account's 250 a second.
@@ -28,6 +35,14 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 /// Requests queued together arrive one by one. The first ones wait this long for the others, which can matter more.
 const GATHER: Duration = Duration::from_millis(15);
 
+#[derive(Clone, Copy, PartialEq)]
+enum NextLane {
+    Free,
+    Opening,
+    /// The last try failed. The next one may start then.
+    Failed(Instant),
+}
+
 struct InFlight {
     since: Instant,
     metadata: bool,
@@ -37,10 +52,13 @@ pub(super) struct SubscriptionPacer {
     /// The latest request is last, and goes first: threads are queued from the oldest to the newest.
     waiting: Vec<(String, RelayOutbound)>,
     in_flight: HashMap<String, InFlight>,
-    sent: HashSet<String>,
+    /// The lane that follows a thread.
+    sent: HashMap<String, usize>,
+    /// How many threads each lane takes.
+    lanes: Vec<usize>,
+    lane: NextLane,
     /// Threads the user opened, the latest last. They keep their place across connections.
     opened: Vec<String>,
-    limit: usize,
     per_second: f64,
     slowed: Instant,
     tokens: f64,
@@ -64,9 +82,10 @@ impl SubscriptionPacer {
         Self {
             waiting: Vec::new(),
             in_flight: HashMap::new(),
-            sent: HashSet::new(),
+            sent: HashMap::new(),
+            lanes: vec![DEFAULT_LIMIT - RESERVED],
+            lane: NextLane::Free,
             opened: Vec::new(),
-            limit: DEFAULT_LIMIT,
             per_second: PER_SECOND,
             slowed: Instant::now(),
             tokens: BURST,
@@ -80,8 +99,46 @@ impl SubscriptionPacer {
         self.waiting.clear();
         self.in_flight.clear();
         self.sent.clear();
-        self.limit = limit.unwrap_or(DEFAULT_LIMIT);
+        self.lanes = vec![limit.unwrap_or(DEFAULT_LIMIT).saturating_sub(RESERVED)];
+        self.lane = NextLane::Free;
         self.due = None;
+    }
+
+    /// Whether the threads need another connection now. The caller opens it and reports how that ended.
+    pub(super) fn needs_lane(&mut self) -> bool {
+        let now = Instant::now();
+        let ready = match self.lane {
+            NextLane::Free => true,
+            NextLane::Opening => false,
+            NextLane::Failed(retry) => now >= retry,
+        };
+        let new = self.waiting.iter().filter(|(id, _)| !self.sent.contains_key(id)).count();
+        let needed = self.sent.len() + new > self.lanes.iter().sum() && self.lanes.len() < MAX_LANES;
+        if needed && ready {
+            self.lane = NextLane::Opening;
+        }
+        needed && ready
+    }
+
+    pub(super) fn lane_opened(&mut self, limit: Option<usize>) {
+        self.lanes.push(limit.unwrap_or(DEFAULT_LIMIT));
+        self.lane = NextLane::Free;
+        self.wake();
+    }
+
+    pub(super) fn lane_failed(&mut self) {
+        let retry = Instant::now() + LANE_RETRY;
+        self.lane = NextLane::Failed(retry);
+        self.due = Some(self.due.map_or(retry, |due| due.min(retry)));
+    }
+
+    /// The lane that follows this thread. Everything about the thread goes through it.
+    pub(super) fn lane_of(&self, thread: &str) -> usize {
+        self.sent.get(thread).copied().unwrap_or(0)
+    }
+
+    fn free_lane(&self) -> Option<usize> {
+        (0..self.lanes.len()).find(|lane| self.sent.values().filter(|used| *used == lane).count() < self.lanes[*lane])
     }
 
     /// The relay cut the connection for too many messages. Other devices of the account may use most of its rate.
@@ -158,10 +215,13 @@ impl SubscriptionPacer {
         self.opened.iter().any(|id| id == thread)
     }
 
-    /// The next request, once `due` has come.
-    pub(super) fn next(&mut self) -> Option<RelayOutbound> {
+    /// The next request and its lane, once `due` has come.
+    pub(super) fn next(&mut self) -> Option<(usize, RelayOutbound)> {
         let now = Instant::now();
-        self.due = None;
+        self.due = match self.lane {
+            NextLane::Failed(retry) if retry > now && !self.waiting.is_empty() => Some(retry),
+            _ => None,
+        };
         if self.per_second < PER_SECOND && now.duration_since(self.slowed) >= RECOVERY {
             self.per_second = (self.per_second * 2.0).min(PER_SECOND);
             self.slowed = now;
@@ -171,10 +231,10 @@ impl SubscriptionPacer {
         self.in_flight.retain(|_, request| now.duration_since(request.since) < ANSWER_TIMEOUT);
         let opened = self.opened.iter().rev().find_map(|id| self.waiting.iter().position(|(waiting, _)| waiting == id));
         // A thread that has its place finishes before another one starts.
-        let started = || self.waiting.iter().rposition(|(id, _)| self.sent.contains(id));
+        let started = || self.waiting.iter().rposition(|(id, _)| self.sent.contains_key(id));
         // Without a free place the others keep waiting, so opening one of them later still sends its request.
-        let free = self.sent.len() < self.limit.saturating_sub(RESERVED);
-        let index = opened.or_else(started).or_else(|| if free { self.waiting.len().checked_sub(1) } else { None })?;
+        let free = self.free_lane();
+        let index = opened.or_else(started).or_else(|| free.and_then(|_| self.waiting.len().checked_sub(1)))?;
         if self.in_flight.len() >= MAX_IN_FLIGHT {
             self.due = self.in_flight.values().map(|request| request.since + ANSWER_TIMEOUT).min();
             return None;
@@ -186,12 +246,13 @@ impl SubscriptionPacer {
         self.tokens -= 1.0;
         let (thread, message) = self.waiting.remove(index);
         let metadata = subscription(&message).is_some_and(|(_, metadata)| metadata);
-        self.sent.insert(thread.clone());
+        // An opened thread without a free place takes one that the first lane keeps for it.
+        let lane = *self.sent.entry(thread.clone()).or_insert(free.unwrap_or(0));
         self.in_flight.insert(thread, InFlight { since: now, metadata });
         if !self.waiting.is_empty() {
             self.due = Some(now);
         }
-        Some(message)
+        Some((lane, message))
     }
 }
 
@@ -205,7 +266,7 @@ mod tests {
     }
 
     fn send_all(pacer: &mut SubscriptionPacer) -> Vec<String> {
-        std::iter::from_fn(|| pacer.next()).map(|message| subscription(&message).unwrap().0.to_owned()).collect()
+        std::iter::from_fn(|| pacer.next()).map(|(_, message)| subscription(&message).unwrap().0.to_owned()).collect()
     }
 
     fn answer(pacer: &mut SubscriptionPacer, thread: &str) {
@@ -257,7 +318,7 @@ mod tests {
         let mut sent = 0;
         while let Some(due) = pacer.due() {
             tokio::time::sleep_until(due).await;
-            while let Some(message) = pacer.next() {
+            while let Some((_, message)) = pacer.next() {
                 sent += 1;
                 let thread = subscription(&message).unwrap().0.to_owned();
                 answer(&mut pacer, &thread);
@@ -298,6 +359,32 @@ mod tests {
         assert_eq!(send_all(&mut pacer), ["thr_0"]);
         assert!(pacer.refused(&json!({ "code": "subscription_limit", "thread": "thr_0" })));
         assert!(!pacer.refused(&json!({ "code": "subscription_limit", "thread": "thr_1" })));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn threads_beyond_the_limit_go_through_another_connection() {
+        let mut pacer = SubscriptionPacer::new();
+        pacer.reset(Some(RESERVED + 2));
+        for n in 0..4 {
+            pacer.accept(sub(&format!("thr_{n}")));
+        }
+        assert!(pacer.needs_lane());
+        assert!(!pacer.needs_lane(), "one is being opened");
+        assert_eq!(send_all(&mut pacer), ["thr_3", "thr_2"]);
+        pacer.lane_failed();
+        assert!(!pacer.needs_lane());
+        tokio::time::sleep_until(pacer.due().unwrap()).await;
+        assert!(pacer.next().is_none());
+        assert!(pacer.needs_lane());
+        pacer.lane_opened(Some(2));
+        assert_eq!(send_all(&mut pacer), ["thr_1", "thr_0"]);
+        assert_eq!((pacer.lane_of("thr_3"), pacer.lane_of("thr_0")), (0, 1));
+        assert!(!pacer.needs_lane());
+        pacer.accept(sub("thr_0"));
+        assert!(!pacer.needs_lane(), "a thread that is read again keeps its place");
+        assert_eq!(pacer.next().unwrap().0, 1);
+        pacer.accept(sub("thr_new"));
+        assert!(pacer.needs_lane());
     }
 
     #[tokio::test(start_paused = true)]
