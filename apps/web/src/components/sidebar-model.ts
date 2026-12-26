@@ -521,6 +521,12 @@ export function buildSidebarGroups(input: {
   });
 }
 
+/** The connection to the server. The desktop app stays connected to its own computer without one. */
+export function serverConnection(source: BosunDataSource): ConnectionState {
+  const connection = source.connection();
+  return connection === "connected" && source.serverAway?.() ? "reconnecting" : connection;
+}
+
 /** Exact `apps/client/src/ui/Sidebar.tsx:728-733` connection wording. */
 export function sidebarConnectionLabel(connection: ConnectionState, isNativeLocal: boolean, slow = false): string {
   if (isNativeLocal) return "本机加密";

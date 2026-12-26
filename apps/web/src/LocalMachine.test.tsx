@@ -110,6 +110,16 @@ it("keeps the first question open with its error after the offer changed", async
   await waitFor(() => expect(screen.queryByTestId("local-machine-modal")).toBeNull());
 });
 
+it("closes the question when the app joined by itself after an answer that failed", async () => {
+  const { calls, change } = setup({ offer: "ask", local: MAC });
+  fireEvent.click(screen.getByTestId("local-machine-allow-btn"));
+  change({ offer: "available" });
+  await act(async () => calls[0]!.reject(new ProtocolError("account_unreachable", "x")));
+  expect(within(screen.getByTestId("local-machine-modal")).getByRole("alert")).toBeInTheDocument();
+  change({ offer: null, machines: [own] });
+  await waitFor(() => expect(screen.queryByTestId("local-machine-modal")).toBeNull());
+});
+
 it("offers to start a connected computer whose service stopped, without showing it twice", () => {
   const { change } = setup({ offer: "available", local: MAC });
   change({ machines: [{ ...own, online: false }] });

@@ -373,6 +373,8 @@ pub enum RelayEvent {
         online: Vec<String>,
         meta_resume: bool,
         thread_delete: bool,
+        /// Only this computer's daemon is there. The account's relay does not answer.
+        server_away: bool,
     },
     Message(RelayWireMessage),
     Disconnected {
@@ -1107,6 +1109,7 @@ impl RelayClient {
                 online: online.clone(),
                 meta_resume,
                 thread_delete,
+                server_away: false,
             })
             .await;
 
@@ -1165,6 +1168,7 @@ async fn run_single_session(
             online,
             meta_resume,
             thread_delete,
+            server_away: false,
         })
         .await;
 
@@ -1835,6 +1839,7 @@ async fn run_single_local_unix_session(
             meta_resume: session.meta_resume,
             // The local daemon socket has no blob storage behind it.
             thread_delete: false,
+            server_away: false,
         })
         .await;
     session.pump(out_rx, ev_tx, shut_rx).await

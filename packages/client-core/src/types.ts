@@ -853,6 +853,8 @@ export interface NoticeItem {
   quiet?: boolean;
   /** It still goes on. */
   busy?: boolean;
+  /** The run failed because the agent is signed out on its machine. */
+  signedOut?: boolean;
   /** What the daemon calls it. */
   code?: string;
   fork?: ForkNotice;
@@ -1252,6 +1254,8 @@ export interface BosunDataSource {
   removeDevice?: ((device: string) => Promise<DeviceRemovalOutcome>) | undefined;
   /** Set in the desktop app while this computer could run tasks for the account and does not yet. */
   localMachineOffer?(): LocalMachineOffer | null;
+  /** The app is connected to its own computer only, because the server does not answer. */
+  serverAway?(): boolean;
   localMachine?(): LocalMachineInfo | null;
   /** `true` installs the background service and adds this computer to the account. */
   answerLocalMachineOffer?(allow: boolean): Promise<void>;

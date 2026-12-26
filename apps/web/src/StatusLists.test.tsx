@@ -83,3 +83,17 @@ it.each([[1440, "status-connection"], [390, "server-lost"]] as const)("says that
     vi.unstubAllGlobals();
   }
 });
+
+it("says that the server cannot be reached while the app is connected to its own computer alone", async () => {
+  vi.useFakeTimers();
+  try {
+    const away = vi.fn(() => true);
+    Object.assign(demo, { serverAway: away });
+    render(<App initialSource={demo} />);
+    expect(screen.getByTestId("status-connection")).toHaveTextContent("正在连接");
+    await act(async () => { await vi.advanceTimersByTimeAsync(11_000); });
+    expect(screen.getByTestId("status-connection")).toHaveTextContent("连不上服务器");
+  } finally {
+    vi.useRealTimers();
+  }
+});

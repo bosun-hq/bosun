@@ -7,7 +7,7 @@ import { relayUrl, type TestClient } from "../../apps/bosund/src/testing/e2e.ts"
 import { Daemon, hasRustDaemon, until } from "./rust-daemon/account-harness.ts";
 
 const root = resolve(import.meta.dir, "../..");
-type Reply = { sentAt: number; shown: [time: number, text: string][]; done: boolean };
+type Reply = { sentAt: number; shown: [time: number, text: string][]; done: boolean; serverAway: boolean };
 
 let daemon: Daemon;
 let app: ReturnType<typeof desktop> | undefined;
@@ -54,18 +54,18 @@ test.skipIf(!hasRustDaemon)("the desktop goes on with this computer when the rel
   await until(() => daemon.knownDevices() === client.list.entries.length, 5000, "the device list");
 
   app = desktop(device);
-  expect(await app.ask({ thread, until: "ok: before" })).toMatchObject({ done: true });
+  expect(await app.ask({ thread, until: "ok: before" })).toMatchObject({ done: true, serverAway: false });
   const streamed = await app.ask({ thread, text: 'STREAM [["one ", "two ", "three ", "four"], 120]', until: "one two three four" });
   expect(streamed.done).toBe(true);
   expect(streamed.shown.filter(([, text]) => text.startsWith("one") && text !== "one two three four")).not.toEqual([]);
 
   await daemon.fx.restartRelay(async () => {
     client.disconnect();
-    expect(await app!.ask({ thread, text: "no relay", until: "ok: no relay" })).toMatchObject({ done: true });
+    expect(await app!.ask({ thread, text: "no relay", until: "ok: no relay" })).toMatchObject({ done: true, serverAway: true });
     app!.stop();
     app = desktop(device);
     expect(await app.ask({ thread, until: "ok: no relay" })).toMatchObject({ done: true });
-    expect(await app.ask({ thread, text: "still none", until: "ok: still none" })).toMatchObject({ done: true });
+    expect(await app.ask({ thread, text: "still none", until: "ok: still none" })).toMatchObject({ done: true, serverAway: true });
   });
 
   // The account relay keeps what is sent while the daemon is away.
@@ -75,6 +75,6 @@ test.skipIf(!hasRustDaemon)("the desktop goes on with this computer when the rel
   const waiting = app!.ask({ thread, text: "no daemon", until: "ok: no daemon" });
   await Bun.sleep(1500);
   daemon.start();
-  expect(await waiting).toMatchObject({ done: true });
+  expect(await waiting).toMatchObject({ done: true, serverAway: false });
   for (const text of ["no relay", "still none", "no daemon"]) expect(daemon.prompts().filter(prompt => prompt.includes(text))).toHaveLength(1);
 }, 240_000);

@@ -298,6 +298,7 @@ impl Link {
             online: vec![machine],
             meta_resume: false,
             thread_delete: false,
+            server_away: true,
         })
         .await
     }
@@ -306,7 +307,7 @@ impl Link {
         match event {
             RelayEvent::Connecting { .. } if self.shown.is_some() => Some(()),
             RelayEvent::Connecting { .. } => self.emit(event).await,
-            RelayEvent::Connected { device, mut online, meta_resume, thread_delete } => {
+            RelayEvent::Connected { device, mut online, meta_resume, thread_delete, server_away } => {
                 self.online = Some(online.iter().cloned().collect());
                 self.relay_failed = false;
                 if let Some(socket) = &self.socket
@@ -317,7 +318,7 @@ impl Link {
                 self.shown = Some(Way::Relay);
                 self.threads.clear();
                 self.retry_socket.notify_one();
-                self.emit(RelayEvent::Connected { device, online, meta_resume, thread_delete }).await
+                self.emit(RelayEvent::Connected { device, online, meta_resume, thread_delete, server_away }).await
             }
             RelayEvent::Disconnected { .. } => {
                 let was_connected = self.online.take().is_some();

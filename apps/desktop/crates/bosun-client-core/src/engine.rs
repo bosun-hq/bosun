@@ -2810,6 +2810,7 @@ impl ClientEngine {
             },
             removed_machine_ids: Vec::new(),
             deleted_thread_ids: Vec::new(),
+            server_away: false,
             account_refusal: None,
             toasts: vec![],
         };
@@ -9300,6 +9301,7 @@ impl ClientEngine {
 
     /// Drops what only counts for the connection that just ended.
     fn connection_lost(&self, d: &mut EngineData) {
+        d.state.server_away = false;
         // Dropping the senders fails every waiting upload with `offline`.
         d.pending_blob_exchanges.clear();
         d.devs_synced = false;
@@ -9371,9 +9373,11 @@ impl ClientEngine {
                     online,
                     meta_resume,
                     thread_delete,
+                    server_away,
                     ..
                 } => {
                     d.state.connection_state = ConnectionState::Connected;
+                    d.state.server_away = server_away;
                     d.relay_supports_meta_resume = meta_resume;
                     d.relay_thread_delete = thread_delete;
                     d.state.settings.thread_deletion = thread_delete;

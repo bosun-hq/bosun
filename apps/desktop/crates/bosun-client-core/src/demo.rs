@@ -996,6 +996,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         removed_machine_ids: Vec::new(),
         incoming_tasks: Vec::new(),
         deleted_thread_ids: Vec::new(),
+        server_away: false,
         account_refusal: None,
     };
 

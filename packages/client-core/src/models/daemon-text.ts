@@ -151,9 +151,13 @@ const TASK_END_TEXT: Readonly<Record<string, string>> = {
   history_unavailable: "之前的对话读取失败，任务没有完成。请重试。",
 };
 
+/** An agent that is signed out says so in English. */
+export const saysSignedOut = (raw: string): boolean => SIGNED_OUT.test(raw);
+const SIGNED_OUT = /\bnot logged in\b|\blogged out\b|please run \/login/i;
+
 /** What the programs behind the agents say in English, and what the person can do about it. */
 const PROGRAM_ERRORS: readonly (readonly [RegExp, string])[] = [
-  [/\bnot logged in\b|\blogged out\b|please run \/login/i, "智能体还没有登录。请在那台机器上登录，再重试。"],
+  [SIGNED_OUT, "智能体还没有登录。请在那台机器上登录，再重试。"],
   [/\bcould not start\b|\bfailed to start\b/i, TASK_END_TEXT.runtime_unavailable!],
   [/\bstopped before the turn ended\b|\bdisconnected before\b/i, "和智能体的连接断开了，没有完成。请重试。"],
   [/\breached the output token limit\b/i, "回复太长，超过了模型一次能写的长度。可以让它分几次完成。"],

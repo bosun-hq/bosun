@@ -177,6 +177,7 @@ export function LocalMachineModal({
   step,
   otherAccount = false,
   connected = false,
+  settled = false,
   onAnswer,
   onOpenChange,
 }: {
@@ -185,12 +186,18 @@ export function LocalMachineModal({
   otherAccount?: boolean;
   /** The app reaches the server, so an error that says otherwise is over. */
   connected?: boolean;
+  /** Nothing is left to ask. The app also joins by itself, once the server is back after a failed answer. */
+  settled?: boolean;
   onAnswer: (allow: boolean) => Promise<void>;
   /** `true` from the first answer on, so that progress and errors stay visible; `false` when it is settled. */
   onOpenChange: (open: boolean) => void;
 }) {
   const { busy, error, answer } = useLocalMachineAnswer(connected, onAnswer);
   const connecting = busy === true || step !== undefined;
+  const over = settled && busy === null && step === undefined;
+  useEffect(() => {
+    if (over) onOpenChange(false);
+  }, [over]);
   const choose = async (allow: boolean) => {
     onOpenChange(true);
     if (await answer(allow)) onOpenChange(false);

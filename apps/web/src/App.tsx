@@ -1683,6 +1683,7 @@ function BosunShell({
         step={source.localMachine?.()?.step}
         otherAccount={localMachineOffer === "otherAccount"}
         connected={source.connection() === "connected"}
+        settled={!localMachineOffer}
         onAnswer={allow =>
           allow && localMachineOffer === "otherAccount" && source.switchLocalMachineAccount
             ? source.switchLocalMachineAccount()

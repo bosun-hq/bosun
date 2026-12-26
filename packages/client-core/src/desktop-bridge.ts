@@ -536,6 +536,7 @@ interface RustAppState {
   deletedThreadIds?: string[];
   /** The server refused this device for good: it was removed (`revoked`), or the account is closed (`disabled`). */
   accountRefusal?: string;
+  serverAway?: boolean;
   toasts?: {
     id: string;
     tone: string;
@@ -3533,6 +3534,10 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
     return this.snapshot?.state.settings?.earlierSignInUnreadable
       ? "这个版本读不到之前的登录信息，请重新登录。原来的数据没有删除，对话会从账号和这台电脑上取回。"
       : null;
+  }
+
+  serverAway(): boolean {
+    return this.snapshot?.state.serverAway === true;
   }
 
   /** Why the server takes this device no more. The app has stopped connecting by then. */

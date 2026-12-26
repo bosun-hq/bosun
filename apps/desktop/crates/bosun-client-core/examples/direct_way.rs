@@ -2,8 +2,8 @@
 //!
 //! Arguments: relay URL, account, signing seed, box secret, store directory, directory of the daemon's sockets.
 //! Every line of input is `{"thread", "text"?, "until"}`: the client sends the text, if there is one, and waits until
-//! the newest reply of the thread ends with `until`. It prints `{"sentAt", "shown": [[time, reply], …]}` with every state of the
-//! newest reply on the way. `{"direct": [{"to", "id", "body"}, …]}` sends live messages, and `{"direct": …}` comes out for
+//! the newest reply of the thread ends with `until`. It prints `{"sentAt", "shown": [[time, reply], …], "serverAway"}` with every
+//! state of the newest reply on the way. `{"direct": [{"to", "id", "body"}, …]}` sends live messages, and `{"direct": …}` comes out for
 //! each that a machine sends.
 
 use std::io::BufRead;
@@ -111,7 +111,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
         let done = tokio::time::timeout(Duration::from_secs(20), is_shown).await.is_ok();
-        println!("{}", json!({ "sentAt": sent_at, "shown": shown, "done": done }));
+        let server_away = changes.borrow().server_away;
+        println!("{}", json!({ "sentAt": sent_at, "shown": shown, "done": done, "serverAway": server_away }));
     }
     Ok(())
 }

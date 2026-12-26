@@ -12,7 +12,7 @@ import {
 } from "@bosun/client-core";
 import { Icon } from "./Icon.tsx";
 import { useLoadPhase } from "./Loading.tsx";
-import { sidebarConnectionLabel, waitingWord, type WaitingRow } from "./sidebar-model.ts";
+import { serverConnection, sidebarConnectionLabel, waitingWord, type WaitingRow } from "./sidebar-model.ts";
 import { Toggle } from "./kit.tsx";
 
 const age = (since: number, now: number) => (now - since >= 60_000 ? compactSpan(now - since) : "刚刚");
@@ -131,7 +131,7 @@ export function StatusMachines({ source, now, machines, running, awake, onOpenMa
   onOpenMachine: (machineId: string) => void;
   onConnect?: () => void;
 }) {
-  const connection = source.connection();
+  const connection = serverConnection(source);
   const connected = connection === "connected";
   const slow = useLoadPhase(!connected && connection !== "needs_recovery") === "slow";
   const stateOf = (m: Machine): string => {

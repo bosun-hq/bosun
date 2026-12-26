@@ -50,6 +50,7 @@ import {
   groupSummaryBadges,
   shortBranchLabel,
   shownArchivedThreads,
+  serverConnection,
   sidebarConnectionLabel,
   STATUS_FILTER_LABEL,
   statusDensity,
@@ -322,7 +323,7 @@ export function DesktopSidebar({
   const threads = source.threads();
   const attention = source.attentionItems();
   const subtasks = source.subtasks();
-  const connection = source.connection();
+  const connection = serverConnection(source);
   const usage = source.usage({ range: "7d", machineId: null, runtime: null });
 
   const subtasksByParent = useMemo(() => subtasksOfThreads(subtasks, threads), [subtasks, threads]);
@@ -1538,6 +1539,7 @@ export function DesktopStatusBar({
   const threads = source.threads();
   const attention = source.attentionItems();
   const connection = source.connection();
+  const server = serverConnection(source);
   const { quotaRefresh, refreshQuota } = useQuotaRefresh(source, machines, connection, currentTime);
 
   // Tick every second while the quota popover is open and displaying an auto-retry countdown.
@@ -1645,8 +1647,8 @@ export function DesktopStatusBar({
     measuredRightWidth > 0
       ? measuredRightWidth
       : density === "numbers"
-        ? (connection === "connected" ? 168 : 240)
-        : (connection === "connected" ? 280 : 350);
+        ? (server === "connected" ? 168 : 240)
+        : (server === "connected" ? 280 : 350);
   const visibleSlots = statusSlots(effectiveWidth, {
     system: estimatedSystemWidth,
     readings: estimatedReadingWidths,
@@ -1658,14 +1660,14 @@ export function DesktopStatusBar({
     .slice(visibleSlots)
     .map(row => `${runtimeShort(row.runtime)} · ${row.value}${row.period ? ` ${row.period}` : ""}`)
     .join("\n");
-  const lost = useLoadPhase(connection !== "connected" && connection !== "needs_recovery");
+  const lost = useLoadPhase(server !== "connected" && server !== "needs_recovery");
   // Right after a sign-in the first connection is made anew, which is no trouble to tell of.
   const relayChipText =
-    connection === "reconnecting" || (connection === "connecting" && lost === "slow")
+    server === "reconnecting" || (server === "connecting" && lost === "slow")
       ? lost === "slow" ? "连不上服务器 · 正在重试" : lost === "loading" ? "正在连接…" : null
-      : connection === "needs_recovery"
+      : server === "needs_recovery"
         ? "需要恢复同步"
-        : connection === "offline" && lost !== "idle"
+        : server === "offline" && lost !== "idle"
           ? "连不上服务器"
           : null;
 
@@ -1823,7 +1825,7 @@ export function DesktopStatusBar({
               type="button"
               data-testid="status-connection"
               className={`bosun-status-btn${popover === "connection" ? " bosun-status-btn--active" : ""}`}
-              aria-label={`机器在线 ${onlineMachines}/${machines.length}，${sidebarConnectionLabel(connection, false, lost === "slow")}`}
+              aria-label={`机器在线 ${onlineMachines}/${machines.length}，${sidebarConnectionLabel(server, false, lost === "slow")}`}
               aria-expanded={popover === "connection"}
               onClick={() => togglePopover("connection", popover !== "connection")}
             >
@@ -1839,7 +1841,7 @@ export function DesktopStatusBar({
                   <Icon name="lock" size={11} />
                   {density !== "numbers" && <span>{relayChipText}</span>}
                 </span>
-              ) : connection === "connected" ? (
+              ) : server === "connected" ? (
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                   <Icon name="lock" size={12} color="var(--description)" />
                   <span className="status-dot" style={{ width: 5, height: 5, background: "var(--success)" }} />

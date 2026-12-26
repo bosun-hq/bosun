@@ -22,8 +22,8 @@ export function Notice({ item, working, location }: {
   }
   // The retries are over once the run is.
   const signIn = item.code === "runtime_auth_retry";
-  const over = signIn && !working;
-  const agent = signIn && location ? `${location.runtime} 在 ${location.machineName} 上` : "";
+  const over = item.signedOut || (signIn && !working);
+  const agent = (signIn || item.signedOut) && location ? `${location.runtime} 在 ${location.machineName} 上` : "";
   return (
     <div className="notice-card" data-testid={`notice:${item.id}`} data-tone={item.tone} role={item.tone === "danger" ? "alert" : undefined}>
       {item.busy ? <Spinner size={16} /> : <Icon name={item.tone === "danger" || item.tone === "warning" ? "alert" : "info"} size={16} />}

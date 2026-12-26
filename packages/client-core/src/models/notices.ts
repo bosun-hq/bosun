@@ -1,4 +1,4 @@
-import { daemonText, isBareCode, isLocalText, programErrorText, taskEndText, unstartedText, type MachineNameOf } from "./daemon-text.ts";
+import { daemonText, isBareCode, isLocalText, programErrorText, saysSignedOut, taskEndText, unstartedText, type MachineNameOf } from "./daemon-text.ts";
 import { FORK_COPY, readForkNotice } from "./thread-fork.ts";
 import type { NoticeItem } from "../types.ts";
 
@@ -141,11 +141,11 @@ const ADVICE: Record<string, string> = {
 };
 
 /** What to say about a failure, with the program's own words apart when they are not in the person's language. */
-function failureWords(failure: string, words: string): { body: string; detail?: string } {
+function failureWords(failure: string, words: string): Pick<NoticeItem, "body" | "detail" | "signedOut"> {
   if (!words || isLocalText(words)) return { body: words };
   if (isBareCode(words)) return { body: taskEndText(words).text };
   const known = programErrorText(words);
-  if (known) return { body: known, detail: words };
+  if (known) return { body: known, detail: words, ...(saysSignedOut(words) && { signedOut: true }) };
   return { body: Object.hasOwn(ADVICE, failure) ? ADVICE[failure]! : "智能体遇到错误，这一轮没有完成。可以重新发送。", detail: words };
 }
 

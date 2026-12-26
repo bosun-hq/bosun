@@ -1436,6 +1436,9 @@ pub struct AppState {
     /// Threads deleted for good while this app was showing them.
     #[serde(default)]
     pub deleted_thread_ids: Vec<String>,
+    /// Connected to this computer alone, because the server does not answer.
+    #[serde(default)]
+    pub server_away: bool,
     /// The server refused this device for good: it was removed (`revoked`), or the account is closed (`disabled`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_refusal: Option<String>,
