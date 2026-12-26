@@ -621,6 +621,7 @@ async fn serve_html_entry(
         "directMessages": true,
         // Only macOS has a way to do it.
         "keepAwake": cfg!(target_os = "macos"),
+        "websitePublishing": true,
         "folderChooser": ctx.folder_chooser.load(Ordering::Acquire),
         "version": env!("CARGO_PKG_VERSION"),
         "build": bundle_build(),
@@ -859,6 +860,27 @@ fn direct_message(
     let mut chunk = format!("event: direct\ndata: {}\n\n", json!({ "direct": events }));
     push_out(&mut chunk);
     Some(chunk)
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "step", rename_all = "camelCase", rename_all_fields = "camelCase")]
+enum PublishStep {
+    Status,
+    SaveKey { key: String },
+    DeleteKey,
+    Preview { thread_id: String, artifact_id: String, version: u64 },
+    Publish { thread_id: String, artifact_id: String, version: u64, digest: String },
+    /// How far the publish that runs now is.
+    Progress,
+    /// The person looked at here.now: there is no site.
+    ClearUnknown { digest: String },
+}
+
+impl std::fmt::Debug for PublishStep {
+    /// Without the key.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PublishStep")
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1356,6 +1378,11 @@ enum DesktopBridgeAction {
     /// Whether this computer stays awake while an agent works on it. The page keeps the choice.
     SetKeepAwake {
         on: bool,
+    },
+    /// 发布网站. The key goes in once and never comes back out.
+    WebsitePublish {
+        #[serde(flatten)]
+        step: PublishStep,
     },
     /// Shows the system's folder chooser and adds the picked folder to this computer.
     ChooseLocalFolder {
@@ -2144,6 +2171,7 @@ async fn handle_bridge_action(
             let outcome = json!({ "kind": "keepAwake", "failed": kept.is_err() });
             return write_json_response(stream, 200, "OK", &json!({ "ok": true, "outcome": outcome })).await;
         }
+        DesktopBridgeAction::WebsitePublish { step } => return website_publish(stream, ctx, step).await,
         DesktopBridgeAction::ChooseLocalFolder { machine_id } => {
             return choose_local_folder(stream, ctx, &machine_id).await;
         }
@@ -2399,6 +2427,33 @@ async fn write_account_setting_outcome(
         Ok(outcome) => write_json_response(stream, 200, "OK", &json!({ "ok": true, "outcome": outcome })).await,
         Err(err) => {
             write_json_response(stream, 400, "Bad Request", &json!({ "ok": false, "error": err.to_string() })).await
+        }
+    }
+}
+
+async fn website_publish(stream: &mut TcpStream, ctx: &HostContext, step: PublishStep) -> Result<(), std::io::Error> {
+    let engine = &ctx.engine;
+    let answer = match step {
+        PublishStep::Status => engine.has_publish_key().map(|configured| json!({ "configured": configured })),
+        PublishStep::SaveKey { key } => engine.set_publish_key(Some(&Zeroizing::new(key))).map(|()| json!({})),
+        PublishStep::DeleteKey => engine.set_publish_key(None).map(|()| json!({})),
+        PublishStep::Preview { thread_id, artifact_id, version } => {
+            engine.preview_publish(&thread_id, &artifact_id, version).await.map(|preview| json!({ "preview": preview }))
+        }
+        PublishStep::Publish { thread_id, artifact_id, version, digest } => {
+            engine.publish_website(&thread_id, &artifact_id, version, &digest).await.map(|url| json!({ "url": url }))
+        }
+        PublishStep::Progress => Ok(json!({ "progress": engine.publish_progress() })),
+        PublishStep::ClearUnknown { digest } => engine.clear_unknown_publish(&digest).map(|()| json!({})),
+    };
+    match answer {
+        Ok(outcome) => write_json_response(stream, 200, "OK", &json!({ "ok": true, "outcome": outcome })).await,
+        Err(error) => {
+            let code = match error {
+                EngineError::CommandRejected(code) => code,
+                _ => "unavailable".to_owned(),
+            };
+            write_json_response(stream, 400, "Bad Request", &json!({ "ok": false, "code": code })).await
         }
     }
 }
@@ -4520,6 +4575,59 @@ mod tests {
                 let _ = client.await;
             }
         });
+    }
+
+    #[test]
+    fn a_publish_step_reads_its_fields_and_never_prints_the_key() {
+        let read = |body: Value| serde_json::from_value::<DesktopBridgeAction>(body).unwrap();
+        let publish = json!({ "kind": "websitePublish", "step": "publish", "threadId": "thr_1", "artifactId": "art_1", "version": 2, "digest": "d" });
+        assert!(matches!(
+            read(publish),
+            DesktopBridgeAction::WebsitePublish { step: PublishStep::Publish { ref artifact_id, version: 2, .. } } if artifact_id == "art_1"
+        ));
+        let save = read(json!({ "kind": "websitePublish", "step": "saveKey", "key": "synthetic-local-test-key" }));
+        assert!(!format!("{save:?}").contains("synthetic"));
+        assert!(matches!(save, DesktopBridgeAction::WebsitePublish { step: PublishStep::SaveKey { .. } }));
+    }
+
+    #[test]
+    fn a_publishing_key_never_comes_back_to_the_page() {
+        const KEY: &str = "synthetic-local-test-key";
+        let web = tempfile::tempdir().unwrap();
+        std::fs::write(web.path().join("index.html"), "<!doctype html><html><head></head></html>").unwrap();
+        let bridge = RuntimeBridge::new(
+            ClientEngine::new_live(bosun_client_core::LiveEngineConfig {
+                credentials: Arc::new(bosun_client_core::MemoryCredentialStore::new()),
+                account_id: Some("acc_publish".into()),
+                email: Some("publish@example.test".into()),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let host = DesktopWebHost::start(&bridge, web.path().to_owned()).unwrap();
+        let (addr, token) = (host.addr(), host.token_for_test().to_owned());
+        let send = |token: &str, step: Value| {
+            let mut body = json!({ "kind": "websitePublish" });
+            body.as_object_mut().unwrap().extend(step.as_object().unwrap().clone());
+            let body = body.to_string();
+            let request = format!(
+                "POST /api/desktop/action HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Bosun-Desktop-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                addr.port(),
+                body.len()
+            );
+            let (status, _, resp) = bridge.block_on(raw_http(addr, &request));
+            assert!(!resp.contains(KEY));
+            (status, resp)
+        };
+        // Without the app's own token, which no artifact page has, nothing happens.
+        assert!(send("wrong", json!({ "step": "saveKey", "key": KEY })).0 >= 400);
+        let configured = || serde_json::from_str::<Value>(&send(&token, json!({ "step": "status" })).1).unwrap()["outcome"]["configured"].clone();
+        assert_eq!(configured(), false);
+        assert_eq!(send(&token, json!({ "step": "saveKey", "key": KEY })).0, 200);
+        assert_eq!(configured(), true);
+        assert_eq!(send(&token, json!({ "step": "deleteKey" })).0, 200);
+        assert_eq!(configured(), false);
     }
 
     #[test]

@@ -10,6 +10,7 @@ import type { TerminalTransport } from "./terminal.ts";
 import type { EditorPort } from "./editors.ts";
 import type { NativeHistoryPort } from "./native-history-consent.ts";
 import type { UserS3StoragePort } from "./s3-storage.ts";
+import type { WebsitePublishPort } from "./models/website-publish.ts";
 import type { McpServerSummary } from "./models/mcp-inventory.ts";
 import type { DevelopmentPortsState, FolderNavigation, HandoffPreview, MachineTaskPolicy, PermissionMode, ProjectFolders, RuntimeBillingSnapshot, RuntimeUpdateChecksSnapshot, TaskClientCommand, TerminalPolicySnapshot, PermissionCaps, UsageConsentState, UsageSourceReport, WorkspaceAttachmentView, WorkspaceCleanupAfter, WorkspaceView } from "@bosun/protocol";
 import type { TaskPolicyEdit } from "./models/task-policy.ts";
@@ -1173,6 +1174,13 @@ export type DataEvent =
   | { type: "devices" }
   | { type: "automation" };
 
+/** A TAR or ZIP archive, and the page that opens first. */
+export interface ArtifactSite {
+  version: number;
+  archive: Uint8Array;
+  entry: string;
+}
+
 export interface BosunDataSource {
   readonly mode: "demo" | "live";
   readonly accountId?: string | undefined;
@@ -1206,6 +1214,8 @@ export interface BosunDataSource {
   readonly loginMethods?: LoginMethodsPort | undefined;
   /** The account's own S3 storage. Absent where this client can't change it. */
   readonly storage?: UserS3StoragePort | undefined;
+  /** Publishes artifacts as public websites. Only in the desktop app. */
+  readonly websites?: WebsitePublishPort | undefined;
   /** The daemon on this computer. Absent where there is none to ask. */
   readonly nativeHistory?: NativeHistoryPort | undefined;
   /** Opens projects in the editors of this computer. Absent outside of the desktop app. */
@@ -1273,6 +1283,8 @@ export interface BosunDataSource {
   setUsageLimitChoice?(change: Partial<UsageLimitChoice>): Promise<void>;
   openArtifactExternal?(threadId: ThreadId, artifactId: string): Promise<void>;
   loadArtifactPreview?(threadId: ThreadId, artifactId: string): Promise<void>;
+  /** All files of a site whose preview was loaded, for its other pages and for 导出文件. */
+  artifactSite?(threadId: ThreadId, artifactId: string): ArtifactSite | undefined;
   /** Sends what the page of an artifact wants to say to its thread. */
   replyArtifact?(threadId: ThreadId, reply: ArtifactReply): Promise<ArtifactReplyReceipt>;
   /** Deletes an artifact on all devices. */

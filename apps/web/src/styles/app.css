@@ -17,7 +17,6 @@ body,
   font-family: var(--font-sans);
   font-size: 14px;
   line-height: 1.5;
-  -webkit-font-smoothing: antialiased;
   -webkit-tap-highlight-color: transparent;
 }
 
@@ -291,6 +290,27 @@ a:focus-visible,
 
 .segmented__btn--active .segmented__count {
   color: var(--description);
+}
+
+/* The sidebar's rail is smaller than the others (`Sidebar.tsx:637-667`: 11px, counts 10px). */
+.bosun-sidebar-status-seg .segmented__btn {
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.bosun-sidebar-status-seg .segmented__btn--active {
+  font-weight: 500;
+}
+
+.bosun-sidebar-status-seg .segmented__count {
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--description);
+}
+
+.bosun-sidebar-status-seg .segmented__btn--active .segmented__count {
+  font-weight: 500;
+  color: var(--title);
 }
 
 @media (max-width: 400px) {
@@ -1404,6 +1424,10 @@ a:focus-visible,
 .bosun-sidebar-filter__input-wrap {
   flex: 1 1 auto;
   min-width: 0;
+}
+
+.bosun-sidebar-filter__input-wrap .bosun-composite-input {
+  font-size: 12px;
 }
 
 .bosun-sidebar-filter-opt-btn {

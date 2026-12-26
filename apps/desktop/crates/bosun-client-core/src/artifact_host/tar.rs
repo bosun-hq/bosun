@@ -3,7 +3,6 @@
 
 use std::{
     collections::HashMap,
-    fs::File,
     io::{Read, Seek, SeekFrom},
 };
 
@@ -23,11 +22,7 @@ pub(crate) struct TarIndex {
 }
 
 impl TarIndex {
-    pub(crate) fn scan(file: &mut File) -> Result<Self, String> {
-        let total_len = file
-            .metadata()
-            .map_err(|_| "Could not stat site archive".to_owned())?
-            .len();
+    pub(crate) fn scan(file: &mut (impl Read + Seek), total_len: u64) -> Result<Self, String> {
         if total_len == 0 || total_len % 512 != 0 {
             return Err("Site tar archive must be non-empty and 512-byte aligned".into());
         }

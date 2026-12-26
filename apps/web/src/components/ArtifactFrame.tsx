@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { ArtifactItem, ArtifactReply, ArtifactReplyReceipt } from "@bosun/client-core";
+import { openSitePage, type ArtifactItem, type ArtifactReply, type ArtifactReplyReceipt, type ArtifactSite } from "@bosun/client-core";
 import { ArtifactBridge, type ReplyStatus } from "../artifact/bridge.ts";
 import { ARTIFACT_SANDBOX, artifactThemeCss, buildArtifactPage } from "../artifact/page.ts";
 import { mobileShell } from "../mobile/shell.ts";
@@ -8,7 +8,8 @@ import { keep, keptNow, loadKept } from "../state/artifact-storage.ts";
 export interface ArtifactFrameEvents {
   onReply(status: ReplyStatus): void;
   onNotice(text: string): void;
-  onBlocked(what: "network" | "page"): void;
+  /** `missing`: a link to a page that the artifact does not have. */
+  onBlocked(what: "network" | "page" | "missing"): void;
 }
 
 /**
@@ -21,6 +22,8 @@ interface ArtifactFrameProps extends ArtifactFrameEvents {
   item: ArtifactItem;
   html: string;
   theme: "light" | "dark";
+  /** The other pages of a site. */
+  site?: ArtifactSite | undefined;
   reply?: ((reply: ArtifactReply) => Promise<ArtifactReplyReceipt>) | undefined;
 }
 
@@ -35,6 +38,16 @@ export function ArtifactFrame(props: ArtifactFrameProps) {
   const [run, setRun] = useState(0);
   const [stopped, setStopped] = useState(false);
   const starts = useRef<number[]>([]);
+  const [page, setPage] = useState<{ path: string; html: string; at?: string }>();
+  const { site } = props;
+  const openPage = async (address: string) => {
+    if (!site) return props.onBlocked("page");
+    const next = await openSitePage(site.archive, page?.path ?? site.entry, address);
+    if (!next) return props.onBlocked("missing");
+    const [, at] = address.split("#", 2);
+    setPage({ ...next, ...(at && { at: `#${at}` }) });
+    setRun(n => n + 1);
+  };
   if (stopped) return null;
   const startOver = () => {
     const now = Date.now();
@@ -43,20 +56,22 @@ export function ArtifactFrame(props: ArtifactFrameProps) {
     setStopped(true);
     props.onNotice("这个产物一直在重新打开自己，已停止运行。点“重新加载”可以再试。");
   };
-  return <RunningPage key={run} {...props} onStartOver={startOver} />;
+  return <RunningPage key={run} {...props} {...page} onStartOver={startOver} onOpenPage={address => void openPage(address)} />;
 }
 
-function RunningPage({ item, html, theme, reply, onStartOver, ...events }: ArtifactFrameProps & { onStartOver: () => void }) {
+function RunningPage({ item, html, at, theme, reply, onStartOver, onOpenPage, ...events }: ArtifactFrameProps & {
+  at?: string; onStartOver: () => void; onOpenPage: (address: string) => void;
+}) {
   const frame = useRef<HTMLIFrameElement>(null);
   const [pass] = useState(newPass);
   const given = useRef(false);
-  const write = (kept: Record<string, string>) => buildArtifactPage(html, { theme, kept, hosted: true, pass });
+  const write = (kept: Record<string, string>) => buildArtifactPage(html, { theme, kept, hosted: true, pass, ...(at && { at }) });
   const [page, setPage] = useState(() => {
     const kept = keptNow(item.id);
     return kept && write(kept);
   });
-  const latest = useRef({ item, reply, theme, events, page, onStartOver });
-  latest.current = { item, reply, theme, events, page, onStartOver };
+  const latest = useRef({ item, reply, theme, events, page, onStartOver, onOpenPage });
+  latest.current = { item, reply, theme, events, page, onStartOver, onOpenPage };
   const served = servesFrame();
 
   useEffect(() => {
@@ -86,6 +101,7 @@ function RunningPage({ item, html, theme, reply, onStartOver, ...events }: Artif
       onReply: status => latest.current.events.onReply(status),
       onReady: sendTheme,
       onBlocked: what => latest.current.events.onBlocked(what),
+      onOpenPage: address => latest.current.onOpenPage(address),
       // Only a press opens a site, not the page on its own. A press in the frame counts for the app too.
       onOpenLink: url => {
         if (navigator.userActivation?.isActive === false) return false;

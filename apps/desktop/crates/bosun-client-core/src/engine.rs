@@ -103,6 +103,7 @@ mod handover;
 mod local_use;
 mod login_methods;
 mod machine_invite;
+mod publish_website;
 mod snapshots;
 mod thread_changes;
 mod user_storage;
@@ -2376,6 +2377,7 @@ struct EngineInner {
     direct: broadcast::Sender<DirectEvent>,
     /// Held while this device removes another or changes the account key after a removal.
     device_removal: Arc<tokio::sync::Mutex<()>>,
+    publishing: publish_website::PublishDesk,
     /// Held while this computer is taken out of an account.
     leaving: tokio::sync::Mutex<()>,
 }
@@ -2491,6 +2493,7 @@ impl ClientEngine {
             tx,
             watch_tx,
             device_removal: Default::default(),
+            publishing: Default::default(),
         };
         Self {
             inner: Arc::new(inner),
@@ -2913,6 +2916,7 @@ impl ClientEngine {
                 tx,
                 watch_tx,
                 device_removal: Default::default(),
+                publishing: Default::default(),
             }),
         })
     }

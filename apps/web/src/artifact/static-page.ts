@@ -61,7 +61,7 @@ export function buildStaticPage(
     ? baseCss("#242321", "#dcd2ce", "rgba(255, 220, 198, 0.16)")
     : baseCss("#fbfaf9", "#1d1d1c", "rgba(96, 32, 0, 0.12)");
   return (
-    `<!doctype html><html><head><meta charset="utf-8">` +
+    `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">` +
     `<meta http-equiv="Content-Security-Policy" content="${STATIC_PAGE_CSP}">` +
     `<style data-bosun-artifact-base>:root { color-scheme: ${theme}; }${base}</style>` +
     `<style data-bosun-artifact-responsive>${RESPONSIVE_TABLE_GUARD_CSS}</style>` +

@@ -11,7 +11,7 @@ const STYLE = `
 :root{color-scheme:light dark;--bg:#fbfaf9;--title:#161616;--text:#6b615d;--field:#f3eeeb;--hover:#60000008;--primary:#1d1d1c;--on-primary:#fff;--primary-hover:#333130;--tile:#1d1d1c;--tile-line:transparent;--ease:cubic-bezier(.23,1,.32,1)}
 @media (prefers-color-scheme:dark){:root{--bg:#1d1d1c;--title:#f0e8e5;--text:#ab9e9a;--field:#2b2a29;--hover:#ffdbc917;--primary:#faf7f7;--on-primary:#000;--primary-hover:#e5dcd9;--tile:#111110;--tile-line:#ffdcc61f}}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font:15px/24px -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans SC",sans-serif;-webkit-font-smoothing:antialiased}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/24px -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans SC",sans-serif;}
 main{display:flex;flex-direction:column;align-items:center;justify-content:center;width:100%;max-width:368px;min-height:100vh;min-height:100dvh;margin:0 auto;padding:32px 24px 12vh;text-align:center;animation:rise .4s var(--ease) both}
 .tile{position:relative;display:grid;place-items:center;width:72px;height:72px;margin-bottom:28px;border-radius:18px;background:var(--tile);box-shadow:inset 0 0 0 1px var(--tile-line),0 12px 24px -12px #0006}
 .badge{position:absolute;right:-7px;bottom:-7px;width:28px;height:28px;border:3px solid var(--bg);border-radius:50%;animation:pop .35s var(--ease) .2s both}

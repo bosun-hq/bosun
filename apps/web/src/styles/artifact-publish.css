@@ -1,0 +1,15 @@
+/* 发布网站: `components/ArtifactPublish.tsx` */
+.publish-facts { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 8px 12px; margin: 0; }
+.publish-facts dt { color: var(--description); }
+.publish-facts dd { margin: 0; color: var(--title); }
+.publish-files { flex-shrink: 0; max-height: 180px; margin: 0; padding: 4px 0; overflow-y: auto; border: 1px solid var(--hairline); border-radius: 12px; background: var(--bg); list-style: none; }
+.publish-files li { display: flex; align-items: center; gap: 12px; padding: 4px 12px; color: var(--description); font-size: 12px; line-height: 20px; }
+.publish-files code { flex: 1; min-width: 0; color: var(--body); font-family: var(--font-mono); }
+.publish-files span { flex-shrink: 0; }
+.publish-files span:last-child { width: 96px; text-align: right; }
+.kit-modal__body > .publish-note { color: var(--description); font-size: 12px; line-height: 20px; overflow-wrap: anywhere; }
+.publish-state { display: flex; align-items: center; gap: 10px; color: var(--body); }
+.publish-url { padding: 10px 12px; border: 1px solid var(--hairline); border-radius: 12px; background: var(--bg); color: var(--title); font-family: var(--font-mono); font-size: 14px; line-height: 20px; overflow-wrap: anywhere; user-select: text; }
+.publish-stale { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border: 1px solid var(--warning-border); border-radius: 12px; background: var(--warning-bg); color: var(--warning-fg); font-size: 12px; line-height: 16px; }
+.publish-failure { display: flex; align-items: flex-start; gap: 8px; color: var(--danger); }
+.publish-failure > svg { flex-shrink: 0; margin-top: 4px; }

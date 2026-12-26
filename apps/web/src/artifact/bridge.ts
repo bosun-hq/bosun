@@ -55,6 +55,8 @@ export interface ArtifactBridgePort {
   /** `network`: it asked for something outside itself. `page`: it wanted to go to another page. */
   onBlocked(what: "network" | "page"): void;
   onStorageFull(): void;
+  /** A link to another page of the same site. */
+  onOpenPage(address: string): void;
   /** Returns whether it was opened. */
   onOpenLink(url: string): boolean;
   now?: () => number;
@@ -83,6 +85,7 @@ export class ArtifactBridge {
     else if (type === "bosun.blocked") this.port.onBlocked(rest.what === "page" ? "page" : "network");
     else if (type === "bosun.storageWrite") this.keep(rest);
     else if (type === "bosun.openLink") { if (rest.pass === this.port.pass) this.openLink(rest.url); }
+    else if (type === "bosun.openPage") { if (rest.pass === this.port.pass && typeof rest.address === "string" && rest.address.length <= 2048) this.port.onOpenPage(rest.address); }
     else if (type === "bosun.reply" && typeof rest.requestId === "string") void this.reply(rest.requestId, rest);
   }
 

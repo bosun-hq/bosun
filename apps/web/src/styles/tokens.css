@@ -1,3 +1,26 @@
+/*
+ * Chinese text comes from the simplified Chinese system font by name, in all its weights. Left to the system, the
+ * choice follows the order of the computer's languages, and code would get whatever font comes first.
+ */
+@font-face {
+  font-family: "Bosun Han";
+  src: local("PingFangSC-Regular"), local("PingFang SC Regular"), local("NotoSansCJKsc-Regular"), local("Noto Sans CJK SC Regular"), local("NotoSansSC-Regular"), local("Microsoft YaHei");
+  font-weight: 400;
+  unicode-range: U+2E80-303F, U+3040-30FF, U+31C0-31EF, U+3200-9FFF, U+F900-FAFF, U+FE30-FE4F, U+FF00-FFEF, U+20000-323AF;
+}
+@font-face {
+  font-family: "Bosun Han";
+  src: local("PingFangSC-Medium"), local("PingFang SC Medium"), local("NotoSansCJKsc-Medium"), local("Noto Sans CJK SC Medium"), local("NotoSansSC-Medium"), local("Microsoft YaHei");
+  font-weight: 500;
+  unicode-range: U+2E80-303F, U+3040-30FF, U+31C0-31EF, U+3200-9FFF, U+F900-FAFF, U+FE30-FE4F, U+FF00-FFEF, U+20000-323AF;
+}
+@font-face {
+  font-family: "Bosun Han";
+  src: local("PingFangSC-Semibold"), local("PingFang SC Semibold"), local("NotoSansCJKsc-Bold"), local("Noto Sans CJK SC Bold"), local("NotoSansSC-Bold"), local("Microsoft YaHei Bold");
+  font-weight: 600 900;
+  unicode-range: U+2E80-303F, U+3040-30FF, U+31C0-31EF, U+3200-9FFF, U+F900-FAFF, U+FE30-FE4F, U+FF00-FFEF, U+20000-323AF;
+}
+
 /* Exact semantic design tokens mapped 1:1 from apps/client/theme.json */
 :root,
 :root[data-theme="light"] {
@@ -245,8 +268,8 @@
 }
 
 :root {
-  --font-sans: "Onest", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Segoe UI", sans-serif;
-  --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-sans: "Bosun Han", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Segoe UI", sans-serif;
+  --font-mono: "Bosun Han", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "PingFang SC", "Noto Sans SC", monospace;
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-in: cubic-bezier(0.4, 0, 1, 1);
   --ease-move: cubic-bezier(0.4, 0, 0.2, 1);

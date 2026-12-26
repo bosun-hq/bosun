@@ -229,3 +229,6 @@
 .set-old p { margin: 2px 0 0; font-size: 12px; line-height: 17px; color: var(--description); }
 .settings-old { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding: 12px 14px; }
 .settings-old p { margin: 0; font-size: 14px; line-height: 20px; color: var(--subtitle); }
+
+.set-publish-form { display: flex; flex-direction: column; gap: 12px; padding-top: 4px; }
+.set-publish-form > .kit-btn { align-self: flex-end; }

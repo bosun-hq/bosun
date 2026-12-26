@@ -1,12 +1,13 @@
 import React, { useEffect, useState } from "react";
 import { FileCode2, FileText, Globe, Image as ImageIcon, RefreshCw, ShieldAlert } from "lucide-react";
-import { formatBytes, type ArtifactItem, type BosunDataSource, type ThreadId } from "@bosun/client-core";
+import { formatBytes, publishOffered, type ArtifactItem, type BosunDataSource, type ThreadId } from "@bosun/client-core";
 import type { ReplyStatus } from "../artifact/bridge.ts";
 import { exportArtifact } from "../artifact/export.ts";
 import { openArtifactInSafeNewTab } from "../artifact/new-tab.ts";
 import { mobileShell } from "../mobile/shell.ts";
 import { forgetKept } from "../state/artifact-storage.ts";
 import { ArtifactFrame } from "./ArtifactFrame.tsx";
+import { PublishButton } from "./ArtifactPublish.tsx";
 import { CodeView } from "./FilePanel.tsx";
 import { Icon } from "./Icon.tsx";
 import { ActionButton, Bullets, Button, ErrorLine, Modal, Spinner } from "./kit.tsx";
@@ -104,6 +105,7 @@ export function ArtifactPreviewPane({
   threadId,
   onRetryLoad,
   onOpenExternal,
+  onOpenPublishSettings,
   onClose,
 }: {
   item: ArtifactItem | undefined;
@@ -117,13 +119,15 @@ export function ArtifactPreviewPane({
   threadId?: ThreadId | undefined;
   onRetryLoad?: () => void;
   onOpenExternal?: (artifactId: string) => Promise<void> | void;
+  /** Without it there is no 发布网站. */
+  onOpenPublishSettings?: (() => void) | undefined;
   onClose: () => void;
 }) {
   const [asSource, setAsSource] = useState(false);
   const [reloads, setReloads] = useState(0);
   const [reply, setReply] = useState<ReplyStatus>();
   const [notice, setNotice] = useState<string>();
-  const [blocked, setBlocked] = useState<"network" | "page">();
+  const [blocked, setBlocked] = useState<"network" | "page" | "missing">();
   const [saved, setSaved] = useState<string>();
   const [deleting, setDeleting] = useState(false);
   const [externalError, setExternalError] = useState<string | null>(null);
@@ -132,6 +136,8 @@ export function ArtifactPreviewPane({
   const isActive = item?.state === "active";
   const html = isActive && item.previewHtml?.trim() ? item.previewHtml : undefined;
   const text = isActive && html === undefined && item.previewText?.trim() ? item.previewText : undefined;
+  const kept = threadId && item?.artifactKind === "site" ? source?.artifactSite?.(threadId, item.id) : undefined;
+  const site = kept?.version === item?.version ? kept : undefined;
   const sourceName = item && SOURCE_NAME[item.artifactKind];
   const code = sourceName && (html ?? text);
   const canOpenNativeExternal = Boolean(isActive && item && onOpenExternal);
@@ -164,7 +170,7 @@ export function ArtifactPreviewPane({
   const save = async () => {
     setSaved("正在导出…");
     try {
-      setSaved((await exportArtifact(source!, item!)) ? "已保存导出文件" : undefined);
+      setSaved((await exportArtifact(source!, item!, site)) ? "已保存导出文件" : undefined);
     } catch {
       setSaved("导出文件失败，请重试");
     }
@@ -192,6 +198,9 @@ export function ArtifactPreviewPane({
           {item && <small className="truncate tabular" data-testid="artifact-pane-meta">{isActive ? headline(item) : "已删除"}</small>}
         </div>
         <div className="artifact-head__tools">
+          {!mobile && source?.websites && threadId && item && onOpenPublishSettings && publishOffered(item) && (
+            <PublishButton port={source.websites} threadId={threadId} item={item} onOpenSettings={onOpenPublishSettings} />
+          )}
           {code !== undefined && (
             <button
               type="button" className={button} data-testid="artifact-toggle-source" aria-pressed={asSource}
@@ -241,7 +250,7 @@ export function ArtifactPreviewPane({
       {saved && <Banner testId="artifact-export-notice" onClose={() => setSaved(undefined)}>{saved}</Banner>}
       {blocked && isActive && (
         <Banner testId="artifact-nav-blocked" onClose={() => setBlocked(undefined)}>
-          {blocked === "page" ? "已阻止离开此产物的页面跳转" : `预览不联网，这个产物用到的外部资源没有加载。${canOpenNativeExternal ? "可以在系统浏览器打开查看。" : ""}`}
+          {blocked === "missing" ? "这个链接指向的页面不在产物里。" : blocked === "page" ? "已阻止离开此产物的页面跳转" : `预览不联网，这个产物用到的外部资源没有加载。${canOpenNativeExternal ? "可以在系统浏览器打开查看。" : ""}`}
         </Banner>
       )}
       {externalError && isActive && <Banner testId="artifact-external-error" tone="danger" onClose={() => setExternalError(null)}>{externalError}</Banner>}
@@ -274,6 +283,7 @@ export function ArtifactPreviewPane({
               item={item}
               html={html}
               theme={theme}
+              site={site}
               reply={source?.replyArtifact && threadId ? message => source.replyArtifact!(threadId, message) : undefined}
               onReply={setReply}
               onNotice={setNotice}
