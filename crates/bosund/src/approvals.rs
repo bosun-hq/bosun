@@ -3518,7 +3518,12 @@ pub fn evaluate_approval_policy(
     if auto && matches!(kind, ActionKind::Command | ActionKind::Unknown) {
         return RuleEffect::Allow;
     }
-    if remembered && FILE_READ_TOOLS.contains(&action.tool.as_str()) {
+    // The person said "always" to exactly this action. Shell text that can't be split into plain commands
+    // is remembered whole, so nothing below needs to read it.
+    if remembered
+        && (matches!(kind, ActionKind::Command | ActionKind::Unknown)
+            || FILE_READ_TOOLS.contains(&action.tool.as_str()))
+    {
         return RuleEffect::Allow;
     }
     if kind == ActionKind::Unknown {
