@@ -56,6 +56,8 @@ export function accountHandoverSummary(state: HandoverState): string {
       return "登录没有完成，请重新登录";
     case "waiting":
       return "正在等你的其他设备上线";
+    case "limited":
+      return "登录次数太多，过几分钟会自动再试";
     case "retrying":
       return "还没连上你的账号，会自动再试";
     default:

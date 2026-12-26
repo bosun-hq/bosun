@@ -18,9 +18,10 @@ export interface KeyHandover {
 
 /**
  * `checking` until the first answer, `waiting` while none of the account's devices is there, `joining`
- * while one hands over the keys, `retrying` after that failed, and `expired` once the sign-in ended.
+ * while one hands over the keys, `retrying` after that failed, `limited` if the account service takes no more tries
+ * for now, and `expired` once the sign-in ended.
  */
-export type HandoverState = "checking" | "waiting" | "joining" | "retrying" | "expired";
+export type HandoverState = "checking" | "waiting" | "joining" | "retrying" | "limited" | "expired";
 
 const ended = (err: unknown) =>
   (err instanceof AccountHttpError && err.status === 401) || (err as { code?: string } | null)?.code === "account_changed";
@@ -82,7 +83,9 @@ export function useKeyHandover(account: string | null, handover: KeyHandover): {
             await pause(HANDOVER_POLL_MS);
             continue;
           }
-          setState("retrying");
+          const limited = err instanceof AccountHttpError && err.status === 429;
+          setState(limited ? "limited" : "retrying");
+          if (limited) failures = RETRY_MS.length;
           const after = err instanceof AccountHttpError ? (err.retryAfterSeconds ?? 0) * 1_000 : 0;
           await pause(Math.max(after, RETRY_MS[Math.min(failures++, RETRY_MS.length - 1)]!));
         }

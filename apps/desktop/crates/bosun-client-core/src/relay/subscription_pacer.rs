@@ -19,6 +19,9 @@ const RESERVED: usize = 24;
 const MAX_IN_FLIGHT: usize = 12;
 /// Each thread also costs a second request and an acknowledgement, so one device stays far below the account's 250 a second.
 const PER_SECOND: f64 = 50.0;
+const MIN_PER_SECOND: f64 = 6.0;
+/// After this time without another cut, requests go out twice as fast again.
+const RECOVERY: Duration = Duration::from_secs(60);
 const BURST: f64 = 40.0;
 /// A subscription without an answer gives its place to the next one after this time.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -38,6 +41,8 @@ pub(super) struct SubscriptionPacer {
     /// Threads the user opened, the latest last. They keep their place across connections.
     opened: Vec<String>,
     limit: usize,
+    per_second: f64,
+    slowed: Instant,
     tokens: f64,
     refilled: Instant,
     /// When something can be sent next. None if nothing waits, or if only the user can free a place.
@@ -62,6 +67,8 @@ impl SubscriptionPacer {
             sent: HashSet::new(),
             opened: Vec::new(),
             limit: DEFAULT_LIMIT,
+            per_second: PER_SECOND,
+            slowed: Instant::now(),
             tokens: BURST,
             refilled: Instant::now(),
             due: None,
@@ -75,6 +82,14 @@ impl SubscriptionPacer {
         self.sent.clear();
         self.limit = limit.unwrap_or(DEFAULT_LIMIT);
         self.due = None;
+    }
+
+    /// The relay cut the connection for too many messages. Other devices of the account may use most of its rate.
+    pub(super) fn slow_down(&mut self) {
+        self.per_second = (self.per_second / 2.0).max(MIN_PER_SECOND);
+        self.slowed = Instant::now();
+        self.tokens = 0.0;
+        self.refilled = self.slowed;
     }
 
     pub(super) fn due(&self) -> Option<Instant> {
@@ -147,7 +162,11 @@ impl SubscriptionPacer {
     pub(super) fn next(&mut self) -> Option<RelayOutbound> {
         let now = Instant::now();
         self.due = None;
-        self.tokens = BURST.min(self.tokens + now.duration_since(self.refilled).as_secs_f64() * PER_SECOND);
+        if self.per_second < PER_SECOND && now.duration_since(self.slowed) >= RECOVERY {
+            self.per_second = (self.per_second * 2.0).min(PER_SECOND);
+            self.slowed = now;
+        }
+        self.tokens = BURST.min(self.tokens + now.duration_since(self.refilled).as_secs_f64() * self.per_second);
         self.refilled = now;
         self.in_flight.retain(|_, request| now.duration_since(request.since) < ANSWER_TIMEOUT);
         let opened = self.opened.iter().rev().find_map(|id| self.waiting.iter().position(|(waiting, _)| waiting == id));
@@ -161,7 +180,7 @@ impl SubscriptionPacer {
             return None;
         }
         if self.tokens < 1.0 {
-            self.due = Some(now + Duration::from_secs_f64((1.0 - self.tokens) / PER_SECOND));
+            self.due = Some(now + Duration::from_secs_f64((1.0 - self.tokens) / self.per_second));
             return None;
         }
         self.tokens -= 1.0;
@@ -247,6 +266,23 @@ mod tests {
         assert_eq!(sent, 200);
         let seconds = started.elapsed().as_secs_f64();
         assert!((3.0..4.0).contains(&seconds), "{seconds}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cut_halves_the_rate_until_a_minute_has_passed_without_one() {
+        let mut pacer = SubscriptionPacer::new();
+        for _ in 0..10 {
+            pacer.slow_down();
+        }
+        assert_eq!(pacer.per_second, MIN_PER_SECOND);
+        pacer.reset(None);
+        pacer.accept(sub("thr_1"));
+        assert!(pacer.next().is_none(), "nothing goes out at once after a cut");
+        tokio::time::sleep_until(pacer.due().unwrap()).await;
+        assert_eq!(send_all(&mut pacer), ["thr_1"]);
+        tokio::time::sleep(RECOVERY).await;
+        pacer.next();
+        assert_eq!(pacer.per_second, MIN_PER_SECOND * 2.0);
     }
 
     #[tokio::test(start_paused = true)]

@@ -2,6 +2,7 @@
 //! input state entities, and top-level layout orchestration.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use bosun_client_core::bosun_protocol::{PermissionMode, RuntimeId, WorkspaceMode};
 use bosun_client_core::{
@@ -33,6 +34,27 @@ const SHARED_WEB_TOP_INSET_PX: f64 = 0.0;
 /// Where the window's buttons go: in the middle of the page's 48 px top bar.
 pub fn traffic_lights() -> gpui::Point<gpui::Pixels> {
     gpui::point(px(12.), px(17.))
+}
+
+fn place_traffic_lights(_window: &mut Window) {
+    #[cfg(target_os = "macos")]
+    _window.set_traffic_light_position(traffic_lights());
+}
+
+/// AppKit lays out the title bar a moment after the window has changed, and then puts them back in its own place.
+fn keep_traffic_lights(window: &mut Window, cx: &mut Context<BosunApp>) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    cx.spawn_in(window, async move |_, cx| {
+        for wait in [50, 250, 700, 2_000] {
+            cx.background_executor().timer(Duration::from_millis(wait)).await;
+            if cx.update(|window, _| place_traffic_lights(window)).is_err() {
+                return;
+            }
+        }
+    })
+    .detach();
 }
 
 actions!(
@@ -308,6 +330,10 @@ impl BosunApp {
         });
 
         let mut subscriptions = Vec::new();
+
+        keep_traffic_lights(window, cx);
+        subscriptions.push(cx.observe_window_activation(window, |_, window, cx| keep_traffic_lights(window, cx)));
+        subscriptions.push(cx.observe_window_bounds(window, |_, window, cx| keep_traffic_lights(window, cx)));
 
         // Observe OS appearance changes for `ThemeMode::System`
         subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
@@ -1187,9 +1213,7 @@ impl Render for BosunApp {
                 wv.sync_frame(window, SHARED_WEB_TOP_INSET_PX);
                 wv.set_visible(true);
             }
-            // AppKit puts them back in its own place when it lays out the title bar.
-            #[cfg(target_os = "macos")]
-            window.set_traffic_light_position(traffic_lights());
+            place_traffic_lights(window);
 
             return div()
                 .id("bosun-root")

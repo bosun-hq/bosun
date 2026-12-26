@@ -2644,6 +2644,7 @@ export function deriveWebPushCekAndNonce(
     task.state = "running";
     task.summary = `已收到回复：${text.slice(0, 80)}`;
     delete task.pendingPrompt;
+    delete task.question;
     task.updatedAt = this.now();
     this.emit({ type: "subtasks" });
     this.emit({ type: "thread", threadId: task.parentThreadId });

@@ -21,6 +21,7 @@
 .subtask-card .bosun-task-attempts { padding: 0; margin: 0 -4px; }
 
 .subtask-reply { display: flex; flex-direction: column; gap: 6px; }
+.subtask-reply__options { display: flex; flex-wrap: wrap; gap: 6px; }
 .subtask-reply__field { display: flex; align-items: center; gap: 6px; padding: 4px 4px 4px 12px; border: 1px solid var(--info-border); border-radius: 999px; background: var(--surface); }
 .subtask-reply__field:focus-within { border-color: var(--focus); }
 .subtask-reply input { flex: 1; min-width: 0; border: 0; outline: none; background: transparent; font-size: 13px; line-height: 20px; color: var(--body); }

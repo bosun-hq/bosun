@@ -1925,6 +1925,8 @@ export function SignInScreen({
                             ? "正在等你的其他设备上线"
                             : handover === "retrying"
                               ? "还没连上，会自动再试"
+                            : handover === "limited"
+                              ? "登录次数太多，过几分钟会自动再试"
                               : handover === "expired"
                                 ? "登录已过期"
                                 : "马上就好"}
@@ -1932,6 +1934,8 @@ export function SignInScreen({
                         <span className="bosun-signin__device-sub">
                           {handoverCode
                             ? <HandoverCode code={handoverCode} />
+                            : handover === "limited"
+                            ? "服务器限制了这个账号一小时内的登录次数。这个页面可以一直开着。"
                             : handover === "waiting" || handover === "retrying"
                             ? "打开一台登录过这个账号的电脑、手机或网页，这里会自动继续。"
                             : handover === "expired"
@@ -1957,7 +1961,7 @@ export function SignInScreen({
                         </div>
                       </>
                     )}
-                    {(handover === "retrying" || handover === "expired" || (handover === "waiting" && onUseLocally)) && (
+                    {(handover === "retrying" || handover === "expired" || ((handover === "waiting" || handover === "limited") && onUseLocally)) && (
                       <>
                         <div className="bosun-signin__rule" />
                         <div className="bosun-signin__actions bosun-signin__actions--end">
@@ -1973,7 +1977,7 @@ export function SignInScreen({
                               {startingLocal ? "正在启动…" : "先在本机使用"}
                             </ActionButton>
                           )}
-                          {handover !== "waiting" && (
+                          {(handover === "retrying" || handover === "expired") && (
                             <button
                               type="button"
                               className="bosun-signin__secondary-btn"

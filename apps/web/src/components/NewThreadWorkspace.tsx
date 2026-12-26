@@ -2,7 +2,7 @@ import React, { useId, useRef, useState } from "react";
 import {
   ATTACH_EMPTY, ATTACH_FOOTER, ATTACH_LABEL, ATTACH_RECHECK, ATTACH_TRUNCATED, attachLine, attachRows, BASE_SEARCH_OVER, baseLabel, baseMenu,
   checkoutSharers, defaultWorkspace, DIRTY_WORKTREE_REASON, formatRelativeTime, isRunning, projectKey, readRememberedBases, readRememberedWorkspaces,
-  rememberBase, rememberWorkspace, runningSharers, runningWarning, searchBase, sharedLabel, SHARING_LIMITS, sharingIndex, workspaceOffered, workspaceOptions,
+  rememberBase, rememberWorkspace, runningSharers, runningWarning, searchBase, sharedLabel, SHARING_LIMITS, sharingIndex, withoutWorktrees, workspaceOffered, workspaceOptions,
   type BaseMenu, type BosunDataSource, type CreateThreadInput, type Machine, type ProjectInfo, type WorkspaceChoice, type WorkspaceMode,
 } from "@bosun/client-core";
 import { Icon } from "./Icon.tsx";
@@ -54,11 +54,14 @@ export function useNewThreadWorkspace({ source, machine, project, only, startsSc
   const lists = Boolean(machine?.supportsWorkspaceList && machine.online && !only);
   const listing = useProjectListing(source, lists && machine && project ? { machineId: machine.id, projectId: project.id } : null);
 
+  const { noGit } = listing;
+  const offers = machine && noGit ? withoutWorktrees(machine) : machine;
+
   // The project says what was there when it was added; the listing is read when the page opens.
   const dirty = listing.listing?.checkout.dirty ?? project?.dirty;
-  const fallback = defaultWorkspace(project && dirty !== undefined ? { ...project, dirty } : project, machine, key ? rememberedWorkspace(key) : undefined);
+  const fallback = defaultWorkspace(project && dirty !== undefined ? { ...project, dirty } : project, offers, key ? rememberedWorkspace(key) : undefined);
   const chosen = key ? picked[key] : undefined;
-  const valid = chosen && workspaceOffered(chosen, machine) ? chosen : undefined;
+  const valid = chosen && workspaceOffered(chosen, offers) ? chosen : undefined;
   const current: WorkspaceChoice = only ?? ((scratch ?? startsScratch) ? "scratch" : valid ?? fallback.choice);
 
   const threads = source.threads();
@@ -75,7 +78,9 @@ export function useNewThreadWorkspace({ source, machine, project, only, startsSc
 
   return {
     current,
-    options: workspaceOptions(machine),
+    /** The person picked a place on this page. */
+    picked: scratch !== null,
+    options: workspaceOptions(offers, noGit),
     /** The project's folder has changes, and that is why a new working tree is chosen. */
     dirtyDefault: !only && current === "worktree" && !valid && fallback.dirty,
     sharers: sharers.length,

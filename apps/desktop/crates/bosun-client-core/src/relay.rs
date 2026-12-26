@@ -1050,9 +1050,10 @@ impl RelayClient {
                         let mut delay = config.backoff.delay_for_attempt(attempt);
                         if matches!(err, RelayError::Overloaded) {
                             // An early retry would be cut off again, and so would the account's other devices.
-                            overloads = (overloads + 1).min(5);
+                            overloads = (overloads + 1).min(3);
                             let jitter = u64::from(random_bytes::<1>()[0]) * 4;
-                            delay = delay.max(Duration::from_millis(2_000 * (1 << overloads) + jitter));
+                            delay = delay.max(Duration::from_millis(1_000 * (1 << overloads) + jitter));
+                            pacer.slow_down();
                         } else {
                             overloads = 0;
                         }

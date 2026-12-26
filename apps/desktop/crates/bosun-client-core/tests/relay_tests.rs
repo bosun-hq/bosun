@@ -893,6 +893,7 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
             thread_id: thread_id.clone(),
             subtask_id: "tsk_live_1".into(),
             text: "Use strict LRU eviction".into(),
+            question: None,
         })
         .await
         .unwrap();

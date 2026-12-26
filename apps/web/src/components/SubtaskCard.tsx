@@ -64,29 +64,39 @@ function ChildAsk({ item, childId, source }: { item: Ask; childId: ThreadId; sou
   }
 }
 
-/** The answer to a subtask whose question has no fields of its own on this device. */
-function ReplyField({ task, source }: { task: SubtaskItem; source: BosunDataSource }) {
+/** The answer to a subtask that asked with its report, not with a question card in its session. */
+export function ReplyField({ task, source }: { task: SubtaskItem; source: BosunDataSource }) {
   const [text, setText] = useState("");
-  const [busy, setBusy] = useState(false);
+  /** The option being sent, or "" for the written answer. */
+  const [sending, setSending] = useState<string>();
   const [error, setError] = useState<string>();
   const words = text.trim();
-  const send = async () => {
-    if (!words || busy) return;
-    setBusy(true);
+  const busy = sending !== undefined;
+  const options = task.question?.options ?? [];
+  const send = async (answer: string, option = "") => {
+    if (!answer || busy) return;
+    setSending(option);
     setError(undefined);
     try {
-      await source.replyToSubtask(task.id, words);
+      await (task.question ? source.replyToSubtask(task.id, answer, task.question.id) : source.replyToSubtask(task.id, answer));
       setText("");
     } catch (reason) {
       setError(errorText(reason));
     }
-    setBusy(false);
+    setSending(undefined);
   };
   return (
-    <form className="subtask-reply" onSubmit={event => { event.preventDefault(); void send(); }}>
+    <form className="subtask-reply" onSubmit={event => { event.preventDefault(); void send(words); }}>
+      {options.length > 0 && (
+        <div className="subtask-reply__options" role="group" aria-label="选项">
+          {options.map(option => (
+            <Button key={option} testId={`task-option:${task.id}:${option}`} label={option} variant="secondary" compact busy={sending === option} disabled={busy} onClick={() => send(option, option)} />
+          ))}
+        </div>
+      )}
       <div className="subtask-reply__field">
-        <input data-testid={`task-reply-input:${task.id}`} aria-label="回复子任务" placeholder="回复子任务" value={text} disabled={busy} onChange={event => setText(event.target.value)} />
-        <Button testId={`task-reply-send:${task.id}`} label="回复" variant="primary" compact submit busy={busy} disabled={!words} />
+        <input data-testid={`task-reply-input:${task.id}`} aria-label="回复子任务" placeholder={options.length > 0 ? "或者写别的回答" : "回复子任务"} value={text} disabled={busy} onChange={event => setText(event.target.value)} />
+        <Button testId={`task-reply-send:${task.id}`} label="回复" variant="primary" compact submit busy={sending === ""} disabled={busy || !words} />
       </div>
       <small>由你的设备签名发出，子任务能确认是你本人的回复</small>
       {error && <p className="ask__error" role="alert">{error}</p>}

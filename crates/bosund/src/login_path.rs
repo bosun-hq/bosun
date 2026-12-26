@@ -12,6 +12,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::config::user_home;
+use crate::node_versions::node_tool_dirs;
 use crate::service::tool_dirs;
 use crate::terminal::unix_account;
 
@@ -42,7 +43,7 @@ pub fn command_path(inherited: &OsStr) -> OsString {
 
 fn join<const N: usize>(paths: [&OsStr; N], home: &Path) -> OsString {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    let tools = tool_dirs(home).into_iter().map(PathBuf::from);
+    let tools = tool_dirs(home).into_iter().map(PathBuf::from).chain(node_tool_dirs(home));
     for dir in paths.iter().flat_map(std::env::split_paths).chain(tools) {
         if dir.is_absolute() && !dirs.contains(&dir) {
             dirs.push(dir);

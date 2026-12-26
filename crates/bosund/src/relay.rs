@@ -1,27 +1,19 @@
-//! E2E WebSocket relay client (exponential backoff, heartbeat, §11.10 challenge-auth,
-//! encrypted frame dispatch) and local Unix-socket / loopback direct peer transport.
+//! Times of the relay connection and the local Unix-socket / loopback direct peer transport.
 
-use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, watch};
-use tokio::time::Instant;
-use tokio_tungstenite::tungstenite::Message;
-use tracing::{debug, info, warn};
+use tokio::sync::watch;
+use tracing::{info, warn};
 
 use crate::agent_session;
-use crate::crypto::{relay_auth_response, DeviceIdentity, RelayAuthChallenge};
 use crate::identity_ext::ListCheckpoint;
-use crate::protocol::{
-    CommandEnvelope, DiscoveryEnvelope, FrameEnvelope, RecordEnvelope, MAX_ENVELOPE_BYTES,
-};
+use crate::protocol::{CommandEnvelope, MAX_ENVELOPE_BYTES};
 
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
 pub const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
@@ -72,246 +64,6 @@ impl BackoffSchedule {
 impl Default for BackoffSchedule {
     fn default() -> Self {
         Self::new(INITIAL_BACKOFF, MAX_BACKOFF)
-    }
-}
-
-/// Decoded top-level wire message from the Bosun relay.
-#[derive(Debug, Clone, PartialEq)]
-pub enum RelayInbound {
-    Challenge(RelayAuthChallenge),
-    Discovery(DiscoveryEnvelope),
-    Command(CommandEnvelope),
-    Record(RecordEnvelope),
-    Frame(FrameEnvelope),
-    Presence {
-        device: String,
-        online: bool,
-        last_seen: Option<i64>,
-    },
-    Raw(Value),
-}
-
-/// Parses a raw relay JSON text frame into a typed `RelayInbound` enum.
-pub fn parse_relay_frame(text: &str) -> Result<RelayInbound, RelayError> {
-    if text.len() > MAX_ENVELOPE_BYTES {
-        return Err(RelayError::FrameTooLarge);
-    }
-    let val: Value = serde_json::from_str(text)?;
-    let kind = val.get("t").and_then(Value::as_str).unwrap_or_default();
-    match kind {
-        "challenge" => {
-            let challenge: RelayAuthChallenge = serde_json::from_value(val)?;
-            Ok(RelayInbound::Challenge(challenge))
-        }
-        "disc" => Ok(RelayInbound::Discovery(serde_json::from_value(val)?)),
-        "cmd" => Ok(RelayInbound::Command(serde_json::from_value(val)?)),
-        "rec" => Ok(RelayInbound::Record(serde_json::from_value(val)?)),
-        "frm" => Ok(RelayInbound::Frame(serde_json::from_value(val)?)),
-        "presence" => {
-            let device = val["device"]
-                .as_str()
-                .ok_or_else(|| RelayError::Protocol("presence missing device".into()))?
-                .to_owned();
-            let online = val["online"].as_bool().unwrap_or(false);
-            let last_seen = val["lastSeen"].as_i64();
-            Ok(RelayInbound::Presence {
-                device,
-                online,
-                last_seen,
-            })
-        }
-        _ => Ok(RelayInbound::Raw(val)),
-    }
-}
-
-/// Configuration for the WebSocket relay client.
-#[derive(Debug, Clone)]
-pub struct RelayConfig {
-    pub url: String,
-    pub account_id: String,
-    pub identity: DeviceIdentity,
-}
-
-/// Holds back records, grants and metadata when many are due at once, for example the threads of a machine that just
-/// joined an account. All devices of an account share the relay's message rate, and the relay cuts a connection that
-/// sends too much. Everything else, such as the text of a running answer, goes out at once.
-struct BulkPacer {
-    waiting: VecDeque<String>,
-    tokens: f64,
-    refilled: Instant,
-}
-
-impl BulkPacer {
-    /// The oldest supported relay allows 32 unhandled messages on a connection, and 250 a second for an account.
-    const BURST: f64 = 24.0;
-    const PER_SECOND: f64 = 80.0;
-
-    fn new() -> Self {
-        Self { waiting: VecDeque::new(), tokens: Self::BURST, refilled: Instant::now() }
-    }
-
-    fn is_bulk(raw: &str) -> bool {
-        #[derive(Deserialize)]
-        struct Kind<'a> {
-            #[serde(borrow, default)]
-            t: std::borrow::Cow<'a, str>,
-        }
-        serde_json::from_str::<Kind>(raw).is_ok_and(|kind| matches!(&*kind.t, "rec" | "grant" | "meta" | "meta_publish"))
-    }
-
-    /// Returns the message if it can go out now. Bulk messages keep their order.
-    fn accept(&mut self, raw: String) -> Option<String> {
-        if !Self::is_bulk(&raw) {
-            return Some(raw);
-        }
-        self.waiting.push_back(raw);
-        self.next()
-    }
-
-    fn next(&mut self) -> Option<String> {
-        let now = Instant::now();
-        self.tokens = Self::BURST.min(self.tokens + now.duration_since(self.refilled).as_secs_f64() * Self::PER_SECOND);
-        self.refilled = now;
-        if self.waiting.is_empty() || self.tokens < 1.0 {
-            return None;
-        }
-        self.tokens -= 1.0;
-        self.waiting.pop_front()
-    }
-
-    fn due(&self) -> Option<Instant> {
-        (!self.waiting.is_empty())
-            .then(|| self.refilled + Duration::from_secs_f64((1.0 - self.tokens).max(0.0) / Self::PER_SECOND + 0.001))
-    }
-}
-
-/// Connects to the Bosun WebSocket relay with automatic exponential backoff,
-/// heartbeat pings, §11.10 signed challenge authentication, and E2E frame dispatch.
-pub async fn run_relay_loop(
-    config: RelayConfig,
-    inbound_tx: mpsc::UnboundedSender<RelayInbound>,
-    mut outbound_rx: mpsc::UnboundedReceiver<String>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    let mut backoff = BackoffSchedule::default();
-    let mut bulk = BulkPacer::new();
-    let mut overloaded = false;
-
-    loop {
-        if *shutdown_rx.borrow() {
-            break;
-        }
-        info!(url = %config.url, device = %config.identity.device, "connecting to Bosun relay");
-        match tokio_tungstenite::connect_async(&config.url).await {
-            Ok((ws_stream, _)) => {
-                info!(url = %config.url, "connected to Bosun relay");
-                // The relay cut the last connection for too many messages. An early retry would be cut again.
-                if !std::mem::take(&mut overloaded) {
-                    backoff.reset();
-                }
-                let (mut ws_tx, mut ws_rx) = ws_stream.split();
-                let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
-                heartbeat.tick().await; // consume initial tick
-
-                loop {
-                    let due = bulk.due();
-                    tokio::select! {
-                        _ = shutdown_rx.changed() => {
-                            if *shutdown_rx.borrow() {
-                                let _ = ws_tx.send(Message::Close(None)).await;
-                                return;
-                            }
-                        }
-                        _ = heartbeat.tick() => {
-                            if let Err(err) = ws_tx.send(Message::Ping(Vec::new().into())).await {
-                                warn!(error = %err, "relay heartbeat ping failed");
-                                break;
-                            }
-                        }
-                        Some(out_json) = outbound_rx.recv() => {
-                            if out_json.len() > MAX_ENVELOPE_BYTES {
-                                warn!("dropping outbound frame exceeding MAX_ENVELOPE_BYTES");
-                                continue;
-                            }
-                            let Some(out_json) = bulk.accept(out_json) else { continue };
-                            if let Err(err) = ws_tx.send(Message::Text(out_json.into())).await {
-                                warn!(error = %err, "relay send failed");
-                                break;
-                            }
-                        }
-                        _ = async { tokio::time::sleep_until(due.unwrap()).await }, if due.is_some() => {
-                            let Some(out_json) = bulk.next() else { continue };
-                            if let Err(err) = ws_tx.send(Message::Text(out_json.into())).await {
-                                warn!(error = %err, "relay send failed");
-                                break;
-                            }
-                        }
-                        msg = ws_rx.next() => {
-                            match msg {
-                                Some(Ok(Message::Text(text))) => {
-                                    match parse_relay_frame(text.as_str()) {
-                                        Ok(RelayInbound::Challenge(challenge)) => {
-                                            match relay_auth_response(&config.account_id, &config.identity, &challenge) {
-                                                Ok(auth) => {
-                                                    if let Ok(encoded) = serde_json::to_string(&auth) {
-                                                        if let Err(err) = ws_tx.send(Message::Text(encoded.into())).await {
-                                                            warn!(error = %err, "failed sending relay auth response");
-                                                            break;
-                                                        }
-                                                    }
-                                                }
-                                                Err(err) => {
-                                                    warn!(error = %err, "failed signing relay challenge");
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                        Ok(frame) => {
-                                            let _ = inbound_tx.send(frame);
-                                        }
-                                        Err(err) => {
-                                            debug!(error = %err, "ignoring malformed relay frame");
-                                        }
-                                    }
-                                }
-                                Some(Ok(Message::Ping(payload))) => {
-                                    let _ = ws_tx.send(Message::Pong(payload)).await;
-                                }
-                                Some(Ok(Message::Pong(_))) => {}
-                                Some(Ok(Message::Close(Some(frame)))) if u16::from(frame.code) == 1013 => {
-                                    warn!("relay closed the connection: too many messages");
-                                    overloaded = true;
-                                    break;
-                                }
-                                Some(Ok(Message::Close(_))) | None => {
-                                    warn!("relay connection closed");
-                                    break;
-                                }
-                                Some(Err(err)) => {
-                                    warn!(error = %err, "relay read error");
-                                    break;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
-            Err(err) => {
-                warn!(url = %config.url, error = %err, "relay connect failed");
-            }
-        }
-
-        let delay = backoff.next_delay();
-        debug!(delay_ms = delay.as_millis() as u64, "backing off before relay reconnect");
-        tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    break;
-                }
-            }
-            _ = tokio::time::sleep(delay) => {}
-        }
     }
 }
 
@@ -593,47 +345,6 @@ mod tests {
         assert_eq!(b.next_delay(), Duration::from_secs(60));
         b.reset();
         assert_eq!(b.next_delay(), Duration::from_secs(1));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_backlog_goes_out_in_order_below_the_relays_rate_and_live_text_does_not_wait() {
-        let mut pacer = BulkPacer::new();
-        let record = |n: usize| format!(r#"{{"v":0,"t":"rec","seq":{n}}}"#);
-        let mut sent: Vec<String> = (0..200).filter_map(|n| pacer.accept(record(n))).collect();
-        assert_eq!(sent.len(), 24);
-        assert!(pacer.accept(r#"{"v":0,"t":"frm"}"#.to_owned()).is_some());
-        let started = Instant::now();
-        while let Some(due) = pacer.due() {
-            tokio::time::sleep_until(due).await;
-            sent.extend(pacer.next());
-        }
-        assert_eq!(sent, (0..200).map(record).collect::<Vec<_>>());
-        let seconds = started.elapsed().as_secs_f64();
-        assert!((2.0..3.0).contains(&seconds), "{seconds}");
-    }
-
-    #[test]
-    fn parse_relay_frame_dispatches_all_v0_types_and_rejects_oversize() {
-        let ch = parse_relay_frame(
-            r#"{"v":0,"t":"challenge","nonce":"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo","relay":"https://relay.bosun.test","at":1734000000000}"#,
-        )
-        .unwrap();
-        assert!(matches!(ch, RelayInbound::Challenge(_)));
-
-        let pr = parse_relay_frame(
-            r#"{"v":0,"t":"presence","device":"dev_cc5gqlek2e2rhfy6rnliqgvlrp","online":true,"lastSeen":1734000000000}"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            pr,
-            RelayInbound::Presence { online: true, .. }
-        ));
-
-        let huge = "x".repeat(MAX_ENVELOPE_BYTES + 1);
-        assert!(matches!(
-            parse_relay_frame(&huge),
-            Err(RelayError::FrameTooLarge)
-        ));
     }
 
     #[tokio::test]

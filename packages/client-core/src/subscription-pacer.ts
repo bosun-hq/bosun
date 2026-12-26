@@ -13,6 +13,9 @@ const RESERVED = 24;
 const MAX_IN_FLIGHT = 12;
 /** Each thread also costs a second request and an acknowledgement, so one device stays far below the account's 250 a second. */
 const PER_SECOND = 50;
+const MIN_PER_SECOND = 6;
+/** After this time without another cut, requests go out twice as fast again. */
+const RECOVERY_MS = 60_000;
 const BURST = 40;
 /** A subscription without an answer gives its place to the next one after this time. */
 const ANSWER_TIMEOUT_MS = 5_000;
@@ -38,6 +41,8 @@ export class SubscriptionPacer {
   /** Threads the user opened, the latest last. They keep their place across connections. */
   private readonly opened = new Set<string>();
   private limit = DEFAULT_LIMIT;
+  private perSecond = PER_SECOND;
+  private slowedAt = 0;
   private tokens = BURST;
   private refilledAt: number;
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -56,6 +61,13 @@ export class SubscriptionPacer {
     this.limit = typeof limit === "number" && Number.isSafeInteger(limit) && limit > 0 ? limit : DEFAULT_LIMIT;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
+  }
+
+  /** The relay cut the connection for too many messages. Other devices of the account may use most of its rate. */
+  slowDown(): void {
+    this.perSecond = Math.max(MIN_PER_SECOND, this.perSecond / 2);
+    this.slowedAt = this.refilledAt = this.now();
+    this.tokens = 0;
   }
 
   subscribe(message: ThreadSubscription): void {
@@ -113,7 +125,11 @@ export class SubscriptionPacer {
 
   private drain(): void {
     const now = this.now();
-    this.tokens = Math.min(BURST, this.tokens + ((now - this.refilledAt) * PER_SECOND) / 1000);
+    if (this.perSecond < PER_SECOND && now - this.slowedAt >= RECOVERY_MS) {
+      this.perSecond = Math.min(PER_SECOND, this.perSecond * 2);
+      this.slowedAt = now;
+    }
+    this.tokens = Math.min(BURST, this.tokens + ((now - this.refilledAt) * this.perSecond) / 1000);
     this.refilledAt = now;
     let oldest = Infinity;
     for (const [thread, { at }] of this.inFlight) {
@@ -132,7 +148,7 @@ export class SubscriptionPacer {
         continue;
       }
       if (this.inFlight.size >= MAX_IN_FLIGHT) return this.schedule(Math.max(1, oldest + ANSWER_TIMEOUT_MS - now));
-      if (this.tokens < 1) return this.schedule(Math.ceil(((1 - this.tokens) * 1000) / PER_SECOND));
+      if (this.tokens < 1) return this.schedule(Math.ceil(((1 - this.tokens) * 1000) / this.perSecond));
       this.tokens -= 1;
       const message = this.waiting.get(thread)!;
       this.waiting.delete(thread);

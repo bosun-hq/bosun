@@ -1006,6 +1006,8 @@ enum DesktopBridgeAction {
         #[serde(rename = "subtaskId")]
         subtask_id: String,
         text: String,
+        #[serde(default)]
+        question: Option<String>,
     },
     CancelSubtask {
         #[serde(rename = "threadId")]
@@ -1763,10 +1765,12 @@ async fn handle_bridge_action(
             thread_id,
             subtask_id,
             text,
+            question,
         } => ClientAction::ReplySubtask {
             thread_id,
             subtask_id,
             text,
+            question,
         },
         DesktopBridgeAction::CancelSubtask {
             thread_id,

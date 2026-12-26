@@ -765,6 +765,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             can_retry: false,
             latest_output: "18/18 negative deviceList assertions verified".into(),
             offers: None,
+            open_question: None,
             updated_at_ms: DEMO_BASE_TS - 20_000,
         },
         SubtaskView {
@@ -792,6 +793,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             can_retry: false,
             latest_output: "9/9 golden vectors match byte-for-byte".into(),
             offers: None,
+            open_question: None,
             updated_at_ms: DEMO_BASE_TS - 55_000,
         },
         SubtaskView {
@@ -819,6 +821,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             can_retry: true,
             latest_output: "ECONNRESET while waiting for encrypted mailbox replay".into(),
             offers: None,
+            open_question: None,
             updated_at_ms: DEMO_BASE_TS - 18_000,
         },
         SubtaskView {
@@ -846,6 +849,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             can_retry: false,
             latest_output: "Confirm amber warning threshold: 15% or 20% remaining?".into(),
             offers: None,
+            open_question: None,
             updated_at_ms: DEMO_BASE_TS - 15_000,
         },
     ];

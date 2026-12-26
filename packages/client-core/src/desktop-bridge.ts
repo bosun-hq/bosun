@@ -52,6 +52,8 @@ import {
   type ArtifactReplyReceipt,
 } from "./models/artifact-actions.ts";
 import { compileStaticSiteBundle, rememberSite } from "./artifact-bundle.ts";
+import { MachineAutomation } from "./machine-automation.ts";
+import { readTaskQuestion } from "./models/task-question.ts";
 import { MachineTools } from "./machine-tools.ts";
 import { readThreadWorkspace } from "./models/workspace-chip.ts";
 import type { AccountSettingsStore } from "./indexeddb-local-store.ts";
@@ -425,6 +427,7 @@ interface RustSubtaskView {
   progressCompleted?: number;
   progressTotal?: number;
   blockingReason?: string | null;
+  openQuestion?: unknown;
   errorDetail?: string | null;
   resultSummary?: string | null;
   attempt?: number;
@@ -938,7 +941,9 @@ function refusalText({ code, error }: { code?: string; error?: string }): string
 /** The one-time code was right and is used up, but the sign-in did not finish. */
 export class SignInUnfinishedError extends ProtocolError {}
 
-export class DesktopBridgeDataSource implements BosunDataSource {
+const AUTOMATION_DELAY_MS = 3_000;
+
+export class DesktopBridgeDataSource extends MachineAutomation implements BosunDataSource {
   readonly mode = "live" as const;
   readonly clientKind = "bosun-desktop" as const;
   accountId?: string | undefined;
@@ -951,6 +956,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   private readonly fetchImpl: FetchLike;
   private readonly listeners = new Set<(event: DataEvent) => void>();
   private snapshot: BridgeSnapshotPayload | null = null;
+  protected override readonly listsWakes = false;
+  private automationTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The account and the machines whose plans, webhooks and shared browsers were asked for on this connection. */
+  private automationAsked: { account: string; machines: Set<MachineId> } | null = null;
   private indexed: SnapshotIndex | null = null;
   /** Verified artifact previews by thread + artifact; an entry only counts for its own version. */
   private readonly artifactPreviewCache = new Map<string, BridgeArtifactPreview>();
@@ -977,6 +986,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     initialSnapshot?: BridgeSnapshotPayload,
     options?: { fetchImpl?: FetchLike },
   ) {
+    super();
     this.config = config;
     this.fetchImpl = options?.fetchImpl ?? ((input, init) => fetch(input, init));
     this.mover = new ThreadMover({
@@ -1316,6 +1326,59 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       this.emit({ type: "thread", threadId: id });
     }
     this.direct?.stateChanged();
+    this.followAutomation();
+  }
+
+  /** The threads come first, so the machines are asked about the rest a moment after the connection is there. */
+  private followAutomation(): void {
+    const account = `${this._authStateKind}:${this.accountId ?? ""}`;
+    if (this.automationAsked && this.automationAsked.account !== account) this.clearAllAutomationCaches();
+    if (!this.automationReady) {
+      // What it knows stays on the page until the next connection.
+      if (this.automationAsked) this.automationAsked = { account, machines: new Set() };
+      return;
+    }
+    const asked = this.automationAsked?.account === account ? this.automationAsked.machines : new Set<MachineId>();
+    if (asked.size === 0) this.startAutomationConnection();
+    this.automationAsked = { account, machines: asked };
+    this.pruneInactiveAutomationMachines();
+    for (const { id, online } of this.machines()) {
+      if (!online) {
+        asked.delete(id);
+        this.forgetAutomationState(id);
+      }
+      else if (!asked.has(id)) {
+        asked.add(id);
+        this.automationTimer ??= setTimeout(() => {
+          this.automationTimer = undefined;
+          for (const { id, online } of this.machines()) if (online) this.scheduleMachineAutomationHydration(id);
+        }, AUTOMATION_DELAY_MS);
+      }
+    }
+  }
+
+  protected get automationReady(): boolean {
+    return !this.closed && this.connection() === "connected" && !this.isDemo();
+  }
+
+  protected get automationOnline(): boolean {
+    return this.connection() === "connected";
+  }
+
+  protected isAutomationMachine(id: MachineId): boolean {
+    return this.machines().some(machine => machine.id === id);
+  }
+
+  protected automationWriter(threadId: ThreadId): MachineId | undefined {
+    return this.thread(threadId)?.summary.location.machineId;
+  }
+
+  protected sendAutomation(machineId: MachineId, body: { op: string; [k: string]: unknown }): Promise<Record<string, unknown>> {
+    return this.changeMachine(machineId, body);
+  }
+
+  protected automationChanged(): void {
+    this.emit({ type: "automation" });
   }
 
   private emit(event: DataEvent): void {
@@ -1610,7 +1673,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         project: t.projectName ?? "工作区",
         ...(t.projectId ? { projectId: t.projectId } : {}),
         path: projectPath,
-        branch: t.branch ?? "main",
+        branch: t.branch ?? "",
         workspaceMode: normalizeWorkspaceMode(t.workspaceMode),
         // "default" is no model's name, unless the runtime lists one by it.
         model: t.model === "default" && !listsDefault ? "" : t.model,
@@ -1695,6 +1758,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     const usagePause = state === "paused"
       ? readAttemptPause(sub.offers?.limit, sub.attemptId ?? undefined, Number(sub.offers?.ts ?? sub.updatedAtMs)) : undefined;
     const retryOffer = readRetryOffer(sub.offers);
+    const question = readTaskQuestion(sub.openQuestion);
     const moves = sub.offers ? readSubtaskMoves(sub.offers, sub.threadId) : undefined;
     return {
       kind: "subtask",
@@ -1718,6 +1782,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         : {}),
       ...(sub.blockingReason ? { blockingReason: sub.blockingReason } : {}),
       ...(sub.blockingReason && state === "waiting_input" ? { pendingPrompt: sub.blockingReason } : {}),
+      ...(question && state === "waiting_input" ? { question } : {}),
       ...(sub.errorDetail ? { errorDetail: subtaskText(state, sub.errorDetail, this.machineNameOf) } : {}),
       ...(sub.resultSummary ? { resultSummary: subtaskText(state, sub.resultSummary, this.machineNameOf) } : {}),
       ...(sub.attempt ? { attempt: sub.attempt } : {}),
@@ -2258,6 +2323,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
               ? "secret"
               : "approval";
       const sub = a.kind === "subtask_input" ? subtasksById.get(a.requestId) : undefined;
+      const asks = sub?.openQuestion || sub?.blockingReason;
       const thr = threadsById.get(a.threadId);
       const machineId = sub?.machineId ?? thr?.machineId ?? "";
       const runtimeId = normalizeRuntimeId(sub?.runtime ?? thr?.runtime);
@@ -2268,7 +2334,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         machineId,
         machineName: a.machineName,
         runtime: runtimeMeta(runtimeId).label,
-        kind,
+        kind: asks ? "question" : kind,
         itemId: a.requestId,
         title: daemonText(a.title, this.machineNameOf),
         subtitle: daemonText(a.subtitle, this.machineNameOf),
@@ -2841,12 +2907,13 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     return this.subtasks().find(s => s.id === subtaskId)?.parentThreadId ?? "";
   }
 
-  async replyToSubtask(subtaskId: string, text: string): Promise<void> {
+  async replyToSubtask(subtaskId: string, text: string, question?: string): Promise<void> {
     await this.dispatchAction({
       kind: "replySubtask",
       threadId: this.findSubtaskThreadId(subtaskId),
       subtaskId,
       text,
+      ...(question ? { question } : {}),
     });
   }
 
@@ -3482,7 +3549,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     await this.dispatchAction({ kind: "signOut" });
   }
 
-  wakeJobs(): WakeJobRecord[] {
+  override wakeJobs(): WakeJobRecord[] {
     const raw = this.snapshot?.state.wakeJobs;
     if (!Array.isArray(raw)) return [];
     return raw.map(job => ({
@@ -3491,7 +3558,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     }));
   }
 
-  async refreshWakeJobs(machineId?: MachineId): Promise<void> {
+  override async refreshWakeJobs(machineId?: MachineId): Promise<void> {
     if (this.connection() !== "connected") {
       throw new ProtocolError("disconnected", "未连接本地守护进程或中继");
     }
@@ -3504,7 +3571,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     }
   }
 
-  async scheduleWake(input: ScheduleWakeInput): Promise<WakeJobRecord> {
+  override async scheduleWake(input: ScheduleWakeInput): Promise<WakeJobRecord> {
     if (this.connection() !== "connected") {
       throw new ProtocolError("disconnected", "未连接本地守护进程或中继");
     }
@@ -3535,7 +3602,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     return job;
   }
 
-  async pauseWake(jobId: string): Promise<void> {
+  override async pauseWake(jobId: string): Promise<void> {
     if (this.connection() !== "connected") {
       throw new ProtocolError("disconnected", "未连接本地守护进程或中继");
     }
@@ -3546,7 +3613,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     }
   }
 
-  async resumeWake(jobId: string): Promise<void> {
+  override async resumeWake(jobId: string): Promise<void> {
     if (this.connection() !== "connected") {
       throw new ProtocolError("disconnected", "未连接本地守护进程或中继");
     }
@@ -3557,7 +3624,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     }
   }
 
-  async cancelWake(jobId: string): Promise<void> {
+  override async cancelWake(jobId: string): Promise<void> {
     if (this.connection() !== "connected") {
       throw new ProtocolError("disconnected", "未连接本地守护进程或中继");
     }
@@ -3568,7 +3635,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     }
   }
 
-  async deleteWake(jobId: string): Promise<void> {
+  override async deleteWake(jobId: string): Promise<void> {
     if (this.connection() !== "connected") {
       throw new ProtocolError("disconnected", "未连接本地守护进程或中继");
     }
@@ -3603,6 +3670,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     this.previews?.source.close();
     this.direct?.stop();
     this.closed = true;
+    clearTimeout(this.automationTimer);
     this.lifetime.abort();
     this.abortController?.abort();
     this.listeners.clear();

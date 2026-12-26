@@ -1,7 +1,10 @@
-import { DemoDataSource } from "@bosun/client-core";
+import { buildProjectHomes, DemoDataSource } from "@bosun/client-core";
+import { ProtocolError } from "@bosun/protocol";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App.tsx";
+import { NewThreadScreen } from "./screens/NewThreadScreen.tsx";
+import { PreferencesProvider } from "./state/preferences.tsx";
 import { isShortcut } from "./state/shortcuts.ts";
 
 let demo: DemoDataSource;
@@ -161,4 +164,33 @@ it("knows the punctuation shortcuts while a Chinese input method is on", () => {
   expect(isShortcut(press("，", "Comma"), "settings")).toBe(true);
   expect(isShortcut(press("、", "Backslash"), "split")).toBe(true);
   expect(isShortcut(press(":", "Period"), "model")).toBe(false);
+});
+
+it("offers no working tree in a folder without Git", async () => {
+  vi.spyOn(demo.machineTools, "projectWorkspaces").mockRejectedValue(new ProtocolError("not_a_repo", "x"));
+  open();
+  await waitFor(() => expect(screen.getByTestId("new-thread-workspace:worktree")).toBeDisabled());
+  expect(screen.getByTestId("new-thread-workspace:worktree")).toHaveAttribute("title", expect.stringContaining("不是 Git 仓库"));
+  expect(screen.queryByTestId("new-thread-workspace:attach")).toBeNull();
+  expect(checked("main")).toBe("true");
+});
+
+it("asks where to go on when the machine with the project's folder is gone", async () => {
+  const chat = demo.threads().find(t => t.role === "project")!;
+  const machines = demo.machines();
+  const lost = { ...chat, id: "thr_lost", title: "旧项目", location: { ...chat.location, machineId: "dev_gone", machineName: "旧电脑", project: "旧项目", projectId: "prj_gone" } };
+  vi.spyOn(demo, "threads").mockReturnValue([lost]);
+  vi.spyOn(demo, "machines").mockReturnValue(machines);
+  const home = buildProjectHomes(machines, [lost]).list.find(h => h.chat)!;
+  render(
+    <PreferencesProvider>
+      <NewThreadScreen source={demo} home={home} desktop onBack={() => {}} onCreated={() => {}} onOpenMachineSettings={() => {}} />
+    </PreferencesProvider>,
+  );
+  expect(screen.getByTestId("new-thread-machine-note")).toHaveTextContent("旧项目 的文件夹在 旧电脑 上，那台机器已经不在账号里。");
+  write("继续");
+  expect(screen.getByTestId("send-btn")).toBeDisabled();
+  click("new-thread-pick-place");
+  fireEvent.keyDown(screen.getByTestId("project-search"), { key: "Enter" });
+  await waitFor(() => expect(screen.queryByTestId("new-thread-pick-place")).toBeNull());
 });

@@ -176,3 +176,15 @@ it("names what the update of the background service waits for, and asks before i
   change({ local: { ...MAC, fault: "updateWaits", waitsFor: { threads: [], terminals: false } } });
   expect(screen.getByTestId("local-machine-update")).toBeEnabled();
 });
+
+it("drops the error about the connection once the app is connected again", async () => {
+  const { calls, change, source } = setup({ offer: "available", local: MAC });
+  openMachines();
+  source.connection = () => "offline";
+  fireEvent.click(screen.getByTestId("settings-local-machine-btn"));
+  await act(async () => calls[0]!.reject(new ProtocolError("account_unreachable", "x")));
+  expect(screen.getByTestId("settings-local-machine-card")).toHaveTextContent("连不上 Bosun 服务器。");
+  source.connection = () => "connected";
+  change({});
+  expect(screen.getByTestId("settings-local-machine-card")).not.toHaveTextContent("连不上");
+});

@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { DemoDataSource } from "@bosun/client-core";
 import { App } from "./App.tsx";
+import { SharedTaskActions } from "./components/OrchestrationMapView.tsx";
 import { SubtaskCard } from "./components/SubtaskCard.tsx";
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
@@ -85,4 +86,17 @@ it("says why a failed subtask cannot be run again while its machine is offline",
   expect(screen.queryByTestId("task-retry-offline:sub_failed_demo")).toBeNull();
   fireEvent.click(screen.getByTestId("task-retry:sub_failed_demo"));
   expect(screen.getByTestId("subtask-retry-confirm")).toBeEnabled();
+});
+
+it("shows the options of a question and answers it with the one that was pressed", async () => {
+  const { source } = open();
+  const task = { ...source.subtasks().find(other => other.id === "sub_failed_demo")!, state: "waiting_input" as const, pendingPrompt: "用哪个缓存？", question: { id: "q_1", options: ["Redis", "内存"] } };
+  const reply = vi.spyOn(source, "replyToSubtask").mockResolvedValue(undefined);
+  render(<SharedTaskActions task={task} source={source} onOpenThread={() => {}} />);
+  fireEvent.click(screen.getByRole("button", { name: "Redis" }));
+  await waitFor(() => expect(reply).toHaveBeenCalledWith(task.id, "Redis", "q_1"));
+  await waitFor(() => expect(screen.getByRole("button", { name: "内存" })).toBeEnabled());
+  fireEvent.change(screen.getByRole("textbox", { name: "回复子任务" }), { target: { value: "都不用" } });
+  fireEvent.click(screen.getByTestId(`task-reply-send:${task.id}`));
+  await waitFor(() => expect(reply).toHaveBeenLastCalledWith(task.id, "都不用", "q_1"));
 });

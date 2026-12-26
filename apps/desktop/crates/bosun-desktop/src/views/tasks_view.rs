@@ -660,6 +660,7 @@ impl BosunApp {
                                     thread_id: tid_reply.clone(),
                                     subtask_id: sid_reply.clone(),
                                     text,
+                                    question: None,
                                 });
                             }),
                         )),

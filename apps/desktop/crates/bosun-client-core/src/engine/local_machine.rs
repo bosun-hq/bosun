@@ -586,8 +586,6 @@ impl ClientEngine {
         })
     }
 
-    /// With `agreed` false, which is the check after each connection, it starts or enrolls the daemon only if the
-    /// person agreed before; otherwise it offers to.
     /// This computer was just taken out of the account. It can come back at once, but only when the person asks.
     pub(super) fn offer_to_join_again(&self) {
         self.set_local_machine_allowed(false);
@@ -603,6 +601,8 @@ impl ClientEngine {
         });
     }
 
+    /// With `agreed` false, which is the check after each connection, it starts or enrolls the daemon only if the
+    /// person agreed before; otherwise it offers to.
     pub(super) async fn reconcile_local_machine_and_offer(&self, agreed: bool) -> Result<Outcome, EngineError> {
         let result = self.reconcile_local_machine_if_allowed(agreed).await;
         let offer = match &result {

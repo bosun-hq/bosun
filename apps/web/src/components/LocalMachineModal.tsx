@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Check, CircleAlert, Laptop, Loader2 } from "lucide-react";
 import {
   LOCAL_MACHINE_ERROR_FALLBACK,
@@ -11,9 +11,14 @@ import { handleWindowDragDoubleClick, handleWindowDragMouseDown, isMacDesktopBri
 import { ActionButton, Bullets, Button, Modal } from "./kit.tsx";
 
 /** Runs one answer at a time and keeps its error, for the first question and for Settings. */
-export function useLocalMachineAnswer(onAnswer: (allow: boolean) => Promise<void>) {
+export function useLocalMachineAnswer(connected: boolean, onAnswer: (allow: boolean) => Promise<void>) {
   const [busy, setBusy] = useState<boolean | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [unreachable, setUnreachable] = useState(false);
+  useEffect(() => {
+    if (connected && unreachable) setError(null);
+    if (connected) setUnreachable(false);
+  }, [connected]);
   /** Resolves to whether the answer was carried out. */
   const answer = async (allow: boolean): Promise<boolean> => {
     if (busy !== null) return false;
@@ -23,6 +28,7 @@ export function useLocalMachineAnswer(onAnswer: (allow: boolean) => Promise<void
       await onAnswer(allow);
       return true;
     } catch (err) {
+      setUnreachable(err instanceof ProtocolError && err.code === "account_unreachable");
       const known = localMachineErrorText(err instanceof ProtocolError ? err.code : undefined);
       setError(known ?? (allow ? LOCAL_MACHINE_ERROR_FALLBACK : "没能保存你的选择，请重试。"));
       return false;
@@ -105,8 +111,10 @@ const topLine = () => ({
 
 function UpdateWaitsNotice({ source, atTop }: { source: BosunDataSource; atTop: boolean }) {
   const [asking, setAsking] = useState(false);
-  const { busy, error, answer } = useLocalMachineAnswer(() => source.updateLocalMachine!());
+  const { busy, error, answer } = useLocalMachineAnswer(source.connection() === "connected", () => source.updateLocalMachine!());
   const what = waitsForText(source);
+  // The app looks every few seconds, so a reply may have started since.
+  const running = (source.localMachine?.()?.waitsFor?.threads.length ?? 0) > 0;
   return (
     <>
       <div className="bosun-subtask-notice" role="status" data-testid="local-machine-fault" {...(atTop ? topLine() : {})}>
@@ -132,7 +140,7 @@ function UpdateWaitsNotice({ source, atTop }: { source: BosunDataSource; atTop: 
           <Bullets
             lines={[
               "更新之前，新设备登录时需要这台电脑开着 Bosun；更新后不用",
-              `会中断${what}`,
+              `会中断${what}${running ? "" : "，以及刚开始的回复"}`,
               "正在进行的回复会停在当前位置，会话和已有内容都不会丢，发一条消息就能继续",
               "终端会关闭，里面正在运行的命令会停止",
             ]}
@@ -150,7 +158,7 @@ export function LocalMachineFaultNotice({ source, atTop = false }: {
   atTop?: boolean;
 }) {
   const fault = source.localMachine?.()?.fault;
-  const { busy, error, answer } = useLocalMachineAnswer(allow => source.answerLocalMachineOffer!(allow));
+  const { busy, error, answer } = useLocalMachineAnswer(source.connection() === "connected", allow => source.answerLocalMachineOffer!(allow));
   if (!fault) return null;
   if (fault === "updateWaits") return <UpdateWaitsNotice source={source} atTop={atTop} />;
   return (
@@ -168,17 +176,20 @@ export function LocalMachineFaultNotice({ source, atTop = false }: {
 export function LocalMachineModal({
   step,
   otherAccount = false,
+  connected = false,
   onAnswer,
   onOpenChange,
 }: {
   step: LocalMachineStep | undefined;
   /** This computer is in another account, and would leave it. */
   otherAccount?: boolean;
+  /** The app reaches the server, so an error that says otherwise is over. */
+  connected?: boolean;
   onAnswer: (allow: boolean) => Promise<void>;
   /** `true` from the first answer on, so that progress and errors stay visible; `false` when it is settled. */
   onOpenChange: (open: boolean) => void;
 }) {
-  const { busy, error, answer } = useLocalMachineAnswer(onAnswer);
+  const { busy, error, answer } = useLocalMachineAnswer(connected, onAnswer);
   const connecting = busy === true || step !== undefined;
   const choose = async (allow: boolean) => {
     onOpenChange(true);

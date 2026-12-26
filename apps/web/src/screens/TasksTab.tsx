@@ -48,6 +48,13 @@ export function ProjectToolPanel({
   source: BosunDataSource;
   onOpenThread: (threadId: ThreadId, itemId?: string) => void;
 }) {
+  // Another device may have changed them since this one connected.
+  useEffect(() => {
+    const refresh = () => void source.refreshAutomation?.().catch(() => {});
+    refresh();
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, [source.refreshAutomation, tool]);
   switch (tool) {
     case "plans":
       return <PlanAndDeliveryPanel source={source} onOpenThread={onOpenThread} />;

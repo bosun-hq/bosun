@@ -16,7 +16,7 @@ export function localMachinePending(source: BosunDataSource): boolean {
 /** This computer while it is not connected: what connecting it means, its progress and what went wrong. */
 export function ThisComputer({ source, machine }: { source: BosunDataSource; machine: Machine | undefined }) {
   const otherAccount = source.localMachineOffer?.() === "otherAccount" && Boolean(source.switchLocalMachineAccount);
-  const { busy, error, answer } = useLocalMachineAnswer(allow =>
+  const { busy, error, answer } = useLocalMachineAnswer(source.connection() === "connected", allow =>
     otherAccount ? source.switchLocalMachineAccount!() : source.answerLocalMachineOffer!(allow));
   const local = source.localMachine?.() ?? null;
   const connecting = busy === true || local?.step !== undefined;
@@ -54,7 +54,7 @@ export function ThisComputer({ source, machine }: { source: BosunDataSource; mac
 
 /** For this computer when it is offline: its background service is stopped or gives no answer. */
 export function RestartService({ source }: { source: BosunDataSource }) {
-  const { busy, error, answer } = useLocalMachineAnswer(allow => source.answerLocalMachineOffer!(allow));
+  const { busy, error, answer } = useLocalMachineAnswer(source.connection() === "connected", allow => source.answerLocalMachineOffer!(allow));
   if (!source.answerLocalMachineOffer) return null;
   return (
     <div className="set-divided">

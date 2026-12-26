@@ -1025,6 +1025,9 @@ pub struct SubtaskView {
     /// What its machine recorded about running this task again or elsewhere, see `task_offers`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offers: Option<serde_json::Value>,
+    /// The question it asked with `bosun task report`: its `id` and `options`. The text is `blocking_reason`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_question: Option<serde_json::Value>,
     pub updated_at_ms: i64,
 }
 

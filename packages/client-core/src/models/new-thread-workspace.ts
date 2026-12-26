@@ -30,12 +30,15 @@ export function workspaceOffered(choice: WorkspaceChoice, machine: Capable | nul
 
 export interface WorkspaceOption { id: WorkspaceChoice; label: string; description: string; disabled?: string }
 
-/** A new working tree is always listed, and says why when the machine makes none. */
-export function workspaceOptions(machine: Capable | null | undefined): WorkspaceOption[] {
+/** What is offered in a folder that Git cannot make working trees of. */
+export const withoutWorktrees = (machine: Capable): Capable => ({ ...machine, supportsWorktree: false, supportsWorkspaceList: false });
+
+/** A new working tree is always listed, and says why when there can be none. */
+export function workspaceOptions(machine: Capable | null | undefined, noGit = false): WorkspaceOption[] {
   return (["worktree", "main", "attach", "scratch"] as const).flatMap(id => {
     const offered = workspaceOffered(id, machine);
     if (!offered && id !== "worktree") return [];
-    return [{ id, label: WORKSPACE_CHOICE_LABEL[id], description: WORKSPACE_CHOICE_DESCRIPTION[id], ...(!offered && { disabled: "这台机器不支持工作树" }) }];
+    return [{ id, label: WORKSPACE_CHOICE_LABEL[id], description: WORKSPACE_CHOICE_DESCRIPTION[id], ...(!offered && { disabled: noGit ? "这个文件夹不是 Git 仓库，不能建工作树" : "这台机器不支持工作树" }) }];
   });
 }
 

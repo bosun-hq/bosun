@@ -14,7 +14,8 @@ import {
 } from "@bosun/client-core";
 import { DesktopSegGroup } from "../screens/UsageTab.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
-import { ActionButton } from "./kit.tsx";
+import { ActionButton, Button } from "./kit.tsx";
+import { ReplyField } from "./SubtaskCard.tsx";
 import { SubtaskRetryDialog } from "./SubtaskRetryDialog.tsx";
 
 export const TILE_W = 220;
@@ -105,8 +106,6 @@ export interface SharedTaskActionsProps {
  * (`apps/client/src/ui/TaskActions.tsx`). Every button invokes real `BosunDataSource` methods.
  */
 export function SharedTaskActions({ task, source, answeredInChild = false, onOpenThread, onOpenSubtask }: SharedTaskActionsProps) {
-  const [replyOpen, setReplyOpen] = useState(false);
-  const [replyDraft, setReplyDraft] = useState("");
   const [confirming, setConfirming] = useState(false);
   const [doing, setDoing] = useState<string | null>(null);
   const inFlight = useRef(false);
@@ -243,67 +242,8 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
           {task.pendingPrompt && (
             <div style={{ fontSize: 12.5, color: "var(--warning-fg)" }}>{task.pendingPrompt}</div>
           )}
-          {!replyOpen ? (
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <button
-                type="button"
-                data-testid={`task-reply-open:${task.id}`}
-                className="btn btn--secondary btn--sm"
-                onClick={() => setReplyOpen(true)}
-              >
-                回复子任务
-              </button>
-              <button
-                type="button"
-                data-testid={`task-answer:${task.id}`}
-                className="btn btn--ghost btn--sm"
-                onClick={() => onOpenThread(task.parentThreadId)}
-              >
-                去父会话回复
-              </button>
-            </div>
-          ) : (
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <input
-                type="text"
-                data-testid={`task-reply-input:${task.id}`}
-                aria-label="回复子任务"
-                placeholder="输入回复给该子任务的补充说明…"
-                className="field"
-                style={{ flex: 1, minHeight: 32, fontSize: 12.5 }}
-                value={replyDraft}
-                onChange={e => setReplyDraft(e.target.value)}
-                onKeyDown={e => {
-                  if (e.key === "Enter" && replyDraft.trim()) {
-                    e.preventDefault();
-                    const text = replyDraft.trim();
-                    void runAction("reply", async () => {
-                      await source.replyToSubtask(task.id, text);
-                      setReplyDraft("");
-                      setReplyOpen(false);
-                    });
-                  }
-                }}
-              />
-              <ActionButton
-                type="button"
-                data-testid={`task-reply-send:${task.id}`}
-                className="btn btn--primary btn--sm"
-                disabled={busy || !replyDraft.trim()}
-                onClick={() => {
-                  const text = replyDraft.trim();
-                  if (!text) return;
-                  return runAction("reply", async () => {
-                    await source.replyToSubtask(task.id, text);
-                    setReplyDraft("");
-                    setReplyOpen(false);
-                  });
-                }}
-              >
-                {face("reply", "发送", "正在发送…")}
-              </ActionButton>
-            </div>
-          )}
+          <ReplyField key={task.question?.id} task={task} source={source} />
+          <Button testId={`task-answer:${task.id}`} label="去父会话回复" variant="tertiary" compact onClick={() => onOpenThread(task.parentThreadId)} />
         </div>
       )}
       {error && (

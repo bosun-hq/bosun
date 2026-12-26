@@ -5956,7 +5956,7 @@ A child agent may stop to ask the user something that is not a tool permission: 
 - **Answering from the parent card** sends an `answer` command **signed by the user's client device**, addressed to the target machine, with `origin: "user"`. The user never has to open the child session to answer.
 - **Provenance is part of every `user_message`.** `data.origin` is `"user"` (typed on a client; `data.from` is the client device id and the command signature is verified) or `"agent"` (sent by a parent agent through `task_send`/`spawn_task`; `data.from` is the parent thread id). bosund passes the provenance to the child runtime explicitly (a short header in the delivered turn: `[from the user via <device>]` or `[from the parent agent in <thread>]`), so a child can tell a relayed request from the user's own words and apply its own approval policy accordingly. A parent agent can never produce an `origin: "user"` message. Follow-ups and peer messages to an attempt the person gave up on (§8.1b) are `closed`.
 - **Answers are bound** like approvals: the signed `answer` carries the child `question` item id, `request` and `bind` (`sha256(canonical({request, questions, runtimeGen}))` over the full `questions` array, §3.3; fields in 5.2), so it cannot be replayed onto a different question. The target verifies the same way whether the answer was typed in the child thread or on the parent's card.
-- **`task_send` is never an answer.** An ordinary `task_send` (from the user or the parent agent) is delivered as a follow-up `user_message` with its provenance; it does not resolve a pending `question` and does not move the task out of `waiting_input`. Only a verified `answer` does.
+- **`task_send` answers only the question it names.** A question that a subtask asked with its report is an open question of the task card (`openQuestions`: `id`, `text`, `options`). A client answers it with a `task_send` that carries that id as `question`: the question closes, the task leaves `waiting_input` when no other question is open, and the subtask gets the answer as its next message. A question that is already answered is refused with `stale_question`. An ordinary `task_send` (from the user or the parent agent) is delivered as a follow-up `user_message` with its provenance; it does not resolve a pending `question` and does not move the task out of `waiting_input`. For a question in the session of the subtask, only a verified `answer` does.
 
 #### 8.3.1 Signed client follow-up admission (#208)
 
@@ -6692,8 +6692,8 @@ of the exact text sent to the ended attempt; `attachments`, `refs`,
 done and never-sent attempts have no `R`. The writer publishes `R` on the
 task card, recomputes it when applying the command, and rejects with
 the ordered reasons in §5.5. An ineligible attempt shape or digest
-mismatch returns `bind_mismatch`. An unresolved default returns
-`runtime_unavailable`. A changed digest triggers a card refresh. A refusal spends no retry, changes no attempt state and touches no workspace resource. A digest mismatch may re-emit the card, and the refusal is saved as the command's disposition, so the same command id returns it again.
+mismatch returns `bind_mismatch`. While the target publishes no default,
+`model` is `"default"` and the attempt again names no model. A changed digest triggers a card refresh. A refusal spends no retry, changes no attempt state and touches no workspace resource. A digest mismatch may re-emit the card, and the refusal is saved as the command's disposition, so the same command id returns it again.
 
 The `v` and `orchestrationVersion` of `R` are the version of the action, not of the spawn it leads to. A worktree retry is sent as spawn version 3 under either action version.
 

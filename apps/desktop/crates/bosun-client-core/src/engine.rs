@@ -582,6 +582,8 @@ pub enum ClientAction {
         thread_id: String,
         subtask_id: String,
         text: String,
+        /// The open question that this answers.
+        question: Option<String>,
     },
     CancelSubtask {
         thread_id: String,
@@ -5760,6 +5762,7 @@ impl ClientEngine {
                 thread_id,
                 subtask_id,
                 text,
+                question,
             } => {
                 if text.trim().is_empty() {
                     return Err(EngineError::InvalidInput(
@@ -5782,16 +5785,16 @@ impl ClientEngine {
                     (d.mode, mid)
                 };
                 if engine_mode == EngineMode::Live {
-                    self.send_live_command_and_await_ack(
-                        &parent_machine_id,
-                        &json!({
-                            "op": "task_send",
-                            "taskId": subtask_id,
-                            "thread": thread_id,
-                            "text": text,
-                        }),
-                    )
-                    .await?;
+                    let mut command = json!({
+                        "op": "task_send",
+                        "taskId": subtask_id,
+                        "thread": thread_id,
+                        "text": text,
+                    });
+                    if let Some(question) = question {
+                        command["question"] = json!(question);
+                    }
+                    self.send_live_command_and_await_ack(&parent_machine_id, &command).await?;
                 }
                 self.mutate(|d| {
                     let sub = d
@@ -8008,6 +8011,7 @@ impl ClientEngine {
             thread_id: thread_id.into(),
             subtask_id: subtask_id.into(),
             text: text.into(),
+            question: None,
         })
         .await?;
         Ok(())
@@ -12325,6 +12329,27 @@ const MACHINE_OPS: &[&str] = &[
     "thread_delete",
     "artifact_reply",
     "artifact_delete",
+    "webhook_create",
+    "webhook_list",
+    "webhook_pause",
+    "webhook_delete",
+    "webhook_ingest",
+    "plan_lifecycle_list",
+    "plan_lifecycle_update",
+    "plan_lifecycle_confirm",
+    "plan_lifecycle_request_revision",
+    "plan_lifecycle_pause",
+    "plan_lifecycle_resume",
+    "plan_lifecycle_complete",
+    "plan_lifecycle_cancel",
+    "child_decision_list",
+    "child_decision_answer",
+    "delivery_watch_list",
+    "delivery_watch_event",
+    "delivery_watch_cancel",
+    "browser_share_list",
+    "browser_share_create",
+    "browser_share_revoke",
 ];
 const MACHINE_SETTING_TTL_MS: i64 = 30_000;
 /// The same limit as in the browser (`MAX_WEB_SITE_ARCHIVE_BYTES`).
@@ -13122,6 +13147,10 @@ fn apply_verified_record_body(
                 can_retry: data["retry"]["action"].is_object(),
                 latest_output: latest_output.clone(),
                 offers: task_offers(&data, ts),
+                open_question: data["openQuestions"]
+                    .as_array()
+                    .and_then(|open| open.iter().find(|q| q["answer"].is_null() && q["id"].is_string()))
+                    .map(|q| json!({ "id": q["id"], "options": q["options"] })),
                 updated_at_ms: ts,
             };
             if let Some(existing) = d.state.subtasks.iter_mut().find(|s| s.id == task_id) {

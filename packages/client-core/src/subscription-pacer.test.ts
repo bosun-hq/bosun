@@ -54,6 +54,25 @@ describe("SubscriptionPacer", () => {
     expect(seconds).toBeLessThan(4);
   });
 
+  test("after a cut it asks half as often, and as before a minute later", () => {
+    const { pacer, sent, pass, ask, answer } = setup();
+    const inOneSecond = () => {
+      const before = sent.length;
+      for (let step = 0; step < 100; step++) {
+        pass(10);
+        for (const thread of sent) answer(thread);
+      }
+      return sent.length - before;
+    };
+    pacer.slowDown();
+    ask(...threads(100));
+    expect(inOneSecond()).toBeWithin(23, 28);
+    pass(60_000);
+    ask(...threads(200));
+    inOneSecond();
+    expect(inOneSecond()).toBeWithin(47, 53);
+  });
+
   test("a thread read again from an earlier place waits for its turn, before threads that did not start", () => {
     const { sent, pass, ask, answer } = setup();
     ask(...threads(30));

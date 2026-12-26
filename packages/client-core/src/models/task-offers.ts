@@ -95,7 +95,9 @@ export function retryConfirmation(
     again,
     ...(offer.profiled ? ["这次重试使用 DSH 执行配置，权限固定为「需确认」。确认就是你对这一次新尝试的同意，父线程里不会再出现审批卡片。"] : []),
     ...(project ? [`项目：${project}。这次批准的是 ${task.machine} 上以这个项目登记的目录，Bosun 不核对它是否还是上一次的同一个目录或检出。`] : []),
-    offer.modelIsDefault
+    offer.modelIsDefault && offer.model === "default"
+      ? `模型：${task.machine} 上 ${task.runtime} 的默认模型。`
+    : offer.modelIsDefault
       ? `模型：${offer.model}，是 ${task.machine} 上 ${task.runtime} 当前的默认模型。上一次尝试没有指定模型，这次会明确指定它，可能与上一次实际使用的模型不同。`
       : `模型：${offer.model}，与上一次尝试指定的相同。`,
     ...(offer.base === null

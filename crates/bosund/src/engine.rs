@@ -5379,7 +5379,11 @@ impl EngineTurnDispatcher {
                             _ => RunFailure::generic(
                                 FailureClass::RuntimeUnavailable,
                                 true,
-                                "无法启动运行时，请检查工作目录和运行时安装状态后重试。",
+                                if cwd.is_dir() {
+                                    "无法启动运行时，请检查工作目录和运行时安装状态后重试。"
+                                } else {
+                                    "这台机器上找不到这个会话的文件夹，可能已被移动或删除。放回原处后重试，或者换一个项目新建会话。"
+                                },
                             ),
                         };
                         let message = failure.message.clone();
@@ -23912,6 +23916,24 @@ done
         )
         .await;
         assert_eq!(send_task_reply["outcome"], "accepted", "task_send must succeed: {send_task_reply}");
+
+        // A reply that names the open question answers it, once. Any other reply leaves it open.
+        let options = vec!["Redis".to_owned(), "Memory".to_owned()];
+        let (_, question) = orch.raise_question(&spawned_task_id, "Which cache?", options, "agent").unwrap();
+        let reply_with = |question: Option<&str>, text: &str| {
+            json!({ "op": "task_send", "taskId": spawned_task_id, "thread": plan_tid, "text": text, "question": question })
+        };
+        call_client_cmd(&mut client, &bundle, &daemon, "cmd_not_an_answer", reply_with(None, "By the way")).await;
+        assert_eq!(orch.get_task(&spawned_task_id).unwrap().open_questions.len(), 1);
+        let answer = reply_with(Some(&question.id), "Redis");
+        let answered = call_client_cmd(&mut client, &bundle, &daemon, "cmd_answer", answer.clone()).await;
+        assert_eq!(answered["outcome"], "accepted", "{answered}");
+        assert_eq!(orch.get_question(&question.id).unwrap().answer.as_deref(), Some("Redis"));
+        let task = orch.get_task(&spawned_task_id).unwrap();
+        assert!(task.open_questions.is_empty());
+        assert_eq!(task.state, crate::protocol::TaskState::Running);
+        let again = call_client_cmd(&mut client, &bundle, &daemon, "cmd_answer_again", answer).await;
+        assert_eq!(again["reason"], "stale_question", "{again}");
 
         // 4b. `task_cancel` (exact keys: thread, task, attempt, origin="user") -> accepted!
         let cancel_task_reply = call_client_cmd(

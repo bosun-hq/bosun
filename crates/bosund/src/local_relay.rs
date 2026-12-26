@@ -2555,7 +2555,7 @@ impl LocalRelayBroker {
                 self.close_conn(conn_id, 1013, "not_ready");
                 return;
             }
-            tracing::info!(conn_id, device = %ch.device, account = %ch.account, "local relay peer authenticated");
+            tracing::info!(conn_id, device = %ch.device, "local relay peer authenticated");
 
             if let Some(conn) = state.conns.get_mut(&conn_id) {
                 conn.account = Some(ch.account.clone());

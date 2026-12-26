@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { LISTING_TTL_MS, projectKey, type BosunDataSource, type MachineId } from "@bosun/client-core";
-import type { ProjectWorkspaces } from "@bosun/protocol";
+import { ProtocolError, type ProjectWorkspaces } from "@bosun/protocol";
 
-interface Entry { listing?: ProjectWorkspaces; failed: boolean; at: number }
+interface Entry { listing?: ProjectWorkspaces; failed: boolean; noGit: boolean; at: number }
 
 const known = new WeakMap<BosunDataSource, Map<string, Entry>>();
 const entriesOf = (source: BosunDataSource) => known.get(source) ?? known.set(source, new Map()).get(source)!;
@@ -19,8 +19,10 @@ export function useProjectListing(source: BosunDataSource, target: { machineId: 
     const last = entries.get(key);
     if (!again && last?.listing && Date.now() - last.at < LISTING_TTL_MS) return;
     const answer = await source.machineTools.projectWorkspaces(machineId!, projectId!).then(
-      listing => ({ listing, failed: false }),
-      () => ({ ...(last?.listing && { listing: last.listing }), failed: true }),
+      listing => ({ listing, failed: false, noGit: false }),
+      (err: unknown) => err instanceof ProtocolError && err.code === "not_a_repo"
+        ? { failed: true, noGit: true }
+        : { ...(last?.listing && { listing: last.listing }), failed: true, noGit: last?.noGit ?? false },
     );
     entries.set(key, { ...answer, at: Date.now() });
     setAnswers(n => n + 1);
@@ -34,5 +36,5 @@ export function useProjectListing(source: BosunDataSource, target: { machineId: 
   }, [ask]);
 
   const entry = key ? entriesOf(source).get(key) : undefined;
-  return { listing: entry?.listing, failed: entry?.failed ?? false, recheck: () => void ask(true) };
+  return { listing: entry?.listing, failed: entry?.failed ?? false, noGit: entry?.noGit ?? false, recheck: () => void ask(true) };
 }

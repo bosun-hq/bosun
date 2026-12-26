@@ -23,6 +23,7 @@ import { keepFirstMessage, SendingBubble } from "../components/SendingMessages.t
 import { ThinkingLine } from "../components/ToolCalls.tsx";
 import { MobileComposer } from "../components/MobileComposer.tsx";
 import { Icon } from "../components/Icon.tsx";
+import { Button } from "../components/kit.tsx";
 import { useNewThreadWorkspace, WorkspacePill, WorkspaceSegments } from "../components/NewThreadWorkspace.tsx";
 import { ProjectPicker } from "../components/ProjectPicker.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
@@ -210,6 +211,11 @@ export function NewThreadScreen({
     startsScratch: Boolean(kept?.scratch || scope?.members.length === 0),
   });
   const scratch = workspace.current === "scratch";
+  // Its files were on a machine that is gone. Somewhere else it goes on only when the person says where.
+  const lastPlace = scope && members.length === 0 ? scope.chat?.location : undefined;
+  const folderGone = Boolean(
+    lastPlace && lastPlace.workspaceMode !== "scratch" && !workspace.picked && !allMachines.some(m => m.id === lastPlace.machineId),
+  );
   // Machines go away and lists change while the user writes. The draft must not end up in another repository.
   const written = Boolean(draft?.trim() || (attachments && attachments.length > 0));
   if (written && activeMachine && (!kept || (!kept.projectId && !kept.scratch && activeProject))) {
@@ -230,7 +236,7 @@ export function NewThreadScreen({
   const links = pickedLinks.filter(id => linkable.some(t => t.id === id));
   const chatUnsupported = Boolean(project && activeMachine && !activeMachine.supportsProjectChat);
   const machineOffline = isMachineOffline(activeMachine ?? undefined, connection === "connected");
-  const canStart = Boolean(activeMachine && effectiveChoice && hasTarget && workspace.complete && !chatUnsupported && !machineOffline && !machineGone);
+  const canStart = Boolean(activeMachine && effectiveChoice && hasTarget && workspace.complete && !chatUnsupported && !machineOffline && !machineGone && !folderGone);
   const projectGone = Boolean(kept?.projectId && hasProjects && !activeProject && !scratch);
   const missingRepository = Boolean(activeMachine && members.length > 0 && !hasProjects && !scratch);
   const remote = projectRemote(members, allMachines);
@@ -314,6 +320,8 @@ export function NewThreadScreen({
     ? null
     : machineGone
       ? `${activeMachine.name} 已经不在账号里，请换一台机器。`
+    : folderGone
+      ? `${scope!.name} 的文件夹在 ${lastPlace!.machineName} 上，那台机器已经不在账号里。请先选择在哪里继续。`
     : machineOffline
       ? `${activeMachine.name} 离线，上线后才能开始。也可以换一台机器。`
       : projectGone
@@ -328,6 +336,9 @@ export function NewThreadScreen({
   const machineHint = (machineNote || canAdd) && (
     <div className="bosun-new-thread__machine-note" data-testid="new-thread-machine-note">
       {machineNote && <span role="status">{machineNote}</span>}
+      {folderGone && (
+        <Button testId="new-thread-pick-place" label="选择项目" variant="secondary" compact onClick={() => setProjectSheetOpen(true)} />
+      )}
       {canAdd && (
         <button type="button" className="btn btn--secondary btn--sm" data-testid="new-thread-add-repository" onClick={() => setAdding({ machineId: activeMachine!.id, ...(missingRepository && remote ? { repository: remote } : {}) })}>
           {missingRepository ? "克隆到这台机器" : "添加仓库"}

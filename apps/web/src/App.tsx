@@ -1676,6 +1676,7 @@ function BosunShell({
       <LocalMachineModal
         step={source.localMachine?.()?.step}
         otherAccount={localMachineOffer === "otherAccount"}
+        connected={source.connection() === "connected"}
         onAnswer={allow =>
           allow && localMachineOffer === "otherAccount" && source.switchLocalMachineAccount
             ? source.switchLocalMachineAccount()
@@ -1696,7 +1697,9 @@ function BosunShell({
 
   // Once per computer. Without an account its agents are all there is, so the page waits for them.
   const thisComputer = source.machines().find(m => m.isLocal);
-  if (source.agentSetupPending?.() && !askingLocalMachine && !source.localMachine?.()?.step && (thisComputer || isNativeLocal)) {
+  // Who already has conversations here knows them.
+  const usedHere = source.threads().some(t => !thisComputer || t.location.machineId === thisComputer.id);
+  if (source.agentSetupPending?.() && !usedHere && !askingLocalMachine && !source.localMachine?.()?.step && (thisComputer || isNativeLocal)) {
     return withThreadActions(
       <div className="bosun-desktop-app" data-testid="bosun-app-shell">
         <AgentSetupPage

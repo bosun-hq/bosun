@@ -10,7 +10,7 @@ use crate::approvals::sha256_b64u;
 use crate::crypto::{canonicalize_value, DeviceRole};
 use crate::engine::EngineShared;
 use crate::engine_dispatch::{publish_message, steer_message};
-use crate::orchestration::SubtaskRecord;
+use crate::orchestration::{OrchestrationError, SubtaskRecord};
 use crate::protocol::{PermissionMode, QueueVia, RuntimeId, TaskState};
 use crate::queue::QueueEngine;
 use crate::task_refs;
@@ -264,6 +264,16 @@ pub(crate) async fn receive(
     }
     if task.state == TaskState::Cancelled {
         return Err("cancelled");
+    }
+    if let Some(question) = body["question"].as_str().filter(|_| is_client) {
+        let (task, _) = orch.answer_question(&task.task_id, question, text, "the user").map_err(|err| match err {
+            OrchestrationError::QuestionNotFound { .. } | OrchestrationError::QuestionAlreadyAnswered(_) => "stale_question",
+            OrchestrationError::IllegalTransition { .. } => "closed",
+            _ => "unavailable",
+        })?;
+        crate::engine::emit_task_card_if_tracked(shared, &orch, &task);
+        shared.task_wait_notify.notify_waiters();
+        return Ok((task.child_thread, "queued", None));
     }
     let steer = body["delivery"] == "steer" || body["steer"] == true;
     if !takes_follow_ups(task.state) && task.state != TaskState::Accepted {

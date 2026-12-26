@@ -50,6 +50,7 @@ use crate::local_relay::{
     InProcessRelayClient, LocalAccountUpgradeRequest, LocalRelayBroker, UpgradeAccountFn,
 };
 use crate::protocol::{CommandEnvelope, MAX_ENVELOPE_BYTES, PROTOCOL_VERSION};
+use crate::relay_backlog::Backlog;
 use crate::relay::{BackoffSchedule, HEARTBEAT_INTERVAL, INITIAL_BACKOFF, MAX_BACKOFF};
 
 /// Maximum relay URL length permitted on the wire (`local-relay.ts`: 2,048).
@@ -2769,6 +2770,7 @@ async fn run_remote_session_loop(
     let endpoint = parsed.endpoint();
     let expected_origin_str = parsed.origin();
     let mut backoff = BackoffSchedule::new(opts.initial_backoff, opts.max_backoff);
+    let mut backlog = Backlog::new();
     let mut session_gen: u64 = 0;
 
     loop {
@@ -2938,6 +2940,14 @@ async fn run_remote_session_loop(
                                         }
                                         continue;
                                     }
+                                    let Some(out_text) = backlog.hold(out_text) else { continue };
+                                    opts.pace.sent();
+                                    if let Err(err) = ws_tx.send(Message::Text(out_text)).await {
+                                        break SessionDisconnect::TransportError(err.to_string());
+                                    }
+                                }
+                                _ = backlog.ready(&opts.pace), if !backlog.is_empty() => {
+                                    let Some(out_text) = backlog.next() else { continue };
                                     opts.pace.sent();
                                     if let Err(err) = ws_tx.send(Message::Text(out_text)).await {
                                         break SessionDisconnect::TransportError(err.to_string());
@@ -3013,6 +3023,7 @@ async fn run_remote_session_loop(
         // Drain stale outbound frames queued for the dead session so reconnect starts cleanly.
         if had_session {
             while outbound_rx.try_recv().is_ok() {}
+            backlog.clear();
         }
 
         let delay = match disconnect {
@@ -3055,7 +3066,7 @@ async fn run_remote_session_loop(
                 opts.max_backoff
             }
             SessionDisconnect::Closed { code, reason } => {
-                if reason == "message rate limit" {
+                if code == Some(1013) {
                     warn!("the relay closed the connection because of too many messages");
                     opts.pace.slow_down();
                 }

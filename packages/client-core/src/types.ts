@@ -760,6 +760,12 @@ export type SubtaskPhase =
   | "failed"
   | "cancelled";
 
+export interface TaskQuestion {
+  id: string;
+  /** Empty when only a written answer fits. */
+  options: string[];
+}
+
 export interface SubtaskItem {
   kind: "subtask";
   id: string;
@@ -790,6 +796,8 @@ export interface SubtaskItem {
   usagePause?: UsagePause;
   summary: string;
   pendingPrompt?: string;
+  /** It asked `pendingPrompt` itself. A reply that names this answers it. */
+  question?: TaskQuestion;
   updatedAt: number;
   ts: number;
 }
@@ -1274,7 +1282,7 @@ export interface BosunDataSource {
   /** Has the machine delete a provided secret before its time. */
   deleteSecret?(threadId: ThreadId, itemId: string): Promise<void>;
 
-  replyToSubtask(subtaskId: string, text: string): Promise<void>;
+  replyToSubtask(subtaskId: string, text: string, question?: string): Promise<void>;
   approveSubtask(subtaskId: string, decision: "approve_once" | "decline"): Promise<void>;
   cancelSubtask(subtaskId: string): Promise<void>;
   retrySubtask?(subtaskId: string): Promise<void>;
@@ -1413,6 +1421,8 @@ export interface BosunDataSource {
   cancelWake?(jobId: string): Promise<void>;
   deleteWake?(jobId: string): Promise<void>;
 
+  /** Reads the plans, decisions, webhooks and shared browsers of the machines again. */
+  refreshAutomation?(machineId?: MachineId): Promise<void>;
   webhookBindings?(): WebhookBindingRecord[];
   createWebhook?(input: CreateWebhookInput): Promise<WebhookBindingRecord>;
   ingestWebhook?(input: IngestWebhookInput): Promise<WebhookIngestOutcomeRecord>;

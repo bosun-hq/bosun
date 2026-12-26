@@ -73,7 +73,7 @@ impl Enrollment {
             if staging.is_some_and(|staging| staging.endpoint() != paired) {
                 return Err(PairError::invalid("Linux staging requires a staging pairing"));
             }
-            return if if_needed { Ok(None) } else { Err(PairError::new("already_paired", "machine is already paired")) };
+            return if if_needed { Ok(None) } else { Err(PairError::new("already_paired", "this machine still has an account; run `bosun sign-out` first, then pair it again")) };
         }
         let device = load_or_create_identity(&paths).map_err(failed)?;
         let config = load_or_create_config(&paths, &device).map_err(failed)?;
