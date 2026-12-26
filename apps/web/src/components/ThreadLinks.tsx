@@ -148,7 +148,7 @@ export function LinkThreadsDialog({
           </button>
         </header>
         <div className="bosun-modal__body">
-          <p className="bosun-new-project__caption">Agent 会看到关联线程的名称、状态和结论，看不到对话。</p>
+          <p className="bosun-new-project__caption">智能体会看到关联线程的名称、状态和结论，看不到对话。</p>
           <div className="bosun-folders">
             <div className="bosun-link-threads__search">
               <SearchInput
@@ -222,7 +222,7 @@ export function ThreadLinksDialog({
       // A linked thread can always be unlinked here, also when it left the project since.
       choices={[...linked, ...linkChoices(source, homes, thread).filter(t => !linked.includes(t))]}
       linked={new Set(linked.map(t => t.id))}
-      note={offline ? `${thread?.location.machineName ?? "这台机器"} 离线，上线后 Agent 才会知道。` : null}
+      note={offline ? `${thread?.location.machineName ?? "这台机器"} 离线，上线后智能体才会知道。` : null}
       onChange={(other, on) => source.linkThread!(threadId, other, on)}
       onClose={onClose}
     />

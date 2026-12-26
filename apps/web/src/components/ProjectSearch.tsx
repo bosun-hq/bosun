@@ -95,7 +95,7 @@ export function ProjectSearch({
                   {hit.thread && <RuntimeLogo runtime={hit.thread.location.runtime} size={13} />}
                   <span className="truncate bosun-task-row__meta">
                     {[
-                      hit.from === "user" ? "你的消息" : hit.from === "agent" ? "Agent 的消息" : LABEL[hit.kind],
+                      hit.from === "user" ? "你的消息" : hit.from === "agent" ? "智能体的消息" : LABEL[hit.kind],
                       hit.thread?.location.machineName,
                     ].filter(Boolean).join(" · ")}
                   </span>

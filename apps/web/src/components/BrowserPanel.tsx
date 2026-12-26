@@ -54,7 +54,7 @@ export function BrowserPanel({ source, thread, tab, onPick }: {
     const text = !reachable ? "现在连不上这台机器上的服务。"
       : !loaded ? "正在查找服务…"
       : tab.port !== undefined ? `:${tab.port} 上的服务已经停了。`
-      : "本线程没有正在运行的服务。Agent 启动网页服务后，会出现在这里。";
+      : "本线程没有正在运行的服务。智能体启动网页服务后，会出现在这里。";
     return (
       <div className="browser-panel browser-panel--empty" data-testid="browser-panel" role="status">
         <span>{text}</span>

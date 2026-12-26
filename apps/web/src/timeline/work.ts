@@ -211,7 +211,8 @@ export function timelineRows(items: readonly TimelineItem[], working: boolean): 
       const edits = item.steps.flatMap(step => step.diff
         ? [{ id: step.id, path: step.diff.path, kind: step.diff.kind, status: step.status, diff: step.diff }]
         : []);
-      const calls = item.steps.filter(step => !step.diff).map(callOf);
+      const calls = item.steps.filter(step => !step.diff).map((step): ToolCall =>
+        ({ ...callOf(step), ...(item.steps.length === 1 ? { startedAt: item.ts } : {}) }));
       if (calls.length) {
         closeChanges();
         inTurn = index > lastTurn;

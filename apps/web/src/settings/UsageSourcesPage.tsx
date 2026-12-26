@@ -15,7 +15,7 @@ import { machinesInUse } from "../state/machine-roster.ts";
 import "../styles/settings.css";
 
 const CHART_STYLES: readonly { id: UsageChartStyle; label: string }[] = [
-  { id: "swimlanes", label: "多 Agent 泳道" }, { id: "stacked", label: "交互堆叠细柱" }, { id: "cumulative_matrix", label: "累计与矩阵" },
+  { id: "swimlanes", label: "多智能体泳道" }, { id: "stacked", label: "交互堆叠细柱" }, { id: "cumulative_matrix", label: "累计与矩阵" },
 ];
 type Report = NonNullable<Machine["usageSources"]>[number];
 
@@ -92,13 +92,13 @@ export function useUsageAccess(machines: readonly Machine[], tools: MachineTools
   return { saving, error, allowed, set, available: asked.length > 0 };
 }
 
-export const USAGE_ACCESS_TEXT = "允许 Bosun 从本机全局读取所选 Agent 的会话历史与登录信息，用于统计费用、token 与额度。关闭后立即停止读取并隐藏对应数据。";
+export const USAGE_ACCESS_TEXT = "允许 Bosun 从本机全局读取所选智能体的会话历史与登录信息，用于统计费用、token 与额度。关闭后立即停止读取并隐藏对应数据。";
 
 /** The same switches on a phone's own page. */
 export function PhoneUsageAccess({ machines, tools }: { machines: readonly Machine[]; tools: MachineTools }) {
   const access = useUsageAccess(machines, tools);
   return <>
-    <Group label="Agent 用量访问权限" note={access.available ? USAGE_ACCESS_TEXT : "连接上报用量权限的机器后，可在这里修改。"}>
+    <Group label="智能体用量访问权限" note={access.available ? USAGE_ACCESS_TEXT : "连接上报用量权限的机器后，可在这里修改。"}>
       {usageAgents(machines).map(id => (
         <div key={id} className="settings-row settings-row--icon">
           <RuntimeLogo runtime={id} size={24} />
@@ -115,7 +115,7 @@ export function PhoneUsageAccess({ machines, tools }: { machines: readonly Machi
 function UsageAccess({ machines, tools }: { machines: readonly Machine[]; tools: MachineTools }) {
   const access = useUsageAccess(machines, tools);
   return (
-    <Section title="Agent 用量访问权限">
+    <Section title="智能体用量访问权限">
       <div data-testid="settings-usage-consent">
         <p className="set-note">{USAGE_ACCESS_TEXT}</p>
         {usageAgents(machines).map(id => (
@@ -147,7 +147,7 @@ function HistoryImport({ machine, tools, last }: { machine: Machine; tools: Mach
     : running ? "正在后台导入历史用量，可以离开此页。"
     : failed || machine.usageImport === "failed" ? "历史用量导入失败，可重试。"
     : machine.usageImport === "complete" ? "上次导入已完成。再次导入可更新历史统计。"
-    : "读取所选机器上已启用 Agent 的本地历史用量。";
+    : "读取所选机器上已启用智能体的本地历史用量。";
   return (
     <Row label={machine.name} detail={detail} last={last}>
       <Button testId={`usage-import-start:${machine.id}`} label="导入历史用量" busyLabel="导入中…" busy={sending || running} compact

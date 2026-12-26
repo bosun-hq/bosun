@@ -319,7 +319,7 @@ describe("Bosun Mobile Web PWA", () => {
         />
       </PreferencesProvider>,
     );
-    expect(screen.getByTestId("no-runtime-trigger")).toHaveTextContent("去机器页启用或登录");
+    expect(screen.getByTestId("no-runtime-trigger")).toHaveTextContent("去设置里启用或登录");
   });
 
   it("renders UsageTab cost/tokens/limits views with compact formatting and chart style switching", () => {
@@ -1747,7 +1747,7 @@ describe("Bosun Mobile Web PWA", () => {
     const attachedNoRt = makeSource([noRuntimeMachine]);
     const { unmount: unmountNoRt } = render(<App initialSource={attachedNoRt.source} />);
     const noRtPill = screen.getByTestId("no-runtime-trigger");
-    expect(noRtPill).toHaveTextContent("去机器页启用或登录");
+    expect(noRtPill).toHaveTextContent("去设置里启用或登录");
     expect(screen.queryByTestId("new-thread-project-btn")).not.toBeInTheDocument();
     fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "无运行时草稿" } });
     expect(screen.getByTestId("send-btn")).toBeDisabled();
@@ -1755,8 +1755,7 @@ describe("Bosun Mobile Web PWA", () => {
     expect(attachedNoRt.created).toHaveLength(0);
     // Clicking orange setup pill navigates to that machine's settings page, and closing restores draft
     fireEvent.click(noRtPill);
-    expect(screen.getByTestId("settings-machine-page")).toBeInTheDocument();
-    expect(screen.getByTestId("settings-machine-crumb")).toHaveTextContent("Workstation Mini");
+    expect(screen.getByTestId("settings-runtimes-page")).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("chat-settings-close"));
     expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("无运行时草稿");
     unmountNoRt();
@@ -2185,7 +2184,7 @@ describe("Bosun Mobile Web PWA", () => {
       return { base, source, pushAlert };
     };
 
-    // 1. Desktop: default notifyShowContent=false hides title/command plaintext; toggling true reveals locally; muting suppresses!
+    // 1. Desktop: default notifyShowContent=false names the thread and hides the command; toggling true reveals locally; muting suppresses!
     setDesktopViewport();
     const accA = makeAlertSource("acc_alpha");
     const { unmount: unmountA } = render(<App initialSource={accA.source} />);
@@ -2196,8 +2195,8 @@ describe("Bosun Mobile Web PWA", () => {
       accA.pushAlert("att_secret_1", "thr_web_push", "Secret PR Thread", "rm -rf /sensitive/command");
     });
     const banner1 = await screen.findByTestId("notify-banner:att_secret_1");
-    expect(banner1).toHaveTextContent("有新的待处理提醒");
-    expect(banner1.textContent).not.toContain("Secret PR Thread");
+    expect(banner1).toHaveTextContent("Secret PR Thread");
+    expect(banner1).toHaveTextContent("等你批准");
     expect(banner1.textContent).not.toContain("rm -rf /sensitive/command");
 
     // Enable `notifyShowContent` in Settings -> local banner immediately shows content!
@@ -2237,8 +2236,7 @@ describe("Bosun Mobile Web PWA", () => {
       accB.pushAlert("att_beta_1", "thr_web_push", "Beta Account Alert", "isolated from alpha mute");
     });
     const betaBanner = await screen.findByTestId("notify-banner:att_beta_1");
-    expect(betaBanner).toHaveTextContent("有新的待处理提醒");
-    expect(betaBanner.textContent).not.toContain("Beta Account Alert");
+    expect(betaBanner).toHaveTextContent("等你批准");
     expect(betaBanner.textContent).not.toContain("isolated from alpha mute");
 
     // Account B opts in locally via mobile Settings -> Notifications, and sees its own alert content
@@ -2260,8 +2258,7 @@ describe("Bosun Mobile Web PWA", () => {
       accC.pushAlert("att_gamma_1", "thr_web_push", "Gamma Private Alert", "secret gamma command");
     });
     const gammaBanner = await screen.findByTestId("notify-banner:att_gamma_1");
-    expect(gammaBanner).toHaveTextContent("有新的待处理提醒");
-    expect(gammaBanner.textContent).not.toContain("Gamma Private Alert");
+    expect(gammaBanner).toHaveTextContent("等你批准");
     expect(gammaBanner.textContent).not.toContain("secret gamma command");
     unmountC();
     accC.base.close();
@@ -2546,17 +2543,18 @@ describe("Bosun Mobile Web PWA", () => {
     fireEvent.click(screen.getByTestId("sidebar-settings-btn"));
     fireEvent.click(screen.getByTestId("settings-nav:machines"));
     expect(document.querySelectorAll("select").length).toBe(0);
-    const cleanupCombo = screen.getByTestId("settings-workspace-cleanup");
+    fireEvent.click(screen.getByTestId("settings-machine-cleanup-link"));
+    const cleanupCombo = screen.getByTestId("settings-project-cleanup:dev_macbook_pro");
     fireEvent.click(cleanupCombo);
-    const cleanupMenu = screen.getByTestId("settings-workspace-cleanup:menu");
+    const cleanupMenu = screen.getByTestId("settings-project-cleanup:dev_macbook_pro:menu");
     expect(cleanupMenu.parentElement).toBe(document.body);
     fireEvent.keyDown(window, { key: "Escape" });
-    expect(screen.queryByTestId("settings-workspace-cleanup:menu")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("settings-project-cleanup:dev_macbook_pro:menu")).not.toBeInTheDocument();
     expect(screen.getByTestId("chat-settings")).toBeInTheDocument();
     // Reopen and pick 6h
     fireEvent.click(cleanupCombo);
-    fireEvent.click(screen.getByTestId("settings-workspace-cleanup:6h"));
-    expect(screen.getByTestId("settings-workspace-cleanup")).toHaveTextContent("6 小时后");
+    fireEvent.click(screen.getByTestId("settings-project-cleanup:dev_macbook_pro:6h"));
+    expect(screen.getByTestId("settings-project-cleanup:dev_macbook_pro")).toHaveTextContent("6 小时后");
     fireEvent.click(screen.getByTestId("chat-settings-close"));
 
     // Verify CSS hygiene: inner composite & palette inputs + standalone .field/.bosun-orch-textarea use rounded focus ring,

@@ -1454,7 +1454,10 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
   machines(): Machine[] {
     if (!this.snapshot) return [];
     const projects = this.snapshot.state.projects ?? [];
-    return (this.snapshot.state.machines ?? []).map(m => {
+    // Always in the same order, whichever machine answers first after a start.
+    const ordered = [...(this.snapshot.state.machines ?? [])]
+      .sort((a, b) => Number(Boolean(b.isLocal)) - Number(Boolean(a.isLocal)) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+    return ordered.map(m => {
       const mProjects = projects
         .filter(p => p.machineId === m.id)
         .map(p => ({

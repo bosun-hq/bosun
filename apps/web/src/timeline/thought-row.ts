@@ -49,7 +49,7 @@ export function liveThoughtPreview(text: string | undefined): string | undefined
     if (clean) last = clean;
   }
   if (last) return last;
-  const line = text.split("\n").findLast(value => value.trim() !== "")?.trim();
+  const line = text.split("\n").findLast(value => value.trim() !== "")?.replace(/\*\*|__|`/g, "").trim();
   if (!line) return undefined;
   const chars = Array.from(line.slice(0, 161)).slice(0, 81);
   return chars.length > 80 ? `${chars.slice(0, 80).join("")}…` : line;

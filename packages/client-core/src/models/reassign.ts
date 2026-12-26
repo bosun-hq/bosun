@@ -285,6 +285,8 @@ const ENDED: ReadonlySet<SubtaskItem["state"]> = new Set(["done", "failed", "can
 
 /** What removing this machine leaves to do, when it holds an attempt that has not ended for sure. */
 export function removalNote(subtasks: readonly SubtaskItem[], machineId: MachineId): string | undefined {
-  const holds = subtasks.some(task => (task.machineId === machineId && !ENDED.has(task.state)) || task.moves?.retirement?.target === machineId);
-  return holds ? "移除后，这些任务需要在任务卡上放弃原尝试，才能继续。" : undefined;
+  const holds = subtasks.filter(task => (task.machineId === machineId && !ENDED.has(task.state)) || task.moves?.retirement?.target === machineId);
+  if (!holds.length) return undefined;
+  const names = holds.slice(0, 3).map(task => `“${task.title}”`).join("、");
+  return `移除后，${names}${holds.length > 3 ? ` 等 ${holds.length} 个任务` : ""}需要在任务卡上放弃原尝试，才能继续。`;
 }

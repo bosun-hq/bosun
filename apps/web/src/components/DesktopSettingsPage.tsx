@@ -54,7 +54,7 @@ export type DesktopSettingsSection =
   | "import"
   | "about";
 
-const NAV_GROUPS = ["账号", "Agent 与环境", "应用", "数据与工具"] as const;
+const NAV_GROUPS = ["账号", "智能体与环境", "应用", "数据与工具"] as const;
 
 interface NavItem {
   id: DesktopSettingsPageId;
@@ -656,7 +656,7 @@ export function DesktopSettingsPage({
                       )}
                     </div>
                   </SettingSection>
-                ) : !(localPending && activeMachine === thisComputer) && <MachinePage source={source} machine={activeMachine} />}
+                ) : !(localPending && activeMachine === thisComputer) && <MachinePage source={source} machine={activeMachine} onOpenProjects={() => setSection("projects")} />}
               </div>
             )}
 

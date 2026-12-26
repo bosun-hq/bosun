@@ -113,6 +113,9 @@ function rowSpacing({ kind }: TimelineRow): "message" | "work" | "card" {
   return kind === "thought" || kind === "calls" || kind === "files" || kind === "rollup" || kind === "drawing" ? "work" : "card";
 }
 
+/** From then on an open request keeps its place. */
+const CARD_SETTLES_MS = 600;
+
 export function ThreadScreen({
   source,
   threadId,
@@ -186,7 +189,7 @@ export function ThreadScreen({
   onOpenArtifact?: (threadId: ThreadId, artifactId: string) => void;
   onNewThread?: () => void;
   onToggleTerminal?: () => void;
-  onOpenMachineSettings: (machineId: string) => void;
+  onOpenMachineSettings: (machineId: string, page?: "machines" | "runtimes") => void;
   onOpenUsage?: () => void;
   onOpenProjectTool?: (threadId: ThreadId, tool: ProjectTool) => void;
   /** Asks for another machine, or goes on with a move that stopped. */
@@ -261,7 +264,57 @@ export function ThreadScreen({
     following.current = on;
     setAwayFromNewest(!on);
   };
+  // The open request stays where it is while more of them arrive, so that its buttons do not move under the pointer.
+  const held = useRef<{ id: string; top: number; height: number; since: number } | null>(null);
+  // Read when something changed its size, not only while rendering.
+  const openCardId = useRef<string | undefined>(undefined);
+  openCardId.current = openApproval?.id;
+  const openCard = () => {
+    const id = openCardId.current;
+    const el = scrollRef.current;
+    const card = el && id && document.getElementById(`timeline-item-${id}`);
+    return card ? { id, top: card.getBoundingClientRect().top - el.getBoundingClientRect().top, height: card.offsetHeight, since: performance.now() } : null;
+  };
+  const holdCard = (): boolean => {
+    const el = scrollRef.current;
+    const at = held.current;
+    const card = at && openCard();
+    if (!el || !at || card?.id !== at.id) return false;
+    // The thread still takes its places around a card that just came, and a card takes no press that early.
+    if (performance.now() - at.since < CARD_SETTLES_MS) return false;
+    // Its buttons are at its end. Out of view, they can move.
+    if (following.current && at.top + at.height > el.clientHeight + 1) return false;
+    if (Math.abs(card.top - at.top) >= 1) {
+      el.scrollTop += card.top - at.top;
+      // A short thread has nothing to scroll: the space above it keeps its height instead.
+      const rest = (openCard()?.top ?? at.top) - at.top;
+      const body = el.querySelector<HTMLElement>(":scope > .timeline--desktop");
+      if (body && Math.abs(rest) >= 1) {
+        const space = body.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop;
+        body.style.marginTop = `${Math.max(0, space - rest)}px`;
+      }
+      lastTop.current = el.scrollTop;
+    }
+    if (following.current) setAwayFromNewest(el.scrollHeight - el.scrollTop - el.clientHeight > 2);
+    return true;
+  };
+  const releaseCard = () => {
+    held.current = null;
+    scrollRef.current?.querySelector<HTMLElement>(":scope > .timeline--desktop")?.style.removeProperty("margin-top");
+  };
   const showNewest = () => {
+    if (holdCard()) return;
+    const before = held.current;
+    if (before) {
+      releaseCard();
+      setAwayFromNewest(!following.current);
+    }
+    showEnd();
+    const el = scrollRef.current;
+    const card = openCard();
+    if (el && card && card.top + card.height > 0 && card.top + card.height <= el.clientHeight + 1) held.current = { ...card, since: before?.id === card.id ? before.since : card.since };
+  };
+  const showEnd = () => {
     const el = scrollRef.current;
     if (!el) return;
     if (el.scrollHeight <= el.clientHeight) {
@@ -274,6 +327,7 @@ export function ThreadScreen({
     lastTop.current = el.scrollTop;
   };
   const goToNewest = () => {
+    releaseCard();
     follow(true);
     showNewest();
   };
@@ -340,9 +394,9 @@ export function ThreadScreen({
   }, [threadId, shown]);
 
   // What arrives while the thread is on the screen is read.
-  const unread = (snapshot?.summary.unread ?? 0) > 0;
+  const unread = snapshot?.summary.unread ?? 0;
   useEffect(() => {
-    if (!unread) return;
+    if (unread === 0) return;
     const read = () => {
       if (document.visibilityState === "visible") void source.markThreadRead?.(threadId);
     };
@@ -885,6 +939,8 @@ export function ThreadScreen({
           const below = el.scrollHeight - el.scrollTop - el.clientHeight;
           const up = el.scrollTop < lastTop.current;
           lastTop.current = el.scrollTop;
+          const card = held.current && openCard();
+          if (card) held.current = { ...card, since: held.current!.since };
           if (below < 2 || (!up && below < 80)) follow(true);
           else if (up) follow(false);
         }}
@@ -894,6 +950,7 @@ export function ThreadScreen({
           if (toggle?.getAttribute("aria-expanded") !== "false" || toggle.hasAttribute("aria-haspopup")) return;
           const el = e.currentTarget;
           following.current = false;
+          held.current = null;
           requestAnimationFrame(() => follow(el.scrollHeight - el.scrollTop - el.clientHeight < 2));
         }}
       >
@@ -935,6 +992,24 @@ export function ThreadScreen({
           {sending.map(message => (
             <SendingBubble key={message.id} text={message.text} files={message.files} {...(message.delivered ? { state: "已送达" } : {})} />
           ))}
+
+          {/* After the requests: above the composer it would push them up under the pointer. */}
+          {pendingApprovals.length >= 2 && (
+            <div className="bosun-approval-dock">
+              <ApprovalReviewControl
+                pendingItems={pendingApprovals}
+                busy={batchBusy}
+                onApproveSelected={handleBatchApprove}
+                onDeclineAll={handleDeclineAll}
+              />
+              <ApprovalBatchBar
+                pendingItems={pendingApprovals}
+                busy={batchBusy}
+                onInspect={jumpToItem}
+                onApproveGroup={itemsToApprove => handleBatchApprove(itemsToApprove, "approve_once")}
+              />
+            </div>
+          )}
         </div>
         </MessageLinksContext.Provider>
         {awayFromNewest && (
@@ -958,26 +1033,6 @@ export function ThreadScreen({
             keys={desktop && !secondary && paneFocused}
             onAnswer={(id, answer) => source.answerQuestion(threadId, id, answer)}
           />
-        </div>
-      )}
-
-      {/* Understated approval review & exact-matching-scope batch bars immediately above composer (`apps/client/src/ui/ThreadView.tsx`) */}
-      {pendingApprovals.length >= 2 && (
-        <div className={desktop ? "bosun-approval-dock bosun-approval-dock--desktop" : "bosun-approval-dock"}>
-          <div className="composer-inner" style={{ gap: 6 }}>
-            <ApprovalReviewControl
-              pendingItems={pendingApprovals}
-              busy={batchBusy}
-              onApproveSelected={handleBatchApprove}
-              onDeclineAll={handleDeclineAll}
-            />
-            <ApprovalBatchBar
-              pendingItems={pendingApprovals}
-              busy={batchBusy}
-              onInspect={jumpToItem}
-              onApproveGroup={itemsToApprove => handleBatchApprove(itemsToApprove, "approve_once")}
-            />
-          </div>
         </div>
       )}
 
@@ -1014,7 +1069,7 @@ export function ThreadScreen({
       ) : missingWorktree ? (
         <MissingWorktreeBar desktop={desktop} onNewThread={onNewThread} />
       ) : runtimeDisabled ? (
-        <DisabledRuntimeNotice source={source} machine={machine!} runtimeId={location.runtimeId} runtime={location.runtime} desktop={desktop} />
+        <DisabledRuntimeNotice source={source} machine={machine!} runtimeId={location.runtimeId} runtime={location.runtime} desktop={desktop} running={summary.running} onStop={() => source.interrupt(threadId)} />
       ) : (
       <MobileComposer
         machine={machine}
@@ -1099,7 +1154,7 @@ export function ThreadScreen({
         onInterrupt={() => source.interrupt(threadId)}
         {...(onNewThread ? { onNewThread } : {})}
         {...(onToggleTerminal ? { onToggleTerminal } : {})}
-        onOpenMachineSettings={() => onOpenMachineSettings(summary.location.machineId)}
+        onOpenMachineSettings={() => onOpenMachineSettings(summary.location.machineId, "runtimes")}
         onRecheckRuntimes={source.refreshRuntimes ? () => source.refreshRuntimes!(summary.location.machineId) : undefined}
         {...(limits.strip
           ? {

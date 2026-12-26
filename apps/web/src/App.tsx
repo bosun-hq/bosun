@@ -69,6 +69,7 @@ import {
 import { NewDeviceNotice } from "./components/AccountDevices.tsx";
 import { AgentSetupPage } from "./components/AgentSetupPage.tsx";
 import { LocalMachineFaultNotice, LocalMachineModal } from "./components/LocalMachineModal.tsx";
+import { waitingWord } from "./components/sidebar-model.ts";
 import { NotificationBanners, type LocalNotificationBanner } from "./components/NotificationBanners.tsx";
 import { MobileDockNav } from "./components/Primitives.tsx";
 import { SessionCheckSkeleton } from "./components/SessionSkeleton.tsx";
@@ -696,7 +697,10 @@ function BosunShell({
       return;
     }
     const visibleThreadIds = new Set<ThreadId>();
-    if (!desktopSettings && !creatingThread && tab === "threads") {
+    // The page of a project without a main chat covers the thread that was open before.
+    const covered = emptyProjectKey !== null
+      && buildProjectHomes(activeSource.machines(), activeSource.threads()).byKey.has(emptyProjectKey);
+    if (!desktopSettings && !creatingThread && tab === "threads" && !covered) {
       if (isDesktop) {
         const allT = activeSource.threads();
         const topT = allT.filter(t => !t.parentThreadId);
@@ -726,6 +730,7 @@ function BosunShell({
         itemId: item.itemId,
         title: item.threadTitle || item.title,
         body: item.subtitle || item.title,
+        ask: item.kind === "task_request" ? "等你接受" : `等你${waitingWord(item)}`,
         ts: item.ts,
       });
     }
@@ -749,6 +754,7 @@ function BosunShell({
     desktopSettings,
     creatingThread,
     tab,
+    emptyProjectKey,
     activeThreadId,
     workspace.activeDesktop.panes,
     workspace.focusedPane.threadId,
@@ -1577,10 +1583,11 @@ function BosunShell({
     }
   };
 
-  const openMachineSettings = (machineId?: string) => {
+  /** The switches of the agents have a page of their own on the desktop, and are on the page of the machine on a phone. */
+  const openMachineSettings = (machineId?: string, page: "machines" | "runtimes" = "machines") => {
     if (isDesktop) {
       setPaletteOpen(false);
-      setDesktopSettings(machineId ? { section: "machines", machineId } : { section: "machines" });
+      setDesktopSettings(machineId ? { section: page, machineId } : { section: page });
       return;
     }
     setTab("settings");

@@ -6,6 +6,8 @@ interface Seen {
   devices: string[];
 }
 
+/** The app and the background service of one computer join one after the other. */
+const SAME_COMPUTER_MS = 10 * 60_000;
 /** Clocks of two devices may differ by this much. */
 const CLOCK_SKEW_MS = 3_600_000;
 const slotFor = (accountId: string) => `bosun:seen-devices:v1:${accountId}`;
@@ -44,6 +46,8 @@ export function useNewDevices(source: BosunDataSource): { devices: DeviceRosterI
   }, [accountId, synced, seen]);
 
   const local = source.machines().find(m => m.isLocal)?.id;
+  // Its background service joins a moment before the app hears that it is on the same computer.
+  const own = roster.find(d => d.current);
   const devices = useMemo(() => {
     if (!accountId || seen?.accountId !== accountId) return [];
     return roster.filter(
@@ -51,10 +55,11 @@ export function useNewDevices(source: BosunDataSource): { devices: DeviceRosterI
         d.revokedAt === undefined &&
         !d.current &&
         d.device !== local &&
+        !(local === undefined && d.role === "machine" && d.name === own?.name && Math.abs(d.addedAt - own.addedAt) <= SAME_COMPUTER_MS) &&
         d.addedAt > seen.seen.since - CLOCK_SKEW_MS &&
         !seen.seen.devices.includes(d.device),
     );
-  }, [accountId, roster, seen, local]);
+  }, [accountId, roster, seen, local, own]);
 
   const acknowledge = useCallback(
     (added: readonly string[]) => {
@@ -72,9 +77,6 @@ export function useNewDevices(source: BosunDataSource): { devices: DeviceRosterI
   );
   return { devices, acknowledge };
 }
-
-/** The app and the background service of one computer join one after the other. */
-const SAME_COMPUTER_MS = 10 * 60_000;
 
 /** The first of the new devices, with the other entry of the same computer when there is one. */
 export function newComputer(fresh: readonly DeviceRosterItem[], roster: readonly DeviceRosterItem[], unnamed: string): DeviceRosterItem[] {

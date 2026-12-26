@@ -470,7 +470,9 @@ export function QuotaGroupBlock({
             />
           )}
         </div>
-      ) : null}
+      ) : !group.limited && (
+        <StatusText tone="muted">{statusBarQuotaFallback(quotaRefresh, { now })}</StatusText>
+      )}
 
       {group.staleNote && (
         <StatusText

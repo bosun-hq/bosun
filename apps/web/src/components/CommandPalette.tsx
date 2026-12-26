@@ -651,7 +651,7 @@ export function CommandPalette({
           senderLabel = item.subtaskResult ? "子任务" : "你";
           haystack = item.md;
         } else if (item.kind === "assistant") {
-          senderLabel = "Agent";
+          senderLabel = "智能体";
           haystack = item.md;
         } else if (item.kind === "notice") {
           senderLabel = "提示";
@@ -1327,7 +1327,7 @@ export function CommandPalette({
         .slice(-2)
         .map(it => ({
           id: it.id,
-          sender: it.kind !== "user" ? "Agent" : it.subtaskResult ? "子任务" : "你",
+          sender: it.kind !== "user" ? "智能体" : it.subtaskResult ? "子任务" : "你",
           text: makeSafeExcerpt(it.md, undefined, 136),
         }));
 
@@ -1535,7 +1535,7 @@ export function CommandPalette({
           .slice(-2)
           .map(it => ({
             id: it.id,
-            sender: it.kind !== "user" ? "Agent" : it.subtaskResult ? "子任务" : "你",
+            sender: it.kind !== "user" ? "智能体" : it.subtaskResult ? "子任务" : "你",
             text: makeSafeExcerpt(it.md, undefined, 120),
           }));
         const branch = sessionMeta?.branch || summary?.location.branch;

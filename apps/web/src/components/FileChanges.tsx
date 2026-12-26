@@ -47,6 +47,8 @@ function FileCard({ change, turn, nested, notesFor }: { change: FileChange; turn
   const running = change.status === "running" && turn;
   const note = change.status === "ok" || running ? "" : notes[change.status];
   const { diff } = change;
+  // An edit that was refused or failed changed nothing.
+  const undone = change.status === "failed" || change.status === "interrupted";
   const { openFile, openDiff, pictures } = useContext(MessageLinksContext);
   const place = change.kind === "delete" ? undefined : pathInProject(diff.movedTo ?? change.path, pictures?.projectRoot ?? "");
   const verb = diff.movedTo ? "重命名" : verbs[change.kind];
@@ -61,7 +63,7 @@ function FileCard({ change, turn, nested, notesFor }: { change: FileChange; turn
           aria-expanded={open}
           aria-label={[
             diff.movedTo ? `${verb} ${name} → ${nameOf(diff.movedTo)}` : `${verb} ${name}`, `路径 ${change.path}`, running ? "进行中" : note,
-            diff.truncated ? "diff 已截断" : `新增 ${diff.added} 行，删除 ${diff.removed} 行`,
+            undone ? "" : diff.truncated ? "diff 已截断" : `新增 ${diff.added} 行，删除 ${diff.removed} 行`,
           ].filter(Boolean).join("，")}
           title={change.path}
           onClick={() => setOpen(!open)}
@@ -74,13 +76,13 @@ function FileCard({ change, turn, nested, notesFor }: { change: FileChange; turn
             {diff.movedTo ? <><s className="work-verb">{name}</s> → {nameOf(diff.movedTo)}</> : name}
             {note && <span className="work-verb"> · {note}</span>}
           </span>
-          {diff.truncated ? <span className="work-line__note">diff 已截断</span> : <Counts added={diff.added} removed={diff.removed} />}
+          {undone ? null : diff.truncated ? <span className="work-line__note">diff 已截断</span> : <Counts added={diff.added} removed={diff.removed} />}
           <Fold open={open} />
         </button>
         {!diff.truncated && <button type="button" className="work-quiet" onClick={() => void copyText(patchText(diff)).then(() => flash("ok"), () => flash("failed"))}>
           {copied === "ok" ? "已复制" : copied === "failed" ? "复制失败" : "复制 diff"}
         </button>}
-        {openDiff && change.status !== "failed" && change.status !== "interrupted" && (
+        {openDiff && !undone && (
           <button type="button" className="work-icon" data-testid={`file-open:${change.id}`} aria-label={`在差异面板中查看 ${name}`} title="在差异面板中查看" onClick={() => openDiff(change.path)}>
             <Icon name="diff" size={14} />
           </button>
@@ -100,7 +102,7 @@ export function FileChangesCard({ row, notesFor }: { row: Extract<WorkRow, { kin
   const [open, setOpen] = useState(false);
   const { files, turn } = row;
   const grouped = files.length > 1;
-  const total = (side: "added" | "removed") => files.reduce((sum, file) => sum + file.diff[side], 0);
+  const total = (side: "added" | "removed") => files.reduce((sum, file) => sum + (file.status === "failed" || file.status === "interrupted" ? 0 : file.diff[side]), 0);
   return (
     <div className="work-card" data-testid={`files:${row.id}`}>
       {grouped && (

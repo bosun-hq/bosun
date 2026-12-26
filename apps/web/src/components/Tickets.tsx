@@ -80,7 +80,7 @@ export function ticketStart(source: BosunDataSource, home: ProjectHome, choice: 
       : members.length > 0 && !project
         ? `${machine.name} 上还没有这个仓库，请换一台机器。`
         : !catalog
-          ? `${machine.name} 上没有可用的 Agent。`
+          ? `${machine.name} 上没有可用的智能体。`
           : undefined;
   if (!catalog) return { machine, catalogs, ...(reason ? { reason } : {}) };
 
@@ -167,7 +167,7 @@ export function TicketRow({
   };
 
   const latest = briefHeadline(ticket.text);
-  const meta = [line ? null : code, projectName, `${ticket.by === "agent" ? "Agent " : ""}${formatRelativeTime(ticket.createdAt)}记下`].filter(Boolean).join(" · ");
+  const meta = [line ? null : code, projectName, `${ticket.by === "agent" ? "智能体 " : ""}${formatRelativeTime(ticket.createdAt)}记下`].filter(Boolean).join(" · ");
   const actions = (<>
     {marks}
     {!done && <span className="bosun-ticket__actions">
@@ -358,7 +358,7 @@ export function TicketDialog({
         <textarea
           className="field bosun-ticket__text"
           data-testid="ticket-text"
-          placeholder="写清为什么要做、怎样算完成。开始后 Agent 会按它工作。"
+          placeholder="写清为什么要做、怎样算完成。开始后智能体会按它工作。"
           disabled={Boolean(blocked) || busy}
           value={draft.text}
           onChange={e => update({ text: e.target.value })}
@@ -426,11 +426,11 @@ function StartTicketDialog({
         />
       </div>
       <div className="bosun-form-field">
-        <span className="bosun-form-field__label">Agent</span>
+        <span className="bosun-form-field__label">智能体</span>
         <ChoiceSelect<string>
           fullWidth
           align="start"
-          ariaLabel="Agent"
+          ariaLabel="智能体"
           testId="ticket-runtime"
           disabled={busy}
           value={catalog?.runtimeId ?? ""}

@@ -36,7 +36,8 @@ button.msg-chip--artifact:hover { background: var(--fill); }
 .task-result__head { display: flex; align-items: center; gap: 6px; align-self: flex-start; min-width: 0; max-width: 100%; border-radius: 6px; color: var(--description); font-size: 12px; line-height: 16px; white-space: nowrap; }
 button.task-result__head:hover { background: var(--fill-weak); }
 .task-result__title { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--subtitle); font-weight: 500; }
-.task-result__body[data-folded] { max-height: 220px; overflow: hidden; }
+/* Room for the marks of a list, which stand left of the text. */
+.task-result__body[data-folded] { max-height: 220px; margin-left: -24px; padding-left: 24px; overflow: hidden; }
 .msg-more { height: 24px; padding: 0 4px; border-radius: 6px; color: var(--description); font-size: 12px; }
 .msg-more:hover { background: var(--fill-weak); }
 
@@ -55,7 +56,7 @@ button.task-result__head:hover { background: var(--fill-weak); }
 .thinking-dot { flex-shrink: 0; width: 6px; height: 6px; border-radius: 50%; background: var(--description); animation: work-pulse 1400ms ease-in-out infinite; }
 
 .work-opened { min-width: 0; padding-left: 8px; border-left: 1px solid var(--hairline); animation: bosun-fade-in 220ms var(--ease-out); }
-.work-opened--text { margin: 0; padding-left: 12px; color: var(--description); font-size: 13px; line-height: 20px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.work-opened--text { margin: 0; padding-left: 12px; color: var(--description); font-size: 13px; line-height: 20px; overflow-wrap: anywhere; }
 
 .work-ticker { display: flex; align-items: center; gap: 6px; min-width: 0; height: 20px; animation: work-swap 180ms ease-out; }
 .work-ticker .work-line__text { color: var(--helper); font-size: 12px; line-height: 16px; }
@@ -114,7 +115,7 @@ button.work-line[aria-expanded="true"]:not([data-thought]) { background: var(--f
 .work-args code { font-family: var(--font-mono); }
 .work-small { align-self: flex-start; min-height: 28px; height: 28px; padding: 0 12px; }
 .work-note { color: var(--description); font-size: 12px; line-height: 16px; }
-.work-thought { margin: 0; padding-left: 12px; border-left: 2px solid var(--hairline); color: var(--description); font-size: 13px; line-height: 20px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.work-thought { margin: 0; padding-left: 12px; border-left: 2px solid var(--hairline); color: var(--description); font-size: 13px; line-height: 20px; overflow-wrap: anywhere; }
 
 /* File changes */
 .work-card { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 8px; border: 1px solid var(--hairline); border-radius: 16px; background: var(--surface); box-shadow: var(--shadow-default); }
@@ -242,3 +243,6 @@ button.work-line[aria-expanded="true"]:not([data-thought]) { background: var(--f
 .original > button:hover { color: var(--subtitle); }
 .original > pre { margin: 4px 0 0; padding: 8px 10px; border-radius: 8px; background: var(--fill-weak); font: 12px/18px var(--font-mono, monospace); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--subtitle); user-select: text; }
 .bosun-task-attempts { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 2px 12px 6px 36px; }
+
+.work-thought .md-body,
+.work-opened--text .md-body { color: inherit; font-size: inherit; line-height: inherit; }

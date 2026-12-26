@@ -23,9 +23,9 @@ const PROJECT_SCOPES: readonly ChoiceOption<"all" | "some">[] = [
 ];
 
 const OWN_TASKS: Readonly<Record<TaskPolicyDecision, { rule: string; detail: string }>> = {
-  accept: { rule: "直接运行", detail: "Agent 在自己的项目里派任务不会问你，派到别的项目会先问。想每次都问，把默认重新选成“先问我”。" },
-  ask: { rule: "先问我", detail: "这台机器上的 Agent 每次派任务都会先问你，跟随默认。" },
-  reject: { rule: "拒绝", detail: "这台机器上的 Agent 不能在本机派任务，跟随默认。" },
+  accept: { rule: "直接运行", detail: "智能体在自己的项目里派任务不会问你，派到别的项目会先问。想每次都问，把默认重新选成“先问我”。" },
+  ask: { rule: "先问我", detail: "这台机器上的智能体每次派任务都会先问你，跟随默认。" },
+  reject: { rule: "拒绝", detail: "这台机器上的智能体不能在本机派任务，跟随默认。" },
 };
 
 type Row = { key: string; label: string; detail?: React.ReactNode; control: React.ReactNode };
@@ -92,15 +92,6 @@ function TaskPermissions({ source, machine, phone }: { source: BosunDataSource; 
     rule === "reject" ? "不接受它的任务" : `${rule === "accept" ? "直接运行它的任务" : "每个任务都先问我"}；${scope}；最高${PERMISSION_MODE_META[cap].label}`;
 
   const rows: Row[] = [
-    {
-      key: "trust",
-      label: "信任同账号机器（一键自动接单）",
-      detail: decision === "accept" ? "已开启：同账号机器派发自动接单" : "未开启：新任务需手动确认",
-      control: (
-        <Toggle testId="task-policy-trust" label="信任同账号机器（一键自动接单）" checked={decision === "accept"} disabled={disabled}
-          onChange={on => edit({ default: { decision: on ? "accept" : "ask" } })} />
-      ),
-    },
     {
       key: "default",
       label: "接受其他机器派来的任务",

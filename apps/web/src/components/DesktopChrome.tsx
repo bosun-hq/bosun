@@ -23,6 +23,7 @@ import {
   type ThreadSnapshot,
   type ThreadSummary,
   modelText,
+  buildProjectHomes,
 } from "@bosun/client-core";
 import { Icon } from "./Icon.tsx";
 import { ThreadMenuButton, ThreadRowShell } from "./ThreadMenu.tsx";
@@ -59,6 +60,7 @@ import {
   threadTicket,
   type SidebarGroupMode,
   type SidebarStatusFilter,
+  subtasksOfThreads,
   waitingRows,
 } from "./sidebar-model.ts";
 import { StatusMachines, StatusTasks, useKeepAwake } from "./StatusLists.tsx";
@@ -321,17 +323,7 @@ export function DesktopSidebar({
   const connection = source.connection();
   const usage = source.usage({ range: "7d", machineId: null, runtime: null });
 
-  const subtasksByParent = useMemo(() => {
-    const map = new Map<ThreadId, SubtaskItem[]>();
-    // A subtask's own thread can wait, for its plan for one, before the parent's record says so.
-    const waits = new Set(threads.filter(t => t.waiting.length > 0).map(t => t.id));
-    for (const s of subtasks) {
-      const list = map.get(s.parentThreadId) ?? [];
-      list.push(s.state === "running" && s.childThreadId && waits.has(s.childThreadId) ? { ...s, state: "waiting_approval" } : s);
-      map.set(s.parentThreadId, list);
-    }
-    return map;
-  }, [subtasks, threads]);
+  const subtasksByParent = useMemo(() => subtasksOfThreads(subtasks, threads), [subtasks, threads]);
 
   // An old machine that is hidden is not counted or offered. Its threads stay.
   const { active: listedMachines, inactiveOf } = useMachineRoster(source);
@@ -1133,8 +1125,8 @@ export function DesktopSidebar({
           <button
             type="button"
             className={`bosun-chrome-icon-btn${activeRoute === "tasks" ? " bosun-chrome-icon-btn--active" : ""}`}
-            aria-label={waitingTasksCount ? `任务，${waitingTasksCount} 个等你处理` : "任务"}
-            title={waitingTasksCount ? `任务（${waitingTasksCount} 个等你处理）` : "任务"}
+            aria-label={waitingTasksCount ? `任务，有任务等你处理` : "任务"}
+            title={waitingTasksCount ? `任务（有任务等你处理）` : "任务"}
             data-testid="sidebar-tasks-btn"
             onClick={() => onNavigate("tasks")}
             style={{ position: "relative" }}
@@ -1567,6 +1559,13 @@ export function DesktopStatusBar({
 
   const awake = useKeepAwake(source);
   const oldest = attention.reduce<AttentionItem | undefined>((first, item) => (first && first.ts <= item.ts ? first : item), undefined);
+  // Counted like in the sidebar: one for each thread that waits or runs, together with its subtasks.
+  const waiting = waitingRows(attention, threads, id => source.incomingTasks?.().find(t => t.id === id)?.sourceName);
+  const homes = useMemo(() => buildProjectHomes(knownMachines, threads), [knownMachines, threads]);
+  const subtasksByParent = subtasksOfThreads(source.subtasks(), threads);
+  const runningTasks = threads.filter(t => !t.archived && !t.parentThreadId && !homes.ofChat(t.id)
+    && threadTaskStatus(t, subtasksByParent.get(t.id) ?? []) === "running");
+  // What a machine runs, each thread by itself.
   const runningThreads = threads.filter(t => t.running && !t.archived && t.waiting.length === 0 && t.badge !== "waiting_approval");
   const onlineMachines = machines.filter(m => m.online).length;
 
@@ -1731,14 +1730,14 @@ export function DesktopStatusBar({
             <button
               type="button"
               data-testid="status-running"
-              aria-label={`运行中 ${runningThreads.length}，查看运行与等待列表`}
+              aria-label={`运行中 ${runningTasks.length}，查看运行与等待列表`}
               className={`bosun-status-btn${popover === "running" ? " bosun-status-btn--active" : ""}`}
               aria-expanded={popover === "running"}
               onClick={() => togglePopover("running", popover !== "running")}
             >
               <Icon name="spinner" size={12} color="var(--description)" />
               <span className="tabular">
-                {runningThreads.length}{density === "numbers" ? "" : " 运行中"}
+                {runningTasks.length}{density === "numbers" ? "" : " 运行中"}
               </span>
             </button>
           }
@@ -1747,8 +1746,8 @@ export function DesktopStatusBar({
             source={source}
             now={now}
             activeThreadId={activeThreadId}
-            attention={attention}
-            running={runningThreads}
+            waiting={waiting}
+            running={runningTasks}
             onOpen={(id, itemId) => {
               navigateAway();
               onOpenThread?.(id, itemId);
@@ -1763,19 +1762,19 @@ export function DesktopStatusBar({
         <button
           type="button"
           data-testid="status-waiting"
-          aria-label={`等你处理 ${attention.length}，跳到最早一项`}
+          aria-label={`等你处理 ${waiting.length}，跳到最早一项`}
           className="bosun-status-btn"
-          style={{ color: attention.length > 0 ? "var(--warning-fg)" : "var(--helper)", fontWeight: attention.length > 0 ? 500 : 400 }}
+          style={{ color: waiting.length > 0 ? "var(--warning-fg)" : "var(--helper)", fontWeight: waiting.length > 0 ? 500 : 400 }}
           onClick={() => {
             if (oldest) onJumpToAttention(oldest);
           }}
         >
           <span
             className="status-dot"
-            style={{ background: attention.length > 0 ? "var(--warning)" : "var(--fill-strong)" }}
+            style={{ background: waiting.length > 0 ? "var(--warning)" : "var(--fill-strong)" }}
           />
           <span className="tabular">
-            {attention.length}{density === "numbers" ? "" : " 等你"}
+            {waiting.length}{density === "numbers" ? "" : " 等你"}
           </span>
         </button>
 

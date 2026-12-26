@@ -198,7 +198,7 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     openProjectTool("plans");
 
     // A decision that the parent agent took itself
-    expect(screen.getByTestId("decision-card:dec_parent_auto_1")).toHaveTextContent("父 Agent 已自动处理");
+    expect(screen.getByTestId("decision-card:dec_parent_auto_1")).toHaveTextContent("父智能体已自动处理");
 
     // Delivery watches: read-only authority badge and cancel
     expect(screen.getByTestId("watch-readonly:watch_ci_412")).toHaveTextContent("只读观测 · 不自动合并/发布");
