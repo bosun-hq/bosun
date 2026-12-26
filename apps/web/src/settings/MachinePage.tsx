@@ -4,7 +4,7 @@ import type { ChoiceOption } from "../components/FormControls.tsx";
 import { Button, ErrorLine } from "../components/kit.tsx";
 import { Icon } from "../components/Icon.tsx";
 import { MachinePermissions } from "../components/MachinePermissions.tsx";
-import { RemoveDialog, RenameDialog, useRemovals } from "./device-dialogs.tsx";
+import { RemoveDialog, RenameDialog, UninstallDialog, useRemovals } from "./device-dialogs.tsx";
 import { RestartService } from "./ThisComputer.tsx";
 import { Row, Section, StateDot } from "./parts.tsx";
 import { useMachineRoster } from "../state/machine-roster.ts";
@@ -26,7 +26,7 @@ export function MachinePage({ source, machine, onOpenProjects }: {
   machine: Machine;
   onOpenProjects?: () => void;
 }) {
-  const [dialog, setDialog] = useState<"rename" | "remove">();
+  const [dialog, setDialog] = useState<"rename" | "remove" | "uninstall">();
   const { removalOf, remove } = useRemovals(source);
   const removal = removalOf(machine.id);
   const { inactiveOf, hide, restore } = useMachineRoster(source);
@@ -73,6 +73,14 @@ export function MachinePage({ source, machine, onOpenProjects }: {
         </Row>
       )}
     </div>}
+    {machine.isLocal && source.uninstall && (
+      <div className="set-divided">
+        <Row last label="卸载 Bosun" detail="停止并移除这台电脑的后台服务，再由你把应用拖到废纸篓。会话和项目文件都会保留。">
+          <Button testId="settings-uninstall" label="卸载…" compact onClick={() => setDialog("uninstall")} />
+        </Row>
+      </div>
+    )}
+    {dialog === "uninstall" && <UninstallDialog uninstall={source.uninstall!} onClose={close} />}
     {dialog === "rename" && <RenameDialog name={machine.rawName ?? machine.name} onClose={close} rename={name => source.renameMachine!(machine.id, name)} />}
     {dialog === "remove" && <RemoveDialog machine note={removalNote(source.subtasks(), machine.id)} name={machine.name} onClose={close} onConfirm={() => void remove(machine.id)} />}
   </>;

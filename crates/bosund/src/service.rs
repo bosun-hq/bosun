@@ -990,7 +990,7 @@ pub fn is_valid_staging_relay(relay: &str, live: Option<&str>) -> Result<(), Str
 // Unit rendering: launchd plist & systemd unit
 // ---------------------------------------------------------------------------
 
-fn xml_escape(s: &str) -> String {
+pub(crate) fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {

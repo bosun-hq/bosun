@@ -197,6 +197,8 @@ export interface DesktopBridgeConfig {
   readonly directMessages?: boolean;
   /** The host can keep this computer awake. */
   readonly keepAwake?: boolean;
+  /** The app has a background service that it can remove. */
+  readonly uninstall?: boolean;
   /** The host can show the system's folder chooser. */
   readonly folderChooser?: boolean;
   /** Of the app. The build is missing outside a bundle. */
@@ -3242,6 +3244,11 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
       const { failed } = await this.dispatchAction({ kind: "setKeepAwake", on });
       if (failed) throw new ProtocolError("unavailable", "无法启用防休眠");
     };
+  }
+
+  get uninstall(): (() => Promise<void>) | undefined {
+    if (!this.config.uninstall || this.isDemo()) return undefined;
+    return async () => void (await this.dispatchAction({ kind: "uninstall" }));
   }
 
   get chooseLocalFolder(): ((machineId: MachineId) => Promise<string | undefined>) | undefined {

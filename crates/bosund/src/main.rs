@@ -645,6 +645,7 @@ fn main() -> ExitCode {
                 relay,
                 trusted_auto_accept,
             } => {
+                tokio::spawn(leave_with_app(paths.clone()));
                 run_daemon(
                     paths,
                     DaemonRunOptions {
@@ -875,6 +876,7 @@ async fn cmd_status(paths: BosunPaths, as_json: bool) -> Result<(), Box<dyn std:
         cfg.as_ref().map(|c| c.device.id.clone())
     };
     let account = read_active_account(&paths);
+    let removed = account.is_some() && sign_out::is_removed_by_account(&paths);
     let (running, pid) = inspect_running_pid(&paths);
     let svc = service_context(paths.clone(), None, staging)
         .map(|ctx| service_manager::service_status(&service_manager::status_context(&ctx)))
@@ -899,6 +901,7 @@ async fn cmd_status(paths: BosunPaths, as_json: bool) -> Result<(), Box<dyn std:
             "home": paths.home,
             "device": device_id,
             "account": account,
+            "removedFromAccount": removed,
             "machineName": cfg.as_ref().map(|c| c.machine_name.as_str()),
             "daemon": {
                 "running": running,
@@ -924,7 +927,11 @@ async fn cmd_status(paths: BosunPaths, as_json: bool) -> Result<(), Box<dyn std:
         println!("{:<10}{}", "home", tildify(&paths.home));
         println!("{:<10}{}", "machine", cfg.as_ref().map_or("-", |c| c.machine_name.as_str()));
         println!("{:<10}{}", "device", device_id.as_deref().unwrap_or("(uninitialized)"));
-        println!("{:<10}{}", "account", account.as_deref().unwrap_or("(unpaired)"));
+        println!("{:<10}{}", "account", match &account {
+            Some(account) if removed => format!("(removed from {account}; run `bosun sign-out`, then `bosun login`)"),
+            Some(account) => account.clone(),
+            None => "(unpaired)".into(),
+        });
         println!("{:<10}{}", "daemon", pid.map_or("not running".into(), |pid| format!("running (pid {pid})")));
         println!(
             "{:<10}{}",
@@ -1004,6 +1011,17 @@ fn service_context(
         system_units: None,
         run: std::sync::Arc::new(service_manager::run_argv),
     })
+}
+
+/// Ends this daemon and its service once the person has deleted the app that they came with.
+async fn leave_with_app(paths: BosunPaths) {
+    let Ok(ctx) = service_context(paths, None, is_staging_env()) else { return };
+    bosund::app_removed::wait(Path::new(&ctx.program[0])).await;
+    tracing::info!("the app was deleted, so its background service ends");
+    if let Err(err) = service_manager::remove_own_service(&ctx) {
+        tracing::warn!("the background service was not removed: {err}");
+    }
+    let _ = service::signal_process(std::process::id(), libc::SIGTERM);
 }
 
 fn cmd_service(paths: BosunPaths, home: Option<PathBuf>, action: ServiceCommand) -> CommandResult {

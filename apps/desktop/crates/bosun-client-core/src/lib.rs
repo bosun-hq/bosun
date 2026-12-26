@@ -46,7 +46,7 @@ pub use editor::resolve_local_socket_dir;
 pub use editor::{
     EditorDiscovery, EditorError, EditorId, EditorPrograms, LocalDaemonInfo, LocalDaemonStatus,
     LocalOpenRequest, LocalOpener, PickedProjectDirectory, bundled_helper_manifest_path, discover_editors,
-    inspect_local_daemon, locate_bundled_bosun_cli, open_in_editor, open_remote_editor,
+    has_local_service, inspect_local_daemon, locate_bundled_bosun_cli, remove_local_service, open_in_editor, open_remote_editor,
     open_via_local_daemon, save_custom_editor,
     probe_local_daemon, start_bundled_bosun_daemon, start_local_daemon_service,
 };

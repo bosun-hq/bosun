@@ -40,6 +40,35 @@ export function RemoveDialog({ name, machine, note, onConfirm, onClose }: { name
   );
 }
 
+export function UninstallDialog({ uninstall, onClose }: { uninstall: () => Promise<void>; onClose: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState<string>();
+  const confirm = async () => {
+    setBusy(true);
+    setFailed(undefined);
+    try {
+      await uninstall();
+    } catch (reason) {
+      setBusy(false);
+      setFailed(`后台服务没有移除：${reason instanceof Error ? reason.message : "请重试。"}`);
+    }
+  };
+  return (
+    <Modal id="settings-uninstall-dialog" title="卸载 Bosun？" onClose={onClose} busy={busy}
+      footer={request => <>
+        <Button testId="settings-uninstall-cancel" label="取消" variant="tertiary" disabled={busy} onClick={request} />
+        <Button testId="settings-uninstall-confirm" label={failed ? "重试" : "移除服务并退出"} busyLabel="正在移除…" busy={busy} variant="danger-soft" onClick={confirm} />
+      </>}>
+      <Bullets lines={[
+        "后台服务会停止，正在进行的回复会中断，其他设备不能再给这台电脑派任务",
+        "Bosun 会退出，并在访达里显示应用，把它拖到废纸篓就完成了",
+        "会话和设置留在“个人”文件夹的 .bosun 里，你的项目文件不受影响",
+      ]} />
+      {failed && <ErrorLine testId="settings-uninstall-error">{failed}</ErrorLine>}
+    </Modal>
+  );
+}
+
 export function RenameDialog({ name, rename, onClose }: { name: string; rename: (name: string) => Promise<void>; onClose: () => void }) {
   const [value, setValue] = useState(name);
   const [busy, setBusy] = useState(false);

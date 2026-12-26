@@ -8,7 +8,7 @@ use bosun_client_core::{AuthState, ClientAction};
 use bosun_desktop::{
     BosunApp, CopyAction, CutAction, DesktopWebHost, LaunchConfig, PasteAction, QuitAppAction,
     RedoAction, RuntimeBridge, SelectAllAction, SwitchModelAction, UndoAction, bind_global_keys, hand_over, init_desktop_engine,
-    app_log, app_window, first_copy, resolve_web_dist_dir, startup_problem, traffic_lights, webview,
+    app_log, app_window, first_copy, quit, resolve_web_dist_dir, startup_problem, traffic_lights, webview,
     window_place::{Keeper, Rect, Screen, WindowPlace},
 };
 use gpui::{
@@ -111,6 +111,11 @@ fn main() {
     let app = application().with_assets(AllAssets);
     app.on_reopen(|cx| cx.spawn(async move |cx| app_window::show(cx).await).detach());
     app.run(move |cx: &mut App| {
+        cx.spawn(async move |cx| {
+            quit::asked().await;
+            let _ = cx.update(|cx| cx.quit());
+        })
+        .detach();
         if let Some(other_copies) = other_copies {
             cx.spawn(async move |cx| {
                 while let Ok(request) = other_copies.recv().await {

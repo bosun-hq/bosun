@@ -964,6 +964,27 @@ fn install_at_location(ctx: &ServiceContext) -> Result<PathBuf> {
     Ok(file)
 }
 
+/// Removes the service of a program that is gone, from within that service. The file goes first, because stopping the job
+/// also ends this process. A service that another copy of the app installed since then stays.
+pub fn remove_own_service(ctx: &ServiceContext) -> Result<bool> {
+    let file = ctx.unit_path();
+    if !lexists(&file) {
+        return Ok(false);
+    }
+    let program = format!("<string>{}</string>", crate::service::xml_escape(&ctx.program[0]));
+    let removed = with_unit_lock(ctx, &file, || {
+        let ours = owned_unit(ctx, &file)?.is_some_and(|unit| unit.text.contains(&program));
+        if ours {
+            remove_unit(ctx, &file)?;
+        }
+        Ok(ours)
+    })?;
+    if removed {
+        ctx.step(&argv(&["launchctl", "bootout", &ctx.target()]))?;
+    }
+    Ok(removed)
+}
+
 /// Returns the unit path and whether there was a unit to remove.
 pub fn uninstall_service(ctx: &ServiceContext) -> Result<(PathBuf, bool)> {
     let file = ctx.unit_path();
@@ -1301,6 +1322,22 @@ mod tests {
             [query, disabled, argv(&["launchctl", "bootout", "gui/501/dev.bosun.bosund"])]
         );
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_deleted_app_removes_only_its_own_service() {
+        let f = Fixture::new();
+        let mut c = f.ctx(ServicePlatform::Launchd);
+        let file = install_service(&c).unwrap();
+        f.take();
+        c.program = argv(&["/opt/other/bosun", "daemon"]);
+        assert!(!remove_own_service(&c).unwrap());
+        assert!(file.exists() && f.take().is_empty());
+        c.program = f.ctx(ServicePlatform::Launchd).program;
+        assert!(remove_own_service(&c).unwrap());
+        assert!(!file.exists());
+        assert_eq!(f.take(), [argv(&["launchctl", "bootout", "gui/501/dev.bosun.bosund"])]);
+        assert!(!remove_own_service(&c).unwrap());
     }
 
     #[test]

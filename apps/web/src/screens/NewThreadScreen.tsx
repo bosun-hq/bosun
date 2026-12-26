@@ -346,9 +346,10 @@ export function NewThreadScreen({
         : signedOut
           ? `${signInHint(signedOut.id, activeMachine.name)}${catalogs.length > 0 ? "也可以在下面换一个智能体。" : ""}`
           : null;
-  const machineHint = (machineNote || canAdd) && (
+  const machineHint = (machineNote || canAdd || isNativeProfileRuntime) && (
     <div className="bosun-new-thread__machine-note" data-testid="new-thread-machine-note">
       {machineNote && <span role="status">{machineNote}</span>}
+      {isNativeProfileRuntime && !machineNote && <span role="status">Antigravity 不能派子任务。要把工作拆给几个智能体，请选 Claude Code 或 Codex。</span>}
       {folderGone && (
         <Button testId="new-thread-pick-place" label="选择项目" variant="secondary" compact onClick={() => setProjectSheetOpen(true)} />
       )}

@@ -1327,6 +1327,8 @@ export interface BosunDataSource {
   addFolder?(machineId: MachineId, folder: string): Promise<string>;
   /** Keeps this computer awake while an agent works on it, or lets it sleep. Fails when the system refuses. */
   readonly keepAwake?: ((on: boolean) => Promise<void>) | undefined;
+  /** Removes the background service of this app, shows the app in Finder and quits it. */
+  readonly uninstall?: (() => Promise<void>) | undefined;
   /**
    * Shows the system's folder chooser of this computer and registers what the person picks. `machineId` is this computer.
    * Returns `undefined` when they pick nothing.

@@ -22,6 +22,7 @@ use std::time::Duration;
 use bosun_client_core::bosun_protocol::{PermissionMode, RuntimeId, WorkspaceMode};
 use bosun_client_core::editor::{
     EditorError, LocalOpenRequest, discover_editors, native_history, open_remote_editor, open_via_local_daemon, save_custom_editor,
+    has_local_service, remove_local_service,
 };
 use bosun_client_core::{
     ActionOutcome, ApprovalDecision, ClientAction, ClientEngine, CreateThreadRequest, DirectEvent, DirectRequest, DirectoryAction,
@@ -621,6 +622,7 @@ async fn serve_html_entry(
         "directMessages": true,
         // Only macOS has a way to do it.
         "keepAwake": cfg!(target_os = "macos"),
+        "uninstall": has_local_service(),
         "websitePublishing": true,
         "folderChooser": ctx.folder_chooser.load(Ordering::Acquire),
         "version": env!("CARGO_PKG_VERSION"),
@@ -1391,6 +1393,8 @@ enum DesktopBridgeAction {
         #[serde(rename = "machineId")]
         machine_id: String,
     },
+    /// Removes the background service, shows the app in Finder and quits.
+    Uninstall,
     /// The editors on this computer, and the daemon that opens files in them.
     Editors,
     OpenLocally {
@@ -2178,6 +2182,17 @@ async fn handle_bridge_action(
         DesktopBridgeAction::WebsitePublish { step } => return website_publish(stream, ctx, step).await,
         DesktopBridgeAction::ChooseLocalFolder { machine_id } => {
             return choose_local_folder(stream, ctx, &machine_id).await;
+        }
+        DesktopBridgeAction::Uninstall => {
+            return write_editor_outcome(stream, || {
+                let app = remove_local_service()?;
+                if let Err(err) = std::process::Command::new("/usr/bin/open").arg("-R").arg(&app).status() {
+                    tracing::warn!("the app was not shown in Finder: {err}");
+                }
+                crate::quit::ask();
+                Ok(Value::Null)
+            })
+            .await;
         }
         DesktopBridgeAction::Editors => {
             return write_editor_outcome(stream, || Ok(json!({ "kind": "editors", "host": discover_editors() }))).await;

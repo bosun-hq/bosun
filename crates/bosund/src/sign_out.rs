@@ -296,7 +296,7 @@ fn needs_new_device(paths: &BosunPaths) -> bool {
 }
 
 /// Whether the account that this machine is in no longer takes its device.
-pub(crate) fn is_removed_by_account(paths: &BosunPaths) -> bool {
+pub fn is_removed_by_account(paths: &BosunPaths) -> bool {
     if fs::symlink_metadata(&paths.identity).is_err() {
         return false;
     }

@@ -689,6 +689,28 @@ pub(crate) fn is_service_managed(cli: &Path, bosun_home: Option<&Path>, socket_d
         )
 }
 
+/// Whether [`remove_local_service`] can remove anything: only the installed Mac app has a service of its own.
+pub fn has_local_service() -> bool {
+    locate_bundled_bosun_cli(None).is_some_and(|cli| is_service_managed(&cli, None, None))
+}
+
+/// Stops and removes the background service of this app. Returns the app, for the person to delete.
+pub fn remove_local_service() -> Result<PathBuf, EditorError> {
+    let cli = locate_bundled_bosun_cli(None)
+        .filter(|cli| is_service_managed(cli, None, None))
+        .ok_or(EditorError::DaemonUnavailable)?;
+    let output = Command::new(&cli)
+        .args(["service", "uninstall"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| EditorError::LaunchFailed(err.to_string()))?;
+    if !output.status.success() {
+        return Err(EditorError::LaunchFailed(String::from_utf8_lossy(&output.stderr).trim().to_owned()));
+    }
+    // `Bosun.app/Contents/Helpers/bosun`
+    cli.ancestors().nth(3).map(Path::to_path_buf).ok_or(EditorError::PathUnavailable)
+}
+
 /// What the daemon in this app was built from. Unknown for a development build.
 pub(crate) fn bundled_commit(cli: &Path) -> Option<String> {
     let output = Command::new(cli).args(["version", "--json"]).stdin(Stdio::null()).output().ok()?;

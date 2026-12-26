@@ -108,8 +108,8 @@ it("names the file that is too large to be sent", () => {
 
 it("keeps what was put aside for later after the threads that go on", () => {
   const row = (id: string, updatedAt: number, later: boolean) => ({
-    id, title: id, updatedAt, waiting: [], badge: "done", running: false, messageCount: 1, unread: 0,
-    location: { machineId: "m", machineName: "Mac", projectName: "p", projectPath: "/p" },
+    id, title: id, preview: "",  updatedAt, waiting: [], badge: "done", running: false, messageCount: 1, unread: 0,
+    location: { machineId: "m", machineName: "Mac", projectName: "p", projectPath: "/p", project: "p", branch: "main", runtime: "Codex" },
     ...(later ? { workStatus: { value: "todo", at: updatedAt } } : {}),
   }) as unknown as ThreadSummary;
   const [group] = buildSidebarGroups({

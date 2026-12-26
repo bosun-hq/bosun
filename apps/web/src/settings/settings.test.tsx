@@ -200,3 +200,18 @@ it("renames a machine that can be reached", async () => {
   rerender(<MachinePage source={source} machine={{ ...machine, online: false }} />);
   expect(screen.getByTestId("settings-machine-rename")).toBeDisabled();
 });
+
+it("uninstalls only from this computer, after a confirmation, and says when it did not work", async () => {
+  const uninstall = vi.fn().mockRejectedValueOnce(new Error("服务正忙")).mockResolvedValue(undefined);
+  const source = Object.assign(new DemoDataSource(), { uninstall });
+  const machine = { ...source.machines()[0]!, isLocal: true };
+  const { rerender } = render(<MachinePage source={source} machine={{ ...machine, isLocal: false }} />);
+  expect(screen.queryByTestId("settings-uninstall")).not.toBeInTheDocument();
+  rerender(<MachinePage source={source} machine={machine} />);
+  click("settings-uninstall");
+  expect(uninstall).not.toHaveBeenCalled();
+  click("settings-uninstall-confirm");
+  expect(await screen.findByTestId("settings-uninstall-error")).toHaveTextContent("服务正忙");
+  click("settings-uninstall-confirm");
+  await waitFor(() => expect(uninstall).toHaveBeenCalledTimes(2));
+});

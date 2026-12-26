@@ -3392,7 +3392,7 @@ sleep 60
             "must fail boundedly without waiting for 60s sleep, elapsed={:?}",
             started.elapsed()
         );
-        assert!(err.to_string().contains("401"));
+        assert!(err.to_string().contains("登录已失效"), "{err}");
         assert!(!adapter.is_alive().await, "dead-auth subprocess must be dropped");
 
         let mut events = Vec::new();

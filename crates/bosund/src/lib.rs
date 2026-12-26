@@ -21,6 +21,8 @@ pub mod config;
 mod context_usage;
 pub mod crypto;
 pub mod direct_lan;
+pub mod app_removed;
+mod edit_conflicts;
 pub mod editor;
 pub mod engine;
 pub mod enroll;

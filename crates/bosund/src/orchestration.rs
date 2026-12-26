@@ -2700,6 +2700,11 @@ impl Orchestrator {
         plans
     }
 
+    pub(crate) fn task_title(&self, task_id: &str) -> String {
+        let meta = self.task_meta.lock().unwrap();
+        meta.get(task_id).map(|m| m.title.clone()).filter(|title| !title.is_empty()).unwrap_or_else(|| task_id.to_owned())
+    }
+
     /// Builds clean `kind: "task"` card data JSON enriched with spawn metadata (`project`, `title`)
     /// when tracked by this `Orchestrator`.
     pub fn to_task_card_json(&self, task: &TaskRecord) -> Value {
