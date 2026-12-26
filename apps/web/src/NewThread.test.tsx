@@ -1,8 +1,10 @@
 import { buildProjectHomes, DemoDataSource } from "@bosun/client-core";
+import { readRuntimeSummaries } from "@bosun/identity";
 import { ProtocolError } from "@bosun/protocol";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App.tsx";
+import { createProjectChat } from "./components/createProjectChat.ts";
 import { NewThreadScreen } from "./screens/NewThreadScreen.tsx";
 import { PreferencesProvider } from "./state/preferences.tsx";
 import { isShortcut } from "./state/shortcuts.ts";
@@ -207,16 +209,20 @@ it("keeps an agent whose sign-in ended, says what to do, and starts nothing with
   expect(screen.getByTestId("send-btn")).toBeDisabled();
 });
 
-it("keeps the agent used last while the machine cannot tell whether it is signed in", async () => {
-  localStorage.setItem("bosun.web.last-model.v1", JSON.stringify({ runtimeId: "claude", model: "opus" }));
-  const machines = demo.machines();
-  vi.spyOn(demo, "machines").mockReturnValue(machines.map(m => ({
-    ...m, runtimes: m.runtimes.map(rt => (rt.id === "claude" ? { ...rt, login: "unknown" as const, loginProbeFailed: true as const } : rt)),
-  })));
-  const create = vi.spyOn(demo, "createThread");
+it.each([["claude", "opus"], ["agy", "gemini-3-pro"]] as const)("keeps %s, used last, while the machine cannot tell whether it is signed in", async (id, model) => {
+  localStorage.setItem("bosun.web.last-model.v1", JSON.stringify({ runtimeId: id, model }));
+  // As a daemon sends it. Claude's row has no field that says that the check failed.
+  const models = [{ id: model, label: model, default: true }];
+  const row = { id, version: "2.1.48", login: "unknown", accountCount: null, healthy: true, limits: [], models };
+  const [unread] = readRuntimeSummaries([row])!;
+  const machines = demo.machines().map(m => ({ ...m, runtimes: m.runtimes.map(rt => (rt.id === id ? unread as typeof rt : rt)) }));
+  vi.spyOn(demo, "machines").mockReturnValue(machines);
   open();
   write("看一下测试");
-  expect(screen.getByTestId("model-trigger")).toHaveTextContent(/opus/i);
-  await act(async () => void fireEvent.click(screen.getByTestId("send-btn")));
-  expect(create).toHaveBeenCalledWith(expect.objectContaining({ runtimeId: "claude", model: "opus" }));
+  expect(screen.getByTestId("model-trigger")).toHaveTextContent(model);
+  expect(await send()).toMatchObject({ runtimeId: id, model });
+
+  const chat = vi.spyOn(demo, "createThread").mockClear();
+  await createProjectChat(demo, machines[0]!, { title: "项目" });
+  expect(chat).toHaveBeenCalledWith(expect.objectContaining({ role: "project", runtimeId: id, model }));
 });

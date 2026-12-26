@@ -242,7 +242,9 @@ export function readRuntimeSummaries(raw: unknown, at?: number): RuntimeSummary[
       ...(quotaError && { quotaError }),
       ...(row.quotaNone === true && login !== "logged_out" && { quotaNone: true as const }),
       ...(id === "codex" && row.login === "unknown" && row.healthy === true && row.apiKeyAuth === true && { apiKeyAuth: true as const }),
-      ...(id === "codex" && row.login === "unknown" && row.apiKeyAuth !== true && row.loginProbeFailed === true &&
+      // Codex says `unknown` too before anybody signed in. The others only say it when the machine could not find out,
+      // and not all of them say so in a field of its own.
+      ...(row.login === "unknown" && (id !== "codex" || (row.apiKeyAuth !== true && row.loginProbeFailed === true)) &&
         { loginProbeFailed: true as const }),
       ...(contextUsage && { contextUsage }),
       ...(Array.isArray(row.contextUsages) && {contextUsages: row.contextUsages.slice(0, 128).flatMap(entry => {
