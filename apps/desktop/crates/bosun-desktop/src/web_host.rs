@@ -15,9 +15,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bosun_client_core::bosun_protocol::{PermissionMode, RuntimeId, WorkspaceMode};
 use bosun_client_core::editor::{
@@ -52,6 +52,30 @@ const BOOTSTRAP_PATH_PREFIX: &str = "/__bosun/open/";
 const SESSION_COOKIE: &str = "bosun_desktop_session";
 /// Unused one-time links kept at once (initial load, an explicit re-attach, `--print-web-url`).
 const MAX_PENDING_BOOTSTRAPS: usize = 4;
+
+/// The same failure is written to the log once a minute, however often a page asks again.
+struct FailureLog(std::sync::Mutex<HashMap<String, (Instant, u64)>>);
+
+static FAILURES: LazyLock<FailureLog> = LazyLock::new(|| FailureLog(Default::default()));
+
+impl FailureLog {
+    const EVERY: Duration = Duration::from_secs(60);
+
+    /// How many times it was left out since the last line about it, or None if it is left out now too.
+    fn note(&self, failure: String, now: Instant) -> Option<u64> {
+        let mut known = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((written, skipped)) = known.get_mut(&failure)
+            && now.duration_since(*written) < Self::EVERY
+        {
+            *skipped += 1;
+            return None;
+        }
+        let skipped = known.remove(&failure).map_or(0, |(_, skipped)| skipped);
+        known.retain(|_, (written, _)| now.duration_since(*written) < Self::EVERY);
+        known.insert(failure, (now, 0));
+        Some(skipped)
+    }
+}
 
 /// Who may receive the HTML entry that carries the bridge token.
 ///
@@ -2401,7 +2425,9 @@ async fn handle_bridge_action(
             write_json_response(stream, 200, "OK", &val).await
         }
         Err(err) => {
-            tracing::warn!(action, %err, "an action failed");
+            if let Some(skipped) = FAILURES.note(format!("{action} {err}"), Instant::now()) {
+                tracing::warn!(action, %err, skipped, "an action failed");
+            }
             let (err, code_used) = match err {
                 EngineError::SignInUnfinished(reason) => (*reason, true),
                 err => (err, false),
@@ -2734,6 +2760,17 @@ mod tests {
     use super::*;
     use bosun_client_core::{SecretRequestStatus, TimelineItemView};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn a_failure_that_repeats_is_written_once_a_minute() {
+        let log = FailureLog(Default::default());
+        let start = Instant::now();
+        assert_eq!(log.note("a".into(), start), Some(0));
+        assert_eq!(log.note("a".into(), start + Duration::from_secs(1)), None);
+        assert_eq!(log.note("b".into(), start + Duration::from_secs(1)), Some(0));
+        assert_eq!(log.note("a".into(), start + Duration::from_secs(61)), Some(1));
+        assert_eq!(log.note("a".into(), start + Duration::from_secs(62)), None);
+    }
 
     async fn raw_http(addr: SocketAddr, raw_req: &str) -> (u16, String, String) {
         let mut s = TcpStream::connect(addr).await.expect("connect loopback");

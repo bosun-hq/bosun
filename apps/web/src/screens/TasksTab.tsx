@@ -54,7 +54,7 @@ export function ProjectToolPanel({
     refresh();
     window.addEventListener("focus", refresh);
     return () => window.removeEventListener("focus", refresh);
-  }, [source.refreshAutomation, tool]);
+  }, [source, tool]);
   switch (tool) {
     case "plans":
       return <PlanAndDeliveryPanel source={source} onOpenThread={onOpenThread} />;

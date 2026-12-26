@@ -101,10 +101,36 @@ export function buildProjectHomes(machines: readonly Machine[], threads: readonl
 export function projectSource(source: BosunDataSource, homes: ProjectHomes, projectKey: string | null): BosunDataSource {
   const threads = source.threads().filter(t => (homes.ofThread(t.id)?.key ?? null) === projectKey);
   const ids = new Set(threads.flatMap(t => [t.id, ...(t.earlier ?? []).map(e => e.id)]));
-  const incomingTasks = () => source.incomingTasks!().filter(t => (homes.ofLocation(t.location)?.key ?? null) === projectKey);
-  const has = (threadId: ThreadId) => ids.has(threadId);
+  const scope: ProjectScope = { homes, threads, ids };
+  const known = scopedSources.get(source) ?? new Map<string | null, { scope: ProjectScope; view: BosunDataSource }>();
+  scopedSources.set(source, known);
+  const entry = known.get(projectKey);
+  if (entry) {
+    Object.assign(entry.scope, scope);
+    return entry.view;
+  }
+  const view = scopedView(source, scope, projectKey);
+  known.set(projectKey, { scope, view });
+  return view;
+}
+
+interface ProjectScope {
+  homes: ProjectHomes;
+  threads: ThreadSummary[];
+  ids: ReadonlySet<ThreadId>;
+}
+
+/**
+ * One view per project, with what the latest call found. A page follows its source with effects, and a new view for
+ * each render would start them all again: that asked the machines without end.
+ */
+const scopedSources = new WeakMap<BosunDataSource, Map<string | null, { scope: ProjectScope; view: BosunDataSource }>>();
+
+function scopedView(source: BosunDataSource, scope: ProjectScope, projectKey: string | null): BosunDataSource {
+  const incomingTasks = () => source.incomingTasks!().filter(t => (scope.homes.ofLocation(t.location)?.key ?? null) === projectKey);
+  const has = (threadId: ThreadId) => scope.ids.has(threadId);
   const own: Partial<BosunDataSource> = {
-    threads: () => threads,
+    threads: () => scope.threads,
     subtasks: () => source.subtasks().filter(s => has(s.parentThreadId)),
     attentionItems: () => {
       const incoming = new Set(source.incomingTasks ? incomingTasks().map(t => t.id) : []);
@@ -118,11 +144,15 @@ export function projectSource(source: BosunDataSource, homes: ProjectHomes, proj
     ...(source.webhookBindings ? { webhookBindings: () => source.webhookBindings!().filter(b => has(b.threadId)) } : {}),
     ...(source.browserShares ? { browserShares: () => source.browserShares!().filter(s => has(s.threadId)) } : {}),
   };
+  const bound = new Map<PropertyKey, { value: unknown; method: unknown }>();
   return new Proxy(source, {
     get(target, name) {
       if (Object.hasOwn(own, name)) return own[name as keyof BosunDataSource];
       const value: unknown = Reflect.get(target, name, target);
-      return typeof value === "function" ? value.bind(target) : value;
+      if (typeof value !== "function") return value;
+      let known = bound.get(name);
+      if (known?.value !== value) bound.set(name, known = { value, method: value.bind(target) });
+      return known.method;
     },
   });
 }

@@ -76,6 +76,30 @@ describe("project page", () => {
     expect(screen.queryByTestId("task-row:thr_kv_cache")).not.toBeInTheDocument();
   });
 
+  it.each(["plans", "schedules", "browser"].flatMap(tool => [[tool, "answers"], [tool, "is offline"]] as const))(
+    "asks the machines once while %s is open and the machine %s",
+    async (tool, machine) => {
+      setWidth(1440);
+      let asked = 0;
+      // Every answer and every refusal changes something on the page.
+      const ask = async () => {
+        if (++asked > 50) return;
+        await Promise.resolve();
+        act(() => { (demo as unknown as { emit(event: DataEvent): void }).emit({ type: "automation" }); });
+        if (machine === "is offline") throw new Error("target_offline");
+      };
+      Object.assign(demo, { refreshAutomation: ask, refreshWakeJobs: ask });
+      render(<App initialSource={demo} />);
+      fireEvent.click(screen.getByTestId(`project-row:${BOSUN}`));
+      fireEvent.click(screen.getByTestId("project-beside-hide"));
+      asked = 0;
+      fireEvent.click(within(screen.getByTestId("project-tabs")).getByTestId(`project-tab:${tool}`));
+      await act(() => new Promise(resolve => setTimeout(resolve, 200)));
+      expect(asked).toBeGreaterThan(0);
+      expect(asked).toBeLessThanOrEqual(3);
+    },
+  );
+
   it("puts the tools under 更多 on a phone", () => {
     setWidth(375);
     render(<App initialSource={demo} />);
