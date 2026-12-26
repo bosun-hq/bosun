@@ -385,13 +385,13 @@ export function UsageBarActions({
 }
 
 /** Why numbers are missing, and the way to let a machine read them. */
-function UsageNotes({ source, data, limits, error }: {
+function UsageNotes({ source, data, tab, error }: {
   source: BosunDataSource;
   data: UsageSnapshot;
-  limits: boolean;
+  tab: UsageViewTab;
   error: string | null;
 }) {
-  const notes = [...((limits && data.limitNotes) || []), ...(data.capabilities?.notes ?? [])];
+  const notes = [...((tab === "limits" && data.limitNotes) || []), ...(data.capabilities?.notes ?? []), ...((tab === "cost" && data.capabilities?.costNotes) || [])];
   const consent = source.allowUsage ? data.consent ?? [] : [];
   if (notes.length === 0 && consent.length === 0 && !error) return null;
   return (
@@ -463,7 +463,7 @@ export function UsageTab({
   const compact = !desktop || availableWidth < USAGE_COMPACT_BREAKPOINT;
 
   const body = <>
-    <UsageNotes source={source} data={data} limits={tab === "limits"} error={refreshError} />
+    <UsageNotes source={source} data={data} tab={tab} error={refreshError} />
     {tab === "limits" ? (
       <LimitsView source={source} data={limitsData} machines={shownMachines} emptyText={quotaEmptyText(shownMachines, runtime)}
         phone={!desktop} refreshing={refreshing} onRefresh={onRefresh} />
@@ -477,8 +477,8 @@ export function UsageTab({
           <TypeBreakdown data={data} metric={metric} cacheWrite={caps.cacheWriteAvailable} available={caps.tokenSplitAvailable} />
           {metric === "cost" && known && <SpeedBreakdown data={data} />}
         </div>
-        {metric === "tokens" && <UsageHeatmap source={source} filter={{ machineId, runtime, account }} version={dataVersion + sourceRev} />}
         {desktop ? <DetailTable data={data} metric={metric} /> : <PhoneDetail data={data} metric={metric} />}
+        {metric === "tokens" && <UsageHeatmap source={source} filter={{ machineId, runtime, account }} version={dataVersion + sourceRev} />}
         {metric === "tokens" && data.tokenReadings && <TokenReadings readings={data.tokenReadings} />}
       </div>
     )}

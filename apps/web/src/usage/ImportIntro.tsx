@@ -13,11 +13,11 @@ function seen(): boolean {
   }
 }
 
-/** Says once where older usage can be brought in, when a machine can do that. */
+/** Says once where older usage can be brought in, when a machine could not read it by itself. */
 export function ImportIntro({ source, onOpenSettings }: { source: BosunDataSource; onOpenSettings: () => void }) {
   const [open, setOpen] = useState(false);
   const possible = !!source.machineTools && source.machines().some(machine =>
-    machine.online && !machine.presenceUnknown && machine.usageImport !== undefined && !!machine.usageConsent?.allowedRuntimes.length);
+    machine.online && !machine.presenceUnknown && machine.usageImport === "failed" && !machine.usage?.history && !!machine.usageConsent?.allowedRuntimes.length);
   useEffect(() => {
     if (!possible || seen()) return;
     localStorage.setItem(SEEN, "seen");

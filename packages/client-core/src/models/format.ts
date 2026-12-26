@@ -84,11 +84,11 @@ export function formatBytes(bytes: number): string {
   return `${gb.toFixed(1).replace(/\.0$/, "")} GB`;
 }
 
-/** "37.5%", "<0.1%" */
+/** "37.5%", "62.0%", "<0.1%": one decimal, so columns line up. */
 export function formatPercent(share: number): string {
-  if (!Number.isFinite(share) || share <= 0) return "0%";
+  if (!Number.isFinite(share) || share <= 0) return "0.0%";
   if (share < 0.0005) return "<0.1%";
-  return `${(share * 100).toFixed(1).replace(/\.0$/, "")}%`;
+  return `${(share * 100).toFixed(1)}%`;
 }
 
 /** "2h 18m 后重置", "3d 14h 后重置", "即将重置" */

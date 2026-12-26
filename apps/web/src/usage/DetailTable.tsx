@@ -1,10 +1,11 @@
 import React, { useState } from "react";
 import { ArrowDown, ArrowUp, ChevronDown } from "lucide-react";
-import { compactNumber, formatMoney, formatPercent, runtimeMeta, type UsageMetric, type UsageSnapshot } from "@bosun/client-core";
+import { compactNumber, formatMoney, formatPercent, type UsageMetric, type UsageSnapshot } from "@bosun/client-core";
 import { SegmentedControl } from "../components/Primitives.tsx";
 import { RuntimeLogo } from "../components/RuntimeLogo.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
 import { defaultSort, detailLabel, detailRows, type DetailMode, type DetailRow, type Sort, type SortKey } from "./detail.ts";
+import { chartColor } from "./scale.ts";
 import "../styles/usage.css";
 
 const PHONE_SORTS: readonly { id: SortKey; label: string }[] = [
@@ -18,7 +19,7 @@ const shareText = (row: DetailRow) => (row.share === null ? "—" : formatPercen
 
 function ShareBar({ row }: { row: DetailRow }) {
   if (!row.share || !row.runtimes[0]) return null;
-  return <span className="usage-table__bar" style={{ width: `${Math.min(100, row.share * 100)}%`, background: runtimeMeta(row.runtimes[0]).colorVar }} />;
+  return <span className="usage-table__bar" style={{ width: `${Math.min(100, row.share * 100)}%`, background: chartColor(row.runtimes[0]) }} />;
 }
 
 function useDetail(data: UsageSnapshot, metric: UsageMetric) {

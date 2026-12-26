@@ -74,10 +74,10 @@ export function usageConsentRequests(machines: readonly Machine[], filter: Selec
 }
 
 function readReport(machine: Machine, hourly: boolean, wanted: ReadonlySet<string>, account: string | null, now: number): Report | null {
-  const { history, extended, modelBreakdown } = machine.usage ?? {};
+  const { history, extended, calendar, modelBreakdown } = machine.usage ?? {};
   if (!history || history.at > now + USAGE_CLOCK_SKEW_MS || (hourly && !extended)) return null;
   const slots: Report["slots"] = new Map();
-  const rows = hourly ? extended!.hours.map(row => ({ ...row, day: hourKey(row.hour) })) : extended?.days ?? history.days;
+  const rows = hourly ? extended!.hours.map(row => ({ ...row, day: hourKey(row.hour) })) : [...calendar?.days ?? [], ...extended?.days ?? history.days];
   for (const row of rows) {
     if (!wanted.has(row.day) || (account && row.account !== account)) continue;
     const byBucket = slots.get(row.runtime) ?? new Map<string, Slot>();
@@ -94,7 +94,7 @@ function readReport(machine: Machine, hourly: boolean, wanted: ReadonlySet<strin
   for (const row of models) if (!account || row.account === account) slots.get(row.runtime)?.get(row.day)?.models.push(row);
   return {
     machine, at: history.at, slots,
-    from: hourly ? hourKey(extended!.hourFrom) : extended?.from ?? history.from,
+    from: hourly ? hourKey(extended!.hourFrom) : calendar?.from ?? extended?.from ?? history.from,
     to: hourly ? hourKey(extended!.hourThrough) : history.through,
     incomplete: hourly && extended!.hoursIncomplete === true,
   };
@@ -319,8 +319,9 @@ export function usageHistory(machines: readonly Machine[], filter: Selection & {
     if (!hourly && keys[0]! < report.from) notes.push(`“${name}”只有 ${bucketLabel(report.from, false)} 以后的用量。`);
   }
   if (excluded.size) notes.push(`合计不含旧版机器：${[...excluded].join("、")}，可以单独筛选查看。`);
-  if (requests > 0 && unpriced === requests) notes.push("这些请求用的模型没有价格，费用无法估算。");
-  else if (unpriced > 0) notes.push(`有 ${unpriced} 次请求没有价格，没有算进费用。`);
+  const costNotes: string[] = [];
+  if (requests > 0 && unpriced === requests) costNotes.push("这些请求用的模型没有价格，费用无法估算。");
+  else if (unpriced > 0) costNotes.push(`有 ${unpriced} 次请求没有价格，没有算进费用。`);
   if (splitTotal > 0 && splitTotal < totalTokens) {
     notes.push(`模型和 token 类型只覆盖 ${Math.floor((splitTotal / totalTokens) * 100)}% 的用量，其余没有上报模型。`);
   }
@@ -348,6 +349,7 @@ export function usageHistory(machines: readonly Machine[], filter: Selection & {
       cacheWriteAvailable: split.cacheWrite > 0,
       cacheSavingsAvailable: savingsKnown,
       ...(notes.length ? { notes } : {}),
+      ...(costNotes.length ? { costNotes } : {}),
     },
   };
 }
