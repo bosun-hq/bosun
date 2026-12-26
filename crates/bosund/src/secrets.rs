@@ -33,9 +33,6 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) const SECRET_TOOLS: [&str; 2] = ["request_secret", "secret_fetch"];
 
-/// The user has this long to answer, and the tool call waits for it.
-pub(crate) const REQUEST_TOOL_TIMEOUT_SEC: u64 = REQUEST_MS as u64 / 1000 + 60;
-
 pub(crate) fn is_secret_op(op: &str) -> bool {
     matches!(op, "secret_provide" | "secret_decline" | "secret_delete")
 }

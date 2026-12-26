@@ -2729,7 +2729,7 @@ impl RuntimeAdapter for CodexAdapter {
                         "http_headers": {
                             "Authorization": mcp.auth_header,
                         },
-                        "tool_timeout_sec": crate::secrets::REQUEST_TOOL_TIMEOUT_SEC,
+                        "tool_timeout_sec": crate::task_mcp::TASK_TOOL_TIMEOUT_SEC,
                     }),
                 );
                 if !mcp.guidance.trim().is_empty() {

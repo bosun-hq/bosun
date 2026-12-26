@@ -55,7 +55,8 @@ use crate::task_schema::ResultSchema;
 use crate::task_queue::{self, AttemptChange, Delegation};
 
 pub const TASK_MCP_NAME: &str = "bosun";
-pub const TASK_TOOL_TIMEOUT_SEC: u64 = 180;
+/// How long an agent waits for a Bosun tool. A card stays until the person answers it, and they may be away for days.
+pub const TASK_TOOL_TIMEOUT_SEC: u64 = 7 * 24 * 60 * 60;
 const TASK_APPROVAL_TIMEOUT: Duration = Duration::from_secs(TASK_TOOL_TIMEOUT_SEC - 5);
 pub const MAX_NESTED_SUBTASK_DEPTH: u8 = 3;
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;

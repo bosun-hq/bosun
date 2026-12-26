@@ -155,6 +155,8 @@ pub fn build_claude_args_with_extras(
                     "headers": {
                         "Authorization": mcp.auth_header,
                     },
+                    // Without it the CLI gives up after 60 seconds.
+                    "timeout": crate::task_mcp::TASK_TOOL_TIMEOUT_SEC * 1000,
                 }
             }
         });
@@ -2794,6 +2796,7 @@ mod tests {
             w[0] == "--mcp-config"
                 && w[1].contains("http://127.0.0.1:41234/mcp")
                 && w[1].contains("Bearer claude-tok")
+                && w[1].contains(r#""timeout":604800000"#)
         }));
         assert!(args_ex.windows(2).any(|w| {
             w[0] == "--append-system-prompt" && w[1].contains("Bosun orchestration v1")
