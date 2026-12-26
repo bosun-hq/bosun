@@ -83,7 +83,7 @@ export function LocalMachineError({ text }: { text: string }) {
 const FAULTS = {
   silent: "后台服务没有反应，如果它还不回应，Bosun 会自动重新启动它。",
   restarting: "后台服务没有反应，正在重新启动。正在进行的回复可能会中断，会话和任务都不会丢。",
-  failed: "后台服务没有正常启动，这台电脑上的智能体暂时不能工作。",
+  failed: "后台服务没有在运行，这台电脑上的智能体暂时不能工作。",
   misplaced: "Bosun 还没有放进“应用程序”文件夹。请退出 Bosun，把它拖进“应用程序”，再从那里打开。",
 } as const;
 
@@ -110,7 +110,7 @@ function UpdateWaitsNotice({ source, atTop }: { source: BosunDataSource; atTop: 
   return (
     <>
       <div className="bosun-subtask-notice" role="status" data-testid="local-machine-fault" {...(atTop ? topLine() : {})}>
-        <span style={{ flex: 1, minWidth: 0 }}>{error ?? `后台服务有新版本，等${what}结束后会自动更新。`}</span>
+        <span style={{ flex: 1, minWidth: 0 }}>{error ?? `后台服务有新版本，等${what}结束后会自动更新。更新前，新设备登录时需要这台电脑开着 Bosun。`}</span>
         {source.updateLocalMachine && (
           <ActionButton className="btn btn--secondary btn--sm" data-testid="local-machine-update" busy={busy !== null} onClick={() => setAsking(true)}>
             现在更新
@@ -131,6 +131,7 @@ function UpdateWaitsNotice({ source, atTop }: { source: BosunDataSource; atTop: 
         >
           <Bullets
             lines={[
+              "更新之前，新设备登录时需要这台电脑开着 Bosun；更新后不用",
               `会中断${what}`,
               "正在进行的回复会停在当前位置，会话和已有内容都不会丢，发一条消息就能继续",
               "终端会关闭，里面正在运行的命令会停止",
@@ -224,7 +225,7 @@ export function LocalMachineModal({
               <LocalMachineSteps step={step} />
             ) : otherAccount ? (
               <p style={{ margin: "4px 0 0", fontSize: 12.5, lineHeight: 1.6, color: "var(--description)" }}>
-                这台电脑现在在另一个账号里，一台电脑同时只能在一个账号里。换过来后它会退出原来的账号；原来的会话不会带到这个账号，也不会从这台电脑上删除。原来的账号里还会列出这台电脑，显示离线，不用了可以在那个账号的“账号与设备”里移除。
+                这台电脑现在在另一个账号里，一台电脑同时只能在一个账号里。换过来后它会退出原来的账号；原来的会话不会带到这个账号，也不会从这台电脑上删除。原来的账号会把这台电脑归到旧设备里，不用了可以在那个账号的“账号与设备”里移除。
               </p>
             ) : (
               <>

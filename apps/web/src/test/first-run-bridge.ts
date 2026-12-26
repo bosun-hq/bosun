@@ -18,6 +18,7 @@ export function firstRunBridge(start: { signsIn?: "needs_keys"; localError?: str
     machine: false,
     sponsor: false,
     localError: start.localError,
+    leaveError: undefined as string | undefined,
     earlierLocked: false,
     unlockError: undefined as string | undefined,
     usageConsent: { decided: true, allowedRuntimes: ["claude", "codex", "agy"], revision: 0 },
@@ -78,6 +79,7 @@ export function firstRunBridge(start: { signsIn?: "needs_keys"; localError?: str
         core.machine = true;
         return { kind: "ok" };
       case "leaveAccountForLocalUse":
+        if (core.leaveError) return refuse({ code: core.leaveError });
         core.auth = { kind: "local_only" };
         core.machine = true;
         return { kind: "ok" };

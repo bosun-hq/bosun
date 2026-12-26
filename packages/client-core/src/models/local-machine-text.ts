@@ -10,6 +10,7 @@ const LOCAL_MACHINE_ERROR: Readonly<Record<string, readonly [problem: string, fi
   local_pair_failed: ["后台服务已经启动，但没能加入你的账号。", "请重试。"],
   local_not_online: ["这台电脑已经加入账号，但还没有上线。", "请稍等片刻再重试。"],
   local_in_use: ["这台电脑上的 Bosun 已经在用别的登录。", "请登录原来的账号继续使用。"],
+  local_busy: ["后台服务还是旧版本，它正在运行会话或终端，暂时不能更新。", "请等它们结束后再试。"],
   local_leave_failed: ["这台电脑没能退出原来的账号。", "什么都没有改动，请重试。"],
   earlier_sign_in_declined: ["没有读到这台电脑上原来的登录。", "请再试一次，并在系统提示里选择始终允许。"],
   earlier_sign_in_locked: ["这台电脑的钥匙串还锁着。", "请解锁后再试一次。"],

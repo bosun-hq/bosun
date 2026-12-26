@@ -199,8 +199,13 @@ impl ClientEngine {
     /// Its conversations stay on it, and those of the old account never go to the new one.
     pub(super) async fn switch_local_machine_account(&self) -> Result<ActionOutcome, EngineError> {
         let daemon = LocalDaemon::of(&self.inner.data.lock().unwrap_or_else(|e| e.into_inner()));
+        #[cfg(unix)]
+        self.replace_if_silent(&daemon).await?;
         blocking(move || {
             let status = daemon.inspect();
+            if status.refuses {
+                return Err("local_busy");
+            }
             let Some(old) = status.account_id.filter(|_| status.paired) else {
                 return Ok(());
             };

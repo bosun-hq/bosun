@@ -158,10 +158,12 @@ it("names what the update of the background service waits for, and asks before i
   change({ local: { ...MAC, fault: "updateWaits", waitsFor: { threads: [thread.id], terminals: true } } });
   const notice = screen.getByTestId("local-machine-fault");
   expect(notice).toHaveTextContent(`等会话“${thread.title}”和打开的终端结束后会自动更新`);
+  expect(notice).toHaveTextContent("更新前，新设备登录时需要这台电脑开着 Bosun");
 
   fireEvent.click(within(notice).getByTestId("local-machine-update"));
   const dialog = screen.getByRole("dialog");
   expect(dialog).toHaveTextContent(`会中断会话“${thread.title}”和打开的终端`);
+  expect(dialog).toHaveTextContent("更新之前，新设备登录时需要这台电脑开着 Bosun");
   expect(calls).toHaveLength(0);
   fireEvent.click(within(dialog).getByTestId("local-machine-update-confirm"));
   await waitFor(() => expect(calls).toHaveLength(1));

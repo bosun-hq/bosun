@@ -979,8 +979,10 @@ export function SignInScreen({
     try {
       await onUseLocally(leaveAccount);
     } catch (err) {
-      if ((err as { code?: string }).code === "local_in_use") setConfirmLeaveAccount(true);
-      else setErrorMsg(localMachineErrorText((err as { code?: string }).code) ?? "没能在这台电脑上启动，请重试。");
+      const code = (err as { code?: string }).code;
+      // Once the person agreed to leave, the same question again would lead nowhere.
+      if (code === "local_in_use" && !leaveAccount) setConfirmLeaveAccount(true);
+      else setErrorMsg(localMachineErrorText(leaveAccount && code === "local_in_use" ? "local_leave_failed" : code) ?? "没能在这台电脑上启动，请重试。");
       setBusy(false);
       setStartingLocal(false);
     }

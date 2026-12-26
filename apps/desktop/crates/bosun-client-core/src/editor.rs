@@ -146,6 +146,9 @@ pub struct LocalDaemonStatus {
     /// It is there and gives no answer.
     #[serde(default)]
     pub silent: bool,
+    /// It is there and hangs up on this app. Daemons up to 0.1.4-rc.10 do that to an app with another signature.
+    #[serde(default)]
+    pub refuses: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -811,9 +814,13 @@ pub fn inspect_local_daemon(
             let sock_path = sock_dir.join("local-relay.sock");
             if let Ok(mut client) = LocalPairClient::connect_path(&sock_path, LOCAL_RELAY_MAX_BYTES) {
                 let probe = json!({ "v": 0, "t": "local_status" }).to_string();
-                status.silent = true;
-                if client.send_line(&probe).is_ok()
-                    && let Ok(Some(reply_line)) = client.recv_line(Duration::from_secs(2)).inspect(|_| status.silent = false)
+                // Writing to a daemon that hung up fails, and reading then says that it did.
+                let _ = client.send_line(&probe);
+                let reply = client.recv_line(Duration::from_secs(2));
+                status.silent = reply.is_err();
+                status.refuses = matches!(reply, Ok(None));
+                status.running = status.refuses;
+                if let Ok(Some(reply_line)) = reply
                     && let Ok(val) = serde_json::from_str::<Value>(&reply_line)
                     && val.get("t").and_then(Value::as_str) == Some("local_status_result")
                 {
@@ -922,6 +929,24 @@ fn open_turns(home: &Path) -> rusqlite::Result<Vec<String>> {
 fn daemon_pid(home: &Path) -> Option<u64> {
     let record: Value = serde_json::from_str(&read_owner_file(&home.join("bosund.pid"), 8192)?).ok()?;
     record["pid"].as_u64()
+}
+
+/// Whether the daemon ended without having been asked to. One that is stopped takes its record away first.
+#[cfg(unix)]
+pub(crate) fn daemon_was_killed(bosun_home: Option<&Path>) -> bool {
+    let Some(pid) = bosun_home.map(Path::to_path_buf).or_else(daemon_state_home).and_then(|home| daemon_pid(&home)) else {
+        return false;
+    };
+    let Some(pid) = libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 1) else {
+        return false;
+    };
+    // This app may have started it, and then it stays in the list of processes until it is waited for.
+    let ended = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+    if ended == pid {
+        return true;
+    }
+    let signalled = unsafe { libc::kill(pid, 0) };
+    signalled != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 /// Only what the daemon runs in a terminal has one. Its agents do not.
@@ -1125,6 +1150,7 @@ impl LocalPairClient {
                 Ok(0) => return Ok(None),
                 Ok(n) => self.buffer.extend_from_slice(&chunk[..n]),
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::ConnectionReset => return Ok(None),
                 Err(e) => return Err(EditorError::Io(e.to_string())),
             }
         }
@@ -1535,6 +1561,47 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn a_daemon_that_hangs_up_refuses_this_app_and_is_not_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("local-relay.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        std::thread::spawn(move || {
+            drop(listener.accept());
+            // It may also read first.
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 8]);
+            drop(stream);
+            let (_quiet, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_secs(4));
+        });
+        let look = || {
+            let status = inspect_local_daemon(Some(dir.path()), Some(dir.path()));
+            (status.running, status.refuses, status.silent, status.socket_path)
+        };
+        assert_eq!(look(), (true, true, false, None));
+        assert_eq!(look(), (true, true, false, None));
+        assert_eq!(look(), (false, false, true, None));
+    }
+
+    #[test]
+    fn a_killed_daemon_leaves_its_record_and_a_stopped_one_does_not() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(!daemon_was_killed(Some(home.path())));
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let record = home.path().join("bosund.pid");
+        fs::write(&record, json!({ "pid": child.id() }).to_string()).unwrap();
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!daemon_was_killed(Some(home.path())));
+        child.kill().unwrap();
+        // Nobody waited for it yet.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(daemon_was_killed(Some(home.path())));
+        assert!(daemon_was_killed(Some(home.path())));
+    }
 
     #[test]
     fn a_daemon_with_a_turn_or_a_terminal_has_work() {

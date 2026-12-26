@@ -67,7 +67,7 @@ it("keeps the person on the sign-in page and says why when this computer cannot 
 
 it("goes on without the account's other devices after an update that cannot read the earlier sign-in", async () => {
   const { bridge, calls, report } = firstRunBridge({ signsIn: "needs_keys", localError: "local_in_use" });
-  report({ earlierLocked: true, unlockError: "earlier_sign_in_declined" });
+  report({ earlierLocked: true, unlockError: "earlier_sign_in_declined", leaveError: "local_in_use" });
   render(<App initialSource={bridge} initialSignedIn={false} />);
   await signIn();
 
@@ -83,6 +83,12 @@ it("goes on without the account's other devices after an update that cannot read
   expect(await screen.findByTestId("signin-leave-account-dialog")).toHaveTextContent("会话都留在这台电脑上");
   expect(kinds(calls)).not.toContain("leaveAccountForLocalUse");
   fireEvent.click(screen.getByTestId("signin-leave-account-confirm"));
+  // The same question does not come again. The page says that it did not work.
+  expect(await screen.findByText(/没能退出原来的账号/)).toBeInTheDocument();
+  expect(screen.queryByTestId("signin-leave-account-dialog")).not.toBeInTheDocument();
+  report({ leaveError: undefined });
+  fireEvent.click(screen.getByTestId("signin-use-locally-btn"));
+  fireEvent.click(await screen.findByTestId("signin-leave-account-confirm"));
   fireEvent.click(await screen.findByTestId("agent-setup-start"));
 
   // From there the sign-in can still be finished with the earlier keys.

@@ -317,6 +317,12 @@ describe("signing in is the only step", () => {
       ids.forEach(id => process.kill(id, "SIGSTOP"));
       return ids;
     };
+    /** Hangs up on this app, as daemons up to 0.1.4-rc.10 do on an app with another signature. */
+    const startRefusingDaemon = async () => {
+      const daemon = Bun.spawn([process.execPath, join(import.meta.dir, "refusing-daemon.fixture.ts"), home, run], { stdin: "ignore", stdout: "pipe", stderr: "inherit" });
+      cleanup.push(() => daemon.kill());
+      await daemon.stdout.getReader().read();
+    };
     const hideDaemonProgram = (hidden: boolean) => renameSync(...(hidden ? [daemonBin, `${daemonBin}.off`] : [`${daemonBin}.off`, daemonBin]) as [string, string]);
     /** What a full disk or a refused Keychain does: nothing can be stored among the keys. */
     const refuseKeys = (refused: boolean) => {
@@ -329,7 +335,7 @@ describe("signing in is the only step", () => {
         if (existsSync(kept)) renameSync(kept, keys);
       }
     };
-    return { openApp, refuseKeys, signInApp, restart, stopDaemon, freezeDaemon, hideDaemonProgram, daemons, makeUnreadable };
+    return { openApp, refuseKeys, signInApp, restart, stopDaemon, freezeDaemon, hideDaemonProgram, startRefusingDaemon, daemons, makeUnreadable };
   };
 
   test.skipIf(!process.env.CI && !(existsSync(PROBE_BIN) && existsSync(BOSUND_BIN)))(
@@ -358,7 +364,7 @@ describe("signing in is the only step", () => {
         expect(app.deviceId).toBe(appDevice);
         // Signing out took the computer out of the account as well.
         await app.answerLocalMachineOffer(true);
-        await waitFor(() => app.machines().some(m => m.id === machine && m.online));
+        await waitFor(() => app.machines().some(m => m.id === machine && m.online && !m.leftAccount));
       }
       await waitFor(() => app.devices().some(d => d.device === machine));
       expect(app.devices().map(d => d.device).sort()).toEqual([appDevice, machine].sort());
@@ -428,6 +434,8 @@ describe("signing in is the only step", () => {
       expect(other.app.threads()).toEqual([]);
       expect(replied(live)).toBe(true);
       await waitFor(() => live.machines().every(m => !m.online));
+      // The first account no longer takes it for a computer in use that happens to be offline.
+      await waitFor(() => live.machines().find(m => m.id === machine)?.leftAccount);
     },
     180_000,
   );
@@ -523,9 +531,11 @@ describe("signing in is the only step", () => {
       await first.quit();
       web.live.close();
 
-      // The new app can't open the data of the old one. The daemon can't let it in either.
+      // The new app can't open the data of the old one. The daemon can't let it in either, and still runs: one of an
+      // earlier version, which hangs up on an app with another signature.
       mac.makeUnreadable();
       await mac.stopDaemon();
+      await mac.startRefusingDaemon();
       const { app } = await mac.openApp();
       expect(app.earlierSignInLocked()).toBe(true);
       await app.sendDesktopEmailOtp(origin, email);
@@ -586,9 +596,22 @@ describe("signing in is the only step", () => {
       expect(mac.daemons()).toHaveLength(1);
       expect(app.localMachine()?.fault).toBeUndefined();
 
+      // One that was killed comes back by itself.
+      const [fourth] = mac.daemons();
+      await waitFor(() => app.machines().some(m => m.id === machine && m.online), 30_000);
+      await Bun.sleep(12_000);
+      process.kill(fourth!, "SIGKILL");
+      await waitFor(() => mac.daemons().some(id => id !== fourth), 40_000);
+      await waitFor(() => app.machines().some(m => m.id === machine && m.online), 30_000);
+
+      // One that was stopped does not, and the page says so, with the button that starts it.
+      await Bun.sleep(12_000);
       await mac.stopDaemon();
-      await Bun.sleep(35_000);
+      await waitFor(() => app.localMachine()?.fault === "failed", 40_000);
+      await Bun.sleep(12_000);
       expect(mac.daemons()).toEqual([]);
+      await app.answerLocalMachineOffer(true);
+      expect(mac.daemons()).toHaveLength(1);
       expect(app.localMachine()?.fault).toBeUndefined();
     },
     300_000,

@@ -151,13 +151,17 @@ impl ClientEngine {
             .map(|dir| dir.join("local-relay.sock"))
             .ok_or_else(|| local_error("local_service_failed"))?;
 
-        // A sign-out may have been cut off before the daemon heard of it.
-        self.finish_leaving_account().await;
         #[cfg(unix)]
         self.replace_if_silent(&daemon).await?;
+        // A sign-out may have been cut off before the daemon heard of it.
+        self.finish_leaving_account().await;
         let engine = self.clone();
         blocking(move || {
             let mut status = daemon.inspect();
+            if status.refuses {
+                // Only its end helps, and that would end its work.
+                return Err("local_busy");
+            }
             if status.paired {
                 let account = status.account_id.as_deref().filter(|_| leave).ok_or("local_in_use")?;
                 super::local_sign_out::leave(account, daemon.sockets.as_deref(), daemon.home.as_deref(), daemon.cli.as_deref())

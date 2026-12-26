@@ -13,6 +13,12 @@ const READY_TIMEOUT: Duration = Duration::from_secs(20);
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often a daemon that gives no answer is asked, each time for two seconds, before it is replaced.
 const SILENT_TRIES: u32 = 5;
+/// How often one that hangs up is asked. It does so at once, and one that is just ending is gone by then.
+const REFUSED_TRIES: u32 = 3;
+/// After so many looks without the daemon that was there, it does not come back by itself.
+const GONE_LOOKS: u32 = 2;
+/// After so many looks at a daemon that runs, an earlier end of it no longer counts.
+const STEADY_LOOKS: u32 = 30;
 const LOOK_EVERY: Duration = Duration::from_secs(10);
 /// How often a new daemon is started in place of one that gave no answer.
 const START_TRIES: u32 = 3;
@@ -116,7 +122,7 @@ impl LocalDaemon {
 
     /// Whether the daemon that runs is the one of an earlier version of this app.
     fn is_outdated(&self, status: &editor::LocalDaemonStatus) -> bool {
-        status.running
+        status.refuses || status.running
             && editor::locate_bundled_bosun_cli(self.cli.as_deref()).filter(|cli| !editor::is_misplaced(cli)).is_some_and(|cli| {
                 editor::is_service_managed(&cli, self.home.as_deref(), self.sockets.as_deref())
                     && editor::bundled_commit(&cli).is_some_and(|commit| status.commit.as_ref() != Some(&commit))
@@ -131,6 +137,49 @@ pub(super) enum DaemonUpdate {
     /// An earlier one runs and has work, which a new one would end.
     Waits(LocalDaemonWork),
     Due,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Gone {
+    No,
+    Stopped,
+    Killed,
+}
+
+/// Whether the daemon that ran while the app was open still does.
+#[derive(Default)]
+struct Presence {
+    /// Looks in a row that found it.
+    steady: u32,
+    /// Looks in a row that did not, once it was there.
+    missing: Option<u32>,
+    restarts: u32,
+}
+
+impl Presence {
+    fn look(&mut self, running: bool, killed: bool) -> Gone {
+        if running {
+            self.missing = Some(0);
+            self.steady += 1;
+            if self.steady >= STEADY_LOOKS {
+                self.restarts = 0;
+            }
+            return Gone::No;
+        }
+        self.steady = 0;
+        // The service manager or an update may be starting the next one.
+        let Some(missing) = self.missing.as_mut() else { return Gone::No };
+        *missing += 1;
+        if *missing < GONE_LOOKS {
+            return Gone::No;
+        }
+        self.missing = None;
+        if !killed || self.restarts == START_TRIES {
+            return Gone::Stopped;
+        }
+        self.restarts += 1;
+        Gone::Killed
+    }
 }
 
 /// Runs what blocks (sockets, processes) off the async threads.
@@ -266,25 +315,41 @@ impl ClientEngine {
         }
     }
 
-    /// Replaces the daemon of this computer if it is there and gives no answer, also not after a while. Whether it did.
-    /// It ran, so the new one needs no other yes. One caller at a time does it, and the others then find the new one.
+    /// Replaces the daemon of this computer if it is there and gives no answer, also not after a while, or if it is an
+    /// earlier one that hangs up on this app and has no work. Whether it did. It ran, so the new one needs no other yes. One caller at a time does it, and the others then find the new one.
     #[cfg(unix)]
     pub(super) async fn replace_if_silent(&self, daemon: &LocalDaemon) -> Result<bool, EngineError> {
         let _alone = self.inner.daemon_replacement.lock().await;
-        let silent = || {
+        let (mut silent, mut refused) = (0, 0);
+        while silent < SILENT_TRIES && refused < REFUSED_TRIES {
             let asked = daemon.clone();
-            blocking(move || Ok(asked.inspect().silent))
-        };
-        for asked in 1..=SILENT_TRIES {
-            if !silent().await? {
+            let status = blocking(move || Ok(asked.inspect())).await?;
+            if status.refuses {
+                refused += 1;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+            if !status.silent {
                 self.clear_local_machine_fault(LocalMachineFault::Silent);
                 return Ok(false);
             }
+            silent += 1;
             // Once can be a busy moment.
-            if asked == 2 {
+            if silent == 2 {
                 self.local_machine_fault(Some(LocalMachineFault::Silent));
             }
             tokio::time::sleep(Duration::from_millis(1_500)).await;
+        }
+        if refused == REFUSED_TRIES {
+            let asked = daemon.clone();
+            let update = blocking(move || {
+                Ok(editor::daemon_work(asked.home.as_deref()).map_or(DaemonUpdate::Due, DaemonUpdate::Waits))
+            })
+            .await?;
+            self.note_daemon_update(&update);
+            if update != DaemonUpdate::Due {
+                return Ok(false);
+            }
         }
         self.local_machine_fault(Some(LocalMachineFault::Restarting));
         let result = self.replace_silent_daemon(daemon).await;
@@ -296,7 +361,7 @@ impl ClientEngine {
     async fn replace_silent_daemon(&self, daemon: &LocalDaemon) -> Result<(), EngineError> {
         let old = daemon.clone();
         blocking(move || match editor::stop_silent_daemon(old.home.as_deref()) {
-            Err(err) if old.inspect().silent => {
+            Err(err) if { let status = old.inspect(); status.silent || status.refuses } => {
                 tracing::warn!(%err, "the daemon that gives no answer could not be stopped");
                 Err("local_service_failed")
             }
@@ -332,8 +397,8 @@ impl ClientEngine {
         result
     }
 
-    /// While the app is open: a daemon that is there and gives no answer is replaced. One that the person
-    /// stopped is left alone.
+    /// While the app is open: a daemon that is there and gives no answer is replaced, and one that was killed is
+    /// started again. One that the person stopped is left alone, and a line says that it does not run.
     pub async fn watch_local_machine(&self) {
         let cli = LocalDaemon::of(&self.inner.data.lock().unwrap_or_else(|e| e.into_inner())).cli;
         if editor::locate_bundled_bosun_cli(cli.as_deref()).is_some_and(|cli| editor::is_misplaced(&cli)) {
@@ -341,12 +406,15 @@ impl ClientEngine {
             return;
         }
         #[cfg(unix)]
+        let mut presence = Presence::default();
+        #[cfg(unix)]
         loop {
             tokio::time::sleep(LOOK_EVERY).await;
             let (daemon, local_only) = {
                 let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
                 let local_only = matches!(d.state.auth_state, AuthState::LocalOnly);
-                if d.local_machine_reconcile_in_flight || !(local_only || d.state.machines.iter().any(|m| m.is_local)) {
+                let waits = self.inner.daemon_update_waits.load(std::sync::atomic::Ordering::Relaxed);
+                if d.local_machine_reconcile_in_flight || !(local_only || waits || d.state.machines.iter().any(|m| m.is_local)) {
                     continue;
                 }
                 (LocalDaemon::of(&d), local_only)
@@ -355,10 +423,19 @@ impl ClientEngine {
             let replaced = match self.replace_if_silent(&daemon).await {
                 Ok(false) => {
                     let asked = daemon.clone();
-                    if self.has_local_machine_fault() && blocking(move || Ok(asked.inspect().running)).await.unwrap_or(false) {
+                    let look = blocking(move || Ok((asked.inspect().running, editor::daemon_was_killed(asked.home.as_deref())))).await;
+                    let (running, killed) = look.unwrap_or_default();
+                    if running && self.has_local_machine_fault() {
                         self.local_machine_fault(None);
                     }
-                    self.finish_daemon_update(&daemon, false).await
+                    match presence.look(running, killed) {
+                        Gone::No => self.finish_daemon_update(&daemon, false).await,
+                        Gone::Stopped => {
+                            self.local_machine_fault(Some(LocalMachineFault::Failed));
+                            Ok(false)
+                        }
+                        Gone::Killed => self.start_killed_daemon(&daemon).await,
+                    }
                 }
                 replaced => replaced,
             };
@@ -366,6 +443,17 @@ impl ClientEngine {
                 let _ = self.reconcile_local_machine_and_offer(false).await;
             }
         }
+    }
+
+    /// It ran and the person did not stop it, so it needs no other yes.
+    #[cfg(unix)]
+    async fn start_killed_daemon(&self, daemon: &LocalDaemon) -> Result<bool, EngineError> {
+        let _alone = self.inner.daemon_replacement.lock().await;
+        tracing::warn!("the daemon ended by itself and is started again");
+        let new = daemon.clone();
+        let started = blocking(move || new.start_unless_running()).await;
+        self.local_machine_fault(started.is_err().then_some(LocalMachineFault::Failed));
+        started.map(|()| true)
     }
 
     /// Updates the daemon although that ends its turns and terminals. The person agreed to it.
@@ -402,6 +490,10 @@ impl ClientEngine {
         }
         let new = daemon.clone();
         let started = blocking(move || {
+            // The new one could not ask it to make room.
+            if status.refuses && let Err(err) = editor::stop_silent_daemon(new.home.as_deref()) {
+                tracing::warn!(%err, "the earlier daemon could not be stopped");
+            }
             let child = new.start()?;
             new.wait(child, |new| new.socket_path.is_some() && new.commit != status.commit)
         })
@@ -553,6 +645,8 @@ impl ClientEngine {
                 }
             }
             // Who pressed the button reads the reason there. Otherwise a line on the page says it.
+            // The line about the update says it already.
+            Err(EngineError::LocalMachine { code }) if code == "local_busy" => {}
             Err(err) if !agreed => {
                 tracing::warn!(%err, "this computer did not come into the account");
                 self.local_machine_fault(Some(LocalMachineFault::Failed));
@@ -578,9 +672,12 @@ impl ClientEngine {
             });
         };
         let (mut update, mut status) = inspect().await?;
-        if status.silent {
+        if status.silent || status.refuses {
             Box::pin(self.replace_if_silent(&target.daemon)).await?;
             (update, status) = inspect().await?;
+        }
+        if status.refuses {
+            return Err(local_error("local_busy"));
         }
         set_running(status.running);
         let mut found = target.classify(&status);
@@ -739,6 +836,28 @@ fn local_machine_accounts(store: &LocalStore) -> serde_json::Map<String, Value> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_killed_daemon_that_ran_comes_back() {
+        let mut presence = Presence::default();
+        for _ in 0..5 {
+            assert_eq!(presence.look(false, true), Gone::No, "it did not run while the app was open");
+        }
+        presence.look(true, false);
+        assert_eq!(presence.look(false, false), Gone::No, "an update may be starting the next one");
+        assert_eq!(presence.look(false, false), Gone::Stopped);
+        assert_eq!(presence.look(false, false), Gone::No, "it is said once");
+        for _ in 0..START_TRIES {
+            presence.look(true, false);
+            assert_eq!([presence.look(false, true), presence.look(false, true)], [Gone::No, Gone::Killed]);
+        }
+        presence.look(true, false);
+        assert_eq!([presence.look(false, true), presence.look(false, true)], [Gone::No, Gone::Stopped], "it never lasts");
+        for _ in 0..STEADY_LOOKS {
+            presence.look(true, false);
+        }
+        assert_eq!([presence.look(false, true), presence.look(false, true)], [Gone::No, Gone::Killed]);
+    }
 
     #[test]
     fn a_daemon_that_refuses_is_not_asked_all_the_time() {
