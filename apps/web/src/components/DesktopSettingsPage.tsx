@@ -516,7 +516,7 @@ export function DesktopSettingsPage({
                 type="button"
                 data-testid="settings-reset"
                 className="btn btn--ghost btn--sm"
-                style={{ minHeight: 30, padding: "0 10px", fontSize: 12.5 }}
+                style={{ minHeight: 28, padding: "0 12px", fontSize: 14 }}
                 onClick={handleResetChat}
               >
                 恢复默认
@@ -584,7 +584,7 @@ export function DesktopSettingsPage({
                     type="button"
                     data-testid="settings-open-usage"
                     className="btn btn--ghost btn--sm"
-                    style={{ minHeight: 30, padding: "0 10px", fontSize: 12.5 }}
+                    style={{ minHeight: 28, padding: "0 12px", fontSize: 14 }}
                     onClick={onOpenUsage}
                   >
                     查看用量页 →
