@@ -526,6 +526,8 @@ mod tests {
         let here = HereNow { vault: &vault, scope: "s".into(), origin: Some(origin.clone()) };
         assert_eq!(here.save_key("short"), Err("invalid_credential_format"));
         here.save_key(&format!(" {KEY}\n")).unwrap();
+        // It stays out of iCloud Keychain.
+        assert!(!here.slot("credential").is_synchronizable());
         let key = here.key().unwrap().unwrap();
         let preview = here.preview(&key, ["thr", "art", "sha"], 1, files, skipped);
         assert_ne!(preview.digest, here.preview(&key, ["thr", "art", "sha"], 2, preview.files.clone(), vec![]).digest);

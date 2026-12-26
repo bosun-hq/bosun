@@ -22,6 +22,14 @@ fn load_failure(error: EngineError) -> EngineError {
     }
 }
 
+/// A stand-in for here.now on this computer. Only a debug build looks for it, so an installed app always uses the service.
+fn test_origin() -> Option<String> {
+    let value = cfg!(debug_assertions).then(|| std::env::var("BOSUN_TEST_HERENOW_ORIGIN").ok()).flatten()?;
+    let url = reqwest::Url::parse(&value).ok().filter(|url| url.scheme() == "http" && url.host_str() == Some("127.0.0.1"));
+    // A wrong address must not fall back to the real service.
+    Some(url.map_or_else(|| "http://127.0.0.1:0".to_owned(), |url| url.origin().ascii_serialization()))
+}
+
 impl ClientEngine {
     fn publish_scope(&self) -> Result<String, EngineError> {
         let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -33,7 +41,7 @@ impl ClientEngine {
     }
 
     fn here_now(&self) -> Result<HereNow<'_>, EngineError> {
-        Ok(HereNow { vault: self.inner.credentials.as_ref(), scope: self.publish_scope()?, origin: None })
+        Ok(HereNow { vault: self.inner.credentials.as_ref(), scope: self.publish_scope()?, origin: test_origin() })
     }
 
     pub fn has_publish_key(&self) -> Result<bool, EngineError> {

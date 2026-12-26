@@ -4589,6 +4589,46 @@ mod tests {
     }
 
     #[test]
+    fn a_publishing_key_never_comes_back_to_the_page() {
+        const KEY: &str = "synthetic-local-test-key";
+        let web = tempfile::tempdir().unwrap();
+        std::fs::write(web.path().join("index.html"), "<!doctype html><html><head></head></html>").unwrap();
+        let bridge = RuntimeBridge::new(
+            ClientEngine::new_live(bosun_client_core::LiveEngineConfig {
+                credentials: Arc::new(bosun_client_core::MemoryCredentialStore::new()),
+                account_id: Some("acc_publish".into()),
+                email: Some("publish@example.test".into()),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let host = DesktopWebHost::start(&bridge, web.path().to_owned()).unwrap();
+        let (addr, token) = (host.addr(), host.token_for_test().to_owned());
+        let send = |token: &str, step: Value| {
+            let mut body = json!({ "kind": "websitePublish" });
+            body.as_object_mut().unwrap().extend(step.as_object().unwrap().clone());
+            let body = body.to_string();
+            let request = format!(
+                "POST /api/desktop/action HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Bosun-Desktop-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                addr.port(),
+                body.len()
+            );
+            let (status, _, resp) = bridge.block_on(raw_http(addr, &request));
+            assert!(!resp.contains(KEY));
+            (status, resp)
+        };
+        // Without the app's own token, which no artifact page has, nothing happens.
+        assert!(send("wrong", json!({ "step": "saveKey", "key": KEY })).0 >= 400);
+        let configured = || serde_json::from_str::<Value>(&send(&token, json!({ "step": "status" })).1).unwrap()["outcome"]["configured"].clone();
+        assert_eq!(configured(), false);
+        assert_eq!(send(&token, json!({ "step": "saveKey", "key": KEY })).0, 200);
+        assert_eq!(configured(), true);
+        assert_eq!(send(&token, json!({ "step": "deleteKey" })).0, 200);
+        assert_eq!(configured(), false);
+    }
+
+    #[test]
     fn the_folder_chooser_belongs_to_a_host_with_a_window() {
         let web = tempfile::tempdir().unwrap();
         std::fs::write(web.path().join("index.html"), "<!doctype html><html><head></head></html>").unwrap();
