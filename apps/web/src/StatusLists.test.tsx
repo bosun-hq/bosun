@@ -67,3 +67,19 @@ it("has no such switch where the app cannot keep the computer awake", async () =
   expect(await screen.findByTestId("connection-relay")).toHaveTextContent("端到端加密");
   expect(screen.queryByTestId("keep-awake")).not.toBeInTheDocument();
 });
+
+it.each([[1440, "status-connection"], [390, "server-lost"]] as const)("says that the server cannot be reached once waiting did not help, at %s px", async (width, id) => {
+  vi.stubGlobal("innerWidth", width);
+  vi.useFakeTimers();
+  try {
+    vi.spyOn(demo, "connection").mockReturnValue("reconnecting");
+    render(<App initialSource={demo} />);
+    // A short gap is no trouble to tell of.
+    expect(document.body).not.toHaveTextContent("连不上服务器");
+    await act(async () => { await vi.advanceTimersByTimeAsync(11_000); });
+    expect(screen.getByTestId(id)).toHaveTextContent("连不上服务器");
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});

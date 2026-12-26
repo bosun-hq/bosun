@@ -17,6 +17,9 @@ import {
   type PermissionMode,
   type ProjectHome,
   type ThreadId,
+  runtimeMeta,
+  signedOutRuntime,
+  signInHint,
 } from "@bosun/client-core";
 import { AddRepositoryDialog, canAddRepository, canCloneOn } from "../components/AddRepositoryDialog.tsx";
 import { keepFirstMessage, SendingBubble } from "../components/SendingMessages.tsx";
@@ -28,7 +31,7 @@ import { useNewThreadWorkspace, WorkspacePill, WorkspaceSegments } from "../comp
 import { ProjectPicker } from "../components/ProjectPicker.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
 import { linkableThreads, LinkThreadsDialog } from "../components/ThreadLinks.tsx";
-import { rememberModel, startingModel } from "../state/last-model.ts";
+import { lastModel, rememberModel, startingModel } from "../state/last-model.ts";
 import { usePreferences } from "../state/preferences.tsx";
 import { useMachineRoster } from "../state/machine-roster.ts";
 
@@ -176,8 +179,16 @@ export function NewThreadScreen({
     if (customChoice && catalogs.some(c => c.runtimeId === customChoice.runtimeId)) {
       return customChoice;
     }
+    // Another agent only takes its place when the person says so.
+    const wanted = customChoice ?? lastModel();
+    const signedOut = signedOutRuntime(activeMachine, wanted?.runtimeId);
+    if (signedOut) {
+      const { id } = signedOut;
+      return { runtimeId: id, runtime: runtimeMeta(id).label, ...(wanted?.model ? { model: wanted.model } : {}) };
+    }
     return startingModel(catalogs);
-  }, [customChoice, catalogs]);
+  }, [customChoice, catalogs, activeMachine]);
+  const signedOut = signedOutRuntime(activeMachine, effectiveChoice?.runtimeId);
   const pickModel = (choice: ModelChoice) => {
     setCustomChoice(choice);
     rememberModel(choice);
@@ -236,7 +247,7 @@ export function NewThreadScreen({
   const links = pickedLinks.filter(id => linkable.some(t => t.id === id));
   const chatUnsupported = Boolean(project && activeMachine && !activeMachine.supportsProjectChat);
   const machineOffline = isMachineOffline(activeMachine ?? undefined, connection === "connected");
-  const canStart = Boolean(activeMachine && effectiveChoice && hasTarget && workspace.complete && !chatUnsupported && !machineOffline && !machineGone && !folderGone);
+  const canStart = Boolean(activeMachine && effectiveChoice && hasTarget && workspace.complete && !chatUnsupported && !machineOffline && !machineGone && !folderGone && !signedOut);
   const projectGone = Boolean(kept?.projectId && hasProjects && !activeProject && !scratch);
   const missingRepository = Boolean(activeMachine && members.length > 0 && !hasProjects && !scratch);
   const remote = projectRemote(members, allMachines);
@@ -332,7 +343,9 @@ export function NewThreadScreen({
             ? `${activeMachine.name} 上还没有这个仓库。`
             : `${activeMachine.name} 上还没有这个仓库，请换一台机器。`
           : `这个目录没有远程地址，只在 ${allMachines.find(m => m.id === members[0]?.machineId)?.name ?? "另一台机器"} 上。`
-        : null;
+        : signedOut
+          ? `${signInHint(signedOut.id, activeMachine.name)}${catalogs.length > 0 ? "也可以在下面换一个智能体。" : ""}`
+          : null;
   const machineHint = (machineNote || canAdd) && (
     <div className="bosun-new-thread__machine-note" data-testid="new-thread-machine-note">
       {machineNote && <span role="status">{machineNote}</span>}

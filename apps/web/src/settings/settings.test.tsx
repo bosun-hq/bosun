@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import {
   DemoDataSource, demoLoginMethods, LoginMethodsFailure, profileOf, type DeviceRemovalOutcome, type DeviceRosterItem, type LoginMethodsPort,
 } from "@bosun/client-core";
@@ -116,6 +116,16 @@ it("waits for a link that is finished in the browser, and reads the list again w
   list = linked;
   await act(async () => { window.dispatchEvent(new Event("focus")); });
   expect(await screen.findByTestId("login-github-unlink")).toBeInTheDocument();
+});
+
+it("calls a sign-in off only when the server says so, not when an older server doesn't say", async () => {
+  const email = { kind: "email" as const, id: "email", address: "a@b.co" };
+  await methods({ list: async () => ({ methods: [email] }) });
+  expect(screen.getByTestId("login-github")).toHaveTextContent("没有关联。这个服务器的版本较旧");
+  expect(screen.getByTestId("login-github")).not.toHaveTextContent("没有开启");
+  cleanup();
+  await methods({ list: async () => ({ methods: [email], linkable: [] }) });
+  expect(screen.getByTestId("login-github")).toHaveTextContent("没有开启这种登录方式");
 });
 
 it("never takes away the only way to sign in", async () => {

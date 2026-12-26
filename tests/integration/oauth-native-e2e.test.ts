@@ -416,6 +416,31 @@ describe("Native OAuth (GitHub/Google), same-email linking and email-verified re
       expect(refusal.headers.get("Location")).toMatch(/^bosun:\/\/auth\/callback\?state=[\w-]+&error=oauth_failed$/);
       expect((await refused.poll()).status).toBe(400);
 
+      // One browser, two sign-in pages: the newer one replaces the older one, and each says what became of it.
+      const page = async (from: Response) => {
+        const to = from.headers.get("Location")!;
+        expect(to).toStartWith(origin);
+        return to;
+      };
+      const older = attempt(12);
+      const olderStart = await older.start();
+      const newerStart = await attempt(13).start();
+      const jar = [...new Map([...cookiePairs(olderStart), ...cookiePairs(newerStart)].map(pair => [pair.slice(0, pair.indexOf("=")), pair])).values()].join("; ");
+      const approved = await page(await realFetch(`${origin}/api/auth/callback/github?${new URLSearchParams({
+        state: new URL(olderStart.headers.get("Location")!).searchParams.get("state")!, code: "c",
+      })}`, { headers: { Cookie: jar }, redirect: "manual" }));
+      const stale = await (await realFetch(approved, { headers: { Cookie: jar }, redirect: "manual" })).text();
+      expect(stale).toContain("这个登录页面已过期");
+      expect(stale).toContain("如果 Bosun 已经登录，关掉这个页面就行");
+      expect(stale).not.toContain("登录未完成");
+      const olderPoll = await older.poll();
+      expect(olderPoll.status).toBeGreaterThanOrEqual(400);
+      expect(await olderPoll.json()).toMatchObject({ error: "expired" });
+      // The provider's page was left open for so long that the server forgot the attempt, and its cookie is gone too.
+      const forgotten = await page(await realFetch(`${origin}/api/auth/callback/github?state=forgotten&code=c`, { redirect: "manual" }));
+      expect(await (await realFetch(forgotten)).text()).toContain("这个登录页面已过期");
+      expect(await (await attempt(14).complete("")).text()).toContain("登录链接已过期");
+
       // GitHub reports the victim's address as unverified: no session for the existing user. Verified, it links.
       const github = async (fill: number) => {
         const start = await attempt(fill).start();

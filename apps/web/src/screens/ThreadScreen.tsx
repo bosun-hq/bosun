@@ -864,7 +864,7 @@ export function ThreadScreen({
             />
           );
         }
-        return <Notice item={item} working={summary.running} />;
+        return <Notice item={item} working={summary.running} location={summary.location} />;
       }
 
       case "drawing":

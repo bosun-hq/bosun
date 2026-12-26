@@ -11,6 +11,7 @@ import {
   type ToolCallKind,
 } from "@bosun/client-core";
 import { Icon } from "./Icon.tsx";
+import { useLoadPhase } from "./Loading.tsx";
 import { sidebarConnectionLabel, waitingWord, type WaitingRow } from "./sidebar-model.ts";
 import { Toggle } from "./kit.tsx";
 
@@ -132,6 +133,7 @@ export function StatusMachines({ source, now, machines, running, awake, onOpenMa
 }) {
   const connection = source.connection();
   const connected = connection === "connected";
+  const slow = useLoadPhase(!connected && connection !== "needs_recovery") === "slow";
   const stateOf = (m: Machine): string => {
     const count = running.filter(t => t.location.machineId === m.id).length;
     if (m.online) return count > 0 ? `${count} 运行中` : "在线";
@@ -161,8 +163,8 @@ export function StatusMachines({ source, now, machines, running, awake, onOpenMa
       <hr />
       <div className="status-list__line" data-testid="connection-relay">
         <Icon name={connected ? "lock" : "offline"} size={13} color={connected ? "var(--success-fg)" : "var(--warning-fg)"} />
-        <span className="status-list__name">中继</span>
-        <span className="status-list__meta" style={connected ? undefined : { color: "var(--warning-fg)" }}>{sidebarConnectionLabel(connection, false)}</span>
+        <span className="status-list__name">服务器</span>
+        <span className="status-list__meta" style={connected ? undefined : { color: "var(--warning-fg)" }}>{sidebarConnectionLabel(connection, false, slow)}</span>
       </div>
       {awake && (
         <div className="status-list__line status-list__awake" data-testid="keep-awake">

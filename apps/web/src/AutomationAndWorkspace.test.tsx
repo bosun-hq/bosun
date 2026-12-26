@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { DemoDataSource, type BosunDataSource, type DataEvent, type MachineId, type WakeJobRecord } from "@bosun/client-core";
 import { App } from "./App.tsx";
-import { WakeAndWebhookPanel } from "./components/AutomationPanels.tsx";
+import { BrowserSharePanel, WakeAndWebhookPanel } from "./components/AutomationPanels.tsx";
 import { useWorkspaceLayout } from "./state/workspace-layout.tsx";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -256,17 +256,14 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     openProjectTool("browser");
     expect(screen.getByTestId("browser-share-panel")).toBeInTheDocument();
 
-    // Reject disallowed scheme
-    fireEvent.change(screen.getByTestId("browser-share-origin"), { target: { value: "chrome://settings" } });
-    fireEvent.click(screen.getByTestId("browser-share-submit"));
-    expect(await screen.findByTestId("browser-share-error")).toHaveTextContent("http://");
-
-    // Create valid scoped operate session & revoke active session immediately
-    fireEvent.change(screen.getByTestId("browser-share-origin"), { target: { value: "http://127.0.0.1:8080" } });
+    // The page is one of the machine's own tabs, never typed
+    fireEvent.click(screen.getByTestId("browser-share-tab"));
+    fireEvent.click(screen.getByRole("option", { name: /127\.0\.0\.1:8080/ }));
     fireEvent.change(screen.getByTestId("browser-share-label"), { target: { value: "本地联调窗口" } });
     fireEvent.click(screen.getByTestId("browser-share-scope-operate"));
     fireEvent.click(screen.getByTestId("browser-share-submit"));
     expect(await screen.findByText("本地联调窗口")).toBeInTheDocument();
+    expect(demo.browserShares()[0]).toMatchObject({ allowedOrigin: "http://127.0.0.1:8080", allowedTabId: "tab_preview_02" });
 
     // Revoke original active share
     fireEvent.click(screen.getByTestId("browser-share-revoke:bshare_local_preview"));
@@ -493,7 +490,7 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     }
     fireEvent.click(screen.getByTestId("project-tab:more"));
     fireEvent.click(screen.getByTestId("project-more:browser"));
-    for (const id of ["browser-share-origin", "browser-share-label"]) {
+    for (const id of ["browser-share-label"]) {
       const el = screen.getByTestId(id);
       expect(el.className).toContain("field");
       act(() => {
@@ -1319,4 +1316,13 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
       vi.useRealTimers();
     }
   });
+});
+
+it("says that a machine has no tab to share, and shares nothing", () => {
+  const demo = new DemoDataSource();
+  vi.spyOn(demo, "browserTabs").mockReturnValue([]);
+  render(<BrowserSharePanel source={demo} onOpenThread={() => {}} />);
+  expect(screen.getByTestId("browser-share-no-tab")).toHaveTextContent("没有可以共享的");
+  expect(screen.getByTestId("browser-share-submit")).toBeDisabled();
+  demo.close();
 });

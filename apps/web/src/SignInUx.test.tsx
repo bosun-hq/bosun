@@ -7,6 +7,7 @@ import {
   clearActivePendingOtp,
   clearAllPendingOtp,
   createPendingOtpRecord,
+  DesktopBridgeDataSource,
   MemoryDeviceKeyStore,
   MemoryLocalStore,
   OTP_RETRY_COOLDOWN_STORAGE_KEY,
@@ -967,4 +968,30 @@ describe("Shared Web Login UX, Skeleton Session Check & Pending OTP Cooldown", (
     joined!.resolve();
     await waitFor(() => expect(onDesktopAuthenticated).toHaveBeenCalledTimes(1));
   });
+});
+
+it("leaves the workspace as soon as the desktop app signs out, so no list is called unreadable meanwhile", async () => {
+  vi.stubGlobal("innerWidth", 1280);
+  const source = new DesktopBridgeDataSource({ baseUrl: "http://127.0.0.1:41011", token: "t", client: "bosun-desktop" }, {
+    state: {
+      connectionState: { kind: "connected" }, authState: { kind: "signed_in", account_id: "acc_me", device_id: "dev_me", email: "me@example.test" },
+      machines: [], projects: [], threads: [], attention: [], subtasks: [],
+      usage: { totalTokens: 0, totalCostUsd: 0, activeSessions: 0, daily: [], byRuntime: [], quotas: [] },
+    },
+    devices: [], threadDetails: {},
+  } as unknown as ConstructorParameters<typeof DesktopBridgeDataSource>[1], {
+    fetchImpl: async () => Response.json({ ok: true, outcome: {} }),
+  });
+  let done = () => {};
+  vi.spyOn(source, "signOutDesktop").mockReturnValue(new Promise<void>(resolve => { done = resolve; }));
+  render(<App initialSource={source} />);
+  fireEvent.click(await screen.findByTestId("sidebar-settings-btn"));
+  fireEvent.click(screen.getByTestId("settings-nav:account"));
+  fireEvent.click(screen.getByTestId("switch-signin-btn"));
+  fireEvent.click(screen.getByTestId("settings-signout-confirm"));
+  expect(await screen.findByText("正在退出登录…")).toBeInTheDocument();
+  expect(screen.queryByTestId("sidebar-settings-btn")).toBeNull();
+  await act(async () => done());
+  expect(await screen.findByText(/^已退出登录。/)).toBeInTheDocument();
+  vi.unstubAllGlobals();
 });

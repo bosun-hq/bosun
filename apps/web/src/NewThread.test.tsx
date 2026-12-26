@@ -194,3 +194,15 @@ it("asks where to go on when the machine with the project's folder is gone", asy
   fireEvent.keyDown(screen.getByTestId("project-search"), { key: "Enter" });
   await waitFor(() => expect(screen.queryByTestId("new-thread-pick-place")).toBeNull());
 });
+
+it("keeps an agent whose sign-in ended, says what to do, and starts nothing with another one", async () => {
+  localStorage.setItem("bosun.web.last-model.v1", JSON.stringify({ runtimeId: "claude", model: "opus" }));
+  const machines = demo.machines();
+  vi.spyOn(demo, "machines").mockReturnValue(machines.map(m => ({
+    ...m, runtimes: m.runtimes.map(rt => (rt.id === "claude" ? { ...rt, login: "logged_out" as const } : rt)),
+  })));
+  open();
+  write("看一下测试");
+  expect(screen.getByTestId("new-thread-machine-note")).toHaveTextContent("Claude Code 在 MacBook Pro 上的登录已失效。在这台机器的终端运行 claude，再输入 /login");
+  expect(screen.getByTestId("send-btn")).toBeDisabled();
+});

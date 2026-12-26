@@ -3,6 +3,7 @@
 import { ProtocolError } from "@bosun/protocol";
 import type {
   BrowserShareSessionRecord,
+  BrowserTab,
   ChildDecisionRecord,
   CreateBrowserShareInput,
   CreateWebhookInput,
@@ -27,6 +28,7 @@ export abstract class MachineAutomation {
   private readonly plansByMachine = new Map<MachineId, PlanLifecycleRecord[]>();
   private readonly decisionsByMachine = new Map<MachineId, ChildDecisionRecord[]>();
   private readonly watchesByMachine = new Map<MachineId, DeliveryWatchRecord[]>();
+  private readonly browserTabsByMachine = new Map<MachineId, BrowserTab[]>();
   private readonly browserSharesByMachine = new Map<MachineId, BrowserShareSessionRecord[]>();
   private readonly wakeOwnerMachine = new Map<string, MachineId>();
   private readonly webhookOwnerMachine = new Map<string, MachineId>();
@@ -65,6 +67,7 @@ export abstract class MachineAutomation {
     this.decisionsByMachine.clear();
     this.watchesByMachine.clear();
     this.browserSharesByMachine.clear();
+    this.browserTabsByMachine.clear();
     this.wakeOwnerMachine.clear();
     this.webhookOwnerMachine.clear();
     this.planOwnerMachine.clear();
@@ -378,7 +381,7 @@ export abstract class MachineAutomation {
     const queries: Array<{
       op: string;
       field: string;
-      apply: (rows: Array<{ id: string }>) => void;
+      apply: (rows: Array<{ id: string }>, result: Record<string, unknown>) => void;
     }> = [
       {
         op: "wake_list",
@@ -411,7 +414,10 @@ export abstract class MachineAutomation {
       {
         op: "browser_share_list",
         field: "sessions",
-        apply: rows => this.replaceMachineSlice(this.browserSharesByMachine, this.browserShareOwnerMachine, machineId, rows as BrowserShareSessionRecord[]),
+        apply: (rows, { tabs }) => {
+          this.replaceMachineSlice(this.browserSharesByMachine, this.browserShareOwnerMachine, machineId, rows as BrowserShareSessionRecord[]);
+          this.browserTabsByMachine.set(machineId, Array.isArray(tabs) ? tabs as BrowserTab[] : []);
+        },
       },
     ];
 
@@ -429,7 +435,7 @@ export abstract class MachineAutomation {
             { persistOutbox: false },
           );
           const rows = this.requireAckRecordArray<{ id: string }>(result, q.field, q.op);
-          return { ok: true as const, q, rows };
+          return { ok: true as const, q, rows, result };
         } catch (err) {
           return { ok: false as const, q, err };
         }
@@ -440,7 +446,7 @@ export abstract class MachineAutomation {
 
     for (const entry of results) {
       if (entry.ok) {
-        entry.q.apply(entry.rows);
+        entry.q.apply(entry.rows, entry.result);
         anyUpdated = true;
         anySucceeded = true;
       } else if (strict) {
@@ -973,6 +979,10 @@ export abstract class MachineAutomation {
 
   browserShares(): BrowserShareSessionRecord[] {
     return this.flattenMachineRecords(this.browserSharesByMachine);
+  }
+
+  browserTabs(machineId: MachineId): readonly BrowserTab[] | undefined {
+    return this.browserTabsByMachine.get(machineId);
   }
 
   async createBrowserShare(input: CreateBrowserShareInput): Promise<BrowserShareSessionRecord> {

@@ -12923,6 +12923,14 @@ pre.bosun-server-preview__frame {
   padding: calc(8px + var(--safe-top)) 16px 8px;
 }
 
+.bosun-home__lost {
+  margin: 0;
+  padding: 0 16px 8px;
+  color: var(--warning-fg);
+  font-size: 13px;
+  text-align: center;
+}
+
 .bosun-home__header h1 {
   position: absolute;
   left: 50%;

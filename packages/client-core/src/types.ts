@@ -16,6 +16,7 @@ import type { DevelopmentPortsState, FolderNavigation, HandoffPreview, MachineTa
 import type { TaskPolicyEdit } from "./models/task-policy.ts";
 import type {
   BrowserShareSessionRecord,
+  BrowserTab,
   ChildDecisionRecord,
   CreateBrowserShareInput,
   CreateWebhookInput,
@@ -1472,6 +1473,8 @@ export interface BosunDataSource {
   cancelDeliveryWatch?(watchId: string): Promise<void>;
 
   browserShares?(): BrowserShareSessionRecord[];
+  /** The tabs on a machine that can be shared now. Undefined until it has answered. */
+  browserTabs?(machineId: MachineId): readonly BrowserTab[] | undefined;
   createBrowserShare?(input: CreateBrowserShareInput): Promise<BrowserShareSessionRecord>;
   revokeBrowserShare?(sessionId: string, reason?: string): Promise<void>;
 

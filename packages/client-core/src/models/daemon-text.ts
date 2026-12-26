@@ -84,6 +84,7 @@ const REJECTION_TEXT: Readonly<Record<string, string>> = {
   fork: "设备列表不一致，为安全起见没有执行。请重新连接后再试。",
   device_revoked: "这台设备已从账号中移除，请重新登录。",
   wrong_account: "那台机器属于另一个账号。",
+  browser_tab_unavailable: "这个标签页已经关闭或换了网站，请重新选择。",
   wrong_target_machine: "这个线程在另一台机器上，请刷新后重试。",
   policy_rejected: "目标机器的接单规则不允许这个任务。",
   policy_changed: "目标机器的接单规则改过了，任务没有启动，需要重新派发。",

@@ -183,6 +183,15 @@ export function isRuntimeVisibleOnMachine(
   return true;
 }
 
+/** An agent that would run on `machine` once the person has signed in to it there. */
+export function signedOutRuntime(
+  machine: Pick<Machine, "runtimes" | "disabledRuntimes" | "blockedRuntimes"> | null | undefined,
+  id: RuntimeId | undefined,
+): RuntimeSummary | undefined {
+  return machine?.runtimes?.find(row =>
+    row.id === id && row.login === "logged_out" && isRuntimeVisibleOnMachine({ ...row, login: "logged_in", healthy: true }, machine));
+}
+
 /** Agents that are there, but whose sign-in the machine could not read. They stay out of the lists until it can. */
 export function unreadRuntimes(
   machine: Pick<Machine, "runtimes" | "disabledRuntimes" | "blockedRuntimes"> | null | undefined,

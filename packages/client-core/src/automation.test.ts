@@ -147,7 +147,7 @@ describe("P0 & P1 Automation (client-core)", () => {
     await demo.cancelDeliveryWatch(watch.id);
     expect(demo.deliveryWatches().find(w => w.id === watch.id)?.state).toBe("cancelled");
 
-    // 6. Browser share origin validation + create + instant revoke
+    // 6. Browser share: only a tab the machine reports, with its own origin, and instant revoke
     await expect(
       demo.createBrowserShare({
         threadId: "thr_web_push",
@@ -158,15 +158,15 @@ describe("P0 & P1 Automation (client-core)", () => {
         allowedTabId: "tab_1",
         ttlMs: 600_000,
       }),
-    ).rejects.toThrow("http://");
+    ).rejects.toMatchObject({ code: "browser_tab_unavailable" });
 
     const share = await demo.createBrowserShare({
       threadId: "thr_web_push",
       targetMachineId: "dev_macbook_pro",
       label: "Staging Preview",
       scope: "operate",
-      allowedOrigin: "http://127.0.0.1:8080/app",
-      allowedTabId: "tab_stage_2",
+      allowedOrigin: "http://127.0.0.1:8080",
+      allowedTabId: "tab_preview_02",
       allowedPathPrefix: "/app",
       ttlMs: 900_000,
     });
