@@ -332,7 +332,7 @@ describe("signing in is the only step", () => {
     return { openApp, refuseKeys, signInApp, restart, stopDaemon, freezeDaemon, hideDaemonProgram, daemons, makeUnreadable };
   };
 
-  test.skipIf(!existsSync(PROBE_BIN) || !existsSync(BOSUND_BIN))(
+  test.skipIf(!process.env.CI && !(existsSync(PROBE_BIN) && existsSync(BOSUND_BIN)))(
     "with the app closed, the daemon of a joined computer lets a phone in; one entry after signing in again; the computer changes accounts on request",
     async () => {
       const { openApp, signInApp } = computer();
@@ -432,7 +432,7 @@ describe("signing in is the only step", () => {
     180_000,
   );
 
-  test.skipIf(!existsSync(PROBE_BIN) || !existsSync(BOSUND_BIN))(
+  test.skipIf(!process.env.CI && !(existsSync(PROBE_BIN) && existsSync(BOSUND_BIN)))(
     "after a restart of the computer, a phone gets in without the app being opened",
     async () => {
       const mac = computer();
@@ -465,7 +465,7 @@ describe("signing in is the only step", () => {
     120_000,
   );
 
-  test.skipIf(!existsSync(PROBE_BIN) || !existsSync(BOSUND_BIN))(
+  test.skipIf(!process.env.CI && !(existsSync(PROBE_BIN) && existsSync(BOSUND_BIN)))(
     "a sign-in that this computer cannot store says so, and a new one works",
     async () => {
       const mac = computer();
@@ -500,7 +500,7 @@ describe("signing in is the only step", () => {
     120_000,
   );
 
-  test.skipIf(!existsSync(PROBE_BIN) || !existsSync(BOSUND_BIN))(
+  test.skipIf(!process.env.CI && !(existsSync(PROBE_BIN) && existsSync(BOSUND_BIN)))(
     "after an update that cannot read the earlier sign-in, the computer goes on without any other device",
     async () => {
       const mac = computer();
@@ -551,7 +551,7 @@ describe("signing in is the only step", () => {
     120_000,
   );
 
-  test.skipIf(!existsSync(PROBE_BIN) || !existsSync(BOSUND_BIN))(
+  test.skipIf(!process.env.CI && !(existsSync(PROBE_BIN) && existsSync(BOSUND_BIN)))(
     "a daemon that gives no answer is replaced, on request and by itself; one that was stopped is left alone",
     async () => {
       const mac = computer();

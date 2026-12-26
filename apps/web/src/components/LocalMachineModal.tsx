@@ -7,6 +7,7 @@ import {
   type LocalMachineStep,
 } from "@bosun/client-core";
 import { ProtocolError } from "@bosun/protocol";
+import { handleWindowDragDoubleClick, handleWindowDragMouseDown, isMacDesktopBridge } from "./DesktopChrome.tsx";
 import { ActionButton, Bullets, Button, Modal } from "./kit.tsx";
 
 /** Runs one answer at a time and keeps its error, for the first question and for Settings. */
@@ -96,18 +97,26 @@ function waitsForText(source: BosunDataSource): string {
   return [turns, terminals && "打开的终端"].filter(Boolean).join("和") || "正在运行的会话或终端";
 }
 
-function UpdateWaitsNotice({ source }: { source: BosunDataSource }) {
+const topLine = () => ({
+  onMouseDown: handleWindowDragMouseDown,
+  onDoubleClick: handleWindowDragDoubleClick,
+  ...(isMacDesktopBridge() ? { style: { paddingLeft: 80 } } : {}),
+});
+
+function UpdateWaitsNotice({ source, atTop }: { source: BosunDataSource; atTop: boolean }) {
   const [asking, setAsking] = useState(false);
   const { busy, error, answer } = useLocalMachineAnswer(() => source.updateLocalMachine!());
   const what = waitsForText(source);
   return (
-    <div className="bosun-subtask-notice" role="status" data-testid="local-machine-fault">
-      <span style={{ flex: 1, minWidth: 0 }}>{error ?? `后台服务有新版本，等${what}结束后会自动更新。`}</span>
-      {source.updateLocalMachine && (
-        <ActionButton className="btn btn--secondary btn--sm" data-testid="local-machine-update" busy={busy !== null} onClick={() => setAsking(true)}>
-          现在更新
-        </ActionButton>
-      )}
+    <>
+      <div className="bosun-subtask-notice" role="status" data-testid="local-machine-fault" {...(atTop ? topLine() : {})}>
+        <span style={{ flex: 1, minWidth: 0 }}>{error ?? `后台服务有新版本，等${what}结束后会自动更新。`}</span>
+        {source.updateLocalMachine && (
+          <ActionButton className="btn btn--secondary btn--sm" data-testid="local-machine-update" busy={busy !== null} onClick={() => setAsking(true)}>
+            现在更新
+          </ActionButton>
+        )}
+      </div>
       {asking && (
         <Modal
           id="local-machine-update-dialog"
@@ -129,18 +138,22 @@ function UpdateWaitsNotice({ source }: { source: BosunDataSource }) {
           />
         </Modal>
       )}
-    </div>
+    </>
   );
 }
 
 /** Says that the background service of this computer has a fault, on every page. */
-export function LocalMachineFaultNotice({ source }: { source: BosunDataSource }) {
+export function LocalMachineFaultNotice({ source, atTop = false }: {
+  source: BosunDataSource;
+  /** The first line of the window, where a Mac draws the window's buttons and the person drags it. */
+  atTop?: boolean;
+}) {
   const fault = source.localMachine?.()?.fault;
   const { busy, error, answer } = useLocalMachineAnswer(allow => source.answerLocalMachineOffer!(allow));
   if (!fault) return null;
-  if (fault === "updateWaits") return <UpdateWaitsNotice source={source} />;
+  if (fault === "updateWaits") return <UpdateWaitsNotice source={source} atTop={atTop} />;
   return (
-    <div className="bosun-subtask-notice" role="status" data-testid="local-machine-fault">
+    <div className="bosun-subtask-notice" role="status" data-testid="local-machine-fault" {...(atTop ? topLine() : {})}>
       <span style={{ flex: 1, minWidth: 0 }}>{error && fault === "failed" ? error : FAULTS[fault]}</span>
       {fault === "failed" && source.answerLocalMachineOffer && (
         <ActionButton className="btn btn--secondary btn--sm" busy={busy !== null} onClick={() => answer(true)}>

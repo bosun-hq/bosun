@@ -1738,7 +1738,7 @@ function BosunShell({
     if (desktopSettings) {
       return withThreadActions(
         <div className="bosun-desktop-app" style={{ flexDirection: "column" }} data-testid="bosun-app-shell">
-          <LocalMachineFaultNotice source={source} />
+          <LocalMachineFaultNotice source={source} atTop />
           <DesktopSettingsPage
             source={source}
             accountKey={activeIdentityKey}
@@ -2379,7 +2379,7 @@ function BosunShell({
 
   return withThreadActions(
     <div className={`app-shell${showMobileDock ? " app-shell--has-dock" : ""}`} data-testid="bosun-app-shell">
-      <LocalMachineFaultNotice source={source} />
+      <LocalMachineFaultNotice source={source} atTop />
       <main className="shell-main">
         {tab === "threads" && (
           <>

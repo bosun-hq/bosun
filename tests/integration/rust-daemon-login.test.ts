@@ -1,7 +1,7 @@
 // `bosund login` against the native client's approval screens, with a real Rust binary in a real terminal.
 // Build it first with `cargo build` in crates/bosund, or name it in BOSUND_RUST_BIN.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { emailSignIn, sessionCookie, testAccountAuth, webRequests } from "../../apps/api/src/access-fixture.ts";
@@ -9,12 +9,12 @@ import { startRelay } from "../../apps/api/src/server.ts";
 import type { JoinNotice, VerifiedEnrollment } from "../../apps/client/src/enrollment/adapter.ts";
 import { makeClient, memoryVault } from "./native-client.ts";
 import { waitUntil } from "./web-session.ts";
+import { hasRustDaemon, RUST_BOSUND } from "./rust-daemon/binary.ts";
 
-const BOSUND = process.env.BOSUND_RUST_BIN ?? join(import.meta.dir, "../../crates/bosund/target/debug/bosund");
 const EMAIL = "login@example.test";
 const soon = () => AbortSignal.timeout(10_000);
 
-describe.skipIf(!existsSync(BOSUND))("Rust bosund login", () => {
+describe.skipIf(!hasRustDaemon)("Rust bosund login", () => {
   let dir: string;
   let auth: ReturnType<typeof testAccountAuth>;
   let relay: ReturnType<typeof startRelay>;
@@ -34,7 +34,7 @@ describe.skipIf(!existsSync(BOSUND))("Rust bosund login", () => {
       term.write(`${answer}\r`);
       setTimeout(() => { if (screen === before) type(term, answer); }, 1_000);
     };
-    const proc = Bun.spawn([BOSUND, "login", "--relay", `ws://127.0.0.1:${relay.port}/ws`, ...args], {
+    const proc = Bun.spawn([RUST_BOSUND, "login", "--relay", `ws://127.0.0.1:${relay.port}/ws`, ...args], {
       env: env(),
       terminal: {
         cols, rows: 60,
@@ -118,7 +118,7 @@ describe.skipIf(!existsSync(BOSUND))("Rust bosund login", () => {
     // A daemon that starts now tells the account at once what it can do.
     const published = () => [...relay.store.db.query("SELECT author FROM discovery").all()];
     expect(published()).toHaveLength(0);
-    running.add(Bun.spawn([BOSUND, "daemon"], { env: env(), stdin: "ignore", stdout: "ignore", stderr: "ignore" }));
+    running.add(Bun.spawn([RUST_BOSUND, "daemon"], { env: env(), stdin: "ignore", stdout: "ignore", stderr: "ignore" }));
     await waitUntil(() => published().length === 1, 10_000, "inventory");
   }, 40_000);
 

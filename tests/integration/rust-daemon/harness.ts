@@ -11,9 +11,9 @@ import {
 import { b64u, type RecordBody } from "@bosun/protocol";
 import { fixture, relayUrl, TestClient, until } from "../../../apps/bosund/src/testing/e2e.ts";
 import { startLocalBlobStore } from "../../../scripts/local-blob-store.ts";
+import { hasRustDaemon, RUST_BOSUND } from "./binary.ts";
 
-export const RUST_BOSUND = process.env.BOSUND_RUST_BIN ?? join(import.meta.dir, "../../../crates/bosund/target/debug/bosund");
-export const hasRustDaemon = existsSync(RUST_BOSUND);
+export { hasRustDaemon, RUST_BOSUND };
 
 export interface CodexEvent { pid: number; event: string; thread?: string; prompt?: string; name?: string; args?: any; result?: any; text?: string; from?: string; decision?: string; child?: number; files?: string[] }
 

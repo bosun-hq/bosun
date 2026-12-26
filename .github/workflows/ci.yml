@@ -141,6 +141,34 @@ jobs:
           set -euo pipefail
           files="$(bun scripts/ci-scope.ts --tests integration-tests)"
           xargs bun test <<< "$files"
+  rust-daemon-tests:
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.lanes), 'rust-daemon-tests')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.3
+      - run: bun install --frozen-lockfile
+      - name: Install the pinned Rust toolchain
+        run: bash .github/scripts/install-rust.sh
+      - name: Build the daemon and the desktop client's test programs
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          cargo build --locked --manifest-path crates/bosund/Cargo.toml --bin bosund
+          cargo build --locked --manifest-path apps/desktop/Cargo.toml -p bosun-client-core --examples
+      - name: Run the tests
+        run: |
+          set -euo pipefail
+          files="$(bun scripts/ci-scope.ts --tests rust-daemon-tests)"
+          xargs bun test <<< "$files"
   desktop-sync-tests:
     needs: scope
     if: contains(fromJSON(needs.scope.outputs.lanes), 'desktop-sync-tests')
@@ -432,7 +460,7 @@ jobs:
         run: cargo test --locked --manifest-path apps/desktop/Cargo.toml --workspace --no-fail-fast
   result:
     # One check that says whether everything this change needs has passed.
-    needs: [scope, test, web, daemon-tests, api-tests, replica-tests, integration-tests, desktop-sync-tests, bosund-rust, desktop-rust, ios-app]
+    needs: [scope, test, web, daemon-tests, api-tests, replica-tests, integration-tests, rust-daemon-tests, desktop-sync-tests, bosund-rust, desktop-rust, ios-app]
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ubuntu-latest
     permissions: {}

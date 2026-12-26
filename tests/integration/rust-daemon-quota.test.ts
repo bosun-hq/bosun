@@ -1,7 +1,7 @@
 // The numbers an agent reports about its plan and its context must reach the web app unchanged,
 // through a real Rust daemon and a real relay. Build the daemon first, or name it in BOSUND_RUST_BIN.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { testAccountAuth } from "../../apps/api/src/access-fixture.ts";
@@ -12,8 +12,8 @@ import {
 } from "../../packages/client-core/src/index.ts";
 import type { Numbers } from "./rust-daemon-quota.fixture.ts";
 import { createSignedInWebSession, waitUntil } from "./web-session.ts";
+import { hasRustDaemon, RUST_BOSUND } from "./rust-daemon/binary.ts";
 
-const BOSUND = process.env.BOSUND_RUST_BIN ?? join(import.meta.dir, "../../crates/bosund/target/debug/bosund");
 const HOUR = 3_600;
 const ALL = { range: "30d", machineId: null, runtime: null } as const;
 
@@ -23,7 +23,7 @@ async function until<T>(label: string, read: () => T | undefined | null | false,
   return value as T;
 }
 
-describe.skipIf(!existsSync(BOSUND))("quota and context in the web app with a Rust daemon", () => {
+describe.skipIf(!hasRustDaemon)("quota and context in the web app with a Rust daemon", () => {
   const root = mkdtempSync(join(tmpdir(), "bosun-rust-quota-"));
   const env = {
     HOME: root, BOSUN_HOME: join(root, ".bosun"), CODEX_HOME: join(root, ".codex"), XDG_RUNTIME_DIR: join(root, "run"),
@@ -66,7 +66,7 @@ describe.skipIf(!existsSync(BOSUND))("quota and context in the web app with a Ru
   const failures = () => quotaFailures(session.machines(), Date.now()).filter(failure => failure.text.includes("Antigravity"));
   const cached = () => session.usage({ ...ALL, runtime: "Antigravity" }).limits.map(limit => Boolean(limit.cached));
   const start = async () => {
-    daemon = Bun.spawn([BOSUND, "daemon"], { env, stdout: "ignore", stderr: process.env.BOSUND_LOG ? Bun.file(process.env.BOSUND_LOG) : "ignore" });
+    daemon = Bun.spawn([RUST_BOSUND, "daemon"], { env, stdout: "ignore", stderr: process.env.BOSUND_LOG ? Bun.file(process.env.BOSUND_LOG) : "ignore" });
     await until("the machine with its agents", () => {
       void session.refreshMachines().catch(() => {});
       return machine()?.online && ["codex", "claude"].every(id => machine().runtimes.some(rt => rt.id === id && rt.login === "logged_in"));
@@ -95,7 +95,7 @@ describe.skipIf(!existsSync(BOSUND))("quota and context in the web app with a Ru
     const invite = await session.inviteMachine();
     let screen = "";
     const answers: [RegExp, string][] = [[/match the approving device\?/, "y"], [/Join account acc_\w+ through/, "y"]];
-    const joining = Bun.spawn([BOSUND, ...invite.command.replaceAll("'", "").split(" ").slice(1)], {
+    const joining = Bun.spawn([RUST_BOSUND, ...invite.command.replaceAll("'", "").split(" ").slice(1)], {
       env,
       terminal: {
         cols: 120, rows: 60,

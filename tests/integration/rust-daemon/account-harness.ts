@@ -12,9 +12,9 @@ import { b64u, relayAuthResponse } from "@bosun/protocol";
 import { startLiveRelay } from "../../../apps/relay/src/server.ts";
 import { accountStorage } from "./account-storage.ts";
 import { type Fixture, fixture, relayUrl, TestClient, TOKEN, until } from "../../../apps/bosund/src/testing/e2e.ts";
+import { hasRustDaemon, RUST_BOSUND } from "./binary.ts";
 
-export const RUST_BOSUND = process.env.BOSUND_RUST_BIN ?? join(import.meta.dir, "../../../crates/bosund/target/debug/bosund");
-export const hasRustDaemon = existsSync(RUST_BOSUND);
+export { hasRustDaemon, RUST_BOSUND };
 
 type Json = Record<string, unknown>;
 

@@ -9,8 +9,8 @@ import { startRelay } from "../../apps/api/src/server.ts";
 import { linkedThreads, newTicketId, openTickets, shownContext, type WebLiveSession } from "../../packages/client-core/src/index.ts";
 import { startLocalBlobStore } from "../../scripts/local-blob-store.ts";
 import { createSignedInWebSession, waitUntil } from "./web-session.ts";
+import { hasRustDaemon, RUST_BOSUND } from "./rust-daemon/binary.ts";
 
-const BOSUND = process.env.BOSUND_RUST_BIN ?? join(import.meta.dir, "../../crates/bosund/target/debug/bosund");
 const EMAIL = "projects@example.test";
 
 async function until<T>(label: string, read: () => T | undefined | null | false, ms = 15_000): Promise<T> {
@@ -25,7 +25,7 @@ function git(cwd: string, ...args: string[]): string {
   return run.stdout.toString().trim();
 }
 
-describe.skipIf(!existsSync(BOSUND))("projects in the web app with Rust daemons", () => {
+describe.skipIf(!hasRustDaemon)("projects in the web app with Rust daemons", () => {
   const root = mkdtempSync(join(tmpdir(), "bosun-rust-projects-"));
   const origin = join(root, "origin.git");
   const auth = testAccountAuth("open");
@@ -67,7 +67,7 @@ describe.skipIf(!existsSync(BOSUND))("projects in the web app with Rust daemons"
       let screen = "";
       const answers: [RegExp, string][] = [[/match the approving device\?/, "y"], [/Join account acc_\w+ through/, "y"]];
       const args = invite.command.replaceAll("'", "").split(" ").slice(1);
-      const joining = Bun.spawn([BOSUND, ...args], {
+      const joining = Bun.spawn([RUST_BOSUND, ...args], {
         env: this.env,
         terminal: {
           cols: 120, rows: 60,
@@ -80,12 +80,12 @@ describe.skipIf(!existsSync(BOSUND))("projects in the web app with Rust daemons"
       const candidate = await (await invite.compare()).confirm(true);
       this.id = (await candidate!.confirm()).device;
       expect(await joining.exited).toBe(0);
-      expect(Bun.spawnSync([BOSUND, "project", "add", this.repo], { env: this.env }).exitCode).toBe(0);
+      expect(Bun.spawnSync([RUST_BOSUND, "project", "add", this.repo], { env: this.env }).exitCode).toBe(0);
     }
 
     async start() {
       const log = process.env.BOSUND_LOG;
-      this.proc = Bun.spawn([BOSUND, "daemon"], { env: this.env, stdout: "ignore", stderr: log ? Bun.file(`${log}.${this.name}`) : "ignore" });
+      this.proc = Bun.spawn([RUST_BOSUND, "daemon"], { env: this.env, stdout: "ignore", stderr: log ? Bun.file(`${log}.${this.name}`) : "ignore" });
       await until(`${this.name} with a runtime and its repository`, () => {
         void session.refreshMachines().catch(() => {});
         const machine = this.machine();
@@ -337,10 +337,10 @@ esac
     const other = join(server.home, "other");
     git(root, "clone", "-q", origin, other);
     git(other, "remote", "set-url", "origin", "git@github-work:team/other.git");
-    const added = Bun.spawnSync([BOSUND, "project", "add", other], { env: server.env });
+    const added = Bun.spawnSync([RUST_BOSUND, "project", "add", other], { env: server.env });
     expect(added.exitCode).toBe(0);
     expect(readFileSync(join(server.home, ".bosun/projects.json"), "utf8")).toContain('"github.com/team/other"');
-    for (const at of [path, other]) expect(Bun.spawnSync([BOSUND, "project", "remove", at], { env: server.env }).exitCode).toBe(0);
+    for (const at of [path, other]) expect(Bun.spawnSync([RUST_BOSUND, "project", "remove", at], { env: server.env }).exitCode).toBe(0);
   }, 60_000);
 
   test("lists, reads and stops the web servers of a Thread once the machine allows it", async () => {
