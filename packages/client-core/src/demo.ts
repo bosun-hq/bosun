@@ -20,6 +20,7 @@ import { PERMISSION_MODE_META, runtimeMeta, startingMode } from "./models/runtim
 import { bucketTitle, usageConsentRequests, withUsageAllowed } from "./models/usage-history.ts";
 import type {
   BrowserShareSessionRecord,
+  BrowserTab,
   ChildDecisionRecord,
   CreateBrowserShareInput,
   CreateWebhookInput,
@@ -3576,19 +3577,18 @@ export function deriveWebPushCekAndNonce(
     return this.browserSharesList.map(s => ({ ...s, auditLog: [...s.auditLog] }));
   }
 
+  browserTabs(): readonly BrowserTab[] {
+    return [
+      { id: "tab_preview_01", url: "http://127.0.0.1:4173/preview/push", origin: "http://127.0.0.1:4173" },
+      { id: "tab_preview_02", url: "http://127.0.0.1:8080/", origin: "http://127.0.0.1:8080" },
+    ];
+  }
+
   async createBrowserShare(input: CreateBrowserShareInput): Promise<BrowserShareSessionRecord> {
-    let parsed: URL;
-    try {
-      parsed = new URL(input.allowedOrigin);
-    } catch {
-      throw new Error("请填写合法的 http:// 或 https:// 站点来源");
+    if (!this.browserTabs().some(tab => tab.id === input.allowedTabId && tab.origin === input.allowedOrigin)) {
+      throw new ProtocolError("browser_tab_unavailable", "这个标签页已经关闭或换了网站，请重新选择。");
     }
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      throw new Error("仅允许共享 http:// 或 https:// 页面");
-    }
-    if (!input.allowedTabId.trim()) {
-      throw new Error("必须指定要共享的标签页 ID");
-    }
+    const parsed = new URL(input.allowedOrigin);
     const now = this.now();
     const ttlMs = Math.max(60_000, Math.min(4 * HOUR, input.ttlMs));
     const rec: BrowserShareSessionRecord = {

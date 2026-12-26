@@ -786,6 +786,8 @@ function BosunShell({
       if (desktopSource) {
         desktopBridgeRef.current = desktopSource;
         nativeBridgeSourceRef.current = null;
+        // The workspace goes first: it would call its lists unreadable while the app closes the connection.
+        setAuth({ status: "unauthenticated", notice: "正在退出登录…", canRetryRestore: false });
         let signOutError: string | null = null;
         try {
           await desktopSource.signOutDesktop();
@@ -795,11 +797,8 @@ function BosunShell({
               ? `退出登录清理未完成：${err.message}`
               : "退出登录清理未完成，请重试。";
         }
-        setAuth({
-          status: "unauthenticated",
-          notice: signOutError ?? "已退出登录。这台电脑上的会话都还在，不登录也能继续使用，换一个账号登录不会看到它们。",
-          canRetryRestore: false,
-        });
+        const notice = signOutError ?? "已退出登录。这台电脑上的会话都还在，不登录也能继续使用，换一个账号登录不会看到它们。";
+        setAuth(prev => (prev.status === "unauthenticated" ? { ...prev, notice } : prev));
         return;
       }
 

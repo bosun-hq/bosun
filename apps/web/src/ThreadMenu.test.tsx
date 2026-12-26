@@ -161,3 +161,20 @@ describe("a list of threads that is not there yet", () => {
     expect(reconnect).toHaveBeenCalledOnce();
   });
 });
+
+describe("archived threads in the sidebar", () => {
+  it("are found by the filter and can come back", async () => {
+    demo = new DemoDataSource();
+    await demo.setThreadArchived(THREAD, true);
+    start();
+    expect(screen.queryByTestId(`thread-row:${THREAD}`)).not.toBeInTheDocument();
+    click("sidebar-filter-options");
+    click("sidebar-show-archived");
+    fireEvent.change(screen.getByTestId("thread-search"), { target: { value: demo.thread(THREAD)!.summary.title } });
+    expect(screen.getByTestId(`thread-row:${THREAD}`)).toBeInTheDocument();
+    expect(screen.queryByTestId("sidebar-filter-empty")).not.toBeInTheDocument();
+    fireEvent.contextMenu(screen.getByTestId(`thread-row:${THREAD}`));
+    click("thread-archive-btn");
+    await waitFor(() => expect(demo.thread(THREAD)!.summary.archived).toBe(false));
+  });
+});

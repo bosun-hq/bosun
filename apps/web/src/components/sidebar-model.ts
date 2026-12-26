@@ -275,6 +275,22 @@ function countGroup(threads: readonly ThreadSummary[], statusOf: (t: ThreadSumma
   return counts;
 }
 
+/** Whether a thread fits what the person typed. */
+function matchesWords(t: ThreadSummary, query: string, machineName: string | undefined, status = ""): boolean {
+  const fields = [
+    threadTicket(t) ?? "", t.title, t.location.project || "无项目", machineName ?? t.location.machineName,
+    t.location.branch, t.location.runtime, status,
+  ].map(s => s.toLowerCase());
+  return query.trim().toLowerCase().split(/\s+/).every(w => fields.some(f => f.includes(w)));
+}
+
+/** Archived threads have no state to filter by, so only the machine and the typed words count. */
+export function shownArchivedThreads(threads: readonly ThreadSummary[], machines: readonly Machine[], filter: Pick<SidebarFilterState, "query" | "machineId">): ThreadSummary[] {
+  return threads.filter(t => t.archived && !t.parentThreadId &&
+    (!filter.machineId || t.location.machineId === filter.machineId) &&
+    matchesWords(t, filter.query, machines.find(m => m.id === t.location.machineId)?.name));
+}
+
 export function buildSidebarGroups(input: {
   threads: readonly ThreadSummary[];
   machines: readonly Machine[];
@@ -293,26 +309,12 @@ export function buildSidebarGroups(input: {
   const q = filter.query.trim().toLowerCase();
   const hasQuery = Boolean(q);
   const hasFilter = hasQuery || filter.machineId !== null || filter.status !== "all";
-  const words = q.split(/\s+/).filter(Boolean);
 
   const filtered = input.threads.filter(t => {
     if (filter.machineId && t.location.machineId !== filter.machineId) return false;
     const st = statusOf(t);
     if (!matchesStatusFilter(st, filter.status)) return false;
-    if (words.length > 0) {
-      const ticket = threadTicket(t) ?? "";
-      const fields = [
-        ticket,
-        t.title,
-        t.location.project || "无项目",
-        machineMap.get(t.location.machineId)?.name ?? t.location.machineName,
-        t.location.branch,
-        t.location.runtime,
-        TASK_STATUS_LABEL[st],
-      ].map(s => s.toLowerCase());
-      if (!words.every(w => fields.some(f => f.includes(w)))) return false;
-    }
-    return true;
+    return matchesWords(t, q, machineMap.get(t.location.machineId)?.name, TASK_STATUS_LABEL[st]);
   });
 
   if (filter.groupBy === "status") {
@@ -436,7 +438,7 @@ export function buildSidebarGroups(input: {
   }
   if (input.homes && filter.machineId === null && filter.status === "all") {
     for (const home of input.homes.list) {
-      if (words.every(w => home.name.toLowerCase().includes(w))) ensureHome(home);
+      if (q.split(/\s+/).every(w => home.name.toLowerCase().includes(w))) ensureHome(home);
     }
   }
 
@@ -499,7 +501,7 @@ export function buildSidebarGroups(input: {
 /** Exact `apps/client/src/ui/Sidebar.tsx:728-733` connection wording. */
 export function sidebarConnectionLabel(connection: ConnectionState, isNativeLocal: boolean, slow = false): string {
   if (isNativeLocal) return "本机加密";
-  if (slow && (connection === "connecting" || connection === "reconnecting")) return "正在等待中继连接…";
+  if (slow && (connection === "connecting" || connection === "reconnecting")) return "连不上服务器，正在重试…";
   switch (connection) {
     case "connected":
       return "端到端加密";
@@ -510,7 +512,7 @@ export function sidebarConnectionLabel(connection: ConnectionState, isNativeLoca
     case "needs_recovery":
       return "需要恢复同步";
     case "offline":
-      return "离线 · 恢复后同步";
+      return "连不上服务器";
   }
 }
 

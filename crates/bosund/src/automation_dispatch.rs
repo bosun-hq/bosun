@@ -1666,6 +1666,11 @@ pub(crate) async fn handle_automation_command(
             if target_machine_id != shared.identity.device {
                 return session.send_rejected(shared, sender, cmd_id, "wrong_target_machine");
             }
+            // Nothing could ever happen in a tab that is not attached, or that shows another site.
+            let attached = shared.browser_shares.attached_tabs(&account);
+            if !attached.iter().any(|tab| tab.tab_id == allowed_tab_id && tab.current_origin == allowed_origin) {
+                return session.send_rejected(shared, sender, cmd_id, "browser_tab_unavailable");
+            }
             let req = CreateBrowserShareRequest {
                 account_id: account,
                 thread_id: thread_id.to_owned(),
@@ -1822,13 +1827,15 @@ pub(crate) async fn handle_automation_command(
                 .browser_shares
                 .list_sessions_for_account(&account, thread)
             {
-                Ok(sessions) => session.send_accepted(
-                    shared,
-                    sender,
-                    cmd_id,
-                    "applied",
-                    ok_extra("sessions", json!(sessions)),
-                ),
+                Ok(sessions) => {
+                    let mut extra = ok_extra("sessions", json!(sessions));
+                    let tabs = shared.browser_shares.attached_tabs(&account);
+                    extra.insert(
+                        "tabs".into(),
+                        tabs.iter().map(|tab| json!({ "id": tab.tab_id, "url": tab.current_url, "origin": tab.current_origin })).collect(),
+                    );
+                    session.send_accepted(shared, sender, cmd_id, "applied", extra)
+                }
                 Err(_) => session.send_rejected(shared, sender, cmd_id, "internal_error"),
             }
         }

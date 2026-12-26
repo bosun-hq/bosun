@@ -223,11 +223,12 @@ export function LoginMethodsPage({ port, heading = true }: { port: LoginMethodsP
                 </MethodRow>
               ));
             }
-            const offered = list.linkable.includes(provider);
+            const offered = list.linkable?.includes(provider);
             const pending = waiting === provider;
             return (
               <MethodRow key={provider} id={`login-${provider}`} icon={provider} name={name} below={failure}
-                meta={pending ? "请在浏览器里完成关联，完成后这里会自动更新。" : offered ? `没有关联。关联后可以用 ${name} 账号登录` : "这个服务器没有开启这种登录方式"}>
+                meta={pending ? "请在浏览器里完成关联，完成后这里会自动更新。" : offered ? `没有关联。关联后可以用 ${name} 账号登录`
+                  : list.linkable ? "这个服务器没有开启这种登录方式" : "没有关联。这个服务器的版本较旧，更新后才能在这里关联"}>
                 {pending
                   ? <Button testId={`login-${provider}-stop`} label="不再等待" compact variant="tertiary" onClick={() => setWaiting(null)} />
                   : offered && <Button testId={`login-${provider}-link`} label="关联" busyLabel="正在打开…" compact

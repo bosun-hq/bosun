@@ -675,6 +675,13 @@ export interface BrowserShareSessionRecord {
   auditLog: BrowserAuditEntry[];
 }
 
+/** A browser tab that a machine can reach now. */
+export interface BrowserTab {
+  id: string;
+  url: string;
+  origin: string;
+}
+
 export interface CreateBrowserShareInput {
   threadId: ThreadId;
   targetMachineId: MachineId;

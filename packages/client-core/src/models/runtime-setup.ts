@@ -1,5 +1,6 @@
 import { AGY_UPDATE_MINIMUM_VERSION, canonicalRuntimeVersion, compareCanonical, runtimeUpdateView, type RuntimeSummary, type RuntimeUpdate } from "@bosun/identity";
 import type { RuntimeId } from "../types.ts";
+import { runtimeMeta } from "./runtime-visibility.ts";
 
 /** Which subscription or key the agents run on, shown wherever they are listed. */
 export const RUNTIME_CREDENTIAL_STATEMENT =
@@ -68,6 +69,15 @@ const SETUP: Partial<Record<RuntimeId, RuntimeSetup>> = {
 };
 
 export const runtimeSetup = (id: RuntimeId): RuntimeSetup => SETUP[id] ?? NONE;
+
+/** What to do about an agent that is signed out on `machine`. */
+export function signInHint(id: RuntimeId, machine: string): string {
+  const [first, then] = runtimeSetup(id).signIn;
+  const how = first
+    ? `在这台机器的终端运行 ${first.command}${then?.command.startsWith("/") ? `，再输入 ${then.command}` : ""}，登录后就能用。`
+    : "在这台机器上重新登录后就能用。";
+  return `${runtimeMeta(id).label} 在 ${machine} 上的登录已失效。${how}`;
+}
 
 /** Why Antigravity cannot run on `machine`. Its rows say so; the other runtimes' don't. */
 export function runtimeBlock(row: Pick<RuntimeSummary, "id" | "login" | "healthy" | "buildState">, machine: string): string | undefined {

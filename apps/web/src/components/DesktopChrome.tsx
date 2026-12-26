@@ -48,6 +48,7 @@ import {
   isSidebarGroupMode,
   groupSummaryBadges,
   shortBranchLabel,
+  shownArchivedThreads,
   sidebarConnectionLabel,
   STATUS_FILTER_LABEL,
   statusDensity,
@@ -341,7 +342,11 @@ export function DesktopSidebar({
   );
 
   const activeThreads = useMemo(() => threads.filter(t => !t.archived && !t.parentThreadId && !homes.ofChat(t.id)), [threads, homes]);
-  const archivedThreads = useMemo(() => threads.filter(t => t.archived && !t.parentThreadId), [threads]);
+  const archivedThreads = useMemo(
+    () => shownArchivedThreads(threads, machines, { query: filterText, machineId: machineFilter }),
+    [threads, machines, filterText, machineFilter],
+  );
+  const archivedTotal = useMemo(() => threads.filter(t => t.archived && !t.parentThreadId).length, [threads]);
   const archivedShown = archivedOpen || (activeRoute === "threads" && archivedThreads.some(t => t.id === activeThreadId));
 
   const machineScopedThreads = useMemo(
@@ -783,7 +788,7 @@ export function DesktopSidebar({
       </div>
 
       {/* Compact Single-Input Filter Bar (`Sidebar.tsx:473-670`, only shown when threads exist or filter active) */}
-      {(activeThreads.length > 0 || hasActiveFilter) && (
+      {(activeThreads.length > 0 || archivedTotal > 0 || hasActiveFilter) && (
         <div className="bosun-sidebar-filter" data-testid="sidebar-filter-bar">
           <div className="bosun-sidebar-filter__row">
             <SearchInput
@@ -876,6 +881,27 @@ export function DesktopSidebar({
                       </button>
                     );
                   })}
+                  {archivedTotal > 0 && (
+                    <>
+                      <div style={{ height: 1, background: "var(--hairline)", margin: "8px 0" }} />
+                      <button
+                        type="button"
+                        role="menuitemcheckbox"
+                        aria-checked={archivedShown}
+                        data-testid="sidebar-show-archived"
+                        className={`bosun-popover-item${archivedShown ? " bosun-popover-item--active" : ""}`}
+                        onClick={() => {
+                          setArchivedOpen(!archivedShown);
+                          setStatusFilter("all");
+                          setFilterPopoverOpen(false);
+                        }}
+                      >
+                        <span style={{ flex: 1 }}>显示已归档</span>
+                        <span className="tabular" style={{ fontSize: 11, color: "var(--description)" }}>{archivedTotal}</span>
+                        {archivedShown && <Icon name="check" size={12} />}
+                      </button>
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -1006,7 +1032,7 @@ export function DesktopSidebar({
         {/* Grouped Thread Tree (`Sidebar.tsx:371-469`) */}
         {groups.map(renderGroup)}
 
-        {hasActiveFilter && groups.length === 0 && (groupBy === "project" || shownProjects.length === 0) && (
+        {hasActiveFilter && groups.length === 0 && (statusFilter !== "all" || archivedThreads.length === 0) && (groupBy === "project" || shownProjects.length === 0) && (
           <div className="bosun-sidebar-empty" data-testid="sidebar-filter-empty">
             <div style={{ fontSize: 12, color: "var(--description)" }}>没有符合当前筛选条件的任务</div>
             <button
@@ -1025,7 +1051,7 @@ export function DesktopSidebar({
         )}
 
         {/* Archived collapsible section (`Sidebar.tsx:672-708`) */}
-        {!hasActiveFilter && archivedThreads.length > 0 && (
+        {statusFilter === "all" && archivedThreads.length > 0 && (
           <div className="bosun-sidebar-group" style={{ marginTop: 8 }}>
             <button
               type="button"
@@ -1626,15 +1652,15 @@ export function DesktopStatusBar({
     .slice(visibleSlots)
     .map(row => `${runtimeShort(row.runtime)} · ${row.value}${row.period ? ` ${row.period}` : ""}`)
     .join("\n");
-  const lost = useLoadPhase(connection === "reconnecting" || connection === "offline");
+  const lost = useLoadPhase(connection !== "connected" && connection !== "needs_recovery");
   // Right after a sign-in the first connection is made anew, which is no trouble to tell of.
   const relayChipText =
-    connection === "reconnecting"
-      ? lost === "slow" ? "中继断开 · 重连中" : lost === "loading" ? "正在连接…" : null
+    connection === "reconnecting" || (connection === "connecting" && lost === "slow")
+      ? lost === "slow" ? "连不上服务器 · 正在重试" : lost === "loading" ? "正在连接…" : null
       : connection === "needs_recovery"
         ? "需要恢复同步"
         : connection === "offline" && lost !== "idle"
-          ? "中继断开"
+          ? "连不上服务器"
           : null;
 
   return (
@@ -1791,7 +1817,7 @@ export function DesktopStatusBar({
               type="button"
               data-testid="status-connection"
               className={`bosun-status-btn${popover === "connection" ? " bosun-status-btn--active" : ""}`}
-              aria-label={`机器在线 ${onlineMachines}/${machines.length}，${sidebarConnectionLabel(connection, false)}`}
+              aria-label={`机器在线 ${onlineMachines}/${machines.length}，${sidebarConnectionLabel(connection, false, lost === "slow")}`}
               aria-expanded={popover === "connection"}
               onClick={() => togglePopover("connection", popover !== "connection")}
             >

@@ -12,7 +12,7 @@ import {
   type ThreadId,
   type ThreadSummary,
 } from "@bosun/client-core";
-import { ThreadListState } from "../components/Loading.tsx";
+import { ThreadListState, useLoadPhase } from "../components/Loading.tsx";
 import { projectActivity, ProjectRow } from "../components/ProjectNav.tsx";
 import { SearchInput } from "../components/FormControls.tsx";
 import { useContextMenu } from "../components/Menu.tsx";
@@ -166,6 +166,7 @@ export function ThreadsTab({
 
   const connection = source.connection();
   const connecting = connection === "connecting" || connection === "reconnecting";
+  const lost = useLoadPhase(connecting) === "slow" || connection === "offline";
   const threads = source.threads().filter(t => !t.parentThreadId && !homes.ofChat(t.id));
   const archivedCount = threads.filter(t => t.archived).length;
   const activity = projectActivity(buildWorkTasks(workTaskInput(source)), homes);
@@ -260,6 +261,7 @@ export function ThreadsTab({
           </button>
         </div>
       </header>
+      {lost && <p className="bosun-home__lost" role="status" data-testid="server-lost">{connecting ? "连不上服务器，正在重试…" : "连不上服务器"}</p>}
 
       {(homes.list.length > 0 || archivedCount > 0 || showArchived) && (
         <div className="bosun-home__chips" role="group" aria-label="筛选对话">

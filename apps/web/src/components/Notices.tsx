@@ -1,11 +1,17 @@
 import React, { useState } from "react";
-import type { NoticeItem } from "@bosun/client-core";
+import { runtimeMeta, signInHint, type NoticeItem, type ThreadLocation } from "@bosun/client-core";
 import type { WarningsRow } from "../timeline/work.ts";
 import { Icon } from "./Icon.tsx";
 import { Spinner } from "./kit.tsx";
 
 /** Something the machine says about the run: one quiet line, or a card when it stopped the work or needs the person. */
-export function Notice({ item, working }: { item: NoticeItem; /** The run it was written in may still go on. */ working: boolean }) {
+export function Notice({ item, working, location }: {
+  item: NoticeItem;
+  /** The run it was written in may still go on. */
+  working: boolean;
+  /** Where the thread runs. */
+  location?: Pick<ThreadLocation, "runtime" | "machineName">;
+}) {
   if (item.quiet) {
     return (
       <div className="notice-line" data-testid={`notice-line:${item.id}`} data-tone={item.tone}>
@@ -15,13 +21,15 @@ export function Notice({ item, working }: { item: NoticeItem; /** The run it was
     );
   }
   // The retries are over once the run is.
-  const over = item.code === "runtime_auth_retry" && !working;
+  const signIn = item.code === "runtime_auth_retry";
+  const over = signIn && !working;
+  const agent = signIn && location ? `${location.runtime} 在 ${location.machineName} 上` : "";
   return (
     <div className="notice-card" data-testid={`notice:${item.id}`} data-tone={item.tone} role={item.tone === "danger" ? "alert" : undefined}>
       {item.busy ? <Spinner size={16} /> : <Icon name={item.tone === "danger" || item.tone === "warning" ? "alert" : "info"} size={16} />}
       <div>
-        <b>{over ? "运行时登录验证失败（重试已结束）" : item.title}</b>
-        {item.body && <p>{over ? "请检查这台机器上的登录状态或代理凭据，重新登录后再发送。" : item.body}</p>}
+        <b>{agent ? `${agent}的登录已失效${over ? "" : "，正在重试"}` : over ? "运行时登录验证失败（重试已结束）" : item.title}</b>
+        {item.body && <p>{agent && over ? signInHint(runtimeMeta(location!.runtime).id, location!.machineName) : over ? "请检查这台机器上的登录状态或代理凭据，重新登录后再发送。" : item.body}</p>}
         {item.detail && <Original text={item.detail} />}
       </div>
     </div>

@@ -11,7 +11,7 @@ use super::outcome::{Ending, Rejected};
 use super::subagents::Subagents;
 use super::*;
 
-const AUTH_FAILED: &str = "Claude authentication failed (HTTP 401 authentication_failed). Please check your Claude login (/login) or provider credentials on this machine.";
+const AUTH_FAILED: &str = "Claude Code 在这台机器上的登录已失效。请在终端运行 claude 并输入 /login，登录后再发送。";
 
 struct Thinking {
     block: Option<usize>,

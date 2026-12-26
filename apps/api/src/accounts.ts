@@ -903,7 +903,10 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
 
   /** Asks whose account this is before going on: whoever opens somebody else's link must not tie their GitHub to that account. */
   async function handleLink(req: Request, clientIp: string): Promise<Response> {
-    const gone = () => oauthPage({ result: "failed", title: "关联没有开始", detail: "这个链接已经失效，请回到 Bosun 重试。", link: "bosun://auth/callback" });
+    const gone = (expired = false) => oauthPage({
+      result: "failed", title: expired ? "关联链接已过期" : "关联没有开始", link: "bosun://auth/callback",
+      detail: expired ? "这个链接 5 分钟内有效，请回到 Bosun 重试。" : "这个链接已经失效，请回到 Bosun 重试。",
+    });
     if (options.rateLimit !== false && !charge(loginRequests, clientIp || undefined)) return throttled(2);
     let params = new URL(req.url).searchParams;
     if (req.method === "POST") {
@@ -917,7 +920,8 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     const { adapter } = await auth.$context;
     const where: Where[] = [{ field: "identifier", value: linkTicketId(ticket) }];
     const row = await adapter.findOne<{ value: string; expiresAt: Date | string }>({ model: "verification", where });
-    if (!row || new Date(row.expiresAt).getTime() <= Date.now()) return gone();
+    if (!row) return gone();
+    if (new Date(row.expiresAt).getTime() <= Date.now()) return gone(true);
     const attempt = JSON.parse(row.value) as LinkAttempt;
     const name = SOCIAL_NAMES[attempt.provider];
     if (req.method === "GET" && (await loginSession(req.headers))?.user.id !== attempt.userId) {
@@ -943,7 +947,8 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     return oauthPage({
       result: "failed", title: `没有关联 ${name}`, link,
       detail: error === "account_already_linked_to_different_user" ? `这个 ${name} 账号已经属于另一个 Bosun 账号。`
-        : error === "access_denied" ? `你在 ${name} 上取消了授权。` : "授权没有完成，请回到 Bosun 重试。",
+        : error === "access_denied" ? `你在 ${name} 上取消了授权。`
+        : error === STALE_STATE ? "这个页面已过期。它等得太久，或者你后来又打开了一个登录页面。请回到 Bosun 重试。" : "授权没有完成，请回到 Bosun 重试。",
     });
   }
 
@@ -1307,18 +1312,29 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
       params = new URLSearchParams(body.text);
     }
     const state = params.get("state") ?? "";
-    const err = confirming ? (params.get("decision") === "allow" ? null : "oauth_failed") : params.get("error");
+    // Better Auth adds its own error after the one in `errorCallbackURL`.
+    const err = confirming ? (params.get("decision") === "allow" ? null : "oauth_failed") : params.getAll("error").at(-1) ?? null;
     if (!/^[A-Za-z0-9_-]{16,128}$/.test(state)) return reject("invalid", 400);
     const returns = startedHere(req, state);
     if (!returns) {
       // Record nothing: this browser has no say over the attempt behind `state`.
-      return oauthPage({ result: "failed", title: "登录未完成", detail: "这个登录请求不是从当前浏览器发起的，请返回 Bosun 重试。", link: "bosun://auth/callback?error=oauth_failed", follow: true });
+      // Its cookie ends with the attempt, so this is an old page or another browser.
+      return oauthPage({
+        result: "failed", title: "登录链接已过期", detail: "登录链接 10 分钟内有效，而且只能在打开它的浏览器里用。请返回 Bosun 重新登录。",
+        link: "bosun://auth/callback?error=expired", follow: true,
+      });
     }
     const fail = async (error: string, title: string, detail: string) => {
       await nativeOAuth.fail(state, error);
       const link = `bosun://auth/callback?state=${encodeURIComponent(state)}&error=${encodeURIComponent(error)}`;
       return returns === "app" ? oauthSeeOther(link, state) : oauthPage({ result: "failed", title, detail, link, follow: true });
     };
+    if (err === STALE_STATE) {
+      // This page is over, but the person may be signed in through a newer one, so it doesn't send them back with an error.
+      if (returns === "app") return fail("expired", "", "");
+      await nativeOAuth.fail(state, "expired");
+      return staleSignInPage();
+    }
     if (err) return fail(/^[A-Za-z0-9_-]{1,64}$/.test(err) ? err : "oauth_failed", "登录未完成", "授权未通过或已取消，请返回 Bosun 重试。");
     const session = await loginSession(req.headers);
     const rawCookies = (req.headers.get("Cookie") ?? "").split(";").map(c => c.trim());
@@ -1344,6 +1360,14 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     done.headers.append("Set-Cookie", oauthCookie(state, "", 0));
     return done;
   }
+
+  /** Better Auth keeps one attempt per browser, for a few minutes. An older or later page ends with this error. */
+  const STALE_STATE = "state_mismatch";
+  const staleSignInPage = () => oauthPage({
+    result: "failed", title: "这个登录页面已过期",
+    detail: "它等得太久，或者你后来又打开了一个登录页面。如果 Bosun 已经登录，关掉这个页面就行；还没有登录的话，请回到 Bosun 重新登录。",
+    link: "bosun://auth/callback",
+  });
 
   const oauthDonePage = (link: string, follow = true) => oauthPage({ result: "done", title: "登录成功", detail: "正在回到 Bosun，这个页面可以关掉了。", link, follow });
 
@@ -1558,7 +1582,8 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     }
     if ((req.method === "GET" || req.method === "POST") && path === "/v0/auth/oauth/complete") return handleNativeOAuthComplete(req);
     if (req.method === "GET" && path === "/v0/auth/oauth/failed") {
-      return oauthPage({ result: "failed", title: "登录未完成", detail: "这次授权已经失效，请回到 Bosun 重新登录。" });
+      return new URL(req.url).searchParams.get("error") === STALE_STATE ? staleSignInPage()
+        : oauthPage({ result: "failed", title: "登录未完成", detail: "授权没有完成，请回到 Bosun 重新登录。" });
     }
     if ((req.method === "GET" || req.method === "POST") && path === "/v0/auth/oauth/link") return handleLink(req, clientIp);
     if (req.method === "GET" && path === "/v0/auth/oauth/linked") return linkedPage(new URL(req.url).searchParams);

@@ -1658,9 +1658,8 @@ export function BrowserSharePanel({
   const topThreads = allThreads.filter(t => !t.parentThreadId);
   const threads = topThreads.length > 0 ? topThreads : allThreads;
   const shareSupported = Boolean(source.createBrowserShare);
-  const [origin, setOrigin] = useState("http://127.0.0.1:4173");
-  const [tabId, setTabId] = useState("tab_local_01");
-  const [pathPrefix, setPathPrefix] = useState("/preview");
+  const [tabId, setTabId] = useState<string>();
+  const [pathPrefix, setPathPrefix] = useState("");
   const [label, setLabel] = useState("");
   const [scope, setScope] = useState<BrowserShareScope>("read_only");
   const [ttlMin, setTtlMin] = useState(30);
@@ -1668,14 +1667,13 @@ export function BrowserSharePanel({
 
   const [threadId, setThreadId] = useState<string>();
   const defaultThread = threads.find(t => t.id === threadId) ?? threads[0];
+  const tabs = defaultThread && source.browserTabs?.(defaultThread.location.machineId);
+  const tab = tabs?.find(known => known.id === tabId) ?? tabs?.[0];
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorText(null);
-    if (!defaultThread) {
-      setErrorText("请先创建或选择一个会话后再开启浏览器共享。");
-      return;
-    }
+    if (!defaultThread || !tab) return;
     if (!source.createBrowserShare) {
       setErrorText("当前连接暂不支持创建浏览器共享会话，请先升级机器上的 Bosun。");
       return;
@@ -1684,10 +1682,10 @@ export function BrowserSharePanel({
       await source.createBrowserShare({
         threadId: defaultThread.id,
         targetMachineId: defaultThread.location.machineId,
-        label: label.trim() || `${origin} · ${tabId}`,
+        label: label.trim() || tab.url,
         scope,
-        allowedOrigin: origin.trim(),
-        allowedTabId: tabId.trim(),
+        allowedOrigin: tab.origin,
+        allowedTabId: tab.id,
         ...(pathPrefix.trim() ? { allowedPathPrefix: pathPrefix.trim() } : {}),
         ttlMs: ttlMin * 60_000,
       });
@@ -1718,24 +1716,15 @@ export function BrowserSharePanel({
       ) : (
         <ActionForm className="surface-card bosun-auto-form" data-testid="browser-share-form" onSubmit={handleCreate}>
           <div className="bosun-auto-form-grid">
-            <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.4fr) minmax(0, 1fr)", gap: 8 }}>
-              <input
-                type="text"
-                className="field mono"
-                data-testid="browser-share-origin"
-                placeholder="授权站点（如 http://127.0.0.1:4173）"
-                value={origin}
-                onChange={e => setOrigin(e.target.value)}
-              />
-              <input
-                type="text"
-                className="field mono"
-                data-testid="browser-share-tab"
-                placeholder="标签页 ID"
-                value={tabId}
-                onChange={e => setTabId(e.target.value)}
-              />
-            </div>
+            {tab ? (
+              <ChoiceSelect ariaLabel="标签页" testId="browser-share-tab" align="start" value={tab.id} options={tabs!.map(known => ({ value: known.id, label: known.url }))} onChange={setTabId} />
+            ) : (
+              <p data-testid="browser-share-no-tab" style={{ margin: 0, fontSize: 12.5, color: "var(--description)" }}>
+                {!defaultThread ? "先新建一个对话，再共享标签页。"
+                  : tabs ? `${defaultThread.location.machineName} 上没有接入 Bosun 的浏览器标签页，暂时没有可以共享的。`
+                    : "正在读取这台机器上的标签页…"}
+              </p>
+            )}
             <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: 8 }}>
               <input
                 type="text"
@@ -1787,7 +1776,7 @@ export function BrowserSharePanel({
                 type="submit"
                 className="btn btn--primary btn--sm"
                 data-testid="browser-share-submit"
-                disabled={!defaultThread}
+                disabled={!tab}
               >
                 <Globe size={13} />
                 <span>开始共享</span>
@@ -1810,7 +1799,7 @@ export function BrowserSharePanel({
                     </span>
                     <span className="mono" style={{ fontSize: 11.5, color: "var(--helper)" }}>
                       {share.allowedOrigin}
-                      {share.allowedPathPrefix ?? ""} · {share.allowedTabId}
+                      {share.allowedPathPrefix ?? ""}
                     </span>
                   </div>
                   <div style={{ fontSize: 13.5, fontWeight: 600, color: "var(--title)", marginTop: 5 }}>

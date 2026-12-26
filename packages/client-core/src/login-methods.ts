@@ -24,8 +24,8 @@ export interface LoginMethodsList {
   methods: LoginMethod[];
   /** The name the account has, from the provider it signed up with. */
   name?: string;
-  /** Providers that this server can link. An older server names none. */
-  linkable: SocialProvider[];
+  /** Providers that this server can link. Absent: an older server, which doesn't say what it can. */
+  linkable?: SocialProvider[];
 }
 
 /** What the account page says about the person, from what this client last heard. */
@@ -66,7 +66,7 @@ export function loginMethodsOf(raw: unknown): LoginMethodsList {
   const list = record(raw);
   const email = record(list.email);
   if (typeof email.address !== "string") throw new LoginMethodsFailure("unsupported");
-  const canLink = record(list.canLink);
+  const canLink = list.canLink === undefined ? undefined : record(list.canLink);
   const social = (kind: SocialProvider): LoginMethod[] => rows(list[kind]).map(row => {
     const linkedAt = time(row.linkedAt);
     return { kind, id: row.id as string, ...(linkedAt !== undefined && { linkedAt }) };
@@ -74,7 +74,7 @@ export function loginMethodsOf(raw: unknown): LoginMethodsList {
   const name = typeof list.name === "string" ? list.name.trim() : "";
   return {
     ...(name && { name }),
-    linkable: (["github", "google"] as const).filter(provider => canLink[provider] === true),
+    ...(canLink && { linkable: (["github", "google"] as const).filter(provider => canLink[provider] === true) }),
     methods: [
       { kind: "email", id: "email", address: email.address, canChange: email.canChange !== false, canSignIn: email.canSignIn !== false },
       ...rows(list.passkeys).map((key): LoginMethod => {

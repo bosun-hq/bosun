@@ -6,7 +6,7 @@ const list = {
   passkeys: [{ id: "k", name: null, createdAt: 5 }], github: [{ id: "g", linkedAt: 7 }], google: [], canLink: { github: true, google: true },
 };
 
-test("the service's list becomes rows; an older server names no Google and nothing to link", () => {
+test("the service's list becomes rows; an older server names no Google and doesn't say what it can link", () => {
   expect(loginMethodsOf(list)).toEqual({
     name: "Koya", linkable: ["github", "google"], methods: [
       { kind: "email", id: "email", address: "a@example.test", canChange: true, canSignIn: true },
@@ -15,7 +15,9 @@ test("the service's list becomes rows; an older server names no Google and nothi
     ],
   });
   const { google: _, canLink: __, name: ___, ...old } = list;
-  expect(loginMethodsOf(old)).toMatchObject({ linkable: [], methods: [{}, {}, { kind: "github" }] });
+  expect(loginMethodsOf(old)).toMatchObject({ methods: [{}, {}, { kind: "github" }] });
+  expect(loginMethodsOf(old).linkable).toBeUndefined();
+  expect(loginMethodsOf({ ...list, canLink: { github: true, google: false } }).linkable).toEqual(["github"]);
 });
 
 test("a refusal says what happened, and only a lost connection is offline", async () => {
