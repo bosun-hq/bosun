@@ -97,12 +97,17 @@ type Scope = { account: string; thread: string };
 export type PurgeObject = Scope & { blob: string; object_key: string; retry_at: number };
 
 interface PurgeStorage {
+  /** Work of this process only. `retry_at` covers objects that another replica may still write. */
   hasLease(account: string, blob: string): boolean;
   delete(key: string, signal: AbortSignal): Promise<void>;
 }
 
 const DELETE_RETRY_MS = 120_000;
 
+/**
+ * Several replicas can run this at once. Each step runs under the account's advisory locks and checks the state again,
+ * and `retry_at` gives one replica a DELETE until the store must have settled it.
+ */
 export class ThreadPurge {
   private readonly stopping = new AbortController();
   private sweep: Promise<void> | undefined;
@@ -162,16 +167,17 @@ export class ThreadPurge {
       if (signal.aborted) break;
       if (objects.hasLease(account, blob)) continue;
       const retry = this.now() + DELETE_RETRY_MS;
-      const protectedByRestore = await this.write(account, function* (): Operation<boolean> {
-        const live = yield [liveObjectClaim, account, key, key];
-        if (live.length) return true;
+      const job = "account = ? AND thread = ? AND object_key = ?";
+      const claim = await this.write(account, function* (): Operation<"keep" | "delete" | undefined> {
         // Persist the next safe attempt before DELETE. A crash can lose the reply
         // while the object store is still processing the signed request.
-        yield ["UPDATE thread_purge_objects SET retry_at = ? WHERE account = ? AND thread = ? AND object_key = ?",
-          retry, account, thread, key];
-        return false;
+        const claimed = yield [`UPDATE thread_purge_objects SET retry_at = ? WHERE ${job} AND retry_at <= ? RETURNING object_key`,
+          retry, account, thread, key, at];
+        if (!claimed.length) return;
+        return (yield [liveObjectClaim, account, key, key]).length ? "keep" : "delete";
       }());
-      if (!protectedByRestore) {
+      if (!claim) continue;
+      if (claim === "delete") {
         try {
           await objects.delete(key, signal);
         } catch {
@@ -179,11 +185,13 @@ export class ThreadPurge {
         }
       }
       await this.write(account, function* (): Operation<void> {
+        // Another replica can have taken the job over after a long pause.
+        if (!(yield [`SELECT 1 FROM thread_purge_objects WHERE ${job} AND retry_at = ?`, account, thread, key, retry]).length) return;
         yield [`UPDATE relay_blobs SET
           object_key = CASE WHEN object_key = ? THEN '' ELSE object_key END,
           published_key = CASE WHEN published_key = ? THEN NULL ELSE published_key END
           WHERE account = ? AND purge_thread = ? AND blob = ?`, key, key, account, thread, blob];
-        yield ["DELETE FROM thread_purge_objects WHERE account = ? AND thread = ? AND object_key = ?", account, thread, key];
+        yield [`DELETE FROM thread_purge_objects WHERE ${job}`, account, thread, key];
         yield* finishThreadPurge(account, thread, objects);
       }());
     }

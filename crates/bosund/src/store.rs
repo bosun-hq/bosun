@@ -12,7 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
 use thiserror::Error;
 
@@ -31,7 +31,7 @@ pub const SQLITE_JOURNAL_SIZE_LIMIT_BYTES: i64 = 33_554_432;
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("sqlite error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(#[source] rusqlite::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("append conflict on {thread}: expected {expected}, got {actual}")]
@@ -44,6 +44,58 @@ pub enum StoreError {
     QueueItemNotFound(String),
     #[error("queue item is not editable in status {0}")]
     QueueItemBusy(String),
+}
+
+/// When a write last found no room, in milliseconds.
+static NO_ROOM_AT: AtomicI64 = AtomicI64::new(0);
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(err: rusqlite::Error) -> Self {
+        let err = Self::Sqlite(err);
+        if err.is_full() {
+            NO_ROOM_AT.store(now_ms(), Ordering::Relaxed);
+        }
+        err
+    }
+}
+
+impl StoreError {
+    /// The disk has no room for it.
+    pub(crate) fn is_full(&self) -> bool {
+        matches!(self, Self::Sqlite(err) if err.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull))
+    }
+}
+
+/// Whether nothing more fits on the disk of `folder`. The system can still count some room as free then, so a write
+/// that has just failed says it too.
+pub(crate) fn disk_is_full(folder: &Path) -> bool {
+    const ROOM: u64 = 1024 * 1024;
+    // The tests of one process share the time.
+    const JUST_NOW_MS: i64 = if cfg!(test) { 0 } else { 5_000 };
+    if (0..JUST_NOW_MS).contains(&(now_ms() - NO_ROOM_AT.load(Ordering::Relaxed))) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(folder) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else { return false };
+        // SAFETY: `folder` ends in a zero byte, and `stat` is a valid zeroed struct that the call fills.
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        #[allow(clippy::useless_conversion)]
+        return unsafe { libc::statvfs(folder.as_ptr(), &mut stat) } == 0
+            && u64::from(stat.f_bavail) * u64::from(stat.f_frsize) < ROOM;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (folder, ROOM);
+        false
+    }
+}
+
+/// Whether a write found no room since `time`, in milliseconds.
+pub(crate) fn disk_was_full_since(time: i64) -> bool {
+    // The tests of one process share this.
+    !cfg!(test) && NO_ROOM_AT.load(Ordering::Relaxed) >= time
 }
 
 pub(crate) fn configure_connection(conn: &Connection) -> Result<(), StoreError> {
@@ -158,6 +210,16 @@ impl EventStore {
                envelope  TEXT NOT NULL,
                PRIMARY KEY (thread_id, epoch, seq)
              ) WITHOUT ROWID;
+             -- What the relay has confirmed lately, for an app on this computer while the relay is away.
+             CREATE TABLE IF NOT EXISTS uplink_sent (
+               n         INTEGER PRIMARY KEY AUTOINCREMENT,
+               thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+               epoch     INTEGER NOT NULL,
+               seq       INTEGER NOT NULL,
+               bytes     INTEGER NOT NULL,
+               envelope  TEXT NOT NULL,
+               UNIQUE (thread_id, epoch, seq)
+             );
              CREATE TABLE IF NOT EXISTS uplink_cursor (
                thread_id TEXT PRIMARY KEY REFERENCES threads(thread_id) ON DELETE CASCADE,
                epoch     INTEGER NOT NULL,
@@ -291,6 +353,13 @@ impl EventStore {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// SQLite answers like this when the disk is full, until there is `room` again.
+    #[cfg(test)]
+    pub(crate) fn fill_up(&self, room: bool) {
+        let pages = if room { 1_000_000 } else { 1 };
+        self.conn.lock().unwrap().query_row(&format!("PRAGMA max_page_count = {pages}"), [], |_| Ok(())).unwrap();
     }
 
     /// Appends a record, enforcing monotonic `(epoch, seq)` ordering per thread.
@@ -619,10 +688,47 @@ impl EventStore {
             params![thread_id, epoch as i64, seq as i64],
         )?;
         tx.execute(
+            "INSERT OR REPLACE INTO uplink_sent (thread_id, epoch, seq, bytes, envelope)
+             SELECT thread_id, epoch, seq, length(envelope), envelope FROM uplink_outbox
+             WHERE thread_id = ?1 AND (epoch, seq) <= (?2, ?3) ORDER BY epoch, seq",
+            params![thread_id, epoch as i64, seq as i64],
+        )?;
+        tx.execute(
             "DELETE FROM uplink_outbox WHERE thread_id = ?1 AND (epoch, seq) <= (?2, ?3)",
             params![thread_id, epoch as i64, seq as i64],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Sealed records after a position, whether the relay has them or not. The oldest may be gone.
+    pub(crate) fn sealed_after(
+        &self,
+        thread_id: &str,
+        (epoch, seq): (u64, u64),
+        limit: usize,
+    ) -> Result<Vec<(u64, u64, String)>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "SELECT epoch, seq, envelope FROM uplink_sent WHERE thread_id = ?1 AND (epoch, seq) > (?2, ?3)
+             UNION ALL
+             SELECT epoch, seq, envelope FROM uplink_outbox WHERE thread_id = ?1 AND (epoch, seq) > (?2, ?3)
+             ORDER BY epoch, seq LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(params![thread_id, epoch as i64, seq as i64, limit as i64], |r| {
+            Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64, r.get(2)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Forgets the oldest sealed records that the relay has, down to `max_bytes`.
+    pub(crate) fn trim_sent(&self, max_bytes: u64) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "DELETE FROM uplink_sent WHERE n <= (
+               SELECT n FROM (SELECT n, SUM(bytes) OVER (ORDER BY n DESC) AS total FROM uplink_sent)
+               WHERE total > ?1 ORDER BY n DESC LIMIT 1)",
+            [max_bytes as i64],
+        )?;
         Ok(())
     }
 

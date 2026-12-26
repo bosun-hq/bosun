@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { shortcutHint } from "../state/shortcuts.ts";
+import { otherTaskView } from "./OrchestrationMapView.tsx";
 import {
   Archive,
   ArrowUpRight,
@@ -23,6 +25,7 @@ import {
   Sun,
   SunMoon,
   Terminal,
+  Workflow,
   X,
 } from "lucide-react";
 import {
@@ -43,11 +46,13 @@ import { BottomSheet, EmptyState, SegmentedControl, StatusDot } from "./Primitiv
 import { RuntimeLogo, RuntimeTile, type TileStatus } from "./RuntimeLogo.tsx";
 import { taskDisplayTitle, threadTicket } from "./sidebar-model.ts";
 import type { DesktopRoute } from "./DesktopChrome.tsx";
+import { useMachineRoster } from "../state/machine-roster.ts";
 
 export type PaletteCommandId =
   | "next-waiting"
   | "new-thread"
   | "tasks"
+  | "task-view"
   | "machines"
   | "usage"
   | "settings"
@@ -212,6 +217,8 @@ function CommandIcon({ id, size = 15 }: { id: PaletteCommandId; size?: number })
       return <SquarePen size={size} strokeWidth={1.8} />;
     case "tasks":
       return <ListTodo size={size} strokeWidth={1.8} />;
+    case "task-view":
+      return <Workflow size={size} strokeWidth={1.8} />;
     case "machines":
       return <Monitor size={size} strokeWidth={1.8} />;
     case "usage":
@@ -246,7 +253,7 @@ function stateBadgeInfo(session: Pick<PaletteSession, "archived" | "waitingCount
   tone: "warning" | "success" | "neutral";
 } {
   if (session.archived) return { label: "已归档", tone: "neutral" };
-  if (session.waitingCount > 0) return { label: `等你处理 (${session.waitingCount})`, tone: "warning" };
+  if (session.waitingCount > 0) return { label: session.waitingCount > 1 ? `等你处理 · ${session.waitingCount} 项请求` : "等你处理", tone: "warning" };
   if (session.running) return { label: "运行中", tone: "success" };
   return { label: "空闲", tone: "neutral" };
 }
@@ -258,7 +265,7 @@ function mobileStateBadgeInfo(session: Pick<PaletteSession, "archived" | "waitin
   if (session.archived) return { label: "已归档", tone: "neutral" };
   if (session.waitingCount > 0) {
     return {
-      label: session.waitingCount > 1 ? `待处理 ${session.waitingCount}` : "待处理",
+      label: session.waitingCount > 1 ? `${session.waitingCount} 项请求` : "等你处理",
       tone: "warning",
     };
   }
@@ -333,6 +340,8 @@ export function CommandPalette({
   const [includeArchived, setIncludeArchived] = useState(false);
   const [filterOpen, setFilterOpen] = useState(false);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  /** The person typed, picked a kind, or went to a row. */
+  const [moved, setMoved] = useState(false);
   const [mobileDetailKey, setMobileDetailKey] = useState<string | null>(null);
   const [visualViewportBox, setVisualViewportBox] = useState<{ top: number; height: number } | null>(null);
 
@@ -370,6 +379,7 @@ export function CommandPalette({
       setIncludeArchived(false);
       setFilterOpen(false);
       setSelectedKey(null);
+      setMoved(false);
       setMobileDetailKey(null);
       lastHoverCoordRef.current = null;
       composingRef.current = false;
@@ -397,6 +407,7 @@ export function CommandPalette({
   const threads = source.threads();
   const attention = source.attentionItems();
   const machines = source.machines();
+  const { active: listedMachines } = useMachineRoster(source);
   const machineMap = useMemo(() => new Map(machines.map(m => [m.id, m])), [machines]);
 
   const trimmedQuery = query.trim();
@@ -640,7 +651,7 @@ export function CommandPalette({
           senderLabel = item.subtaskResult ? "子任务" : "你";
           haystack = item.md;
         } else if (item.kind === "assistant") {
-          senderLabel = "Agent";
+          senderLabel = "智能体";
           haystack = item.md;
         } else if (item.kind === "notice") {
           senderLabel = "提示";
@@ -651,6 +662,9 @@ export function CommandPalette({
         } else if (item.kind === "plan_review") {
           senderLabel = "计划";
           haystack = [item.title, ...item.steps].join(" · ");
+        } else if (item.kind === "step_list") {
+          senderLabel = "任务清单";
+          haystack = [item.md, ...item.steps.map(step => step.text)].filter(Boolean).join(" · ");
         } else if (item.kind === "question") {
           senderLabel = "提问";
           haystack = item.questions.map(q => `${q.header} ${q.prompt}`).join(" · ");
@@ -740,6 +754,7 @@ export function CommandPalette({
       .slice(0, PROJECT_LIMIT);
   }, [open, isCommandPrefix, allProjects, machineFilter, projectFilter, words]);
 
+  const taskView = open && !isMobile ? otherTaskView() : null;
   const availableCommands = useMemo<PaletteCommand[]>(
     () => [
       ...(attention.length > 0 && onNextAttention
@@ -749,7 +764,7 @@ export function CommandPalette({
               label: "下一个等你处理的事项",
               description: "跳转到最早一条待审批、提问或计划确认项",
               keywords: ["next", "waiting", "attention", "inbox", "等你处理", "待处理"],
-              ...(isMobile ? {} : { shortcut: "⇧⌘A" }),
+              ...(isMobile ? {} : { shortcut: shortcutHint("next-waiting") }),
             },
           ]
         : []),
@@ -758,7 +773,7 @@ export function CommandPalette({
         label: "新建线程",
         description: "打开新线程草稿并保留未发送内容",
         keywords: ["new", "thread", "create", "新线程", "会话"],
-        ...(isMobile ? {} : { shortcut: "⌘N" }),
+        ...(isMobile ? {} : { shortcut: shortcutHint("new-thread") }),
       },
       {
         id: "tasks",
@@ -766,6 +781,17 @@ export function CommandPalette({
         description: "查看跨机器子任务列表与编排图",
         keywords: ["task", "tasks", "board", "任务"],
       },
+      ...(taskView
+        ? [
+            {
+              id: "task-view" as const,
+              label: taskView.dataset.testid === "task-view-map" ? "任务：切换到编排图" : "任务：切换到列表",
+              description: "在列表和编排图之间切换",
+              keywords: ["task", "map", "graph", "orchestration", "list", "任务", "编排图", "列表"],
+              shortcut: shortcutHint("task-view"),
+            },
+          ]
+        : []),
       {
         id: "machines",
         label: "机器与设备",
@@ -783,7 +809,7 @@ export function CommandPalette({
         label: "设置",
         description: "管理账号、通知、外观与快捷键",
         keywords: ["settings", "preferences", "prefs", "options"],
-        ...(isMobile ? {} : { shortcut: "⌘," }),
+        ...(isMobile ? {} : { shortcut: shortcutHint("settings") }),
       },
       ...(!isMobile && onToggleSidebar
         ? [
@@ -792,7 +818,7 @@ export function CommandPalette({
               label: sidebarOpen ? "隐藏侧边栏" : "显示侧边栏",
               description: "收起或展开左侧会话导航栏",
               keywords: ["sidebar", "toggle", "侧栏", "侧边栏"],
-              shortcut: "⌘B",
+              shortcut: shortcutHint("sidebar"),
             },
           ]
         : []),
@@ -803,7 +829,7 @@ export function CommandPalette({
               label: splitOpen ? "隐藏右侧面板" : "显示右侧面板",
               description: "切换当前会话的文件变更、子任务与产物分栏",
               keywords: ["split", "panel", "right", "toggle", "右栏", "文件"],
-              shortcut: "⌘\\",
+              shortcut: shortcutHint("split"),
             },
           ]
         : []),
@@ -814,7 +840,7 @@ export function CommandPalette({
               label: terminalOpen ? "关闭终端" : "打开终端",
               description: "展开或收起当前会话底部的命令输出面板",
               keywords: ["terminal", "console", "shell", "toggle", "终端"],
-              shortcut: "⌘J",
+              shortcut: shortcutHint("terminal"),
             },
           ]
         : []),
@@ -863,6 +889,7 @@ export function CommandPalette({
       attention.length,
       onNextAttention,
       isMobile,
+      taskView,
       onToggleSidebar,
       sidebarOpen,
       threadOpen,
@@ -1054,6 +1081,9 @@ export function CommandPalette({
         case "tasks":
           onNavigate("tasks");
           return;
+        case "task-view":
+          otherTaskView()?.click();
+          return;
         case "machines":
           if (onOpenMachines) onOpenMachines();
           else onNavigate("settings");
@@ -1191,11 +1221,13 @@ export function CommandPalette({
     if (e.key === "ArrowDown") {
       e.preventDefault();
       const next = moveSelection(allKeys, selectedKey, 1);
+      setMoved(true);
       setSelectedKey(next);
       scrollKeyIntoView(next);
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       const next = moveSelection(allKeys, selectedKey, -1);
+      setMoved(true);
       setSelectedKey(next);
       scrollKeyIntoView(next);
     } else if (e.key === "Enter") {
@@ -1213,6 +1245,7 @@ export function CommandPalette({
       return;
     }
     lastHoverCoordRef.current = { x, y };
+    setMoved(true);
     if (selectedKey !== key) {
       setSelectedKey(key);
     }
@@ -1246,9 +1279,9 @@ export function CommandPalette({
   const machineOptions = useMemo(
     () => [
       { value: "all", label: "全部机器" },
-      ...machines.map(m => ({ value: m.id, label: m.name })),
+      ...listedMachines.map(m => ({ value: m.id, label: m.name })),
     ],
-    [machines],
+    [listedMachines],
   );
 
   const stateOptions: readonly { value: PaletteStateFilter; label: string }[] = [
@@ -1280,6 +1313,8 @@ export function CommandPalette({
 
   // Build concise, markdown-stripped in-place preview for ONLY the currently selected row (zero side effects!)
   const renderInlinePreview = (entry: PaletteEntry) => {
+    // As the palette opens, a preview would push the commands out of sight.
+    if (!moved && words.length === 0 && category === "all") return null;
     if (entry.kind === "session" || entry.kind === "message") {
       const threadId = entry.kind === "session" ? entry.session.id : entry.hit.threadId;
       const snap = source.thread(threadId);
@@ -1295,7 +1330,7 @@ export function CommandPalette({
         .slice(-2)
         .map(it => ({
           id: it.id,
-          sender: it.kind !== "user" ? "Agent" : it.subtaskResult ? "子任务" : "你",
+          sender: it.kind !== "user" ? "智能体" : it.subtaskResult ? "子任务" : "你",
           text: makeSafeExcerpt(it.md, undefined, 136),
         }));
 
@@ -1503,7 +1538,7 @@ export function CommandPalette({
           .slice(-2)
           .map(it => ({
             id: it.id,
-            sender: it.kind !== "user" ? "Agent" : it.subtaskResult ? "子任务" : "你",
+            sender: it.kind !== "user" ? "智能体" : it.subtaskResult ? "子任务" : "你",
             text: makeSafeExcerpt(it.md, undefined, 120),
           }));
         const branch = sessionMeta?.branch || summary?.location.branch;
@@ -1988,7 +2023,7 @@ export function CommandPalette({
             </div>
           </div>
 
-          {machines.length > 0 && (
+          {listedMachines.length > 0 && (
             <div className="bosun-msearch__sheet-group">
               <div className="bosun-msearch__sheet-label">机器</div>
               <div className="bosun-msearch__pill-grid" data-testid="palette-filter-machine">
@@ -2001,7 +2036,7 @@ export function CommandPalette({
                 >
                   全部机器
                 </button>
-                {machines.map(m => (
+                {listedMachines.map(m => (
                   <button
                     key={m.id}
                     type="button"

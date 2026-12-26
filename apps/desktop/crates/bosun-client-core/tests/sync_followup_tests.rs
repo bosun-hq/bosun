@@ -1,3 +1,5 @@
+mod support;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1179,10 +1181,9 @@ async fn bidirectional_meta_offline_queue_conflict_and_revoked_device_readonly_c
     );
     engine.disconnect_relay();
     drop(engine);
-    tokio::time::sleep(Duration::from_millis(80)).await;
 
     // Cold restart after revocation: cached thread MUST STILL BE VISIBLE READ-ONLY, writes still rejected!
-    let cold_revoked = ClientEngine::new_live(LiveEngineConfig {
+    let cold_revoked = support::reopened(|| LiveEngineConfig {
         data_dir: Some(dir.path().to_owned()),
         credentials: creds.clone(),
         relay_url: ws_url.clone(),
@@ -1191,7 +1192,7 @@ async fn bidirectional_meta_offline_queue_conflict_and_revoked_device_readonly_c
         device_identity: None,
         ..Default::default()
     })
-    .unwrap();
+    .await;
     assert!(
         cold_revoked.state().threads.iter().any(|t| t.id == tid),
         "revoked cold restart must preserve read-only cached threads"

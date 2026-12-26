@@ -6,6 +6,7 @@ pub mod account_http;
 pub mod artifact_host;
 pub mod credentials;
 pub mod demo;
+pub mod device_name;
 pub mod editor;
 pub mod engine;
 pub mod formatting;
@@ -15,15 +16,19 @@ mod oauth_return;
 pub mod pairing;
 pub mod power;
 pub mod private_ws;
+pub mod profiles;
 pub mod relay;
 mod secret_answer;
 pub mod state;
+mod user_s3;
+mod website_publish;
+pub use website_publish::{PublishFile, PublishPreview, PublishProgress};
 
 // Top-level ergonomic re-exports for `bosun-desktop` (GPUI) consumers.
 pub use account_http::{
     AccountHttpClient, AccountHttpError, AccountProfile, AccountSession, AuthProviders,
-    FALLBACK_SERVICE_ORIGIN, LoginMethodsResponse, NATIVE_OAUTH_TTL_MS, OAuthPollOutcome,
-    OAuthProvider, PasskeyInfo, default_service_endpoints, normalize_service_endpoints,
+    FALLBACK_SERVICE_ORIGIN, LoginMethodsReply, NATIVE_OAUTH_TTL_MS, OAuthPollOutcome,
+    OAuthProvider, default_service_endpoints, normalize_service_endpoints,
     oauth_state_from_poll_secret, resolve_default_service_endpoints,
 };
 pub use artifact_host::{
@@ -40,14 +45,17 @@ pub use credentials::{
 pub use editor::resolve_local_socket_dir;
 pub use editor::{
     EditorDiscovery, EditorError, EditorId, EditorPrograms, LocalDaemonInfo, LocalDaemonStatus,
-    LocalOpenRequest, PickedProjectDirectory, bundled_helper_manifest_path, discover_editors,
-    inspect_local_daemon, locate_bundled_bosun_cli, open_in_editor, open_via_local_daemon,
+    LocalOpenRequest, LocalOpener, PickedProjectDirectory, bundled_helper_manifest_path, discover_editors,
+    has_local_service, inspect_local_daemon, locate_bundled_bosun_cli, remove_local_service, open_in_editor, open_remote_editor,
+    open_via_local_daemon, save_custom_editor,
     probe_local_daemon, start_bundled_bosun_daemon, start_local_daemon_service,
 };
 pub use engine::{
-    ActionOutcome, ClientAction, ClientEngine, CreateThreadRequest, DirectoryAction, EngineError,
-    SuccessorRequest, ThreadMovePhase,
-    LiveEngineConfig, LocalMachineReconcileOutcome, ScheduleWakeInput,
+    ActionOutcome, SiteArchive, ClientAction, ClientEngine, CreateThreadRequest, DirectEvent, DirectRequest, DirectoryAction, EngineError, ForkSettlement,
+    LimitResume, ThreadFork,
+    SubtaskMove, SuccessorRequest, TaskChange, ThreadMovePhase,
+    LiveEngineConfig, LocalMachineReconcileOutcome, MachineInviteStage, ScheduleWakeInput,
+    ShownThreads, ThreadChange, ThreadChanges,
 };
 pub use formatting::{
     MAX_COMMAND_TEXT_UNITS, PASTE_TEXT_LIMIT, PasteClassification, classify_paste,
@@ -72,10 +80,11 @@ pub use relay::{
     open_signed_command, parse_relay_message, provision_first_device_ws,
     provision_staged_first_device_ws, recover_joined_device_ws, verify_device_on_relay_ws,
 };
+pub use user_s3::S3Draft;
 pub use state::{
     AppState, ApprovalDecision, ApprovalStatus, AttentionItem, AttentionKind, AuthState, IncomingTaskView,
     ConnectionState, FileChangeEntryView, MachineView, ModelOptionView, NoticeTone,
-    PendingAttachment, PendingDeviceJoinView, PlanDecision, PlanDecisionForkView,
+    PendingAttachment, PlanDecision, StorageConfigView, StorageMode, StorageView, PlanDecisionForkView,
     PlanReviewStatus, ProjectView, QuestionAnswer, QuestionOption, QuestionReply, QueuedMessageView, QuotaBarView,
     LocalMachineOffer, RuntimeStatusView, SearchHit, SecretDelivery, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView,
     ThemeMode, ThreadBadge, ThreadDetailView, ThreadMoveState, ThreadMoveView, ThreadProjectView, ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage,

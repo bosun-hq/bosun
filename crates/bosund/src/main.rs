@@ -34,7 +34,7 @@ use bosund::runtimes::discovery::{
 };
 use bosund::service;
 use bosund::service_manager::{self, ServiceContext, SystemUnitDirectory};
-use bosund::sign_out;
+use bosund::sign_out::{self, SignOut};
 use bosund::store::{EventStore, QueueStore, UsageStore};
 use bosund::takeover;
 use bosund::terminal::TerminalPolicyMode;
@@ -185,8 +185,14 @@ enum Commands {
         #[command(subcommand)]
         action: IdentityCommand,
     },
-    /// Sign out this daemon and erase its local enrollment.
+    /// Sign this machine out of its account. Its conversations stay on it.
     SignOut {
+        /// Also delete this machine's conversations, settings and keys. This cannot be undone.
+        #[arg(long)]
+        erase_conversations: bool,
+        /// Do not ask before erasing.
+        #[arg(long, requires = "erase_conversations")]
+        yes: bool,
         /// Emit machine-readable JSON output.
         #[arg(long)]
         json: bool,
@@ -220,7 +226,11 @@ enum Commands {
         action: ArtifactCommand,
     },
     /// Print version string (`bosun <VERSION>`).
-    Version,
+    Version {
+        /// Print it as JSON, with the commit it was built from.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -568,8 +578,12 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
 
-    if matches!(command, Commands::Version) {
-        println!("bosun {}", bosund::VERSION);
+    if let Commands::Version { json } = command {
+        if json {
+            println!("{}", json!({ "version": bosund::VERSION, "commit": bosund::BUILD_COMMIT }));
+        } else {
+            println!("bosun {}", bosund::VERSION);
+        }
         return ExitCode::SUCCESS;
     }
 
@@ -631,6 +645,7 @@ fn main() -> ExitCode {
                 relay,
                 trusted_auto_accept,
             } => {
+                tokio::spawn(leave_with_app(paths.clone()));
                 run_daemon(
                     paths,
                     DaemonRunOptions {
@@ -666,7 +681,9 @@ fn main() -> ExitCode {
             Commands::Terminal { action } => cmd_terminal(paths, action).map(done),
             Commands::LocalState { action } => cmd_local_state(paths, action),
             Commands::Identity { action } => cmd_identity(paths, action).map(done),
-            Commands::SignOut { json } => cmd_sign_out(paths, json).map(done),
+            Commands::SignOut { erase_conversations, yes, json } => {
+                cmd_sign_out(paths, erase_conversations, yes, json).map(done)
+            },
             Commands::Probe { json } => cmd_probe(paths, json).await.map(done),
             Commands::Quota {
                 runtime,
@@ -675,10 +692,7 @@ fn main() -> ExitCode {
             } => cmd_quota(paths, &runtime, manual, json).await.map(done),
             Commands::Task { action } => cmd_task(paths, action).await.map(done),
             Commands::Artifact { action } => cmd_artifact(paths, action).await.map(done),
-            Commands::Version => {
-                println!("bosun {}", bosund::VERSION);
-                Ok(ExitCode::SUCCESS)
-            }
+            Commands::Version { .. } => unreachable!("answered above"),
         }
     });
 
@@ -862,6 +876,7 @@ async fn cmd_status(paths: BosunPaths, as_json: bool) -> Result<(), Box<dyn std:
         cfg.as_ref().map(|c| c.device.id.clone())
     };
     let account = read_active_account(&paths);
+    let removed = account.is_some() && sign_out::is_removed_by_account(&paths);
     let (running, pid) = inspect_running_pid(&paths);
     let svc = service_context(paths.clone(), None, staging)
         .map(|ctx| service_manager::service_status(&service_manager::status_context(&ctx)))
@@ -886,6 +901,7 @@ async fn cmd_status(paths: BosunPaths, as_json: bool) -> Result<(), Box<dyn std:
             "home": paths.home,
             "device": device_id,
             "account": account,
+            "removedFromAccount": removed,
             "machineName": cfg.as_ref().map(|c| c.machine_name.as_str()),
             "daemon": {
                 "running": running,
@@ -911,7 +927,11 @@ async fn cmd_status(paths: BosunPaths, as_json: bool) -> Result<(), Box<dyn std:
         println!("{:<10}{}", "home", tildify(&paths.home));
         println!("{:<10}{}", "machine", cfg.as_ref().map_or("-", |c| c.machine_name.as_str()));
         println!("{:<10}{}", "device", device_id.as_deref().unwrap_or("(uninitialized)"));
-        println!("{:<10}{}", "account", account.as_deref().unwrap_or("(unpaired)"));
+        println!("{:<10}{}", "account", match &account {
+            Some(account) if removed => format!("(removed from {account}; run `bosun sign-out`, then `bosun login`)"),
+            Some(account) => account.clone(),
+            None => "(unpaired)".into(),
+        });
         println!("{:<10}{}", "daemon", pid.map_or("not running".into(), |pid| format!("running (pid {pid})")));
         println!(
             "{:<10}{}",
@@ -991,6 +1011,17 @@ fn service_context(
         system_units: None,
         run: std::sync::Arc::new(service_manager::run_argv),
     })
+}
+
+/// Ends this daemon and its service once the person has deleted the app that they came with.
+async fn leave_with_app(paths: BosunPaths) {
+    let Ok(ctx) = service_context(paths, None, is_staging_env()) else { return };
+    bosund::app_removed::wait(Path::new(&ctx.program[0])).await;
+    tracing::info!("the app was deleted, so its background service ends");
+    if let Err(err) = service_manager::remove_own_service(&ctx) {
+        tracing::warn!("the background service was not removed: {err}");
+    }
+    let _ = service::signal_process(std::process::id(), libc::SIGTERM);
 }
 
 fn cmd_service(paths: BosunPaths, home: Option<PathBuf>, action: ServiceCommand) -> CommandResult {
@@ -1361,19 +1392,44 @@ fn cmd_identity(
     Ok(())
 }
 
-fn cmd_sign_out(paths: BosunPaths, as_json: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let erased = sign_out::sign_out(&paths, read_active_account(&paths).is_some())?;
+fn confirm_erasing(paths: &BosunPaths) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        return Err(usage("erasing the conversations needs a confirmation: add --yes"));
+    }
+    println!("This deletes the conversations and settings in {} for good.", paths.home.display());
+    println!("Conversations that never reached an account cannot be brought back.");
+    print!("Type \"erase\" to go on: ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer)?;
+    if answer.trim() == "erase" { Ok(()) } else { Err("nothing was changed".into()) }
+}
+
+fn cmd_sign_out(paths: BosunPaths, erase: bool, yes: bool, as_json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if erase && !yes {
+        confirm_erasing(&paths)?;
+    }
+    let mode = if erase { SignOut::Erase } else { SignOut::Keep };
+    let done = sign_out::sign_out(&paths, mode)?;
     if as_json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "signedOut": true,
                 "home": paths.home,
-                "erased": erased,
+                "erased": erase && done,
             }))?
         );
-    } else {
-        println!("Local sign-out complete.");
+        return Ok(());
+    }
+    match (mode, done) {
+        (SignOut::Erase, _) => println!("Signed out. The conversations of this machine were erased."),
+        (SignOut::Keep, true) => println!(
+            "Signed out. The conversations of this machine are still in {} and open in Bosun without an account.",
+            paths.home.display()
+        ),
+        (SignOut::Keep, false) => println!("This machine is not signed in to an account."),
     }
     Ok(())
 }
@@ -2002,7 +2058,7 @@ mod tests {
     }
 
     #[test]
-    fn sign_out_removes_local_relay_state_and_clears_config_account() {
+    fn only_a_confirmed_erase_removes_local_state() {
         let dir = tempdir().unwrap();
         let paths = BosunPaths::new(dir.path().join(".bosun"));
         paths.ensure_dirs().unwrap();
@@ -2016,7 +2072,15 @@ mod tests {
         fs::write(paths.home.join("relay-token"), b"tok").unwrap();
         fs::create_dir_all(paths.home.join("blobs")).unwrap();
 
-        cmd_sign_out(paths.clone(), true).unwrap();
+        cmd_sign_out(paths.clone(), false, false, true).unwrap();
+        assert!(paths.home.join("blobs").exists());
+        assert!(!paths.home.join("relay-token").exists());
+        assert!(read_config(&paths).unwrap().unwrap().relay.is_none());
+
+        // Erasing never happens without a confirmation. A test has no terminal.
+        assert!(cmd_sign_out(paths.clone(), true, false, true).is_err());
+        assert!(paths.home.join("blobs").exists());
+        cmd_sign_out(paths.clone(), true, true, true).unwrap();
         assert!(!paths.home.join("local-relay.db").exists());
         assert!(!paths.home.join("relay-token").exists());
         assert!(!paths.home.join("blobs").exists());

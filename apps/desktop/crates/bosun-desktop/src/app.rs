@@ -2,6 +2,7 @@
 //! input state entities, and top-level layout orchestration.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use bosun_client_core::bosun_protocol::{PermissionMode, RuntimeId, WorkspaceMode};
 use bosun_client_core::{
@@ -12,7 +13,7 @@ use bosun_client_core::{
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyBinding, ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled,
-    Subscription, Window, WindowAppearance, actions, div, prelude::FluentBuilder as _, px,
+    PathPromptOptions, Subscription, Window, WindowAppearance, actions, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit_assets::IconName;
@@ -24,11 +25,38 @@ use crate::config::{
     UiOverlayFlags, UiShellMode, UsageBreakdownTab, UsageTab, UsageWindow, resolve_shortcut,
 };
 use crate::runtime_bridge::RuntimeBridge;
+use crate::app_window;
 use crate::theme::{BosunTheme, sync_gpui_component_theme};
 use crate::web_host::DesktopWebHost;
 use crate::webview::{DesktopWebView, attach_desktop_webview};
 
 const SHARED_WEB_TOP_INSET_PX: f64 = 0.0;
+
+/// Where the window's buttons go: in the middle of the page's 48 px top bar.
+pub fn traffic_lights() -> gpui::Point<gpui::Pixels> {
+    gpui::point(px(12.), px(17.))
+}
+
+fn place_traffic_lights(_window: &mut Window) {
+    #[cfg(target_os = "macos")]
+    _window.set_traffic_light_position(traffic_lights());
+}
+
+/// AppKit lays out the title bar a moment after the window has changed, and then puts them back in its own place.
+fn keep_traffic_lights(window: &mut Window, cx: &mut Context<BosunApp>) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    cx.spawn_in(window, async move |_, cx| {
+        for wait in [50, 250, 700, 2_000] {
+            cx.background_executor().timer(Duration::from_millis(wait)).await;
+            if cx.update(|window, _| place_traffic_lights(window)).is_err() {
+                return;
+            }
+        }
+    })
+    .detach();
+}
 
 actions!(
     bosun_desktop,
@@ -45,6 +73,7 @@ actions!(
         CopyAction,
         PasteAction,
         SelectAllAction,
+        SwitchModelAction,
     ]
 );
 
@@ -72,6 +101,7 @@ pub(crate) fn macos_global_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-c", CopyAction, None),
         KeyBinding::new("cmd-v", PasteAction, None),
         KeyBinding::new("cmd-a", SelectAllAction, None),
+        KeyBinding::new("cmd-.", SwitchModelAction, None),
     ]
 }
 
@@ -302,6 +332,11 @@ impl BosunApp {
 
         let mut subscriptions = Vec::new();
 
+        app_window::keep_when_closed(window, cx);
+        keep_traffic_lights(window, cx);
+        subscriptions.push(cx.observe_window_activation(window, |_, window, cx| keep_traffic_lights(window, cx)));
+        subscriptions.push(cx.observe_window_bounds(window, |_, window, cx| keep_traffic_lights(window, cx)));
+
         // Observe OS appearance changes for `ThemeMode::System`
         subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
             let dark = matches!(
@@ -388,12 +423,39 @@ impl BosunApp {
         cx.spawn(async move |this, cx| {
             loop {
                 engine_for_oauth.oauth_returned().await;
-                if this.update(cx, |_, cx| cx.activate(true)).is_err() {
+                if this.upgrade().is_none() {
                     break;
                 }
+                app_window::show(cx).await;
             }
         })
         .detach();
+
+        // The page cannot show the system's folder chooser itself.
+        if let Some(mut requests) = web_host.as_ref().and_then(DesktopWebHost::folder_requests) {
+            cx.spawn(async move |this, cx| {
+                while let Some(reply) = requests.recv().await {
+                    let chooser = this.update(cx, |_, cx| {
+                        cx.prompt_for_paths(PathPromptOptions {
+                            files: false,
+                            directories: true,
+                            multiple: false,
+                            prompt: Some("选择文件夹".into()),
+                        })
+                    });
+                    let Ok(chooser) = chooser else { break };
+                    match chooser.await {
+                        Ok(Ok(paths)) => {
+                            let _ = reply.send(paths.and_then(|paths| paths.into_iter().next()));
+                        }
+                        // Dropping `reply` tells the page that this computer has no chooser.
+                        Ok(Err(err)) => tracing::warn!("no folder chooser: {err}"),
+                        Err(_) => {}
+                    }
+                }
+            })
+            .detach();
+        }
 
         let keep_awake_active = state.settings.keep_awake_when_running;
         let settings_runtime_machine_id = selected_machine_id.clone();
@@ -756,24 +818,24 @@ impl BosunApp {
         self.close_popovers();
 
         if self.active_view == AppView::NewThread {
-            let effective_permission_mode = if self.draft_runtime == bosun_client_core::bosun_protocol::RuntimeId::Agy {
-                PermissionMode::ApprovalRequired
-            } else {
-                self.draft_permission_mode
-            };
             let req = CreateThreadRequest {
                 machine_id: self.selected_machine_id.clone(),
                 project_id: self.selected_project_id.clone(),
                 workspace_mode: self.draft_workspace_mode,
+                base: None,
+                worktree: None,
                 runtime: self.draft_runtime,
                 model: Some(self.draft_model.clone()),
-                permission_mode: effective_permission_mode,
+                permission_mode: self.draft_permission_mode,
                 title: None,
                 initial_prompt: Some(text),
                 effort: None,
                 role: None,
                 home: None,
                 successor: None,
+                brief: None,
+                ticket: None,
+                tickets: vec![],
             };
             let rx = self
                 .bridge
@@ -784,6 +846,14 @@ impl BosunApp {
                         Ok(ActionOutcome::ThreadCreated { .. }) => {
                             app.active_view = AppView::Workspace;
                             cx.notify();
+                        }
+                        Ok(ActionOutcome::ThreadCreatedUnsent { error, .. }) => {
+                            app.active_view = AppView::Workspace;
+                            app.set_local_toast(
+                                NoticeTone::Error,
+                                format!("会话已经建好，但第一条消息没有确认送到：{error}"),
+                                cx,
+                            );
                         }
                         Err(err) => {
                             app.set_local_toast(
@@ -1146,6 +1216,7 @@ impl Render for BosunApp {
                 wv.sync_frame(window, SHARED_WEB_TOP_INSET_PX);
                 wv.set_visible(true);
             }
+            place_traffic_lights(window);
 
             return div()
                 .id("bosun-root")

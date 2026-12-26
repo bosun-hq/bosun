@@ -43,11 +43,14 @@ use crate::identity_ext::{
     parse_checkpoint, parse_command_envelope, parse_device_entry, DeviceList, IdentityError,
     ListCheckpoint, MAX_DIRECT_BYTES, MAX_SAFE_INTEGER,
 };
+use crate::direct_lan::direct_relay_offer;
 use crate::live_frames::Pace;
+use crate::live_relay::{LiveRelay, LiveRelayEvent};
 use crate::local_relay::{
     InProcessRelayClient, LocalAccountUpgradeRequest, LocalRelayBroker, UpgradeAccountFn,
 };
 use crate::protocol::{CommandEnvelope, MAX_ENVELOPE_BYTES, PROTOCOL_VERSION};
+use crate::relay_backlog::Backlog;
 use crate::relay::{BackoffSchedule, HEARTBEAT_INTERVAL, INITIAL_BACKOFF, MAX_BACKOFF};
 
 /// Maximum relay URL length permitted on the wire (`local-relay.ts`: 2,048).
@@ -607,6 +610,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RemoteUpgradeSocket<S> {
                 Some(Ok(Message::Pong(_))) => {}
                 Some(Ok(Message::Close(frame))) => {
                     let code = frame.as_ref().map(|f| u16::from(f.code));
+                    if code == Some(4403) && frame.as_ref().is_some_and(|f| f.reason == "revoked") {
+                        return Err(IdentityError::new("revoked", "the account removed this device"));
+                    }
                     if matches!(code, Some(4401 | 4403)) {
                         return Err(IdentityError::new(
                             "unauthorized",
@@ -637,6 +643,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RemoteUpgradeSocket<S> {
         }
     }
 
+    /// How long the next calls wait. The relay pings an idle connection every 20 seconds.
+    pub(crate) fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
+    }
+
     pub(crate) async fn receive(&mut self) -> Result<Value, IdentityError> {
         Self::recv_json_on(&mut self.stream, self.timeout).await
     }
@@ -652,7 +663,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RemoteUpgradeSocket<S> {
 
     /// Reads until a message whose `t` is in `types` arrives, discarding unsolicited traffic
     /// (such as `mailbox_end`, `presence`, `cmd`), matching `pair-relay.ts:withPairDevice`.
-    async fn receive_types(&mut self, types: &[&str]) -> Result<Value, IdentityError> {
+    pub(crate) async fn receive_types(&mut self, types: &[&str]) -> Result<Value, IdentityError> {
         loop {
             let msg = Self::recv_json_on(&mut self.stream, self.timeout).await?;
             if let Some(t) = msg.get("t").and_then(Value::as_str) {
@@ -740,7 +751,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RemoteUpgradeSocket<S> {
         id
     }
 
-    async fn close(mut self) {
+    pub(crate) async fn close(mut self) {
         let _ = self.stream.close(None).await;
     }
 }
@@ -771,7 +782,7 @@ pub async fn read_pair_device_list(
     res
 }
 
-async fn read_pair_device_list_on<S: AsyncRead + AsyncWrite + Unpin>(
+pub(crate) async fn read_pair_device_list_on<S: AsyncRead + AsyncWrite + Unpin>(
     socket: &mut RemoteUpgradeSocket<S>,
     account: &str,
     trusted: &ListCheckpoint,
@@ -1668,6 +1679,8 @@ pub struct UpgradeContext {
     pub on_upgraded: Option<Arc<dyn Fn(UpgradedAccountInfo) + Send + Sync>>,
     /// Optional notification fired after a durable `detach` completes.
     pub on_detached: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    /// Stops the daemon after it left an account that had removed this device.
+    pub on_new_device: Option<Arc<dyn Fn() + Send + Sync>>,
     serialize: Arc<AsyncMutex<()>>,
 }
 
@@ -1684,6 +1697,7 @@ impl UpgradeContext {
             migrate_local_store: true,
             on_upgraded: None,
             on_detached: None,
+            on_new_device: None,
             serialize: Arc::new(AsyncMutex::new(())),
         }
     }
@@ -1833,6 +1847,7 @@ fn persist_upgrade_commit(
 
 fn persist_upgrade_detach(
     ctx: &UpgradeContext,
+    account: &str,
     stored_origin_account: Option<&str>,
     fallback_local_account: &str,
 ) -> Result<(), IdentityError> {
@@ -1847,8 +1862,12 @@ fn persist_upgrade_detach(
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| IdentityError::invalid(e.to_string()))?;
-        for k in ["local_attached_account", "pair_relay", "pair_checkpoint"] {
+        for k in ["local_attached_account", "pair_relay", "pair_checkpoint", crate::sign_out::REFUSED] {
             tx.execute("DELETE FROM local_relay_state WHERE k = ?1", [k])
+                .map_err(|e| IdentityError::invalid(e.to_string()))?;
+        }
+        if account != restore_account {
+            tx.execute("DELETE FROM local_relay_devs WHERE account = ?1", [account])
                 .map_err(|e| IdentityError::invalid(e.to_string()))?;
         }
         if is_account_id(restore_account) {
@@ -1969,13 +1988,31 @@ pub async fn perform_local_account_upgrade(
                 "account relay changed",
             ));
         }
+        let new_device = crate::sign_out::is_removed_by_account(&ctx.paths);
+        if new_device {
+            crate::sign_out::ask_for_new_device(&ctx.paths)
+                .map_err(|e| IdentityError::invalid(format!("save sign-out failed: {e}")))?;
+        }
         persist_upgrade_detach(
             ctx,
+            &req.account,
             stored.local_origin_account.as_deref(),
             &req.local_account,
         )?;
+        crate::sign_out::remove_account_credentials(&ctx.paths);
         if let Some(ref cb) = ctx.on_detached {
             cb(&req.account);
+        }
+        if new_device {
+            // The account no longer takes this device, so the daemon starts again as a new one.
+            if let Some(restart) = ctx.on_new_device.clone() {
+                tokio::spawn(async move {
+                    // The answer goes out first.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    restart();
+                });
+            }
+            return Ok(json!({ "device": ctx.identity.device, "restarts": true }));
         }
         return Ok(json!({ "device": ctx.identity.device }));
     }
@@ -2437,6 +2474,7 @@ pub struct RemoteRelayHandle {
     session_reset_rx: watch::Receiver<u64>,
     reset_tx: watch::Sender<u64>,
     shutdown_tx: watch::Sender<bool>,
+    farewell: Arc<Mutex<Option<String>>>,
     task: JoinHandle<()>,
 }
 
@@ -2476,6 +2514,12 @@ impl RemoteRelayHandle {
         let _ = self.shutdown_tx.send(true);
         let _ = self.task.await;
     }
+
+    /// The same, with one last message if the relay is connected.
+    pub async fn shutdown_with(self, farewell: String) {
+        *self.farewell.lock().unwrap() = Some(farewell);
+        self.shutdown().await;
+    }
 }
 
 /// Persistent auto-reconnecting remote WSS relay transport speaking the exact same
@@ -2505,6 +2549,9 @@ impl RemoteRelaySession {
         let (reset_tx, reset_rx) = watch::channel(0u64);
         let (local_shutdown_tx, local_shutdown_rx) = watch::channel(false);
 
+        let farewell = Arc::new(Mutex::new(None));
+        let last_message = Arc::clone(&farewell);
+
         let loop_parsed = parsed.clone();
         let task = tokio::spawn(async move {
             run_remote_session_loop(
@@ -2517,6 +2564,7 @@ impl RemoteRelaySession {
                 reset_rx,
                 local_shutdown_rx,
                 external_shutdown_rx,
+                last_message,
             )
             .await;
         });
@@ -2528,6 +2576,7 @@ impl RemoteRelaySession {
             session_reset_rx,
             reset_tx,
             shutdown_tx: local_shutdown_tx,
+            farewell,
             task,
         };
 
@@ -2668,6 +2717,43 @@ fn is_shutdown(
     *local_rx.borrow() || *external_rx.borrow()
 }
 
+/// Where live messages go when the account service does not pass them on.
+fn live_relay_origin(opts: &RemoteRelayOptions, account: &ParsedRelayUrl, welcome: &RemoteWelcomeInfo) -> Option<String> {
+    let named = welcome.relay_origin.as_deref();
+    let configured = opts.live_relay_url.as_deref().filter(|url| !url.trim().is_empty());
+    let offer = direct_relay_offer(
+        welcome.relay_transport,
+        welcome.min_relay_transport_version,
+        named,
+        &account.origin(),
+        configured.or(named),
+        account.scheme == "ws",
+    );
+    if welcome.relay_transport && offer.is_none() {
+        warn!(named, configured, "no way to the live relay, so terminals and development servers stay on this machine");
+    }
+    offer.map(|offer| offer.audience)
+}
+
+fn is_device_direct(text: &str) -> bool {
+    text.len() <= MAX_DIRECT_BYTES && serde_json::from_str::<Value>(text).is_ok_and(|message| message["t"] == "device_direct")
+}
+
+/// Keeps track of who is there, and passes a live message for another device of this computer on.
+fn observe_direct(bridge: Option<&DeviceDirectBridge>, text: &str) -> Value {
+    let message: Value = serde_json::from_str(text).unwrap_or_default();
+    if let Some(bridge) = bridge {
+        match message["t"].as_str() {
+            Some("presence" | "direct_presence") => bridge.observe_presence(DirectRouteTarget::Remote, &message),
+            Some("device_direct") => drop(bridge.forward_inbound_direct(text, DirectRouteTarget::Remote)),
+            _ => {}
+        }
+    }
+    message
+}
+
+const FAREWELL_TIMEOUT: Duration = Duration::from_secs(2);
+
 #[allow(clippy::too_many_arguments)]
 async fn run_remote_session_loop(
     opts: RemoteRelayOptions,
@@ -2679,10 +2765,12 @@ async fn run_remote_session_loop(
     mut reset_rx: watch::Receiver<u64>,
     mut local_shutdown_rx: watch::Receiver<bool>,
     mut external_shutdown_rx: watch::Receiver<bool>,
+    farewell: Arc<Mutex<Option<String>>>,
 ) {
     let endpoint = parsed.endpoint();
     let expected_origin_str = parsed.origin();
     let mut backoff = BackoffSchedule::new(opts.initial_backoff, opts.max_backoff);
+    let mut backlog = Backlog::new();
     let mut session_gen: u64 = 0;
 
     loop {
@@ -2727,7 +2815,7 @@ async fn run_remote_session_loop(
                 });
                 if let Some(token) = &opts.shared_token {
                     hello = json!({ "v": PROTOCOL_VERSION, "t": "hello", "device": opts.identity.device, "token": token });
-                } else if opts.live_relay_url.is_some() {
+                } else {
                     hello
                         .as_object_mut()
                         .unwrap()
@@ -2762,7 +2850,7 @@ async fn run_remote_session_loop(
                         }
                         let _ = status_tx.send(RemoteRelayStatus::Connected {
                             generation: session_gen,
-                            welcome: welcome_info,
+                            welcome: welcome_info.clone(),
                         });
                         let _ = session_reset_tx.send(session_gen);
                         let _ = inbound_tx.send(welcome_raw);
@@ -2772,11 +2860,19 @@ async fn run_remote_session_loop(
                         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                         heartbeat.tick().await;
 
+                        let live_origin = live_relay_origin(&opts, &parsed, &welcome_info);
+                        let (live_tx, mut live_rx) = mpsc::unbounded_channel::<LiveRelayEvent>();
+                        let mut live: Option<LiveRelay> = None;
+
                         loop {
                             tokio::select! {
                                 biased;
                                 _ = local_shutdown_rx.changed() => {
                                     if *local_shutdown_rx.borrow() {
+                                        let farewell = farewell.lock().unwrap().take();
+                                        if let Some(text) = farewell {
+                                            let _ = tokio::time::timeout(FAREWELL_TIMEOUT, ws_tx.send(Message::Text(text))).await;
+                                        }
                                         let _ = ws_tx.send(Message::Close(Some(CloseFrame {
                                             code: CloseCode::Normal,
                                             reason: Cow::Borrowed("bye"),
@@ -2807,6 +2903,21 @@ async fn run_remote_session_loop(
                                         break SessionDisconnect::TransportError(err.to_string());
                                     }
                                 }
+                                Some(event) = live_rx.recv() => match event {
+                                    LiveRelayEvent::TokenWanted => {
+                                        let request = json!({ "v": PROTOCOL_VERSION, "t": "relay_token_request" });
+                                        if let Err(err) = ws_tx.send(Message::Text(request.to_string())).await {
+                                            break SessionDisconnect::TransportError(err.to_string());
+                                        }
+                                    }
+                                    LiveRelayEvent::Message(text) => {
+                                        observe_direct(opts.direct_bridge.as_deref(), &text);
+                                        if inbound_tx.send(text).is_err() {
+                                            let _ = ws_tx.send(Message::Close(None)).await;
+                                            break SessionDisconnect::Shutdown;
+                                        }
+                                    }
+                                },
                                 maybe_out = async {
                                     opts.pace.ready().await;
                                     outbound_rx.recv().await
@@ -2822,6 +2933,21 @@ async fn run_remote_session_loop(
                                         warn!("dropping outbound remote relay frame exceeding MAX_ENVELOPE_BYTES");
                                         continue;
                                     }
+                                    // The account service of a split deployment passes on no live messages.
+                                    if live_origin.is_some() && is_device_direct(&out_text) {
+                                        if let Some(live) = &live {
+                                            live.send(out_text);
+                                        }
+                                        continue;
+                                    }
+                                    let Some(out_text) = backlog.hold(out_text) else { continue };
+                                    opts.pace.sent();
+                                    if let Err(err) = ws_tx.send(Message::Text(out_text)).await {
+                                        break SessionDisconnect::TransportError(err.to_string());
+                                    }
+                                }
+                                _ = backlog.ready(&opts.pace), if !backlog.is_empty() => {
+                                    let Some(out_text) = backlog.next() else { continue };
                                     opts.pace.sent();
                                     if let Err(err) = ws_tx.send(Message::Text(out_text)).await {
                                         break SessionDisconnect::TransportError(err.to_string());
@@ -2834,15 +2960,21 @@ async fn run_remote_session_loop(
                                                 warn!("ignoring oversize inbound remote relay frame");
                                                 continue;
                                             }
-                                            if let Some(ref bridge) = opts.direct_bridge {
-                                                if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                                                    let t = val.get("t").and_then(Value::as_str).unwrap_or_default();
-                                                    if matches!(t, "presence" | "direct_presence") {
-                                                        bridge.observe_presence(DirectRouteTarget::Remote, &val);
-                                                    } else if t == "device_direct" {
-                                                        let _ = bridge.forward_inbound_direct(&text, DirectRouteTarget::Remote);
-                                                    }
+                                            let val = observe_direct(opts.direct_bridge.as_deref(), &text);
+                                            match (val["t"].as_str(), &live_origin) {
+                                                // A pass is only given out once every waiting command is delivered.
+                                                (Some("mailbox_end"), Some(origin)) if live.is_none() => {
+                                                    live = Some(LiveRelay::start(
+                                                        origin.clone(), opts.account_id.clone(), opts.identity.clone(), live_tx.clone(),
+                                                    ));
                                                 }
+                                                (Some("relay_token"), _) => {
+                                                    if let Some(live) = &live {
+                                                        live.receive_token(&val);
+                                                    }
+                                                    continue;
+                                                }
+                                                _ => {}
                                             }
                                             if inbound_tx.send(text).is_err() {
                                                 let _ = ws_tx.send(Message::Close(None)).await;
@@ -2891,6 +3023,7 @@ async fn run_remote_session_loop(
         // Drain stale outbound frames queued for the dead session so reconnect starts cleanly.
         if had_session {
             while outbound_rx.try_recv().is_ok() {}
+            backlog.clear();
         }
 
         let delay = match disconnect {
@@ -2933,7 +3066,7 @@ async fn run_remote_session_loop(
                 opts.max_backoff
             }
             SessionDisconnect::Closed { code, reason } => {
-                if reason == "message rate limit" {
+                if code == Some(1013) {
                     warn!("the relay closed the connection because of too many messages");
                     opts.pace.slow_down();
                 }

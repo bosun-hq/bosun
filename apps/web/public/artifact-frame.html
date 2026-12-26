@@ -1,0 +1,19 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Artifact</title>
+    <script>
+      // The apps for macOS and iOS serve this page with its own policy, because a frame without an address would get the
+      // policy of the app, which runs no scripts of others. The app then sends the artifact's page.
+      addEventListener("message", function (event) {
+        if (event.source !== parent || !event.data || event.data.type !== "bosun.page") return;
+        document.open();
+        document.write(event.data.html);
+        document.close();
+      });
+      parent.postMessage({ type: "bosun.frameReady" }, "*");
+    </script>
+  </head>
+  <body></body>
+</html>

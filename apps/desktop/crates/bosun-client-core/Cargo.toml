@@ -24,6 +24,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 socket2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
@@ -42,9 +43,8 @@ security-framework-sys.workspace = true
 chacha20poly1305.workspace = true
 rusqlite = { version = "0.37", features = ["bundled-sqlcipher-vendored-openssl", "functions"] }
 secret-service.workspace = true
-tempfile.workspace = true
 zbus.workspace = true
 zruntime.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

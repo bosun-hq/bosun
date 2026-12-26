@@ -42,6 +42,11 @@ pub(crate) fn agent_ended(pid: u32) {
     sessions.launches.remove(&pid);
 }
 
+/// Whether Bosun started this process as the agent of a thread.
+pub(crate) fn is_agent(pid: u32) -> bool {
+    SESSIONS.lock().unwrap().agents.contains_key(&pid)
+}
+
 pub(crate) fn launches() -> Vec<Launch> {
     SESSIONS.lock().unwrap().launches.values().cloned().collect()
 }

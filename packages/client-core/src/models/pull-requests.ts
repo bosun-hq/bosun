@@ -12,6 +12,20 @@ export interface WorkTaskPullRequest {
   state?: PullRequestState;
   /** What the agent can be asked to fix. Only on an open pull request. */
   fixes?: PullRequestFix[];
+  /** What the thread's machine last wrote down. A merge is only offered for this commit. */
+  record?: PullRequestRecord;
+}
+
+export interface PullRequestRecord {
+  headSha: string;
+  state: "open" | "merged" | "closed";
+  draft: boolean;
+  /** Every check passed or was skipped. */
+  checksPassed: boolean;
+  /** How many there are, and how many passed. Absent without any. */
+  checks?: { passed: number; total: number };
+  /** The machine could not read it from GitHub again. */
+  syncFailed: boolean;
 }
 
 export interface PullRequestFix {
@@ -102,7 +116,7 @@ function fixesOf(pr: WorkTaskPullRequest, snapshot: Record<string, unknown>): Pu
 /** Undefined when the branch has no pull request. */
 export function readPullRequest(data: Record<string, unknown>): WorkTaskPullRequest | undefined {
   const snapshot = (data.snapshot ?? {}) as Record<string, unknown>;
-  const { url, title, state, checks } = snapshot;
+  const { url, title, state, checks, headSha, draft } = snapshot;
   const pr = typeof url === "string" ? parseUrl(url) : null;
   if (!pr) return undefined;
   const results = Array.isArray(checks) ? checks.map(check => String(check?.state)) : [];
@@ -114,11 +128,20 @@ export function readPullRequest(data: Record<string, unknown>): WorkTaskPullRequ
     : results.every(result => PASSED_CHECK.test(result)) ? "checks_passed"
     : "checks_running";
   const fixes = fixesOf(pr, snapshot);
+  const record: PullRequestRecord | undefined = typeof headSha === "string" && /^[a-f\d]{40}$/.test(headSha) ? {
+    headSha,
+    state: state === "MERGED" ? "merged" : state === "OPEN" ? "open" : "closed",
+    draft: draft === true,
+    checksPassed: results.every(result => PASSED_CHECK.test(result)),
+    ...(results.length > 0 ? { checks: { passed: results.filter(result => result === "SUCCESS").length, total: results.length } } : {}),
+    syncFailed: typeof data.syncError === "string",
+  } : undefined;
   return {
     ...pr,
     ...(typeof title === "string" && title ? { title } : {}),
     ...(shown ? { state: shown } : {}),
     ...(fixes.length > 0 ? { fixes } : {}),
+    ...(record ? { record } : {}),
   };
 }
 

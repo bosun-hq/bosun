@@ -19,18 +19,24 @@ import type {
 import { incomingTaskTitle, type IncomingTask } from "./incoming-tasks.ts";
 import { buildProjectIndex, type LogicalProject } from "./project-index.ts";
 import { pullRequestsByOwner, type WorkTaskPullRequest } from "./pull-requests.ts";
+import { isNotStarted } from "./task-marks.ts";
 import { openTickets, type ProjectTicket } from "./thread-brief.ts";
 
-/** The five states a user sees. Everything more specific is a note beside the state. */
-export type WorkTaskStatus = "needs_you" | "review" | "running" | "todo" | "done";
+/**
+ * The states a user sees. Everything more specific is a note beside the state. `ended` is a task that is over
+ * without a result: declined, cancelled, not started or failed.
+ */
+export type WorkTaskStatus = "needs_you" | "review" | "running" | "todo" | "ended" | "done";
 
-export const WORK_TASK_STATUS_ORDER: readonly WorkTaskStatus[] = ["needs_you", "review", "running", "todo", "done"];
+export const WORK_TASK_STATUS_ORDER: readonly WorkTaskStatus[] = ["needs_you", "review", "running", "todo", "ended", "done"];
 
 export const WORK_TASK_STATUS_LABEL: Readonly<Record<WorkTaskStatus, string>> = {
-  needs_you: "等你处理",
+  /** More than what waits for an answer: a task that failed is here too. */
+  needs_you: "需要处理",
   review: "待验收",
   running: "进行中",
   todo: "待做",
+  ended: "没有完成",
   done: "已完成",
 };
 
@@ -56,8 +62,6 @@ export interface WorkTask {
   status: WorkTaskStatus;
   /** Why the task is in this state, when the state alone does not say it. */
   note?: string;
-  /** Set for a task that is over without a result: declined, cancelled, not started or failed. */
-  unfinished?: true;
   /** What only the user can answer. Each request belongs to exactly one task. */
   requests: WorkTaskRequest[];
   pullRequests: WorkTaskPullRequest[];
@@ -71,8 +75,14 @@ export interface WorkTask {
   updatedAt: number;
   /** Set when the task was dispatched by another session. */
   subtask?: SubtaskItem;
+  /** The threads of its earlier attempts, oldest first. They ask for nothing any more. */
+  earlierAttempts?: { threadId: ThreadId; attempt?: number }[];
   /** Set while a task from another machine waits to be accepted. It has no session yet. */
   incoming?: IncomingTask;
+  /** The person's own group for it. */
+  group?: string;
+  /** Nothing was asked of an agent yet, so the machine and runtime are only where it would run. */
+  notStarted?: true;
   /** Set for work that was only written down. `threadId` is the main chat that keeps it. */
   ticket?: ProjectTicket;
 }
@@ -118,9 +128,10 @@ export function subtaskWorkStatus(state: SubtaskItem["state"]): WorkTaskStatus {
       return "running";
     // The result goes back to the parent session, which is where the user reviews it.
     case "done":
+      return "done";
     case "declined":
     case "cancelled":
-      return "done";
+      return "ended";
   }
 }
 
@@ -186,6 +197,14 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
   // Subtasks of a thread that moved belong to the one that carries on.
   const threadById = new Map(input.threads.flatMap(t => [t, ...(t.earlier ?? [])].map(e => [e.id, t] as const)));
   const subtaskByChild = new Map(input.subtasks.flatMap(s => (s.childThreadId ? [[s.childThreadId, s] as const] : [])));
+
+  // Each attempt of a subtask has a thread of its own, and only the last one is still work.
+  const earlierAttempts = new Map<string, ThreadSummary[]>();
+  const known = new Map(input.subtasks.map(s => [s.id, s]));
+  for (const thread of input.threads) {
+    const task = thread.taskId ? known.get(thread.taskId) : undefined;
+    if (task && ![...(thread.earlier ?? []), thread].some(({ id }) => id === task.childThreadId)) push(earlierAttempts, task.id, thread);
+  }
 
   const attentionByThread = new Map<ThreadId, WorkTaskRequest[]>();
   const subtaskIds = new Set(input.subtasks.map(s => s.id));
@@ -290,6 +309,10 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
     });
   }
 
+  const markOf = (ticketId: string | undefined) =>
+    ticketId ? input.threads.find(t => t.ticketMarks?.[ticketId])?.ticketMarks?.[ticketId] : undefined;
+  const groupOf = (thread: ThreadSummary) =>
+    thread.group ?? markOf([...(thread.earlier ?? []), thread].find(t => t.ticketId)?.ticketId)?.group ?? undefined;
   const openSubtasksByParent = new Map<ThreadId, number>();
   for (const subtask of input.subtasks) {
     const parent = threadById.get(subtask.parentThreadId);
@@ -298,20 +321,28 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
     // Like any failure, a failed subtask stops asking for the user once its parent session has moved on after it.
     const failed = subtask.state === "failed" || subtask.state === "not_started";
     const settled = failed && parent !== undefined && parent.updatedAt > subtask.updatedAt;
-    const own = settled ? "done" : subtaskWorkStatus(subtask.state);
+    const said = child?.workStatus;
+    const itself = subtaskWorkStatus(subtask.state);
+    const over = itself === "done" || itself === "ended";
+    const own: WorkTaskStatus = said?.value === "done" && (failed || itself === "ended")
+      ? "done"
+      : settled ? "ended" : over && said && said.value !== "done" ? "review" : itself;
     const inChild = child ? attentionByThread.get(child.id) ?? [] : [];
     const waiting = subtask.state === "waiting_approval" || subtask.state === "waiting_input";
     // An escalated decision repeats what a waiting subtask already asks.
     const requests = waiting || inChild.length > 0 ? inChild : decisionsBySubtask.get(subtask.id) ?? [];
-    const status = parent?.archived ? "done" : requests.length > 0 ? "needs_you" : own;
+    const status: WorkTaskStatus = parent?.archived ? (own === "ended" || (failed && own !== "done") ? "ended" : "done") : requests.length > 0 ? "needs_you" : own;
     if (status === "needs_you" || status === "running") {
       const owner = parent?.id ?? subtask.parentThreadId;
       openSubtasksByParent.set(owner, (openSubtasksByParent.get(owner) ?? 0) + 1);
     }
     const note = SUBTASK_NOTE[subtask.state];
+    const group = (child && groupOf(child)) ?? (parent && groupOf(parent));
     const latest = (failed ? subtask.errorDetail : undefined) ?? subtask.currentAction ?? subtask.summary;
+    const attempts = (earlierAttempts.get(subtask.id) ?? [])
+      .sort((a, b) => (a.taskAttempt ?? 0) - (b.taskAttempt ?? 0) || (a.createdAt ?? a.updatedAt) - (b.createdAt ?? b.updatedAt));
     const ownPullRequests = new Map(
-      [...(child ? pullRequestsOf(child) : []), ...(pullRequests.get(subtask.id) ?? [])].map(pr => [pr.url, pr]),
+      [...attempts.flatMap(pullRequestsOf), ...(child ? pullRequestsOf(child) : []), ...(pullRequests.get(subtask.id) ?? [])].map(pr => [pr.url, pr]),
     );
     tasks.push({
       id: subtask.id,
@@ -322,8 +353,8 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
       title: subtask.title,
       status,
       ...(note ? { note } : {}),
-      ...(status === "done" && (failed || subtask.state === "declined" || subtask.state === "cancelled") ? { unfinished: true as const } : {}),
-      requests: status === "done" ? [] : requests,
+      ...(group ? { group } : {}),
+      requests: status === "done" || status === "ended" ? [] : requests,
       pullRequests: [...ownPullRequests.values()],
       ...(latest ? { latest } : {}),
       threadId: child?.id ?? subtask.childThreadId ?? parent?.id ?? subtask.parentThreadId,
@@ -333,18 +364,23 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
       runtime: subtask.runtime,
       updatedAt: subtask.updatedAt,
       subtask,
+      ...(attempts.length > 0
+        ? { earlierAttempts: attempts.map(t => ({ threadId: t.id, ...(t.taskAttempt ? { attempt: t.taskAttempt } : {}) })) } : {}),
     });
   }
 
   for (const chat of input.threads) {
     if (chat.role !== "project" || chat.archived) continue;
     for (const ticket of openTickets(chat, input.threads)) {
+      const mark = markOf(ticket.id);
       tasks.push({
         id: ticket.id,
         code: taskCode(ticket.id),
         project: projects.resolve(chat.location),
         title: ticket.title,
-        status: "todo",
+        status: mark?.done ? "done" : "todo",
+        ...(mark?.group ? { group: mark.group } : {}),
+        notStarted: true,
         requests: [],
         pullRequests: [],
         threadId: chat.id,
@@ -357,7 +393,7 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
   }
 
   for (const thread of input.threads) {
-    if (chainIds(thread).some(id => subtaskByChild.has(id))) continue;
+    if (chainIds(thread).some(id => subtaskByChild.has(id)) || (thread.taskId && known.has(thread.taskId))) continue;
     const running = thread.running || thread.badge === "running";
     const requests = [...(attentionByThread.get(thread.id) ?? []), ...(recordsByThread.get(thread.id) ?? [])];
     // A main chat hands out work and is not work itself, so it only shows up when it asks for something.
@@ -373,22 +409,29 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
     // The badge also lights up for a waiting subtask, which has its own row.
     const waitingItself = thread.waiting.length > 0 || (thread.badge === "waiting_approval" && openSubtasks === 0);
 
+    const notStarted = isNotStarted(thread);
+    const said = thread.workStatus;
+    // A reply that came after the mark is something new to look at.
+    const newer = thread.badge === "new_result" && thread.updatedAt > (said?.at ?? 0);
     const status: WorkTaskStatus = thread.archived
       ? "done"
       : requests.length > 0 || waitingItself
         ? "needs_you"
         : running || openSubtasks > 0 || waits.length > 0
           ? "running"
-          : thread.badge === "new_result"
-            ? "review"
-            : [...(thread.earlier ?? []), thread].every(t => t.messageCount === 0)
+          : said?.value === "done" && !newer
+            ? "done"
+            : notStarted
               ? "todo"
-              : "done";
+              : thread.badge === "new_result" || said && said.value !== "done"
+                ? "review"
+                : "done";
     const timer = timerByThread.get(thread.id);
     const note = thread.archived
       ? "已归档"
       : [...(openSubtasks > 0 ? [`${openSubtasks} 个子任务未结束`] : []), ...waits, ...(timer ? [timer] : [])].join(" · ");
     const latest = (!running && thread.result?.summary) || thread.lastPreview;
+    const group = groupOf(thread);
     const parentTitle = thread.parentThreadId ? threadById.get(thread.parentThreadId)?.title : undefined;
     tasks.push({
       id: thread.id,
@@ -397,6 +440,8 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
       title: thread.title,
       status,
       ...(note ? { note } : {}),
+      ...(group ? { group } : {}),
+      ...(notStarted ? { notStarted: true as const } : {}),
       requests: status === "done" ? [] : requests,
       pullRequests: pullRequestsOf(thread),
       ...(latest ? { latest } : {}),

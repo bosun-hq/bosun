@@ -1,155 +1,30 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { ChevronLeft, ExternalLink, FileCode2, FileText, Globe, Image as ImageIcon, RefreshCw, ShieldAlert, X } from "lucide-react";
-import { formatBytes, type ArtifactItem } from "@bosun/client-core";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { FileCode2, FileText, Globe, Image as ImageIcon, RefreshCw, ShieldAlert } from "lucide-react";
+import { formatBytes, publishOffered, type ArtifactItem, type BosunDataSource, type ThreadId } from "@bosun/client-core";
+import type { ReplyStatus } from "../artifact/bridge.ts";
+import { exportArtifact } from "../artifact/export.ts";
+import { openArtifactInSafeNewTab } from "../artifact/new-tab.ts";
 import { mobileShell } from "../mobile/shell.ts";
+import { forgetKept } from "../state/artifact-storage.ts";
+import { ArtifactFrame } from "./ArtifactFrame.tsx";
+import { PublishButton } from "./ArtifactPublish.tsx";
+import { CodeView } from "./FilePanel.tsx";
+import { Icon } from "./Icon.tsx";
+import { ActionButton, Bullets, Button, ErrorLine, Modal, Spinner } from "./kit.tsx";
+import { MarkdownBody } from "./MarkdownBody.tsx";
+import { MoreMenu } from "./Menu.tsx";
+import { ARTIFACT_KIND_LABEL, artifactIcon } from "./TimelineCards.tsx";
+import "../styles/artifact-pane.css";
 
-/**
- * Strict Content-Security-Policy placed FIRST inside a trusted outer document for every
- * sandboxed HTML artifact preview. Blocks scripts, external network fetches, plugins,
- * nested frames, forms, and base-URI overrides without depending on regex over untrusted HTML.
- */
-export const ARTIFACT_PREVIEW_CSP =
-  "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src 'none'; connect-src 'none'; script-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; form-action 'none'; base-uri 'none'";
+/** "站点 · v2 · 6 个文件 · 14.5 KB" */
+const headline = (item: ArtifactItem) => [
+  ARTIFACT_KIND_LABEL[item.artifactKind],
+  `v${item.version}`,
+  item.artifactKind === "site" && item.files !== undefined && `${item.files} 个文件`,
+  item.bytes > 0 && formatBytes(item.bytes),
+].filter(Boolean).join(" · ");
 
-/**
- * Outer CSP for the trusted Web new-tab wrapper document: allows ONLY our single
- * sandboxed `srcdoc` iframe (`frame-src 'self'; child-src 'self'`) and blocks all scripts,
- * network requests, media, images, forms, and base-URI overrides on the wrapper itself.
- */
-export const ARTIFACT_EXTERNAL_WRAPPER_CSP =
-  "default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; connect-src 'none'; img-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'self'; child-src 'self'";
-
-function escapeHtmlAttr(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/"/g, "&quot;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-}
-
-function escapeHtmlText(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-}
-
-function baseThemeCss(theme: "light" | "dark"): string {
-  const bg = theme === "dark" ? "#242321" : "#fbfaf9";
-  const fg = theme === "dark" ? "#dcd2ce" : "#1d1d1c";
-  const border = theme === "dark" ? "rgba(255, 220, 198, 0.16)" : "rgba(96, 32, 0, 0.12)";
-  // Zero-specificity `:where(...)` base defaults so author styles win naturally, while
-  // unstyled HTML fragments inherit readable Bosun light/dark surfaces.
-  return [
-    `:root { color-scheme: ${theme}; }`,
-    `:where(html) { box-sizing: border-box; background: ${bg}; color: ${fg}; }`,
-    `:where(*, *::before, *::after) { box-sizing: border-box; }`,
-    `:where(body) { margin: 0; padding: 20px; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Segoe UI", sans-serif; line-height: 1.6; color: ${fg}; background: ${bg}; }`,
-    `:where(hr) { border: 0; border-top: 1px solid ${border}; }`,
-  ].join("");
-}
-
-/**
- * Higher-specificity `(0,0,3)` layout guard placed in the trusted `<head>` so wide tables and
- * code blocks remain readable with horizontal scrolling even if author CSS writes `table { width: 100% }`,
- * without ever parsing or regex-rewriting untrusted markup.
- */
-const RESPONSIVE_TABLE_GUARD_CSS = [
-  "html body { overflow-x: auto; -webkit-overflow-scrolling: touch; overflow-wrap: break-word; }",
-  "html body img, html body svg, html body video, html body canvas { max-width: 100%; height: auto; }",
-  "html body pre { max-width: 100%; overflow-x: auto; }",
-  "html body table { border-collapse: collapse; min-width: 100%; width: max-content; max-width: none; }",
-  "html body th, html body td { min-width: 64px; max-width: 42ch; vertical-align: top; overflow-wrap: break-word; word-break: normal; }",
-  "html body th { white-space: nowrap; }",
-].join("");
-
-/**
- * Always puts our strict CSP FIRST inside a trusted outer `<head>` document without
- * depending on regex matching `<head>` in untrusted markup.
- * Intended exclusively for rendering inside a `sandbox=""` iframe (`srcDoc`).
- * Never injects untrusted HTML into the host application DOM.
- */
-export function buildSandboxedArtifactSrcDoc(
-  rawHtml: string,
-  options?: { theme?: "light" | "dark" },
-): string {
-  const theme = options?.theme ?? "light";
-  return (
-    `<!doctype html><html><head><meta charset="utf-8">` +
-    `<meta http-equiv="Content-Security-Policy" content="${ARTIFACT_PREVIEW_CSP}">` +
-    `<style data-bosun-artifact-base>${baseThemeCss(theme)}</style>` +
-    `<style data-bosun-artifact-responsive>${RESPONSIVE_TABLE_GUARD_CSS}</style>` +
-    `</head><body>${rawHtml}</body></html>`
-  );
-}
-
-/**
- * Builds a trusted outer HTML document for Web new-tab previews that renders the untrusted
- * HTML strictly inside a full-viewport `<iframe sandbox="" referrerpolicy="no-referrer" srcdoc="...">`.
- */
-export function buildWebExternalArtifactDocument(
-  title: string,
-  rawHtml: string,
-  options?: { theme?: "light" | "dark" },
-): string {
-  const theme = options?.theme ?? "light";
-  const bg = theme === "dark" ? "#1d1d1c" : "#fbfaf9";
-  const innerSrcDoc = buildSandboxedArtifactSrcDoc(rawHtml, { theme });
-  return (
-    `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">` +
-    `<meta http-equiv="Content-Security-Policy" content="${ARTIFACT_EXTERNAL_WRAPPER_CSP}">` +
-    `<title>${escapeHtmlText(title)}</title>` +
-    `<style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:${bg}}iframe{display:block;width:100%;height:100%;border:0}</style>` +
-    `</head><body>` +
-    `<iframe sandbox="" referrerpolicy="no-referrer" title="${escapeHtmlAttr(title)}" srcdoc="${escapeHtmlAttr(innerSrcDoc)}"></iframe>` +
-    `</body></html>`
-  );
-}
-
-/**
- * Opens an artifact in an isolated new browser tab (Web fallback when no native external opener exists).
- * - HTML content is wrapped inside a trusted document hosting a `sandbox=""` iframe with strict CSP.
- * - Plain `previewText` is ALWAYS served as `text/plain;charset=utf-8` regardless of `item.mime`.
- * - Opens with `noopener,noreferrer` and revokes the temporary Blob URL cleanly.
- */
-export function openArtifactInSafeNewTab(item: ArtifactItem, theme: "light" | "dark" = "light"): boolean {
-  if (item.state !== "active") return false;
-  if (typeof Blob === "undefined" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
-    return false;
-  }
-  const hasHtml = Boolean(item.previewHtml && item.previewHtml.trim().length > 0);
-  const hasText = Boolean(!hasHtml && item.previewText && item.previewText.trim().length > 0);
-  if (!hasHtml && !hasText) return false;
-
-  const blob = hasHtml
-    ? new Blob([buildWebExternalArtifactDocument(item.title, item.previewHtml!, { theme })], {
-        type: "text/html;charset=utf-8",
-      })
-    : new Blob([item.previewText!], {
-        type: "text/plain;charset=utf-8",
-      });
-
-  const shell = mobileShell();
-  if (shell) {
-    // The app has no tabs. The share sheet can open or save the file.
-    const name = `${item.title.replace(/[\\/:*?"<>|\u0000-\u001f]/g, " ").trim() || "artifact"}.${hasHtml ? "html" : "txt"}`;
-    void blob.arrayBuffer()
-      .then(bytes => shell.shareFile(name, blob.type, new Uint8Array(bytes)))
-      .catch(() => {});
-    return true;
-  }
-
-  const url = URL.createObjectURL(blob);
-  window.open(url, "_blank", "noopener,noreferrer");
-  setTimeout(() => {
-    try {
-      URL.revokeObjectURL(url);
-    } catch {
-      // Ignore revoke errors after tab close.
-    }
-  }, 60_000);
-  return true;
-}
+const SOURCE_NAME: Partial<Record<ArtifactItem["artifactKind"], string>> = { html: "source.html", markdown: "source.md" };
 
 export function ArtifactKindGlyph({
   kind,
@@ -170,6 +45,55 @@ export function ArtifactKindGlyph({
   }
 }
 
+/** One line under the head that says what just happened. */
+function Banner({ tone = "plain", testId, dot, children, onClose }: {
+  tone?: "plain" | "warning" | "danger";
+  testId: string;
+  dot?: React.ReactNode;
+  children: React.ReactNode;
+  onClose?: () => void;
+}) {
+  return (
+    <div className="artifact-banner" data-tone={tone} data-testid={testId} role={tone === "danger" ? "alert" : "status"}>
+      {dot}
+      <span>{children}</span>
+      {onClose && <button type="button" aria-label="关闭提示" title="关闭提示" onClick={onClose}><Icon name="x" size={12} /></button>}
+    </div>
+  );
+}
+
+function DeleteArtifactDialog({ title, onDelete, onClose }: { title: string; onDelete: () => Promise<void>; onClose: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const confirm = async () => {
+    setBusy(true);
+    setFailed(false);
+    try {
+      await onDelete();
+      onClose();
+    } catch {
+      setFailed(true);
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal
+      id="artifact-delete-dialog" title={`删除产物“${title}”？`} busy={busy} onClose={onClose}
+      footer={request => (
+        <>
+          <Button testId="artifact-delete-cancel" label="取消" variant="tertiary" disabled={busy} onClick={request} />
+          <Button testId="artifact-delete-confirm" label="删除产物" busyLabel="正在删除…" variant="danger" busy={busy} onClick={() => void confirm()} />
+        </>
+      )}
+    >
+      <Bullets lines={["删除后所有设备都将无法再打开此产物", "此操作无法撤销"]} />
+      {failed && <ErrorLine testId="artifact-delete-error">删除失败，请检查网络连接后重试。</ErrorLine>}
+    </Modal>
+  );
+}
+
+const EXTERNAL_FAILED = "无法在系统浏览器打开此产物，请稍后重试。";
+
 export function ArtifactPreviewPane({
   item,
   fallbackTitle,
@@ -177,8 +101,11 @@ export function ArtifactPreviewPane({
   mobile = false,
   loading = false,
   loadError = null,
+  source,
+  threadId,
   onRetryLoad,
   onOpenExternal,
+  onOpenPublishSettings,
   onClose,
 }: {
   item: ArtifactItem | undefined;
@@ -187,119 +114,157 @@ export function ArtifactPreviewPane({
   mobile?: boolean;
   loading?: boolean;
   loadError?: string | null;
+  /** With `threadId`: the page can send messages, and the artifact can be saved and deleted. */
+  source?: BosunDataSource | undefined;
+  threadId?: ThreadId | undefined;
   onRetryLoad?: () => void;
   onOpenExternal?: (artifactId: string) => Promise<void> | void;
+  /** Without it there is no 发布网站. */
+  onOpenPublishSettings?: (() => void) | undefined;
   onClose: () => void;
 }) {
-  const [openingExternal, setOpeningExternal] = useState(false);
+  const [asSource, setAsSource] = useState(false);
+  const [reloads, setReloads] = useState(0);
+  const [reply, setReply] = useState<ReplyStatus>();
+  const [notice, setNotice] = useState<string>();
+  const [blocked, setBlocked] = useState<"network" | "page" | "missing">();
+  const [saved, setSaved] = useState<string>();
+  const [deleting, setDeleting] = useState(false);
   const [externalError, setExternalError] = useState<string | null>(null);
 
   const title = item?.title ?? fallbackTitle ?? "产物预览";
   const isActive = item?.state === "active";
-  const hasHtml = Boolean(isActive && item?.previewHtml && item.previewHtml.trim().length > 0);
-  const hasText = Boolean(isActive && !hasHtml && item?.previewText && item.previewText.trim().length > 0);
+  const html = isActive && item.previewHtml?.trim() ? item.previewHtml : undefined;
+  const text = isActive && html === undefined && item.previewText?.trim() ? item.previewText : undefined;
+  const kept = threadId && item?.artifactKind === "site" ? source?.artifactSite?.(threadId, item.id) : undefined;
+  const site = kept?.version === item?.version ? kept : undefined;
+  const sourceName = item && SOURCE_NAME[item.artifactKind];
+  const code = sourceName && (html ?? text);
   const canOpenNativeExternal = Boolean(isActive && item && onOpenExternal);
-  const canOpenWebFallback = Boolean(isActive && item && !onOpenExternal && (hasHtml || hasText));
-  const canOpenExternal = canOpenNativeExternal || canOpenWebFallback;
-  const openLabel = canOpenNativeExternal ? "在系统浏览器打开" : mobileShell() ? "分享文件" : "在新标签打开";
+  // The phone app has no tabs. 导出文件 hands the file to other apps there.
+  const canOpenTab = !onOpenExternal && !mobileShell() && (html !== undefined || text !== undefined);
+  const openLabel = canOpenNativeExternal ? "在系统浏览器打开" : "在新标签打开";
 
-  const srcDoc = useMemo(() => {
-    if (!hasHtml || !item?.previewHtml) return null;
-    return buildSandboxedArtifactSrcDoc(item.previewHtml, { theme });
-  }, [hasHtml, item?.previewHtml, theme]);
+  // A new version arrives without its content.
+  const asked = useRef<string>(undefined);
+  const version = item && `${item.id}:${item.version}`;
+  const bare = isActive && html === undefined && text === undefined;
+  useLayoutEffect(() => {
+    if (!bare || loading || asked.current === version) return;
+    const failed = loadError && asked.current === undefined;
+    asked.current = version;
+    if (!failed) onRetryLoad?.();
+  }, [bare, loading, version]);
 
-  // A failure belongs to the artifact version it happened for.
-  useEffect(() => {
+  const forget = () => {
+    setReply(undefined);
+    setNotice(undefined);
+    setBlocked(undefined);
+    setSaved(undefined);
     setExternalError(null);
-  }, [item?.id, item?.version, item?.state]);
+  };
+  // What is said belongs to the version of the artifact that it happened for.
+  useEffect(forget, [item?.id, item?.version, item?.state]);
+  useEffect(() => setAsSource(false), [item?.id]);
 
   const handleOpenExternal = async () => {
-    if (!item || !isActive || openingExternal) return;
-    if (onOpenExternal) {
-      setOpeningExternal(true);
-      setExternalError(null);
-      try {
-        await onOpenExternal(item.id);
-      } catch (err) {
-        // Opening downloads and verifies the content first; say why nothing opened.
-        setExternalError(err instanceof Error && err.message ? err.message : "无法在系统浏览器打开此产物，请稍后重试。");
-      } finally {
-        setOpeningExternal(false);
-      }
-      return;
+    if (!item || !isActive) return;
+    if (!onOpenExternal) return void openArtifactInSafeNewTab(item, theme);
+    setExternalError(null);
+    try {
+      await onOpenExternal(item.id);
+    } catch (err) {
+      // Opening downloads and verifies the content first; say why nothing opened.
+      setExternalError(err instanceof Error && err.message ? err.message : EXTERNAL_FAILED);
     }
-    openArtifactInSafeNewTab(item, theme);
+  };
+  const save = async () => {
+    setSaved("正在导出…");
+    try {
+      setSaved((await exportArtifact(source!, item!, site)) ? "已保存导出文件" : undefined);
+    } catch {
+      setSaved("导出文件失败，请重试");
+    }
+  };
+  const reload = () => {
+    forget();
+    if (html === undefined && text === undefined) onRetryLoad?.();
+    setReloads(n => n + 1);
   };
 
+  const size = mobile ? 18 : 14;
+  const button = `artifact-tool${mobile ? " artifact-tool--touch" : ""}`;
   return (
     <div
       className={`bosun-artifact-pane${mobile ? " bosun-artifact-pane--mobile" : ""}`}
       data-testid={mobile ? "mobile-artifact-pane" : "desktop-artifact-pane"}
       data-artifact-id={item?.id ?? ""}
     >
-      <div className={`bosun-artifact-pane__head${mobile ? " bosun-artifact-pane__head--mobile" : ""}`}>
-        {mobile && (
-          <button
-            type="button"
-            className="bosun-artifact-pane__back"
-            data-testid="artifact-mobile-back"
-            aria-label="返回会话"
-            onClick={onClose}
-          >
-            <ChevronLeft size={18} strokeWidth={1.8} />
-            <span>返回</span>
-          </button>
-        )}
-
-        <div className="bosun-artifact-pane__title-wrap" title={title}>
-          {!mobile && (
-            <span className="bosun-artifact-pane__glyph">
-              <ArtifactKindGlyph kind={item?.artifactKind ?? "html"} size={14} />
-            </span>
-          )}
-          <span className="bosun-artifact-pane__filename truncate" data-testid="artifact-pane-title">
-            {title}
-          </span>
-          {item && isActive && (
-            <span className="bosun-artifact-pane__meta tabular">
-              v{item.version} · {formatBytes(item.bytes)}
-            </span>
-          )}
+      <div className={`artifact-head${mobile ? " artifact-head--mobile" : ""}`}>
+        {mobile
+          ? <button type="button" className={button} data-testid="artifact-mobile-back" aria-label="返回会话" onClick={onClose}><Icon name="chevron-left" size={20} /></button>
+          : <Icon name={artifactIcon(item?.artifactKind ?? "html")} size={15} color="var(--description)" />}
+        <div className="artifact-head__text" title={title}>
+          <b className="truncate" data-testid="artifact-pane-title">{title}</b>
+          {item && <small className="truncate tabular" data-testid="artifact-pane-meta">{isActive ? headline(item) : "已删除"}</small>}
         </div>
-
-        <div className="bosun-artifact-pane__actions">
-          {canOpenExternal && (
+        <div className="artifact-head__tools">
+          {!mobile && source?.websites && threadId && item && onOpenPublishSettings && publishOffered(item) && (
+            <PublishButton port={source.websites} threadId={threadId} item={item} onOpenSettings={onOpenPublishSettings} />
+          )}
+          {code !== undefined && (
             <button
-              type="button"
-              className={`bosun-artifact-pane__action-btn${mobile ? " bosun-artifact-pane__action-btn--touch" : ""}`}
-              data-testid="artifact-pane-external"
-              disabled={openingExternal}
-              aria-label={openLabel}
-              title={openLabel}
-              onClick={() => void handleOpenExternal()}
+              type="button" className={button} data-testid="artifact-toggle-source" aria-pressed={asSource}
+              aria-label={asSource ? "切换为渲染预览" : "查看源码"} title={asSource ? "切换为渲染预览" : "查看源码"}
+              onClick={() => setAsSource(!asSource)}
             >
-              <ExternalLink size={13} strokeWidth={1.8} />
-              {!mobile && <span>{canOpenNativeExternal ? "浏览器打开" : "新标签打开"}</span>}
+              <Icon name={asSource ? "eye" : "terminal-prompt"} size={size} />
             </button>
           )}
-          <button
-            type="button"
-            className={`bosun-artifact-pane__close-btn${mobile ? " bosun-artifact-pane__close-btn--touch" : ""}`}
-            data-testid="artifact-pane-close"
-            aria-label="关闭产物预览"
-            title="关闭产物预览"
-            onClick={onClose}
-          >
-            <X size={14} strokeWidth={1.8} />
-          </button>
+          {isActive && (
+            <button type="button" className={button} data-testid="artifact-refresh" aria-label="重新加载产物" title="重新加载产物" onClick={reload}>
+              <Icon name="refresh" size={size} />
+            </button>
+          )}
+          {(canOpenNativeExternal || canOpenTab) && (
+            <ActionButton className={button} data-testid="artifact-pane-external" aria-label={openLabel} title={openLabel} onClick={handleOpenExternal}>
+              <Icon name="external" size={size} />
+            </ActionButton>
+          )}
+          {isActive && source && threadId && (code !== undefined || html !== undefined || text !== undefined || source.deleteArtifact) && (
+            <MoreMenu
+              label="产物更多操作" testId="artifact-more" className={button} size={mobile ? 18 : 16} width={180}
+              items={[
+                (html !== undefined || text !== undefined) && { id: "artifact-export", label: "导出文件", icon: "download", onSelect: () => void save() },
+                source.deleteArtifact && { id: "artifact-delete", label: "删除产物", icon: "trash", danger: true, onSelect: () => setDeleting(true) },
+              ]}
+            />
+          )}
+          {!mobile && (
+            <button type="button" className={button} data-testid="artifact-pane-close" aria-label="关闭产物预览" title="关闭产物预览" onClick={onClose}>
+              <Icon name="x" size={14} />
+            </button>
+          )}
         </div>
       </div>
 
-      {externalError && isActive && (
-        <div className="bosun-artifact-pane__notice" role="alert" data-testid="artifact-external-error">
-          {externalError}
-        </div>
+      {reply?.state === "sending" && <Banner testId="artifact-reply-status" dot={<Spinner size={13} />}>正在发送回复至原会话…</Banner>}
+      {reply?.state === "sent" && (
+        <Banner testId="artifact-reply-status" dot={<i className="artifact-banner__dot" />} onClose={() => setReply(undefined)}>
+          {reply.disposition === "queued" ? "回复已加入会话队列" : "回复已送达会话"}
+        </Banner>
       )}
+      {reply?.state === "error" && (
+        <Banner testId="artifact-reply-status" tone="danger" dot={<i className="artifact-banner__dot" />} onClose={() => setReply(undefined)}>{reply.message}</Banner>
+      )}
+      {notice && <Banner testId="artifact-storage-notice" tone="warning" onClose={() => setNotice(undefined)}>{notice}</Banner>}
+      {saved && <Banner testId="artifact-export-notice" onClose={() => setSaved(undefined)}>{saved}</Banner>}
+      {blocked && isActive && (
+        <Banner testId="artifact-nav-blocked" onClose={() => setBlocked(undefined)}>
+          {blocked === "missing" ? "这个链接指向的页面不在产物里。" : blocked === "page" ? "已阻止离开此产物的页面跳转" : `预览不联网，这个产物用到的外部资源没有加载。${canOpenNativeExternal ? "可以在系统浏览器打开查看。" : ""}`}
+        </Banner>
+      )}
+      {externalError && isActive && <Banner testId="artifact-external-error" tone="danger" onClose={() => setExternalError(null)}>{externalError}</Banner>}
 
       <div className="bosun-artifact-pane__body">
         {!item ? (
@@ -320,21 +285,27 @@ export function ArtifactPreviewPane({
             <div className="bosun-artifact-pane__empty-title">此产物已删除</div>
             <div className="bosun-artifact-pane__empty-desc">删除后无法再查看内容。</div>
           </div>
-        ) : srcDoc ? (
+        ) : asSource && code !== undefined ? (
+          <div className="artifact-source" data-testid="artifact-source"><CodeView path={sourceName!} text={code} /></div>
+        ) : html !== undefined ? (
           <div className="bosun-artifact-pane__frame-wrap">
-            <iframe
-              key={`${item.id}:v${item.version}:${theme}`}
-              data-testid="artifact-preview-iframe"
-              title={item.title}
-              sandbox=""
-              referrerPolicy="no-referrer"
-              srcDoc={srcDoc}
-              className="bosun-artifact-pane__iframe"
+            <ArtifactFrame
+              key={`${item.id}:v${item.version}:${reloads}`}
+              item={item}
+              html={html}
+              theme={theme}
+              site={site}
+              reply={source?.replyArtifact && threadId ? message => source.replyArtifact!(threadId, message) : undefined}
+              onReply={setReply}
+              onNotice={setNotice}
+              onBlocked={setBlocked}
             />
           </div>
-        ) : hasText && item.previewText ? (
-          <div className="bosun-artifact-pane__text-wrap" data-testid="artifact-preview-text">
-            <pre className="bosun-artifact-pane__pre mono">{item.previewText}</pre>
+        ) : text !== undefined ? (
+          <div className="artifact-source" data-testid="artifact-preview-text">
+            {item.artifactKind === "markdown"
+              ? <div className="artifact-markdown"><MarkdownBody markdown={text} /></div>
+              : <CodeView path="artifact.txt" text={text} />}
           </div>
         ) : loading ? (
           <div className="bosun-artifact-pane__empty" data-testid="artifact-preview-loading">
@@ -363,16 +334,15 @@ export function ArtifactPreviewPane({
                 </button>
               )}
               {canOpenNativeExternal && (
-                <button
+                <ActionButton
                   type="button"
                   className="btn btn--secondary btn--sm"
                   data-testid="artifact-unavailable-external"
-                  disabled={openingExternal}
-                  onClick={() => void handleOpenExternal()}
+                  onClick={handleOpenExternal}
                 >
-                  <ExternalLink size={13} strokeWidth={1.8} />
+                  <Icon name="external" size={13} />
                   <span>在系统浏览器打开</span>
-                </button>
+                </ActionButton>
               )}
             </div>
           </div>
@@ -390,20 +360,29 @@ export function ArtifactPreviewPane({
                   : "该产物的正文尚未同步到此客户端，暂无法在此预览。"}
             </div>
             {canOpenNativeExternal && (
-              <button
+              <ActionButton
                 type="button"
                 className="btn btn--secondary btn--sm"
                 data-testid="artifact-unavailable-external"
-                disabled={openingExternal}
-                onClick={() => void handleOpenExternal()}
+                onClick={handleOpenExternal}
               >
-                <ExternalLink size={13} strokeWidth={1.8} />
+                <Icon name="external" size={13} />
                 <span>在系统浏览器打开</span>
-              </button>
+              </ActionButton>
             )}
           </div>
         )}
       </div>
+      {deleting && isActive && (
+        <DeleteArtifactDialog
+          title={item.title}
+          onDelete={async () => {
+            await source!.deleteArtifact!(threadId!, item.id);
+            forgetKept(item.id);
+          }}
+          onClose={() => setDeleting(false)}
+        />
+      )}
     </div>
   );
 }

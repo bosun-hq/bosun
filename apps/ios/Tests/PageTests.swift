@@ -31,7 +31,8 @@ final class PageTests: XCTestCase {
         const call = (method, params = {}) => new Promise((resolve, reject) => {
           const id = bosunTest.next++;
           bosunTest.calls.set(id, resolve);
-          setTimeout(() => reject(new Error("No answer: " + method)), 60_000);
+          // The first sign-in sheet starts Safari's service, which has taken over a minute on a busy test machine.
+          setTimeout(() => reject(new Error("No answer: " + method)), 240_000);
           webkit.messageHandlers.bosunShell.postMessage(JSON.stringify({ id, method, params }));
         });
         const event = async match => {
@@ -108,6 +109,7 @@ final class PageTests: XCTestCase {
         XCTAssertEqual(file("/"), "index.html")
         XCTAssertEqual(file("/thread/abc"), "index.html")
         XCTAssertEqual(file("/icons/icon-192.png"), "icon-192.png")
+        XCTAssertEqual(assets.file(for: PageAssets.artifactFrame)?.lastPathComponent, "artifact-frame.html")
         XCTAssertNil(file("/../Info.plist"))
         XCTAssertNil(file("/%2e%2e/Info.plist"))
         XCTAssertNil(assets.file(for: URL(string: "bosun-app://elsewhere/index.html")!))

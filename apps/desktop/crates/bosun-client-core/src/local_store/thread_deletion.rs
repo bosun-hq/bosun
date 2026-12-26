@@ -189,9 +189,10 @@ pub(crate) fn scrub_setting(
             Ok(Some(value))
         };
     }
+    let thread_field = if matches!(key, "diff_notes.v0" | "drafts.v0") { "threadId" } else { "thread" };
     let many = if key.starts_with("commands.first-message.v1.") {
         value.get_mut("entries").and_then(Value::as_array_mut)
-    } else if matches!(key, "github.preview.v0" | "github.preview.v1") {
+    } else if matches!(key, "github.preview.v0" | "github.preview.v1" | "diff_notes.v0" | "drafts.v0") {
         value.as_array_mut()
     } else {
         None
@@ -199,7 +200,7 @@ pub(crate) fn scrub_setting(
     if let Some(rows) = many {
         let mut kept = Vec::with_capacity(rows.len());
         for row in std::mem::take(rows) {
-            if let Some(thread) = row["thread"].as_str()
+            if let Some(thread) = row[thread_field].as_str()
                 && deleted(thread)?
             {
                 continue;
@@ -230,7 +231,7 @@ fn scrub_account_settings(db: &Connection, account: &str) -> rusqlite::Result<()
     let mut query = db.prepare(
         "SELECT key, value FROM settings WHERE scope='account' AND owner=?1 AND
          (key GLOB 'composer.draft.*' OR key GLOB 'meta.*' OR key GLOB 'commands.first-message.v1.*'
-          OR key GLOB 'commands.import-continuation.v1.*' OR key IN ('github.preview.v0', 'github.preview.v1'))",
+          OR key GLOB 'commands.import-continuation.v1.*' OR key IN ('github.preview.v0', 'github.preview.v1', 'diff_notes.v0', 'drafts.v0'))",
     )?;
     let settings = query
         .query_map([account], |row| {
@@ -255,4 +256,51 @@ fn scrub_account_settings(db: &Connection, account: &str) -> rusqlite::Result<()
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::super::{LocalStore, ThreadDeletionEntry};
+    use super::*;
+
+    #[test]
+    fn notes_and_drafts_go_with_their_deleted_thread_and_cannot_come_back() {
+        for key in ["diff_notes.v0", "drafts.v0"] {
+            go_with_their_deleted_thread(key);
+        }
+    }
+
+    fn go_with_their_deleted_thread(key: &str) {
+        let mut store = LocalStore::open_in_memory().unwrap();
+        let account = "acc_notes";
+        let entry = |thread: &str| json!({ "threadId": thread, "note": { "id": thread } });
+        let both = json!([entry("thr_gone"), entry("thr_kept")]);
+        let write = |store: &mut LocalStore, previous, value| {
+            store.replace_account_setting(account, key, &previous, value).unwrap()
+        };
+        assert!(write(&mut store, json!(null), both.clone()));
+        store
+            .commit_thread_deletions(
+                account,
+                ThreadDeletionCommit {
+                    after: 0,
+                    next: 1,
+                    entries: vec![ThreadDeletionEntry {
+                        marker: json!({ "t": "thread_deleted", "account": account, "thread": "thr_gone" }),
+                        digest: "d".into(),
+                    }],
+                },
+            )
+            .unwrap();
+        let kept = json!([entry("thr_kept")]);
+        let read = |store: &LocalStore| store.get_setting(Some(account), key).unwrap();
+        assert_eq!(read(&store), Some(kept.clone()));
+
+        // A window that has not heard of the deletion writes its notes again.
+        assert!(!write(&mut store, both.clone(), both.clone()));
+        assert!(write(&mut store, kept.clone(), both));
+        assert_eq!(read(&store), Some(kept));
+    }
 }

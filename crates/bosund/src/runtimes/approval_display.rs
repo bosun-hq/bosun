@@ -100,7 +100,7 @@ pub(crate) fn changes(changes: &Value, root: &Path) -> Value {
             }
         } else {
             // A file header can spell another path than the one that was checked.
-            let hunks: Vec<String> = text.split('\n').skip_while(|line| !line.starts_with("@@ "))
+            let hunks: Vec<String> = text.split('\n').skip_while(|line| !line.starts_with("@@ ") && *line != "@@")
                 .map(|line| match line.chars().next() {
                     Some(sign @ (' ' | '+' | '-')) => format!("{sign}{}", patch_line(&line[1..])),
                     _ => line.to_owned(),

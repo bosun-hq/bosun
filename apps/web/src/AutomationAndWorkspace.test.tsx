@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { DemoDataSource, type BosunDataSource, type DataEvent, type MachineId, type WakeJobRecord } from "@bosun/client-core";
 import { App } from "./App.tsx";
-import { WakeAndWebhookPanel } from "./components/AutomationPanels.tsx";
+import { BrowserSharePanel, WakeAndWebhookPanel } from "./components/AutomationPanels.tsx";
 import { useWorkspaceLayout } from "./state/workspace-layout.tsx";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -147,12 +147,10 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
 
     // 1. Overview: each request opens where it is answered, and finished work is collapsed
     expect(screen.queryByTestId("task-center-back")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("task-asks:thr_web_push"));
     expect(screen.getByTestId("task-row:thr_web_push")).toHaveTextContent("等 CI");
     expect(screen.queryByTestId("task-row:itm_sub_2")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId("task-group-done-toggle"));
     expect(screen.getByTestId("task-row:itm_sub_2")).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("task-asks:thr_kv_cache"));
     expect(screen.getByTestId("task-group-needs_you")).toHaveTextContent("KV Cache 分块回收优化方案");
     fireEvent.click(screen.getByTestId("task-request:dec_escalate_prod_1"));
     expect(screen.getByTestId("decision-card:dec_escalate_prod_1")).toBeInTheDocument();
@@ -200,12 +198,12 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     openProjectTool("plans");
 
     // A decision that the parent agent took itself
-    expect(screen.getByTestId("decision-card:dec_parent_auto_1")).toHaveTextContent("父 Agent 已自动处理");
+    expect(screen.getByTestId("decision-card:dec_parent_auto_1")).toHaveTextContent("父智能体已自动处理");
 
     // Delivery watches: read-only authority badge and cancel
     expect(screen.getByTestId("watch-readonly:watch_ci_412")).toHaveTextContent("只读观测 · 不自动合并/发布");
     fireEvent.click(screen.getByTestId("watch-cancel:watch_ci_412"));
-    expect(await screen.findByTestId("watch-card:watch_ci_412")).toHaveTextContent("cancelled");
+    expect(await screen.findByTestId("watch-card:watch_ci_412")).toHaveTextContent("已取消");
 
     // 3. Wake Timers (P0 #1) + Cron & Authenticated Webhooks (P1 #5)
     openProjectTool("schedules");
@@ -258,17 +256,14 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     openProjectTool("browser");
     expect(screen.getByTestId("browser-share-panel")).toBeInTheDocument();
 
-    // Reject disallowed scheme
-    fireEvent.change(screen.getByTestId("browser-share-origin"), { target: { value: "chrome://settings" } });
-    fireEvent.click(screen.getByTestId("browser-share-submit"));
-    expect(await screen.findByTestId("browser-share-error")).toHaveTextContent("http://");
-
-    // Create valid scoped operate session & revoke active session immediately
-    fireEvent.change(screen.getByTestId("browser-share-origin"), { target: { value: "http://127.0.0.1:8080" } });
+    // The page is one of the machine's own tabs, never typed
+    fireEvent.click(screen.getByTestId("browser-share-tab"));
+    fireEvent.click(screen.getByRole("option", { name: /127\.0\.0\.1:8080/ }));
     fireEvent.change(screen.getByTestId("browser-share-label"), { target: { value: "本地联调窗口" } });
     fireEvent.click(screen.getByTestId("browser-share-scope-operate"));
     fireEvent.click(screen.getByTestId("browser-share-submit"));
     expect(await screen.findByText("本地联调窗口")).toBeInTheDocument();
+    expect(demo.browserShares()[0]).toMatchObject({ allowedOrigin: "http://127.0.0.1:8080", allowedTabId: "tab_preview_02" });
 
     // Revoke original active share
     fireEvent.click(screen.getByTestId("browser-share-revoke:bshare_local_preview"));
@@ -337,17 +332,21 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     ).toBe(parentPendingBefore);
 
     // 4. Right split keeps Files/Diff, Subtasks, and Artifacts tabs working; opening a 2nd child from right Subtasks works!
-    fireEvent.click(screen.getByTestId("split-pane-tab:files"));
+    fireEvent.click(screen.getByTestId("split-pane-add"));
+    fireEvent.click(screen.getByTestId("launcher:diff"));
     expect(screen.queryByTestId("subtask-right-pane")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("split-pane-tab:artifacts"));
+    fireEvent.click(screen.getByTestId("split-pane-add"));
+    fireEvent.click(screen.getByTestId("launcher:artifacts"));
     expect(within(screen.getByTestId("desktop-split-pane")).getByText("Web Push 协议校验报告.html")).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("split-pane-tab:subtasks"));
+    fireEvent.click(screen.getByTestId("split-pane-add"));
+    fireEvent.click(screen.getByTestId("launcher:subtasks"));
+    // 5. A subtask that has no session yet stays on the parent and says why.
+    expect(within(leftWorkspace).queryByTestId("task-open:itm_sub_offline_long")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("split-subtask-open:itm_sub_offline_long"));
+    expect(screen.getByTestId("subtask-unavailable-notice")).toHaveTextContent("离线");
     fireEvent.click(screen.getByTestId("split-subtask-open:itm_sub_2"));
     expect(screen.getByTestId("subtask-right-pane")).toHaveAttribute("data-child-thread", "thr_sub_cors_check");
 
-    // 5. Clicking offline/unlinked subtask (`itm_sub_offline_long`) stays on parent with honest inline notice!
-    fireEvent.click(screen.getByTestId("task-open:itm_sub_offline_long"));
-    expect(screen.getByTestId("subtask-unavailable-notice")).toHaveTextContent("离线");
     expect((within(leftWorkspace).getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("父会话未发送草稿");
 
     // 6. Switching to another parent (`thr_kv_cache`) isolates right-split state (no child bleed from `thr_web_push`)!
@@ -357,15 +356,16 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     expect(screen.getByTestId("subtask-right-pane")).toHaveAttribute("data-child-thread", "thr_sub_cors_check");
 
     // 7. Closing child tabs returns cleanly to parent on the left
-    fireEvent.click(screen.getByTestId("subtask-right-close"));
+    fireEvent.click(screen.getByTestId("split-pane-tab-close:child:thr_sub_cors_check"));
+    expect(screen.getByTestId("split-pane-tab:subtasks")).toHaveAttribute("aria-selected", "true");
+    for (const key of ["subtasks", "artifacts", "diff"]) fireEvent.click(screen.getByTestId(`split-pane-tab-close:${key}`));
     expect(screen.getByTestId("subtask-right-pane")).toHaveAttribute("data-child-thread", "thr_sub_sw_verify");
-    fireEvent.click(screen.getByTestId("subtask-right-close"));
+    fireEvent.click(screen.getByTestId("split-pane-tab-close:child:thr_sub_sw_verify"));
     expect(screen.queryByTestId("desktop-split-pane")).not.toBeInTheDocument();
     expect((within(leftWorkspace).getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("父会话未发送草稿");
 
     // 8. Opening linked subtask from Task Center list (`task-child:itm_sub_1`) opens parent on LEFT + child on RIGHT!
     fireEvent.click(screen.getByTestId("sidebar-tasks-btn"));
-    fireEvent.click(screen.getByTestId("task-expand:itm_sub_1"));
     fireEvent.click(screen.getByTestId("task-child:itm_sub_1"));
     expect(screen.getByTestId("subtask-right-pane")).toHaveAttribute("data-child-thread", "thr_sub_sw_verify");
     expect(within(screen.getByTestId("desktop-workspace-card")).getByTestId("thread-screen")).toHaveAttribute(
@@ -415,7 +415,8 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     expect(tokensCss).toContain("--composer-focus-ring:");
     expect(appCss).toMatch(/button:focus-visible,[\s\S]*?a:focus-visible,[\s\S]*?\[tabindex\]:focus-visible\s*\{[\s\S]*?outline:\s*2px solid var\(--focus\)/);
     expect(appCss).toMatch(/\.composer-textarea:focus,\s*\.composer-textarea:focus-visible\s*\{[\s\S]*?outline:\s*none;[\s\S]*?box-shadow:\s*none;/);
-    expect(appCss).toMatch(/\.composer-box--focused,[\s\S]*?\.composer-box:has\(\.composer-textarea:focus-visible\)\s*\{[\s\S]*?border-color:\s*var\(--composer-focus-border\);[\s\S]*?box-shadow:\s*0 0 0 2px var\(--composer-focus-ring\)/);
+    // The message box keeps its grey border, as the earlier app had it: the caret shows the focus.
+    expect(appCss).not.toMatch(/\.composer-box:has\(\.composer-textarea:focus\)/);
     expect(appCss).toMatch(/\.field:focus,\s*\.field:focus-visible\s*\{[\s\S]*?outline:\s*none;[\s\S]*?border-color:\s*var\(--composer-focus-border\);[\s\S]*?box-shadow:\s*0 0 0 2px var\(--composer-focus-ring\)/);
     expect(appCss).toMatch(/@media\s*\(forced-colors:\s*active\)\s*\{[\s\S]*?\.composer-box--focused[\s\S]*?\.field:focus-visible[\s\S]*?outline:\s*2px solid Highlight/);
 
@@ -489,7 +490,7 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     }
     fireEvent.click(screen.getByTestId("project-tab:more"));
     fireEvent.click(screen.getByTestId("project-more:browser"));
-    for (const id of ["browser-share-origin", "browser-share-label"]) {
+    for (const id of ["browser-share-label"]) {
       const el = screen.getByTestId(id);
       expect(el.className).toContain("field");
       act(() => {
@@ -523,15 +524,13 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     try {
       const { unmount } = render(<App initialSource={demo} />);
 
+      fireEvent.click(screen.getByTestId("toggle-split"));
+      fireEvent.click(screen.getByTestId("launcher:diff"));
       // Open linked subtask `itm_sub_1` -> appends & activates child tab on the right of the strip
       fireEvent.click(screen.getByTestId("task-open:itm_sub_1"));
 
-      const tablist = screen.getByTestId("split-pane-tabs");
-      const scroller = tablist.parentElement?.classList.contains("segmented-scroll-wrap")
-        ? tablist.parentElement
-        : tablist;
-      const filesTab = screen.getByTestId("split-pane-tab:files");
-      const childTab = screen.getByTestId("split-pane-tab:child:thr_sub_sw_verify");
+      const scroller = screen.getByTestId("split-pane-tabs");
+      const childTab = screen.getByTestId("split-pane-tab:child:thr_sub_sw_verify").parentElement!;
       const parentScroll = within(screen.getByTestId("desktop-workspace-card"))
         .getByTestId("thread-screen")
         .querySelector<HTMLElement>(".scroll-body");
@@ -547,8 +546,6 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
         },
         configurable: true,
       });
-      Object.defineProperty(filesTab, "offsetLeft", { value: 4, configurable: true });
-      Object.defineProperty(filesTab, "offsetWidth", { value: 88, configurable: true });
       Object.defineProperty(childTab, "offsetLeft", { value: 290, configurable: true });
       Object.defineProperty(childTab, "offsetWidth", { value: 115, configurable: true });
 
@@ -565,8 +562,8 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
         expect(parentScroll.scrollLeft).toBe(0);
       }
 
-      // Switching back to the left-most `files` tab (`4..92`) scrolls cleanly back to `0`
-      fireEvent.click(filesTab);
+      // Switching back to the left-most tab scrolls cleanly back to `0`
+      fireEvent.click(screen.getByTestId("split-pane-tab:diff"));
       expect(currentScrollLeft).toBe(0);
 
       // Re-selecting child tab from sidebar scrolls it back into view again cleanly
@@ -586,14 +583,7 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     }
   });
 
-  it("uses container-aware card headers across approval, question, plan, secret, and subtask cards so title/icon/status stay on one line and context gets a full readable line when tight (390px mobile & 1024px split)", () => {
-    const appCss = readFileSync(resolve(HERE, "./styles/app.css"), "utf8");
-
-    // 1. Container query contract on `.action-card` (adapts to ACTUAL card width, never shrinks font or hides data)
-    expect(appCss).toMatch(/\.action-card\s*\{[\s\S]*?width:\s*100%;[\s\S]*?container-type:\s*inline-size;[\s\S]*?container-name:\s*action-card;/);
-    expect(appCss).toMatch(/\.action-card__title\s*\{[\s\S]*?font-size:\s*13\.5px;[\s\S]*?white-space:\s*nowrap;[\s\S]*?flex-shrink:\s*0;/);
-    expect(appCss).toMatch(/@container\s+action-card\s*\(max-width:\s*520px\)\s*\{[\s\S]*?grid-template-areas:\s*"title status"\s*"context context";[\s\S]*?\.action-card__context\s*\{[\s\S]*?white-space:\s*normal;[\s\S]*?overflow:\s*visible;[\s\S]*?text-overflow:\s*clip;/);
-
+  it("names the machine and what is asked on every card that waits, beside its state, on a phone and in the split view", () => {
     const demo = new DemoDataSource();
 
     // 2. Desktop 1024px right split child `thr_sub_sw_verify` -> `itm_sw_ap_1` renders shared ActionCardHeader structure
@@ -603,15 +593,12 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
 
     const rightPane = screen.getByTestId("subtask-right-pane");
     const childApHead = within(rightPane).getByTestId("approval-card-head:itm_sw_ap_1");
-    expect(childApHead.querySelector(".action-card__title")?.textContent).toBe("命令执行审批");
-    expect(childApHead.querySelector(".action-card__context")?.textContent).toBe("Codex · MacBook Pro (子会话)");
-    expect(childApHead.querySelector(".action-card__status")?.textContent).toContain("待审批");
-    // No inline font-shrink or `.truncate` class overriding `.action-card__context` container-query behavior
-    expect(childApHead.querySelector(".action-card__context")?.className).not.toContain("truncate");
+    expect(childApHead).toHaveTextContent("需要批准 · MacBook Pro");
+    expect(childApHead).toHaveTextContent("等你批准");
 
     // 3. Audit all sibling card headings across every demo thread (approval, plan, question, secret, subtask)
     const leftWorkspace = screen.getByTestId("desktop-workspace-card");
-    expect(within(leftWorkspace).getByTestId("task-meta:itm_sub_offline_long")).toHaveTextContent("build-arm-02");
+    expect(within(leftWorkspace).getByTestId("subtask:itm_sub_offline_long")).toHaveTextContent("build-arm-02");
 
     let checkedApprovals = 0;
     let checkedPlans = 0;
@@ -629,35 +616,25 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
       const ws = screen.getByTestId("desktop-workspace-card");
       for (const item of snap.items) {
         if (item.kind === "approval") {
+          const show = within(ws).queryByTestId(`approval-show:${item.id}`);
+          if (show) fireEvent.click(show);
           const apHead = within(ws).getByTestId(`approval-card-head:${item.id}`);
-          expect(apHead.querySelector(".action-card__title")).toBeTruthy();
-          expect(apHead.querySelector(".action-card__context")?.textContent).toBe(item.who);
-          expect(apHead.querySelector(".action-card__context")?.className).not.toContain("truncate");
-          expect(apHead.querySelector(".action-card__status")).toBeTruthy();
+          expect(apHead).toHaveTextContent("需要批准");
           checkedApprovals += 1;
         }
         if (item.kind === "plan_review") {
           const pHead = within(ws).getByTestId(`plan-card-head:${item.id}`);
-          expect(pHead.querySelector(".action-card__title")?.textContent).toBe("执行计划");
-          expect(pHead.querySelector(".action-card__context")?.textContent).toContain(item.machine);
-          expect(pHead.querySelector(".action-card__context")?.className).not.toContain("truncate");
-          expect(pHead.querySelector(".action-card__status")).toBeTruthy();
+          expect(pHead).toHaveTextContent(`计划 · ${item.machine}`);
           checkedPlans += 1;
         }
         if (item.kind === "question") {
           const qHead = within(ws).getByTestId(`question-card-head:${item.id}`);
-          expect(qHead.querySelector(".action-card__title")?.textContent).toBe("需要你的选择");
-          expect(qHead.querySelector(".action-card__context")?.textContent).toContain(item.machine);
-          expect(qHead.querySelector(".action-card__context")?.className).not.toContain("truncate");
-          expect(qHead.querySelector(".action-card__status")).toBeTruthy();
+          expect(qHead).toHaveTextContent(`提问 · ${item.machine}`);
           checkedQuestions += 1;
         }
         if (item.kind === "secret") {
           const sHead = within(ws).getByTestId(`secret-card-head:${item.id}`);
-          expect(sHead.querySelector(".action-card__title")?.textContent).toBe("密钥请求");
-          expect(sHead.querySelector(".action-card__context")?.textContent).toBe(item.label);
-          expect(sHead.querySelector(".action-card__context")?.className).toContain("mono");
-          expect(sHead.querySelector(".action-card__status")).toBeTruthy();
+          expect(sHead).toHaveTextContent(`需要密钥 · ${item.machine}`);
           checkedSecrets += 1;
         }
       }
@@ -675,9 +652,8 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     fireEvent.click(screen.getByTestId("task-open:itm_sub_1"));
 
     const mobApHead = screen.getByTestId("approval-card-head:itm_sw_ap_1");
-    expect(mobApHead.querySelector(".action-card__title")?.textContent).toBe("命令执行审批");
-    expect(mobApHead.querySelector(".action-card__context")?.textContent).toBe("Codex · MacBook Pro (子会话)");
-    expect(mobApHead.querySelector(".action-card__status")?.textContent).toContain("待审批");
+    expect(mobApHead).toHaveTextContent("需要批准 · MacBook Pro");
+    expect(mobApHead).toHaveTextContent("等你批准");
     unmountMob();
     demo.close();
   });
@@ -900,7 +876,7 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     const demo = new DemoDataSource(() => afternoonUtc);
     const { unmount: unmountDemo } = render(<WakeAndWebhookPanel source={demo} onOpenThread={() => {}} />);
     const nightlyCard = screen.getByTestId("wake-card:wake_nightly_audit");
-    expect(nightlyCard).toHaveTextContent("cron 0 9 * * 1-5 · Asia/Shanghai");
+    expect(nightlyCard).toHaveTextContent("周期 0 9 * * 1-5 · Asia/Shanghai");
     expect(nightlyCard).toHaveTextContent("下次触发 09:00");
     expect(nightlyCard).not.toHaveTextContent("下次触发 00:00");
     unmountDemo();
@@ -934,11 +910,11 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
       const actions = screen.getByTestId("wake-actions:wake_nightly_audit");
       expect(content).toHaveClass("bosun-wake-card__content");
       expect(content).toHaveTextContent("每日 KV Cache 吞吐与显存回归巡检");
-      expect(content).toHaveTextContent("cron 0 9 * * 1-5 · Asia/Shanghai");
+      expect(content).toHaveTextContent("周期 0 9 * * 1-5 · Asia/Shanghai");
       expect(content).toHaveTextContent("下次触发 09:00");
       expect(actions).toHaveClass("bosun-wake-card__actions");
       expect(within(actions).getAllByRole("button")).toHaveLength(4);
-      expect(within(actions).getByRole("button", { name: "会话" })).toBeInTheDocument();
+      expect(within(actions).getByRole("button", { name: "打开会话" })).toBeInTheDocument();
       expect(within(actions).getByTestId("wake-pause:wake_nightly_audit")).toBeInTheDocument();
       expect(within(actions).getByTestId("wake-cancel:wake_nightly_audit")).toBeInTheDocument();
       expect(within(actions).getByTestId("wake-delete:wake_nightly_audit")).toBeInTheDocument();
@@ -1340,4 +1316,13 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
       vi.useRealTimers();
     }
   });
+});
+
+it("says that a machine has no tab to share, and shares nothing", () => {
+  const demo = new DemoDataSource();
+  vi.spyOn(demo, "browserTabs").mockReturnValue([]);
+  render(<BrowserSharePanel source={demo} onOpenThread={() => {}} />);
+  expect(screen.getByTestId("browser-share-no-tab")).toHaveTextContent("没有可以共享的");
+  expect(screen.getByTestId("browser-share-submit")).toBeDisabled();
+  demo.close();
 });

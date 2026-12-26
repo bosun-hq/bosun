@@ -1,5 +1,6 @@
 //! Commands repeated by their sender after the daemon stopped before it saved the answer.
 
+mod mode_defaults;
 mod task_asks;
 
 use super::*;
@@ -103,7 +104,6 @@ async fn start(tmp: &Path, turns: &Arc<Mutex<Vec<RecordedWakeTurn>>>) -> Running
         disable_local_ipc: true,
         disable_background_probes: true,
         channel_override: Some(RelayChannel::Staging),
-        allow_unsigned_dev_override: Some(true),
         runtime_probe_override: Some(fixture_v1_runtimes()),
         test_adapter_factory: Some(make_recording_adapter_factory(Arc::clone(turns))),
         ..Default::default()

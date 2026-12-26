@@ -10,7 +10,7 @@ export function ThreadResultCard({ md, ts }: { md: string; ts: number }) {
         <h3>结论</h3>
         <span className="tabular">{formatRelativeTime(ts)}</span>
       </header>
-      <MarkdownBody markdown={md} />
+      <MarkdownBody markdown={md} size="card" />
     </section>
   );
 }

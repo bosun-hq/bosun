@@ -10,7 +10,7 @@ use bosun_client_core::bosun_crypto::{
     b64u, ed25519_verify, from_b64u_fixed, random_bytes, sha256,
 };
 use bosun_client_core::bosun_protocol::{
-    DeviceList, DeviceRole, RelayAuthChallenge, RelayAuthMode, build_add_entry, create_device,
+    DeviceList, DeviceRole, RelayAuthChallenge, RelayAuthMode, build_add_entry, build_revoke_entry, create_device,
     device_from_secrets, join_request, parse_grant, relay_auth_digest,
 };
 use bosun_client_core::{
@@ -49,6 +49,11 @@ struct MockServerState {
     /// `Cookie` headers presented to `GET /v0/accounts`.
     account_lookup_cookies: Vec<String>,
     sign_out_calls: usize,
+    /// Whether a device that can hand over the keys is there.
+    sponsor_online: bool,
+    session_expired: bool,
+    /// `(path, Cookie)` of every sign-in method request.
+    login_method_calls: Vec<(String, Option<String>)>,
 }
 
 enum MockOAuthResult {
@@ -185,6 +190,25 @@ async fn start_mock_account_relay(
                         state.lock().unwrap().sign_out_calls += 1;
                         ("200 OK", "", json!({ "success": true }).to_string())
                     }
+                    (_, path) if path.starts_with("/v0/account/login-methods") => {
+                        let mut st = state.lock().unwrap();
+                        st.login_method_calls.push((path.to_owned(), cookie_header.clone()));
+                        let list = json!({ "account": st.account_id, "email": { "address": "new@example.test" }, "github": [] });
+                        match path.trim_start_matches("/v0/account/login-methods") {
+                            "/reauth/email/finish" => (
+                                "204 No Content",
+                                "Set-Cookie: better-auth.session_token=settings_tok; Path=/; HttpOnly\r\n",
+                                String::new(),
+                            ),
+                            "/github/link" => (
+                                "200 OK",
+                                "",
+                                json!({ "url": format!("{http_origin}/v0/auth/oauth/link?ticket=t") }).to_string(),
+                            ),
+                            "/github/unlink" => ("409 Conflict", "", json!({ "error": "last_method" }).to_string()),
+                            _ => ("200 OK", "", list.to_string()),
+                        }
+                    }
                     ("GET", "/v0/auth/providers") => match state.lock().unwrap().auth_providers.clone() {
                         Some(providers) => ("200 OK", "", providers.to_string()),
                         None => ("404 Not Found", "", json!({ "error": "not_found" }).to_string()),
@@ -232,17 +256,26 @@ async fn start_mock_account_relay(
                             ("400 Bad Request", "", json!({ "error": "invalid" }).to_string())
                         }
                     }
+                    ("POST", "/v0/join-announcements") => {
+                        ("409 Conflict", "", json!({ "error": "no_sponsor" }).to_string())
+                    }
+                    ("GET", "/v0/accounts") if state.lock().unwrap().session_expired => {
+                        ("401 Unauthorized", "", json!({ "error": "unauthorized" }).to_string())
+                    }
                     ("GET", "/v0/accounts") => {
                         if let Some(cookie) = cookie_header.clone() {
                             state.lock().unwrap().account_lookup_cookies.push(cookie);
                         }
-                        let acc = state.lock().unwrap().account_id.clone();
+                        let (acc, sponsor) = {
+                            let st = state.lock().unwrap();
+                            (st.account_id.clone(), st.sponsor_online)
+                        };
                         let payload = match acc {
                             Some(id) => json!({
                                 "accountId": id,
                                 "email": "mac-test@example.test",
-                                "sponsorOnline": false,
-                                "sponsorReachable": false,
+                                "sponsorOnline": sponsor,
+                                "sponsorReachable": sponsor,
                                 "pairV1": false,
                                 "vaults": []
                             }),
@@ -309,6 +342,16 @@ async fn handle_mock_ws(
     let Ok(hello) = serde_json::from_str::<Value>(hello_txt.as_str()) else {
         return;
     };
+    if hello["mode"] == "pair" {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let msg: Value = serde_json::from_str(text.as_str()).unwrap();
+            if msg["t"] == "pair_open" {
+                let opened = json!({ "v": 0, "t": "pair_opened", "rv": msg["rv"], "expiresAt": u64::MAX >> 12 });
+                let _ = ws.send(Message::Text(opened.to_string().into())).await;
+            }
+        }
+        return;
+    }
     let account = hello["account"].as_str().unwrap_or("").to_owned();
     let device = hello["device"].as_str().unwrap_or("").to_owned();
     let mode_str = hello["mode"].as_str().unwrap_or("device");
@@ -587,7 +630,8 @@ async fn native_sign_in_fails_closed_before_bind_resumes_after_drop_and_cleans_g
         })
         .await
         .expect_err("storage error must fail closed before remote bind");
-    assert!(matches!(err, EngineError::Credential(CredentialError::Locked)));
+    assert!(matches!(err, EngineError::SignInUnfinished(reason)
+        if matches!(*reason, EngineError::Credential(CredentialError::Locked))));
     assert_eq!(
         server_state.lock().unwrap().post_accounts_calls,
         0,
@@ -605,7 +649,7 @@ async fn native_sign_in_fails_closed_before_bind_resumes_after_drop_and_cleans_g
         })
         .await
         .expect_err("WS drop after POST /v0/accounts must surface error");
-    assert!(matches!(drop_err, EngineError::Relay(_)));
+    assert!(matches!(drop_err, EngineError::SignInUnfinished(reason) if matches!(*reason, EngineError::Relay(_))));
     let bound_account_id = server_state
         .lock()
         .unwrap()
@@ -704,40 +748,56 @@ async fn native_sign_in_fails_closed_before_bind_resumes_after_drop_and_cleans_g
             .is_none()
     );
 
-    // 4. Direct re-login #2 -> same account_id, revokes ONLY first_device_id, preserves unrelated_client, rotates k1->k2!
-    let outcome2 = engine
-        .dispatch(ClientAction::SignInEmailOtp {
-            account_url: http_origin.clone(),
-            email: "mac-test@example.test".into(),
-            otp: "654321".into(),
-        })
-        .await
-        .expect("direct re-login #2 succeeds without recovery UI");
-    let second_device_id = match outcome2 {
-        ActionOutcome::SignedIn { account_id, .. } => {
-            assert_eq!(account_id, bound_account_id);
-            match engine.state().auth_state {
-                AuthState::SignedIn { device_id, .. } => device_id,
-                other => panic!("expected SignedIn, got {other:?}"),
-            }
+    // 4. Signing in again, three times: the same device every time, no new entry, no removal, no new key.
+    let entries_before = server_state.lock().unwrap().dev_entries.len();
+    let sign_in = async || {
+        let outcome = engine
+            .dispatch(ClientAction::SignInEmailOtp {
+                account_url: http_origin.clone(),
+                email: "mac-test@example.test".into(),
+                otp: "654321".into(),
+            })
+            .await
+            .expect("signing in again succeeds without a recovery page");
+        assert!(matches!(outcome, ActionOutcome::SignedIn { ref account_id, .. } if *account_id == bound_account_id));
+        match engine.state().auth_state {
+            AuthState::SignedIn { device_id, .. } => device_id,
+            other => panic!("expected SignedIn, got {other:?}"),
         }
-        other => panic!("expected SignedIn, got {other:?}"),
     };
-    assert_ne!(second_device_id, first_device_id);
+    for _ in 0..3 {
+        assert_eq!(sign_in().await, first_device_id);
+        assert_eq!(server_state.lock().unwrap().dev_entries.len(), entries_before);
+        engine.dispatch(ClientAction::SignOut).await.expect("sign out again");
+    }
+
+    // 5. Another client removed this device while it was signed out: it comes back with new keys, never
+    //    under the removed id, and the unrelated client stays.
+    {
+        let mut st = server_state.lock().unwrap();
+        let list = DeviceList::verify(&bound_account_id, &st.dev_entries, None).unwrap();
+        let revoke = build_revoke_entry(
+            &list,
+            &unrelated_client.device,
+            &unrelated_client.sign_seed,
+            &first_device_id,
+            chrono::Utc::now().timestamp_millis() as u64,
+            Vec::new(),
+        )
+        .unwrap();
+        st.dev_entries.push(revoke);
+    }
+    let new_device_id = sign_in().await;
+    assert_ne!(new_device_id, first_device_id);
     {
         let st = server_state.lock().unwrap();
         let list = DeviceList::verify(&bound_account_id, &st.dev_entries, None).unwrap();
-        assert!(!list.is_active(&first_device_id), "first self-device must be revoked");
-        assert!(list.is_active(&second_device_id), "replacement self-device must be active");
-        assert!(
-            list.is_active(&unrelated_client.device),
-            "unrelated client device must NEVER be revoked"
-        );
+        assert!(!list.is_active(&first_device_id));
+        assert!(list.is_active(&new_device_id));
+        assert!(list.is_active(&unrelated_client.device), "unrelated client device must NEVER be revoked");
         assert_eq!(list.active_account_key(), Some("k2"));
         assert!(!list.account_key_publication_suspended());
     }
-
-    // Verify engine.verified_devices() truthfully distinguishes active vs revoked devices.
     let roster = engine.verified_devices();
     let active_ids: Vec<&str> = roster
         .iter()
@@ -745,39 +805,8 @@ async fn native_sign_in_fails_closed_before_bind_resumes_after_drop_and_cleans_g
         .filter_map(|d| d["device"].as_str())
         .collect();
     assert_eq!(active_ids.len(), 2);
-    assert!(active_ids.contains(&second_device_id.as_str()));
+    assert!(active_ids.contains(&new_device_id.as_str()));
     assert!(active_ids.contains(&unrelated_client.device.as_str()));
-
-    // 5. Repeat SignOut + direct re-login #3 -> rotates k2->k3, revokes second_device_id, ZERO ghost accumulation!
-    engine.dispatch(ClientAction::SignOut).await.expect("sign out #2");
-    let outcome3 = engine
-        .dispatch(ClientAction::SignInEmailOtp {
-            account_url: http_origin.clone(),
-            email: "mac-test@example.test".into(),
-            otp: "111222".into(),
-        })
-        .await
-        .expect("direct re-login #3 succeeds");
-    let third_device_id = match outcome3 {
-        ActionOutcome::SignedIn { account_id, .. } => {
-            assert_eq!(account_id, bound_account_id);
-            match engine.state().auth_state {
-                AuthState::SignedIn { device_id, .. } => device_id,
-                other => panic!("expected SignedIn, got {other:?}"),
-            }
-        }
-        other => panic!("expected SignedIn, got {other:?}"),
-    };
-    {
-        let st = server_state.lock().unwrap();
-        let list = DeviceList::verify(&bound_account_id, &st.dev_entries, None).unwrap();
-        assert!(!list.is_active(&first_device_id));
-        assert!(!list.is_active(&second_device_id));
-        assert!(list.is_active(&third_device_id));
-        assert!(list.is_active(&unrelated_client.device));
-        assert_eq!(list.active_account_key(), Some("k3"));
-        assert!(!list.account_key_publication_suspended());
-    }
 
     // 6. Strict SignOut failure guard: if Keychain delete fails, in-memory state STILL clears to SignedOut
     //    AND SignOut propagates the credential error loudly instead of silently retaining an active session.
@@ -989,6 +1018,13 @@ async fn oauth_sign_in_polls_until_authorized_then_completes_like_email_sign_in(
     match engine.state().auth_state {
         AuthState::SignedIn { account_id, .. } => assert_eq!(account_id, bound_account_id),
         other => panic!("expected SignedIn, got {other:?}"),
+    }
+    // The session of the sign-in is ended behind the scenes, after one look at the sign-in methods.
+    for _ in 0..200 {
+        if server_state.lock().unwrap().sign_out_calls > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     {
         let st = server_state.lock().unwrap();
@@ -1270,5 +1306,151 @@ async fn oauth_poll_is_single_flight_and_a_cancel_mid_request_never_signs_in() {
     assert_eq!(oauth_error_code(&err), "no_pending");
 
     engine.disconnect_relay();
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn a_join_request_nobody_can_approve_says_so_and_a_later_check_finds_the_device() {
+    let server_state = Arc::new(Mutex::new(MockServerState {
+        account_id: Some("acc_joined_elsewhere".into()),
+        ..MockServerState::default()
+    }));
+    let (http_origin, ws_url, server_handle) = start_mock_account_relay(server_state.clone()).await;
+    let temp_dir = tempfile::tempdir().expect("temp data dir");
+    let credentials = Arc::new(MemoryCredentialStore::new());
+    let engine = ClientEngine::new_live(LiveEngineConfig {
+        data_dir: Some(temp_dir.path().to_path_buf()),
+        credentials: credentials.clone(),
+        relay_url: ws_url,
+        account_url: http_origin.clone(),
+        ..LiveEngineConfig::default()
+    })
+    .expect("create live engine");
+
+    let before_sign_in = engine.dispatch(ClientAction::CheckDeviceSponsors).await;
+    assert!(matches!(before_sign_in, Err(EngineError::InvalidInput(_))));
+
+    let outcome = engine
+        .dispatch(ClientAction::SignInEmailOtp {
+            account_url: http_origin.clone(),
+            email: "mac-test@example.test".into(),
+            otp: "123456".into(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(outcome, ActionOutcome::EnrollmentRequired { sponsor_online: false, .. }));
+    let pending = engine.state().settings.pending_account.expect("the app shows who waits");
+    assert_eq!(pending.account_id, "acc_joined_elsewhere");
+    assert!(pending.active);
+
+    let err = engine
+        .dispatch(ClientAction::StartDevicePairing {
+            service_url: http_origin.clone(),
+            account_id: "acc_joined_elsewhere".into(),
+            email: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.sign_in_failure(), Some(("no_sponsor".to_owned(), Some(409))));
+    assert!(engine.state().toasts.is_empty(), "the answer to the request is enough");
+
+    let check = || engine.dispatch(ClientAction::CheckDeviceSponsors);
+    assert!(matches!(check().await.unwrap(), ActionOutcome::DeviceSponsors { online: false, .. }));
+    server_state.lock().unwrap().sponsor_online = true;
+    assert!(matches!(
+        check().await.unwrap(),
+        ActionOutcome::DeviceSponsors { online: true, reachable: true, .. }
+    ));
+    server_state.lock().unwrap().session_expired = true;
+    let expired = check().await.unwrap_err();
+    assert_eq!(expired.sign_in_failure(), Some(("unauthorized".to_owned(), Some(401))));
+    let pending = engine.state().settings.pending_account.expect("the account stays shown");
+    assert!(!pending.active, "only a new sign-in helps now");
+    assert!(matches!(check().await, Err(EngineError::InvalidInput(_))));
+
+    server_state.lock().unwrap().session_expired = false;
+    let sign_in = || ClientAction::SignInEmailOtp {
+        account_url: http_origin.clone(),
+        email: "mac-test@example.test".into(),
+        otp: "123456".into(),
+    };
+    engine.dispatch(sign_in()).await.unwrap();
+    server_handle.abort();
+    let unreachable = check().await.unwrap_err();
+    assert_eq!(unreachable.sign_in_failure(), Some(("offline".to_owned(), None)));
+    assert!(engine.state().settings.pending_account.unwrap().active, "a lost connection ends nothing");
+
+    let restart = |engine: ClientEngine| {
+        drop(engine);
+        ClientEngine::new_live(LiveEngineConfig {
+            data_dir: Some(temp_dir.path().to_path_buf()),
+            credentials: credentials.clone(),
+            ..LiveEngineConfig::default()
+        })
+        .unwrap()
+    };
+    let engine = restart(engine);
+    let pending = engine.state().settings.pending_account.expect("the account outlives a restart");
+    assert!(!pending.active, "its session does not");
+    engine.dispatch(ClientAction::ForgetPendingAccount).await.unwrap();
+    assert!(restart(engine).state().settings.pending_account.is_none());
+}
+
+#[tokio::test]
+async fn sign_in_methods_use_their_own_session_and_open_links_in_the_browser() {
+    let server_state = Arc::new(Mutex::new(MockServerState {
+        auth_providers: Some(json!({ "email": true, "github": true })),
+        ..MockServerState::default()
+    }));
+    let (http_origin, ws_url, server_handle) = start_mock_account_relay(server_state.clone()).await;
+    let (engine, opened, _temp_dir) = oauth_test_engine(&http_origin, &ws_url);
+    let ask = async |operation: &str, body: Value| {
+        engine.dispatch(ClientAction::LoginMethods { operation: operation.into(), body: Some(body) }).await
+    };
+    assert!(ask("", json!({})).await.is_err(), "nobody is signed in");
+
+    start_oauth(&engine, &http_origin, "github").await;
+    let (_, oauth_state) = parse_start_url(opened.lock().unwrap().last().unwrap(), &http_origin);
+    server_state
+        .lock()
+        .unwrap()
+        .oauth_results
+        .insert(oauth_state, MockOAuthResult::Ok { user_id: "user", email: "old@example.test" });
+    engine.dispatch(ClientAction::PollOAuthSignIn).await.expect("signs in");
+    let account = server_state.lock().unwrap().account_id.clone().unwrap();
+    for _ in 0..200 {
+        if server_state.lock().unwrap().sign_out_calls > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    match ask("known", json!({})).await.unwrap() {
+        ActionOutcome::LoginMethods { status: 200, body, .. } => assert_eq!(body["account"], account.as_str()),
+        other => panic!("the list read at sign-in is kept, got {other:?}"),
+    }
+
+    ask("/reauth/email/finish", json!({ "email": "old@example.test", "otp": "123456" })).await.unwrap();
+    match ask("/github/unlink", json!({ "id": "x" })).await.unwrap() {
+        ActionOutcome::LoginMethods { status: 409, body, .. } => assert_eq!(body["error"], "last_method"),
+        other => panic!("a refusal is an answer, got {other:?}"),
+    }
+    let before = opened.lock().unwrap().len();
+    ask("/github/link", json!({})).await.unwrap();
+    assert_eq!(opened.lock().unwrap()[before..], [format!("{http_origin}/v0/auth/oauth/link?ticket=t")]);
+    ask("/email/finish", json!({ "email": "new@example.test", "otp": "123456" })).await.unwrap();
+    match engine.state().auth_state {
+        AuthState::SignedIn { email, .. } => assert_eq!(email, "new@example.test"),
+        other => panic!("expected SignedIn, got {other:?}"),
+    }
+    assert!(ask("/../../accounts", json!({})).await.is_err(), "only known requests go out");
+    ask("close", json!({})).await.unwrap();
+
+    let st = server_state.lock().unwrap();
+    assert_eq!(st.sign_out_calls, 2);
+    let session = Some("better-auth.session_token=settings_tok".to_owned());
+    for (path, cookie) in &st.login_method_calls[1..] {
+        assert_eq!(cookie, &if path.contains("/reauth/") { None } else { session.clone() }, "{path}");
+    }
+    drop(st);
     server_handle.abort();
 }

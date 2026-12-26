@@ -1,4 +1,5 @@
 import { ProtocolError } from "@bosun/protocol";
+import type { ArtifactSite } from "./types.ts";
 
 export const MAX_WEB_SINGLE_ARTIFACT_BYTES = 16 * 1024 * 1024; // 16 MiB (matches protocol MAX_ARTIFACT_FILE_BYTES)
 export const MAX_WEB_SITE_ARCHIVE_BYTES = 32 * 1024 * 1024; // 32 MiB bounded web archive download cap
@@ -25,7 +26,7 @@ export interface CompiledStaticSite {
   format: "tar" | "zip";
   fileCount: number;
   inlinedAssets: number;
-  strippedScripts: number;
+  scripts: number;
 }
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: false });
@@ -539,7 +540,7 @@ export async function unpackSafeZipArchive(
 }
 
 // ---------------------------------------------------------------------------
-// Static Multi-File HTML Bundle Compiler (Zero Script, Zero Network)
+// Multi-File HTML Bundle Compiler (Zero Network)
 // ---------------------------------------------------------------------------
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -681,6 +682,87 @@ function replaceAttrUrl(
   });
 }
 
+const JS_FILE = /^(?:js|mjs|cjs)$/;
+/** Where a module names another file of the site. */
+const MODULE_IMPORT = /(\bfrom\s*|\bimport\s*\(\s*|\bimport\s*)(["'])(\.{0,2}\/[^"'\n]+)\2/g;
+
+/**
+ * Gives the page its scripts without a network. A module has no address in the frame that others could be relative to, so
+ * the modules find each other by name in an import map.
+ */
+class SiteScripts {
+  private readonly modules = new Map<string, string>();
+  private readonly tags: string[] = [];
+
+  constructor(
+    private readonly files: ReadonlyMap<string, Uint8Array>,
+    private readonly entry: string,
+    private readonly budget: { used: number; limit: number; count: number },
+  ) {}
+
+  /** Takes the scripts out, so that nothing else changes the text inside them. */
+  take(html: string): string {
+    return html.replace(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi, (_all, attrs: string, body: string) => {
+      this.tags.push(this.tag(attrs, body));
+      return `<!--bosun-script:${this.tags.length - 1}-->`;
+    });
+  }
+
+  putBack(html: string): string {
+    const page = html.replace(/<!--bosun-script:(\d+)-->/g, (all, index: string) => this.tags[Number(index)] ?? all);
+    if (this.modules.size === 0) return page;
+    const map = JSON.stringify({ imports: Object.fromEntries(this.modules) }).replace(/</g, "\\u003c");
+    // It has to come before the first module, and the doctype has to stay first.
+    const at = /^\s*(?:<!doctype[^>]*>)?\s*(?:<html\b[^>]*>)?\s*(?:<head\b[^>]*>)?/i.exec(page)![0].length;
+    return `${page.slice(0, at)}<script type="importmap">${map}</script>${page.slice(at)}`;
+  }
+
+  get count(): number {
+    return this.tags.length;
+  }
+
+  private tag(attrs: string, body: string): string {
+    const open = `<script${attrs}>`;
+    const isModule = getAttr(open, "type")?.toLowerCase() === "module";
+    const src = getAttr(open, "src");
+    // An address outside the site stays. The frame's policy stops it, and the page can say so.
+    if (src === null) return `${open}${isModule ? this.named(body, this.entry) : body}</script>`;
+    const path = resolveBundleRelativePath(this.entry, src);
+    if (!path || !this.files.has(path) || !JS_FILE.test(extOf(path))) return `${open}</script>`;
+    const code = this.read(path);
+    const address = this.address(isModule ? this.named(code, path) : code);
+    return `${open.replace(/(\bsrc\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/i, `$1"${address}"`)}</script>`;
+  }
+
+  private named(code: string, path: string): string {
+    return code.replace(MODULE_IMPORT, (all, before: string, quote: string, ref: string) => {
+      const target = resolveBundleRelativePath(path, ref);
+      if (!target || !this.files.has(target) || !JS_FILE.test(extOf(target))) return all;
+      const name = `bosun-site/${target}`;
+      if (!this.modules.has(name)) {
+        // Modules can import each other in a circle.
+        this.modules.set(name, "");
+        this.modules.set(name, this.address(this.named(this.read(target), target)));
+      }
+      return `${before}${quote}${name}${quote}`;
+    });
+  }
+
+  private read(path: string): string {
+    return utf8Decoder.decode(this.files.get(path)!);
+  }
+
+  private address(code: string): string {
+    const address = `data:text/javascript;base64,${bytesToBase64(new TextEncoder().encode(code))}`;
+    if (this.budget.used + address.length > this.budget.limit) {
+      throw new ProtocolError("too_large", "多文件站点内联脚本后超出安全体积上限");
+    }
+    this.budget.used += address.length;
+    this.budget.count += 1;
+    return address;
+  }
+}
+
 function detectStaticBundleFormat(bytes: Uint8Array): "zip" | "tar" | null {
   if (
     bytes.byteLength >= 4 &&
@@ -696,10 +778,46 @@ function detectStaticBundleFormat(bytes: Uint8Array): "zip" | "tar" | null {
   return null;
 }
 
+const MAX_REMEMBERED_SITE_BYTES = 128 * 1024 * 1024;
+
+/** Keeps the archives of the sites that were opened last. */
+export function rememberSite(sites: Map<string, ArtifactSite>, key: string, site: ArtifactSite): void {
+  sites.delete(key);
+  sites.set(key, site);
+  let bytes = 0;
+  for (const { archive } of sites.values()) bytes += archive.byteLength;
+  for (const [oldest, { archive }] of sites) {
+    if (bytes <= MAX_REMEMBERED_SITE_BYTES || oldest === key) break;
+    sites.delete(oldest);
+    bytes -= archive.byteLength;
+  }
+}
+
+/**
+ * Another page of a site, put together like its first one. `address` is what a link on the page `from` says.
+ * `undefined` when the site has no such page.
+ */
+export async function openSitePage(archive: Uint8Array, from: string, address: string): Promise<{ path: string; html: string } | undefined> {
+  const [target = ""] = address.split(/[?#]/, 1);
+  // `./` and `docs/` mean the page that a web server opens there.
+  const folder = /(?:^|\/)\.{0,2}$/.test(target);
+  const path = target === "" ? from : resolveBundleRelativePath(from, folder ? `${target.replace(/\/$/, "")}/index.html` : target);
+  if (!path) return undefined;
+  const candidates = extOf(path) === "" ? [`${path}.html`, `${path}/index.html`] : [path];
+  for (const entry of candidates) {
+    try {
+      return { path: entry, html: (await compileStaticSiteBundle(archive, { entry })).html };
+    } catch {
+      // Not a page, or not there.
+    }
+  }
+  return undefined;
+}
+
 /**
  * Verifies, safely unpacks (blocking path traversal, symlinks, and zip/tar bombs), and compiles
  * a multi-file static HTML site archive (TAR or ZIP) into a self-contained static HTML string
- * suitable for `sandbox=""` iframe rendering with scripts and network access completely disabled.
+ * for a sandboxed frame without an origin and without network access. Its own scripts run there.
  */
 export async function compileStaticSiteBundle(
   bytes: Uint8Array,
@@ -733,16 +851,9 @@ export async function compileStaticSiteBundle(
   let html = utf8Decoder.decode(entryBytes);
   const budget = { used: html.length, limit: maxCompiledBytes, count: 0 };
 
-  // 1. Strip `<script>` blocks and `<base>` tags (defense-in-depth alongside CSP `script-src 'none'`).
-  let strippedScripts = 0;
-  html = html.replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, () => {
-    strippedScripts += 1;
-    return "";
-  });
-  html = html.replace(/<script\b[^>]*\/\s*>/gi, () => {
-    strippedScripts += 1;
-    return "";
-  });
+  // 1. The page's own scripts come from the bundle. `<base>` would move every relative address.
+  const scripts = new SiteScripts(files, entry, budget);
+  html = scripts.take(html);
   html = html.replace(/<base\b[^>]*>/gi, "");
 
   // 2. Inline relative `<link rel="stylesheet">` and `<link rel="icon">` tags from verified bundle.
@@ -815,20 +926,8 @@ export async function compileStaticSiteBundle(
     },
   );
 
-  // 6. Detect empty script-only SPA mount shells so users get an honest unsupported fallback rather than a blank pane.
-  if (strippedScripts > 0) {
-    const bodyMatch = /<body\b[^>]*>([\s\S]*?)<\/body\s*>/i.exec(html);
-    const bodyContent = bodyMatch ? bodyMatch[1]! : html;
-    const withoutStyle = bodyContent.replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, "");
-    const hasVisualMedia = /<(?:img|svg|canvas|table|pre|code|h1|h2|h3|p|ul|ol|dl)\b/i.test(withoutStyle);
-    const visibleText = withoutStyle.replace(/<[^>]+>/g, "").trim();
-    if (!hasVisualMedia && visibleText.length === 0) {
-      throw new ProtocolError(
-        "unsupported",
-        "该多文件站点依赖脚本动态渲染，在线安全预览已禁用脚本；请在桌面端外部浏览器查看。",
-      );
-    }
-  }
+  // 6. The scripts go back where they were.
+  html = scripts.putBack(html);
 
   if (html.length > maxCompiledBytes) {
     throw new ProtocolError("too_large", "多文件站点编译后的预览内容超出安全上限");
@@ -840,6 +939,6 @@ export async function compileStaticSiteBundle(
     format,
     fileCount: files.size,
     inlinedAssets: budget.count,
-    strippedScripts,
+    scripts: scripts.count,
   };
 }

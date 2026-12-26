@@ -2,10 +2,12 @@
 //! and Live (`ClientEngine::new_live(...)`) modes with reactive `broadcast` + `watch` streams.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::pin::Pin;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bosun_crypto::{
     BlobReference, account_from_entropy, b64u, ed25519_sign, from_b64u_fixed, genesis_hash,
     blob_ciphertext_bytes, is_blob_id, open_blob, random_bytes, recovery_code_of, seal_blob,
@@ -47,8 +49,8 @@ use crate::live_records::{
 };
 use crate::credentials::{
     CredentialError, CredentialKey, CredentialStore, MemoryCredentialStore, add_self_device,
-    clear_recovery_sync, load_recovery_sync, load_self_devices, save_recovery_sync,
-    set_self_devices,
+    clear_recovery_sync, forget_account_device, load_account_device, load_recovery_sync,
+    load_self_devices, save_account_device, save_recovery_sync, set_self_devices,
 };
 use crate::demo::{build_demo_world, recompute_attention};
 use crate::editor::{self, EditorError};
@@ -61,10 +63,12 @@ use crate::local_store::{
 #[cfg(unix)]
 use crate::pairing::run_local_machine_pair_sponsor;
 use crate::oauth_return::OAuthReturnListener;
-use crate::pairing::{run_pair_joiner_ws, run_pair_sponsor_ws};
+use crate::pairing::{
+    JoinRequestError, finish_pair_joiner_ws, open_pair_joiner_ws, run_pair_sponsor_ws,
+};
 use crate::power;
 #[cfg(unix)]
-use crate::relay::{prepare_local_direct_relay, spawn_local_unix_relay};
+use crate::relay::{prepare_local_direct_relay, spawn_account_link, spawn_local_unix_relay};
 use crate::relay::{
     BLOB_EXCHANGE_ID_PREFIX, BackoffSchedule, RelayClient, RelayClientConfig, RelayError,
     RelayEvent, RelayHandle, RelayOutbound, RelayWireMessage, build_signed_command, build_signed_command_with_checkpoint,
@@ -72,20 +76,42 @@ use crate::relay::{
     verify_device_on_relay_ws,
 };
 use crate::secret_answer::seal_secret_answer;
+use crate::user_s3::S3Draft;
 use crate::state::{
     AppState, ApprovalDecision, ApprovalStatus, AuthState, ConnectionState, FileChangeEntryView,
-    IncomingTaskView, MachineView, ModelOptionView, NoticeTone, PendingAttachment, PendingDeviceJoinView,
+    IncomingTaskView, MachineView, ModelOptionView, NoticeTone, PendingAttachment,
     PlanDecision, PlanDecisionForkView, PlanReviewStatus, ProjectView, QuestionOption,
     QuestionAnswer, QuestionReply, QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit,
-    LocalMachineOffer, SecretDelivery, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode,
+    LocalMachineOffer, PendingAccountView, SecretDelivery, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode,
     ThreadBadge, ThreadDetailView, ThreadMoveState, ThreadMoveView, ThreadProjectView,
-    ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle,
-    UsageSnapshotView, WakeJobView, visible_runtimes,
+    RunUsageView, TurnView, ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle,
+    UsageSnapshotView, WakeJobView,
 };
 
+mod account_choices;
+mod account_rows;
+mod account_settings;
+mod device_profiles;
+mod device_removal;
+mod direct;
 mod ended_threads;
 mod follow_ups;
+mod local_folder;
+mod local_machine;
+mod local_sign_out;
+mod handover;
+mod local_use;
+mod login_methods;
+mod machine_invite;
+mod publish_website;
 mod snapshots;
+mod thread_changes;
+mod user_storage;
+mod waiting_records;
+
+pub use direct::{DirectEvent, DirectRequest};
+pub use machine_invite::MachineInviteStage;
+pub use thread_changes::{ShownThreads, ThreadChange, ThreadChanges};
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -93,7 +119,8 @@ pub enum EngineError {
     ThreadNotFound(String),
     #[error("Machine not found: {0}")]
     MachineNotFound(String),
-    #[error("Runtime '{0:?}' is not available/visible on machine '{1}'")]
+    /// With the name of the machine.
+    #[error("{agent} 在 {machine} 上现在不能用：没有安装、没有登录，或者已停用。请到“设置 → 运行时”查看。", agent = .0.metadata().display_name, machine = .1)]
     RuntimeUnavailable(RuntimeId, String),
     #[error("Request not found: {0}")]
     RequestNotFound(String),
@@ -105,6 +132,9 @@ pub enum EngineError {
     InvalidInput(String),
     #[error("Command rejected by daemon: {0}")]
     CommandRejected(String),
+    /// A refusal that also says when to ask again, or why.
+    #[error("Command rejected by daemon: {code}")]
+    CommandRefused { code: String, retry_at: Option<i64>, detail: Option<String> },
     /// The thread is moving (`moving`) or was moved (`closed`), and `to` carries it on.
     #[error("Command rejected by daemon: {code}")]
     ThreadMoved { code: String, to: String },
@@ -134,7 +164,7 @@ pub enum EngineError {
     OAuthSignIn { code: String, message: String },
     /// An attachment could not be encrypted and stored. `code` is machine-readable:
     /// `missing_bytes`, `too_large`, `too_many`, `storage_unavailable`, `quota`, `offline`,
-    /// `rejected`, `timeout` or `transfer`.
+    /// `rejected`, `timeout`, `transfer`, or `own_storage` when the account's own bucket refused it.
     #[error("Attachment upload failed ({code}): {message}")]
     AttachmentUpload { code: String, message: String },
     /// An artifact's content could not be fetched and verified. `code` is machine-readable:
@@ -142,8 +172,50 @@ pub enum EngineError {
     /// `integrity`, `timeout` or `transfer`.
     #[error("Artifact unavailable ({code}): {message}")]
     ArtifactLoad { code: String, message: String },
+    /// A machine invite could not start, or no longer takes this step. `code` is machine-readable.
+    #[error("Machine invite failed ({code})")]
+    MachineInvite { code: String },
+    /// The one-time code was right and is used up, but the sign-in did not finish.
+    #[error("{0}")]
+    SignInUnfinished(Box<EngineError>),
+    /// This computer could not be used or joined. `code` is machine-readable.
+    #[error("Local machine unavailable ({code})")]
+    LocalMachine { code: String },
     #[error("Editor/daemon error: {0}")]
     Editor(#[from] EditorError),
+}
+
+impl EngineError {
+    /// What a failed sign-in step can be told by: the account service's own code where it sent one,
+    /// with its HTTP status, or a code for what went wrong on the way to it.
+    pub fn sign_in_failure(&self) -> Option<(String, Option<u16>)> {
+        let own = |code: &str| Some((code.to_owned(), None));
+        match self {
+            Self::AccountHttp(AccountHttpError::HttpStatus { status, message }) => {
+                let code = if *status == 429 {
+                    Some("rate_limit".to_owned())
+                } else {
+                    serde_json::from_str::<Value>(message).ok().and_then(|body| {
+                        ["code", "error", "message"]
+                            .iter()
+                            .find_map(|key| body.get(key)?.as_str().map(str::to_owned))
+                    })
+                };
+                Some((code.unwrap_or_else(|| "http_error".into()), Some(*status)))
+            }
+            Self::AccountHttp(AccountHttpError::Transport(_)) => own("offline"),
+            Self::AccountHttp(AccountHttpError::InvalidUrl(_)) => own("invalid_server"),
+            Self::AccountHttp(_) => own("bad_response"),
+            Self::OAuthSignIn { code, .. } => own(code),
+            Self::Relay(RelayError::Transport(_) | RelayError::Closed) => own("offline"),
+            Self::Relay(RelayError::InvalidUrl(_)) => own("invalid_server"),
+            Self::Relay(RelayError::Protocol(code)) => own(code),
+            Self::Relay(RelayError::AuthFailed(_) | RelayError::Crypto(_)) => {
+                own("verification_failed")
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,6 +224,12 @@ pub struct CreateThreadRequest {
     pub machine_id: String,
     pub project_id: Option<String>,
     pub workspace_mode: WorkspaceMode,
+    /// The branch or commit that a new working tree starts from.
+    #[serde(default)]
+    pub base: Option<String>,
+    /// Works in this one of the project's working trees instead of a new one.
+    #[serde(default)]
+    pub worktree: Option<String>,
     pub runtime: RuntimeId,
     pub model: Option<String>,
     pub permission_mode: PermissionMode,
@@ -168,6 +246,47 @@ pub struct CreateThreadRequest {
     /// Set when the thread carries on one from another machine.
     #[serde(default)]
     pub successor: Option<SuccessorRequest>,
+    /// `{ text, by }`: what it has to do and why.
+    #[serde(default)]
+    pub brief: Option<Value>,
+    /// The ticket of `home` that it is started from.
+    #[serde(default)]
+    pub ticket: Option<String>,
+    /// The open tickets of a main chat that this one carries on.
+    #[serde(default)]
+    pub tickets: Vec<Value>,
+}
+
+impl CreateThreadRequest {
+    /// Where the thread works in its project, as `thread_create` says it.
+    pub fn workspace_fields(&self) -> serde_json::Map<String, Value> {
+        let fields = match (&self.worktree, &self.base) {
+            (Some(worktree), _) => json!({ "workspace": "attach", "worktree": worktree }),
+            _ if self.workspace_mode == WorkspaceMode::MainDir => json!({ "workspace": "shared" }),
+            (_, Some(base)) => json!({ "workspace": "worktree", "base": base }),
+            _ => json!({ "workspace": "worktree" }),
+        };
+        serde_json::from_value(fields).unwrap_or_default()
+    }
+}
+
+/// A change to a task of a project, or to what is known about it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum TaskChange {
+    /// `None` leaves the state to what the thread does.
+    WorkStatus { value: Option<WorkStatus> },
+    Group { name: Option<String> },
+    /// The key of the task in an issue tracker. `None` also hides the one that the title or the branch names.
+    TicketKey { key: Option<String> },
+    /// On a main chat, about one of its tickets.
+    TicketMark { ticket: String, done: bool, group: Option<String> },
+    /// Adds a ticket (`rev` 0) or changes one.
+    SaveTicket { ticket: String, rev: u64, title: String, text: String },
+    CloseTicket { ticket: String },
+    /// What is typed on this device and not sent. `None` takes it back.
+    Draft { text: Option<String> },
+    SaveBrief { rev: u64, text: String },
 }
 
 /// What a new thread needs to carry on one from another machine.
@@ -219,6 +338,83 @@ pub struct ScheduleWakeInput {
     pub project_id: Option<String>,
 }
 
+/// The fields of a `limit_resume` command (protocol §5.2). A subtask is addressed by its own thread and `attempt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LimitResume {
+    pub machine_id: String,
+    pub thread: String,
+    pub pause_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<String>,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<bool>,
+}
+
+/// A new thread that goes on from a message of another one (protocol, *Thread fork*).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadFork {
+    /// The thread to fork.
+    pub thread: String,
+    pub item: String,
+    /// The same one again when the last answer never came.
+    pub nonce: String,
+    pub mode: PermissionMode,
+    /// `shared` or `worktree`.
+    pub workspace: String,
+}
+
+/// What the user decided about an excerpt that may not have arrived.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkSettlement {
+    pub thread: String,
+    pub item: String,
+    pub attempt: String,
+    /// `resend` or `without`.
+    pub choice: String,
+}
+
+/// A command about the current attempt of a subtask (protocol §8.8), signed as it is. Its thread is the parent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum SubtaskMove {
+    /// Runs it again in another place.
+    TaskRetry {
+        thread: String,
+        task: String,
+        attempt: String,
+        action: String,
+        mode: PermissionMode,
+        origin: String,
+        to: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        carry: Option<Value>,
+    },
+    /// Gives up an attempt whose machine is no longer part of the account.
+    TaskCancel { thread: String, task: String, attempt: String, origin: String, abandon: Value },
+    /// Asks what context would go along.
+    TaskHandoffPreview { thread: String, task: String, attempt: String, origin: String },
+    /// Lets it start again after too many failed starts, which `chain` names.
+    TaskReopen { thread: String, task: String, attempt: String, chain: String, origin: String },
+}
+
+impl SubtaskMove {
+    fn thread(&self) -> &str {
+        match self {
+            Self::TaskRetry { thread, .. }
+            | Self::TaskCancel { thread, .. }
+            | Self::TaskHandoffPreview { thread, .. }
+            | Self::TaskReopen { thread, .. } => thread,
+        }
+    }
+}
+
 /// Every user-initiated command supported by `ClientEngine::dispatch`.
 #[derive(Clone)]
 pub enum ClientAction {
@@ -265,6 +461,10 @@ pub enum ClientAction {
     },
     CreateThread(CreateThreadRequest),
     /// Replaces what a project's threads share. `context.rev` names the version it was based on.
+    ChangeTask {
+        thread_id: String,
+        change: TaskChange,
+    },
     SetProjectContext {
         thread_id: String,
         context: Value,
@@ -273,6 +473,31 @@ pub enum ClientAction {
     Directory {
         machine_id: String,
         action: DirectoryAction,
+    },
+    /// Lists the uncommitted changes in a thread's folder. With `path`, reads the diff of that file.
+    ReadWorkspace {
+        thread_id: String,
+        path: Option<String>,
+    },
+    /// Reads a pull request or issue of a thread's repository from GitHub on the thread's machine, or merges it or checks
+    /// it out there. `command` is one of `github_command_timeout`, complete with the commit it is about.
+    GitHubCommand {
+        thread_id: String,
+        command: Value,
+    },
+    /// Reads one file of a thread's project, or with `list` the files below a directory. With `whole`, the file comes
+    /// as it is, up to 32 MB, and not as text.
+    ReadProjectFile {
+        thread_id: String,
+        path: String,
+        list: bool,
+        whole: bool,
+    },
+    /// Reads a file that came with a message or that a tool made.
+    ReadAttachment {
+        thread_id: String,
+        item_id: String,
+        attachment_id: String,
     },
     /// Asks a thread's machine to freeze, close or release it because it moves to another machine.
     MoveThread {
@@ -326,6 +551,8 @@ pub enum ClientAction {
         model: Option<String>,
         effort: Option<String>,
         fast: Option<bool>,
+        /// The usage limit pause that a new runtime ends. Without it a paused thread keeps its runtime.
+        pause_id: Option<String>,
     },
     /// Submits a requested secret. `value` is zeroized immediately after sealing/sending and
     /// is NEVER persisted in `AppState`, `LocalStore`, or logs.
@@ -342,6 +569,11 @@ pub enum ClientAction {
         thread_id: String,
         request_id: String,
     },
+    /// Lets the machine delete a secret that it still holds, before its time (`secret_delete`).
+    DeleteSecret {
+        thread_id: String,
+        request_id: String,
+    },
     /// Sets how long a machine keeps finished worktrees (`workspace_cleanup_settings`).
     SetWorkspaceCleanup {
         machine_id: String,
@@ -351,6 +583,8 @@ pub enum ClientAction {
         thread_id: String,
         subtask_id: String,
         text: String,
+        /// The open question that this answers.
+        question: Option<String>,
     },
     CancelSubtask {
         thread_id: String,
@@ -383,6 +617,15 @@ pub enum ClientAction {
         machine_id: String,
         runtime: RuntimeId,
         enabled: bool,
+    },
+    /// Changes what a machine keeps, or lists it. `command` is one of `MACHINE_OPS`, complete with its revision.
+    ChangeMachine {
+        machine_id: String,
+        command: Value,
+    },
+    /// Takes a device or a machine off the account for good. It loses access to everything written later.
+    RemoveDevice {
+        device_id: String,
     },
     CompleteOnboarding,
     SetThemeMode(ThemeMode),
@@ -421,6 +664,16 @@ pub enum ClientAction {
     RefreshRuntimes {
         machine_id: String,
     },
+    /// Use this computer without an account.
+    StartLocalUse,
+    /// The same on a computer that is in an account, which it leaves first. Its conversations stay on it.
+    LeaveAccountForLocalUse,
+    /// Finishes the sign-in that waits for a device with the keys an earlier build kept. The system asks the person.
+    UnlockEarlierSignIn,
+    /// The person is done with the page that lists the agents of this computer.
+    FinishAgentSetup,
+    /// Give up a sign-in that waits for an approval from another device.
+    ForgetPendingAccount,
     SendEmailOtp {
         service_url: String,
         email: String,
@@ -442,6 +695,11 @@ pub enum ClientAction {
     },
     /// Asks the account service once whether the pending browser sign-in has finished.
     PollOAuthSignIn,
+    /// One request about the account's sign-in methods; see `engine/login_methods.rs`.
+    LoginMethods {
+        operation: String,
+        body: Option<Value>,
+    },
     /// Opens the browser again on the pending attempt's start URL.
     ReopenOAuthSignIn,
     /// Drops the pending attempt (idempotent).
@@ -458,17 +716,52 @@ pub enum ClientAction {
         email: Option<String>,
     },
     CancelDevicePairing,
-    RespondDeviceJoin {
+    /// Asks the account service whether a device that can approve this one is there.
+    CheckDeviceSponsors,
+    /// Takes this computer out of the account it is in, and adds it to the one signed in to.
+    SwitchLocalMachineAccount,
+    /// Opens a single-use invite for one machine. It ends any earlier one.
+    CreateMachineInvite,
+    /// Waits for the invite to leave the stage `seen`.
+    PollMachineInvite {
         id: String,
-        approve: bool,
+        seen: Option<String>,
+    },
+    /// Answers for the digits, or with `machine` for the machine of that device id.
+    AnswerMachineInvite {
+        id: String,
+        machine: Option<String>,
+        accept: bool,
+    },
+    CancelMachineInvite {
+        id: String,
     },
     SignOut,
+    /// Deletes what this app still keeps of an account that took this device out.
+    DeleteAccountCopies,
+    /// Changes whether work paused at a usage limit goes on by itself, continues it now, or ends the pause.
+    ResumeLimit(LimitResume),
+    ForkThread(ThreadFork),
+    SettleFork(ForkSettlement),
+    MoveSubtask(SubtaskMove),
+    /// What the account wants to happen at a usage limit. A field that is absent stays as it is.
+    SetUsageLimitChoice { on_limit: Option<String>, subtasks: Option<bool> },
+    /// Writes, reads and deletes a small object in the bucket of `draft`, or in the saved one.
+    TestStorage { draft: Option<S3Draft>, rotate_only: bool },
+    /// Keeps files in this bucket from now on. With `rotate_only`, only its keys change.
+    SaveStorage { draft: S3Draft, rotate_only: bool },
+    SwitchStorage { enabled: bool },
+    DeleteStorage,
+    /// The answer to `SettingsView::account_switch`.
+    AnswerAccountSwitch { accept: bool },
     StartLocalDaemon,
     /// Reconciles this host's local Bosun daemon against the signed-in account:
     /// reuses an already CLI-paired Mac daemon, refuses foreign/revoked daemons without mutation,
     /// or provisions & enrolls a fresh Mac via the bundled daemon over `pair.sock`.
     /// Sending it is the person's consent to the background daemon.
     ReconcileLocalMachine,
+    /// Updates the daemon of this computer at once, which ends its turns and terminals.
+    UpdateLocalMachine,
     /// The person does not want this computer to run tasks. Nothing is installed or paired.
     DeclineLocalMachine,
     SwitchToDemo,
@@ -580,9 +873,32 @@ impl std::fmt::Debug for ClientAction {
                 .field("thread_id", thread_id)
                 .field("to", to)
                 .finish(),
+            Self::ChangeTask { thread_id, .. } => f
+                .debug_struct("ChangeTask")
+                .field("thread_id", thread_id)
+                .finish_non_exhaustive(),
             Self::SetProjectContext { thread_id, .. } => f
                 .debug_struct("SetProjectContext")
                 .field("thread_id", thread_id)
+                .finish(),
+            Self::ReadWorkspace { thread_id, .. } => f
+                .debug_struct("ReadWorkspace")
+                .field("thread_id", thread_id)
+                .finish(),
+            Self::GitHubCommand { thread_id, command } => f
+                .debug_struct("GitHubCommand")
+                .field("thread_id", thread_id)
+                .field("op", &command["op"])
+                .finish(),
+            Self::ReadProjectFile { thread_id, .. } => f
+                .debug_struct("ReadProjectFile")
+                .field("thread_id", thread_id)
+                .finish(),
+            Self::ReadAttachment { thread_id, item_id, attachment_id } => f
+                .debug_struct("ReadAttachment")
+                .field("thread_id", thread_id)
+                .field("item_id", item_id)
+                .field("attachment_id", attachment_id)
                 .finish(),
             Self::Directory { machine_id, .. } => f
                 .debug_struct("Directory")
@@ -640,6 +956,7 @@ impl std::fmt::Debug for ClientAction {
                 model,
                 effort,
                 fast,
+                pause_id,
             } => f
                 .debug_struct("SetThreadModel")
                 .field("thread_id", thread_id)
@@ -648,12 +965,21 @@ impl std::fmt::Debug for ClientAction {
                 .field("model", model)
                 .field("effort", effort)
                 .field("fast", fast)
+                .field("pause_id", pause_id)
                 .finish(),
             Self::DeclineSecret {
                 thread_id,
                 request_id,
             } => f
                 .debug_struct("DeclineSecret")
+                .field("thread_id", thread_id)
+                .field("request_id", request_id)
+                .finish(),
+            Self::DeleteSecret {
+                thread_id,
+                request_id,
+            } => f
+                .debug_struct("DeleteSecret")
                 .field("thread_id", thread_id)
                 .field("request_id", request_id)
                 .finish(),
@@ -726,6 +1052,15 @@ impl std::fmt::Debug for ClientAction {
                 .field("runtime", runtime)
                 .field("enabled", enabled)
                 .finish(),
+            Self::ChangeMachine { machine_id, command } => f
+                .debug_struct("ChangeMachine")
+                .field("machine_id", machine_id)
+                .field("op", &command["op"])
+                .finish(),
+            Self::RemoveDevice { device_id } => f
+                .debug_struct("RemoveDevice")
+                .field("device_id", device_id)
+                .finish(),
             Self::CompleteOnboarding => f.write_str("CompleteOnboarding"),
             Self::SetThemeMode(m) => f.debug_tuple("SetThemeMode").field(m).finish(),
             Self::SetUsageChartStyle(s) => f.debug_tuple("SetUsageChartStyle").field(s).finish(),
@@ -767,6 +1102,29 @@ impl std::fmt::Debug for ClientAction {
                 .debug_struct("RefreshRuntimes")
                 .field("machine_id", machine_id)
                 .finish(),
+            Self::StartLocalUse => f.write_str("StartLocalUse"),
+            Self::LeaveAccountForLocalUse => f.write_str("LeaveAccountForLocalUse"),
+            Self::UnlockEarlierSignIn => f.write_str("UnlockEarlierSignIn"),
+            Self::AnswerAccountSwitch { accept } => f
+                .debug_struct("AnswerAccountSwitch")
+                .field("accept", accept)
+                .finish(),
+            Self::SetUsageLimitChoice { on_limit, subtasks } => f
+                .debug_struct("SetUsageLimitChoice")
+                .field("on_limit", on_limit)
+                .field("subtasks", subtasks)
+                .finish(),
+            Self::TestStorage { .. } => f.write_str("TestStorage"),
+            Self::SaveStorage { .. } => f.write_str("SaveStorage"),
+            Self::SwitchStorage { enabled } => f.debug_struct("SwitchStorage").field("enabled", enabled).finish(),
+            Self::DeleteStorage => f.write_str("DeleteStorage"),
+            Self::ResumeLimit(resume) => f.debug_tuple("ResumeLimit").field(resume).finish(),
+            Self::ForkThread(fork) => f.debug_tuple("ForkThread").field(fork).finish(),
+            Self::SettleFork(settlement) => f.debug_tuple("SettleFork").field(settlement).finish(),
+            Self::MoveSubtask(command) => f.debug_tuple("MoveSubtask").field(command).finish(),
+            Self::DeleteAccountCopies => f.write_str("DeleteAccountCopies"),
+            Self::FinishAgentSetup => f.write_str("FinishAgentSetup"),
+            Self::ForgetPendingAccount => f.write_str("ForgetPendingAccount"),
             Self::SendEmailOtp { service_url, email } => f
                 .debug_struct("SendEmailOtp")
                 .field("service_url", service_url)
@@ -793,6 +1151,9 @@ impl std::fmt::Debug for ClientAction {
                 .field("provider", provider)
                 .finish(),
             Self::PollOAuthSignIn => f.write_str("PollOAuthSignIn"),
+            Self::LoginMethods { operation, .. } => {
+                f.debug_struct("LoginMethods").field("operation", operation).finish_non_exhaustive()
+            }
             Self::ReopenOAuthSignIn => f.write_str("ReopenOAuthSignIn"),
             Self::CancelOAuthSignIn => f.write_str("CancelOAuthSignIn"),
             Self::RecoverAccountWithCode {
@@ -818,14 +1179,32 @@ impl std::fmt::Debug for ClientAction {
                 .field("email", email)
                 .finish(),
             Self::CancelDevicePairing => f.write_str("CancelDevicePairing"),
-            Self::RespondDeviceJoin { id, approve } => f
-                .debug_struct("RespondDeviceJoin")
+            Self::CheckDeviceSponsors => f.write_str("CheckDeviceSponsors"),
+            Self::CreateMachineInvite => f.write_str("CreateMachineInvite"),
+            Self::PollMachineInvite { id, seen } => f
+                .debug_struct("PollMachineInvite")
                 .field("id", id)
-                .field("approve", approve)
+                .field("seen", seen)
+                .finish(),
+            Self::AnswerMachineInvite {
+                id,
+                machine,
+                accept,
+            } => f
+                .debug_struct("AnswerMachineInvite")
+                .field("id", id)
+                .field("machine", machine)
+                .field("accept", accept)
+                .finish(),
+            Self::CancelMachineInvite { id } => f
+                .debug_struct("CancelMachineInvite")
+                .field("id", id)
                 .finish(),
             Self::SignOut => f.write_str("SignOut"),
             Self::StartLocalDaemon => f.write_str("StartLocalDaemon"),
+            Self::SwitchLocalMachineAccount => f.write_str("SwitchLocalMachineAccount"),
             Self::ReconcileLocalMachine => f.write_str("ReconcileLocalMachine"),
+            Self::UpdateLocalMachine => f.write_str("UpdateLocalMachine"),
             Self::DeclineLocalMachine => f.write_str("DeclineLocalMachine"),
             Self::SwitchToDemo => f.write_str("SwitchToDemo"),
             Self::DismissToast { toast_id } => f
@@ -851,10 +1230,6 @@ pub enum LocalMachineReconcileOutcome {
     },
     /// Local daemon's machine device ID is revoked in this account's verified `DeviceList`; refused reuse/takeover.
     RefusedRevoked { device_id: String },
-    /// Local daemon is running in native local-only mode; preserved without overwriting local state.
-    PreservedLocalOnly { device_id: Option<String> },
-    /// No valid standalone TypeScript Bosun CLI (`bosun`) was found to auto-start.
-    CliUnavailable,
     /// The daemon would have to be started or paired, and the person has not agreed to that.
     AwaitingConsent,
     /// Not currently signed into a cloud account with a verified active device list.
@@ -900,28 +1275,55 @@ const COMMAND_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 /// The machine answers a clone when it is done, which takes minutes for a large repository.
 const CLONE_TIMEOUT: Duration = Duration::from_secs(600);
 
+fn first_message_command(thread: &str, text: &str) -> Value {
+    json!({ "op": "send", "thread": thread, "delivery": "new", "text": text })
+}
+
+/// The files of a `site` artifact. The page unpacks them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SiteArchive {
+    /// base64url.
+    pub archive: String,
+    pub entry: Option<String>,
+}
+
 /// Structured result returned by `ClientEngine::dispatch`.
 #[derive(Debug, Clone)]
 pub enum ActionOutcome {
     Ok,
     ThreadCreated { thread_id: String },
+    /// The thread is there, but its first message failed for the reason that `code` names.
+    ThreadCreatedUnsent { thread_id: String, code: String, error: String },
     /// One page of folders, as the machine sent it.
     Folders(Value),
+    /// The uncommitted changes in a thread's folder, or the diff of one file, as the machine sent it.
+    Workspace(Value),
+    /// A file, or a list of files as canonical JSON. A binary file has no bytes.
+    ProjectFile { format: String, bytes: Vec<u8>, truncated: bool },
     ProjectRegistered { project_id: String },
+    /// What a machine answered to a change, or to a question about what it keeps, as it sent it.
+    MachineAnswer(Value),
     /// What the old machine answered to a move, as it sent it. Null when it had nothing to add.
     ThreadMove(Value),
     ApprovalSigned { request_id: String, decision_id: String },
     ApprovalBatchSigned { count: usize, decision_ids: Vec<String> },
     /// `remember_skipped`: the target's rules changed meanwhile, so the decision counts for this task only.
     IncomingTaskDecided { remember_skipped: bool },
+    /// `failed` names the step that failed, and why.
+    StorageTested { checked_at: u64, failed: Option<(&'static str, &'static str)> },
+    /// Whether the paused work goes on right now.
+    LimitResumed { goes_on: bool },
+    /// The context that would go along with a subtask, as its machine sent it. Null for any other move.
+    SubtaskMoved { handoff: Value },
     ArtifactOpened(ArtifactSessionInfo),
     /// Verified artifact content for an inline preview: `html` for an `html` artifact, `text`
-    /// for `markdown` / `text`.
+    /// for `markdown` / `text`, `site` for the archive of a `site`.
     ArtifactPreview {
         artifact_id: String,
         version: u64,
         html: Option<String>,
         text: Option<String>,
+        site: Option<SiteArchive>,
     },
     SearchResults(Vec<SearchHit>),
     RelayConnecting,
@@ -937,12 +1339,25 @@ pub enum ActionOutcome {
         pair_v1: bool,
         has_passphrase_vault: bool,
     },
+    DeviceSponsors {
+        online: bool,
+        reachable: bool,
+        pair_v1: bool,
+    },
     PairingStarted {
         pairing_id: String,
         sas: String,
         expires_at_ms: u64,
         auto_completing: bool,
     },
+    /// The room is open. `locator` and `relay_url` are what the join command names.
+    MachineInviteCreated {
+        id: String,
+        locator: String,
+        relay_url: String,
+        expires_at_ms: u64,
+    },
+    MachineInvite(MachineInviteStage),
     /// Sign-in methods offered by an account service (`FetchAuthProviders`).
     AuthProviders {
         email: bool,
@@ -956,6 +1371,12 @@ pub enum ActionOutcome {
     },
     /// The user has not finished authorizing in the browser yet; poll again.
     OAuthPending,
+    /// The account service's answer about sign-in methods.
+    LoginMethods {
+        status: u16,
+        body: Value,
+        retry_after: Option<u64>,
+    },
     LocalMachineReconciled(LocalMachineReconcileOutcome),
     WakeJob(WakeJobView),
     WakeJobs(Vec<WakeJobView>),
@@ -1017,6 +1438,7 @@ const SETTING_ACCOUNT_PROFILE: &str = "account-profile-v0";
 const SETTING_LOCAL_MACHINE_ALLOWED: &str = "local-machine-allowed-v0";
 const SETTING_SYNC_DEVS: &str = "sync.devs.v0";
 const SETTING_SYNC_GRANTS: &str = "sync.grants.v0";
+const GRANTS_SAVE_EVERY: Duration = Duration::from_secs(1);
 const SETTING_SYNC_GRANT_CURSOR: &str = "sync.grant_cursor.v0";
 const SETTING_SYNC_DISCS: &str = "sync.discs.v0";
 const SETTING_SYNC_PENDING_META: &str = "sync.pending_meta.v0";
@@ -1035,7 +1457,7 @@ const MAX_ATTACHMENTS_PER_MESSAGE: usize = 16;
 
 /// Reads a device key from the credential store. This app stores the 32 raw bytes; the old desktop
 /// client stored them as base64url text under the same name.
-fn stored_device_key(value: &[u8]) -> Option<[u8; 32]> {
+pub(crate) fn stored_device_key(value: &[u8]) -> Option<[u8; 32]> {
     value.try_into().ok().or_else(|| {
         bosun_crypto::from_b64u_fixed(std::str::from_utf8(value).ok()?).ok()
     })
@@ -1291,10 +1713,12 @@ fn apply_artifact_record(d: &mut EngineData, thread_id: &str, record: ArtifactRe
             title: active.title.clone(),
             artifact_kind: active.kind,
             entry: active.entry.clone(),
+            files: active.files,
             byte_len: active.bytes,
             preview_url: kept_preview_url.filter(|_| unchanged),
             version,
             deleted: false,
+            replies: active.replies,
             ts_ms: active.updated_at,
         },
         ArtifactRecord::Deleted {
@@ -1308,10 +1732,12 @@ fn apply_artifact_record(d: &mut EngineData, thread_id: &str, record: ArtifactRe
             title: title.clone(),
             artifact_kind: *kind,
             entry: None,
+            files: None,
             byte_len: 0,
             preview_url: None,
             version,
             deleted: true,
+            replies: false,
             ts_ms: *updated_at,
         },
     };
@@ -1480,15 +1906,103 @@ struct PendingCommand {
     /// same id after a reconnect, and the relay drops the copy it already has.
     resend: Option<Value>,
     created: std::time::Instant,
+    /// Set for a file read, whose content arrives in frames beside the result.
+    file: Option<FileReply>,
+}
+
+const FILE_FRAME_BYTES: usize = 65_536;
+
+/// Hands a reply to the file read that waits for it. Gives back a reply to any other command.
+fn accept_file_reply(d: &mut EngineData, body: Value) -> Option<Value> {
+    let Some(reply_to) = body["replyTo"].as_str().map(str::to_owned) else {
+        return Some(body);
+    };
+    let Some(file) = d.pending_cmd_acks.get_mut(&reply_to).and_then(|p| p.file.as_mut()) else {
+        return Some(body);
+    };
+    if let Some(result) = file.accept(body)
+        && let Some(pending) = d.pending_cmd_acks.remove(&reply_to)
+    {
+        let _ = pending.waiter.send(result);
+    }
+    None
+}
+
+/// The artifact that a message was sent from. Anything else in the field is not shown.
+fn shown_via(data: &Value) -> Option<Value> {
+    let via = &data["via"];
+    let artifact = via["artifact"].as_str().filter(|id| crate::live_records::is_artifact_id(id))?;
+    let version = via["version"].as_u64().filter(|n| *n > 0)?;
+    (via["kind"] == "artifact").then(|| json!({ "artifact": artifact, "version": version }))
+}
+
+/// What the page may know of the files in a record: not where they are kept, and not their keys.
+fn shown_attachments(data: &Value) -> Vec<Value> {
+    data["attachments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|a| json!({ "id": a["id"], "name": a["name"], "size": a["size"], "mime": a["mime"] }))
+        .collect()
+}
+
+/// Collects the reply to one file read (docs/protocol.md §5.6).
+#[derive(Default)]
+struct FileReply {
+    limit: usize,
+    frames: BTreeMap<usize, Vec<u8>>,
+    result: Option<Value>,
+}
+
+impl FileReply {
+    /// `None` while parts are missing, then the result with its verified content in `file.data`.
+    fn accept(&mut self, body: Value) -> Option<Result<Value, CommandFailure>> {
+        let invalid = || Some(Err(CommandFailure::Rejected("invalid".into())));
+        if body["op"] == "result_frame" {
+            let (Some(seq), Some(data)) = (body["seq"].as_u64(), body["data"].as_str()) else {
+                return None;
+            };
+            let seq = usize::try_from(seq).ok().filter(|seq| *seq < self.limit / FILE_FRAME_BYTES)?;
+            let data = URL_SAFE_NO_PAD.decode(data).ok().filter(|d| d.len() <= FILE_FRAME_BYTES)?;
+            self.frames.entry(seq).or_insert(data);
+        } else if body["outcome"] == "accepted" {
+            self.result = Some(body);
+        } else {
+            return Some(Err(rejection(&body)));
+        }
+        let result = self.result.as_ref()?;
+        let (Some(count), Some(size)) = (result["blob"]["count"].as_u64(), result["blob"]["bytes"].as_u64()) else {
+            return invalid();
+        };
+        if size > self.limit as u64 || count != size.div_ceil(FILE_FRAME_BYTES as u64) {
+            return invalid();
+        }
+        if (self.frames.len() as u64) < count {
+            return None;
+        }
+        let content: Vec<u8> = std::mem::take(&mut self.frames).into_values().flatten().collect();
+        if content.len() as u64 != size
+            || result["blob"]["sha256"].as_str() != Some(b64u(&sha256(&content)).as_str())
+        {
+            return invalid();
+        }
+        let mut result = self.result.take()?;
+        result["file"]["data"] = json!(b64u(&content));
+        Some(Ok(result))
+    }
 }
 
 enum CommandFailure {
     Rejected(String),
+    Refused { code: String, retry_at: Option<i64>, detail: Option<String> },
     Moved { code: String, to: String },
     Unknown,
 }
 
 enum OutboundSyncAction {
+    OpenThread {
+        thread_id: String,
+    },
     SendRaw {
         raw: Value,
     },
@@ -1665,7 +2179,9 @@ fn oauth_poll_failure(err: AccountHttpError) -> EngineError {
 struct EngineData {
     mode: EngineMode,
     state: AppState,
-    thread_details: HashMap<String, ThreadDetailView>,
+    thread_details: thread_changes::ThreadDetails,
+    /// How often a window was told what there is.
+    looks: u64,
     artifact_blobs: HashMap<String, (String, Vec<u8>)>,
     /// Latest verified active version of each artifact keyed by `(thread_id, artifact_id)`.
     verified_artifacts: HashMap<(String, String), ActiveArtifact>,
@@ -1697,6 +2213,10 @@ struct EngineData {
     last_discs_after: Option<String>,
     /// Verified raw `grant` envelopes (sealed boxes, never plaintext keys) persisted for cold restart re-verification.
     verified_grant_envelopes: Vec<Value>,
+    grants_unsaved: bool,
+    grants_saved: Option<std::time::Instant>,
+    /// A task that saves them is waiting.
+    grants_save_due: bool,
     /// Latest verified raw `disc` envelope per machine author persisted for cold restart re-verification.
     verified_disc_envelopes: HashMap<String, Value>,
     /// Buffered out-of-order `dev` entries awaiting genesis/predecessor entries.
@@ -1706,9 +2226,11 @@ struct EngineData {
     /// Buffered `disc` envelopes awaiting account key grants in `Keyring`.
     pending_discoveries: Vec<Value>,
     /// Buffered `rec` envelopes awaiting thread key grants in `Keyring`.
-    pending_records: Vec<(String, Value)>,
+    pending_records: waiting_records::WaitingRecords,
     /// Thread IDs subscribed on the current Relay socket connection (cleared on reconnect).
     subscribed_threads: HashSet<String>,
+    /// The subscribed threads whose stored records have all arrived.
+    caught_up_threads: HashSet<String>,
     /// Latest verified `(epoch, seq, hash, frame_key)` applied per thread for chain verification & incremental resume.
     thread_record_heads: HashMap<String, (u64, u64, [u8; 32], String)>,
     /// Highest incoming message/card record position per thread for deterministic unread calculation.
@@ -1761,14 +2283,23 @@ struct EngineData {
     snapshots: snapshots::Snapshots,
     /// Authenticated HTTP account session retained solely for completing pending device approval.
     pending_account_session: Option<PendingAccountSession>,
+    /// Tells the sign-in that waits whether this computer may leave the account that refused it.
+    switch_answer: Option<oneshot::Sender<bool>>,
+    device_profiles: device_profiles::DeviceProfiles,
+    account_choices: account_choices::AccountChoices,
+    storage_log: user_storage::StorageLog,
     /// The single in-progress browser OAuth sign-in, if any.
     pending_oauth: Option<PendingOAuthSignIn>,
+    /// The HTTP session that changes sign-in methods. Lives in memory only.
+    login_methods_session: Option<Zeroizing<String>>,
     /// Active outgoing secondary-device pairing task (Mac as Joiner).
     active_pairing_join: Option<ActivePairingJoin>,
     /// Active incoming device-approval decision responders (Mac as Sponsor).
-    pending_join_responders: HashMap<String, oneshot::Sender<bool>>,
+    /// The open invite for a machine, if any.
+    machine_invite: Option<machine_invite::ActiveMachineInvite>,
     /// Deduplication set of rendezvous IDs already handled on this session.
     seen_join_announcements: HashSet<String>,
+    answered_sign_ins: handover::AnsweredSignIns,
     /// Verified local-mode account ID while connected directly to local `bosund` (`LocalOnly`).
     local_direct_account_id: Option<String>,
     /// Verified local daemon device ID while connected directly to local `bosund` (`LocalOnly`).
@@ -1784,7 +2315,6 @@ struct EngineData {
     local_machine_reconciled_key: Option<(String, String)>,
     local_machine_reconcile_in_flight: bool,
     /// Deduplication key for local-daemon startup/pairing/conflict notices on this session.
-    local_machine_last_notice_key: Option<String>,
     /// Authoritative running `run` item ID per thread so intermediate completed assistant
     /// commentary never clears `is_running` before the run reaches a terminal state.
     active_run_items: HashMap<String, String>,
@@ -1850,8 +2380,18 @@ struct EngineInner {
     oauth_browser_opener: Mutex<BrowserOpener>,
     /// Signalled when the browser brings an OAuth sign-in back to this machine.
     oauth_returned: Arc<Notify>,
+    /// Held by who replaces a daemon that gives no answer, until the new one runs.
+    daemon_replacement: tokio::sync::Mutex<()>,
+    /// A newer daemon waits for the work of the running one.
+    daemon_update_waits: std::sync::atomic::AtomicBool,
     tx: broadcast::Sender<AppState>,
     watch_tx: watch::Sender<AppState>,
+    direct: broadcast::Sender<DirectEvent>,
+    /// Held while this device removes another or changes the account key after a removal.
+    device_removal: Arc<tokio::sync::Mutex<()>>,
+    publishing: publish_website::PublishDesk,
+    /// Held while this computer is taken out of an account.
+    leaving: tokio::sync::Mutex<()>,
 }
 
 /// Thread-safe, cheaply cloneable Bosun Desktop client engine for GPUI.
@@ -1872,10 +2412,13 @@ impl ClientEngine {
         let hlc_clock = HlcClock::new(identity.device.clone());
 
         let inner = EngineInner {
+            leaving: Default::default(),
+            direct: broadcast::Sender::new(DIRECT_EVENTS),
             data: Mutex::new(EngineData {
                 mode: EngineMode::Demo,
                 state: world.state,
-                thread_details: world.thread_details,
+                looks: 0,
+                thread_details: world.thread_details.into(),
                 artifact_blobs: world.artifact_blobs,
                 verified_artifacts: HashMap::new(),
                 live_artifact_content: Vec::new(),
@@ -1892,12 +2435,16 @@ impl ClientEngine {
                 last_grants_after: None,
                 last_discs_after: None,
                 verified_grant_envelopes: Vec::new(),
+                grants_unsaved: false,
+                grants_saved: None,
+                grants_save_due: false,
                 verified_disc_envelopes: HashMap::new(),
                 pending_dev_entries: Vec::new(),
                 pending_grants: Vec::new(),
                 pending_discoveries: Vec::new(),
-                pending_records: Vec::new(),
+                pending_records: Default::default(),
                 subscribed_threads: HashSet::new(),
+                caught_up_threads: HashSet::new(),
                 thread_record_heads: HashMap::new(),
                 thread_latest_incoming_pos: HashMap::new(),
                 frame_replay: FrameReplayWindow::new(),
@@ -1923,11 +2470,17 @@ impl ClientEngine {
                 relay_thread_delete: false,
                 ended: Default::default(),
                 snapshots: Default::default(),
+                device_profiles: Default::default(),
+                account_choices: Default::default(),
+            storage_log: Default::default(),
                 pending_account_session: None,
+                switch_answer: None,
                 pending_oauth: None,
+                login_methods_session: None,
                 active_pairing_join: None,
-                pending_join_responders: HashMap::new(),
+                machine_invite: None,
                 seen_join_announcements: HashSet::new(),
+                answered_sign_ins: Default::default(),
                 local_direct_account_id: None,
                 local_direct_daemon_device: None,
                 local_machine_device_id: None,
@@ -1937,7 +2490,6 @@ impl ClientEngine {
                 bundled_cli_bin: None,
                 local_machine_reconciled_key: None,
                 local_machine_reconcile_in_flight: false,
-                local_machine_last_notice_key: None,
                 active_run_items: HashMap::new(),
                 wake_jobs_by_machine: HashMap::new(),
                 wake_owner_machine: HashMap::new(),
@@ -1951,8 +2503,12 @@ impl ClientEngine {
             artifact_host: ArtifactHost::new(),
             oauth_browser_opener: Mutex::new(Arc::new(open_in_system_browser) as BrowserOpener),
                 oauth_returned: Arc::default(),
+                daemon_replacement: tokio::sync::Mutex::default(),
+                daemon_update_waits: Default::default(),
             tx,
             watch_tx,
+            device_removal: Default::default(),
+            publishing: Default::default(),
         };
         Self {
             inner: Arc::new(inner),
@@ -2189,8 +2745,10 @@ impl ClientEngine {
         // Only enter `LocalOnly` when a local daemon is explicitly running in local-only mode
         // (`local_mode == true && !paired`). A Mac already paired via CLI (`paired == true`) or a
         // clean first run starts at `SignedOut` so the user signs in cleanly and reuses/enrolls.
-        let can_enter_local_only =
-            local_status.running && local_status.local_mode && !local_status.paired;
+        // A computer that was used without an account before goes straight back to that.
+        let first_run = local_use::FirstRun::load(&store)?;
+        let can_enter_local_only = !local_status.paired
+            && (first_run.local_use || (local_status.running && local_status.local_mode));
 
         let auth_state = match (effective_account_id.clone(), effective_email.clone()) {
             (Some(account_id), Some(email)) => AuthState::SignedIn {
@@ -2239,12 +2797,22 @@ impl ClientEngine {
                 installed_editors,
                 local_daemon_running: local_status.running,
                 local_machine_offer: None,
+                thread_deletion: false,
+                local_machine: Some(local_machine::this_computer()),
+                earlier_sign_in_unreadable: false,
+                earlier_sign_in_locked: false,
+                agent_setup_done: first_run.agent_setup_done,
+                account_switch: None,
+                usage_limit: None,
+                storage: None,
+                pending_account: first_run.pending_account,
                 default_workspace_mode: WorkspaceMode::Worktree,
                 default_permission_mode: PermissionMode::AutoEdit,
             },
-            pending_device_joins: vec![],
             removed_machine_ids: Vec::new(),
             deleted_thread_ids: Vec::new(),
+            server_away: false,
+            account_refusal: None,
             toasts: vec![],
         };
 
@@ -2257,7 +2825,8 @@ impl ClientEngine {
         let mut engine_data = EngineData {
             mode: EngineMode::Live,
             state,
-            thread_details: HashMap::new(),
+            looks: 0,
+            thread_details: Default::default(),
             artifact_blobs: HashMap::new(),
             verified_artifacts: HashMap::new(),
             live_artifact_content: Vec::new(),
@@ -2274,12 +2843,16 @@ impl ClientEngine {
             last_grants_after: None,
             last_discs_after: None,
             verified_grant_envelopes: Vec::new(),
+            grants_unsaved: false,
+            grants_saved: None,
+            grants_save_due: false,
             verified_disc_envelopes: HashMap::new(),
             pending_dev_entries: Vec::new(),
             pending_grants: Vec::new(),
             pending_discoveries: Vec::new(),
-            pending_records: Vec::new(),
+            pending_records: Default::default(),
             subscribed_threads: HashSet::new(),
+            caught_up_threads: HashSet::new(),
             thread_record_heads: HashMap::new(),
             thread_latest_incoming_pos: HashMap::new(),
             frame_replay: FrameReplayWindow::new(),
@@ -2305,11 +2878,17 @@ impl ClientEngine {
             relay_thread_delete: false,
             ended: Default::default(),
             snapshots: Default::default(),
+            device_profiles: Default::default(),
+            account_choices: Default::default(),
+            storage_log: Default::default(),
             pending_account_session: None,
+            switch_answer: None,
             pending_oauth: None,
+            login_methods_session: None,
             active_pairing_join: None,
-            pending_join_responders: HashMap::new(),
+            machine_invite: None,
             seen_join_announcements: HashSet::new(),
+            answered_sign_ins: Default::default(),
             local_direct_account_id: None,
             local_direct_daemon_device: None,
             local_machine_device_id: None,
@@ -2319,7 +2898,6 @@ impl ClientEngine {
             bundled_cli_bin: config.bundled_cli_bin,
             local_machine_reconciled_key: None,
             local_machine_reconcile_in_flight: false,
-            local_machine_last_notice_key: None,
             active_run_items: HashMap::new(),
             wake_jobs_by_machine: HashMap::new(),
             wake_owner_machine: HashMap::new(),
@@ -2344,14 +2922,20 @@ impl ClientEngine {
 
         Ok(Self {
             inner: Arc::new(EngineInner {
+                leaving: Default::default(),
+            direct: broadcast::Sender::new(DIRECT_EVENTS),
                 data: Mutex::new(engine_data),
                 store: Mutex::new(Some(store)),
                 credentials: config.credentials,
                 artifact_host: ArtifactHost::new(),
             oauth_browser_opener: Mutex::new(Arc::new(open_in_system_browser) as BrowserOpener),
                 oauth_returned: Arc::default(),
+                daemon_replacement: tokio::sync::Mutex::default(),
+                daemon_update_waits: Default::default(),
                 tx,
                 watch_tx,
+                device_removal: Default::default(),
+                publishing: Default::default(),
             }),
         })
     }
@@ -2402,26 +2986,17 @@ impl ClientEngine {
                 } else {
                     Vec::new()
                 };
-                let name = machine
-                    .map(|m| m.name.clone())
-                    .unwrap_or_else(|| {
-                        if is_current {
-                            "当前桌面设备".into()
-                        } else if role == "machine" {
-                            "运行机器".into()
-                        } else {
-                            "客户端设备".into()
-                        }
-                    });
-                let platform = machine
-                    .map(|m| m.platform.clone())
-                    .unwrap_or_else(|| {
-                        if is_current {
-                            "macOS".into()
-                        } else {
-                            "Client".into()
-                        }
-                    });
+                let profile = if is_current {
+                    Some(device_profiles::Profile::own())
+                } else {
+                    guard.device_profiles.get(dev_id).cloned()
+                };
+                let (name, platform) = match (machine, profile) {
+                    (Some(m), _) => (m.name.clone(), m.platform.clone()),
+                    (None, Some(profile)) => (profile.name, profile.platform),
+                    (None, None) if role == "machine" => ("运行机器".into(), String::new()),
+                    (None, None) => ("未命名设备".into(), "客户端".into()),
+                };
                 let online = machine
                     .map(|m| m.online)
                     .unwrap_or_else(|| {
@@ -2458,7 +3033,7 @@ impl ClientEngine {
     pub fn all_thread_details(&self) -> HashMap<String, ThreadDetailView> {
         let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = HashMap::with_capacity(guard.thread_details.len());
-        for (id, detail) in &guard.thread_details {
+        for (id, detail) in guard.thread_details.iter() {
             let mut copy = detail.clone();
             if let Some(summary) = guard.state.threads.iter().find(|t| t.id == *id) {
                 copy.summary = summary.clone();
@@ -2511,6 +3086,7 @@ impl ClientEngine {
                 old.close();
             }
             d.subscribed_threads.clear();
+            d.caught_up_threads.clear();
             if d.mode == EngineMode::Live {
                 d.state.connection_state = ConnectionState::Disconnected;
             }
@@ -2520,7 +3096,7 @@ impl ClientEngine {
 
     /// Finishes a sign-in once the account service has issued an HTTP session: looks the account
     /// up, stages / resumes first-device enrollment, re-joins through local keys or recovery sync,
-    /// or reports that another device has to approve this one. Shared by every sign-in method.
+    /// or reports that a device of the account has to hand over the keys. Shared by every sign-in method.
     async fn complete_account_sign_in(
         &self,
         client: &AccountHttpClient,
@@ -2531,6 +3107,11 @@ impl ClientEngine {
         let profile = client.get_account(&session.session_cookie).await?;
         let now_ms = Utc::now().timestamp_millis().max(0) as u64;
         let login_identity = session.email.trim().to_ascii_lowercase();
+        let next = profile.as_ref().map(|existing| existing.account_id.as_str());
+        if let Err(err) = self.agree_to_switch(next, &session.email).await {
+            let _ = client.sign_out(&session.session_cookie).await;
+            return Err(err);
+        }
 
         // 1. Inspect any resumable first-device stage in protected credentials BEFORE remote mutation.
         let mut staged_journal: Option<StagedFirstDeviceJournal> =
@@ -2753,12 +3334,17 @@ impl ClientEngine {
             };
 
             let mut joined: Option<(DeviceIdentity, Vec<Value>)> = None;
-            if let Some(dev) = existing_stored_device
-                && verify_device_on_relay_ws(&ws_url, &existing.account_id, &dev)
-                    .await
-                    .is_ok()
+            for dev in existing_stored_device
+                .into_iter()
+                .chain(self.account_device(&ws_url, &existing.account_id))
             {
-                joined = Some((dev, Vec::new()));
+                match verify_device_on_relay_ws(&ws_url, &existing.account_id, &dev).await {
+                    Ok(()) => {
+                        joined = Some((dev, Vec::new()));
+                        break;
+                    }
+                    Err(err) => self.forget_removed_device(&ws_url, &existing.account_id, &dev, &err),
+                }
             }
 
             // 2. Seamless re-login via OS Keychain / iCloud recovery-sync slot (zero recovery UI!).
@@ -2766,51 +3352,70 @@ impl ClientEngine {
                 && let Ok(Some(synced_code)) =
                     load_recovery_sync(self.inner.credentials.as_ref(), &existing.account_id)
             {
-                let fresh_device = create_device(DeviceRole::Client);
-                let prior_self = load_self_devices(
-                    self.inner.credentials.as_ref(),
-                    &ws_url,
-                    &existing.account_id,
-                );
-                add_self_device(
-                    self.inner.credentials.as_ref(),
-                    &ws_url,
-                    &existing.account_id,
-                    &fresh_device.device,
-                );
-                match recover_joined_device_ws(
-                    &ws_url,
-                    &existing.account_id,
-                    synced_code.as_str(),
-                    &fresh_device,
-                    &prior_self,
-                    now_ms,
-                )
-                .await
-                {
-                    Ok(entries) => {
-                        joined = Some((fresh_device, entries));
+                loop {
+                    let kept = self.account_device(&ws_url, &existing.account_id).is_some();
+                    let fresh_device = self.device_for_account(&ws_url, &existing.account_id);
+                    let prior_self = load_self_devices(
+                        self.inner.credentials.as_ref(),
+                        &ws_url,
+                        &existing.account_id,
+                    );
+                    add_self_device(
+                        self.inner.credentials.as_ref(),
+                        &ws_url,
+                        &existing.account_id,
+                        &fresh_device.device,
+                    );
+                    let recovered = recover_joined_device_ws(
+                        &ws_url,
+                        &existing.account_id,
+                        synced_code.as_str(),
+                        &fresh_device,
+                        &prior_self,
+                        now_ms,
+                    )
+                    .await;
+                    if let Err(err) = &recovered {
+                        self.forget_removed_device(&ws_url, &existing.account_id, &fresh_device, err);
                     }
-                    Err(RelayError::Crypto(msg))
-                        if msg.contains("invalid_recovery")
-                            || msg.contains("wrong_account") =>
-                    {
-                        clear_recovery_sync(
-                            self.inner.credentials.as_ref(),
-                            &existing.account_id,
-                        );
+                    match recovered {
+                        Ok(entries) => {
+                            joined = Some((fresh_device, entries));
+                        }
+                        Err(RelayError::Crypto(msg))
+                            if msg.contains("invalid_recovery")
+                                || msg.contains("wrong_account") =>
+                        {
+                            clear_recovery_sync(
+                                self.inner.credentials.as_ref(),
+                                &existing.account_id,
+                            );
+                        }
+                        // The account removed this device meanwhile, so it needs new keys.
+                        Err(_) if kept && self.account_device(&ws_url, &existing.account_id).is_none() => continue,
+                        // This computer's copy of the recovery key does not open the account now, for example
+                        // after the key was changed. A device that is online hands the keys over instead.
+                        Err(err @ RelayError::AuthFailed(_)) => {
+                            tracing::warn!(%err, "the kept recovery key does not open the account");
+                        }
+                        Err(err @ RelayError::Crypto(_)) if err.to_string().contains("missing_key") => {
+                            tracing::warn!(%err, "the kept recovery key does not open the account");
+                        }
+                        // The records of the account do not check out, or there is no connection.
+                        Err(err) => {
+                            tracing::warn!(%err, "signing in with the kept recovery key stopped");
+                            let _ = client.sign_out(&session.session_cookie).await;
+                            return Err(EngineError::Relay(err));
+                        }
                     }
-                    Err(err) => {
-                        let _ = client.sign_out(&session.session_cookie).await;
-                        return Err(EngineError::Relay(err));
-                    }
+                    break;
                 }
             }
 
             let Some((dev, entries)) = joined else {
                 // Cross-device or legacy recovery-only account without local keys or recovery sync:
                 // preserve account & data — never silently reset! Retain the authenticated HTTP
-                // session cookie so the user can request approval from an already-signed-in device.
+                // session cookie: a device of the account hands the keys over once one is online.
                 let old_session = {
                     let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
                     guard.pending_account_session.replace(PendingAccountSession {
@@ -2826,6 +3431,15 @@ impl ClientEngine {
                 {
                     let _ = old_client.sign_out(&old.session_cookie).await;
                 }
+                self.set_pending_account(Some(PendingAccountView {
+                    account_id: existing.account_id.clone(),
+                    email: session.email.clone(),
+                    service_url: http_origin.clone(),
+                    active: true,
+                    not_saved: false,
+                    joining: false,
+                    code: None,
+                }))?;
                 return Ok(ActionOutcome::EnrollmentRequired {
                     account_id: existing.account_id,
                     email: session.email,
@@ -2839,7 +3453,6 @@ impl ClientEngine {
         };
 
         let active_device_id = device.device.clone();
-        let _ = client.sign_out(&session.session_cookie).await;
         {
             let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
             guard.pending_account_session = None;
@@ -2885,6 +3498,7 @@ impl ClientEngine {
                 .credentials
                 .delete(&CredentialKey::FirstDeviceEnrollment)?;
         }
+        self.retire_sign_in_session(client.clone(), account_id.clone(), session.session_cookie);
         Ok(ActionOutcome::SignedIn {
             account_id,
             email: session.email,
@@ -2903,6 +3517,13 @@ impl ClientEngine {
             .oauth_browser_opener
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Arc::new(opener);
+    }
+
+    /// Keeps this computer from going to sleep while an agent works, or lets it.
+    pub fn set_keep_awake_when_running(&self, on: bool) -> Result<bool, power::PowerError> {
+        let mut d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+        d.state.settings.keep_awake_when_running = on;
+        sync_keep_awake(&d)
     }
 
     /// Waits until the browser brings an OAuth sign-in back, so the host can show its window again.
@@ -3118,10 +3739,114 @@ impl ClientEngine {
         }
     }
 
+    /// Refuses a requested secret, or deletes one that was provided.
+    async fn settle_secret(
+        &self,
+        thread_id: String,
+        request_id: String,
+        op: &str,
+    ) -> Result<ActionOutcome, EngineError> {
+        let (from, to) = match op {
+            "secret_delete" => (SecretRequestStatus::Submitted, SecretRequestStatus::Deleted),
+            _ => (SecretRequestStatus::Pending, SecretRequestStatus::Cancelled),
+        };
+        let (engine_mode, machine_id, wire, projected_item) = {
+            let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let detail = d
+                .thread_details
+                .get(&thread_id)
+                .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+            (
+                d.mode,
+                detail.summary.machine_id.clone(),
+                d.secret_wire
+                    .get(&(thread_id.clone(), request_id.clone()))
+                    .cloned(),
+                detail.timeline.iter().find_map(|item| match item {
+                    TimelineItemView::SecretRequest { id, request_id: rid, .. }
+                        if rid == &request_id || id == &request_id =>
+                    {
+                        Some(id.clone())
+                    }
+                    _ => None,
+                }),
+            )
+        };
+        if engine_mode == EngineMode::Live {
+            // The agent keeps waiting until the machine hears the refusal, and a secret is there until
+            // the machine deleted it, so the card only changes once the machine accepted it.
+            let body = match wire {
+                // The machine accepts it only when it repeats the request id and
+                // binding of the verified `secret_request` record.
+                Some(wire) => json!({
+                    "op": op,
+                    "thread": thread_id,
+                    "item": wire.item_id,
+                    "request": request_id,
+                    "bind": wire.bind,
+                    "origin": "user",
+                }),
+                // Let the machine judge a request this client has no verified record of;
+                // its refusal is returned to the caller.
+                None => json!({
+                    "op": op,
+                    "thread": thread_id,
+                    "item": projected_item.unwrap_or_else(|| request_id.clone()),
+                }),
+            };
+            self.send_live_command_and_await_ack(&machine_id, &body)
+                .await?;
+        }
+        self.mutate(|d| {
+            let detail = d
+                .thread_details
+                .get_mut(&thread_id)
+                .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+            let mut found = false;
+            for item in &mut detail.timeline {
+                if let TimelineItemView::SecretRequest {
+                    id,
+                    request_id: rid,
+                    status,
+                    ..
+                } = item
+                    && (rid == &request_id || id == &request_id)
+                {
+                    found = true;
+                    // In Live mode the machine's own record may already have replaced
+                    // the card; never overwrite a status it published.
+                    if *status == from {
+                        *status = to;
+                    } else if engine_mode == EngineMode::Demo {
+                        return Err(EngineError::CommandRejected(
+                            "already_resolved".into(),
+                        ));
+                    }
+                    break;
+                }
+            }
+            if !found && engine_mode == EngineMode::Demo {
+                return Err(EngineError::RequestNotFound(request_id));
+            }
+            recompute_attention(&mut d.state, &d.thread_details);
+            sync_selected_if_matches(d, &thread_id);
+            Ok(ActionOutcome::Ok)
+        })
+    }
+
     /// Dispatches a `ClientAction` and broadcasts any state transitions.
-    pub async fn dispatch(&self, action: ClientAction) -> Result<ActionOutcome, EngineError> {
+    pub fn dispatch(
+        &self,
+        action: ClientAction,
+    ) -> Pin<Box<dyn Future<Output = Result<ActionOutcome, EngineError>> + Send + '_>> {
+        // Its state is large: on the heap it does not fill the stack of whoever waits for it.
+        Box::pin(self.carry_out(action))
+    }
+
+    async fn carry_out(&self, action: ClientAction) -> Result<ActionOutcome, EngineError> {
         match action {
             ClientAction::SelectThread { thread_id } => {
+                let opened = thread_id.clone();
                 let mut outbound_meta_raw: Vec<(RelayHandle, String)> = Vec::new();
                 self.mutate(|d| {
                     if let Some(ref tid) = thread_id {
@@ -3177,6 +3902,10 @@ impl ClientEngine {
                 })?;
                 for (rh, raw_json) in outbound_meta_raw {
                     let _ = rh.submit_meta_raw(raw_json).await;
+                }
+                let relay = self.inner.data.lock().unwrap_or_else(|e| e.into_inner()).relay_handle.clone();
+                if let (Some(relay), Some(thread)) = (relay, opened) {
+                    let _ = relay.open_thread(thread).await;
                 }
                 Ok(ActionOutcome::Ok)
             }
@@ -3373,6 +4102,9 @@ impl ClientEngine {
                         id: msg_id.clone(),
                         text: text_owned.clone(),
                         attachments: att_names,
+                        files: vec![],
+                        steer: false,
+                        via: None,
                         ts_ms: ts,
                     });
                     detail.is_running = true;
@@ -3450,6 +4182,7 @@ impl ClientEngine {
                         text: format!("Steered active run: {text}"),
                         ts_ms: ts,
                         data: None,
+                        compaction: None,
                     });
                     detail.summary.updated_at_ms = ts;
                     sync_selected_if_matches(d, &thread_id);
@@ -3657,13 +4390,17 @@ impl ClientEngine {
                     }
                     d.thread_streams.remove(&thread_id);
                     d.active_run_items.remove(&thread_id);
-                    detail.timeline.push(TimelineItemView::Notice {
-                        id: format!("itm_int_{}", Uuid::new_v4().simple()),
-                        tone: NoticeTone::Warning,
-                        text: "你停止了这次运行".into(),
-                        ts_ms: now_ms(),
-                        data: None,
-                    });
+                    // The machine writes its own notice.
+                    if mode != EngineMode::Live {
+                        detail.timeline.push(TimelineItemView::Notice {
+                            id: format!("itm_int_{}", Uuid::new_v4().simple()),
+                            tone: NoticeTone::Info,
+                            text: "Interrupt requested".into(),
+                            ts_ms: now_ms(),
+                            data: Some(json!({ "code": "interrupt_requested" })),
+                            compaction: None,
+                        });
+                    }
                     recompute_attention(&mut d.state, &d.thread_details);
                     sync_selected_if_matches(d, &thread_id);
                     if !d.thread_details.values().any(|t| t.is_running) {
@@ -3675,7 +4412,7 @@ impl ClientEngine {
 
             ClientAction::CreateThread(req) => {
                 let ts = now_ms();
-                let initial_prompt = req.initial_prompt.clone();
+                let mut initial_prompt = req.initial_prompt.clone();
 
                 let (
                     engine_mode,
@@ -3694,13 +4431,11 @@ impl ClientEngine {
                         .ok_or_else(|| EngineError::MachineNotFound(req.machine_id.clone()))?
                         .clone();
 
-                    // Enforce Bosun iron rule: only visible runtimes may be used to start a thread.
-                    let rt = visible_runtimes(&machine)
-                        .into_iter()
-                        .find(|r| r.id == req.runtime)
-                        .ok_or_else(|| {
-                            EngineError::RuntimeUnavailable(req.runtime, req.machine_id.clone())
-                        })?;
+                    let rt = machine
+                        .runtimes
+                        .iter()
+                        .find(|r| r.id == req.runtime && r.may_start())
+                        .ok_or_else(|| EngineError::RuntimeUnavailable(req.runtime, machine.name.clone()))?;
 
                     let model = req
                         .model
@@ -3741,18 +4476,32 @@ impl ClientEngine {
                     )
                 };
 
+                let brief = req.brief.clone().filter(|_| req.home.is_some());
+                let keeps_brief = validated_machine_model.0.supports_thread_brief;
+                if !keeps_brief
+                    && let (Some(prompt), Some(text)) = (initial_prompt.as_mut(), brief.as_ref().and_then(|b| b["text"].as_str()))
+                    && !prompt.trim().is_empty()
+                {
+                    // Without a brief on the machine, only the first message carries the text.
+                    prompt.push_str("\n\n");
+                    prompt.push_str(text);
+                }
+
                 let is_scratch =
                     req.project_id.is_none() || req.workspace_mode == WorkspaceMode::Scratch;
-                let effective_mode = if req.runtime == RuntimeId::Agy {
-                    PermissionMode::ApprovalRequired
-                } else {
-                    let requested = canonical_permission_mode(req.permission_mode);
-                    match machine_cap {
-                        Some(cap) => PermissionMode::strictest(requested, cap),
-                        None => requested,
-                    }
+                let requested = match canonical_permission_mode(req.permission_mode) {
+                    // Antigravity can't be kept to reading.
+                    PermissionMode::ReadOnly if req.runtime == RuntimeId::Agy => PermissionMode::ApprovalRequired,
+                    mode => mode,
+                };
+                let effective_mode = match machine_cap {
+                    Some(cap) => PermissionMode::strictest(requested, cap),
+                    None if req.runtime == RuntimeId::Agy => PermissionMode::ApprovalRequired,
+                    None => requested,
                 };
 
+                let first_text = initial_prompt.as_ref().filter(|text| !text.trim().is_empty());
+                let mut first_message = None;
                 let thread_id = if engine_mode == EngineMode::Live {
                     let nonce = match &req.successor {
                         Some(successor) => successor.nonce.clone(),
@@ -3773,13 +4522,7 @@ impl ClientEngine {
                         },
                     );
                     if !is_scratch {
-                        body.insert(
-                            "workspace".into(),
-                            json!(match req.workspace_mode {
-                                WorkspaceMode::MainDir => "shared",
-                                WorkspaceMode::Worktree | WorkspaceMode::Scratch => "worktree",
-                            }),
-                        );
+                        body.extend(req.workspace_fields());
                     }
                     body.insert("runtime".into(), json!(runtime_wire_str(req.runtime)));
                     body.insert(
@@ -3811,6 +4554,17 @@ impl ClientEngine {
                     if let Some(context) = remote_context {
                         body.insert("context".into(), context);
                     }
+                    if keeps_brief && req.home.is_some() {
+                        if let Some(brief) = &brief {
+                            body.insert("brief".into(), json!({ "text": brief["text"], "by": brief["by"] }));
+                        }
+                        if let Some(ticket) = &req.ticket {
+                            body.insert("ticket".into(), json!(ticket));
+                        }
+                    }
+                    if !req.tickets.is_empty() && validated_machine_model.0.supports_project_tickets {
+                        body.insert("tickets".into(), json!(req.tickets));
+                    }
                     let mut timeout = COMMAND_ACK_TIMEOUT;
                     if let Some(successor) = &req.successor {
                         timeout = MOVE_TIMEOUT;
@@ -3820,24 +4574,41 @@ impl ClientEngine {
                             body.insert("context".into(), context.clone());
                         }
                     }
-                    self.send_live_command_within(
-                        &req.machine_id,
-                        &Value::Object(body),
-                        true,
-                        timeout,
-                    )
-                    .await?;
-                    if let Some(rh) = relay_handle_opt {
-                        let meta_resume = {
-                            let mut guard = self
-                                .inner
-                                .data
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            guard.subscribed_threads.insert(tid.clone());
-                            prepare_meta_resume_for_thread(&mut guard, &tid)
-                        };
-                        let _ = rh.subscribe_thread_with_meta(tid.clone(), 0, 0, meta_resume).await;
+                    let body = Value::Object(body);
+                    let mut create = Box::pin(self.send_live_command_within(&req.machine_id, &body, true, timeout));
+                    // The machine takes commands in order, so the message doesn't wait for the answer
+                    // to the first one. Without the thread it is refused.
+                    let mut sending = first_text.map(|text| {
+                        let (engine, machine) = (self.clone(), req.machine_id.clone());
+                        let message = first_message_command(&tid, text);
+                        Box::pin(async move {
+                            engine
+                                .send_live_command_within(&machine, &message, true, timeout + COMMAND_ACK_TIMEOUT)
+                                .await
+                        })
+                    });
+                    let mut answered = None;
+                    let created = loop {
+                        tokio::select! {
+                            biased;
+                            created = &mut create => break created,
+                            sent = async { sending.as_mut().expect("checked by the guard").await },
+                                if sending.is_some() && answered.is_none() => answered = Some(sent),
+                        }
+                    };
+                    drop(create);
+                    if answered.is_some() {
+                        sending = None;
+                    }
+                    if let Err(err) = created {
+                        if let Some(sending) = sending {
+                            tokio::spawn(sending);
+                        }
+                        return Err(err);
+                    }
+                    first_message = Some((sending, answered));
+                    if let Some(relay) = relay_handle_opt {
+                        self.follow_created_thread(relay, &tid).await;
                     }
                     tid
                 } else {
@@ -3908,6 +4679,10 @@ impl ClientEngine {
                             role: req.role.clone(),
                             home_thread_id: req.home.clone(),
                             created_at_ms: Some(ts),
+                            ticket_id: req.ticket.clone().filter(|_| req.home.is_some()),
+                            brief: brief.as_ref().filter(|_| keeps_brief).map(|brief| {
+                                json!({ "rev": 0, "text": brief["text"], "by": brief["by"], "ts": ts })
+                            }),
                             continues: req.successor.as_ref().and_then(|successor| {
                                 let old = successor.continues.get("thread")?;
                                 old.as_str().map(str::to_owned)
@@ -3922,10 +4697,17 @@ impl ClientEngine {
                         streaming_text: None,
                         streaming_reasoning: None,
                         is_running: false,
+                        is_starting: false,
                         queued_messages: vec![],
                         context_used_tokens: 0,
                         context_limit_tokens: 200_000,
+                        run_usage: vec![],
                         changed_files: vec![],
+                        item_runtimes: Default::default(),
+                        item_runs: Default::default(),
+                turns: Default::default(),
+                        attachment_refs: Default::default(),
+                        run_runtimes: Default::default(),
                     };
 
                     if !d.state.threads.iter().any(|t| t.id == thread_id) {
@@ -3938,7 +4720,40 @@ impl ClientEngine {
                     Ok(())
                 })?;
 
-                if let Some(prompt) = initial_prompt
+                if let Some((sending, answered)) = first_message {
+                    let mut sent = match (answered, sending) {
+                        (Some(sent), _) => Some(sent),
+                        (None, Some(sending)) => Some(sending.await),
+                        (None, None) => None,
+                    };
+                    if let (Some(text), Some(Err(EngineError::CommandRejected(reason)))) = (first_text, &sent)
+                        && reason == "unknown_thread"
+                    {
+                        // It got there before the thread, so it certainly did not run.
+                        let message = first_message_command(&thread_id, text);
+                        sent = Some(self.send_live_command_and_await_ack(&req.machine_id, &message).await);
+                    }
+                    if let Some(Err(err)) = sent {
+                        let code = match &err {
+                            EngineError::CommandRejected(reason) => reason.clone(),
+                            EngineError::DeliveryUnknown => "delivery_unknown".into(),
+                            EngineError::Relay(RelayError::Closed) => "offline".into(),
+                            EngineError::Store(err) => err.not_saved().unwrap_or("internal").into(),
+                            _ => "internal".into(),
+                        };
+                        match (&req.home, &req.ticket) {
+                            (Some(home), Some(ticket)) if keeps_brief => {
+                                self.close_started_ticket(home, ticket, &thread_id);
+                            }
+                            // The ticket is still the only copy of its text.
+                            _ => self.mutate(|d| {
+                                update_thread_summary(d, &thread_id, |summary| summary.project.ticket_id = None);
+                                Ok(())
+                            })?,
+                        }
+                        return Ok(ActionOutcome::ThreadCreatedUnsent { thread_id, code, error: err.to_string() });
+                    }
+                } else if let Some(prompt) = initial_prompt
                     && !prompt.trim().is_empty()
                 {
                     let _ = Box::pin(self.dispatch(ClientAction::SendMessage {
@@ -3949,8 +4764,13 @@ impl ClientEngine {
                     .await?;
                 }
 
+                if let (EngineMode::Live, Some(home), Some(ticket)) = (engine_mode, &req.home, &req.ticket) {
+                    self.close_started_ticket(home, ticket, &thread_id);
+                }
                 Ok(ActionOutcome::ThreadCreated { thread_id })
             }
+
+            ClientAction::ChangeTask { thread_id, change } => self.change_task(&thread_id, change).await,
 
             ClientAction::SetProjectContext {
                 thread_id,
@@ -4069,48 +4889,71 @@ impl ClientEngine {
                 self.directory_command(&machine_id, action).await
             }
 
+            ClientAction::GitHubCommand { thread_id, command } => {
+                self.github_command(&thread_id, &command).await.map(ActionOutcome::MachineAnswer)
+            }
+            ClientAction::ReadWorkspace { thread_id, path } => {
+                self.read_workspace(&thread_id, path).await
+            }
+
+            ClientAction::ReadProjectFile { thread_id, path, list, whole } => {
+                self.read_project_file(&thread_id, path, list, whole).await
+            }
+
+            ClientAction::ReadAttachment { thread_id, item_id, attachment_id } => {
+                self.read_attachment(&thread_id, &item_id, &attachment_id).await
+            }
+
             ClientAction::DecideApproval {
                 thread_id,
                 request_id,
                 decision,
                 feedback,
             } => {
-                let (mode, machine_id, bind_opt) = {
+                let (mode, machine_id, bind, profile) = {
                     let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
                     let detail = d
                         .thread_details
                         .get(&thread_id)
                         .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
-                    let bind = detail.timeline.iter().find_map(|item| {
+                    let signed = detail.timeline.iter().find_map(|item| {
                         if let TimelineItemView::ApprovalRequest {
                             request_id: rid,
                             bind,
+                            profile,
                             ..
                         } = item
                             && rid == &request_id
                         {
-                            bind.clone()
+                            Some((bind.clone().unwrap_or_default(), profile.clone()))
                         } else {
                             None
                         }
                     });
-                    (d.mode, detail.summary.machine_id.clone(), bind)
+                    let (bind, profile) = signed.unwrap_or_default();
+                    (d.mode, detail.summary.machine_id.clone(), bind, profile)
                 };
 
                 if mode == EngineMode::Live {
                     let (wire_decision, wire_scope) = match decision {
                         ApprovalDecision::AllowOnce => ("approve_once", "once"),
                         ApprovalDecision::AllowForSession => ("approve_session", "session"),
+                        ApprovalDecision::AllowForProject => ("approve_once", "project"),
+                        ApprovalDecision::AllowForMachine => ("approve_once", "machine"),
                         ApprovalDecision::Deny => ("decline", "once"),
+                        ApprovalDecision::StopTurn => ("cancel", "once"),
                     };
                     let mut payload = json!({
                         "op": "approve",
                         "thread": thread_id,
                         "request": request_id,
                         "decision": wire_decision,
-                        "bind": bind_opt.unwrap_or_default(),
+                        "bind": bind,
                         "scope": wire_scope,
                     });
+                    if let Some(profile) = profile {
+                        payload["profile"] = json!(profile);
+                    }
                     if let Some(fb) = feedback.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                         payload["feedback"] = json!(fb);
                     }
@@ -4314,6 +5157,7 @@ impl ClientEngine {
                             questions,
                             selected,
                             freeform_answer,
+                            answers: given,
                             answered,
                             skipped,
                             ..
@@ -4332,6 +5176,9 @@ impl ClientEngine {
                             }) {
                                 *selected = answer.selected.clone();
                                 *freeform_answer = answer.other.clone();
+                            }
+                            if let Some(answers) = &answers {
+                                *given = answers.clone();
                             }
                         }
                     }
@@ -4597,6 +5444,7 @@ impl ClientEngine {
                 model,
                 effort,
                 fast,
+                pause_id,
             } => {
                 let (engine_mode, machine_id, current_runtime, verified_header) = {
                     let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -4663,6 +5511,9 @@ impl ClientEngine {
                         }
                         if let Some(f) = fast {
                             body.insert("fast".into(), json!(f));
+                        }
+                        if let Some(pause) = pause_id {
+                            body.insert("pauseId".into(), json!(pause));
                         }
                         self.send_live_command_and_await_ack(&machine_id, &Value::Object(body))
                             .await?;
@@ -4870,6 +5721,7 @@ impl ClientEngine {
                         ),
                         ts_ms: now_ms(),
                         data: None,
+                        compaction: None,
                     });
                     recompute_attention(&mut d.state, &d.thread_details);
                     sync_selected_if_matches(d, &thread_id);
@@ -4877,92 +5729,12 @@ impl ClientEngine {
                 })
             }
 
-            ClientAction::DeclineSecret {
-                thread_id,
-                request_id,
-            } => {
-                let (engine_mode, machine_id, wire, projected_item) = {
-                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-                    let detail = d
-                        .thread_details
-                        .get(&thread_id)
-                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
-                    (
-                        d.mode,
-                        detail.summary.machine_id.clone(),
-                        d.secret_wire
-                            .get(&(thread_id.clone(), request_id.clone()))
-                            .cloned(),
-                        detail.timeline.iter().find_map(|item| match item {
-                            TimelineItemView::SecretRequest { id, request_id: rid, .. }
-                                if rid == &request_id || id == &request_id =>
-                            {
-                                Some(id.clone())
-                            }
-                            _ => None,
-                        }),
-                    )
-                };
-                if engine_mode == EngineMode::Live {
-                    // The agent keeps waiting until the machine hears the refusal, so the card
-                    // only changes once the machine accepted it.
-                    let body = match wire {
-                        // The machine accepts a refusal only when it repeats the request id and
-                        // binding of the verified `secret_request` record.
-                        Some(wire) => json!({
-                            "op": "secret_decline",
-                            "thread": thread_id,
-                            "item": wire.item_id,
-                            "request": request_id,
-                            "bind": wire.bind,
-                            "origin": "user",
-                        }),
-                        // Let the machine judge a request this client has no verified record of;
-                        // its refusal is returned to the caller.
-                        None => json!({
-                            "op": "secret_decline",
-                            "thread": thread_id,
-                            "item": projected_item.unwrap_or_else(|| request_id.clone()),
-                        }),
-                    };
-                    self.send_live_command_and_await_ack(&machine_id, &body)
-                        .await?;
-                }
-                self.mutate(|d| {
-                    let detail = d
-                        .thread_details
-                        .get_mut(&thread_id)
-                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
-                    let mut found = false;
-                    for item in &mut detail.timeline {
-                        if let TimelineItemView::SecretRequest {
-                            id,
-                            request_id: rid,
-                            status,
-                            ..
-                        } = item
-                            && (rid == &request_id || id == &request_id)
-                        {
-                            found = true;
-                            // In Live mode the machine's own record may already have replaced
-                            // the card; never overwrite a status it published.
-                            if *status == SecretRequestStatus::Pending {
-                                *status = SecretRequestStatus::Cancelled;
-                            } else if engine_mode == EngineMode::Demo {
-                                return Err(EngineError::CommandRejected(
-                                    "already_resolved".into(),
-                                ));
-                            }
-                            break;
-                        }
-                    }
-                    if !found && engine_mode == EngineMode::Demo {
-                        return Err(EngineError::RequestNotFound(request_id));
-                    }
-                    recompute_attention(&mut d.state, &d.thread_details);
-                    sync_selected_if_matches(d, &thread_id);
-                    Ok(ActionOutcome::Ok)
-                })
+            ClientAction::DeclineSecret { thread_id, request_id } => {
+                self.settle_secret(thread_id, request_id, "secret_decline").await
+            }
+
+            ClientAction::DeleteSecret { thread_id, request_id } => {
+                self.settle_secret(thread_id, request_id, "secret_delete").await
             }
 
             ClientAction::SetWorkspaceCleanup { machine_id, after } => {
@@ -4992,6 +5764,7 @@ impl ClientEngine {
                 thread_id,
                 subtask_id,
                 text,
+                question,
             } => {
                 if text.trim().is_empty() {
                     return Err(EngineError::InvalidInput(
@@ -5014,16 +5787,16 @@ impl ClientEngine {
                     (d.mode, mid)
                 };
                 if engine_mode == EngineMode::Live {
-                    self.send_live_command_and_await_ack(
-                        &parent_machine_id,
-                        &json!({
-                            "op": "task_send",
-                            "taskId": subtask_id,
-                            "thread": thread_id,
-                            "text": text,
-                        }),
-                    )
-                    .await?;
+                    let mut command = json!({
+                        "op": "task_send",
+                        "taskId": subtask_id,
+                        "thread": thread_id,
+                        "text": text,
+                    });
+                    if let Some(question) = question {
+                        command["question"] = json!(question);
+                    }
+                    self.send_live_command_and_await_ack(&parent_machine_id, &command).await?;
                 }
                 self.mutate(|d| {
                     let sub = d
@@ -5190,16 +5963,16 @@ impl ClientEngine {
                         .attempt_id
                         .clone()
                         .unwrap_or_else(|| format!("{subtask_id}.a{}", sub.attempt));
-                    let mode = canonical_permission_mode(
-                        sub.permission_mode.unwrap_or(PermissionMode::AutoEdit),
-                    );
-                    let digest = sub.retry_action_digest.clone().unwrap_or_else(|| {
-                        let pre = format!(
-                            "retry:{subtask_id}:{aid}:{}",
-                            permission_mode_wire_str(mode)
-                        );
-                        b64u(&sha256(pre.as_bytes()))
-                    });
+                    // The machine compares the digest with the action that it put on the card.
+                    let retry = sub.offers.as_ref().map(|offers| &offers["retry"]).filter(|retry| retry["action"].is_object());
+                    if d.mode == EngineMode::Live && retry.is_none() {
+                        return Err(EngineError::CommandRejected("already_closed".into()));
+                    }
+                    let digest = retry
+                        .map(|retry| bosun_crypto::canonical_bytes(&retry["action"]).map(|bytes| b64u(&sha256(&bytes))))
+                        .transpose()
+                        .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+                    let mode = retry.and_then(|retry| retry["mode"].as_str()).unwrap_or("auto_edit").to_owned();
                     (d.mode, mid, aid, digest, mode, sub.machine_online)
                 };
                 if engine_mode == EngineMode::Live {
@@ -5214,7 +5987,7 @@ impl ClientEngine {
                             "task": subtask_id,
                             "attempt": attempt_id,
                             "action": action_digest,
-                            "mode": permission_mode_wire_str(task_mode),
+                            "mode": task_mode,
                             "origin": "user",
                         }),
                     )
@@ -5231,8 +6004,10 @@ impl ClientEngine {
                         sub.blocking_reason = Some(format!("{} is offline", sub.machine_name));
                         return Ok(ActionOutcome::Ok);
                     }
-                    sub.attempt = sub.attempt.saturating_add(1);
-                    sub.attempt_id = Some(format!("{subtask_id}.a{}", sub.attempt));
+                    // The card of the new attempt can arrive before the answer to the command.
+                    if !sub.next_attempt(&attempt_id) {
+                        return Ok(ActionOutcome::Ok);
+                    }
                     sub.status = SubtaskStatus::Running;
                     sub.phase = "building".into();
                     sub.current_action = format!("正在进行第 {} 次尝试", sub.attempt);
@@ -5334,14 +6109,8 @@ impl ClientEngine {
                         "this kind of artifact has no inline preview; open it in the browser",
                     )
                 };
-                let inline = |kind: ArtifactKind| {
-                    matches!(
-                        kind,
-                        ArtifactKind::Html | ArtifactKind::Markdown | ArtifactKind::Text
-                    )
-                };
                 // Demo artifacts are answered from the built-in blobs; Live ones only after the
-                // kind is known to be previewable, so a site archive is never downloaded for this.
+                // record says that the page can show them, so nothing is downloaded in vain.
                 let demo = {
                     let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
                     if guard.mode == EngineMode::Demo {
@@ -5360,27 +6129,29 @@ impl ClientEngine {
                             })
                         });
                         let (kind, version) = shown.unwrap_or((ArtifactKind::Html, 1));
-                        Some((kind, version, Arc::new(bytes.clone())))
-                    } else if !inline(verified_artifact_in(&guard, &thread_id, &artifact_id)?.kind)
-                    {
-                        return Err(unsupported());
+                        Some((kind, version, None, Arc::new(bytes.clone())))
                     } else {
+                        let meta = verified_artifact_in(&guard, &thread_id, &artifact_id)?;
+                        if meta.kind == ArtifactKind::Site && meta.bytes > MAX_SITE_PREVIEW_BYTES {
+                            return Err(artifact_error("too_large", "the site is too large for a preview"));
+                        }
                         None
                     }
                 };
-                let (kind, version, bytes) = match demo {
+                let (kind, version, entry, bytes) = match demo {
                     Some(found) => found,
                     None => {
                         let (meta, bytes) =
                             self.load_live_artifact(&thread_id, &artifact_id).await?;
-                        (meta.kind, meta.version, bytes)
+                        (meta.kind, meta.version, meta.entry, bytes)
                     }
                 };
                 // Lossy, like the web client: an artifact with a stray byte still previews.
-                let content = String::from_utf8_lossy(&bytes).into_owned();
-                let (html, text) = match kind {
-                    ArtifactKind::Html => (Some(content), None),
-                    ArtifactKind::Markdown | ArtifactKind::Text => (None, Some(content)),
+                let content = || Some(String::from_utf8_lossy(&bytes).into_owned());
+                let (html, text, site) = match kind {
+                    ArtifactKind::Html => (content(), None, None),
+                    ArtifactKind::Markdown | ArtifactKind::Text => (None, content(), None),
+                    ArtifactKind::Site => (None, None, Some(SiteArchive { archive: URL_SAFE_NO_PAD.encode(bytes.as_slice()), entry })),
                     _ => return Err(unsupported()),
                 };
                 Ok(ActionOutcome::ArtifactPreview {
@@ -5388,6 +6159,7 @@ impl ClientEngine {
                     version,
                     html,
                     text,
+                    site,
                 })
             }
 
@@ -5395,21 +6167,53 @@ impl ClientEngine {
                 machine_id,
                 runtime,
                 enabled,
-            } => self.mutate(|d| {
-                let machine = d
-                    .state
-                    .machines
-                    .iter_mut()
-                    .find(|m| m.id == machine_id)
-                    .ok_or_else(|| EngineError::MachineNotFound(machine_id.clone()))?;
-                let rt = machine
-                    .runtimes
-                    .iter_mut()
-                    .find(|r| r.id == runtime)
-                    .ok_or_else(|| EngineError::RuntimeUnavailable(runtime, machine_id.clone()))?;
-                rt.enabled = enabled;
-                Ok(ActionOutcome::Ok)
-            }),
+            } => {
+                let command = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let machine = d
+                        .state
+                        .machines
+                        .iter()
+                        .find(|m| m.id == machine_id)
+                        .ok_or_else(|| EngineError::MachineNotFound(machine_id.clone()))?;
+                    let mut command = json!({
+                        "op": "machine_runtime_set",
+                        "runtime": runtime.as_str(),
+                        "enabled": enabled,
+                        "expiresAt": now_ms() + MACHINE_SETTING_TTL_MS,
+                    });
+                    if let Some(revision) = machine.reported.as_ref()
+                        .and_then(|r| r.pointer("/machineSettings/runtimePreferences/revision"))
+                    {
+                        command["ifRevision"] = revision.clone();
+                    }
+                    (d.mode == EngineMode::Live).then_some(command)
+                };
+                if let Some(command) = command {
+                    self.change_machine(&machine_id, &command).await?;
+                }
+                self.mutate(|d| {
+                    let machine = d
+                        .state
+                        .machines
+                        .iter_mut()
+                        .find(|m| m.id == machine_id)
+                        .ok_or_else(|| EngineError::MachineNotFound(machine_id.clone()))?;
+                    let rt = machine
+                        .runtimes
+                        .iter_mut()
+                        .find(|r| r.id == runtime)
+                        .ok_or_else(|| EngineError::RuntimeUnavailable(runtime, machine.name.clone()))?;
+                    rt.enabled = enabled;
+                    Ok(ActionOutcome::Ok)
+                })
+            }
+
+            ClientAction::ChangeMachine { machine_id, command } => {
+                self.change_machine(&machine_id, &command).await.map(ActionOutcome::MachineAnswer)
+            }
+
+            ClientAction::RemoveDevice { device_id } => self.remove_device(&device_id).await,
 
             ClientAction::CompleteOnboarding => self.mutate(|d| {
                 d.state.onboarding_completed = true;
@@ -5576,6 +6380,24 @@ impl ClientEngine {
                 Ok(ActionOutcome::Ok)
             }
 
+            ClientAction::UnlockEarlierSignIn => self.unlock_earlier_sign_in().await,
+
+            ClientAction::StartLocalUse | ClientAction::LeaveAccountForLocalUse => {
+                let leave = matches!(action, ClientAction::LeaveAccountForLocalUse);
+                self.start_local_use(leave).await?;
+                Ok(ActionOutcome::Ok)
+            }
+
+            ClientAction::FinishAgentSetup => {
+                self.finish_agent_setup()?;
+                Ok(ActionOutcome::Ok)
+            }
+
+            ClientAction::ForgetPendingAccount => {
+                self.forget_pending_account().await?;
+                Ok(ActionOutcome::Ok)
+            }
+
             ClientAction::SendEmailOtp { service_url, email } => {
                 let (http_origin, _) = normalize_service_endpoints(&service_url)?;
                 let client = AccountHttpClient::new(&http_origin)?;
@@ -5593,6 +6415,7 @@ impl ClientEngine {
                 let session = client.verify_email_otp(email.trim(), otp.trim()).await?;
                 self.complete_account_sign_in(&client, session, http_origin, ws_url)
                     .await
+                    .map_err(|err| EngineError::SignInUnfinished(Box::new(err)))
             }
 
             ClientAction::FetchAuthProviders { service_url } => {
@@ -5605,6 +6428,8 @@ impl ClientEngine {
             } => self.start_oauth_sign_in(&service_url, &provider).await,
 
             ClientAction::PollOAuthSignIn => self.poll_oauth_sign_in().await,
+
+            ClientAction::LoginMethods { operation, body } => self.login_methods(&operation, body).await,
 
             ClientAction::ReopenOAuthSignIn => {
                 let start_url = {
@@ -5640,6 +6465,7 @@ impl ClientEngine {
                 let now_ms = Utc::now().timestamp_millis().max(0) as u64;
                 let fresh_device = create_device(DeviceRole::Client);
                 let trimmed_account = account_id.trim();
+                self.agree_to_switch(Some(trimmed_account), email.as_deref().unwrap_or_default()).await?;
                 let prior_self = load_self_devices(
                     self.inner.credentials.as_ref(),
                     &ws_url,
@@ -5721,7 +6547,7 @@ impl ClientEngine {
                     }
                     let Some(pending) = guard.pending_account_session.as_ref() else {
                         return Err(EngineError::InvalidInput(
-                            "登录验证会话已失效，请重新验证邮箱验证码后再请求批准".into(),
+                            "登录已过期，请重新登录。".into(),
                         ));
                     };
                     if pending.account_id != trimmed_account
@@ -5729,7 +6555,7 @@ impl ClientEngine {
                         || pending.ws_url != req_ws_url
                     {
                         return Err(EngineError::InvalidInput(
-                            "账号或服务器地址已变更，请重新验证邮箱验证码".into(),
+                            "账号或服务器地址已变更，请重新登录。".into(),
                         ));
                     }
                     let mail = email
@@ -5743,20 +6569,19 @@ impl ClientEngine {
                     )
                 };
 
-                let fresh_device = create_device(DeviceRole::Client);
-                let device_name = std::env::var("HOSTNAME")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "Bosun Mac".to_owned());
-                let platform = if cfg!(target_os = "macos") {
-                    "macos"
-                } else {
-                    std::env::consts::OS
-                }
-                .to_owned();
+                // The same keys at every attempt, so this computer is one device of the account.
+                let fresh_device = self.device_for_account(&ws_url, &trimmed_account);
+                save_account_device(
+                    self.inner.credentials.as_ref(),
+                    &ws_url,
+                    &trimmed_account,
+                    &fresh_device,
+                )?;
+                let device_name = crate::device_name::computer_name();
+                let platform = crate::device_name::platform_label().to_owned();
 
                 let (sas_tx, sas_rx) = oneshot::channel();
-                let (cancel_tx, cancel_rx) = oneshot::channel();
+                let (cancel_tx, mut cancel_rx) = oneshot::channel();
                 let engine = self.clone();
                 let bg_http_origin = http_origin.clone();
                 let bg_ws_url = ws_url.clone();
@@ -5766,7 +6591,7 @@ impl ClientEngine {
                 let bg_device = fresh_device.clone();
 
                 let handle = tokio::spawn(async move {
-                    let res = run_pair_joiner_ws(
+                    let session = match open_pair_joiner_ws(
                         &bg_http_origin,
                         &bg_ws_url,
                         bg_cookie.as_str(),
@@ -5774,7 +6599,24 @@ impl ClientEngine {
                         &bg_device,
                         &device_name,
                         &platform,
-                        sas_tx,
+                        &mut cancel_rx,
+                    )
+                    .await
+                    {
+                        Ok(session) => session,
+                        Err(err) => {
+                            let _ = sas_tx.send(Err(err));
+                            return;
+                        }
+                    };
+                    let _ = sas_tx.send(Ok(session.prompt.clone()));
+                    let res = finish_pair_joiner_ws(
+                        session,
+                        &bg_ws_url,
+                        &bg_account,
+                        &bg_device,
+                        &device_name,
+                        &platform,
                         cancel_rx,
                     )
                     .await;
@@ -5792,53 +6634,23 @@ impl ClientEngine {
                             {
                                 let _ = c.sign_out(&old.session_cookie).await;
                             }
-                            if let Err(err) = engine.finalize_live_sign_in(
+                            if engine.finalize_live_sign_in(
                                 &bg_account,
                                 &bg_email,
                                 &bg_http_origin,
                                 &bg_ws_url,
                                 bg_device,
                                 &verified_entries,
-                            ) {
-                                let _ = engine.mutate(|d| {
-                                    push_toast(
-                                        &mut d.state,
-                                        NoticeTone::Error,
-                                        "新设备初始化失败".into(),
-                                        Some(err.to_string()),
-                                    );
-                                    Ok(())
-                                });
+                            )
+                            .is_err()
+                            {
+                                engine.sign_in_not_saved();
                                 return;
                             }
-                            add_self_device(
-                                engine.inner.credentials.as_ref(),
-                                &bg_ws_url,
-                                &bg_account,
-                                &active_dev_id,
-                            );
+                            engine.replace_own_devices(&bg_ws_url, &bg_account, &active_dev_id).await;
                         }
                         Err(err) => {
-                            let msg = err.to_string();
-                            let _ = engine.mutate(|d| {
-                                d.active_pairing_join = None;
-                                if !msg.contains("cancelled") {
-                                    let title = if msg.contains("declined") {
-                                        "已登录设备拒绝了此次登录请求"
-                                    } else if msg.contains("expired") {
-                                        "设备批准请求已过期，请重新发起"
-                                    } else {
-                                        "设备批准未完成"
-                                    };
-                                    push_toast(
-                                        &mut d.state,
-                                        NoticeTone::Error,
-                                        title.into(),
-                                        Some(msg.clone()),
-                                    );
-                                }
-                                Ok(())
-                            });
+                            engine.handover_failed(&bg_ws_url, &bg_account, &bg_device, &err);
                         }
                     }
                 });
@@ -5851,23 +6663,29 @@ impl ClientEngine {
                     });
                 }
 
-                match sas_rx.await {
+                let answer = sas_rx.await;
+                self.set_joining(answer.as_ref().ok().and_then(|a| a.as_ref().ok()).map(|prompt| prompt.sas.clone()));
+                match answer {
                     Ok(Ok(prompt)) => Ok(ActionOutcome::PairingStarted {
                         pairing_id: prompt.pairing_id,
                         sas: prompt.sas,
                         expires_at_ms: prompt.expires_at_ms,
                         auto_completing: prompt.auto_completing,
                     }),
-                    Ok(Err(msg)) => {
+                    Ok(Err(err)) => {
+                        tracing::warn!(%err, "no device of the account answered this sign-in");
                         let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
                         guard.active_pairing_join = None;
-                        Err(EngineError::InvalidInput(msg))
+                        Err(match err {
+                            JoinRequestError::Account(err) => EngineError::AccountHttp(err),
+                            JoinRequestError::Relay(err) => EngineError::Relay(err),
+                        })
                     }
                     Err(_) => {
                         let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
                         guard.active_pairing_join = None;
                         Err(EngineError::InvalidInput(
-                            "未收到已登录设备响应，请确认另一台设备保持在线后重试".into(),
+                            "账号里的电脑没有回应，会自动再试。".into(),
                         ))
                     }
                 }
@@ -5881,25 +6699,128 @@ impl ClientEngine {
                     }
                     active.handle.abort();
                 }
+                drop(guard);
+                self.set_joining(None);
                 Ok(ActionOutcome::Ok)
             }
 
-            ClientAction::RespondDeviceJoin { id, approve } => {
-                let responder = self.mutate(|d| {
-                    d.state.pending_device_joins.retain(|j| j.id != id);
-                    Ok(d.pending_join_responders.remove(&id))
-                })?;
-                match responder {
-                    Some(tx) => {
-                        let _ = tx.send(approve);
-                        Ok(ActionOutcome::Ok)
-                    }
-                    None => Err(EngineError::RequestNotFound(id)),
-                }
+            ClientAction::CheckDeviceSponsors => {
+                let (http_origin, account_id, session_cookie) = {
+                    let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(pending) = guard.pending_account_session.as_ref() else {
+                        return Err(EngineError::InvalidInput(
+                            "登录会话已过期，请重新登录。".into(),
+                        ));
+                    };
+                    (
+                        pending.http_origin.clone(),
+                        pending.account_id.clone(),
+                        pending.session_cookie.clone(),
+                    )
+                };
+                let profile = AccountHttpClient::new(&http_origin)?
+                    .get_account(&session_cookie)
+                    .await
+                    .inspect_err(|err| {
+                        if matches!(err, AccountHttpError::HttpStatus { status: 401, .. }) {
+                            self.expire_pending_account();
+                        }
+                    })?
+                    .filter(|profile| profile.account_id == account_id)
+                    .ok_or_else(|| {
+                        EngineError::InvalidInput("登录会话已变更，请重新登录。".into())
+                    })?;
+                Ok(ActionOutcome::DeviceSponsors {
+                    online: profile.sponsor_online,
+                    reachable: profile.sponsor_reachable,
+                    pair_v1: profile.pair_v1,
+                })
+            }
+
+            ClientAction::SwitchLocalMachineAccount => self.switch_local_machine_account().await,
+
+
+            ClientAction::CreateMachineInvite => self.create_machine_invite().await,
+
+            ClientAction::PollMachineInvite { id, seen } => {
+                self.poll_machine_invite(&id, seen.as_deref()).await
+            }
+
+            ClientAction::AnswerMachineInvite {
+                id,
+                machine,
+                accept,
+            } => self.answer_machine_invite(&id, machine.as_deref(), accept),
+
+            ClientAction::CancelMachineInvite { id } => {
+                self.cancel_machine_invite(&id);
+                Ok(ActionOutcome::Ok)
             }
 
             ClientAction::SignOut => {
-                self.sign_out_live()?;
+                self.sign_out_here().await?;
+                Ok(ActionOutcome::Ok)
+            }
+
+            ClientAction::AnswerAccountSwitch { accept } => {
+                self.answer_switch(accept);
+                Ok(ActionOutcome::Ok)
+            }
+            ClientAction::SetUsageLimitChoice { on_limit, subtasks } => {
+                self.set_usage_limit_choice(on_limit.as_deref(), subtasks).await?;
+                Ok(ActionOutcome::Ok)
+            }
+            ClientAction::TestStorage { draft, rotate_only } => Ok(self.test_storage(draft, rotate_only).await),
+            ClientAction::SaveStorage { draft, rotate_only } => {
+                self.save_storage(draft, rotate_only).await?;
+                Ok(ActionOutcome::Ok)
+            }
+            ClientAction::SwitchStorage { enabled } => {
+                self.switch_storage(enabled).await?;
+                Ok(ActionOutcome::Ok)
+            }
+            ClientAction::DeleteStorage => {
+                self.delete_storage().await?;
+                Ok(ActionOutcome::Ok)
+            }
+            ClientAction::ResumeLimit(resume) => {
+                let mut payload = serde_json::to_value(&resume).map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+                payload["op"] = json!("limit_resume");
+                payload["origin"] = json!("user");
+                if let Some(fields) = payload.as_object_mut() {
+                    fields.remove("machineId");
+                }
+                let (_, result) = self.send_live_command_within(&resume.machine_id, &payload, false, MOVE_TIMEOUT).await?;
+                Ok(ActionOutcome::LimitResumed { goes_on: result["disposition"] == "dispatched" || result["run"].is_string() })
+            }
+            ClientAction::ForkThread(fork) => {
+                let thread_id = self.fork_thread(&fork).await?;
+                Ok(ActionOutcome::ThreadCreated { thread_id })
+            }
+            ClientAction::SettleFork(settlement) => {
+                let mut payload = serde_json::to_value(&settlement).map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+                payload["op"] = json!("thread_fork_seed_settle");
+                let machine = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let detail = d.thread_details.get(&settlement.thread);
+                    detail.ok_or_else(|| EngineError::ThreadNotFound(settlement.thread.clone()))?.summary.machine_id.clone()
+                };
+                self.send_live_command_and_await_ack(&machine, &payload).await?;
+                Ok(ActionOutcome::Ok)
+            }
+            ClientAction::MoveSubtask(command) => {
+                let machine = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let detail = d.thread_details.get(command.thread());
+                    detail.ok_or_else(|| EngineError::ThreadNotFound(command.thread().to_owned()))?.summary.machine_id.clone()
+                };
+                let payload = serde_json::to_value(&command).map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+                let preview = matches!(command, SubtaskMove::TaskHandoffPreview { .. });
+                let (_, result) = self.send_live_command_and_await_ack_opts(&machine, &payload, !preview).await?;
+                Ok(ActionOutcome::SubtaskMoved { handoff: result["handoff"].clone() })
+            }
+            ClientAction::DeleteAccountCopies => {
+                self.delete_account_copies()?;
                 Ok(ActionOutcome::Ok)
             }
 
@@ -5913,8 +6834,12 @@ impl ClientEngine {
             }
 
             ClientAction::ReconcileLocalMachine => {
-                let outcome = self.reconcile_local_machine().await?;
-                Ok(ActionOutcome::LocalMachineReconciled(outcome))
+                Ok(ActionOutcome::LocalMachineReconciled(self.connect_local_machine().await?))
+            }
+
+            ClientAction::UpdateLocalMachine => {
+                self.update_local_machine().await?;
+                Ok(ActionOutcome::Ok)
             }
 
             ClientAction::DeclineLocalMachine => {
@@ -5934,19 +6859,19 @@ impl ClientEngine {
                 }
                 let world = build_demo_world();
                 d.mode = EngineMode::Demo;
+                d.machine_invite = None;
                 d.local_direct_account_id = None;
                 d.local_direct_daemon_device = None;
                 d.local_machine_device_id = None;
                 d.local_machine_reconciled_key = None;
                 d.local_machine_reconcile_in_flight = false;
-                d.local_machine_last_notice_key = None;
                 d.state.settings.local_machine_offer = None;
                 d.active_run_items.clear();
                 d.wake_jobs_by_machine.clear();
                 d.wake_owner_machine.clear();
                 d.wake_mutation_gen.clear();
                 d.state = world.state;
-                d.thread_details = world.thread_details;
+                d.thread_details.replace(world.thread_details);
                 d.artifact_blobs = world.artifact_blobs;
                 clear_live_artifacts(d);
                 Ok(ActionOutcome::Ok)
@@ -5967,6 +6892,10 @@ impl ClientEngine {
             d.mode = EngineMode::Live;
             d.local_direct_account_id = None;
             d.local_direct_daemon_device = None;
+            // A reconnect keeps the invite. It has its own socket, but only on the relay it names.
+            if d.state.settings.relay_url != relay_url {
+                d.machine_invite = None;
+            }
             d.state.settings.relay_url = relay_url.clone();
             d.state.connection_state = ConnectionState::Connecting;
             if let Some(old) = d.relay_handle.take() {
@@ -5984,6 +6913,7 @@ impl ClientEngine {
                 d.device_list = DeviceList::new(&account_id).ok();
                 d.keyring = Some(Keyring::new(&account_id));
                 d.local_device_revoked = false;
+                d.state.account_refusal = None;
                 d.devs_synced = false;
                 d.last_devs_after = None;
                 d.grant_cursor = 0;
@@ -6017,6 +6947,7 @@ impl ClientEngine {
                 d.state.wake_jobs.clear();
             }
             d.subscribed_threads.clear();
+            d.caught_up_threads.clear();
             d.thread_meta_subs.clear();
             Ok((account_id, d.identity.clone(), d.dev_token.clone()))
         })?;
@@ -6030,16 +6961,30 @@ impl ClientEngine {
             backoff: BackoffSchedule::default(),
             handshake_timeout: Duration::from_secs(10),
         };
-        let (handle, mut events) = RelayClient::spawn(cfg)?;
+        #[cfg(unix)]
+        let socket = {
+            let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let signed_in = matches!(d.state.auth_state, AuthState::SignedIn { .. });
+            editor::resolve_local_socket_dir(d.local_socket_dir.as_deref())
+                .filter(|_| signed_in)
+                .map(|dir| dir.join("local-relay.sock"))
+        };
+        #[cfg(not(unix))]
+        let socket: Option<PathBuf> = None;
+        let (handle, mut events) = match socket {
+            #[cfg(unix)]
+            Some(socket) => spawn_account_link(cfg, socket)?,
+            _ => RelayClient::spawn(cfg)?,
+        };
         {
             let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-            guard.relay_handle = Some(handle);
+            guard.relay_handle = Some(handle.clone());
         }
 
         let engine = self.clone();
         tokio::spawn(async move {
             while let Some(ev) = events.recv().await {
-                engine.handle_relay_event(ev);
+                engine.handle_relay_event(&handle, ev);
             }
         });
         Ok(())
@@ -6080,11 +7025,17 @@ impl ClientEngine {
             d.device_list = DeviceList::new(&prep.account_id).ok();
             d.keyring = Some(Keyring::new(&prep.account_id));
             d.local_device_revoked = false;
+            d.state.account_refusal = None;
             d.devs_synced = false;
             d.last_devs_after = None;
             d.grant_cursor = 0;
             d.ended = Default::default();
             d.snapshots = Default::default();
+            d.device_profiles = Default::default();
+            d.account_choices = Default::default();
+            d.state.settings.usage_limit = None;
+            d.storage_log = Default::default();
+            d.state.settings.storage = None;
             d.state.removed_machine_ids.clear();
             d.state.deleted_thread_ids.clear();
             d.last_grants_after = None;
@@ -6096,6 +7047,7 @@ impl ClientEngine {
             d.pending_discoveries.clear();
             d.pending_records.clear();
             d.subscribed_threads.clear();
+            d.caught_up_threads.clear();
             d.thread_record_heads.clear();
             d.thread_latest_incoming_pos.clear();
             d.thread_streams.clear();
@@ -6133,13 +7085,13 @@ impl ClientEngine {
         )?;
         {
             let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-            guard.relay_handle = Some(handle);
+            guard.relay_handle = Some(handle.clone());
         }
 
         let engine = self.clone();
         tokio::spawn(async move {
             while let Some(ev) = events.recv().await {
-                engine.handle_relay_event(ev);
+                engine.handle_relay_event(&handle, ev);
             }
         });
         Ok(())
@@ -6601,6 +7553,7 @@ impl ClientEngine {
         self.inner
             .credentials
             .set_bytes(&CredentialKey::DeviceEncryption, &device.box_secret)?;
+        let _ = save_account_device(self.inner.credentials.as_ref(), relay_url, account_id, &device);
 
         {
             let mut store_guard = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -6633,6 +7586,8 @@ impl ClientEngine {
             DeviceList::new(account_id).ok()
         };
 
+        self.forget_local_use();
+        self.set_pending_account(None)?;
         self.mutate(|d| {
             for (_, h) in d.active_stream_tasks.drain() {
                 h.abort();
@@ -6640,13 +7595,15 @@ impl ClientEngine {
             if let Some(old) = d.relay_handle.take() {
                 old.close();
             }
+            if matches!(d.state.auth_state, AuthState::LocalOnly) {
+                local_use::clear_local_workspace(d);
+            }
             d.mode = EngineMode::Live;
             d.local_direct_account_id = None;
             d.local_direct_daemon_device = None;
             d.local_machine_device_id = None;
             d.local_machine_reconciled_key = None;
             d.local_machine_reconcile_in_flight = false;
-            d.local_machine_last_notice_key = None;
             d.state.settings.local_machine_offer = None;
             d.active_run_items.clear();
             d.wake_jobs_by_machine.clear();
@@ -6654,10 +7611,12 @@ impl ClientEngine {
             d.wake_mutation_gen.clear();
             d.state.wake_jobs.clear();
             d.identity = device.clone();
+            d.machine_invite = None;
             d.hlc_clock = HlcClock::new(device.device.clone());
             d.device_list = verified_list;
             d.keyring = Some(Keyring::new(account_id));
             d.local_device_revoked = false;
+            d.state.account_refusal = None;
             d.devs_synced = false;
             d.last_devs_after = None;
             d.grant_cursor = 0;
@@ -6674,6 +7633,7 @@ impl ClientEngine {
             d.pending_discoveries.clear();
             d.pending_records.clear();
             d.subscribed_threads.clear();
+            d.caught_up_threads.clear();
             d.thread_meta_subs.clear();
             d.state.settings.account_url = account_url.to_owned();
             d.state.settings.relay_url = relay_url.to_owned();
@@ -6719,6 +7679,10 @@ impl ClientEngine {
             add_self_device(self.inner.credentials.as_ref(), &previous_relay, acc, dev);
         }
 
+        if let Some(acc) = previous_account.as_deref() {
+            self.keep_account_device(&previous_relay, acc);
+        }
+
         // 1. Immediately tear down live network connections and in-memory session state FIRST so
         // logout can never silently retain an active socket or workspace even if persistence fails.
         self.mutate(|d| {
@@ -6734,6 +7698,7 @@ impl ClientEngine {
             d.device_list = None;
             d.keyring = None;
             d.local_device_revoked = false;
+            d.state.account_refusal = None;
             d.devs_synced = false;
             d.last_devs_after = None;
             d.grant_cursor = 0;
@@ -6750,6 +7715,7 @@ impl ClientEngine {
             d.pending_discoveries.clear();
             d.pending_records.clear();
             d.subscribed_threads.clear();
+            d.caught_up_threads.clear();
             d.thread_record_heads.clear();
             d.thread_latest_incoming_pos.clear();
             d.thread_streams.clear();
@@ -6771,24 +7737,23 @@ impl ClientEngine {
             d.pending_cmd_acks.clear();
             d.pending_blob_exchanges.clear();
             d.relay_thread_delete = false;
+            d.state.settings.thread_deletion = false;
             d.pending_account_session = None;
             d.pending_oauth = None;
+            d.login_methods_session = None;
             if let Some(mut active) = d.active_pairing_join.take() {
                 if let Some(cancel) = active.cancel_tx.take() {
                     let _ = cancel.send(());
                 }
                 active.handle.abort();
             }
-            for (_, tx) in d.pending_join_responders.drain() {
-                let _ = tx.send(false);
-            }
+            d.machine_invite = None;
             d.seen_join_announcements.clear();
             d.local_direct_account_id = None;
             d.local_direct_daemon_device = None;
             d.local_machine_device_id = None;
             d.local_machine_reconciled_key = None;
             d.local_machine_reconcile_in_flight = false;
-            d.local_machine_last_notice_key = None;
             d.state.settings.local_machine_offer = None;
             d.active_run_items.clear();
             d.wake_jobs_by_machine.clear();
@@ -6810,7 +7775,6 @@ impl ClientEngine {
             d.state.subtasks.clear();
             d.state.incoming_tasks.clear();
             d.state.wake_jobs.clear();
-            d.state.pending_device_joins.clear();
             Ok(())
         })?;
         // Verified artifact content of the departing account is no longer served or kept.
@@ -6857,598 +7821,6 @@ impl ClientEngine {
             }
         }
         Ok(())
-    }
-
-    /// Reconciles this host's local Bosun daemon against the signed-in account:
-    /// - Reuses an already CLI-paired Mac daemon matching `(account_id, relay_origin)` and active
-    ///   `device_id` with zero duplicates or identity overwrite (starting it if stopped on disk).
-    /// - Refuses takeover without mutation when bound to a different account/relay or revoked.
-    /// - Preserves native local-only daemons without overwriting local state.
-    /// - On a clean fresh Mac, starts the bundled daemon and enrolls it
-    ///   over the verified same-UID `0600` Unix socket `pair.sock` (never remote machines).
-    ///
-    /// Calling this is the person's consent to starting and pairing the daemon.
-    pub async fn reconcile_local_machine(
-        &self,
-    ) -> Result<LocalMachineReconcileOutcome, EngineError> {
-        self.set_local_machine_allowed(true);
-        self.reconcile_local_machine_and_offer(true).await
-    }
-
-    fn set_local_machine_allowed(&self, allowed: bool) {
-        let account = match &self.state().auth_state {
-            AuthState::SignedIn { account_id, .. } => account_id.clone(),
-            _ => return,
-        };
-        persist_account_setting(
-            &self.inner.store,
-            &account,
-            SETTING_LOCAL_MACHINE_ALLOWED,
-            Value::Bool(allowed),
-        );
-    }
-
-    /// With `agreed` false, which is the check after each connection, it starts or pairs the daemon
-    /// only if the person agreed before; otherwise it offers to.
-    async fn reconcile_local_machine_and_offer(
-        &self,
-        agreed: bool,
-    ) -> Result<LocalMachineReconcileOutcome, EngineError> {
-        let result = self.reconcile_local_machine_if_allowed(agreed).await;
-        use LocalMachineReconcileOutcome as Outcome;
-        let offer = match &result {
-            // These leave the offer as it is.
-            Ok(Outcome::AwaitingConsent | Outcome::Skipped | Outcome::NotSignedIn) => return result,
-            Ok(Outcome::CliUnavailable) | Err(_) => Some(LocalMachineOffer::Available),
-            Ok(Outcome::ReusedExisting { .. }) if !self.state().settings.local_daemon_running => {
-                Some(LocalMachineOffer::Available)
-            }
-            Ok(_) => None,
-        };
-        let _ = self.mutate(|d| {
-            d.state.settings.local_machine_offer = offer;
-            Ok(())
-        });
-        result
-    }
-
-    async fn reconcile_local_machine_if_allowed(
-        &self,
-        agreed: bool,
-    ) -> Result<LocalMachineReconcileOutcome, EngineError> {
-        #[cfg(not(unix))]
-        {
-            return Ok(LocalMachineReconcileOutcome::Skipped);
-        }
-
-        #[cfg(unix)]
-        {
-            let ctx = {
-                let mut d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-                if d.mode != EngineMode::Live || d.local_device_revoked {
-                    return Ok(LocalMachineReconcileOutcome::Skipped);
-                }
-                let AuthState::SignedIn { account_id, .. } = &d.state.auth_state else {
-                    return Ok(LocalMachineReconcileOutcome::NotSignedIn);
-                };
-                let account_id = account_id.clone();
-                let Some(list) = d.device_list.as_ref().filter(|l| l.head().is_some()).cloned()
-                else {
-                    return Ok(LocalMachineReconcileOutcome::NotSignedIn);
-                };
-                if list
-                    .require_active(&d.identity.device, Some(DeviceRole::Client))
-                    .is_err()
-                {
-                    return Ok(LocalMachineReconcileOutcome::NotSignedIn);
-                }
-                if d.local_machine_reconcile_in_flight {
-                    return Ok(LocalMachineReconcileOutcome::Skipped);
-                }
-                d.local_machine_reconcile_in_flight = true;
-                (
-                    account_id,
-                    d.state.settings.relay_url.clone(),
-                    d.identity.clone(),
-                    list,
-                    d.local_socket_dir.clone(),
-                    d.local_daemon_home.clone(),
-                    d.bundled_cli_bin.clone(),
-                    d.relay_handle.clone(),
-                )
-            };
-
-            struct InFlightGuard(ClientEngine);
-            impl Drop for InFlightGuard {
-                fn drop(&mut self) {
-                    if let Ok(mut d) = self.0.inner.data.lock() {
-                        d.local_machine_reconcile_in_flight = false;
-                    }
-                }
-            }
-            let _guard = InFlightGuard(self.clone());
-
-            let (
-                account_id,
-                ws_url,
-                sponsor_device,
-                trusted_list,
-                socket_dir_override,
-                daemon_home_override,
-                cli_override,
-                relay_handle_opt,
-            ) = ctx;
-
-            let inspect_now = || {
-                editor::inspect_local_daemon(
-                    socket_dir_override.as_deref(),
-                    daemon_home_override.as_deref(),
-                )
-            };
-            let mut status = inspect_now();
-
-            // Helper: classify an already-initialized local daemon strictly by verified account,
-            // relay origin, and signed DeviceList membership (NEVER by display name!).
-            let classify_existing = |st: &editor::LocalDaemonStatus,
-                                     list: &DeviceList|
-             -> Option<LocalMachineReconcileOutcome> {
-                if st.paired {
-                    let same_account = st.account_id.as_deref() == Some(account_id.as_str());
-                    let same_relay = st
-                        .paired_relay
-                        .as_deref()
-                        .is_some_and(|r| relay_origins_match(r, &ws_url));
-                    if !same_account || !same_relay {
-                        return Some(LocalMachineReconcileOutcome::RefusedForeignAccount {
-                            existing_account: st.account_id.clone(),
-                            existing_relay: st.paired_relay.clone(),
-                        });
-                    }
-                    let Some(dev_id) = st.device_id.as_ref() else {
-                        return Some(LocalMachineReconcileOutcome::RefusedForeignAccount {
-                            existing_account: st.account_id.clone(),
-                            existing_relay: st.paired_relay.clone(),
-                        });
-                    };
-                    if let Some(info) = list.get(dev_id) {
-                        if info.revoked_seq.is_some() {
-                            return Some(LocalMachineReconcileOutcome::RefusedRevoked {
-                                device_id: dev_id.clone(),
-                            });
-                        }
-                        if info.role == DeviceRole::Machine {
-                            return Some(LocalMachineReconcileOutcome::ReusedExisting {
-                                device_id: dev_id.clone(),
-                            });
-                        }
-                    }
-                    return Some(LocalMachineReconcileOutcome::RefusedForeignAccount {
-                        existing_account: st.account_id.clone(),
-                        existing_relay: st.paired_relay.clone(),
-                    });
-                }
-                // A daemon that was used before sign-in can still join the account.
-                if st.local_mode && !st.can_pair {
-                    return Some(LocalMachineReconcileOutcome::PreservedLocalOnly {
-                        device_id: st.device_id.clone(),
-                    });
-                }
-                if let Some(ref existing_acc) = st.account_id
-                    && existing_acc != &account_id
-                    && !st.local_mode
-                {
-                    return Some(LocalMachineReconcileOutcome::RefusedForeignAccount {
-                        existing_account: Some(existing_acc.clone()),
-                        existing_relay: st.paired_relay.clone(),
-                    });
-                }
-                None
-            };
-
-            let apply_existing_outcome = |existing_outcome: LocalMachineReconcileOutcome,
-                                          st: &editor::LocalDaemonStatus,
-                                          allow_start: bool| {
-                let engine = self.clone();
-                let account_id = account_id.clone();
-                let ws_url = ws_url.clone();
-                let cli_override = cli_override.clone();
-                let daemon_home_override = daemon_home_override.clone();
-                let socket_dir_override = socket_dir_override.clone();
-                let relay_handle_opt = relay_handle_opt.clone();
-                let st_running = st.running;
-                async move {
-                    let inspect_again = || {
-                        editor::inspect_local_daemon(
-                            socket_dir_override.as_deref(),
-                            daemon_home_override.as_deref(),
-                        )
-                    };
-                    match &existing_outcome {
-                        LocalMachineReconcileOutcome::ReusedExisting { device_id } => {
-                            let (running_now, start_failure): (
-                                bool,
-                                Option<(&'static str, String, String)>,
-                            ) = if st_running {
-                                (true, None)
-                            } else if !allow_start {
-                                (
-                                    false,
-                                    Some((
-                                        "reused_start_failed",
-                                        "本机运行服务未运行".to_owned(),
-                                        "已识别本机配对身份，但本机运行服务未处于运行状态。请在设置中重试启动，或在终端执行 bosun daemon。".to_owned(),
-                                    )),
-                                )
-                            } else if let Some(cli) =
-                                editor::locate_bundled_bosun_cli(cli_override.as_deref())
-                            {
-                                match editor::start_bundled_bosun_daemon(
-                                    &cli,
-                                    daemon_home_override.as_deref(),
-                                    socket_dir_override.as_deref(),
-                                ) {
-                                    Ok(mut child_opt) => {
-                                        let deadline =
-                                            tokio::time::Instant::now() + Duration::from_secs(3);
-                                        let mut started_ok = false;
-                                        loop {
-                                            if inspect_again().running {
-                                                started_ok = true;
-                                                break;
-                                            }
-                                            if let Some(child) = child_opt.as_mut()
-                                                && matches!(child.try_wait(), Ok(Some(_)))
-                                            {
-                                                started_ok = inspect_again().running;
-                                                break;
-                                            }
-                                            if tokio::time::Instant::now() >= deadline {
-                                                break;
-                                            }
-                                            tokio::time::sleep(Duration::from_millis(100)).await;
-                                        }
-                                        if started_ok {
-                                            (true, None)
-                                        } else {
-                                            (
-                                                false,
-                                                Some((
-                                                    "reused_start_failed",
-                                                    "本机运行服务启动失败".to_owned(),
-                                                    "已识别本机配对身份，但未能拉起运行服务。请在设置中重试启动，或在终端执行 bosun daemon。".to_owned(),
-                                                )),
-                                            )
-                                        }
-                                    }
-                                    Err(err) => (
-                                        false,
-                                        Some((
-                                            "reused_start_failed",
-                                            "本机运行服务启动失败".to_owned(),
-                                            format!(
-                                                "已识别本机配对身份，但启动运行服务失败（{err}）。请在设置中重试启动，或在终端执行 bosun daemon。"
-                                            ),
-                                        )),
-                                    ),
-                                }
-                            } else {
-                                (
-                                    false,
-                                    Some((
-                                        "reused_cli_unavailable",
-                                        "本机运行服务未运行".to_owned(),
-                                        "已识别本机配对身份，但未找到内置 bosun 程序。请重新安装 Bosun 应用或在终端执行 bosun daemon。".to_owned(),
-                                    )),
-                                )
-                            };
-
-                            let _ = engine.mutate(|d| {
-                                d.local_machine_device_id = Some(device_id.clone());
-                                d.state.settings.local_daemon_running = running_now;
-                                if running_now {
-                                    d.local_machine_reconciled_key =
-                                        Some((account_id.clone(), ws_url.clone()));
-                                    d.local_machine_last_notice_key = None;
-                                } else if let Some((key, title, detail)) = start_failure.as_ref() {
-                                    push_dedup_local_machine_notice(
-                                        d,
-                                        key,
-                                        NoticeTone::Warning,
-                                        title.clone(),
-                                        Some(detail.clone()),
-                                    );
-                                }
-                                for m in &mut d.state.machines {
-                                    m.is_local = m.id == *device_id;
-                                }
-                                Ok(())
-                            });
-                            if let Some(rh) = relay_handle_opt {
-                                let _ = rh.subscribe_discovery_after(account_id, None).await;
-                            }
-                        }
-                        LocalMachineReconcileOutcome::RefusedForeignAccount { .. } => {
-                            let _ = engine.mutate(|d| {
-                                d.local_machine_device_id = None;
-                                for m in &mut d.state.machines {
-                                    m.is_local = false;
-                                }
-                                d.local_machine_reconciled_key =
-                                    Some((account_id.clone(), ws_url.clone()));
-                                d.state.settings.local_daemon_running = st_running;
-                                push_dedup_local_machine_notice(
-                                    d,
-                                    "foreign_account",
-                                    NoticeTone::Warning,
-                                    "本机运行服务已绑定至其他账号或服务".into(),
-                                    Some("已保留原有本机配置，未覆盖或重新配对。".into()),
-                                );
-                                Ok(())
-                            });
-                        }
-                        LocalMachineReconcileOutcome::RefusedRevoked { device_id } => {
-                            let _ = engine.mutate(|d| {
-                                d.local_machine_device_id = None;
-                                for m in &mut d.state.machines {
-                                    m.is_local = false;
-                                }
-                                d.local_machine_reconciled_key =
-                                    Some((account_id.clone(), ws_url.clone()));
-                                d.state.settings.local_daemon_running = st_running;
-                                push_dedup_local_machine_notice(
-                                    d,
-                                    &format!("revoked:{device_id}"),
-                                    NoticeTone::Warning,
-                                    "本机运行服务已被撤权".into(),
-                                    Some(format!(
-                                        "设备 {device_id} 已被移除，未自动接管。如需重新加入请先在终端执行 bosun sign-out。"
-                                    )),
-                                );
-                                Ok(())
-                            });
-                        }
-                        LocalMachineReconcileOutcome::PreservedLocalOnly { .. } => {
-                            let _ = engine.mutate(|d| {
-                                d.local_machine_device_id = None;
-                                for m in &mut d.state.machines {
-                                    m.is_local = false;
-                                }
-                                d.local_machine_reconciled_key =
-                                    Some((account_id.clone(), ws_url.clone()));
-                                d.state.settings.local_daemon_running = st_running;
-                                d.local_machine_last_notice_key = None;
-                                Ok(())
-                            });
-                        }
-                        _ => {}
-                    }
-                    existing_outcome
-                }
-            };
-
-            let existing = classify_existing(&status, &trusted_list);
-            let known_device = match &existing {
-                Some(LocalMachineReconcileOutcome::ReusedExisting { device_id }) => {
-                    Some(device_id.clone())
-                }
-                _ => None,
-            };
-            // Everything below starts or pairs the daemon, except for a daemon that runs already
-            // or belongs to someone else.
-            if !agreed
-                && (existing.is_none() || (known_device.is_some() && !status.running))
-            {
-                let allowed = self
-                    .inner
-                    .store
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .and_then(|store| {
-                        store
-                            .get_setting(Some(&account_id), SETTING_LOCAL_MACHINE_ALLOWED)
-                            .ok()
-                            .flatten()
-                    })
-                    .and_then(|value| value.as_bool());
-                if allowed != Some(true) {
-                    self.mutate(|d| {
-                        d.state.settings.local_daemon_running = status.running;
-                        d.state.settings.local_machine_offer = Some(match allowed {
-                            Some(_) => LocalMachineOffer::Available,
-                            None => LocalMachineOffer::Ask,
-                        });
-                        if let Some(device_id) = known_device {
-                            for m in &mut d.state.machines {
-                                m.is_local = m.id == device_id;
-                            }
-                            d.local_machine_device_id = Some(device_id);
-                        }
-                        Ok(())
-                    })?;
-                    return Ok(LocalMachineReconcileOutcome::AwaitingConsent);
-                }
-            }
-            if let Some(existing_outcome) = existing {
-                return Ok(apply_existing_outcome(existing_outcome, &status, true).await);
-            }
-
-            // Clean fresh Mac (unpaired, not local-only): ensure the bundled daemon
-            // is running and exposes `pair.sock`, then re-inspect BEFORE pairing.
-            let Some(sock_dir) = editor::resolve_local_socket_dir(socket_dir_override.as_deref())
-            else {
-                let _ = self.mutate(|d| {
-                    d.state.settings.local_daemon_running = status.running;
-                    push_dedup_local_machine_notice(
-                        d,
-                        "socket_dir_unavailable",
-                        NoticeTone::Warning,
-                        "无法初始化本机运行服务".into(),
-                        Some("未能解析本机安全通信目录，请检查系统权限或在终端执行 bosun join。".into()),
-                    );
-                    Ok(())
-                });
-                return Ok(LocalMachineReconcileOutcome::CliUnavailable);
-            };
-            let pair_sock = sock_dir.join("pair.sock");
-
-            if !status.running || !pair_sock.exists() {
-                let mut spawned_child: Option<std::process::Child> = None;
-                if !status.running {
-                    let Some(cli) = editor::locate_bundled_bosun_cli(cli_override.as_deref())
-                    else {
-                        let _ = self.mutate(|d| {
-                            d.state.settings.local_daemon_running = false;
-                            push_dedup_local_machine_notice(
-                                d,
-                                "cli_unavailable",
-                                NoticeTone::Warning,
-                                "未找到本机运行服务".into(),
-                                Some("未检测到内置 bosun 程序，无法自动连接本机。请重新安装应用或使用命令行接入此电脑。".into()),
-                            );
-                            Ok(())
-                        });
-                        return Ok(LocalMachineReconcileOutcome::CliUnavailable);
-                    };
-                    match editor::start_bundled_bosun_daemon(
-                        &cli,
-                        daemon_home_override.as_deref(),
-                        socket_dir_override.as_deref(),
-                    ) {
-                        Ok(child_opt) => {
-                            spawned_child = child_opt;
-                        }
-                        Err(err) => {
-                            let _ = self.mutate(|d| {
-                                d.state.settings.local_daemon_running = false;
-                                push_dedup_local_machine_notice(
-                                    d,
-                                    "daemon_start_failed",
-                                    NoticeTone::Warning,
-                                    "本机运行服务启动失败".into(),
-                                    Some(format!(
-                                        "启动内置 bosun 服务失败（{err}）。请检查权限后重试，或在终端运行 bosun daemon。"
-                                    )),
-                                );
-                                Ok(())
-                            });
-                            return Err(EngineError::Editor(err));
-                        }
-                    }
-                }
-
-                // Wait (bounded 8s) for `pair.sock` or `local-relay.sock` to appear, exiting early
-                // if the spawned process terminates immediately.
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-                while tokio::time::Instant::now() < deadline {
-                    if pair_sock.exists() {
-                        break;
-                    }
-                    status = inspect_now();
-                    if status.paired || (status.local_mode && !status.can_pair) {
-                        break;
-                    }
-                    if let Some(child) = spawned_child.as_mut()
-                        && matches!(child.try_wait(), Ok(Some(_)))
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(120)).await;
-                }
-            }
-
-            // Mandatory re-check BEFORE opening `pair.sock` (guards against a stopped daemon on disk
-            // that turned out to be already paired to this or another account, or revoked/local-only).
-            status = inspect_now();
-            if let Some(existing_outcome) = classify_existing(&status, &trusted_list) {
-                return Ok(apply_existing_outcome(existing_outcome, &status, false).await);
-            }
-
-            if !pair_sock.exists() {
-                let running_now = status.running;
-                let _ = self.mutate(|d| {
-                    d.state.settings.local_daemon_running = running_now;
-                    push_dedup_local_machine_notice(
-                        d,
-                        "pair_socket_unavailable",
-                        NoticeTone::Warning,
-                        "本机配对通道未就绪".into(),
-                        Some("本机运行服务未在预期时间内就绪，请检查日志后在设置中重试，或在终端执行 bosun join。".into()),
-                    );
-                    Ok(())
-                });
-                return Ok(LocalMachineReconcileOutcome::CliUnavailable);
-            }
-
-            let pair_res = run_local_machine_pair_sponsor(
-                &pair_sock,
-                &ws_url,
-                &account_id,
-                &sponsor_device,
-                trusted_list,
-                Duration::from_secs(15),
-            )
-            .await;
-
-            match pair_res {
-                Ok(outcome) => {
-                    let machine_id = outcome.machine_device_id.clone();
-                    let _ = self.mutate(|d| {
-                        apply_verified_dev_entries(d, outcome.updated_entries, &self.inner.store);
-                        d.local_machine_device_id = Some(machine_id.clone());
-                        d.local_machine_reconciled_key =
-                            Some((account_id.clone(), ws_url.clone()));
-                        d.local_machine_last_notice_key = None;
-                        d.state.settings.local_daemon_running = true;
-                        for m in &mut d.state.machines {
-                            m.is_local = m.id == machine_id;
-                        }
-                        Ok(())
-                    });
-                    if let Some(rh) = relay_handle_opt {
-                        let _ = rh.subscribe_discovery_after(account_id, None).await;
-                    }
-                    Ok(LocalMachineReconcileOutcome::AutoEnrolled {
-                        device_id: machine_id,
-                    })
-                }
-                Err(RelayError::Protocol(code)) if code == "revoked" => {
-                    let dev = status.device_id.unwrap_or_default();
-                    let running_now = inspect_now().running;
-                    let _ = self.mutate(|d| {
-                        d.local_machine_reconciled_key =
-                            Some((account_id.clone(), ws_url.clone()));
-                        d.state.settings.local_daemon_running = running_now;
-                        push_dedup_local_machine_notice(
-                            d,
-                            &format!("revoked:{dev}"),
-                            NoticeTone::Warning,
-                            "本机运行服务已被撤权".into(),
-                            Some("该设备已被账号移除，未自动接管。如需重新加入请先在终端执行 bosun sign-out。".into()),
-                        );
-                        Ok(())
-                    });
-                    Ok(LocalMachineReconcileOutcome::RefusedRevoked { device_id: dev })
-                }
-                Err(err) => {
-                    let running_now = inspect_now().running;
-                    let _ = self.mutate(|d| {
-                        d.state.settings.local_daemon_running = running_now;
-                        push_dedup_local_machine_notice(
-                            d,
-                            "pair_failed",
-                            NoticeTone::Warning,
-                            "本机自动接入未完成".into(),
-                            Some(format!(
-                                "未能完成本机安全配对（{err}）。请确认网络连接正常后重试，或在终端执行 bosun join。"
-                            )),
-                        );
-                        Ok(())
-                    });
-                    Err(EngineError::Relay(err))
-                }
-            }
-        }
     }
 
     pub async fn select_thread(&self, thread_id: Option<String>) -> Result<(), EngineError> {
@@ -7523,7 +7895,8 @@ impl ClientEngine {
 
     pub async fn create_thread(&self, req: CreateThreadRequest) -> Result<String, EngineError> {
         match self.dispatch(ClientAction::CreateThread(req)).await? {
-            ActionOutcome::ThreadCreated { thread_id } => Ok(thread_id),
+            ActionOutcome::ThreadCreated { thread_id }
+            | ActionOutcome::ThreadCreatedUnsent { thread_id, .. } => Ok(thread_id),
             _ => unreachable!(),
         }
     }
@@ -7641,6 +8014,7 @@ impl ClientEngine {
             thread_id: thread_id.into(),
             subtask_id: subtask_id.into(),
             text: text.into(),
+            question: None,
         })
         .await?;
         Ok(())
@@ -7727,7 +8101,7 @@ impl ClientEngine {
     }
 
     /// Seals and stores every attachment of one outgoing message and returns the references the
-    /// `send` command carries (`{ name, mime, blob, fileKey, size }`, the shape the TypeScript
+    /// `send` command carries (`{ id, name, mime, blob, fileKey, size }`, the shape the TypeScript
     /// client sends and `bosund` materializes). Fails as a whole: a message is never sent with
     /// some of its attachments missing.
     async fn upload_live_attachments(
@@ -7764,6 +8138,7 @@ impl ClientEngine {
             let bytes = Zeroizing::new(att.bytes.unwrap_or_default());
             let reference = self.upload_thread_blob(thread_id, &bytes).await?;
             let mut entry = json!({
+                "id": att.id,
                 "name": att.filename,
                 "mime": att.mime_type,
                 "blob": reference.blob,
@@ -7787,6 +8162,9 @@ impl ClientEngine {
         thread_id: &str,
         plaintext: &[u8],
     ) -> Result<BlobReference, EngineError> {
+        if let Some(stored) = self.upload_to_own_storage(plaintext).await {
+            return stored;
+        }
         let (reference, ciphertext) = seal_blob(plaintext)
             .map_err(|e| attachment_error("too_large", e.to_string()))?;
         let blob = reference.blob.clone();
@@ -8049,12 +8427,8 @@ impl ClientEngine {
         thread_id: &str,
         reference: &BlobReference,
     ) -> Result<Vec<u8>, EngineError> {
-        // The user's own object storage needs credentials this client does not hold.
-        if reference.storage_id.is_some() {
-            return Err(artifact_error(
-                "unsupported",
-                "the object is kept in the account's own object storage, which this client cannot read",
-            ));
+        if let Some(storage_id) = &reference.storage_id {
+            return self.download_from_own_storage(storage_id, reference).await;
         }
         let ciphertext_len = blob_ciphertext_bytes(reference.size)
             .map_err(|_| artifact_error("too_large", "the object exceeds the size limit"))?;
@@ -8246,6 +8620,30 @@ impl ClientEngine {
         Ok(info)
     }
 
+    /// The command names what the user sees now, so it reaches only a machine that is online, and is never sent again.
+    async fn change_machine(&self, machine_id: &str, command: &Value) -> Result<Value, EngineError> {
+        if !command["op"].as_str().is_some_and(|op| MACHINE_OPS.contains(&op)) {
+            return Err(EngineError::InvalidInput("not a machine setting".into()));
+        }
+        {
+            let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let machine = d
+                .state
+                .machines
+                .iter()
+                .find(|m| m.id == machine_id)
+                .ok_or_else(|| EngineError::MachineNotFound(machine_id.to_owned()))?;
+            if d.mode != EngineMode::Live {
+                return Err(EngineError::CommandRejected("unsupported_op".into()));
+            }
+            if !machine.online {
+                return Err(EngineError::CommandRejected("target_offline".into()));
+            }
+        }
+        let (_, answer) = self.send_live_command_and_await_ack_opts(machine_id, command, false).await?;
+        Ok(answer)
+    }
+
     async fn send_live_command_and_await_ack(
         &self,
         target_machine_id: &str,
@@ -8253,6 +8651,112 @@ impl ClientEngine {
     ) -> Result<(String, Value), EngineError> {
         self.send_live_command_and_await_ack_opts(target_machine_id, payload, true)
             .await
+    }
+
+    /// The machine's answer can come before the key it made for the thread. The relay refuses a request without the
+    /// key for good, so then the arrival of the key asks for the thread.
+    async fn follow_created_thread(&self, relay: RelayHandle, thread: &str) {
+        let mut outbound = vec![(relay, OutboundSyncAction::OpenThread { thread_id: thread.to_owned() })];
+        {
+            let mut d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            if d.keyring.as_ref().is_some_and(|keyring| keyring.thread_writer(thread).is_some()) {
+                queue_thread_subscriptions(&mut d, vec![thread.to_owned()], &mut outbound);
+            }
+        }
+        send_outbound(outbound).await;
+    }
+
+    async fn fork_thread(&self, fork: &ThreadFork) -> Result<String, EngineError> {
+        let (account_id, source, header, relay_handle) = {
+            let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let detail = d.thread_details.get(&fork.thread).ok_or_else(|| EngineError::ThreadNotFound(fork.thread.clone()))?;
+            let account_id = match &d.state.auth_state {
+                AuthState::SignedIn { account_id, .. } => Some(account_id.clone()),
+                // The daemon derives the thread id from the account of the local connection.
+                _ => d.local_direct_account_id.clone(),
+            };
+            (account_id, detail.summary.clone(), d.verified_thread_headers.get(&fork.thread).cloned(), d.relay_handle.clone())
+        };
+        let machine = source.machine_id.clone();
+        let (Some(account_id), Some(header)) = (account_id, header.filter(|header| header.writer_id == machine)) else {
+            return Err(EngineError::CommandRejected("closed".into()));
+        };
+        let thread_id = bosun_crypto::thread_id_of(&account_id, &machine, &fork.nonce)
+            .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+        let mut body = json!({
+            "op": "thread_fork",
+            "thread": thread_id,
+            "nonce": fork.nonce,
+            "sourceThread": fork.thread,
+            "item": fork.item,
+            "expectedRuntimeEpoch": header.runtime_epoch,
+            "method": "context",
+            "mode": permission_mode_wire_str(fork.mode),
+            "workspace": fork.workspace,
+        });
+        if header.runtime == RuntimeId::Agy {
+            body["profile"] = json!("agy_native_default");
+        }
+        self.send_live_command_and_await_ack(&machine, &body).await?;
+
+        let worktree = fork.workspace == "worktree";
+        self.mutate(|d| {
+            // Its records can come before the answer.
+            if d.thread_details.contains_key(&thread_id) {
+                update_thread_summary(d, &thread_id, |summary| {
+                    if summary.title == UNREAD_TITLE {
+                        summary.title = EMPTY_TITLE.to_owned();
+                    }
+                });
+                return Ok(());
+            }
+            let checkout = d.state.projects.iter().find(|p| Some(&p.id) == source.project_id.as_ref());
+            let summary = ThreadSummaryView {
+                id: thread_id.clone(),
+                title: EMPTY_TITLE.to_owned(),
+                runtime_epoch: 0,
+                permission_mode: fork.mode,
+                workspace_mode: if worktree { WorkspaceMode::Worktree } else { WorkspaceMode::MainDir },
+                branch: if worktree { Some(format!("bosun/{thread_id}")) } else { checkout.and_then(|p| p.branch.clone()) },
+                work_status: WorkStatus::InProgress,
+                badge: ThreadBadge::Done,
+                unread_count: 0,
+                pending_attention_count: 0,
+                pinned: false,
+                archived: false,
+                preview: String::new(),
+                updated_at_ms: now_ms(),
+                project: ThreadProjectView::default(),
+                ..source
+            };
+            d.state.threads.insert(0, summary.clone());
+            d.thread_details.insert(
+                thread_id.clone(),
+                ThreadDetailView {
+                    summary,
+                    timeline: vec![],
+                    streaming_text: None,
+                    streaming_reasoning: None,
+                    is_running: false,
+                    is_starting: false,
+                    queued_messages: vec![],
+                    context_used_tokens: 0,
+                    context_limit_tokens: 200_000,
+                    run_usage: vec![],
+                    changed_files: vec![],
+                    item_runtimes: Default::default(),
+                    item_runs: Default::default(),
+                    turns: Default::default(),
+                    attachment_refs: Default::default(),
+                    run_runtimes: Default::default(),
+                },
+            );
+            Ok(())
+        })?;
+        if let Some(relay) = relay_handle {
+            self.follow_created_thread(relay, &thread_id).await;
+        }
+        Ok(thread_id)
     }
 
     async fn set_thread_meta(
@@ -8290,6 +8794,94 @@ impl ClientEngine {
             }
         }
         Ok(ActionOutcome::Ok)
+    }
+
+    async fn change_task(&self, thread_id: &str, change: TaskChange) -> Result<ActionOutcome, EngineError> {
+        let group = |name: Option<String>| name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
+        let command = match change {
+            TaskChange::WorkStatus { value } => return self.set_thread_meta(thread_id, "workStatus", json!(value)).await,
+            TaskChange::Group { name } => return self.set_thread_meta(thread_id, "group", json!(group(name))).await,
+            TaskChange::TicketKey { key } => return self.set_thread_meta(thread_id, "ticket", json!(key)).await,
+            TaskChange::TicketMark { ticket, done, group: name } => {
+                let mark = json!({ "done": done, "group": group(name) });
+                return self.set_thread_meta(thread_id, &format!("{TICKET_MARK}{ticket}"), mark).await;
+            }
+            TaskChange::Draft { text } => {
+                let device = self.inner.data.lock().unwrap_or_else(|e| e.into_inner()).identity.device.clone();
+                let draft = text.map(|text| json!({ "text": text, "refs": [], "attachments": [] }));
+                return self.set_thread_meta(thread_id, &format!("{DRAFT}{device}"), json!(draft)).await;
+            }
+            TaskChange::SaveTicket { ticket, rev, title, text } => {
+                json!({ "op": "project_ticket_set", "thread": thread_id, "ticket": ticket, "rev": rev, "title": title, "text": text })
+            }
+            TaskChange::CloseTicket { ticket } => {
+                json!({ "op": "project_ticket_close", "thread": thread_id, "ticket": ticket })
+            }
+            TaskChange::SaveBrief { rev, text } => {
+                json!({ "op": "thread_brief_set", "thread": thread_id, "rev": rev, "text": text })
+            }
+        };
+        let machine_id = {
+            let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            if d.mode != EngineMode::Live {
+                return Err(EngineError::CommandRejected("unsupported".into()));
+            }
+            let detail = d.thread_details.get(thread_id).ok_or_else(|| EngineError::ThreadNotFound(thread_id.to_owned()))?;
+            detail.summary.machine_id.clone()
+        };
+        // Not kept for a later retry: by then the text it replaces may have changed.
+        self.send_live_command_and_await_ack_opts(&machine_id, &command, false).await?;
+        // The record follows the receipt. Until then this shows what was just accepted.
+        self.mutate(|d| {
+            let ts = now_ms();
+            update_thread_summary(d, thread_id, |summary| {
+                let project = &mut summary.project;
+                let next = |rev: u64| json!({ "rev": rev + 1, "text": command["text"], "by": "user", "ts": ts });
+                match (command["op"].as_str(), command["ticket"].as_str()) {
+                    (Some("thread_brief_set"), _) => {
+                        let rev = command["rev"].as_u64().unwrap_or_default();
+                        let before = project.brief.take().filter(|brief| brief["rev"].as_u64() != Some(0));
+                        keep_brief(&mut project.brief, next(rev));
+                        project.brief_before = before.or(project.brief_before.take());
+                    }
+                    (op, Some(ticket)) => {
+                        let known = project.tickets.iter().find(|t| t["id"] == ticket).cloned();
+                        let mut shown = known.unwrap_or_else(|| json!({ "id": ticket, "by": "user", "createdAt": ts, "rev": 0 }));
+                        shown["ts"] = json!(ts);
+                        if op == Some("project_ticket_close") {
+                            shown["rev"] = json!(shown["rev"].as_u64().unwrap_or_default() + 1);
+                            shown["state"] = json!("closed");
+                        } else {
+                            shown["rev"] = json!(command["rev"].as_u64().unwrap_or_default() + 1);
+                            shown["title"] = command["title"].clone();
+                            shown["text"] = command["text"].clone();
+                            shown["state"] = json!("open");
+                        }
+                        keep_ticket(&mut project.tickets, shown);
+                    }
+                    _ => {}
+                }
+            });
+            sync_selected_if_matches(d, thread_id);
+            Ok(ActionOutcome::Ok)
+        })
+    }
+
+    /// Tells the main chat which thread a ticket became. The thread names the ticket too, so a chat
+    /// whose machine is off can hear it later.
+    fn close_started_ticket(&self, home: &str, ticket: &str, thread: &str) {
+        let machine = {
+            let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            d.thread_details.get(home).map(|detail| detail.summary.machine_id.clone())
+        };
+        let command = json!({ "op": "project_ticket_close", "thread": home, "ticket": ticket, "startedAs": thread });
+        let Some(machine) = machine else { return };
+        let engine = self.clone();
+        tokio::spawn(async move {
+            if let Err(err) = engine.send_live_command_and_await_ack(&machine, &command).await {
+                tracing::debug!("the ticket stays open until its machine hears of the thread: {err}");
+            }
+        });
     }
 
     /// Never kept for a later retry: it acts on what the user sees right now.
@@ -8353,6 +8945,160 @@ impl ClientEngine {
             .ok_or_else(|| EngineError::CommandRejected("daemon ACK missing project".into()))
     }
 
+    /// Never kept for a later retry: it shows the folder as it is now.
+    /// The command names what the user sees now, so it is never sent again. One without an answer is a `timeout`.
+    async fn github_command(&self, thread_id: &str, command: &Value) -> Result<Value, EngineError> {
+        let timeout = command["op"].as_str().and_then(github_command_timeout);
+        let Some(timeout) = timeout.filter(|_| command["thread"] == thread_id) else {
+            return Err(EngineError::InvalidInput("not a GitHub command of this thread".into()));
+        };
+        let machine_id = {
+            let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let detail =
+                d.thread_details.get(thread_id).ok_or_else(|| EngineError::ThreadNotFound(thread_id.to_owned()))?;
+            if d.mode != EngineMode::Live {
+                return Err(EngineError::CommandRejected("unsupported_op".into()));
+            }
+            let machine_id = detail.summary.machine_id.clone();
+            if !d.state.machines.iter().any(|machine| machine.id == machine_id && machine.online) {
+                return Err(EngineError::CommandRejected("target_offline".into()));
+            }
+            machine_id
+        };
+        match self.send_live_command_within(&machine_id, command, false, timeout).await {
+            Ok((_, answer)) => Ok(answer),
+            Err(EngineError::Relay(RelayError::Transport(_))) => Err(EngineError::CommandRejected("timeout".into())),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn read_workspace(
+        &self,
+        thread_id: &str,
+        path: Option<String>,
+    ) -> Result<ActionOutcome, EngineError> {
+        let (mode, machine_id) = {
+            let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let detail = guard
+                .thread_details
+                .get(thread_id)
+                .ok_or_else(|| EngineError::ThreadNotFound(thread_id.to_owned()))?;
+            (guard.mode, detail.summary.machine_id.clone())
+        };
+        if mode != EngineMode::Live {
+            return Err(EngineError::CommandRejected("unsupported".into()));
+        }
+        let payload = match path {
+            Some(path) => {
+                json!({ "op": "git.diff", "thread": thread_id, "path": path, "base": "HEAD" })
+            }
+            None => json!({ "op": "git.status", "thread": thread_id }),
+        };
+        let (_, body) = self
+            .send_live_command_within(&machine_id, &payload, false, COMMAND_ACK_TIMEOUT)
+            .await?;
+        Ok(ActionOutcome::Workspace(body))
+    }
+
+    /// Fetches a file by the reference in its signed record. The refusal's code says why there is none.
+    async fn read_attachment(
+        &self,
+        thread_id: &str,
+        item_id: &str,
+        attachment_id: &str,
+    ) -> Result<ActionOutcome, EngineError> {
+        let refused = |code: &str| EngineError::CommandRejected(code.to_owned());
+        let entry = {
+            let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .thread_details
+                .get(thread_id)
+                .ok_or_else(|| EngineError::ThreadNotFound(thread_id.to_owned()))?
+                .attachment_refs
+                .get(item_id)
+                .and_then(|files| files.iter().find(|file| file["id"] == attachment_id))
+                .cloned()
+                .ok_or_else(|| refused("attachment_not_synced"))?
+        };
+        if entry["writerLocal"] == true {
+            return Err(refused("attachment_writer_local"));
+        }
+        let storage_id = entry["storageId"].as_str().map(str::to_owned);
+        if storage_id.is_none() && !entry["storageId"].is_null() {
+            return Err(refused("unsupported_storage"));
+        }
+        let reference = BlobReference {
+            blob: entry["blob"].as_str().unwrap_or_default().to_owned(),
+            file_key: entry["fileKey"].as_str().unwrap_or_default().to_owned(),
+            size: entry["size"].as_u64().and_then(|size| usize::try_from(size).ok()).unwrap_or(0),
+            storage_id,
+        };
+        if !is_blob_id(&reference.blob) {
+            return Err(refused("attachment_corrupted"));
+        }
+        let bytes = self.download_blob(thread_id, &reference).await.map_err(|error| match error {
+            EngineError::ArtifactLoad { code, .. } => refused(match code.as_str() {
+                "not_found" => "attachment_expired",
+                "integrity" | "too_large" => "attachment_corrupted",
+                "unsupported" => "unsupported_storage",
+                _ => "attachment_not_synced",
+            }),
+            other => other,
+        })?;
+        Ok(ActionOutcome::ProjectFile { format: "blob".into(), bytes, truncated: false })
+    }
+
+    async fn read_project_file(
+        &self,
+        thread_id: &str,
+        path: String,
+        list: bool,
+        whole: bool,
+    ) -> Result<ActionOutcome, EngineError> {
+        let (machine_id, epoch) = {
+            let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let detail = guard
+                .thread_details
+                .get(thread_id)
+                .ok_or_else(|| EngineError::ThreadNotFound(thread_id.to_owned()))?;
+            if guard.mode != EngineMode::Live {
+                return Err(EngineError::CommandRejected("unsupported".into()));
+            }
+            let epoch = guard
+                .keyring
+                .as_ref()
+                .and_then(|keys| keys.thread_epoch(thread_id))
+                .ok_or_else(|| EngineError::CommandRejected("not_found".into()))?;
+            (detail.summary.machine_id.clone(), epoch)
+        };
+        let (op, limit) = if list {
+            ("fs.listTree", 4 * 1024 * 1024)
+        } else if whole {
+            ("fs.readBlob", 32 * 1024 * 1024)
+        } else {
+            ("fs.readFile", 1024 * 1024)
+        };
+        let payload = json!({ "op": op, "thread": thread_id, "epoch": epoch, "path": path });
+        let (_, body) = self
+            .send_live_command_expecting(
+                &machine_id,
+                &payload,
+                false,
+                COMMAND_ACK_TIMEOUT,
+                Some(FileReply { limit, ..Default::default() }),
+            )
+            .await?;
+        let bytes = body["file"]["data"]
+            .as_str()
+            .and_then(|data| URL_SAFE_NO_PAD.decode(data).ok())
+            .unwrap_or_default();
+        Ok(ActionOutcome::ProjectFile {
+            format: body["blob"]["format"].as_str().unwrap_or_default().to_owned(),
+            bytes,
+            truncated: body["file"]["truncated"] == true,
+        })
+    }
+
     async fn send_live_command_and_await_ack_opts(
         &self,
         target_machine_id: &str,
@@ -8374,6 +9120,18 @@ impl ClientEngine {
         payload: &Value,
         persist_outbox: bool,
         ack_timeout: Duration,
+    ) -> Result<(String, Value), EngineError> {
+        self.send_live_command_expecting(target_machine_id, payload, persist_outbox, ack_timeout, None)
+            .await
+    }
+
+    async fn send_live_command_expecting(
+        &self,
+        target_machine_id: &str,
+        payload: &Value,
+        persist_outbox: bool,
+        ack_timeout: Duration,
+        file: Option<FileReply>,
     ) -> Result<(String, Value), EngineError> {
         let cmd_id = format!("cmd_{}", b64u(&bosun_crypto::random_bytes::<18>()));
         let (tx, rx) = oneshot::channel::<Result<Value, CommandFailure>>();
@@ -8400,6 +9158,7 @@ impl ClientEngine {
                     waiter: tx,
                     resend: None,
                     created: std::time::Instant::now(),
+                    file,
                 },
             );
             (guard.identity.clone(), box_pk, relay_handle, checkpoint)
@@ -8457,6 +9216,9 @@ impl ClientEngine {
                 cleanup_failed(&cmd_id);
                 Err(match failure {
                     CommandFailure::Rejected(reason) => EngineError::CommandRejected(reason),
+                    CommandFailure::Refused { code, retry_at, detail } => {
+                        EngineError::CommandRefused { code, retry_at, detail }
+                    }
                     CommandFailure::Moved { code, to } => EngineError::ThreadMoved { code, to },
                     CommandFailure::Unknown => EngineError::DeliveryUnknown,
                 })
@@ -8537,11 +9299,64 @@ impl ClientEngine {
         }
     }
 
-    fn handle_relay_event(&self, event: RelayEvent) {
+    /// Drops what only counts for the connection that just ended.
+    fn connection_lost(&self, d: &mut EngineData) {
+        d.state.server_away = false;
+        // Dropping the senders fails every waiting upload with `offline`.
+        d.pending_blob_exchanges.clear();
+        d.devs_synced = false;
+        d.subscribed_threads.clear();
+        d.caught_up_threads.clear();
+        d.thread_meta_subs.clear();
+        d.last_devs_after = None;
+        d.last_grants_after = None;
+        d.last_discs_after = None;
+        d.ended.disconnected();
+        d.snapshots.disconnected();
+        for pending in &mut d.pending_outbound_meta {
+            pending.in_flight_digest = None;
+        }
+        // Clear ephemeral live streaming state on disconnect so reconnect catch-up
+        // restores cleanly from authoritative persisted records without stale fragments.
+        clear_all_ephemeral_streams(d);
+        // The relay may already hold a command from the outbox, so it stays pending and is sent
+        // again under the same id after the reconnect.
+        let (kept, failed): (HashMap<_, _>, HashMap<_, _>) =
+            std::mem::take(&mut d.pending_cmd_acks)
+                .into_iter()
+                .partition(|(_, pending)| pending.resend.is_some());
+        d.pending_cmd_acks = kept;
+        for (cmd_id, pending) in failed {
+            if let Ok(store_guard) = self.inner.store.lock()
+                && let Some(store) = store_guard.as_ref()
+            {
+                let _ = store.acknowledge_command(&cmd_id);
+            }
+            let _ = pending
+                .waiter
+                .send(Err(CommandFailure::Rejected("disconnected".into())));
+        }
+    }
+
+    /// `from` is the connection that the event came from. One that was replaced, for example by a sign-in to
+    /// another server, can still report that it failed. That says nothing about the connection in use.
+    fn handle_relay_event(&self, from: &RelayHandle, event: RelayEvent) {
+        if let RelayEvent::Message(message) = &event
+            && self.take_direct(from, message)
+        {
+            return;
+        }
         let mut outbound: Vec<(RelayHandle, OutboundSyncAction)> = Vec::new();
         let mut hydrate_local_wakes: Option<String> = None;
         let mut trigger_local_reconcile = false;
+        let mut save_grants_later = false;
+        let mut lend_identity = false;
+        let mut finish_removal = None;
+        let mut local_removed = false;
         let _ = self.mutate(|d| {
+            if !d.relay_handle.as_ref().is_some_and(|current| current.is_same(from)) {
+                return Ok(());
+            }
             retry_deferred_meta(d, &self.inner.store, false);
             match event {
                 RelayEvent::Connecting { attempt } => {
@@ -8558,16 +9373,20 @@ impl ClientEngine {
                     online,
                     meta_resume,
                     thread_delete,
+                    server_away,
                     ..
                 } => {
                     d.state.connection_state = ConnectionState::Connected;
+                    d.state.server_away = server_away;
                     d.relay_supports_meta_resume = meta_resume;
                     d.relay_thread_delete = thread_delete;
+                    d.state.settings.thread_deletion = thread_delete;
                     // Replies to exchanges of the previous socket can never arrive.
                     d.pending_blob_exchanges.clear();
                     d.devs_synced = false;
                     d.online_devices = online.into_iter().collect();
                     d.subscribed_threads.clear();
+                    d.caught_up_threads.clear();
                     d.thread_meta_subs.clear();
                     d.last_grants_after = None;
                     d.last_discs_after = None;
@@ -8609,39 +9428,17 @@ impl ClientEngine {
                         attempt: 1,
                         next_retry_ms,
                     };
-                    // Dropping the senders fails every waiting upload with `offline`.
-                    d.pending_blob_exchanges.clear();
-                    d.devs_synced = false;
-                    d.subscribed_threads.clear();
-                    d.thread_meta_subs.clear();
-                    d.last_devs_after = None;
-                    d.last_grants_after = None;
-                    d.last_discs_after = None;
-                    d.ended.disconnected();
-                    d.snapshots.disconnected();
-                    for pending in &mut d.pending_outbound_meta {
-                        pending.in_flight_digest = None;
+                    self.connection_lost(d);
+                }
+                RelayEvent::Refused { code } => {
+                    d.state.connection_state = ConnectionState::Disconnected;
+                    d.local_device_revoked = d.local_device_revoked || code == "revoked";
+                    d.state.account_refusal = Some(code.to_owned());
+                    d.machine_invite = None;
+                    if let Some(relay) = d.relay_handle.take() {
+                        relay.close();
                     }
-                    // Clear ephemeral live streaming state on disconnect so reconnect catch-up
-                    // restores cleanly from authoritative persisted records without stale fragments.
-                    clear_all_ephemeral_streams(d);
-                    // The relay may already hold a command from the outbox, so it stays pending and is sent
-                    // again under the same id after the reconnect.
-                    let (kept, failed): (HashMap<_, _>, HashMap<_, _>) =
-                        std::mem::take(&mut d.pending_cmd_acks)
-                            .into_iter()
-                            .partition(|(_, pending)| pending.resend.is_some());
-                    d.pending_cmd_acks = kept;
-                    for (cmd_id, pending) in failed {
-                        if let Ok(store_guard) = self.inner.store.lock()
-                            && let Some(store) = store_guard.as_ref()
-                        {
-                            let _ = store.acknowledge_command(&cmd_id);
-                        }
-                        let _ = pending
-                            .waiter
-                            .send(Err(CommandFailure::Rejected("disconnected".into())));
-                    }
+                    self.connection_lost(d);
                 }
                 RelayEvent::Message(msg) => match msg {
                     RelayWireMessage::Devs { entries, .. } => {
@@ -8652,8 +9449,10 @@ impl ClientEngine {
                             drain_verified_records(d, &self.inner.store);
                             retry_deferred_meta(d, &self.inner.store, true);
                             queue_thread_subscriptions(d, unlocked, &mut outbound);
+                            local_removed = local_machine::takes_removal(d);
                             if d.devs_synced {
                                 ended_threads::follow_removed_writers(d, &mut outbound);
+                                finish_removal = device_removal::help_after(d, false);
                             }
                         }
                     }
@@ -8722,9 +9521,20 @@ impl ClientEngine {
                                         },
                                     ));
                                 }
+                                device_profiles::request(d, &mut outbound);
                             }
                             if let Some(kr) = d.keyring.as_ref() {
-                                let known = kr.known_threads();
+                                let mut known = kr.known_threads();
+                                // The relay connection asks for the last one first.
+                                let updated: HashMap<_, _> =
+                                    d.state.threads.iter().map(|thread| (&thread.id, thread.updated_at_ms)).collect();
+                                known.sort_by_key(|thread| updated.get(thread).copied().unwrap_or(i64::MAX));
+                                if let (Some(relay), Some(selected)) = (&d.relay_handle, &d.state.selected_thread_id) {
+                                    outbound.push((
+                                        relay.clone(),
+                                        OutboundSyncAction::OpenThread { thread_id: selected.clone() },
+                                    ));
+                                }
                                 queue_thread_subscriptions(d, known, &mut outbound);
                             }
                             if let Some(rh) = d.relay_handle.clone() {
@@ -8763,10 +9573,13 @@ impl ClientEngine {
                             drain_verified_records(d, &self.inner.store);
                             retry_deferred_meta(d, &self.inner.store, true);
                             queue_thread_subscriptions(d, unlocked, &mut outbound);
+                            device_profiles::settle(d, &self.inner.store, &mut outbound);
+                            save_grants_later = d.grants_unsaved && !std::mem::replace(&mut d.grants_save_due, true);
                         }
                     }
                     RelayWireMessage::GrantsEnd { next, more, .. } => {
                         let prev_after = d.last_grants_after.unwrap_or(d.grant_cursor);
+                        save_grants(d, &self.inner.store);
                         if next > d.grant_cursor {
                             d.grant_cursor = next;
                             persist_grant_cursor(d, &self.inner.store);
@@ -8794,6 +9607,8 @@ impl ClientEngine {
                             drain_verified_records(d, &self.inner.store);
                             retry_deferred_meta(d, &self.inner.store, true);
                             queue_thread_subscriptions(d, unlocked, &mut outbound);
+                            device_profiles::settle(d, &self.inner.store, &mut outbound);
+                            finish_removal = device_removal::help_after(d, true);
                         }
                     }
                     RelayWireMessage::Discovery { envelope } => {
@@ -8848,11 +9663,10 @@ impl ClientEngine {
                     } => {
                         if !ended_threads::collect_record(d, &thread, &envelope)
                             && !snapshots::take_record(self, d, &thread, &envelope, &mut outbound)
-                            && d.pending_records.len() < 4096
                         {
-                            d.pending_records.push((thread, envelope));
+                            d.pending_records.add(thread.clone(), envelope);
+                            drain_thread_records(d, &self.inner.store, &thread);
                         }
-                        drain_verified_records(d, &self.inner.store);
                     }
                     RelayWireMessage::PageEnd { thread, epoch, more } => {
                         // Note: `apps/account` sends all catch-up pages automatically on a single
@@ -8860,6 +9674,9 @@ impl ClientEngine {
                         // When `more == false` and relay doesn't use `metaResume`, thread is live
                         // for outbound metadata publishing.
                         if !more {
+                            if d.subscribed_threads.contains(&thread) {
+                                d.caught_up_threads.insert(thread.clone());
+                            }
                             ended_threads::finish_read(d, &self.inner.store, &thread, &mut outbound);
                         }
                         snapshots::page_end(d, &thread, epoch, more, &mut outbound);
@@ -8960,9 +9777,10 @@ impl ClientEngine {
                                     .map(|info| info.sign),
                                 None => d.machine_sign_pks.get(&env.from).copied(),
                             };
-                            if let Some(sender_sign_pk) = sender_sign_pk
-                                && let Ok(body) =
-                                    open_signed_command(&env, &sender_sign_pk, &d.identity)
+                            let body = sender_sign_pk
+                                .and_then(|pk| open_signed_command(&env, &pk, &d.identity).ok())
+                                .and_then(|body| accept_file_reply(d, body));
+                            if let Some(body) = body
                                 && body.get("op").and_then(Value::as_str) == Some("command_result")
                                 && let Some(reply_to) =
                                     body.get("replyTo").and_then(Value::as_str)
@@ -8996,6 +9814,8 @@ impl ClientEngine {
                             if d.local_direct_daemon_device.as_deref() == Some(device.as_str()) {
                                 hydrate_local_wakes = Some(device.clone());
                             }
+                            // It may have started again, without the keys to answer sign-ins with.
+                            lend_identity |= d.local_machine_device_id.as_deref() == Some(device.as_str());
                         } else {
                             d.online_devices.remove(&device);
                         }
@@ -9015,84 +9835,7 @@ impl ClientEngine {
                         role,
                         expires_at,
                     } => {
-                        if role == "client"
-                            && d.mode == EngineMode::Live
-                            && !d.local_device_revoked
-                            && !d.seen_join_announcements.contains(&rv)
-                            && let Some(list) = d.device_list.as_ref()
-                            && list.head().is_some()
-                            && list.require_active(&d.identity.device, Some(DeviceRole::Client)).is_ok()
-                        {
-                            d.seen_join_announcements.insert(rv.clone());
-                            let ws_url = d.state.settings.relay_url.clone();
-                            let account_id = list.account().to_owned();
-                            let sponsor_device = d.identity.clone();
-                            let trusted_list = list.clone();
-                            let engine = self.clone();
-                            tokio::spawn(async move {
-                                let engine_prompt = engine.clone();
-                                let res = run_pair_sponsor_ws(
-                                    &ws_url,
-                                    &account_id,
-                                    &sponsor_device,
-                                    trusted_list,
-                                    &rv,
-                                    &device,
-                                    &role,
-                                    expires_at,
-                                    move |prompt| {
-                                        let (tx, rx) = oneshot::channel();
-                                        let _ = engine_prompt.mutate(|d| {
-                                            d.pending_join_responders.insert(prompt.id.clone(), tx);
-                                            d.state.pending_device_joins.retain(|j| j.id != prompt.id);
-                                            d.state.pending_device_joins.push(PendingDeviceJoinView {
-                                                id: prompt.id,
-                                                device: prompt.device,
-                                                role: prompt.role,
-                                                name: prompt.name,
-                                                platform: prompt.platform,
-                                                sas: prompt.sas,
-                                                expires_at_ms: prompt.expires_at_ms,
-                                            });
-                                            Ok(())
-                                        });
-                                        rx
-                                    },
-                                )
-                                .await;
-                                let _ = engine.mutate(|d| {
-                                    d.pending_join_responders.remove(&rv);
-                                    d.state.pending_device_joins.retain(|j| j.id != rv);
-                                    match res {
-                                        Ok(updated_entries) => {
-                                            apply_verified_dev_entries(
-                                                d,
-                                                updated_entries,
-                                                &engine.inner.store,
-                                            );
-                                            push_toast(
-                                                &mut d.state,
-                                                NoticeTone::Success,
-                                                "已批准新设备登录".into(),
-                                                None,
-                                            );
-                                        }
-                                        Err(err) => {
-                                            let msg = err.to_string();
-                                            if !msg.contains("declined") && !msg.contains("cancelled") {
-                                                push_toast(
-                                                    &mut d.state,
-                                                    NoticeTone::Warning,
-                                                    "新设备登录审批未完成".into(),
-                                                    Some(msg),
-                                                );
-                                            }
-                                        }
-                                    }
-                                    Ok(())
-                                });
-                            });
-                        }
+                        self.answer_sign_in(d, rv, device, role, expires_at);
                     }
                     RelayWireMessage::CmdAck { id, accepted, .. } => {
                         if accepted
@@ -9106,6 +9849,9 @@ impl ClientEngine {
                         if raw["t"] == "thread_deleted" || raw["t"] == "thread_deletions_page" =>
                     {
                         ended_threads::handle_deletion(d, &self.inner.store, &raw, &mut outbound);
+                    }
+                    RelayWireMessage::Unknown(raw) if raw["t"] == "acct" || raw["t"] == "accts_end" => {
+                        device_profiles::receive(d, &self.inner.store, raw, &mut outbound);
                     }
                     RelayWireMessage::BlobReply(reply) => {
                         if let Some(waiter) = reply
@@ -9157,10 +9903,34 @@ impl ClientEngine {
                 let _ = engine.refresh_wake_jobs_live(Some(target_machine)).await;
             });
         }
+        if let Some(delay) = finish_removal {
+            self.finish_removal_in(delay);
+        }
+        if lend_identity {
+            self.lend_identity();
+        }
+        if local_removed {
+            self.offer_to_join_again();
+        }
+        if save_grants_later {
+            // The store of an engine that is gone must be free for the next one.
+            let inner = Arc::downgrade(&self.inner);
+            tokio::spawn(async move {
+                tokio::time::sleep(GRANTS_SAVE_EVERY).await;
+                let Some(inner) = inner.upgrade() else { return };
+                let engine = Self { inner };
+                let mut d = engine.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                d.grants_save_due = false;
+                save_grants(&mut d, &engine.inner.store);
+            });
+        }
         if trigger_local_reconcile {
             let engine = self.clone();
             tokio::spawn(async move {
-                let _ = engine.reconcile_local_machine_and_offer(false).await;
+                engine.finish_leaving_account().await;
+                if let Ok(outcome) = engine.reconcile_local_machine_and_offer(false).await {
+                    engine.local_machine_checked(&outcome);
+                }
             });
         }
         self.stop_retired_artifact_sessions();
@@ -9175,6 +9945,9 @@ async fn send_outbound(outbound: Vec<(RelayHandle, OutboundSyncAction)>) {
             }
             OutboundSyncAction::SendRaw { raw } => {
                 let _ = rh.submit_command_raw(raw).await;
+            }
+            OutboundSyncAction::OpenThread { thread_id } => {
+                let _ = rh.open_thread(thread_id).await;
             }
             OutboundSyncAction::RequestDevs { account, after } => {
                 let _ = rh.request_devs(account, after).await;
@@ -9274,6 +10047,7 @@ fn queue_thread_subscriptions(
             continue;
         }
         if thread_id.starts_with("thr_") && d.subscribed_threads.insert(thread_id.clone()) {
+            d.caught_up_threads.remove(&thread_id);
             if let Some(request) = snapshots::first_request(d, &thread_id) {
                 out.push((rh.clone(), request));
                 continue;
@@ -9398,7 +10172,11 @@ fn apply_verified_dev_entries(
         d.local_device_revoked = list
             .get(&d.identity.device)
             .is_some_and(|info| info.revoked_seq.is_some());
+        if d.local_device_revoked {
+            d.machine_invite = None;
+        }
         if d.local_device_revoked && !was_revoked {
+            d.state.account_refusal = Some("revoked".into());
             push_toast(
                 &mut d.state,
                 NoticeTone::Error,
@@ -9490,16 +10268,25 @@ fn drain_verified_grants(
     }
     d.pending_grants = remaining;
     if persisted_changed {
-        let acc = list.account().to_owned();
-        persist_account_setting(
-            store_mutex,
-            &acc,
-            SETTING_SYNC_GRANTS,
-            Value::Array(d.verified_grant_envelopes.clone()),
-        );
-        persist_grant_cursor(d, store_mutex);
+        d.grants_unsaved = true;
+        if d.grants_saved.is_none_or(|at| at.elapsed() >= GRANTS_SAVE_EVERY) {
+            save_grants(d, store_mutex);
+        }
     }
     unlocked_threads
+}
+
+/// Stores the grants that came since the last time. All are stored together, and an account can have thousands, which
+/// arrive one by one. The cursor must never pass one that is not stored, so that a crash loses none.
+fn save_grants(d: &mut EngineData, store_mutex: &Mutex<Option<LocalStore>>) {
+    if !std::mem::take(&mut d.grants_unsaved) {
+        return;
+    }
+    let Some(account) = d.device_list.as_ref().map(|list| list.account().to_owned()) else { return };
+    let grants = Value::Array(d.verified_grant_envelopes.clone());
+    persist_account_setting(store_mutex, &account, SETTING_SYNC_GRANTS, grants);
+    persist_grant_cursor(d, store_mutex);
+    d.grants_saved = Some(std::time::Instant::now());
 }
 
 /// Strictly verifies & decrypts buffered `disc` envelopes via `bosun_protocol::verify_and_open_discovery`,
@@ -9601,7 +10388,21 @@ fn effective_cap_for(
     {
         return Some(rt_cap);
     }
-    d.machine_permission_caps.get(machine_id).copied()
+    let cap = d.machine_permission_caps.get(machine_id).copied();
+    // A machine that says nothing about Antigravity is older and runs it only with approval.
+    if runtime == RuntimeId::Agy {
+        return cap.map(|cap| PermissionMode::strictest(cap, PermissionMode::ApprovalRequired));
+    }
+    cap
+}
+
+fn reported_usage(row: &Value) -> Option<Value> {
+    let parts: serde_json::Map<String, Value> =
+        ["turnUsage", "threadUsages", "contextUsage", "contextUsages", "quotaNone"]
+            .into_iter()
+            .filter_map(|key| Some((key.to_owned(), row.get(key)?.clone())))
+            .collect();
+    (!parts.is_empty()).then_some(Value::Object(parts))
 }
 
 fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inventory: &Value) {
@@ -9815,7 +10616,7 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
                         .find(|m| m.is_default)
                         .or_else(|| models.first())
                         .map(|m| m.id.clone());
-                    let rt_cap = rt_caps.get(&rt_id).copied().or(machine_cap);
+                    let rt_cap = effective_cap_for(d, machine_id, rt_id);
                     Some(RuntimeStatusView {
                         id: rt_id,
                         display_name: rt_id.metadata().display_name.to_owned(),
@@ -9834,8 +10635,10 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
                         quota_groups: raw_quota_groups,
                         native_usage: raw_native_usage,
                         quota_error: rt.get("quotaError").cloned(),
+                        reported_usage: reported_usage(rt),
                         login_probe_failed,
                         api_key_auth,
+                        reported: report_of(rt, RUNTIME_REPORT_KEYS),
                         models,
                     })
                 })
@@ -9866,6 +10669,12 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
             == Some(true),
         supports_project_clone: inventory.get("projectClone").and_then(Value::as_bool)
             == Some(true),
+        supports_thread_brief: inventory.get("threadBrief").and_then(Value::as_bool) == Some(true),
+        supports_pause_actions: inventory.get("pauseActions").and_then(Value::as_bool) == Some(true),
+        supports_project_tickets: inventory.get("projectTickets").and_then(Value::as_bool) == Some(true),
+        supports_checkout_details: inventory.get("prCheckoutRefusalDetails").and_then(Value::as_bool) == Some(true),
+        supports_workspace_changes: inventory.get("workspaceChanges").and_then(Value::as_bool)
+            == Some(true),
         supports_thread_move: inventory.get("threadMove").and_then(Value::as_bool) == Some(true),
         discovered: inventory.get("discovered").cloned(),
         permission_cap: machine_cap,
@@ -9874,6 +10683,7 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
             .pointer("/workspaceCleanup/after")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        reported: report_of(inventory, MACHINE_REPORT_KEYS),
         runtimes,
         last_seen_ms,
     };
@@ -9977,111 +10787,81 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
 /// Strictly verifies & decrypts buffered `rec` envelopes using `parse_record_envelope`,
 /// `Keyring::thread_writer`, `DeviceList::require_known` + revocation cutoff enforcement,
 /// `Keyring::thread_key`, `open_record`, and hash-chain + reconnect `(epoch, seq)` dedup.
+/// Applies what can be applied after a new key or a change of the device list.
 fn drain_verified_records(d: &mut EngineData, store_mutex: &Mutex<Option<LocalStore>>) {
-    if d.device_list.as_ref().and_then(|l| l.head()).is_none() || d.keyring.is_none() {
-        return;
+    for thread in d.pending_records.threads() {
+        drain_thread_records(d, store_mutex, &thread);
     }
+}
 
+fn drain_thread_records(d: &mut EngineData, store_mutex: &Mutex<Option<LocalStore>>, thread: &str) {
     let mut applied_any = false;
-    loop {
+    // Without the thread's key its records wait for the grant.
+    while d.device_list.as_ref().is_some_and(|list| list.head().is_some())
+        && d.keyring.as_ref().is_some_and(|keyring| keyring.thread_writer(thread).is_some())
+    {
+        // Only the first record of all starts a thread here. `snapshots` starts it at a later epoch.
+        let last = d.thread_record_heads.get(thread).map(|(epoch, seq, ..)| (*epoch, *seq));
         let mut progressed = false;
-        let mut remaining = Vec::new();
-        let batch = std::mem::take(&mut d.pending_records);
-        let mut parsed: Vec<(String, Value, bosun_protocol::RecordEnvelope)> = Vec::new();
-        for (outer_thread, raw) in batch {
-            let Ok(env) = parse_record_envelope(&raw) else {
-                continue;
-            };
-            if !outer_thread.is_empty() && env.thread != outer_thread {
-                continue;
+        let mut waiting = Vec::new();
+        for raw in d.pending_records.take_next(thread, last) {
+            match open_next_record(d, thread, &raw) {
+                NextRecord::Opened(record) if !progressed => {
+                    progressed = true;
+                    apply_opened_record(d, store_mutex, *record);
+                }
+                NextRecord::Waits => waiting.push(raw),
+                _ => {}
             }
-            parsed.push((outer_thread, raw, env));
         }
-        parsed.sort_by_key(|(_, _, env)| (env.epoch, env.seq));
-
-        for (outer_thread, raw, env) in parsed {
-            let (list, keyring) = (d.device_list.as_ref().unwrap(), d.keyring.as_ref().unwrap());
-
-            // Missing thread key -> buffer until verified thread grant arrives.
-            let Some(thread_key) = keyring.thread_key(&env.thread, &env.key, env.epoch) else {
-                remaining.push((outer_thread, raw));
-                continue;
-            };
-
-            // Preserve strict writer authorization from verified grant's `ThreadKeyAuthority`.
-            if keyring.thread_writer(&env.thread) != Some(env.author.as_str()) {
-                continue;
-            }
-
-            // Preserve strict `DeviceList` membership & machine role check.
-            let Ok(author) = list.require_known(&env.author, Some(DeviceRole::Machine)) else {
-                continue;
-            };
-
-            // `ended_threads` checks the records of a removed machine against the signed cutoff.
-            if author.revoked_seq.is_some() {
-                continue;
-            }
-
-            // Verify Ed25519 signature + XChaCha20-Poly1305 AEAD & AAD.
-            let Ok((body, hash)) = open_record::<RecordBody>(&env, &author.sign, thread_key) else {
-                continue;
-            };
-
-            // Hash-chain continuity & reconnect deduplication (0 duplicate cards on replay!).
-            if let Some((last_epoch, last_seq, last_hash, _)) =
-                d.thread_record_heads.get(&env.thread)
-            {
-                let (last_epoch, last_seq, last_hash) = (*last_epoch, *last_seq, *last_hash);
-                if (env.epoch, env.seq) <= (last_epoch, last_seq) {
-                    continue;
-                }
-                if env.epoch == last_epoch {
-                    if env.seq > last_seq + 1 {
-                        // Out-of-order future record in same epoch -> hold until gap fills.
-                        remaining.push((outer_thread, raw));
-                        continue;
-                    }
-                    if env.prev != b64u(&last_hash) {
-                        continue;
-                    }
-                } else if env.epoch == last_epoch + 1 {
-                    // Epoch switch (§7): seq == 1 of epoch+1 chains to head hash of `last_epoch`.
-                    if env.seq > 1 {
-                        remaining.push((outer_thread, raw));
-                        continue;
-                    }
-                    if env.prev != b64u(&last_hash) {
-                        continue;
-                    }
-                } else {
-                    remaining.push((outer_thread, raw));
-                    continue;
-                }
-            } else {
-                // Only the first record of all starts a thread here. `snapshots` starts it at a later epoch.
-                if (env.epoch, env.seq) != (0, 1) {
-                    remaining.push((outer_thread, raw));
-                    continue;
-                }
-                if env.prev != b64u(&genesis_hash()) {
-                    continue;
-                }
-            }
-
-            progressed = true;
-            let record = OpenedRecord { envelope: env, body, hash };
-            apply_opened_record(d, store_mutex, record);
-        }
-
-        d.pending_records = remaining;
         if !progressed {
+            waiting.into_iter().for_each(|raw| d.pending_records.add(thread.to_owned(), raw));
             break;
         }
         applied_any = true;
     }
+    d.pending_records.trim();
     if applied_any {
-        sync_keep_awake(d);
+        let _ = sync_keep_awake(d);
+    }
+}
+
+enum NextRecord {
+    Opened(Box<OpenedRecord>),
+    /// Its key or the last records of the epoch before it have not come yet.
+    Waits,
+    Refused,
+}
+
+/// Checks a record whose position follows the thread's last one.
+fn open_next_record(d: &EngineData, thread: &str, raw: &Value) -> NextRecord {
+    let (Some(list), Some(keyring), Ok(env)) = (&d.device_list, &d.keyring, parse_record_envelope(raw)) else {
+        return NextRecord::Refused;
+    };
+    // Preserve strict writer authorization from verified grant's `ThreadKeyAuthority`.
+    if env.thread != thread || keyring.thread_writer(thread) != Some(env.author.as_str()) {
+        return NextRecord::Refused;
+    }
+    let Some(thread_key) = keyring.thread_key(thread, &env.key, env.epoch) else {
+        return NextRecord::Waits;
+    };
+    // Preserve strict `DeviceList` membership & machine role check.
+    // `ended_threads` checks the records of a removed machine against the signed cutoff.
+    let Some(author) =
+        list.require_known(&env.author, Some(DeviceRole::Machine)).ok().filter(|author| author.revoked_seq.is_none())
+    else {
+        return NextRecord::Refused;
+    };
+    // Hash chain. Seq 1 of a new epoch (§7) follows the last record of the epoch before.
+    let prev = d.thread_record_heads.get(thread).map_or_else(genesis_hash, |(_, _, hash, _)| *hash);
+    if env.prev != b64u(&prev) {
+        let (epoch, seq) = d.thread_record_heads.get(thread).map_or((0, 0), |(epoch, seq, ..)| (*epoch, *seq));
+        return if (env.epoch, env.seq) == (epoch, seq + 1) { NextRecord::Refused } else { NextRecord::Waits };
+    }
+    // Verify Ed25519 signature + XChaCha20-Poly1305 AEAD & AAD.
+    match open_record::<RecordBody>(&env, &author.sign, thread_key) {
+        Ok((body, hash)) => NextRecord::Opened(Box::new(OpenedRecord { envelope: env, body, hash })),
+        Err(_) => NextRecord::Refused,
     }
 }
 
@@ -10166,10 +10946,10 @@ fn searchable_text(data: &Value) -> String {
 
 /// Holds the system keep-awake assertion only while some thread has an active run (and the
 /// setting allows it), so a finished live run never leaves the machine awake indefinitely.
-fn sync_keep_awake(d: &EngineData) {
+fn sync_keep_awake(d: &EngineData) -> Result<bool, power::PowerError> {
     let want = d.state.settings.keep_awake_when_running
         && d.thread_details.values().any(|t| t.is_running);
-    let _ = power::set_keep_awake(want);
+    power::set_keep_awake(want)
 }
 
 fn is_incoming_unread_record(body: &Value) -> bool {
@@ -10206,8 +10986,12 @@ fn stored_thread_from_summary(summary: &ThreadSummaryView) -> StoredThread {
             "role": summary.project.role,
             "home": summary.project.home_thread_id,
             "parentThread": summary.project.parent_thread_id,
+            "task": summary.project.task_id,
+            "attempt": summary.project.task_id.as_ref().zip(summary.project.task_attempt).map(|(task, attempt)| format!("{task}.a{attempt}")),
             "createdAt": summary.project.created_at_ms,
             "continues": summary.project.continues,
+            "forkedFrom": summary.project.forked_from,
+            "ticket": summary.project.ticket_id,
         }),
         unread: i64::from(summary.unread_count),
         pinned: summary.pinned,
@@ -10604,6 +11388,43 @@ fn persist_meta_cursor(d: &EngineData, store_mutex: &Mutex<Option<LocalStore>>, 
     }
 }
 
+/// The person's decision about a ticket is a field of the main chat, named after the ticket.
+const TICKET_MARK: &str = "ticketMark:";
+
+/// What a device has typed is a field of the thread, named after the device.
+const DRAFT: &str = "draft:";
+
+/// The synced fields about a task, with the time each was set.
+fn task_fields_of(ms: &MetaState) -> Map<String, Value> {
+    ms.fields
+        .iter()
+        .filter(|(name, (_, hlc))| {
+            matches!(name.as_str(), "workStatus" | "group" | "ticket")
+                || name.starts_with(TICKET_MARK)
+                || name.strip_prefix(DRAFT).is_some_and(|device| device == hlc.dev)
+        })
+        .filter(|(name, (value, _))| !value.is_null() || *name == "ticket")
+        .map(|(name, (value, hlc))| (name.clone(), json!({ "value": value, "at": hlc.wall })))
+        .collect()
+}
+
+fn keep_brief(slot: &mut Option<Value>, brief: Value) {
+    let rev = |brief: &Value| brief["rev"].as_u64().unwrap_or_default();
+    // A replay must not put an older version back.
+    if brief["text"].is_string() && slot.as_ref().is_none_or(|known| rev(known) <= rev(&brief)) {
+        *slot = Some(brief);
+    }
+}
+
+fn keep_ticket(tickets: &mut Vec<Value>, ticket: Value) {
+    let rev = |ticket: &Value| ticket["rev"].as_u64().unwrap_or_default();
+    match tickets.iter_mut().find(|known| known["id"] == ticket["id"]) {
+        Some(known) if rev(known) > rev(&ticket) => {}
+        Some(known) => *known = ticket,
+        None => tickets.push(ticket),
+    }
+}
+
 fn moved_to_of(ms: &MetaState) -> Option<String> {
     let (value, _) = ms.fields.get("movedTo")?;
     value.as_str().filter(|to| !to.is_empty()).map(str::to_owned)
@@ -10650,6 +11471,8 @@ fn apply_verified_meta_update(
                 detail.summary.work_status = ws;
             }
         }
+        let task_fields = task_fields_of(&ms);
+        update_thread_summary(d, thread_id, |summary| summary.project.task_fields = task_fields.clone());
         if let Some(to) = moved_to_of(&ms) {
             update_thread_summary(d, thread_id, |summary| {
                 summary.project.moved_to = Some(to.clone());
@@ -10705,6 +11528,13 @@ fn apply_verified_meta_update(
 }
 
 /// The `title` metadata value, or the title from the thread's record when there is none.
+/// Stands in until the thread's own title or its first message has been read.
+/// What a machine is called until its own name is here.
+const UNNAMED_MACHINE: &str = "电脑";
+const UNREAD_TITLE: &str = "正在读取的会话";
+/// A thread that nobody has written to yet.
+const EMPTY_TITLE: &str = "新会话";
+
 /// Title of a thread that was never named. Every client derives the same one from the first message.
 fn title_from_message(text: &str) -> String {
     text.trim().chars().take(48).collect()
@@ -10716,12 +11546,12 @@ fn title_unnamed_thread(d: &mut EngineData, thread_id: &str, first_message: &str
         return;
     }
     if let Some(detail) = d.thread_details.get_mut(thread_id)
-        && detail.summary.title == thread_id
+        && [UNREAD_TITLE, EMPTY_TITLE].contains(&detail.summary.title.as_str())
     {
         detail.summary.title = title.clone();
     }
     if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id)
-        && sum.title == thread_id
+        && [UNREAD_TITLE, EMPTY_TITLE].contains(&sum.title.as_str())
     {
         sum.title = title;
     }
@@ -11019,6 +11849,7 @@ fn restore_verified_state_from_store(
                     .get(&d.identity.device)
                     .is_some_and(|info| info.revoked_seq.is_some());
                 if d.local_device_revoked {
+                    d.state.account_refusal = Some("revoked".into());
                     warnings.push((
                         "当前设备已被撤权".into(),
                         "离线缓存已以只读方式恢复，无法向中继发送新命令或元数据。".into(),
@@ -11154,7 +11985,7 @@ fn restore_verified_state_from_store(
             .get("title")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&tid)
+            .unwrap_or(UNREAD_TITLE)
             .to_owned();
         let machine_name = d
             .state
@@ -11169,7 +12000,7 @@ fn restore_verified_state_from_store(
                     .and_then(Value::as_str)
                     .map(str::to_owned)
             })
-            .unwrap_or_else(|| writer_id.clone());
+            .unwrap_or_else(|| UNNAMED_MACHINE.to_owned());
         let rt = stored
             .header
             .get("runtime")
@@ -11182,11 +12013,7 @@ fn restore_verified_state_from_store(
             .get("mode")
             .and_then(Value::as_str)
             .and_then(parse_wire_permission_mode)
-            .unwrap_or(if rt == RuntimeId::Agy {
-                PermissionMode::ApprovalRequired
-            } else {
-                PermissionMode::AutoEdit
-            });
+            .unwrap_or(PermissionMode::AutoEdit);
         let permission_mode = match cap {
             Some(c) => PermissionMode::strictest(raw_mode, c),
             None => canonical_permission_mode(raw_mode),
@@ -11265,10 +12092,17 @@ fn restore_verified_state_from_store(
                 streaming_text: None,
                 streaming_reasoning: None,
                 is_running: false,
+                is_starting: false,
                 queued_messages: vec![],
                 context_used_tokens: 0,
                 context_limit_tokens: 200_000,
+                run_usage: vec![],
                 changed_files: vec![],
+                item_runtimes: Default::default(),
+                item_runs: Default::default(),
+                turns: Default::default(),
+                attachment_refs: Default::default(),
+                run_runtimes: Default::default(),
             },
         );
 
@@ -11375,6 +12209,8 @@ fn restore_verified_state_from_store(
                 .and_then(|(v, _)| v.as_str())
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned);
+            let task_fields = task_fields_of(&ms);
+            update_thread_summary(d, &tid, |summary| summary.project.task_fields = task_fields.clone());
             if let Some(to) = moved_to_of(&ms) {
                 update_thread_summary(d, &tid, |summary| {
                     summary.project.moved_to = Some(to.clone());
@@ -11429,12 +12265,12 @@ fn rejection(result: &Value) -> CommandFailure {
         .and_then(Value::as_str)
         .unwrap_or("rejected")
         .to_owned();
-    match result.get("to").and_then(Value::as_str) {
-        Some(to) if matches!(code.as_str(), "moving" | "closed") => CommandFailure::Moved {
-            code,
-            to: to.to_owned(),
-        },
-        _ => CommandFailure::Rejected(code),
+    if let Some(to) = result["to"].as_str().filter(|_| matches!(code.as_str(), "moving" | "closed")) {
+        return CommandFailure::Moved { code, to: to.to_owned() };
+    }
+    match (result["retryAt"].as_i64(), result["detail"].as_str().map(str::to_owned)) {
+        (None, None) => CommandFailure::Rejected(code),
+        (retry_at, detail) => CommandFailure::Refused { code, retry_at, detail },
     }
 }
 
@@ -11464,16 +12300,133 @@ fn read_thread_identity(summary: &mut ThreadSummaryView, header: &Value) {
     let parent = other_thread("/parentThread").or_else(|| other_thread("/parent/thread"));
     let home = other_thread("/home");
     let continues = other_thread("/continues");
+    let ticket = other_thread("/ticket");
+    let task = other_thread("/task").or_else(|| other_thread("/parent/task"));
+    let attempt = other_thread("/attempt")
+        .or_else(|| other_thread("/parent/attempt"))
+        .and_then(|id| id.rsplit_once(".a")?.1.parse().ok());
     let project = &mut summary.project;
     project.parent_thread_id = parent.or(project.parent_thread_id.take());
     project.home_thread_id = home.or(project.home_thread_id.take());
     project.continues = continues.or(project.continues.take());
+    project.task_id = task.or(project.task_id.take());
+    project.task_attempt = attempt.or(project.task_attempt);
+    project.ticket_id = ticket.or(project.ticket_id.take());
+    project.imported |= header.get("importedFrom").is_some();
+    let own = header.get("machine").is_none_or(|machine| machine == summary.machine_id.as_str());
+    if own && !["continuedFrom", "importedFrom", "parent"].iter().any(|field| header.get(field).is_some()) {
+        project.forked_from = header.get("forkedFrom").filter(|origin| origin.is_object()).cloned().or(project.forked_from.take());
+    }
     if header.get("role").and_then(Value::as_str) == Some("project") {
         project.role = Some("project".into());
     }
     if let Some(created) = header.get("createdAt").and_then(Value::as_i64) {
         project.created_at_ms = Some(created);
     }
+}
+
+/// Live messages that wait for a window. One that is further behind misses the oldest.
+const DIRECT_EVENTS: usize = 1024;
+
+/// How long to wait for the machine's answer, or nothing for a command that is not about GitHub.
+fn github_command_timeout(op: &str) -> Option<Duration> {
+    let seconds = match op {
+        "github.preview" | "github.previewPage" => 60,
+        "pr.mergeTarget" => 20,
+        "pr.merge" => 60,
+        "pr.checkout" => 90,
+        _ => return None,
+    };
+    Some(Duration::from_secs(seconds))
+}
+
+/// What a user may change or list on a machine from its settings, each a signed command of its own.
+const MACHINE_OPS: &[&str] = &[
+    "machine_runtime_set",
+    "machine_rename",
+    "machine_usage_consent_set",
+    "machine_task_policy_set",
+    "runtime_update_checks_set",
+    "development_ports_set",
+    "terminal_policy_set",
+    "machine_usage_source_add",
+    "machine_usage_source_refresh",
+    "machine_usage_source_remove",
+    "usage_history_import",
+    "permission_rule_list",
+    "permission_rule_revoke",
+    "native_rule_revoke",
+    "mcp_tool_setting",
+    "mcp_rule_revoke",
+    "project_remove",
+    "project_workspaces",
+    "workspace_action",
+    "scratch_list",
+    "scratch_remove",
+    "thread_delete",
+    "artifact_reply",
+    "artifact_delete",
+    "webhook_create",
+    "webhook_list",
+    "webhook_pause",
+    "webhook_delete",
+    "webhook_ingest",
+    "plan_lifecycle_list",
+    "plan_lifecycle_update",
+    "plan_lifecycle_confirm",
+    "plan_lifecycle_request_revision",
+    "plan_lifecycle_pause",
+    "plan_lifecycle_resume",
+    "plan_lifecycle_complete",
+    "plan_lifecycle_cancel",
+    "child_decision_list",
+    "child_decision_answer",
+    "delivery_watch_list",
+    "delivery_watch_event",
+    "delivery_watch_cancel",
+    "browser_share_list",
+    "browser_share_create",
+    "browser_share_revoke",
+];
+const MACHINE_SETTING_TTL_MS: i64 = 30_000;
+/// The same limit as in the browser (`MAX_WEB_SITE_ARCHIVE_BYTES`).
+const MAX_SITE_PREVIEW_BYTES: u64 = 32 * 1024 * 1024;
+
+/// What the clients read of a machine's inventory with the readers they share (`machine-settings.ts` in client-core).
+const MACHINE_REPORT_KEYS: &[&str] = &[
+    "leftAccount",
+    "machineSettings",
+    "runtimeUpdateChecks",
+    "runtimeBilling",
+    "developmentPorts",
+    "terminalInstance",
+    "terminalPolicy",
+    "ownTaskDecision",
+    "taskPolicyPeerReset",
+    "taskOrchestrationV1",
+    "taskProfileChildren",
+    "usageImport",
+    "workspaceCleanup",
+    "workspaceAttach",
+    "scratchDirectoryManagement",
+    "projectRemoval",
+    "threadDeletion",
+    "threadFork",
+    "nativeImport",
+    "mcpServers",
+    "permissionCaps",
+    "sshHost",
+    "homeDirectory",
+];
+
+const RUNTIME_REPORT_KEYS: &[&str] = &["accountCount", "privacy", "update", "buildState", "relaysQuestions"];
+
+fn report_of(source: &Value, keys: &[&str]) -> Option<Value> {
+    let found: serde_json::Map<String, Value> = keys
+        .iter()
+        .filter_map(|&key| Some((key.to_owned(), source.get(key)?.clone())))
+        .collect();
+    (!found.is_empty()).then_some(Value::Object(found))
 }
 
 /// The X25519 box public key of `machine_id`, taken from the verified device list (the machine
@@ -11541,13 +12494,19 @@ fn apply_verified_record_body(
     let ts = body.get("ts").and_then(Value::as_i64).unwrap_or_else(now_ms);
     let data = body.get("data").cloned().unwrap_or_else(|| json!({}));
 
+    // Some of the kinds below take `data` with them.
+    let runtime = data.get("runtime").and_then(Value::as_str).and_then(parse_wire_runtime_id);
+    let attachments = data["attachments"].as_array().cloned();
+    // The user wrote the message, and its run began with it.
+    let mut opens_turn = false;
+
     let machine_name = d
         .state
         .machines
         .iter()
         .find(|m| m.id == writer_id)
         .map(|m| m.name.clone())
-        .unwrap_or_else(|| writer_id.to_owned());
+        .unwrap_or_else(|| UNNAMED_MACHINE.to_owned());
 
     if !d.thread_details.contains_key(thread_id) {
         let initial_rt = data
@@ -11555,11 +12514,7 @@ fn apply_verified_record_body(
             .and_then(Value::as_str)
             .and_then(parse_wire_runtime_id)
             .unwrap_or(RuntimeId::Claude);
-        let base_default = if initial_rt == RuntimeId::Agy {
-            PermissionMode::ApprovalRequired
-        } else {
-            PermissionMode::AutoEdit
-        };
+        let base_default = PermissionMode::AutoEdit;
         let default_mode = match effective_cap_for(d, writer_id, initial_rt) {
             Some(c) => PermissionMode::strictest(base_default, c),
             None => base_default,
@@ -11570,7 +12525,7 @@ fn apply_verified_record_body(
                 .get("title")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or(thread_id)
+                .unwrap_or(UNREAD_TITLE)
                 .to_owned(),
             machine_id: writer_id.to_owned(),
             machine_name: machine_name.clone(),
@@ -11607,10 +12562,17 @@ fn apply_verified_record_body(
                 streaming_text: None,
                 streaming_reasoning: None,
                 is_running: false,
+                is_starting: false,
                 queued_messages: vec![],
                 context_used_tokens: 0,
                 context_limit_tokens: 200_000,
+                run_usage: vec![],
                 changed_files: vec![],
+                item_runtimes: Default::default(),
+                item_runs: Default::default(),
+                turns: Default::default(),
+                attachment_refs: Default::default(),
+                run_runtimes: Default::default(),
             },
         );
         if listed && d.state.selected_thread_id.is_none() {
@@ -11632,6 +12594,39 @@ fn apply_verified_record_body(
                 update_thread_summary(d, thread_id, |summary| {
                     summary.project.project_context = Some(data.clone());
                 });
+            }
+        }
+        "thread_brief" => {
+            let mut brief = data.clone();
+            brief["ts"] = json!(ts);
+            let current = item_id == "itm_brief";
+            update_thread_summary(d, thread_id, |summary| {
+                let project = &mut summary.project;
+                keep_brief(if current { &mut project.brief } else { &mut project.brief_before }, brief.clone());
+            });
+        }
+        "limit" => {
+            let limit = json!({ "run": body["run"], "status": status, "data": data, "ts": ts });
+            update_thread_summary(d, thread_id, |summary| {
+                let newer = summary.project.limit.as_ref().and_then(|limit| limit["ts"].as_i64()).is_none_or(|old| old <= ts);
+                if newer {
+                    summary.project.limit = Some(limit.clone());
+                }
+            });
+        }
+        "notice" if item_id == "itm_pr_snapshot" => {
+            update_thread_summary(d, thread_id, |summary| {
+                let known = &mut summary.project.pull_request;
+                if known.as_ref().and_then(|known| known["ts"].as_i64()).is_none_or(|old| old <= ts) {
+                    *known = Some(json!({ "data": data, "ts": ts }));
+                }
+            });
+        }
+        "project_ticket" => {
+            if data["id"].is_string() && data["rev"].is_u64() {
+                let mut ticket = data.clone();
+                ticket["ts"] = json!(ts);
+                update_thread_summary(d, thread_id, |summary| keep_ticket(&mut summary.project.tickets, ticket.clone()));
             }
         }
         "thread_moved" => {
@@ -11845,6 +12840,7 @@ fn apply_verified_record_body(
             let listed = d.state.threads.iter_mut().find(|t| t.id == thread_id);
             for sum in detail.into_iter().chain(listed) {
                 sum.workspace_mode = WorkspaceMode::Worktree;
+                sum.project.workspace_record = Some(json!({ "kind": kind, "data": data }));
                 if let Some(local_changes) = local_changes {
                     sum.project.local_changes = local_changes;
                 }
@@ -12070,6 +13066,7 @@ fn apply_verified_record_body(
                 .unwrap_or(1);
             let task_status = match data.get("state").and_then(Value::as_str).unwrap_or(status) {
                 "running" | "stalled" | "cancelling" => SubtaskStatus::Running,
+                "paused" => SubtaskStatus::Paused,
                 "waiting_input" | "waiting_approval" => SubtaskStatus::WaitingInput,
                 "done" | "completed" => SubtaskStatus::Completed,
                 "cancelled" => SubtaskStatus::Cancelled,
@@ -12093,7 +13090,7 @@ fn apply_verified_record_body(
                 .iter()
                 .find(|m| m.id == target_machine)
                 .map(|m| m.name.clone())
-                .unwrap_or_else(|| target_machine.clone());
+                .unwrap_or_else(|| UNNAMED_MACHINE.to_owned());
             let target_online = d
                 .state
                 .machines
@@ -12183,13 +13180,14 @@ fn apply_verified_record_body(
                     .map(str::to_owned),
                 attempt: attempt_num,
                 attempt_id,
-                retry_action_digest: data
-                    .get("retryAction")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
                 permission_mode: task_mode,
-                can_retry: matches!(task_status, SubtaskStatus::Failed | SubtaskStatus::Cancelled),
+                can_retry: data["retry"]["action"].is_object(),
                 latest_output: latest_output.clone(),
+                offers: task_offers(&data, ts),
+                open_question: data["openQuestions"]
+                    .as_array()
+                    .and_then(|open| open.iter().find(|q| q["answer"].is_null() && q["id"].is_string()))
+                    .map(|q| json!({ "id": q["id"], "options": q["options"] })),
                 updated_at_ms: ts,
             };
             if let Some(existing) = d.state.subtasks.iter_mut().find(|s| s.id == task_id) {
@@ -12260,6 +13258,11 @@ fn apply_verified_record_body(
                 id: item_id.clone(),
                 request_id: request_id.clone(),
                 bind,
+                profile: data_text("profile"),
+                once_only: is_once_only(&data),
+                scopes: offered_scopes(&data),
+                can_stop_turn: lists(&data, "choices", "cancel"),
+                decline_note: decline_note(&data),
                 tool: data
                     .get("tool")
                     .or_else(|| data.get("type"))
@@ -12271,6 +13274,9 @@ fn apply_verified_record_body(
                     .or_else(|| data_text("path"))
                     .unwrap_or_else(|| "待审批操作".to_owned()),
                 command_complete: is_command && command.is_some() && !approval_asks_for_more(&data),
+                action: (approval_type.as_deref() == Some("tool"))
+                    .then(|| data.get("action").cloned())
+                    .flatten(),
                 command: command
                     .or_else(|| if is_command { None } else { data_text("path") })
                     .or_else(|| data.pointer("/action/permissions").map(Value::to_string)),
@@ -12294,6 +13300,7 @@ fn apply_verified_record_body(
                     .pointer("/resolution/by")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                resolution: data.get("resolution").filter(|resolution| resolution.is_object()).cloned(),
                 ts_ms: ts,
             };
             if let Some(detail) = d.thread_details.get_mut(thread_id) {
@@ -12307,12 +13314,69 @@ fn apply_verified_record_body(
                 }
             }
         }
+        "usage" => {
+            let count = |path: &str| data.pointer(path).and_then(Value::as_u64);
+            if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                if let (Some(used), Some(size)) = (count("/context/used"), count("/context/size"))
+                    && size > 0
+                    && detail.run_usage.last().is_none_or(|run| run.ts_ms <= ts)
+                {
+                    detail.context_used_tokens = used;
+                    detail.context_limit_tokens = size;
+                }
+                if count("/input").is_some() || count("/output").is_some() {
+                    detail.run_usage.retain(|run| run.id != item_id);
+                    detail.run_usage.push(RunUsageView {
+                        id: item_id.clone(),
+                        ts_ms: ts,
+                        input: count("/input").unwrap_or(0),
+                        cached_input: count("/cachedInput").unwrap_or(0),
+                        output: count("/output").unwrap_or(0),
+                        cost_micros: data["costUsd"]
+                            .as_f64()
+                            .filter(|cost| *cost >= 0.0)
+                            .map(|cost| (cost * 1_000_000.0).round() as u64),
+                    });
+                    detail.run_usage.sort_by_key(|run| run.ts_ms);
+                }
+            }
+        }
+        // A subagent and Bosun's own tools have cards of their own.
+        "command" | "tool_call"
+            if data["subagent"].is_null() && data["server"].as_str() != Some("bosun") =>
+        {
+            let command = approval_command_text(&data);
+            let tool = data["name"].as_str().unwrap_or(kind).to_owned();
+            let mut shown = data.clone();
+            let mut cut = false;
+            cut_long_texts(&mut shown, &mut cut);
+            if cut {
+                shown["outputTruncated"] = true.into();
+            }
+            if data["attachments"].is_array() {
+                shown["attachments"] = shown_attachments(&data).into();
+            }
+            let view = TimelineItemView::ToolCall {
+                id: item_id.clone(),
+                title: command.clone().unwrap_or_else(|| tool.clone()),
+                tool,
+                command,
+                output: None,
+                status: status.to_owned(),
+                duration_ms: data["durationMs"].as_u64(),
+                record: Some(serde_json::json!({ "kind": kind, "status": status, "data": shown })),
+                ts_ms: ts,
+            };
+            if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                if let Some(slot) = detail.timeline.iter_mut().find(|it| it.id() == item_id) {
+                    *slot = view;
+                } else {
+                    detail.timeline.push(view);
+                }
+            }
+        }
         "file_change" => {
             let changes = extract_file_change_entries(&data);
-            let is_failed = matches!(
-                status,
-                "failed" | "declined" | "cancelled" | "interrupted" | "error"
-            );
             if let Some(detail) = d.thread_details.get_mut(thread_id) {
                 let base_id = if item_id.is_empty() {
                     format!("itm_fc_{ts}")
@@ -12320,12 +13384,7 @@ fn apply_verified_record_body(
                     item_id.clone()
                 };
                 let prefix = format!("{base_id}::fc::");
-                if is_failed {
-                    detail.timeline.retain(|it| {
-                        let existing_id = it.id();
-                        existing_id != base_id && !existing_id.starts_with(&prefix)
-                    });
-                } else if !changes.is_empty() {
+                if !changes.is_empty() {
                     let next_ids: HashSet<String> = changes
                         .iter()
                         .map(|ch| {
@@ -12352,6 +13411,10 @@ fn apply_verified_record_body(
                         } else {
                             format!("{prefix}{}", ch.path)
                         };
+                        let raw = data["changes"]
+                            .as_array()
+                            .and_then(|all| all.iter().rfind(|raw| raw["path"].as_str().map(str::trim) == Some(&ch.path)))
+                            .unwrap_or(&Value::Null);
                         let action_label = match ch.kind.as_deref() {
                             Some("create" | "add") => "创建",
                             Some("delete" | "remove") => "删除",
@@ -12365,6 +13428,9 @@ fn apply_verified_record_body(
                             diff: ch.diff,
                             additions: ch.additions,
                             deletions: ch.deletions,
+                            moved_to: raw["movePath"].as_str().filter(|to| *to != ch.path).map(str::to_owned),
+                            truncated: raw["diffTruncated"] == true,
+                            status: (status != "completed").then(|| status.to_owned()),
                             ts_ms: ts,
                         };
                         if let Some(slot) = detail.timeline.iter_mut().find(|it| it.id() == entry_id) {
@@ -12379,8 +13445,9 @@ fn apply_verified_record_body(
                 let mut seen_paths = HashSet::new();
                 let mut next_changed = Vec::new();
                 for it in &detail.timeline {
-                    if let TimelineItemView::FileEdit { path, .. } = it
+                    if let TimelineItemView::FileEdit { path, status, .. } = it
                         && !path.is_empty()
+                        && status.as_deref().is_none_or(file_change_may_apply)
                         && seen_paths.insert(path.clone())
                     {
                         next_changed.push(path.clone());
@@ -12402,11 +13469,15 @@ fn apply_verified_record_body(
             let questions =
                 data.get("questions").and_then(Value::as_array).cloned().unwrap_or_default();
             let first_q = questions.first();
-            let first_answer = first_q
-                .and_then(|q| q.get("id"))
-                .and_then(Value::as_str)
-                .and_then(|id| data.get("answer")?.get(id))
-                .and_then(|a| serde_json::from_value::<QuestionAnswer>(a.clone()).ok());
+            let answers: BTreeMap<String, QuestionAnswer> = data
+                .get("answer")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter_map(|(id, a)| Some((id.clone(), serde_json::from_value(a.clone()).ok()?)))
+                .collect();
+            let first_answer =
+                first_q.and_then(|q| q.get("id")).and_then(Value::as_str).and_then(|id| answers.get(id)).cloned();
             let prompt = first_q
                 .and_then(|q| q.get("prompt"))
                 .and_then(Value::as_str)
@@ -12448,6 +13519,7 @@ fn apply_verified_record_body(
                 questions,
                 selected,
                 freeform_answer,
+                answers,
                 answered: status != "waiting",
                 skipped: !matches!(status, "waiting" | "completed"),
                 follow_up: data.get("delivery").and_then(Value::as_str) == Some("follow_up"),
@@ -12502,6 +13574,9 @@ fn apply_verified_record_body(
                         login_runtime: rec.login_runtime,
                         ttl_secs: rec.ttl_secs,
                         delivered_mode: rec.delivered_mode,
+                        expires_at: rec.expires_at,
+                        delete_at: rec.delete_at,
+                        cancel_reason: rec.cancel_reason,
                         ts_ms: ts,
                     };
                     match slot {
@@ -12512,6 +13587,11 @@ fn apply_verified_record_body(
             }
         }
         "user_message" => {
+            opens_turn = status == "completed"
+                && data["origin"] == "user"
+                && (data["delivery"] == "new" || data["delivery"] == "queue")
+                && data.get("via").is_none()
+                && !item_id.starts_with("itm_task_result_");
             let text = data
                 .get("text")
                 .or_else(|| data.get("markdown"))
@@ -12552,6 +13632,9 @@ fn apply_verified_record_body(
                     id: item_id.clone(),
                     text: text.clone(),
                     attachments: vec![],
+                    files: shown_attachments(&data),
+                    steer: data["delivery"] == "steer",
+                    via: shown_via(&data),
                     ts_ms: ts,
                 };
                 if let Some(detail) = d.thread_details.get_mut(thread_id) {
@@ -12728,6 +13811,23 @@ fn apply_verified_record_body(
             // A run that waits for an approval is still the run that a steer has to name.
             let running = matches!(status, "running" | "pending" | "waiting");
             let interrupted = matches!(status, "interrupted" | "cancelled");
+            if data["failure"]["class"] == "usage_limit"
+                && let Some(detail) = d.thread_details.get_mut(thread_id)
+            {
+                // The row of a run that stopped at a usage limit. The clients read the record itself.
+                let view = TimelineItemView::Notice {
+                    id: format!("{item_id}:limit"),
+                    tone: NoticeTone::Info,
+                    text: String::new(),
+                    ts_ms: data["endedAt"].as_i64().unwrap_or(ts),
+                    data: Some(json!({ "code": "usage_limited", "item": item_id, "status": status, "runtime": data["runtime"], "failure": data["failure"] })),
+                    compaction: None,
+                };
+                match detail.timeline.iter_mut().find(|item| item.id() == view.id()) {
+                    Some(slot) => *slot = view,
+                    None => detail.timeline.push(view),
+                }
+            }
             if running {
                 d.active_run_items.insert(
                     thread_id.to_owned(),
@@ -12750,6 +13850,7 @@ fn apply_verified_record_body(
             }
             if let Some(detail) = d.thread_details.get_mut(thread_id) {
                 detail.is_running = running;
+                detail.is_starting = running && data["starting"] == true;
                 if !running {
                     detail.streaming_text = None;
                     detail.streaming_reasoning = None;
@@ -12815,6 +13916,7 @@ fn apply_verified_record_body(
                 text,
                 ts_ms: ts,
                 data: Some(data),
+                compaction: None,
             };
             if let Some(detail) = d.thread_details.get_mut(thread_id) {
                 if let Some(slot) = detail.timeline.iter_mut().find(|it| it.id() == item_id) {
@@ -12824,11 +13926,68 @@ fn apply_verified_record_body(
                 }
             }
         }
+        "plan" => {
+            let view = TimelineItemView::StepList { id: item_id.clone(), status: status.to_owned(), data, ts_ms: ts };
+            if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                match detail.timeline.iter_mut().find(|it| it.id() == item_id) {
+                    Some(slot) => *slot = view,
+                    None => detail.timeline.push(view),
+                }
+            }
+        }
+        "compaction" => {
+            let view = TimelineItemView::Notice {
+                id: item_id.clone(),
+                tone: NoticeTone::Info,
+                text: String::new(),
+                ts_ms: ts,
+                data: Some(data),
+                compaction: Some(status.to_owned()),
+            };
+            if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                match detail.timeline.iter_mut().find(|it| it.id() == item_id) {
+                    Some(slot) => *slot = view,
+                    None => detail.timeline.push(view),
+                }
+            }
+        }
         _ => {}
     }
 
+    if let Some(detail) = d.thread_details.get_mut(thread_id) {
+        let run = body.get("run").and_then(Value::as_str);
+        if let (Some(run), "user_message" | "assistant_message") = (run, kind) {
+            detail.turns.insert(item_id.clone(), TurnView { run: run.to_owned(), opens: opens_turn });
+        }
+        detail.attribute_record(kind, &item_id, run, runtime);
+        match attachments {
+            Some(files) => detail.attachment_refs.insert(item_id, files),
+            None => detail.attachment_refs.remove(&item_id),
+        };
+    }
     recompute_attention(&mut d.state, &d.thread_details);
     sync_selected_if_matches(d, thread_id);
+}
+
+/// The parts of a task card that say what the user can do with the task next. The clients check them.
+fn task_offers(data: &Value, ts: i64) -> Option<Value> {
+    const OFFERS: [&str; 7] = ["limit", "retry", "reassign", "retirement", "giveUp", "abandoned", "breaker"];
+    const ABOUT: [&str; 7] = ["task", "attempt", "state", "reason", "target", "isolation", "supersedes"];
+    let mut offers: serde_json::Map<String, Value> =
+        OFFERS.iter().filter(|key| data[**key].is_object()).map(|key| ((*key).to_owned(), data[*key].clone())).collect();
+    let unsent = data["contextSent"]["unsent"] == true;
+    if offers.is_empty() && !unsent && data["reason"] != "delivery_unconfirmed" && !data["supersedes"].is_string() {
+        return None;
+    }
+    // Both show the text that was sent, and check it.
+    let text = (unsent || offers.contains_key("reassign") || offers.contains_key("retry")).then_some("contextSent");
+    for key in ABOUT.into_iter().chain(text) {
+        if let Some(value) = data.get(key) {
+            offers.insert(key.to_owned(), value.clone());
+        }
+    }
+    offers.insert("ts".to_owned(), json!(ts));
+    Some(Value::Object(offers))
 }
 
 fn extract_scalar_quota_fallback(
@@ -13051,9 +14210,12 @@ fn apply_approval_in_memory(
             && rid == request_id
         {
             *status = match decision {
-                ApprovalDecision::AllowOnce => ApprovalStatus::ApprovedOnce,
+                ApprovalDecision::AllowOnce
+                | ApprovalDecision::AllowForProject
+                | ApprovalDecision::AllowForMachine => ApprovalStatus::ApprovedOnce,
                 ApprovalDecision::AllowForSession => ApprovalStatus::ApprovedSession,
                 ApprovalDecision::Deny => ApprovalStatus::Denied,
+                ApprovalDecision::StopTurn => ApprovalStatus::Cancelled,
             };
             *did_slot = Some(decision_id.to_owned());
             return Ok(());
@@ -13091,21 +14253,6 @@ fn push_toast(state: &mut AppState, tone: NoticeTone, title: String, detail: Opt
     if state.toasts.len() > 8 {
         state.toasts.remove(0);
     }
-}
-
-fn push_dedup_local_machine_notice(
-    d: &mut EngineData,
-    key: &str,
-    tone: NoticeTone,
-    title: String,
-    detail: Option<String>,
-) {
-    if d.local_machine_last_notice_key.as_deref() == Some(key) {
-        return;
-    }
-    d.local_machine_last_notice_key = Some(key.to_owned());
-    d.state.toasts.retain(|t| t.title != title);
-    push_toast(&mut d.state, tone, title, detail);
 }
 
 fn now_ms() -> i64 {
@@ -13154,7 +14301,57 @@ fn count_diff_stats(diff: &str) -> (u32, u32) {
     (add, del)
 }
 
-/// The command of an approval, recorded as a string, as an argv array or as `{ "shell": … }`.
+/// Whether the files of a change in this state count as changed.
+fn file_change_may_apply(status: &str) -> bool {
+    !matches!(status, "failed" | "declined" | "cancelled" | "interrupted" | "error")
+}
+
+/// Longest text of a command or tool the page gets. Every change sends the whole thread again.
+const TOOL_TEXT_BYTES: usize = 16 * 1024;
+
+fn cut_long_texts(value: &mut Value, cut: &mut bool) {
+    match value {
+        Value::String(text) if text.len() > TOOL_TEXT_BYTES => {
+            text.truncate(text.floor_char_boundary(TOOL_TEXT_BYTES));
+            *cut = true;
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| cut_long_texts(item, cut)),
+        Value::Object(fields) => fields.values_mut().for_each(|field| cut_long_texts(field, cut)),
+        _ => {}
+    }
+}
+
+/// Whether an approval offers no answer for the rest of the session.
+fn is_once_only(data: &Value) -> bool {
+    let lists_without = |key: &str, wanted: &str| {
+        data.get(key).and_then(Value::as_array).is_some_and(|list| !list.iter().any(|entry| entry == wanted))
+    };
+    lists_without("choices", "approve_session") || lists_without("scope", "session")
+}
+
+fn lists(data: &Value, key: &str, wanted: &str) -> bool {
+    data.get(key).and_then(Value::as_array).is_some_and(|list| list.iter().any(|entry| entry == wanted))
+}
+
+/// The scopes of an approval besides this one time, narrowest first.
+fn offered_scopes(data: &Value) -> Vec<String> {
+    ["session", "project", "machine"]
+        .into_iter()
+        .filter(|scope| if *scope == "session" { !is_once_only(data) } else { lists(data, "scope", scope) })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Codex takes words with a refusal only for some requests, and then as the next message.
+fn decline_note(data: &Value) -> Option<String> {
+    if data.pointer("/native/provider").and_then(Value::as_str) != Some("codex") {
+        return None;
+    }
+    let next_turn = data.pointer("/action/declineFeedback").and_then(Value::as_str) == Some("next_turn");
+    Some(if next_turn { "next_turn" } else { "none" }.to_owned())
+}
+
+/// The command of a record or an approval, written as a string, as an argv array or as `{ "shell": … }`.
 fn approval_command_text(data: &Value) -> Option<String> {
     let format = |value: &Value| -> Option<String> {
         let text = match value {

@@ -38,7 +38,16 @@ fn default_model(shared: &EngineShared, target: &str, runtime: RuntimeId) -> Opt
 
 /// The exact work another attempt would repeat. The user's client signs its digest.
 fn retry_action(shared: &EngineShared, task: &SubtaskRecord, d: &Delegation) -> Option<Value> {
-    base_action(shared, task, d).filter(|action| !action["model"].is_null())
+    let mut action = base_action(shared, task, d)?;
+    name_unknown_default(&mut action);
+    Some(action)
+}
+
+/// A computer that has not read its models yet can still run a task again: the CLI knows its default.
+fn name_unknown_default(action: &mut Value) {
+    if action["model"].is_null() {
+        action["model"] = json!("default");
+    }
 }
 
 /// Its model is missing when none was named and the target publishes no default.
@@ -164,9 +173,7 @@ pub(crate) fn add_context(shared: &EngineShared, task: &SubtaskRecord, card: &mu
     let limit = shared.current_orchestrator().and_then(|orch| task_carry::pause_of(&orch, task));
     if can_move(task, &d, limit.as_ref()) {
         if let Some(mut action) = base_action(shared, task, &d) {
-            if action["model"].is_null() {
-                action["model"] = json!("default");
-            }
+            name_unknown_default(&mut action);
             card["reassign"] = json!({
                 "used": d.user_retries,
                 "limit": RETRY_LIMIT,
@@ -278,7 +285,8 @@ pub(crate) async fn retry(
             return Err("same_runtime");
         }
         let offered = match to {
-            None => retry_action(shared, task, d),
+            // A model without a name is no promise that could be broken.
+            None => retry_action(shared, task, d).filter(|action| action["model"] != "default"),
             Some(to) => {
                 let base = base_action(shared, task, d);
                 if base.is_none() && limit.is_some() {
@@ -314,14 +322,11 @@ pub(crate) async fn retry(
     let resolved = TargetChecks::new(shared, orch, parent_project)
         .resolve(&entry.target, &entry.project_id, entry.runtime, entry.model.as_deref())
         .map_err(|(code, _)| code)?;
-    for cap in [command.mode, parent_mode, resolved.cap] {
+    for cap in [command.mode, parent_mode, resolved.cap, resolved.runtime_cap] {
         entry.effective_mode = PermissionMode::strictest(entry.effective_mode, cap);
     }
-    if entry.profile.is_some() {
-        if entry.effective_mode == PermissionMode::ReadOnly {
-            return Err("unsupported_target");
-        }
-        entry.effective_mode = PermissionMode::ApprovalRequired;
+    if entry.profile.is_some() && entry.effective_mode == PermissionMode::ReadOnly {
+        return Err("unsupported_target");
     }
     entry.project_id = resolved.project_id;
     entry.same_workspace = resolved.same_workspace;

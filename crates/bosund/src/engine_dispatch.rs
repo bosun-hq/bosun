@@ -22,7 +22,7 @@ use crate::approvals::{
     ApprovalChoice, PermissionCommandResponse, PermissionResult, NATIVE_RULE_REVOKE_OP,
 };
 use crate::automation_dispatch::{handle_automation_command, is_automation_op};
-use crate::config::{save_config, user_home, TaskPolicyPeer, UsageConsentConfig};
+use crate::config::{save_config, user_home, TaskPolicyPeer};
 use crate::crypto::{
     b64u, base32_encode, build_command, command_digest, from_b64u, genesis_hash, is_device_id,
     is_spawn_digest, random_bytes, result_command_id, thread_id_of, user_message_item_id,
@@ -65,7 +65,8 @@ use crate::thread_ops::{
     build_runtime_switch_record, build_task_command_accepted_reply,
     build_task_command_rejected_reply, build_thread_delete_accepted_reply,
     build_thread_delete_rejected_reply, build_thread_genesis_record, is_client_task_cancellation,
-    model_effort_wire_str, parse_model_effort, permission_mode_wire_str, profile_for_runtime,
+    model_effort_wire_str, parse_model_effort, mode_cap_for_runtime, permission_mode_wire_str,
+    profile_for_runtime, runtime_offers_mode,
     ParsedArtifactDelete, ParsedArtifactReply, ParsedInterrupt, ParsedLimitResume,
     ParsedQueueEdit, ParsedSend, ParsedSessionRestart, ParsedTaskAbandon, ParsedTaskAck,
     ParsedTaskCancel, ParsedTaskHandoffPreview, ParsedTaskReassign, ParsedTaskReopen,
@@ -441,7 +442,7 @@ pub(crate) async fn handle_device_direct_message(
     session: &EngineSession,
     shared: &Arc<EngineShared>,
     msg: &Value,
-    source: DirectRouteTarget,
+    route: crate::ports::Route,
 ) {
     let raw = match serde_json::to_string(msg) {
         Ok(s) => s,
@@ -454,13 +455,18 @@ pub(crate) async fn handle_device_direct_message(
 
     // If addressed to a different device, forward across the local <-> remote bridge.
     if to_device.is_some_and(|t| t != shared.identity.device) {
+        let source = match route {
+            crate::ports::Route::LocalRelay => DirectRouteTarget::Local,
+            crate::ports::Route::Relay | crate::ports::Route::Private => DirectRouteTarget::Remote,
+            crate::ports::Route::Door => return,
+        };
         let _ = shared.direct_bridge.forward_inbound_direct(&raw, source);
         return;
     }
 
     // Keep TerminalManager's DeviceList view synced with the latest verified list.
     shared.sync_terminal_device_list(&session.list);
-    if crate::ports::receive(shared, msg, source.into()) {
+    if crate::ports::receive(shared, msg, route) {
         return;
     }
     let resolver = EngineTerminalCwdResolver {
@@ -1509,6 +1515,7 @@ async fn handle_interrupt(
     }
 
     let active = shared.threads.lock().unwrap().get(&thread).and_then(|st| st.active_run.clone());
+    let running = active.is_some();
     if let Some(run) = active {
         // A stop meant for a run that has ended must not stop the next one.
         if named.is_some_and(|named| named != run) {
@@ -1527,7 +1534,8 @@ async fn handle_interrupt(
     let mut had_live_adapter = false;
     if let Some((adapter, _)) = shared.supervisor.get_adapter(&thread).await {
         if adapter.is_alive().await {
-            had_live_adapter = true;
+            // The process of an idle thread has no turn whose items it could still end.
+            had_live_adapter = running;
             let _ = adapter.interrupt().await;
             if force {
                 let _ = adapter.shutdown().await;
@@ -1545,7 +1553,7 @@ async fn handle_interrupt(
 /// Emits an updated canonical `itm_thread` (`kind: "thread"`, `status: "completed"`) header
 /// record reflecting the current `ThreadRuntimeState` so connected clients immediately update
 /// `location.permissionMode`, `location.mode`, `location.model`, and `writerSettings`.
-fn emit_thread_header_update(shared: &EngineShared, thread_id: &str) {
+pub(crate) fn emit_thread_header_update(shared: &EngineShared, thread_id: &str) {
     let now = Utc::now().timestamp_millis();
     let header_opt = {
         let mut threads = shared.threads.lock().unwrap();
@@ -1671,6 +1679,9 @@ async fn handle_thread_settings(
             if exp_epoch != st.runtime_epoch {
                 return session.send_rejected(shared, sender, cmd_id, "stale_runtime");
             }
+        }
+        if parsed_mode.is_some_and(|mode| !runtime_offers_mode(st.runtime, mode)) {
+            return session.send_rejected(shared, sender, cmd_id, "unsupported_setting");
         }
         let before = RunSettings::of(st);
         let settings = match before.patched(body, &shared.models_of(st.runtime)) {
@@ -1810,11 +1821,7 @@ async fn handle_thread_runtime_switch(
 
     let new_epoch = current_epoch + 1;
     let now_ms = Utc::now().timestamp_millis();
-    let target_cap = if profile_for_runtime(parsed.runtime).is_some() {
-        PermissionMode::strictest(PermissionMode::ApprovalRequired, shared.permissions.mode_cap())
-    } else {
-        shared.permissions.mode_cap()
-    };
+    let target_cap = PermissionMode::strictest(mode_cap_for_runtime(parsed.runtime), shared.permissions.mode_cap());
     let narrowed_mode = PermissionMode::strictest(current_mode, target_cap);
     let parsed_effort = parsed
         .effort
@@ -2868,15 +2875,31 @@ async fn handle_permission_command(
     let now_ms = Utc::now().timestamp_millis();
     let ckpt = current_proto_ckpt(session);
     let extra_mcp_rules = shared.mcp.managed_permission_rules();
+    let reading_only = body["op"] == "permission_mode_set"
+        && body["mode"] == "read_only"
+        && body["thread"].as_str().is_some_and(|thread| {
+            shared.threads.lock().unwrap().get(thread).is_some_and(|st| profile_for_runtime(st.runtime).is_some())
+        });
+    if reading_only {
+        return session.send_rejected(shared, sender, cmd_id, "unsupported_setting");
+    }
 
-    let res = shared.permissions.handle_command(
-        body,
-        &sender.device,
-        cmd_id,
-        &extra_mcp_rules,
-        |tid| thread_exists(shared, tid),
-        |_tid| false,
-    );
+    let runtime = body["thread"].as_str().and_then(|tid| shared.threads.lock().unwrap().get(tid).map(|st| st.runtime));
+    let mode = body["mode"].as_str().and_then(crate::thread_ops::parse_permission_mode_command);
+    let refused = body["op"] == "permission_mode_set"
+        && runtime.zip(mode).is_some_and(|(runtime, mode)| !runtime_offers_mode(runtime, mode));
+    let res = if refused {
+        Err("unsupported_setting")
+    } else {
+        shared.permissions.handle_command(
+            body,
+            &sender.device,
+            cmd_id,
+            &extra_mcp_rules,
+            |tid| thread_exists(shared, tid),
+            |_tid| false,
+        )
+    };
 
     // The list also shows the rules of MCP servers, which are kept apart.
     let res = match (res, body["rule"].as_str()) {
@@ -3238,6 +3261,7 @@ async fn handle_quota_or_runtime_refresh(
         spawn_background_runtime_probes(Arc::clone(shared), true);
         return session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
     }
+    crate::engine::count_usage_soon(shared);
     let shared = Arc::clone(shared);
     let sender = sender.clone();
     let cmd_id = cmd_id.to_owned();
@@ -3374,6 +3398,8 @@ async fn handle_machine_runtime_set(
     }
 
     let _ = session.publish_discovery(shared, false).await;
+    // The other relay sessions of this machine publish it too.
+    shared.discovery_notify.notify_one();
     session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
 }
 
@@ -3409,6 +3435,7 @@ async fn handle_machine_usage_consent_set(
     }
     allowed.sort();
 
+    let known = shared.cached_runtimes.lock().unwrap().clone();
     let any_allowed = {
         let mut cfg = shared.config.lock().unwrap();
         let current = cfg.usage_consent_state();
@@ -3417,11 +3444,7 @@ async fn handle_machine_usage_consent_set(
                 return session.send_rejected(shared, sender, cmd_id, "stale_revision");
             }
         }
-        cfg.usage_consent = Some(UsageConsentConfig {
-            decided: true,
-            allowed_runtimes: allowed,
-            revision: current.revision + 1,
-        });
+        cfg.usage_consent = Some(current.choose(allowed, |id| known.iter().find(|rt| rt.id == id).is_none_or(|rt| rt.installed)));
         if let Err(err) = save_config(&shared.paths, &cfg) {
             warn!(error = %err, "failed to persist machine_usage_consent_set");
             return session.send_rejected(shared, sender, cmd_id, "unavailable");
@@ -3446,6 +3469,7 @@ async fn handle_machine_usage_consent_set(
     }
 
     let _ = session.publish_discovery(shared, false).await;
+    shared.discovery_notify.notify_one();
     session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
 }
 
@@ -3604,6 +3628,7 @@ async fn handle_machine_task_policy_set(
     }
 
     let _ = session.publish_discovery(shared, false).await;
+    shared.discovery_notify.notify_one();
     session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
 }
 
@@ -3998,13 +4023,8 @@ fn handle_canonical_task_spawn(
     };
 
     // Idempotent replay or conflict check on `attempt`.
-    if let Some(existing) = shared
-        .incoming_target_tasks
-        .lock()
-        .unwrap()
-        .get(attempt)
-        .cloned()
-    {
+    let known = shared.incoming_target_tasks.lock().unwrap().get(attempt).cloned();
+    if let Some(existing) = known {
         if existing.source == sender.device
             && existing.task == task
             && (existing.workspace != workspace || existing.base != base)
@@ -4139,22 +4159,18 @@ fn handle_canonical_task_spawn(
         shared.permissions.mode_cap(),
     );
     if expected_profile.is_some() || profile.is_some() {
+        cap = PermissionMode::strictest(cap, mode_cap_for_runtime(runtime));
         if expected_profile != profile.as_deref()
-            || requested_mode != PermissionMode::ApprovalRequired
-        {
-            return record_refusal_and_ack("runtime_not_allowed", runtime);
-        }
-        cap = PermissionMode::strictest(cap, PermissionMode::ApprovalRequired);
-        if PermissionMode::strictest(PermissionMode::ApprovalRequired, cap)
-            != PermissionMode::ApprovalRequired
+            || !runtime_offers_mode(runtime, requested_mode)
+            || cap == PermissionMode::ReadOnly
         {
             return record_refusal_and_ack("runtime_not_allowed", runtime);
         }
     }
     let effective_mode = PermissionMode::strictest(requested_mode, cap);
 
-    // Profile spawns always ask unless explicitly consented; non-profile spawns follow policy.
-    let must_ask = policy_decision == "ask" || profile.is_some();
+    // The same for every runtime: where the parent's mode asks, its person was asked on the machine that sent this.
+    let must_ask = policy_decision == "ask";
 
     crate::task_refs::share(shared, &child_key.thread, refs.iter().cloned());
     if let Some(schema) = obj.get("returns") {
@@ -4832,6 +4848,8 @@ fn handle_inbound_command_result(
     if body.get("outcome").and_then(Value::as_str) != Some("rejected") {
         return;
     }
+    // The task has already ended there, or never began.
+    crate::task_mcp::stop_confirmed(shared, &sender.device, |_, command| command == reply_to);
 
     let pending = shared
         .take_remote_spawns(|id, p| {
@@ -5103,14 +5121,12 @@ async fn handle_task_cancel(
         Err(code) => return send_cancel_rejected(session, code),
     };
     if record.source_machine != shared.identity.device {
-        let ack = json!({
-            "op": "task_ack",
-            "task": record.task_id,
-            "attempt": record.attempt_id,
-            "state": "cancelled",
-        });
+        let ack = crate::task_outcome::cancelled_ack(&record);
         shared.settle_incoming_task(&record.attempt_id, TaskState::Cancelled, &ack);
-        shared.send_task_ack_to_source(shared.thread_route(&record.child_thread), &record.source_machine, &ack);
+        // A turn that still runs says so when it is over.
+        if !shared.running_attempts.lock().unwrap().contains(&record.attempt_id) {
+            shared.send_task_ack_to_source(shared.thread_route(&record.child_thread), &record.source_machine, &ack);
+        }
     }
     if client_form {
         let parent = parsed.thread.as_deref().unwrap_or(&record.root_thread);
@@ -5439,6 +5455,9 @@ fn handle_task_ack(
         _ => None,
     };
 
+    if target_state.is_ended() {
+        crate::task_mcp::stop_confirmed(shared, &sender.device, |task, _| task.task_id == existing.task_id);
+    }
     if parsed.start_failure.is_some() && !existing.state.is_ended() {
         crate::task_watch::failed_start(shared, &orch, &existing);
         return session.send_accepted(shared, sender, cmd_id, "applied", Map::new());

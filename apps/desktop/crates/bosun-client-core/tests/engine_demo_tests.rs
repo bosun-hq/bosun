@@ -53,6 +53,8 @@ async fn demo_engine_full_interactive_flow() {
             machine_id: "dev_demo_macbook_0000000001".into(),
             project_id: Some("prj_bosun".into()),
             workspace_mode: WorkspaceMode::Worktree,
+            base: None,
+            worktree: None,
             runtime: RuntimeId::Agy,
             model: None,
             permission_mode: PermissionMode::AutoEdit,
@@ -62,6 +64,9 @@ async fn demo_engine_full_interactive_flow() {
             role: None,
             home: None,
             successor: None,
+            brief: None,
+            ticket: None,
+            tickets: vec![],
         })
         .await
         .unwrap_err();
@@ -235,6 +240,8 @@ async fn demo_engine_full_interactive_flow() {
             machine_id: "dev_demo_macbook_0000000001".into(),
             project_id: Some("prj_bosun".into()),
             workspace_mode: WorkspaceMode::Worktree,
+            base: None,
+            worktree: None,
             runtime: RuntimeId::Codex,
             model: Some("gpt-5.3-codex".into()),
             permission_mode: PermissionMode::AutoEdit,
@@ -244,6 +251,9 @@ async fn demo_engine_full_interactive_flow() {
             role: None,
             home: None,
             successor: None,
+            brief: None,
+            ticket: None,
+            tickets: vec![],
         })
         .await
         .unwrap();
@@ -327,6 +337,8 @@ async fn project_context_is_saved_on_the_version_it_was_based_on() {
             machine_id,
             project_id: None,
             workspace_mode: WorkspaceMode::Scratch,
+            base: None,
+            worktree: None,
             runtime: RuntimeId::Claude,
             model: None,
             permission_mode: PermissionMode::AutoEdit,
@@ -336,6 +348,9 @@ async fn project_context_is_saved_on_the_version_it_was_based_on() {
             role: Some("project".into()),
             home: None,
             successor: None,
+            brief: None,
+            ticket: None,
+            tickets: vec![],
         })
         .await
         .unwrap();

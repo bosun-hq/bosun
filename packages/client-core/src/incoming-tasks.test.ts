@@ -10,7 +10,7 @@ import {
   incomingTaskBlock,
   MemoryDeviceKeyStore,
   MemoryLocalStore,
-  noticeText,
+  noticeItem,
   projectSource,
   readIncomingTask,
   rejectionText,
@@ -239,24 +239,36 @@ describe("texts from the machine", () => {
     );
     expect(daemonText("Confirmed scope for 1 subtask(s): untrusted_remote_target:dev_gone", nameOf)).not.toContain("dev_gone");
     expect(daemonText("Waiting for target approval")).toBe("等待在目标机器上接受");
-    expect(daemonText("Target ended task (NotStarted): expired")).toBe("这个请求已经过期，需要重新发起。");
+    expect(daemonText("Target ended task (NotStarted): expired")).toBe("等待太久，任务已经过期，没有运行。");
     expect(daemonText("Blocked: 用哪个端口？")).toBe("等待回答：用哪个端口？");
   });
 
   test("anything unknown stays as it is", () => {
     for (const text of ["Fix the cache", "Confirmed scope for 1 subtask(s): new_reason:dev_target", ""]) expect(daemonText(text, nameOf)).toBe(text);
-    expect(rejectionText("brand_new")).toContain("brand_new");
+    expect(rejectionText("brand_new")).not.toContain("brand_new");
   });
 
-  test("a notice with a code says something", () => {
-    expect(noticeText("notice", { code: "task_result_delivered" }).title).toContain("子任务");
-    expect(noticeText("notice", { code: "interrupt_requested", text: "Interrupt requested" }).title).toBe("已请求停止");
-    expect(noticeText("notice", { code: "agy_action_not_asked", text: "Antigravity edited a file" }).title).toContain("未经询问");
-    expect(noticeText("notice", { code: "agy_silent", text: "Antigravity has reported nothing" }).body).toContain("停止");
-    expect(noticeText("notice", { code: "runtime_auth_retry", text: "Authentication failed. The runtime is retrying." })).toEqual({
-      title: "登录验证失败，运行时正在重试。", body: "",
+  test("a notice with a code says something, and one that another row shows says nothing", () => {
+    const notice = (data: object) => noticeItem("notice", "n", data as Record<string, unknown>, 1);
+    const notRun = (data: object) => notice({ code: "task_not_run", text: "The user declined the task.", ...data })!.title;
+    expect(notRun({ state: "declined", reason: null })).toBe("这个任务被拒绝了，没有运行。");
+    expect(notRun({ state: "not_started", reason: "expired" })).toContain("过期");
+    expect(notRun({ state: "cancelled", reason: "withdrawn" })).toContain("取消");
+    expect(notice({ code: "interrupt_requested", text: "Interrupt requested" })).toMatchObject({ title: "已停止", quiet: true });
+    expect(notice({ code: "settings_changed", model: "opus" })).toBeNull();
+    expect(notice({ code: "task_result_delivered" })).toBeNull();
+    expect(notice({ code: "agy_action_not_asked", text: "Antigravity edited a file" })!.title).toContain("未经询问");
+    expect(notice({ code: "agy_ended_declined", text: "The action was declined" })!.title).toContain("没有执行");
+    expect(notice({ code: "agy_silent", text: "Antigravity has reported nothing" })!.body).toContain("停止");
+    expect(noticeItem("error", "n", { class: "permission_error", message: "This Antigravity version was stopped on this writer" }, 1)).toBeNull();
+    expect(notice({ code: "cursor_quarantined" })!.title).toBe("这个版本的 Cursor CLI 已停用");
+    expect(notice({ code: "runtime_auth_retry", text: "Authentication failed. The runtime is retrying." })).toMatchObject({ tone: "warning" });
+    expect(notice({ code: "constructor", text: "own\u202e words", level: "warning" })).toMatchObject({ tone: "warning", title: "own words" });
+    expect(noticeItem("error", "n", { message: "Reconnecting", willRetry: true }, 1)).toMatchObject({ tone: "neutral", title: "运行时遇到临时错误，已自动重试" });
+    expect(noticeItem("error", "n", { message: "boom" }, 1)).toMatchObject({ tone: "danger", title: "出错了", detail: "boom" });
+    expect(noticeItem("error", "n", { class: "runtime_unavailable", message: "Claude Code could not start (bad_config)" }, 1)).toMatchObject({
+      title: "运行时不可用", body: expect.stringContaining("没能启动"), detail: "Claude Code could not start (bad_config)",
     });
-    expect(noticeText("error", { message: "Reconnecting", willRetry: true }).title).toContain("已自动重试");
-    expect(noticeText("error", { message: "boom" })).toEqual({ title: "运行异常", body: "boom" });
+    expect(noticeItem("error", "n", { class: "provider_error", message: "模型没有回应" }, 1)).toMatchObject({ body: "模型没有回应" });
   });
 });

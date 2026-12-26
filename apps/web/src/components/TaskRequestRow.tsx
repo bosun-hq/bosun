@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { ChevronRight } from "lucide-react";
 import type { ApprovalItem, BosunDataSource, QuestionItem, WorkTaskRequest, WorkTaskTarget } from "@bosun/client-core";
+import { ActionButton } from "./kit.tsx";
 
 const MAX_OPTIONS = 4;
 
@@ -11,9 +12,9 @@ function answerable(source: BosunDataSource, request: WorkTaskRequest): Approval
   const item = source
     .thread(target.threadId)
     ?.items.find(i => i.id === target.itemId || ((i.kind === "approval" || i.kind === "question") && i.requestId === target.itemId));
-  // Only a whole command is fully visible in a row. Every other approval has more to read before the user signs it.
+  // Only a whole command of one line is fully visible in a row. Every other approval has more to read before the user signs it.
   if (item?.kind === "approval") {
-    const complete = item.type === "command" && item.commandComplete && !item.scopeSummary && !item.diffs?.length && !item.hosts?.length;
+    const complete = item.type === "command" && item.commandComplete && !/[\r\n]/.test(item.command?.trim() ?? "") && !item.scopeSummary && !item.diffs?.length && !item.hosts?.length;
     return item.state === "pending" && complete ? item : null;
   }
   if (item?.kind !== "question" || item.state !== "waiting" || item.questions.length !== 1) return null;
@@ -73,41 +74,41 @@ export function TaskRequestRow({
         <div className="bosun-task-request__answers">
           {item.kind === "approval" ? (
             <>
-              <button
+              <ActionButton
                 type="button"
                 className="btn btn--secondary btn--sm"
                 data-testid={`task-request-decline:${request.id}`}
                 disabled={busy}
-                onClick={() => void run(() => source.approve(target.threadId, item.id, "decline"))}
+                onClick={() => run(() => source.approve(target.threadId, item.id, "decline"))}
               >
                 拒绝
-              </button>
-              <button
+              </ActionButton>
+              <ActionButton
                 type="button"
                 className="btn btn--primary btn--sm"
                 data-testid={`task-request-approve:${request.id}`}
                 disabled={busy}
-                onClick={() => void run(() => source.approve(target.threadId, item.id, "approve_once"))}
+                onClick={() => run(() => source.approve(target.threadId, item.id, "approve_once"))}
               >
                 批准一次
-              </button>
+              </ActionButton>
             </>
           ) : (
             question!.options.map(option => (
-              <button
+              <ActionButton
                 key={option.label}
                 type="button"
                 className="btn btn--secondary btn--sm"
                 title={option.description}
                 disabled={busy}
                 onClick={() =>
-                  void run(() =>
+                  run(() =>
                     source.answerQuestion(target.threadId, item.id, { [question!.id]: { selected: [option.label], other: null } }),
                   )
                 }
               >
                 <span className="truncate">{option.label}</span>
-              </button>
+              </ActionButton>
             ))
           )}
         </div>

@@ -1,5 +1,7 @@
 //! GPUI-friendly, cloneable view-model state types rendered directly by `bosun-desktop`.
 
+use std::collections::{BTreeMap, HashMap};
+
 use bosun_protocol::{ArtifactKind, PermissionMode, RuntimeId, WorkStatus, WorkspaceMode};
 use serde::{Deserialize, Serialize};
 
@@ -92,10 +94,17 @@ pub struct RuntimeStatusView {
     pub native_usage: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_error: Option<serde_json::Value>,
+    /// What the machine's row says about tokens and context (`turnUsage`, `threadUsages`,
+    /// `contextUsage`, `contextUsages`, `quotaNone`), as the daemon sent it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_usage: Option<serde_json::Value>,
     #[serde(default)]
     pub login_probe_failed: bool,
     #[serde(default)]
     pub api_key_auth: bool,
+    /// `RUNTIME_REPORT_KEYS` of the runtime, as the daemon sent them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported: Option<serde_json::Value>,
     pub models: Vec<ModelOptionView>,
 }
 
@@ -109,6 +118,14 @@ impl RuntimeStatusView {
     /// in new-thread pickers, model selectors, or status bars.
     pub fn is_visible(&self) -> bool {
         self.installed && self.enabled && self.is_signed_in() && self.healthy
+    }
+
+    /// Whether a thread may start on it. The machine could not read the sign-in of some that are not visible, and
+    /// tells by itself when they turn out to be signed out. One it stopped (`buildState`) starts nothing.
+    pub fn may_start(&self) -> bool {
+        let stopped = self.reported.as_ref().is_some_and(|row| row.get("buildState").is_some());
+        self.is_visible()
+            || (self.installed && self.enabled && !stopped && (self.is_signed_in() || self.login_probe_failed))
     }
 }
 
@@ -139,6 +156,21 @@ pub struct MachineView {
     pub supports_project_folders: bool,
     #[serde(default)]
     pub supports_project_clone: bool,
+    /// The daemon keeps what a thread has to do apart from its messages.
+    #[serde(default)]
+    pub supports_thread_brief: bool,
+    /// The daemon ends a pause at a usage limit, switches the runtime at one, and reassigns paused subtasks.
+    #[serde(default)]
+    pub supports_pause_actions: bool,
+    /// A main chat on this machine keeps work for later.
+    #[serde(default)]
+    pub supports_project_tickets: bool,
+    /// The daemon says why it refused to check out a pull request.
+    #[serde(default)]
+    pub supports_checkout_details: bool,
+    /// The daemon lists the uncommitted changes in the folder of a thread.
+    #[serde(default)]
+    pub supports_workspace_changes: bool,
     /// The daemon hands threads over to other machines, and takes them over.
     #[serde(default)]
     pub supports_thread_move: bool,
@@ -152,6 +184,9 @@ pub struct MachineView {
     /// How long finished worktrees are kept (`off`, `1h`, `2h`, `6h`, `24h`), as the machine reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_cleanup: Option<String>,
+    /// The machine's own settings with their revisions, as the daemon sent them (`MACHINE_REPORT_KEYS`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported: Option<serde_json::Value>,
     pub runtimes: Vec<RuntimeStatusView>,
     pub last_seen_ms: i64,
 }
@@ -211,6 +246,11 @@ pub struct ThreadProjectView {
     /// The thread whose agent started this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_thread_id: Option<String>,
+    /// The task this thread runs, and which attempt of it, from 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_attempt: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at_ms: Option<i64>,
     /// `{rev, goal, rules, decisions}` as the daemon recorded it. Only a main chat has one.
@@ -218,12 +258,41 @@ pub struct ThreadProjectView {
     pub project_context: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<ThreadResultView>,
+    /// The newest `thread_brief` and the one before it, as recorded, with the time in `ts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief_before: Option<serde_json::Value>,
+    /// A copy of a conversation that another program wrote.
+    #[serde(default)]
+    pub imported: bool,
+    /// The ticket that this thread was started from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_id: Option<String>,
+    /// On a main chat: each `project_ticket` as recorded, with the time in `ts`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tickets: Vec<serde_json::Value>,
+    /// The synced fields that say what the person thinks of this task, by name: `{ value, at }`.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub task_fields: serde_json::Map<String, serde_json::Value>,
     /// Its machine reported work in its directory that is not pushed anywhere.
     #[serde(default)]
     pub local_changes: bool,
+    /// `{kind, data}` of the last record about the working tree it uses, as its machine wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_record: Option<serde_json::Value>,
+    /// `{run, status, data, ts}` of the newest `limit` record: `waiting` while the thread is paused at a usage limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<serde_json::Value>,
+    /// `{data, ts}` of the newest record about the pull request of its branch, as its machine wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<serde_json::Value>,
     /// The thread on another machine that this one says it carries on. It proves nothing by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continues: Option<String>,
+    /// The message of another thread that this one goes on from (`forkedFrom` of its header).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<serde_json::Value>,
     /// What this thread's machine last recorded about moving it.
     #[serde(default, rename = "move", skip_serializing_if = "Option::is_none")]
     pub move_record: Option<ThreadMoveView>,
@@ -296,7 +365,13 @@ pub struct ThreadSummaryView {
 pub enum ApprovalDecision {
     AllowOnce,
     AllowForSession,
+    /// The same action is allowed again in this project.
+    AllowForProject,
+    /// The same action is allowed again on this machine.
+    AllowForMachine,
     Deny,
+    /// Declines and stops the turn.
+    StopTurn,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -401,6 +476,8 @@ pub enum SubtaskStatus {
     Queued,
     Running,
     WaitingInput,
+    /// Its agent reached a usage limit.
+    Paused,
     Completed,
     Cancelled,
     Failed,
@@ -471,6 +548,15 @@ pub enum TimelineItemView {
         id: String,
         text: String,
         attachments: Vec<String>,
+        /// `id`, `name`, `size` and `mime` of what was sent along.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<serde_json::Value>,
+        /// It went into the turn that was already running.
+        #[serde(default)]
+        steer: bool,
+        /// The artifact it was sent from, as `artifact` and `version`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<serde_json::Value>,
         ts_ms: i64,
     },
     AssistantMessage {
@@ -498,6 +584,9 @@ pub enum TimelineItemView {
         output: Option<String>,
         status: String,
         duration_ms: Option<u64>,
+        /// `kind`, `status` and `data` of the signed record, with long texts cut. The page words the row from it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<serde_json::Value>,
         ts_ms: i64,
     },
     FileEdit {
@@ -509,6 +598,15 @@ pub enum TimelineItemView {
         diff: String,
         additions: u32,
         deletions: u32,
+        /// The new path of a renamed file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        moved_to: Option<String>,
+        /// The machine recorded only the start of the diff.
+        #[serde(default)]
+        truncated: bool,
+        /// The record's status. Absent on a change that was made.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
         ts_ms: i64,
     },
     ApprovalRequest {
@@ -516,6 +614,21 @@ pub enum TimelineItemView {
         request_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bind: Option<String>,
+        /// The runtime profile that the approval names. The machine wants it back with the answer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+        /// It can't be allowed for the rest of the session.
+        #[serde(default)]
+        once_only: bool,
+        /// The scopes that the machine offers besides this one time.
+        #[serde(default)]
+        scopes: Vec<String>,
+        /// The machine can stop the whole turn instead of only declining.
+        #[serde(default)]
+        can_stop_turn: bool,
+        /// Whether a declined request takes words: `none`, or `next_turn` for the next message. Without it they go with the answer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decline_note: Option<String>,
         tool: String,
         /// The daemon's `data.type` (`kind` is the serde tag of this enum).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -525,6 +638,9 @@ pub enum TimelineItemView {
         /// `command` is everything being approved: no hidden arguments, environment or extra permissions.
         #[serde(default)]
         command_complete: bool,
+        /// The signed tool call of a `tool` approval, such as the subtasks that Bosun would start.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action: Option<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -539,6 +655,9 @@ pub enum TimelineItemView {
         changes: Vec<FileChangeEntryView>,
         status: ApprovalStatus,
         decision_id: Option<String>,
+        /// What the machine recorded about the decision. The clients check it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolution: Option<serde_json::Value>,
         ts_ms: i64,
     },
     QuestionCard {
@@ -554,6 +673,9 @@ pub enum TimelineItemView {
         questions: Vec<serde_json::Value>,
         selected: Vec<String>,
         freeform_answer: Option<String>,
+        /// What was answered to each question, by its id.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        answers: BTreeMap<String, QuestionAnswer>,
         answered: bool,
         /// Closed without an answer (skipped, cancelled or expired).
         #[serde(default)]
@@ -607,6 +729,15 @@ pub enum TimelineItemView {
         /// Delivery the machine recorded once the secret was provided.
         #[serde(default)]
         delivered_mode: Option<SecretDelivery>,
+        /// Until when the machine waits for it.
+        #[serde(default)]
+        expires_at: Option<u64>,
+        /// When the machine deletes what was provided.
+        #[serde(default)]
+        delete_at: Option<u64>,
+        /// The machine's code for why the request ended without an answer.
+        #[serde(default)]
+        cancel_reason: Option<String>,
         ts_ms: i64,
     },
     SubtaskCard {
@@ -631,6 +762,8 @@ pub enum TimelineItemView {
         title: String,
         artifact_kind: ArtifactKind,
         entry: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        files: Option<u64>,
         byte_len: u64,
         preview_url: Option<String>,
         #[serde(default = "default_artifact_version")]
@@ -638,6 +771,9 @@ pub enum TimelineItemView {
         /// The artifact was deleted; only its title and kind remain.
         #[serde(default)]
         deleted: bool,
+        /// Its page may send messages to the thread.
+        #[serde(default)]
+        replies: bool,
         ts_ms: i64,
     },
     Notice {
@@ -648,6 +784,16 @@ pub enum TimelineItemView {
         /// The record behind it. A notice with a code has no text of its own.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         data: Option<serde_json::Value>,
+        /// The status of a `compaction` record.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compaction: Option<String>,
+    },
+    /// A `plan` record: the steps an agent works through. The clients read its `data` themselves.
+    StepList {
+        id: String,
+        status: String,
+        data: serde_json::Value,
+        ts_ms: i64,
     },
     ThreadResult {
         id: String,
@@ -672,6 +818,7 @@ impl TimelineItemView {
             | Self::SubagentCard { id, .. }
             | Self::ArtifactCard { id, .. }
             | Self::Notice { id, .. }
+            | Self::StepList { id, .. }
             | Self::ThreadResult { id, .. } => id,
         }
     }
@@ -730,6 +877,10 @@ impl TimelineItemView {
             } => format!("{agent_name} {role} {summary}"),
             Self::ArtifactCard { title, .. } => title.clone(),
             Self::Notice { text, .. } => text.clone(),
+            Self::StepList { data, .. } => {
+                let steps = data["steps"].as_array().into_iter().flatten().filter_map(|step| step["text"].as_str());
+                data["text"].as_str().into_iter().chain(steps).collect::<Vec<_>>().join("\n")
+            }
         }
     }
 }
@@ -742,10 +893,87 @@ pub struct ThreadDetailView {
     pub streaming_text: Option<String>,
     pub streaming_reasoning: Option<String>,
     pub is_running: bool,
+    /// The runtime is still starting, so the run has not begun its work.
+    #[serde(default)]
+    pub is_starting: bool,
     pub queued_messages: Vec<QueuedMessageView>,
     pub context_used_tokens: u64,
     pub context_limit_tokens: u64,
     pub changed_files: Vec<String>,
+    /// What each run used, oldest first.
+    #[serde(default)]
+    pub run_usage: Vec<RunUsageView>,
+    /// The agents of the answers and cards that the thread's current agent did not write, by item.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub item_runtimes: BTreeMap<String, RuntimeId>,
+    /// The run of each message.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub turns: BTreeMap<String, TurnView>,
+    /// The run of each answer and card, and the agent of each run. `item_runtimes` follows from them.
+    #[serde(skip)]
+    pub item_runs: HashMap<String, String>,
+    #[serde(skip)]
+    pub run_runtimes: HashMap<String, RuntimeId>,
+    /// Where the files of each message and tool are kept, with their keys, by item. They never reach the page.
+    #[serde(skip)]
+    pub attachment_refs: HashMap<String, Vec<serde_json::Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnView {
+    pub run: String,
+    /// The user wrote the message, and the run began with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opens: bool,
+}
+
+impl ThreadDetailView {
+    /// Takes the run and the agent from a record that is already part of the view.
+    pub(crate) fn attribute_record(&mut self, kind: &str, item: &str, run: Option<&str>, runtime: Option<RuntimeId>) {
+        match kind {
+            "assistant_message" | "approval_request" | "question" | "plan_review" | "secret_request" => {
+                let Some(run) = run else { return };
+                self.item_runs.insert(item.to_owned(), run.to_owned());
+                match self.run_runtimes.get(run) {
+                    Some(&runtime) if runtime != self.summary.runtime => {
+                        self.item_runtimes.insert(item.to_owned(), runtime);
+                    }
+                    _ => {
+                        self.item_runtimes.remove(item);
+                    }
+                }
+            }
+            "run" | "thread" => {
+                if kind == "run" {
+                    let Some(runtime) = runtime else { return };
+                    if self.run_runtimes.insert(item.to_owned(), runtime) == Some(runtime) {
+                        return;
+                    }
+                }
+                self.item_runtimes = self
+                    .item_runs
+                    .iter()
+                    .filter_map(|(item, run)| Some((item.clone(), *self.run_runtimes.get(run)?)))
+                    .filter(|(_, runtime)| *runtime != self.summary.runtime)
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunUsageView {
+    pub id: String,
+    pub ts_ms: i64,
+    /// All input tokens. `cached_input` is the part of them that was read from the cache.
+    pub input: u64,
+    pub cached_input: u64,
+    pub output: u64,
+    /// Millionths of a US dollar. Absent when the agent reports no cost.
+    pub cost_micros: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -810,13 +1038,29 @@ pub struct SubtaskView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_action_digest: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<PermissionMode>,
     #[serde(default)]
     pub can_retry: bool,
     pub latest_output: String,
+    /// What its machine recorded about running this task again or elsewhere, see `task_offers`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offers: Option<serde_json::Value>,
+    /// The question it asked with `bosun task report`: its `id` and `options`. The text is `blocking_reason`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_question: Option<serde_json::Value>,
     pub updated_at_ms: i64,
+}
+
+impl SubtaskView {
+    /// Counts the attempt that follows `replaced`, unless the card already shows a later one.
+    pub(crate) fn next_attempt(&mut self, replaced: &str) -> bool {
+        if self.attempt_id.as_ref().is_some_and(|now| now != replaced) {
+            return false;
+        }
+        self.attempt = self.attempt.saturating_add(1);
+        self.attempt_id = Some(format!("{}.a{}", self.id, self.attempt));
+        true
+    }
 }
 
 const fn default_true() -> bool {
@@ -904,8 +1148,171 @@ pub struct SettingsView {
     /// Set while this computer could run tasks for the account and does not yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_machine_offer: Option<LocalMachineOffer>,
+    /// The server can delete a thread for good.
+    #[serde(default)]
+    pub thread_deletion: bool,
+    /// The computer that this app runs on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_machine: Option<LocalMachineView>,
+    /// This version of the app can't read the sign-in of an earlier one, so the person signs in again.
+    #[serde(default)]
+    pub earlier_sign_in_unreadable: bool,
+    /// An earlier build signed in on this computer, and its keys can be read if the person allows it.
+    pub earlier_sign_in_locked: bool,
+    /// The person has seen the page with the agents of this computer.
+    #[serde(default)]
+    pub agent_setup_done: bool,
+    /// The account of a sign-in that waits for the keys from a device of the account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_account: Option<PendingAccountView>,
+    /// A sign-in to another account waits until the person agrees that this computer leaves the old one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_switch: Option<AccountSwitchView>,
+    /// Absent until the settings of the account were read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_limit: Option<UsageLimitChoice>,
+    /// Absent until the settings of the account were read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<StorageView>,
     pub default_workspace_mode: WorkspaceMode,
     pub default_permission_mode: PermissionMode,
+}
+
+/// Where the files of the account go.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageView {
+    pub mode: StorageMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<StorageConfigView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_success_at: Option<u64>,
+    /// The code of the newest failure. A success clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StorageMode {
+    #[serde(rename = "server")]
+    Server,
+    #[serde(rename = "user_s3")]
+    UserS3,
+    #[serde(rename = "user_s3_paused")]
+    UserS3Paused,
+    /// A newer version wrote the setting.
+    #[serde(rename = "unsupported")]
+    Unsupported,
+}
+
+/// The settings of the account's own bucket, without its keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageConfigView {
+    pub storage_id: String,
+    pub enabled: bool,
+    pub provider: String,
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub prefix: String,
+    pub access_key_id_mask: String,
+    pub force_path_style: bool,
+    pub allow_insecure_local: bool,
+    pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_rotated_at: Option<u64>,
+}
+
+/// What the account wants to happen when work reaches a usage limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageLimitChoice {
+    /// `ask` or `auto`.
+    pub on_limit: String,
+    pub subtasks: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSwitchView {
+    /// The email addresses of both accounts.
+    pub from: String,
+    pub to: String,
+    /// How many conversations of the old account this computer still keeps.
+    pub threads: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingAccountView {
+    pub account_id: String,
+    pub email: String,
+    pub service_url: String,
+    /// False once the session is gone, after a restart for example. The person signs in again then.
+    pub active: bool,
+    /// The keys came, but this computer could not store them. The session is used up then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_saved: bool,
+    /// A device of the account answered, and the keys are on their way.
+    #[serde(default)]
+    pub joining: bool,
+    /// The digits that both sides show. Only an earlier version of the app asks its person to compare them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalMachineView {
+    pub name: String,
+    pub platform: String,
+    /// Set only while the computer is being connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<LocalMachineStep>,
+    /// Set only while the daemon that should run here has a fault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault: Option<LocalMachineFault>,
+    /// Set with `UpdateWaits`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits_for: Option<LocalDaemonWork>,
+}
+
+/// What the end of the daemon would cut off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalDaemonWork {
+    /// The threads with a turn. Empty with no terminals if the daemon did not tell.
+    pub threads: Vec<String>,
+    pub terminals: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LocalMachineFault {
+    /// It is there and gives no answer.
+    Silent,
+    /// It is replaced.
+    Restarting,
+    /// It was ended, and no new one started.
+    Failed,
+    /// macOS runs the app from a place that is gone later, so no service can be installed from there.
+    Misplaced,
+    /// The new version of the daemon waits until the turns and terminals of the running one have ended.
+    UpdateWaits,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LocalMachineStep {
+    /// The background service is installed, or replaced by the one of this app.
+    Installing,
+    /// It runs, and is not ready yet.
+    Starting,
+    /// It joins the account.
+    Pairing,
+    /// It is in the account, and comes online.
+    Connecting,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -915,6 +1322,8 @@ pub enum LocalMachineOffer {
     Ask,
     /// The person said no, or starting it failed. Settings can still do it.
     Available,
+    /// This computer is in another account. It changes accounts only if the person says so.
+    OtherAccount,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -935,18 +1344,6 @@ pub struct SearchHit {
     pub item_id: String,
     pub snippet: String,
     pub ts_ms: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PendingDeviceJoinView {
-    pub id: String,
-    pub device: String,
-    pub role: String,
-    pub name: String,
-    pub platform: String,
-    pub sas: String,
-    pub expires_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1041,14 +1438,18 @@ pub struct AppState {
     pub usage: UsageSnapshotView,
     pub settings: SettingsView,
     pub toasts: Vec<ToastMessage>,
-    #[serde(default)]
-    pub pending_device_joins: Vec<PendingDeviceJoinView>,
     /// Machines that were removed from the account. Their threads stay readable.
     #[serde(default)]
     pub removed_machine_ids: Vec<String>,
     /// Threads deleted for good while this app was showing them.
     #[serde(default)]
     pub deleted_thread_ids: Vec<String>,
+    /// Connected to this computer alone, because the server does not answer.
+    #[serde(default)]
+    pub server_away: bool,
+    /// The server refused this device for good: it was removed (`revoked`), or the account is closed (`disabled`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_refusal: Option<String>,
 }
 
 impl AppState {
@@ -1078,5 +1479,21 @@ impl AppState {
                     .collect()
             })
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod attempt_tests {
+    #[test]
+    fn a_retry_counts_its_attempt_once() {
+        let mut task = crate::demo::build_demo_world().state.subtasks.remove(0);
+        task.attempt = 1;
+        let first = format!("{}.a1", task.id);
+        task.attempt_id = Some(first.clone());
+        assert!(task.next_attempt(&first));
+        assert_eq!((task.attempt, task.attempt_id.clone()), (2, Some(format!("{}.a2", task.id))));
+        // The new card came before the answer to the command.
+        assert!(!task.next_attempt(&first));
+        assert_eq!(task.attempt, 2);
     }
 }

@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::runtimes::{AdapterFuture, RuntimeAdapter, TurnResult};
-use std::os::unix::fs::PermissionsExt;
 
 /// The real adapter, started with the script instead of an installed CLI.
 pub(super) struct Scripted<A> {
@@ -23,7 +22,10 @@ impl<A: RuntimeAdapter> RuntimeAdapter for Scripted<A> {
     fn set_interaction_ctx(&self, ctx: RuntimeInteractionCtx) {
         self.inner.set_interaction_ctx(ctx);
     }
-    fn set_session_extras(&self, extras: RuntimeSessionExtras) {
+    fn set_session_extras(&self, mut extras: RuntimeSessionExtras) {
+        // Claude's own files stay in the fixture too.
+        let state = self.script.with_file_name("claude-state").to_string_lossy().into_owned();
+        extras.extra_env.entry("CLAUDE_CONFIG_DIR".to_owned()).or_insert(state);
         self.inner.set_session_extras(extras);
     }
     fn update_mode(&self, mode: PermissionMode) {
@@ -48,6 +50,15 @@ impl<A: RuntimeAdapter> RuntimeAdapter for Scripted<A> {
         attachments: Vec<PathBuf>,
     ) -> AdapterFuture<'a, Result<(), AdapterError>> {
         self.inner.steer(item, text, attachments)
+    }
+    fn goes_on<'a>(&'a self, config: &'a RuntimeSessionConfig) -> AdapterFuture<'a, bool> {
+        Box::pin(async move {
+            let config = RuntimeSessionConfig { binary_override: Some(self.script.clone()), ..config.clone() };
+            self.inner.goes_on(&config).await
+        })
+    }
+    fn release<'a>(&'a self) -> AdapterFuture<'a, Result<(), AdapterError>> {
+        self.inner.release()
     }
     fn start_or_resume<'a>(
         &'a self,
@@ -87,8 +98,7 @@ impl Fixture {
     ) -> Self {
         let tmp = tempdir().unwrap();
         let path = tmp.path().join("stub");
-        std::fs::write(&path, script(tmp.path())).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&path, script(tmp.path())).unwrap();
         let daemon = Self::scripted_daemon(tmp.path(), adapter).await;
         let (mut client, bundle, list) = bootstrap_and_auth_client(&daemon).await;
         let desc = ThreadDescriptor::new(&bundle.account, &daemon.identity.device).unwrap();

@@ -5,6 +5,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
+    "@bosun/cluster": "workspace:*",
     "@bosun/crypto": "workspace:*",
     "@bosun/identity": "workspace:*",
     "@bosun/protocol": "workspace:*",

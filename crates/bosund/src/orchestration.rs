@@ -422,6 +422,9 @@ pub(crate) struct TaskMeta {
     /// The usage limit that a paused task waits for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) limit: Option<Value>,
+    /// The task was called off, and its machine has not said yet that it no longer runs.
+    #[serde(default)]
+    pub(crate) stopping: bool,
 }
 
 /// Everything the orchestrator keeps about one task, as stored in `tasks.sqlite`.
@@ -941,7 +944,7 @@ impl Orchestrator {
         self.tasks.lock().unwrap().insert(record.task_id.clone(), record.clone());
         self.task_meta.lock().unwrap().insert(
             record.task_id.clone(),
-            TaskMeta { project: req.project, title, prompt: req.prompt, run: Some(run.to_owned()), child_run: None, json_result: None, limit: None },
+            TaskMeta { project: req.project, title, prompt: req.prompt, run: Some(run.to_owned()), child_run: None, json_result: None, limit: None, stopping: false },
         );
         self.task_not_after.lock().unwrap().remove(&record.task_id);
         self.persist_new_task(&record.task_id)?;
@@ -1083,6 +1086,24 @@ impl Orchestrator {
             meta.child_run = Some(run.to_owned());
         }
         self.save_task(task_id);
+    }
+
+    pub(crate) fn await_stop(&self, task_id: &str) {
+        self.set_stopping(task_id, true);
+    }
+
+    /// Returns whether the task still waited for it.
+    pub(crate) fn stop_confirmed(&self, task_id: &str) -> bool {
+        self.set_stopping(task_id, false)
+    }
+
+    fn set_stopping(&self, task_id: &str, stopping: bool) -> bool {
+        let before = self.task_meta.lock().unwrap().get_mut(task_id).map(|meta| std::mem::replace(&mut meta.stopping, stopping));
+        let changed = before.is_some_and(|before| before != stopping);
+        if changed {
+            self.save_task(task_id);
+        }
+        changed
     }
 
     /// A new task that cannot be saved is refused, because a restart would silently drop it.
@@ -1307,6 +1328,7 @@ impl Orchestrator {
                 child_run: None,
                 json_result: None,
                 limit: None,
+                stopping: false,
             },
         );
         self.persist_new_task(&record.task_id)?;
@@ -1363,6 +1385,7 @@ impl Orchestrator {
                 child_run: None,
                 json_result: None,
                 limit: None,
+                stopping: false,
             },
         );
         self.persist_new_task(&record.task_id)?;
@@ -1622,6 +1645,7 @@ impl Orchestrator {
                 child_run: None,
                 json_result: None,
                 limit: None,
+                stopping: false,
             },
         );
         self.persist_new_task(&record.task_id)?;
@@ -2674,6 +2698,11 @@ impl Orchestrator {
         let mut plans: Vec<SharedPlan> = self.plans.lock().unwrap().values().cloned().collect();
         plans.sort_by(|a, b| a.parent_thread.cmp(&b.parent_thread));
         plans
+    }
+
+    pub(crate) fn task_title(&self, task_id: &str) -> String {
+        let meta = self.task_meta.lock().unwrap();
+        meta.get(task_id).map(|m| m.title.clone()).filter(|title| !title.is_empty()).unwrap_or_else(|| task_id.to_owned())
     }
 
     /// Builds clean `kind: "task"` card data JSON enriched with spawn metadata (`project`, `title`)

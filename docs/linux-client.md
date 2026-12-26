@@ -34,7 +34,7 @@ and service management.
 
 Bosun uses the NSH 0.6.1 GTK desktop host on Linux. Ubuntu 24.04 provides
 GTK 4.14 and WebKitGTK 6.0. The Linux client uses the same relay enrollment,
-device approval, remote `bosun join` and encrypted sync as the macOS client.
+device sign-in, remote `bosun join` and encrypted sync as the macOS client.
 To connect a daemon on the same Linux machine, use the remote pairing flow.
 The one-click same-user socket flow is available on macOS.
 

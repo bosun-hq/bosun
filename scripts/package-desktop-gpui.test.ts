@@ -9,6 +9,7 @@ import {
   buildMacosAppIconIcns,
   buildStepEnv,
   bundledHelperManifestPath,
+  desktopCargoBuild,
   ICONUTIL_BIN,
   MACOS_ICONSET_ENTRIES,
   packageDesktopGpui,
@@ -32,6 +33,26 @@ afterEach(() => {
 });
 
 describe("package-desktop-gpui.ts", () => {
+  test("builds the macOS app for arm64 on every host and finds the binary cargo wrote", () => {
+    const macos = { repoRoot: "/repo", target: "macos" } as const;
+    const native = desktopCargoBuild(macos, "darwin-arm64", "");
+    expect(native.argv).not.toContain("--target");
+    expect(native.binary).toBe("/repo/apps/desktop/target/release/bosun-desktop");
+
+    const intel = desktopCargoBuild(macos, "darwin-x64", "");
+    expect(intel.argv.slice(-2)).toEqual(["--target", "aarch64-apple-darwin"]);
+    expect(intel.binary).toBe("/repo/apps/desktop/target/aarch64-apple-darwin/release/bosun-desktop");
+
+    const linux = desktopCargoBuild({ repoRoot: "/repo", target: "linux" }, "linux-x64", "");
+    expect(linux.argv).not.toContain("--target");
+    expect(linux.binary).toBe("/repo/apps/desktop/target/release/bosun-desktop");
+
+    // The signed release builds in a temporary CARGO_TARGET_DIR.
+    expect(desktopCargoBuild(macos, "darwin-arm64", "/signing/cargo").binary).toBe("/signing/cargo/release/bosun-desktop");
+    expect(buildStepEnv(parseArgs(["--target", "macos"], "/repo", {}), { CARGO_BUILD_TARGET: "x86_64-apple-darwin" })
+      .cargoEnv.CARGO_BUILD_TARGET).toBeUndefined();
+  });
+
   test("parses build-time API origin, CLI release metadata, and defaults embedBosunCli=true on macOS", () => {
     const opts = parseArgs(
       [
@@ -79,6 +100,14 @@ describe("package-desktop-gpui.ts", () => {
     expect(plist).toContain("<string>dev.bosun.client</string>");
     expect(plist).toContain("<string>0.1.4</string>");
     expect(plist).toContain("<string>60</string>");
+    // What the system says when it asks for these, for the app and for the service, which has no bundle of its own.
+    const daemon = readFileSync(join(import.meta.dir, "../crates/bosund/Info.plist"), "utf8");
+    for (const place of ["DesktopFolder", "DocumentsFolder", "DownloadsFolder", "RemovableVolumes"]) {
+      const text = new RegExp(`<key>NS${place}UsageDescription</key>\\n  <string>.+</string>`).exec(daemon)?.[0];
+      expect(text).toBeDefined();
+      expect(plist).toContain(text!);
+    }
+    expect(daemon).toContain("<key>NSAppleEventsUsageDescription</key>");
     // The browser page after a sign-in links back to the app.
     expect(plist).toMatch(/<key>CFBundleURLSchemes<\/key>\s*<array>\s*<string>bosun<\/string>/);
   });

@@ -12,11 +12,17 @@ import {
   type ThreadId,
   type ThreadSummary,
 } from "@bosun/client-core";
+import { ThreadListState, useLoadPhase } from "../components/Loading.tsx";
+import { isPutAside, threadTaskStatus, waitingByProject, waitingOf } from "../components/sidebar-model.ts";
 import { projectActivity, ProjectRow } from "../components/ProjectNav.tsx";
 import { SearchInput } from "../components/FormControls.tsx";
+import { useContextMenu } from "../components/Menu.tsx";
+import { MenuSheet } from "../components/MenuSheet.tsx";
+import { useThreadMenu } from "../components/ThreadMenu.tsx";
 import { EmptyState, StatusDot } from "../components/Primitives.tsx";
 import { RuntimeLogo } from "../components/RuntimeLogo.tsx";
 import { TaskStatusIcon } from "../components/TaskStatusIcon.tsx";
+import { ThreadLimitMark } from "../components/UsageLimits.tsx";
 
 /** What the user chose on the list. It outlives the list, which is gone while a session is open. */
 export interface ThreadListView {
@@ -62,7 +68,17 @@ function threadRow(thread: ThreadSummary, requests: readonly AttentionItem[] = [
   };
 }
 
-function ListRow({ row, active, onOpen }: { row: Row; active: boolean; onOpen: () => void }) {
+/** A row of a thread. A long press opens the thread's menu. */
+function ThreadListRow({ thread, ...props }: { thread: ThreadSummary; row: Row; active: boolean; onOpen: () => void }) {
+  const { on, menu } = useContextMenu({
+    label: `${thread.title} 的更多操作`,
+    items: useThreadMenu({ thread }),
+    render: menu => <MenuSheet title={thread.title} testId="thread-actions-sheet" {...menu} />,
+  });
+  return <><ListRow {...props} on={on} />{menu}</>;
+}
+
+function ListRow({ row, active, onOpen, on }: { row: Row; active: boolean; onOpen: () => void; on?: ReturnType<typeof useContextMenu>["on"] }) {
   const { thread, requests } = row;
   const waiting = Math.max(requests.length, thread?.waiting.length ?? 0);
   const kind = requests[0]?.kind ?? thread?.waiting[0];
@@ -73,6 +89,7 @@ function ListRow({ row, active, onOpen }: { row: Row; active: boolean; onOpen: (
       data-testid={row.testId}
       className={`bosun-home-row${active ? " bosun-home-row--active" : ""}`}
       onClick={onOpen}
+      {...on}
     >
       <span className="bosun-home-row__main">
         <span className="bosun-home-row__top">
@@ -93,10 +110,12 @@ function ListRow({ row, active, onOpen }: { row: Row; active: boolean; onOpen: (
             {waiting > 0 && kind ? (
               <>
                 <StatusDot tone="warning" />
-                <span>{waiting > 1 ? `${waiting} 项待处理` : REQUEST_LABEL[kind]}</span>
+                <span>{waiting > 1 ? `${waiting} 项请求` : REQUEST_LABEL[kind]}</span>
               </>
             ) : thread?.running ? (
               <TaskStatusIcon status="running" size={14} />
+            ) : thread?.usagePause ? (
+              <ThreadLimitMark thread={thread} subtasks={[]} />
             ) : (
               thread && <span className="tabular">{formatRelativeTime(thread.updatedAt)}</span>
             )}
@@ -148,9 +167,10 @@ export function ThreadsTab({
 
   const connection = source.connection();
   const connecting = connection === "connecting" || connection === "reconnecting";
+  const lost = useLoadPhase(connecting) === "slow" || connection === "offline";
   const threads = source.threads().filter(t => !t.parentThreadId && !homes.ofChat(t.id));
   const archivedCount = threads.filter(t => t.archived).length;
-  const activity = projectActivity(buildWorkTasks(workTaskInput(source)), homes);
+  const activity = projectActivity(buildWorkTasks(workTaskInput(source)), homes, waitingByProject(waitingOf(source), homes, source.incomingTasks?.()));
 
   const needle = query.trim().toLowerCase();
   const project = showArchived || !view.project ? undefined : homes.byKey.get(view.project);
@@ -198,7 +218,8 @@ export function ThreadsTab({
   }
   const waits = (t: ThreadSummary) => requests.has(t.id);
 
-  const rest = shown.filter(t => !waits(t));
+  const later = (t: ThreadSummary) => isPutAside(t, threadTaskStatus(t));
+  const rest = shown.filter(t => !waits(t) && !later(t));
   const projects = showArchived ? [] : homes.list.filter(h => inProject(h) && matches(h.name));
   const rows = (list: readonly ThreadSummary[]) => list.map(t => threadRow(t));
   const groups: { key: string; name: string; projects: readonly ProjectHome[]; rows: readonly Row[] }[] = showArchived
@@ -209,6 +230,7 @@ export function ThreadsTab({
         { key: "running", name: "进行中", projects: [], rows: rows(rest.filter(t => !t.pinned && t.running)) },
         { key: "projects", name: "项目", projects: projects.filter(h => !h.pinned), rows: [] },
         { key: "sessions", name: "最近", projects: [], rows: rows(rest.filter(t => !t.pinned && !t.running)) },
+        { key: "todo", name: "待做", projects: [], rows: rows(shown.filter(t => !waits(t) && later(t))) },
       ];
   const filled = groups.filter(g => g.projects.length + g.rows.length > 0);
 
@@ -242,6 +264,7 @@ export function ThreadsTab({
           </button>
         </div>
       </header>
+      {lost && <p className="bosun-home__lost" role="status" data-testid="server-lost">{connecting ? "连不上服务器，正在重试…" : "连不上服务器"}</p>}
 
       {(homes.list.length > 0 || archivedCount > 0 || showArchived) && (
         <div className="bosun-home__chips" role="group" aria-label="筛选对话">
@@ -275,12 +298,17 @@ export function ThreadsTab({
 
       <div className="scroll-body bosun-home__scroll">
         {filled.length === 0 ? (
-          <EmptyState
-            icon={<MessageSquare size={24} strokeWidth={1.8} />}
-            message={needle ? "没有匹配的对话记录。" : showArchived ? "没有已归档的对话。" : "还没有进行中的对话。"}
-            {...(showArchived
-              ? { actionLabel: "返回活跃对话", onAction: () => setShowArchived(false) }
-              : { actionLabel: "新建对话", onAction: onNewThread })}
+          <ThreadListState
+            source={source}
+            empty={
+              <EmptyState
+                icon={<MessageSquare size={24} strokeWidth={1.8} />}
+                message={needle ? "没有匹配的对话记录。" : showArchived ? "没有已归档的对话。" : "还没有进行中的对话。"}
+                {...(showArchived
+                  ? { actionLabel: "返回活跃对话", onAction: () => setShowArchived(false) }
+                  : { actionLabel: "新建对话", onAction: onNewThread })}
+              />
+            }
           />
         ) : (
           filled.map(group => {
@@ -306,14 +334,10 @@ export function ThreadsTab({
                         onOpen={() => onOpenProject(home.key)}
                       />
                     ))}
-                    {group.rows.map(row => (
-                      <ListRow
-                        key={row.key}
-                        row={row}
-                        active={row.threadId === activeThreadId}
-                        onOpen={() => onSelectThread(row.threadId, row.requests[0]?.itemId)}
-                      />
-                    ))}
+                    {group.rows.map(row => {
+                      const props = { row, active: row.threadId === activeThreadId, onOpen: () => onSelectThread(row.threadId, row.requests[0]?.itemId) };
+                      return row.thread ? <ThreadListRow key={row.key} thread={row.thread} {...props} /> : <ListRow key={row.key} {...props} />;
+                    })}
                   </div>
                 )}
               </section>

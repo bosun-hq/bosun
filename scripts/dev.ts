@@ -15,8 +15,6 @@ const daemonEnv = {
   ...process.env,
   BOSUN_HOME: join(data, "bosun"),
   BOSUN_LOCAL_SOCKET_DIR: join(data, "bosun", "sock"),
-  // A locally built daemon has no Apple signature to check.
-  BOSUN_ALLOW_UNSIGNED_LOCAL_PEER: "1",
 };
 
 for (const dir of [data, daemonEnv.BOSUN_HOME, daemonEnv.BOSUN_LOCAL_SOCKET_DIR]) mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -35,7 +33,7 @@ if (!build.success) process.exit(1);
 // `bosun` runs the daemon built above with its data in .dev/, so an installed Bosun is left alone.
 const quote = (text: string) => `'${text.replaceAll("'", "'\\''")}'`;
 const bosun = join(data, "bin", "bosun");
-const settings = ["BOSUN_HOME", "BOSUN_LOCAL_SOCKET_DIR", "BOSUN_ALLOW_UNSIGNED_LOCAL_PEER"] as const;
+const settings = ["BOSUN_HOME", "BOSUN_LOCAL_SOCKET_DIR"] as const;
 mkdirSync(dirname(bosun), { recursive: true });
 writeFileSync(bosun, `#!/bin/sh
 ${settings.map(name => `export ${name}=${quote(daemonEnv[name])}`).join("\n")}

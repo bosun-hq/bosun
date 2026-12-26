@@ -2,7 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Plus, X } from "lucide-react";
 import {
   runtimeMeta,
-  strictestMode,
+  PERMISSION_MODE_META,
+  startingMode,
   visibleMachineRuntimes,
   type BosunDataSource,
   type Machine,
@@ -12,11 +13,14 @@ import {
   type RuntimeId,
   type RuntimeLabel,
   type ThreadId,
+  nameApart,
 } from "@bosun/client-core";
 import { threadTitle, unsentStart, type UnsentStart } from "../screens/NewThreadScreen.tsx";
 import { ChoiceSelect } from "./FormControls.tsx";
 import { StatusDot } from "./Primitives.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
+import { ActionButton } from "./kit.tsx";
+import { machinesInUse } from "../state/machine-roster.ts";
 
 export const MAX_ORCHESTRATION_WORKERS = 4;
 
@@ -66,14 +70,9 @@ export function availableRuntimesForMachine(
   });
 }
 
-function spawnArgument(key: "target" | "project" | "runtime", value: string): string {
-  return `(${key}: \`${value}\`)`;
-}
-
 /**
  * Exact pure prompt builder ported from `apps/client/src/ui/TaskOrchestrator.tsx:94-142`.
- * Preserves coordinator/worker routing so the lead coordinator invokes `spawn_tasks`/`spawn_task`
- * with exact target machine/project/runtime IDs instead of bypassing coordinator routing.
+ * The lead looks up the IDs by name, because the person reads this message too.
  */
 export function buildOrchestrationPrompt(plan: OrchestrationPlan): string {
   const goal = plan.goal.trim();
@@ -96,8 +95,8 @@ export function buildOrchestrationPrompt(plan: OrchestrationPlan): string {
     "",
     "## 编排执行要求",
     workers.length > 1
-      ? `请立即调用 Bosun 的 \`${toolName}\` 工具一次性批量派发以下 ${workers.length} 个子任务，严格使用下列 \`target\`、\`project\`、\`runtime\` 和 \`clientKey\` 参数，不要自行改写机器或项目 ID。`
-      : `请立即调用 Bosun 的 \`${toolName}\` 工具（或 \`spawn_tasks\`）派发以下子任务，严格使用下列 \`target\`、\`project\` 和 \`runtime\` 参数，不要自行改写机器或项目 ID。`,
+      ? `请立即调用 Bosun 的 \`${toolName}\` 工具一次性批量派发以下 ${workers.length} 个子任务，机器和项目的 ID 用 \`list_targets\` 按名称查，不要换成别的机器或项目。`
+      : `请立即调用 Bosun 的 \`${toolName}\` 工具（或 \`spawn_tasks\`）派发以下子任务，机器和项目的 ID 用 \`list_targets\` 按名称查，不要换成别的机器或项目。`,
     ...(enablePeers
       ? [
           "已开启跨机互联协作（`peers`）：请在 `spawn_tasks` 中为每个子任务传入对应的 `peers` 数组，以便各子任务在执行期间直接互通进展与接口约定。",
@@ -112,9 +111,9 @@ export function buildOrchestrationPrompt(plan: OrchestrationPlan): string {
       ? workers.filter(other => other.key !== worker.key).map(other => other.key)
       : [];
     lines.push(`${index + 1}. clientKey: \`${worker.key}\``);
-    lines.push(`   - 目标机器: ${worker.machineName} ${spawnArgument("target", worker.machineId)}`);
-    lines.push(`   - 目标项目: ${worker.projectName} ${spawnArgument("project", worker.projectId)}`);
-    lines.push(`   - 目标运行时: ${worker.runtimeLabel} ${spawnArgument("runtime", worker.runtimeId)}`);
+    lines.push(`   - 目标机器: ${worker.machineName}`);
+    lines.push(`   - 目标项目: ${worker.projectName}`);
+    lines.push(`   - 目标运行时: ${worker.runtimeLabel}`);
     if (enablePeers) {
       lines.push(`   - 互联协作 peers: [${peerKeys.map(key => `\`${key}\``).join(", ")}]`);
     }
@@ -137,7 +136,7 @@ interface WorkerDraft {
 
 /** The machines and directories a plan may use: those of the project, or all when it has no directory. */
 function planMachines(source: BosunDataSource, home: ProjectHome | undefined): readonly Machine[] {
-  const all = source.machines();
+  const all = machinesInUse(source);
   if (!home || home.members.length === 0) return all;
   return all.flatMap(m => {
     const own = m.projects.filter(p => home.members.some(x => x.machineId === m.id && x.projectId === p.id));
@@ -201,10 +200,6 @@ export function TaskOrchestratorModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
-  const [profileConsentKey, setProfileConsentKey] = useState<string | null>(null);
-
-  const currentConsentKey = JSON.stringify([leadMachineId, leadProjectId, leadRuntimeId]);
-  const profileConsentOpen = profileConsentKey !== null && profileConsentKey === currentConsentKey;
 
   const peersEnabled = workers.length >= 2 && (peersManual ?? true);
   const leadMachine = eligibleMachines.find(m => m.id === leadMachineId);
@@ -212,13 +207,6 @@ export function TaskOrchestratorModal({
   const leadProject = leadProjects.find(p => p.id === leadProjectId);
   const leadRuntimes = runtimesFor(leadMachineId);
   const leadRuntime = leadRuntimes.find(r => r.id === leadRuntimeId);
-
-  // Invalidate any open profile consent if lead selection changed
-  useEffect(() => {
-    if (profileConsentKey !== null && profileConsentKey !== currentConsentKey) {
-      setProfileConsentKey(null);
-    }
-  }, [profileConsentKey, currentConsentKey]);
 
   const isDirty =
     !submitting && (goal.trim().length > 0 || workers.some(w => w.prompt.trim().length > 0));
@@ -238,9 +226,7 @@ export function TaskOrchestratorModal({
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        if (profileConsentOpen) {
-          setProfileConsentKey(null);
-        } else if (confirmDiscard) {
+        if (confirmDiscard) {
           setConfirmDiscard(false);
         } else {
           requestClose();
@@ -249,7 +235,7 @@ export function TaskOrchestratorModal({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [profileConsentOpen, confirmDiscard, isDirty, submitting]);
+  }, [confirmDiscard, isDirty, submitting]);
 
   const blockedReason: string | null =
     source.connection() !== "connected"
@@ -304,7 +290,6 @@ export function TaskOrchestratorModal({
     if (!nextRuntimes.some(r => r.id === leadRuntimeId)) {
       setLeadRuntimeId(nextRuntimes[0]?.id ?? "");
     }
-    setProfileConsentKey(null);
     setError(null);
   };
 
@@ -339,7 +324,7 @@ export function TaskOrchestratorModal({
     setError(null);
   };
 
-  const executeStart = async (confirmedConsentKey: string | null) => {
+  const executeStart = async () => {
     if (submitting) return;
     if (source.connection() !== "connected") {
       setError("当前已离线，重新连接后可发起编排。");
@@ -393,20 +378,13 @@ export function TaskOrchestratorModal({
       resolvedWorkers.push({
         key: `worker_${idx + 1}`,
         machineId: targetMachine.id,
-        machineName: targetMachine.name,
+        machineName: nameApart(targetMachine, machines),
         runtimeId: targetRuntime.id,
         runtimeLabel: targetRuntime.label,
         projectId: targetProject.id,
-        projectName: targetProject.name,
+        projectName: nameApart(targetProject, targetMachine.projects),
         prompt: w.prompt.trim(),
       });
-    }
-
-    const submissionConsentKey = JSON.stringify([liveLead.id, liveLeadProject.id, liveLeadRuntime.id]);
-    // Antigravity (`agy`) uses `agy_native_default` profile -> require explicit consent bound to current lead tuple.
-    if (liveLeadRuntime.id === "agy" && confirmedConsentKey !== submissionConsentKey) {
-      setProfileConsentKey(submissionConsentKey);
-      return;
     }
 
     const plan: OrchestrationPlan = {
@@ -424,12 +402,7 @@ export function TaskOrchestratorModal({
     };
 
     const prompt = buildOrchestrationPrompt(plan);
-    const machineCap =
-      liveLead.permissionCaps?.[liveLeadRuntime.id] ?? liveLead.permissionCap ?? "full_access";
-    const permissionMode: PermissionMode =
-      liveLeadRuntime.id === "agy"
-        ? strictestMode("approval_required", machineCap)
-        : strictestMode("auto_edit", machineCap);
+    const permissionMode = startingMode(liveLead, liveLeadRuntime.id);
 
     setSubmitting(true);
     setError(null);
@@ -587,7 +560,6 @@ export function TaskOrchestratorModal({
                         options={leadRuntimes.map(rt => ({ value: rt.id, label: rt.label }))}
                         onChange={val => {
                           setLeadRuntimeId(val);
-                          setProfileConsentKey(null);
                           setError(null);
                         }}
                       />
@@ -754,7 +726,7 @@ export function TaskOrchestratorModal({
                         {workers.length >= 2
                           ? peersEnabled
                             ? "已开启：各子任务可通过 peers 相互同步中间结果与约定。"
-                            : "已关闭：各子任务独立向主控 Agent 汇报。"
+                            : "已关闭：各子任务独立向主控智能体汇报。"
                           : "添加 2 个及以上子任务后自动开启跨机互联协作。"}
                       </div>
                     </div>
@@ -798,70 +770,21 @@ export function TaskOrchestratorModal({
                   >
                     取消
                   </button>
-                  <button
+                  <ActionButton
                     type="button"
                     data-testid="orchestrator-start"
                     className="btn btn--primary btn--sm"
                     disabled={!canSubmit}
-                    onClick={() => void executeStart(null)}
+                    onClick={() => executeStart()}
                   >
                     {submitting ? "正在启动…" : "开始编排"}
-                  </button>
+                  </ActionButton>
                 </div>
               </div>
             </>
           )}
         </div>
       </div>
-
-      {/* Native profile consent dialog when lead runtime is Antigravity (`agy_native_default`) */}
-      {profileConsentOpen && leadMachine && leadProject && (
-        <div className="bosun-dialog-backdrop" style={{ zIndex: 90 }}>
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="确认使用原生配置启动主控线程"
-            data-testid="orchestrator-profile-consent"
-            className="bosun-dialog"
-            onClick={e => e.stopPropagation()}
-          >
-            <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600, color: "var(--title)" }}>
-              使用 Antigravity 原生配置启动主控线程
-            </h3>
-            <p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.6, color: "var(--body)" }}>
-              将在 <strong>{leadMachine.name}</strong> 的项目 <strong>{leadProject.name}</strong> 中以受控原生配置{" "}
-              <code className="mono">agy_native_default</code> 启动主控线程：
-            </p>
-            <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13, lineHeight: 1.6, color: "var(--subtitle)" }}>
-              <li>主控线程固定以「需审批（approval_required）」模式运行。</li>
-              <li>子任务派发需经过验证后执行。</li>
-              <li>哪些操作需要批准由 Antigravity 自己决定，修改文件（包括项目以外的文件）也可能不经询问。</li>
-            </ul>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
-              <button
-                type="button"
-                data-testid="orchestrator-profile-cancel"
-                className="btn btn--ghost btn--sm"
-                onClick={() => setProfileConsentKey(null)}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                data-testid="orchestrator-profile-confirm"
-                className="btn btn--primary btn--sm"
-                onClick={() => {
-                  const key = profileConsentKey;
-                  setProfileConsentKey(null);
-                  void executeStart(key);
-                }}
-              >
-                确认并开始编排
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </>
   );
 }

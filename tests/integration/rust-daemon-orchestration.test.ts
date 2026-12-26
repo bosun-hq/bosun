@@ -284,7 +284,7 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
         await source.send(thread, "too early");
         const failed = await source.waitFor(thread, r => r.kind === "error", "error");
         expect(failed.data).toMatchObject({ class: "runtime_unavailable", retryable: true });
-        expect(failed.data.message).toContain("请检查工作目录");
+        expect(failed.data.message).toContain("找不到这个会话的文件夹");
         renameSync(path + "-gone", path);
         await source.send(thread, "again");
         // The runtime never saw the first message, so the second one brings it along.
@@ -660,10 +660,10 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
     return card;
   };
 
-  describe("a task that a client starts under the default policy", () => {
+  describe("a task that a client starts on a machine that asks first", () => {
     let source: typeof t.source, parent: string;
     const start = async () => {
-      t = await twoMachines();
+      t = await twoMachines({ source: { taskPolicyDefaultDecision: "ask" } });
       ({ source } = t);
       source.start();
       parent = await source.createThread();
@@ -768,6 +768,17 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
     }, 60_000);
   });
 
+  test("a task that a client starts runs at once when nobody has set the machine to ask", async () => {
+    t = await twoMachines();
+    const { source } = t;
+    source.start();
+    const parentThread = await source.createThread();
+    expect(await source.client.call({ op: "task_spawn", runtime: "codex", taskId: "tsk_direct", attemptId: "tsk_direct.a1", parentThread, prompt: "direct work" }))
+      .toMatchObject({ outcome: "accepted" });
+    await settled(parentThread, "tsk_direct", "done");
+    expect(source.prompts()).toContain("direct work");
+  }, 60_000);
+
   test("a child reads the file behind a passage until it changes", async () => {
     t = await twoMachines();
     const { source } = t;
@@ -785,6 +796,7 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
 
   describe("across machines", () => {
     let source: typeof t.source, target: typeof t.target, parent: string, project: string, machine: string;
+    const asking = { taskPolicyDefaultDecision: "ask" };
     const trusting = { trustedAutoAccept: true, taskPolicyDefaultDecision: "accept" };
     const start = async (config: Parameters<typeof twoMachines>[0] = { target: trusting }) => {
       t = await twoMachines(config);
@@ -803,22 +815,18 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
     const job = (text: string, extra: Record<string, unknown> = {}) => ({ target: machine, project, runtime: "codex", text, ...extra });
 
     test("the target shows all of a long task before its user decides", async () => {
-      await start({});
+      await start({ target: asking });
       const text = "很长的任务，".repeat(100) + "最后一步";
       await source.send(parent, run({ call: "spawn_task", args: job(text) }, { say: "spawned" }));
-      const ask = await source.waitFor(parent, r => r.kind === "approval_request" && r.status === "waiting", "spawn approval");
-      await source.decide(parent, ask);
       const { attempt } = await spawned(source);
       const { data } = await target.incoming(attempt);
       expect(data.text).toBe(text);
       expect(text.startsWith(data.textPreview as string) && data.textPreview !== text).toBe(true);
     }, 60_000);
 
-    test("both users are asked, and the child runs on the other machine", async () => {
-      await start({});
+    test("the user of the other machine is asked, and the child runs on the other machine", async () => {
+      await start({ target: asking });
       await source.send(parent, run({ call: "spawn_task", args: job("remote work") }, { say: "spawned" }));
-      const ask = await source.waitFor(parent, r => r.kind === "approval_request" && r.status === "waiting", "spawn approval");
-      expect((await source.decide(parent, ask)).outcome).toBe("accepted");
       const { task, attempt } = await spawned(source);
       await settled(parent, task, "pending_policy");
       expect(target.prompts()).toEqual([]);
@@ -837,13 +845,38 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       await source.waitFor(child, r => r.kind === "assistant_message" && r.data.text === "ok: remote work", "child thread");
     }, 90_000);
 
+    test("a machine that ran a task goes on taking tasks after another device signs in", async () => {
+      await start();
+      for (const text of ["before", "after"]) {
+        await source.send(parent, run({ call: "spawn_task", args: job(text) }, { say: `spawned ${text}` }));
+        await until(() => target.prompts().includes(text), 15_000, text);
+        await until(() => results(source).some(result => result.includes(`ok: ${text}`)), 15_000, `the result of ${text}`);
+        if (text === "before") await target.addClient();
+      }
+    }, 90_000);
+
+    test("tasks go on right after a device is removed and the account has a new key", async () => {
+      await start();
+      const assign = async (text: string) => {
+        await source.send(parent, run({ call: "spawn_task", args: job(text) }, { say: `spawned ${text}` }));
+        await until(() => results(source).some(result => result.includes(`ok: ${text}`)), 15_000, `the result of ${text}`);
+      };
+      const browser = await source.addClient();
+      await assign("before");
+      const seen = source.client.inbox.length;
+      await source.removeClient(browser);
+      await assign("after");
+      // Both machines have said what they have under the new key.
+      const key = source.client.list.activeAccountKey;
+      const published = () => new Set(source.client.inbox.slice(seen).filter(m => m.t === "disc" && m.key === key).map(m => m.author)).size;
+      await until(() => { source.client.ws!.send(JSON.stringify({ v: 0, t: "discs", account: source.account })); return published() === 2; }, 5_000, "both inventories");
+    }, 90_000);
+
     test("a request outlives a restart of the target, and every end of it reaches the parent", async () => {
-      await start({});
+      await start({ target: asking });
       const offer = async (text: string) => {
         const before = source.tools("spawn_task").length;
         await source.send(parent, run({ call: "spawn_task", args: job(text) }, { say: "spawned" }));
-        const ask = await source.waitFor(parent, r => r.kind === "approval_request" && r.status === "waiting", "spawn approval");
-        await source.decide(parent, ask);
         const { task, attempt } = await spawned(source, "spawn_task", before + 1);
         await settled(parent, task, "pending_policy");
         return { task, card: await target.incoming(attempt) };
@@ -889,9 +922,8 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
     }, 60_000);
 
     test("a request the user accepts after the rules changed never starts, and the parent is told", async () => {
-      await start({});
+      await start({ target: asking });
       await source.send(parent, run({ call: "spawn_task", args: job("remote work") }, { say: "spawned" }));
-      await source.decide(parent, await source.waitFor(parent, r => r.kind === "approval_request" && r.status === "waiting", "spawn approval"));
       const { task, attempt } = await spawned(source);
       const request = await target.incoming(attempt);
       expect(await target.client.call({ op: "machine_task_policy_set", patch: { default: { projects: ["prj_other"] } } })).toMatchObject({ outcome: "accepted" });
@@ -902,9 +934,8 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
     }, 90_000);
 
     test("a cancel of the parent withdraws the request on the target", async () => {
-      await start({});
+      await start({ target: asking });
       await source.send(parent, run({ call: "spawn_task", args: job("remote work") }, { say: "spawned" }));
-      await source.decide(parent, await source.waitFor(parent, r => r.kind === "approval_request" && r.status === "waiting", "spawn approval"));
       const { task, attempt } = await spawned(source);
       const request = await target.incoming(attempt);
       await settled(parent, task, "pending_policy");

@@ -1722,6 +1722,14 @@ impl BrowserTabAdapter for TestIsolatedTabBridge {
         })
     }
 
+    fn attached_tabs(&self, account_id: &str) -> Vec<BrowserTabAttachment> {
+        let ids: Vec<String> = self.tabs.lock().unwrap().keys().cloned().collect();
+        ids.iter()
+            .filter_map(|id| self.inspect_attached_tab(account_id, id))
+            .filter(|tab| tab.owner_account_id == account_id)
+            .collect()
+    }
+
     fn execute_tab_action(
         &self,
         ctx: &VerifiedTabActionContext,
@@ -2887,6 +2895,22 @@ async fn p0_p1_production_daemon_encrypted_dispatch_wake_plan_decision_webhook_w
         )
         .unwrap();
 
+    // The owner wants to be asked about this machine.
+    let policy = send_encrypted_cmd(
+        &mut client_conn,
+        &client_id,
+        &daemon_id,
+        "cmd_ask_for_peer",
+        json!({
+            "op": "machine_task_policy_set",
+            "patch": { "peer": { "source": peer_machine.device, "decision": "ask" } },
+            "ifRevision": 0,
+            "expiresAt": chrono::Utc::now().timestamp_millis() + 30_000,
+        }),
+    )
+    .await;
+    assert_eq!(policy["outcome"], "accepted", "{policy}");
+
     let dec_spoof = send_encrypted_cmd(
         &mut client_conn,
         &client_id,
@@ -3166,8 +3190,53 @@ async fn p0_p1_production_daemon_encrypted_dispatch_wake_plan_decision_webhook_w
     assert_eq!(watch_notices, 1);
 
     // 7. Browser Share over encrypted dispatch:
-    //    (a) Default production daemon (no bridge attached) FAILS CLOSED with `bridge_unavailable`!
+    //    (a) Default production daemon (no bridge attached) offers no tab and refuses a share!
     let origin = "http://fixture.bosun.test:4173";
+    let unbridged = send_encrypted_cmd(
+        &mut client_conn,
+        &client_id,
+        &daemon_id,
+        "cmd_bshare_no_bridge",
+        json!({
+            "op": "browser_share_create",
+            "thread": thread_id,
+            "label": "受控预览页",
+            "scope": "read_only",
+            "allowedOrigin": origin,
+            "allowedTabId": "tab_live_1",
+            "ttlMs": 120_000,
+        }),
+    )
+    .await;
+    assert_eq!(unbridged["outcome"], "rejected");
+    assert_eq!(unbridged["reason"], "browser_tab_unavailable");
+
+    //    (b) Attach isolated test-only tab adapter -> ReadText redacted, ReadOnly denies Click,
+    //        Operate executes Click, revoke blocks immediately!
+    let live_bridge = Arc::new(TestIsolatedTabBridge::new("bridge_daemon_e2e"));
+    live_bridge.attach_tab(
+        "tab_live_1",
+        &bundle.account,
+        &client_id.device,
+        &format!("{origin}/index.html"),
+        origin,
+        "Bosun Fixture",
+        "Dashboard Ready\nAuthorization: Bearer top_secret_xyz",
+    );
+    daemon
+        .browser_shares
+        .attach_tab_adapter(Arc::clone(&live_bridge) as Arc<dyn BrowserTabAdapter>);
+
+    let listed = send_encrypted_cmd(
+        &mut client_conn,
+        &client_id,
+        &daemon_id,
+        "cmd_bshare_tabs",
+        json!({ "op": "browser_share_list" }),
+    )
+    .await;
+    assert_eq!(listed["tabs"], json!([{ "id": "tab_live_1", "url": format!("{origin}/index.html"), "origin": origin }]));
+
     let bshare_ro = send_encrypted_cmd(
         &mut client_conn,
         &client_id,
@@ -3186,39 +3255,6 @@ async fn p0_p1_production_daemon_encrypted_dispatch_wake_plan_decision_webhook_w
     .await;
     assert_eq!(bshare_ro["outcome"], "accepted");
     let bshare_ro_id = bshare_ro["session"]["id"].as_str().unwrap().to_owned();
-
-    let unbridged = send_encrypted_cmd(
-        &mut client_conn,
-        &client_id,
-        &daemon_id,
-        "cmd_bshare_exec_no_bridge",
-        json!({
-            "op": "browser_share_execute",
-            "sessionId": bshare_ro_id,
-            "tabId": "tab_live_1",
-            "targetUrl": format!("{origin}/index.html"),
-            "action": "read_text",
-        }),
-    )
-    .await;
-    assert_eq!(unbridged["outcome"], "rejected");
-    assert_eq!(unbridged["reason"], "bridge_unavailable");
-
-    //    (b) Attach isolated test-only tab adapter -> ReadText redacted, ReadOnly denies Click,
-    //        Operate executes Click, revoke blocks immediately!
-    let live_bridge = Arc::new(TestIsolatedTabBridge::new("bridge_daemon_e2e"));
-    live_bridge.attach_tab(
-        "tab_live_1",
-        &bundle.account,
-        &client_id.device,
-        &format!("{origin}/index.html"),
-        origin,
-        "Bosun Fixture",
-        "Dashboard Ready\nAuthorization: Bearer top_secret_xyz",
-    );
-    daemon
-        .browser_shares
-        .attach_tab_adapter(Arc::clone(&live_bridge) as Arc<dyn BrowserTabAdapter>);
 
     let exec_ro = send_encrypted_cmd(
         &mut client_conn,

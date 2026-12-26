@@ -372,7 +372,7 @@ describe("Desktop StatusBar runtime usage popover (verbatim origin/main parity)"
     expect(screen.queryByText(/1h 重置/)).not.toBeInTheDocument();
     unmount();
 
-    // Stale (>15m) scalar DesktopBridge falls back honestly to "暂未获取额度" + "重试"
+    // Stale (>15m) scalar DesktopBridge falls back honestly to "机器还没有返回额度" + "重试"
     const staleBridge = new DesktopBridgeDataSource(
       { baseUrl: "http://127.0.0.1:41234", token: "tok_ui_2", client: "bosun-desktop" },
       {
@@ -423,7 +423,7 @@ describe("Desktop StatusBar runtime usage popover (verbatim origin/main parity)"
       />,
     );
     fireEvent.click(screen.getByTestId("status-quota"));
-    expect(screen.getByText("暂未获取额度")).toBeInTheDocument();
+    expect(screen.getByText("机器还没有返回额度")).toBeInTheDocument();
     expect(screen.getByTestId("quota-retry:Claude Code")).toBeInTheDocument();
   });
 
@@ -477,7 +477,7 @@ describe("Desktop StatusBar runtime usage popover (verbatim origin/main parity)"
 
     // Open popover -> shows missing fallback for Claude and recheck_login for Codex
     fireEvent.click(screen.getByTestId("status-quota"));
-    expect(screen.getByText("暂未获取额度")).toBeInTheDocument();
+    expect(screen.getByText("机器还没有返回额度")).toBeInTheDocument();
     expect(screen.getByText("暂时无法确认登录状态")).toBeInTheDocument();
 
     // Trigger refresh -> fails with rate_limited -> displays error + countdown

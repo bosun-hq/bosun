@@ -68,6 +68,10 @@ impl Pace {
         (bucket.at, bucket.slowed) = (Instant::now(), Instant::now());
     }
 
+    pub(crate) fn rate(&self) -> f64 {
+        self.0.lock().unwrap().rate
+    }
+
     fn round(&self) -> Duration {
         Duration::from_secs_f64(PER_ROUND as f64 * 2.0 / self.0.lock().unwrap().rate)
     }

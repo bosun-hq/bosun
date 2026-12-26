@@ -16,7 +16,8 @@ use crate::task_store;
 /// How long a target may be away before its running subtasks are shown as stalled.
 const STALL_AFTER: Duration = Duration::from_secs(60);
 
-/// Ends the subtasks of removed machines and marks those whose machine has been away for a while.
+/// Ends the subtasks of removed machines and marks those whose machine has been away for a while. A subtask that was
+/// called off stops waiting for a machine that is away.
 /// The machine's own report moves a stalled subtask on once it is back.
 pub(crate) fn check_targets(shared: &EngineShared, orch: &Orchestrator, away: &mut HashMap<String, Instant>) {
     let is_connected = shared.direct_bridge.is_remote_connected();
@@ -26,7 +27,15 @@ pub(crate) fn check_targets(shared: &EngineShared, orch: &Orchestrator, away: &m
     away.retain(|target, _| is_connected && !is_online(target));
     for task in orch.list_tasks() {
         let target = &task.target_machine;
-        if task.state.is_ended() || *target == shared.identity.device || task.source_machine != shared.identity.device {
+        if *target == shared.identity.device || task.source_machine != shared.identity.device {
+            continue;
+        }
+        if task.state.is_ended() {
+            // Nobody will say that a machine which is away has stopped. It gets the cancel once it is back.
+            let is_stopping = orch.task_meta(&task.task_id).is_some_and(|meta| meta.stopping);
+            if is_stopping && is_connected && !is_online(target) && orch.stop_confirmed(&task.task_id) {
+                emit_task_card_if_tracked(shared, orch, &task);
+            }
             continue;
         }
         let is_removed = shared

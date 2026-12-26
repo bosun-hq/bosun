@@ -7,8 +7,8 @@ import { startMobileShell } from "./mobile/shell.ts";
 
 async function start(rootEl: HTMLElement) {
   const authServices = await startMobileShell();
-  // The iOS app carries its own copy of the page and receives notifications natively.
-  if (!authServices && "serviceWorker" in navigator) {
+  // The apps carry their own copy of the page and receive notifications natively.
+  if (!authServices && !("__BOSUN_DESKTOP_BRIDGE__" in window) && "serviceWorker" in navigator) {
     const register = () => {
       void navigator.serviceWorker.register("/sw.js").catch(() => {
         // Service worker registration is best-effort in dev or restricted contexts.

@@ -6,12 +6,14 @@ pub(crate) mod approval_display;
 pub mod agy;
 pub(crate) mod billing;
 mod protected_paths;
+pub(crate) mod risky_command;
 pub mod catalog;
 pub mod claude;
 pub mod codex;
 pub mod discovery;
 mod effort_caps;
 pub(crate) mod sign_in;
+pub(crate) mod watch;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -351,6 +353,12 @@ pub trait RuntimeAdapter: Send + Sync {
     fn set_attachments(&self, _paths: Vec<PathBuf>) {}
 
     /// Starts a fresh native session or resumes `native_session_id` if provided.
+    /// Whether the live process can take the next turn with `config`. An adapter whose process cannot
+    /// ends it, and the caller starts a new one.
+    fn goes_on<'a>(&'a self, _config: &'a RuntimeSessionConfig) -> AdapterFuture<'a, bool> {
+        self.is_alive()
+    }
+
     fn start_or_resume<'a>(
         &'a self,
         config: RuntimeSessionConfig,
@@ -383,6 +391,11 @@ pub trait RuntimeAdapter: Send + Sync {
 
     /// Gracefully stops the underlying CLI subprocess while preserving `native_session_id` for resume.
     fn shutdown<'a>(&'a self) -> AdapterFuture<'a, Result<(), AdapterError>>;
+
+    /// Like `shutdown`, for a process that nobody needs at the moment. It never ends a running turn.
+    fn release<'a>(&'a self) -> AdapterFuture<'a, Result<(), AdapterError>> {
+        self.shutdown()
+    }
 }
 
 /// Strictly V1 runtime registry: only `claude`, `codex`, and `agy` exist.
@@ -421,13 +434,32 @@ fn is_isolated_transport_env_key(key: &str) -> bool {
         || key.starts_with("TS_")
 }
 
+/// The MCP servers of a session that did not start. Each is told once, until it works again.
+#[derive(Default)]
+pub(crate) struct McpFailures(std::collections::HashSet<String>);
+
+impl McpFailures {
+    pub(crate) fn note(&mut self, server: &str, failed: bool) -> Option<TurnEvent> {
+        if !failed {
+            self.0.remove(server);
+            return None;
+        }
+        self.0.insert(server.to_owned()).then(|| TurnEvent::Notice {
+            level: "warning".to_owned(),
+            code: "mcp_server_failed".to_owned(),
+            text: format!("MCP 服务器“{server}”没有启动，这个会话用不了它的工具。请在这台机器上检查它的配置。"),
+        })
+    }
+}
+
 /// Removes wrapper/nested-session and daemon transport/LAN/Tailscale variables
 /// so child CLI runtimes (`claude`, `codex`, `agy`) launch cleanly and remain
 /// strictly isolated from Bosun's private LAN / Tailscale direct transport.
 pub fn scrubbed_base_env() -> HashMap<String, String> {
+    let path = crate::login_path::current_path().map(|path| ("PATH".into(), path));
     // `vars()` panics on a value that isn't UTF-8.
     scrub_env_iter(
-        std::env::vars_os()
+        std::env::vars_os().chain(path)
             .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
     )
 }
@@ -566,23 +598,102 @@ pub(crate) fn new_interaction_id(prefix: &str) -> String {
     format!("{prefix}_{}", base32_encode(&bytes))
 }
 
+/// The changed lines with up to three unchanged ones around them. The texts can be parts of a file, so the
+/// hunks carry no line numbers.
 pub(crate) fn unified_diff_hunk(old_text: &str, new_text: &str) -> String {
-    let mut out = String::from("@@\n");
-    if !old_text.is_empty() {
-        for line in old_text.split('\n') {
-            out.push('-');
+    const CONTEXT: usize = 3;
+    let lines = |text: &'_ str| -> Vec<String> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        text.strip_suffix('\n').unwrap_or(text).split('\n').map(str::to_owned).collect()
+    };
+    let (old, new) = (lines(old_text), lines(new_text));
+    let rows = line_changes(&old, &new);
+    let changed: Vec<usize> = (0..rows.len()).filter(|&at| rows[at].0 != ' ').collect();
+    let mut out = String::new();
+    let mut shown_to = 0;
+    for at in changed {
+        let from = at.saturating_sub(CONTEXT);
+        if out.is_empty() || from > shown_to {
+            out.push_str("@@\n");
+            shown_to = from;
+        }
+        // The lines after this one are context until a later change claims them.
+        let to = (at + 1 + CONTEXT).min(rows.len());
+        for (sign, line) in &rows[shown_to.min(to)..to] {
+            out.push(*sign);
             out.push_str(line);
             out.push('\n');
         }
+        shown_to = shown_to.max(to);
     }
-    if !new_text.is_empty() {
-        for line in new_text.split('\n') {
-            out.push('+');
-            out.push_str(line);
-            out.push('\n');
+    if out.is_empty() { "@@\n".to_owned() } else { out }
+}
+
+/// Each line with ' ', '-' or '+'. Texts too large to compare line by line give their whole middle as replaced.
+fn line_changes<'a>(old: &'a [String], new: &'a [String]) -> Vec<(char, &'a str)> {
+    const MAX_CELLS: usize = 4_000_000;
+    let head = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let tail = old[head..].iter().rev().zip(new[head..].iter().rev()).take_while(|(a, b)| a == b).count();
+    let (a, b) = (&old[head..old.len() - tail], &new[head..new.len() - tail]);
+    let mut rows: Vec<(char, &str)> = old[..head].iter().map(|line| (' ', line.as_str())).collect();
+    let (mut i, mut j) = (0, 0);
+    let width = b.len() + 1;
+    if !a.is_empty() && !b.is_empty() && (a.len() + 1).saturating_mul(width) <= MAX_CELLS {
+        // The longest common part of what follows each pair of positions.
+        let mut common = vec![0u32; (a.len() + 1) * width];
+        for i in (0..a.len()).rev() {
+            for j in (0..b.len()).rev() {
+                common[i * width + j] = if a[i] == b[j] {
+                    common[(i + 1) * width + j + 1] + 1
+                } else {
+                    common[(i + 1) * width + j].max(common[i * width + j + 1])
+                };
+            }
+        }
+        while i < a.len() && j < b.len() {
+            if a[i] == b[j] {
+                rows.push((' ', &a[i]));
+                (i, j) = (i + 1, j + 1);
+            } else if common[(i + 1) * width + j] >= common[i * width + j + 1] {
+                rows.push(('-', &a[i]));
+                i += 1;
+            } else {
+                rows.push(('+', &b[j]));
+                j += 1;
+            }
         }
     }
-    out
+    rows.extend(a[i..].iter().map(|line| ('-', line.as_str())));
+    rows.extend(b[j..].iter().map(|line| ('+', line.as_str())));
+    rows.extend(old[old.len() - tail..].iter().map(|line| (' ', line.as_str())));
+    rows
+}
+
+#[cfg(test)]
+mod diff_tests {
+    use super::unified_diff_hunk;
+
+    #[test]
+    fn only_changed_lines_count() {
+        assert_eq!(unified_diff_hunk("# a\n\none\ntwo\nthree\n", "# a\n\none\n2\nthree\n"), "@@\n # a\n \n one\n-two\n+2\n three\n");
+        assert_eq!(unified_diff_hunk("first", "first\nsecond\n"), "@@\n first\n+second\n");
+        assert_eq!(unified_diff_hunk("", "new\n"), "@@\n+new\n");
+        assert_eq!(unified_diff_hunk("gone\n", ""), "@@\n-gone\n");
+        assert_eq!(unified_diff_hunk("same\n", "same\n"), "@@\n");
+    }
+
+    #[test]
+    fn distant_changes_get_their_own_hunk() {
+        let old: Vec<String> = (1..=20).map(|n| n.to_string()).collect();
+        let mut new = old.clone();
+        (new[0], new[5], new[19]) = ("a".into(), "b".into(), "c".into());
+        assert_eq!(
+            unified_diff_hunk(&old.join("\n"), &new.join("\n")),
+            "@@\n-1\n+a\n 2\n 3\n 4\n 5\n-6\n+b\n 7\n 8\n 9\n@@\n 17\n 18\n 19\n-20\n+c\n",
+        );
+    }
 }
 
 pub(crate) fn build_unified_diff(path: &str, kind: &str, old_text: &str, new_text: &str) -> String {
@@ -948,6 +1059,18 @@ struct ManagedSession {
     in_turn: bool,
 }
 
+/// How many threads keep a Claude process between their turns. Each one is a whole CLI with the person's MCP
+/// servers, and a batch of tasks would leave dozens.
+const KEPT_CLAUDE: usize = 4;
+
+/// The idle Claude adapters beyond the ones used last.
+fn surplus_claude(sessions: &HashMap<String, ManagedSession>) -> Vec<Arc<dyn RuntimeAdapter>> {
+    let mut idle: Vec<&ManagedSession> =
+        sessions.values().filter(|s| s.runtime == RuntimeId::Claude && !s.in_turn).collect();
+    idle.sort_by_key(|s| std::cmp::Reverse(s.last_activity));
+    idle.iter().skip(KEPT_CLAUDE).map(|s| Arc::clone(&s.adapter)).collect()
+}
+
 /// Supervises active per-thread runtime subprocesses and releases idle ones after `idle_timeout`
 /// (default 5 minutes), preserving each thread's `native_session_id` for seamless `--resume` /
 /// `thread/resume` / `session/resume` on the next message.
@@ -1011,6 +1134,15 @@ impl IdleSupervisor {
                 s.native_session_id = Some(sid);
             }
         }
+        let surplus = surplus_claude(&map);
+        drop(map);
+        if !surplus.is_empty() {
+            tokio::spawn(async move {
+                for adapter in surplus {
+                    let _ = adapter.release().await;
+                }
+            });
+        }
     }
 
     pub async fn get_adapter(&self, thread_id: &str) -> Option<(Arc<dyn RuntimeAdapter>, Option<String>)> {
@@ -1056,7 +1188,7 @@ impl IdleSupervisor {
                 None => saved_sid,
             };
             if adapter.is_alive().await {
-                if let Err(err) = adapter.shutdown().await {
+                if let Err(err) = adapter.release().await {
                     warn!(thread = %tid, runtime = %runtime, error = %err, "idle subprocess shutdown error");
                 } else {
                     info!(thread = %tid, runtime = %runtime, native_session = ?sid, "released idle runtime subprocess");
@@ -1169,6 +1301,32 @@ mod tests {
                 Ok(())
             })
         }
+    }
+
+    #[tokio::test]
+    async fn only_the_latest_claude_processes_are_kept() {
+        let sup = IdleSupervisor::default_five_minutes();
+        let mut claude = Vec::new();
+        for n in 0..KEPT_CLAUDE + 2 {
+            let adapter = FakeAdapter::new(RuntimeId::Claude, "s");
+            sup.register(format!("claude_{n}"), adapter.clone(), None).await;
+            claude.push(adapter);
+        }
+        let codex = FakeAdapter::new(RuntimeId::Codex, "s");
+        sup.register("codex", codex.clone(), None).await;
+        sup.mark_turn_started("claude_0").await;
+        sup.mark_turn_finished("claude_1", None).await;
+        let alive = |a: &Arc<FakeAdapter>| a.alive.load(Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while alive(&claude[2]) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // The running one does not count, and the one used last stays.
+        assert_eq!(claude.iter().filter(|a| alive(a)).count(), KEPT_CLAUDE + 1);
+        assert!(alive(&claude[0]) && alive(&claude[1]) && alive(&codex));
     }
 
     #[tokio::test]

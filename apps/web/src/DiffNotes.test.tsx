@@ -4,7 +4,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { DemoDataSource, MemoryDeviceKeyStore, MemoryLocalStore, loadDiffNotes, readPullRequest, type DiffLine, type DiffNote, type ThreadSnapshot, type WebLocalStore } from "@bosun/client-core";
 import { App } from "./App.tsx";
 import { ThreadScreen } from "./screens/ThreadScreen.tsx";
-import { DesktopSplitPane } from "./components/DesktopChrome.tsx";
+import { RightPanel } from "./components/RightPanel.tsx";
+import { CLOSED_PANEL, openTab } from "./state/right-panel.ts";
 import { clearDiffNotes, diffNotesOf, moveDiffNotes, openDiffNotes, removeDiffNote, saveDiffNote, sendWithDiffNotes } from "./state/diff-notes.ts";
 import { PreferencesProvider } from "./state/preferences.tsx";
 
@@ -71,8 +72,7 @@ const Screen = () => (
   </PreferencesProvider>
 );
 const openDiff = () => {
-  fireEvent.click(within(screen.getByTestId("tool-run:itm_edit")).getAllByRole("button")[0]!);
-  fireEvent.click(within(screen.getByTestId("tool-step:s1")).getAllByRole("button")[0]!);
+  fireEvent.click(screen.getByTestId("file-row:s1"));
   return screen.getByTestId("diff:src/a.ts");
 };
 const line = (diff: HTMLElement, index: number) => diff.querySelector(`[data-note-line="${index}"]`)!;
@@ -140,7 +140,7 @@ it("shows, edits and removes the same notes in the review pane and above the com
   render(
     <>
       <Screen />
-      <DesktopSplitPane snapshot={{ ...snapshot, fileDiffs: [{ path: "src/a.ts", kind: "update", added: 2, removed: 1, lines }] }} subtasks={[]} onClose={vi.fn()} />
+      <RightPanel layout={openTab(CLOSED_PANEL, { kind: "diff", threadId: snapshot.summary.id })} snapshot={{ ...snapshot, fileDiffs: [{ path: "src/a.ts", kind: "update", added: 2, removed: 1, lines }] }} subtasks={[]} onChange={vi.fn()} />
     </>,
   );
   const inPane = within(screen.getByTestId("desktop-split-pane"));
@@ -170,17 +170,17 @@ it("asks the agent to fix failed checks, and says when it was asked", async () =
   render(<Screen />);
   const row = () => screen.getByTestId("thread-pr-fix:checks");
   expect(row()).toHaveTextContent("未通过：lint");
-  fireEvent.click(within(row()).getByText("让 Agent 修复"));
-  await waitFor(() => expect(row()).toHaveTextContent("已发给 Agent再发一次"));
+  fireEvent.click(within(row()).getByText("让智能体修复"));
+  await waitFor(() => expect(row()).toHaveTextContent("已发给智能体再发一次"));
 
   // Another device only has the conversation.
   cleanup();
   render(<Screen />);
-  expect(row()).toHaveTextContent("已发给 Agent再发一次");
+  expect(row()).toHaveTextContent("已发给智能体再发一次");
   cleanup();
   snapshot.summary.pullRequest = pr("b".repeat(40));
   render(<Screen />);
-  expect(row()).toHaveTextContent("让 Agent 修复");
+  expect(row()).toHaveTextContent("让智能体修复");
   expect(row()).not.toHaveTextContent("已发给");
 });
 
@@ -332,4 +332,106 @@ describe("notes on this device", () => {
     await screen.findByText("已退出登录。");
     closeOther();
   });
+
+  it("keeps them when the desktop app quits, and shows them only while the account is signed in", async () => {
+    vi.stubGlobal("innerWidth", 1280);
+    close();
+    let kept: unknown = null;
+    /** One run of the desktop app. The port, and so the browser storage, is new each time. */
+    const run = (port: number, accountSettings: boolean) => {
+      const signedIn = { kind: "signed_in", account_id: me, device_id: "dev_me", email: "me@example.test" };
+      const stateOf = (authState: unknown) => ({
+        state: {
+          connectionState: { kind: "disconnected" }, authState, machines: [], projects: [], threads: [], attention: [], subtasks: [],
+          usage: { totalTokens: 0, totalCostUsd: 0, activeSessions: 0, daily: [], byRuntime: [], quotas: [] },
+        },
+        devices: [], threadDetails: {},
+      });
+      let events: ReadableStreamDefaultController<Uint8Array>;
+      const fetchImpl = async (url: string | URL | Request, init?: RequestInit) => {
+        if (String(url).endsWith("/state")) return Response.json(stateOf(signedIn));
+        if (String(url).endsWith("/events")) return new Response(new ReadableStream<Uint8Array>({ start: controller => void (events = controller) }));
+        const action = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        if (action.kind === "accountSetting") return Response.json({ ok: true, outcome: { value: kept } });
+        if (action.kind === "replaceAccountSetting") {
+          expect(action.previous).toEqual(kept);
+          kept = action.value;
+          return Response.json({ ok: true, outcome: { replaced: true } });
+        }
+        return Response.json({ ok: true, outcome: {} });
+      };
+      window.sessionStorage.clear();
+      window.__BOSUN_DESKTOP_BRIDGE__ = { baseUrl: `http://127.0.0.1:${port}`, token: "t", client: "bosun-desktop", accountSettings };
+      const { unmount } = render(<App authServices={{ fetchImpl }} />);
+      const signedOut = { look: 1, full: true, ...stateOf({ kind: "signed_out" }), stateGone: [], threadsGone: [], artifactPreviews: {} };
+      const signOutElsewhere = () =>
+        events.enqueue(new TextEncoder().encode(`event: state\ndata: ${JSON.stringify(signedOut)}\n\n`));
+      return { quit: unmount, signOutElsewhere };
+    };
+    try {
+      const first = run(41001, true);
+      await screen.findByTestId("bosun-app-shell");
+      act(() => saveDiffNote(threadId, noteOf("a")));
+      await waitFor(() => expect(JSON.stringify(kept)).toContain('"a"'));
+      expect(window.sessionStorage.getItem("bosun.web.diff-notes.v1")).toBeNull();
+      first.quit();
+
+      const second = run(41002, true);
+      await screen.findByTestId("bosun-app-shell");
+      await waitFor(() => expect(textsOf()).toEqual(["a"]));
+      act(() => second.signOutElsewhere());
+      await waitFor(() => expect(textsOf()).toEqual([]));
+      second.quit();
+
+      // An older app cannot keep them, so they stay in the tab as before.
+      const older = run(41003, false);
+      await screen.findByTestId("bosun-app-shell");
+      act(() => saveDiffNote(threadId, noteOf("b")));
+      expect(window.sessionStorage.getItem("bosun.web.diff-notes.v1")).toContain('"b"');
+      older.quit();
+    } finally {
+      delete window.__BOSUN_DESKTOP_BRIDGE__;
+    }
+  });
+});
+
+it("sends the notes on a subtask to its main thread when the person wants that", async () => {
+  const parent = source.threads().find(t => t.id !== threadId && !t.parentThreadId)!;
+  snapshot.summary.parentThreadId = parent.id;
+  source.thread(parent.id)!.summary.running = false;
+  (source as unknown as { threadsMap: Map<string, ThreadSnapshot> }).threadsMap.get(parent.id)!.summary.running = false;
+  const send = vi.spyOn(source, "sendMessage").mockRejectedValueOnce(new Error("断开了")).mockResolvedValue();
+  render(<Screen />);
+  fireEvent.click(line(openDiff(), 1));
+  write("留着这一行");
+  expect(screen.getByTestId("diff-notes")).toHaveTextContent("随下一条消息发送");
+  fireEvent.click(screen.getByTestId("diff-notes-recipient"));
+  fireEvent.click(screen.getByText("发给主线程"));
+  expect(screen.getByTestId("diff-notes")).toHaveTextContent("不随这里的消息发送");
+
+  // A message to the subtask leaves them where they are.
+  fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "继续" } });
+  await act(async () => fireEvent.click(screen.getByTestId("send-btn")));
+  expect(send.mock.calls[0]!.slice(0, 2)).toEqual([threadId, "继续"]);
+  expect(diffNotesOf(threadId)).toHaveLength(1);
+
+  await act(async () => fireEvent.click(screen.getByTestId("diff-notes-send")));
+  const [to, text] = send.mock.calls.at(-1)!;
+  expect(to).toBe(parent.id);
+  expect(text).toContain(`关于子任务“${snapshot.summary.title}”的改动`);
+  expect(text).toContain("留着这一行");
+  expect(await screen.findByTestId("diff-notes-sent")).toHaveTextContent("1 条批注已发给主线程");
+  expect(diffNotesOf(threadId)).toHaveLength(0);
+});
+
+it("starts with the recipient from the settings, and asks nobody in a thread of its own", () => {
+  localStorage.setItem("bosun.web.ui-prefs.v1", JSON.stringify({ chat: { subtaskReplies: "parent" } }));
+  saveDiffNote(threadId, { id: "n1", path: "src/a.ts", at: 1, lines: [lines[1]!], text: "留着" });
+  const { rerender } = render(<Screen />);
+  expect(screen.queryByTestId("diff-notes-recipient")).toBeNull();
+  expect(screen.getByTestId("diff-notes")).toHaveTextContent("随下一条消息发送");
+  snapshot.summary.parentThreadId = source.threads().find(t => t.id !== threadId && !t.parentThreadId)!.id;
+  rerender(<Screen />);
+  expect(screen.getByTestId("diff-notes-recipient")).toHaveTextContent("发给主线程");
+  localStorage.removeItem("bosun.web.ui-prefs.v1");
 });

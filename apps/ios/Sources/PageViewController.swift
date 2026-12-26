@@ -142,8 +142,9 @@ extension PageViewController: WKNavigationDelegate, WKUIDelegate {
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
         let url = action.request.url
         if action.targetFrame?.isMainFrame == true, PageAssets.owns(url) { return .allow }
-        // Previews are frames without a network address. They never get the page's own address or a site.
-        if action.targetFrame?.isMainFrame == false, ["about", "blob", "data"].contains(url?.scheme) { return .allow }
+        // Previews are frames without a network address, or the empty page for an artifact. They never get the page's own
+        // address or a site.
+        if action.targetFrame?.isMainFrame == false, url == PageAssets.artifactFrame || ["about", "blob", "data"].contains(url?.scheme) { return .allow }
         if action.navigationType == .linkActivated { openOutside(url) }
         return .cancel
     }

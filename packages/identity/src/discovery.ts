@@ -44,6 +44,8 @@ export interface Inventory {
   projectTickets?: true;
   /** The machine keeps the links of its Threads (`thread_link`). */
   threadLinks?: true;
+  /** §5.6.4: the machine lists the uncommitted changes of a thread's folder (`git.status`, `git.diff`). */
+  workspaceChanges?: true;
   scratchDirectoryManagement?: true;
   /** §11.5 (with `worktreeWorkspace: true`): `project_workspaces` and attaching a thread to an existing worktree. */
   workspaceAttach?: true;
@@ -230,6 +232,7 @@ export function openDiscovery(raw: unknown, ctx: { list: DeviceList; accountKeys
   if (author.role !== "machine" || inventory.threadBrief !== true) delete inventory.threadBrief;
   if (author.role !== "machine" || inventory.projectTickets !== true) delete inventory.projectTickets;
   if (author.role !== "machine" || inventory.threadLinks !== true) delete inventory.threadLinks;
+  if (author.role !== "machine" || inventory.workspaceChanges !== true) delete inventory.workspaceChanges;
   if (inventory.scratchThreads !== true) delete inventory.scratchThreads;
   if (inventory.os !== "macOS" && inventory.os !== "Linux") delete inventory.os;
   if (inventory.scratchThreads !== true || inventory.scratchDirectoryManagement !== true) delete inventory.scratchDirectoryManagement;

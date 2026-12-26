@@ -34,7 +34,7 @@ pub use identity::{
     verify_local_project_add_challenge, verify_recovery_keys, verify_thread_deleted_envelope,
 };
 pub use types::{
-    AgyBuildState, ArtifactKind, Checkpoint, CommandEnvelope, CommandHeader, DiscoveryEnvelope,
+    RuntimeBuildState, ArtifactKind, Checkpoint, CommandEnvelope, CommandHeader, DiscoveryEnvelope,
     DiscoveryHeader, FRAME_BOOT_LIMIT, FRAME_FRESHNESS_MS, FRAME_FUTURE_MS, FrameAcceptStatus,
     FrameBody, FrameCounter, FrameEnvelope, FrameHeader, FrameReplayWindow, Hlc, HlcClock,
     InventoryBody, ItemKind, ItemStatus, LimitWindowKind, LoginState, MAX_COMMAND_TEXT_UNITS,

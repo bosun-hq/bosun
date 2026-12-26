@@ -1,0 +1,9 @@
+{
+  "_": "One attachment as every client sends it in a message. The desktop client's test and the daemon's test both read this file.",
+  "id": "att_1",
+  "name": "build.log",
+  "mime": "text/plain",
+  "blob": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+  "fileKey": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+  "size": 12
+}

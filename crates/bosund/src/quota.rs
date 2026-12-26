@@ -14,6 +14,7 @@ const SAME_RESET_MS: i64 = 60_000;
 const INTERVAL_MS: i64 = 10 * 60_000;
 /// Agents that do not report their use with a turn are asked after it, but not more often than this.
 const AFTER_TURN_MS: i64 = 30_000;
+const AFTER_RATE_LIMIT_MS: i64 = 60_000;
 const RETRY_MS: [i64; 3] = [5_000, 15_000, 60_000];
 
 #[derive(Default)]
@@ -54,6 +55,20 @@ impl QuotaClock {
         }
     }
 
+    /// Leaves a provider in peace that refuses to be asked so often.
+    pub(crate) fn rate_limited(&mut self, runtime: RuntimeId, now: i64) {
+        if let Some(entry) = self.0.get_mut(&runtime) {
+            entry.next = entry.next.max(now + AFTER_RATE_LIMIT_MS);
+        }
+    }
+
+    /// Asks again no later than `at`, however often the agent failed.
+    pub(crate) fn ask_by(&mut self, runtime: RuntimeId, at: i64) {
+        if let Some(entry) = self.0.get_mut(&runtime) {
+            entry.next = entry.next.min(at);
+        }
+    }
+
     pub(crate) fn turn_ended(&mut self, runtime: RuntimeId, now: i64) {
         if let Some(entry) = self.0.get_mut(&runtime) {
             entry.turn_at = now;
@@ -78,9 +93,11 @@ impl QuotaClock {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Answer {
     Told,
-    /// It has none to tell, or was not asked.
+    /// It is not installed, or was not asked.
     NoQuota,
-    Failed,
+    /// Its sign-in has no plan with a quota.
+    NoPlan,
+    Failed(QuotaErrorReason),
     /// The provider refuses to be asked so often.
     RateLimited,
     /// Not asked again so soon after a manual refresh, although there is no good number to show.
@@ -92,7 +109,7 @@ pub(crate) fn refusal(answers: &[Answer]) -> Option<&'static str> {
     let has = |answer| answers.contains(&answer);
     if has(Answer::Told) {
         None
-    } else if has(Answer::Failed) {
+    } else if answers.iter().any(|answer| matches!(answer, Answer::Failed(_))) {
         Some("unavailable")
     } else if has(Answer::RateLimited) {
         Some("rate_limited")
@@ -112,7 +129,14 @@ pub enum QuotaErrorReason {
     Unreadable,
     /// Reading the quota cost tokens, so it is no longer read.
     Stopped,
+    /// This version of the agent's CLI cannot tell its quota.
+    Outdated,
+    /// The provider refuses to be asked so often, and no number is known.
+    RateLimited,
 }
+
+/// Saved in place of a reason when there is no quota to read.
+const NO_PLAN: &str = "no_plan";
 
 impl QuotaErrorReason {
     pub fn as_str(self) -> &'static str {
@@ -122,6 +146,8 @@ impl QuotaErrorReason {
             Self::Failed => "failed",
             Self::Unreadable => "unreadable",
             Self::Stopped => "stopped",
+            Self::Outdated => "outdated",
+            Self::RateLimited => "rate_limited",
         }
     }
 
@@ -130,7 +156,7 @@ impl QuotaErrorReason {
         if text.starts_with("usage_turned") {
             return Self::Stopped;
         }
-        [Self::Network, Self::Timeout, Self::Unreadable, Self::Stopped]
+        [Self::Network, Self::Timeout, Self::Unreadable, Self::Stopped, Self::Outdated, Self::RateLimited]
             .into_iter()
             .find(|reason| reason.as_str() == text)
             .unwrap_or(Self::Failed)
@@ -159,15 +185,18 @@ impl QuotaErrorReason {
     }
 }
 
-/// Codex and Claude do not say why they gave no quota.
+/// Keeps why an agent gave no quota, for `describe`.
 pub(crate) fn asked(shared: &EngineShared, runtime: RuntimeId, answer: Answer) {
     let store = &shared.usage_store;
+    let record = |why: &str| store.record_quota_error(runtime, why, Utc::now().timestamp_millis());
     let saved = match answer {
-        Answer::Failed => {
-            store.record_quota_error(runtime, QuotaErrorReason::Failed.as_str(), Utc::now().timestamp_millis())
-        }
+        Answer::Failed(reason) => record(reason.as_str()),
+        Answer::NoPlan => record(NO_PLAN),
         Answer::Told | Answer::NoQuota => store.clear_quota_error(runtime),
-        // Nothing is wrong with the CLI, and nothing new is known.
+        // Nothing is wrong with the CLI, and the known numbers still hold.
+        Answer::RateLimited if store.load_bound_limits(runtime).is_ok_and(|known| known.limits.is_empty()) => {
+            record(QuotaErrorReason::RateLimited.as_str())
+        }
         Answer::RateLimited | Answer::JustRefreshed => Ok(()),
     };
     if let Err(err) = saved {
@@ -194,6 +223,12 @@ pub(crate) fn describe(shared: &EngineShared, inventory: &mut Value) {
             .chain(windows(&row["quotaGroups"]).iter().flat_map(|group| windows(&group["windows"])))
             .filter_map(|window| window["observedAt"].as_i64())
             .max();
+        if error == NO_PLAN {
+            if newest.is_none() {
+                row["quotaNone"] = json!(true);
+            }
+            continue;
+        }
         // A turn can report the numbers after a failed reading.
         if newest.is_none_or(|newest| newest <= at) {
             let reason = QuotaErrorReason::saved(&error);
@@ -390,7 +425,7 @@ mod tests {
         ] {
             assert_eq!(QuotaErrorReason::of_message(said), reason, "{said}");
         }
-        for reason in [Network, Timeout, Failed, Unreadable, Stopped] {
+        for reason in [Network, Timeout, Failed, Unreadable, Stopped, Outdated, RateLimited] {
             assert_eq!(QuotaErrorReason::saved(reason.as_str()), reason);
         }
         // An earlier version saved the words of the CLI.
@@ -401,10 +436,11 @@ mod tests {
     #[test]
     fn a_refresh_is_refused_only_when_no_agent_answered() {
         use Answer::*;
+        let failed = Failed(QuotaErrorReason::Network);
         for (answers, reason) in [
-            (&[NoQuota, NoQuota][..], None),
-            (&[Told, Failed, JustRefreshed], None),
-            (&[NoQuota, Failed, JustRefreshed], Some("unavailable")),
+            (&[NoQuota, NoPlan][..], None),
+            (&[Told, failed, JustRefreshed], None),
+            (&[NoQuota, failed, JustRefreshed], Some("unavailable")),
             (&[NoQuota, RateLimited, JustRefreshed], Some("rate_limited")),
             (&[NoQuota, JustRefreshed], Some("busy")),
             (&[], None),
@@ -446,6 +482,11 @@ mod tests {
         clock.turn_ended(codex, NOW + 1_000);
         assert!(!clock.due(codex, NOW + 1_000));
         assert!(clock.due(codex, NOW + AFTER_TURN_MS));
+
+        clock.asked(codex, NOW);
+        clock.answered(codex, false, &[], NOW);
+        clock.rate_limited(codex, NOW);
+        assert!(!clock.due(codex, NOW + AFTER_RATE_LIMIT_MS - 1) && clock.due(codex, NOW + AFTER_RATE_LIMIT_MS));
 
         clock.asked(codex, NOW + 1_000);
         clock.answered(codex, true, &[], NOW);

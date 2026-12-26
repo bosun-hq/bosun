@@ -1,9 +1,11 @@
 // One account with its devices, behind a relay in memory, for tests of `WebLiveSession`.
 import { expect } from "bun:test";
-import { sealBlob } from "@bosun/crypto";
+import { issueRelayAccessToken, sealBlob, sha256 } from "@bosun/crypto";
 import {
+  accountKey,
   addEntry,
   buildCommand,
+  buildDiscovery,
   buildGrant,
   commitThreadKey,
   createAccount,
@@ -12,6 +14,7 @@ import {
   deviceSigner,
   genesisEntry,
   joinRequest,
+  keyActiveEntry,
   Keyring,
   newKey,
   newThread,
@@ -26,6 +29,7 @@ import {
   fromB64u,
   buildFrame,
   buildMeta,
+  resultCommandId,
   buildRecord,
   genesisHash,
   SnapshotProjection,
@@ -35,6 +39,7 @@ import {
   type OpenedRecord,
   type RecordBody,
 } from "@bosun/protocol";
+import { resultFrameId, type FileOperation } from "./file-results.ts";
 import { MemoryDeviceKeyStore, MemoryLocalStore, saveDeviceKeys, WebLiveSession } from "./index.ts";
 
 export type Wire = Record<string, unknown>;
@@ -72,6 +77,10 @@ export async function createAccountHarness() {
   const received: { from: string; msg: Wire }[] = [];
   const mailbox = new Map<string, Wire>();
   const deletions: Wire[] = [];
+  /** The latest `acct` row per slot and author. */
+  const settings = new Map<string, Wire>();
+  /** Grants of the account's own keys, which its clients made. */
+  const accountGrants: Wire[] = [];
   const blobs = new Map<string, Uint8Array>();
   /** What the relay sent of the thread's log. */
   const delivered: { epoch: number; seq: number }[] = [];
@@ -105,20 +114,43 @@ export async function createAccountHarness() {
         case "hello":
           return this.push({ v: 0, t: "challenge", nonce: b64u(new Uint8Array(32).fill(7)), relay: "ws://127.0.0.1:49997", at: Date.now() });
         case "auth":
-          this.push({ v: 0, t: "welcome", online: [this.device.device, machine.device], threadDelete: true });
+          this.push({
+            v: 0, t: "welcome", device: this.device.device, online: [this.device.device, machine.device], threadDelete: true,
+            ...(h.liveRelay && { relayTransport: true, relayOrigin: h.liveRelay, minRelayTransportVersion: 1 }),
+          });
           for (const envelope of mailbox.values()) if (envelope.to === this.device.device) this.push(envelope);
-          return;
+          return this.push({ v: 0, t: "mailbox_end", count: 0 });
+        case "relay_token_request": {
+          const at = Math.floor(Date.now() / 1000);
+          return this.push({ v: 0, t: "relay_token", token: issueRelayAccessToken({
+            iss: "http://127.0.0.1:49997", aud: h.liveRelay!, account: keys.account, device: this.device.device, role: this.device.role,
+            pub: b64u(this.device.sign.publicKey), iat: at, exp: at + 120,
+          }, "test", new Uint8Array(32).fill(1)) });
+        }
+        case "device_direct":
+          return h.onDirect?.(msg, this);
         case "ack":
           mailbox.delete(String(msg.id));
           return;
         case "devs":
           for (const entry of list.entries) this.push(entry as unknown as Wire);
-          return this.push({ v: 0, t: "devs_end", more: false });
+          return this.push({ v: 0, t: "devs_end", account: keys.account, head: list.checkpoint(), more: false });
         case "grants": {
           const after = msg.after as number;
           for (const material of grantedKeys.slice(after)) this.push(grantFor(material, this.device));
-          return this.push({ v: 0, t: "grants_end", next: grantedKeys.length, more: false });
+          for (const grant of accountGrants) if (grant.to === this.device.device) this.push(grant);
+          return this.push({ v: 0, t: "grants_end", to: this.device.device, next: grantedKeys.length, more: false });
         }
+        case "dev": {
+          if (h.refuseAppend) return this.push({ v: 0, t: "rejected", code: h.refuseAppend });
+          list.appendFromRelay(msg);
+          this.push({ v: 0, t: "dev_appended", account: keys.account, seq: msg.seq });
+          return broadcast(msg);
+        }
+        case "grant":
+          accountGrants.push(msg);
+          this.push({ v: 0, t: "granted", scope: msg.scope, key: msg.key, to: msg.to });
+          return broadcast(msg);
         case "thread_deletions": {
           const after = msg.after as number;
           const entries = deletions.slice(after);
@@ -126,6 +158,16 @@ export async function createAccountHarness() {
         }
         case "discs":
           return this.push({ v: 0, t: "discs_end", more: false });
+        case "accts":
+          for (const row of settings.values()) this.push(row);
+          return this.push({ v: 0, t: "accts_end", account: keys.account, count: settings.size, next: "AAAAAAAAAAE", more: false });
+        case "acct": {
+          const id = `${msg.slot}/${msg.author}`;
+          if (Number(settings.get(id)?.rev ?? 0) >= Number(msg.rev)) return this.push({ v: 0, t: "rejected", code: "stale" });
+          settings.set(id, msg);
+          for (const socket of sockets) if (socket !== this) socket.push(msg);
+          return;
+        }
         case "sub": {
           if (msg.epoch === undefined && h.needsEpoch) return this.push({ v: 0, t: "error", code: "invalid", thread: thr.thread });
           const from = { epoch: (msg.epoch as number) ?? epoch, seq: (msg.after as number) ?? 0 };
@@ -161,6 +203,27 @@ export async function createAccountHarness() {
     }
   }
 
+  /** The separate relay for live messages. */
+  class LiveRelaySocket extends RelaySocket {
+    constructor(device: DeviceIdentity) {
+      super(device);
+      sockets.delete(this);
+    }
+
+    override push(payload: Wire) {
+      queueMicrotask(() => super.push(payload));
+    }
+
+    override send(raw: string) {
+      const msg = JSON.parse(raw) as Wire;
+      received.push({ from: this.device.device, msg });
+      if (msg.t === "hello") this.push({ v: 0, t: "challenge", nonce: b64u(new Uint8Array(32).fill(7)), relay: h.liveRelay, at: Date.now() });
+      else if (msg.t === "auth") this.push({ v: 0, t: "welcome" });
+      else if (msg.t === "direct_flow") this.push({ v: 0, t: "error", code: "unsupported_on_relay" });
+      else if (msg.t === "device_direct") h.onDirect?.(msg, this);
+    }
+  }
+
   const broadcast = (payload: Wire) => {
     for (const socket of [...sockets]) socket.push(payload);
   };
@@ -172,9 +235,15 @@ export async function createAccountHarness() {
     machine,
     received,
     delivered,
+    /** The account service names this separate relay for live messages. */
+    liveRelay: undefined as string | undefined,
+    onDirect: undefined as ((msg: Wire, socket: { push(payload: Wire): void }) => void) | undefined,
     blobs,
     /** A relay that wants an epoch in every subscription, so that a device reads the whole history. */
     needsEpoch: false,
+    list,
+    /** The relay turns down new entries of the device list, with this code. */
+    refuseAppend: undefined as string | undefined,
     /** Appends to the relay log without delivering, as when the reader is offline or the delivery is lost. */
     append(body: Partial<RecordBody> & { item: string; kind: string }) {
       seq += 1;
@@ -298,6 +367,27 @@ export async function createAccountHarness() {
       seq -= 1;
       h.append(body);
     },
+    /** The machine says what it is and can do, to devices that are connected. */
+    announce(inventory: Wire) {
+      const account = accountKey({ list, author: phone, at: Date.now(), signer: deviceSigner(phone) });
+      list.append(account.entry);
+      broadcast(account.entry as unknown as Wire);
+      for (const grant of account.grants) broadcast(grant as unknown as Wire);
+      broadcast(buildDiscovery({
+        account: keys.account, author: machine, seq: 1, accountKey: account.material,
+        inventory: { at: Date.now(), name: "machine", runtimes: [], projects: [], ...inventory } as never,
+      }) as unknown as Wire);
+    },
+    settings,
+    /** Gives connected devices an active account key. */
+    activateAccountKey() {
+      const account = accountKey({ list, author: phone, at: Date.now(), signer: deviceSigner(phone) });
+      list.append(account.entry);
+      const active = keyActiveEntry(list, deviceSigner(phone), account.material.key, Date.now());
+      list.append(active);
+      for (const entry of [account.entry, active]) broadcast(entry as unknown as Wire);
+      for (const grant of account.grants) broadcast(grant as unknown as Wire);
+    },
     /** Adds a device and grants it nothing. The entry is returned, not delivered. */
     addDevice(device: DeviceIdentity) {
       const entry = addEntry(list, deviceSigner(phone), joinRequest(device, keys.account), Date.now());
@@ -307,6 +397,11 @@ export async function createAccountHarness() {
     /** The phone was never given the thread's first key. */
     forgetFirstKey: () => void grantedKeys.shift(),
     grantFirst: () => broadcast(grantFor(k1, phone)),
+    /** The machine's key for another thread. */
+    grantThread: (thread: string, nonce: string) => {
+      const material = commitThreadKey(newKey(thread), { account: keys.account, writer: machine.device, nonce }, machine);
+      broadcast(buildGrant(material, { id: phone.device, box: phone.box.publicKey }, machine, list) as unknown as Wire);
+    },
     grantLate: () => broadcast(grantFor(k2, phone)),
     onCommand(handler: typeof onCommand) {
       onCommand = handler;
@@ -322,6 +417,25 @@ export async function createAccountHarness() {
       mailbox.set(String(result.id), result);
       for (const socket of sockets) if (socket.device.device === envelope.from) socket.push(result);
     },
+    /** Answers a file read the way the machine does: the content in frames, then the result. */
+    replyFile(envelope: Wire, format: "tree" | "utf8", content: Uint8Array, digest = b64u(sha256(content))) {
+      const request = this.openBody(envelope);
+      const command = { from: String(envelope.from), to: String(envelope.to), id: String(envelope.id) };
+      const send = (id: string, body: Wire) => {
+        const reply = buildCommand({ list, from: machine, to: command.from, id, body: { replyTo: command.id, ...body } as never });
+        for (const socket of sockets) if (socket.device.device === command.from) socket.push(reply as unknown as Wire);
+      };
+      const count = Math.ceil(content.length / 65_536);
+      for (let seq = 0; seq < count; seq++) {
+        send(resultFrameId(command, request.op as FileOperation, seq), {
+          op: "result_frame", seq, data: b64u(content.subarray(seq * 65_536, (seq + 1) * 65_536)),
+        });
+      }
+      send(resultCommandId(command), {
+        op: "command_result", outcome: "accepted", disposition: "applied", thread: request.thread, at: Date.now(),
+        blob: { format, count, bytes: content.length, sha256: digest }, file: { truncated: false },
+      });
+    },
     openBody: (envelope: Wire) => openCommand(envelope, { list, me: machine }).body as Wire,
     drop() {
       for (const socket of [...sockets]) socket.drop();
@@ -335,7 +449,7 @@ export async function createAccountHarness() {
         keyStore,
         localStore,
         allowInsecureLoopback: true,
-        openSocket: () => new RelaySocket(device) as unknown as WebSocket,
+        openSocket: url => new (h.liveRelay && url.startsWith(h.liveRelay) ? LiveRelaySocket : RelaySocket)(device) as unknown as WebSocket,
         fetchImpl: async input => {
           const ciphertext = blobs.get(new URL(String(input)).pathname.slice(1));
           return new Response(ciphertext ? new Uint8Array(ciphertext) : null, { status: ciphertext ? 200 : 404 });

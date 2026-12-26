@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { canonicalBytes, sealBlob } from "@bosun/crypto";
 import { createDevice } from "@bosun/identity";
 import { b64u, type RecordBody } from "@bosun/protocol";
-import { changeDiffNotes, loadDiffNotes, MemoryLocalStore } from "./index.ts";
+import { changeDiffNotes, loadDiffNotes, MemoryLocalStore, type ToolRunItem } from "./index.ts";
 import { closeSessions, createAccountHarness, settle, until, type Wire } from "./live-session-account.fixture.ts";
 
 afterEach(closeSessions);
@@ -22,6 +23,23 @@ describe("record log across devices", () => {
     h.publish(h.text("a3", "live"));
     await until(() => h.items(session).includes("a3"));
     expect(h.items(session)).toEqual(["a1", "a2", "a3"]);
+  });
+
+  test("what each run used and how full the context is come from the thread's records", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    const usage = (item: string, ts: number, data: Record<string, unknown>) => ({ item, kind: "usage" as const, ts, status: "completed" as const, data });
+    h.append(usage("use_1", 1_000, { input: 100, cachedInput: 40, output: 10, costUsd: 0.02, context: { used: 110, size: 1000 } }));
+    const session = await h.connect(h.phone);
+    await until(() => session.thread(h.thread)?.runUsage?.length === 1);
+    h.publish(usage("use_2", 2_000, { input: 300, output: 20, context: { used: 320, size: 1000 } }));
+    await until(() => session.thread(h.thread)?.runUsage?.length === 2);
+    expect(session.thread(h.thread)).toMatchObject({
+      contextUsedTokens: 320,
+      contextLimitTokens: 1000,
+      runUsage: [{ id: "use_1", input: 100, cachedInput: 40, output: 10, costUsd: 0.02 }, { id: "use_2", input: 300, output: 20 }],
+    });
+    expect(session.thread(h.thread)!.items).toEqual([]);
   });
 
   test("records that arrive before their new key are fetched once the grant lands", async () => {
@@ -260,6 +278,89 @@ describe("what a device shows after a restart", () => {
     expect(unsure).not.toHaveProperty("failed");
     await restarted.dismissWaitingMessage(h.thread, unsure!.id);
     expect(restarted.waitingMessages(h.thread)).toEqual([]);
+  });
+
+  test("a picture of a message is read by its ID, and what cannot be read says why", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    const bytes = new TextEncoder().encode("picture");
+    const [stored, gone] = [sealBlob(bytes), sealBlob(bytes)];
+    h.blobs.set(stored.reference.blob, stored.ciphertext);
+    const file = (id: string, more: object) => ({ id, name: `${id}.png`, mime: "image/png", size: bytes.length, ...more });
+    const attachments = [
+      file("att_ok", { ...stored.reference, width: 4, height: 2 }), file("att_gone", gone.reference),
+      file("att_local", { writerLocal: true }), file("att_new", { ...stored.reference, storageId: 7 }),
+    ];
+    h.append({
+      item: "itm_call", kind: "tool_call",
+      data: { server: "codex", name: "imageGeneration", input: { prompt: "a cat" }, output: "[image]", attachments } as RecordBody["data"],
+    });
+    const session = await h.connect(h.phone, new MemoryLocalStore());
+    await until(() => h.items(session).includes("itm_call"));
+    const run = session.thread(h.thread)!.items.find(item => item.id === "itm_call") as ToolRunItem;
+    expect(run.steps[0]).toMatchObject({
+      generatedImage: { prompt: "a cat" },
+      attachments: [{ id: "att_ok", kind: "image", width: 4, height: 2 }, { id: "att_gone" }, { id: "att_local" }, { id: "att_new" }],
+    });
+    expect(JSON.stringify(run)).not.toContain(stored.reference.fileKey);
+    const read = (id: string) => session.readAttachment(h.thread, "itm_call", id);
+    expect(await read("att_ok")).toEqual(bytes);
+    await expect(read("att_gone")).rejects.toMatchObject({ code: "attachment_expired", message: "附件已过期" });
+    await expect(read("att_local")).rejects.toMatchObject({ code: "attachment_writer_local" });
+    await expect(read("att_new")).rejects.toMatchObject({ code: "unsupported_storage" });
+    await expect(read("att_other")).rejects.toMatchObject({ code: "attachment_not_synced" });
+  });
+
+  test("the files of a thread's project are listed and read from its machine, and a damaged reply is refused", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    const session = await h.connect(h.phone, new MemoryLocalStore());
+    await until(() => session.connection() === "connected" && Boolean(session.thread(h.thread)));
+    h.announce({});
+    await until(() => session.machines().some(m => m.id === h.machine.device && m.online));
+    const bytes = (text: string) => new TextEncoder().encode(text);
+    const tree = [
+      { children: [{ kind: "file", name: "a.ts" }], kind: "directory", name: "src", truncated: false },
+      { kind: "file", name: "README.md" },
+    ];
+    h.onCommand(envelope => h.replyFile(envelope, "tree", canonicalBytes(tree)));
+    expect(await session.listFiles(h.thread)).toEqual([
+      { name: "src", path: "src", kind: "directory", truncated: false, children: [{ name: "a.ts", path: "src/a.ts", kind: "file" }] },
+      { name: "README.md", path: "README.md", kind: "file" },
+    ]);
+    const long = "行\n".repeat(40_000);
+    h.onCommand(envelope => h.replyFile(envelope, "utf8", bytes(long)));
+    expect(await session.readFile(h.thread, "src/a.ts")).toEqual({ text: long, truncated: false });
+    h.onCommand(envelope => h.replyFile(envelope, "utf8", bytes("one"), "A".repeat(43)));
+    await expect(session.readFile(h.thread, "src/a.ts")).rejects.toMatchObject({ code: "invalid" });
+  });
+
+  test("the changes in a thread's folder are read from its machine, and a folder without Git is no error", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    const session = await h.connect(h.phone, new MemoryLocalStore());
+    await until(() => session.connection() === "connected" && Boolean(session.thread(h.thread)));
+    h.announce({ workspaceChanges: true });
+    await until(() => session.machines().some(m => m.id === h.machine.device && m.online && m.supportsWorkspaceChanges === true));
+    const asked: Wire[] = [];
+    let reply: Wire = { entries: [{ status: "??", path: "out.txt" }], truncated: false };
+    h.onCommand(envelope => {
+      const { ckpt: _, ...body } = h.openBody(envelope);
+      asked.push(body);
+      h.reply(envelope, reply);
+    });
+    const file = { path: "out.txt", kind: "add" as const };
+    expect(await session.workspaceChanges(h.thread)).toEqual({ git: true, files: [file], truncated: false });
+    reply = { diff: "--- /dev/null\n+++ b/out.txt\n@@ -0,0 +1,1 @@\n+one\n", truncated: false };
+    expect(await session.workspaceDiff(h.thread, file)).toMatchObject({ path: "out.txt", added: 1, binary: false });
+    reply = { outcome: "rejected", reason: "not_a_repo" };
+    expect(await session.workspaceChanges(h.thread)).toEqual({ git: false, files: [], truncated: false });
+    reply = { outcome: "rejected", reason: "denied" };
+    await expect(session.workspaceDiff(h.thread, file)).rejects.toMatchObject({ code: "denied" });
+    expect(asked.slice(0, 2)).toEqual([
+      { op: "git.status", thread: h.thread },
+      { op: "git.diff", thread: h.thread, path: "out.txt", base: "HEAD" },
+    ]);
   });
 
   test("directory commands carry handles and an expiry, and are not sent again after a reconnect", async () => {

@@ -11,6 +11,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 use crate::config::BosunPaths;
@@ -730,6 +731,29 @@ pub(crate) fn parent_pid(_pid: u32) -> Option<u32> {
     None
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn all_pids() -> Vec<u32> {
+    // SAFETY: without a buffer the call only counts.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    // Processes may start in between.
+    let mut pids = vec![0 as libc::pid_t; usize::try_from(count).unwrap_or(0) + 256];
+    let size = std::mem::size_of_val(pids.as_slice()) as libc::c_int;
+    // SAFETY: the buffer has `size` bytes.
+    let filled = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
+    pids.truncate(usize::try_from(filled).unwrap_or(0));
+    pids.into_iter().filter_map(|pid| u32::try_from(pid).ok().filter(|pid| *pid > 0)).collect()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn all_pids() -> Vec<u32> {
+    fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|entry| entry.file_name().to_str()?.parse().ok()).collect()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn all_pids() -> Vec<u32> {
+    Vec::new()
+}
+
 #[cfg(target_os = "linux")]
 pub fn read_process_uid(pid: u32) -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
@@ -967,7 +991,7 @@ pub fn is_valid_staging_relay(relay: &str, live: Option<&str>) -> Result<(), Str
 // Unit rendering: launchd plist & systemd unit
 // ---------------------------------------------------------------------------
 
-fn xml_escape(s: &str) -> String {
+pub(crate) fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -1312,24 +1336,37 @@ pub fn launchctl_bootout(uid: u32, label: &str, plist_path: &Path) {
             .stderr(Stdio::null())
             .status();
     }
+    // It returns while the job still ends, and nothing else can start under that name before it has.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline && launchctl_is_loaded(uid, label).is_some_and(|job| job.loaded) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 pub fn launchctl_bootstrap(uid: u32, label: &str, plist_path: &Path) -> Result<(), ServiceError> {
     let domain = format!("gui/{uid}");
-    let out = Command::new("/bin/launchctl")
-        .args(["bootstrap", &domain])
-        .arg(plist_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|source| ServiceError::Io {
-            path: PathBuf::from("/bin/launchctl"),
-            source,
-        })?;
-    if out.status.success() {
-        return Ok(());
-    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let out = loop {
+        let out = Command::new("/bin/launchctl")
+            .args(["bootstrap", &domain])
+            .arg(plist_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|source| ServiceError::Io {
+                path: PathBuf::from("/bin/launchctl"),
+                source,
+            })?;
+        if out.status.success() {
+            return Ok(());
+        }
+        // EIO and EALREADY also mean that the job before it has not ended.
+        if !matches!(out.status.code(), Some(5 | 37)) || Instant::now() >= deadline {
+            break out;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
     if launchctl_is_loaded(uid, label).is_some_and(|st| st.loaded) {
         return Ok(());
     }

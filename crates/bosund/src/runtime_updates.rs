@@ -11,7 +11,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::protocol::{AgyBuildState, RuntimeId};
+use crate::protocol::{RuntimeBuildState, RuntimeId};
 use crate::runtimes::agy::AGY_MINIMUM_VERSION;
 use crate::runtimes::discovery::{is_executable_file, runtime_binary_candidates, DiscoveredRuntime};
 use crate::secret_fetch::public_get;
@@ -122,7 +122,8 @@ struct Host {
 impl Host {
     fn current(projects: Vec<PathBuf>) -> Self {
         let home = crate::config::user_home();
-        let env: HashMap<_, _> = std::env::vars_os().collect();
+        let mut env: HashMap<_, _> = std::env::vars_os().collect();
+        env.extend(crate::login_path::current_path().map(|path| (OsString::from("PATH"), path)));
         let path = env.get(&OsString::from("PATH")).map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
         let brew_prefixes =
             ["/opt/homebrew", "/usr/local", "/home/linuxbrew/.linuxbrew"].iter().map(PathBuf::from)
@@ -433,7 +434,7 @@ fn status(cli: &Cli, host: &Host, install: &Install, cached: Option<&Latest>, da
         let held = if Some(newest) < canonical(AGY_MINIMUM_VERSION) {
             Some("below_minimum")
         } else {
-            crate::runtimes::agy::quarantined(data_dir, latest).map(|_: AgyBuildState| "quarantined")
+            crate::runtimes::agy::quarantined(data_dir, latest).map(|_: RuntimeBuildState| "quarantined")
         };
         if let Some(reason) = held {
             let fields = json!({ "latest": latest, "hint": docs, "reason": reason, "checkedAt": checked_at });
@@ -634,7 +635,7 @@ fn attach_row(row: &mut Map<String, Value>, updates: &HashMap<RuntimeId, Value>)
 mod tests {
     use super::*;
     use crate::protocol::{LoginState, RuntimeSummary};
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::symlink;
 
     struct Machine {
         dir: tempfile::TempDir,
@@ -666,8 +667,7 @@ mod tests {
         fn file(&self, path: &str, text: &str) -> PathBuf {
             let file = self.root().join(path);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(&file, text).unwrap();
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_program::write(&file, text).unwrap();
             file
         }
 

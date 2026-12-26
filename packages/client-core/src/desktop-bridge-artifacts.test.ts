@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { ProtocolError } from "@bosun/protocol";
+import { b64u, ProtocolError } from "@bosun/protocol";
 import { DesktopBridgeDataSource, type BridgeSnapshotPayload } from "./desktop-bridge.ts";
 import type { ArtifactItem, DataEvent } from "./types.ts";
 
@@ -80,6 +80,44 @@ const makeBridge = (initial: BridgeSnapshotPayload, reply: (action: Record<strin
 };
 
 describe("desktop bridge artifacts", () => {
+  test("a page's message and a deletion go to the thread's machine, and count only when it says so", async () => {
+    const start = snapshot([card("art_html", { replies: true }), { kind: "user_message", id: "itm_1", text: "ok", ts_ms: 1, via: { artifact: "art_html", version: 2 } }]);
+    Object.assign(start.state, { machines: [{ id: "dev_m1", name: "Mac Studio", platform: "macos", online: true, runtimes: [] }] });
+    let answer: Record<string, unknown> = { thread: THREAD, disposition: "queued" };
+    const { bridge, actions, artifact } = makeBridge(start, () => ({ outcome: { kind: "changed", answer } }));
+    expect(artifact("art_html")?.replies).toBe(true);
+    expect(bridge.thread(THREAD)?.items.find(item => item.kind === "user")).toMatchObject({ via: { artifact: "art_html", version: 2 } });
+
+    expect(await bridge.replyArtifact(THREAD, { artifact: "art_html", version: 1, data: { ok: true } })).toEqual({ disposition: "queued" });
+    const failure = await bridge.deleteArtifact(THREAD, "art_html").catch(err => err);
+    expect((failure as ProtocolError).code).toBe("delivery_unknown");
+    answer = { thread: THREAD, disposition: "applied" };
+    await bridge.deleteArtifact(THREAD, "art_html");
+    expect(actions.map(action => [action.kind, action.machineId, action.command])).toEqual([
+      ["changeMachine", "dev_m1", { op: "artifact_reply", thread: THREAD, artifact: "art_html", version: 1, data: { ok: true }, origin: "user" }],
+      ["changeMachine", "dev_m1", { op: "artifact_delete", thread: THREAD, artifact: "art_html", origin: "user" }],
+      ["changeMachine", "dev_m1", { op: "artifact_delete", thread: THREAD, artifact: "art_html", origin: "user" }],
+    ]);
+    bridge.close();
+  });
+
+  test("reads and saves the pictures of messages through the desktop app", async () => {
+    const bytes = new Uint8Array([1, 2, 3]);
+    const { bridge, actions } = makeBridge(snapshot([]), action =>
+      action.attachmentId === "att_gone"
+        ? new Error("no")
+        : { outcome: { file: { format: "blob", data: b64u(bytes), truncated: false } } });
+    expect(await bridge.readAttachment(THREAD, "itm_1", "att_1")).toEqual(bytes);
+    expect(await bridge.readProjectImage(THREAD, "a.png")).toEqual(bytes);
+    await bridge.saveFile("a.png", bytes);
+    expect(actions).toEqual([
+      { kind: "readAttachment", threadId: THREAD, itemId: "itm_1", attachmentId: "att_1" },
+      { kind: "readProjectFile", threadId: THREAD, path: "a.png", list: false, whole: true },
+      { kind: "saveFile", name: "a.png", data: b64u(bytes) },
+    ]);
+    await expect(bridge.readAttachment(THREAD, "itm_1", "att_gone")).rejects.toMatchObject({ code: "attachment_not_synced" });
+  });
+
   test("maps kind, version, size, mime and deletion from the Rust card", () => {
     const { bridge, artifact } = makeBridge(
       snapshot([
@@ -245,14 +283,9 @@ describe("desktop bridge artifacts", () => {
     expect((await load("art_html", "Artifact unavailable (timeout): x")).message).toBe("从中继存储下载该产物超时，请稍后重试");
     expect((await load("art_html", "Artifact unavailable (too_large): x")).code).toBe("too_large");
     expect((await load("art_html", "Artifact unavailable (brand_new_code): x")).message).toBe("产物下载失败");
-    // `unsupported` means "no inline preview" for a site and "own object storage" otherwise.
-    expect(await load("art_site", "Artifact unavailable (unsupported): x")).toEqual({
-      code: "unsupported",
-      message: "站点类产物暂不支持在此内联预览，请在浏览器中打开",
-    });
     expect(await load("art_html", "Artifact unavailable (unsupported): x")).toEqual({
       code: "unsupported",
-      message: "该产物存储在个人对象存储中，桌面端暂无法读取",
+      message: "该产物存放在账号现在没有配置的 S3 存储中，无法读取",
     });
     // Anything else is passed through untouched.
     expect((await load("art_html", "Thread not found: thr_art")).message).toBe("Thread not found: thr_art");
@@ -263,7 +296,40 @@ describe("desktop bridge artifacts", () => {
     expect((opened as ProtocolError).message).toBe("产物内容完整性校验失败，已阻止显示");
     failure = "Artifact unavailable (unsupported): x";
     const byos = await bridge.openArtifactExternal(THREAD, "art_site").catch(e => e);
-    expect((byos as ProtocolError).message).toBe("该产物存储在个人对象存储中，桌面端暂无法读取");
+    expect((byos as ProtocolError).message).toBe("该产物存放在账号现在没有配置的 S3 存储中，无法读取");
     bridge.close();
   });
+});
+
+test("answers and approvals keep the agent that made them, and a subtask card shows its work", () => {
+  const approval = (id: string, fields: Record<string, unknown>) => ({
+    kind: "approval_request", id, request_id: id, bind: "b", tool: "tool", title: "t", status: "pending", ts_ms: 1, ...fields,
+  });
+  const initial = snapshot([
+    { kind: "assistant_message", id: "a1", markdown: "old", streaming: false, ts_ms: 1 },
+    { kind: "assistant_message", id: "a2", markdown: "new", streaming: false, ts_ms: 2 },
+    approval("ap1", {
+      approval_type: "tool", once_only: true,
+      action: { server: "bosun", name: "spawn_task", input: { target: "dev_x", runtime: "agy", text: "看一下" } },
+    }),
+    approval("ap2", { approval_type: "command", command: "make", once_only: false }),
+    // Reading names a path, as an edit does.
+    approval("ap3", {
+      approval_type: "tool", tool: "Read", path: "/etc/x", changes: [{ path: "/etc/x", kind: "update", diff: "" }],
+      action: { server: "claude", name: "Read", input: { file_path: "/etc/x" } },
+    }),
+  ]);
+  (initial as unknown as { threadDetails: Record<string, object> }).threadDetails[THREAD] = {
+    ...initial.threadDetails![THREAD], itemRuntimes: { a1: "codex", ap1: "codex" },
+  };
+  const bridge = makeBridge(initial, () => ({})).bridge;
+  const [a1, a2, ap1, ap2, ap3] = bridge.thread(THREAD)!.items;
+  expect(a1).toMatchObject({ runtime: "Codex" });
+  expect(a2).toMatchObject({ runtime: "Claude Code" });
+  expect(ap1).toMatchObject({ who: "Codex · Mac Studio", onceOnly: true, tasks: [{ text: "看一下", where: ["未知机器", "Antigravity"] }] });
+  expect(ap2).toMatchObject({ who: "Claude Code · Mac Studio" });
+  expect(ap2).not.toHaveProperty("onceOnly");
+  expect(ap3).toMatchObject({ type: "tool", tool: { server: "claude", name: "Read" } });
+  expect(ap3).not.toHaveProperty("diffs");
+  bridge.close();
 });

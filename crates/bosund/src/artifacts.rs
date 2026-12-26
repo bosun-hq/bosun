@@ -284,7 +284,7 @@ pub(crate) fn artifact_tool_catalog() -> Vec<Value> {
     vec![
         json!({
             "name": "publish_artifact",
-            "description": "Publish or update an internal E2E encrypted artifact (html, markdown, text, or multi-file site directory/.tar/image/PDF) in the current Bosun thread.",
+            "description": "Publish or update an internal E2E encrypted artifact (html, markdown, text, or multi-file site directory/.tar/image/PDF) in the current Bosun thread. A page runs its own scripts without a network, so put scripts, styles, fonts and pictures into the file or the site instead of loading them from a CDN. It can use localStorage, and `bosun.reply({ text, data })` sends what the user chose to this thread as a message from them; it works once after each press in the page and not when the page opens.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -959,7 +959,6 @@ pub(crate) mod tests {
             local_socket_dir_override: Some(dir.join("run")),
             disable_background_probes: true,
             channel_override: Some(RelayChannel::Staging),
-            allow_unsigned_dev_override: Some(true),
             runtime_probe_override: Some(Vec::new()),
             ..Default::default()
         };

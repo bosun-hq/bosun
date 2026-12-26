@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Bell, X } from "lucide-react";
 import type { ThreadId } from "@bosun/client-core";
 
@@ -8,12 +8,20 @@ export interface LocalNotificationBanner {
   itemId: string;
   title: string;
   body: string;
+  /** Says what is asked for, without the command or the question itself. */
+  ask: string;
   ts: number;
 }
 
+/** Long enough to read. What is asked for stays in the sidebar. */
+export const BANNER_MS = 8_000;
+
+const inBack = () => document.visibilityState === "hidden" || !document.hasFocus();
+
 /**
  * Compact in-app notification banners matching `apps/client/src/ui/Notifications.tsx:73-127`.
- * Respects `notifyShowContent` (generic non-sensitive copy when disabled) and per-account muted threads.
+ * Always names the thread. Its command or question shows only with `notifyShowContent`. Goes by itself, unless the pointer or the
+ * focus is on it, or the window is not in front.
  */
 export function NotificationBanners({
   banners,
@@ -28,6 +36,29 @@ export function NotificationBanners({
   onDismiss: (id: string) => void;
   onMuteThread: (threadId: ThreadId) => void;
 }) {
+  const [held, setHeld] = useState(false);
+  const [away, setAway] = useState(inBack);
+  useEffect(() => {
+    const look = () => setAway(inBack());
+    document.addEventListener("visibilitychange", look);
+    window.addEventListener("focus", look);
+    window.addEventListener("blur", look);
+    return () => {
+      document.removeEventListener("visibilitychange", look);
+      window.removeEventListener("focus", look);
+      window.removeEventListener("blur", look);
+    };
+  }, []);
+  const dismiss = useRef(onDismiss);
+  dismiss.current = onDismiss;
+  const ids = banners.map(banner => banner.id).join("\n");
+  const paused = held || away;
+  useEffect(() => {
+    if (!ids) setHeld(false);
+    if (!ids || paused) return;
+    const timers = ids.split("\n").map(id => setTimeout(() => dismiss.current(id), BANNER_MS));
+    return () => timers.forEach(clearTimeout);
+  }, [ids, paused]);
   if (banners.length === 0) return null;
 
   return (
@@ -37,10 +68,13 @@ export function NotificationBanners({
       aria-label="应用内提醒"
       aria-live="polite"
       data-testid="notification-banners"
+      onPointerEnter={() => setHeld(true)}
+      onPointerLeave={() => setHeld(false)}
+      onFocus={() => setHeld(true)}
+      onBlur={() => setHeld(false)}
     >
       {banners.map(banner => {
-        const displayTitle = showContent ? banner.title : "有新的待处理提醒";
-        const displayBody = showContent ? banner.body : "点击查看详情";
+        const displayBody = showContent ? banner.body : banner.ask;
         return (
           <div
             key={banner.id}
@@ -53,7 +87,7 @@ export function NotificationBanners({
               </div>
               <div className="bosun-notify-banner__copy">
                 <div className="bosun-notify-banner__title truncate" data-testid={`notify-banner-title:${banner.id}`}>
-                  {displayTitle}
+                  {banner.title}
                 </div>
                 <div className="bosun-notify-banner__body" data-testid={`notify-banner-body:${banner.id}`}>
                   {displayBody}

@@ -7,7 +7,22 @@ export const QUOTA_ERROR_TEXT: Record<RuntimeQuotaError["reason"], string> = {
   failed: "命令行工具出错",
   unreadable: "返回的内容无法识别",
   stopped: "读取会消耗 token，已停止",
+  outdated: "命令行工具版本太旧，更新后才能读取",
+  rate_limited: "服务商限制了读取次数，稍后会自动重试",
 };
+
+/** What the person can do about it, or that Bosun does it. Empty when the reason says it already. */
+export function quotaErrorStep(reason: RuntimeQuotaError["reason"], agent: string): string {
+  switch (reason) {
+    case "network":
+    case "timeout": return "Bosun 会自动重试，也可以点刷新";
+    case "failed": return `请在这台机器的终端里确认 ${agent} 能正常使用，再点刷新`;
+    case "unreadable": return "请更新 Bosun 后再试";
+    case "stopped": return `${agent} 更新到其他版本后会重新读取`;
+    case "outdated":
+    case "rate_limited": return "";
+  }
+}
 
 /** When a refresh by hand is possible again, after one a moment ago. */
 export function retryAtText(error: RuntimeQuotaError, now: number): string {

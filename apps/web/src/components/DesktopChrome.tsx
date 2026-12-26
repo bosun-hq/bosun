@@ -1,64 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  Activity,
-  Archive,
-  ArrowLeftRight,
-  ArchiveRestore,
-  BarChart3,
-  Check,
-  CheckCheck,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  Columns2,
-  Copy,
-  ExternalLink,
-  FileCode2,
-  Filter,
-  Folder,
-  FolderPlus,
-  GitBranch,
-  Info,
-  Laptop,
-  Link2,
-  Layers,
-  ListTodo,
-  Lock,
-  Maximize2,
-  Minimize2,
-  Monitor,
-  MoreHorizontal,
-  PanelBottom,
-  PanelLeft,
-  PanelRight,
-  Pin,
-  PinOff,
-  Plus,
-  Search,
-  Server,
-  Settings,
-  SlidersHorizontal,
-  SquarePen,
-  Terminal,
-  Users,
-  X,
-} from "lucide-react";
+import { Columns2, Layers } from "lucide-react";
 import {
   buildWorkTasks,
   workTaskInput,
   type ProjectHome,
   type ProjectHomes,
   buildPopoverQuotaView,
-  formatBytes,
-  formatRelativeTime,
-  isThreadHandedOver,
   PERMISSION_MODE_META,
   runtimeShort,
   quotaFailures,
   statusReadings,
-  threadContext,
   usageConsentRequests,
-  type ArtifactItem,
   type AttentionItem,
   type BosunDataSource,
   type Machine,
@@ -70,13 +22,15 @@ import {
   type ThreadId,
   type ThreadSnapshot,
   type ThreadSummary,
-  type ToolRunItem,
-  type UnifiedFileDiff,
+  modelText,
+  buildProjectHomes,
 } from "@bosun/client-core";
-import { DiffView } from "./DiffView.tsx";
-import { ArtifactKindGlyph, ArtifactPreviewPane } from "./ArtifactPreviewPane.tsx";
+import { Icon } from "./Icon.tsx";
+import { ThreadMenuButton, ThreadRowShell } from "./ThreadMenu.tsx";
+import { ThreadListState, useLoadPhase } from "./Loading.tsx";
+import { useThreadActions } from "./ThreadActions.tsx";
 import { SearchInput } from "./FormControls.tsx";
-import { SegmentedControl, type SegmentedItem } from "./Primitives.tsx";
+import { SegmentedControl } from "./Primitives.tsx";
 import { RuntimeLogo, RuntimeTile, type TileStatus } from "./RuntimeLogo.tsx";
 import {
   QuotaDetail,
@@ -85,15 +39,18 @@ import {
   StatusText,
   useQuotaRefresh,
 } from "./StatusQuotaPopover.tsx";
+import { ThreadLimitMark } from "./UsageLimits.tsx";
 import { UsageConsentNote } from "./UsageConsentNote.tsx";
 import {
   buildSidebarGroups,
   DEFAULT_GROUP_LIMIT,
-  RECENT_LIMIT,
   type SidebarGroup,
   GROUP_MODE_LABEL,
+  isSidebarGroupMode,
   groupSummaryBadges,
   shortBranchLabel,
+  shownArchivedThreads,
+  serverConnection,
   sidebarConnectionLabel,
   STATUS_FILTER_LABEL,
   statusDensity,
@@ -105,9 +62,16 @@ import {
   threadTicket,
   type SidebarGroupMode,
   type SidebarStatusFilter,
+  subtasksOfThreads,
+  waitingByProject,
+  waitingOf,
 } from "./sidebar-model.ts";
-import { projectActivity, ProjectRow } from "./ProjectNav.tsx";
-import { subtaskStateLabel } from "./OrchestrationMapView.tsx";
+import { StatusMachines, StatusTasks, useKeepAwake } from "./StatusLists.tsx";
+import { ProjectGroupEntry, projectActivity, ProjectRow } from "./ProjectNav.tsx";
+import { useStoredState } from "./useStoredState.ts";
+import { shortcutHint } from "../state/shortcuts.ts";
+import { ActionButton } from "./kit.tsx";
+import { useMachineRoster } from "../state/machine-roster.ts";
 
 declare global {
   interface Window {
@@ -152,330 +116,6 @@ function tileStatusOf(thread: ThreadSummary): TileStatus {
 
 export type SidebarGroupBy = SidebarGroupMode;
 export type DesktopRoute = "threads" | "new" | "tasks" | "usage" | "settings";
-
-function formatThreadMarkdown(title: string, snapshot: ThreadSnapshot | undefined): string {
-  if (!snapshot) return `# ${title}`;
-  const lines: string[] = [`# ${title}`, ""];
-  for (const item of snapshot.items) {
-    if (item.kind === "user") {
-      lines.push("## User", "", item.md, "");
-    } else if (item.kind === "assistant") {
-      lines.push("## Assistant", "", item.md, "");
-    }
-  }
-  return lines.join("\n").trim();
-}
-
-// ---- ThreadMenu Popover (`apps/client/src/ui/ThreadMenu.tsx`) ----
-
-export function ThreadMenuButton({
-  thread,
-  snapshot,
-  triggerVariant,
-  controlledOpen,
-  onFindInThread,
-  onTogglePin,
-  onMarkRead,
-  onToggleArchive,
-  onMove,
-  onLink,
-  onOpenProjectSettings,
-  onOpenChange,
-}: {
-  thread: ThreadSummary;
-  snapshot?: ThreadSnapshot | undefined;
-  triggerVariant: "title" | "bar" | "row";
-  controlledOpen?: boolean;
-  onFindInThread?: () => void;
-  onTogglePin?: () => void;
-  onMarkRead?: () => void;
-  onToggleArchive?: () => void;
-  onMove?: () => void;
-  onLink?: () => void;
-  onOpenProjectSettings?: () => void;
-  onOpenChange?: (open: boolean) => void;
-}) {
-  const [internalOpen, setInternalOpen] = useState(false);
-  const open = controlledOpen !== undefined ? controlledOpen : internalOpen;
-  const setOpen = (next: boolean | ((prev: boolean) => boolean)) => {
-    const resolved = typeof next === "function" ? next(open) : next;
-    if (controlledOpen === undefined) setInternalOpen(resolved);
-    onOpenChange?.(resolved);
-  };
-  const [copyOpen, setCopyOpen] = useState(false);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const ref = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!open) setCopyOpen(false);
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
-
-  const copyValue = (key: string, text: string) => {
-    if (!text) return;
-    void navigator.clipboard?.writeText(text).catch(() => {});
-    setCopiedKey(key);
-    setTimeout(() => {
-      setCopiedKey(null);
-      setOpen(false);
-    }, 450);
-  };
-
-  const hasGroup1 = Boolean(onMove || onLink || onFindInThread || (onMarkRead && thread.unread > 0) || onTogglePin || (onToggleArchive && !thread.archived));
-
-  return (
-    <div ref={ref} style={{ position: "relative", minWidth: 0, display: "inline-flex" }}>
-      {triggerVariant === "title" ? (
-        <button
-          type="button"
-          data-testid="chrome-thread-title"
-          className="bosun-crumb-title"
-          aria-expanded={open}
-          aria-haspopup="menu"
-          onClick={() => setOpen(v => !v)}
-        >
-          <span className="truncate">{thread.title}</span>
-          <ChevronDown size={14} strokeWidth={1.8} style={{ color: "var(--description)", flexShrink: 0 }} />
-        </button>
-      ) : (
-        <button
-          type="button"
-          data-testid={triggerVariant === "bar" ? "chrome-thread-menu" : `row-menu:${thread.id}`}
-          aria-label={`${thread.title} 的更多操作`}
-          aria-expanded={open}
-          aria-haspopup="menu"
-          className={triggerVariant === "row" ? "bosun-sidebar-quick-btn" : "bosun-chrome-icon-btn"}
-          onClick={e => {
-            e.stopPropagation();
-            setOpen(v => !v);
-          }}
-        >
-          <MoreHorizontal size={triggerVariant === "row" ? 15 : 16} strokeWidth={1.8} />
-        </button>
-      )}
-
-      {open && (
-        <div
-          role="menu"
-          data-testid="thread-menu-popover"
-          className="bosun-popover-menu"
-          style={{
-            top: "calc(100% + 4px)",
-            ...(triggerVariant === "title" ? { left: 0 } : { right: 0 }),
-          }}
-          onClick={e => e.stopPropagation()}
-        >
-          {onFindInThread && (
-            <button
-              type="button"
-              role="menuitem"
-              className="bosun-popover-item"
-              onClick={() => {
-                setOpen(false);
-                onFindInThread();
-              }}
-            >
-              <Search size={14} strokeWidth={1.8} />
-              <span style={{ flex: 1 }}>在会话中查找</span>
-              <span className="mono" style={{ fontSize: 11, color: "var(--helper)" }}>⌘F</span>
-            </button>
-          )}
-          {onMarkRead && thread.unread > 0 && (
-            <button
-              type="button"
-              role="menuitem"
-              data-testid="thread-mark-read-btn"
-              className="bosun-popover-item"
-              onClick={() => {
-                setOpen(false);
-                onMarkRead();
-              }}
-            >
-              <CheckCheck size={14} strokeWidth={1.8} />
-              <span>标为已读</span>
-            </button>
-          )}
-          {onTogglePin && (
-            <button
-              type="button"
-              role="menuitem"
-              data-testid="thread-pin-btn"
-              className="bosun-popover-item"
-              onClick={() => {
-                setOpen(false);
-                onTogglePin();
-              }}
-            >
-              {thread.pinned ? <PinOff size={14} strokeWidth={1.8} /> : <Pin size={14} strokeWidth={1.8} />}
-              <span>{thread.pinned ? "取消置顶" : "置顶"}</span>
-            </button>
-          )}
-          {onToggleArchive && !thread.archived && (
-            <button
-              type="button"
-              role="menuitem"
-              data-testid="thread-complete-menu-btn"
-              className="bosun-popover-item"
-              onClick={() => {
-                setOpen(false);
-                onToggleArchive();
-              }}
-            >
-              <Check size={14} strokeWidth={1.8} />
-              <span>搞定</span>
-            </button>
-          )}
-
-          {onLink && (
-            <button
-              type="button"
-              role="menuitem"
-              data-testid="thread-link-btn"
-              className="bosun-popover-item"
-              onClick={() => {
-                setOpen(false);
-                onLink();
-              }}
-            >
-              <Link2 size={14} strokeWidth={1.8} />
-              <span>关联线程</span>
-            </button>
-          )}
-
-          {onMove && (
-            <button
-              type="button"
-              role="menuitem"
-              data-testid="thread-move-btn"
-              className="bosun-popover-item"
-              onClick={() => {
-                setOpen(false);
-                onMove();
-              }}
-            >
-              <ArrowLeftRight size={14} strokeWidth={1.8} />
-              <span>换台机器继续</span>
-            </button>
-          )}
-
-          {hasGroup1 && <div className="bosun-popover-sep" />}
-
-          {/* Copy submenu (`apps/client/src/ui/ThreadMenu.tsx:360-379`) */}
-          <button
-            type="button"
-            role="menuitem"
-            aria-expanded={copyOpen}
-            data-testid="thread-copy-submenu-btn"
-            className="bosun-popover-item"
-            onClick={() => setCopyOpen(v => !v)}
-          >
-            <Copy size={14} strokeWidth={1.8} />
-            <span style={{ flex: 1 }}>复制</span>
-            {copyOpen ? (
-              <ChevronDown size={13} strokeWidth={1.8} style={{ color: "var(--description)" }} />
-            ) : (
-              <ChevronRight size={13} strokeWidth={1.8} style={{ color: "var(--description)" }} />
-            )}
-          </button>
-          {copyOpen && (
-            <div className="bosun-popover-submenu" data-testid="thread-copy-submenu">
-              <button
-                type="button"
-                role="menuitem"
-                data-testid="thread-copy-title-btn"
-                className="bosun-popover-item"
-                onClick={() => copyValue("title", thread.title)}
-              >
-                <span>{copiedKey === "title" ? "已复制标题" : "复制标题"}</span>
-              </button>
-              {thread.location.path && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  data-testid="thread-copy-path-btn"
-                  className="bosun-popover-item"
-                  onClick={() => copyValue("path", thread.location.path)}
-                >
-                  <span>{copiedKey === "path" ? "已复制路径" : "复制工作目录"}</span>
-                </button>
-              )}
-              <button
-                type="button"
-                role="menuitem"
-                data-testid="thread-copy-id-btn"
-                className="bosun-popover-item"
-                onClick={() => copyValue("id", thread.id)}
-              >
-                <span>{copiedKey === "id" ? "已复制 ID" : "复制线程 ID"}</span>
-              </button>
-              {snapshot && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  data-testid="thread-copy-md-btn"
-                  className="bosun-popover-item"
-                  onClick={() => copyValue("md", formatThreadMarkdown(thread.title, snapshot))}
-                >
-                  <span>{copiedKey === "md" ? "已复制 Markdown" : "复制对话 Markdown"}</span>
-                </button>
-              )}
-            </div>
-          )}
-
-          {onOpenProjectSettings && (thread.location.projectId || thread.location.path) && (
-            <button
-              type="button"
-              role="menuitem"
-              data-testid="thread-project-settings-btn"
-              className="bosun-popover-item"
-              onClick={() => {
-                setOpen(false);
-                onOpenProjectSettings();
-              }}
-            >
-              <Folder size={14} strokeWidth={1.8} />
-              <span>项目设置</span>
-            </button>
-          )}
-
-          {onToggleArchive && (
-            <>
-              <div className="bosun-popover-sep" />
-              <button
-                type="button"
-                role="menuitem"
-                data-testid="thread-archive-btn"
-                className="bosun-popover-item"
-                onClick={() => {
-                  setOpen(false);
-                  onToggleArchive();
-                }}
-              >
-                {thread.archived ? <ArchiveRestore size={14} strokeWidth={1.8} /> : <Archive size={14} strokeWidth={1.8} />}
-                <span>{thread.archived ? "取消归档" : "归档"}</span>
-              </button>
-            </>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
 
 // ---- Left Desktop Sidebar (`apps/client/src/ui/Sidebar.tsx`, 280px) ----
 
@@ -539,25 +179,25 @@ function SidebarHoverCard({
         </span>
       </div>
       <div className="bosun-hover-card__row">
-        <Folder size={13} strokeWidth={1.8} style={{ color: "var(--subtitle)", flexShrink: 0, marginTop: 2 }} />
+        <Icon name="folder" size={13} color="var(--subtitle)" className="bosun-hover-icon" />
         <span className="truncate">{thread.location.project || "无项目"}</span>
       </div>
       <div className="bosun-hover-card__row">
-        <Monitor size={13} strokeWidth={1.8} style={{ color: "var(--subtitle)", flexShrink: 0, marginTop: 2 }} />
+        <Icon name="monitor" size={13} color="var(--subtitle)" className="bosun-hover-icon" />
         <span className="truncate">
           {`${machine?.name ?? thread.location.machineName} · ${machine ? (machine.online ? "在线" : "离线") : "在线状态未知"}`}
         </span>
       </div>
       {thread.location.branch && (
         <div className="bosun-hover-card__row">
-          <GitBranch size={13} strokeWidth={1.8} style={{ color: "var(--subtitle)", flexShrink: 0, marginTop: 2 }} />
+          <Icon name="branch" size={13} color="var(--subtitle)" className="bosun-hover-icon" />
           <span className="mono truncate" style={{ fontSize: 12 }}>{thread.location.branch}</span>
         </div>
       )}
       <div className="bosun-hover-card__row">
         <RuntimeLogo runtime={thread.location.runtime} size={13} />
         <span className="truncate">
-          {`${thread.location.runtime}${thread.location.model ? ` · ${thread.location.model}` : ""} · ${modeLabel}`}
+          {`${thread.location.runtime}${` · ${modelText(thread.location.model)}`} · ${modeLabel}`}
         </span>
       </div>
       <div
@@ -593,8 +233,8 @@ export function DesktopSidebar({
   onOpenSubtask,
   onNavigate,
   onOpenMachineSettings,
-  onOpenProjectsSettings,
   onSignIn,
+  signInState,
 }: {
   source: BosunDataSource;
   homes: ProjectHomes;
@@ -616,13 +256,15 @@ export function DesktopSidebar({
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
   onNavigate: (route: DesktopRoute) => void;
   onOpenMachineSettings: (machineId?: string) => void;
-  onOpenProjectsSettings?: () => void;
   /** Provided ONLY in validated Mac native local-only mode (`apps/client/src/ui/Sidebar.tsx:919-931`). */
   onSignIn?: () => void;
+  /** How far a sign-in is that has not finished. */
+  signInState?: string;
 }) {
+  const threadActions = useThreadActions();
   const [filterText, setFilterText] = useState("");
   const [statusFilter, setStatusFilter] = useState<SidebarStatusFilter>("all");
-  const [groupBy, setGroupBy] = useState<SidebarGroupMode>("recent");
+  const [groupBy, setGroupBy] = useStoredState<SidebarGroupMode>("bosun.sidebar.groupBy", "project", isSidebarGroupMode);
   const [machineFilter, setMachineFilter] = useState<string | null>(null);
   const [filterPopoverOpen, setFilterPopoverOpen] = useState(false);
   const [archivedOpen, setArchivedOpen] = useState(false);
@@ -681,26 +323,24 @@ export function DesktopSidebar({
   const threads = source.threads();
   const attention = source.attentionItems();
   const subtasks = source.subtasks();
-  const connection = source.connection();
+  const connection = serverConnection(source);
   const usage = source.usage({ range: "7d", machineId: null, runtime: null });
 
-  const subtasksByParent = useMemo(() => {
-    const map = new Map<ThreadId, SubtaskItem[]>();
-    for (const s of subtasks) {
-      const list = map.get(s.parentThreadId) ?? [];
-      list.push(s);
-      map.set(s.parentThreadId, list);
-    }
-    return map;
-  }, [subtasks]);
+  const subtasksByParent = useMemo(() => subtasksOfThreads(subtasks, threads), [subtasks, threads]);
 
+  // An old machine that is hidden is not counted or offered. Its threads stay.
+  const { active: listedMachines, inactiveOf } = useMachineRoster(source);
+  const onlineMachines = listedMachines.filter(m => m.online).length;
   const lowQuotaWarning = usage.limits.some(
-    l => l.limited || (l.kind === "percent" && l.remainingPct !== undefined && l.remainingPct <= 15),
+    l => !inactiveOf(l.machineId) && (l.limited || (l.kind === "percent" && l.remainingPct !== undefined && l.remainingPct <= 15)),
   );
-  const onlineMachines = machines.filter(m => m.online).length;
 
-  const activeThreads = useMemo(() => threads.filter(t => !t.archived && !t.parentThreadId && !homes.ofChat(t.id)), [threads]);
-  const archivedThreads = useMemo(() => threads.filter(t => t.archived && !t.parentThreadId), [threads]);
+  const activeThreads = useMemo(() => threads.filter(t => !t.archived && !t.parentThreadId && !homes.ofChat(t.id)), [threads, homes]);
+  const archivedThreads = useMemo(
+    () => shownArchivedThreads(threads, machines, { query: filterText, machineId: machineFilter }),
+    [threads, machines, filterText, machineFilter],
+  );
+  const archivedTotal = useMemo(() => threads.filter(t => t.archived && !t.parentThreadId).length, [threads]);
   const archivedShown = archivedOpen || (activeRoute === "threads" && archivedThreads.some(t => t.id === activeThreadId));
 
   const machineScopedThreads = useMemo(
@@ -713,7 +353,7 @@ export function DesktopSidebar({
     [machineScopedThreads, subtasksByParent],
   );
 
-  const hasExtraFilters = machineFilter !== null || groupBy !== "recent";
+  const hasExtraFilters = machineFilter !== null || groupBy !== "project";
   const hasActiveFilter = Boolean(filterText.trim()) || machineFilter !== null || statusFilter !== "all";
 
   const groups = useMemo(
@@ -725,23 +365,24 @@ export function DesktopSidebar({
         filter: { query: filterText, machineId: machineFilter, status: statusFilter, groupBy },
         expandedGroups,
         selectedId: activeRoute === "threads" ? activeThreadId : null,
+        homes,
       }),
-    [activeThreads, machines, subtasksByParent, filterText, machineFilter, statusFilter, groupBy, expandedGroups, activeRoute, activeThreadId],
+    [homes, activeThreads, machines, subtasksByParent, filterText, machineFilter, statusFilter, groupBy, expandedGroups, activeRoute, activeThreadId],
   );
 
   const selectedMachineName = machineFilter
     ? machineMap.get(machineFilter)?.name ?? machineFilter
     : null;
   const tasks = useMemo(() => buildWorkTasks(workTaskInput(source)), [threads, subtasks, machines, attention]);
-  const activity = projectActivity(tasks, homes);
+  const waiting = waitingOf(source);
+  const waitingInProject = waitingByProject(waiting, homes, source.incomingTasks?.());
+  const activity = projectActivity(tasks, homes, waitingInProject);
   const projectQuery = filterText.trim().toLowerCase();
   // Machine and state filters are about sessions, so only a typed filter can match a project.
   const shownProjects =
     machineFilter !== null || statusFilter !== "all"
       ? []
       : homes.list.filter(h => h.name.toLowerCase().includes(projectQuery));
-  const pinnedProjects = shownProjects.filter(h => h.pinned);
-  const otherProjects = shownProjects.filter(h => !h.pinned);
   const renderProjectRow = (home: ProjectHome) => (
     <ProjectRow
       key={home.key}
@@ -753,7 +394,7 @@ export function DesktopSidebar({
     />
   );
 
-  const sectionTitle = groupBy === "machine" ? "机器" : groupBy === "project" ? "会话" : null;
+  const sectionTitle = groupBy === "machine" ? "机器" : null;
   const showWaitingTop = attention.length > 0 && !hasActiveFilter && groupBy !== "status";
 
   const toggleGroup = (k: string) =>
@@ -766,19 +407,22 @@ export function DesktopSidebar({
       return next;
     });
 
-  const connectionLabel = sidebarConnectionLabel(connection, Boolean(onSignIn));
+  const reconnecting = useLoadPhase(connection === "connecting" || connection === "reconnecting");
+  const connectionLabel = sidebarConnectionLabel(connection, Boolean(onSignIn), reconnecting === "slow");
   const hoveredThread = hoverInfo ? threads.find(t => t.id === hoverInfo.threadId) : undefined;
-
-  const pinnedGroup = groups.find(g => g.key === "pinned");
 
   const renderGroup = (group: SidebarGroup) => {
           const collapsed = !filterText.trim() && Boolean(collapsedGroups[group.key]);
-          const badges = group.kind === "status" ? [] : groupSummaryBadges(group.counts);
+          const badges = group.kind === "status" ? [] : groupSummaryBadges(
+            // The whole project or machine, unless the list shows only a part of it.
+            hasActiveFilter || (group.kind === "project" && !group.home) ? group.counts : {
+              ...group.counts,
+              waiting: group.home ? waitingInProject.get(group.home.key) ?? 0 : waiting.filter(row => row.item.machineId === group.machineId).length,
+            });
           const groupExpanded = expandedGroups.has(group.key);
           return (
-            <div key={group.key} className={`bosun-sidebar-group${group.kind === "recent" ? " bosun-sidebar-group--flat" : ""}`} data-testid={`thread-group:${group.key}`}>
-              {group.key === "recent" && <div className="bosun-sidebar-section__head">{group.name}</div>}
-              {group.kind !== "recent" && <button
+            <div key={group.key} className="bosun-sidebar-group" data-testid={`thread-group:${group.key}`}>
+              <button
                 type="button"
                 aria-expanded={!collapsed}
                 data-testid={`group:${group.key}`}
@@ -786,7 +430,7 @@ export function DesktopSidebar({
                 onClick={() => toggleGroup(group.key)}
               >
                 <span className="bosun-sidebar-group__chev">
-                  {collapsed ? <ChevronRight size={14} strokeWidth={1.8} /> : <ChevronDown size={14} strokeWidth={1.8} />}
+                  {collapsed ? <Icon name="chevron-right" size={14} /> : <Icon name="chevron-down" size={14} />}
                 </span>
                 <span className="bosun-sidebar-group__meta">
                   <span className="truncate bosun-sidebar-group__title">{group.name}</span>
@@ -809,10 +453,19 @@ export function DesktopSidebar({
                     )}
                   </span>
                 </span>
-              </button>}
+              </button>
 
               {!collapsed && (
                 <>
+                  {group.home && (
+                    <ProjectGroupEntry
+                      home={group.home}
+                      activity={activity.get(group.home.key)}
+                      selected={activeProjectKey === group.home.key}
+                      source={source}
+                      onOpen={() => onOpenProject(group.home!.key)}
+                    />
+                  )}
                   {group.visibleThreads.map(thread => {
                     const selected = activeRoute === "threads" && activeThreadId === thread.id;
                     const ticket = threadTicket(thread);
@@ -836,7 +489,7 @@ export function DesktopSidebar({
                     const branch = shortBranchLabel(thread.location.branch, ticket);
                     if (branch) metaParts.push(branch);
                     const metaText = metaParts.join(" · ");
-                    const detailText = [thread.pinned && group.key !== "pinned" && "置顶", thread.archived && "已归档"]
+                    const detailText = [thread.pinned && "置顶", thread.archived && "已归档"]
                       .filter(Boolean)
                       .join(" · ");
                     const rowMuted = machineMap.get(thread.location.machineId)?.online === false;
@@ -853,16 +506,13 @@ export function DesktopSidebar({
 
                     return (
                       <div key={thread.id}>
-                        <div
+                        <ThreadRowShell
+                          thread={thread}
                           className={`bosun-sidebar-thread-shell${selected ? " bosun-sidebar-thread-shell--active" : ""}${rowMenuOpen ? " bosun-sidebar-thread-shell--menu-open" : ""}`}
                           data-testid={`thread-row-shell:${thread.id}`}
                           onMouseEnter={e => scheduleHover(thread.id, e.currentTarget)}
                           onMouseLeave={cancelHover}
-                          onContextMenu={e => {
-                            e.preventDefault();
-                            cancelHover();
-                            setOpenRowMenuId(thread.id);
-                          }}
+                          onContextMenu={cancelHover}
                         >
                           <div
                             className={`bosun-sidebar-thread${selected ? " bosun-sidebar-thread--active" : ""}`}
@@ -944,6 +594,7 @@ export function DesktopSidebar({
                                 </div>
                               )}
                             </div>
+                            <ThreadLimitMark thread={thread} subtasks={threadSubs} />
                             {detailText && (
                               <span
                                 className="bosun-sidebar-thread__detail truncate"
@@ -958,7 +609,7 @@ export function DesktopSidebar({
                             data-testid={`row-actions:${thread.id}`}
                           >
                             {source.setThreadArchived && !thread.archived && (
-                              <button
+                              <ActionButton
                                 type="button"
                                 data-testid={`thread-complete:${thread.id}`}
                                 className="bosun-sidebar-quick-btn"
@@ -966,33 +617,22 @@ export function DesktopSidebar({
                                 title="完成并归档"
                                 onClick={e => {
                                   e.stopPropagation();
-                                  void source.setThreadArchived!(thread.id, true);
+                                  return threadActions?.complete(thread.id);
                                 }}
                               >
-                                <Check size={13} strokeWidth={1.8} />
-                              </button>
+                                <Icon name="check" size={13} />
+                              </ActionButton>
                             )}
                             <ThreadMenuButton
                               thread={thread}
-                              snapshot={source.thread(thread.id)}
                               triggerVariant="row"
                               controlledOpen={rowMenuOpen}
                               onOpenChange={open => {
                                 setOpenRowMenuId(cur => (open ? thread.id : cur === thread.id ? null : cur));
                               }}
-                              {...(source.setThreadPinned
-                                ? { onTogglePin: () => void source.setThreadPinned!(thread.id, !thread.pinned) }
-                                : {})}
-                              {...(source.markThreadRead
-                                ? { onMarkRead: () => void source.markThreadRead!(thread.id) }
-                                : {})}
-                              {...(source.setThreadArchived
-                                ? { onToggleArchive: () => void source.setThreadArchived!(thread.id, !thread.archived) }
-                                : {})}
-                              {...(onOpenProjectsSettings ? { onOpenProjectSettings: onOpenProjectsSettings } : {})}
                             />
                           </div>
-                        </div>
+                        </ThreadRowShell>
 
                         {childTasks.map(sub => {
                           const subStatus: TileStatus =
@@ -1045,18 +685,18 @@ export function DesktopSidebar({
                       className="bosun-sidebar-fold-btn"
                       onClick={() => toggleGroupExpanded(group.key)}
                     >
-                      <ChevronRight size={11} strokeWidth={1.8} />
+                      <Icon name="chevron-right" size={11} />
                       <span>还有 {group.hiddenCount} 个较早任务</span>
                     </button>
                   )}
-                  {group.hiddenCount === 0 && groupExpanded && group.threads.length > (group.kind === "recent" ? RECENT_LIMIT : DEFAULT_GROUP_LIMIT) && !filterText.trim() && (
+                  {group.hiddenCount === 0 && groupExpanded && group.threads.length > DEFAULT_GROUP_LIMIT && !filterText.trim() && (
                     <button
                       type="button"
                       data-testid={`group-less:${group.key}`}
                       className="bosun-sidebar-fold-btn"
                       onClick={() => toggleGroupExpanded(group.key)}
                     >
-                      <ChevronDown size={11} strokeWidth={1.8} />
+                      <Icon name="chevron-down" size={11} />
                       <span>收起较早任务</span>
                     </button>
                   )}
@@ -1078,13 +718,13 @@ export function DesktopSidebar({
         <button
           type="button"
           className="bosun-chrome-icon-btn bosun-chrome-icon-btn--active"
-          aria-label="隐藏侧边栏 ⌘B"
+          aria-label={`隐藏侧边栏 ${shortcutHint("sidebar")}`}
           aria-pressed
-          title="隐藏侧边栏 (⌘B)"
+          title={`隐藏侧边栏 (${shortcutHint("sidebar")})`}
           data-testid="sidebar-collapse-btn"
           onClick={onCollapse}
         >
-          <PanelLeft size={16} strokeWidth={1.8} />
+          <Icon name="panel-left" size={16} />
         </button>
         <span className="bosun-sidebar-header__brand">Bosun</span>
         <div style={{ flex: 1, minWidth: 8 }} />
@@ -1096,7 +736,7 @@ export function DesktopSidebar({
           disabled={!canGoBack}
           onClick={onGoBack}
         >
-          <ChevronLeft size={15} strokeWidth={1.8} />
+          <Icon name="chevron-left" size={15} />
         </button>
         <button
           type="button"
@@ -1106,7 +746,7 @@ export function DesktopSidebar({
           disabled={!canGoForward}
           onClick={onGoForward}
         >
-          <ChevronRight size={15} strokeWidth={1.8} />
+          <Icon name="chevron-right" size={15} />
         </button>
       </div>
 
@@ -1116,13 +756,13 @@ export function DesktopSidebar({
           type="button"
           className="bosun-new-thread-pill"
           data-testid="new-thread-btn"
-          aria-label="新线程 ⌘N"
-          title="新线程 (⌘N)"
+          aria-label={`新线程 ${shortcutHint("new-thread")}`}
+          title={`新线程 (${shortcutHint("new-thread")})`}
           onClick={onNewThread}
         >
-          <SquarePen size={14} strokeWidth={1.8} style={{ color: "var(--title)", flexShrink: 0 }} />
+          <Icon name="edit" size={14} color="var(--title)" />
           <span className="truncate" style={{ flex: 1, textAlign: "left" }}>新线程</span>
-          <span className="mono" style={{ fontSize: 11, color: "var(--description)", flexShrink: 0 }}>⌘N</span>
+          <span className="mono" style={{ fontSize: 11, color: "var(--description)", flexShrink: 0 }}>{shortcutHint("new-thread")}</span>
         </button>
         <button
           type="button"
@@ -1132,29 +772,29 @@ export function DesktopSidebar({
           title="新建项目"
           onClick={onNewProject}
         >
-          <FolderPlus size={14} strokeWidth={1.8} />
+          <Icon name="folder" size={14} />
         </button>
         <button
           type="button"
           className="bosun-sidebar-k-btn"
-          aria-label="搜索线程、消息和命令 ⌘K"
-          title="搜索线程、消息和命令 (⌘K)"
+          aria-label={`搜索线程、消息和命令 ${shortcutHint("search")}`}
+          title={`搜索线程、消息和命令 (${shortcutHint("search")})`}
           data-testid="desktop-search-btn"
           onClick={onOpenSearch}
         >
-          <Search size={12} strokeWidth={1.8} />
-          <span className="mono" style={{ fontSize: 11, fontWeight: 500 }}>⌘K</span>
+          <Icon name="search" size={12} />
+          <span className="mono" style={{ fontSize: 11, fontWeight: 500 }}>{shortcutHint("search")}</span>
         </button>
       </div>
 
       {/* Compact Single-Input Filter Bar (`Sidebar.tsx:473-670`, only shown when threads exist or filter active) */}
-      {(activeThreads.length > 0 || hasActiveFilter) && (
+      {(activeThreads.length > 0 || archivedTotal > 0 || hasActiveFilter) && (
         <div className="bosun-sidebar-filter" data-testid="sidebar-filter-bar">
           <div className="bosun-sidebar-filter__row">
             <SearchInput
               variant="compact"
               className="bosun-sidebar-filter__input-wrap"
-              icon={<Filter size={13} strokeWidth={1.8} />}
+              icon={<Icon name="filter" size={13} />}
               testId="thread-search"
               clearTestId="sidebar-filter-clear"
               clearLabel="清空筛选"
@@ -1174,7 +814,7 @@ export function DesktopSidebar({
                 onClick={() => setFilterPopoverOpen(v => !v)}
                 style={{ position: "relative" }}
               >
-                <SlidersHorizontal size={14} strokeWidth={1.8} />
+                <Icon name="sliders" size={14} />
                 {hasExtraFilters && <span className="bosun-icon-corner-dot" data-testid="sidebar-filter-options-dot" />}
               </button>
               {filterPopoverOpen && (
@@ -1194,7 +834,7 @@ export function DesktopSidebar({
                         setGroupBy(id);
                         setFilterPopoverOpen(false);
                       }}
-                      items={(["recent", "project", "machine", "status"] as const).map(id => ({
+                      items={(["project", "machine", "status"] as const).map(id => ({
                         id,
                         label: GROUP_MODE_LABEL[id],
                         testId: `sidebar-group-mode:${id}`,
@@ -1216,9 +856,9 @@ export function DesktopSidebar({
                   >
                     <span style={{ flex: 1 }}>全部机器</span>
                     <span className="tabular" style={{ fontSize: 11, color: "var(--description)" }}>{activeThreads.length}</span>
-                    {machineFilter === null && <Check size={12} />}
+                    {machineFilter === null && <Icon name="check" size={12} />}
                   </button>
-                  {machines.map(m => {
+                  {listedMachines.map(m => {
                     const mCount = activeThreads.filter(t => t.location.machineId === m.id).length;
                     return (
                       <button
@@ -1237,10 +877,31 @@ export function DesktopSidebar({
                         />
                         <span className="truncate" style={{ flex: 1 }}>{m.name}</span>
                         <span className="tabular" style={{ fontSize: 11, color: "var(--description)" }}>{mCount}</span>
-                        {machineFilter === m.id && <Check size={12} />}
+                        {machineFilter === m.id && <Icon name="check" size={12} />}
                       </button>
                     );
                   })}
+                  {archivedTotal > 0 && (
+                    <>
+                      <div style={{ height: 1, background: "var(--hairline)", margin: "8px 0" }} />
+                      <button
+                        type="button"
+                        role="menuitemcheckbox"
+                        aria-checked={archivedShown}
+                        data-testid="sidebar-show-archived"
+                        className={`bosun-popover-item${archivedShown ? " bosun-popover-item--active" : ""}`}
+                        onClick={() => {
+                          setArchivedOpen(!archivedShown);
+                          setStatusFilter("all");
+                          setFilterPopoverOpen(false);
+                        }}
+                      >
+                        <span style={{ flex: 1 }}>显示已归档</span>
+                        <span className="tabular" style={{ fontSize: 11, color: "var(--description)" }}>{archivedTotal}</span>
+                        {archivedShown && <Icon name="check" size={12} />}
+                      </button>
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -1256,20 +917,20 @@ export function DesktopSidebar({
                   data-testid="sidebar-active-machine-chip"
                   onClick={() => setMachineFilter(null)}
                 >
-                  <Monitor size={11} strokeWidth={1.8} />
+                  <Icon name="monitor" size={11} />
                   <span className="truncate">{selectedMachineName}</span>
-                  <X size={10} strokeWidth={2} />
+                  <Icon name="x" size={10} />
                 </button>
               )}
-              {groupBy !== "recent" && (
+              {groupBy !== "project" && (
                 <button
                   type="button"
                   className="bosun-filter-chip"
                   data-testid="sidebar-active-group-chip"
-                  onClick={() => setGroupBy("recent")}
+                  onClick={() => setGroupBy("project")}
                 >
                   <span>{GROUP_MODE_LABEL[groupBy]}</span>
-                  <X size={10} strokeWidth={2} />
+                  <Icon name="x" size={10} />
                 </button>
               )}
             </div>
@@ -1310,73 +971,68 @@ export function DesktopSidebar({
               data-testid="waiting-header"
               style={{ color: "var(--warning-fg)" }}
             >
-              <span>等你处理 · {attention.length}</span>
+              <span>等你处理 · {waiting.length}</span>
             </div>
-            {attention.map((item: AttentionItem) => {
-              const parentThread = threads.find(t => t.id === item.threadId);
-              const ticket = parentThread ? threadTicket(parentThread) : null;
-              const display = taskDisplayTitle(item.title, ticket);
-              const kindLabel =
-                item.kind === "approval"
-                  ? "审批"
-                  : item.kind === "question"
-                    ? "提问"
-                    : item.kind === "plan"
-                      ? "计划"
-                      : item.kind === "task_request"
-                        ? `来自 ${source.incomingTasks?.().find(t => t.id === item.id)?.sourceName ?? "其他机器"}`
-                        : "密钥";
-              const detailLabel =
-                parentThread && item.machineId !== parentThread.location.machineId
-                  ? `${item.machineName} · ${kindLabel}`
-                  : kindLabel;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  data-testid={`attention-item:${item.itemId}`}
-                  className="bosun-sidebar-row"
-                  onClick={() => onSelectThread(item.threadId, item.itemId)}
-                >
-                  <RuntimeTile runtime={item.runtime} status="waiting" size={18} />
-                  {ticket && <span className="bosun-ticket-badge mono truncate">{ticket}</span>}
-                  <span className="truncate" style={{ flex: 1, minWidth: 0, fontSize: 14, color: "var(--body)" }}>
-                    {display}
-                  </span>
-                  <span className="truncate" style={{ fontSize: 12, color: "var(--description)", maxWidth: "40%", flexShrink: 0 }}>
-                    {detailLabel}
-                  </span>
-                </button>
-              );
-            })}
+            {waiting.map(({ key, item, ticket, title, detail }) => (
+              <button
+                key={key}
+                type="button"
+                data-testid={`attention-item:${item.itemId}`}
+                className="bosun-sidebar-row"
+                onClick={() => onSelectThread(item.threadId, item.itemId)}
+              >
+                <RuntimeTile runtime={item.runtime} status="waiting" size={18} />
+                {ticket && <span className="bosun-ticket-badge mono truncate">{ticket}</span>}
+                <span className="truncate" style={{ flex: 1, minWidth: 0, fontSize: 14, color: "var(--body)" }}>
+                  {title}
+                </span>
+                <span className="truncate" style={{ fontSize: 12, color: "var(--description)", maxWidth: "40%", flexShrink: 0 }}>
+                  {detail}
+                </span>
+              </button>
+            ))}
           </div>
         )}
 
-        {(pinnedProjects.length > 0 || pinnedGroup) && (
-          <section data-testid="sidebar-pinned">
-            <div className="bosun-sidebar-section__head">置顶</div>
-            {pinnedProjects.map(renderProjectRow)}
-            {pinnedGroup && renderGroup(pinnedGroup)}
-          </section>
-        )}
-        {otherProjects.length > 0 && (
+        {/* Projects are the groups themselves when the list is grouped by project, and a list above it otherwise. */}
+        {(groupBy === "project" || shownProjects.length > 0) && (
           <section data-testid="sidebar-projects">
-            <div className="bosun-sidebar-section__head">项目</div>
-            {otherProjects.map(renderProjectRow)}
+            <div className={`bosun-sidebar-section__head bosun-sidebar-section__head--action${!showWaitingTop ? " bosun-sidebar-section__head--first" : ""}`}>
+              <span>项目</span>
+              <button
+                type="button"
+                data-testid="sidebar-projects-new"
+                className="bosun-chrome-icon-btn bosun-sidebar-section__add"
+                aria-label="新建项目"
+                title="新建项目"
+                onClick={onNewProject}
+              >
+                <Icon name="plus" size={13} />
+              </button>
+            </div>
+            {groupBy !== "project" && shownProjects.map(renderProjectRow)}
+            {groupBy === "project" && homes.list.length === 0 && !hasActiveFilter && (
+              <button type="button" data-testid="sidebar-new-project-row" className="bosun-sidebar-row bosun-sidebar-new-project" onClick={onNewProject}>
+                <Icon name="folder" size={14} />
+                <span>新建项目</span>
+              </button>
+            )}
           </section>
         )}
 
         {/* Section Heading (`项目` / `机器`, `Sidebar.tsx:799, 875`) */}
         {sectionTitle && (
-          <div className={`bosun-sidebar-section__head${!showWaitingTop ? " bosun-sidebar-section__head--first" : ""}`}>
+          <div className={`bosun-sidebar-section__head${!showWaitingTop && shownProjects.length === 0 ? " bosun-sidebar-section__head--first" : ""}`}>
             <span>{sectionTitle}</span>
           </div>
         )}
 
-        {/* Grouped Thread Tree (`Sidebar.tsx:371-469`) */}
-        {groups.filter(g => g !== pinnedGroup).map(renderGroup)}
+        {threads.length === 0 && <ThreadListState source={source} />}
 
-        {hasActiveFilter && groups.length === 0 && shownProjects.length === 0 && (
+        {/* Grouped Thread Tree (`Sidebar.tsx:371-469`) */}
+        {groups.map(renderGroup)}
+
+        {hasActiveFilter && groups.length === 0 && (statusFilter !== "all" || archivedThreads.length === 0) && (groupBy === "project" || shownProjects.length === 0) && (
           <div className="bosun-sidebar-empty" data-testid="sidebar-filter-empty">
             <div style={{ fontSize: 12, color: "var(--description)" }}>没有符合当前筛选条件的任务</div>
             <button
@@ -1395,7 +1051,7 @@ export function DesktopSidebar({
         )}
 
         {/* Archived collapsible section (`Sidebar.tsx:672-708`) */}
-        {!hasActiveFilter && archivedThreads.length > 0 && (
+        {statusFilter === "all" && archivedThreads.length > 0 && (
           <div className="bosun-sidebar-group" style={{ marginTop: 8 }}>
             <button
               type="button"
@@ -1405,7 +1061,7 @@ export function DesktopSidebar({
               onClick={() => setArchivedOpen(v => !v)}
             >
               <span>已归档 · {archivedThreads.length}</span>
-              {archivedShown ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+              {archivedShown ? <Icon name="chevron-down" size={12} /> : <Icon name="chevron-right" size={12} />}
             </button>
             {archivedShown &&
               archivedThreads.map(thread => {
@@ -1414,13 +1070,10 @@ export function DesktopSidebar({
                 const display = taskDisplayTitle(thread.title, ticket);
                 const rowMenuOpen = openRowMenuId === thread.id;
                 return (
-                  <div
+                  <ThreadRowShell
                     key={thread.id}
+                    thread={thread}
                     className={`bosun-sidebar-thread-shell${selected ? " bosun-sidebar-thread-shell--active" : ""}${rowMenuOpen ? " bosun-sidebar-thread-shell--menu-open" : ""}`}
-                    onContextMenu={e => {
-                      e.preventDefault();
-                      setOpenRowMenuId(thread.id);
-                    }}
                   >
                     <div
                       role="button"
@@ -1451,21 +1104,14 @@ export function DesktopSidebar({
                     <div className="bosun-sidebar-thread__hover-menu">
                       <ThreadMenuButton
                         thread={thread}
-                        snapshot={source.thread(thread.id)}
                         triggerVariant="row"
                         controlledOpen={rowMenuOpen}
                         onOpenChange={open => {
                           setOpenRowMenuId(cur => (open ? thread.id : cur === thread.id ? null : cur));
                         }}
-                        {...(source.setThreadPinned
-                          ? { onTogglePin: () => void source.setThreadPinned!(thread.id, !thread.pinned) }
-                          : {})}
-                        {...(source.setThreadArchived
-                          ? { onToggleArchive: () => void source.setThreadArchived!(thread.id, !thread.archived) }
-                          : {})}
                       />
                     </div>
-                  </div>
+                  </ThreadRowShell>
                 );
               })}
           </div>
@@ -1477,13 +1123,13 @@ export function DesktopSidebar({
         <button
           type="button"
           data-testid="sidebar-sign-in"
-          aria-label="登录以同步到其他设备"
+          aria-label={signInState ?? "登录以同步到其他设备"}
           className="bosun-sidebar-signin-row"
           onClick={onSignIn}
         >
-          <Users size={13} strokeWidth={1.8} style={{ color: "var(--description)", flexShrink: 0 }} />
-          <span className="truncate" style={{ flex: 1, textAlign: "left" }}>登录以同步到其他设备</span>
-          <ChevronRight size={12} strokeWidth={1.8} style={{ color: "var(--helper)", flexShrink: 0 }} />
+          <Icon name="users" size={13} color="var(--description)" />
+          <span className="truncate" style={{ flex: 1, textAlign: "left" }}>{signInState ?? "登录以同步到其他设备"}</span>
+          <Icon name="chevron-right" size={12} color="var(--helper)" />
         </button>
       )}
 
@@ -1493,7 +1139,7 @@ export function DesktopSidebar({
           data-testid="sidebar-connection"
           style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--description)", minWidth: 0, paddingLeft: 8 }}
         >
-          <Lock size={12} strokeWidth={1.8} style={{ color: "var(--description)", flexShrink: 0 }} />
+          <Icon name="lock" size={12} color="var(--description)" />
           <span className="truncate">{connectionLabel}</span>
         </span>
         <div style={{ display: "inline-flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
@@ -1501,25 +1147,25 @@ export function DesktopSidebar({
             type="button"
             data-testid="sidebar-machines-btn"
             className="bosun-chrome-icon-btn"
-            aria-label={`机器与设备，${onlineMachines} 台在线，共 ${machines.length} 台`}
-            title={`机器与设备（${onlineMachines}/${machines.length} 在线）`}
+            aria-label={`机器与设备，${onlineMachines} 台在线，共 ${listedMachines.length} 台`}
+            title={`机器与设备（${onlineMachines}/${listedMachines.length} 在线）`}
             onClick={() => {
-              if (machines[0]) onOpenMachineSettings(machines[0].id);
+              if (listedMachines[0]) onOpenMachineSettings(listedMachines[0].id);
               else onOpenMachineSettings();
             }}
           >
-            <Monitor size={14} strokeWidth={1.8} />
+            <Icon name="monitor" size={14} />
           </button>
           <button
             type="button"
             className={`bosun-chrome-icon-btn${activeRoute === "tasks" ? " bosun-chrome-icon-btn--active" : ""}`}
-            aria-label={waitingTasksCount ? `任务，${waitingTasksCount} 个等你处理` : "任务"}
-            title={waitingTasksCount ? `任务（${waitingTasksCount} 个等你处理）` : "任务"}
+            aria-label={waitingTasksCount ? `任务，有任务需要处理` : "任务"}
+            title={waitingTasksCount ? `任务（有任务需要处理）` : "任务"}
             data-testid="sidebar-tasks-btn"
             onClick={() => onNavigate("tasks")}
             style={{ position: "relative" }}
           >
-            <ListTodo size={14} strokeWidth={1.8} />
+            <Icon name="list" size={14} />
             {waitingTasksCount > 0 && <span className="bosun-icon-corner-dot" data-testid="tasks-attention" />}
           </button>
           <button
@@ -1531,18 +1177,18 @@ export function DesktopSidebar({
             onClick={() => onNavigate("usage")}
             style={{ position: "relative" }}
           >
-            <BarChart3 size={14} strokeWidth={1.8} />
+            <Icon name="usage" size={14} />
             {lowQuotaWarning && <span className="bosun-icon-corner-dot" data-testid="usage-low" />}
           </button>
           <button
             type="button"
             className={`bosun-chrome-icon-btn${activeRoute === "settings" ? " bosun-chrome-icon-btn--active" : ""}`}
-            aria-label="设置 ⌘,"
-            title="设置 (⌘,)"
+            aria-label={`设置 ${shortcutHint("settings")}`}
+            title={`设置 (${shortcutHint("settings")})`}
             data-testid="sidebar-settings-btn"
             onClick={() => onNavigate("settings")}
           >
-            <Settings size={14} strokeWidth={1.8} />
+            <Icon name="settings" size={14} />
           </button>
         </div>
       </div>
@@ -1566,7 +1212,9 @@ export function DesktopTopBar({
   sidebarOpen,
   activeRoute,
   thread,
+  homes,
   projectName,
+  newThreadPlace,
   projectTabs,
   detailsOpen,
   terminalOpen,
@@ -1578,9 +1226,6 @@ export function DesktopTopBar({
   onGoForward,
   onOpenSearch,
   onFindInThread,
-  onTogglePin,
-  onMarkRead,
-  onToggleArchive,
   onMove,
   onLink,
   onToggleDetails,
@@ -1596,8 +1241,12 @@ export function DesktopTopBar({
   sidebarOpen: boolean;
   activeRoute: DesktopRoute;
   thread: ThreadSummary | null;
+  /** Names the thread's project as the sidebar does. */
+  homes: ProjectHomes;
   /** Set while a project page is open. */
   projectName?: string;
+  /** The new-thread page is open: the project it starts in, or `null` without one. */
+  newThreadPlace?: string | null;
   /** The sections of that project, shown after its name. */
   projectTabs?: React.ReactNode;
   detailsOpen: boolean;
@@ -1610,9 +1259,6 @@ export function DesktopTopBar({
   onGoForward: () => void;
   onOpenSearch: () => void;
   onFindInThread: () => void;
-  onTogglePin?: () => void;
-  onMarkRead?: () => void;
-  onToggleArchive?: () => void;
   onMove?: () => void;
   onLink?: () => void;
   onToggleDetails: () => void;
@@ -1654,7 +1300,7 @@ export function DesktopTopBar({
               aria-label="展开侧边栏"
               onClick={onExpandSidebar}
             >
-              <PanelLeft size={16} strokeWidth={1.8} />
+              <Icon name="panel-left" size={16} />
             </button>
             <button
               type="button"
@@ -1663,7 +1309,7 @@ export function DesktopTopBar({
               disabled={!canGoBack}
               onClick={onGoBack}
             >
-              <ChevronLeft size={15} strokeWidth={1.8} />
+              <Icon name="chevron-left" size={15} />
             </button>
             <button
               type="button"
@@ -1672,7 +1318,7 @@ export function DesktopTopBar({
               disabled={!canGoForward}
               onClick={onGoForward}
             >
-              <ChevronRight size={15} strokeWidth={1.8} />
+              <Icon name="chevron-right" size={15} />
             </button>
             <button
               type="button"
@@ -1680,7 +1326,7 @@ export function DesktopTopBar({
               aria-label="搜索"
               onClick={onOpenSearch}
             >
-              <Search size={15} strokeWidth={1.8} />
+              <Icon name="search" size={15} />
             </button>
           </div>
         )}
@@ -1690,22 +1336,33 @@ export function DesktopTopBar({
         ) : activeRoute === "threads" && thread ? (
           <div className="bosun-breadcrumb">
             <span className="bosun-breadcrumb__project">
-              <Folder size={14} strokeWidth={1.8} style={{ color: "var(--description)", flexShrink: 0 }} />
-              {!projectName && <span className="truncate">{thread.location.project}</span>}
+              <Icon name="folder" size={14} color="var(--description)" />
+              {!projectName && <span className="truncate">{homes.ofThread(thread.id)?.name ?? (thread.location.project || "无项目")}</span>}
             </span>
             {!projectName && <span style={{ color: "var(--helper)", flexShrink: 0 }}>/</span>}
             <ThreadMenuButton
+              key={thread.id}
               thread={thread}
               triggerVariant="title"
               onFindInThread={onFindInThread}
-              {...(onTogglePin ? { onTogglePin } : {})}
-              {...(onMarkRead ? { onMarkRead } : {})}
-              {...(onToggleArchive ? { onToggleArchive } : {})}
               {...(onMove ? { onMove } : {})}
               {...(onLink ? { onLink } : {})}
             />
           </div>
-        ) : activeRoute === "tasks" || activeRoute === "new" ? null : (
+        ) : newThreadPlace !== undefined ? (
+          <div className="bosun-breadcrumb" data-testid="new-thread-crumb">
+            {newThreadPlace && (
+              <>
+                <span className="bosun-breadcrumb__project">
+                  <Icon name="folder" size={14} color="var(--description)" />
+                  <span className="truncate">{newThreadPlace}</span>
+                </span>
+                <span style={{ color: "var(--helper)", flexShrink: 0 }}>/</span>
+              </>
+            )}
+            <strong className="bosun-crumb-page">新线程</strong>
+          </div>
+        ) : activeRoute === "new" ? null : (
           <span data-testid="page-title" style={{ fontSize: 14, fontWeight: 600, color: "var(--title)" }}>{(activeRoute === "threads" && projectName) || routeTitle}</span>
         )}
         {activeRoute === "threads" && projectTabs}
@@ -1718,12 +1375,10 @@ export function DesktopTopBar({
         <div className="bosun-topbar__right" data-testid="desktop-topbar-actions">
           {activeRoute === "threads" && thread && (
             <ThreadMenuButton
+              key={thread.id}
               thread={thread}
               triggerVariant="bar"
               onFindInThread={onFindInThread}
-              {...(onTogglePin ? { onTogglePin } : {})}
-              {...(onMarkRead ? { onMarkRead } : {})}
-              {...(onToggleArchive ? { onToggleArchive } : {})}
               {...(onMove ? { onMove } : {})}
               {...(onLink ? { onLink } : {})}
             />
@@ -1764,7 +1419,7 @@ export function DesktopTopBar({
             data-testid="toggle-details"
             onClick={onToggleDetails}
           >
-            <Info size={16} strokeWidth={1.8} />
+            <Icon name="details" size={16} />
           </button>
           <button
             type="button"
@@ -1776,7 +1431,7 @@ export function DesktopTopBar({
             data-testid="toggle-terminal"
             onClick={onToggleTerminal}
           >
-            <PanelBottom size={16} strokeWidth={1.8} />
+            <Icon name="panel-bottom" size={16} />
           </button>
           <button
             type="button"
@@ -1788,625 +1443,11 @@ export function DesktopTopBar({
             data-testid="toggle-split"
             onClick={onToggleSplit}
           >
-            <PanelRight size={16} strokeWidth={1.8} />
+            <Icon name="panel-right" size={16} />
           </button>
         </div>
       ) : null}
     </header>
-  );
-}
-
-// ---- Floating DetailsPopover (`apps/client/src/ui/DetailsPanel.tsx`) ----
-
-export function DetailsPopover({
-  snapshot,
-  machine,
-  subtasks,
-  onClose,
-  onOpenMachineSettings,
-  onOpenSubtask,
-}: {
-  snapshot: ThreadSnapshot;
-  machine: Machine | null;
-  subtasks: readonly SubtaskItem[];
-  onClose: () => void;
-  onOpenMachineSettings: (machineId?: string) => void;
-  onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
-}) {
-  const { summary } = snapshot;
-  const context = threadContext(snapshot, machine);
-  const pct = context ? Math.min(100, Math.round((context.used / context.size) * 100)) : 0;
-  const filledCells = Math.round((pct / 100) * 40);
-
-  return (
-    <div className="bosun-details-popover" data-testid="details-popover">
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
-        <span style={{ fontSize: 13, fontWeight: 600, color: "var(--title)" }}>线程详情</span>
-        <button type="button" className="bosun-chrome-icon-btn" aria-label="关闭详情" onClick={onClose}>
-          <X size={14} strokeWidth={1.8} />
-        </button>
-      </div>
-
-      <div style={{ display: "flex", flexDirection: "column", gap: 10, fontSize: 12.5 }}>
-        <div className="bosun-details-row">
-          <span style={{ color: "var(--description)" }}>机器</span>
-          <button
-            type="button"
-            style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "var(--title)", fontWeight: 500 }}
-            onClick={() => onOpenMachineSettings(summary.location.machineId)}
-          >
-            <span className="status-dot" style={{ background: machine?.online ? "var(--success)" : "var(--helper)" }} />
-            <span>{summary.location.machineName}</span>
-          </button>
-        </div>
-        <div className="bosun-details-row">
-          <span style={{ color: "var(--description)" }}>运行时</span>
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "var(--title)" }}>
-            <RuntimeLogo runtime={summary.location.runtime} size={13} />
-            <span>{summary.location.runtime}</span>
-          </span>
-        </div>
-        <div className="bosun-details-row">
-          <span style={{ color: "var(--description)" }}>模型</span>
-          <span className="mono truncate" style={{ maxWidth: 180, color: "var(--title)" }}>
-            {summary.location.model || "默认"}
-          </span>
-        </div>
-        <div className="bosun-details-row">
-          <span style={{ color: "var(--description)" }}>工作区</span>
-          <span className="mono truncate" style={{ maxWidth: 180, color: "var(--subtitle)" }}>
-            {summary.location.branch}
-          </span>
-        </div>
-
-        {context && <div data-testid="details-context" style={{ borderTop: "1px solid var(--hairline)", paddingTop: 10 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
-            <span style={{ color: "var(--description)" }}>上下文窗口</span>
-            <span className="mono tabular" style={{ color: "var(--title)" }}>
-              {Math.round(context.used / 1000)}k / {Math.round(context.size / 1000)}k ({pct}%)
-            </span>
-          </div>
-          <div className="bosun-context-grid" aria-label={`上下文使用率 ${pct}%`}>
-            {Array.from({ length: 40 }, (_, i) => (
-              <span
-                key={i}
-                className={`bosun-context-cell${i < filledCells ? " bosun-context-cell--used" : ""}`}
-              />
-            ))}
-          </div>
-        </div>}
-
-        {(snapshot.changedFiles?.length ?? 0) > 0 && (
-          <div style={{ borderTop: "1px solid var(--hairline)", paddingTop: 10 }}>
-            <div style={{ color: "var(--description)", marginBottom: 4 }}>
-              变更文件 ({snapshot.changedFiles!.length})
-            </div>
-            <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-              {snapshot.changedFiles!.slice(0, 6).map(f => (
-                <span key={f} className="mono truncate" style={{ fontSize: 11.5, color: "var(--subtitle)" }}>
-                  {f}
-                </span>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {subtasks.length > 0 && (
-          <div style={{ borderTop: "1px solid var(--hairline)", paddingTop: 10 }}>
-            <div style={{ color: "var(--description)", marginBottom: 4 }}>
-              关联子任务 ({subtasks.length})
-            </div>
-            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              {subtasks.slice(0, 4).map(sub => (
-                <button
-                  key={sub.id}
-                  type="button"
-                  data-testid={`details-subtask:${sub.id}`}
-                  className="bosun-details-subtask-btn"
-                  onClick={() => {
-                    onClose();
-                    onOpenSubtask?.(snapshot.summary.id, sub);
-                  }}
-                >
-                  <span className="truncate" style={{ color: "var(--body)", flex: 1, textAlign: "left" }}>{sub.title}</span>
-                  <span style={{ fontSize: 11, color: "var(--description)", flexShrink: 0 }}>{subtaskStateLabel(sub.state)}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
-// ---- Bottom TerminalDock (`#282c34` surface, `apps/client/src/ui/TerminalPanel.tsx`) ----
-
-export function TerminalDock({
-  snapshot,
-  onClose,
-}: {
-  snapshot: ThreadSnapshot;
-  onClose: () => void;
-}) {
-  const shellEntries = useMemo(() => {
-    const out: { id: string; title: string; cmd: string; output?: string; exitCode?: number }[] = [];
-    for (const item of snapshot.items) {
-      if (item.kind === "tool_run") {
-        for (const step of (item as ToolRunItem).steps) {
-          if (step.kind === "shell" || step.code) {
-            out.push({
-              id: step.id,
-              title: step.title,
-              cmd: step.code ?? step.title,
-              ...(step.output ? { output: step.output } : {}),
-              ...(step.exitCode !== undefined ? { exitCode: step.exitCode } : {}),
-            });
-          }
-        }
-      }
-    }
-    return out;
-  }, [snapshot.items]);
-
-  return (
-    <div className="bosun-terminal-dock" data-testid="terminal-dock">
-      <div className="bosun-terminal-dock__head">
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 500 }}>
-          <Terminal size={13} strokeWidth={1.8} />
-          <span>终端 · {snapshot.summary.location.machineName}</span>
-          <span className="mono" style={{ opacity: 0.6 }}>{snapshot.summary.location.project}</span>
-        </span>
-        <button
-          type="button"
-          aria-label="关闭终端"
-          onClick={onClose}
-          style={{ color: "#9da5b4", padding: 4, display: "inline-flex" }}
-        >
-          <X size={14} strokeWidth={1.8} />
-        </button>
-      </div>
-      <div className="bosun-terminal-dock__body mono">
-        {shellEntries.length === 0 ? (
-          <div style={{ opacity: 0.6 }}>尚无命令执行输出。</div>
-        ) : (
-          shellEntries.map(entry => (
-            <div key={entry.id} style={{ marginBottom: 10 }}>
-              <div style={{ color: "#98c379" }}>$ {entry.cmd}</div>
-              {entry.output && (
-                <pre style={{ margin: "3px 0 0", whiteSpace: "pre-wrap", color: "#dcdfe4", fontFamily: "inherit" }}>
-                  {entry.output}
-                </pre>
-              )}
-              {entry.exitCode !== undefined && entry.exitCode !== 0 && (
-                <div style={{ color: "#e06c75", marginTop: 2 }}>exit code {entry.exitCode}</div>
-              )}
-            </div>
-          ))
-        )}
-      </div>
-    </div>
-  );
-}
-
-// ---- Docked Right SplitPane (`apps/client/src/ui/SplitPane.tsx`) ----
-
-export interface RightSplitChildTab {
-  threadId: ThreadId;
-  subtaskId: string;
-  title: string;
-  runtime: RuntimeLabel;
-}
-
-export interface RightSplitArtifactTab {
-  artifactId: string;
-  threadId: ThreadId;
-  title: string;
-  artifactKind: ArtifactItem["artifactKind"];
-}
-
-export function DesktopSplitPane({
-  snapshot,
-  subtasks,
-  activeTab: controlledTab,
-  onActiveTabChange,
-  childTabs = [],
-  artifactTabs = [],
-  theme = "light",
-  revealSeq,
-  onCloseChildTab,
-  onCloseArtifactTab,
-  onOpenSubtask,
-  onOpenArtifact,
-  resolveArtifact,
-  artifactLoadState,
-  onRetryArtifactLoad,
-  renderChildPane,
-  onClose,
-  onOpenArtifactExternal,
-}: {
-  snapshot: ThreadSnapshot;
-  subtasks: readonly SubtaskItem[];
-  activeTab?: string;
-  onActiveTabChange?: (tabId: string) => void;
-  childTabs?: readonly RightSplitChildTab[];
-  artifactTabs?: readonly RightSplitArtifactTab[];
-  theme?: "light" | "dark";
-  revealSeq?: number;
-  onCloseChildTab?: (childThreadId: ThreadId) => void;
-  onCloseArtifactTab?: (artifactId: string) => void;
-  onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
-  onOpenArtifact?: (threadId: ThreadId, artifactId: string) => void;
-  resolveArtifact?: (tab: RightSplitArtifactTab) => ArtifactItem | undefined;
-  artifactLoadState?: (threadId: ThreadId, artifactId: string) => { loading: boolean; error: string | null };
-  onRetryArtifactLoad?: (threadId: ThreadId, artifactId: string) => void;
-  renderChildPane?: (child: RightSplitChildTab) => React.ReactNode;
-  onClose: () => void;
-  onOpenArtifactExternal?: (threadId: ThreadId, artifactId: string) => Promise<void> | void;
-}) {
-  const [uncontrolledTab, setUncontrolledTab] = useState<string>("files");
-  const [expanded, setExpanded] = useState(false);
-
-  const activeTab = controlledTab ?? uncontrolledTab;
-  const setActiveTab = (next: string) => {
-    if (onActiveTabChange) onActiveTabChange(next);
-    else setUncontrolledTab(next);
-  };
-
-  const diffs = useMemo<UnifiedFileDiff[]>(() => {
-    const byPath = new Map<string, UnifiedFileDiff>();
-    for (const d of snapshot.fileDiffs ?? []) {
-      if (!d.path) continue;
-      byPath.delete(d.path);
-      byPath.set(d.path, d);
-    }
-    if (byPath.size === 0) {
-      for (const item of snapshot.items) {
-        if (item.kind === "tool_run") {
-          for (const step of item.steps) {
-            if (!step.diff?.path || step.status === "failed" || step.status === "interrupted") continue;
-            byPath.delete(step.diff.path);
-            byPath.set(step.diff.path, step.diff);
-          }
-        } else if (item.kind === "approval" && item.state === "pending" && item.diffs) {
-          for (const d of item.diffs) {
-            if (!d.path) continue;
-            byPath.delete(d.path);
-            byPath.set(d.path, d);
-          }
-        }
-      }
-    }
-    return [...byPath.values()];
-  }, [snapshot, snapshot.fileDiffs, snapshot.changedFiles, snapshot.items]);
-
-  const extraChangedFiles = useMemo(() => {
-    const diffPaths = new Set(diffs.map(d => d.path));
-    return (snapshot.changedFiles ?? []).filter(p => p && !diffPaths.has(p));
-  }, [diffs, snapshot.changedFiles]);
-
-  const canNote = !isThreadHandedOver(snapshot.summary) && !snapshot.summary.location.machineRemoved;
-  const totalChangedCount = diffs.length + extraChangedFiles.length;
-
-  const artifacts = useMemo<ArtifactItem[]>(
-    () => snapshot.items.filter((i): i is ArtifactItem => i.kind === "artifact"),
-    [snapshot.items],
-  );
-
-  const tabItems = useMemo<SegmentedItem<string>[]>(() => {
-    const items: SegmentedItem<string>[] = [
-      {
-        id: "files",
-        label: "文件与 Diff",
-        leading: <FileCode2 size={12} strokeWidth={1.8} aria-hidden="true" />,
-        ...(totalChangedCount > 0 ? { count: totalChangedCount } : {}),
-        testId: "split-pane-tab:files",
-      },
-      {
-        id: "subtasks",
-        label: "子任务",
-        leading: <GitBranch size={12} strokeWidth={1.8} aria-hidden="true" />,
-        ...(subtasks.length > 0 ? { count: subtasks.length } : {}),
-        testId: "split-pane-tab:subtasks",
-      },
-    ];
-    if (artifacts.length > 0) {
-      items.push({
-        id: "artifacts",
-        label: "产物",
-        count: artifacts.length,
-        testId: "split-pane-tab:artifacts",
-      });
-    }
-    for (const child of childTabs) {
-      const shortTitle = child.title.length > 14 ? `${child.title.slice(0, 14)}…` : child.title;
-      items.push({
-        id: `child:${child.threadId}`,
-        label: shortTitle,
-        leading: <RuntimeLogo runtime={child.runtime} size={12} />,
-        testId: `split-pane-tab:child:${child.threadId}`,
-      });
-    }
-    for (const art of artifactTabs) {
-      const shortTitle = art.title.length > 14 ? `${art.title.slice(0, 14)}…` : art.title;
-      items.push({
-        id: `artifact:${art.artifactId}`,
-        label: shortTitle,
-        leading: <ArtifactKindGlyph kind={art.artifactKind} size={12} />,
-        testId: `split-pane-tab:artifact:${art.artifactId}`,
-      });
-    }
-    return items;
-  }, [totalChangedCount, subtasks.length, artifacts.length, childTabs, artifactTabs]);
-
-  const activeChild = useMemo(() => {
-    if (!activeTab.startsWith("child:")) return null;
-    const targetId = activeTab.slice(6);
-    return childTabs.find(c => c.threadId === targetId) ?? null;
-  }, [activeTab, childTabs]);
-
-  const activeArtifactTab = useMemo(() => {
-    if (!activeTab.startsWith("artifact:")) return null;
-    const targetId = activeTab.slice(9);
-    return artifactTabs.find(a => a.artifactId === targetId) ?? null;
-  }, [activeTab, artifactTabs]);
-
-  const effectiveTab = useMemo(() => {
-    if (activeTab === "artifacts" && artifacts.length === 0) return "files";
-    if (activeTab.startsWith("child:") && !activeChild) return "files";
-    if (activeTab.startsWith("artifact:") && !activeArtifactTab) return "files";
-    return activeTab;
-  }, [activeTab, artifacts.length, activeChild, activeArtifactTab]);
-
-  useEffect(() => {
-    if (effectiveTab !== activeTab) {
-      setActiveTab(effectiveTab);
-    }
-  }, [effectiveTab, activeTab]);
-
-  const showingChild = Boolean(activeChild && effectiveTab === `child:${activeChild.threadId}`);
-  const showingArtifact = Boolean(activeArtifactTab && effectiveTab === `artifact:${activeArtifactTab.artifactId}`);
-
-  const resolvedActiveArtifact = useMemo(() => {
-    if (!activeArtifactTab) return undefined;
-    if (resolveArtifact) return resolveArtifact(activeArtifactTab);
-    if (activeArtifactTab.threadId !== snapshot.summary.id) return undefined;
-    return artifacts.find(a => a.id === activeArtifactTab.artifactId);
-  }, [activeArtifactTab, resolveArtifact, snapshot.summary.id, artifacts]);
-
-  return (
-    <section
-      className={`bosun-split-pane${showingChild ? " bosun-split-pane--child" : ""}${showingArtifact ? " bosun-split-pane--artifact" : ""}${expanded ? " bosun-split-pane--wide" : ""}`}
-      data-testid="desktop-split-pane"
-    >
-      <div className="bosun-split-pane__head">
-        <SegmentedControl<string>
-          role="tablist"
-          size="xs"
-          scrollable
-          {...(revealSeq !== undefined ? { revealKey: revealSeq } : {})}
-          label="右侧分栏视图"
-          testId="split-pane-tabs"
-          value={effectiveTab}
-          onChange={setActiveTab}
-          items={tabItems}
-        />
-        <div style={{ display: "inline-flex", gap: 2, flexShrink: 0 }}>
-          <button
-            type="button"
-            className="bosun-chrome-icon-btn"
-            aria-label={expanded ? "还原分栏宽度" : "加宽分栏"}
-            onClick={() => setExpanded(v => !v)}
-          >
-            {expanded ? <Minimize2 size={14} strokeWidth={1.8} /> : <Maximize2 size={14} strokeWidth={1.8} />}
-          </button>
-          <button
-            type="button"
-            className="bosun-chrome-icon-btn"
-            data-testid="split-pane-close-btn"
-            aria-label="关闭分栏"
-            onClick={onClose}
-          >
-            <X size={14} strokeWidth={1.8} />
-          </button>
-        </div>
-      </div>
-
-      {showingChild && activeChild ? (
-        <div className="bosun-split-pane__child-host" data-testid="subtask-right-pane" data-child-thread={activeChild.threadId}>
-          <div className="bosun-split-breadcrumb" data-testid="subtask-right-breadcrumb">
-            <div className="bosun-split-breadcrumb__trail">
-              <span className="truncate bosun-split-breadcrumb__parent">{snapshot.summary.title}</span>
-              <span className="bosun-split-breadcrumb__sep" aria-hidden="true">›</span>
-              <RuntimeLogo runtime={activeChild.runtime} size={13} />
-              <span className="truncate bosun-split-breadcrumb__child">{activeChild.title}</span>
-            </div>
-            {onCloseChildTab && (
-              <button
-                type="button"
-                className="bosun-split-breadcrumb__close"
-                data-testid="subtask-right-close"
-                aria-label="关闭子会话并返回父会话"
-                onClick={() => onCloseChildTab(activeChild.threadId)}
-              >
-                关闭子会话
-              </button>
-            )}
-          </div>
-          <div className="bosun-split-pane__child-thread">
-            {renderChildPane ? renderChildPane(activeChild) : null}
-          </div>
-        </div>
-      ) : showingArtifact && activeArtifactTab ? (
-        <div
-          className="bosun-split-pane__artifact-host"
-          data-testid="artifact-right-pane"
-          data-artifact-thread={activeArtifactTab.threadId}
-        >
-          <ArtifactPreviewPane
-            item={resolvedActiveArtifact}
-            fallbackTitle={activeArtifactTab.title}
-            theme={theme}
-            loading={artifactLoadState?.(activeArtifactTab.threadId, activeArtifactTab.artifactId).loading ?? false}
-            loadError={artifactLoadState?.(activeArtifactTab.threadId, activeArtifactTab.artifactId).error ?? null}
-            {...(onRetryArtifactLoad
-              ? {
-                  onRetryLoad: () =>
-                    onRetryArtifactLoad(activeArtifactTab.threadId, activeArtifactTab.artifactId),
-                }
-              : {})}
-            onClose={() =>
-              onCloseArtifactTab ? onCloseArtifactTab(activeArtifactTab.artifactId) : onClose()
-            }
-            {...(onOpenArtifactExternal && resolvedActiveArtifact?.state === "active"
-              ? {
-                  onOpenExternal: () =>
-                    onOpenArtifactExternal(activeArtifactTab.threadId, activeArtifactTab.artifactId),
-                }
-              : {})}
-          />
-        </div>
-      ) : (
-        <div className="bosun-split-pane__body">
-          {effectiveTab === "files" && (
-            totalChangedCount > 0 ? (
-              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                {diffs.map(d => (
-                  <DiffView key={d.path} diff={d} {...(canNote ? { notesFor: snapshot.summary.id } : {})} />
-                ))}
-                {extraChangedFiles.length > 0 && (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    {extraChangedFiles.map(path => (
-                      <div
-                        key={path}
-                        data-testid={`split-changed-file:${path}`}
-                        className="mono"
-                        style={{ fontSize: 12, padding: "6px 8px", borderRadius: 8, background: "var(--fill-weak)" }}
-                      >
-                        {path}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div style={{ fontSize: 13, color: "var(--description)", padding: 12 }}>
-                本线程尚无文件改动。
-              </div>
-            )
-          )}
-
-          {effectiveTab === "subtasks" && (
-            subtasks.length === 0 ? (
-              <div style={{ fontSize: 13, color: "var(--description)", padding: 12 }}>
-                本线程尚无派发子任务。
-              </div>
-            ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                {subtasks.map(sub => {
-                  const isOpenChild = Boolean(sub.childThreadId && childTabs.some(c => c.threadId === sub.childThreadId));
-                  return (
-                    <button
-                      key={sub.id}
-                      type="button"
-                      data-testid={`split-subtask-open:${sub.id}`}
-                      className={`bosun-split-subtask-row${isOpenChild ? " bosun-split-subtask-row--open" : ""}`}
-                      onClick={() => onOpenSubtask?.(snapshot.summary.id, sub)}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, width: "100%" }}>
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
-                          <RuntimeLogo runtime={sub.runtime} size={13} />
-                          <span className="truncate" style={{ fontSize: 13, fontWeight: 500, color: "var(--title)" }}>
-                            {sub.title}
-                          </span>
-                        </span>
-                        <span className="badge badge--neutral">{subtaskStateLabel(sub.state)}</span>
-                      </div>
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, width: "100%", marginTop: 4 }}>
-                        <span className="truncate" style={{ fontSize: 12, color: "var(--description)" }}>
-                          {sub.machine} · {sub.runtime}
-                        </span>
-                        <span style={{ fontSize: 11.5, color: sub.childThreadId ? "var(--info-fg)" : "var(--helper)", flexShrink: 0 }}>
-                          {isOpenChild ? "已在右侧打开" : sub.childThreadId ? "打开子会话" : "暂未同步"}
-                        </span>
-                      </div>
-                      {sub.summary && (
-                        <div style={{ fontSize: 12, color: "var(--subtitle)", marginTop: 4, textAlign: "left" }}>
-                          {sub.summary}
-                        </div>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            )
-          )}
-
-          {effectiveTab === "artifacts" && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {artifacts.map(art => {
-                if (art.state === "deleted") {
-                  return (
-                    <div
-                      key={art.id}
-                      data-testid={`split-artifact-deleted:${art.id}`}
-                      className="bosun-split-artifact-row bosun-split-artifact-row--deleted"
-                    >
-                      <span className="bosun-split-artifact-row__glyph">
-                        <ArtifactKindGlyph kind={art.artifactKind} size={14} />
-                      </span>
-                      <div className="bosun-split-artifact-row__info">
-                        <div className="truncate bosun-split-artifact-row__title">{art.title}</div>
-                        <div className="bosun-split-artifact-row__meta">已删除</div>
-                      </div>
-                    </div>
-                  );
-                }
-                const isOpenArtifact = artifactTabs.some(t => t.artifactId === art.id);
-                return (
-                  <div
-                    key={art.id}
-                    className={`bosun-split-artifact-row${isOpenArtifact ? " bosun-split-artifact-row--open" : ""}`}
-                  >
-                    <button
-                      type="button"
-                      data-testid={`split-artifact-open:${art.id}`}
-                      className="bosun-split-artifact-row__main"
-                      onClick={() => onOpenArtifact?.(snapshot.summary.id, art.id)}
-                    >
-                      <span className="bosun-split-artifact-row__glyph">
-                        <ArtifactKindGlyph kind={art.artifactKind} size={14} />
-                      </span>
-                      <div className="bosun-split-artifact-row__info">
-                        <div className="truncate bosun-split-artifact-row__title">{art.title}</div>
-                        <div className="tabular bosun-split-artifact-row__meta">
-                          v{art.version} · {formatBytes(art.bytes)} · {art.artifactKind.toUpperCase()}
-                        </div>
-                      </div>
-                      <span className="bosun-split-artifact-row__status">
-                        {isOpenArtifact ? "已在右侧打开" : "预览"}
-                      </span>
-                    </button>
-                    {onOpenArtifactExternal && (
-                      <button
-                        type="button"
-                        data-testid={`split-artifact-external:${art.id}`}
-                        className="bosun-chrome-icon-btn"
-                        aria-label={`在系统浏览器打开 ${art.title}`}
-                        title="在系统浏览器打开"
-                        onClick={() => void onOpenArtifactExternal(snapshot.summary.id, art.id)}
-                      >
-                        <ExternalLink size={13} strokeWidth={1.8} />
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      )}
-    </section>
   );
 }
 
@@ -2421,6 +1462,7 @@ export function DesktopStatusBar({
   onOpenMachineSettings,
   onOpenConnectMachine,
   onOpenThread,
+  activeThreadId = null,
   fallbackAccounts,
   now: nowProvider,
 }: {
@@ -2431,7 +1473,9 @@ export function DesktopStatusBar({
   onOpenTasks: () => void;
   onOpenMachineSettings: (machineId?: string) => void;
   onOpenConnectMachine?: () => void;
-  onOpenThread?: (threadId: ThreadId) => void;
+  onOpenThread?: (threadId: ThreadId, itemId?: string) => void;
+  /** The session on screen, whose current step the list of running work can name. */
+  activeThreadId?: ThreadId | null;
   fallbackAccounts?: readonly StatusAccount[];
   now?: () => number;
 }) {
@@ -2476,22 +1520,6 @@ export function DesktopStatusBar({
     return () => observer.disconnect();
   }, []);
 
-  useEffect(() => {
-    if (popover !== "running" && popover !== "connection") return;
-    const onDown = (e: MouseEvent) => {
-      if (barRef.current && !barRef.current.contains(e.target as Node)) setPopover(null);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setPopover(null);
-    };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [popover]);
-
   // Reset verified-login memory if the data source changes (sign-out / account switch).
   useEffect(() => {
     lastLoginsRef.current = undefined;
@@ -2507,10 +1535,11 @@ export function DesktopStatusBar({
     setPopover(null);
   }, []);
 
-  const machines = source.machines();
+  const { active: machines, all: knownMachines } = useMachineRoster(source);
   const threads = source.threads();
   const attention = source.attentionItems();
   const connection = source.connection();
+  const server = serverConnection(source);
   const { quotaRefresh, refreshQuota } = useQuotaRefresh(source, machines, connection, currentTime);
 
   // Tick every second while the quota popover is open and displaying an auto-retry countdown.
@@ -2529,8 +1558,8 @@ export function DesktopStatusBar({
   }, [popover, quotaRefresh.nextRetryAt, currentTime]);
 
   const machineLabel = useCallback(
-    (id: MachineId) => machines.find(m => m.id === id)?.name ?? id,
-    [machines],
+    (id: MachineId) => knownMachines.find(m => m.id === id)?.name ?? id,
+    [knownMachines],
   );
 
   // Verbatim `origin/main` `statusReadings` + `buildPopoverQuotaView` pipeline.
@@ -2557,13 +1586,22 @@ export function DesktopStatusBar({
   }, [usage, machines, connection, now, machineLabel]);
 
   const consent = source.allowUsage
-    ? usageConsentRequests(machines.filter(m => m.online), { range: "30d", machineId: null, runtime: null })
+    ? usageConsentRequests(machines.filter(m => m.online), { machineId: null, runtime: null })
     : [];
 
   // Groups with numbers say it themselves.
   const failures = quotaFailures(machines, now).filter(failure => !failure.cached);
 
-  const runningThreads = threads.filter(t => t.running && !t.archived);
+  const awake = useKeepAwake(source);
+  const oldest = attention.reduce<AttentionItem | undefined>((first, item) => (first && first.ts <= item.ts ? first : item), undefined);
+  // Counted like in the sidebar: one for each thread that waits or runs, together with its subtasks.
+  const waiting = waitingOf(source);
+  const homes = useMemo(() => buildProjectHomes(knownMachines, threads), [knownMachines, threads]);
+  const subtasksByParent = subtasksOfThreads(source.subtasks(), threads);
+  const runningTasks = threads.filter(t => !t.archived && !t.parentThreadId && !homes.ofChat(t.id)
+    && threadTaskStatus(t, subtasksByParent.get(t.id) ?? []) === "running");
+  // What a machine runs, each thread by itself.
+  const runningThreads = threads.filter(t => t.running && !t.archived && t.waiting.length === 0 && t.badge !== "waiting_approval");
   const onlineMachines = machines.filter(m => m.online).length;
 
   // Exact `apps/client/src/data/status.ts` responsive density & slot calculation so left quota
@@ -2609,8 +1647,8 @@ export function DesktopStatusBar({
     measuredRightWidth > 0
       ? measuredRightWidth
       : density === "numbers"
-        ? (connection === "connected" ? 168 : 240)
-        : (connection === "connected" ? 280 : 350);
+        ? (server === "connected" ? 168 : 240)
+        : (server === "connected" ? 280 : 350);
   const visibleSlots = statusSlots(effectiveWidth, {
     system: estimatedSystemWidth,
     readings: estimatedReadingWidths,
@@ -2622,13 +1660,15 @@ export function DesktopStatusBar({
     .slice(visibleSlots)
     .map(row => `${runtimeShort(row.runtime)} · ${row.value}${row.period ? ` ${row.period}` : ""}`)
     .join("\n");
+  const lost = useLoadPhase(server !== "connected" && server !== "needs_recovery");
+  // Right after a sign-in the first connection is made anew, which is no trouble to tell of.
   const relayChipText =
-    connection === "reconnecting"
-      ? "中继断开 · 重连中"
-      : connection === "needs_recovery"
+    server === "reconnecting" || (server === "connecting" && lost === "slow")
+      ? lost === "slow" ? "连不上服务器 · 正在重试" : lost === "loading" ? "正在连接…" : null
+      : server === "needs_recovery"
         ? "需要恢复同步"
-        : connection === "offline"
-          ? "中继断开"
+        : server === "offline" && lost !== "idle"
+          ? "连不上服务器"
           : null;
 
   return (
@@ -2716,140 +1756,125 @@ export function DesktopStatusBar({
 
       {/* Right: Running + Waiting + Connection (`apps/client/src/ui/StatusBar.tsx:721-793`) */}
       <div ref={rightRef} className="bosun-statusbar__right" style={{ position: "relative" }}>
-        <button
-          type="button"
-          data-testid="status-running"
-          aria-label={`运行中 ${runningThreads.length}，查看运行与等待列表`}
-          className={`bosun-status-btn${popover === "running" ? " bosun-status-btn--active" : ""}`}
-          onClick={() => togglePopover("running", popover !== "running")}
+        <StatusPopup
+          open={popover === "running"}
+          navigating={navigating}
+          setOpen={open => togglePopover("running", open)}
+          align="end"
+          trigger={
+            <button
+              type="button"
+              data-testid="status-running"
+              aria-label={`运行中 ${runningTasks.length}，查看运行与等待列表`}
+              className={`bosun-status-btn${popover === "running" ? " bosun-status-btn--active" : ""}`}
+              aria-expanded={popover === "running"}
+              onClick={() => togglePopover("running", popover !== "running")}
+            >
+              <Icon name="spinner" size={12} color="var(--description)" />
+              <span className="tabular">
+                {runningTasks.length}{density === "numbers" ? "" : " 运行中"}
+              </span>
+            </button>
+          }
         >
-          <Activity size={12} strokeWidth={1.8} style={{ color: "var(--description)" }} />
-          <span className="tabular">
-            {runningThreads.length}{density === "numbers" ? "" : " 运行中"}
-          </span>
-        </button>
+          <StatusTasks
+            source={source}
+            now={now}
+            activeThreadId={activeThreadId}
+            waiting={waiting}
+            running={runningTasks}
+            onOpen={(id, itemId) => {
+              navigateAway();
+              onOpenThread?.(id, itemId);
+            }}
+            onOpenTasks={() => {
+              navigateAway();
+              onOpenTasks();
+            }}
+          />
+        </StatusPopup>
 
         <button
           type="button"
           data-testid="status-waiting"
-          aria-label={`等你处理 ${attention.length}，跳到最早一项`}
+          aria-label={`等你处理 ${waiting.length}，跳到最早一项`}
           className="bosun-status-btn"
-          style={{ color: attention.length > 0 ? "var(--warning-fg)" : "var(--helper)", fontWeight: attention.length > 0 ? 500 : 400 }}
+          style={{ color: waiting.length > 0 ? "var(--warning-fg)" : "var(--helper)", fontWeight: waiting.length > 0 ? 500 : 400 }}
           onClick={() => {
-            if (attention[0]) onJumpToAttention(attention[0]);
+            if (oldest) onJumpToAttention(oldest);
           }}
         >
           <span
             className="status-dot"
-            style={{ background: attention.length > 0 ? "var(--warning)" : "var(--fill-strong)" }}
+            style={{ background: waiting.length > 0 ? "var(--warning)" : "var(--fill-strong)" }}
           />
           <span className="tabular">
-            {attention.length}{density === "numbers" ? "" : " 等你"}
+            {waiting.length}{density === "numbers" ? "" : " 等你"}
           </span>
         </button>
 
         <span className="bosun-status-sep" />
 
-        <button
-          type="button"
-          data-testid="status-connection"
-          className={`bosun-status-btn${popover === "connection" ? " bosun-status-btn--active" : ""}`}
-          onClick={() => togglePopover("connection", popover !== "connection")}
-        >
-          <Monitor
-            size={13}
-            strokeWidth={1.8}
-            style={{ color: onlineMachines === machines.length ? "var(--description)" : "var(--warning-fg)" }}
-          />
-          <span
-            className="tabular"
-            style={{ color: onlineMachines === machines.length ? "var(--subtitle)" : "var(--warning-fg)" }}
-          >
-            {onlineMachines}/{machines.length}{density === "numbers" ? "" : " 台"}
-          </span>
-          {relayChipText ? (
-            <span className="bosun-status-relay-chip">
-              <Lock size={11} strokeWidth={1.8} />
-              {density !== "numbers" && <span>{relayChipText}</span>}
-            </span>
-          ) : connection === "connected" ? (
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-              <Lock size={12} strokeWidth={1.8} style={{ color: "var(--description)" }} />
-              <span className="status-dot" style={{ width: 5, height: 5, background: "var(--success)" }} />
-            </span>
-          ) : (
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 4, color: "var(--warning-fg)" }}>
-              <Lock size={12} strokeWidth={1.8} />
-              {density !== "numbers" && <span>正在连接</span>}
-            </span>
-          )}
-        </button>
-
-        {popover === "running" && (
-          <div className="bosun-status-popover" style={{ right: 72 }}>
-            <div style={{ fontSize: 13, fontWeight: 600, color: "var(--title)", marginBottom: 6 }}>
-              运行中 ({runningThreads.length})
-            </div>
-            {runningThreads.map(t => (
-              <div key={t.id} style={{ fontSize: 12.5, padding: "4px 0", color: "var(--body)" }} className="truncate">
-                {t.title} · {t.location.machineName}
-              </div>
-            ))}
+        <StatusPopup
+          open={popover === "connection"}
+          navigating={navigating}
+          setOpen={open => togglePopover("connection", open)}
+          align="end"
+          trigger={
             <button
               type="button"
-              className="bosun-popover-item"
-              style={{ marginTop: 6, justifyContent: "space-between" }}
-              onClick={() => {
-                navigateAway();
-                onOpenTasks();
-              }}
+              data-testid="status-connection"
+              className={`bosun-status-btn${popover === "connection" ? " bosun-status-btn--active" : ""}`}
+              aria-label={`机器在线 ${onlineMachines}/${machines.length}，${sidebarConnectionLabel(server, false, lost === "slow")}`}
+              aria-expanded={popover === "connection"}
+              onClick={() => togglePopover("connection", popover !== "connection")}
             >
-              <span>打开任务面板</span>
-              <span>→</span>
+              <Icon name="monitor" size={13} color={onlineMachines === machines.length ? "var(--description)" : "var(--warning-fg)"} />
+              <span
+                className="tabular"
+                style={{ color: onlineMachines === machines.length ? "var(--subtitle)" : "var(--warning-fg)" }}
+              >
+                {onlineMachines}/{machines.length}{density === "numbers" ? "" : " 台"}
+              </span>
+              {relayChipText ? (
+                <span className="bosun-status-relay-chip">
+                  <Icon name="lock" size={11} />
+                  {density !== "numbers" && <span>{relayChipText}</span>}
+                </span>
+              ) : server === "connected" ? (
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  <Icon name="lock" size={12} color="var(--description)" />
+                  <span className="status-dot" style={{ width: 5, height: 5, background: "var(--success)" }} />
+                </span>
+              ) : (
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 4, color: "var(--warning-fg)" }}>
+                  <Icon name="lock" size={12} />
+                  {density !== "numbers" && <span>正在连接</span>}
+                </span>
+              )}
             </button>
-          </div>
-        )}
-
-        {popover === "connection" && (
-          <div className="bosun-status-popover" style={{ right: 0 }}>
-            <div style={{ fontSize: 13, fontWeight: 600, color: "var(--title)", marginBottom: 8 }}>
-              已连接机器 ({onlineMachines}/{machines.length})
-            </div>
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              {machines.map(m => (
-                <button
-                  key={m.id}
-                  type="button"
-                  className="bosun-popover-item"
-                  onClick={() => {
-                    navigateAway();
-                    onOpenMachineSettings(m.id);
-                  }}
-                >
-                  {m.os === "macOS" ? <Laptop size={13} /> : <Server size={13} />}
-                  <span className="truncate" style={{ flex: 1 }}>{m.name}</span>
-                  <span className="status-dot" style={{ background: m.online ? "var(--success)" : "var(--helper)" }} />
-                  <span style={{ fontSize: 11, color: "var(--description)" }}>{m.online ? "在线" : m.lastSeen}</span>
-                </button>
-              ))}
-              {onOpenConnectMachine && (
-                <button
-                  type="button"
-                  data-testid="status-connect-machine-btn"
-                  className="bosun-popover-item"
-                  style={{ marginTop: machines.length > 0 ? 4 : 0 }}
-                  onClick={() => {
+          }
+        >
+          <StatusMachines
+            source={source}
+            now={now}
+            machines={machines}
+            running={runningThreads}
+            awake={awake}
+            onOpenMachine={id => {
+              navigateAway();
+              onOpenMachineSettings(id);
+            }}
+            {...(onOpenConnectMachine
+              ? {
+                  onConnect: () => {
                     navigateAway();
                     onOpenConnectMachine();
-                  }}
-                >
-                  <Plus size={13} strokeWidth={1.8} />
-                  <span>{machines.length === 0 ? "连接机器" : "连接新机器"}</span>
-                </button>
-              )}
-            </div>
-          </div>
-        )}
+                  },
+                }
+              : {})}
+          />
+        </StatusPopup>
       </div>
     </footer>
   );

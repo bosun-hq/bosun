@@ -65,6 +65,9 @@ impl EngineShared {
             if let Some((copy, account, nonce)) = self.account_copy_nonce(thread) {
                 deletions.push(Deletion { thread: copy, account, route: DirectRouteTarget::Remote, nonce, marker: None });
             }
+            if let Some((kept, account, nonce)) = self.kept_copy_of(thread) {
+                deletions.push(Deletion { thread: kept, account, route: DirectRouteTarget::Local, nonce, marker: None });
+            }
         }
         // All or none: after a restart the rest of the work follows from these entries.
         self.events.put_deletions(&deletions).map_err(|err| {

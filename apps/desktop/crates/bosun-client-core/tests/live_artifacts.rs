@@ -9,6 +9,8 @@
 //!    link, and never shows or serves content that failed verification;
 //! 4. serves verified content from a loopback preview session (`OpenArtifact`).
 
+mod support;
+
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -526,6 +528,8 @@ impl Harness {
                 machine_id: machine_id.device.clone(),
                 project_id: None,
                 workspace_mode: WorkspaceMode::Scratch,
+                base: None,
+                worktree: None,
                 runtime: RuntimeId::Claude,
                 model: None,
                 permission_mode: PermissionMode::AutoEdit,
@@ -535,6 +539,9 @@ impl Harness {
                 role: None,
                 home: None,
                 successor: None,
+                brief: None,
+                ticket: None,
+                tickets: vec![],
             }))
             .await
             .unwrap();
@@ -648,6 +655,7 @@ impl Harness {
                 version,
                 html,
                 text,
+                site: None,
             } => {
                 assert_eq!(artifact_id, artifact);
                 Ok((version, html, text))
@@ -698,10 +706,12 @@ async fn artifact_cards_follow_verified_records_and_only_move_forward() {
             title: "Weekly report".into(),
             artifact_kind: ArtifactKind::Html,
             entry: None,
+            files: None,
             byte_len: v1.len() as u64,
             preview_url: None,
             version: 1,
             deleted: false,
+            replies: false,
             ts_ms: 1_765_000_100_001,
         }]
     );
@@ -773,8 +783,7 @@ async fn artifact_cards_follow_verified_records_and_only_move_forward() {
         task.abort();
     }
     drop(h.engine);
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    let restarted = ClientEngine::new_live((h.config)()).unwrap();
+    let restarted = support::reopened(|| (h.config)()).await;
     let replayed: Vec<TimelineItemView> = restarted
         .all_thread_details()
         .get(&thread_id)
@@ -856,12 +865,18 @@ async fn previews_return_exactly_what_the_machine_sealed() {
     assert_eq!((version, got_html.as_deref()), (2, Some("<h1>v2</h1>")));
     assert_eq!(h.blob_get_count(), gets + 1);
 
-    // 5. A site has no inline preview and is not downloaded for one.
+    // 5. A site comes back as its archive, with the page to open.
     let site = build_tar(&[("index.html", b"<h1>site</h1>"), ("app.js", b"1")]);
     h.publish_artifact("art_site", 1, "Docs site", "site", &site).await;
+    let request = ClientAction::LoadArtifactPreview { thread_id: h.thread_id.clone(), artifact_id: "art_site".into() };
+    let ActionOutcome::ArtifactPreview { html: None, text: None, site: Some(found), .. } =
+        h.engine.dispatch(request).await.unwrap()
+    else {
+        panic!("expected the archive");
+    };
+    assert_eq!(found.archive, b64u(&site));
+    assert_eq!(found.entry.as_deref(), Some("index.html"));
     let gets = h.blob_get_count();
-    assert_eq!(artifact_code(h.preview("art_site").await.unwrap_err()), "unsupported");
-    assert_eq!(h.blob_get_count(), gets);
 
     // 6. An artifact in the user's own object storage: refused without asking the relay.
     let (reference, digest) = h.seal(b"<h1>byos</h1>");
@@ -1087,4 +1102,71 @@ async fn open_artifact_serves_verified_content_from_a_loopback_session() {
     assert_eq!(artifact_code(h.preview("art_report").await.unwrap_err()), "not_synced");
 
     h.finish();
+}
+
+/// The bytes of a file, or the code of the refusal.
+async fn attachment(h: &Harness, item: &str, id: &str) -> Result<Vec<u8>, String> {
+    let read = ClientAction::ReadAttachment {
+        thread_id: h.thread_id.clone(),
+        item_id: item.into(),
+        attachment_id: id.into(),
+    };
+    match h.engine.dispatch(read).await {
+        Ok(ActionOutcome::ProjectFile { format, bytes, .. }) if format == "blob" => Ok(bytes),
+        Err(EngineError::CommandRejected(code)) => Err(code),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn images_of_messages_and_tools_are_read_by_id_and_their_keys_stay_out_of_the_page() {
+    let mut h = Harness::start(false).await;
+    let (shot, _) = h.seal(b"screenshot");
+    let (drawn, _) = h.seal(b"drawing");
+    let file = |id: &str, reference: &BlobReference| {
+        json!({
+            "id": id, "name": format!("{id}.png"), "mime": "image/png", "size": reference.size,
+            "blob": reference.blob, "fileKey": reference.file_key,
+        })
+    };
+    let mut local = file("local", &drawn);
+    local["writerLocal"] = json!(true);
+    let mut own = file("own", &drawn);
+    own["storageId"] = json!("stg_aaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let record = |item: &str, kind: &str, data: Value| RecordBody {
+        item: item.into(),
+        kind: kind.into(),
+        run: None,
+        ts: 6_000,
+        status: "completed".into(),
+        data,
+        native: None,
+    };
+    h.publish(vec![
+        record("itm_ask", "user_message", json!({ "text": "look", "attachments": [file("shot", &shot)] })),
+        record(
+            "itm_draw",
+            "tool_call",
+            json!({ "server": "codex", "name": "imageGeneration", "attachments": [file("drawn", &drawn), local, own] }),
+        ),
+    ])
+    .await;
+
+    assert_eq!(attachment(&h, "itm_ask", "shot").await.as_deref(), Ok(&b"screenshot"[..]));
+    assert_eq!(attachment(&h, "itm_draw", "drawn").await.as_deref(), Ok(&b"drawing"[..]));
+    assert_eq!(attachment(&h, "itm_ask", "drawn").await, Err("attachment_not_synced".into()));
+    assert_eq!(attachment(&h, "itm_draw", "local").await, Err("attachment_writer_local".into()));
+    assert_eq!(attachment(&h, "itm_draw", "own").await, Err("unsupported_storage".into()));
+
+    let page = serde_json::to_string(&h.engine.all_thread_details()[&h.thread_id]).unwrap();
+    assert!(page.contains("drawn.png") && page.contains("shot.png"));
+    for reference in [&shot, &drawn] {
+        assert!(!page.contains(&reference.blob) && !page.contains(&reference.file_key));
+    }
+
+    h.storage.lock().unwrap().tampered = true;
+    assert_eq!(attachment(&h, "itm_ask", "shot").await, Err("attachment_corrupted".into()));
+    h.storage.lock().unwrap().tampered = false;
+    h.storage.lock().unwrap().objects.clear();
+    assert_eq!(attachment(&h, "itm_ask", "shot").await, Err("attachment_expired".into()));
 }

@@ -1,7 +1,6 @@
 use super::*;
 use crate::approvals::{InteractionBroker, PermissionPolicyStore};
 use crate::runtimes::SessionLoss;
-use std::os::unix::fs::PermissionsExt;
 
 /// Replies of the scripted CLI. `$1` is always the JSON of one message.
 const HELPERS: &str = r#"#!/bin/sh
@@ -22,8 +21,7 @@ impl Fixture {
     async fn new(script: &str, session: Option<&str>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let stub = dir.path().join("claude");
-        std::fs::write(&stub, format!("{HELPERS}{script}")).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&stub, format!("{HELPERS}{script}")).unwrap();
         let permissions =
             Arc::new(PermissionPolicyStore::open(dir.path(), "dev", PermissionMode::FullAccess).unwrap());
         let broker = Arc::new(InteractionBroker::new("dev", Some(Arc::clone(&permissions))));
@@ -147,6 +145,23 @@ async fn a_turn_that_ignores_the_stop_is_ended() {
     f.adapter.interrupt().await.unwrap();
     let result = tokio::time::timeout(Duration::from_secs(5), turn).await.unwrap().unwrap().unwrap();
     assert!(result.interrupted);
+}
+
+#[tokio::test]
+async fn a_repeated_stop_does_not_give_the_turn_more_time() {
+    let f = Fixture::new("begin\nwhile :; do text more; sleep 0.05; done\n", None).await;
+    let (turn, mut rx) = f.start();
+    while !matches!(rx.recv().await.unwrap(), TurnEvent::TextDelta { .. }) {}
+    let again = async {
+        loop {
+            f.adapter.interrupt().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(5), turn) => assert!(result.unwrap().unwrap().unwrap().interrupted),
+        () = again => {}
+    }
 }
 
 #[tokio::test]
@@ -514,4 +529,51 @@ fn plan_mode_asks_bosun_instead_of_a_classifier() {
     let args = build_claude_args_with_extras(&config, &RuntimeSessionExtras::default(), true);
     let settings = args.windows(2).find(|w| w[0] == "--settings").unwrap();
     assert_eq!(serde_json::from_str::<Value>(&settings[1]).unwrap()["useAutoModeDuringPlan"], false);
+}
+
+#[tokio::test]
+async fn the_steps_of_the_agent_are_a_list_and_not_tool_calls() {
+    let f = Fixture::new(r#"begin
+say '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"TaskCreate","input":{"subject":"Read","description":"d"}}]}}'
+say '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"Task #1 created"}]},"tool_use_result":{"task":{"id":"1","subject":"Read"}}}'
+say '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"TaskUpdate","input":{"taskId":"1","status":"in_progress"}}]}}'
+say '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":"Updated task #1"}]},"tool_use_result":{"success":true}}'
+result u1 done
+"#, None).await;
+    let (_, events) = f.run().await;
+    let shown: Vec<_> = events.iter().filter_map(|event| match event {
+        TurnEvent::PlanUpdated { steps, .. } => Some(json!(steps)),
+        TurnEvent::ToolCallStarted { .. } | TurnEvent::ToolCallCompleted { .. } => panic!("{event:?}"),
+        _ => None,
+    }).collect();
+    assert_eq!(shown, [json!([{ "text": "Read", "status": "pending" }]), json!([{ "text": "Read", "status": "running" }])]);
+}
+
+#[tokio::test]
+async fn a_version_that_is_too_old_is_named() {
+    let old = r#"[ "$1" = --version ] && { echo '2.1.30 (Claude Code)'; exit; }
+echo "error: unknown option '--effort'" >&2; exit 1
+"#;
+    let reason = failure(Fixture::new(old, None).await.run().await.0);
+    assert_eq!(reason.class, FailureClass::RuntimeUnavailable);
+    assert!(reason.message.contains("2.1.30") && reason.message.contains(CLAUDE_MINIMUM_VERSION), "{}", reason.message);
+    let current = failure(Fixture::new(&old.replace("2.1.30", "2.1.38"), None).await.run().await.0);
+    assert_eq!(current.class, FailureClass::TransportError);
+}
+
+#[tokio::test]
+async fn an_mcp_server_that_fails_is_named_once() {
+    let init = r#"say '{"type":"system","subtype":"init","session_id":"s1","model":"m","mcp_servers":[{"name":"search","status":"failed"},{"name":"files","status":"connected"},{"name":"slow","status":"pending"}]}'"#;
+    let f = Fixture::new(&format!("IFS= read -r _; IFS= read -r _; {init}; text hi; result r1 hi"), None).await;
+    let mut notices = Vec::new();
+    for _ in 0..2 {
+        let (result, events) = f.run().await;
+        result.unwrap();
+        notices.extend(events.into_iter().filter_map(|event| match event {
+            TurnEvent::Notice { code, text, .. } => Some((code, text)),
+            _ => None,
+        }));
+    }
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].0 == "mcp_server_failed" && notices[0].1.contains("“search”"), "{notices:?}");
 }

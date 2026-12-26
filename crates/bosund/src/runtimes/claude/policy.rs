@@ -36,20 +36,13 @@ pub(super) fn decide(
         thread: Some(thread.to_owned()),
         runtime_gen: Some(runtime_gen.to_owned()),
     };
-    if mode == PermissionMode::FullAccess {
-        return match ctx.permissions.evaluate(mode, action, &scope) {
-            // As with Codex, only a rule of the person's own still asks here.
-            RuleEffect::Ask if !ctx.permissions.has_ask_rule(action, &scope) => RuleEffect::Allow,
-            effect => effect,
-        };
-    }
-    if manages_session(tool) {
+    if mode != PermissionMode::FullAccess && manages_session(tool) {
         return match ctx.permissions.evaluate(PermissionMode::ApprovalRequired, action, &scope) {
             RuleEffect::Deny => RuleEffect::Deny,
             _ => RuleEffect::Allow,
         };
     }
-    ctx.permissions.evaluate(mode, action, &scope)
+    ctx.permissions.decide(mode, action, &scope)
 }
 
 /// Answers a `PreToolUse` hook. It runs for every call, also those Claude Code would allow itself.
@@ -89,7 +82,9 @@ pub(super) fn pre_tool_use(
         return json!({}); // Claude Code allows only the plan of this session.
     }
     let root = ctx.project_root.as_deref().unwrap_or(cwd);
-    let (action, ..) = build_claude_policy_and_binding(tool, input, cwd, root, ctx.project_id.as_deref());
+    let (action, ..) = build_claude_policy_and_binding(
+        tool, input, cwd, root, ctx.project_id.as_deref(), ctx.permissions.attachments_dir(thread).as_deref(),
+    );
     let effect = decide(ctx, thread, runtime_gen, tool, input, &action);
     if planning && effect != RuleEffect::Deny && action.kind != Some(ActionKind::Read) && !manages_session(tool) {
         if let Some(id) = hook["tool_use_id"].as_str() {
@@ -234,11 +229,46 @@ mod tests {
     }
 
     #[test]
+    fn files_attached_to_this_conversation_are_read_without_a_question() {
+        let mut s = setup(PermissionMode::AutoEdit);
+        let home = s.dir.path().canonicalize().unwrap();
+        let project = home.join("project");
+        std::fs::create_dir(&project).unwrap();
+        s.ctx.project_root = Some(project);
+        for thread in ["thr", "thr_other"] {
+            std::fs::create_dir_all(home.join("attachments").join(thread)).unwrap();
+            std::fs::write(home.join("attachments").join(thread).join("build.log"), "x").unwrap();
+        }
+        let own = home.join("attachments/thr");
+        std::os::unix::fs::symlink(home.join("a.txt"), own.join("link")).unwrap();
+        let read = |s: &Setup, path: &Path| s.hook("Read", json!({ "file_path": path }), json!({}));
+        // 自动 reads files outside the project, but nothing of Bosun's own.
+        let state = crate::config::bosun_home();
+        for path in ["attachments/thr_other/build.log", "keys.json"].map(|name| state.join(name)) {
+            assert_eq!(read(&s, &path), "ask", "{}", path.display());
+        }
+        assert_eq!(s.hook("Bash", json!({ "command": format!("cat {}/keys.json", state.display()) }), json!({})), "ask");
+        let others = [home.join("attachments/thr_other/build.log"), own.join("../thr_other/build.log")];
+        assert_eq!(read(&s, &home.join("a.txt")), "allow");
+        s.ctx.mode = PermissionMode::ApprovalRequired;
+        assert_eq!(read(&s, &own.join("build.log")), "allow");
+        assert_eq!(s.hook("Grep", json!({ "path": own.join("build.log"), "pattern": "x" }), json!({})), "allow");
+        for path in others.into_iter().chain([own.join("link"), own.join("missing"), home.join("a.txt")]) {
+            assert_eq!(read(&s, &path), "ask", "{}", path.display());
+        }
+        let edit = json!({ "file_path": own.join("build.log"), "old_string": "x", "new_string": "y" });
+        assert_eq!(s.hook("Edit", edit, json!({})), "ask");
+        s.ctx.mode = PermissionMode::ReadOnly;
+        assert_eq!(read(&s, &own.join("build.log")), "allow");
+        assert_eq!(read(&s, &home.join("a.txt")), "deny");
+    }
+
+    #[test]
     fn every_mode_decides_calls_claude_would_allow_itself() {
         for (mode, read, edit, bash, web, outside) in [
             (PermissionMode::ReadOnly, "allow", "deny", "deny", "deny", "deny"),
             (PermissionMode::ApprovalRequired, "allow", "ask", "ask", "ask", "ask"),
-            (PermissionMode::AutoEdit, "allow", "allow", "ask", "ask", "ask"),
+            (PermissionMode::AutoEdit, "allow", "allow", "allow", "allow", "ask"),
             (PermissionMode::FullAccess, "allow", "allow", "allow", "allow", "allow"),
         ] {
             let s = setup(mode);
@@ -255,10 +285,43 @@ mod tests {
             assert_eq!(s.hook("mcp__bosun__list_targets", no.clone(), json!({ "agent_id": "a" })), "deny");
             assert_eq!(s.hook("Grep", json!({ "pattern": "k" }), no.clone()), match mode {
                 PermissionMode::ReadOnly => "deny",
-                PermissionMode::FullAccess => "allow",
-                _ => "ask",
+                PermissionMode::ApprovalRequired => "ask",
+                _ => "allow",
             });
         }
+    }
+
+    #[test]
+    fn auto_asks_only_about_protected_places_and_destruction_outside_the_project() {
+        let s = setup(PermissionMode::AutoEdit);
+        let root = s.dir.path().canonicalize().unwrap();
+        let bash = |command: &str| s.hook("Bash", json!({ "command": command }), json!({}));
+        for command in ["npm install && npm test", "if true; then make; fi", "rm -rf build", "curl https://x"] {
+            assert_eq!(bash(command), "allow", "{command}");
+        }
+        for command in ["rm -rf ~/x", "cat ~/.ssh/id_rsa", "echo x > .git/hooks/pre-push"] {
+            assert_eq!(bash(command), "ask", "{command}");
+        }
+        for (tool, input, expected) in [
+            ("WebSearch", json!({ "query": "x" }), "allow"),
+            ("Skill", json!({ "skill": "x" }), "allow"),
+            ("Read", json!({ "file_path": "/etc/hosts" }), "allow"),
+            ("Read", json!({ "file_path": user_home().join(".ssh/id_rsa") }), "ask"),
+            ("Read", json!({ "file_path": root.join(".env") }), "ask"),
+            ("Write", json!({ "file_path": root.join("src/hooks/a.ts"), "content": "" }), "allow"),
+            ("Write", json!({ "file_path": root.join(".claude/settings.json"), "content": "" }), "ask"),
+            ("Write", json!({ "file_path": "/tmp/bosun-note.txt", "content": "" }), "allow"),
+        ] {
+            assert_eq!(s.hook(tool, input.clone(), json!({})), expected, "{tool} {input}");
+        }
+        let rule = crate::approvals::RuleInput {
+            target: crate::approvals::RuleTarget::Machine,
+            effect: RuleEffect::Ask,
+            tool: "Bash".to_owned(),
+            pattern: crate::approvals::RulePattern::ArgvPrefix { argv: vec!["git".to_owned()] },
+        };
+        s.ctx.permissions.upsert_rule(rule, None, None, "dev", "git", 1).unwrap();
+        assert_eq!(bash("git push"), "ask", "the person's own rule holds");
     }
 
     #[test]

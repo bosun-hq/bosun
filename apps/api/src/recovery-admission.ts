@@ -1,3 +1,4 @@
+import type { Cluster } from "@bosun/cluster";
 import type { RecoveryRotationSupportRequest } from "@bosun/identity";
 import { RateWindow } from "@bosun/protocol";
 
@@ -11,25 +12,34 @@ const limits = {
 
 type Operation = keyof typeof limits;
 type Dimension = "account" | "ip";
+type Awaitable<T> = T | Promise<T>;
 
 export class RecoveryRateLimits {
   private readonly windows = new Map<string, RateWindow>();
   private at = 0;
 
-  constructor(private readonly now: () => number) {
+  constructor(private readonly now: () => number, private readonly cluster?: Cluster) {
     for (const [operation, dimensions] of Object.entries(limits)) {
       for (const [name, quota] of Object.entries(dimensions)) this.windows.set(operation + ":" + name, new RateWindow(quota));
     }
   }
 
-  check(operation: Operation, dimension: Dimension, key: string) {
+  /** Without using the window: when it next has room, or undefined if it has room now. */
+  check(operation: Operation, dimension: Dimension, key: string): Awaitable<number | undefined> {
+    if (this.cluster) return this.shared(operation, dimension).check(key).then(wait => wait ? this.now() + wait : undefined);
     return this.windows.get(operation + ":" + dimension)!.retryAt(key, this.time());
   }
 
-  take(operation: Operation, dimension: Dimension, key: string) {
+  /** Undefined when admitted, or the time to retry at. */
+  take(operation: Operation, dimension: Dimension, key: string): Awaitable<number | undefined> {
+    if (this.cluster) return this.shared(operation, dimension).take(key).then(wait => wait ? this.now() + wait : undefined);
     const at = this.time();
     const window = this.windows.get(operation + ":" + dimension)!;
     return window.take(key, at) ? undefined : window.retryAt(key, at);
+  }
+
+  private shared(operation: Operation, dimension: Dimension) {
+    return this.cluster!.window(`recovery-${operation}-${dimension}`, limits[operation][dimension]);
   }
 
   private time() { return this.at = Math.max(this.now(), this.at); }

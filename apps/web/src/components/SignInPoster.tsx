@@ -114,7 +114,7 @@ export function SignInPoster({
           <BosunMark size={22} />
           <span>Bosun</span>
         </div>
-        <span className="bosun-poster__tagline mono">本机优先 · 端到端加密</span>
+        <span className="bosun-poster__tagline mono">本机优先 · 对话加密</span>
       </div>
 
       <div className="bosun-poster__figure">
@@ -206,7 +206,7 @@ export function SignInPoster({
             </span>
             <span className="bosun-poster__line-mask">
               <span className="bosun-poster__line" style={{ animationDelay: "0.82s" }}>
-                拆给多个 Agent 同时做。
+                拆给多个智能体同时做。
               </span>
             </span>
           </p>

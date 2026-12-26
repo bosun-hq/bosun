@@ -5,6 +5,9 @@ import {
   formatModelChoiceLabel,
   modelChoiceParts,
   runtimeCatalogs,
+  runtimeMeta,
+  unreadCatalogs,
+  unreadRuntimes,
   type Machine,
   type ModelCatalog,
   type ModelChoice,
@@ -12,7 +15,9 @@ import {
 } from "@bosun/client-core";
 import { BottomSheet, SegmentedControl } from "./Primitives.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
+import { ThinkingLevel } from "./ThinkingLevel.tsx";
 import { usePopoverPlacement } from "./usePopoverPlacement.ts";
+import { ActionButton, Button } from "./kit.tsx";
 
 export interface ModelPickerProps {
   machine: Machine | null | undefined;
@@ -25,6 +30,25 @@ export interface ModelPickerProps {
   openRequest?: number;
   onSelect: (choice: ModelChoice) => void | Promise<void>;
   onOpenMachineSettings?: () => void;
+  /** Lets the machine look again whether its agents are signed in. */
+  onRecheck?: (() => Promise<void>) | undefined;
+}
+
+/** An agent that cannot be offered, because its sign-in could not be read. */
+function UnreadRuntime({ name, reachable, onRecheck }: { name: string; reachable: boolean; onRecheck: () => Promise<void> }) {
+  const [state, setState] = useState<"idle" | "busy" | "failed">("idle");
+  const check = async () => {
+    setState("busy");
+    await onRecheck().then(() => setState("idle"), () => setState("failed"));
+  };
+  return (
+    <div className="bosun-model-unread" data-testid="model-unread">
+      <span>
+        {!reachable ? `机器离线，暂时无法检测 ${name}` : state === "failed" ? `${name} 检测失败，请重试` : `${name} 登录状态暂时无法确认`}
+      </span>
+      <Button testId="model-recheck" label="重新检测" busyLabel="正在检测…" compact busy={state === "busy"} disabled={!reachable} onClick={check} />
+    </div>
+  );
 }
 
 /**
@@ -35,16 +59,19 @@ export interface ModelPickerProps {
  * - Real machine-specific catalogs (`runtimeCatalogs(machine)`), real version, real quota,
  *   real context/description, real per-model `efforts` (zero fake effort levels), and real
  *   `fastOutput` availability (hidden when unsupported by the selected model).
+ * - The thinking level is Bosun's own control (`ThinkingLevel`), always in view under the list.
+ *   Picking a model keeps the picker open, so that its level can be set next.
  * - Syncs active runtime tab cleanly on open/machine/value change so there is zero stale model state.
  */
 export function ModelPicker({
   machine,
-  value,
+  value: givenValue,
   inThread = false,
   compact = false,
   openRequest = 0,
   onSelect,
   onOpenMachineSettings,
+  onRecheck,
 }: ModelPickerProps) {
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState<RuntimeId | null>(null);
@@ -56,7 +83,12 @@ export function ModelPicker({
   );
 
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
   const lastOpenReq = useRef(openRequest);
+  /** The level just chosen, shown until the thread reports it. */
+  const [draftEffort, setDraftEffort] = useState<string | null>(null);
+  const inFlight = useRef(false);
+  const queued = useRef<ModelChoice | null>(null);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -65,15 +97,24 @@ export function ModelPicker({
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  const placement = usePopoverPlacement(rootRef, open && !isNarrow, 440);
+  const placement = usePopoverPlacement(rootRef, open && !isNarrow, 512);
 
   const catalogs = useMemo<ModelCatalog[]>(() => runtimeCatalogs(machine), [machine]);
+
+  // A session started without a model runs on its agent's default, so that one is shown with its thinking levels.
+  const value = useMemo<ModelChoice | null>(() => {
+    if (!givenValue || givenValue.model) return givenValue;
+    const catalog = catalogs.find(c => c.runtimeId === givenValue.runtimeId);
+    const model = catalog?.models.find(m => m.id === catalog.defaultModel);
+    return model ? { ...givenValue, model: model.id } : givenValue;
+  }, [givenValue, catalogs]);
 
   // Reset active tab whenever machine or chosen runtime changes so stale tabs never linger
   useEffect(() => {
     setTab(null);
     setPendingSwitch(null);
     setError(null);
+    queued.current = null;
   }, [machine?.id, value?.runtimeId]);
 
   useEffect(() => {
@@ -91,7 +132,7 @@ export function ModelPicker({
     }
   }, [openRequest, machine, catalogs, value?.runtimeId, onOpenMachineSettings]);
 
-  // Close desktop popover on outside click / Escape / Alt+1..4 shortcuts
+  // Close the desktop popover on an outside click
   useEffect(() => {
     if (!open || isNarrow) return;
     const onPointerDown = (e: MouseEvent) => {
@@ -99,17 +140,12 @@ export function ModelPicker({
         setOpen(false);
       }
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        setOpen(false);
-      }
-    };
     document.addEventListener("mousedown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
+    // A menu opened from the keyboard has no mouse press, but it still replaces this one.
+    document.addEventListener("click", onPointerDown, true);
     return () => {
       document.removeEventListener("mousedown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("click", onPointerDown, true);
     };
   }, [open, isNarrow]);
 
@@ -127,45 +163,60 @@ export function ModelPicker({
     // Exact runtime + model match (`apps/client/src/ui/ModelPicker.tsx:107`):
     // NEVER fall back to default/first model when an explicit model is missing from the catalog,
     // so a vanished thread model never gets a false checkmark or silent model switch on effort/fast click.
-    if (value?.model) {
-      return activeCatalog.models.find(m => m.id === value.model);
-    }
-    if (inThread) return undefined;
-    return (
-      activeCatalog.models.find(m => m.id === activeCatalog.defaultModel) ??
-      activeCatalog.models[0]
-    );
-  }, [activeCatalog, isViewingSelectedRuntime, value?.model, inThread]);
+    return activeCatalog.models.find(m => m.id === value?.model);
+  }, [activeCatalog, isViewingSelectedRuntime, value?.model]);
 
-  const currentEffort = useMemo(() => {
+  const reportedEffort = useMemo(() => {
     if (!selectedModel?.efforts?.length) return undefined;
     if (value?.effort && selectedModel.efforts.some(e => e.id === value.effort)) {
       return value.effort;
     }
     return selectedModel.defaultEffort ?? selectedModel.efforts[0]?.id;
   }, [selectedModel, value?.effort]);
+  const currentEffort =
+    draftEffort && selectedModel?.efforts?.some(e => e.id === draftEffort) ? draftEffort : reportedEffort;
 
-  const visibleChoice = Boolean(value && catalogs.some(c => c.runtimeId === value.runtimeId));
-  const triggerParts = value && visibleChoice ? modelChoiceParts(value, catalogs) : null;
-  const triggerLabel = value && visibleChoice ? formatModelChoiceLabel(value, catalogs) : "选择模型";
+  useEffect(() => setDraftEffort(null), [machine?.id, value?.runtimeId, value?.model]);
+  useEffect(() => {
+    if (!draftEffort || busy) return;
+    if (draftEffort === reportedEffort || error) {
+      setDraftEffort(null);
+      return;
+    }
+    // The thread's own report can come a moment after the machine accepts the change.
+    const timer = setTimeout(() => setDraftEffort(null), 3000);
+    return () => clearTimeout(timer);
+  }, [draftEffort, reportedEffort, busy, error]);
 
-  const applyChoice = (choice: ModelChoice, closeAfter: boolean) => {
-    if (busy) return;
+  // What is picked keeps its name while its agent's sign-in cannot be read.
+  const named = useMemo(() => [...catalogs, ...unreadCatalogs(machine)], [catalogs, machine]);
+  const visibleChoice = Boolean(value && named.some(c => c.runtimeId === value.runtimeId));
+  const triggerParts = value && visibleChoice ? modelChoiceParts(value, named) : null;
+  const triggerLabel = value && visibleChoice ? formatModelChoiceLabel(value, named) : "选择模型";
+
+  const applyChoice = (choice: ModelChoice, closeAfter: boolean): Promise<void> | undefined => {
+    if (inFlight.current) return;
     setError(null);
     try {
       const result = onSelect(choice);
       if (result && typeof (result as Promise<void>).then === "function") {
+        inFlight.current = true;
         setBusy(true);
-        void (result as Promise<void>)
+        return (result as Promise<void>)
           .then(() => {
             setPendingSwitch(null);
             if (closeAfter) setOpen(false);
           })
           .catch(() => {
+            queued.current = null;
             setError("无法切换模型，请重试。当前设置未改变。");
           })
           .finally(() => {
+            inFlight.current = false;
             setBusy(false);
+            const next = queued.current;
+            queued.current = null;
+            if (next) applyChoiceRef.current(next, false);
           });
       } else {
         setPendingSwitch(null);
@@ -175,6 +226,9 @@ export function ModelPicker({
       setError("无法切换模型，请重试。当前设置未改变。");
     }
   };
+
+  const applyChoiceRef = useRef(applyChoice);
+  applyChoiceRef.current = applyChoice;
 
   const handleSelectModel = (catalog: ModelCatalog, modelId?: string) => {
     const sameRuntime = value?.runtimeId === catalog.runtimeId;
@@ -189,16 +243,19 @@ export function ModelPicker({
       if (!isNarrow) setOpen(false);
       return;
     }
-    void applyChoice(nextChoice, true);
+    void applyChoice(nextChoice, !modelId);
   };
 
   const handleSelectEffort = (effortId: string) => {
     if (!activeCatalog || !selectedModel) return;
     const nextChoice = buildModelChoice(activeCatalog, selectedModel.id, effortId, value?.fast);
-    void applyChoice(nextChoice, false);
+    setDraftEffort(effortId);
+    // A level chosen while the last one is still being saved goes next.
+    if (inFlight.current) queued.current = nextChoice;
+    else void applyChoice(nextChoice, false);
   };
 
-  const handleToggleFast = () => {
+  const handleToggleFast = (): Promise<void> | undefined => {
     if (!activeCatalog || !selectedModel || !selectedModel.fastOutput) return;
     const nextChoice = buildModelChoice(
       activeCatalog,
@@ -206,14 +263,70 @@ export function ModelPicker({
       currentEffort,
       !value?.fast,
     );
-    void applyChoice(nextChoice, false);
+    return applyChoice(nextChoice, false);
   };
+
+  // The native client's keys: ⌥1 to ⌥4 pick a model, ↑ and ↓ move between them, ← and → change the thinking level.
+  const onKey = (e: KeyboardEvent) => {
+    if (e.isComposing) return;
+    if (e.key === "Escape") {
+      e.stopPropagation();
+      setOpen(false);
+      return;
+    }
+    if (!activeCatalog) return;
+    const digit = /^Digit([1-4])$/.exec(e.code);
+    if (e.altKey && digit) {
+      const model = activeCatalog.models[Number(digit[1]) - 1];
+      if (!model || busy) return;
+      e.preventDefault();
+      handleSelectModel(activeCatalog, model.id);
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      const rows = [...(listRef.current?.querySelectorAll<HTMLElement>("[role=option]") ?? [])];
+      if (rows.length === 0) return;
+      e.preventDefault();
+      const focused = rows.indexOf(document.activeElement as HTMLElement);
+      const from = focused >= 0 ? focused : rows.findIndex(row => row.getAttribute("aria-selected") === "true");
+      const step = e.key === "ArrowDown" ? 1 : -1;
+      const next = from < 0 ? (step > 0 ? 0 : rows.length - 1) : Math.max(0, Math.min(rows.length - 1, from + step));
+      rows[next]!.focus();
+    } else if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && selectedModel?.efforts?.length) {
+      // The tabs and the slider move with the arrow keys themselves.
+      if ((document.activeElement as HTMLElement | null)?.closest("[role=tablist], [role=slider]")) return;
+      e.preventDefault();
+      const at = selectedModel.efforts.findIndex(x => x.id === currentEffort);
+      const next = selectedModel.efforts[at + (e.key === "ArrowRight" ? 1 : -1)];
+      if (next) handleSelectEffort(next.id);
+    }
+  };
+  const onKeyRef = useRef(onKey);
+  onKeyRef.current = onKey;
+  useEffect(() => {
+    if (!open || isNarrow) return;
+    const listen = (e: KeyboardEvent) => onKeyRef.current(e);
+    document.addEventListener("keydown", listen, true);
+    return () => document.removeEventListener("keydown", listen, true);
+  }, [open, isNarrow]);
+
+  // Opens at the selected model instead of the top of a long list.
+  useEffect(() => {
+    const list = listRef.current;
+    const row = open ? list?.querySelector<HTMLElement>("[aria-selected=true]") : null;
+    if (list && row) list.scrollTop = Math.max(0, row.offsetTop - list.offsetTop - (list.clientHeight - row.offsetHeight) / 2);
+  }, [open, activeCatalog?.runtimeId]);
 
   if (!machine) {
     return null;
   }
 
+  const unread = onRecheck
+    ? unreadRuntimes(machine).map(({ id }) => (
+      <UnreadRuntime key={id} name={runtimeMeta(id).label} reachable={machine.online && !machine.presenceUnknown} onRecheck={onRecheck} />
+    ))
+    : [];
+
   if (catalogs.length === 0) {
+    if (unread.length > 0) return <div className="bosun-picker-anchor bosun-picker-anchor--model">{unread}</div>;
     return (
       <div
         className={`bosun-picker-anchor bosun-picker-anchor--model${compact ? " bosun-picker-anchor--model-compact" : ""}`}
@@ -224,7 +337,7 @@ export function ModelPicker({
           className="bosun-model-empty-pill truncate"
           onClick={() => onOpenMachineSettings?.()}
         >
-          去机器页启用或登录
+          去设置里启用或登录
         </button>
       </div>
     );
@@ -232,7 +345,8 @@ export function ModelPicker({
 
   const renderPickerContent = (mobileLayout: boolean) => {
     if (!activeCatalog) return null;
-    const showEffortBar = Boolean(selectedModel?.efforts && selectedModel.efforts.length > 0);
+    const levels = selectedModel?.efforts ?? [];
+    const anyLevels = activeCatalog.models.some(m => m.efforts?.length);
     const showFastToggle = Boolean(selectedModel?.fastOutput);
 
     return (
@@ -315,6 +429,7 @@ export function ModelPicker({
 
         {/* Model list (scrollable, real machine-specific options only) */}
         <div
+          ref={listRef}
           role="listbox"
           aria-label="模型"
           data-testid="model-list"
@@ -330,6 +445,7 @@ export function ModelPicker({
                   role="option"
                   aria-selected={selected}
                   disabled={busy}
+                  title={m.description}
                   data-testid={`model-option:${m.id}`}
                   className={`bosun-model-row${selected ? " bosun-model-row--selected" : ""}`}
                   onClick={() => handleSelectModel(activeCatalog, m.id)}
@@ -368,69 +484,33 @@ export function ModelPicker({
           )}
         </div>
 
-        {/* Effort & Fast controls — ONLY rendered when actually supported by the selected model! */}
-        {(showEffortBar || showFastToggle) && (
-          <div className={mobileLayout ? "bosun-model-foot bosun-model-foot--mobile" : "bosun-model-foot"}>
-            {showEffortBar && selectedModel?.efforts && (
-              <div className="bosun-model-effort-wrap">
-                <span className="bosun-model-foot__label">思考强度</span>
-                <SegmentedControl
-                  role="radiogroup"
-                  size={mobileLayout ? "md" : "xs"}
-                  touch={mobileLayout}
-                  label="思考强度"
-                  testId="model-sheet-effort"
-                  value={currentEffort ?? selectedModel.efforts[0]!.id}
-                  onChange={nextEffort => void handleSelectEffort(nextEffort)}
-                  items={selectedModel.efforts.map(e => ({
-                    id: e.id,
-                    label: e.label,
-                    disabled: busy,
-                    testId: `model-effort:${e.id}`,
-                  }))}
-                />
-              </div>
-            )}
+        {unread}
 
-            {showFastToggle && (
-              mobileLayout ? (
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={Boolean(value?.fast)}
-                  disabled={busy}
-                  data-testid="model-fast"
-                  className="bosun-fast-mobile-row"
-                  onClick={handleToggleFast}
-                >
-                  <span style={{ display: "flex", flexDirection: "column", textAlign: "left" }}>
-                    <span style={{ fontSize: 14, fontWeight: 500, color: "var(--title)" }}>快速输出</span>
-                    <span style={{ fontSize: 12.5, color: "var(--description)" }}>更快，额度消耗更多</span>
-                  </span>
-                  <span className={`bosun-switch${value?.fast ? " bosun-switch--on" : ""}`}>
-                    <span className="bosun-switch__thumb" />
-                  </span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  role="checkbox"
-                  aria-checked={Boolean(value?.fast)}
-                  aria-label="快速输出"
-                  title="更快，额度消耗更多"
-                  disabled={busy}
-                  data-testid="model-fast"
-                  className="bosun-fast-check"
-                  onClick={handleToggleFast}
-                >
-                  <span className={`bosun-fast-check__box${value?.fast ? " bosun-fast-check__box--on" : ""}`}>
-                    {value?.fast && <Check size={11} strokeWidth={2.4} style={{ color: "var(--primary-foreground)" }} />}
-                  </span>
-                  <span>快速</span>
-                </button>
-              )
-            )}
+        {/* The level's place stays the same size, so that the list doesn't move when another model is picked. */}
+        {levels.length > 0 && currentEffort ? (
+          <ThinkingLevel levels={levels} value={currentEffort} onChange={handleSelectEffort} />
+        ) : anyLevels ? (
+          <div className="bosun-think bosun-think--none" data-testid="model-no-effort">
+            {selectedModel ? `${selectedModel.name} 没有思考强度可调` : "选一个模型后，在这里调思考强度"}
           </div>
+        ) : null}
+
+        {showFastToggle && (
+          <ActionButton
+            type="button"
+            role="switch"
+            aria-checked={Boolean(value?.fast)}
+            disabled={busy}
+            data-testid="model-fast"
+            className={`bosun-model-fast${mobileLayout ? " bosun-model-fast--mobile" : ""}`}
+            onClick={handleToggleFast}
+          >
+            <span className="bosun-model-fast__name">快速输出</span>
+            <span className="bosun-model-fast__note">更快，额度消耗更多</span>
+            <span className={`bosun-switch${value?.fast ? " bosun-switch--on" : ""}`}>
+              <span className="bosun-switch__thumb" />
+            </span>
+          </ActionButton>
         )}
 
         {error && (
@@ -511,14 +591,6 @@ export function ModelPicker({
                   </div>
                 </div>
               </div>
-              {pendingSwitch.runtimeId === "agy" && (
-                <div className="bosun-native-lock-box">
-                  <div className="bosun-mode-row__title">Antigravity 原生执行配置</div>
-                  <div className="bosun-mode-row__desc">
-                    切换到 Antigravity 后将遵循受控原生配置 agy_native_default，需确认模式生效。哪些操作需要批准由 Antigravity 自己决定，修改文件也可能不经询问。
-                  </div>
-                </div>
-              )}
               <div style={{ display: "flex", gap: 8 }}>
                 <button
                   type="button"
@@ -530,16 +602,16 @@ export function ModelPicker({
                   <ChevronLeft size={16} strokeWidth={1.8} />
                   <span>返回</span>
                 </button>
-                <button
+                <ActionButton
                   type="button"
                   className="btn btn--primary"
                   style={{ flex: 2 }}
                   disabled={busy}
                   data-testid="model-switch-confirm"
-                  onClick={() => void applyChoice(pendingSwitch, true)}
+                  onClick={() => applyChoice(pendingSwitch, true)}
                 >
                   {busy ? "切换中…" : "确认切换"}
-                </button>
+                </ActionButton>
               </div>
             </div>
           ) : (
@@ -580,14 +652,6 @@ export function ModelPicker({
             <p style={{ margin: 0, fontSize: 14, lineHeight: 1.6, color: "var(--body)" }}>
               下一条消息将交接给 {pendingSwitch.runtime}（{formatModelChoiceLabel(pendingSwitch, catalogs)}）继续执行。
             </p>
-            {pendingSwitch.runtimeId === "agy" && (
-              <div className="bosun-native-lock-box">
-                <div className="bosun-mode-row__title">Antigravity 原生执行配置（agy_native_default）</div>
-                <div className="bosun-mode-row__desc">
-                  Antigravity 由原生 CLI 决定何时请求审批，修改文件也可能不经询问；每次询问均需在本设备独立签名批准一次。
-                </div>
-              </div>
-            )}
             {error && <div style={{ fontSize: 13, color: "var(--danger)" }}>{error}</div>}
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
               <button
@@ -599,15 +663,15 @@ export function ModelPicker({
               >
                 取消
               </button>
-              <button
+              <ActionButton
                 type="button"
                 className="btn btn--primary btn--sm"
                 data-testid="model-switch-confirm"
                 disabled={busy}
-                onClick={() => void applyChoice(pendingSwitch, true)}
+                onClick={() => applyChoice(pendingSwitch, true)}
               >
                 {busy ? "切换中…" : "切换"}
-              </button>
+              </ActionButton>
             </div>
           </div>
         </div>

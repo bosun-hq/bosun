@@ -39,7 +39,7 @@ impl Fixture {
         fs::write(&executable, "").unwrap();
         let fork = Fork {
             source: SOURCE_ID.to_owned(), cwd, lines: 0, digest: String::new(), state: state.clone(),
-            account: account(), attempt: None,
+            account: signed_in_account(), attempt: None,
         };
         let path = sessions.join(format!("{SOURCE_ID}.jsonl"));
         let mut fixture = Self { _dir: dir, projects, sessions, path, fork, local: Local { state, executable } };

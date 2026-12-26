@@ -9,6 +9,7 @@ import {
   type WaitingMessage,
 } from "@bosun/client-core";
 import { canMoveThread, isThreadMovedOrMoving } from "./MoveThread.tsx";
+import { ActionButton } from "./kit.tsx";
 
 interface Waiting {
   /** The thread the message was sent to. It can be an earlier part of the conversation, on another machine. */
@@ -66,9 +67,9 @@ export function MachineOfflineNotice({ source, threadId, onMove }: { source: Bos
                 <small>{state}</small>
               </span>
               {over && source.dismissWaitingMessage && (
-                <button type="button" aria-label="移除" onClick={() => void source.dismissWaitingMessage!(owner, message.id)}>
+                <ActionButton type="button" aria-label="移除" onClick={() => source.dismissWaitingMessage!(owner, message.id)}>
                   <X size={16} strokeWidth={1.8} aria-hidden="true" />
-                </button>
+                </ActionButton>
               )}
             </li>
           ))}

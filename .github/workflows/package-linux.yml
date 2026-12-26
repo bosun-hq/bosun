@@ -59,7 +59,8 @@ jobs:
           bun scripts/package-linux.ts dist/release/linux
           RUSTUP_TOOLCHAIN=1.100.0 CARGO_TARGET_DIR="$CARGO_TARGET_DIR/bosund" RUSTFLAGS="-D warnings" \
             cargo test --locked --manifest-path crates/bosund/Cargo.toml
-          RUSTUP_TOOLCHAIN=1.100.0 CARGO_TARGET_DIR="$CARGO_TARGET_DIR/bosund" \
+          # The app replaces the running daemon of an earlier version when this differs.
+          BOSUN_BUILD_COMMIT="$GITHUB_SHA" RUSTUP_TOOLCHAIN=1.100.0 CARGO_TARGET_DIR="$CARGO_TARGET_DIR/bosund" \
             bun scripts/build-bosund.ts linux-x64 dist/release/daemons/bosun-linux-x64
           dist/release/daemons/bosun-linux-x64 version
           dist/release/daemons/bosun-linux-x64 __check-event-loop-watchdog

@@ -8,11 +8,11 @@ use std::sync::{Mutex, OnceLock};
 
 use super::integrity::Breach;
 use super::AGY_MINIMUM_VERSION;
-use crate::protocol::AgyBuildState;
+use crate::protocol::RuntimeBuildState;
 use crate::thread_ops::{FailureClass, RunFailure};
 
 /// Raised when a release changes how it checks the CLI.
-const MEDIATION_REVISION: u32 = 1;
+const MEDIATION_REVISION: u32 = 2;
 const FILE: &str = "agy-quarantine.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,6 +27,15 @@ struct Record {
     revision: u32,
     shape: Shape,
     at: i64,
+}
+
+impl Record {
+    /// Whether the check that stopped the version was at fault. Revision 1 took every finished
+    /// `write_file` with `Append` for a change of what was approved. Its record can't be told from that
+    /// of another `write_file`, which the check stops again when it recurs.
+    fn superseded(&self) -> bool {
+        self.revision < 2 && self.shape.name == "write_file" && self.shape.kind == "edit"
+    }
 }
 
 /// Versions stopped in this process, by file. They hold even when the file can't be written.
@@ -91,7 +100,7 @@ pub(super) fn gate(data_dir: Option<&Path>, version: Option<&str>) -> Option<Run
         ));
     }
     match state(data_dir?, version)? {
-        AgyBuildState::QuarantineUnsaved => {
+        RuntimeBuildState::QuarantineUnsaved => {
             refuse(format!("Antigravity {version} is stopped on this writer, and the stop could not be saved"))
         }
         _ => refuse(format!(
@@ -100,23 +109,24 @@ pub(super) fn gate(data_dir: Option<&Path>, version: Option<&str>) -> Option<Run
     }
 }
 
-pub(super) fn state(data_dir: &Path, version: &str) -> Option<AgyBuildState> {
+pub(super) fn state(data_dir: &Path, version: &str) -> Option<RuntimeBuildState> {
     let file = data_dir.join(FILE);
     let held = held().lock().unwrap_or_else(|e| e.into_inner());
     let here = held.get(&file).map_or(&[][..], Vec::as_slice);
-    let names = |records: &[Record]| records.iter().any(|r| r.version == version);
+    let names = |records: &[Record]| records.iter().any(|r| r.version == version && !r.superseded());
     if read(&file).map_or(true, |records| names(&records)) {
-        return Some(AgyBuildState::Quarantined);
+        return Some(RuntimeBuildState::Quarantined);
     }
     names(here).then(|| {
         save(&file, here);
-        AgyBuildState::QuarantineUnsaved
+        RuntimeBuildState::QuarantineUnsaved
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn a_stopped_version_stays_stopped_and_others_run() {
@@ -129,6 +139,17 @@ mod tests {
         stop(dir.path(), "1.5.25", &Breach { name: "run_command".into(), kind: "execute".into() });
         assert!(message(Some("1.5.25")).unwrap().contains("did not match Bosun's answer"));
         assert_eq!(message(Some("1.5.26")), None);
+
+        // Only what the first check got wrong is let go, and a later stop of the same version holds.
+        let earlier = |version: &str, name: &str| json!({ "version": version, "revision": 1, "shape": { "name": name, "kind": "edit" }, "at": 1 });
+        let file = dir.path().join(FILE);
+        std::fs::write(&file, json!([earlier("1.6.4", "write_file"), earlier("1.6.5", "edit_file")]).to_string()).unwrap();
+        assert_eq!(message(Some("1.6.4")), None);
+        assert!(message(Some("1.6.5")).is_some());
+        stop(dir.path(), "1.6.4", &Breach { name: "write_file".into(), kind: "edit".into() });
+        held().lock().unwrap().clear();
+        assert!(message(Some("1.6.4")).is_some());
+        assert_eq!(read(&file).unwrap().len(), 4, "earlier records are kept");
 
         // The record alone keeps it stopped after a restart.
         held().lock().unwrap().clear();

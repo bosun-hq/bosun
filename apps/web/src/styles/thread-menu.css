@@ -1,0 +1,4 @@
+.thread-menu-root { position: relative; display: inline-flex; min-width: 0; }
+
+.thread-rename-note { font-size: 12px; line-height: 16px; color: var(--description); }
+.thread-rename-note[data-problem] { color: var(--danger); }

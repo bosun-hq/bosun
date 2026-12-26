@@ -547,7 +547,7 @@ index range and digest of the redacted text in the prepared intent and
 sealed header. Raw text and all these bindings stay sealed on the wire.
 
 Both methods MUST use the source runtime, §5.9 defaults for model, effort
-and fast output, §5.3's `approval_required` default narrowed by the machine
+and fast output, §5.3's `auto_edit` default narrowed by the machine
 cap, no new workspace and `runtimeEpoch: 0`. Omit `native` at genesis. Record
 the new native id only after the provider confirms it. Use `thread_settings`
 and `thread_runtime_switch` for later changes, with the normal policy checks.
@@ -818,6 +818,8 @@ replacement recovers from the fork's own records.
                          "window": { "kind": "weekly", "minutes": 10080, "bucket": "codex", "slot": "secondary" },
                          "account": "acct_7f2c", "resetAt": 1795580000000 } } }
 ```
+While the status is `running`, `data.starting: true` says that the runtime is still starting. The writer repeats the record with `false` once it has started, before the turn is handed over. A run whose runtime was already there has no such field, and readers that do not know it ignore it.
+
 Failure classes: `usage_limit`, `provider_error`, `transport_error`, `permission_error`, `validation_error`, `runtime_unavailable`, `unknown`.
 
 `failure` = `{ class, retryable, message }`, plus, **only** for `usage_limit` and then all three required:
@@ -1292,6 +1294,9 @@ The parent writer appends a completed `notice` once per verified native
 receipt of a final subtask outcome (§8.4). The closed data shape is
 `{ code: "task_result_delivered", level: "info", task, attempt }`.
 
+A task without a parent thread that ends before it starts leaves a completed `notice` in its own thread:
+`{ code: "task_not_run", level: "info", state, reason, text }`, with the `state` and `reason` of its `task_ack`.
+
 The native import writer uses `import_project_changed` with `data.project` for a
 machine-local regrouping. It is a sealed timeline notice, not a command result.
 
@@ -1608,7 +1613,7 @@ No `seq`, no `prev`. `ct` = XChaCha20-Poly1305(thread key `key`, `nonce`, canoni
 | Body `kind` | Fields | Purpose |
 |---|---|---|
 | `delta` | `item`, `part` (`text` \| `reasoning` \| `output`), `idx`, `text` | Streaming. `idx` increases per `(item, part)`. A client that sees a gap waits for a valid snapshot or the final record. |
-| `delta_snapshot` | `item`, `part` (same enum as `delta`), `through`, `text` | Complete current render prefix through delta index `through`, for sender-side coalescing (§11.13). |
+| `delta_snapshot` | `item`, `part` (same enum as `delta`), `through`, `text` | Complete current render prefix through delta index `through`, for sender-side coalescing (§11.13). The relay gives no frames to a reader that is still catching up, so a writer repeats a short unfinished text twice a second at first, also when it did not grow, and every 2 s later. |
 | `heartbeat` | `run`, `state`, `at` | Every 15 s while a run is active; drives `stalled` (section 8). |
 | `typing` | `device` | Optional presence. `device` must equal the envelope `author`, else the frame is dropped (#123 N5). |
 
@@ -1671,7 +1676,7 @@ The closed command registry below excludes live terminal operations (§5.12).
 | `thread_continue_import` | `thread`, `nonce`, `sourceThread`, `project`, `method` (`native`\|`context`) | Creates a separate writable thread from verified local native history as specified in [Native history continuation](#native-history-continuation-297). |
 | `thread_fork` | `thread`, `nonce`, `sourceThread`, `item`, `expectedRuntimeEpoch`, `method` (`context`; `native` reserved), `mode`, `profile`?, `workspace`?, `base`? | Creates `thread` on the source's writer from the cut that `item` resolves to, using the context method. It never writes the source. It uses `thread_create`'s prepared grant and genesis path ([Thread fork](#thread-fork)). |
 | `thread_fork_seed_settle` | `thread`, `item`, `attempt`, `choice` (`resend`\|`without`) | Settles an uncertain fork seed ([Thread fork](#thread-fork)). |
-| `thread_create` | `thread`, `nonce`, `project`, `runtime`, `model`?, `effort`?, `fast`?, `mode`?, `profile`?, `workspace`?, `base`?, `worktree`?, `continues`? with `expiresAt` (§5.17.4) | Creates `thread` on the target machine, which becomes its writer. The client derives `thread` = the `thr_…` id of `{ account, writer: target, nonce }` (§11.3), so the id commits to the writer; the target rejects an id that does not commit to itself (`bad_thread_id`). `project` is a project id **registered on the target machine** (BOS-210), or `null` for an advertised scratch thread (§5.2.1). A client never sends a path. The target first durably **prepares** the thread: thread id, nonce, the `k1` secret and commit, and the command intent, keyed by the command's `(from, id)`. Then it stores its own `k1` grant at the relay, which pins the thread's authority (§11.10). Then it commits the thread row and its header record (`thread`, seq 1 of epoch 0) atomically, before the result is sent. After a crash at any point it resumes from the prepared state with the **same** key and nonce. Grant slots are idempotent, so a lost acknowledgment never creates a second, conflicting key. Conformance covers a lost grant acknowledgment followed by a restart. **Idempotent**: re-creating with the same normalized `project`, `runtime`, `model`, `effort`, `fast`, `mode`, `profile`, `workspace`, requested `base` and `worktree` is `accepted`, subject to the scratch allocation check in §5.2.1. Changed values are rejected with `thread_exists`. Replay compares the original normalized intent stored when the creation was prepared, including `runtime` and `profile`, before any current admission check, so an exact replay returns the original result even after a later switch, adoption or operator change. A thread committed by an earlier writer stored no such intent: its replay compares the runtime recorded for its creation where the writer kept one and otherwise the header's current runtime, and matches only a replay without `profile`. **Profiles** (§§5.3, 10.4, 10.5): `profile` is required for `dsh` and must be `dsh_native_default`, and for `agy` it must be `agy_native_default`, with `mode` absent or `approval_required`; a missing or different profile, or another mode, is `unsupported_setting`. A `profile` for a runtime without one is `invalid`. A profile the writer does not currently execute (§11.5) is `runtime_unavailable`, and so is `agy` when the CLI is not installed, signed out, or reports a version that is unparsable, below the writer's supported minimum or quarantined (§10.5); then an applicable `deny` or `ask` rule refuses `agy` with `unsupported_setting`. These checks precede the project and scratch checks. Unknown project: `unknown_project`. Retired registration: `project_removed` (§5.2.3). A frozen device list (§11.2) refuses it with `fork`. |
+| `thread_create` | `thread`, `nonce`, `project`, `runtime`, `model`?, `effort`?, `fast`?, `mode`?, `profile`?, `workspace`?, `base`?, `worktree`?, `continues`? with `expiresAt` (§5.17.4) | Creates `thread` on the target machine, which becomes its writer. The client derives `thread` = the `thr_…` id of `{ account, writer: target, nonce }` (§11.3), so the id commits to the writer; the target rejects an id that does not commit to itself (`bad_thread_id`). `project` is a project id **registered on the target machine** (BOS-210), or `null` for an advertised scratch thread (§5.2.1). A client never sends a path. The target first durably **prepares** the thread: thread id, nonce, the `k1` secret and commit, and the command intent, keyed by the command's `(from, id)`. Then it stores its own `k1` grant at the relay, which pins the thread's authority (§11.10). Then it commits the thread row and its header record (`thread`, seq 1 of epoch 0) atomically, before the result is sent. After a crash at any point it resumes from the prepared state with the **same** key and nonce. Grant slots are idempotent, so a lost acknowledgment never creates a second, conflicting key. Conformance covers a lost grant acknowledgment followed by a restart. **Idempotent**: re-creating with the same normalized `project`, `runtime`, `model`, `effort`, `fast`, `mode`, `profile`, `workspace`, requested `base` and `worktree` is `accepted`, subject to the scratch allocation check in §5.2.1. Changed values are rejected with `thread_exists`. Replay compares the original normalized intent stored when the creation was prepared, including `runtime` and `profile`, before any current admission check, so an exact replay returns the original result even after a later switch, adoption or operator change. A thread committed by an earlier writer stored no such intent: its replay compares the runtime recorded for its creation where the writer kept one and otherwise the header's current runtime, and matches only a replay without `profile`. **Profiles** (§§5.3, 10.4, 10.5): `profile` is required for `dsh` and must be `dsh_native_default`, and for `agy` it must be `agy_native_default`, with `mode` absent, `approval_required` or `auto_edit`; a missing or different profile, or another mode, is `unsupported_setting`. A `profile` for a runtime without one is `invalid`. A profile the writer does not currently execute (§11.5) is `runtime_unavailable`, and so is `agy` when the CLI is not installed, signed out, or reports a version that is unparsable, below the writer's supported minimum or quarantined (§10.5); then an applicable `deny` or `ask` rule refuses `agy` with `unsupported_setting`. These checks precede the project and scratch checks. Unknown project: `unknown_project`. Retired registration: `project_removed` (§5.2.3). A frozen device list (§11.2) refuses it with `fork`. |
 | `project_context_edit` | `thread`, `edits` | Saves changes to a project's context that may have waited for the machine (§5.18). Client op. |
 | `thread_brief_set` | `thread`, `rev`, `text` | Replaces the brief of a Thread of a project (`thread_brief`). `rev` is the version the edit is based on, 0 for the first; another one is `conflict`. Limit 64 KiB as JSON (`too_large`). |
 | `project_ticket_set` | `thread`, `ticket`, `rev`, `title`, `text` | Adds a ticket to a main chat (`rev` 0) or changes an open one. `ticket` is a `tkt_…` id that the client makes. `title` is one line of at most 200 characters. A stale `rev` is `conflict`, a closed ticket `unknown_item`. Limits: 64 KiB for a ticket, 256 KiB for all open ones (`too_large`). |
@@ -1721,6 +1726,8 @@ The closed command registry below excludes live terminal operations (§5.12).
 | `fs.listTree` | `thread`, `epoch`, `path` | Lists the thread project's directory, bounded by depth and count (§5.6). |
 | `fs.readFile` | `thread`, `epoch`, `path` | Returns a capped text preview or a binary classification (§5.6). |
 | `fs.readBlob` | `thread`, `epoch`, `path` | Returns the complete file as private frames with a verified terminal digest (§5.6). |
+| `git.status` | `thread` | Lists the uncommitted changes in the folder the thread works in (§5.6.4). |
+| `git.diff` | `thread`, `path`?, `base`?, `staged`? | Returns a bounded diff of those changes, or of one file (§5.6.4). |
 | `pr.diff` | `thread`, `repo`, `number`, `expectedHeadSha` | Returns a private, bounded unified diff for this thread's tracked GitHub PR (§5.6.1). |
 | `pr.checkout` | `thread`, `repo`, `number`, `expectedHeadSha`, `origin: "user"`, `expiresAt`, optional `refusalDetails: true` | Checks out the confirmed GitHub PR revision in the writer's registered thread checkout (§5.6.3). |
 | `github.preview` | `thread`, `kind`, `repo`, `number`, `expiresAt` | Opens a private GitHub preview snapshot for a registered project (§5.6.2). |
@@ -2371,15 +2378,24 @@ authorize a later call. Rule data and action inputs remain encrypted
 across the relay and excluded from plaintext logs.
 
 **Permission mode.** New permission-aware writers use the ordered values
-`read_only` (只读), `approval_required` (需审批), `auto_edit` (自动编辑),
+`read_only` (只读), `approval_required` (需确认), `auto_edit` (自动),
 and `full_access` (完全放行). Decode legacy `auto` as `auto_edit` and `approval-required` as
 `approval_required` when reading legacy thread, plan or subtask values.
 Validate a plan decision against its original signed values before
 normalizing. New writers use the canonical values above; clients use the vocabulary advertised by the target when talking to legacy
 writers. Account clients use their verified §6.1 default for new threads
 and send the selection as `thread_create.mode`. An omitted selection or
-absent, reset or invalid synced default resolves to `approval_required`. A default change affects future creation only.
+absent, reset or invalid synced default resolves to `auto_edit`, for every
+runtime. A default change affects future creation only.
 The encrypted thread header records the mode.
+
+Earlier writers let Antigravity threads and threads continued from imported
+history start only in `approval_required`. A writer records when it first
+ran a version that offers a choice. When it next opens such a thread, whose
+latest `approval_required` header is older than that and which no person had
+put in that mode before, it sets the mode to `auto_edit`, or to the narrower
+mode that was chosen earlier, within the machine cap, and publishes the
+header. A child thread keeps its mode.
 
 `permission_mode_set` is a closed client command to the writer. On an idle
 thread the writer validates the advertised mode, applies the strictest of
@@ -2509,7 +2525,12 @@ configuration and withhold the affected capability.
 - **Codex.** For `approval_required` Bosun requests the `read-only`
   command sandbox with `networkAccess: false` and
   `approvalPolicy: "untrusted"`, and launches with built-in web search
-  disabled. These are settings Bosun requests. Which commands are trusted
+  disabled. For `auto_edit` it requests `approvalPolicy: "untrusted"` too,
+  so that the rules of that mode see each command, with the
+  `workspace-write` sandbox, network access, the temporary folders and the
+  existing caches of package managers. When the sandbox stops a command
+  that a person approved, the retry without it is part of that approval.
+  These are settings Bosun requests. Which commands are trusted
   and run without a request under `untrusted` is app-server policy. Bosun
   handles supported app-server approval requests and observes item
   notifications; managed MCP calls use the broker. Artifact tools and the
@@ -2527,7 +2548,8 @@ configuration and withhold the affected capability.
   profile in §10.5 and has no legacy exception. The CLI decides which
   actions ask, and Bosun does not check the actions it runs without
   asking. Bosun grants a request only with a client-device-signed
-  approval bound to that call, and stops the version for every thread
+  approval bound to that call or, in `auto_edit`, by the rules of that
+  mode (§10.5), and stops the version for every thread
   this writer runs when ACP reports an approved call changed, a call
   that asked was reported complete without a grant, or a refused call was
   still reported running when its turn's result arrived. Detection is
@@ -2560,12 +2582,13 @@ conveys capability only, never authorization.
   ceiling never authorizes one.
 - The writer records the profile on the thread header, bound to the
   runtime epoch in which it was authorized (§3.3).
-- Inside a profile the Bosun-side mode is `approval_required`. Every
+- Inside a profile the Bosun-side mode is `approval_required`, except
+  that `agy` also runs in `auto_edit` (§10.5). In `approval_required` every
   native permission request exposed as a Bosun approval requires a
   current client-device signature bound to that request. Only `once` is
   offered. An unbindable or unsupported request is cancelled without
-  granting permission. Remembered scopes, `auto_edit` and `full_access`
-  are not offered.
+  granting permission. Remembered scopes, `full_access` and, for every
+  runtime but `agy`, `auto_edit` are not offered.
 - A profile never satisfies a mode or ceiling that requires Bosun
   mediation. A `read_only` ceiling refuses it; a wider ceiling does not
   imply it.
@@ -2574,6 +2597,8 @@ conveys capability only, never authorization.
   permits it only by a client signature naming the profile for that
   attempt (§8.4); the executing machine only by its accept policy
   `profiles` or a signed accept-once decision naming the profile (§8.6).
+  `agy` under its profile needs neither at the Rust writer: it follows the
+  accept policy and the parent's mode like Claude and Codex.
   Missing permission on either side forbids it. The source writer checks
   the client's consent before dispatch. The target authenticates the
   signed machine-to-machine spawn and checks its own authorization at
@@ -2698,10 +2723,27 @@ coverage cannot be proven, writes, commands, network operations, skills,
 and task spawn, retry, send, cancel and result submission keep their
 existing approval and execution checks.
 
-**Automatic edits.** In `auto_edit`, only verified in-project
-creation of regular files or edits of existing regular file contents
-qualify. Delete, rename, move, permission or ownership changes and
-symlink creation require approval in that mode. All modes require
+**Automatic mode.** `auto_edit` works without asking. It allows edits of
+files in the project and of temporary files, commands, web access, reads
+and other tools, including managed MCP tools without a rule of their own.
+It still asks about:
+- anything that names credentials (`~/.ssh`, `~/.gnupg`, `~/.aws`, `.env`
+  files, key files, sign-in files of the runtimes and the like), or a path
+  in Bosun's own folder outside its worktrees, wherever that folder is;
+- writes to protected paths, and commands that stop Bosun itself;
+- `git push`, and commands that run as the administrator (`sudo`);
+- commands that write, delete, move, overwrite or change the owner or permissions
+  of something outside the project and the temporary folders, that remove
+  the project folder or its `.git`, or that format disks or shut down;
+- file edits outside the project and the temporary folders, and Codex
+  patches that delete, move or touch hidden files.
+
+A command is judged by its text before it runs, together with the text of
+the shell scripts it runs or reads in. A script that can't be read, or that
+the same command changes first, asks. Other programs, such as `npm test`,
+`node` or `python`, are not looked into, and a file can change after the
+check. This is a guard against mistakes and no sandbox. A person's own ask or deny rule still applies.
+All modes require
 explicit approval for mutations of protected paths where mutations are
 permitted. For Claude Bash, Bosun gates the whole command before execution.
 Protection against its subsequent filesystem writes depends on native
@@ -2711,7 +2753,7 @@ configuration used by Bosun and runners, and any configured hook
 file or directory. This includes configured Git hook paths and
 Bosun's machine configuration, even when relocated. Use both lexical
 and canonical forms for the guard. Do not auto-allow such targets through
-rules or remembered grants. Commands and unclassified tools are not edits.
+rules or remembered grants.
 
 A remembered approval derives its rule from the bound action rather
 than accepting a client-supplied replacement action. Extend the exact
@@ -2835,7 +2877,7 @@ An accepted permission operation returns `applied` and the corresponding inline 
 An accepted `read_ref` has one inline `reference`. The `file` field and `blob` manifest are absent from that result.
 
 `reason` is one of:
-- `invalid`, `unsupported_op`, `not_client`, `too_large`, `unknown_thread`, `thread_exists`, `unknown_project`, `project_removed`, `runtime_unavailable`, `unavailable`, `busy`, `closed`, `stale_run`, `stale_attempt`, `unknown_item`, `already_dispatched`, `cancelled`, `unknown_request`, `bind_mismatch`, `choice_not_offered`, `scope_not_offered`, `unknown_rule`, `stale_rule`, `stale_question`, `invalid_answer`, `runtime_error`, `delivery_unknown`, `internal_error`;
+- `invalid`, `unsupported_op`, `not_client`, `too_large`, `unknown_thread`, `thread_exists`, `unknown_project`, `project_removed`, `runtime_unavailable`, `unavailable`, `disk_full` (nothing more fits on the disk of the writer, and the command did not run), `busy`, `closed`, `stale_run`, `stale_attempt`, `unknown_item`, `already_dispatched`, `cancelled`, `unknown_request`, `bind_mismatch`, `choice_not_offered`, `scope_not_offered`, `unknown_rule`, `stale_rule`, `stale_question`, `invalid_answer`, `runtime_error`, `delivery_unknown`, `internal_error`;
 - the identity outcomes of §11 for authenticated senders: `bad_thread_id`, `missing_checkpoint`, `wrong_account`, `fork`;
 - secret operations: `stale_secret`, `expired`, `already_resolved`, `delivery_not_offered`. Secret and auto-resume commands can also return `not_target`;
 - `send` and `queue_edit` with a signed `notAfter` (§§5.2, 5.4, #918) also use `expired` (when `notAfter <= now`) and `invalid` (malformed `notAfter` or admission deadline more than `604,860,000` ms ahead);
@@ -2944,7 +2986,7 @@ The requesting device accepts a result only if all of the following hold:
 - its `replyTo` matches an outstanding command;
 - its envelope id equals the derived `res_…` id.
 
-The target persists the result before it acks the command (§5.1) and re-sends results whose enqueue the service has not confirmed on every new session. In split mode it also retries `mailbox_full` on the current session (§11.13). The `ack` and `queued` messages only acknowledge transport. Results expire with the mailbox (7 days, §9).
+The target persists the result before it acks the command (§5.1) and re-sends results whose enqueue the service has not confirmed on every new session. In split mode it also retries `mailbox_full` on the current session (§11.13). The Rust writer sends unconfirmed results slowly: at most 20 a second in all, and to a mailbox that was full only one at a time, 1 to 60 seconds apart, until one is taken or the device comes back. It does not keep the results of list operations. The `ack` and `queued` messages only acknowledge transport. Results expire with the mailbox (7 days, §9).
 
 
 **Conformance cases for §§3.4 and 5.1–5.5.**
@@ -3527,6 +3569,33 @@ under a newly confirmed command. Readers must fall back to generic copy for
 a future token within the syntax above. Reject a malformed value, any other
 extra field, and `detail` on a success, indeterminate result, refusal with
 another reason, or reply to a request without the opt-in.
+
+#### 5.6.4 Uncommitted changes in a thread's folder
+
+`file_change` records (§3.3) hold only what a runtime's edit tool reported. A file that a shell command
+wrote has none, and a `command` record does not say which files it changed. A client asks for the
+state of the folder instead, and only while the person looks at it.
+
+**Meaning.** The answer is Git's view of the thread's worktree or project folder at that moment. It does not say who
+changed a file: it can hold changes of the person, of another thread in the same folder, or from before the
+thread. A client MUST say so and MUST NOT mix it with the thread's own edits. Committed changes are not in it.
+
+**Requests.** Only a client device can send them, to the thread's writer. They change nothing and are never
+kept for a later retry.
+
+- `git.status { thread }` answers with `branch`, `dirty`, `entries: [{ status, path }]`, `porcelain` and
+  `truncated`. `status` is the two-letter code of `git status --porcelain=v1`. Each new file has its own entry, and a
+  rename is a deletion and a new file. At most 500 entries are sent.
+- `git.diff { thread, path?, base?, staged? }` answers with `diff`, `staged`, `bytes` and `truncated`. `base` names a
+  commit; without it the diff is against the index. A `path` that Git neither tracks nor ignores comes as an added
+  file. A binary file has Git's line `Binary files … differ` and no content. The diff is cut at 256 KiB.
+
+**What stays out.** Paths are relative to the thread's folder, and nothing outside it is listed when it is only a
+part of a repository. Ignored files are not listed. Names on the denylist of §5.6 are left out of both answers, and a
+`path` that names one is refused with `denied`. A `path` is taken literally, never as a pattern.
+
+**Refusals.** `not_a_repo` when the folder does not use Git, `invalid_path`, `denied`, `invalid_base`, and
+`unavailable` when Git took longer than five seconds.
 
 ### 5.7 Usage limits and auto-resume
 
@@ -5324,7 +5393,7 @@ only deleted what a move left behind still answers `movedTo`. A decision that no
 
 ## 6. Multi-writer thread state (`meta`)
 
-Fields any client may change: `title`, `pinned`, `archived`, `readUpTo`, `movedTo`, `draft`, `contextEdits`.
+Fields any client may change: `title`, `pinned`, `archived`, `workStatus`, `group`, `readUpTo`, `movedTo`, `draft`, `contextEdits`, `ticketMark`.
 
 ```json
 { "v": 0, "t": "meta", "thread": "thr_8f3k2m", "author": "dev_mac…", "key": "k1", "nonce": "…", "ct": "…", "sig": "…" }
@@ -5346,6 +5415,9 @@ Body: `{ "field": "title", "value": "支付回调偶发 500", "hlc": { "wall": 1
 - **Fields.**
   - `title` is a string of at most 200 characters, or `null`.
   - `pinned` and `archived` are booleans.
+  - `workStatus` is `todo`, `in_progress`, `review`, `done` or `null`. Clients show a thread marked `done` as finished until it has a newer reply, and one marked otherwise as not finished.
+  - `group` is the name of the group that the thread's task is in, inside its project: one line of at most 64 characters, or `null`. A group exists as long as something names it.
+  - `ticketMark:<ticketId>` is on a project's main chat and is `{ done, group }` for one of its tickets, or `null`. The thread started from the ticket takes over its `group` until it has one of its own.
   - `movedTo` is the ID of the thread that carries this one on (§5.17).
   - `draft:<deviceId>` is `{ text, refs, attachments }` with `text` of at most 65,536 UTF-8 bytes, or `null` to clear it. A `draft:` field whose device differs from the envelope `author` is dropped.
   - `contextEdits:<deviceId>` is a list of at most 256 edits (§5.18) in at most 256 KiB of canonical JSON, or `null`. Like a draft, it must belong to the envelope `author`, and so must each `dev` in it.
@@ -5361,7 +5433,7 @@ Body: `{ "field": "title", "value": "支付回调偶发 500", "hlc": { "wall": 1
 - **Negotiation and trust.** A relay that implements this extension advertises `metaResume: true` in `welcome` on §11.10 device sockets. To opt in, a client includes `metaResume: { id, after }` in `sub` instead of `meta: true`. `id` is a fresh 16-byte base64url subscription identifier and `after` is the client's durable metadata cursor. Existing subscribers and the closed `meta` envelope are unchanged. The account and recipient are bound by device authentication; the client's verified WSS relay endpoint authenticates the control messages below. Plain WS uses the existing loopback exception only. Control messages authenticate relay assertions about storage and ordering. Metadata values still require independent §6 client signatures and decryption. A malicious relay can withhold messages or equivocate between clients.
 - **Cursor.** A cursor is `{ seq, hash }`, with safe nonnegative `seq` and a base64url SHA-256 digest. The empty cursor is seq 0 with 32 zero bytes. Within an account and thread, metadata rows have immutable consecutive positions starting at 1. For the exact compact UTF-8 envelope bytes `B` stored at position `seq`, the hash is SHA-256 of `JCS(["bosun/meta-log/v0", account, thread, seq, prev, digest])`; `prev` is the preceding cursor hash and `digest` is base64url SHA-256 of `B`. Before advertising support, the relay assigns positions to retained legacy rows in their existing thread order. A state snapshot may supply independently signed metadata but never advances this relay cursor. The relay retains the resumable prefix unless §6.0.2 advances its base.
 - **Paged replay.** The relay checks the supplied cursor against its stored prefix before starting. An unknown, ahead-of-head or different-hash cursor produces `{ v:0, t:"meta_reset_required", thread, id }`; the client stops that subscription, keeps the cursor and verified cache, and reports recovery required. The closed frame includes `checkpoint` only for compacted-prefix recovery negotiated under §6.0.2. After record catch-up, a metadata page sends up to 16 original `meta` envelopes in position order with at most 2 MiB of encoded envelope bytes, then `{ v:0, t:"meta_page_end", thread, id, after, next, head, count }`. `next.seq == after.seq + count`. `head` is the metadata head sampled in the same thread actor step and is at or ahead of `next`. An empty page at the head is valid. The client checks the page identifiers, count, bounds, cursor continuity and computed hash. Equal cursor sequences must have equal hashes. It atomically persists the verified proofs, retained deferrals and `next`, then sends `{ v:0, t:"meta_page_ack", thread, id, next }`. A verifier may drop a known unusable proof under §6 while advancing across the authenticated row bytes. An unresolved device-list checkpoint or an invalid page stops progress. The relay sends no next page for that subscription until the exact ACK; §9.1 applies across all subscriptions on the socket.
-- **Handoff and live.** A record `page_end` with `more:false` ends only the record leg. The client applies these records before acknowledging a metadata page. On a metadata ACK the thread actor compares both delivered heads with current durable heads. If either advanced, the relay sends the necessary record leg and/or metadata pages from their existing cursors. When both match, the relay emits `{ v:0, t:"meta_live", thread, id, records: { epoch, seq, hash } | null, meta: next }` and switches that subscription to live in the same actor step. The record head is null for an empty thread. The client verifies both positions against its committed cursors before admitting live traffic. The relay sends later metadata to all opted-in live subscribers, including the publisher, as the original envelope followed by a one-row `meta_page_end`. The client commits live proof and cursor together as for replay; live pages need no ACK. All required messages close on send failure under §9.1. Reconnecting uses the last committed pair of cursors; in-flight pages and transient frames need no replay queue.
+- **Handoff and live.** A record `page_end` with `more:false` ends only the record leg. The client applies these records before acknowledging a metadata page. On a metadata ACK the thread actor compares both delivered heads with current durable heads. If either advanced, the relay sends the necessary record leg and/or metadata pages from their existing cursors. Records that arrived during the acknowledgement need no further metadata page: once they are sent, both heads match. When both match, the relay emits `{ v:0, t:"meta_live", thread, id, records: { epoch, seq, hash } | null, meta: next }` and switches that subscription to live in the same actor step. The record head is null for an empty thread. The client verifies both positions against its committed cursors before admitting live traffic. The relay sends later metadata to all opted-in live subscribers, including the publisher, as the original envelope followed by a one-row `meta_page_end`. The client commits live proof and cursor together as for replay; live pages need no ACK. All required messages close on send failure under §9.1. Reconnecting uses the last committed pair of cursors; in-flight pages and transient frames need no replay queue.
 - **Publish and retry.** After `meta_live`, the client may publish on the opted-in thread subscription. The relay answers a durable append of a `meta` proof with `{ v:0, t:"meta_stored", thread, digest, at, duplicate }`. `digest` is SHA-256 of the exact submitted bytes (base64url) and `at` is the row's cursor. The relay deduplicates within account, thread and author by this digest, preserving the first position and returning it on an exact retry. It checks active device, author signature and thread access before any receipt. Under §11.9 a proof already committed before rotation may be acknowledged again after the client's write suspension ends. A first append under a retired key is rejected with `stale_key`. The client queues the exact signed bytes durably before first send and suspends send and retry under §11.9. Only a matching receipt confirms delivery. A receipt does not advance catch-up. The client records the receipt and retires the outbox row atomically. It retains the receipt until the stream verifies that exact proof and cursor. A divergent position or a replay head behind a retained receipt requires recovery. A missing or mismatched receipt leaves delivery uncertain; an ACK for one proof does not retire another.
 - **Definitive retired-key rejection (#267).** On an authenticated device socket, a capable relay advertises `metaReject: true` alongside `metaResume: true` in `welcome`. A client opts in by sending `metaResume: { id, after, reject: true }` for that thread. The client uses `reject: true` only after the advertisement. A subscription without this opt-in receives only the generic `stale_key` error for a refused stale-key append. This leaves the subscription's ordinary receipt behavior intact.
 - **Decision and binding.** In one thread-actor step the relay looks up the exact submitted digest in the account and thread, then verifies active device membership, the author's identity and signature, thread access, and the live subscription before emitting a publication outcome. An authorized lookup hit returns the original-position `meta_stored` receipt even after rotation. The relay checks the active record key for a first append. The relay confirms retirement against an earlier committed epoch under the key granted to the author. If the proof is definitively unstored and uses that retired key, the opted-in response is the closed frame `{ v:0, t:"meta_rejected", thread, id, digest, reason:"stale_key" }`. The closed reason set is `stale_key` (terminal) and, only with §6.0.2 negotiation, `outcome_unknown` (non-terminal). The `id` comes from the active subscription and `digest` hashes the exact submitted bytes. Authorization errors and ambiguous failures use the ordinary error or disconnect path and carry no definitive publication outcome.
@@ -5416,13 +5488,13 @@ Account-level settings (chat defaults, default reply target, notification prefer
 
   | Field | Accepted value | Effective default when absent or reset |
   |---|---|---|
-  | `settings.chat.defaultPermissionMode` | `PermissionMode` (§5.3) or `null` | `"approval_required"` for new threads. |
+  | `settings.chat.defaultPermissionMode` | `PermissionMode` (§5.3) or `null` | `"auto_edit"` for new threads. |
   | `settings.chat.usageLimit.onLimit` | `"ask"`, `"auto"`, or `null` | `"ask"` leaves new pauses unscheduled. |
   | `settings.chat.usageLimit.subtasks` | `"on"`, `"off"`, or `null` | `"on"` includes child attempts when the mode is `"auto"`. |
   | `settings.storage.s3` | `UserS3StorageConfig` (v1 object below) or `null` | Relay/account default blob store (§3.6). |
 
   Writers reject other values. Readers treat an invalid winner as absent.
-New threads then default to `approval_required`, and limit scheduling
+New threads then default to `auto_edit`, and limit scheduling
 defaults to `ask` as specified in §5.7. The device-local usage reminder is the reminder control in Desktop-Usage-Limit, section D3; it has no synced field. D3 uses the same signed `acct` envelope and key cutover as the other settings.
 
   **`settings.storage.s3` (v1 schema, rc7).** Encrypted under the account key inside `acct` (never visible to the relay or account service, and never readable by unapproved devices). Its canonical JSON encoding MUST fit within the 16 KiB `value` bound. `null` clears the configuration.
@@ -5445,7 +5517,7 @@ defaults to `ask` as specified in §5.7. The device-local usage reminder is the 
   | `keyRotatedAt` | optional safe integer `>= 0` | Milliseconds since Unix epoch when credentials were last saved or rotated; drives post-revocation key-rotation reminders. |
 
   - **Unknown fields and versioning.** Writers MUST reject unknown properties, out-of-bounds values, and blocked endpoints. Readers resolve LWW across verified envelopes within the 16 KiB budget before interpreting the winner: on `v: 1`, readers MUST ignore unknown additive properties; if `v !== 1` or any required property is invalid, readers MUST NOT crash and MUST treat the winner as `unsupported` (shadowing older values, prompting `需要更新 Bosun`).
-  - **Slot test vector.** Under the fixture account key `k1` (`secret` = `0x22` × 32 in `packages/identity/src/fixture.ts`), `slot("settings.storage.s3")` = `"slt_6h742qwy5crk3qabjzraszr5eo"`.
+  - **Slot test vector.** Under the fixture account key `k1` (`secret` = `0x42` × 32 in `packages/identity/src/fixture.ts`), `slot("settings.storage.s3")` = `"slt_6h742qwy5crk3qabjzraszr5eo"`.
 - **Authors.** Only an active **client** authors `acct`. Readers drop envelopes from machines, unknown or revoked devices, and keys not committed in the list.
 - **Relay.** Before storing, the relay checks that `author` is the socket's device and an active client of the account, that `key` is committed, and that `sig` verifies.
   - It keeps one row per `(account, slot, author)` and replaces it only by **compare-and-replace on `rev`**. A higher `rev` replaces the row. A lower `rev` is rejected with `stale`. An equal `rev` with identical bytes answers `duplicate`, and an equal `rev` with different bytes is rejected with `conflict` and the stored row is kept.
@@ -5456,6 +5528,18 @@ defaults to `ask` as specified in §5.7. The device-local usage reminder is the 
   - Each client republishes the current value of every field it has set, resets included, under the new key and slots. Each republished row starts at `rev` 1 under its new slot.
   - Readers merge every envelope they can verify and decrypt, whatever the key, so pre-cutover values stay valid during migration.
   - **v0 retains every row under an older key indefinitely.** Old-key rows are never retired, so an interrupted migration can always resume and no setting or reset is lost. Retirement waits for a later contract that defines durable per-row migration completion.
+
+#### 6.1.1 Device profile (`settings.device.profile`)
+
+Each client tells the other clients of the account what it is called. The name uses the `acct` envelope, encryption, slot and relay rules above, so the relay sees neither the name nor that the row is one.
+
+- **Value.** `{ "name", "platform" }`. Both are 1–256 bytes of UTF-8 without surrounding white space, control characters or bidirectional controls. Writers send exactly these fields and never `null`. Readers ignore other fields, and drop a row whose `name` or `platform` breaks these rules.
+- **One value per author.** This field is not merged across authors. A row names its `author` and no other device, so a client cannot rename another one. Within one account key the highest `rev` wins. Across keys, where `rev` starts again, the later `hlc` wins. The value only labels a device, so the clock bound of §6 does not apply.
+- **Content.** The desktop app sends the computer's name and system. A browser cannot read that name, so it sends the browser and the system. Machines are named by discovery (§11.5) and write no profile.
+- **Publishing.** After the last `accts_end` of a connection, a client writes its profile if its own row under the active account key is missing or differs. `rev` is one more than the highest it has stored or received for that key, and is stored before sending. This also covers key cutover and devices that joined before profiles existed.
+- **Display.** A name is a claim of that device. Lists keep showing the security code derived from its keys. A client without a profile is shown as unnamed.
+- **Older clients** drop these rows as an unknown setting.
+- **Slot test vector.** Under the fixture account key `k1`, `slot("settings.device.profile")` = `"slt_6jp7grgfe44vtdk6kxpwxn27zg"`.
 
 ## 7. Catch-up, snapshots and epochs
 
@@ -5765,7 +5849,7 @@ workspaces (§5.2.1).
 - **When cancel becomes terminal**:
   - In **every** case the parent writes `cancelling` first. A missing ack is not evidence that a spawn never started: the target may have received and started it just before disconnecting.
   - The **only** shortcut: if the relay can prove the `task_spawn` was never delivered and atomically revokes it (relay `revoke {cmd id}` succeeds because the command is still undelivered in the target's mailbox), the parent moves `cancelling → cancelled` immediately, recording the revoke as the terminal proof. If the revoke fails (already delivered), the parent stays in `cancelling`.
-  - Otherwise the attempt leaves `cancelling` **only with a terminal ack from the target**, and the parent records that ack as-is: `cancelled`, or `done` / `failed` if the child finished before it processed the cancel (keeping its `result` or `failure`), or `declined` / `not_started` if the target had already declined it at `pending_policy` or found it could not start before the cancel arrived (keeping its `reason`). These are the cancellation races; the target's authoritative outcome always wins over the parent's intent. A timeout never proves the child stopped. While the target is offline the card shows `cancelling` with the target's offline indicator and last contact time.
+  - Otherwise the attempt leaves `cancelling` **only with a terminal ack from the target**, and the parent records that ack as-is: `cancelled`, or `done` / `failed` if the child finished before it processed the cancel (keeping its `result` or `failure`), or `declined` / `not_started` if the target had already declined it at `pending_policy` or found it could not start before the cancel arrived (keeping its `reason`). These are the cancellation races; the target's authoritative outcome always wins over the parent's intent. A timeout never proves the child stopped. While the target is offline nothing can arrive, so the card stops waiting and shows `cancelled`. The target still gets the cancel when it is back.
   - **Cancel intent outlives the mailbox expiry.** The parent keeps the cancel durably and re-sends `task_cancel` whenever the target comes back (presence change) and at least every 24 h, until a terminal ack arrives; it never relies on a single mailbox entry, whose 7-day expiry (§9) could otherwise drop the only cancel during a long outage. The target's tombstone (kept until it has acked a terminal state, and at least 7 days) makes the cancel idempotent.
 
 Example — cancel before delivery:
@@ -5874,7 +5958,7 @@ A child agent may stop to ask the user something that is not a tool permission: 
 - **Answering from the parent card** sends an `answer` command **signed by the user's client device**, addressed to the target machine, with `origin: "user"`. The user never has to open the child session to answer.
 - **Provenance is part of every `user_message`.** `data.origin` is `"user"` (typed on a client; `data.from` is the client device id and the command signature is verified) or `"agent"` (sent by a parent agent through `task_send`/`spawn_task`; `data.from` is the parent thread id). bosund passes the provenance to the child runtime explicitly (a short header in the delivered turn: `[from the user via <device>]` or `[from the parent agent in <thread>]`), so a child can tell a relayed request from the user's own words and apply its own approval policy accordingly. A parent agent can never produce an `origin: "user"` message. Follow-ups and peer messages to an attempt the person gave up on (§8.1b) are `closed`.
 - **Answers are bound** like approvals: the signed `answer` carries the child `question` item id, `request` and `bind` (`sha256(canonical({request, questions, runtimeGen}))` over the full `questions` array, §3.3; fields in 5.2), so it cannot be replayed onto a different question. The target verifies the same way whether the answer was typed in the child thread or on the parent's card.
-- **`task_send` is never an answer.** An ordinary `task_send` (from the user or the parent agent) is delivered as a follow-up `user_message` with its provenance; it does not resolve a pending `question` and does not move the task out of `waiting_input`. Only a verified `answer` does.
+- **`task_send` answers only the question it names.** A question that a subtask asked with its report is an open question of the task card (`openQuestions`: `id`, `text`, `options`). A client answers it with a `task_send` that carries that id as `question`: the question closes, the task leaves `waiting_input` when no other question is open, and the subtask gets the answer as its next message. A question that is already answered is refused with `stale_question`. An ordinary `task_send` (from the user or the parent agent) is delivered as a follow-up `user_message` with its provenance; it does not resolve a pending `question` and does not move the task out of `waiting_input`. For a question in the session of the subtask, only a verified `answer` does.
 
 #### 8.3.1 Signed client follow-up admission (#208)
 
@@ -6008,7 +6092,7 @@ A mode is never widened (hard rule 4).
 
 | Tool | Input | Result |
 |---|---|---|
-| `list_targets` | `{}` | `{ machines: [{ device, name, online, lastSeen, runtimes: [{ id, models, loggedIn, limited }], projects: [{ id, name, remote? }], policy: "accept" \| "ask" \| "reject" \| "unknown" }] }`, from verified discovery records (§11.5). `policy` is the target's published decision toward this machine (§8.6). The calling machine is listed too. A runtime that runs only under a profile (§5.3) is listed only when the target advertises `taskProfileChildren: true` and that runtime's subtask profile in `runtimes[].profiles`, lists a project, publishes a decision of `ask` or `accept` for the source and has no known cap below `approval_required`; its entry adds `profile` (the profile id) and `userApproval: true`, meaning every spawn to it waits for a client's approval in the calling thread (Profile subtasks below). |
+| `list_targets` | `{}` | `{ machines: [{ device, name, online, lastSeen, runtimes: [{ id, models, loggedIn, limited }], projects: [{ id, name, remote? }], policy: "accept" \| "ask" \| "reject" \| "unknown" }] }`, from verified discovery records (§11.5). `policy` is the target's published decision toward this machine (§8.6). The calling machine is listed too. A runtime that runs only under a profile (§5.3) is listed only when the target advertises `taskProfileChildren: true` and that runtime's subtask profile in `runtimes[].profiles`, lists a project, publishes a decision of `ask` or `accept` for the source and has no known cap below `approval_required`; its entry adds `profile` (the profile id) and `userApproval: true`, meaning a spawn to it waits for a client's approval in the calling thread where the thread's mode asks (Profile subtasks below). |
 | `spawn_task` | `{ target, project, runtime, model?, mode?, text, refs?, attachments?, dependsOn?, include?, isolation?, workspace?, base?, returns? }` | `{ task, attempt, state }`, returned at once. The work proceeds asynchronously (§8.1). `project` must be a published target project id. See §8.4.1 for isolation, §8.5 for dependencies, §8.7 for structured results and §8.8 for queueing. |
 | `task_status` | `{ tasks: [task…] (1–32), wait?: { until: "any" \| "all", timeoutSec } }` | `{ tasks: [{ task, attempt, state, reason?, pending?, limit?, result?, resultFormat?, resultOverflow?, failure?, thread, blockedBy?, supersedes?, isolation?, breaker?, queue?, lifecycle?, delivered, reread?, updatedAt }], timedOut? }`. The new fields use the card shapes in §§8.7–8.8. `thread` is null until a child thread id has been assigned. |
 | `submit_task_result` | `{ result }` (one JSON value) | `{ accepted: true }` or the bounded validation error in §8.7. Available only to the structured child. |
@@ -6027,7 +6111,8 @@ A mode is never widened (hard rule 4).
 
 **Approval of delegated actions.**
 - **`read_only` caller.** `spawn_task`, `retry_task` and `send_to_task` are refused with `read_only`. `list_targets`, `task_status`, `read_ref` and `cancel_task` of the caller's own tasks are allowed. Reporting with `submit_task_result` is allowed for the authenticated structured child in every mode.
-- **`approval_required` or `auto_edit` caller.** Each `spawn_task`, `retry_task` or `send_to_task` raises an `approval_request` in the parent thread with `type: "tool"`. Its `action` is `{ server: "bosun", name, input }`, where `input` is the **fully resolved action** as it will be sent:
+- **`auto_edit` caller.** Calls proceed without approval, for every runtime, project, machine and number of subtasks, within the inherited ceiling and the target's accept policy. Three things still ask: a subtask of `dsh`, the person's own `ask` policy for tasks on the target machine, and a retry of a task that the person declined.
+- **`approval_required` caller.** Each `spawn_task`, `retry_task` or `send_to_task` raises an `approval_request` in the parent thread with `type: "tool"`. Its `action` is `{ server: "bosun", name, input }`, where `input` is the **fully resolved action** as it will be sent:
   - `target`, `attempt`, `project`, `runtime`, `model`;
   - the effective `mode`;
   - the final `text`, including materialized dependency results (§8.5);
@@ -6040,13 +6125,17 @@ A mode is never widened (hard rule 4).
 - **Scope of an approval.** An approval covers that one attempt and that one send. It never follows a task onto a new attempt.
 - **User retry.** A signed user retry (§8.8) approves exactly one attempt: the one it creates. It is never raised as a parent-thread approval and no agent tool can send it. An automatic retry of that attempt is a new attempt under the parent thread's authority and needs approval as above. A user retry of an attempt whose runtime runs only under a profile carries the profile in its signed action (§8.8) and is the source consent for the attempt it creates.
 - **Dependent tasks** are approved when they dispatch, over their final materialized text (§8.5), not when they are created.
-- **`full_access` caller.** Calls proceed without approval within the inherited ceiling and target accept policy, except for profile spawns below. Decode legacy `auto` as `auto_edit` (§5.3).
+- **`full_access` caller.** Calls proceed without approval within the inherited ceiling and target accept policy. Decode legacy `auto` as `auto_edit` (§5.3).
 
 **Profile subtasks.** DSH runs only under `dsh_native_default` (§§5.3,
-10.4). agy is not offered as a subtask runtime in this version: `list_targets`
-never lists it, and a `spawn_task`, `spawn_tasks` entry or `retry_task`
-naming it returns `unsupported_target` before any approval or dispatch
-(§10.5). The agent never passes a profile. On every path (`spawn_task`,
+10.4). The Rust writer offers agy as a subtask runtime under
+`agy_native_default`. Whether it needs the source consent below depends on
+the parent's mode, as for Claude and Codex subtasks. Where a card is shown,
+it says that agy can act without asking Bosun. To another machine it is
+sent as `approval_required` unless the target's `permissionCaps` has an
+`agy` entry. A writer that does not offer it never lists it in
+`list_targets` and returns `unsupported_target` before any approval or
+dispatch. The agent never passes a profile. On every path (`spawn_task`,
 `spawn_tasks`, `retry_task`, reassign, dependent dispatch and automatic
 retry) the source resolves the attempt's profile from the runtime the
 attempt runs on and drops any profile an earlier attempt carried.
@@ -6065,8 +6154,11 @@ attempt runs on and drops any profile an earlier attempt carried.
   its inherited ceiling, the requested `mode` or the target cap is
   `read_only`, the source refuses with `unsupported_target`; a wider one
   is narrowed to `approval_required`.
-- **Source consent.** The spawn approval is always raised for a profile
-  attempt, including for a `full_access` caller. Its action `input`
+- **Source consent.** For DSH, the spawn approval is always raised for a
+  profile attempt, whatever the caller's mode and also on its own machine.
+  For agy it is raised when a Claude or Codex subtask would raise it: in an
+  `approval_required` thread, by an `ask` policy of the machine, and on a
+  retry after a decline. Its action `input`
   includes `profile`, and the `approval_request` carries the same
   `profile` beside the action. A signed `approve` must carry `profile`
   equal to it; a missing or different value is `bind_mismatch`, and so is
@@ -6082,7 +6174,7 @@ attempt runs on and drops any profile an earlier attempt carried.
   another attempt, so an automatic retry or a dependent raises its own
   approval.
 - **Batch.** All profile entries of one `spawn_tasks` call name the same
-  profile (`invalid` otherwise). Its approval always requires a client
+  profile (`invalid` otherwise). Its approval, where one is raised, requires a client
   signature, its action `input` names that profile once, and it is the
   consent for the batch's profile roots. Each profile dependent gets its
   own approval when it is ready to dispatch.
@@ -6316,7 +6408,7 @@ Each machine decides what it accepts from each other machine. The policy is loca
     `dsh_native_default`; an unknown id, including `agy_native_default`,
     is `invalid`.
 
-  The defaults are `ask` for other machines and `accept` for the machine itself, with `maxMode: "approval_required"`, all registered projects and all runtimes.
+  The default is `accept`, for the machine itself and for the other machines of the account, until the person chooses otherwise. An earlier writer asked about other machines. It comes with `maxMode: "approval_required"`, all registered projects and all runtimes.
 - **`policy_set`** (client op; a **sensitive operation** under §11.2 checkpoint and freeze rules).
   - Shape: `{ op: "policy_set", source | "default", decision, maxMode, projects, runtimes, profiles?, ifRevision }`, exactly six or seven body fields. A command without `profiles` keeps the rule's stored list, so an earlier client's edit never removes one. A target that does not implement profile subtasks rejects the seventh field with `invalid`; a client sends it only to a target that advertises `taskProfileChildren` (§11.5).
   - It applies only if the current revision equals `ifRevision`, and is otherwise rejected with `stale_revision`.
@@ -6328,10 +6420,11 @@ Each machine decides what it accepts from each other machine. The policy is loca
   - **Immediate rejection.** `reject`, or a project or runtime outside the policy, gives `task_ack { state: "not_started", reason: "policy_rejected" | "project_not_allowed" | "runtime_not_allowed" }`. This uses the `requested`/`not_delivered → not_started` edge.
   - **`ask`** gives `pending_policy`. Clients see it on an incoming-task card (below).
   - **`accept`** proceeds.
-  - **Profile spawns.** A target that implements profile subtasks admits a spawn for a runtime that runs only under a profile (§5.3) only as `orchestrationVersion: 2`, or as `orchestrationVersion: 3` for an exact start (§8.4.1), naming that runtime's subtask profile; this version admits only DSH under `dsh_native_default`; a spawn naming `agy`, with or without a profile, never starts. A version-2 spawn that names any other runtime, has no `profile`, or names a different profile, a version-3 spawn that names a profile other than its runtime's subtask profile, or a version-1 spawn that names a profile, ends `not_started` with `invalid_schema`. For spawns that pass schema checks, the immediate rejections above apply first. An otherwise eligible version-1 or version-3 DSH spawn without a profile ends `not_started` with `runtime_not_allowed`. The same outcome applies when the operator disabled the profile (§11.5), the spawn mode differs from `approval_required`, or the effective cap is below `approval_required`. After rejecting inactive
+  - **Profile spawns.** A target that implements profile subtasks admits a spawn for a runtime that runs only under a profile (§5.3) only as `orchestrationVersion: 2`, or as `orchestrationVersion: 3` for an exact start (§8.4.1), naming that runtime's subtask profile; this version admits only DSH under `dsh_native_default`; the Rust writer also starts `agy` under `agy_native_default` (§8.4), in any effective mode but `read_only`. A version-2 spawn that names any other runtime, has no `profile`, or names a different profile, a version-3 spawn that names a profile other than its runtime's subtask profile, or a version-1 spawn that names a profile, ends `not_started` with `invalid_schema`. For spawns that pass schema checks, the immediate rejections above apply first. An otherwise eligible version-1 or version-3 DSH spawn without a profile ends `not_started` with `runtime_not_allowed`. The same outcome applies when the operator disabled the profile (§11.5), the spawn mode differs from `approval_required`, or the effective cap is below `approval_required`. After rejecting inactive
     machines, reject rules, disallowed projects or runtimes, unavailable
     profiles and insufficient ceilings, a matching profile entry follows
-    the rule's decision. Without a matching profile entry, an otherwise
+    the rule's decision, and so does an `agy` attempt at the Rust writer
+    without one. Otherwise, without a matching profile entry, an otherwise
     eligible rule whose runtime list contains `dsh` or is `all` may only
     offer `ask`. Launch requires a current signed accept-once decision
     bound to the exact attempt, spawn digest, profile and policy revision,
@@ -6602,8 +6695,8 @@ of the exact text sent to the ended attempt; `attachments`, `refs`,
 done and never-sent attempts have no `R`. The writer publishes `R` on the
 task card, recomputes it when applying the command, and rejects with
 the ordered reasons in §5.5. An ineligible attempt shape or digest
-mismatch returns `bind_mismatch`. An unresolved default returns
-`runtime_unavailable`. A changed digest triggers a card refresh. A refusal spends no retry, changes no attempt state and touches no workspace resource. A digest mismatch may re-emit the card, and the refusal is saved as the command's disposition, so the same command id returns it again.
+mismatch returns `bind_mismatch`. While the target publishes no default,
+`model` is `"default"` and the attempt again names no model. A changed digest triggers a card refresh. A refusal spends no retry, changes no attempt state and touches no workspace resource. A digest mismatch may re-emit the card, and the refusal is saved as the command's disposition, so the same command id returns it again.
 
 The `v` and `orchestrationVersion` of `R` are the version of the action, not of the spawn it leads to. A worktree retry is sent as spawn version 3 under either action version.
 
@@ -6869,7 +6962,7 @@ The live relay's connection and send-buffer limits are defined in §11.13.
 | --- | --- |
 | HTTP `400 upgrade failed` on `GET /ws` | The WebSocket upgrade was missing or invalid. Check the endpoint and send a valid WebSocket upgrade before retrying. |
 | HTTP `503` on `GET /ws` | The relay rejected the upgrade before opening a socket because it is draining or at its total connection limit. Retry with backoff. |
-| HTTP `503` on `GET /health` | The relay is draining admitted writes and is no longer ready for new WebSocket work. |
+| HTTP `503` on `GET /health` or `GET /health/ready` | The process is draining admitted writes, or cannot reach a store it needs, and is not ready for new WebSocket work. `GET /health/live` still returns `200`. |
 | `1013 relay connection limit` | The total connection limit was reached between checking the upgrade and opening the socket. Drop redundant connections and retry with backoff. |
 | `1013 token connection limit` | The token's connections are at capacity. Drop redundant connections or wait for a slot before reconnecting with backoff. |
 | `1013 message rate limit` | Slow message transmission, back off before reconnecting, and avoid repeating the burst. |
@@ -6879,6 +6972,8 @@ The live relay's connection and send-buffer limits are defined in §11.13.
 | `1001 heartbeat timeout` | The peer stopped responding or the send buffer stalled. Reconnect with backoff and resume. |
 | `1011 relay operation failed` | Reconnect with backoff. Check durable state before retrying work whose acknowledgement was lost. |
 | `1012 service restart` | Reconnect with backoff after the relay restarts and resume. |
+| `1012 resync` | This replica may have missed an event of another one. Reconnect with backoff and resume from the last applied position. |
+| `1013 not ready` | A message arrived before the handshake finished. Wait for `welcome`, then reconnect with backoff and send again. |
 | `4401 unauthorized` | Authentication failed before `welcome`. Correct `hello` or the token before retrying. |
 
 Treat other `1xxx` closes as retryable with backoff when the client still wants
@@ -6906,7 +7001,7 @@ JSON value from the request, so validate it before using it.
 | `from_mismatch` | The command sender does not match the authenticated device. |
 | `mailbox_full` | The account service declined the command before enqueue. Keep the matching command pending within the sender's retry limits (§11.13). |
 | `meta_upgrade_required` | Use negotiated §6.0.2 metadata subscription and publication for the compacted thread. Preserve pending proof bytes. |
-| `subscription_limit` | This subscription request exceeded the socket's subscription capacity. Keep the existing subscriptions and omit the rejected target from automatic retries. |
+| `subscription_limit` | This subscription request exceeded the socket's subscription capacity. Keep the existing subscriptions and omit the rejected target from automatic retries. A device that follows more threads than one socket takes opens further sockets with the same handshake and spreads its threads over them. Everything about a thread goes over the socket that follows it. The first socket alone handles commands, lists and presence. |
 
 Treat unknown error codes as terminal for that request and keep the socket
 open unless the relay closes it.
@@ -7279,12 +7374,13 @@ filesystem, command or network confinement for it.
   that every request agy sends needs an approval, not that every edit or
   command sends one. When a call of kind `edit`, `delete`, `move` or `execute` that
   sent no answerable request is reported `completed`, the Rust writer writes the
-  notice `agy_action_not_asked`, once per turn; the action has already
+  notice `agy_action_not_asked`, once per turn, unless the thread's `auto_edit`
+  would have let the call run without a card; the action has already
   happened, and nothing is stopped for it. Bosun configures no
   confinement. A client that authorizes the profile consents to this.
   Bosun's guarantees are limited to: (a) Bosun grants a request agy
   sends only with a client-device-signed approval bound to that exact
-  call; and (b) the writer stops the version when ACP reports that an
+  call or, in `auto_edit`, when that mode allows the call (Modes); and (b) the writer stops the version when ACP reports that an
   approved call was changed, that a call that asked was reported complete
   without a grant, or that a refused call was still reported running when
   its turn's result arrived (Quarantine).
@@ -7298,7 +7394,8 @@ filesystem, command or network confinement for it.
   only once Bosun writes `allow_once` for a request. Immediately before
   writing it, Bosun checks that the call has reported no completion, that
   the request is still the call's one outstanding request, that a card
-  was published for exactly that request and that no other grant for the
+  was published for exactly that request, or its call was classified as for a
+  card when the mode allows it, and that no other grant for the
   call is live; otherwise it answers `cancelled`. A
   grant belongs to that process, session and tool call ID, and is
   consumed by the call's first terminal status. A grant does not outlive
@@ -7385,7 +7482,8 @@ filesystem, command or network confinement for it.
   equals `rawInput.Path` as a string and, for `edit_file`, `diff.oldText`
   equals `rawInput.Target` and `diff.newText` equals
   `rawInput.Replacement`, or, for `write_file`, `diff.newText` equals
-  `rawInput.Content`. Any other edit request, including one whose diff
+  `rawInput.Content` (with `Append: true` that is only the text to add).
+  Any other edit request, including one whose diff
   disagrees with its input or one with a location that names another
   path, is not a known shape: it gets the generic card, and its grant is
   compared by its name, kind and input alone. The request is classified
@@ -7407,7 +7505,12 @@ filesystem, command or network confinement for it.
   `A + old + B` and its text after is `A + new + B`, or that with one
   `\n` appended at its end, for some `A` and `B`, with `old` and `new`
   the granted texts (an empty `old` is an insertion). For `write_file`
-  its new text is the granted one, which may have gained one trailing
+  with `Append: true` its text after must be its text before followed by
+  the granted text, which may have gained one trailing `\n`; an absent text
+  before is empty. When the text before is not empty and does not end in
+  `\n`, one `\n` must separate the two, and the granted text may have lost
+  its trailing `\n`: agy 1.6.4 reports such an append that way. For any
+  other `write_file` its new text is the granted one, which may have gained one trailing
   `\n`; its old text is not compared, because the file's prior content
   is not part of what was approved, and its card never presents the
   write as an update of known content: the change kind is `edit`, prior
@@ -7442,12 +7545,26 @@ filesystem, command or network confinement for it.
   loses the quarantine. A record applies only while the CLI reports that
   exact version. A saved quarantine survives restart: the stop lasts until
   the CLI reports another version, or a Bosun release that lists the
-  record as superseded. A record file that cannot be read stops every
+  record as superseded. The Rust writer records revision 2 and supersedes
+  the revision 1 records that name `write_file` and `edit`: revision 1 took
+  every completed append for a changed call. Such a record can't be told
+  from that of another changed `write_file`, which the check stops again
+  when it recurs. A record file that cannot be read stops every
   version until a later read or save finds it readable and valid again.
-- **Modes.** `read_only`, `auto_edit` and `full_access` are not offered:
-  `unsupported_setting` for create and `permission_mode_set`,
-  `unsupported_target` for a switch. A `read_only` ceiling refuses the
-  profile. agy is not admitted as a subtask in this version (§§8.4, 8.6).
+- **Modes.** The Rust writer runs agy in `approval_required` and
+  `auto_edit`; an absent mode is `auto_edit`. `read_only` and `full_access`
+  are not offered: `unsupported_setting` for create, `permission_mode_set`
+  and `thread_settings`. A switch narrows `full_access` to `auto_edit` and
+  refuses `read_only` with `unsupported_target`. A `read_only` ceiling
+  refuses the profile. In `auto_edit`, a request whose call the mode allows
+  by the rules that apply to every runtime (§5.3) is answered `allow_once`
+  at once, without a card; every other request gets its card. An edit is
+  allowed only for `edit_file` and `write_file`, when each diff shown names the
+  file of the input. The grant is checked like any other (Grant integrity).
+  The native mode stays `default`: `auto_edit` changes what Bosun answers,
+  not what agy asks. A writer advertises `auto_edit` for agy in
+  `permissionCaps` (§11.5); toward a writer that does not, only
+  `approval_required` is sent, for a thread or a subtask.
 - **Native mode.** After every open the adapter confirms native mode
   `default`. When the open reported another mode or none it sends
   `session/set_mode` and requires its result and a matching mode update;
@@ -7463,8 +7580,8 @@ filesystem, command or network confinement for it.
   handoff (§5.3), and approvals are refused. A rule that takes effect
   mid-turn stops granting, cancels the turn and every open request, and
   ends the run `cancelled` with notice `agy_rules_changed`. Cancellation
-  cannot undo an executed action. `allow` rules and remembered grants
-  are ignored for native grants.
+  cannot undo an executed action. In `approval_required`, `allow` rules and
+  remembered grants are ignored for native grants.
 - **Open.** `session/new` or `session/resume` with `cwd` and empty
   `mcpServers` (no Bosun MCP attachments); never `session/load`. A resume
   can reset the model, thought level and mode, so after every open and
@@ -7480,9 +7597,10 @@ filesystem, command or network confinement for it.
   every option has a non-empty `optionId`, the option IDs are distinct,
   and exactly one option has kind `allow_once` and exactly one
   `reject_once`; other option kinds may be present. Each answerable
-  request, whatever its tool call ID looks like, becomes one `tool` card bound to the full
+  request the thread's mode does not answer (Modes), whatever its tool call
+  ID looks like, becomes one `tool` card bound to the full
   execution-relevant action, the offered choices, native IDs and runtime
-  generation, with four exceptions, each answered `cancelled` without a
+  generation, unless `auto_edit` allows its call (Modes), with four further exceptions, each answered `cancelled` without a
   card. (a) One that arrives when no run is open and accepting requests
   (none is running, or the running one was interrupted or stopped), or
   while grants are refused (Rules, Quarantine); its call is tracked
@@ -7722,7 +7840,7 @@ The parent machine picks the child thread with the **target as writer** (`thread
 - One record per device, re-published whenever its inventory changes, with `seq` increasing per device. `key` is a committed account key. `ct` = XChaCha20-Poly1305(account key `key`, `nonce`, `JCS(inventory)`, AAD = `JCS(header)`); `sig` = Ed25519 by `author` over `sha256(JCS(header) || ct)`.
 - Inventory: `{ "name", "at", "runtimes"?: [...], "projects"?: [...], "permissionCaps"?: { runtimeId: PermissionCaps } }` (BOS-303 and BOS-210 define the arrays; readers ignore unknown fields). Names, runtimes, projects and permission capabilities are never cleartext.
 - The optional `developmentPortPreviews` advertises §5.8.1 only when its value is the literal boolean `true`. Missing or invalid values have no capability effect.
-- The optional `ownTaskDecision` (`accept`, `ask` or `reject`) says what a machine does with a task that one of its own threads starts in that thread's project: `accept` runs it without a question. It is the stored decision of the default rule, and `accept` while none was ever stored, although such a machine asks about other machines' tasks. It counts only from a machine, and any other value has no effect.
+- The optional `ownTaskDecision` (`accept`, `ask` or `reject`) says what a machine does with a task that one of its own threads starts in that thread's project: `accept` runs it without a question. It is the stored decision of the default rule, and `accept` while none was ever stored. It counts only from a machine, and any other value has no effect.
 - The optional `developmentPorts` (§5.8) and `taskPolicyPeerReset` (§5.13, literal `true`) count only from a machine. An invalid value has no effect.
 - The optional `directLan` advertises support for the private network path and its current endpoints (§11.13).
 - `scratchThreads: true` advertises §5.2.1. Missing or invalid values have no capability effect.
@@ -7735,9 +7853,10 @@ The parent machine picks the child thread with the **target as writer** (`thread
 - `threadDeletion: true` advertises §5.2.4. Only literal boolean `true` has
   capability effect. The writer also requires a capable account service (§7.1).
 - `permissionCaps` has at most one entry per advertised runtime and at
-  most three total (`claude`, `codex`, `dsh`). A writer publishes no
-  `agy` entry: earlier readers discard the whole map when it names a
-  runtime they do not list. Each value is closed:
+  most three total (`claude`, `codex` and either `dsh` or `agy`). The Rust
+  writer publishes an `agy` entry when it runs `agy` in `auto_edit` (§10.5).
+  Without one, a reader offers and sends only `approval_required` for `agy`.
+  Each value is closed:
   `modes` contains at most four unique canonical §5.3 modes, `scopes`
   at most five unique §5.3 scopes, `cap` is one canonical mode, and
   `rules` is a boolean. Modes above the cap invalidate the entry.
@@ -7799,15 +7918,15 @@ The parent machine picks the child thread with the **target as writer** (`thread
   runtime that runs only under a profile must also advertise that
   profile. `permissionCaps` keeps exactly its three keys. Nothing in an
   `agy` row, `taskProfileChildren` or `taskProfilePolicy` implies any
-  permission for an `agy` subtask.
-- **`runtimes[].buildState`.** Only on an `agy` row, and only while the
+  permission for an `agy` subtask from another machine.
+- **`runtimes[].buildState`.** Only on an `agy` or `claude` row, and only while the
   installed CLI cannot run: `outdated` when its reported version is below
-  the writer's supported minimum, `quarantined` when this writer stopped
+  the writer's supported minimum, and on an `agy` row `quarantined` when this writer stopped
   that version for its threads (§10.5), and `quarantine_unsaved` when it stopped it but
   could not save the record yet. A CLI whose reported version cannot be
   parsed cannot run and carries no `buildState`. Such a row also reports `healthy: false`
   and carries no `profiles`. A reader drops any other value and the field
-  on any other runtime. Older readers ignore it.
+  on any other runtime, and `quarantined` on a `claude` row. Older readers ignore it.
 - **`runtimes[].relaysQuestions`.** `true` on the `agy` row while the
   writer relays that CLI's questions (§10.5, Questions): `agyQuestions`
   is not turned off, and the version discovery read and the version
@@ -7821,7 +7940,9 @@ The parent machine picks the child thread with the **target as writer** (`thread
   reading of that runtime's quota failed. `at` is the time of the failure,
   and every window of the row is older. `reason` is `network`, `timeout`,
   `failed` (the CLI did not start or reported an error of its own),
-  `unreadable`, or `stopped` (reading cost tokens, so the writer reads no
+  `unreadable`, `outdated` (this version of the CLI cannot tell its quota),
+  `rate_limited` (the provider refuses to be asked so often, and no number
+  is known), or `stopped` (reading cost tokens, so the writer reads no
   more with that version). `retryAt` is present for as long as the writer
   answers a refresh by the person without asking the runtime, because they
   refreshed a moment ago; it asks by itself in between. The next good reading removes the field, and so
@@ -7833,6 +7954,17 @@ The parent machine picks the child thread with the **target as writer** (`thread
   takes an unknown `reason` as `failed`, marks the windows as cached with
   their `observedAt`, and never shows a missing window as zero. Older
   readers ignore the field.
+- **`runtimes[].quotaNone`.** `true` while the runtime answered that its
+  sign-in has no plan with a quota, such as an API key, and no window is
+  known. A client then says so instead of that it waits for numbers.
+- **`runtimes[].threadUsages`.** What at most 64 threads used that ran a
+  turn with this runtime most recently, newest first:
+  `{ threadId, at, total, turn }`. `total` covers the thread since the
+  writer began to count it, and `turn` its last turn, also while that turn
+  runs. Each is `{ input, output, cached, costUsd }`, where `input` holds
+  the cached part and `costUsd` is an estimate, or null when a model
+  has no known price. Only for a runtime that consent allows. Readers drop
+  a malformed entry, and older readers ignore the field.
 - **`nativeProfiles`.** The writer's local `config.json` setting is
   `true`, `false` or a list of profile ids; absent means every profile the
   writer implements, and any other value disables every profile. It is
@@ -8132,6 +8264,11 @@ to the `disc` envelope, the usage version, or the base bucket keys and limits.
   A candidate that fits exactly retains every eligible premium. One that
   exceeds the limit by one byte retains none.
 
+**Consent.** `usageConsent` is `{ decided, allowedRuntimes, revision }`. A writer reads the usage of every runtime
+until a person refuses it, also of one that is installed later. It keeps what was refused, publishes
+`decided: true` and lists each runtime that nobody refused. `machine_usage_consent_set` with a new `allowedRuntimes`
+refuses the runtimes known to that machine that the list leaves out.
+
 **Refreshing quota.** `{ op: "quota_refresh" }` asks the runtimes that §11.5.1 consent allows for their
 quota. The writer answers `accepted` when at least one of them answered, when none has a quota to tell, or after
 12 seconds. It answers `rejected` when none did: with `unavailable` when one failed, else with `rate_limited` when a
@@ -8207,6 +8344,10 @@ Git configuration does not change.
 **Project context edits.** A machine advertising `projectContextEdits: true` accepts `project_context_edit` and
 the `context` of a `send` (§5.18). Only literal boolean `true` from a machine counts.
 
+**A machine that left.** A machine that leaves the account while it is connected publishes one last inventory with
+`leftAccount: true`. Clients leave it out of the lists of machines in use, and keep its entry and its threads. The
+next inventory, which the machine publishes when it is back in the account, no longer has the field.
+
 **Moving threads.** A machine advertising `threadMove: true` accepts `thread_move` and the
 `continues` field of `thread_create` (§5.17). Only literal boolean `true` from a machine counts.
 
@@ -8225,6 +8366,10 @@ agent their title, state and conclusion, never messages. It sends them again onl
 agent links with the tool `link_thread`, and the other half goes to its machine as the machine op
 `project_link { chats, thread, links }`. The receiver accepts it only for a thread of the project
 whose main chat is in `chats`.
+
+**Uncommitted changes.** A machine advertising `workspaceChanges: true` answers `git.status` and `git.diff`
+as in §5.6.4. Older machines know both ops but do not leave out the names of §5.6, so a client MUST NOT
+ask them. Only literal boolean `true` from a machine counts.
 
 **Local folder registration (#738).** A desktop client can register a folder the person selects
 on that computer. Use `project-add.sock` in the existing private local pairing socket directory,
@@ -8703,7 +8848,7 @@ Pairing adds a device to an existing account.
 There are four modes, all ending in the same channel messages:
 - `code`: the joiner shows a QR code, a short code or six words, and the sponsor scans or types it.
 - `sponsor_invite`: the sponsor opens a rendezvous and the machine joins using a public locator. Both endpoints compare 6 digits.
-- `sas`: sign-in approval. The joiner is signed in, and both people-facing screens compare 6 digits.
+- `sas`: sign-in. The joiner is signed in to the account, and an online device of the account answers by itself (§11.8.1). Nobody compares or approves anything.
 - `local`: the same computer and OS user, over bosund's local socket.
 
 **Pairing code** (`code` mode). Single-use, expiring 5 minutes after it is shown.
@@ -8745,18 +8890,14 @@ These relay limits are only resource limits and do not bound a dishonest relay. 
    - The session binding is HTTPS `POST /v0/join-announcements` (HTTP loopback only). The request body is exactly the `join_announce` object above. Require the configured HTTP origin and a valid Better Auth session whose user owns an enabled relay account. The request cannot choose an account. `rv` is a canonical base64url 16-byte value, `device` is a device ID of the announced role, and `expiresAt` is an integer Unix-millisecond deadline in the future, no later than the matching open, unlinked pair room's deadline. For `role: "machine"`, `device` must be a canonical machine device id derived from the daemon signing key (§11.1), never a client device id reused by the CLI. The relay validates the ID syntax and rejects a known ID with a conflicting role. The sponsor validates derivation and role using the encrypted proof of possession (§11.2) before approval, since the ID text alone does not encode the role. The submitted device may already be active when retrying after a lost `pair_done`.
    - Deliver the exact validated object to open signed device-mode sockets in that account whose verified member is an active client, excluding the announced device. No device name or platform is sent. An authenticated `GET /v0/accounts` response for an existing account includes `sponsorOnline: boolean`, indicating whether it has an open signed active-client socket. The field is an availability hint. An unbound user still receives `null`.
    - Before fanout, atomically claim the rendezvous for announcement and charge one of at most five accepted announcements per account in a rolling hour. A rendezvous can be announced only once. Return `204` for an accepted announcement, `400 invalid` for a malformed payload, `401 unauthorized` for a missing or invalid session, `403 forbidden` for a wrong origin or unbound account (`403 disabled` for a disabled account), `409 no_sponsor` when no eligible client is online, `409 rv_busy` for an already announced or linked room, `410 expired` for a missing or expired room/deadline, or `429 rate_limit` for an exhausted quota. Failed checks do not fan out or consume quota. If a response or notification is lost, start with a fresh rendezvous. The HTTP operation grants no device-socket or data access.
-2. **Commit, then reveal.** The person picks a sponsor client, which joins the rendezvous. The joiner sends `commit = SHA-256(utf8("bosun/pair-commit/v0") ‖ Ya)` first, the sponsor sends `Yb`, and only then does the joiner send `Ya`. The sponsor aborts if `Ya` does not match `commit`. A relay must fix its shares before it sees the other side's share, so its chance of matching digits is one in a million per attempt.
-3. **Compare.** Both sides compute `sas = u32be(HKDF-SHA256(ISK, salt "bosun/pair-sas/v0", info "sas", 4)) mod 10^6` and show it as 6 digits. **Both** people-facing screens ask for confirmation:
-   - the joiner shows "确认数字与另一台设备一致";
-   - the sponsor shows "批准".
-
-   The sponsor sends `pair_offer` (step 1 below) only after its own confirmation. The joiner accepts `pair_offer` only after its own confirmation, and otherwise aborts. Either side's decline sends `pair_abort { reason: "declined" }`.
+2. **Commit, then reveal.** The first online sponsor joins the rendezvous (§11.8.1). The joiner sends `commit = SHA-256(utf8("bosun/pair-commit/v0") ‖ Ya)` first, the sponsor sends `Yb`, and only then does the joiner send `Ya`. The sponsor aborts if `Ya` does not match `commit`. The commitment keeps the transcript compatible with clients that show digits.
+3. **Go on.** Both sides send and accept `pair_offer` as soon as the handshake is done. The PRS is empty, so the handshake authenticates only the values in `CI`, and it does not detect a dishonest relay in the middle (§11.8.1, Trust). Clients up to 1.0.0-rc.10 compute `sas = u32be(HKDF-SHA256(ISK, salt "bosun/pair-sas/v0", info "sas", 4)) mod 10^6`, show it as 6 digits, and send or accept `pair_offer` only after a person has confirmed. The messages are the same, so old and new clients work with each other: the old side still asks, the new side does not. A decline is `pair_abort { reason: "declined" }`.
 
 **Machine registration extensions.**
-- Headless `bosun join` sign-in uses a relay-issued device-code flow. The CLI starts it against its configured HTTPS relay and shows a verification URL and a separate user code. The person signs in in a browser and explicitly approves the CLI sign-in there. The CLI polls using a distinct, high-entropy device credential over HTTPS (HTTP loopback only). The relay binds the result to the browser session's enabled existing account and the initiating machine id. The relay expires the challenge within five minutes, limits code attempts and polling, and permits one redemption. The resulting short-lived session is scoped to announcing that machine on that relay. The session and poll credential stay in CLI memory. Browser approval only authorizes the announcement. The signed existing client must still approve pairing.
-- For sign-in approval, a relay session for an existing account can announce a machine using the same admission and quota as a client. The sponsor must check that both the device and role in the encrypted request match the announcement before it solicits final approval. The relay may forward the device identifier and role, but never the hostname, platform, or inventory. Only signed, active clients of the session's account receive the notice. A pending notice expires with the room and grants no membership.
+- Headless `bosun join` sign-in uses a relay-issued device-code flow. The CLI starts it against its configured HTTPS relay and shows a verification URL and a separate user code. The person signs in in a browser and explicitly approves the CLI sign-in there. The CLI polls using a distinct, high-entropy device credential over HTTPS (HTTP loopback only). The relay binds the result to the browser session's enabled existing account and the initiating machine id. The relay expires the challenge within five minutes, limits code attempts and polling, and permits one redemption. The resulting short-lived session is scoped to announcing that machine on that relay. The session and poll credential stay in CLI memory. Browser approval only authorizes the announcement. A signed existing client adds the machine (§11.8.1).
+- For sign-in, a relay session for an existing account can announce a machine using the same admission and quota as a client. The sponsor must check that both the device and role in the encrypted request match the announcement before it adds the device. The relay may forward the device identifier and role, but never the hostname, platform, or inventory. Only signed, active clients of the session's account receive the notice. A pending notice expires with the room and grants no membership.
 - For a client-created invitation, the sponsor opens a fresh random 16-byte room using `pair_open`. The sponsor sets a local five-minute deadline from opening the room, capped by the relay deadline. On `rv_busy` opening the room, the sponsor draws a new random `rv` and publishes only the accepted locator. The CLI uses `pair_join` and remains the CPace initiator. The app can display a command carrying the canonical relay origin and public room identifier as separate arguments. The locator is public routing input and conveys no authority. No account ID, session, or secret travels in the command.
-- Invitation mode uses empty PRS and the same commit/reveal and two-sided SAS checks as sign-in approval. Its domain-separated CI sets mode to `sponsor_invite`, uses the canonical relay and room, and sets account and joiner to null. This mode accepts only an encrypted machine request. The sponsor pins the account to its verified list. After the joiner confirms the SAS and receives a valid encrypted `pair_offer`, it checks that the offered relay matches the configured canonical relay. It then displays that relay and the full offered account id (§11.1) as the account fingerprint. It sends `join_request` only after a second explicit local confirmation of those values, bound to that room and offer. A mismatch, refusal, or missing confirmation sends `pair_abort` if the channel is still open, and closes the room. The machine verifies the offered and completed checkpoints using the ordinary bootstrap before storing membership or publishing inventory.
+- Invitation mode uses empty PRS and the same commit/reveal as sign-in, and a two-sided SAS check. Its domain-separated CI sets mode to `sponsor_invite`, uses the canonical relay and room, and sets account and joiner to null. This mode accepts only an encrypted machine request. The sponsor pins the account to its verified list. After the joiner confirms the SAS and receives a valid encrypted `pair_offer`, it checks that the offered relay matches the configured canonical relay. It then displays that relay and the full offered account id (§11.1) as the account fingerprint. It sends `join_request` only after a second explicit local confirmation of those values, bound to that room and offer. A mismatch, refusal, or missing confirmation sends `pair_abort` if the channel is still open, and closes the room. The machine verifies the offered and completed checkpoints using the ordinary bootstrap before storing membership or publishing inventory.
 - Both flows consume a room after the first transcript. Rejection, expiry, or disconnect discards its pending confirmation and requires a fresh room. Older endpoints may fail admission or handshake. The app and CLI report the incompatibility or expiry and allow retry from the pairing entry point. Neither endpoint falls back from SAS to code or local pairing.
 
 **Optional local discovery.** During an explicit, time-limited local discovery session, an unpaired machine may advertise `_bosun._tcp.local` via DNS-SD. Use a random instance label and an ephemeral target alias, with empty TXT data. The advertisement exposes only a reachable host and port and carries no account id, device id, hostname label, inventory, or pairing credential. A client treats an advertisement as an unverified nearby candidate. It never enrolls a machine, sends credentials to the advertised endpoint, or bypasses the normal code or SAS flow on the strength of an advertisement. Withdraw the record when discovery ends, the machine pairs, or the five-minute TTL expires.
@@ -8764,8 +8905,8 @@ These relay limits are only resource limits and do not bound a dishonest relay. 
 **Channel messages** (encrypted JSON with closed field sets, the same in every mode):
 1. **Offer.** Sponsor → joiner: `{ t: "pair_offer", account, ckpt, relay }`, where `ckpt` is the sponsor's checkpoint (§11.2) before the add. In `sas` mode `account` must equal the account in the transcript.
 2. **Request.** Joiner → sponsor: `{ t: "join_request", account, device, role, sign, box, proof, name, platform }`. `proof` is the proof of possession of §11.2 for this `account`. `role` is `machine` for `bosun join` and `client` for a client app, and in `sas` mode `device` must equal the transcript's `joiner`.
-3. **Confirm.** The sponsor shows "添加机器 Demo Linux (linux)?" with the role; in `code` mode this is the only confirmation. On decline it sends `pair_abort`.
-4. **Add.** On confirmation the sponsor appends the `add` entry it authors (§11.2), retrying on `seq_conflict`. It then grants every committed account key to the new device (§11.3). If the joiner is a client, the sponsor also re-grants every thread key it holds. A machine receives no existing thread keys.
+3. **Confirm** (not in `sas` mode). The sponsor shows "添加机器 Demo Linux (linux)?" with the role; in `code` mode this is the only confirmation. On decline it sends `pair_abort`.
+4. **Add.** The sponsor then appends the `add` entry it authors (§11.2), retrying on `seq_conflict`. It then grants every committed account key to the new device (§11.3). If the joiner is a client, the sponsor also re-grants every thread key it holds. A machine receives no existing thread keys.
 5. **Done.** Sponsor → joiner: `{ t: "pair_done", account, ckpt }`.
    - **Bootstrap.** The joiner closes the rendezvous. Its `add` is now committed, so it can open a device socket (§11.10) in **bootstrap state**: until verification finishes, it sends only `devs` requests and nothing else, and it applies nothing it receives.
    - **Verification.** It fetches the list from genesis, pinned to `account`, and requires all of the following:
@@ -8794,6 +8935,37 @@ These relay limits are only resource limits and do not bound a dishonest relay. 
 - **Machine role.** bosund's `join_request` must carry `role: "machine"`, and the sponsor refuses any other role on this path.
 - **Confirmation.** The confirmation ("把这台 Mac 也作为机器加入？") shows the joining device id and is bound to that connection. If the connection closes or is replaced before the `add` is appended, the confirmation is void.
 - **Conformance.** It covers a socket path replaced by another process, a peer with a different UID, and a non-machine role.
+
+#### 11.8.1 Signing in is the only step
+
+A device that signed in to the account gets the account's keys from any device of the account that is online. There is no prompt, code or QR on either side, and no message of the relay, the account service or the device list changes for it.
+
+**Who answers.** Only an active client may add a device (§11.2), and announcements go only to client sockets. So the sponsor is:
+- any online client app or web page of the account; or
+- the daemon of a computer on which the desktop app is signed in, while that app is not connected (the stand-in, below).
+
+A machine without the desktop app has no client identity and cannot answer.
+
+**Sponsor rules.** A sponsor answers a `join_announce` only if all of this holds:
+- It came on the sponsor's own authenticated account socket, `expiresAt` lies in the future and at most 5 minutes (plus 1 minute of clock difference) ahead, and `device` is a well-formed device id other than its own.
+- It has not answered this `rv` before. The relay repeats an open announcement on every connection.
+- It answered fewer than 5 announcements in the last hour.
+- Its own list is verified, not frozen, not behind the relay's, and lists the sponsor as an active client with exactly its keys. The list is fetched for this answer.
+- The announced device was never removed. A removed id can never be added again (§11.2).
+
+Inside the channel it then requires that `device` and `role` of the `join_request` equal the announced ones, that `device` is the id of `sign`, and that `proof` verifies for this account, before it appends anything. Otherwise it sends `pair_abort`, and no key leaves the sponsor. A device that is already in the list with the same `sign`, `box` and role gets its grants again and no second entry.
+
+**What is handed over.** A client gets the account keys and the thread keys that the sponsor holds. A machine gets the account keys only. The sponsor sends at most 16 unanswered grants at a time. It sends `pair_done` after the account keys and at most 12 seconds of thread keys, and the rest after it.
+
+**The joiner** asks by itself. While `GET /v0/accounts` reports neither `sponsorOnline` nor `sponsorReachable`, it says that it waits for another device of the account to come online, and asks again every 5 seconds. After a failed try it waits 10 seconds, then 60 seconds, then 5 minutes, or `Retry-After` if that is longer. An ended session stops it and asks for a new sign-in. The desktop app stays usable without the account meanwhile (§11.15).
+
+**One entry per device.** A client keeps its device keys on the computer when it signs out, in the OS credential store or wrapped as in the threat model's web section, one per relay and account. The next sign-in to that account uses them again. Grants, thread keys, history and the session are cleared as in §11.9.1. If the device was removed meanwhile, the client drops the kept keys and joins with new ones.
+
+**The stand-in.** After the app has verified that the daemon of this computer is in its account, it sends over the local socket (§11.15.2) `{ v: 0, t: "local_handover_key", daemonInstanceId, account, relay, key, ckpt }`, where `key` is the exported identity of the app's own client device and `ckpt` its checkpoint. The daemon answers `local_handover_key_ok`, or refuses with `wrong_account` if it is not in that account on that relay, and with `invalid` for a machine key. It keeps the identity in memory only and MUST NOT write it to disk or pass it to a runtime. The app sends it again at each of its starts, and whenever the daemon comes back online while the app is open. A daemon that has started without it, as after a restart of the computer, runs the app it came with as `bosun-desktop --hand-over`: that opens no window, reads the identity from the app's own credential store, sends it as above and stops. It never makes the credential store ask the person, and the daemon gives up after 5 tries. The daemon opens a device socket with this identity only while the app has none, and does nothing on it but follow the rules above. It drops the identity when the machine leaves the account, or when the relay refuses the identity as revoked. This is an exception to §11.15.1, which holds for the local-only identity.
+
+**Trust.** Whoever can sign in to the account can add a device and read the conversations. So can whoever controls the account service or the relay: it can announce a device of its own, and since nobody compares digits it can also stand in the middle of a handover. Encryption still keeps content and keys out of the server's storage, its backups and its logs, and from anyone who only listens. Three things limit an unwanted device: every device that gets in is an entry in the signed list, which cannot be hidden or taken back; every client shows a notice about it with a button that removes it; and removal rotates the keys (§11.9), so that the device reads nothing written afterwards. People who need more use a machine invitation or `code` mode, which do not depend on the server.
+
+**Conformance.** It covers a repeated and an expired announcement, an announcement too far ahead, an announcement for a removed device, a request that names another device, role or account than the announcement, a forged device id, the hourly limit, and a sponsor that was removed itself.
 
 ### 11.9 Revocation and key rotation (BOS-211)
 
@@ -8895,12 +9067,15 @@ barrier. Closing one client does not authorize wiping that daemon.
   destructive cleanup. Quiesce reconnection, delivery, workers and queued
   writes for that enrollment. Fence late callbacks and await in-flight local
   writers before purging so an old session cannot repopulate the store.
-- Remove the local enrollment identity and usable credentials, account and
+- Remove usable credentials, account and
   thread keys, staged enrollment and rotation data, and Bosun-owned local
   account state. This includes projections, cursors, drafts, pending commands,
   receipts, cached attachments, local profile and any associated database
-  sidecars. A daemon purges its own Bosun-owned enrollment data when locally
-  signed out. Preserve other enrollments, device-wide preferences, user project
+  sidecars. A daemon removes its credentials and account keys, and keeps the
+  conversations of its machine for local use as §11.15.3 says. It erases them
+  only when the operator asks for that by a separate, confirmed command
+  (`bosun sign-out --erase-conversations`). A wipe marker says which of the two
+  it is, and a marker that does not say so keeps them. Preserve other enrollments, device-wide preferences, user project
   files and external runtime data. Release in-memory references to signing and
   decryption state. If cleanup abandons a pending key, remaining eligible
   holders follow the abandoned-key rule (§11.9). Key material, grants and wipe
@@ -9245,10 +9420,11 @@ transaction. In the single-process account deployment, serialization holds
 because one authoritative process owns the per-account actor lock
 (`acc:<account>`), the per-account database transaction lock (plus the
 PostgreSQL serving lease in PostgreSQL mode), and the independent checkpoint
-witness. Multi-process active-active account workers do not inherit that
-guarantee unless all workers serialize commits, aborts, `dev` appends and
-witness updates through one shared linearizable authority; if a topology cannot
-provide that order, omit `recoveryRotationV1` and `recoveryRotationAbortV1` and
+witness. Account service replicas ([high availability](high-availability.md))
+MUST serialize commits, aborts and `dev` appends through the per-account lock
+they share and the per-account database transaction lock, and MUST use one
+checkpoint witness on a local disk that all of them share. If a topology cannot
+provide that, omit `recoveryRotationV1` and `recoveryRotationAbortV1` and
 refuse both routes with 404. Socket closure and fanout follow commit. On
 ordinary `dev` append, including from device and recovery sockets, reject
 `recovery_rotate` with `recovery_rotate_only` before writing or fanout. List
@@ -9531,7 +9707,11 @@ discovery service. See [T3 Connect’s transport design](https://github.com/ping
 #### Endpoints and ownership
 
 Devices MUST configure an HTTPS account origin and a distinct WSS live relay
-origin. Plain HTTP/WS is permitted only on loopback. The account service keeps
+origin. Plain HTTP/WS is permitted only on loopback. A device without a
+configured live relay origin MAY use the `relayOrigin` of its authenticated
+account `welcome` when that is a distinct WSS origin. The relay sees only sealed
+envelopes and their routing fields, which the account service that names it can
+see as well. The account service keeps
 the former combined service's public origin, including the WSS origin used in
 device and recovery challenges, pairing transcripts and invitation locators.
 Their `relay` and `r` wire fields continue to identify that origin. Devices MUST
@@ -9612,7 +9792,9 @@ application frame types are `challenge`, `welcome`, `relay_refreshed`,
 `device_direct`, `direct_presence` and `error`, plus `direct_flow_ready` and
 `forwarded` on the negotiated §11.13 path.
 
-Both services MUST expose their own `GET /health`. Local aggregate process
+Both services MUST expose their own `GET /health`, which reports readiness, as
+does `GET /health/ready`. `GET /health/live` MUST return `200` as long as the
+process can answer, also while it drains or cannot reach a store. Local aggregate process
 metrics MAY be scraped privately. Metric names, labels and values MUST NOT
 contain account or device IDs. Neither service sends telemetry.
 
@@ -9774,9 +9956,15 @@ peers it MUST return `direct_unavailable` with the envelope ID. Overload and
 admission receipts follow §11.13. There is no recipient delivery receipt,
 relay replay, buffering for offline peers or fallback to a durable mailbox.
 
-The deployment MUST run one relay replica for a given relay origin. Atomic
-replacement and ordered route-loss notices depend on all routes sharing one
-in-memory registry. The relay MUST emit `{v:0,t:"direct_presence",device,online}`
+A relay origin MAY be served by several replicas behind a load balancer without
+session affinity ([high availability](high-availability.md)). Atomic replacement
+and ordered route-loss notices depend on all routes sharing one registry, so
+these replicas MUST share it. Each admitted route MUST get a higher generation
+than every earlier route of its device, and a route that has been replaced MUST
+NOT become current again. A replica that can no longer confirm its membership
+MUST close its routes with `1012` and report that it is not ready. The routes of
+a replica that ended without closing them MUST expire. A relay without a shared
+registry MUST be the only one for its origin. The relay MUST emit `{v:0,t:"direct_presence",device,online}`
 to the opposite role in the same account when a route goes online or offline.
 It MUST enqueue the old route's offline notice before allowing replacement data
 to reach peers. It MUST close a socket with `1013` if its required notice cannot
@@ -9888,8 +10076,8 @@ challenges MAY expire and be restarted by the user.
 
 ### 11.13 Live transport limits and private WebSockets (#561)
 
-One relay process serves the configured relay origin. It has no database,
-director, offline queue, tunnel or WebRTC transport. Bosun follows Orca's
+One relay process, or several that share a registry (§11.12), serve the
+configured relay origin. The relay has no database, director, offline queue, tunnel or WebRTC transport. Bosun follows Orca's
 choice of outbound WebSockets for relay traffic and a private WebSocket for
 LAN or Tailscale, while retaining Bosun's own device signatures and account
 authorization. See [Orca's remote connection guide](https://github.com/stablyai/orca/blob/7030f25385059a1e03d797f3d7a86b3ae846e0fc/docs/site/content/docs/remote-servers.mdx)
@@ -9932,7 +10120,10 @@ The relay MUST meter incoming messages and their exact UTF-8 application bytes
 by verified account, across reconnects. One account's egress reservations MUST fit within
 the smaller of the product of the socket and account caps and one eighth of
 the process buffer budget.
-Denied frames MUST NOT consume another account's allowance. Existing
+Denied frames MUST NOT consume another account's allowance. Replicas
+MUST share each account's connection count and usage. They MAY learn of each
+other's usage with a delay of up to one second. The process limits apply to each
+replica. Existing
 process-wide message admission still applies. Expiring rate buckets MUST be
 bounded relative to the configured connection limit. Presence MUST fan out
 only within the affected account. These limits reserve capacity for other
@@ -10312,7 +10503,7 @@ A desktop app running on the same host as its bundled `bosund` MAY operate witho
   2. `seq 2`: `key` committing account key `k1`.
   3. `seq 3`: `add` adding the local `bosund` machine device.
 - The local identity and its device list MUST NOT be uploaded to any remote server. While signed out, neither the client nor `bosund` opens remote relay or account connections.
-- All approval decisions remain strictly client-signed (`§5.3`) by the local client device's Ed25519 private key in response to an explicit user click. Client private keys MUST remain in the client app's credential store and MUST NOT be written to `BOSUN_HOME` or exposed to `bosund` or runtime subprocesses.
+- All approval decisions remain strictly client-signed (`§5.3`) by the local client device's Ed25519 private key in response to an explicit user click. Client private keys MUST remain in the client app's credential store and MUST NOT be written to `BOSUN_HOME` or exposed to `bosund` or runtime subprocesses. The one exception is the client identity of a signed-in account that the app lends to `bosund` in memory (§11.8.1, the stand-in).
 - Unauthenticated or unsigned local shortcuts MUST NOT bypass signature verification, request binding (`bind`), or path/denylist checks (`§5.6`).
 
 #### 11.15.2 Same-host Unix domain socket transport
@@ -10321,21 +10512,31 @@ A desktop app running on the same host as its bundled `bosund` MAY operate witho
 - Both sides MUST enforce:
   1. **Directory and inode pinning**: verify directory mode `0700`, socket mode `0600`, same UID ownership, and identical `(dev, ino)` before and after `connect(2)`.
   2. **Kernel peer UID check**: macOS `getpeereid` / Linux `SO_PEERCRED` MUST match `getuid()`.
-  3. **Peer executable and instance authentication**:
-     - Signed macOS bundles MUST verify peer PID (`LOCAL_PEERPID`), executable path (`proc_pidpath`), and Apple code-signing identity belonging to the same `.app` bundle and TeamIdentifier.
-     - Unsigned development builds MUST use an inherited one-time socketpair or capability file descriptor created at spawn time; credentials MUST NOT be passed in `argv` or environment variables.
+  3. **No check of the program**: any process of the same user may connect, whatever signed it, so that builds of one's own and self-hosted setups work. What a peer may do follows from the device key it proves in the next step. Credentials MUST NOT be passed in `argv` or environment variables.
   4. **Protocol challenge-response**: after OS-level checks succeed, the socket executes the standard `hello` → `challenge` → `auth` → `welcome` exchange (§11.10) bound to a synthetic local endpoint URI (`unix://local-relay/<instanceId>`), verifying both devices against the signed `DeviceList`.
 - Framing: UTF-8 newline-delimited JSON (`\n`), max frame size matching §11.13 (`MAX_ENVELOPE_BYTES` / `MAX_DIRECT_BYTES`).
 - **Dual-path preference and deduplication**: when signed in to a remote account, the client prefers the same-host Unix socket for its local `bosund` even while the remote relay is offline. Both client and `bosund` deduplicate identical records by `(thread, epoch, seq)` and identical commands/results by `(from, id)`.
+- **The user's account on the socket**: `local_status_result` carries `accountPath: true` once `bosund` serves the threads of its `pairedAccount` here. A client MUST NOT sign in with that account without it. `bosund` accepts every device that the account's device list has, and disconnects one that is removed. It closes these sessions when the machine leaves the account. The rules of this way are:
+  - `bosund` serves `devs`, `grants` and `discs` with what it holds. Positions are its own, so `grants` returns everything for the device, and `grants_end.next` repeats the `after` of the request.
+  - `cmd` is accepted for this machine only. `sub` serves the sealed envelopes that this machine writes for the account, byte for byte those that go to the relay, and then every new one and the live frames. With `recent: true` a backlog of 200 records or more is left out, because the relay sends it anyway.
+  - `device_direct` (§5.8, §5.12) goes between an app and this machine only, so terminals and development servers of this computer work without the relay too.
+  - Everything else is answered with the error `unavailable` and belongs to the relay.
+  - A client that has both ways sends a command for this machine to the socket. It sends it to the relay as well if the socket closes before the command was `queued`. The lists, ends and presence of the relay count while the relay is connected.
+  - `bosund` MAY drop the oldest sealed envelopes that the relay has confirmed. A client then has them from its own store or from the relay.
 - **Instance fencing**: the local socket `welcome` includes `daemonInstanceId` (opaque random UUID per daemon start) and `generation` (monotonic integer from the local takeover manifest). A client rejects frames from a superseded `daemonInstanceId` so a shutting-down daemon cannot clobber or duplicate work after an atomic takeover.
 
 #### 11.15.3 Sign-in upgrade and sign-out
 
 - When the user signs in to a remote account on the same machine:
-  - For a new or existing account, once the desktop client itself is verified on that account (via first-device genesis, recovery code, or cross-device 6-digit SAS approval), the client MAY automatically enroll the same-host bundled `bosund` over the verified local socket without a second approval prompt.
-  - Cross-device enrollment (another Mac or iPhone) STILL requires explicit 6-digit SAS verification and user approval (§11.8).
-  - Pre-sign-in local threads remain stored locally under the local identity ("local threads"), remain usable, and MUST NOT be uploaded to the remote account by default.
-- On sign-out, account credentials, remote device lists, and account caches are cleared, and the desktop client returns to local mode without deleting local-mode threads or data belonging to other accounts.
+  - Once the desktop client itself is in the account (as its first device, with the recovery code, or by §11.8.1), it enrolls the same-host bundled `bosund` over the verified local socket without another prompt.
+  - Conversations that the daemon made before it was in any account are copied to the account it joins, so that they stay in sight after the sign-in. The app says so before the sign-in. The originals stay on the computer.
+- **One account per computer.** If the daemon is in another account, the client asks once: "把这台电脑换到这个账号？". After a yes it detaches the daemon (`local_upgrade_account` with `action: "detach"`), and enrolls it in the new account. After a no nothing changes, and Settings still offers it.
+  - Conversations of the old account stay in the daemon's store on this computer. They MUST NOT be copied to the new account, and return when the computer goes back to the old one.
+  - Its last inventory says that it left (`leftAccount`, §11.5). The machine stays in the old account's device list, without access to new content, until a client of that account removes it.
+- On sign-out, account credentials, remote device lists, and account caches are cleared, except the client's device keys for the next sign-in to the same account (§11.8.1), and the desktop client and `bosund` return to local mode without deleting local-mode threads or data belonging to other accounts.
+- The machine's conversations stay readable and usable after it leaves an account. For each thread of that account that the machine wrote, `bosund` opens the records it holds, and seals them again in a local thread of its own. The id and key of that thread are derived from the machine's own secret, the local account and the thread it was made from, so a repeated or interrupted sign-out makes no second one. It continues the same native session in the same folder.
+- These local threads are kept for the account they came from. They MUST NOT be copied to or shown under another account. While the machine is in another account they stay on its disk and are not served. When the machine is back in the account they came from, what was added to them is carried into the original threads, and the local ones are no longer served.
+- A client that has no key for the local account of its machine, for example after its app data was removed, MAY send `local_bootstrap` with `replace` set to the id of the existing local account. `bosund` accepts it only over the verified socket of §11.15.2, only while it is in no account, and only when `replace` names the account it has. It then starts the new local account and keeps the conversations.
 
 ## 12. Open questions
 

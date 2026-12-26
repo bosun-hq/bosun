@@ -1,4 +1,3 @@
-use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
 use tempfile::{tempdir, TempDir};
@@ -95,8 +94,7 @@ cat answer
 "#,
             dir.display()
         );
-        fs::write(&gh, script).unwrap();
-        fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_program::write(&gh, script).unwrap();
 
         let turns = Arc::default();
         let daemon = Self::start(&dir, &turns).await;
@@ -199,6 +197,8 @@ cat answer
             list: shared.local_list().unwrap(),
             account_keys: HashMap::new(),
             last_disc_seq: 0,
+            published_key: None,
+            left: false,
             relay_tx,
             disable_background_probes: true,
             runtime_probe_override: None,

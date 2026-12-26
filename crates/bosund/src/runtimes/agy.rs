@@ -116,7 +116,7 @@ pub const TOKEN_COUNTERS: [&str; 5] = [
 ];
 
 /// Whether this machine stopped `version` after a breach.
-pub(crate) fn quarantined(data_dir: &Path, version: &str) -> Option<crate::protocol::AgyBuildState> {
+pub(crate) fn quarantined(data_dir: &Path, version: &str) -> Option<crate::protocol::RuntimeBuildState> {
     quarantine::state(data_dir, version)
 }
 
@@ -481,11 +481,19 @@ pub async fn fetch_agy_quota(
         let error = format!(
             "agy version {agy_version} is below minimum {AGY_USAGE_MINIMUM_VERSION} for `agy usage --json`"
         );
-        return keep_cache(usage_store, QuotaErrorReason::Failed, error, now);
+        return keep_cache(usage_store, QuotaErrorReason::Outdated, error, now);
     }
 
     // 2. Zero-turn circuit breaker gate.
     if let Ok(Some(tripped)) = usage_store.agy_circuit_breaker(agy_version) {
+        // A good reading of another version in between has cleared the reason.
+        let stopped = QuotaErrorReason::Stopped.as_str();
+        let said = usage_store.load_quota(RuntimeId::Agy).ok().flatten().and_then(|known| known.last_error);
+        if said.as_deref() != Some(stopped) {
+            if let Err(err) = usage_store.record_quota_error(RuntimeId::Agy, stopped, now) {
+                warn!(error = %err, "that agy quota is no longer read was not saved");
+            }
+        }
         return AgyQuotaOutcome::CircuitBreakerTripped {
             agy_version: tripped.agy_version,
             counters_json: tripped.counters_json,
@@ -617,7 +625,11 @@ pub fn apply_agy_usage_reading(
         AgyUsageReading::Failed(error) => {
             keep_cache(usage_store, QuotaErrorReason::of_message(&error), error, observed_ms)
         }
-        AgyUsageReading::Drift(error) => keep_cache(usage_store, QuotaErrorReason::Unreadable, error, observed_ms),
+        AgyUsageReading::Drift(error) => {
+            // Bosun's own words about the shape of the answer, so they name no account.
+            warn!(agy_version = %agy_version, error = %error, "the answer of `agy usage --json` was not readable");
+            keep_cache(usage_store, QuotaErrorReason::Unreadable, error, observed_ms)
+        }
     }
 }
 
@@ -777,6 +789,11 @@ fn build_acp_policy_and_binding(
                 kind: Some(ActionKind::Command),
                 tool: "Bash".to_owned(),
                 shell_segments: parse_shell_command_segments(cmd),
+                needs_person: cmd.is_empty()
+                    || crate::runtimes::risky_command::needs_person(
+                        cmd,
+                        &crate::runtimes::risky_command::Place { cwd, project: project_root },
+                    ),
                 ..Default::default()
             };
             let summary = if cmd.is_empty() {
@@ -800,6 +817,12 @@ fn build_acp_policy_and_binding(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let cls = classify_approval_path(project_root, raw_path);
+            // Of an edit that is none of the two known ones, or that shows another file, only the first path is known.
+            let one_file = matches!(raw_name, "edit_file" | "write_file")
+                && merged_call["content"].as_array().is_some_and(|blocks| {
+                    blocks.iter().filter(|block| block["type"] == "diff").all(|diff| diff["path"] == raw_path)
+                });
+            let temporary = cls.outside_project && crate::runtimes::risky_command::is_temporary(raw_path);
             let is_create =
                 raw_name == "write_file" && !raw_path.is_empty() && !Path::new(raw_path).exists();
             let rule_tool = if is_create { "Write" } else { "Edit" };
@@ -815,8 +838,9 @@ fn build_acp_policy_and_binding(
                 paths: cls.canonical.into_iter().collect(),
                 lexical_paths: cls.lexical.into_iter().collect(),
                 outside_project: cls.outside_project,
-                path_targets_unknown: !cls.resolved,
-                protected_edit: cls.protected_path || cls.regular_file_or_new != Some(true),
+                path_targets_unknown: !cls.resolved || !one_file,
+                protected_edit: cls.protected_path || (!temporary && cls.regular_file_or_new != Some(true)),
+                temporary,
                 ..Default::default()
             };
             let summary = format!("{raw_name} {raw_path}");
@@ -851,7 +875,7 @@ fn build_acp_policy_and_binding(
                     || c.lexical
                         .as_deref()
                         .is_some_and(|p| p.split('/').any(denied_project_component))
-            });
+            }) || crate::runtimes::risky_command::is_credential_file(&project_root.join(raw_path));
             let outside = cls.as_ref().is_some_and(|c| c.outside_project);
             let confined_read = !denied
                 && !outside
@@ -878,6 +902,7 @@ fn build_acp_policy_and_binding(
                     .collect(),
                 outside_project: outside,
                 path_targets_unknown: !confined_read,
+                needs_person: denied || crate::runtimes::risky_command::is_credential(raw_path),
                 ..Default::default()
             };
             let summary = format!("{raw_name} {raw_path}");
@@ -891,6 +916,8 @@ fn build_acp_policy_and_binding(
             let pa = ApprovalPolicyAction {
                 kind: Some(ActionKind::Unknown),
                 tool: raw_name.to_owned(),
+                // What it removes or moves can't be read from the request.
+                needs_person: matches!(raw_kind, Some("delete" | "move")),
                 ..Default::default()
             };
             let detail = json!({
@@ -1579,6 +1606,10 @@ impl RuntimeAdapter for AgyAcpAdapter {
                 (_, true) => "interrupted",
                 _ => "run_ended",
             };
+            let silent_decline = link.take_unanswered_decline();
+            if silent_decline && !stopped && res.as_ref().is_ok_and(|value| value["stopReason"] != "cancelled") {
+                link.tell_ended_by_decline();
+            }
             link.turn_ends(reason, res.is_ok() && !stopped).await;
             let (accumulated, saw_usage_event, context) =
                 forwarder.await.unwrap_or_else(|_| (String::new(), false, None));
@@ -2038,6 +2069,14 @@ mod tests {
             blocked,
             AgyQuotaOutcome::CircuitBreakerTripped { .. }
         ));
+        let saved = || usage.load_quota(RuntimeId::Agy).unwrap().unwrap().last_error;
+        assert_eq!(saved().as_deref(), Some("stopped"));
+
+        // Another version read it since, and this one is back.
+        usage.save_quota_good(RuntimeId::Agy, "agy_active", &[], now_ms + 600_000).unwrap();
+        assert_eq!(saved(), None);
+        fetch_agy_quota(Path::new("/nonexistent/agy"), "1.5.25", &usage, false, Some(now_ms + 700_000)).await;
+        assert_eq!(saved().as_deref(), Some("stopped"));
     }
 
     #[test]
@@ -2052,7 +2091,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn agy_usage_and_acp_stub_subprocesses_verify_env_and_resume() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let now_secs = 1_734_000_000i64;
         let payload = sample_agy_usage_json(now_secs, 0, 0, 0.80, 3600);
@@ -2097,8 +2135,7 @@ exit 1
 "#,
             payload.replace('\'', "'\\''")
         );
-        std::fs::write(&stub, script).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&stub, script).unwrap();
 
         // 1. Live `agy usage --json` subprocess test + SQLite persistence
         let usage = UsageStore::open_in_memory().unwrap();
@@ -2196,7 +2233,6 @@ exit 1
     #[tokio::test]
     async fn agy_acp_interactive_permission_elicitation_tools_and_thought_level() {
         use crate::approvals::{InteractionBroker, PermissionPolicyStore};
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
@@ -2282,8 +2318,7 @@ done
 "#,
             edit = edit_path.display()
         );
-        std::fs::write(&stub, script).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&stub, script).unwrap();
 
         let store = Arc::new(
             PermissionPolicyStore::open(home.path(), "dev_host", PermissionMode::FullAccess)
@@ -2422,7 +2457,6 @@ done
     #[tokio::test]
     async fn agy_acp_decline_permission_and_elicitation_form() {
         use crate::approvals::{InteractionBroker, PermissionPolicyStore};
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
@@ -2458,8 +2492,7 @@ while IFS= read -r line; do
   esac
 done
 "#;
-        std::fs::write(&stub, script).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&stub, script).unwrap();
 
         let store = Arc::new(
             PermissionPolicyStore::open(home.path(), "dev_host", PermissionMode::FullAccess)
@@ -2580,14 +2613,7 @@ while IFS= read -r line; do
   esac
 done
 "#;
-        std::fs::write(&stub, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&stub).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&stub, perms).unwrap();
-        }
+        crate::test_program::write(&stub, script).unwrap();
 
         let adapter = AgyAcpAdapter::new(true);
         let sid = adapter
@@ -2767,7 +2793,6 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn manual_agy_probe_failure_does_not_burn_cooldown_and_immediate_retry_succeeds() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let usage = UsageStore::open_in_memory().unwrap();
         let now_secs = 1_734_000_000i64;
@@ -2791,10 +2816,7 @@ exit 0
             flag = flag.display(),
             payload = payload.replace('\'', "'\\''"),
         );
-        std::fs::write(&stub, script).unwrap();
-        let mut perms = std::fs::metadata(&stub).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&stub, perms).unwrap();
+        crate::test_program::write(&stub, script).unwrap();
 
         // Attempt 1 (manual): transient CLI failure MUST NOT record manual cooldown!
         let first = fetch_agy_quota(&stub, "1.5.25", &usage, true, Some(now_ms)).await;
@@ -2825,7 +2847,6 @@ exit 0
     #[cfg(unix)]
     #[tokio::test]
     async fn every_failed_reading_keeps_the_last_numbers_and_says_why() {
-        use std::os::unix::fs::PermissionsExt;
         use QuotaErrorReason::*;
         let dir = tempfile::tempdir().unwrap();
         let usage = UsageStore::open_in_memory().unwrap();
@@ -2860,13 +2881,11 @@ exit 0
         for (i, (script, expected)) in cases.into_iter().enumerate() {
             at += 1_000;
             let stub = dir.path().join(format!("agy{i}"));
-            std::fs::write(&stub, format!("#!/bin/sh\n{script}\n")).unwrap();
-            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_program::write(&stub, format!("#!/bin/sh\n{script}\n")).unwrap();
             check(fetch_agy_quota(&stub, "1.5.25", &usage, true, Some(at)).await, expected, at);
         }
         let silent = dir.path().join("silent");
-        std::fs::write(&silent, "#!/bin/sh\nexec sleep 30\n").unwrap();
-        std::fs::set_permissions(&silent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&silent, "#!/bin/sh\nexec sleep 30\n").unwrap();
         let (reason, _) = run_agy_usage(&silent, Duration::from_millis(200)).await.unwrap_err();
         assert_eq!(reason, Timeout);
         check(fetch_agy_quota(Path::new("/nonexistent/agy"), "1.5.25", &usage, true, Some(at + 1)).await, Failed, at + 1);

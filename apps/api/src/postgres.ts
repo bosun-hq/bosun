@@ -29,6 +29,31 @@ export interface PostgresLeaseOptions {
   poolMode?: PostgresPoolMode;
   heartbeatIntervalMs?: number;
   heartbeatTimeoutMs?: number;
+  /**
+   * Lets other shared holders in. Replicas that coordinate through Redis share the lease. It still excludes every
+   * exclusive holder: a single replica without Redis, releases before replica support, the restore and the importer.
+   */
+  shared?: boolean;
+}
+
+/** Another process holds the serving lease in a mode that excludes this one. */
+/** The connection that holds the lease ended. */
+export class PostgresLeaseLostError extends Error {
+  constructor() {
+    super("PostgreSQL serving lease was lost");
+    this.name = "PostgresLeaseLostError";
+  }
+}
+
+/** True for failures that end by themselves, such as a restart of PostgreSQL. A wrong password or database is not one. */
+export function isPostgresUnavailable(error: unknown): boolean {
+  if (error instanceof PostgresLeaseLostError) return true;
+  if (!(error instanceof SQL.PostgresError)) return false;
+  return error.code.startsWith("ERR_POSTGRES_CONNECTION_") || /^(08|57P)/.test(error.errno ?? "");
+}
+
+export class PostgresLeaseHeldError extends Error {
+  constructor() { super("PostgreSQL relay is already running"); }
 }
 
 export function parsePostgresPoolMode(raw: string | undefined): PostgresPoolMode {
@@ -97,8 +122,10 @@ export function createPostgres(url: string, options?: PostgresClientOptions): SQ
   return new SQL(postgresClientConfig(url, options));
 }
 
-export async function tryPostgresStartupGuard(tx: TransactionSQL) {
-  const [guard] = await tx<{ acquired: boolean }[]>`SELECT pg_try_advisory_xact_lock(1819504042, 2) AS acquired`;
+export async function tryPostgresStartupGuard(tx: TransactionSQL, shared = false) {
+  const [guard] = shared
+    ? await tx<{ acquired: boolean }[]>`SELECT pg_try_advisory_xact_lock_shared(1819504042, 2) AS acquired`
+    : await tx<{ acquired: boolean }[]>`SELECT pg_try_advisory_xact_lock(1819504042, 2) AS acquired`;
   return guard?.acquired === true;
 }
 
@@ -128,13 +155,16 @@ export async function acquirePostgresRelayLease(
   }
   if (poolMode === "transaction") {
     return acquireTransactionPostgresRelayLease(
-      url, onLost, initialize, heartbeatIntervalMs, heartbeatTimeoutMs,
+      url, onLost, initialize, heartbeatIntervalMs, heartbeatTimeoutMs, options?.shared === true,
     );
   }
   return acquireDirectPostgresRelayLease(
-    url, onLost, initialize, heartbeatIntervalMs, heartbeatTimeoutMs,
+    url, onLost, initialize, heartbeatIntervalMs, heartbeatTimeoutMs, options?.shared === true,
   );
 }
+
+/** Seconds. A replica that waits for PostgreSQL tries again soon, so it must not hang long on one attempt. */
+const leaseConnectionTimeout = (shared: boolean) => shared ? 3 : 10;
 
 async function acquireDirectPostgresRelayLease(
   url: string,
@@ -142,6 +172,7 @@ async function acquireDirectPostgresRelayLease(
   initialize: ((tx: TransactionSQL) => Promise<void>) | undefined,
   heartbeatIntervalMs: number,
   heartbeatTimeoutMs: number,
+  shared: boolean,
 ): Promise<() => Promise<void>> {
   let closed = false;
   let protectedStartup = false;
@@ -159,7 +190,7 @@ async function acquireDirectPostgresRelayLease(
   };
   const client = new SQL({
     url, adapter: "postgres", max: 1, idleTimeout: 0, maxLifetime: 0,
-    connectionTimeout: 10, onclose: lost,
+    connectionTimeout: leaseConnectionTimeout(shared), onclose: lost,
   });
   const close = () => {
     if (closing) return closing;
@@ -172,7 +203,8 @@ async function acquireDirectPostgresRelayLease(
       // disconnect. Confirm normal handoff with an explicit unlock first.
       const timeout = release && setTimeout(() => { void client.close({ timeout: 0 }).catch(() => {}); }, LEASE_CLOSE_TIMEOUT_MS);
       try {
-        if (release) await release`SELECT pg_advisory_unlock(1819504042, 2)`;
+        if (release) await (shared ? release`SELECT pg_advisory_unlock_shared(1819504042, 2)`
+          : release`SELECT pg_advisory_unlock(1819504042, 2)`);
       } finally {
         clearTimeout(timeout);
         reserved?.release();
@@ -186,17 +218,19 @@ async function acquireDirectPostgresRelayLease(
     const session = await client.reserve();
     reserved = session;
     await session.begin(async tx => {
-      const acquired = await tryPostgresStartupGuard(tx);
-      if (closed || !acquired) throw new Error("PostgreSQL relay is already running");
+      const acquired = await tryPostgresStartupGuard(tx, shared);
+      if (closed || !acquired) throw new PostgresLeaseHeldError();
       protectedStartup = true;
       await initialize?.(tx);
-      if (closed) throw new Error("PostgreSQL startup guard was lost");
+      if (closed) throw new PostgresLeaseLostError();
       // The transaction and session locks can overlap on the same PostgreSQL
       // backend. COMMIT drops only the startup guard, leaving no takeover gap.
-      const [owner] = await tx<{ acquired: boolean }[]>`SELECT pg_try_advisory_lock(1819504042, 2) AS acquired`;
+      const [owner] = shared
+        ? await tx<{ acquired: boolean }[]>`SELECT pg_try_advisory_lock_shared(1819504042, 2) AS acquired`
+        : await tx<{ acquired: boolean }[]>`SELECT pg_try_advisory_lock(1819504042, 2) AS acquired`;
       if (closed || !owner?.acquired) throw new Error("PostgreSQL serving lease was not acquired");
     });
-    if (closed) throw new Error("PostgreSQL serving lease was lost");
+    if (closed) throw new PostgresLeaseLostError();
     serving = true;
     heartbeat = setInterval(() => {
       if (deadline !== undefined) return;
@@ -224,6 +258,7 @@ async function acquireTransactionPostgresRelayLease(
   initialize: ((tx: TransactionSQL) => Promise<void>) | undefined,
   heartbeatIntervalMs: number,
   heartbeatTimeoutMs: number,
+  shared: boolean,
 ): Promise<() => Promise<void>> {
   let closed = false;
   let protectedStartup = false;
@@ -258,7 +293,7 @@ async function acquireTransactionPostgresRelayLease(
     clearTimeout(deadline);
     deadline = undefined;
     releaseLease.resolve();
-    rejectStart(new Error("PostgreSQL serving lease was lost"));
+    rejectStart(new PostgresLeaseLostError());
     if (protectedStartup) onLost();
     void client.close({ timeout: 0 }).catch(() => {});
   };
@@ -269,7 +304,7 @@ async function acquireTransactionPostgresRelayLease(
     max: 1,
     idleTimeout: 0,
     maxLifetime: 0,
-    connectionTimeout: 10,
+    connectionTimeout: leaseConnectionTimeout(shared),
     prepare: false,
     onclose: lost,
   });
@@ -321,12 +356,10 @@ async function acquireTransactionPostgresRelayLease(
     // (1819504042, 2), distinct from migration lock (1819504042, 1) and
     // mutually exclusive with direct mode's startup/serving lock (1819504042, 2).
     leaseRun = client.begin("ISOLATION LEVEL READ COMMITTED READ ONLY", async tx => {
-      const [guard] = await tx<{ acquired: boolean }[]>`
-        SELECT pg_try_advisory_xact_lock(1819504042, 2) AS acquired
-      `.simple();
-      if (closed || !guard?.acquired) {
-        throw new Error("PostgreSQL relay is already running");
-      }
+      const [guard] = shared
+        ? await tx<{ acquired: boolean }[]>`SELECT pg_try_advisory_xact_lock_shared(1819504042, 2) AS acquired`.simple()
+        : await tx<{ acquired: boolean }[]>`SELECT pg_try_advisory_xact_lock(1819504042, 2) AS acquired`.simple();
+      if (closed || !guard?.acquired) throw new PostgresLeaseHeldError();
       leaseTx = tx;
       leaseHeld = true;
       protectedStartup = true;
@@ -344,7 +377,7 @@ async function acquireTransactionPostgresRelayLease(
     );
 
     await leaseStarted.promise;
-    if (closed) throw new Error("PostgreSQL serving lease was lost");
+    if (closed) throw new PostgresLeaseLostError();
 
     if (initialize) {
       // Keep startup migrations and restoration writes completely out of the
@@ -361,7 +394,7 @@ async function acquireTransactionPostgresRelayLease(
       try {
         await initClient.begin(async initTx => {
           await initialize(initTx);
-          if (closed) throw new Error("PostgreSQL startup guard was lost");
+          if (closed) throw new PostgresLeaseLostError();
           let stillHeld = false;
           const check = checkLeaseHeld();
           activeCheck = check.then(() => {}, () => {});
@@ -378,14 +411,14 @@ async function acquireTransactionPostgresRelayLease(
             ]);
           } catch {
             lost();
-            throw new Error("PostgreSQL startup guard was lost");
+            throw new PostgresLeaseLostError();
           } finally {
             clearTimeout(checkTimer);
             activeCheck = undefined;
           }
           if (closed || !stillHeld) {
             lost();
-            throw new Error("PostgreSQL startup guard was lost");
+            throw new PostgresLeaseLostError();
           }
         });
       } finally {
@@ -393,7 +426,7 @@ async function acquireTransactionPostgresRelayLease(
       }
     }
 
-    if (closed) throw new Error("PostgreSQL serving lease was lost");
+    if (closed) throw new PostgresLeaseLostError();
 
     heartbeat = setInterval(() => {
       if (closed || deadline !== undefined || activeCheck !== undefined) return;
@@ -418,8 +451,15 @@ async function acquireTransactionPostgresRelayLease(
   }
 }
 
-export async function migratePostgres(client: SQL): Promise<void> {
-  const migrations = readMigrationFiles({ migrationsFolder });
+/**
+ * Brings the schema up to date. Replicas can call this at the same time, and while others serve.
+ *
+ * A database can be ahead of this release: during a rolling update a replica of the old release can restart after the
+ * new one has migrated, and a rollback starts the old release on the new schema. Later migrations are therefore
+ * accepted, which obliges every migration to keep the previous release working. See docs/high-availability.md.
+ */
+export async function migratePostgres(client: SQL, folder = migrationsFolder): Promise<void> {
+  const migrations = readMigrationFiles({ migrationsFolder: folder });
   await client.begin(async tx => {
     // Run the Drizzle journal and every unapplied statement within the lock's transaction.
     await tx`SELECT pg_advisory_xact_lock(${POSTGRES_LOCK_NAMESPACE}, ${POSTGRES_MIGRATION_LOCK_KEY})`;
@@ -428,10 +468,14 @@ export async function migratePostgres(client: SQL): Promise<void> {
     )`;
     const applied = await tx<{ version: string; hash: string }[]>`SELECT version, hash FROM bosun_relay_migrations`;
     const expected = new Map(migrations.map(migration => [String(migration.folderMillis), migration.hash]));
+    const latest = Math.max(...migrations.map(migration => migration.folderMillis));
     for (const { version, hash } of applied) {
-      if (expected.get(String(version)) !== hash) throw new Error("Incompatible PostgreSQL migration history");
+      const known = expected.get(String(version));
+      if (known === undefined ? Number(version) <= latest : known !== hash) throw new Error("Incompatible PostgreSQL migration history");
     }
     const completed = new Set(applied.map(row => String(row.version)));
+    // Other replicas may be serving. A statement that waits for a table lock would block all of their queries behind it.
+    if (applied.length) await tx`SET LOCAL lock_timeout = '5s'`;
     for (const migration of migrations) {
       if (completed.has(String(migration.folderMillis))) continue;
       for (const statement of migration.sql) {

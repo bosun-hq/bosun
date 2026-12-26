@@ -94,6 +94,71 @@ describe("adding a repository", () => {
     expect(home.members.map(m => m.machineId).sort()).toEqual([ARM, GPU, MAC].sort());
   });
 
+  it("adds the folder that was picked in the system's chooser, only on this computer", async () => {
+    const choose = vi.fn<(machineId: string) => Promise<string | undefined>>();
+    Object.assign(demo, { chooseLocalFolder: choose });
+    changeMachine(MAC, { isLocal: true });
+    const { onAdded } = open();
+    // Nothing happens when the person closes the chooser.
+    choose.mockResolvedValueOnce(undefined);
+    click("choose-local-folder");
+    await waitFor(() => expect(screen.getByTestId("choose-local-folder")).toBeEnabled());
+    expect(onAdded).not.toHaveBeenCalled();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    choose.mockRejectedValueOnce(new ProtocolError("too_broad", ""));
+    click("choose-local-folder");
+    expect(await screen.findByRole("alert")).toHaveTextContent("根目录和主目录不能作为项目。");
+    const known = demo.machines().find(m => m.id === MAC)!.projects[0]!.id;
+    choose.mockResolvedValueOnce(known);
+    click("choose-local-folder");
+    await waitFor(() => expect(onAdded).toHaveBeenCalledWith(MAC, known));
+    cleanup();
+    open({ machineId: GPU });
+    expect(screen.queryByTestId("choose-local-folder")).not.toBeInTheDocument();
+  });
+
+  it("walks folders from the search field with the keyboard", async () => {
+    const { onAdded } = open();
+    await screen.findByTestId("folder:work");
+    const search = screen.getByTestId("folder-search");
+    fireEvent.change(search, { target: { value: "没有这个" } });
+    expect(screen.getByText("没有匹配项")).toBeInTheDocument();
+    click("folder-search-clear");
+    fireEvent.change(search, { target: { value: "WOR" } });
+    fireEvent.keyDown(search, { key: "Enter" });
+    await screen.findByTestId("folder:playground");
+    expect(search).toHaveValue("");
+    fireEvent.keyDown(search, { key: "Backspace" });
+    await screen.findByTestId("folder:work");
+    fireEvent.change(search, { target: { value: "work" } });
+    fireEvent.keyDown(search, { key: "Enter" });
+    await screen.findByTestId("folder:playground");
+    fireEvent.keyDown(search, { key: "ArrowUp" });
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    expect(document.querySelector("[data-highlight]")).toHaveAttribute("data-row", "0");
+    await waitFor(() => expect(screen.getByTestId("add-repository-submit")).toBeEnabled());
+    fireEvent.keyDown(search, { key: "Enter", ctrlKey: true });
+    await waitFor(() => expect(onAdded).toHaveBeenCalled());
+  });
+
+  it("tells found folders with one name apart, and adds one from its place in the list", async () => {
+    const machine = demo.machines().find(m => m.id === MAC)!;
+    const base = machine.discovered![0]!;
+    changeMachine(MAC, {
+      discovered: [
+        { ...base, candidate: "a".repeat(24), name: "playground", path: "~/work/playground" },
+        { ...base, candidate: "b".repeat(24), name: "playground", path: "~/old/playground" },
+      ],
+    });
+    const { onAdded } = open();
+    expect(screen.getByText("~/old/playground")).toBeInTheDocument();
+    fireEvent.click(await screen.findByTestId("folder:work"));
+    const add = vi.spyOn(demo, "addDiscovered");
+    fireEvent.click(await screen.findByTestId("folder-add:playground"));
+    await waitFor(() => expect(onAdded).toHaveBeenCalled());
+    expect(add).toHaveBeenCalledWith(MAC, "a".repeat(24));
+  });
+
   it("does not accept an address with a password", async () => {
     open();
     click("add-repository-way:clone");
@@ -202,7 +267,7 @@ describe("a Thread started outside a project's page", () => {
     expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
   });
 
-  it("opens the thread that exists although its first message failed, with the text in its composer", async () => {
+  it("opens the thread that exists although its first message failed, with the text and the picture in its composer", async () => {
     render(<App initialSource={demo} />);
     click(`project-row:${BOSUN}`);
     fireEvent.keyDown(window, { key: "n", metaKey: true });
@@ -212,9 +277,13 @@ describe("a Thread started outside a project's page", () => {
       throw Object.assign(new Error("线程已经建好，但消息没有发出去。"), { threadId: created });
     });
     fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "改一下登录" } });
+    fireEvent.paste(screen.getByTestId("composer-input"), {
+      clipboardData: { files: [new File(["p"], "login.png", { type: "image/png" })], getData: () => "" },
+    });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
     await waitFor(() => expect(screen.getByTestId("thread-screen")).toHaveAttribute("data-thread-id", created));
     expect(screen.getByTestId("composer-input")).toHaveValue("改一下登录");
+    expect(screen.getByTestId("attachment-chip:login.png")).toBeInTheDocument();
     expect(screen.getByTestId("subtask-unavailable-notice")).toHaveTextContent("线程已经建好，但消息没有发出去。");
     fireEvent.keyDown(window, { key: "n", metaKey: true });
     expect(screen.getByTestId("composer-input")).toHaveValue("");

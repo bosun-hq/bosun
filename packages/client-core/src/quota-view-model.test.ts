@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { USAGE_STALE_MS, type RuntimeQuotaGroup, type RuntimeSummary } from "@bosun/identity";
+import { shiftUsageDay, USAGE_STALE_MS, type RuntimeQuotaGroup, type RuntimeSummary } from "@bosun/identity";
 import { ProtocolError } from "@bosun/protocol";
 import {
   buildPopoverQuotaView,
@@ -22,6 +22,7 @@ import {
   statusReadings,
   statusSlots,
   threadContext,
+  reportedThreadUsage,
   type Machine,
   type StatusAccount,
 } from "./index.ts";
@@ -619,7 +620,7 @@ describe("a quota that could not be read again", () => {
     const groups = buildPopoverQuotaView([machine], "connected", NOW).sections[0]!.groups;
     expect(groups.flatMap(group => group.windows.map(w => [w.percentText, w.stale]))).toEqual([["100%", true], ["22%", true], ["97%", true], ["68%", true]]);
     expect(groups[0]!.staleNote).toMatch(/^缓存数据，更新于 .+ · 刷新失败：网络连接失败$/);
-    expect(quotaFailures([machine], NOW)).toEqual([{ text: expect.stringMatching(/^“Mac mini”的 Antigravity 额度刷新失败：网络连接失败。显示的是 .+ 的缓存数据。$/), cached: true }]);
+    expect(quotaFailures([machine], NOW)).toEqual([{ text: expect.stringMatching(/^“Mac mini”的 Antigravity 额度刷新失败：网络连接失败。显示的是 .+ 的缓存数据。Bosun 会自动重试，也可以点刷新。$/), cached: true }]);
     expect(quotaFailures([machine], NOW, "Codex")).toEqual([]);
     expect(statusReadings([machine], [], NOW).rows[0]).toMatchObject({ period: "上次" });
   });
@@ -640,8 +641,26 @@ describe("a quota that could not be read again", () => {
 
   test("without numbers it says why, and shows no zero", () => {
     const machine = agy({ quotaError: { reason: "timeout", at: NOW } });
-    expect(quotaFailures([machine], NOW)).toEqual([{ text: "“Mac mini”的 Antigravity 额度刷新失败：读取超时。", cached: false }]);
+    expect(quotaFailures([machine], NOW)).toEqual([{ text: "“Mac mini”的 Antigravity 额度刷新失败：读取超时。Bosun 会自动重试，也可以点刷新。", cached: false }]);
     expect(buildPopoverQuotaView([machine], "connected", NOW).sections.flatMap(section => section.groups.flatMap(group => group.windows))).toEqual([]);
+  });
+
+  test("every reason names a way on", () => {
+    const text = (reason: NonNullable<RuntimeSummary["quotaError"]>["reason"]) => quotaFailures([agy({ quotaError: { reason, at: NOW } })], NOW)[0]!.text;
+    expect(text("stopped")).toContain("Antigravity 更新到其他版本后会重新读取");
+    expect(text("failed")).toContain("请在这台机器的终端里确认 Antigravity 能正常使用");
+    expect(text("unreadable")).toContain("请更新 Bosun");
+    expect(text("outdated")).toContain("更新后才能读取");
+    expect(text("rate_limited")).toContain("自动重试");
+  });
+
+  test("an agent that Bosun stopped or that cannot run is not just missing", () => {
+    const text = (over: Partial<RuntimeSummary>) => quotaFailures([agy(over)], NOW).map(failure => failure.text);
+    expect(text({ buildState: "quarantined" })).toEqual([expect.stringMatching(/^没有 Antigravity 的额度：.*已停用这个版本/)]);
+    expect(text({ buildState: "quarantined", quotaError: failed })[0]).toContain("已停用这个版本");
+    expect(text({ healthy: false })[0]).toContain("现在不能使用");
+    expect(text({ healthy: false, quotaError: failed })[0]).toContain("网络连接失败");
+    expect(text({})).toEqual([]);
   });
 
   test("a missing sign-in is named, and a machine that is offline says nothing", () => {
@@ -692,5 +711,75 @@ describe("a quota that could not be read again", () => {
     const group = (observedAt: number) => [{ key: "gemini", windows: [{ window: "weekly", remaining: 0.97, resetAt: null, observedAt, limited: false }] }];
     expect(usageAt(group(Date.now() - 2 * MIN)).limits[0]!.cached).toBe(true);
     expect(usageAt(group(Date.now())).limits[0]!.cached).toBeUndefined();
+  });
+
+  test("a missing quota says why, from the machine's words", () => {
+    const text = (over: Partial<RuntimeSummary>) =>
+      buildPopoverQuotaView([agy(over)], "connected", NOW).sections[0]!.groups[0]!.emptyReason;
+    expect(text({ quotaError: { reason: "outdated", at: NOW } })).toContain("版本太旧");
+    expect(text({ quotaError: { reason: "timeout", at: NOW } })).toContain("读取超时");
+    expect(text({ quotaNone: true })).toBe("当前登录方式没有套餐额度");
+    expect(text({})).toBeUndefined();
+  });
+
+  test("the desktop app shows the same usage and context as the web, and can turn the reading off", async () => {
+    const at = Date.now();
+    const day = new Date(at).toISOString().slice(0, 10);
+    const actions: Record<string, unknown>[] = [];
+    const bridge = new DesktopBridgeDataSource(
+      { baseUrl: "http://127.0.0.1:41234", token: "tok_q10", client: "bosun-desktop" },
+      {
+        state: {
+          connectionState: { kind: "connected" }, authState: { kind: "local_only" },
+          machines: [{
+            id: "dev_mac", name: "Mac mini", platform: "macOS", online: true, isLocal: true, lastSeenMs: at,
+            reported: { machineSettings: { daemonVersion: "0.1.0", registeredProjects: 0, labelRevision: 1, usageConsent: { decided: true, allowedRuntimes: ["claude", "codex", "agy"], revision: 3 } } },
+            usage: {
+              v: 1, accounts: [],
+              history: { at, from: shiftUsageDay(day, -13), through: day, foldedAccounts: false, days: [
+                { day, runtime: "codex", account: null, input: 100, output: 20, requests: 1, unpriced: 0, costUsd: 0.5 },
+              ] },
+            },
+            runtimes: [{
+              id: "codex", displayName: "Codex", installed: true, enabled: true, loggedIn: true, healthy: true,
+              limits: [{ window: "five_hour", remaining: 0.4, resetAt: at + 60 * MIN, observedAt: at, limited: false }],
+              reportedUsage: {
+                turnUsage: [{ thread: "", day, at, input: 7, output: 3, cached: 0 }],
+                contextUsages: [{ threadId: "thr_1", used: 10, size: 100, at }],
+                threadUsages: [
+                  { threadId: "thr_1", at, total: { input: 14_000, output: 1_000, cached: 9_000, costUsd: 0.42 }, turn: { input: 900, output: 100, cached: 0, costUsd: null } },
+                  { threadId: "thr_2", at, total: { input: -1 } },
+                ],
+              },
+            }],
+          }],
+          projects: [], threads: [], attention: [], subtasks: [],
+          usage: { totalTokens: 0, totalCostUsd: 0, activeSessions: 0, daily: [], byRuntime: [], quotas: [] },
+        },
+        threadDetails: {},
+      } as unknown as ConstructorParameters<typeof DesktopBridgeDataSource>[1],
+      { fetchImpl: async (_url, init) => {
+        actions.push(JSON.parse(String(init?.body)));
+        return new Response(JSON.stringify({ ok: true, outcome: { kind: "ok" } }), { status: 200 });
+      } },
+    );
+    const usage = bridge.usage({ range: "7d", machineId: "dev_mac", runtime: null });
+    expect([usage.totalTokens, usage.totalCostUsd]).toEqual([120, 0.5]);
+    expect(usage.limits).toMatchObject([{ machineId: "dev_mac", remainingPct: 40, resetAt: at + 60 * MIN }]);
+    const machine = bridge.machines()[0]!;
+    expect(machine.runtimes[0]!.turnUsage).toMatchObject([{ input: 7, output: 3 }]);
+    expect(threadContext({ summary: { id: "thr_1" } } as Parameters<typeof threadContext>[0], machine)).toMatchObject({ used: 10, size: 100 });
+    expect(reportedThreadUsage("thr_1", machine)).toEqual({
+      last: { input: 900, output: 100, cachedInput: 0 },
+      total: { input: 14_000, output: 1_000, cachedInput: 9_000, costUsd: 0.42 },
+    });
+    expect(reportedThreadUsage("thr_2", machine)).toBeNull();
+
+    await bridge.allowUsage("dev_mac", ["codex"], false);
+    expect(actions.at(-1)).toMatchObject({
+      kind: "changeMachine",
+      machineId: "dev_mac",
+      command: { op: "machine_usage_consent_set", allowedRuntimes: ["claude", "agy"], ifRevision: 3 },
+    });
   });
 });

@@ -1,4 +1,11 @@
 fn main() {
+    // The background service has no bundle of its own, and macOS refuses some access without a word when no text
+    // says what it is for.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        let plist = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("Info.plist");
+        println!("cargo:rerun-if-changed={}", plist.display());
+        println!("cargo:rustc-link-arg-bins=-Wl,-sectcreate,__TEXT,__info_plist,{}", plist.display());
+    }
     println!("cargo:rerun-if-env-changed=BOSUN_VERSION");
     println!("cargo:rerun-if-env-changed=BOSUN_BUILD_COMMIT");
 

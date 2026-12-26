@@ -1,17 +1,21 @@
 import {
   buildProjectIndex,
-  subtaskWorkStatus,
+  type AttentionItem,
+  type BosunDataSource,
   type ConnectionState,
+  type IncomingTask,
   type LogicalProject,
   type Machine,
   type MachineId,
+  type ProjectHome,
+  type ProjectHomes,
   type SubtaskItem,
   type ThreadId,
   type ThreadSummary,
 } from "@bosun/client-core";
 
 export type TaskStatus = "waiting" | "running" | "review" | "todo" | "idle";
-export type SidebarGroupMode = "recent" | "project" | "machine" | "status";
+export type SidebarGroupMode = "project" | "machine" | "status";
 export type SidebarStatusFilter = "all" | "attention" | "running" | "todo";
 
 export interface SidebarFilterState {
@@ -22,18 +26,20 @@ export interface SidebarFilterState {
 }
 
 export const DEFAULT_GROUP_LIMIT = 5;
-export const RECENT_LIMIT = 12;
 
 export const TASK_STATUS_LABEL: Readonly<Record<TaskStatus, string>> = {
   waiting: "等你处理",
-  running: "进行中",
+  running: "运行中",
   review: "待验收",
   todo: "待做",
   idle: "",
 };
 
+export function isSidebarGroupMode(value: unknown): value is SidebarGroupMode {
+  return value === "project" || value === "machine" || value === "status";
+}
+
 export const GROUP_MODE_LABEL: Readonly<Record<SidebarGroupMode, string>> = {
-  recent: "最近",
   project: "按项目",
   machine: "按机器",
   status: "按状态",
@@ -41,8 +47,8 @@ export const GROUP_MODE_LABEL: Readonly<Record<SidebarGroupMode, string>> = {
 
 export const STATUS_FILTER_LABEL: Readonly<Record<SidebarStatusFilter, string>> = {
   all: "全部",
-  attention: "待处理",
-  running: "进行中",
+  attention: "待跟进",
+  running: "运行中",
   todo: "待做",
 };
 
@@ -51,9 +57,9 @@ export const STATUS_SECTION_ORDER: readonly TaskStatus[] = ["waiting", "review",
 export const STATUS_SECTION_TITLE: Readonly<Record<TaskStatus, string>> = {
   waiting: "等你处理",
   review: "待验收",
-  running: "进行中",
+  running: "运行中",
   todo: "待做",
-  idle: "已完成",
+  idle: "其他",
 };
 
 // Exact non-ticket prefix guard ported from `apps/client/src/data/sidebar-tasks.ts`.
@@ -118,7 +124,8 @@ export function extractTicketFromBranch(branch: string | null | undefined): stri
   return null;
 }
 
-export function threadTicket(thread: Pick<ThreadSummary, "title" | "location">): string | null {
+export function threadTicket(thread: Pick<ThreadSummary, "title" | "location" | "ticketKey">): string | null {
+  if (thread.ticketKey !== undefined) return thread.ticketKey;
   return extractTicketFromText(thread.title, true) ?? extractTicketFromBranch(thread.location.branch);
 }
 
@@ -139,19 +146,41 @@ export function shortBranchLabel(branch: string | null | undefined, ticket: stri
   return raw;
 }
 
+/** The subtasks of each thread. */
+export function subtasksOfThreads(subtasks: readonly SubtaskItem[], threads: readonly ThreadSummary[]): Map<ThreadId, SubtaskItem[]> {
+  const map = new Map<ThreadId, SubtaskItem[]>();
+  // A subtask's own thread can wait, for its plan for one, before the parent's record says so.
+  const waits = new Set(threads.filter(t => t.waiting.length > 0).map(t => t.id));
+  for (const s of subtasks) {
+    const list = map.get(s.parentThreadId) ?? [];
+    list.push(s.state === "running" && s.childThreadId && waits.has(s.childThreadId) ? { ...s, state: "waiting_approval" } : s);
+    map.set(s.parentThreadId, list);
+  }
+  return map;
+}
+
 export function threadTaskStatus(
   thread: ThreadSummary,
   threadSubtasks: readonly SubtaskItem[] = [],
 ): TaskStatus {
-  const subtaskStatuses = threadSubtasks.map(s => subtaskWorkStatus(s.state));
-  const subWaiting = subtaskStatuses.includes("needs_you");
+  const has = (...states: SubtaskItem["state"][]) => threadSubtasks.some(s => states.includes(s.state));
+  // A failed subtask asks for nothing: its result went to this thread. The task list keeps it.
+  const subWaiting = has("waiting_approval", "waiting_input");
   if (thread.waiting.length > 0 || thread.badge === "waiting_approval" || subWaiting) return "waiting";
-  const subRunning = subtaskStatuses.includes("running");
+  const subRunning = has("queued", "running", "paused");
   if (thread.running || thread.badge === "running" || subRunning) return "running";
-  if (thread.badge === "new_result") return "review";
+  if (thread.imported) return "idle";
+  // A reply that came after the mark is something new to look at.
+  const newResult = thread.badge === "new_result";
+  const mark = newResult && thread.updatedAt > (thread.workStatus?.at ?? 0) ? undefined : thread.workStatus?.value;
+  if (mark) return mark === "review" || mark === "todo" ? mark : "idle";
+  if (newResult) return "review";
   if (thread.messageCount === 0) return "todo";
   return "idle";
 }
+
+/** Put aside with 存为待做. It stays out of the list until it goes on, or the user asks for what is to be done. */
+export const isPutAside = (t: ThreadSummary, status: TaskStatus): boolean => status === "todo" && t.workStatus?.value === "todo" && !t.pinned;
 
 export function matchesStatusFilter(status: TaskStatus, filter: SidebarStatusFilter): boolean {
   switch (filter) {
@@ -173,6 +202,8 @@ export function statusFilterCounts(
   const counts: Record<SidebarStatusFilter, number> = { all: threads.length, attention: 0, running: 0, todo: 0 };
   for (const t of threads) {
     const st = threadTaskStatus(t, subtasksByParent.get(t.id) ?? []);
+    // 全部 is the list, which leaves these out.
+    if (isPutAside(t, st)) counts.all -= 1;
     if (st === "waiting" || st === "review") counts.attention += 1;
     else if (st === "running") counts.running += 1;
     else if (st === "todo") counts.todo += 1;
@@ -207,6 +238,8 @@ export interface SidebarGroup {
   key: string;
   kind: SidebarGroupMode;
   name: string;
+  /** The project this group stands for. Absent for sessions without a project. */
+  home?: ProjectHome;
   machineId?: MachineId;
   machineIds: MachineId[];
   presence: "online" | "offline" | "none";
@@ -219,8 +252,10 @@ export interface SidebarGroup {
   showProjectOnRows: boolean;
 }
 
-function sortGroupThreads(threads: readonly ThreadSummary[]): ThreadSummary[] {
-  return [...threads].sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt);
+/** What was put aside to do later stands after the threads that go on. */
+function sortGroupThreads(threads: readonly ThreadSummary[], statusOf: (t: ThreadSummary) => TaskStatus): ThreadSummary[] {
+  const later = (t: ThreadSummary) => Number(!t.pinned && statusOf(t) === "todo");
+  return [...threads].sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || later(a) - later(b) || b.updatedAt - a.updatedAt);
 }
 
 function foldGroupThreads(
@@ -262,6 +297,22 @@ function countGroup(threads: readonly ThreadSummary[], statusOf: (t: ThreadSumma
   return counts;
 }
 
+/** Whether a thread fits what the person typed. */
+function matchesWords(t: ThreadSummary, query: string, machineName: string | undefined, status = ""): boolean {
+  const fields = [
+    threadTicket(t) ?? "", t.title, t.location.project || "无项目", machineName ?? t.location.machineName,
+    t.location.branch, t.location.runtime, status,
+  ].map(s => s.toLowerCase());
+  return query.trim().toLowerCase().split(/\s+/).every(w => fields.some(f => f.includes(w)));
+}
+
+/** Archived threads have no state to filter by, so only the machine and the typed words count. */
+export function shownArchivedThreads(threads: readonly ThreadSummary[], machines: readonly Machine[], filter: Pick<SidebarFilterState, "query" | "machineId">): ThreadSummary[] {
+  return threads.filter(t => t.archived && !t.parentThreadId &&
+    (!filter.machineId || t.location.machineId === filter.machineId) &&
+    matchesWords(t, filter.query, machines.find(m => m.id === t.location.machineId)?.name));
+}
+
 export function buildSidebarGroups(input: {
   threads: readonly ThreadSummary[];
   machines: readonly Machine[];
@@ -270,6 +321,8 @@ export function buildSidebarGroups(input: {
   expandedGroups: ReadonlySet<string>;
   selectedId: ThreadId | null;
   groupLimit?: number;
+  /** Lets a project group open its page, and keeps work under the project whose main chat started it. */
+  homes?: ProjectHomes;
 }): SidebarGroup[] {
   const { filter, machines, subtasksByParent, expandedGroups, selectedId } = input;
   const limit = input.groupLimit ?? DEFAULT_GROUP_LIMIT;
@@ -278,61 +331,18 @@ export function buildSidebarGroups(input: {
   const q = filter.query.trim().toLowerCase();
   const hasQuery = Boolean(q);
   const hasFilter = hasQuery || filter.machineId !== null || filter.status !== "all";
-  const words = q.split(/\s+/).filter(Boolean);
 
   const filtered = input.threads.filter(t => {
     if (filter.machineId && t.location.machineId !== filter.machineId) return false;
     const st = statusOf(t);
     if (!matchesStatusFilter(st, filter.status)) return false;
-    if (words.length > 0) {
-      const ticket = threadTicket(t) ?? "";
-      const fields = [
-        ticket,
-        t.title,
-        t.location.project || "无项目",
-        machineMap.get(t.location.machineId)?.name ?? t.location.machineName,
-        t.location.branch,
-        t.location.runtime,
-        TASK_STATUS_LABEL[st],
-      ].map(s => s.toLowerCase());
-      if (!words.every(w => fields.some(f => f.includes(w)))) return false;
-    }
-    return true;
+    if (filter.status === "all" && filter.groupBy !== "status" && !hasQuery && t.id !== selectedId && isPutAside(t, st)) return false;
+    return matchesWords(t, q, machineMap.get(t.location.machineId)?.name, TASK_STATUS_LABEL[st]);
   });
-
-  if (filter.groupBy === "recent") {
-    if (filtered.length === 0) return [];
-    // Pinned sessions stand on their own, unless a filter turns the list into search results.
-    const pinned = hasFilter ? [] : sortGroupThreads(filtered.filter(t => t.pinned));
-    const rest = [...filtered].filter(t => !pinned.includes(t)).sort((a, b) => b.updatedAt - a.updatedAt);
-    return ([["pinned", "置顶", pinned], ["recent", "会话", rest]] as const).flatMap(([key, name, list]) =>
-      list.length === 0
-        ? []
-        : [
-            {
-              key,
-              kind: "recent" as const,
-              name,
-              machineIds: [...new Set(list.map(t => t.location.machineId))],
-              presence: "none" as const,
-              secondLine: "",
-              threads: [...list],
-              ...foldGroupThreads([...list], statusOf, {
-                expanded: hasQuery || key === "pinned" || expandedGroups.has(key),
-                selectedId,
-                limit: RECENT_LIMIT,
-              }),
-              counts: countGroup(list, statusOf),
-              showMachineOnRows: false,
-              showProjectOnRows: true,
-            },
-          ],
-    );
-  }
 
   if (filter.groupBy === "status") {
     const buckets = new Map<TaskStatus, ThreadSummary[]>();
-    for (const t of sortGroupThreads(filtered)) {
+    for (const t of sortGroupThreads(filtered, statusOf)) {
       const st = statusOf(t);
       const list = buckets.get(st) ?? [];
       list.push(t);
@@ -380,7 +390,7 @@ export function buildSidebarGroups(input: {
     return keys.map(machineId => {
       const key = `machine:${machineId}`;
       const m = machineMap.get(machineId);
-      const list = sortGroupThreads(byMachine.get(machineId)!);
+      const list = sortGroupThreads(byMachine.get(machineId)!, statusOf);
       const folded = foldGroupThreads(list, statusOf, { expanded: hasQuery || expandedGroups.has(key), selectedId, limit });
       return {
         key,
@@ -401,6 +411,7 @@ export function buildSidebarGroups(input: {
 
   // Default `"project"` mode: one group per project, whichever machines its directories are on.
   type ProjectBucket = {
+    home?: ProjectHome;
     key: string;
     name: string;
     threads: ThreadSummary[];
@@ -409,27 +420,38 @@ export function buildSidebarGroups(input: {
   };
   const projects = buildProjectIndex(machines);
   const buckets = new Map<string, ProjectBucket>();
-  const ensureBucket = (project: LogicalProject, machineId: MachineId, machineName: string): ProjectBucket => {
+  const ensureBucket = (project: Pick<LogicalProject, "key" | "name">, machineId?: MachineId, machineName = ""): ProjectBucket => {
+    const home = input.homes?.byKey.get(project.key);
     let bucket = buckets.get(project.key);
     if (!bucket) {
       bucket = {
+        ...(home ? { home } : {}),
         key: project.key,
-        name: project.name,
+        name: home?.name ?? project.name,
         threads: [],
         machineIds: new Set(),
         fallbackMachineName: machineName,
       };
       buckets.set(project.key, bucket);
     }
-    bucket.machineIds.add(machineId);
+    if (machineId) bucket.machineIds.add(machineId);
     return bucket;
+  };
+  const ensureHome = (home: ProjectHome) => {
+    const bucket = ensureBucket(home);
+    for (const { machineId } of home.members) bucket.machineIds.add(machineId);
+    if (home.members.length === 0 && home.chat) {
+      bucket.machineIds.add(home.chat.location.machineId);
+      bucket.fallbackMachineName ||= home.chat.location.machineName;
+    }
   };
 
   for (const t of filtered) {
-    ensureBucket(projects.resolve(t.location), t.location.machineId, t.location.machineName).threads.push(t);
+    const project = input.homes?.ofThread(t.id) ?? projects.resolve(t.location);
+    ensureBucket(project, t.location.machineId, t.location.machineName).threads.push(t);
   }
 
-  // Include registered projects with 0 threads when no active filter narrows the list
+  // Projects without a matching session: all of them in the plain list, and the ones a typed filter names.
   if (!hasFilter) {
     for (const project of projects.registered) {
       for (const { machineId } of project.members) {
@@ -437,8 +459,15 @@ export function buildSidebarGroups(input: {
       }
     }
   }
+  if (input.homes && filter.machineId === null && filter.status === "all") {
+    for (const home of input.homes.list) {
+      if (q.split(/\s+/).every(w => home.name.toLowerCase().includes(w))) ensureHome(home);
+    }
+  }
 
   const ordered = [...buckets.values()].sort((a, b) => {
+    const pinnedDiff = Number(Boolean(b.home?.pinned)) - Number(Boolean(a.home?.pinned));
+    if (pinnedDiff !== 0) return pinnedDiff;
     const aHas = a.threads.length > 0 ? 1 : 0;
     const bHas = b.threads.length > 0 ? 1 : 0;
     if (aHas !== bHas) return bHas - aHas;
@@ -449,7 +478,7 @@ export function buildSidebarGroups(input: {
   });
 
   return ordered.map(bucket => {
-    const list = sortGroupThreads(bucket.threads);
+    const list = sortGroupThreads(bucket.threads, statusOf);
     const machineIds = [...bucket.machineIds];
     const singleMachineId = machineIds.length === 1 ? machineIds[0] : undefined;
     const folded = foldGroupThreads(list, statusOf, {
@@ -464,7 +493,7 @@ export function buildSidebarGroups(input: {
       const mName = m?.name ?? bucket.fallbackMachineName;
       presence = m ? (m.online ? "online" : "offline") : "none";
       secondLine = presence === "offline" ? `${mName} · 离线` : mName;
-    } else {
+    } else if (machineIds.length > 1) {
       const onlineCount = machineIds.filter(id => machineMap.get(id)?.online).length;
       presence = onlineCount > 0 ? "online" : "offline";
       secondLine =
@@ -478,6 +507,7 @@ export function buildSidebarGroups(input: {
       key: bucket.key,
       kind: "project",
       name: bucket.name,
+      ...(bucket.home ? { home: bucket.home } : {}),
       ...(singleMachineId ? { machineId: singleMachineId } : {}),
       machineIds,
       presence,
@@ -491,9 +521,16 @@ export function buildSidebarGroups(input: {
   });
 }
 
+/** The connection to the server. The desktop app stays connected to its own computer without one. */
+export function serverConnection(source: BosunDataSource): ConnectionState {
+  const connection = source.connection();
+  return connection === "connected" && source.serverAway?.() ? "reconnecting" : connection;
+}
+
 /** Exact `apps/client/src/ui/Sidebar.tsx:728-733` connection wording. */
-export function sidebarConnectionLabel(connection: ConnectionState, isNativeLocal: boolean): string {
+export function sidebarConnectionLabel(connection: ConnectionState, isNativeLocal: boolean, slow = false): string {
   if (isNativeLocal) return "本机加密";
+  if (slow && (connection === "connecting" || connection === "reconnecting")) return "连不上服务器，正在重试…";
   switch (connection) {
     case "connected":
       return "端到端加密";
@@ -504,8 +541,76 @@ export function sidebarConnectionLabel(connection: ConnectionState, isNativeLoca
     case "needs_recovery":
       return "需要恢复同步";
     case "offline":
-      return "离线 · 恢复后同步";
+      return "连不上服务器";
   }
 }
 
 export { statusDensity, statusSlots, type StatusDensity } from "@bosun/client-core";
+
+const WAITING_WORDS: Readonly<Record<Exclude<AttentionItem["kind"], "task_request">, string>> = {
+  approval: "批准",
+  question: "回答",
+  plan: "确认计划",
+  secret: "填写密钥",
+};
+const URGENCY: readonly AttentionItem["kind"][] = ["approval", "question", "plan", "secret"];
+
+/** What the user is waited for with, as one or two words. */
+export const waitingWord = (item: AttentionItem, sourceName?: string): string =>
+  item.kind === "task_request" ? `来自 ${sourceName ?? "其他机器"}` : WAITING_WORDS[item.kind];
+
+export interface WaitingRow {
+  key: string;
+  /** The request that a click goes to. */
+  item: AttentionItem;
+  title: string;
+  ticket: string | null;
+  detail: string;
+}
+
+/** What 等你处理 counts, everywhere: the rows of what waits for the user now. */
+export const waitingOf = (source: BosunDataSource): WaitingRow[] =>
+  waitingRows(source.attentionItems(), source.threads(), id => source.incomingTasks?.().find(t => t.id === id)?.sourceName);
+
+/** The same rows, counted for each project. */
+export function waitingByProject(rows: readonly WaitingRow[], homes: ProjectHomes, incoming: readonly IncomingTask[] = []): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const { item } of rows) {
+    const task = item.kind === "task_request" ? incoming.find(t => t.requestId === item.itemId) : undefined;
+    const home = task ? homes.ofLocation(task.location) : homes.ofThread(item.threadId);
+    if (home) counts.set(home.key, (counts.get(home.key) ?? 0) + 1);
+  }
+  return counts;
+}
+
+/** 等你处理: one row for each session that waits, with what it waits for first and how often. */
+export function waitingRows(
+  items: readonly AttentionItem[],
+  threads: readonly ThreadSummary[],
+  sourceNameOf: (id: string) => string | undefined,
+): WaitingRow[] {
+  const byId = new Map(threads.map(t => [t.id, t]));
+  const groups = new Map<string, AttentionItem[]>();
+  for (const item of items) {
+    // A task from another machine has no session here yet, and a subtask on another machine is its own row.
+    const own = item.kind !== "task_request" && byId.get(item.threadId)?.location.machineId === item.machineId;
+    const key = own ? item.threadId : item.id;
+    groups.set(key, [...(groups.get(key) ?? []), item]);
+  }
+  return [...groups].map(([key, group]) => {
+    const item = [...group].sort((a, b) => URGENCY.indexOf(a.kind) - URGENCY.indexOf(b.kind) || a.ts - b.ts)[0]!;
+    const thread = byId.get(item.threadId);
+    const parent = thread?.parentThreadId ? byId.get(thread.parentThreadId) : undefined;
+    const own = key === item.threadId && thread !== undefined;
+    const ticket = own ? threadTicket(thread) : null;
+    const away = own ? parent !== undefined && parent.location.machineId !== item.machineId : thread !== undefined;
+    const word = waitingWord(item, sourceNameOf(item.id));
+    return {
+      key,
+      item,
+      ticket,
+      title: taskDisplayTitle(own ? thread.title : item.title, ticket),
+      detail: [away && item.machineName, word, group.length > 1 && String(group.length)].filter(Boolean).join(" · "),
+    };
+  });
+}

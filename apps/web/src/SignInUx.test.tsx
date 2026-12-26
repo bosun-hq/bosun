@@ -7,6 +7,7 @@ import {
   clearActivePendingOtp,
   clearAllPendingOtp,
   createPendingOtpRecord,
+  DesktopBridgeDataSource,
   MemoryDeviceKeyStore,
   MemoryLocalStore,
   OTP_RETRY_COOLDOWN_STORAGE_KEY,
@@ -86,6 +87,31 @@ describe("Shared Web Login UX, Skeleton Session Check & Pending OTP Cooldown", (
     expect(screen.getByTestId("auth-checking")).toHaveClass("bosun-boot-skeleton--mobile");
   });
 
+  it("says within a few seconds that the server does not answer, and lets the person try again", async () => {
+    vi.useFakeTimers();
+    let sends = 0;
+    let fail!: (error: Error) => void;
+    const fetchImpl = vi.fn((input: string | URL | Request) => {
+      if (!String(input).includes("send-verification-otp")) return Promise.resolve(new Response("{}", { status: 404 }));
+      sends += 1;
+      return new Promise<Response>((_, reject) => { fail = reject; });
+    });
+    render(<PreferencesProvider><SignInScreen authServices={{ authStore: new MemoryLocalStore(), keyStore: new MemoryDeviceKeyStore(), fetchImpl: fetchImpl as never, allowInsecureLoopback: true }} onAuthenticated={() => {}} /></PreferencesProvider>);
+    fireEvent.change(screen.getByTestId("signin-email-input"), { target: { value: "dana@example.com" } });
+    const send = screen.getByTestId("signin-send-otp-btn");
+    fireEvent.click(send);
+    await act(async () => { vi.advanceTimersByTime(3_000); });
+    expect(screen.queryByTestId("signin-slow")).toBeNull();
+    await act(async () => { vi.advanceTimersByTime(1_500); });
+    expect(screen.getByTestId("signin-slow")).toHaveTextContent("还没有回应");
+    fireEvent.click(send);
+    expect(sends).toBe(1);
+    await act(async () => { fail(new DOMException("signal timed out", "TimeoutError")); });
+    expect(screen.queryByTestId("signin-slow")).toBeNull();
+    expect(screen.getByTestId("signin-error")).toHaveTextContent("验证码发送失败");
+    expect(send).toBeEnabled();
+  });
+
   it("keeps OTP step visible on reload without flashing skeleton, sanitizes paste, enforces 60s countdown, and never stores OTP digits", async () => {
     setViewportWidth(1280);
     const sendCalls: string[] = [];
@@ -133,12 +159,14 @@ describe("Shared Web Login UX, Skeleton Session Check & Pending OTP Cooldown", (
     expect(resendBtn.disabled).toBe(true);
     expect(resendBtn.textContent).toMatch(/^\d+\s*秒后可重新发送$/);
 
-    // Paste with spaces/non-digits & full-width digits sanitizes cleanly to 6 digits and enables Verify.
+    // Paste with spaces/non-digits & full-width digits sanitizes cleanly to 6 digits, which submit by themselves.
     const verifyBtn = screen.getByTestId("signin-verify-otp-btn") as HTMLButtonElement;
     expect(verifyBtn.disabled).toBe(true);
     fireEvent.paste(otpInput, { clipboardData: { getData: () => "验证码：１２３ 456" } });
     expect(otpInput.value).toBe("123456");
-    expect(verifyBtn.disabled).toBe(false);
+    expect(verifyBtn).toHaveAttribute("aria-busy", "true");
+    await waitFor(() => expect(verifyBtn.disabled).toBe(false));
+    expect(fetchImpl.mock.calls.filter(([url]) => String(url).endsWith("/sign-in/email-otp"))).toHaveLength(1);
 
     // Storage must NEVER contain OTP digits!
     const persistedRaw = window.localStorage.getItem(PENDING_OTP_STORAGE_KEY) ?? "";
@@ -852,16 +880,20 @@ describe("Shared Web Login UX, Skeleton Session Check & Pending OTP Cooldown", (
     }
   });
 
-  it("signs in on the desktop bridge through the system browser and asks an online device for approval without a second click", async () => {
+  it("signs in on the desktop bridge through the system browser and gets into an existing account without a second click", async () => {
     setViewportWidth(1280);
     const calls: string[] = [];
     let pollOutcome: Record<string, unknown> = { kind: "pending" };
     const onDesktopAuthenticated = vi.fn();
+    let joined: { resolve: () => void; reject: (err: Error) => void } | undefined;
     const bridge = {
       relayUrl: "https://relay.bosun.sh",
       toasts: () => [],
       subscribe: () => () => {},
       authStateKind: () => "signed_out",
+      accountSwitch: () => undefined,
+      earlierSignInLocked: () => false,
+      accountRefusal: () => undefined,
       desktopAuthProviders: async () => ({ email: true, github: true, google: true }),
       startDesktopOAuth: async (_url: string, provider: string) => {
         calls.push(`start:${provider}`);
@@ -877,9 +909,12 @@ describe("Shared Web Login UX, Skeleton Session Check & Pending OTP Cooldown", (
       cancelDesktopOAuth: async () => {
         calls.push("cancel");
       },
-      startDesktopPairing: async () => {
-        calls.push("pair");
-        return { pairingId: "p1", sas: "482915", expiresAt: Date.now() + 300_000, autoCompleting: true };
+      checkDesktopSponsors: async () => ({ sponsorOnline: true, sponsorReachable: true, pairV1: true }),
+      joinDesktopAccount: async () => {
+        calls.push("join");
+        return new Promise<void>((resolve, reject) => {
+          joined = { resolve, reject };
+        });
       },
       cancelDesktopPairing: async () => {
         calls.push("pair-cancel");
@@ -909,8 +944,8 @@ describe("Shared Web Login UX, Skeleton Session Check & Pending OTP Cooldown", (
     await waitFor(() => expect(onDesktopAuthenticated).toHaveBeenCalledTimes(1));
     first.unmount();
 
-    // 2. GitHub on an account that already has devices: the approval request goes out by itself,
-    //    there is no recovery-key or passphrase entry, and cancelling offers the request again.
+    // 2. GitHub on an account that already has devices: the keys come by themselves. There is no
+    //    recovery-key or passphrase entry, and a failure offers the next try right away.
     calls.length = 0;
     pollOutcome = {
       kind: "enrollmentRequired",
@@ -922,13 +957,41 @@ describe("Shared Web Login UX, Skeleton Session Check & Pending OTP Cooldown", (
     };
     renderScreen();
     fireEvent.click(await screen.findByTestId("signin-oauth-github-btn"));
-    await waitFor(() => expect(screen.getByTestId("signin-pair-sas").textContent).toBe("482915"));
-    expect(calls.filter(call => call === "pair")).toHaveLength(1);
+    await waitFor(() => expect(calls).toEqual(expect.arrayContaining(["join"])));
     const existing = screen.getByTestId("signin-existing-account");
-    expect(existing.textContent).not.toMatch(/恢复口令|恢复密钥/);
+    expect(existing.textContent).not.toMatch(/恢复口令|恢复密钥|批准|授权/);
     expect(existing.querySelector("input")).toBeNull();
-    fireEvent.click(screen.getByTestId("signin-pair-cancel-btn"));
-    await waitFor(() => expect(screen.getByTestId("signin-pair-start-btn")).toBeTruthy());
-    expect(calls).toContain("pair-cancel");
+    joined!.reject(new Error("closed"));
+    fireEvent.click(await screen.findByTestId("signin-handover-retry-btn"));
+    await waitFor(() => expect(calls.filter(call => call === "join")).toHaveLength(2));
+    onDesktopAuthenticated.mockClear();
+    joined!.resolve();
+    await waitFor(() => expect(onDesktopAuthenticated).toHaveBeenCalledTimes(1));
   });
+});
+
+it("leaves the workspace as soon as the desktop app signs out, so no list is called unreadable meanwhile", async () => {
+  vi.stubGlobal("innerWidth", 1280);
+  const source = new DesktopBridgeDataSource({ baseUrl: "http://127.0.0.1:41011", token: "t", client: "bosun-desktop" }, {
+    state: {
+      connectionState: { kind: "connected" }, authState: { kind: "signed_in", account_id: "acc_me", device_id: "dev_me", email: "me@example.test" },
+      machines: [], projects: [], threads: [], attention: [], subtasks: [],
+      usage: { totalTokens: 0, totalCostUsd: 0, activeSessions: 0, daily: [], byRuntime: [], quotas: [] },
+    },
+    devices: [], threadDetails: {},
+  } as unknown as ConstructorParameters<typeof DesktopBridgeDataSource>[1], {
+    fetchImpl: async () => Response.json({ ok: true, outcome: {} }),
+  });
+  let done = () => {};
+  vi.spyOn(source, "signOutDesktop").mockReturnValue(new Promise<void>(resolve => { done = resolve; }));
+  render(<App initialSource={source} />);
+  fireEvent.click(await screen.findByTestId("sidebar-settings-btn"));
+  fireEvent.click(screen.getByTestId("settings-nav:account"));
+  fireEvent.click(screen.getByTestId("switch-signin-btn"));
+  fireEvent.click(screen.getByTestId("settings-signout-confirm"));
+  expect(await screen.findByText("正在退出登录…")).toBeInTheDocument();
+  expect(screen.queryByTestId("sidebar-settings-btn")).toBeNull();
+  await act(async () => done());
+  expect(await screen.findByText(/^已退出登录。/)).toBeInTheDocument();
+  vi.unstubAllGlobals();
 });

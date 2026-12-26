@@ -56,7 +56,7 @@ impl Copy {
     }
 }
 
-fn derived(shared: &EngineShared, purpose: &[u8], info: &str) -> [u8; 32] {
+pub(crate) fn derived(shared: &EngineShared, purpose: &[u8], info: &str) -> [u8; 32] {
     let bytes = hkdf_sha256(&shared.identity.sign_seed, purpose, info.as_bytes(), 32);
     bytes.expect("32 bytes is a valid length").try_into().expect("32 bytes were asked for")
 }
@@ -79,7 +79,7 @@ const LINK: &str = "bosun://thread/";
 
 /// Replaces every string that is a thread id `other` knows, or a link into that thread. Text that only mentions an id, such as the
 /// path of a worktree, stays as it is.
-fn replace_ids<'a>(value: &mut Value, other: &impl Fn(&str) -> Option<&'a String>) {
+pub(crate) fn replace_ids<'a>(value: &mut Value, other: &impl Fn(&str) -> Option<&'a String>) {
     match value {
         Value::String(text) => {
             if let Some(id) = other(text) {
@@ -154,20 +154,45 @@ impl EngineShared {
         });
     }
 
+    /// Id and nonce of the copy of a thread in `account`.
+    fn copy_id(&self, account: &str, original: &str) -> Option<(String, String)> {
+        let seed = derived(self, b"bosun/account-copy-id/v0", &format!("{account}:{original}"));
+        let nonce = b64u(&seed[..16]);
+        Some((thread_id_of(account, &self.identity.device, &nonce).ok()?, nonce))
+    }
+
+    /// The machine leaves `account`. What was written until now belongs to that account, and never
+    /// goes to another one, also when the copy was still waiting for a connection.
+    pub(crate) fn keep_from_other_accounts(&self, account: &str) {
+        let threads = self.threads.lock().unwrap();
+        for (thread, _) in threads.iter().filter(|(_, state)| is_copied(state)) {
+            let Some((id, _)) = self.copy_id(account, thread) else {
+                continue;
+            };
+            if let Err(err) = self.events.put_account_copy(&id, thread) {
+                error!(thread, error = %err, "failed to keep a thread with its account");
+            }
+        }
+    }
+
     /// The machine left the account. The copies stay as they are and continue if it returns.
     pub(crate) fn detach_account_copies(&self) {
         *self.account_copies.attached.lock().unwrap() = None;
     }
 
     fn add_account_copy(&self, attached: &mut Attached, original: &str) {
-        if attached.copies.contains_key(original) {
+        if attached.copies.contains_key(original) || self.is_kept_thread(original) {
             return;
         }
-        let seed = derived(self, b"bosun/account-copy-id/v0", &format!("{}:{original}", attached.account));
-        let nonce = b64u(&seed[..16]);
-        let Ok(id) = thread_id_of(&attached.account, &self.identity.device, &nonce) else {
+        let Some((id, nonce)) = self.copy_id(&attached.account, original) else {
             return;
         };
+        // What was written in one account is not shown to the next.
+        match self.events.is_copied_elsewhere(original, &id) {
+            Ok(false) => {}
+            Ok(true) => return,
+            Err(err) => return error!(thread = original, error = %err, "failed to open an account copy"),
+        }
         let stored = self.events.put_account_copy(&id, original).and_then(|()| {
             let copied = self.events.content_position(original, self.events.content_count(&id)?)?;
             Ok((self.events.head(&id)?, copied.unwrap_or_default(), self.events.copy_snapshots(&id)?))
@@ -180,7 +205,8 @@ impl EngineShared {
             (head.epoch, head.seq, from_b64u_fixed::<32>(&head.record_hash).unwrap_or_default())
         });
         attached.originals.insert(id.clone(), original.to_owned());
-        let copy = Copy { id, nonce, epoch, snapshots, seq, last_hash, copied, live: false, frames: 0 };
+        let frames = self.first_frame(&id);
+        let copy = Copy { id, nonce, epoch, snapshots, seq, last_hash, copied, live: false, frames };
         attached.copies.insert(original.to_owned(), copy);
     }
 
@@ -385,6 +411,15 @@ impl EngineShared {
     pub(crate) fn account_copy_ids(&self) -> Vec<String> {
         let attached = self.account_copies.attached.lock().unwrap();
         attached.iter().flat_map(|attached| attached.originals.keys().cloned()).collect()
+    }
+
+    /// Whether a local thread is not for the account this machine is in.
+    pub(crate) fn is_withheld(&self, thread: &str) -> bool {
+        let attached = self.account_copies.attached.lock().unwrap();
+        attached.is_some()
+            && (self.is_kept_thread(thread)
+                || self.events.is_copied_elsewhere(thread, "").unwrap_or(true)
+                    && !attached.as_ref().is_some_and(|attached| attached.copies.contains_key(thread)))
     }
 
     pub(crate) fn is_account_copy(&self, thread: &str) -> bool {

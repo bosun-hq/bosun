@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import {
   DEFAULT_RELAY_URL,
+  type PermissionMode,
   type SendKeyPreference,
   type ThemePreference,
   type ThreadId,
@@ -8,13 +9,55 @@ import {
 } from "@bosun/client-core";
 
 export type DuringRunPreference = "queue" | "steer";
+/** Which tool rows a thread shows: all of them, those that failed or still run, or none. */
+export type ToolDisplayPreference = "all" | "failures" | "focus";
+/** What a screen reader is told about the open thread. */
+export type AnnouncePreference = "status" | "messages" | "off";
+
+/** Settings of this device that are nothing but a value. */
+/** Who gets the notes on a subtask's diff: the subtask itself, or the thread that started it. */
+export type SubtaskReplyTarget = "child" | "parent";
+
+export interface ChatPreferences {
+  subtaskReplies: SubtaskReplyTarget;
+  toolDisplay: ToolDisplayPreference;
+  /** Shows the machine and the agent under an answer. */
+  executionLocation: boolean;
+  announce: AnnouncePreference;
+  /** The window's title says what the agents are doing instead of which thread is open. */
+  statusInTitle: boolean;
+  /** Says above the composer that 90% of a usage limit is used. */
+  remindLimit: boolean;
+  /** Shows what is typed here and not sent on the account's other devices. */
+  syncDrafts: boolean;
+}
+
+export const DEFAULT_CHAT: ChatPreferences = { subtaskReplies: "child", toolDisplay: "all", executionLocation: true, announce: "status", statusInTitle: false, remindLimit: true, syncDrafts: false };
+
+function readChat(raw: Partial<ChatPreferences> | undefined): ChatPreferences {
+  const { subtaskReplies, toolDisplay, executionLocation, announce, statusInTitle, remindLimit, syncDrafts } = raw && typeof raw === "object" ? raw : {};
+  return {
+    subtaskReplies: subtaskReplies === "parent" ? "parent" : "child",
+    toolDisplay: toolDisplay === "failures" || toolDisplay === "focus" ? toolDisplay : "all",
+    executionLocation: executionLocation !== false,
+    announce: announce === "messages" || announce === "off" ? announce : "status",
+    statusInTitle: statusInTitle === true,
+    remindLimit: remindLimit !== false,
+    syncDrafts: syncDrafts === true,
+  };
+}
 
 export interface UiPreferences {
+  chat: ChatPreferences;
+  setChat: (change: Partial<ChatPreferences>) => void;
   theme: ThemePreference;
   resolvedTheme: "light" | "dark";
   usageChartStyle: UsageChartStyle;
   sendKey: SendKeyPreference;
   duringRun: DuringRunPreference;
+  /** The mode a new thread starts in. */
+  defaultMode: PermissionMode;
+  setDefaultMode: (mode: PermissionMode) => void;
   relayUrl: string;
   /** Account-scoped in-app alert preview opt-in (defaults to false); push notifications never carry plaintext. */
   notifyShowContentForAccount: (accountKey: string) => boolean;
@@ -29,13 +72,17 @@ export interface UiPreferences {
   toggleThreadMuted: (accountKey: string, threadId: ThreadId) => void;
 }
 
+const MODES: readonly PermissionMode[] = ["read_only", "approval_required", "auto_edit", "full_access"];
+
 const STORAGE_KEY = "bosun.web.ui-prefs.v1";
 
 interface StoredPrefs {
+  chat?: Partial<ChatPreferences>;
   theme?: ThemePreference;
   usageChartStyle?: UsageChartStyle;
   sendKey?: SendKeyPreference;
   duringRun?: DuringRunPreference;
+  defaultMode?: PermissionMode;
   relayUrl?: string;
   notifyShowContentByAccount?: Record<string, boolean>;
   mutedByAccount?: Record<string, ThreadId[]>;
@@ -78,6 +125,9 @@ export function PreferencesProvider({ children }: { children: React.ReactNode })
   );
   const [sendKey, setSendKeyState] = useState<SendKeyPreference>(initial.sendKey ?? "enter");
   const [duringRun, setDuringRunState] = useState<DuringRunPreference>(initial.duringRun ?? "queue");
+  const [defaultMode, setDefaultMode] = useState<PermissionMode>(() => MODES.find(mode => mode === initial.defaultMode) ?? "auto_edit");
+  const [chat, setChatState] = useState<ChatPreferences>(() => readChat(initial.chat));
+  const setChat = useCallback((change: Partial<ChatPreferences>) => setChatState(prev => ({ ...prev, ...change })), []);
   const [relayUrl, setRelayUrlState] = useState<string>(initial.relayUrl ?? DEFAULT_RELAY_URL);
   const [notifyShowContentByAccount, setNotifyShowContentByAccount] = useState<Record<string, boolean>>(() => {
     const raw = initial.notifyShowContentByAccount;
@@ -118,15 +168,17 @@ export function PreferencesProvider({ children }: { children: React.ReactNode })
 
   useEffect(() => {
     saveStoredPrefs({
+      chat,
       theme,
       usageChartStyle,
       sendKey,
       duringRun,
+      defaultMode,
       relayUrl,
       notifyShowContentByAccount,
       mutedByAccount,
     });
-  }, [theme, usageChartStyle, sendKey, duringRun, relayUrl, notifyShowContentByAccount, mutedByAccount]);
+  }, [chat, theme, usageChartStyle, sendKey, duringRun, defaultMode, relayUrl, notifyShowContentByAccount, mutedByAccount]);
 
   const notifyShowContentForAccount = useCallback(
     (accountKey: string): boolean => Boolean(accountKey && notifyShowContentByAccount[accountKey] === true),
@@ -175,11 +227,15 @@ export function PreferencesProvider({ children }: { children: React.ReactNode })
 
   const value = useMemo<UiPreferences>(
     () => ({
+      chat,
+      setChat,
       theme,
       resolvedTheme,
       usageChartStyle,
       sendKey,
       duringRun,
+      defaultMode,
+      setDefaultMode,
       relayUrl,
       notifyShowContentForAccount,
       setNotifyShowContentForAccount,
@@ -193,11 +249,15 @@ export function PreferencesProvider({ children }: { children: React.ReactNode })
       toggleThreadMuted,
     }),
     [
+      chat,
+      setChat,
       theme,
       resolvedTheme,
       usageChartStyle,
       sendKey,
       duringRun,
+      defaultMode,
+      setDefaultMode,
       relayUrl,
       notifyShowContentForAccount,
       setNotifyShowContentForAccount,

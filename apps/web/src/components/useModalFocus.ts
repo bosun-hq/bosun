@@ -35,7 +35,12 @@ export function useModalFocus(dialog: RefObject<HTMLElement | null>, shown = tru
     window.addEventListener("keydown", onTab);
     return () => {
       window.removeEventListener("keydown", onTab);
-      if (back instanceof HTMLElement && back.isConnected) back.focus();
+      if (back instanceof HTMLElement && back !== document.body && back.isConnected) back.focus();
+      // What opened it is gone, like a menu that closed: the keyboard goes on where the person writes.
+      const nowhere = document.activeElement === null || document.activeElement === document.body;
+      if (nowhere && !document.querySelector('[aria-modal="true"]')) {
+        document.querySelector<HTMLElement>('[data-testid="composer-input"]')?.focus({ preventScroll: true });
+      }
     };
   }, [dialog, shown]);
 }

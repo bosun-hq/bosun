@@ -29,7 +29,7 @@ function NoticeGlyph(props: { kind: NoticeItem["icon"]; color: string }) {
   );
 }
 
-/** A notice that is progress, not trouble (`已请求停止`): one low-emphasis line in the 工作记录 line's type, no card and no fill.
+/** A notice that is progress, not trouble (`已停止`): one low-emphasis line in the 工作记录 line's type, no card and no fill.
  * Only a warning carries its small amber icon (the runtime-warning row's), so it is not mistaken for a tool run. */
 function NoticeLine(props: { item: () => NoticeItem; phone?: boolean }) {
   return (

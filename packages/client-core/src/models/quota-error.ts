@@ -1,7 +1,8 @@
 // What the person reads when an agent's quota could not be refreshed.
-import { QUOTA_ERROR_TEXT, retryAtText } from "./quota-error-text.ts";
+import { QUOTA_ERROR_TEXT, quotaErrorStep, retryAtText } from "./quota-error-text.ts";
 import { extractRuntimeQuotaGroups } from "./quota-view-model.ts";
 import { pastClockText } from "./reset-time.ts";
+import { runtimeBlock } from "./runtime-setup.ts";
 import { isVisibleRuntime, runtimeById } from "./runtime-visibility.ts";
 import { isUsageAllowed } from "./usage-history.ts";
 import type { Machine, RuntimeLabel } from "../types.ts";
@@ -21,10 +22,13 @@ export function quotaFailures(machines: readonly Machine[], now: number, only?: 
       if (machine.disabledRuntimes?.includes(runtime.id) || !isUsageAllowed(machine, runtime.id)) return [];
       const who = `“${machine.name}”的 ${meta.label}`;
       if (runtime.login === "logged_out") return [{ text: `${who} 未登录，请在这台机器上重新登录。`, cached: false }];
+      // Nothing else on the usage pages names an agent that Bosun stopped.
+      const block = runtime.buildState || !runtime.quotaError ? runtimeBlock(runtime, machine.name) : undefined;
+      if (block) return [{ text: `没有 ${meta.label} 的额度：${block}`, cached: false }];
       if (!runtime.quotaError) return [];
       const why = `${who} 额度刷新失败：${QUOTA_ERROR_TEXT[runtime.quotaError.reason]}`;
       const retry = retryAtText(runtime.quotaError, now);
-      const later = retry && `${retry}。`;
+      const later = [quotaErrorStep(runtime.quotaError.reason, meta.label), retry].filter(Boolean).map(text => `${text}。`).join("");
       const shown = extractRuntimeQuotaGroups(machine, runtime, now).filter(group => group.quotaError).flatMap(group => group.windows);
       if (!shown.length) return [{ text: `${why}。${later}`, cached: false }];
       const times = shown.flatMap(window => window.observedAt ?? []);

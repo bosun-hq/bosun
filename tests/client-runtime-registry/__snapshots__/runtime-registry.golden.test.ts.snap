@@ -13547,7 +13547,7 @@ exports[`notices 1`] = `
   "grok_unmediated_action": {"form":"card","tone":"danger","icon":"alert","title":"Grok 报告了未经批准的操作","body":"它报告的操作与批准的不同，或者询问过的操作未经批准就完成。这台机器上的 Bosun 已停用这个版本的 Grok CLI。"},
   "hash_chain_break": {"form":"card","tone":"danger","icon":"alert","title":"记录链校验失败","body":""},
   "import_project_changed": {"form":"hidden","tone":"neutral","icon":"stop","title":"","body":""},
-  "interrupt_requested": {"form":"line","tone":"neutral","icon":"stop","title":"已请求停止","body":""},
+  "interrupt_requested": {"form":"line","tone":"neutral","icon":"stop","title":"已停止","body":""},
   "kiro_config_changed": {"form":"line","tone":"neutral","icon":"stop","title":"Kiro 自行改了模型或思考强度，下一条消息前会改回线程的设置","body":""},
   "kiro_mode_changed": {"form":"card","tone":"warning","icon":"alert","title":"Kiro 自行切换了模式","body":"Bosun 没有要求这次切换，这一轮已停止。"},
   "kiro_permission_unavailable": {"form":"card","tone":"warning","icon":"alert","title":"Kiro 的权限请求无法显示","body":"已取消这次请求，没有授予任何权限。"},

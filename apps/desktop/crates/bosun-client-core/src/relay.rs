@@ -14,7 +14,7 @@ use bosun_crypto::{
     parse_recovery_code, random_bytes,
 };
 use bosun_protocol::{
-    CommandEnvelope, CommittedKey, DeviceIdentity, DeviceList, DeviceRole, JoinRequest,
+    CommandEnvelope, CommittedKey, CutoffItem, DeviceIdentity, DeviceList, DeviceRole, JoinRequest,
     ListCheckpoint, MetaEnvelope, MetaStreamCursor, RelayAuthChallenge, RelayAuthMode,
     StoredDevice, build_add_entry, build_command, build_genesis_entry, build_grant,
     build_key_active_entry, build_key_entry, build_revoke_entry, committed_account_key,
@@ -31,7 +31,7 @@ use thiserror::Error;
 #[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{connect_async, tungstenite::{Message, protocol::CloseFrame}};
 use tracing::{debug, warn};
 use url::Url;
 
@@ -39,6 +39,19 @@ use url::Url;
 use crate::credentials::{CredentialKey, CredentialStore};
 #[cfg(unix)]
 use crate::editor;
+use lane::LaneEvent;
+use subscription_pacer::SubscriptionPacer;
+
+/// A shorter session with the daemon counts as a failed one.
+#[cfg(unix)]
+const STABLE_AFTER: Duration = Duration::from_secs(10);
+
+#[cfg(unix)]
+mod account_link;
+mod lane;
+mod subscription_pacer;
+#[cfg(unix)]
+pub use account_link::spawn_account_link;
 
 #[derive(Debug, Error)]
 pub enum RelayError {
@@ -52,8 +65,28 @@ pub enum RelayError {
     Protocol(String),
     #[error("Crypto/envelope error: {0}")]
     Crypto(String),
+    /// The server takes this device no more (`revoked`), or nobody of its account (`disabled`).
+    #[error("Relay refused this device: {0}")]
+    Refused(&'static str),
+    /// The account sent more than the relay accepts. All its devices share that limit.
+    #[error("Relay closed connection: too many messages")]
+    Overloaded,
     #[error("Relay channel closed")]
     Closed,
+    /// The daemon of this computer could not be reached or ended the talk.
+    #[error("Local socket error: {0}")]
+    LocalSocket(String),
+}
+
+/// What a closed connection means. Close code 4403 is final: another try gets the same answer.
+fn closed_by_relay(frame: Option<CloseFrame>) -> RelayError {
+    match frame {
+        Some(frame) if u16::from(frame.code) == 4403 => {
+            RelayError::Refused(if frame.reason.as_str() == "disabled" { "disabled" } else { "revoked" })
+        }
+        Some(frame) if u16::from(frame.code) == 1013 => RelayError::Overloaded,
+        frame => RelayError::Transport(format!("Relay closed connection: {frame:?}")),
+    }
 }
 
 /// Deterministic exponential backoff schedule for relay reconnects.
@@ -191,6 +224,10 @@ pub enum RelayOutbound {
     },
     Raw(Value),
     RawText(String),
+    /// Never sent: the user is looking at this thread, so its subscription goes before the others.
+    Open {
+        thread: String,
+    },
 }
 
 impl RelayOutbound {
@@ -213,6 +250,8 @@ pub enum RelayWireMessage {
         meta_resume: bool,
         /// The account has thread deletion enabled, so blob exchanges must name their thread.
         thread_delete: bool,
+        /// Subscriptions the relay accepts on this connection.
+        max_subscriptions: Option<usize>,
     },
     /// Reply to a `blob_put` / `blob_commit` exchange (`id` starts with `blob:`), passed through
     /// untyped: a `rejected` reply must keep its `id` so the waiting upload can be failed.
@@ -334,11 +373,17 @@ pub enum RelayEvent {
         online: Vec<String>,
         meta_resume: bool,
         thread_delete: bool,
+        /// Only this computer's daemon is there. The account's relay does not answer.
+        server_away: bool,
     },
     Message(RelayWireMessage),
     Disconnected {
         reason: String,
         next_retry_ms: u64,
+    },
+    /// The last event: the server refused this device for good, and nothing tries again.
+    Refused {
+        code: &'static str,
     },
 }
 
@@ -397,6 +442,10 @@ pub fn parse_relay_message(text: &str) -> Result<RelayWireMessage, RelayError> {
                 online,
                 meta_resume,
                 thread_delete,
+                max_subscriptions: val
+                    .get("maxSubscriptions")
+                    .and_then(Value::as_u64)
+                    .and_then(|limit| usize::try_from(limit).ok()),
             })
         }
         "dev" => Ok(RelayWireMessage::Devs {
@@ -915,6 +964,11 @@ impl RelayHandle {
         self.submit_command_raw(env).await
     }
 
+    /// Fetches this thread before the others that still wait for their turn.
+    pub async fn open_thread(&self, thread: impl Into<String>) -> Result<(), RelayError> {
+        self.send(RelayOutbound::Open { thread: thread.into() }).await
+    }
+
     /// Sends a signed envelope that was already serialized, for example to repeat it after a reconnect.
     pub async fn submit_command_raw(&self, envelope: Value) -> Result<(), RelayError> {
         self.send(RelayOutbound::Raw(envelope)).await
@@ -940,6 +994,11 @@ impl RelayHandle {
     pub fn close(&self) {
         let _ = self.shutdown.shutdown.send(true);
     }
+
+    /// Whether both handles belong to the same connection.
+    pub fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shutdown, &other.shutdown)
+    }
 }
 
 /// High-level Bosun Relay WebSocket client.
@@ -957,6 +1016,8 @@ impl RelayClient {
 
         tokio::spawn(async move {
             let mut attempt: u32 = 0;
+            let mut overloads: u32 = 0;
+            let mut pacer = SubscriptionPacer::new();
             loop {
                 if *shut_rx.borrow() {
                     break;
@@ -971,11 +1032,17 @@ impl RelayClient {
                     &ev_tx,
                     &mut shut_rx,
                     &mut established,
+                    &mut pacer,
                 )
                 .await
                 {
                     Ok(()) => {
                         // Clean shutdown requested.
+                        break;
+                    }
+                    Err(RelayError::Refused(code)) => {
+                        warn!(code, "the relay refused this device");
+                        let _ = ev_tx.send(RelayEvent::Refused { code }).await;
                         break;
                     }
                     Err(err) => {
@@ -984,7 +1051,16 @@ impl RelayClient {
                             // backoff instead of penalising every later drop with the max delay.
                             attempt = 1;
                         }
-                        let delay = config.backoff.delay_for_attempt(attempt);
+                        let mut delay = config.backoff.delay_for_attempt(attempt);
+                        if matches!(err, RelayError::Overloaded) {
+                            // An early retry would be cut off again, and so would the account's other devices.
+                            overloads = (overloads + 1).min(3);
+                            let jitter = u64::from(random_bytes::<1>()[0]) * 4;
+                            delay = delay.max(Duration::from_millis(1_000 * (1 << overloads) + jitter));
+                            pacer.slow_down();
+                        } else {
+                            overloads = 0;
+                        }
                         warn!(%err, attempt, retry_ms = delay.as_millis() as u64, "relay disconnected");
                         let _ = ev_tx
                             .send(RelayEvent::Disconnected {
@@ -1021,7 +1097,7 @@ impl RelayClient {
             .map_err(|_| RelayError::Transport("Connection timed out".into()))?
             .map_err(|e| RelayError::Transport(e.to_string()))?;
 
-        let (device, online, meta_resume, thread_delete) = perform_handshake(&config, &mut ws).await?;
+        let (device, online, meta_resume, thread_delete, max_subscriptions) = perform_handshake(&config, &mut ws).await?;
 
         let (out_tx, mut out_rx) = mpsc::channel::<RelayOutbound>(128);
         let (ev_tx, ev_rx) = mpsc::channel::<RelayEvent>(256);
@@ -1033,18 +1109,20 @@ impl RelayClient {
                 online: online.clone(),
                 meta_resume,
                 thread_delete,
+                server_away: false,
             })
             .await;
 
         tokio::spawn(async move {
-            let res = pump_session(ws, &mut out_rx, &ev_tx, &mut shut_rx).await;
+            let mut pacer = SubscriptionPacer::new();
+            pacer.reset(max_subscriptions);
+            let res = pump_session(ws, &config, &mut out_rx, &ev_tx, &mut shut_rx, &mut pacer).await;
             if let Err(err) = res {
-                let _ = ev_tx
-                    .send(RelayEvent::Disconnected {
-                        reason: err.to_string(),
-                        next_retry_ms: 0,
-                    })
-                    .await;
+                let event = match err {
+                    RelayError::Refused(code) => RelayEvent::Refused { code },
+                    err => RelayEvent::Disconnected { reason: err.to_string(), next_retry_ms: 0 },
+                };
+                let _ = ev_tx.send(event).await;
             }
         });
 
@@ -1066,33 +1144,43 @@ async fn run_single_session(
     ev_tx: &mpsc::Sender<RelayEvent>,
     shut_rx: &mut watch::Receiver<bool>,
     established: &mut bool,
+    pacer: &mut SubscriptionPacer,
 ) -> Result<(), RelayError> {
     let url = config.validate_url()?;
-    let (mut ws, _) = tokio::time::timeout(config.handshake_timeout, connect_async(url.as_str()))
-        .await
-        .map_err(|_| RelayError::Transport("Connection timed out".into()))?
-        .map_err(|e| RelayError::Transport(e.to_string()))?;
-
-    let (device, online, meta_resume, thread_delete) = perform_handshake(config, &mut ws).await?;
+    let connect = async {
+        let (mut ws, _) = tokio::time::timeout(config.handshake_timeout, connect_async(url.as_str()))
+            .await
+            .map_err(|_| RelayError::Transport("Connection timed out".into()))?
+            .map_err(|e| RelayError::Transport(e.to_string()))?;
+        let welcome = perform_handshake(config, &mut ws).await?;
+        Ok::<_, RelayError>((ws, welcome))
+    };
+    // A server that does not answer must not keep a closed session alive.
+    let (ws, (device, online, meta_resume, thread_delete, max_subscriptions)) = tokio::select! {
+        connected = connect => connected?,
+        _ = shut_rx.wait_for(|closed| *closed) => return Ok(()),
+    };
     *established = true;
+    pacer.reset(max_subscriptions);
     let _ = ev_tx
         .send(RelayEvent::Connected {
             device,
             online,
             meta_resume,
             thread_delete,
+            server_away: false,
         })
         .await;
 
     // Higher layers (`ClientEngine`) drive ordered incremental `devs` -> `grants` + `discs` + `sub`
     // paging from verified persisted cursors on receiving `RelayEvent::Connected`.
-    pump_session(ws, out_rx, ev_tx, shut_rx).await
+    pump_session(ws, config, out_rx, ev_tx, shut_rx, pacer).await
 }
 
 async fn perform_handshake<S>(
     config: &RelayClientConfig,
     ws: &mut tokio_tungstenite::WebSocketStream<S>,
-) -> Result<(String, Vec<String>, bool, bool), RelayError>
+) -> Result<(String, Vec<String>, bool, bool, Option<usize>), RelayError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -1127,7 +1215,8 @@ where
             online,
             meta_resume,
             thread_delete,
-        } => Ok((device, online, meta_resume, thread_delete)),
+            max_subscriptions,
+        } => Ok((device, online, meta_resume, thread_delete, max_subscriptions)),
         RelayWireMessage::Challenge(challenge) => {
             let auth = relay_auth_response(&config.account_id, &config.identity, &challenge)
                 .map_err(|e| RelayError::AuthFailed(e.to_string()))?;
@@ -1143,7 +1232,8 @@ where
                     online,
                     meta_resume,
                     thread_delete,
-                } => Ok((device, online, meta_resume, thread_delete)),
+                    max_subscriptions,
+                } => Ok((device, online, meta_resume, thread_delete, max_subscriptions)),
                 RelayWireMessage::Error { code, message, .. } => {
                     Err(RelayError::AuthFailed(format!("{code}: {message}")))
                 }
@@ -1173,9 +1263,7 @@ where
         .map_err(|_| RelayError::Transport("Timed out waiting for relay message".into()))?;
     match frame {
         Some(Ok(Message::Text(text))) => parse_relay_message(text.as_str()),
-        Some(Ok(Message::Close(cf))) => Err(RelayError::Transport(format!(
-            "Relay closed socket during handshake: {cf:?}"
-        ))),
+        Some(Ok(Message::Close(frame))) => Err(closed_by_relay(frame)),
         Some(Err(e)) => Err(RelayError::Transport(e.to_string())),
         None => Err(RelayError::Transport(
             "Relay closed connection unexpectedly".into(),
@@ -1188,18 +1276,62 @@ where
 
 async fn pump_session<S>(
     mut ws: tokio_tungstenite::WebSocketStream<S>,
+    config: &RelayClientConfig,
     out_rx: &mut mpsc::Receiver<RelayOutbound>,
     ev_tx: &mpsc::Sender<RelayEvent>,
     shut_rx: &mut watch::Receiver<bool>,
+    pacer: &mut SubscriptionPacer,
 ) -> Result<(), RelayError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
     ping_interval.tick().await;
+    let (lane_tx, mut lane_rx) = mpsc::channel(256);
+    // The lane at index n of the pacer is the one at n - 1 here. The last one may still be connecting.
+    let mut lanes: Vec<mpsc::UnboundedSender<String>> = Vec::new();
 
     loop {
+        if pacer.needs_lane() {
+            lanes.push(lane::open(config.clone(), lane_tx.clone()));
+        }
+        let due = pacer.due();
         tokio::select! {
+            _ = async { tokio::time::sleep_until(due.unwrap()).await }, if due.is_some() => {
+                while let Some((lane, message)) = pacer.next() {
+                    let text = message.to_wire_json()?;
+                    match lane.checked_sub(1).and_then(|lane| lanes.get(lane)) {
+                        Some(lane) => drop(lane.send(text)),
+                        None => ws.send(Message::Text(text.into()))
+                            .await
+                            .map_err(|e| RelayError::Transport(e.to_string()))?,
+                    }
+                }
+            }
+            Some(event) = lane_rx.recv() => match event {
+                LaneEvent::Opened(limit) => pacer.lane_opened(limit),
+                LaneEvent::Failed(err) => {
+                    warn!(%err, "no further connection for the other threads");
+                    lanes.pop();
+                    pacer.lane_failed();
+                }
+                // The threads of that lane need new requests, and those come with a new session.
+                LaneEvent::Closed(err) => return Err(err),
+                LaneEvent::Message(message, error) => {
+                    pacer.receive(&message);
+                    if let Some(error) = error {
+                        if pacer.refused(&error) {
+                            return Err(RelayError::Transport("No subscription left for an opened thread".into()));
+                        }
+                        if error["code"] == "subscription_limit" {
+                            continue;
+                        }
+                    }
+                    if ev_tx.send(RelayEvent::Message(message)).await.is_err() {
+                        return Ok(());
+                    }
+                }
+            },
             _ = shut_rx.changed() => {
                 if *shut_rx.borrow() {
                     let _ = ws.close(None).await;
@@ -1216,7 +1348,13 @@ where
                     let _ = ws.close(None).await;
                     return Ok(());
                 };
+                let Some(msg) = pacer.accept(msg) else { continue };
                 let text = msg.to_wire_json()?;
+                let lane = lane::thread_of(&msg).map_or(0, |thread| pacer.lane_of(&thread));
+                if let Some(lane) = lane.checked_sub(1).and_then(|lane| lanes.get(lane)) {
+                    let _ = lane.send(text);
+                    continue;
+                }
                 ws.send(Message::Text(text.into()))
                     .await
                     .map_err(|e| RelayError::Transport(e.to_string()))?;
@@ -1226,6 +1364,18 @@ where
                     Some(Ok(Message::Text(text))) => {
                         match parse_relay_message(text.as_str()) {
                             Ok(parsed) => {
+                                pacer.receive(&parsed);
+                                if matches!(parsed, RelayWireMessage::Error { .. })
+                                    && let Ok(error) = serde_json::from_str::<Value>(text.as_str())
+                                {
+                                    if pacer.refused(&error) {
+                                        return Err(RelayError::Transport("No subscription left for an opened thread".into()));
+                                    }
+                                    // The thread keeps waiting until the user opens it. This is no error to show.
+                                    if error["code"] == "subscription_limit" {
+                                        continue;
+                                    }
+                                }
                                 if ev_tx.send(RelayEvent::Message(parsed)).await.is_err() {
                                     return Ok(());
                                 }
@@ -1241,9 +1391,7 @@ where
                             .map_err(|e| RelayError::Transport(e.to_string()))?;
                     }
                     Some(Ok(Message::Pong(_))) => {}
-                    Some(Ok(Message::Close(_))) => {
-                        return Err(RelayError::Transport("Relay closed connection".into()));
-                    }
+                    Some(Ok(Message::Close(frame))) => return Err(closed_by_relay(frame)),
                     Some(Err(err)) => {
                         return Err(RelayError::Transport(err.to_string()));
                     }
@@ -1457,12 +1605,14 @@ pub async fn prepare_local_direct_relay(
                 bootstrapped: false,
             });
         }
-        let reason = if local_mode {
-            "本地守护进程已绑定至另一份本地客户端身份，已阻止越权接入。"
-        } else {
-            "本地守护进程已配对至 Bosun 账号，请登录该账号以管理定时任务。"
-        };
-        return Err(RelayError::AuthFailed(reason.into()));
+        if !local_mode || status["paired"] == true {
+            return Err(RelayError::AuthFailed(
+                "本地守护进程已配对至 Bosun 账号，请登录该账号以管理定时任务。".into(),
+            ));
+        }
+        // The daemon is used without an account, and this app has no key for its local account: the
+        // daemon made it itself when it joined an account, or the key is gone. The local account starts
+        // anew, and the daemon carries its conversations over.
     }
 
     // Case 2: Unbootstrapped local daemon -> mint local-only account + client identity,
@@ -1490,6 +1640,11 @@ pub async fn prepare_local_direct_relay(
         return Err(RelayError::Protocol(format!(
             "Local daemon rejected joinRequest status query: {code}"
         )));
+    }
+    if existing_account.is_some() && jr_resp.get("joinRequest").is_none() {
+        return Err(RelayError::AuthFailed(
+            "本地守护进程已绑定至另一份本地客户端身份，已阻止越权接入。".into(),
+        ));
     }
     let daemon_jr: JoinRequest = serde_json::from_value(
         jr_resp
@@ -1561,13 +1716,16 @@ pub async fn prepare_local_direct_relay(
 
     editor::verify_local_relay_inode(&socket_path, uid, inode)
         .map_err(|e| RelayError::Transport(e.to_string()))?;
-    let bootstrap_msg = json!({
+    let mut bootstrap_msg = json!({
         "v": 0,
         "t": "local_bootstrap",
         "account": account_id,
         "entries": [e1, e2, e3, e4],
         "grants": [grant_daemon, grant_client],
     });
+    if let Some(existing) = &existing_account {
+        bootstrap_msg["replace"] = json!(existing);
+    }
     write_ndjson_line(&mut write_half, &bootstrap_msg.to_string()).await?;
     let boot_line = read_ndjson_line(&mut reader, timeout).await?;
     let boot_resp: Value =
@@ -1616,6 +1774,7 @@ pub fn spawn_local_unix_relay(
             let _ = ev_tx.send(RelayEvent::Connecting { attempt }).await;
 
             let mut established = false;
+            let started = std::time::Instant::now();
             match run_single_local_unix_session(
                 &socket_path,
                 &account_id,
@@ -1630,7 +1789,8 @@ pub fn spawn_local_unix_relay(
             {
                 Ok(()) => break,
                 Err(err) => {
-                    if established {
+                    // A daemon that takes the app and drops it at once is not asked twice a second.
+                    if established && started.elapsed() >= STABLE_AFTER {
                         attempt = 1;
                     }
                     let delay = backoff.delay_for_attempt(attempt);
@@ -1670,6 +1830,45 @@ async fn run_single_local_unix_session(
     shut_rx: &mut watch::Receiver<bool>,
     established: &mut bool,
 ) -> Result<(), RelayError> {
+    let session = open_local_session(socket_path, account_id, identity, handshake_timeout, false).await?;
+    *established = true;
+    let _ = ev_tx
+        .send(RelayEvent::Connected {
+            device: session.device.clone(),
+            online: session.online.clone(),
+            meta_resume: session.meta_resume,
+            // The local daemon socket has no blob storage behind it.
+            thread_delete: false,
+            server_away: false,
+        })
+        .await;
+    session.pump(out_rx, ev_tx, shut_rx).await
+}
+
+#[cfg(unix)]
+pub(crate) struct LocalSession {
+    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    write_half: tokio::net::unix::OwnedWriteHalf,
+    path: PathBuf,
+    inode: (u64, u64),
+    uid: u32,
+    device: String,
+    online: Vec<String>,
+    meta_resume: bool,
+    /// The machine that answers. Only known for the account of the user.
+    pub(crate) machine: String,
+}
+
+/// Signs in on the daemon's socket. With `user_account` the daemon has to be in that account and to
+/// offer its threads here.
+#[cfg(unix)]
+pub(crate) async fn open_local_session(
+    socket_path: &Path,
+    account_id: &str,
+    identity: &DeviceIdentity,
+    handshake_timeout: Duration,
+    user_account: bool,
+) -> Result<LocalSession, RelayError> {
     let (std_stream, verified_path, inode, uid) =
         editor::connect_verified_local_relay_stream(Some(socket_path))
             .map_err(|e| RelayError::Transport(e.to_string()))?;
@@ -1680,6 +1879,17 @@ async fn run_single_local_unix_session(
         .map_err(|e| RelayError::Transport(e.to_string()))?;
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
+
+    let mut machine = String::new();
+    if user_account {
+        write_ndjson_line(&mut write_half, r#"{"v":0,"t":"local_status"}"#).await?;
+        let line = read_ndjson_line(&mut reader, handshake_timeout).await?;
+        let status: Value = serde_json::from_str(&line).map_err(|e| RelayError::Protocol(e.to_string()))?;
+        if status["pairedAccount"] != account_id || status["accountPath"] != true {
+            return Err(RelayError::Transport("the daemon does not serve this account".into()));
+        }
+        machine = status["device"].as_str().unwrap_or_default().to_owned();
+    }
 
     // 1. Bosun v0 relay challenge/auth handshake over local-relay.sock.
     let hello = json!({
@@ -1733,56 +1943,61 @@ async fn run_single_local_unix_session(
         }
     };
 
-    *established = true;
-    let _ = ev_tx
-        .send(RelayEvent::Connected {
-            device,
-            online,
-            meta_resume,
-            // The local daemon socket has no blob storage behind it.
-            thread_delete: false,
-        })
-        .await;
+    Ok(LocalSession { reader, write_half, path: verified_path, inode, uid, device, online, meta_resume, machine })
+}
 
-    // 2. Bidirectional NDJSON pump with continuous socket-inode verification before writes.
-    // `partial_line` outlives each `select!` round so a read cancelled by another branch never
-    // loses the bytes it already consumed from a frame spanning several socket reads.
-    let mut partial_line: Vec<u8> = Vec::new();
-    loop {
-        tokio::select! {
-            _ = shut_rx.changed() => {
-                if *shut_rx.borrow() {
-                    let _ = write_half.shutdown().await;
-                    return Ok(());
-                }
-            }
-            maybe_out = out_rx.recv() => {
-                let Some(msg) = maybe_out else {
-                    let _ = write_half.shutdown().await;
-                    return Ok(());
-                };
-                editor::verify_local_relay_inode(&verified_path, uid, inode)
-                    .map_err(|e| RelayError::Transport(e.to_string()))?;
-                let text = msg.to_wire_json()?;
-                write_ndjson_line(&mut write_half, &text).await?;
-            }
-            maybe_line = read_ndjson_line_resumable(
-                &mut reader,
-                &mut partial_line,
-                Duration::from_secs(3600),
-            ) => {
-                let line = maybe_line?;
-                if line.trim().is_empty() {
-                    continue;
-                }
-                match parse_relay_message(&line) {
-                    Ok(parsed) => {
-                        if ev_tx.send(RelayEvent::Message(parsed)).await.is_err() {
-                            return Ok(());
-                        }
+#[cfg(unix)]
+impl LocalSession {
+    pub(crate) async fn pump(
+        self,
+        out_rx: &mut mpsc::Receiver<RelayOutbound>,
+        ev_tx: &mpsc::Sender<RelayEvent>,
+        shut_rx: &mut watch::Receiver<bool>,
+    ) -> Result<(), RelayError> {
+        let Self { mut reader, mut write_half, path: verified_path, inode, uid, .. } = self;
+        // 2. Bidirectional NDJSON pump with continuous socket-inode verification before writes.
+        // `partial_line` outlives each `select!` round so a read cancelled by another branch never
+        // loses the bytes it already consumed from a frame spanning several socket reads.
+        let mut partial_line: Vec<u8> = Vec::new();
+        loop {
+            tokio::select! {
+                _ = shut_rx.changed() => {
+                    if *shut_rx.borrow() {
+                        let _ = write_half.shutdown().await;
+                        return Ok(());
                     }
-                    Err(err) => {
-                        debug!(%err, "ignoring malformed local relay message");
+                }
+                maybe_out = out_rx.recv() => {
+                    let Some(msg) = maybe_out else {
+                        let _ = write_half.shutdown().await;
+                        return Ok(());
+                    };
+                    if matches!(msg, RelayOutbound::Open { .. }) {
+                        continue;
+                    }
+                    editor::verify_local_relay_inode(&verified_path, uid, inode)
+                        .map_err(|e| RelayError::Transport(e.to_string()))?;
+                    let text = msg.to_wire_json()?;
+                    write_ndjson_line(&mut write_half, &text).await?;
+                }
+                maybe_line = read_ndjson_line_resumable(
+                    &mut reader,
+                    &mut partial_line,
+                    Duration::from_secs(3600),
+                ) => {
+                    let line = maybe_line?;
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    match parse_relay_message(&line) {
+                        Ok(parsed) => {
+                            if ev_tx.send(RelayEvent::Message(parsed)).await.is_err() {
+                                return Ok(());
+                            }
+                        }
+                        Err(err) => {
+                            debug!(%err, "ignoring malformed local relay message");
+                        }
                     }
                 }
             }
@@ -2032,6 +2247,32 @@ where
     }
 }
 
+/// Sends grants to one device without waiting for each answer.
+pub(crate) async fn send_grants_ws<S>(
+    ws: &mut tokio_tungstenite::WebSocketStream<S>,
+    grants: &[Value],
+    timeout: Duration,
+) -> Result<(), RelayError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    for grant in grants {
+        ws.send(Message::Text(grant.to_string().into()))
+            .await
+            .map_err(|e| RelayError::Transport(e.to_string()))?;
+    }
+    let mut left = grants.len();
+    while left > 0 {
+        let msg = read_raw_json_msg(ws, timeout).await?;
+        if msg["t"] == "granted" && grants.iter().any(|grant| {
+            ["scope", "key", "to"].iter().all(|field| grant[*field] == msg[*field])
+        }) {
+            left -= 1;
+        }
+    }
+    Ok(())
+}
+
 /// Verifies an already-enrolled device identity can complete challenge-response authentication
 /// against the target relay (`mode: "device"`).
 pub async fn verify_device_on_relay_ws(
@@ -2261,158 +2502,184 @@ fn next_account_key_id(current: Option<&str>) -> String {
     format!("k{}", current_num + 1)
 }
 
-async fn retire_stale_self_devices_and_rotate<S>(
+/// Another device that made the next account key and never granted it has this long, then the key is made again.
+const ROTATION_ABANDONED_AFTER_MS: u64 = 10 * 60_000;
+
+fn crypto(e: impl std::fmt::Display) -> RelayError {
+    RelayError::Crypto(e.to_string())
+}
+
+/// Revokes devices that are still active, each with the cutoff of the threads it wrote, then makes the account key
+/// that they never get. Without a device to revoke it finishes a rotation that was cut short. `current` ends up as
+/// the list that the relay holds, also after an error. Publication stays suspended while another device rotates.
+async fn revoke_and_rotate<S>(
     dev_ws: &mut tokio_tungstenite::WebSocketStream<S>,
-    account_id: &str,
     device: &DeviceIdentity,
-    mut current: DeviceList,
-    retire_self_devices: &[String],
+    current: &mut DeviceList,
+    revoke: &[(String, Vec<CutoffItem>)],
     now_ms: u64,
     timeout: Duration,
-) -> Result<DeviceList, RelayError>
+) -> Result<(), RelayError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    let account_id = current.account().to_owned();
+    // The next account key, made here and not yet active.
+    let mut candidate: Option<CommittedKey> = None;
     for attempt in 0..6 {
-        let step_result: Result<DeviceList, RelayError> = async {
+        let step: Result<(), RelayError> = async {
             if attempt > 0 {
-                let ckpt = current
-                    .checkpoint()
-                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
-                let entries = fetch_all_devs_ws(dev_ws, account_id, timeout).await?;
-                current = DeviceList::verify(account_id, &entries, Some(&ckpt))
-                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                let trusted = current.checkpoint().map_err(crypto)?;
+                let entries = fetch_all_devs_ws(dev_ws, &account_id, timeout).await?;
+                *current = DeviceList::verify(&account_id, &entries, Some(&trusted)).map_err(crypto)?;
             }
             current
                 .require_active(&device.device, Some(DeviceRole::Client))
-                .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                .map_err(crypto)?;
 
-            // 1. Revoke each tracked stale self-enrollment client while guaranteeing another active client remains.
-            for stale_id in retire_self_devices {
-                if stale_id == &device.device {
+            for (target, cutoff) in revoke {
+                if !current.is_active(target) {
                     continue;
                 }
-                let Some(info) = current.get(stale_id) else {
-                    continue;
-                };
-                if info.role != DeviceRole::Client || info.revoked_seq.is_some() {
-                    continue;
-                }
-                let has_other_active_client = current
-                    .active_devices(Some(DeviceRole::Client))
-                    .iter()
-                    .any(|member| member.device != *stale_id);
-                if !has_other_active_client {
-                    continue;
-                }
-                let rev = build_revoke_entry(
-                    &current,
+                let entry = build_revoke_entry(
+                    current,
                     &device.device,
                     &device.sign_seed,
-                    stale_id,
+                    target,
                     now_ms,
-                    Vec::new(),
+                    cutoff.clone(),
                 )
-                .map_err(|e| RelayError::Crypto(e.to_string()))?;
-                append_dev_entry_ws(dev_ws, account_id, &rev, timeout).await?;
-                current
-                    .append(&rev)
-                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                .map_err(crypto)?;
+                append_dev_entry_ws(dev_ws, &account_id, &entry, timeout).await?;
+                current.append(&entry).map_err(crypto)?;
+            }
+            if !current.account_key_publication_suspended() {
+                return Ok(());
             }
 
-            // 2. Rotate account key whenever a revocation suspended publication.
-            if current.account_key_publication_suspended() {
+            let pending = current
+                .pending_account_key()
+                .map(|(key, at)| (key.to_owned(), at));
+            if let Some((key, made_at)) = &pending
+                && candidate
+                    .as_ref()
+                    .is_none_or(|made| current.account_key_commit(key) != Some(&made.commit))
+            {
+                candidate = fetch_all_grants_ws(dev_ws, &account_id, &device.device, timeout)
+                    .await?
+                    .iter()
+                    .filter_map(|raw| open_grant(raw, current, device).ok())
+                    .find(|opened| opened.scope == account_id && opened.key == *key)
+                    .map(|opened| committed_account_key(&account_id, key, opened.secret))
+                    .transpose()
+                    .map_err(crypto)?;
+                if candidate.is_none() && now_ms < made_at.saturating_add(ROTATION_ABANDONED_AFTER_MS) {
+                    return Ok(());
+                }
+            }
+            if pending.is_none() {
+                candidate = None;
+            }
+            if candidate.is_none() {
                 let next_key = next_account_key_id(current.current_account_key());
                 let mut secret = random_bytes::<32>();
-                let committed = committed_account_key(account_id, &next_key, secret)
-                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                let made = committed_account_key(&account_id, &next_key, secret).map_err(crypto)?;
                 secret.zeroize();
-
-                let key_entry = build_key_entry(
-                    &current,
+                let entry = build_key_entry(
+                    current,
                     &device.device,
                     &device.sign_seed,
                     &next_key,
-                    &committed.commit,
+                    &made.commit,
                     now_ms,
                 )
-                .map_err(|e| RelayError::Crypto(e.to_string()))?;
-                append_dev_entry_ws(dev_ws, account_id, &key_entry, timeout).await?;
-                current
-                    .append(&key_entry)
-                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                .map_err(crypto)?;
+                candidate = Some(made);
+                append_dev_entry_ws(dev_ws, &account_id, &entry, timeout).await?;
+                current.append(&entry).map_err(crypto)?;
+            }
+            let Some(committed) = candidate.as_ref() else {
+                return Err(RelayError::Crypto("missing_key: no account key to activate".into()));
+            };
 
-                let rbox = current
-                    .account_rbox()
-                    .ok_or_else(|| RelayError::Crypto("Missing account rbox".into()))?;
-                let escrow_g = build_grant(&committed, account_id, &rbox, device, &current)
-                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
-                send_grant_ws(dev_ws, &escrow_g, timeout).await?;
-
-                for peer in current.active_devices(None) {
-                    let g = build_grant(&committed, &peer.device, &peer.box_pub, device, &current)
-                        .map_err(|e| RelayError::Crypto(e.to_string()))?;
-                    send_grant_ws(dev_ws, &g, timeout).await?;
-                }
-
-                let active_entry = build_key_active_entry(
-                    &current,
-                    &device.device,
-                    &device.sign_seed,
-                    &next_key,
-                    now_ms,
-                )
-                .map_err(|e| RelayError::Crypto(e.to_string()))?;
-                append_dev_entry_ws(dev_ws, account_id, &active_entry, timeout).await?;
-                current
-                    .append(&active_entry)
-                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
-
-                if current.account_key_publication_suspended()
-                    || current.active_account_key() != Some(next_key.as_str())
-                {
-                    return Err(RelayError::Crypto(
-                        "enrollment_failed: rotated account key did not activate".into(),
-                    ));
-                }
-
-                let verify_grants =
-                    fetch_all_grants_ws(dev_ws, account_id, &device.device, timeout).await?;
-                let mut verified_new = false;
-                for raw_g in &verify_grants {
-                    if let Ok(opened) = open_grant(raw_g, &current, device)
-                        && opened.scope == current.account()
-                        && opened.key == next_key
-                    {
-                        verified_new = true;
-                        break;
-                    }
-                }
-                if !verified_new {
-                    return Err(RelayError::Crypto(
-                        "missing_key: could not read back rotated account key grant".into(),
-                    ));
-                }
+            let rbox = current
+                .account_rbox()
+                .ok_or_else(|| RelayError::Crypto("Missing account rbox".into()))?;
+            let escrow = build_grant(committed, &account_id, &rbox, device, current).map_err(crypto)?;
+            send_grant_ws(dev_ws, &escrow, timeout).await?;
+            for peer in current.active_devices(None) {
+                let grant = build_grant(committed, &peer.device, &peer.box_pub, device, current)
+                    .map_err(crypto)?;
+                send_grant_ws(dev_ws, &grant, timeout).await?;
+            }
+            // A key that this device cannot read back would lock it out once it is active.
+            let readable = fetch_all_grants_ws(dev_ws, &account_id, &device.device, timeout)
+                .await?
+                .iter()
+                .filter_map(|raw| open_grant(raw, current, device).ok())
+                .any(|opened| opened.scope == account_id && opened.key == committed.key);
+            if !readable {
+                return Err(RelayError::Crypto(
+                    "missing_key: could not read back rotated account key grant".into(),
+                ));
             }
 
-            Ok(current.clone())
+            let active = build_key_active_entry(
+                current,
+                &device.device,
+                &device.sign_seed,
+                &committed.key,
+                now_ms,
+            )
+            .map_err(crypto)?;
+            append_dev_entry_ws(dev_ws, &account_id, &active, timeout).await?;
+            current.append(&active).map_err(crypto)
         }
         .await;
 
-        match step_result {
-            Ok(updated) => return Ok(updated),
+        match step {
             Err(RelayError::Protocol(code))
                 if matches!(
                     code.as_str(),
-                    "seq_conflict" | "prev_mismatch" | "superseded" | "list_behind"
+                    "seq_conflict" | "prev_mismatch" | "superseded" | "list_behind" | "revoked_device"
                 ) && attempt < 5 =>
             {
                 continue;
             }
-            Err(err) => return Err(err),
+            done => return done,
         }
     }
-    Ok(current)
+    Ok(())
+}
+
+/// Removes a device from the account, or finishes the key rotation of an earlier removal when `revoke` is empty.
+pub(crate) async fn revoke_devices_ws(
+    ws_url: &str,
+    device: &DeviceIdentity,
+    current: &mut DeviceList,
+    revoke: &[(String, Vec<CutoffItem>)],
+    now_ms: u64,
+) -> Result<(), RelayError> {
+    let timeout = Duration::from_secs(15);
+    let account_id = current.account().to_owned();
+    let mut ws = connect_raw_auth_ws(
+        ws_url,
+        &account_id,
+        &device.device,
+        &device.sign_seed,
+        RelayAuthMode::Device,
+        timeout,
+    )
+    .await?;
+    let done = async {
+        let trusted = current.checkpoint().map_err(crypto)?;
+        let entries = fetch_all_devs_ws(&mut ws, &account_id, timeout).await?;
+        *current = DeviceList::verify(&account_id, &entries, Some(&trusted)).map_err(crypto)?;
+        revoke_and_rotate(&mut ws, device, current, revoke, now_ms, timeout).await
+    }
+    .await;
+    let _ = ws.close(None).await;
+    done
 }
 
 /// Joins a new client device to an existing account using a verified recovery code
@@ -2609,22 +2876,15 @@ pub async fn recover_joined_device_ws(
                         .into(),
                 ));
             }
-            let final_list = if !retire_self_devices.is_empty()
-                || current.account_key_publication_suspended()
-            {
-                retire_stale_self_devices_and_rotate(
-                    &mut dev_ws,
-                    account_id,
-                    device,
-                    current,
-                    retire_self_devices,
-                    now_ms,
-                    timeout,
-                )
-                .await?
-            } else {
-                current
-            };
+            // Only clients of this installation. Another active client remains, because this device is one.
+            let retired: Vec<(String, Vec<CutoffItem>)> = retire_self_devices
+                .iter()
+                .filter(|id| **id != device.device)
+                .filter(|id| current.get(id).is_some_and(|info| info.role == DeviceRole::Client))
+                .map(|id| (id.clone(), Vec::new()))
+                .collect();
+            let mut final_list = current;
+            revoke_and_rotate(&mut dev_ws, device, &mut final_list, &retired, now_ms, timeout).await?;
             Ok(final_list.entries().to_vec())
         }
         .await;

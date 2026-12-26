@@ -2,16 +2,25 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Monitor, Plus, Server } from "lucide-react";
 import {
   formatRelativeTime,
+  canReopenSubtask,
+  canRetrySubtask,
+  reopenSubtask,
+  retryCount,
   type BosunDataSource,
   type SubtaskItem,
   type SubtaskState,
   type ThreadId,
   type ThreadSummary,
 } from "@bosun/client-core";
+import { MarkdownBody } from "./MarkdownBody.tsx";
 import { DesktopSegGroup } from "../screens/UsageTab.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
+import { ActionButton, Button } from "./kit.tsx";
+import { ReplyField } from "./SubtaskCard.tsx";
+import { SubtaskRetryDialog } from "./SubtaskRetryDialog.tsx";
 
 export const TILE_W = 220;
+const TILE_MARGIN = 24;
 export const TILE_H = 84;
 const COL_GAP = 64;
 const ROW_GAP = 12;
@@ -98,32 +107,38 @@ export interface SharedTaskActionsProps {
  * (`apps/client/src/ui/TaskActions.tsx`). Every button invokes real `BosunDataSource` methods.
  */
 export function SharedTaskActions({ task, source, answeredInChild = false, onOpenThread, onOpenSubtask }: SharedTaskActionsProps) {
-  const [replyOpen, setReplyOpen] = useState(false);
-  const [replyDraft, setReplyDraft] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [doing, setDoing] = useState<string | null>(null);
+  const inFlight = useRef(false);
+  const busy = doing !== null;
+  const [error, setError] = useState<string | null>(null);
 
   const offline = source.connection() !== "connected";
   const targetOffline = task.machineOnline === false;
   const canStop = !offline && (task.state === "running" || task.state === "queued");
-  const canRetry =
-    !offline &&
-    Boolean(source.retrySubtask) &&
-    (task.state === "failed" || task.state === "not_started" || task.state === "cancelled") &&
-    task.canRetry !== false;
+  const canRetry = !offline && canRetrySubtask(source, task);
+  const canReopen = !offline && canReopenSubtask(source, task);
 
-  const runAction = async (fn: () => Promise<void>) => {
-    if (busy) return;
-    setBusy(true);
+  const runAction = async (name: string, fn: () => Promise<void>) => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setDoing(name);
+    setError(null);
     try {
       await fn();
+    } catch (err) {
+      setError(err instanceof Error && err.message ? err.message : "没有成功，请重试。");
     } finally {
-      setBusy(false);
+      inFlight.current = false;
+      setDoing(null);
     }
   };
+  const face = (name: string, label: string, working: string) =>
+    doing === name ? working : label;
 
   return (
     <div className="bosun-task-actions" data-testid={`task-actions:${task.id}`}>
-      {(targetOffline || task.childThreadId || canStop || canRetry) && (
+      {(targetOffline || task.childThreadId || canStop || canRetry || canReopen) && (
         <div className="bosun-task-actions__bar">
           {targetOffline && (
             <span data-testid={`task-offline:${task.id}`} className="badge badge--neutral">
@@ -145,28 +160,54 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
             </button>
           )}
           {canStop && (
-            <button
+            <ActionButton
               type="button"
               data-testid={`task-stop:${task.id}`}
               className="btn btn--secondary btn--sm"
               disabled={busy}
-              onClick={() => void runAction(() => source.cancelSubtask(task.id))}
+              onClick={() => runAction("stop", () => source.cancelSubtask(task.id))}
             >
-              {task.state === "queued" ? "取消" : "停止"}
-            </button>
+              {task.state === "queued" ? face("stop", "取消", "正在取消…") : face("stop", "停止", "正在停止…")}
+            </ActionButton>
           )}
+          {canReopen && (
+            <ActionButton
+              type="button"
+              data-testid={`task-reopen:${task.id}`}
+              className="btn btn--primary btn--sm"
+              disabled={busy}
+              onClick={() => runAction("reopen", () => reopenSubtask(source, task))}
+            >
+              {face("reopen", "重新打开", "正在重新打开…")}
+            </ActionButton>
+          )}
+          {canRetry && retryCount(task) && <span className="bosun-task-actions__count tabular">{retryCount(task)}</span>}
           {canRetry && (
-            <button
+            <ActionButton
               type="button"
               data-testid={`task-retry:${task.id}`}
               className="btn btn--secondary btn--sm"
+              busy={doing === "retry"}
               disabled={busy || targetOffline}
-              onClick={() => void runAction(() => source.retrySubtask!(task.id))}
+              onClick={() => setConfirming(true)}
             >
-              重试
-            </button>
+              {face("retry", "重试", "正在重试…")}
+            </ActionButton>
           )}
         </div>
+      )}
+
+      {confirming && (
+        <SubtaskRetryDialog
+          source={source}
+          task={task}
+          available={canRetry && !targetOffline}
+          onClose={() => setConfirming(false)}
+          onConfirm={() => {
+            setConfirming(false);
+            void runAction("retry", () => source.retrySubtask!(task.id));
+          }}
+        />
       )}
 
       {!offline && !answeredInChild && task.state === "waiting_approval" && (
@@ -175,24 +216,24 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
             <div style={{ fontSize: 12.5, color: "var(--warning-fg)" }}>{task.pendingPrompt}</div>
           )}
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <button
+            <ActionButton
               type="button"
               data-testid={`task-approve:${task.id}`}
               className="btn btn--primary btn--sm"
               disabled={busy}
-              onClick={() => void runAction(() => source.approveSubtask(task.id, "approve_once"))}
+              onClick={() => runAction("approve", () => source.approveSubtask(task.id, "approve_once"))}
             >
-              批准一次
-            </button>
-            <button
+              {face("approve", "批准一次", "正在批准…")}
+            </ActionButton>
+            <ActionButton
               type="button"
               data-testid={`task-decline:${task.id}`}
               className="btn btn--secondary btn--sm"
               disabled={busy}
-              onClick={() => void runAction(() => source.approveSubtask(task.id, "decline"))}
+              onClick={() => runAction("decline", () => source.approveSubtask(task.id, "decline"))}
             >
-              拒绝
-            </button>
+              {face("decline", "拒绝", "正在拒绝…")}
+            </ActionButton>
           </div>
         </div>
       )}
@@ -202,67 +243,13 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
           {task.pendingPrompt && (
             <div style={{ fontSize: 12.5, color: "var(--warning-fg)" }}>{task.pendingPrompt}</div>
           )}
-          {!replyOpen ? (
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <button
-                type="button"
-                data-testid={`task-reply-open:${task.id}`}
-                className="btn btn--secondary btn--sm"
-                onClick={() => setReplyOpen(true)}
-              >
-                回复子任务
-              </button>
-              <button
-                type="button"
-                data-testid={`task-answer:${task.id}`}
-                className="btn btn--ghost btn--sm"
-                onClick={() => onOpenThread(task.parentThreadId)}
-              >
-                去父会话回复
-              </button>
-            </div>
-          ) : (
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <input
-                type="text"
-                data-testid={`task-reply-input:${task.id}`}
-                aria-label="回复子任务"
-                placeholder="输入回复给该子任务的补充说明…"
-                className="field"
-                style={{ flex: 1, minHeight: 32, fontSize: 12.5 }}
-                value={replyDraft}
-                onChange={e => setReplyDraft(e.target.value)}
-                onKeyDown={e => {
-                  if (e.key === "Enter" && replyDraft.trim()) {
-                    e.preventDefault();
-                    const text = replyDraft.trim();
-                    void runAction(async () => {
-                      await source.replyToSubtask(task.id, text);
-                      setReplyDraft("");
-                      setReplyOpen(false);
-                    });
-                  }
-                }}
-              />
-              <button
-                type="button"
-                data-testid={`task-reply-send:${task.id}`}
-                className="btn btn--primary btn--sm"
-                disabled={busy || !replyDraft.trim()}
-                onClick={() => {
-                  const text = replyDraft.trim();
-                  if (!text) return;
-                  void runAction(async () => {
-                    await source.replyToSubtask(task.id, text);
-                    setReplyDraft("");
-                    setReplyOpen(false);
-                  });
-                }}
-              >
-                发送
-              </button>
-            </div>
-          )}
+          <ReplyField key={task.question?.id} task={task} source={source} />
+          <Button testId={`task-answer:${task.id}`} label="去父会话回复" variant="tertiary" compact onClick={() => onOpenThread(task.parentThreadId)} />
+        </div>
+      )}
+      {error && (
+        <div role="alert" data-testid={`task-action-error:${task.id}`} style={{ fontSize: 12, color: "var(--danger-fg)" }}>
+          {error}
         </div>
       )}
     </div>
@@ -321,6 +308,35 @@ interface MapEdge {
   runningTarget: boolean;
 }
 
+/** Where a thread stands in the map: its orchestration, and its card there. */
+export interface MapPlace { rootId: ThreadId; nodeId: string }
+
+const leadNodeId = (rootId: ThreadId) => `lead:${rootId}`;
+const taskNodeId = (task: SubtaskItem) => `task:${task.id}`;
+
+/** Nothing for a thread that neither sent out tasks nor is one. */
+export function mapPlaceOf(threadId: ThreadId, subtasks: readonly SubtaskItem[]): MapPlace | undefined {
+  const taskOf = new Map(subtasks.flatMap(task => (task.childThreadId ? [[task.childThreadId, task] as const] : [])));
+  const seen = new Set<ThreadId>();
+  let rootId = threadId;
+  for (let task = taskOf.get(rootId); task && !seen.has(rootId); task = taskOf.get(rootId)) {
+    seen.add(rootId);
+    rootId = task.parentThreadId;
+  }
+  if (!subtasks.some(task => task.parentThreadId === rootId)) return;
+  const own = taskOf.get(threadId);
+  return { rootId, nodeId: own ? taskNodeId(own) : leadNodeId(rootId) };
+}
+
+/** The task that `dependsOn` names, by its id or title, among the tasks of the same thread. */
+export function dependencyOf<T extends SubtaskItem>(name: string, self: T, tasks: readonly T[]): T | undefined {
+  const needle = name.trim().toLowerCase();
+  return tasks.find(task => {
+    const title = task.title.toLowerCase();
+    return task.id !== self.id && (task.id.toLowerCase() === needle || title === needle || title.includes(needle));
+  });
+}
+
 interface OrchestrationGraph {
   rootId: ThreadId;
   leadId: string;
@@ -374,7 +390,7 @@ function buildOrchestrationGraphs(
   for (const rootId of rootIds) {
     const rootThread = threadById.get(rootId);
     const firstSub = subtasksByParent.get(rootId)?.[0];
-    const leadId = `lead:${rootId}`;
+    const leadId = leadNodeId(rootId);
     const leadMachineId = rootThread?.location.machineId ?? "";
     const leadMachine = machineById.get(leadMachineId);
     const leadNeedsYou = (rootThread?.waiting.length ?? 0) > 0;
@@ -408,7 +424,7 @@ function buildOrchestrationGraphs(
       const items = [...(subtasksByParent.get(threadId) ?? [])].sort((a, b) => a.ts - b.ts);
       const list: TaskMapNode[] = [];
       for (const st of items) {
-        const nodeId = `task:${st.id}`;
+        const nodeId = taskNodeId(st);
         if (taskNodes.has(nodeId)) continue;
         const m = (st.machineId ? machineById.get(st.machineId) : undefined) ?? machineByName.get(st.machine);
         const needsYou = st.state === "waiting_approval" || st.state === "waiting_input";
@@ -447,23 +463,13 @@ function buildOrchestrationGraphs(
     const incomingByNode = new Map<string, string[]>();
 
     for (const [dispatcher, list] of childrenByDispatcher) {
-      // Match `dependsOn` entries by subtask id OR subtask title prefix/exact match within the same dispatcher
-      const matchSibling = (dep: string, self: TaskMapNode): TaskMapNode | undefined => {
-        const needle = dep.trim().toLowerCase();
-        return list.find(
-          other =>
-            other.id !== self.id &&
-            (other.task.id.toLowerCase() === needle ||
-              other.title.toLowerCase() === needle ||
-              other.title.toLowerCase().includes(needle)),
-        );
-      };
-
+      const tasks = list.map(node => node.task);
       const depMap = new Map<string, TaskMapNode[]>();
       for (const node of list) {
         const resolved: TaskMapNode[] = [];
         for (const dep of node.task.dependsOn ?? []) {
-          const hit = matchSibling(dep, node);
+          const task = dependencyOf(dep, node.task, tasks);
+          const hit = task && taskNodes.get(taskNodeId(task));
           if (hit) {
             if (!resolved.includes(hit)) resolved.push(hit);
           } else {
@@ -637,6 +643,9 @@ function tileTop(row: number): number {
   return PAD + row * (TILE_H + ROW_GAP);
 }
 
+/** Presses the view that is not shown now. Nothing where no task view is on the screen. */
+export const otherTaskView = () => document.querySelector<HTMLButtonElement>('[data-testid="task-view-switch"] [aria-checked="false"]');
+
 export function TaskViewSwitch({
   view,
   onChange,
@@ -651,7 +660,7 @@ export function TaskViewSwitch({
         testId="task-view-seg"
         value={view}
         options={[
-          { id: "list", label: "总览", testId: "task-view-list" },
+          { id: "list", label: "列表", testId: "task-view-list" },
           { id: "map", label: "编排图", testId: "task-view-map" },
         ]}
         onChange={onChange}
@@ -666,6 +675,7 @@ export function TaskViewSwitch({
  */
 export function OrchestrationMapView({
   source,
+  focus,
   view,
   onViewChange,
   canOrchestrate,
@@ -677,6 +687,8 @@ export function OrchestrationMapView({
   onOpenConnectMachine,
 }: {
   source: BosunDataSource;
+  /** Shows this card. A new object shows it again. */
+  focus?: MapPlace | null;
   view: TaskBoardViewMode;
   onViewChange: (next: TaskBoardViewMode) => void;
   canOrchestrate: boolean;
@@ -711,6 +723,11 @@ export function OrchestrationMapView({
 
   const [chosenRootId, setChosenRootId] = useState<ThreadId | null>(null);
   const [chosenNodeId, setChosenNodeId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!focus) return;
+    setChosenRootId(focus.rootId);
+    setChosenNodeId(focus.nodeId);
+  }, [focus]);
 
   const activeRootId =
     chosenRootId && byRoot.has(chosenRootId) ? chosenRootId : roots[0]?.threadId ?? null;
@@ -730,6 +747,20 @@ export function OrchestrationMapView({
   }, [graph, selectedNodeId]);
 
   const selectedNode = graph?.nodes.find(n => n.id === selectedNodeId) ?? null;
+
+  // A graph wider than the page scrolls, and the card that the details are about stays in sight.
+  const scroll = useRef<HTMLDivElement>(null);
+  const place = selectedNode && `${selectedNode.id}:${selectedNode.col}:${selectedNode.row}`;
+  useEffect(() => {
+    const view = scroll.current;
+    if (!view || !selectedNode) return;
+    const nearest = (from: number, to: number, start: number, size: number) => (to > start + size ? to - size : from < start ? from : start);
+    const left = tileLeft(selectedNode.col) - TILE_MARGIN;
+    const top = tileTop(selectedNode.row) - TILE_MARGIN;
+    view.scrollLeft = nearest(left, left + TILE_W + 2 * TILE_MARGIN, view.scrollLeft, view.clientWidth);
+    view.scrollTop = nearest(top, top + TILE_H + 2 * TILE_MARGIN, view.scrollTop, view.clientHeight);
+    // The position in the graph is what matters, not each new graph object.
+  }, [place, narrow]);
   const nodeById = useMemo(
     () => new Map((graph?.nodes ?? []).map(n => [n.id, n])),
     [graph],
@@ -886,7 +917,7 @@ export function OrchestrationMapView({
         </div>
       ) : (
         <div className={`bosun-task-map-split${narrow ? " bosun-task-map-split--narrow" : ""}`}>
-          <div className="bosun-task-map-canvas-scroll" data-testid="task-map-scroll">
+          <div ref={scroll} className="bosun-task-map-canvas-scroll" data-testid="task-map-scroll">
             <div
               className="bosun-task-map-stage"
               data-testid="task-map"
@@ -1044,7 +1075,7 @@ export function OrchestrationMapView({
                 {selectedNode.kind === "task" && (selectedNode.task.currentAction || selectedNode.task.summary) && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
                     <div data-testid="task-map-details-latest" style={{ fontSize: 13, color: "var(--subtitle)", lineHeight: 1.5 }}>
-                      {selectedNode.task.currentAction ?? selectedNode.task.summary}
+                      <MarkdownBody markdown={selectedNode.task.currentAction ?? selectedNode.task.summary} size="card" />
                     </div>
                     <div className="tabular" style={{ fontSize: 12, color: "var(--description)" }}>
                       更新于 {formatRelativeTime(selectedNode.task.updatedAt)}

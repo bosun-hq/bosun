@@ -4,13 +4,16 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BetterUploadBlobClient } from "@bosun/crypto";
-import { type DeviceIdentity, deviceSigner, exportDevice, revokeEntry, threadIdOf } from "@bosun/identity";
+import {
+  accountKey, addEntry, buildGrant, committedAccountKey, createDevice, type DeviceEntry, type DeviceIdentity, deviceSigner, exportDevice, joinRequest, keyActiveEntry,
+  revokeEntry, threadIdOf,
+} from "@bosun/identity";
 import { b64u, type RecordBody } from "@bosun/protocol";
 import { fixture, relayUrl, TestClient, until } from "../../../apps/bosund/src/testing/e2e.ts";
 import { startLocalBlobStore } from "../../../scripts/local-blob-store.ts";
+import { hasRustDaemon, RUST_BOSUND } from "./binary.ts";
 
-export const RUST_BOSUND = process.env.BOSUND_RUST_BIN ?? join(import.meta.dir, "../../../crates/bosund/target/debug/bosund");
-export const hasRustDaemon = existsSync(RUST_BOSUND);
+export { hasRustDaemon, RUST_BOSUND };
 
 export interface CodexEvent { pid: number; event: string; thread?: string; prompt?: string; name?: string; args?: any; result?: any; text?: string; from?: string; decision?: string; child?: number; files?: string[] }
 
@@ -119,6 +122,35 @@ export class Machine {
   }
   waitFor(thread: string, pred: (body: RecordBody) => boolean, what: string, ms = 15_000) {
     return this.client.waitFor(thread, pred, what, ms);
+  }
+  /** Another device of the person signs in to the account. */
+  async addClient(): Promise<string> {
+    const { list, keys } = this.client;
+    const added = createDevice("client");
+    const entry = addEntry(list, deviceSigner(keys), joinRequest(added, this.account), Date.now());
+    list.append(JSON.parse(JSON.stringify(entry)));
+    await this.client.publish(entry);
+    return added.device;
+  }
+  /** Takes a device out of the account, which then changes its key, as the app does it. */
+  async removeClient(device: string): Promise<void> {
+    const { client } = this;
+    const { list, keys } = client;
+    const append = async (entry: DeviceEntry) => {
+      const plain = JSON.parse(JSON.stringify(entry)) as DeviceEntry;
+      if (list.head!.seq < plain.seq) list.append(plain);
+      await client.publish(plain);
+    };
+    await append(revokeEntry(list, deviceSigner(keys), device, Date.now()));
+    const next = accountKey({ list, author: keys, at: Date.now() });
+    await append(next.entry);
+    const active = list.active().map(d => ({ id: d.device, box: d.box }));
+    const committed = committedAccountKey(this.account, next.material);
+    for (const to of [...active, { id: this.account, box: list.accountKeys.rbox }]) {
+      client.ws!.send(JSON.stringify(buildGrant(committed, to, keys, list)));
+      await until(() => client.inbox.some(m => m.t === "granted" && m.to === to.id && m.key === next.material.key), 5000, "account grant");
+    }
+    await append(keyActiveEntry(list, deviceSigner(keys), next.material.key, Date.now()));
   }
   /** The card another machine's task waits on, from this machine's incoming tasks. */
   async incoming(attempt: string): Promise<RecordBody> {

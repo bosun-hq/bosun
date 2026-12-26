@@ -37,7 +37,8 @@ use crate::protocol::{
     LimitWindowKind, RuntimeId, RuntimeLimitSummary, RuntimeModel, RuntimeQuotaGroup,
     RuntimeQuotaWindow,
 };
-use crate::runtimes::catalog::normalize_claude_models;
+use crate::quota::QuotaErrorReason;
+use crate::runtimes::catalog::read_claude_models;
 use crate::runtimes::claude::claude_launch_env;
 use crate::service::{atomic_write_private, create_private_dir, uuid_v4};
 use crate::store::{PersistedTurnUsage, UsageStore, USAGE_CACHE_READ_AGAIN};
@@ -75,7 +76,7 @@ const USAGE_SCAN_WORKERS: usize = 4;
 /// Bounded file batch size for low-RSS streaming SQLite-cached scans.
 const USAGE_SCAN_BATCH_SIZE: usize = 64;
 /// Cached files are read again when this or the price table changes.
-const USAGE_CACHE_SCHEMA_VERSION: &str = "v5";
+const USAGE_CACHE_SCHEMA_VERSION: &str = "v6";
 /// Older versions did not record which requests a file counts.
 const USAGE_CACHE_FIRST_WITH_CLAIMS: u32 = 3;
 const USAGE_CLAIM_BATCH: usize = 512;
@@ -1853,6 +1854,9 @@ pub struct ClaudeUsageProbeResult {
     pub limits: Vec<RuntimeLimitSummary>,
     pub quota_groups: Vec<RuntimeQuotaGroup>,
     pub rate_limited: bool,
+    /// Why there are no limits, as far as the CLI tells.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<QuotaErrorReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<RuntimeModel>>,
 }
@@ -1997,7 +2001,7 @@ async fn probe_claude_usage_inner(
                     init_models = resp
                         .get("models")
                         .and_then(Value::as_array)
-                        .and_then(|arr| normalize_claude_models(arr));
+                        .and_then(|rows| read_claude_models(rows.clone(), None));
                 }
                 init_done = true;
             }
@@ -2082,6 +2086,8 @@ async fn probe_claude_usage_inner(
             limits: Vec::new(),
             quota_groups: Vec::new(),
             rate_limited: false,
+            // Earlier versions do not tell whose limits they would report.
+            failure: (identity_mismatch && api_provider.is_none()).then_some(QuotaErrorReason::Outdated),
             models: init_models,
         });
     }
@@ -2096,6 +2102,7 @@ async fn probe_claude_usage_inner(
 
     let mut usage_payload: Option<Value> = None;
     let mut rate_limited = false;
+    let mut failure = None;
     while let Ok(Some(line)) = lines.next_line().await {
         total_bytes += line.len() + 1;
         if total_bytes > MAX_CLAUDE_PROBE_STDOUT_BYTES {
@@ -2126,6 +2133,11 @@ async fn probe_claude_usage_inner(
                         .unwrap_or_default();
                     if looks_rate_limited(err_text) {
                         rate_limited = true;
+                    } else if err_text.to_ascii_lowercase().contains("subtype") {
+                        // It does not know the request `get_usage`.
+                        failure = Some(QuotaErrorReason::Outdated);
+                    } else {
+                        failure = Some(QuotaErrorReason::of_message(err_text));
                     }
                 }
                 _ => {}
@@ -2160,6 +2172,7 @@ async fn probe_claude_usage_inner(
         limits: parsed.limits,
         quota_groups: parsed.quota_groups,
         rate_limited,
+        failure,
         models: init_models,
     })
 }
@@ -2423,6 +2436,9 @@ pub struct CodexFileContext {
     pub account_linked_custom_provider: bool,
     pub turn: Option<String>,
     pub turn_started: bool,
+    /// The file is of a subagent that starts with a part of another session's history.
+    pub starts_with_history: bool,
+    pub task_started: bool,
     pub has_usage: bool,
     pub first_count: Option<CodexFirstCount>,
     pub pending_speed: Option<CodexPendingSpeed>,
@@ -2443,6 +2459,7 @@ pub fn codex_line_may_matter(line: &str) -> bool {
         || line.contains("\"token_usage_record\"")
         || line.contains("\"session_meta\"")
         || line.contains("\"turn_context\"")
+        || line.contains("\"task_started\"")
         || line.contains("\"model_reroute\"")
 }
 
@@ -2490,6 +2507,8 @@ struct CodexRawPayload {
     #[serde(default)]
     turn_id: Option<Value>,
     #[serde(default)]
+    subagent_history_start_ordinal: Option<Value>,
+    #[serde(default)]
     to_model: Option<Value>,
     #[serde(default)]
     rate_limits: Option<Value>,
@@ -2532,6 +2551,7 @@ pub fn parse_codex_line(line: &str, ctx: &mut CodexFileContext) -> ParsedLine {
             return ParsedLine::default();
         }
         ctx.meta_read = true;
+        ctx.starts_with_history = payload.subagent_history_start_ordinal.is_some();
         ctx.model_provider_is_openai =
             payload.model_provider.as_ref().and_then(Value::as_str) == Some("openai");
         if let Some(cwd) = non_empty_str(payload.cwd.as_ref()) {
@@ -2577,6 +2597,11 @@ pub fn parse_codex_line(line: &str, ctx: &mut CodexFileContext) -> ParsedLine {
         }
         ctx.turn_started = true;
         ctx.turn = turn;
+        return ParsedLine::default();
+    }
+
+    if kind == Some("event_msg") && payload.kind.as_ref().and_then(Value::as_str) == Some("task_started") {
+        ctx.task_started = true;
         return ParsedLine::default();
     }
 
@@ -2800,7 +2825,9 @@ pub fn parse_codex_line(line: &str, ctx: &mut CodexFileContext) -> ParsedLine {
             None => false,
         };
     if !usage_record && !ctx.has_usage {
-        ctx.first_count = Some(if ctx.turn_started {
+        // The history of a subagent can bring its turn along, but the subagent's own turns start with a task.
+        let in_history = ctx.starts_with_history && !ctx.task_started;
+        ctx.first_count = Some(if ctx.turn_started && !in_history {
             CodexFirstCount::InTurn(turn.clone())
         } else {
             CodexFirstCount::BeforeAnyTurn
@@ -7042,6 +7069,11 @@ pub(crate) fn claude_metadata_path(home: &Path) -> PathBuf {
         .join(".claude.json")
 }
 
+/// The claude.ai account that Claude Code recorded for itself.
+pub(crate) fn claude_account_on_disk(path: &Path) -> Option<String> {
+    read_claude_identity(path).map(|identity| identity.id)
+}
+
 fn read_claude_identity(path: &Path) -> Option<ClaudeIdentity> {
     const LIMIT: u64 = 2 * 1024 * 1024;
     let meta = fs::metadata(path).ok()?;
@@ -9393,7 +9425,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn claude_quota_binds_only_a_fresh_verified_login_without_cli_uuid() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempdir().unwrap();
         let config = dir.path().join(".claude.json");
         let binary = dir.path().join("fixture");
@@ -9418,10 +9449,9 @@ mod tests {
                     }
                 }
             }});
-            fs::write(&binary, format!(
+            crate::test_program::write(&binary, format!(
                 "#!/bin/sh\nread init\necho '{init}'\nread usage || exit 0\n{after_init}\necho '{usage}'\n"
             )).unwrap();
-            fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
         };
 
         configure(cli.clone(), ":");
@@ -9465,7 +9495,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn probe_claude_usage_speaks_control_request_initialize_and_get_usage() {
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempdir().unwrap();
         let mock_claude = dir.path().join("mock-claude");
@@ -9474,14 +9503,13 @@ mod tests {
             r#"#!/bin/sh
 printf '%s\n' "$@" > "{}"
 read line1
-echo '{{"type":"control_response","response":{{"request_id":"bosun_usage_init","subtype":"success","response":{{"account":{{"email":"dev@example.com","apiProvider":"firstParty","subscriptionType":"max","accountUuid":"uuid-probe-1"}}}}}}}}'
+echo '{{"type":"control_response","response":{{"request_id":"bosun_usage_init","subtype":"success","response":{{"account":{{"email":"dev@example.com","apiProvider":"firstParty","subscriptionType":"max","accountUuid":"uuid-probe-1"}},"models":[{{"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus"}},{{"value":"sonnet","resolvedModel":"claude-sonnet-5-5","displayName":"Sonnet"}}]}}}}}}'
 read line2
 echo '{{"type":"control_response","response":{{"request_id":"bosun_usage_get","subtype":"success","response":{{"subscription_type":"max","rate_limits_available":true,"rate_limits":{{"five_hour":{{"utilization":100,"resets_at":"2099-01-01T05:00:00Z","status":"allowed"}},"seven_day":{{"utilization":40,"resets_at":"2099-01-07T00:00:00Z"}},"seven_day_opus":{{"utilization":75,"resets_at":"2099-01-07T00:00:00Z"}}}}}}}}}}'
 "#,
             argv_file.display()
         );
-        fs::write(&mock_claude, script).unwrap();
-        fs::set_permissions(&mock_claude, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&mock_claude, script).unwrap();
 
         let res = probe_claude_usage(&mock_claude, Some("DEV@example.com"), 5)
             .await
@@ -9500,6 +9528,9 @@ echo '{{"type":"control_response","response":{{"request_id":"bosun_usage_get","s
         assert!(recorded_args.iter().any(|a| a == "{\"disableAllHooks\":true}"));
         assert!(recorded_args.iter().any(|a| a == "--no-session-persistence"));
         assert!(recorded_args.iter().any(|a| a == "--strict-mcp-config"));
+        // The list that comes with the usage has the same models as the one asked for alone.
+        let models: Vec<_> = res.models.iter().flatten().map(|model| model.id.as_str()).collect();
+        assert_eq!(models, ["opus", "claude-opus-5-6", "sonnet", "claude-sonnet-5-6"]);
         assert!(res.rate_limits_available);
         assert_eq!(res.plan.as_deref(), Some("max"));
         assert_eq!(res.account_email.as_deref(), Some("dev@example.com"));
@@ -10461,6 +10492,13 @@ echo '{{"type":"control_response","response":{{"request_id":"bosun_usage_get","s
             let resumed = [&[turn(old_turn), carried.clone(), turn(Some("t1"))][..], &own].concat();
             assert_eq!(codex_counted(meta(), &resumed), (39_000, 200, 2));
         }
+        // A subagent can also get the turn that the request was in. Its own turns start with a task.
+        let started = json!({ "type": "event_msg", "payload": { "type": "task_started", "turn_id": "t1" } });
+        let subagent = || json!({ "id": "review-2", "model_provider": "openai", "subagent_history_start_ordinal": 5 });
+        let history = [&[turn(Some("t0")), carried.clone(), started.clone(), turn(Some("t1"))][..], &own].concat();
+        assert_eq!(codex_counted(subagent(), &history), (3_000, 67, 1));
+        let own_first = [&[started, turn(Some("t0")), carried.clone(), turn(Some("t1"))][..], &own].concat();
+        assert_eq!(codex_counted(subagent(), &own_first), (39_000, 200, 2));
         // Some requests have a record only.
         let recorded = [turn(Some("t1")), own[0].clone(), record(5, "t1", (40_000, 210), (1_000, 10))];
         assert_eq!(codex_counted(meta(), &recorded), (4_000, 77, 2));

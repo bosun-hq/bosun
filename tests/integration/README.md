@@ -13,3 +13,7 @@ The relay fixture pins the genesis writer, drives catch-up across pages and
 epochs, then enables live fanout. Connection setup sends an empty mailbox
 boundary. The not-delivered and stalled cases are pending until the task
 dispatcher is available.
+
+`replicas/` starts several real API and relay processes behind a load balancer.
+It needs PostgreSQL and Redis and is skipped without them. See
+[Running several replicas](../../docs/high-availability.md#tests).

@@ -12,16 +12,24 @@ import { appendFileSync } from "node:fs";
 
 /** What each job reads. An entry is a file, or a directory with everything in it. */
 export const lanes = {
-  "web": ["apps/web", "packages"],
+  // A test compares the policy for the pages of artifacts with the ones in the apps for macOS and iOS.
+  "web": ["apps/web", "packages", "apps/desktop/crates/bosun-desktop/src/web_host.rs", "apps/ios/Sources/PageAssets.swift"],
   "daemon-tests": ["apps/bosund", "apps/api", "apps/client", "packages"],
   "api-tests": ["apps/api", "apps/relay", "apps/client", "packages"],
-  // These two start daemons, relays and clients together. The second also needs the desktop client and the built page.
+  // Several API and relay processes on real PostgreSQL, PgBouncer and Redis servers.
+  "replica-tests": ["apps/api", "apps/relay", "apps/bosund", "packages", "tests/integration/replicas", "tests/integration/web-session.ts"],
+  // These three start daemons, relays and clients together. The second needs the Rust daemon, and the third also the
+  // desktop client and the built page.
   "integration-tests": [
-    "tests/integration", "apps/bosund", "apps/api", "apps/client", "packages", "crates/bosund", "scripts/acceptance",
+    "tests/integration", "apps/bosund", "apps/api", "apps/relay", "apps/client", "packages", "crates/bosund", "scripts/acceptance",
     "scripts/bosund-artifact.ts", "scripts/build-bosund.ts", "scripts/local-blob-store.ts", "scripts/macos-signing.ts",
     "scripts/release-tools.ts",
   ],
-  "desktop-sync-tests": ["tests/integration", "apps/desktop", "apps/web", "apps/bosund", "apps/api", "packages"],
+  "rust-daemon-tests": [
+    "tests/integration", "crates/bosund", "apps/desktop", "apps/web", "apps/bosund", "apps/api", "apps/relay", "apps/client", "packages",
+    "scripts/local-blob-store.ts",
+  ],
+  "desktop-sync-tests": ["tests/integration", "apps/desktop", "apps/web", "apps/bosund", "apps/api", "crates/bosund", "packages"],
   "bosund-rust": ["crates/bosund", "apps/bosund/package.json", "apps/bosund/src/native-history/fixtures", "packages"],
   // One test starts the TypeScript daemon.
   "desktop-rust": ["apps/desktop", "apps/bosund", "packages"],
@@ -53,13 +61,17 @@ export function selectLanes(files: readonly string[]): Lane[] {
   return allLanes.filter(lane => files.some(file => !file.endsWith(".md") && within(file, lanes[lane])));
 }
 
-const desktopSync = /^tests\/integration\/desktop-(mobile-sync|rust-relay)-live\.test\.ts$/;
+const desktopSync = /^tests\/integration\/desktop-(mobile-sync|rust-relay|sign-in)-live\.test\.ts$/;
+
+const rustDaemon = /^tests\/integration\/(rust-daemon-[a-z-]+|desktop-rust-(direct|invite|snapshots))\.test\.ts$/;
 
 /** The job that runs a `bun test` file. */
 export function laneOfTest(file: string): Lane | "test" {
   if (file.startsWith("apps/bosund/")) return "daemon-tests";
   if (within(file, ["apps/api", "apps/relay"])) return "api-tests";
+  if (within(file, ["packages/cluster", "tests/integration/replicas"])) return "replica-tests";
   if (desktopSync.test(file)) return "desktop-sync-tests";
+  if (rustDaemon.test(file)) return "rust-daemon-tests";
   if (file.startsWith("tests/integration/")) return "integration-tests";
   return "test";
 }

@@ -82,42 +82,19 @@ export const PERMISSION_MODE_ORDER: readonly PermissionMode[] = [
 ] as const;
 
 export const PERMISSION_MODE_META: Readonly<Record<PermissionMode, { label: string; shortLabel: string; description: string }>> = {
-  read_only: {
-    label: "只读",
-    shortLabel: "只读",
-    description: "本线程仅允许只读查看，不再放行改文件或执行命令；立即对后续操作生效。",
-  },
-  approval_required: {
-    label: "需审批",
-    shortLabel: "需审批",
-    description: "本线程在修改文件和执行命令前都会先询问你；立即对后续操作生效。",
-  },
-  auto_edit: {
-    label: "自动编辑",
-    shortLabel: "自动编辑",
-    description: "本线程修改项目内文件不再询问，授权范围内连续执行子任务，跨边界与高风险仍会询问；立即对后续操作生效。",
-  },
-  full_access: {
-    label: "完全放行",
-    shortLabel: "完全放行",
-    description: "本线程后续操作默认不再询问（仍遵守禁止规则与沙箱限制）；立即对后续操作生效。",
-  },
+  read_only: { label: "只读", shortLabel: "只读", description: "只能查看，不能修改" },
+  approval_required: { label: "需确认", shortLabel: "需确认", description: "修改文件和运行命令前先问你" },
+  auto_edit: { label: "自动", shortLabel: "自动", description: "直接改文件、跑命令；推送代码、动密钥或项目外的文件先问你。脚本内部的操作不一定拦得住" },
+  full_access: { label: "完全放行", shortLabel: "完全放行", description: "直接执行，不再询问" },
 };
+
+const ANTIGRAVITY: RuntimeId = "agy";
 
 export function modeMenuDescription(mode: PermissionMode, runtime?: RuntimeId | RuntimeLabel): string {
   const isCodex = runtime === "codex" || runtime === "Codex";
-  if (isCodex) {
-    switch (mode) {
-      case "read_only":
-        return "本线程可运行只读命令，不能修改文件，立即对后续操作生效。";
-      case "approval_required":
-        return "本线程可直接运行可信的只读命令，其他命令需审批，立即对后续操作生效。";
-      case "auto_edit":
-        return "本线程可直接编辑工作区并在授权范围内连续执行子任务，跨边界命令仍需审批，立即对后续操作生效。";
-      case "full_access":
-        return "本线程将关闭沙箱，可修改项目外的文件，不再询问，立即对后续操作生效。";
-    }
-  }
+  if (isCodex && mode === "approval_required") return "除了只读命令，其他操作先问你";
+  // It decides itself what it asks for.
+  if ((runtime === ANTIGRAVITY || runtime === "Antigravity") && mode === "approval_required") return "它请求批准时先问你";
   return PERMISSION_MODE_META[mode].description;
 }
 
@@ -143,10 +120,31 @@ export function strictestMode(...modes: (PermissionMode | undefined)[]): Permiss
   return known.reduce((a, b) => (MODE_RANK[b] < MODE_RANK[a] ? b : a), "full_access" as PermissionMode);
 }
 
-export function permissionModesUpTo(ceiling: PermissionMode): PermissionMode[] {
+/** The modes a runtime offers up to `ceiling`. Antigravity can't be kept to reading. */
+export function permissionModesUpTo(ceiling: PermissionMode, runtime?: RuntimeId | RuntimeLabel): PermissionMode[] {
   const maxIndex = PERMISSION_MODE_ORDER.indexOf(ceiling);
-  if (maxIndex < 0) return ["read_only", "approval_required"];
-  return PERMISSION_MODE_ORDER.slice(0, maxIndex + 1);
+  const modes: PermissionMode[] = maxIndex < 0 ? ["read_only", "approval_required"] : PERMISSION_MODE_ORDER.slice(0, maxIndex + 1);
+  return runtime === "agy" || runtime === "Antigravity" ? modes.filter(mode => mode !== "read_only") : modes;
+}
+
+/** The widest mode `machine` runs `runtime` in. One that says nothing about Antigravity is older and runs it only with approval. */
+export function modeCeiling(
+  machine: Pick<Machine, "permissionCap" | "permissionCaps"> | null | undefined,
+  runtime: RuntimeId,
+): PermissionMode {
+  const own = machine?.permissionCaps?.[runtime];
+  if (own) return own;
+  return runtime === "agy" ? "approval_required" : machine?.permissionCap ?? "full_access";
+}
+
+/** The mode a new thread of `runtime` gets on `machine` when `wanted` is asked for. */
+export function startingMode(
+  machine: Parameters<typeof modeCeiling>[0],
+  runtime: RuntimeId,
+  wanted: PermissionMode = "auto_edit",
+): PermissionMode {
+  const mode = strictestMode(wanted, modeCeiling(machine, runtime));
+  return runtime === "agy" && mode === "read_only" ? "approval_required" : mode;
 }
 
 export interface ExtendedRuntimeSummary extends RuntimeSummary {
@@ -185,6 +183,25 @@ export function isRuntimeVisibleOnMachine(
   return true;
 }
 
+/** An agent that would run on `machine` once the person has signed in to it there. */
+export function signedOutRuntime(
+  machine: Pick<Machine, "runtimes" | "disabledRuntimes" | "blockedRuntimes"> | null | undefined,
+  id: RuntimeId | undefined,
+): RuntimeSummary | undefined {
+  return machine?.runtimes?.find(row =>
+    row.id === id && row.login === "logged_out" && isRuntimeVisibleOnMachine({ ...row, login: "logged_in", healthy: true }, machine));
+}
+
+/** Agents that are there, but whose sign-in the machine could not read. They stay out of the lists until it can. */
+export function unreadRuntimes(
+  machine: Pick<Machine, "runtimes" | "disabledRuntimes" | "blockedRuntimes"> | null | undefined,
+): RuntimeSummary[] {
+  return (machine?.runtimes ?? []).filter(row =>
+    !row.apiKeyAuth
+    && (row.login === "unknown" ? row.loginProbeFailed === true : row.login === "logged_in" && row.healthy === false)
+    && isRuntimeVisibleOnMachine({ ...row, login: "logged_in", healthy: true }, machine!));
+}
+
 export function visibleMachineRuntimes(
   machine: Pick<Machine, "runtimes" | "disabledRuntimes" | "blockedRuntimes"> | null | undefined,
 ): RuntimeSummary[] {
@@ -208,15 +225,29 @@ export function tightestWindow(
   return { remaining: Math.min(...open.flat().map(w => w.remaining ?? 0)), limited: false };
 }
 
+/** Some runtimes list "whatever is the default" as a model, with an English label. */
+function modelName(label: string): string {
+  return /^default(\s*\(recommended\))?$/i.test(label.trim()) ? "默认模型" : label;
+}
+
 export function runtimeCatalogs(
   machine: Pick<Machine, "runtimes" | "disabledRuntimes" | "blockedRuntimes"> | null | undefined,
   now = Date.now(),
 ): ModelCatalog[] {
-  return visibleMachineRuntimes(machine).map(row => {
+  return catalogsOf(visibleMachineRuntimes(machine), now);
+}
+
+/** The models of `unreadRuntimes`, to name what is picked already. */
+export function unreadCatalogs(machine: Parameters<typeof runtimeCatalogs>[0]): ModelCatalog[] {
+  return catalogsOf(unreadRuntimes(machine), Date.now());
+}
+
+function catalogsOf(rows: readonly RuntimeSummary[], now: number): ModelCatalog[] {
+  return rows.map(row => {
     const meta = runtimeMeta(row.id);
     const models: ModelOption[] = (row.models ?? []).map(m => ({
       id: m.id,
-      name: m.label,
+      name: modelName(m.label),
       ...(m.description !== undefined ? { description: m.description } : {}),
       ...(m.efforts ? { efforts: m.efforts.map(id => ({ id, label: effortLabel(id) })) } : {}),
       ...(m.defaultEffort !== undefined ? { defaultEffort: m.defaultEffort } : {}),
@@ -267,6 +298,9 @@ export function buildModelChoice(
     ...(resolvedFast !== undefined ? { fast: resolvedFast } : {}),
   };
 }
+
+/** The name of a thread's model. Some agents say "default" when nobody picked one. */
+export const modelText = (model: string | undefined): string => (!model || model === "default" ? "默认模型" : model);
 
 export function modelChoiceParts(
   choice: ModelChoice,

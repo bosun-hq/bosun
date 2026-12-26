@@ -1,18 +1,20 @@
 // One real Rust daemon with the real relay in this process: paired from the start, or used on this machine first
 // and added to the account later, the way the desktop app does it.
 import { Database } from "bun:sqlite";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   accountKey, addEntry, type DeviceEntry, buildGrant, committedAccountKey, createAccount, createDevice, type DeviceIdentity, DeviceList, deviceSigner,
   exportDevice, genesisEntry, joinRequest, keyActiveEntry, Keyring, openDiscovery, revokeEntry, threadIdOf,
 } from "@bosun/identity";
+import { ed25519PublicKey } from "@bosun/crypto";
 import { b64u, relayAuthResponse } from "@bosun/protocol";
+import { startLiveRelay } from "../../../apps/relay/src/server.ts";
 import { accountStorage } from "./account-storage.ts";
 import { type Fixture, fixture, relayUrl, TestClient, TOKEN, until } from "../../../apps/bosund/src/testing/e2e.ts";
+import { hasRustDaemon, RUST_BOSUND } from "./binary.ts";
 
-export const RUST_BOSUND = process.env.BOSUND_RUST_BIN ?? join(import.meta.dir, "../../../crates/bosund/target/debug/bosund");
-export const hasRustDaemon = existsSync(RUST_BOSUND);
+export { hasRustDaemon, RUST_BOSUND };
 
 type Json = Record<string, unknown>;
 
@@ -66,6 +68,22 @@ export class LocalClient extends TestClient {
   }
 }
 
+function freePort(): number {
+  const probe = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+  probe.stop(true);
+  return probe.port;
+}
+
+/** The live relay of a split deployment, and what the account service has to know about it. */
+async function startSplitRelay() {
+  const [port, livePort] = [freePort(), freePort()];
+  const signingKey = crypto.getRandomValues(new Uint8Array(32));
+  const issuer = `http://127.0.0.1:${port}`;
+  const origin = `ws://127.0.0.1:${livePort}`;
+  const relay = await startLiveRelay({ issuer, origin, port: livePort, keys: new Map([["test", ed25519PublicKey(signingKey)]]) });
+  return { relay, fixture: { port, relayTransport: { issuer, origin, kid: "test", signingKey } } };
+}
+
 export class Daemon {
   proc: ReturnType<typeof Bun.spawn> | undefined;
   readonly project: string;
@@ -73,6 +91,7 @@ export class Daemon {
   readonly dir: string;
   projectId = "";
   storage: Awaited<ReturnType<typeof accountStorage>> | undefined;
+  private liveRelay: Awaited<ReturnType<typeof startLiveRelay>> | undefined;
   extraEnv: Record<string, string> = {};
 
   /** `received`: what the relay got from every device. */
@@ -95,16 +114,18 @@ export class Daemon {
     writeFileSync(join(this.home, "identity"), JSON.stringify(exportDevice(fx.machine)), { mode: 0o600 });
   }
 
-  /** `sharedToken`: a development relay that knows no device signatures. */
-  static async create({ paired = true, sharedToken = false, push, storage: withStorage = false }: {
-    paired?: boolean; sharedToken?: boolean; push?: NonNullable<Parameters<typeof fixture>[0]>["push"]; storage?: boolean;
+  /** `sharedToken`: a development relay that knows no device signatures. `split`: live messages take a relay of their own. */
+  static async create({ paired = true, sharedToken = false, split = false, push, storage: withStorage = false }: {
+    paired?: boolean; sharedToken?: boolean; split?: boolean; push?: NonNullable<Parameters<typeof fixture>[0]>["push"]; storage?: boolean;
   } = {}): Promise<Daemon> {
     const received: string[] = [];
     const storage = withStorage ? await accountStorage() : undefined;
-    const daemon = new Daemon(await fixture({ activatedAccountKey: true, ...(!sharedToken && { signedRelay: true, deletionFixture: true }), ...(push && { push }),
+    const live = split ? await startSplitRelay() : undefined;
+    const daemon = new Daemon(await fixture({ ...live?.fixture, activatedAccountKey: true, ...(!sharedToken && { signedRelay: true, deletionFixture: true }), ...(push && { push }),
       ...(storage && { port: storage.port, blobs: storage.blobs, metaPrune: true }),
       observeFrame: (direction, text) => { if (direction === "received") received.push(text); } }), received);
     if (storage) daemon.storage = storage;
+    daemon.liveRelay = live?.relay;
     const { fx, home } = daemon;
     const relay = relayUrl(fx.relay.port!);
     writeFileSync(join(home, "config.json"), JSON.stringify({
@@ -134,6 +155,8 @@ export class Daemon {
       BOSUN_ALLOW_UNSIGNED_LOCAL_PEER: "1", RUST_LOG: process.env.RUST_LOG ?? "bosund=debug", ...this.extraEnv };
   }
   start() {
+    // A daemon that was killed leaves its sockets.
+    rmSync(this.sockets, { recursive: true, force: true });
     this.proc = Bun.spawn(["sh", "-c", `exec ${RUST_BOSUND} run >> ${this.logFile} 2>&1`], { env: this.env(), stdio: ["ignore", "ignore", "ignore"] });
   }
   async stop(signal: "SIGTERM" | "SIGKILL" = "SIGTERM") {
@@ -210,7 +233,7 @@ export class Daemon {
   }
 
   /** Uses the machine without an account, as the desktop app does before sign-in. */
-  async openLocal(): Promise<LocalClient> {
+  async openLocal({ replace }: { replace?: string } = {}): Promise<LocalClient> {
     const path = join(this.sockets, "local-relay.sock");
     await until(() => existsSync(path), 10_000, "local relay socket");
     const { machine } = this.fx;
@@ -230,7 +253,7 @@ export class Daemon {
     const grants = recipients.map(recipient => buildGrant(material, recipient, device, list));
     const answers: Json[] = [];
     const boot = await LineSocket.open(path, message => answers.push(message));
-    boot.send(JSON.stringify({ v: 0, t: "local_bootstrap", account: keys.account, entries, grants }));
+    boot.send(JSON.stringify({ v: 0, t: "local_bootstrap", account: keys.account, entries, grants, ...(replace && { replace }) }));
     await until(() => answers.length > 0, 5000, "local bootstrap");
     boot.close();
     if (answers[0]!.t !== "local_bootstrap_ok") throw new Error(JSON.stringify(answers[0]));
@@ -239,25 +262,62 @@ export class Daemon {
     return client;
   }
 
-  /** Adds the machine to the fixture's account over `pair.sock`. */
-  async pair() {
+  /** The desktop app of `client` on this machine, which is in the same account. */
+  async openDirect(client: TestClient = this.fx.client): Promise<LocalClient> {
+    const path = join(this.sockets, "local-relay.sock");
+    await until(() => existsSync(path), 10_000, "local relay socket");
+    const list = new DeviceList(client.list.account);
+    for (const entry of client.list.entries) list.append(JSON.parse(JSON.stringify(entry)));
+    const direct = new LocalClient(path, client.keys, this.fx.machine, list);
+    await direct.connect();
+    return direct;
+  }
+
+  /** Adds the machine to the fixture's account over `pair.sock`, or to the account of another fixture. */
+  async pair(fx: Fixture = this.fx) {
     const path = join(this.sockets, "pair.sock");
     await until(() => existsSync(path), 10_000, "pair socket");
-    const { account, client, relay } = this.fx;
+    const { account, client, relay } = fx;
+    if (!client.list.isActive(this.fx.machine.device)) {
+      const { machine } = this.fx;
+      const entry = addEntry(client.list, deviceSigner(client.keys), joinRequest(machine, account), Date.now());
+      client.list.append(JSON.parse(JSON.stringify(entry)));
+      await client.publish(entry);
+      const key = committedAccountKey(account, fx.accountMaterial);
+      client.ws!.send(JSON.stringify(buildGrant(key, { id: machine.device, box: machine.box.publicKey }, client.keys, client.list)));
+    }
     const ckpt = client.list.checkpoint();
+    const paired = () => this.log().split("this machine was added to an account").length;
+    const before = paired();
     const answers: Json[] = [];
     const line = await LineSocket.open(path, message => answers.push(message));
     line.send(JSON.stringify({ t: "pair_offer", account, ckpt, relay: relayUrl(relay.port!) }));
     await until(() => answers.some(m => m.t === "join_request"), 5000, "join request");
     line.send(JSON.stringify({ t: "pair_done", account, ckpt }));
-    await until(() => this.log().includes("this machine was added to an account"), 10_000, "pairing");
+    await until(() => paired() > before, 10_000, "pairing");
     line.close();
   }
+
+  /** What the desktop app asks of the running daemon when the person signs out. */
+  async signOut(fx: Fixture = this.fx) {
+    const answers: Json[] = [];
+    const line = await LineSocket.open(join(this.sockets, "local-relay.sock"), message => answers.push(message));
+    line.send(JSON.stringify({ v: 0, t: "local_status" }));
+    await until(() => answers.length === 1, 5000, "local status");
+    const { daemonInstanceId } = answers[0]!;
+    line.send(JSON.stringify({ v: 0, t: "local_upgrade_account", action: "detach", account: fx.account, relay: relayUrl(fx.relay.port!), daemonInstanceId }));
+    await until(() => answers.length === 2, 5000, "sign-out");
+    line.close();
+    if (answers[1]!.t !== "local_upgrade_account_result") throw new Error(JSON.stringify(answers[1]));
+    return answers[1]!;
+  }
+  localStatus() { return this.ask("local-relay.sock", { v: 0, t: "local_status" }); }
 
   async cleanup() {
     await this.stop("SIGKILL");
     if (process.env.KEEP_LOGS && existsSync(this.logFile)) writeFileSync(process.env.KEEP_LOGS, this.log());
     await this.fx.cleanup();
+    await this.liveRelay?.stop();
     await this.storage?.stop();
   }
 }

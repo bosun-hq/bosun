@@ -92,7 +92,7 @@ impl BosunApp {
                                         div()
                                             .text_size(px(13.5))
                                             .text_color(theme.description)
-                                            .child("本机优先、端到端加密的多机器 Agent 工作台"),
+                                            .child("本机优先、对话加密的多机器 Agent 工作台"),
                                     ),
                             )
                             // 2-step indicator
@@ -580,7 +580,7 @@ impl BosunApp {
                     .text_size(px(13.))
                     .text_color(theme.subtitle)
                     .child("1. 在手机浏览器上查看任务进度并一键审批命令。")
-                    .child("2. 在多台 Mac / Linux 服务器之间端到端加密同步线程与草稿。")
+                    .child("2. 在多台 Mac / Linux 服务器之间加密同步线程与草稿。")
                     .child("3. 设备私钥留在本地钥匙串，服务器无法读取任何对话明文。"),
             )
             // Relay + Email OTP card

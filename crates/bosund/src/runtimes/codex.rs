@@ -40,7 +40,7 @@ use crate::runtimes::discovery::find_runtime_binary;
 use crate::runtimes::{
     ensure_loopback_no_proxy, format_attachment_prompt_suffix, is_image_attachment,
     is_native_secret_prompt, merge_extra_env, model_effort_str, new_interaction_id,
-    parse_shell_command_segments, scrubbed_base_env, AdapterError, AdapterFuture, RuntimeAdapter,
+    parse_shell_command_segments, scrubbed_base_env, AdapterError, AdapterFuture, McpFailures, RuntimeAdapter,
     RuntimeInteractionCtx, RuntimeSessionConfig, RuntimeSessionExtras, TaskMcpEndpointConfig,
     TurnEvent, TurnRequest, TurnResult,
 };
@@ -143,25 +143,37 @@ pub fn codex_policy(mode: PermissionMode) -> (&'static str, &'static str) {
     }
 }
 
+/// The folders where package managers keep downloads. Installing packages fails if they can't write there.
+fn package_caches(home: &Path) -> Vec<String> {
+    [
+        ".npm", ".cache", ".pnpm-store", ".yarn", ".bun/install/cache", ".cargo/registry", ".cargo/git", ".gradle", ".m2",
+        "go/pkg", ".local/share/pnpm", "Library/pnpm", "Library/Caches",
+    ]
+    .iter()
+    .map(|folder| home.join(folder))
+    .filter(|folder| folder.is_dir())
+    .map(|folder| folder.to_string_lossy().into_owned())
+    .collect()
+}
+
 /// Maps Bosun `PermissionMode` to Codex app-server v2 `turn/start` `(approvalPolicy, sandboxPolicy)`.
 pub fn codex_turn_policies(mode: PermissionMode, cwd: &str) -> (&'static str, Value) {
     match mode {
         PermissionMode::ReadOnly => ("never", json!({ "type": "readOnly" })),
         PermissionMode::ApprovalRequired => ("untrusted", json!({ "type": "readOnly" })),
         PermissionMode::Auto | PermissionMode::AutoEdit => {
-            let roots = if cwd.is_empty() {
-                json!([])
-            } else {
-                json!([cwd])
-            };
+            let project = (!cwd.is_empty()).then(|| cwd.to_owned());
+            let roots: Vec<String> = project.into_iter().chain(package_caches(&crate::config::user_home())).collect();
             (
-                "on-request",
+                // Codex asks Bosun about each command, and Bosun's own rules decide which ones a person sees.
+                // With `on-request` it would run whatever the sandbox allows, and nobody would know.
+                "untrusted",
                 json!({
                     "type": "workspaceWrite",
                     "writableRoots": roots,
-                    "networkAccess": false,
-                    "excludeTmpdirEnvVar": true,
-                    "excludeSlashTmp": true,
+                    "networkAccess": true,
+                    "excludeTmpdirEnvVar": false,
+                    "excludeSlashTmp": false,
                 }),
             )
         }
@@ -1047,6 +1059,7 @@ struct CodexHooks {
     attachments: Vec<PathBuf>,
     billing: Option<Arc<BillingGate>>,
     children: Option<Arc<NativeChildren>>,
+    mcp: McpFailures,
 }
 
 pub(super) fn codex_approval_outcome(
@@ -1751,6 +1764,8 @@ struct CodexRpc {
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, AdapterError>>>>,
     next_id: AtomicU64,
     alive: AtomicBool,
+    /// The commands a person approved, by item. Codex asks a second time when its sandbox got in the way.
+    approved: StdMutex<HashMap<String, Value>>,
 }
 
 impl CodexRpc {
@@ -1928,6 +1943,7 @@ impl CodexProcess {
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             alive: AtomicBool::new(true),
+            approved: StdMutex::default(),
         });
         let active_turn_tx: Arc<Mutex<Option<mpsc::UnboundedSender<TurnEvent>>>> =
             Arc::new(Mutex::new(None));
@@ -1974,6 +1990,7 @@ impl CodexProcess {
             let mut task_calls: HashMap<String, Value> = HashMap::new();
             let mut external_calls = HashMap::new();
             let mut external_turn_thread = None::<String>;
+            let mut early: Vec<TurnEvent> = Vec::new();
             while let Ok(true) = read_json_line(&mut stdout, &mut line).await {
                 if line.trim_ascii().is_empty() {
                     continue;
@@ -2038,7 +2055,9 @@ impl CodexProcess {
                         && own_thread.as_deref().is_none_or(|own| params["threadId"] == own)
                     {
                         // Also the total that a resumed thread repeats before its first turn.
-                        usage.observe(&params["tokenUsage"]);
+                        if !usage.observe(&params["tokenUsage"]) {
+                            continue;
+                        }
                     }
                     if foreign {
                         if let Some(event) = subagents.foreign(&method, &params) {
@@ -2298,6 +2317,16 @@ impl CodexProcess {
                         }
                     }
                     "thread/compacted" => compaction_noted = true,
+                    "mcpServer/startupStatus/updated" => {
+                        let failed = match params["status"].as_str() {
+                            Some("failed") => Some(true),
+                            Some("ready") => Some(false),
+                            _ => None,
+                        };
+                        if let (Some(server), Some(failed)) = (params["name"].as_str(), failed) {
+                            events.extend(reader_hooks.lock().unwrap_or_else(|e| e.into_inner()).mcp.note(server, failed));
+                        }
+                    }
                     "model/rerouted" => {
                         if let Some(model) = params["toModel"].as_str() {
                             usage.model = Some(model.to_owned());
@@ -2406,9 +2435,12 @@ impl CodexProcess {
                 }
                 if !events.is_empty() {
                     if let Some(tx) = reader_turn.lock().await.as_ref() {
-                        for ev in events {
+                        for ev in early.drain(..).chain(events) {
                             let _ = tx.send(ev);
                         }
+                    } else if method == "mcpServer/startupStatus/updated" {
+                        // The servers start with the thread, before its first turn.
+                        early.extend(events);
                     }
                 }
             }
@@ -2516,6 +2548,27 @@ impl CodexProcess {
     }
 }
 
+async fn warn_unless_task_mcp_connected(rpc: Arc<CodexRpc>, native_tid: String, thread: String) {
+    let status = rpc
+        .request_with_timeout(
+            "mcpServerStatus/list",
+            json!({
+                "threadId": native_tid,
+                "serverName": crate::task_mcp::TASK_MCP_NAME,
+                "detail": "toolsAndAuthOnly",
+            }),
+            Duration::from_secs(10),
+        )
+        .await;
+    let Ok(status) = status else { return };
+    let entry = &status["data"][0];
+    let runtime_status = entry["runtimeStatus"].as_str().unwrap_or("missing");
+    let tools_error = entry["toolsError"].as_str();
+    if runtime_status != "connected" || tools_error.is_some() {
+        warn!(thread = %thread, runtime_status, ?tools_error, "codex bosun task MCP server did not connect cleanly");
+    }
+}
+
 /// How long a stop waits for a turn that is just starting.
 const START_WAIT: Duration = Duration::from_millis(200);
 
@@ -2569,14 +2622,32 @@ impl CodexAdapter {
     }
 
     /// Asks Codex who pays for the next message, and refuses it if that is not the right account.
-    async fn admit_payer(&self, rpc: &CodexRpc, provider: Option<&str>, config: &Value) -> Result<(), AdapterError> {
+    /// Returns the effective configuration, `Null` when Codex doesn't give it. Both are asked at once,
+    /// because the message waits for them.
+    async fn admit_payer(&self, rpc: &CodexRpc, provider: Option<&str>, cwd: &str) -> Result<Value, AdapterError> {
         let gate = self.hooks.lock().unwrap_or_else(|e| e.into_inner()).billing.clone();
-        let Some(gate) = gate else { return Ok(()) };
-        let account = rpc
-            .request_with_timeout("account/read", json!({ "refreshToken": false }), Duration::from_secs(5))
-            .await
-            .unwrap_or(Value::Null);
-        gate.admit(codex_payer(&account, provider, config))
+        let config = rpc.request_with_timeout(
+            "config/read",
+            json!({ "cwd": cwd, "includeLayers": false }),
+            Duration::from_secs(2),
+        );
+        let account = async {
+            if gate.is_none() {
+                return Value::Null;
+            }
+            rpc.request_with_timeout("account/read", json!({ "refreshToken": false }), Duration::from_secs(5))
+                .await
+                .unwrap_or(Value::Null)
+        };
+        let (config, account) = tokio::join!(config, account);
+        let config = config.unwrap_or_else(|_| {
+            debug!("Codex configuration unavailable");
+            Value::Null
+        });
+        if let Some(gate) = gate {
+            gate.admit(codex_payer(&account, provider, &config))?;
+        }
+        Ok(config)
     }
 
     fn take_attachments(&self) -> Vec<PathBuf> {
@@ -2673,7 +2744,7 @@ impl RuntimeAdapter for CodexAdapter {
                         "http_headers": {
                             "Authorization": mcp.auth_header,
                         },
-                        "tool_timeout_sec": crate::secrets::REQUEST_TOOL_TIMEOUT_SEC,
+                        "tool_timeout_sec": crate::task_mcp::TASK_TOOL_TIMEOUT_SEC,
                     }),
                 );
                 if !mcp.guidance.trim().is_empty() {
@@ -2787,38 +2858,12 @@ impl RuntimeAdapter for CodexAdapter {
             }
 
             if extras.task_mcp.is_some() && config.binary_override.is_none() {
-                if let Ok(mcp_status) = proc
-                    .request_with_timeout(
-                        "mcpServerStatus/list",
-                        json!({
-                            "threadId": native_tid,
-                            "serverName": crate::task_mcp::TASK_MCP_NAME,
-                            "detail": "toolsAndAuthOnly",
-                        }),
-                        Duration::from_secs(3),
-                    )
-                    .await
-                {
-                    let entry = mcp_status
-                        .get("data")
-                        .and_then(Value::as_array)
-                        .and_then(|a| a.first());
-                    let status_str = entry
-                        .and_then(|e| e.get("runtimeStatus"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("missing");
-                    let tools_err = entry
-                        .and_then(|e| e.get("toolsError"))
-                        .and_then(Value::as_str);
-                    if status_str != "connected" || tools_err.is_some() {
-                        tracing::warn!(
-                            thread = %config.thread_id,
-                            runtime_status = status_str,
-                            tools_error = ?tools_err,
-                            "codex bosun task MCP server did not connect cleanly"
-                        );
-                    }
-                }
+                // Only a warning comes from this, so the first message doesn't wait for it.
+                tokio::spawn(warn_unless_task_mcp_connected(
+                    Arc::clone(&proc.rpc),
+                    native_tid.clone(),
+                    config.thread_id.clone(),
+                ));
             }
 
             let mut st = self.state.lock().await;
@@ -2897,19 +2942,8 @@ impl RuntimeAdapter for CodexAdapter {
                 })?;
                 // `turn/start.summary` overrides the effective config, even for a resumed thread.
                 // Preserve provider-specific preferences and fall back to Codex's automatic summary.
-                let config = proc
-                    .request_with_timeout(
-                        "config/read",
-                        json!({ "cwd": cwd_str, "includeLayers": false }),
-                        Duration::from_secs(2),
-                    )
-                    .await
-                    .unwrap_or_else(|_| {
-                        debug!("Codex configuration unavailable");
-                        Value::Null
-                    });
+                let config = self.admit_payer(&proc.rpc, st.provider.as_deref(), &cwd_str).await?;
                 let summary = codex_reasoning_summary(&config);
-                self.admit_payer(&proc.rpc, st.provider.as_deref(), &config).await?;
                 #[cfg(unix)]
                 if let Some(bun) = &proc.bun_path {
                     bun.refresh();
@@ -3125,11 +3159,8 @@ impl RuntimeAdapter for CodexAdapter {
                 }
                 (Arc::clone(&proc.rpc), thread, turn, st.provider.clone(), st.config.as_ref().map(|c| c.cwd.clone()))
             };
-            let config = rpc
-                .request_with_timeout("config/read", json!({ "cwd": cwd, "includeLayers": false }), Duration::from_secs(2))
-                .await
-                .unwrap_or(Value::Null);
-            self.admit_payer(&rpc, provider.as_deref(), &config).await?;
+            let cwd = cwd.map(|cwd| cwd.to_string_lossy().into_owned()).unwrap_or_default();
+            self.admit_payer(&rpc, provider.as_deref(), &cwd).await?;
             let result = rpc.request_with_timeout("turn/steer", json!({
                 "threadId": thread, "expectedTurnId": turn, "clientUserMessageId": item,
                 "input": codex_input(text, attachments),
@@ -3338,7 +3369,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn codex_app_server_adapter_idle_release_and_thread_resume() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let stub = dir.path().join("fake-codex.sh");
         let script = r#"#!/bin/sh
@@ -3365,8 +3395,7 @@ while IFS= read -r line; do
   esac
 done
 "#;
-        std::fs::write(&stub, script).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&stub, script).unwrap();
 
         let adapter = CodexAdapter::new();
         let tid = adapter
@@ -3415,7 +3444,6 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn codex_interactive_approvals_questions_tools_effort_fast_and_attachments() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let stub = dir.path().join("fake-codex-interactive.sh");
@@ -3488,8 +3516,7 @@ done
             cwd = dir.path().display(),
             target = edit_target.display(),
         );
-        std::fs::write(&stub, script).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&stub, script).unwrap();
 
         let store = Arc::new(
             PermissionPolicyStore::open(home.path(), "dev_host", PermissionMode::FullAccess)
@@ -3646,19 +3673,24 @@ done
             codex_turn_policies(PermissionMode::ApprovalRequired, "/work/repo"),
             ("untrusted", json!({ "type": "readOnly" }))
         );
+        let (asks, mut sandbox) = codex_turn_policies(PermissionMode::AutoEdit, "/work/repo");
+        let roots = sandbox.as_object_mut().unwrap().remove("writableRoots").unwrap();
+        assert_eq!(roots[0], "/work/repo");
         assert_eq!(
-            codex_turn_policies(PermissionMode::AutoEdit, "/work/repo"),
+            (asks, sandbox),
             (
-                "on-request",
+                "untrusted",
                 json!({
                     "type": "workspaceWrite",
-                    "writableRoots": ["/work/repo"],
-                    "networkAccess": false,
-                    "excludeTmpdirEnvVar": true,
-                    "excludeSlashTmp": true
+                    "networkAccess": true,
+                    "excludeTmpdirEnvVar": false,
+                    "excludeSlashTmp": false
                 })
             )
         );
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".cargo/registry")).unwrap();
+        assert_eq!(package_caches(home.path()), [home.path().join(".cargo/registry").to_string_lossy()]);
         assert_eq!(
             codex_turn_policies(PermissionMode::FullAccess, "/work/repo"),
             ("never", json!({ "type": "dangerFullAccess" }))
@@ -3727,7 +3759,6 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn codex_send_turn_propagates_live_mode_override_and_auto_approves_mid_turn() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let stub = dir.path().join("fake-codex-live-mode.sh");
@@ -3760,7 +3791,7 @@ while IFS= read -r line; do
         printf '{{"method":"item/agentMessage/delta","params":{{"delta":"full-ok"}}}}\n'
         printf '{{"method":"turn/completed","params":{{"threadId":"codex_thr_mode","turn":{{"status":"completed"}}}}}}\n'
       else
-        case "$line" in *'"approvalPolicy":"on-request"'*'"type":"workspaceWrite"'*) ;; *) echo "turn2 missing auto_edit policy: $line" >&2; exit 84 ;; esac
+        case "$line" in *'"approvalPolicy":"untrusted"'*'"type":"workspaceWrite"'*) ;; *) echo "turn2 missing auto_edit policy: $line" >&2; exit 84 ;; esac
         printf '{{"id":%s,"result":{{"turn":{{"id":"t2"}}}}}}\n' "$id"
         printf '{{"id":603,"method":"item/fileChange/requestApproval","params":{{"itemId":"f2","changes":[{{"path":"b.txt","kind":"update","diff":"+y"}}]}}}}\n'
         IFS= read -r r3
@@ -3774,8 +3805,7 @@ done
 "#,
             cwd = dir.path().display()
         );
-        std::fs::write(&stub, script).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&stub, script).unwrap();
 
         let store = Arc::new(
             PermissionPolicyStore::open(home.path(), "dev_host", PermissionMode::FullAccess)
@@ -3848,7 +3878,6 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn codex_v0177_textless_reasoning_summary_auto_multisegment_and_failed_readonly_command() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let stub = dir.path().join("fake-codex-v0177.sh");
         let script = format!(
@@ -3894,8 +3923,7 @@ done
 "#,
             cwd = dir.path().display()
         );
-        std::fs::write(&stub, script).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&stub, script).unwrap();
 
         let adapter = CodexAdapter::new();
         adapter
@@ -3973,7 +4001,6 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn codex_injects_bosun_mcp_and_routes_elicitation_through_signed_broker() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let log_file = dir.path().join("codex-rpc.log");
         let stub = dir.path().join("fake-codex-mcp");
@@ -4017,8 +4044,7 @@ done
             log = log_file.display(),
             gate_dir = dir.path().display()
         );
-        std::fs::write(&stub, script).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&stub, script).unwrap();
 
         let broker = Arc::new(InteractionBroker::new("dev_host", None));
         let perms = Arc::new(
@@ -4197,7 +4223,6 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn codex_external_mcp_approval_binds_live_item_and_is_explicit_once() {
-        use std::os::unix::fs::PermissionsExt;
 
         const THREAD: &str = "thr_external_mcp";
         const NATIVE: &str = "codex_native_external";
@@ -4479,8 +4504,7 @@ while IFS= read -r line; do
   esac
 done
 "#));
-        std::fs::write(&stub, script).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&stub, script).unwrap();
 
         let perms = Arc::new(
             PermissionPolicyStore::open(dir.path(), "dev_host", PermissionMode::FullAccess)

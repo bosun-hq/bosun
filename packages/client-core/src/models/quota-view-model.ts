@@ -12,7 +12,7 @@ import {
   type RuntimeSummary,
 } from "@bosun/identity";
 import { formatLimitReset } from "./limit-reset.ts";
-import { cachedQuotaText } from "./quota-error-text.ts";
+import { cachedQuotaText, QUOTA_ERROR_TEXT, quotaErrorStep } from "./quota-error-text.ts";
 import { pastClockText, resetText } from "./reset-time.ts";
 import {
   isVisibleRuntime,
@@ -62,6 +62,8 @@ export interface NormalizedQuotaGroup {
   quotaError?: RuntimeQuotaError;
   scheduledContinues?: { threadId: ThreadId; title: string; resumeAt: number }[];
   emptyState?: "missing" | "recheck_login";
+  /** Why it is missing, as far as the machine tells. */
+  emptyReason?: string;
 }
 
 export interface PopoverRuntimeSection {
@@ -619,7 +621,9 @@ export function buildPopoverQuotaView(
         const meta = runtimeById(rt.id);
         if (!meta) continue;
         const runtime = meta.label;
-        const extracted = extractRuntimeQuotaGroups(machine, rt, now, accountNumbers);
+        // A window without any number says nothing: the reason stands there instead.
+        const extracted = extractRuntimeQuotaGroups(machine, rt, now, accountNumbers)
+          .filter(group => group.limited || group.windows.some(w => w.remaining !== null || w.resetAt !== null));
         if (extracted.length > 0) {
           const slot = slotOf(runtime);
           slot.machinesWithData.add(machine.id);
@@ -764,6 +768,7 @@ export function buildPopoverQuotaView(
           windows: [],
           limited: false,
           emptyState: "missing",
+          ...missingReason(onlineById.get(machineId), rtSpec.id),
         });
       }
     }
@@ -795,6 +800,15 @@ export function buildPopoverQuotaView(
     : null;
 
   return { sections, sharedMachineName, multiMachine };
+}
+
+function missingReason(machine: Machine | undefined, id: string): { emptyReason?: string } {
+  const runtime = machine?.runtimes?.find(row => row.id === id);
+  if (runtime?.quotaNone || runtime?.apiKeyAuth) return { emptyReason: "当前登录方式没有套餐额度" };
+  if (!runtime?.quotaError) return {};
+  const { reason } = runtime.quotaError;
+  const step = quotaErrorStep(reason, runtimeById(id)?.label ?? id);
+  return { emptyReason: `没有读到额度：${QUOTA_ERROR_TEXT[reason]}${step && `。${step}`}` };
 }
 
 /** Deterministic digest of current observed quota timestamps/values for auto-clearing transient refresh errors. */

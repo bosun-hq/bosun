@@ -2,6 +2,7 @@ FROM --platform=$BUILDPLATFORM oven/bun:1.4.3-slim@sha256:14a223fa35747ec728bce3
 WORKDIR /app
 COPY package.json bun.lock ./
 COPY apps/api/package.json apps/api/package.json
+COPY packages/cluster/package.json packages/cluster/package.json
 COPY packages/crypto/package.json packages/crypto/package.json
 COPY packages/identity/package.json packages/identity/package.json
 COPY packages/protocol/package.json packages/protocol/package.json
@@ -13,6 +14,7 @@ COPY --from=dependencies /app/ ./
 COPY LICENSE ./
 COPY apps/api/src apps/api/src
 COPY apps/api/drizzle apps/api/drizzle
+COPY packages/cluster/src packages/cluster/src
 COPY packages/crypto/src packages/crypto/src
 COPY packages/identity/src packages/identity/src
 COPY packages/protocol/src packages/protocol/src

@@ -17,6 +17,7 @@ import { DiffView } from "./DiffView.tsx";
 import { MarkdownBody } from "./MarkdownBody.tsx";
 import { StatusDot } from "./Primitives.tsx";
 import { useModalFocus } from "./useModalFocus.ts";
+import { ActionButton } from "./kit.tsx";
 
 const NO_BRIEF: ThreadBrief = { rev: 0, text: "", by: "user", ts: 0 };
 const SEEN_KEY = "bosun.briefs.seen";
@@ -76,7 +77,7 @@ export function ThreadBriefBar({ source, threadId }: { source: BosunDataSource; 
         {brief?.text && (
           <span className="bosun-brief-bar__when tabular">
             {unseen && <StatusDot tone="info" />}
-            {brief.by === "agent" ? "Agent " : ""}
+            {brief.by === "agent" ? "智能体 " : ""}
             {formatRelativeTime(brief.ts)}更新
           </span>
         )}
@@ -189,9 +190,9 @@ function ThreadBriefDialog({
           <p className="bosun-project-context__note bosun-brief__note">
             <span>
               {brief.rev > 0 && brief.ts > 0
-                ? `${brief.by === "agent" ? "Agent" : "你"} ${formatRelativeTime(brief.ts)}更新。`
+                ? `${brief.by === "agent" ? "智能体" : "你"} ${formatRelativeTime(brief.ts)}更新。`
                 : "写清要做什么、为什么。"}
-              Agent 每轮都按它工作。
+              智能体每轮都按它工作。
             </span>
             {from !== undefined && (
               <button type="button" data-testid="thread-brief-compare" aria-pressed={comparing} onClick={() => setComparing(v => !v)}>
@@ -234,20 +235,20 @@ function ThreadBriefDialog({
                 <button type="button" className="btn btn--secondary" disabled={busy} onClick={() => (brief.text ? update(null) : (update(null), onClose()))}>
                   {draft.text === draft.base ? "取消" : "放弃修改"}
                 </button>
-                <button
+                <ActionButton
                   type="submit"
                   className="btn btn--primary"
                   data-testid="thread-brief-save"
-                  aria-busy={busy || undefined}
+                  busy={busy}
                   disabled={busy || tooLong || draft.text.trim() === brief.text}
                 >
                   {busy ? "正在保存…" : "保存"}
-                </button>
+                </ActionButton>
               </>
             ) : comparing && before ? (
-              <button type="button" className="btn btn--secondary" data-testid="thread-brief-restore" disabled={busy} onClick={() => void save(before.text)}>
+              <ActionButton type="button" className="btn btn--secondary" data-testid="thread-brief-restore" disabled={busy} onClick={() => save(before.text)}>
                 {busy ? "正在恢复…" : "恢复上一版"}
-              </button>
+              </ActionButton>
             ) : (
               <button type="button" className="btn btn--secondary" data-testid="thread-brief-edit" onClick={() => update({ base: brief.text, text: brief.text })}>
                 修改

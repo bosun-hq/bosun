@@ -672,12 +672,11 @@ fn runs_nothing_that_a_repository_configures() {
     let w = World::new();
     let marker = w.path("ran");
     let script = w.path("script.sh");
-    fs::write(
+    crate::test_program::write(
         &script,
         format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
     )
     .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     let script = script.to_str().unwrap();
     // The attribute is only in history, so the snapshot itself is allowed.
     put(&w.source, ".gitattributes", "* filter=evil\n");

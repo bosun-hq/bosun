@@ -390,6 +390,7 @@ async fn collect(shared: &Arc<EngineShared>, caller: &str, call: &Call, after: O
     let chats = if call.scope == "project" { project_chats(shared, caller) } else { None };
     threads.retain(|(thread, _)| {
         shared.allows_thread_commands(thread)
+            && (thread == caller || !shared.is_withheld(thread))
             && (may_see(shared, caller, thread, &call.scope)
                 || chats.as_ref().is_some_and(|chats| is_of_project(shared, thread, chats)))
     });
@@ -907,6 +908,7 @@ impl EngineShared {
             // What the user denies on this machine also holds for agents on the others.
             is_wanted
                 && self.allows_thread_commands(id)
+                && !self.is_withheld(id)
                 && is_of_project(self, id, &ids)
                 && !self.denies_recall("", project.as_deref(), tool)
         });

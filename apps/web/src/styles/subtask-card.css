@@ -1,0 +1,42 @@
+/* A subtask in the conversation. The frame, the header and the badge are those of the other cards. */
+.subtask-card[data-ring="danger"] { border-color: var(--danger-border); }
+.subtask-card[data-beside] { border-color: var(--info-border); }
+.subtask-card small { font-size: 12px; line-height: 16px; color: var(--description); }
+.subtask-card__title { font-size: 14px; font-weight: 500; line-height: 20px; color: var(--title); overflow-wrap: anywhere; }
+.subtask-card__place { font-family: var(--font-mono); font-size: 12px; }
+.subtask-card__more { align-self: flex-start; }
+.subtask-card__beside { display: flex; align-items: center; gap: 6px; width: 100%; padding: 10px 12px; border-radius: 12px; background: var(--fill-weak); font-size: 13px; font-weight: 500; text-align: left; color: var(--title); }
+.subtask-card__beside:hover { background: var(--fill); }
+.subtask-card__beside > svg { flex-shrink: 0; color: var(--warning-fg); }
+.subtask-card__deps { display: flex; flex-direction: column; gap: 6px; }
+.subtask-card__deps > div { display: flex; align-items: center; gap: 8px; }
+.subtask-card__deps .truncate { flex: 1; min-width: 0; color: var(--body); }
+.subtask-card__prs { position: relative; padding-left: 28px; }
+.subtask-card__prs > .bosun-pr-connector { top: -6px; }
+.subtask-card__foot { display: flex; align-items: center; gap: 6px; width: 100%; height: 40px; padding: 0 16px; border-top: 1px solid var(--hairline); font-size: 13px; color: var(--subtitle); }
+.subtask-card__foot > span { flex: 1; min-width: 0; text-align: left; }
+.subtask-card__foot > svg { flex-shrink: 0; color: var(--description); }
+.subtask-card__foot:hover { background: var(--fill-weak); }
+.subtask-card[data-beside] .subtask-card__foot > :is(span, svg:first-child) { color: var(--info-fg); }
+.subtask-card .bosun-task-attempts { padding: 0; margin: 0 -4px; }
+
+.subtask-reply { display: flex; flex-direction: column; gap: 6px; }
+.subtask-reply__options { display: flex; flex-wrap: wrap; gap: 6px; }
+.subtask-reply__field { display: flex; align-items: center; gap: 6px; padding: 4px 4px 4px 12px; border: 1px solid var(--info-border); border-radius: 999px; background: var(--surface); }
+.subtask-reply__field:focus-within { border-color: var(--focus); }
+.subtask-reply input { flex: 1; min-width: 0; border: 0; outline: none; background: transparent; font-size: 13px; line-height: 20px; color: var(--body); }
+.subtask-reply input::placeholder { color: var(--helper); }
+
+.subtask-context { display: flex; flex-direction: column; gap: 4px; max-height: 320px; overflow-y: auto; padding: 8px; border-radius: 8px; background: var(--fill-weak); user-select: text; }
+
+/* A request of the subtask's session inside the card of the subtask */
+.ask__inside { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.ask__inside + .ask__inside { padding-top: 10px; border-top: 1px solid var(--hairline); }
+
+.bosun-dispatched__item > .subtask-card { margin: 8px 0; }
+
+@media (max-width: 639px) {
+  .subtask-card__foot { height: 44px; font-size: 15px; }
+  .subtask-reply input { font-size: 16px; }
+}
+.bosun-dispatched__item > .bosun-dispatched__line:has(+ .subtask-card) { height: 28px; }

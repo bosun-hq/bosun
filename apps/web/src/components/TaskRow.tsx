@@ -15,20 +15,25 @@ import {
   type WorkTask,
   type WorkTaskPullRequest,
   type WorkTaskTarget,
+  stripMarkdown,
 } from "@bosun/client-core";
 import { useSendText } from "./DiffNotesBar.tsx";
 import { IncomingTaskCard } from "./IncomingTaskCard.tsx";
 import { SharedTaskActions } from "./OrchestrationMapView.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { TaskRequestRow } from "./TaskRequestRow.tsx";
+import { TaskMarks } from "./TaskMarks.tsx";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
+import { ActionButton } from "./kit.tsx";
+import { GitHubAnchor } from "./pr-panel/GitHubAnchor.tsx";
 
-export function PullRequestLink({ pr }: { pr: WorkTaskPullRequest }) {
+/** With `threadId` it opens beside that thread, or beside `inThread`. */
+export function PullRequestLink({ pr, threadId, inThread }: { pr: WorkTaskPullRequest; threadId?: ThreadId | undefined; inThread?: ThreadId | undefined }) {
   return (
-    <a
+    <GitHubAnchor
+      threadId={threadId}
+      inThread={inThread}
       href={pr.url}
-      target="_blank"
-      rel="noreferrer"
       data-testid={`task-pr:${pr.number}`}
       className="bosun-pr-row"
       title={`${pr.repo} #${pr.number}`}
@@ -38,16 +43,16 @@ export function PullRequestLink({ pr }: { pr: WorkTaskPullRequest }) {
       </span>
       <span className="tabular bosun-pr-row__number">#{pr.number}</span>
       {pr.state && <span className="truncate">{PULL_REQUEST_STATE_LABEL[pr.state]}</span>}
-    </a>
+    </GitHubAnchor>
   );
 }
 
 /** The pull request of a thread's branch, under the thread's header. With `fixIn`, its agent can be asked to fix it. */
-export function ThreadPullRequest({ pr, fixIn }: { pr: WorkTaskPullRequest; fixIn?: { source: BosunDataSource; threadId: ThreadId } }) {
+export function ThreadPullRequest({ pr, threadId, fixIn }: { pr: WorkTaskPullRequest; threadId?: ThreadId; fixIn?: { source: BosunDataSource; threadId: ThreadId } }) {
   return (
     <div className="bosun-thread-pr" data-testid="thread-pr">
       <div className="bosun-thread-pr__row">
-        <PullRequestLink pr={pr} />
+        <PullRequestLink pr={pr} threadId={threadId} />
         {pr.title && <span className="truncate">{pr.title}</span>}
       </div>
       {fixIn && pr.fixes?.map(fix => <PullRequestFixRow key={fix.key} fix={fix} {...fixIn} />)}
@@ -96,10 +101,10 @@ function PullRequestFixRow({ fix, source, threadId }: { fix: PullRequestFix; sou
         {fix.kind === "review" ? " 要求修改" : ""}
       </span>
       {typeof state === "object" && state && <span role="alert" className="truncate" style={{ color: "var(--danger)" }}>发送未完成：{state.error}</span>}
-      {sent && state !== "sending" && <span className="bosun-thread-pr__sent">已发给 Agent</span>}
-      <button type="button" className="btn btn--secondary btn--sm" disabled={state === "sending"} onClick={() => void send()}>
-        {state === "sending" ? "发送中…" : sent ? "再发一次" : fix.kind === "checks" ? "让 Agent 修复" : "让 Agent 修改"}
-      </button>
+      {sent && state !== "sending" && <span className="bosun-thread-pr__sent">已发给智能体</span>}
+      <ActionButton type="button" className="btn btn--secondary btn--sm" disabled={state === "sending"} onClick={() => send()}>
+        {state === "sending" ? "发送中…" : sent ? "再发一次" : fix.kind === "checks" ? "让智能体修复" : "让智能体修改"}
+      </ActionButton>
     </div>
   );
 }
@@ -142,8 +147,8 @@ export function taskOffline(task: WorkTask, source: BosunDataSource): string | f
   ].filter(Boolean).join(" · ");
 }
 
-export function taskMeta(task: WorkTask, showProject: boolean, showParent: boolean): string {
-  return [showProject ? task.project.name : null, task.machineName, showParent && task.parentTitle ? `来自 ${task.parentTitle}` : null]
+export function taskMeta(task: WorkTask, showProject: boolean, showParent: boolean, showMachine = true): string {
+  return [showProject ? task.project.name : null, showMachine ? task.machineName : null, showParent && task.parentTitle ? `来自 ${task.parentTitle}` : null]
     .filter(Boolean)
     .join(" · ");
 }
@@ -184,19 +189,44 @@ export function TaskAsks({
   );
 }
 
+/** The conversations of the attempts before the current one. */
+export function EarlierAttempts({ task, onOpenThread }: { task: WorkTask; onOpenThread: (threadId: ThreadId) => void }) {
+  const [open, setOpen] = useState(false);
+  const attempts = task.earlierAttempts ?? [];
+  if (attempts.length === 0) return null;
+  return (
+    <div className="bosun-task-attempts" data-testid={`task-attempts:${task.id}`}>
+      <button type="button" className="msg-more" aria-expanded={open} onClick={() => setOpen(!open)}>
+        {open ? "收起之前的尝试" : `之前的 ${attempts.length} 次尝试`}
+      </button>
+      {open && attempts.map(({ threadId, attempt }, index) => (
+        <button key={threadId} type="button" className="msg-more" data-testid={`task-attempt:${threadId}`} onClick={() => onOpenThread(threadId)}>
+          第 {attempt ?? index + 1} 次尝试
+        </button>
+      ))}
+    </div>
+  );
+}
+
 /** One task: its status, what it is doing now, its pull requests, and what it asks the user. */
 export function TaskRow({
   task,
+  groups,
   showProject = false,
   showParent = true,
+  showRoute = false,
   source,
   onOpenTarget,
   onOpenThread,
   onOpenSubtask,
 }: {
   task: WorkTask;
+  /** The groups it can go into. Without them it cannot be marked here. */
+  groups?: readonly string[];
   showProject?: boolean;
   showParent?: boolean;
+  /** Shows the machine, and which one sent the task there, in a pill of its own. */
+  showRoute?: boolean;
   source: BosunDataSource;
   onOpenTarget: (target: WorkTaskTarget) => void;
   onOpenThread: (threadId: ThreadId, itemId?: string) => void;
@@ -204,11 +234,13 @@ export function TaskRow({
 }) {
   if (task.incoming) return <IncomingTaskCard task={task.incoming} source={source} />;
   const offline = taskOffline(task, source);
+  const from = task.subtask && source.threads().find(t => t.id === task.subtask!.parentThreadId)?.location.machineName;
+  const route = showRoute && (from && from !== task.machineName ? `${from} → ${task.machineName}` : task.machineName);
 
   return (
     <div data-testid={`task-row:${task.id}`} className="bosun-task-row">
       <div className="bosun-task-row__thread">
-        <TaskStatusIcon status={task.status} unfinished={task.unfinished ?? false} />
+        <TaskStatusIcon status={task.status} />
         <button type="button" data-testid={`task-open:${task.id}`} className="bosun-task-row__link" onClick={taskOpener(task, onOpenThread, onOpenSubtask)}>
           <span className="bosun-task-row__top">
             <span className="truncate bosun-task-row__title">{task.title}</span>
@@ -220,7 +252,7 @@ export function TaskRow({
           </span>
           {task.latest && (
             <span data-testid={`task-latest:${task.id}`} className="truncate bosun-task-row__latest">
-              {task.latest}
+              {stripMarkdown(task.latest)}
             </span>
           )}
           {offline && (
@@ -229,9 +261,10 @@ export function TaskRow({
             </span>
           )}
           <span className="bosun-task-row__meta-line">
-            <RuntimeLogo runtime={task.runtime} size={13} />
+            {!task.notStarted && <RuntimeLogo runtime={task.runtime} size={13} />}
+            {route && <span data-testid={`task-route:${task.id}`} className="bosun-task-row__route truncate">{route}</span>}
             <span data-testid={`task-meta:${task.id}`} className="truncate bosun-task-row__meta">
-              {[task.code, taskMeta(task, showProject, showParent)].filter(Boolean).join(" · ")}
+              {[task.code, taskMeta(task, showProject, showParent, !route)].filter(Boolean).join(" · ")}
             </span>
             <span className="tabular bosun-task-row__when">{formatRelativeTime(task.updatedAt)}</span>
           </span>
@@ -247,6 +280,8 @@ export function TaskRow({
       </div>
 
       <TaskAsks task={task} source={source} onOpenTarget={onOpenTarget} onOpenThread={onOpenThread} {...(onOpenSubtask ? { onOpenSubtask } : {})} />
+      <EarlierAttempts task={task} onOpenThread={onOpenThread} />
+      {groups && <TaskMarks task={task} source={source} groups={groups} />}
     </div>
   );
 }

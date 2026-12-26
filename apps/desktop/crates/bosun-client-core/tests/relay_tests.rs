@@ -4,11 +4,12 @@ use std::time::Duration;
 
 use bosun_client_core::{
     ActionOutcome, ApprovalDecision, QuestionAnswer, QuestionReply, AttentionKind, BackoffSchedule, ClientAction, ClientEngine, ConnectionState,
-    CreateThreadRequest, SuccessorRequest, EngineError, LiveEngineConfig, PlanDecision, PlanReviewStatus,
+    CreateThreadRequest, SuccessorRequest, EngineError, LimitResume, ThreadFork, LiveEngineConfig, PlanDecision, PlanReviewStatus,
     RelayClient, RelayClientConfig, RelayEvent, RelayWireMessage, SubtaskStatus, TimelineItemView,
     build_signed_command, open_signed_command,
 };
 use bosun_crypto::{
+    canonical_bytes,
     b64u, ed25519_verify, from_b64u_fixed, genesis_hash, random_bytes, sha256, thread_id_of,
 };
 use bosun_protocol::{
@@ -21,6 +22,16 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+/// What the daemon offers on the card of a subtask that can run again.
+fn retry_action() -> Value {
+    json!({
+        "v": 1, "orchestrationVersion": 1, "thread": "thr_parent", "task": "tsk_live_1", "from": "tsk_live_1.a1",
+        "target": "dev_target", "project": "prj_web", "runtime": "codex", "model": "default", "modelSource": "default",
+        "workspace": "shared", "base": null, "returns": null, "text": "DPl8qRmpjuqvmQqergYerDdQolwrBhOH6hfqg5PZ29E",
+        "attachments": [], "refs": [], "dependencies": [], "peers": [], "includeResults": false,
+    })
+}
 
 async fn accept_and_authenticate<S>(
     ws: &mut tokio_tungstenite::WebSocketStream<S>,
@@ -242,7 +253,8 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
             "projects": [],
             "permissionCaps": {
                 "claude": { "cap": "auto_edit", "modes": ["read_only", "approval_required", "auto_edit"] },
-                "codex": { "cap": "auto_edit", "modes": ["read_only", "approval_required", "auto_edit"] }
+                "codex": { "cap": "auto_edit", "modes": ["read_only", "approval_required", "auto_edit"] },
+                "agy": { "cap": "auto_edit", "modes": ["approval_required", "auto_edit"] }
             },
             "machineSettings": {
                 "taskPolicy": { "cap": "auto_edit", "localCap": "auto_edit" }
@@ -292,9 +304,17 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
             .unwrap();
 
         let mut resolved_requests: HashSet<String> = HashSet::new();
-        while let Some(Ok(msg)) = ws.next().await {
-            let Message::Text(text) = msg else { continue };
-            let frame: Value = serde_json::from_str(text.as_str()).unwrap();
+        let mut early: Option<Value> = None;
+        let mut held_once = false;
+        loop {
+            let frame = match early.take() {
+                Some(frame) => frame,
+                None => match ws.next().await {
+                    Some(Ok(Message::Text(text))) => serde_json::from_str(text.as_str()).unwrap(),
+                    Some(Ok(_)) => continue,
+                    _ => break,
+                },
+            };
             if frame["t"] != "cmd" {
                 continue;
             }
@@ -317,7 +337,7 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
                         "live command must include verified DeviceList checkpoint"
                     );
                     if body["runtime"] == "agy" {
-                        assert_eq!(body["mode"], "approval_required");
+                        assert_eq!(body["mode"], "auto_edit");
                         assert_eq!(body["profile"], "agy_native_default");
                     } else {
                         assert_eq!(body["mode"], "auto_edit");
@@ -430,6 +450,52 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
                                     "mode": "auto_edit",
                                     "state": "waiting_input",
                                     "title": "Verify eviction ordering",
+                                    "retry": { "used": 0, "limit": 3, "mode": "auto_edit", "action": retry_action() },
+                                }),
+                                native: None,
+                            },
+                            RecordBody {
+                                item: "itm_run_1".into(),
+                                kind: "run".into(),
+                                run: Some("run_limited".into()),
+                                ts: 1006,
+                                status: "failed".into(),
+                                data: json!({ "failure": {
+                                    "class": "usage_limit",
+                                    "retryable": true,
+                                    "message": "resets 6pm",
+                                    "account": "acct_1",
+                                    "window": { "kind": "five_hour" },
+                                    "resetAt": 9_000,
+                                } }),
+                                native: None,
+                            },
+                            RecordBody {
+                                item: "itm_limit".into(),
+                                kind: "limit".into(),
+                                run: Some("run_limited".into()),
+                                ts: 1007,
+                                status: "waiting".into(),
+                                data: json!({
+                                    "pauseId": "pause_1",
+                                    "account": "acct_1",
+                                    "window": { "kind": "five_hour" },
+                                    "resetAt": 9_000,
+                                    "resumeAt": null,
+                                    "autoResume": false,
+                                    "postponed": 0,
+                                }),
+                                native: None,
+                            },
+                            RecordBody {
+                                item: "itm_pr_snapshot".into(),
+                                kind: "notice".into(),
+                                run: None,
+                                ts: 1008,
+                                status: "completed".into(),
+                                data: json!({
+                                    "code": "pr_snapshot",
+                                    "snapshot": { "url": "https://github.com/acme/app/pull/7", "state": "OPEN" },
                                 }),
                                 native: None,
                             },
@@ -520,13 +586,55 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
                 }
                 "task_retry" => {
                     assert_eq!(body["origin"], "user");
-                    assert!(body.get("action").and_then(Value::as_str).is_some());
+                    // The daemon compares this with the action that it put on the card.
+                    let action = canonical_bytes(&retry_action()).unwrap();
+                    assert_eq!(body["action"], b64u(&sha256(&action)));
                     assert_eq!(body["mode"], "auto_edit");
                     json!({
                         "op": "command_result",
                         "replyTo": env.id,
                         "outcome": "accepted",
                         "disposition": "applied",
+                    })
+                }
+                "task_handoff_preview" => json!({
+                    "op": "command_result",
+                    "replyTo": env.id,
+                    "outcome": "accepted",
+                    "disposition": "applied",
+                    "handoff": { "fromAttempt": body["attempt"], "text": "what goes along" },
+                }),
+                "thread_fork" => {
+                    assert_eq!((&body["item"], &body["mode"], &body["workspace"]), (&json!("itm_a"), &json!("read_only"), &json!("shared")));
+                    assert_eq!((&body["method"], &body["expectedRuntimeEpoch"]), (&json!("context"), &json!(0)));
+                    json!({ "op": "command_result", "replyTo": env.id, "outcome": "accepted", "disposition": "applied" })
+                }
+                "task_reopen" => {
+                    assert_eq!(body["chain"], "chain_1");
+                    json!({ "op": "command_result", "replyTo": env.id, "outcome": "accepted", "disposition": "applied" })
+                }
+                "github.preview" => json!({
+                    "op": "command_result",
+                    "replyTo": env.id,
+                    "outcome": "accepted",
+                    "thread": body["thread"],
+                    "githubPreview": { "number": body["number"] },
+                }),
+                "github.previewPage" => json!({
+                    "op": "command_result",
+                    "replyTo": env.id,
+                    "outcome": "rejected",
+                    "reason": "rate_limited",
+                    "retryAt": 9_000,
+                }),
+                "limit_resume" => {
+                    assert_eq!(body["origin"], "user");
+                    assert_eq!((&body["pauseId"], &body["run"]), (&json!("pause_1"), &json!("run_limited")));
+                    json!({
+                        "op": "command_result",
+                        "replyTo": env.id,
+                        "outcome": "accepted",
+                        "disposition": if body["now"] == true { "dispatched" } else { "applied" },
                     })
                 }
                 other => json!({
@@ -546,6 +654,24 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
                 &reply_body,
             )
             .unwrap();
+            // The first message must not wait for the answer about its thread.
+            if op == "thread_create" && body["runtime"] == "claude" && !held_once {
+                held_once = true;
+                let next = async {
+                    loop {
+                        let Some(Ok(Message::Text(text))) = ws.next().await else { continue };
+                        let frame: Value = serde_json::from_str(text.as_str()).unwrap();
+                        if frame["t"] == "cmd" {
+                            return frame;
+                        }
+                    }
+                };
+                early = Some(
+                    tokio::time::timeout(Duration::from_secs(5), next)
+                        .await
+                        .expect("the message comes before the thread is confirmed"),
+                );
+            }
             ws.send(Message::Text(
                 serde_json::to_string(&reply_env).unwrap().into(),
             ))
@@ -609,6 +735,8 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
             machine_id: machine_id.device.clone(),
             project_id: None,
             workspace_mode: WorkspaceMode::Scratch,
+            base: None,
+            worktree: None,
             runtime: RuntimeId::Claude,
             model: None,
             permission_mode: PermissionMode::AutoEdit,
@@ -618,6 +746,9 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
             role: None,
             home: None,
             successor: None,
+            brief: None,
+            ticket: None,
+            tickets: vec![],
         }))
         .await
         .unwrap();
@@ -762,6 +893,7 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
             thread_id: thread_id.clone(),
             subtask_id: "tsk_live_1".into(),
             text: "Use strict LRU eviction".into(),
+            question: None,
         })
         .await
         .unwrap();
@@ -792,12 +924,93 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
     assert_eq!(retried.status, SubtaskStatus::Running);
     assert_eq!(retried.attempt, 2);
 
-    // 4. Antigravity (agy) thread creation respects validate_profile (approval_required + agy_native_default)
+    // 3. A move of the subtask goes to the parent's machine as the page wrote it.
+    let about = json!({ "thread": thread_id.clone(), "task": "tsk_live_1", "attempt": "tsk_live_1.a2", "origin": "user" });
+    let moves = [
+        json!({ "op": "task_handoff_preview" }),
+        json!({ "op": "task_cancel", "abandon": { "target": "dev_gone" } }),
+        json!({ "op": "task_reopen", "chain": "chain_1" }),
+    ]
+    .map(|mut command| {
+        command.as_object_mut().unwrap().extend(about.as_object().unwrap().clone());
+        command
+    });
+    let mut previews = Vec::new();
+    for command in &moves {
+        let action = ClientAction::MoveSubtask(serde_json::from_value(command.clone()).unwrap());
+        let ActionOutcome::SubtaskMoved { handoff } = engine.dispatch(action).await.unwrap() else { panic!("a move") };
+        previews.push(handoff);
+    }
+    assert_eq!((&previews[0]["text"], &previews[1]), (&json!("what goes along"), &Value::Null));
+
+    // 3a. A usage limit pauses the thread, and the answer names that pause.
+    let thread = engine.state().threads.into_iter().find(|t| t.id == thread_id).unwrap();
+    let limit = thread.project.limit.expect("the pause is part of the thread");
+    assert_eq!((&limit["status"], &limit["data"]["pauseId"]), (&json!("waiting"), &json!("pause_1")));
+    let detail = engine.all_thread_details().remove(&thread_id).unwrap();
+    assert!(
+        detail.timeline.iter().any(|item| matches!(
+            item,
+            TimelineItemView::Notice { id, .. } if id == "itm_run_1:limit" || id == "run_limited:limit"
+        )),
+        "the run says why it stopped"
+    );
+    let answer = |now: bool| LimitResume {
+        machine_id: machine_id.device.clone(),
+        thread: thread_id.clone(),
+        pause_id: "pause_1".into(),
+        run: Some("run_limited".into()),
+        attempt: None,
+        enabled: true,
+        now: now.then_some(true),
+        end: None,
+    };
+    for now in [false, true] {
+        let outcome = engine.dispatch(ClientAction::ResumeLimit(answer(now))).await.unwrap();
+        assert!(matches!(outcome, ActionOutcome::LimitResumed { goes_on } if goes_on == now), "{outcome:?}");
+    }
+
+    // 3b. The pull request of its branch belongs to the thread too, and its machine reads it from GitHub.
+    let thread = engine.state().threads.into_iter().find(|t| t.id == thread_id).unwrap();
+    let pull_request = thread.project.pull_request.expect("the pull request is part of the thread");
+    assert_eq!((&pull_request["data"]["snapshot"]["state"], &pull_request["ts"]), (&json!("OPEN"), &json!(1008)));
+    let ask = |op: &str, thread: &str| {
+        let command = json!({ "op": op, "thread": thread, "kind": "pr", "repo": "acme/app", "number": 7 });
+        engine.dispatch(ClientAction::GitHubCommand { thread_id: thread_id.clone(), command })
+    };
+    let ActionOutcome::MachineAnswer(answer) = ask("github.preview", &thread_id).await.unwrap() else { panic!("an answer") };
+    assert_eq!(answer["githubPreview"], json!({ "number": 7 }));
+    let refused = ask("github.previewPage", &thread_id).await.unwrap_err();
+    assert!(
+        matches!(&refused, EngineError::CommandRefused { code, retry_at: Some(9_000), detail: None } if code == "rate_limited"),
+        "{refused:?}"
+    );
+    for (op, thread) in [("thread_delete", thread_id.as_str()), ("pr.merge", "thr_other")] {
+        assert!(matches!(ask(op, thread).await, Err(EngineError::InvalidInput(_))), "{op} of {thread} is not sent");
+    }
+
+    // 3c. A fork of the thread is there before its first record, on the same machine and in the mode that was asked for.
+    let fork = ThreadFork {
+        thread: thread_id.clone(),
+        item: "itm_a".into(),
+        nonce: "B".repeat(22),
+        mode: PermissionMode::ReadOnly,
+        workspace: "shared".into(),
+    };
+    let ActionOutcome::ThreadCreated { thread_id: forked } = engine.dispatch(ClientAction::ForkThread(fork)).await.unwrap() else {
+        panic!("a thread")
+    };
+    let forked = engine.all_thread_details().remove(&forked).unwrap().summary;
+    assert_eq!((forked.title.as_str(), &forked.machine_id, forked.permission_mode), ("新会话", &machine_id.device, PermissionMode::ReadOnly));
+
+    // 4. Antigravity (agy) thread creation keeps the chosen mode and sends its profile
     let agy_created = engine
         .dispatch(ClientAction::CreateThread(CreateThreadRequest {
             machine_id: machine_id.device.clone(),
             project_id: None,
             workspace_mode: WorkspaceMode::Scratch,
+            base: None,
+            worktree: None,
             runtime: RuntimeId::Agy,
             model: None,
             permission_mode: PermissionMode::AutoEdit,
@@ -812,6 +1025,9 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
                 expires_at: 1_900_000_000_000,
                 context: None,
             }),
+            brief: None,
+            ticket: None,
+            tickets: vec![],
         }))
         .await
         .unwrap();
@@ -823,7 +1039,7 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
     };
     assert_eq!(
         engine.all_thread_details()[&agy_tid].summary.permission_mode,
-        PermissionMode::ApprovalRequired
+        PermissionMode::AutoEdit
     );
 
     // 5. Offline failure after dropping the live relay MUST NOT leave a ghost command in SQLCipher outbox!
@@ -870,6 +1086,10 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
     assert!(op_names.contains(&"task_send"));
     assert!(op_names.contains(&"task_cancel"));
     assert!(op_names.contains(&"task_retry"));
+    for command in &moves {
+        let sent = ops.iter().rfind(|v| v["op"] == command["op"]).expect("the move");
+        assert!(command.as_object().unwrap().iter().all(|(key, value)| &sent[key] == value), "{sent}");
+    }
     assert!(
         !op_names.contains(&"plan_review") && !op_names.contains(&"subtask_reply"),
         "legacy broken ops must never be sent on the wire: {op_names:?}"
@@ -878,7 +1098,7 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
         .iter()
         .find(|v| v["op"] == "thread_create" && v["runtime"] == "agy")
         .expect("agy thread_create command");
-    assert_eq!(agy_cmd["mode"], "approval_required");
+    assert_eq!(agy_cmd["mode"], "auto_edit");
     assert_eq!(agy_cmd["profile"], "agy_native_default");
     // The ID was chosen before, because the old machine had to name it.
     assert_eq!(agy_cmd["nonce"], "A".repeat(22));
@@ -982,14 +1202,16 @@ async fn live_verified_receive_path_plan_subtask_cap_and_reconnect_dedup() {
                     "healthy": true,
                     "version": "0.104.0",
                     "models": [{ "id": "gpt-5.3-codex", "label": "GPT-5.3 Codex", "default": true }]
-                }
+                },
+                { "id": "agy", "installed": true, "login": "logged_in", "healthy": true, "version": "1.6.4" }
             ],
             "projects": [
                 { "id": "prj_bosun", "name": "bosun", "path": "/Users/dev/bosun", "branch": "main" }
             ],
             "permissionCaps": {
                 "claude": { "cap": "approval_required", "modes": ["read_only", "approval_required"] },
-                "codex": { "cap": "auto_edit", "modes": ["read_only", "approval_required", "auto_edit"] }
+                "codex": { "cap": "auto_edit", "modes": ["read_only", "approval_required", "auto_edit"] },
+                "agy": { "cap": "auto_edit", "modes": ["approval_required", "auto_edit"] }
             },
             "machineSettings": {
                 "taskPolicy": { "cap": "auto_edit", "localCap": "auto_edit" }
@@ -1569,6 +1791,8 @@ async fn live_verified_receive_path_plan_subtask_cap_and_reconnect_dedup() {
         .find(|r| r.id == RuntimeId::Codex)
         .unwrap();
     assert_eq!(codex_rt.permission_cap, Some(PermissionMode::AutoEdit));
+    let agy_rt = studio.runtimes.iter().find(|r| r.id == RuntimeId::Agy).unwrap();
+    assert_eq!(agy_rt.permission_cap, Some(PermissionMode::AutoEdit));
     assert_eq!(st.projects.len(), 1);
     assert_eq!(st.projects[0].id, "prj_bosun");
 
@@ -2060,6 +2284,7 @@ async fn live_set_thread_model_routes_same_runtime_vs_cross_runtime_switch_with_
             model: Some("claude-opus-4-6".into()),
             effort: Some("high".into()),
             fast: Some(false),
+            pause_id: None,
         })
         .await
         .expect("same-runtime thread_settings must succeed");
@@ -2073,6 +2298,7 @@ async fn live_set_thread_model_routes_same_runtime_vs_cross_runtime_switch_with_
             model: Some("reject-me".into()),
             effort: Some("high".into()),
             fast: None,
+            pause_id: None,
         })
         .await;
     assert!(rej.is_err(), "rejected runtime switch must fail");
@@ -2095,6 +2321,7 @@ async fn live_set_thread_model_routes_same_runtime_vs_cross_runtime_switch_with_
             model: Some("gpt-5.3-codex".into()),
             effort: None,
             fast: None,
+            pause_id: None,
         })
         .await;
     assert!(no_hdr.is_err(), "missing verified header must reject switch");
@@ -2113,6 +2340,7 @@ async fn live_set_thread_model_routes_same_runtime_vs_cross_runtime_switch_with_
             model: Some("gpt-5.3-codex".into()),
             effort: None,
             fast: None,
+            pause_id: None,
         })
         .await;
     assert!(stale_local.is_err(), "stale expected epoch must fail");
@@ -2128,6 +2356,7 @@ async fn live_set_thread_model_routes_same_runtime_vs_cross_runtime_switch_with_
             model: Some("gpt-5.3-codex".into()),
             effort: Some("high".into()),
             fast: Some(true),
+            pause_id: Some("pause_1".into()),
         })
         .await
         .expect("accepted runtime switch must succeed");
@@ -2169,6 +2398,7 @@ async fn live_set_thread_model_routes_same_runtime_vs_cross_runtime_switch_with_
             model: Some("gemini-2.5-pro".into()),
             effort: None,
             fast: None,
+            pause_id: None,
         })
         .await
         .expect("codex -> agy switch must succeed");
@@ -2186,6 +2416,7 @@ async fn live_set_thread_model_routes_same_runtime_vs_cross_runtime_switch_with_
     assert_eq!(cmds[2]["runtime"], "codex");
     assert_eq!(cmds[2]["model"], "gpt-5.3-codex");
     assert_eq!(cmds[2]["fast"], true);
+    assert_eq!((&cmds[1]["pauseId"], &cmds[2]["pauseId"]), (&Value::Null, &json!("pause_1")));
     assert_eq!(cmds[3]["op"], "thread_runtime_switch");
     assert_eq!(cmds[3]["expectedRuntimeEpoch"], 3);
     assert_eq!(cmds[3]["runtime"], "agy");

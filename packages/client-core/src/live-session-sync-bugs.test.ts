@@ -632,6 +632,35 @@ describe("Bug 3: Unified diff & changedFiles mapping, deduplication, and stale-e
     }
   });
 
+  test("an approval names the execution profile its card asks for", async () => {
+    const h = await createLiveHarness();
+    const now = Date.now();
+    h.seal({ item: "itm_thread", kind: "thread", status: "completed", ts: now,
+      data: { title: "Subtasks", machine: h.machineId, runtime: "claude", runtimeEpoch: 0 } });
+    for (const [request, profile] of [["apr_profile", "agy_native_default"], ["apr_plain", undefined]] as const) {
+      h.seal({ item: request, kind: "approval_request", status: "waiting", ts: now + 1,
+        data: { request, type: "tool", bind: `bind_${request}`, ...(profile ? { profile } : {}) } });
+    }
+    const session = h.createSession();
+    try {
+      await session.start();
+      await h.waitUntil(() => session.thread(h.threadId)?.items.some(i => i.id === "apr_plain") === true);
+      const sent: Record<string, unknown>[] = [];
+      Object.assign(session, {
+        signDispatchAndAwaitAck: async (_writer: string, body: Record<string, unknown>) => {
+          sent.push(body);
+          return { envelope: { sig: "signature" } };
+        },
+      });
+      await session.approve(h.threadId, "apr_profile", "approve_once");
+      await session.approve(h.threadId, "apr_plain", "approve_once");
+      expect(sent[0]).toMatchObject({ op: "approve", request: "apr_profile", bind: "bind_apr_profile", profile: "agy_native_default" });
+      expect(sent[1]).not.toHaveProperty("profile");
+    } finally {
+      session.close();
+    }
+  });
+
   test("DesktopBridgeDataSource preserves structured file_edit and approval_request diffs without duplicates or stale declined entries", () => {
     const payload: BridgeSnapshotPayload = {
       state: {
@@ -842,6 +871,77 @@ describe("records of a project", () => {
   });
 });
 
+test("a subtask card names its machine as soon as the machine is known", async () => {
+  const h = await createLiveHarness();
+  const ts = Date.now();
+  h.seal({ item: "itm_thread", kind: "thread", status: "completed", ts, data: { title: "主线程", machine: h.machineId, runtime: "claude", mode: "auto_edit", project: null } });
+  h.seal({
+    item: "ap", kind: "approval_request", status: "waiting", ts: ts + 1,
+    data: {
+      request: "req", bind: "b", type: "tool", scope: ["once"], reason: "x",
+      action: { server: "bosun", name: "spawn_task", input: { target: h.machineId, runtime: "agy", text: "看一下" } },
+    },
+  });
+  const session = h.createSession();
+  try {
+    await session.start();
+    const card = () => session.thread(h.threadId)?.items.find(i => i.id === "ap");
+    await h.waitUntil(() => card() !== undefined);
+    expect(card()).toMatchObject({ onceOnly: true, tasks: [{ text: "看一下", where: ["未知机器", "Antigravity"] }] });
+    // What a discovery record of the machine does.
+    const inner = session as unknown as { machinesMap: Map<string, object>; renameMachineInThreads(id: string, previous: string, next: string): void };
+    inner.machinesMap.set(h.machineId, { id: h.machineId, name: "书房 Mac" });
+    inner.renameMachineInThreads(h.machineId, h.machineId, "书房 Mac");
+    expect(card()).toMatchObject({ reason: "x", tasks: [{ where: ["书房 Mac", "Antigravity"] }] });
+  } finally {
+    session.close();
+  }
+});
+
+test("what an agent wrote keeps its name after the thread switches to another one, live and after a restart", async () => {
+  const h = await createLiveHarness();
+  const ts = Date.now();
+  const header = (runtime: string, runtimeEpoch: number): RecordBody => ({
+    item: "itm_thread", kind: "thread", status: "completed", ts: ts + runtimeEpoch * 10,
+    data: { title: "主线程", machine: h.machineId, runtime, runtimeEpoch, mode: "auto_edit", project: null },
+  });
+  const turn = (run: string, runtime: string, at: number): RecordBody[] => [
+    { item: run, kind: "run", run, status: "completed", ts: ts + at, data: { runtime } },
+    { item: `ans_${run}`, kind: "assistant_message", run, status: "completed", ts: ts + at + 1, data: { markdown: runtime } },
+    {
+      item: `ask_${run}`, kind: "question", run, status: "completed", ts: ts + at + 2,
+      data: { request: `ask_${run}`, questions: [{ id: "q", question: "继续？", options: [{ label: "是" }] }] },
+    },
+  ];
+  h.seal(header("claude", 0));
+  for (const body of turn("run_1", "claude", 1)) h.seal(body);
+  const names = (session: ReturnType<typeof h.createSession>) =>
+    Object.fromEntries((session.thread(h.threadId)?.items ?? []).flatMap(i => (i.kind === "assistant" || i.kind === "question" ? [[i.id, i.runtime]] : [])));
+  const check = async (session: ReturnType<typeof h.createSession>) => {
+    await h.waitUntil(() => "ask_run_2" in names(session));
+    expect(session.thread(h.threadId)!.summary.location.runtime).toBe("Codex");
+    expect(names(session)).toEqual({ ans_run_1: "Claude Code", ask_run_1: "Claude Code", ans_run_2: "Codex", ask_run_2: "Codex" });
+  };
+
+  const session = h.createSession();
+  try {
+    await session.start();
+    await h.waitUntil(() => "ask_run_1" in names(session));
+    h.pushLive(h.seal(header("codex", 1)));
+    for (const body of turn("run_2", "codex", 11)) h.pushLive(h.seal(body));
+    await check(session);
+  } finally {
+    session.close();
+  }
+  const restored = h.createSession();
+  try {
+    await restored.start();
+    await check(restored);
+  } finally {
+    restored.close();
+  }
+});
+
 test("a task that never ran says so in the user's language, from its state and not from the text for the agent", async () => {
   const h = await createLiveHarness();
   const ts = Date.now();
@@ -853,9 +953,9 @@ test("a task that never ran says so in the user's language, from its state and n
     [{ state: "declined", now: "The user declined the task." }, { state: "declined", summary: "这个任务被拒绝了，没有运行。" }],
     [
       { state: "not_started", reason: "expired", now: "The task was not started (expired)." },
-      { state: "not_started", summary: "这个请求已经过期，需要重新发起。", canRetry: true },
+      { state: "not_started", summary: "等待太久，任务已经过期，没有运行。" },
     ],
-    [{ state: "not_started", reason: "odd_code", now: "The task was not started (odd_code)." }, { state: "not_started", summary: "任务没有启动（odd_code）。" }],
+    [{ state: "not_started", reason: "odd_code", now: "The task was not started (odd_code)." }, { state: "not_started", summary: "任务没有启动。" }],
   ];
   cards.forEach(([{ now, ...data }], i) => h.seal({
     item: `itm_task_${i}`, kind: "task", status: "failed", ts: ts + i + 1,
@@ -870,6 +970,8 @@ test("a task that never ran says so in the user's language, from its state and n
       expect(item).toMatchObject(cards[i]![1]);
       expect(JSON.stringify(item)).not.toContain("The ");
     });
+    // Its machine offers no further attempt for any of them.
+    expect(items().some(item => item.kind === "subtask" && item.canRetry !== false && item.state === "not_started")).toBe(false);
     expect(items()[0]).not.toHaveProperty("canRetry");
     // A task that no thread asked for is listed like any thread.
     expect(session.threads().find(t => t.id === h.threadId)).toMatchObject({ taskId: "tsk_own" });
@@ -877,4 +979,41 @@ test("a task that never ran says so in the user's language, from its state and n
   } finally {
     session.close();
   }
+});
+
+describe("answering a request to start subtasks", () => {
+  test("names the native profile that the machine asked about", async () => {
+    const h = await createLiveHarness();
+    const now = Date.now();
+    h.seal({
+      item: "itm_thread", kind: "thread", status: "completed", ts: now,
+      data: { title: "Split", machine: h.machineId, runtime: "claude", mode: "approval_required", project: null },
+    });
+    const card = (request: string, profile?: string) => h.seal({
+      item: request, kind: "approval_request", status: "waiting", ts: now + 1,
+      data: { request, type: "tool", bind: `bind_${request}`, ...(profile ? { profile } : {}), action: { tool: "spawn_tasks", input: {} } },
+    });
+    card("apr_agy", "agy_native_default");
+    card("apr_codex");
+    const session = h.createSession();
+    const sent: Record<string, unknown>[] = [];
+    Object.assign(session, {
+      signDispatchAndAwaitAck: async (_: string, body: Record<string, unknown>) => {
+        sent.push(body);
+        return { envelope: { sig: "s".repeat(20) } };
+      },
+    });
+    try {
+      await session.start();
+      await h.waitUntil(() => session.thread(h.threadId)?.items.filter(i => i.kind === "approval").length === 2);
+      await session.approve(h.threadId, "apr_agy", "approve_once");
+      await session.approve(h.threadId, "apr_codex", "approve_once");
+      expect(sent.map(b => [b.request, b.bind, b.profile])).toEqual([
+        ["apr_agy", "bind_apr_agy", "agy_native_default"],
+        ["apr_codex", "bind_apr_codex", undefined],
+      ]);
+    } finally {
+      session.close();
+    }
+  });
 });

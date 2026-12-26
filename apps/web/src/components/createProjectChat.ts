@@ -1,4 +1,4 @@
-import { runtimeCatalogs, strictestMode, type BosunDataSource, type Machine, type ThreadId } from "@bosun/client-core";
+import { runtimeCatalogs, startingMode, type BosunDataSource, type Machine, type ThreadId } from "@bosun/client-core";
 import { startingModel } from "../state/last-model.ts";
 
 /** Starts the main chat of a project without a message, with the model used last. */
@@ -7,9 +7,8 @@ export async function createProjectChat(
   machine: Machine,
   { projectId, title }: { projectId?: string; title: string },
 ): Promise<ThreadId> {
-  const choice = startingModel(runtimeCatalogs(machine));
+  const choice = startingModel(runtimeCatalogs(machine), machine);
   if (!choice) throw new Error(`${machine.name} 上没有可用的运行时。`);
-  const cap = machine.permissionCaps?.[choice.runtimeId] ?? machine.permissionCap;
   return source.createThread({
     machineId: machine.id,
     ...(projectId ? { projectId } : {}),
@@ -17,7 +16,7 @@ export async function createProjectChat(
     runtimeId: choice.runtimeId,
     ...(choice.model ? { model: choice.model } : {}),
     ...(choice.effort ? { effort: choice.effort } : {}),
-    permissionMode: choice.runtimeId === "agy" ? "approval_required" : cap ? strictestMode("auto_edit", cap) : "auto_edit",
+    permissionMode: startingMode(machine, choice.runtimeId),
     role: "project",
     title,
     text: "",

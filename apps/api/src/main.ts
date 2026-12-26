@@ -1,3 +1,4 @@
+import { CoordinationError } from "@bosun/cluster";
 import { decodeRelayAccessKey } from "@bosun/crypto";
 import { isAccountId } from "@bosun/identity";
 import { isRelayLoopback } from "@bosun/protocol";
@@ -91,6 +92,15 @@ if (envSetting(Bun.env, "BOSUN_API_RELAY_TRANSPORT", "BOSUN_ACCOUNT_RELAY_TRANSP
     ...(publicKeys && { publicKeys }),
   };
 }
+const redisUrl = await readSecretFile("BOSUN_API_REDIS_URL_FILE") ?? (Bun.env.BOSUN_API_REDIS_URL?.trim() || undefined);
+if (redisUrl && !databaseUrl) throw new Error("Several replicas (BOSUN_API_REDIS_URL_FILE) require PostgreSQL");
+const redisPrefix = Bun.env.BOSUN_API_REDIS_PREFIX?.trim() || undefined;
+const shutdownDelay = Bun.env.BOSUN_API_SHUTDOWN_DELAY_SECONDS ?? (redisUrl ? "5" : "0");
+if (!/^\d{1,3}$/.test(shutdownDelay)) throw new Error("BOSUN_API_SHUTDOWN_DELAY_SECONDS must be a whole number of seconds");
+const maxConnections = Bun.env.BOSUN_API_MAX_CONNECTIONS;
+if (maxConnections !== undefined && !/^[1-9]\d{0,5}$/.test(maxConnections)) {
+  throw new Error("BOSUN_API_MAX_CONNECTIONS must be a positive whole number");
+}
 const pairIpHeader = Bun.env.BOSUN_TRUSTED_IP_HEADER;
 const bucket = Bun.env.S3_BUCKET;
 const uploadBaseOrigin = origin ?? (dev ? `http://127.0.0.1:${Number(Bun.env.PORT ?? 3000)}` : undefined);
@@ -168,6 +178,8 @@ try {
     } : {}),
     ...(push && { push }),
     metaPrune,
+    shutdownDelayMs: Number(shutdownDelay) * 1000,
+    ...(maxConnections !== undefined && { maxConnections: Number(maxConnections) }),
     ...(threadDeletionAccounts.length && { threadDeletionAccounts: new Set(threadDeletionAccounts) }),
     ...(recoveryCheckpointPath !== undefined && { recoveryCheckpointPath }),
     ...(pairIpHeader ? { pairIpHeader } : {}),
@@ -196,14 +208,18 @@ try {
     relay = await startPostgresAccount(options, databaseUrl, () => {
       console.error(JSON.stringify({ ev: "postgres_account_lease_lost" }));
       process.exit(1);
-    }, restore, { poolMode: pgPoolMode, poolMax: pgPoolMax });
+    }, restore, {
+      poolMode: pgPoolMode, poolMax: pgPoolMax,
+      ...(redisUrl && { cluster: { url: redisUrl, ...(redisPrefix && { prefix: redisPrefix }) } }),
+      onStartupWait(reason) { console.log(JSON.stringify({ ev: `waiting_for_${reason}` })); },
+    });
   } else {
     relay = startRelay(options);
   }
   await relay.ready;
 } catch (e) {
   if (databaseUrl !== undefined || restoring) {
-    console.error(JSON.stringify({ ev: restoring ? "postgres_restore_startup_failed" : "postgres_startup_failed" }));
+    console.error(JSON.stringify({ ev: e instanceof CoordinationError ? "redis_startup_failed" : restoring ? "postgres_restore_startup_failed" : "postgres_startup_failed" }));
     process.exit(2);
   }
   if (!(e instanceof StoreIncompatibleError)) throw e;
@@ -211,7 +227,7 @@ try {
   console.error(JSON.stringify({ ev: "store_incompatible", ...e.detail, action: "check the development SQLite format" }));
   process.exit(2);
 }
-console.log(JSON.stringify({ ev: "listening", port: relay.port }));
+console.log(JSON.stringify({ ev: "listening", port: relay.port, replicas: redisUrl !== undefined }));
 let readingRelayKeys = false;
 let shuttingDown = false;
 const reloadRelayKeys = relayTransport && configuredKeysPath !== undefined ? setInterval(async () => {

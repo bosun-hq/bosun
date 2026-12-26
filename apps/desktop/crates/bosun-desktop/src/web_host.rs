@@ -15,22 +15,28 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use bosun_client_core::bosun_protocol::{PermissionMode, RuntimeId, WorkspaceMode};
+use bosun_client_core::editor::{
+    EditorError, LocalOpenRequest, discover_editors, native_history, open_remote_editor, open_via_local_daemon, save_custom_editor,
+    has_local_service, remove_local_service,
+};
 use bosun_client_core::{
-    ActionOutcome, ApprovalDecision, ClientAction, ClientEngine, CreateThreadRequest, DirectoryAction,
+    ActionOutcome, ApprovalDecision, ClientAction, ClientEngine, CreateThreadRequest, DirectEvent, DirectRequest, DirectoryAction,
     EngineError, PendingAttachment, PlanDecision, QuestionAnswer, QuestionReply, RelayError,
-    ScheduleWakeInput, SecretDelivery, SuccessorRequest, ThemeMode, ThreadMovePhase,
+    ScheduleWakeInput, SecretDelivery, ShownThreads, SuccessorRequest, TaskChange, ThemeMode, ThreadMovePhase,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use zeroize::Zeroizing;
 
+use crate::page_storage::PageStorage;
 use crate::runtime_bridge::RuntimeBridge;
 
 const MAX_HEADER_BYTES: usize = 32 * 1024;
@@ -46,6 +52,30 @@ const BOOTSTRAP_PATH_PREFIX: &str = "/__bosun/open/";
 const SESSION_COOKIE: &str = "bosun_desktop_session";
 /// Unused one-time links kept at once (initial load, an explicit re-attach, `--print-web-url`).
 const MAX_PENDING_BOOTSTRAPS: usize = 4;
+
+/// The same failure is written to the log once a minute, however often a page asks again.
+struct FailureLog(std::sync::Mutex<HashMap<String, (Instant, u64)>>);
+
+static FAILURES: LazyLock<FailureLog> = LazyLock::new(|| FailureLog(Default::default()));
+
+impl FailureLog {
+    const EVERY: Duration = Duration::from_secs(60);
+
+    /// How many times it was left out since the last line about it, or None if it is left out now too.
+    fn note(&self, failure: String, now: Instant) -> Option<u64> {
+        let mut known = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((written, skipped)) = known.get_mut(&failure)
+            && now.duration_since(*written) < Self::EVERY
+        {
+            *skipped += 1;
+            return None;
+        }
+        let skipped = known.remove(&failure).map_or(0, |(_, skipped)| skipped);
+        known.retain(|_, (written, _)| now.duration_since(*written) < Self::EVERY);
+        known.insert(failure, (now, 0));
+        Some(skipped)
+    }
+}
 
 /// Who may receive the HTML entry that carries the bridge token.
 ///
@@ -180,6 +210,9 @@ fn resolve_web_dist_dir_with(
     None
 }
 
+/// Takes the folder that the person picked, or nothing when they closed the chooser.
+pub type FolderReply = oneshot::Sender<Option<PathBuf>>;
+
 /// Handle to the running local-only shared Web UI host.
 #[derive(Clone)]
 pub struct DesktopWebHost {
@@ -188,12 +221,23 @@ pub struct DesktopWebHost {
     token: Arc<Zeroizing<String>>,
     page_access: Arc<PageAccess>,
     web_dist: PathBuf,
+    folder_requests: Arc<std::sync::Mutex<Option<mpsc::UnboundedReceiver<FolderReply>>>>,
+    folder_chooser: Arc<AtomicBool>,
     _shutdown: Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>,
 }
 
 impl DesktopWebHost {
     /// Starts the loopback HTTP + SSE server on `bridge`'s background Tokio runtime.
     pub fn start(bridge: &RuntimeBridge, web_dist: PathBuf) -> Result<Self, std::io::Error> {
+        Self::start_with_data(bridge, web_dist, None)
+    }
+
+    /// Keeps what the page stores in `data_dir`, or for this run only.
+    pub fn start_with_data(
+        bridge: &RuntimeBridge,
+        web_dist: PathBuf,
+        data_dir: Option<PathBuf>,
+    ) -> Result<Self, std::io::Error> {
         let canonical_dist = std::fs::canonicalize(&web_dist)?;
         if !canonical_dist.join("index.html").is_file() {
             return Err(std::io::Error::new(
@@ -208,6 +252,8 @@ impl DesktopWebHost {
         let page_access = Arc::new(PageAccess::new());
         let engine = bridge.engine().clone();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let (choose_folder, folder_requests) = mpsc::unbounded_channel();
+        let folder_chooser = Arc::new(AtomicBool::new(false));
 
         let addr = bridge.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -218,6 +264,10 @@ impl DesktopWebHost {
                 page_access: Arc::clone(&page_access),
                 web_dist: canonical_dist.clone(),
                 engine,
+                page_storage: PageStorage::open(data_dir),
+                look_now: watch::Sender::new(()),
+                choose_folder,
+                folder_chooser: Arc::clone(&folder_chooser),
             });
             tokio::spawn(accept_loop(listener, ctx, shutdown_rx));
             Ok::<SocketAddr, std::io::Error>(local_addr)
@@ -228,6 +278,8 @@ impl DesktopWebHost {
             token,
             page_access,
             web_dist: canonical_dist,
+            folder_requests: Arc::new(std::sync::Mutex::new(Some(folder_requests))),
+            folder_chooser,
             _shutdown: Arc::new(std::sync::Mutex::new(Some(shutdown_tx))),
         })
     }
@@ -249,6 +301,14 @@ impl DesktopWebHost {
             self.base_url(),
             self.page_access.mint_bootstrap().as_str()
         )
+    }
+
+    /// The page's requests for the system's folder chooser. Pages opened from now on offer it, so take this
+    /// only where a window can show one. `None` when it was taken before.
+    pub fn folder_requests(&self) -> Option<mpsc::UnboundedReceiver<FolderReply>> {
+        let requests = self.folder_requests.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        self.folder_chooser.store(true, Ordering::Release);
+        Some(requests)
     }
 
     pub fn web_dist(&self) -> &Path {
@@ -279,6 +339,11 @@ struct HostContext {
     page_access: Arc<PageAccess>,
     web_dist: PathBuf,
     engine: ClientEngine,
+    page_storage: PageStorage,
+    /// Tells the windows to look now, because one of them did something and waits to see it.
+    look_now: watch::Sender<()>,
+    choose_folder: mpsc::UnboundedSender<FolderReply>,
+    folder_chooser: Arc<AtomicBool>,
 }
 
 async fn accept_loop(
@@ -477,8 +542,16 @@ async fn handle_connection(mut stream: TcpStream, ctx: Arc<HostContext>) -> Resu
                 handle_sse_stream(&mut stream, &ctx).await?;
             }
             ("POST", "/api/desktop/action") => {
-                handle_bridge_action(&mut stream, &req.body, &ctx).await?;
+                let follows = req.headers.contains_key("x-bosun-follows");
+                handle_bridge_action(&mut stream, &req.body, follows, &ctx).await?;
             }
+            ("POST", "/api/desktop/page-storage") => match ctx.page_storage.save(&req.body) {
+                Ok(saved) => write_json_response(&mut stream, 200, "OK", &json!({ "saved": saved })).await?,
+                Err(err) => {
+                    tracing::warn!("page storage not saved: {err}");
+                    write_json_response(&mut stream, 500, "Internal Server Error", &json!({ "error": "not saved" })).await?;
+                }
+            },
             _ => {
                 write_json_response(
                     &mut stream,
@@ -563,6 +636,21 @@ async fn serve_html_entry(
         "token": ctx.token.as_str(),
         "client": "bosun-desktop",
         "artifactExternalBrowser": true,
+        // The page only uses the account setting actions when the host says that it has them.
+        "accountSettings": true,
+        // Without this the page says that the app cannot invite machines.
+        "machineInvites": true,
+        "nativeHistory": true,
+        "editors": true,
+        "storage": true,
+        "directMessages": true,
+        // Only macOS has a way to do it.
+        "keepAwake": cfg!(target_os = "macos"),
+        "uninstall": has_local_service(),
+        "websitePublishing": true,
+        "folderChooser": ctx.folder_chooser.load(Ordering::Acquire),
+        "version": env!("CARGO_PKG_VERSION"),
+        "build": bundle_build(),
     }))
     .unwrap_or_else(|_| "{}".to_owned());
     let tidy_url = if opening {
@@ -571,7 +659,8 @@ async fn serve_html_entry(
         ""
     };
     let inject = format!(
-        "<script nonce=\"{nonce}\">{tidy_url}window.__BOSUN_DESKTOP_BRIDGE__=Object.freeze({bridge_json});</script>"
+        "<script nonce=\"{nonce}\">{tidy_url}window.__BOSUN_DESKTOP_BRIDGE__=Object.freeze({bridge_json});{}</script>",
+        ctx.page_storage.script()
     );
     let html = String::from_utf8_lossy(&bytes);
     // An inline classic script in <head> runs before the app's deferred module scripts, so the
@@ -606,19 +695,25 @@ async fn serve_html_entry(
     stream.flush().await
 }
 
+fn artifact_previews<'a>(
+    ctx: &HostContext,
+    threads: impl Iterator<Item = &'a bosun_client_core::ThreadDetailView>,
+) -> HashMap<String, String> {
+    let mut previews = HashMap::new();
+    for item in threads.flat_map(|detail| &detail.timeline) {
+        if let bosun_client_core::TimelineItemView::ArtifactCard { artifact_id, .. } = item
+            && let Some(html) = ctx.engine.artifact_preview_html(artifact_id)
+        {
+            previews.insert(artifact_id.clone(), html);
+        }
+    }
+    previews
+}
+
 fn build_bridge_snapshot(ctx: &HostContext) -> Value {
     let state = ctx.engine.state();
     let thread_details = ctx.engine.all_thread_details();
-    let mut artifact_previews: HashMap<String, String> = HashMap::new();
-    for detail in thread_details.values() {
-        for item in &detail.timeline {
-            if let bosun_client_core::TimelineItemView::ArtifactCard { artifact_id, .. } = item
-                && let Some(html) = ctx.engine.artifact_preview_html(artifact_id)
-            {
-                artifact_previews.insert(artifact_id.clone(), html);
-            }
-        }
-    }
+    let artifact_previews = artifact_previews(ctx, thread_details.values());
     let devices = ctx.engine.verified_devices();
     json!({
         "state": state,
@@ -630,6 +725,73 @@ fn build_bridge_snapshot(ctx: &HostContext) -> Value {
             "webDistDir": ctx.web_dist.display().to_string(),
         }
     })
+}
+
+/// Changes come at most this often. The first one after a pause goes out at once.
+const LOOK_INTERVAL: Duration = Duration::from_millis(25);
+
+/// What one window has, so it only gets what changed.
+#[derive(Default)]
+struct WindowView {
+    threads: ShownThreads,
+    state: Map<String, Value>,
+    devices: Value,
+    previews: HashMap<String, String>,
+    is_open: bool,
+}
+
+/// The changes since `view`. The first message has everything and `full`.
+fn next_window_message(ctx: &HostContext, view: &mut WindowView) -> String {
+    let (look, state, threads) = ctx.engine.look(&mut view.threads);
+    let state = match serde_json::to_value(&state) {
+        Ok(Value::Object(state)) => state,
+        _ => Map::new(),
+    };
+    let changed: Map<String, Value> = state
+        .iter()
+        .filter(|(key, value)| view.state.get(*key) != Some(value))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let gone: Vec<&String> = view.state.keys().filter(|key| !state.contains_key(*key)).collect();
+    let mut message = json!({
+        "look": look,
+        "state": changed,
+        "stateGone": gone,
+        "threadDetails": threads.changed,
+        "threadsGone": threads.removed,
+    });
+    let devices = Value::from(ctx.engine.verified_devices());
+    if devices != view.devices {
+        message["devices"] = devices.clone();
+        view.devices = devices;
+    }
+    let mut previews = artifact_previews(ctx, view.threads.threads());
+    previews.retain(|id, html| view.previews.get(id) != Some(html));
+    message["artifactPreviews"] = json!(previews);
+    view.previews.extend(previews);
+    if !std::mem::replace(&mut view.is_open, true) {
+        message["full"] = json!(true);
+        message["buildInfo"] = json!({
+            "client": "bosun-desktop",
+            "webDistDir": ctx.web_dist.display().to_string(),
+        });
+    }
+    view.state = state;
+    let mut chunk = format!("event: state\ndata: {message}\n\n");
+    push_out(&mut chunk);
+    chunk
+}
+
+/// WebKit keeps the end of a large piece, about 70 KB of it, until more comes. A comment after it is
+/// what waits there instead.
+fn push_out(chunk: &mut String) {
+    const LARGE: usize = 32 * 1024;
+    const HELD_BACK: usize = 128 * 1024;
+    if chunk.len() > LARGE {
+        chunk.push(':');
+        chunk.extend(std::iter::repeat_n(' ', HELD_BACK));
+        chunk.push_str("\n\n");
+    }
 }
 
 async fn handle_sse_stream(stream: &mut TcpStream, ctx: &HostContext) -> Result<(), std::io::Error> {
@@ -645,40 +807,106 @@ async fn handle_sse_stream(stream: &mut TcpStream, ctx: &HostContext) -> Result<
     stream.write_all(headers.as_bytes()).await?;
     stream.flush().await?;
 
-    let initial = build_bridge_snapshot(ctx);
-    let initial_chunk = format!("event: state\ndata: {initial}\n\n");
-    stream.write_all(initial_chunk.as_bytes()).await?;
+    let mut watch_rx = ctx.engine.subscribe_watch();
+    let mut direct = ctx.engine.subscribe_direct();
+    let mut look_now = ctx.look_now.subscribe();
+    let mut view = WindowView::default();
+    stream.write_all(next_window_message(ctx, &mut view).as_bytes()).await?;
     stream.flush().await?;
 
-    let mut watch_rx = ctx.engine.subscribe_watch();
     let mut keepalive = tokio::time::interval(Duration::from_secs(15));
     keepalive.tick().await;
 
+    let mut looked_at = tokio::time::Instant::now();
+    let mut is_stale = false;
     loop {
-        tokio::select! {
-            changed = watch_rx.changed() => {
+        // More may come until then, and an answer to an action does not wait for it.
+        let look = tokio::select! {
+            asked = look_now.changed() => {
+                if asked.is_err() {
+                    break;
+                }
+                true
+            }
+            changed = watch_rx.changed(), if !is_stale => {
                 if changed.is_err() {
                     break;
                 }
-                let _ = watch_rx.borrow_and_update();
-                let snap = build_bridge_snapshot(ctx);
-                let chunk = format!("event: state\ndata: {snap}\n\n");
-                if stream.write_all(chunk.as_bytes()).await.is_err() {
+                is_stale = true;
+                false
+            }
+            _ = tokio::time::sleep_until(looked_at + LOOK_INTERVAL), if is_stale => true,
+            event = direct.recv() => {
+                let Some(chunk) = direct_message(event, &mut direct) else {
+                    break;
+                };
+                if stream.write_all(chunk.as_bytes()).await.is_err() || stream.flush().await.is_err() {
                     break;
                 }
-                if stream.flush().await.is_err() {
-                    break;
-                }
+                false
             }
             _ = keepalive.tick() => {
                 if stream.write_all(b": keepalive\n\n").await.is_err() {
                     break;
                 }
                 let _ = stream.flush().await;
+                false
             }
+        };
+        if !look {
+            continue;
+        }
+        is_stale = false;
+        looked_at = tokio::time::Instant::now();
+        let _ = watch_rx.borrow_and_update();
+        let chunk = next_window_message(ctx, &mut view);
+        if stream.write_all(chunk.as_bytes()).await.is_err() || stream.flush().await.is_err() {
+            break;
         }
     }
     Ok(())
+}
+
+/// Every live message that waits, in one piece. A window that is too far behind loses some, and its
+/// terminals notice the gap.
+fn direct_message(
+    first: Result<DirectEvent, broadcast::error::RecvError>,
+    waiting: &mut broadcast::Receiver<DirectEvent>,
+) -> Option<String> {
+    let mut events = match first {
+        Ok(event) => vec![event],
+        Err(broadcast::error::RecvError::Lagged(_)) => Vec::new(),
+        Err(broadcast::error::RecvError::Closed) => return None,
+    };
+    while events.len() < 64
+        && let Ok(event) = waiting.try_recv()
+    {
+        events.push(event);
+    }
+    let mut chunk = format!("event: direct\ndata: {}\n\n", json!({ "direct": events }));
+    push_out(&mut chunk);
+    Some(chunk)
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "step", rename_all = "camelCase", rename_all_fields = "camelCase")]
+enum PublishStep {
+    Status,
+    SaveKey { key: String },
+    DeleteKey,
+    Preview { thread_id: String, artifact_id: String, version: u64 },
+    Publish { thread_id: String, artifact_id: String, version: u64, digest: String },
+    /// How far the publish that runs now is.
+    Progress,
+    /// The person looked at here.now: there is no site.
+    ClearUnknown { digest: String },
+}
+
+impl std::fmt::Debug for PublishStep {
+    /// Without the key.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PublishStep")
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -787,6 +1015,12 @@ enum DesktopBridgeAction {
         #[serde(rename = "requestId")]
         request_id: String,
     },
+    DeleteSecret {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        #[serde(rename = "requestId")]
+        request_id: String,
+    },
     SetWorkspaceCleanup {
         #[serde(rename = "machineId")]
         machine_id: String,
@@ -798,6 +1032,8 @@ enum DesktopBridgeAction {
         #[serde(rename = "subtaskId")]
         subtask_id: String,
         text: String,
+        #[serde(default)]
+        question: Option<String>,
     },
     CancelSubtask {
         #[serde(rename = "threadId")]
@@ -827,6 +1063,8 @@ enum DesktopBridgeAction {
         project_id: Option<String>,
         #[serde(rename = "workspaceMode")]
         workspace_mode: String,
+        base: Option<String>,
+        worktree: Option<String>,
         #[serde(rename = "runtimeId")]
         runtime_id: String,
         model: Option<String>,
@@ -838,6 +1076,10 @@ enum DesktopBridgeAction {
         home: Option<String>,
         title: Option<String>,
         successor: Option<SuccessorRequest>,
+        brief: Option<Value>,
+        ticket: Option<String>,
+        #[serde(default)]
+        tickets: Vec<Value>,
     },
     MoveThread {
         #[serde(rename = "threadId")]
@@ -855,10 +1097,51 @@ enum DesktopBridgeAction {
         thread_id: String,
         to: String,
     },
+    ChangeTask {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        change: TaskChange,
+    },
+    /// Live messages for machines, in this order.
+    SendDirect {
+        messages: Vec<DirectRequest>,
+    },
     SetProjectContext {
         #[serde(rename = "threadId")]
         thread_id: String,
         context: Value,
+    },
+    #[serde(rename = "githubCommand")]
+    GitHubCommand {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        command: Value,
+    },
+    ReadWorkspace {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        path: Option<String>,
+    },
+    ReadProjectFile {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        path: String,
+        list: bool,
+        #[serde(default)]
+        whole: bool,
+    },
+    ReadAttachment {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        #[serde(rename = "itemId")]
+        item_id: String,
+        #[serde(rename = "attachmentId")]
+        attachment_id: String,
+    },
+    /// Puts a file of a message into the downloads of this computer.
+    SaveFile {
+        name: String,
+        data: String,
     },
     BrowseFolders {
         #[serde(rename = "machineId")]
@@ -898,6 +1181,8 @@ enum DesktopBridgeAction {
         model: Option<String>,
         effort: Option<String>,
         fast: Option<bool>,
+        #[serde(default, rename = "pauseId")]
+        pause_id: Option<String>,
     },
     SetRuntimeEnabled {
         #[serde(rename = "machineId")]
@@ -905,6 +1190,14 @@ enum DesktopBridgeAction {
         #[serde(rename = "runtimeId")]
         runtime_id: String,
         enabled: bool,
+    },
+    ChangeMachine {
+        #[serde(rename = "machineId")]
+        machine_id: String,
+        command: Value,
+    },
+    RemoveDevice {
+        device: String,
     },
     SetThemeMode {
         mode: String,
@@ -946,6 +1239,10 @@ enum DesktopBridgeAction {
     },
     #[serde(rename = "pollOAuthSignIn")]
     PollOAuthSignIn,
+    LoginMethods {
+        operation: String,
+        body: Option<Value>,
+    },
     #[serde(rename = "reopenOAuthSignIn")]
     ReopenOAuthSignIn,
     #[serde(rename = "cancelOAuthSignIn")]
@@ -967,9 +1264,20 @@ enum DesktopBridgeAction {
         email: Option<String>,
     },
     CancelDevicePairing,
-    RespondDeviceJoin {
+    CheckDeviceSponsors,
+    SwitchLocalMachineAccount,
+    CreateMachineInvite,
+    PollMachineInvite {
         id: String,
-        approve: bool,
+        seen: Option<String>,
+    },
+    AnswerMachineInvite {
+        id: String,
+        machine: Option<String>,
+        accept: bool,
+    },
+    CancelMachineInvite {
+        id: String,
     },
     ConnectLiveRelay {
         #[serde(rename = "relayUrl")]
@@ -1036,9 +1344,92 @@ enum DesktopBridgeAction {
         #[serde(rename = "machineId")]
         machine_id: String,
     },
+    StartLocalUse,
+    LeaveAccountForLocalUse,
+    UnlockEarlierSignIn,
+    FinishAgentSetup,
+    ForgetPendingAccount,
     ReconcileLocalMachine,
+    UpdateLocalMachine,
     DeclineLocalMachine,
     SignOut,
+    DeleteAccountCopies,
+    ResumeLimit(bosun_client_core::LimitResume),
+    ForkThread(bosun_client_core::ThreadFork),
+    SettleFork(bosun_client_core::ForkSettlement),
+    MoveSubtask {
+        command: bosun_client_core::SubtaskMove,
+    },
+    SetUsageLimitChoice {
+        #[serde(default, rename = "onLimit")]
+        on_limit: Option<String>,
+        #[serde(default)]
+        subtasks: Option<bool>,
+    },
+    TestStorage {
+        #[serde(default)]
+        draft: Option<bosun_client_core::S3Draft>,
+        #[serde(rename = "rotateOnly")]
+        rotate_only: bool,
+    },
+    SaveStorage {
+        draft: bosun_client_core::S3Draft,
+        #[serde(rename = "rotateOnly")]
+        rotate_only: bool,
+    },
+    SwitchStorage {
+        enabled: bool,
+    },
+    DeleteStorage,
+    AnswerAccountSwitch {
+        accept: bool,
+    },
+    AccountSetting {
+        #[serde(rename = "accountId")]
+        account_id: String,
+        key: String,
+    },
+    ReplaceAccountSetting {
+        #[serde(rename = "accountId")]
+        account_id: String,
+        key: String,
+        previous: Value,
+        value: Value,
+    },
+    NativeHistory,
+    SetNativeHistory {
+        #[serde(rename = "accountId")]
+        account_id: String,
+        device: String,
+        enabled: bool,
+    },
+    /// Whether this computer stays awake while an agent works on it. The page keeps the choice.
+    SetKeepAwake {
+        on: bool,
+    },
+    /// 发布网站. The key goes in once and never comes back out.
+    WebsitePublish {
+        #[serde(flatten)]
+        step: PublishStep,
+    },
+    /// Shows the system's folder chooser and adds the picked folder to this computer.
+    ChooseLocalFolder {
+        #[serde(rename = "machineId")]
+        machine_id: String,
+    },
+    /// Removes the background service, shows the app in Finder and quits.
+    Uninstall,
+    /// The editors on this computer, and the daemon that opens files in them.
+    Editors,
+    OpenLocally {
+        request: LocalOpenRequest,
+    },
+    OpenRemoteEditor {
+        url: String,
+    },
+    SaveCustomEditor {
+        command: Vec<String>,
+    },
 }
 
 /// A secret value as it arrives on the bridge. It is never printed: `Debug` is redacted, and a
@@ -1119,6 +1510,39 @@ fn to_pending_attachments(items: Vec<BridgeAttachment>) -> Result<Vec<PendingAtt
         .collect()
 }
 
+fn downloads_dir() -> std::io::Result<PathBuf> {
+    std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join("Downloads"))
+        .ok_or_else(|| std::io::Error::other("no home folder"))
+}
+
+/// Writes a new file into `dir`. The name can come from another device, so only its last part
+/// counts, and a file that is already there stays: the new one gets a number.
+fn save_new_file(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let clean: String = last.chars().filter(|c| !c.is_control() && *c != ':').collect();
+    let clean = clean.trim().trim_start_matches('.');
+    let clean = if clean.is_empty() { "file" } else { clean };
+    let (stem, extension) = match clean.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, format!(".{extension}")),
+        _ => (clean, String::new()),
+    };
+    std::fs::create_dir_all(dir)?;
+    for copy in 0..1000 {
+        let number = if copy == 0 { String::new() } else { format!(" ({copy})") };
+        let path = dir.join(format!("{stem}{number}{extension}"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                std::io::Write::write_all(&mut file, bytes)?;
+                return Ok(path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::other("too many files with this name"))
+}
+
 async fn write_invalid_attachment(
     stream: &mut TcpStream,
     reason: &str,
@@ -1167,12 +1591,18 @@ fn parse_workspace_mode(raw: &str) -> WorkspaceMode {
 struct ActionResponsePayload {
     ok: bool,
     outcome: Value,
-    snapshot: Value,
+    /// Everything, for a window that is not following the changes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot: Option<Value>,
+    /// The window sees the outcome in any later look at the changes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    look: Option<u64>,
 }
 
 async fn handle_bridge_action(
     stream: &mut TcpStream,
     body: &[u8],
+    follows: bool,
     ctx: &HostContext,
 ) -> Result<(), std::io::Error> {
     let parsed: DesktopBridgeAction = match serde_json::from_slice(body) {
@@ -1267,7 +1697,10 @@ async fn handle_bridge_action(
             let parsed_dec = match decision.as_str() {
                 "approve_once" | "allow_once" => ApprovalDecision::AllowOnce,
                 "approve_session" | "allow_for_session" => ApprovalDecision::AllowForSession,
+                "approve_project" => ApprovalDecision::AllowForProject,
+                "approve_machine" => ApprovalDecision::AllowForMachine,
                 "decline" | "deny" => ApprovalDecision::Deny,
+                "cancel" => ApprovalDecision::StopTurn,
                 other => {
                     write_json_response(
                         stream,
@@ -1352,6 +1785,7 @@ async fn handle_bridge_action(
             thread_id,
             request_id,
         },
+        DesktopBridgeAction::DeleteSecret { thread_id, request_id } => ClientAction::DeleteSecret { thread_id, request_id },
         DesktopBridgeAction::SetWorkspaceCleanup { machine_id, after } => {
             ClientAction::SetWorkspaceCleanup { machine_id, after }
         }
@@ -1359,10 +1793,12 @@ async fn handle_bridge_action(
             thread_id,
             subtask_id,
             text,
+            question,
         } => ClientAction::ReplySubtask {
             thread_id,
             subtask_id,
             text,
+            question,
         },
         DesktopBridgeAction::CancelSubtask {
             thread_id,
@@ -1393,6 +1829,8 @@ async fn handle_bridge_action(
             machine_id,
             project_id,
             workspace_mode,
+            base,
+            worktree,
             runtime_id,
             model,
             permission_mode,
@@ -1402,29 +1840,32 @@ async fn handle_bridge_action(
             home,
             title,
             successor,
+            brief,
+            ticket,
+            tickets,
         } => {
             let Some(rt) = try_parse_runtime_id(&runtime_id) else {
                 write_unsupported_runtime(stream, &runtime_id).await?;
                 return Ok(());
             };
-            let effective_mode = if rt == RuntimeId::Agy {
-                PermissionMode::ApprovalRequired
-            } else {
-                permission_mode.unwrap_or(PermissionMode::AutoEdit)
-            };
             ClientAction::CreateThread(CreateThreadRequest {
                 machine_id,
                 project_id,
                 workspace_mode: parse_workspace_mode(&workspace_mode),
+                base,
+                worktree,
                 runtime: rt,
                 model,
-                permission_mode: effective_mode,
+                permission_mode: permission_mode.unwrap_or(PermissionMode::AutoEdit),
                 title,
                 initial_prompt: Some(text),
                 effort,
                 role,
                 home,
                 successor,
+                brief,
+                ticket,
+                tickets,
             })
         }
         DesktopBridgeAction::MoveThread {
@@ -1442,8 +1883,41 @@ async fn handle_bridge_action(
         DesktopBridgeAction::SetThreadMovedTo { thread_id, to } => {
             ClientAction::SetThreadMovedTo { thread_id, to }
         }
+        DesktopBridgeAction::ChangeTask { thread_id, change } => {
+            ClientAction::ChangeTask { thread_id, change }
+        }
         DesktopBridgeAction::SetProjectContext { thread_id, context } => {
             ClientAction::SetProjectContext { thread_id, context }
+        }
+        DesktopBridgeAction::GitHubCommand { thread_id, command } => {
+            ClientAction::GitHubCommand { thread_id, command }
+        }
+        DesktopBridgeAction::ReadWorkspace { thread_id, path } => {
+            ClientAction::ReadWorkspace { thread_id, path }
+        }
+        DesktopBridgeAction::ReadProjectFile { thread_id, path, list, whole } => {
+            ClientAction::ReadProjectFile { thread_id, path, list, whole }
+        }
+        DesktopBridgeAction::ReadAttachment { thread_id, item_id, attachment_id } => {
+            ClientAction::ReadAttachment { thread_id, item_id, attachment_id }
+        }
+        DesktopBridgeAction::SaveFile { name, data } => {
+            let saved = bosun_crypto::from_b64u(&data)
+                .map_err(std::io::Error::other)
+                .and_then(|bytes| save_new_file(&downloads_dir()?, &name, &bytes));
+            return match saved {
+                Ok(_) => write_json_response(stream, 200, "OK", &json!({ "ok": true })).await,
+                Err(err) => {
+                    tracing::warn!("file not saved: {err}");
+                    write_json_response(
+                        stream,
+                        500,
+                        "Internal Server Error",
+                        &json!({ "ok": false, "error": "file not saved", "code": "save_failed" }),
+                    )
+                    .await
+                }
+            };
         }
         DesktopBridgeAction::BrowseFolders {
             machine_id,
@@ -1487,6 +1961,7 @@ async fn handle_bridge_action(
             model,
             effort,
             fast,
+            pause_id,
         } => {
             let parsed_runtime = match runtime_id.as_deref() {
                 None => None,
@@ -1511,6 +1986,7 @@ async fn handle_bridge_action(
                 model,
                 effort,
                 fast,
+                pause_id,
             }
         }
         DesktopBridgeAction::SetRuntimeEnabled {
@@ -1528,6 +2004,10 @@ async fn handle_bridge_action(
                 enabled,
             }
         }
+        DesktopBridgeAction::ChangeMachine { machine_id, command } => {
+            ClientAction::ChangeMachine { machine_id, command }
+        }
+        DesktopBridgeAction::RemoveDevice { device } => ClientAction::RemoveDevice { device_id: device },
         DesktopBridgeAction::SetThemeMode { mode } => {
             let parsed_mode = match mode.as_str() {
                 "dark" => ThemeMode::Dark,
@@ -1575,6 +2055,7 @@ async fn handle_bridge_action(
             provider,
         },
         DesktopBridgeAction::PollOAuthSignIn => ClientAction::PollOAuthSignIn,
+        DesktopBridgeAction::LoginMethods { operation, body } => ClientAction::LoginMethods { operation, body },
         DesktopBridgeAction::ReopenOAuthSignIn => ClientAction::ReopenOAuthSignIn,
         DesktopBridgeAction::CancelOAuthSignIn => ClientAction::CancelOAuthSignIn,
         DesktopBridgeAction::RecoverAccountWithCode {
@@ -1598,8 +2079,23 @@ async fn handle_bridge_action(
             email,
         },
         DesktopBridgeAction::CancelDevicePairing => ClientAction::CancelDevicePairing,
-        DesktopBridgeAction::RespondDeviceJoin { id, approve } => {
-            ClientAction::RespondDeviceJoin { id, approve }
+        DesktopBridgeAction::CheckDeviceSponsors => ClientAction::CheckDeviceSponsors,
+        DesktopBridgeAction::SwitchLocalMachineAccount => ClientAction::SwitchLocalMachineAccount,
+        DesktopBridgeAction::CreateMachineInvite => ClientAction::CreateMachineInvite,
+        DesktopBridgeAction::PollMachineInvite { id, seen } => {
+            ClientAction::PollMachineInvite { id, seen }
+        }
+        DesktopBridgeAction::AnswerMachineInvite {
+            id,
+            machine,
+            accept,
+        } => ClientAction::AnswerMachineInvite {
+            id,
+            machine,
+            accept,
+        },
+        DesktopBridgeAction::CancelMachineInvite { id } => {
+            ClientAction::CancelMachineInvite { id }
         }
         DesktopBridgeAction::ConnectLiveRelay { relay_url } => {
             ClientAction::ConnectLiveRelay { relay_url }
@@ -1654,11 +2150,101 @@ async fn handle_bridge_action(
         DesktopBridgeAction::RefreshRuntimes { machine_id } => {
             ClientAction::RefreshRuntimes { machine_id }
         }
+        DesktopBridgeAction::StartLocalUse => ClientAction::StartLocalUse,
+        DesktopBridgeAction::LeaveAccountForLocalUse => ClientAction::LeaveAccountForLocalUse,
+        DesktopBridgeAction::UnlockEarlierSignIn => ClientAction::UnlockEarlierSignIn,
+        DesktopBridgeAction::SetUsageLimitChoice { on_limit, subtasks } => ClientAction::SetUsageLimitChoice { on_limit, subtasks },
+        DesktopBridgeAction::TestStorage { draft, rotate_only } => ClientAction::TestStorage { draft, rotate_only },
+        DesktopBridgeAction::SaveStorage { draft, rotate_only } => ClientAction::SaveStorage { draft, rotate_only },
+        DesktopBridgeAction::SwitchStorage { enabled } => ClientAction::SwitchStorage { enabled },
+        DesktopBridgeAction::DeleteStorage => ClientAction::DeleteStorage,
+        DesktopBridgeAction::ResumeLimit(resume) => ClientAction::ResumeLimit(resume),
+        DesktopBridgeAction::ForkThread(fork) => ClientAction::ForkThread(fork),
+        DesktopBridgeAction::SettleFork(settlement) => ClientAction::SettleFork(settlement),
+        DesktopBridgeAction::MoveSubtask { command } => ClientAction::MoveSubtask(command),
+        DesktopBridgeAction::AnswerAccountSwitch { accept } => ClientAction::AnswerAccountSwitch { accept },
+        DesktopBridgeAction::DeleteAccountCopies => ClientAction::DeleteAccountCopies,
+        DesktopBridgeAction::FinishAgentSetup => ClientAction::FinishAgentSetup,
+        DesktopBridgeAction::ForgetPendingAccount => ClientAction::ForgetPendingAccount,
         DesktopBridgeAction::ReconcileLocalMachine => ClientAction::ReconcileLocalMachine,
+        DesktopBridgeAction::UpdateLocalMachine => ClientAction::UpdateLocalMachine,
         DesktopBridgeAction::DeclineLocalMachine => ClientAction::DeclineLocalMachine,
         DesktopBridgeAction::SignOut => ClientAction::SignOut,
+        DesktopBridgeAction::AccountSetting { account_id, key } => {
+            let outcome = ctx
+                .engine
+                .account_setting(&account_id, &key)
+                .map(|value| json!({ "kind": "accountSetting", "value": value }));
+            return write_account_setting_outcome(stream, outcome).await;
+        }
+        DesktopBridgeAction::ReplaceAccountSetting {
+            account_id,
+            key,
+            previous,
+            value,
+        } => {
+            let outcome = ctx
+                .engine
+                .replace_account_setting(&account_id, &key, &previous, value)
+                .map(|replaced| json!({ "kind": "accountSettingReplaced", "replaced": replaced }));
+            return write_account_setting_outcome(stream, outcome).await;
+        }
+        DesktopBridgeAction::SendDirect { messages } => {
+            let undelivered = ctx.engine.send_direct(messages).await;
+            let answer = json!({ "ok": true, "outcome": { "kind": "directSent", "undelivered": undelivered } });
+            return write_json_response(stream, 200, "OK", &answer).await;
+        }
+        DesktopBridgeAction::NativeHistory => return write_native_history(stream, None).await,
+        DesktopBridgeAction::SetNativeHistory { account_id, device, enabled } => {
+            return write_native_history(stream, Some((account_id, device, enabled))).await;
+        }
+        DesktopBridgeAction::SetKeepAwake { on } => {
+            let kept = ctx.engine.set_keep_awake_when_running(on);
+            let outcome = json!({ "kind": "keepAwake", "failed": kept.is_err() });
+            return write_json_response(stream, 200, "OK", &json!({ "ok": true, "outcome": outcome })).await;
+        }
+        DesktopBridgeAction::WebsitePublish { step } => return website_publish(stream, ctx, step).await,
+        DesktopBridgeAction::ChooseLocalFolder { machine_id } => {
+            return choose_local_folder(stream, ctx, &machine_id).await;
+        }
+        DesktopBridgeAction::Uninstall => {
+            return write_editor_outcome(stream, || {
+                let app = remove_local_service()?;
+                if let Err(err) = std::process::Command::new("/usr/bin/open").arg("-R").arg(&app).status() {
+                    tracing::warn!("the app was not shown in Finder: {err}");
+                }
+                crate::quit::ask();
+                Ok(Value::Null)
+            })
+            .await;
+        }
+        DesktopBridgeAction::Editors => {
+            return write_editor_outcome(stream, || Ok(json!({ "kind": "editors", "host": discover_editors() }))).await;
+        }
+        DesktopBridgeAction::OpenLocally { request } => {
+            return write_editor_outcome(stream, move || open_via_local_daemon(&request).map(|()| Value::Null)).await;
+        }
+        DesktopBridgeAction::OpenRemoteEditor { url } => {
+            return write_editor_outcome(stream, move || open_remote_editor(&url).map(|()| Value::Null)).await;
+        }
+        DesktopBridgeAction::SaveCustomEditor { command } => {
+            return write_editor_outcome(stream, move || save_custom_editor(&command).map(|()| Value::Null)).await;
+        }
     };
 
+    let signs_in = matches!(
+        client_action,
+        ClientAction::SendEmailOtp { .. }
+            | ClientAction::SignInEmailOtp { .. }
+            | ClientAction::StartOAuthSignIn { .. }
+            | ClientAction::PollOAuthSignIn
+            | ClientAction::ReopenOAuthSignIn
+            | ClientAction::RecoverAccountWithCode { .. }
+            | ClientAction::StartDevicePairing { .. }
+            | ClientAction::CheckDeviceSponsors
+    );
+    // The name only: what an action carries can be private.
+    let action: String = format!("{client_action:?}").chars().take_while(char::is_ascii_alphanumeric).collect();
     match ctx.engine.dispatch(client_action).await {
         Ok(outcome) => {
             let outcome_json = match outcome {
@@ -1666,10 +2252,28 @@ async fn handle_bridge_action(
                 ActionOutcome::ThreadCreated { thread_id } => {
                     json!({ "kind": "threadCreated", "threadId": thread_id })
                 }
+                ActionOutcome::ThreadCreatedUnsent { thread_id, code, error } => json!({
+                    "kind": "threadCreated",
+                    "threadId": thread_id,
+                    "unsent": { "code": code, "error": error },
+                }),
+                ActionOutcome::MachineAnswer(answer) => json!({ "kind": "machineAnswer", "answer": answer }),
                 ActionOutcome::ThreadMove(result) => json!({ "kind": "threadMove", "move": result }),
                 ActionOutcome::Folders(page) => {
                     json!({ "kind": "folders", "projectFolders": page })
                 }
+                ActionOutcome::Workspace(result) => {
+                    json!({ "kind": "workspace", "workspace": result })
+                }
+                ActionOutcome::StorageTested { checked_at, failed } => json!({
+                    "kind": "storageTested",
+                    "checkedAt": checked_at,
+                    "failed": failed.map(|(step, code)| json!({ "step": step, "code": code })),
+                }),
+                ActionOutcome::ProjectFile { format, bytes, truncated } => json!({
+                    "kind": "projectFile",
+                    "file": { "format": format, "data": bosun_crypto::b64u(&bytes), "truncated": truncated },
+                }),
                 ActionOutcome::ProjectRegistered { project_id } => {
                     json!({ "kind": "projectRegistered", "projectId": project_id })
                 }
@@ -1689,6 +2293,8 @@ async fn handle_bridge_action(
                     "count": count,
                     "decisionIds": decision_ids
                 }),
+                ActionOutcome::SubtaskMoved { handoff } => json!({ "kind": "subtaskMoved", "handoff": handoff }),
+                ActionOutcome::LimitResumed { goes_on } => json!({ "kind": "limitResumed", "goesOn": goes_on }),
                 ActionOutcome::IncomingTaskDecided { remember_skipped } => json!({
                     "kind": "incomingTaskDecided",
                     "rememberSkipped": remember_skipped,
@@ -1705,7 +2311,8 @@ async fn handle_bridge_action(
                     version,
                     html,
                     text,
-                } => artifact_preview_outcome_json(&artifact_id, version, html, text),
+                    site,
+                } => artifact_preview_outcome_json(&artifact_id, version, html, text, site),
                 ActionOutcome::SearchResults(hits) => json!({ "kind": "searchResults", "hits": hits }),
                 ActionOutcome::SignedIn { account_id, email } => {
                     json!({ "kind": "signedIn", "accountId": account_id, "email": email })
@@ -1726,6 +2333,16 @@ async fn handle_bridge_action(
                     "pairV1": pair_v1,
                     "hasPassphraseVault": has_passphrase_vault,
                 }),
+                ActionOutcome::DeviceSponsors {
+                    online,
+                    reachable,
+                    pair_v1,
+                } => json!({
+                    "kind": "deviceSponsors",
+                    "sponsorOnline": online,
+                    "sponsorReachable": reachable,
+                    "pairV1": pair_v1,
+                }),
                 ActionOutcome::PairingStarted {
                     pairing_id,
                     sas,
@@ -1737,6 +2354,22 @@ async fn handle_bridge_action(
                     "sas": sas,
                     "expiresAt": expires_at_ms,
                     "autoCompleting": auto_completing,
+                }),
+                ActionOutcome::MachineInviteCreated {
+                    id,
+                    locator,
+                    relay_url,
+                    expires_at_ms,
+                } => json!({
+                    "kind": "machineInviteCreated",
+                    "id": id,
+                    "locator": locator,
+                    "relayUrl": relay_url,
+                    "expiresAt": expires_at_ms,
+                }),
+                ActionOutcome::MachineInvite(stage) => json!({
+                    "kind": "machineInvite",
+                    "invite": stage,
                 }),
                 ActionOutcome::WakeJob(job) => json!({
                     "kind": "wakeJob",
@@ -1775,22 +2408,47 @@ async fn handle_bridge_action(
                     "expiresAtMs": expires_at_ms,
                 }),
                 ActionOutcome::OAuthPending => json!({ "kind": "oauthPending" }),
+                ActionOutcome::LoginMethods { status, body, retry_after } => json!({
+                    "kind": "loginMethods", "status": status, "body": body, "retryAfter": retry_after,
+                }),
             };
             let payload = ActionResponsePayload {
                 ok: true,
                 outcome: outcome_json,
-                snapshot: build_bridge_snapshot(ctx),
+                snapshot: (!follows).then(|| build_bridge_snapshot(ctx)),
+                look: follows.then(|| ctx.engine.look_number()),
             };
+            if follows {
+                ctx.look_now.send_replace(());
+            }
             let val = serde_json::to_value(&payload).unwrap_or_else(|_| json!({ "ok": true }));
             write_json_response(stream, 200, "OK", &val).await
         }
         Err(err) => {
+            if let Some(skipped) = FAILURES.note(format!("{action} {err}"), Instant::now()) {
+                tracing::warn!(action, %err, skipped, "an action failed");
+            }
+            let (err, code_used) = match err {
+                EngineError::SignInUnfinished(reason) => (*reason, true),
+                err => (err, false),
+            };
             let mut body = json!({ "ok": false, "error": err.to_string() });
             match &err {
                 EngineError::CommandRejected(reason) => body["code"] = json!(reason),
+                EngineError::CommandRefused { code, retry_at, detail } => {
+                    body["code"] = json!(code);
+                    body["retryAt"] = json!(retry_at);
+                    body["detail"] = json!(detail);
+                }
                 EngineError::ThreadMoved { code, to } => {
                     body["code"] = json!(code);
                     body["to"] = json!(to);
+                }
+                EngineError::MachineInvite { code } | EngineError::LocalMachine { code } => body["code"] = json!(code),
+                EngineError::Store(err) => {
+                    if let Some(code) = err.not_saved() {
+                        body["code"] = json!(code);
+                    }
                 }
                 EngineError::DeliveryUnknown => body["code"] = json!("delivery_unknown"),
                 EngineError::Relay(RelayError::Closed) => body["code"] = json!("offline"),
@@ -1801,10 +2459,140 @@ async fn handle_bridge_action(
                 EngineError::RequestNotFound(_) => body["code"] = json!("stale_request"),
                 _ => {}
             }
+            if signs_in && let Some((code, status)) = err.sign_in_failure() {
+                body["account"] = json!({ "code": code, "status": status });
+            }
+            if code_used {
+                body["codeUsed"] = json!(true);
+            }
             write_json_response(stream, 400, "Bad Request", &body)
             .await
         }
     }
+}
+
+/// Carries no snapshot: a setting changes nothing in it, and a note is saved with every key press.
+async fn write_account_setting_outcome(
+    stream: &mut TcpStream,
+    outcome: Result<Value, EngineError>,
+) -> Result<(), std::io::Error> {
+    match outcome {
+        Ok(outcome) => write_json_response(stream, 200, "OK", &json!({ "ok": true, "outcome": outcome })).await,
+        Err(err) => {
+            write_json_response(stream, 400, "Bad Request", &json!({ "ok": false, "error": err.to_string() })).await
+        }
+    }
+}
+
+async fn website_publish(stream: &mut TcpStream, ctx: &HostContext, step: PublishStep) -> Result<(), std::io::Error> {
+    let engine = &ctx.engine;
+    let answer = match step {
+        PublishStep::Status => engine.has_publish_key().map(|configured| json!({ "configured": configured })),
+        PublishStep::SaveKey { key } => engine.set_publish_key(Some(&Zeroizing::new(key))).map(|()| json!({})),
+        PublishStep::DeleteKey => engine.set_publish_key(None).map(|()| json!({})),
+        PublishStep::Preview { thread_id, artifact_id, version } => {
+            engine.preview_publish(&thread_id, &artifact_id, version).await.map(|preview| json!({ "preview": preview }))
+        }
+        PublishStep::Publish { thread_id, artifact_id, version, digest } => {
+            engine.publish_website(&thread_id, &artifact_id, version, &digest).await.map(|url| json!({ "url": url }))
+        }
+        PublishStep::Progress => Ok(json!({ "progress": engine.publish_progress() })),
+        PublishStep::ClearUnknown { digest } => engine.clear_unknown_publish(&digest).map(|()| json!({})),
+    };
+    match answer {
+        Ok(outcome) => write_json_response(stream, 200, "OK", &json!({ "ok": true, "outcome": outcome })).await,
+        Err(error) => {
+            let code = match error {
+                EngineError::CommandRejected(code) => code,
+                _ => "unavailable".to_owned(),
+            };
+            write_json_response(stream, 400, "Bad Request", &json!({ "ok": false, "code": code })).await
+        }
+    }
+}
+
+async fn choose_local_folder(
+    stream: &mut TcpStream,
+    ctx: &HostContext,
+    machine_id: &str,
+) -> Result<(), std::io::Error> {
+    let (reply, picked) = oneshot::channel();
+    let answer = if ctx.folder_chooser.load(Ordering::Acquire) && ctx.choose_folder.send(reply).is_ok() {
+        match picked.await {
+            Ok(Some(path)) => ctx.engine.add_local_folder(machine_id, path).await.map(Some),
+            Ok(None) => Ok(None),
+            Err(_) => Err(EngineError::CommandRejected("unsupported".into())),
+        }
+    } else {
+        Err(EngineError::CommandRejected("unsupported".into()))
+    };
+    match answer {
+        Ok(project) => {
+            let outcome = json!({ "kind": "localFolder", "projectId": project });
+            write_json_response(stream, 200, "OK", &json!({ "ok": true, "outcome": outcome })).await
+        }
+        Err(err) => {
+            let code = match &err {
+                EngineError::CommandRejected(code) => code.as_str(),
+                EngineError::MachineNotFound(_) => "unknown_target",
+                _ => "unavailable",
+            };
+            let body = json!({ "ok": false, "code": code, "error": err.to_string() });
+            write_json_response(stream, 400, "Bad Request", &body).await
+        }
+    }
+}
+
+async fn write_native_history(
+    stream: &mut TcpStream,
+    change: Option<(String, String, bool)>,
+) -> Result<(), std::io::Error> {
+    let answer = tokio::task::spawn_blocking(move || {
+        native_history(change.as_ref().map(|(account, device, enabled)| (account.as_str(), device.as_str(), *enabled)))
+    })
+    .await;
+    match answer {
+        Ok(Ok(status)) => {
+            let outcome = json!({ "kind": "nativeHistory", "status": status });
+            write_json_response(stream, 200, "OK", &json!({ "ok": true, "outcome": outcome })).await
+        }
+        _ => {
+            let body = json!({ "ok": false, "error": "the daemon on this computer did not answer" });
+            write_json_response(stream, 503, "Service Unavailable", &body).await
+        }
+    }
+}
+
+/// Editors are found on disk and asked over sockets, which would hold up the other requests.
+async fn write_editor_outcome(
+    stream: &mut TcpStream,
+    ask: impl FnOnce() -> Result<Value, EditorError> + Send + 'static,
+) -> Result<(), std::io::Error> {
+    let answer = tokio::task::spawn_blocking(ask).await.unwrap_or_else(|err| Err(EditorError::Io(err.to_string())));
+    match answer {
+        Ok(outcome) => write_json_response(stream, 200, "OK", &json!({ "ok": true, "outcome": outcome })).await,
+        Err(err) => {
+            let code = match err {
+                EditorError::DaemonUnavailable => "bosund_unavailable",
+                EditorError::WrongMachine => "editor_wrong_machine",
+                EditorError::PathUnavailable => "editor_path_unavailable",
+                _ => "editor_failed",
+            };
+            write_json_response(stream, 422, "Unprocessable Content", &json!({ "ok": false, "code": code, "error": err.to_string() })).await
+        }
+    }
+}
+
+/// The build number of the app bundle this program runs from.
+fn bundle_build() -> Option<String> {
+    let plist = std::env::current_exe().ok()?.parent()?.parent()?.join("Info.plist");
+    build_in(&std::fs::read_to_string(plist).ok()?)
+}
+
+fn build_in(plist: &str) -> Option<String> {
+    let (_, after) = plist.split_once("<key>CFBundleVersion</key>")?;
+    let (value, _) = after.trim_start().strip_prefix("<string>")?.split_once("</string>")?;
+    Some(value.to_owned())
 }
 
 /// `{ kind: "artifactPreview", artifactId, version, html?, text? }`: exactly one of `html` /
@@ -1814,6 +2602,7 @@ fn artifact_preview_outcome_json(
     version: u64,
     html: Option<String>,
     text: Option<String>,
+    site: Option<bosun_client_core::SiteArchive>,
 ) -> Value {
     let mut out = json!({
         "kind": "artifactPreview",
@@ -1825,6 +2614,9 @@ fn artifact_preview_outcome_json(
     }
     if let Some(text) = text {
         out["text"] = json!(text);
+    }
+    if let Some(site) = site {
+        out["site"] = json!(site);
     }
     out
 }
@@ -1844,6 +2636,11 @@ fn sanitize_relative_path(raw_path: &str) -> Result<PathBuf, &'static str> {
     }
     Ok(out)
 }
+
+/// The empty page that an artifact's own page is written into (`apps/web/public/artifact-frame.html`).
+const ARTIFACT_FRAME: &str = "artifact-frame.html";
+/// It has no origin, reaches no network and opens no other frame. Keep this like `ARTIFACT_PAGE_CSP` in `apps/web/src/artifact/page.ts`.
+const ARTIFACT_FRAME_HEADERS: &str = "Content-Security-Policy: sandbox allow-scripts allow-forms allow-modals allow-downloads; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' data: blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; worker-src blob:; connect-src data: blob:; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'\r\n";
 
 async fn serve_static_asset(
     stream: &mut TcpStream,
@@ -1909,8 +2706,14 @@ async fn serve_static_asset(
     };
 
     let content_type = content_type_for(&canonical);
+    // The page's own policy would stop the scripts of an artifact, and a frame that has no address inherits it.
+    let framing = if rel == Path::new(ARTIFACT_FRAME) {
+        ARTIFACT_FRAME_HEADERS
+    } else {
+        "X-Frame-Options: DENY\r\n"
+    };
     let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\n{framing}X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
         bytes.len()
     );
     stream.write_all(header.as_bytes()).await?;
@@ -1935,6 +2738,8 @@ fn content_type_for(path: &Path) -> &'static str {
         Some("png") => "image/png",
         Some("ico") => "image/x-icon",
         Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("ttf") => "font/ttf",
         _ => "application/octet-stream",
     }
 }
@@ -1961,6 +2766,17 @@ mod tests {
     use bosun_client_core::{SecretRequestStatus, TimelineItemView};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[test]
+    fn a_failure_that_repeats_is_written_once_a_minute() {
+        let log = FailureLog(Default::default());
+        let start = Instant::now();
+        assert_eq!(log.note("a".into(), start), Some(0));
+        assert_eq!(log.note("a".into(), start + Duration::from_secs(1)), None);
+        assert_eq!(log.note("b".into(), start + Duration::from_secs(1)), Some(0));
+        assert_eq!(log.note("a".into(), start + Duration::from_secs(61)), Some(1));
+        assert_eq!(log.note("a".into(), start + Duration::from_secs(62)), None);
+    }
+
     async fn raw_http(addr: SocketAddr, raw_req: &str) -> (u16, String, String) {
         let mut s = TcpStream::connect(addr).await.expect("connect loopback");
         s.write_all(raw_req.as_bytes()).await.expect("write req");
@@ -1975,6 +2791,117 @@ mod tests {
             .and_then(|c| c.parse::<u16>().ok())
             .unwrap_or(0);
         (status, head.to_owned(), body.to_owned())
+    }
+
+    #[test]
+    fn a_saved_file_stays_in_its_folder_and_replaces_nothing() {
+        let dir = tempfile::tempdir().expect("folder");
+        let save = |name: &str| save_new_file(dir.path(), name, name.as_bytes()).expect("saved");
+        assert_eq!(save("a.png"), dir.path().join("a.png"));
+        assert_eq!(save("../../a.png"), dir.path().join("a (1).png"));
+        assert_eq!(save("..\\.."), dir.path().join("file"));
+        assert_eq!(save(".env"), dir.path().join("env"));
+        assert_eq!(std::fs::read(dir.path().join("a.png")).expect("read"), b"a.png");
+    }
+
+    #[test]
+    fn only_the_empty_artifact_page_may_be_framed_and_it_has_no_origin() {
+        let bridge = RuntimeBridge::new(ClientEngine::new_demo()).expect("bridge");
+        let web = tempfile::tempdir().unwrap();
+        for name in ["index.html", ARTIFACT_FRAME, "other.html"] {
+            std::fs::write(web.path().join(name), "<!doctype html>").unwrap();
+        }
+        let host = DesktopWebHost::start(&bridge, web.path().to_owned()).expect("start host");
+        let addr = host.addr();
+        let head = |name: &str| {
+            let request = format!("GET /{name} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", addr.port());
+            let (status, head, _) = bridge.block_on(raw_http(addr, &request));
+            assert_eq!(status, 200);
+            head.to_ascii_lowercase()
+        };
+        let frame = head(ARTIFACT_FRAME);
+        assert!(frame.contains("content-security-policy: sandbox allow-scripts "), "{frame}");
+        assert!(frame.contains("frame-ancestors 'self'") && !frame.contains("allow-same-origin") && !frame.contains("x-frame-options"));
+        assert!(head("other.html").contains("x-frame-options: deny"));
+    }
+
+    #[test]
+    fn a_window_that_follows_gets_what_an_action_changed() {
+        let engine = ClientEngine::new_demo();
+        let bridge = RuntimeBridge::new(engine.clone()).expect("bridge");
+        let web = std::env::temp_dir().join(format!("bosun_window_{}", std::process::id()));
+        std::fs::create_dir_all(&web).unwrap();
+        std::fs::write(web.join("index.html"), "<!doctype html><title>Bosun</title>").unwrap();
+        let host = DesktopWebHost::start(&bridge, web.clone()).expect("start host");
+        let (addr, token) = (host.addr(), host.token_for_test().to_owned());
+        let host_hdr = format!("127.0.0.1:{}", addr.port());
+        let details = engine.all_thread_details();
+        let (thread, before) = details.iter().find(|(_, detail)| !detail.timeline.is_empty()).unwrap();
+
+        async fn next(stream: &mut tokio::io::BufReader<TcpStream>) -> Value {
+            use tokio::io::AsyncBufReadExt;
+            let read = async {
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if let Some(data) = line.strip_prefix("data: ") {
+                        return serde_json::from_str(data).unwrap();
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), read).await.expect("a message")
+        }
+
+        bridge.block_on(async {
+            let mut events = TcpStream::connect(addr).await.unwrap();
+            let head = format!("GET /api/desktop/events HTTP/1.1\r\nHost: {host_hdr}\r\nX-Bosun-Desktop-Token: {token}\r\n\r\n");
+            events.write_all(head.as_bytes()).await.unwrap();
+            let mut events = tokio::io::BufReader::new(events);
+            let first = next(&mut events).await;
+            assert_eq!(first["full"], true);
+            assert_eq!(first["threadDetails"].as_object().unwrap().len(), details.len());
+            assert_eq!(first["state"]["threads"].as_array().unwrap().len(), engine.state().threads.len());
+
+            let act = |body: Value| {
+                let body = body.to_string();
+                format!(
+                    "POST /api/desktop/action HTTP/1.1\r\nHost: {host_hdr}\r\nX-Bosun-Desktop-Token: {token}\r\nX-Bosun-Follows: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            let (status, _, answer) = raw_http(addr, &act(json!({ "kind": "sendMessage", "threadId": thread, "text": "hello" }))).await;
+            assert_eq!(status, 200, "{answer}");
+            let answer: Value = serde_json::from_str(&answer).unwrap();
+            assert!(answer.get("snapshot").is_none());
+            // The demo has no machine to reach.
+            let direct = json!({ "kind": "sendDirect", "messages": [{ "to": "dev_a", "id": "pty_a", "body": { "op": "terminal_open" } }] });
+            let (_, _, sent) = raw_http(addr, &act(direct)).await;
+            let sent: Value = serde_json::from_str(&sent).unwrap();
+            assert_eq!(sent, json!({ "ok": true, "outcome": { "kind": "directSent", "undelivered": ["pty_a"] } }));
+            let mut seen = Vec::new();
+            loop {
+                let message = next(&mut events).await;
+                assert!(message.get("full").is_none());
+                let look = message["look"].as_u64().unwrap();
+                seen.push(message);
+                if look > answer["look"].as_u64().unwrap() {
+                    break;
+                }
+            }
+            let change = seen.iter().find_map(|message| message["threadDetails"].get(thread)).expect("the thread changed");
+            assert_eq!(change["kept"], before.timeline.len());
+            assert!(change["timeline"].to_string().contains("hello"));
+            for message in &seen {
+                assert!(message["threadDetails"].as_object().unwrap().len() < details.len());
+                assert!(message["state"].get("machines").is_none(), "nothing changed there");
+            }
+
+            // An action that changes nothing is answered on the stream too.
+            let (_, _, answer) = raw_http(addr, &act(json!({ "kind": "selectThread", "threadId": thread }))).await;
+            let answer: Value = serde_json::from_str(&answer).unwrap();
+            while next(&mut events).await["look"].as_u64() < answer["look"].as_u64() {}
+        });
+        let _ = std::fs::remove_dir_all(web);
     }
 
     #[test]
@@ -2114,6 +3041,8 @@ mod tests {
             assert!(body.contains("MARKER_V1"));
             assert!(body.contains("__BOSUN_DESKTOP_BRIDGE__"));
             assert!(body.contains("\"artifactExternalBrowser\":true"));
+            assert!(body.contains("\"accountSettings\":true") && body.contains("\"storage\":true"));
+            assert!(body.contains("\"machineInvites\":true"));
             assert!(body.contains(token.as_str()));
             assert!(body.contains("history.replaceState"), "the spent secret must leave the address bar");
             let cookie_line = head
@@ -2940,6 +3869,75 @@ mod tests {
     }
 
     #[test]
+    fn the_build_number_comes_from_the_bundle() {
+        let plist = "<dict>\n  <key>CFBundleVersion</key>\n  <string>59</string>\n</dict>";
+        assert_eq!(build_in(plist).as_deref(), Some("59"));
+        assert_eq!(build_in("<dict/>"), None);
+    }
+
+    #[test]
+    fn desktop_web_host_keeps_account_settings_for_the_next_run() {
+        let tmp = std::env::temp_dir().join(format!("bosun_web_host_settings_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("index.html"), "<!doctype html>").unwrap();
+        let credentials = Arc::new(bosun_client_core::MemoryCredentialStore::new());
+        // Every run has a new port and a new token.
+        let run = |action: Value, with_token: bool| {
+            let engine = ClientEngine::new_live(bosun_client_core::LiveEngineConfig {
+                data_dir: Some(tmp.join("data")),
+                credentials: credentials.clone(),
+                account_id: Some("acc_notes".into()),
+                email: Some("notes@example.test".into()),
+                ..Default::default()
+            })
+            .unwrap();
+            let bridge = RuntimeBridge::new(engine).unwrap();
+            let host = DesktopWebHost::start(&bridge, tmp.clone()).unwrap();
+            let body = action.to_string();
+            let token = if with_token { host.token_for_test() } else { "wrong" };
+            let request = format!(
+                "POST /api/desktop/action HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Bosun-Desktop-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                host.addr().port(),
+                body.len()
+            );
+            let (status, _, body) = bridge.block_on(raw_http(host.addr(), &request));
+            (status, serde_json::from_str::<Value>(&body).unwrap())
+        };
+        let read = json!({ "kind": "accountSetting", "accountId": "acc_notes", "key": "diff_notes.v0" });
+        let notes = json!([{ "threadId": "thr_a", "note": { "id": "n1", "path": "a.ts", "at": 0, "lines": [], "text": "hi" } }]);
+        let replace = |previous: Value| {
+            json!({ "kind": "replaceAccountSetting", "accountId": "acc_notes", "key": "diff_notes.v0", "previous": previous, "value": notes })
+        };
+        assert_eq!(run(replace(Value::Null), false).0, 401);
+        assert_eq!(
+            run(replace(Value::Null), true),
+            (200, json!({ "ok": true, "outcome": { "kind": "accountSettingReplaced", "replaced": true } }))
+        );
+        assert_eq!(run(replace(Value::Null), true).1["outcome"]["replaced"], false);
+        assert_eq!(
+            run(read, true),
+            (200, json!({ "ok": true, "outcome": { "kind": "accountSetting", "value": notes } }))
+        );
+        assert_eq!(run(json!({ "kind": "accountSetting", "accountId": "acc_notes", "key": "sync.grants" }), true).0, 400);
+
+        // Without a connection nothing can be saved for the account, and a refusal repeats no key.
+        let draft = json!({
+            "provider": "aws", "endpoint": "http://s3.example.com", "region": "us-east-1", "bucket": "files", "prefix": "",
+            "accessKeyId": "AKIAEXAMPLE1", "secretAccessKey": "bucket-secret", "forcePathStyle": true, "allowInsecureLocal": false,
+        });
+        let (status, tested) = run(json!({ "kind": "testStorage", "draft": draft, "rotateOnly": false }), true);
+        assert_eq!((status, &tested["outcome"]["failed"]), (200, &json!({ "step": "put", "code": "insecure_http" })));
+        let mut good = draft;
+        good["endpoint"] = json!("https://s3.example.com");
+        let (status, refused) = run(json!({ "kind": "saveStorage", "draft": good, "rotateOnly": false }), true);
+        assert_eq!((status, &refused["code"]), (400, &json!("offline")));
+        assert_eq!(run(json!({ "kind": "switchStorage", "enabled": true }), true).1["code"], "invalid_config");
+        assert_eq!(run(json!({ "kind": "deleteStorage" }), true).1["code"], "offline");
+        assert!(![tested, refused].iter().any(|answer| answer.to_string().contains("bucket-secret")));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn desktop_web_host_starts_a_project_and_reports_a_stale_context_as_conflict() {
         let tmp = std::env::temp_dir().join(format!("bosun_web_host_project_{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&tmp).unwrap();
@@ -3070,6 +4068,29 @@ mod tests {
     }
 
     #[test]
+    fn task_changes_arrive_as_the_shared_ui_sends_them() {
+        let change = |change: Value| {
+            let sent = json!({ "kind": "changeTask", "threadId": "thr_1", "change": change });
+            match serde_json::from_value(sent).unwrap() {
+                DesktopBridgeAction::ChangeTask { thread_id, change } => (thread_id, change),
+                other => panic!("{other:?}"),
+            }
+        };
+        let of = |expected| ("thr_1".to_owned(), expected);
+        assert_eq!(
+            change(json!({ "type": "ticketMark", "ticket": "tkt_1", "done": true, "group": null })),
+            of(TaskChange::TicketMark { ticket: "tkt_1".into(), done: true, group: None })
+        );
+        assert_eq!(
+            change(json!({ "type": "saveTicket", "ticket": "tkt_1", "rev": 0, "title": "a", "text": "b" })),
+            of(TaskChange::SaveTicket { ticket: "tkt_1".into(), rev: 0, title: "a".into(), text: "b".into() })
+        );
+        assert_eq!(change(json!({ "type": "workStatus", "value": null })), of(TaskChange::WorkStatus { value: None }));
+        assert_eq!(change(json!({ "type": "draft", "text": null })), of(TaskChange::Draft { text: None }));
+        assert_eq!(change(json!({ "type": "group", "name": "v2" })), of(TaskChange::Group { name: Some("v2".into()) }));
+    }
+
+    #[test]
     fn desktop_web_host_bridges_oauth_sign_in_actions_with_stable_json_shapes() {
         let tmp = std::env::temp_dir().join(format!(
             "bosun_web_host_oauth_{}",
@@ -3145,7 +4166,14 @@ mod tests {
                 assert_eq!(resp["ok"], false);
                 let error = resp["error"].as_str().unwrap_or_default();
                 assert!(error.contains(code), "{provider}: {error}");
+                assert_eq!(resp["account"], json!({ "code": code, "status": null }));
             }
+            let (_, resp) = act(
+                json!({ "kind": "sendEmailOtp", "serviceUrl": service_url, "email": "a@example.test" }),
+                true,
+            )
+            .await;
+            assert_eq!(resp["account"], json!({ "code": "not_found", "status": 404 }));
             assert!(opened.lock().unwrap().is_empty());
 
             let (status, resp) = act(
@@ -3192,6 +4220,50 @@ mod tests {
             assert!(bridge_bodies.iter().all(|body| !body.contains(&secrets[0])));
         });
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn machine_invite_actions_need_the_token_an_account_and_a_live_invite() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bosun_web_host_invite_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        std::fs::write(tmp.join("index.html"), "<!doctype html><html></html>").expect("write index");
+        let bridge = RuntimeBridge::new(ClientEngine::new_demo()).unwrap();
+        let host = DesktopWebHost::start(&bridge, tmp.clone()).unwrap();
+        let addr = host.addr();
+        bridge.block_on(async {
+            let act = async |payload: Value, token: &str| -> (u16, Value) {
+                let body = payload.to_string();
+                let (status, _, resp) = raw_http(
+                    addr,
+                    &format!(
+                        "POST /api/desktop/action HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Bosun-Desktop-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        addr.port(),
+                        body.len()
+                    ),
+                )
+                .await;
+                (status, serde_json::from_str(&resp).unwrap_or(Value::Null))
+            };
+            let token = host.token_for_test();
+            assert_eq!(act(json!({ "kind": "createMachineInvite" }), "wrong").await.0, 401);
+            for (action, code) in [
+                (json!({ "kind": "createMachineInvite" }), "disconnected"),
+                (json!({ "kind": "pollMachineInvite", "id": "gone", "seen": "waiting" }), "cancelled"),
+                (json!({ "kind": "answerMachineInvite", "id": "gone", "accept": true }), "cancelled"),
+            ] {
+                let (status, resp) = act(action, token).await;
+                assert_eq!((status, &resp["code"]), (400, &json!(code)));
+            }
+            // An answer has to be a plain yes or no.
+            let unclear = json!({ "kind": "answerMachineInvite", "id": "gone", "accept": "yes" });
+            assert_eq!(act(unclear, token).await.0, 400);
+            let cancel = json!({ "kind": "cancelMachineInvite", "id": "gone" });
+            assert_eq!(act(cancel, token).await.0, 200);
+        });
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -3406,11 +4478,11 @@ mod tests {
         );
         // ...and of the answer: the kind of content decides which single key carries it.
         assert_eq!(
-            artifact_preview_outcome_json("art_1", 3, Some("<h1>x</h1>".into()), None),
+            artifact_preview_outcome_json("art_1", 3, Some("<h1>x</h1>".into()), None, None),
             json!({ "kind": "artifactPreview", "artifactId": "art_1", "version": 3, "html": "<h1>x</h1>" })
         );
         assert_eq!(
-            artifact_preview_outcome_json("art_2", 1, None, Some("# notes".into())),
+            artifact_preview_outcome_json("art_2", 1, None, Some("# notes".into()), None),
             json!({ "kind": "artifactPreview", "artifactId": "art_2", "version": 1, "text": "# notes" })
         );
 
@@ -3566,6 +4638,98 @@ mod tests {
                 }
                 let _ = client.await;
             }
+        });
+    }
+
+    #[test]
+    fn a_publish_step_reads_its_fields_and_never_prints_the_key() {
+        let read = |body: Value| serde_json::from_value::<DesktopBridgeAction>(body).unwrap();
+        let publish = json!({ "kind": "websitePublish", "step": "publish", "threadId": "thr_1", "artifactId": "art_1", "version": 2, "digest": "d" });
+        assert!(matches!(
+            read(publish),
+            DesktopBridgeAction::WebsitePublish { step: PublishStep::Publish { ref artifact_id, version: 2, .. } } if artifact_id == "art_1"
+        ));
+        let save = read(json!({ "kind": "websitePublish", "step": "saveKey", "key": "synthetic-local-test-key" }));
+        assert!(!format!("{save:?}").contains("synthetic"));
+        assert!(matches!(save, DesktopBridgeAction::WebsitePublish { step: PublishStep::SaveKey { .. } }));
+    }
+
+    #[test]
+    fn a_publishing_key_never_comes_back_to_the_page() {
+        const KEY: &str = "synthetic-local-test-key";
+        let web = tempfile::tempdir().unwrap();
+        std::fs::write(web.path().join("index.html"), "<!doctype html><html><head></head></html>").unwrap();
+        let bridge = RuntimeBridge::new(
+            ClientEngine::new_live(bosun_client_core::LiveEngineConfig {
+                credentials: Arc::new(bosun_client_core::MemoryCredentialStore::new()),
+                account_id: Some("acc_publish".into()),
+                email: Some("publish@example.test".into()),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let host = DesktopWebHost::start(&bridge, web.path().to_owned()).unwrap();
+        let (addr, token) = (host.addr(), host.token_for_test().to_owned());
+        let send = |token: &str, step: Value| {
+            let mut body = json!({ "kind": "websitePublish" });
+            body.as_object_mut().unwrap().extend(step.as_object().unwrap().clone());
+            let body = body.to_string();
+            let request = format!(
+                "POST /api/desktop/action HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Bosun-Desktop-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                addr.port(),
+                body.len()
+            );
+            let (status, _, resp) = bridge.block_on(raw_http(addr, &request));
+            assert!(!resp.contains(KEY));
+            (status, resp)
+        };
+        // Without the app's own token, which no artifact page has, nothing happens.
+        assert!(send("wrong", json!({ "step": "saveKey", "key": KEY })).0 >= 400);
+        let configured = || serde_json::from_str::<Value>(&send(&token, json!({ "step": "status" })).1).unwrap()["outcome"]["configured"].clone();
+        assert_eq!(configured(), false);
+        assert_eq!(send(&token, json!({ "step": "saveKey", "key": KEY })).0, 200);
+        assert_eq!(configured(), true);
+        assert_eq!(send(&token, json!({ "step": "deleteKey" })).0, 200);
+        assert_eq!(configured(), false);
+    }
+
+    #[test]
+    fn the_folder_chooser_belongs_to_a_host_with_a_window() {
+        let web = tempfile::tempdir().unwrap();
+        std::fs::write(web.path().join("index.html"), "<!doctype html><html><head></head></html>").unwrap();
+        let bridge = RuntimeBridge::new(ClientEngine::new_demo()).unwrap();
+        let host = DesktopWebHost::start(&bridge, web.path().to_owned()).unwrap();
+        let (addr, token) = (host.addr(), host.token_for_test().to_owned());
+        let choose = async || -> (u16, Value) {
+            let body = json!({ "kind": "chooseLocalFolder", "machineId": "nobody" }).to_string();
+            let (status, _, resp) = raw_http(
+                addr,
+                &format!(
+                    "POST /api/desktop/action HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Bosun-Desktop-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    addr.port(),
+                    body.len()
+                ),
+            )
+            .await;
+            (status, serde_json::from_str(&resp).unwrap())
+        };
+
+        // Nobody would ever answer.
+        let (status, resp) = bridge.block_on(choose());
+        assert_eq!((status, &resp["code"]), (400, &json!("unsupported")));
+
+        let mut requests = host.folder_requests().unwrap();
+        assert!(host.folder_requests().is_none());
+        bridge.block_on(async {
+            let mut ask = async |answer: Option<PathBuf>| {
+                let window = async { requests.recv().await.unwrap().send(answer).unwrap() };
+                tokio::join!(choose(), window).0
+            };
+            let (status, resp) = ask(None).await;
+            assert_eq!((status, &resp["outcome"]), (200, &json!({ "kind": "localFolder", "projectId": null })));
+            let (status, resp) = ask(Some(web.path().to_owned())).await;
+            assert_eq!((status, &resp["code"]), (400, &json!("unknown_target")));
         });
     }
 }

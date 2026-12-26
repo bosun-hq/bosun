@@ -20,6 +20,7 @@ import { SearchInput } from "./FormControls.tsx";
 import { useWorkTasks } from "./TaskRow.tsx";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
 import { useModalFocus } from "./useModalFocus.ts";
+import { ActionButton } from "./kit.tsx";
 
 /** The threads of a project that can be linked. Its main chat already knows them all. */
 export function linkableThreads(source: BosunDataSource, homes: ProjectHomes, home: ProjectHome | undefined): ThreadSummary[] {
@@ -147,7 +148,7 @@ export function LinkThreadsDialog({
           </button>
         </header>
         <div className="bosun-modal__body">
-          <p className="bosun-new-project__caption">Agent 会看到关联线程的名称、状态和结论，看不到对话。</p>
+          <p className="bosun-new-project__caption">智能体会看到关联线程的名称、状态和结论，看不到对话。</p>
           <div className="bosun-folders">
             <div className="bosun-link-threads__search">
               <SearchInput
@@ -167,12 +168,12 @@ export function LinkThreadsDialog({
                 const on = linked.has(thread.id);
                 return (
                   <li key={thread.id}>
-                    <button
+                    <ActionButton
                       type="button"
                       className="bosun-folders__row"
                       aria-pressed={on}
                       data-testid={`link-choice:${thread.id}`}
-                      onClick={() => void toggle(thread)}
+                      onClick={() => toggle(thread)}
                     >
                       <TaskStatusIcon status={status} size={16} />
                       <span className="bosun-folders__two">
@@ -180,7 +181,7 @@ export function LinkThreadsDialog({
                         <small className="truncate">{WORK_TASK_STATUS_LABEL[status]} · {thread.location.machineName}</small>
                       </span>
                       {on && <Check size={16} strokeWidth={2} aria-hidden="true" />}
-                    </button>
+                    </ActionButton>
                   </li>
                 );
               })}
@@ -221,7 +222,7 @@ export function ThreadLinksDialog({
       // A linked thread can always be unlinked here, also when it left the project since.
       choices={[...linked, ...linkChoices(source, homes, thread).filter(t => !linked.includes(t))]}
       linked={new Set(linked.map(t => t.id))}
-      note={offline ? `${thread?.location.machineName ?? "这台机器"} 离线，上线后 Agent 才会知道。` : null}
+      note={offline ? `${thread?.location.machineName ?? "这台机器"} 离线，上线后智能体才会知道。` : null}
       onChange={(other, on) => source.linkThread!(threadId, other, on)}
       onClose={onClose}
     />

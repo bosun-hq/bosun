@@ -290,10 +290,10 @@ test("the thread page draws the phone cards: the subtask card's pills, and 打�
   expect(app.shows("text:想在")).toBe(false);
 });
 
-test("a stop request is the quiet line 已请求停止 on the phone too, not a card and not English", async () => {
+test("a stop request is the quiet line 已停止 on the phone too, not a card and not English", async () => {
   const app = await open("./testing/ThreadRowsApp.tsx", { ...phone, height: 2400, host: { params: { phone: "1" } } });
   await app.waitFor("id:notice-line:itm_i");
-  expect(text(app)).toContain("已请求停止");
+  expect(text(app)).toContain("已停止");
   expect(text(app)).not.toContain("Interrupt requested");
   expect(app.shows("id:notice:itm_i")).toBe(false);
   expect(app.viewStyle("id:notice-line:itm_i")?.backgroundColor).toBeUndefined();

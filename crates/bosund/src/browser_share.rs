@@ -234,6 +234,9 @@ pub trait BrowserTabAdapter: Send + Sync {
         tab_id: &str,
     ) -> Option<BrowserTabAttachment>;
 
+    /// The tabs of this account that are attached now.
+    fn attached_tabs(&self, account_id: &str) -> Vec<BrowserTabAttachment>;
+
     /// Executes a verified tab action against the attached browser tab bridge.
     /// Implementations MUST NOT issue raw HTTP requests to target page URLs.
     fn execute_tab_action(
@@ -373,6 +376,12 @@ impl BrowserShareStore {
 
     pub fn has_tab_adapter(&self) -> bool {
         self.adapter.lock().unwrap().is_some()
+    }
+
+    /// The tabs that can be shared now. Empty while no browser is attached.
+    pub fn attached_tabs(&self, account_id: &str) -> Vec<BrowserTabAttachment> {
+        let adapter = self.adapter.lock().unwrap().clone();
+        adapter.map(|adapter| adapter.attached_tabs(account_id)).unwrap_or_default()
     }
 
     fn init(conn: Connection) -> Result<Self, BrowserShareError> {

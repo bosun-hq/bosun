@@ -1,9 +1,10 @@
 //! One `agy acp` process: its requests, its reports, and the answers Bosun gives it.
 
-use super::integrity::{Breach, GrantIntegrity};
+use super::integrity::{is_known_edit, Breach, GrantIntegrity};
 use super::questions::{self, Questions};
 use super::silence::Silence;
 use super::*;
+use crate::approvals::RuleEffect;
 use crate::engine::late_tools::Finish;
 use crate::native_children::NativeChildren;
 use crate::runtimes::agent_group::AgentGroupGuard;
@@ -145,6 +146,8 @@ pub(super) struct Link {
     /// Calls that ended, or that nothing is shown of any more.
     closed: StdMutex<HashSet<String>>,
     refused: StdMutex<HashSet<String>>,
+    /// An action was declined and the CLI has said nothing since.
+    unanswered_decline: AtomicBool,
     /// Files an edit names that did not exist when it was first reported.
     absent: StdMutex<HashMap<String, HashSet<PathBuf>>>,
     /// Whether this version's questions become cards. Otherwise they are rejected.
@@ -307,6 +310,14 @@ impl Link {
         self.rules_apply().then_some(Halt::Rules)
     }
 
+    /// Whether the thread's mode lets a call run without asking the person, by the rules the other runtimes
+    /// follow. Without `auto_edit` every request gets a card.
+    fn runs_by_mode(&self, ctx: &RuntimeInteractionCtx, action: &ApprovalPolicyAction) -> bool {
+        let mode = ctx.permissions.thread_mode(&self.thread_id).unwrap_or(ctx.mode);
+        PermissionMode::AutoEdit.within_cap(PermissionMode::strictest(mode, ctx.permissions.mode_cap()))
+            && ctx.permissions.evaluate(PermissionMode::AutoEdit, action, &self.policy_scope(ctx)) == RuleEffect::Allow
+    }
+
     fn policy_scope(&self, ctx: &RuntimeInteractionCtx) -> PolicyEvalContext {
         PolicyEvalContext {
             project: ctx.project_id.clone(),
@@ -342,11 +353,13 @@ impl Link {
             self.breached(&breach).await;
         }
         let mut tools = std::mem::take(&mut *guard(&self.tools));
-        for event in guard(&self.questions).present(&self.thread_id, &tools) {
+        let events = guard(&self.questions).present(&self.thread_id, &tools);
+        for event in events {
             self.emit(event);
         }
         let children = self.children().filter(|_| self.is_alive());
-        for call in std::mem::take(&mut *guard(&self.started)) {
+        let started = std::mem::take(&mut *guard(&self.started));
+        for call in started {
             match tools.remove(&call).filter(|_| children.as_ref().is_some_and(|c| c.expect_tool(&call))) {
                 Some(state) => drop(guard(&self.late).insert(call, state)),
                 None => drop(guard(&self.closed).insert(call)),
@@ -359,7 +372,8 @@ impl Link {
     pub(super) fn close_cards(&self, reason: &str) {
         self.accepting.store(false, Ordering::SeqCst);
         let Some(ctx) = guard(&self.hooks).interaction_ctx.clone() else { return };
-        for card in std::mem::take(&mut *guard(&self.cards)) {
+        let cards = std::mem::take(&mut *guard(&self.cards));
+        for card in cards {
             match card {
                 Card::Approval(id) => ctx.broker.cancel_approval(&self.thread_id, &id, reason),
                 Card::Question(id, _) => ctx.broker.cancel_question(&self.thread_id, &id),
@@ -415,6 +429,15 @@ impl Link {
         } else if let Some(children) = self.children() {
             children.warn(code, text);
         }
+    }
+
+    /// The CLI can end a turn without a word after its action was declined.
+    pub(super) fn tell_ended_by_decline(&self) {
+        self.warn("agy_ended_declined", "The action was declined, so it did not run. Antigravity then ended the turn without a reply");
+    }
+
+    pub(super) fn take_unanswered_decline(&self) -> bool {
+        self.unanswered_decline.swap(false, Ordering::SeqCst)
     }
 
     /// Tells the person once per silence that the turn may be stuck, and returns when to look again.
@@ -560,6 +583,9 @@ impl Link {
     /// A chunk with another message ID than the one before it starts a new message.
     fn chunk(&self, kind: &str, update: &Value) {
         let Some(event) = parse_acp_session_updates(update).into_iter().next() else { return };
+        if matches!(event, TurnEvent::TextDelta { .. }) {
+            self.unanswered_decline.store(false, Ordering::SeqCst);
+        }
         let now = update["messageId"].as_str().map(|id| (kind.to_owned(), id.to_owned()));
         let before = std::mem::replace(&mut *guard(&self.speaking), now.clone());
         let next = before.zip(now).is_some_and(|(before, now)| before.0 == now.0 && before.1 != now.1);
@@ -613,16 +639,25 @@ impl Link {
         }
     }
 
+    /// Whether Bosun would have let the call run without asking.
+    fn would_run(&self, merged: &Value) -> bool {
+        let Some(ctx) = guard(&self.hooks).interaction_ctx.clone() else { return false };
+        let root = ctx.project_root.as_deref().unwrap_or(&self.cwd);
+        let (policy, ..) = build_acp_policy_and_binding(merged, &self.cwd, root, ctx.project_id.as_deref());
+        self.runs_by_mode(&ctx, &policy)
+    }
+
     /// The CLI decides what it asks (§10.5), so the person is told, once per turn, that it did not.
     fn tell_unasked(&self, call_id: &str, merged: &Value) {
         if ended(merged) == Some(true)
             && matches!(merged["kind"].as_str(), Some("edit" | "delete" | "move" | "execute"))
             && !guard(&self.integrity).has_asked(call_id)
+            && !self.would_run(merged)
             && !self.told_unasked.swap(true, Ordering::SeqCst)
         {
             self.warn(
                 "agy_action_not_asked",
-                "Antigravity changed files or ran a command without asking for approval. It decides by its own rules which actions ask; Bosun can only show the ones that do not",
+                "Antigravity changed files or ran a command without asking",
             );
         }
     }
@@ -662,7 +697,9 @@ impl Link {
         let first = guard(&self.started).insert(call_id.clone());
         if merged["kind"] == "edit" {
             if first {
-                let missing = edit_paths(merged).filter(|path| path.symlink_metadata().is_err()).collect();
+                // The first report of a call names its files, but doesn't carry the change yet.
+                let named = merged["locations"].as_array().into_iter().flatten().filter_map(|l| l["path"].as_str().map(PathBuf::from));
+                let missing = edit_paths(merged).chain(named).filter(|path| path.symlink_metadata().is_err()).collect();
                 guard(&self.absent).insert(call_id.clone(), missing);
             }
             // What an edit did is known when it ends, so it has no row before that.
@@ -811,6 +848,7 @@ impl Link {
             guard(&self.refused).remove(tool);
         } else {
             guard(&self.refused).insert(tool.to_owned());
+            self.unanswered_decline.store(true, Ordering::SeqCst);
             self.emit(TurnEvent::ToolCallDeclined { call_id: tool.to_owned() });
         }
         let reply = option.map_or_else(
@@ -833,9 +871,21 @@ impl Link {
             };
             let root = ctx.project_root.clone().unwrap_or_else(|| self.cwd.clone());
             let bound = bound_action(&merged);
-            // Every request gets a card: rules that allow are not applied to what the CLI asks (§10.5).
-            let (policy, kind, label, action, summary, mut detail, exact_key) =
+            let (mut policy, kind, label, action, summary, mut detail, exact_key) =
                 build_acp_policy_and_binding(&bound, &self.cwd, &root, ctx.project_id.as_deref());
+            if matches!(policy.kind, Some(ActionKind::Edit | ActionKind::Create)) {
+                // An edit of an unknown shape may touch more than the path it names.
+                policy.path_targets_unknown |= !is_known_edit(&merged);
+                crate::runtimes::protected_paths::guard(&mut policy, &ctx, &root, Some(user_home().join(".gemini"))).await;
+                let now = guard(&self.tools).get(&tool).cloned();
+                if now.is_some_and(|now| bound_action(&now) != bound) {
+                    continue;
+                }
+            }
+            if self.runs_by_mode(&ctx, &policy) {
+                self.answer(&tool, &id, &merged, Some((true, &allow_once))).await;
+                return;
+            }
 
             let request_id = new_interaction_id("apr");
             let item_id = new_interaction_id("itm");
@@ -1155,6 +1205,7 @@ impl AcpProcess {
             closed: Default::default(),
             late: Default::default(),
             refused: Default::default(),
+            unanswered_decline: Default::default(),
             absent: Default::default(),
             relaying,
             questions: Default::default(),

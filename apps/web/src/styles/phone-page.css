@@ -1,0 +1,18 @@
+/* What the right panel shows, over the whole window of a phone. */
+.phone-page { position: fixed; inset: 0; z-index: 75; display: flex; flex-direction: column; padding-top: env(safe-area-inset-top); background: var(--surface); outline: none; }
+.phone-page__bar { flex: none; min-height: 52px; display: grid; grid-template-columns: 44px 1fr 44px; align-items: center; padding: 0 8px; border-bottom: 1px solid var(--hairline); text-align: center; font-size: 16px; color: var(--title); }
+.phone-page__back { width: 44px; height: 44px; display: inline-flex; align-items: center; justify-content: center; border-radius: 999px; color: var(--title); }
+.phone-page .pr-foot { padding-bottom: calc(4px + env(safe-area-inset-bottom)); }
+
+/* A file takes the place of the list. */
+.phone-page .files-panel[data-preview] .files-panel__tree { display: none; }
+.phone-page .file-preview { border-left: 0; }
+.phone-page .files-panel__tree { padding-bottom: calc(6px + env(safe-area-inset-bottom)); }
+.phone-page .files-panel__row, .phone-page .files-panel__match, .phone-page .files-panel__find { min-height: 44px; font-size: 15px; }
+.phone-page .files-panel__find { justify-content: center; }
+.phone-page .files-panel__find > .truncate { flex: 0 1 auto; }
+.phone-page .files-panel__find kbd { display: none; }
+.phone-page .files-panel__search input { height: 44px; font-size: 16px; }
+.phone-page .file-preview__head { min-height: 48px; }
+.phone-page .file-preview__head button, .phone-page .files-panel__search button { min-width: 44px; min-height: 44px; }
+.phone-page .file-preview__body, .phone-page .bosun-split-pane__body { padding-bottom: env(safe-area-inset-bottom); }

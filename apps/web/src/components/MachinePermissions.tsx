@@ -12,22 +12,23 @@ import {
   type TaskPolicyEdit,
 } from "@bosun/client-core";
 import { ChoiceSelect, type ChoiceOption } from "./FormControls.tsx";
+import { Toggle } from "./kit.tsx";
 
 const DECISIONS = (["accept", "ask", "reject"] as const).map(value => ({ value, label: TASK_POLICY_TEXT[value] }));
 const MODES = (["read_only", "approval_required", "auto_edit", "full_access"] as const)
   .map(value => ({ value, label: PERMISSION_MODE_META[value].label }));
 const PROJECT_SCOPES: readonly ChoiceOption<"all" | "some">[] = [
-  { value: "all", label: "所有已登记的项目" },
+  { value: "all", label: "只限已登记项目" },
   { value: "some", label: "只用选中的项目" },
 ];
 
 const OWN_TASKS: Readonly<Record<TaskPolicyDecision, { rule: string; detail: string }>> = {
-  accept: { rule: "直接运行", detail: "Agent 在自己的项目里派任务不会问你，派到别的项目会先问。想每次都问，把默认重新选成“先问我”。" },
-  ask: { rule: "先问我", detail: "这台机器上的 Agent 每次派任务都会先问你，跟随默认。" },
-  reject: { rule: "拒绝", detail: "这台机器上的 Agent 不能在本机派任务，跟随默认。" },
+  accept: { rule: "直接运行", detail: "智能体在自己的项目里派任务不会问你，派到别的项目会先问。想每次都问，把默认重新选成“先问我”。" },
+  ask: { rule: "先问我", detail: "这台机器上的智能体每次派任务都会先问你，跟随默认。" },
+  reject: { rule: "拒绝", detail: "这台机器上的智能体不能在本机派任务，跟随默认。" },
 };
 
-type Row = { key: string; label: string; detail?: string; control: React.ReactNode };
+type Row = { key: string; label: string; detail?: React.ReactNode; control: React.ReactNode };
 
 /** One settings section. The phone and the desktop settings each have their own look. */
 function Section({ title, note, rows, phone, testId }: { title: string; note?: React.ReactNode; rows: Row[]; phone: boolean; testId: string }) {
@@ -52,22 +53,6 @@ function Section({ title, note, rows, phone, testId }: { title: string; note?: R
       <div>{body}</div>
       {note}
     </section>
-  );
-}
-
-function Toggle({ label, checked, disabled, onToggle }: { label: string; checked: boolean; disabled: boolean; onToggle: () => void }) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      disabled={disabled}
-      className={`bosun-toggle${checked ? " bosun-toggle--on" : ""}`}
-      onClick={onToggle}
-    >
-      <span className="bosun-toggle__thumb" />
-    </button>
   );
 }
 
@@ -101,7 +86,7 @@ function TaskPermissions({ source, machine, phone }: { source: BosunDataSource; 
   const cap = taskPolicyCap(policy);
   const { decision, projects } = policy.default;
   const scope = taskPolicyProjects(policy, machine);
-  const edit = (next: TaskPolicyEdit) => void change(() => source.setTaskPolicy!(machine.id, next));
+  const edit = (next: TaskPolicyEdit) => change(() => source.setTaskPolicy!(machine.id, next));
 
   const describe = (rule: TaskPolicyDecision) =>
     rule === "reject" ? "不接受它的任务" : `${rule === "accept" ? "直接运行它的任务" : "每个任务都先问我"}；${scope}；最高${PERMISSION_MODE_META[cap].label}`;
@@ -109,28 +94,13 @@ function TaskPermissions({ source, machine, phone }: { source: BosunDataSource; 
   const rows: Row[] = [
     {
       key: "default",
-      label: "默认",
+      label: "接受其他机器派来的任务",
       detail: "没有单独设置的机器都按这个来。",
       control: (
         <ChoiceSelect<TaskPolicyDecision> ariaLabel="默认怎样处理其他机器的任务" testId="task-policy-default" disabled={disabled}
           value={decision} options={DECISIONS} onChange={next => edit({ default: { decision: next } })} />
       ),
     },
-    ...taskPolicySources(policy, machine.id, source.machines()).map((from): Row => ({
-      key: from.id,
-      label: `来自“${from.name}”`,
-      detail: describe(from.decision ?? decision),
-      control: (
-        <ChoiceSelect<TaskPolicyDecision | "default"> ariaLabel={`怎样处理“${from.name}”的任务`} testId={`task-policy-peer:${from.id}`} disabled={disabled}
-          value={from.decision ?? "default"}
-          options={[
-            // An older daemon can change a rule but not forget it.
-            { value: "default", label: `默认（${TASK_POLICY_TEXT[decision]}）`, disabled: Boolean(from.decision) && !machine.supportsTaskPolicyReset },
-            ...DECISIONS,
-          ]}
-          onChange={next => next !== (from.decision ?? "default") && edit({ peer: { source: from.id, decision: next } })} />
-      ),
-    })),
     ...(machine.ownTaskDecision ? [{
       key: "own",
       label: "这台机器自己的任务",
@@ -139,8 +109,8 @@ function TaskPermissions({ source, machine, phone }: { source: BosunDataSource; 
     }] : []),
     {
       key: "cap",
-      label: "最高权限",
-      detail: "对所有机器都一样，超过的任务不会运行。",
+      label: "子任务最高运行模式",
+      detail: "实际模式取调用方当前模式和这个上限中更严的一个。",
       control: (
         <ChoiceSelect<PermissionMode> ariaLabel="其他机器的任务最高能用的权限" testId="task-policy-cap" disabled={disabled}
           value={cap} options={MODES} onChange={next => next !== cap && edit({ cap: next })} />
@@ -148,8 +118,8 @@ function TaskPermissions({ source, machine, phone }: { source: BosunDataSource; 
     },
     {
       key: "projects",
-      label: "可用的项目",
-      detail: "对所有机器都一样。",
+      label: "允许的工作目录",
+      detail: <>已登记 {machine.projects.length} 个项目。也可以在机器上运行 <code>bosun project add</code>。</>,
       control: (
         <ChoiceSelect<"all" | "some"> ariaLabel="其他机器的任务能用哪些项目" testId="task-policy-projects" disabled={disabled}
           value={projects === "all" ? "all" : "some"} options={PROJECT_SCOPES}
@@ -165,12 +135,30 @@ function TaskPermissions({ source, machine, phone }: { source: BosunDataSource; 
         ...(project.path ? { detail: project.path } : {}),
         control: (
           <Toggle label={`允许用“${project.name}”`} checked={allowed} disabled={disabled}
-            onToggle={() => edit({ default: { projects: allowed ? projects.filter(id => id !== project.id) : [...projects, project.id] } })} />
+            onChange={() => edit({ default: { projects: allowed ? projects.filter(id => id !== project.id) : [...projects, project.id] } })} />
         ),
       };
     })),
   ];
-  return <Section title="其他机器派来的任务" rows={rows} note={note} phone={phone} testId="machine-task-policy" />;
+  const peers = taskPolicySources(policy, machine.id, source.machines()).map((from): Row => ({
+      key: from.id,
+      label: from.name,
+      detail: describe(from.decision ?? decision),
+      control: (
+        <ChoiceSelect<TaskPolicyDecision | "default"> ariaLabel={`怎样处理“${from.name}”的任务`} testId={`task-policy-peer:${from.id}`} disabled={disabled}
+          value={from.decision ?? "default"}
+          options={[
+            // An older daemon can change a rule but not forget it.
+            { value: "default", label: `默认（${TASK_POLICY_TEXT[decision]}）`, disabled: Boolean(from.decision) && !machine.supportsTaskPolicyReset },
+            ...DECISIONS,
+          ]}
+          onChange={next => next !== (from.decision ?? "default") && edit({ peer: { source: from.id, decision: next } })} />
+      ),
+    }));
+  return <>
+    <Section title="接单权限" rows={rows} note={note} phone={phone} testId="machine-task-policy" />
+    {peers.length > 0 && <Section title="自动接受来自" rows={peers} phone={phone} testId="machine-task-peers" />}
+  </>;
 }
 
 function DevelopmentServersSetting({ source, machine, phone }: { source: BosunDataSource; machine: Machine; phone: boolean }) {
@@ -187,25 +175,52 @@ function DevelopmentServersSetting({ source, machine, phone }: { source: BosunDa
         key: "ports",
         label: "在线程里列出开发服务",
         detail: unreachable
-          ? "你用的 Bosun 服务器把实时连接分开了，网页版还读不到开发服务。"
+          ? "你用的 Bosun 服务器没有给出能用的实时连接，这里读不到开发服务。"
           : locked
             ? "由这台机器的环境变量 BOSUN_DEV_PORTS 打开，要在那里关闭。"
             : "你的其他设备能看到智能体启动的服务，读取它的首页，也能停止它。只包括监听 127.0.0.1 或 ::1 的服务。",
         control: (
           <Toggle label="在线程里列出开发服务" checked={enabled} disabled={disabled || Boolean(locked) || (unreachable && !enabled)}
-            onToggle={() => void change(() => source.setDevelopmentPorts!(machine.id, !enabled))} />
+            onChange={() => change(() => source.setDevelopmentPorts!(machine.id, !enabled))} />
         ),
       }]}
     />
   );
 }
 
-/** What a machine allows other devices: tasks from other machines, and the servers of its threads. */
+function TerminalsSetting({ source, machine, phone }: { source: BosunDataSource; machine: Machine; phone: boolean }) {
+  const { disabled, change, note } = useChange(machine);
+  const { mode, localOverride } = machine.terminalPolicy!;
+  const allowed = mode === "account";
+  return (
+    <Section
+      title="终端"
+      phone={phone}
+      note={note}
+      testId="machine-terminals"
+      rows={[{
+        key: "terminals",
+        label: "允许从客户端打开终端",
+        detail: <>
+          开启后，同一账号的客户端可以自动在这台机器所有已登记的项目里打开终端。
+          {localOverride && <> 这台机器本机已设为{localOverride === "account" ? "允许" : "禁用"}，优先于这里的设置。</>}
+        </>,
+        control: (
+          <Toggle label="允许从客户端打开终端" checked={allowed} disabled={disabled}
+            onChange={() => change(() => source.setTerminalsAllowed!(machine.id, !allowed))} />
+        ),
+      }]}
+    />
+  );
+}
+
+/** What a machine allows other devices: tasks from other machines, the servers of its threads, and terminals. */
 export function MachinePermissions({ source, machine, phone = false }: { source: BosunDataSource; machine: Machine; phone?: boolean }) {
   return (
     <>
       {machine.taskPolicy && source.setTaskPolicy && <TaskPermissions source={source} machine={machine} phone={phone} />}
       {machine.developmentPorts && source.setDevelopmentPorts && <DevelopmentServersSetting source={source} machine={machine} phone={phone} />}
+      {machine.terminalPolicy && source.setTerminalsAllowed && <TerminalsSetting source={source} machine={machine} phone={phone} />}
     </>
   );
 }

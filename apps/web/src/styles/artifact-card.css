@@ -1,0 +1,16 @@
+.artifact-card { display: flex; align-items: center; gap: 4px; border: 1px solid var(--hairline); border-radius: 16px; background: var(--surface); box-shadow: 0 1px 2px rgb(0 0 0 / 0.05); }
+.artifact-card[data-artifact-open="true"] { border-color: var(--primary); }
+.artifact-card__main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: 15px; text-align: left; }
+button.artifact-card__main:hover { background: var(--fill-weak); }
+button.artifact-card__main:active { background: var(--fill); }
+button.artifact-card__main:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.artifact-card__icon { flex-shrink: 0; display: flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: 8px; background: var(--fill-weak); color: var(--subtitle); }
+.artifact-card__text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.artifact-card__text b { font-size: 14px; line-height: 20px; font-weight: 500; color: var(--title); }
+.artifact-card__text small { font-size: 12px; line-height: 16px; color: var(--description); }
+.artifact-card__open { flex-shrink: 0; display: flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 500; color: var(--subtitle); }
+.artifact-card[data-artifact-open="true"] :is(.artifact-card__icon, .artifact-card__open) { color: var(--title); }
+.artifact-card > .kit-btn { flex-shrink: 0; margin-right: 10px; }
+.artifact-card--deleted { gap: 10px; padding: 10px 14px; border-radius: 12px; background: var(--fill-weak); box-shadow: none; font-size: 14px; line-height: 20px; color: var(--description); }
+.artifact-card--deleted > span { flex: 1; min-width: 0; }
+.artifact-card--deleted small { flex-shrink: 0; font-size: 12px; }

@@ -1,0 +1,267 @@
+/* The panel beside a thread. Its width is the reader's, but the thread keeps at least 430px. */
+.bosun-split-pane {
+  position: relative;
+  width: min(var(--panel-width, 440px), max(340px, 100% - 442px));
+  flex: 0 0 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-radius: 24px;
+  border: 1px solid var(--hairline);
+  background: var(--surface);
+  box-shadow: var(--shadow-default);
+}
+
+/* The corners cut the content off here, so that the edge outside of it can be reached. */
+.bosun-split-pane > :last-child {
+  border-radius: 0 0 23px 23px;
+}
+
+.bosun-split-pane--expanded {
+  width: auto;
+  flex: 1 1 auto;
+}
+
+/* The thread steps aside, but it keeps its size, its draft and its place. */
+.bosun-desktop-workspace-row {
+  position: relative;
+}
+
+.bosun-desktop-workspace-row--expanded > .bosun-workspace-column {
+  position: absolute;
+  inset: 0 12px 12px;
+  visibility: hidden;
+}
+
+.panel-drawer {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.panel-drawer__scrim {
+  flex: 1 1 auto;
+  min-width: 40px;
+  background: rgb(0 0 0 / 20%);
+}
+
+.bosun-split-pane--drawer {
+  width: min(var(--panel-width, 440px), 100% - 40px);
+  border-width: 0 0 0 1px;
+  border-radius: 0;
+}
+
+.bosun-split-pane--drawer > :last-child {
+  border-radius: 0;
+}
+
+.panel-edge {
+  position: absolute;
+  z-index: 2;
+  inset: 0 auto 0 -13px;
+  width: 13px;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.panel-edge::after {
+  content: "";
+  position: absolute;
+  inset: 24px 6px;
+  border-radius: 1px;
+  background: transparent;
+}
+
+.panel-edge:hover::after,
+.panel-edge[data-dragging]::after,
+.panel-edge:focus-visible::after {
+  background: var(--border);
+}
+
+.panel-edge:focus-visible {
+  outline: none;
+}
+
+.bosun-split-pane--drawer .panel-edge {
+  left: -7px;
+}
+
+.bosun-split-pane__head {
+  height: 48px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 10px;
+}
+
+.bosun-split-pane__gap {
+  flex: 1 1 0;
+}
+
+.bosun-split-pane__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 12px 12px;
+}
+
+.diff-panel__bar {
+  display: flex;
+  padding-bottom: 10px;
+}
+
+.diff-panel__file {
+  padding: 6px 8px;
+  overflow-wrap: anywhere;
+  border-radius: 8px;
+  background: var(--fill-weak);
+  font-size: 12px;
+  text-align: left;
+}
+
+button.diff-panel__file:hover {
+  background: var(--fill);
+}
+
+.panel-tabs {
+  position: relative;
+  flex: 0 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.panel-tab {
+  height: 32px;
+  max-width: 178px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  border-radius: 8px;
+  color: var(--title);
+}
+
+.panel-tab:hover {
+  background: var(--fill-weak);
+}
+
+.panel-tab[data-active="true"] {
+  background: var(--fill);
+}
+
+.panel-tab__main {
+  height: 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 2px 0 8px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+.panel-tab__count {
+  color: var(--description);
+}
+
+.panel-tab__close {
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  color: var(--description);
+}
+
+.panel-tab__close:hover {
+  color: var(--title);
+}
+
+.panel-launcher {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  padding: 24px;
+}
+
+.panel-launcher__list {
+  width: 100%;
+  max-width: 288px;
+  margin: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.panel-launcher__title {
+  padding-bottom: 10px;
+  text-align: center;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--title);
+}
+
+.panel-launcher__row {
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 4px;
+  border-radius: 8px;
+  text-align: left;
+}
+
+.panel-launcher__row:hover {
+  background: var(--fill-weak);
+}
+
+.panel-launcher__label {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 14px;
+  color: var(--title);
+}
+
+.panel-launcher__key {
+  min-width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: var(--fill-weak);
+  font-size: 11px;
+  color: var(--description);
+}
+
+.panel-launcher__empty {
+  margin: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  color: var(--title);
+}
+
+/* 浏览器: `components/BrowserPanel.tsx` */
+.browser-panel { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; }
+.browser-panel--empty { align-items: center; justify-content: center; gap: 10px; padding: 24px; color: var(--description); font-size: 13px; line-height: 20px; text-align: center; }
+.browser-panel__bar { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-bottom: 1px solid var(--hairline); }
+.browser-panel__address { flex: 1; min-width: 0; height: 28px; padding: 0 12px; border: 0; border-radius: 999px; background: var(--fill-weak); color: var(--title); font-size: 12px; line-height: 28px; }
+select.browser-panel__address { border-right: 10px solid transparent; }
+.browser-panel__bar [data-loading] svg { animation: bosun-spin 0.8s linear infinite; }
+.browser-panel__page { flex: 1; display: flex; flex-direction: column; gap: 8px; min-height: 0; padding: 10px 12px 12px; }
+.browser-panel__page .bosun-server-preview__note { font-size: 12px; line-height: 16px; }
+.browser-panel__page .bosun-server-preview__frame { flex: 1; height: auto; min-height: 0; }

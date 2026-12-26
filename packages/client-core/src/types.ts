@@ -1,10 +1,22 @@
+import type { RetryOffer } from "./models/task-offers.ts";
+import type { ArtifactReply, ArtifactReplyReceipt } from "./models/artifact-actions.ts";
+import type { SubtaskMoves } from "./models/reassign.ts";
+import type { AccountProfile, LoginMethodsPort } from "./login-methods.ts";
 import type { IncomingTask, IncomingTaskDecision, IncomingTaskOutcome } from "./models/incoming-tasks.ts";
 import type { WorkTaskPullRequest } from "./models/pull-requests.ts";
-import type { DiscoveredProject, RuntimeSummary, UsageSummary } from "@bosun/identity";
-import type { DevelopmentPortsState, FolderNavigation, MachineTaskPolicy, PermissionMode, ProjectFolders, UsageConsentState, WorkspaceCleanupAfter } from "@bosun/protocol";
+import type { DiscoveredProject, NativeImportReport, RuntimeSummary, UsageSummary } from "@bosun/identity";
+import type { MachineTools } from "./machine-tools.ts";
+import type { TerminalTransport } from "./terminal.ts";
+import type { EditorPort } from "./editors.ts";
+import type { NativeHistoryPort } from "./native-history-consent.ts";
+import type { UserS3StoragePort } from "./s3-storage.ts";
+import type { WebsitePublishPort } from "./models/website-publish.ts";
+import type { McpServerSummary } from "./models/mcp-inventory.ts";
+import type { DevelopmentPortsState, FolderNavigation, HandoffPreview, MachineTaskPolicy, PermissionMode, ProjectFolders, RuntimeBillingSnapshot, RuntimeUpdateChecksSnapshot, TaskClientCommand, TerminalPolicySnapshot, PermissionCaps, UsageConsentState, UsageSourceReport, WorkspaceAttachmentView, WorkspaceCleanupAfter, WorkspaceView } from "@bosun/protocol";
 import type { TaskPolicyEdit } from "./models/task-policy.ts";
 import type {
   BrowserShareSessionRecord,
+  BrowserTab,
   ChildDecisionRecord,
   CreateBrowserShareInput,
   CreateWebhookInput,
@@ -20,8 +32,13 @@ import type {
   WebhookBindingRecord,
   WebhookIngestOutcomeRecord,
 } from "./automation.ts";
-import type { ContextEdit } from "@bosun/protocol";
+import type { ContextEdit, ForkedFrom, ForkSeedChoice } from "@bosun/protocol";
+import type { ForkNotice } from "./models/thread-fork.ts";
 import type { ProjectContext, ThreadResult } from "./models/project-context.ts";
+import type { RunUsage } from "./models/run-usage.ts";
+import type { FileNode, ProjectFile } from "./models/project-files.ts";
+import type { PrCheckoutResult, PrDiffTarget, TicketMark, WorkStatus } from "@bosun/protocol";
+import type { GitHubPreviewSource } from "./github/previews.ts";
 import type { ProjectTicket, ProjectTicketEdit, ThreadBrief, ThreadBriefEdit } from "./models/thread-brief.ts";
 import type { ThreadMoveRecord } from "./models/thread-chain.ts";
 import type { ThreadLink } from "./models/thread-links.ts";
@@ -75,6 +92,8 @@ export interface ProjectInfo {
 export interface Machine {
   id: MachineId;
   name: string;
+  /** Its own name, when the shown one has a tag to tell it from another machine. */
+  rawName?: string;
   os: "macOS" | "Linux";
   /** True when this machine is the verified local Bosun daemon running on the current host. */
   isLocal?: boolean;
@@ -93,6 +112,29 @@ export interface Machine {
   usageConsent?: UsageConsentState;
   usageImport?: "idle" | "running" | "complete" | "failed";
   workspaceCleanup?: WorkspaceCleanupAfter;
+  /** What the working trees that Bosun made take on its disk. */
+  workspaceBytes?: number;
+  /** The machine lists the working trees of a project. */
+  supportsWorkspaceList?: boolean;
+  /** The machine lists the folders of its threads without a project, and deletes them. */
+  supportsScratchDirectories?: boolean;
+  supportsProjectRemoval?: boolean;
+  supportsThreadDeletion?: boolean;
+  /** URLs the machine asks for usage figures, and what they last said. */
+  usageSources?: readonly UsageSourceReport[];
+  /** The machine takes a refresh or removal of one of them. */
+  managesUsageSources?: boolean;
+  /** Whether Claude Code and Codex sessions from outside Bosun are imported there. */
+  nativeImportConsent?: boolean;
+  /** How many of them it imported, by project. */
+  nativeImport?: NativeImportReport;
+  /** Absent when the machine does not report its MCP servers. */
+  mcpServers?: readonly McpServerSummary[];
+  /** What each agent there offers: modes, and whether it obeys rules. */
+  modeCaps?: Readonly<Partial<Record<RuntimeId, PermissionCaps>>>;
+  /** How this machine is reached over SSH, as it says itself. */
+  sshHost?: string;
+  homeDirectory?: string;
   supportsWorktree?: boolean;
   supportsScratch?: boolean;
   /** True when the machine can run the main chat of a project. */
@@ -103,16 +145,30 @@ export interface Machine {
   supportsContextEdits?: boolean;
   /** Threads on this machine can have a brief. */
   supportsThreadBrief?: boolean;
+  /** Can end a pause at a usage limit, switch the runtime at one, and reassign paused subtasks. */
+  supportsPauseActions?: boolean;
+  /** The machine takes subtasks. */
+  runsSubtasks?: boolean;
+  /** Also of an agent that decides itself what it asks for. */
+  runsSubtaskProfiles?: boolean;
   /** A main chat on this machine keeps tickets for later. */
   supportsProjectTickets?: boolean;
   /** The machine keeps the links between Threads and tells their agents about them. */
   supportsThreadLinks?: boolean;
+  /** The machine lists the uncommitted changes in the folder of a thread. */
+  supportsWorkspaceChanges?: boolean;
   /** The machine lists its folders and registers one that the user picks. */
   supportsProjectFolders?: boolean;
   /** The machine can clone a repository into one of its folders. */
   supportsProjectClone?: boolean;
+  /** The computer left this account, for another one or for use without one. */
+  leftAccount?: boolean;
   /** The machine can hand a thread over to another machine, and take one over. */
   supportsThreadMove?: boolean;
+  /** The machine says why it cannot check a pull request out in a repository. */
+  supportsCheckoutDetails?: boolean;
+  /** The machine can start a new thread from a message of one of its threads. */
+  supportsFork?: boolean;
   /** What the machine does with tasks from other machines. */
   taskPolicy?: MachineTaskPolicy;
   /** What the machine does with tasks that its own threads start in their project. Older ones don't say. */
@@ -121,6 +177,18 @@ export interface Machine {
   supportsTaskPolicyReset?: boolean;
   /** Whether the user's devices may see and open the servers that threads start there. */
   developmentPorts?: DevelopmentPortsState;
+  /** Names the terminal service that runs there now. Absent when the machine offers no terminals. */
+  terminalInstance?: string;
+  /** Whether the user's devices may open terminals there. */
+  terminalPolicy?: TerminalPolicySnapshot;
+  /** Whether the machine looks for new versions of its agents' CLIs. */
+  runtimeUpdateChecks?: RuntimeUpdateChecksSnapshot;
+  /** How Claude Code and Codex are paid for there: a subscription or an API key. */
+  runtimeBilling?: RuntimeBillingSnapshot;
+  /** What a change of `disabledRuntimes` or of `name` builds on. Without it the machine takes no such change. */
+  runtimePreferencesRevision?: number;
+  labelRevision?: number;
+  daemonVersion?: string;
   /** Directories the machine's agents used lately that are not registered. */
   discovered?: DiscoveredProject[];
 }
@@ -194,6 +262,8 @@ export interface ThreadSummary {
   parentThreadId?: ThreadId;
   /** The task this thread runs. A task that no thread asked for has no parent. */
   taskId?: string;
+  /** Which attempt of that task it runs, from 1. */
+  taskAttempt?: number;
   /** `project` marks a session made to be the main chat of its project. */
   role?: "project";
   /** The main chat of the project that the user opened this Thread in. */
@@ -215,12 +285,26 @@ export interface ThreadSummary {
   brief?: ThreadBrief;
   /** The version of the brief that the current one replaced. */
   briefBefore?: ThreadBrief;
+  /** A copy of a conversation that another program wrote. */
+  imported?: boolean;
+  /** The key of the task in an issue tracker, as the person set it. `null` shows none, whatever the title or the branch says. */
+  ticketKey?: string | null;
   /** The ticket that this Thread was started from. */
   ticketId?: string;
   /** On a main chat: what was written down for later, also what was closed. See `openTickets`. */
   tickets?: readonly ProjectTicket[];
+  /** What the person said about the state of this task, and when. */
+  workStatus?: { value: WorkStatus; at: number };
+  /** The person's own group for this task inside its project. */
+  group?: string;
+  /** On a main chat: what the person decided about its tickets, by ticket id. */
+  ticketMarks?: Readonly<Record<string, TicketMark>>;
+  /** What devices of the account have typed here and not sent, where that is synced. */
+  drafts?: readonly SyncedDraft[];
   /** The links that this thread recorded itself. `linkedThreads` joins them with those of the other side. */
   links?: readonly ThreadLink[];
+  /** Set while the thread waits for the reset of a usage limit. Its machine holds what is sent to it. */
+  usagePause?: UsagePause;
   /** The pull request of the branch this thread works on. */
   pullRequest?: WorkTaskPullRequest;
   /** The closing summary, once the agent called the Thread finished. */
@@ -228,6 +312,8 @@ export interface ThreadSummary {
   title: string;
   location: ThreadLocation;
   runtimeEpoch?: number;
+  /** The message of another thread that this one goes on from, as its machine wrote it. */
+  forkedFrom?: ForkedFrom;
   updatedAt: number;
   badge: ThreadBadge;
   unread: number;
@@ -236,9 +322,62 @@ export interface ThreadSummary {
   archived?: boolean;
   pinned?: boolean;
   running: boolean;
+  /** The runtime is still starting for the reply that runs. */
+  starting?: boolean;
   lastPreview?: string;
+  /** The working tree that Bosun made for this thread. */
+  workspace?: WorkspaceView;
+  /** The working tree of someone else that this thread works in. */
+  attachment?: WorkspaceAttachmentView;
   /** The machine reported work in this session's directory that is not pushed anywhere. */
   localChanges?: boolean;
+}
+
+export type UsageLimitWindow = "five_hour" | "weekly" | "primary" | "secondary" | "unknown";
+
+/** Work that stopped at a usage limit and can go on in the same session. */
+export interface UsagePause {
+  pauseId: string;
+  /** What stopped: a run of a thread, or the attempt of a subtask. */
+  run?: string;
+  attempt?: string;
+  /** The local id of the account, never a login. */
+  account: string;
+  window: UsageLimitWindow;
+  resetAt: number | null;
+  autoResume: boolean;
+  resumeAt: number | null;
+  /** How often the account was still limited when the work should have gone on. */
+  postponed: number;
+  since: number;
+  /** Nobody can tell whether the last continue arrived. */
+  deliveryUnknown?: true;
+}
+
+/** Schedules the continue of a pause, takes it back, continues now, or ends the pause. */
+export interface LimitResumeInput {
+  machineId: MachineId;
+  threadId: ThreadId;
+  pauseId: string;
+  run?: string;
+  attempt?: string;
+  enabled: boolean;
+  now?: boolean;
+  end?: boolean;
+}
+
+export interface ForkThreadInput {
+  threadId: ThreadId;
+  /** The message to go on from. */
+  item: string;
+  mode: PermissionMode;
+  workspace: "shared" | "worktree";
+}
+
+/** What the account wants to happen at a usage limit. */
+export interface UsageLimitChoice {
+  onLimit: "ask" | "auto";
+  subtasks: boolean;
 }
 
 /** A message that waits in the mailbox of an offline machine. */
@@ -259,6 +398,9 @@ export interface AttachmentMeta {
   bytes: number;
   kind: "image" | "file";
   mime: string;
+  /** The size of a picture in pixels, when the record says it. */
+  width?: number;
+  height?: number;
   previewUrl?: string;
   pastedText?: boolean;
   textContent?: string;
@@ -269,6 +411,8 @@ export interface PendingAttachment extends AttachmentMeta {
   progress?: number;
   error?: string;
   blob?: Blob;
+  /** The file itself is gone, so it has to be added again. */
+  lost?: true;
 }
 
 export interface DiffLine {
@@ -284,6 +428,30 @@ export interface UnifiedFileDiff {
   added: number;
   removed: number;
   lines: DiffLine[];
+  /** The new path of a file that was renamed. */
+  movedTo?: string;
+  /** The machine recorded only the start of the diff, so the counts are not the whole. */
+  truncated?: boolean;
+}
+
+/** A file that differs from the last commit in the folder a thread works in, whoever changed it. */
+export interface WorkspaceChange {
+  path: string;
+  kind: UnifiedFileDiff["kind"];
+}
+
+export interface WorkspaceChanges {
+  /** False when the folder does not use Git, so nothing can be compared. */
+  git: boolean;
+  files: WorkspaceChange[];
+  /** There are more files than these. */
+  truncated: boolean;
+}
+
+export interface WorkspaceFileDiff extends UnifiedFileDiff {
+  binary: boolean;
+  /** Only the start of the diff is here. */
+  truncated: boolean;
 }
 
 export interface UserItem {
@@ -294,8 +462,13 @@ export interface UserItem {
   steer?: boolean;
   attachments?: AttachmentMeta[];
   from?: string;
+  /** The artifact whose page sent it. */
+  via?: { artifact: string; version: number };
   /** Set when the message is the outcome of a subtask, not something the user wrote. */
   subtaskResult?: { taskId: string; failed: boolean };
+  run?: string;
+  /** The person wrote it, and its run began with it. */
+  opensTurn?: true;
 }
 
 export interface AssistantItem {
@@ -306,6 +479,8 @@ export interface AssistantItem {
   streaming: boolean;
   interrupted?: boolean;
   run?: string;
+  /** The agent that wrote it, when it is known. The thread can have switched to another one since. */
+  runtime?: RuntimeLabel;
 }
 
 export interface ReasoningItem {
@@ -313,7 +488,10 @@ export interface ReasoningItem {
   id: string;
   summary: string;
   text: string;
+  /** 0 when the machine did not say. */
   durationMs: number;
+  /** The text still arrives. */
+  streaming?: boolean;
   ts: number;
 }
 
@@ -328,7 +506,41 @@ export interface ToolStep {
   duration: string;
   exitCode?: number;
   output?: string;
+  /** The record holds only the start of the output. */
+  outputTruncated?: boolean;
+  /** Images and other files that a tool returned. */
+  attachments?: AttachmentMeta[];
+  /** The agent drew an image. The timeline shows it as one. */
+  generatedImage?: { prompt?: string };
   diff?: UnifiedFileDiff;
+  /** How the row of a command or tool reads. Without it the row shows `title`. */
+  call?: ToolCallText;
+}
+
+/** What a command or tool did, for counting a run of them: "读取 3 个文件、运行 2 个命令". */
+export type ToolCallKind =
+  | "read" | "edit" | "shell" | "search" | "list" | "web" | "agent" | "todo" | "mcp" | "step" | "other";
+
+/** The words of one command or tool. Everything that comes from the agent or a page is one plain, cut line. */
+export interface ToolCallText {
+  kind: ToolCallKind;
+  /** The app a browser or computer step drives. */
+  app?: "browser" | "computer";
+  /** The whole line of a tool without a verb: "docs.find", or what a step did. */
+  summary: string;
+  /** A built-in tool reads as a verb and its target: "读取" and "README.md". */
+  verb?: string;
+  target?: string;
+  /** What the agent said a command does. */
+  description?: string;
+  /** Short arguments behind the line: " · q: 1". */
+  after?: string;
+  /** Arguments as rows, for the opened row. */
+  args?: [string, string][];
+  /** The full path of the file a tool worked on. */
+  path?: string;
+  /** A search that ran well and found nothing. */
+  noMatches?: true;
 }
 
 export interface ToolRunItem {
@@ -343,7 +555,11 @@ export interface ToolRunItem {
 
 export type ApprovalType = "command" | "file_change" | "network" | "tool" | "permissions";
 export type ApprovalState = "pending" | "approved" | "declined" | "cancelled";
-export type ApprovalDecision = "approve_once" | "approve_session" | "decline";
+/** `cancel` declines the request and stops the turn. */
+export type ApprovalDecision = "approve_once" | "approve_session" | "approve_project" | "approve_machine" | "decline" | "cancel";
+
+/** How far an approval can be remembered, for exactly the action it is about. */
+export type ApprovalScopeName = "session" | "project" | "machine";
 
 export interface ApprovalReceipt {
   decision: ApprovalDecision;
@@ -351,6 +567,8 @@ export interface ApprovalReceipt {
   at: number;
   signaturePreview: string;
   feedback?: string;
+  /** The rule that the machine keeps for it. */
+  rule?: string;
 }
 
 export interface ApprovalScopeTarget {
@@ -384,6 +602,8 @@ export interface ApprovalItem {
   id: string;
   requestId: string;
   bindDigest: string;
+  /** The execution profile an approval consents to. The machine refuses one that does not name it. */
+  profile?: string;
   type: ApprovalType;
   who: string;
   cwd: string;
@@ -393,6 +613,12 @@ export interface ApprovalItem {
   reason: string;
   state: ApprovalState;
   onceOnly?: boolean;
+  /** The scopes that the machine offers besides this one time. */
+  scopes?: readonly ApprovalScopeName[];
+  /** The machine can stop the whole turn instead of only declining. */
+  canStopTurn?: true;
+  /** Whether a declined request takes words: not at all, or as the next message. Without it they go with the answer. */
+  declineNote?: "none" | "next_turn";
   mediated?: boolean;
   scopeSummary?: ApprovalScopeSummary;
   diffs?: UnifiedFileDiff[];
@@ -414,6 +640,8 @@ export interface ApprovalItem {
 export interface QuestionOption {
   label: string;
   description?: string;
+  /** Text or code that shows what the option leads to. */
+  preview?: string;
   recommended?: boolean;
 }
 
@@ -461,6 +689,8 @@ export interface PlanReviewItem {
   machine: string;
   runtime: RuntimeLabel;
   title: string;
+  /** The plan as the agent wrote it. The steps are only what could be read from it. */
+  markdown?: string;
   steps: string[];
   /** Optional decision forks shown only when explicit user choice is needed before execution. */
   decisions?: PlanDecisionFork[];
@@ -493,8 +723,16 @@ export interface SecretItem {
   consumer: { kind: "http"; host: string } | null;
   login: { runtime: string } | null;
   ttlHours: number;
-  state: "waiting" | "saved" | "declined" | "cancelled" | "deleted";
+  /** The same time as the machine wrote it. */
+  ttlSeconds?: number;
+  state: "waiting" | "saved" | "declined" | "expired" | "cancelled" | "deleted";
   deliveredMode?: SecretDelivery;
+  /** Until when the machine waits for it. */
+  expiresAt?: number;
+  /** When the machine deletes what was provided. Absent once a runtime keeps it. */
+  deleteAt?: number;
+  /** The machine's code for why the request was cancelled. */
+  cancelReason?: string;
   resolution?: string;
   ts: number;
 }
@@ -523,6 +761,12 @@ export type SubtaskPhase =
   | "failed"
   | "cancelled";
 
+export interface TaskQuestion {
+  id: string;
+  /** Empty when only a written answer fits. */
+  options: string[];
+}
+
 export interface SubtaskItem {
   kind: "subtask";
   id: string;
@@ -545,10 +789,16 @@ export interface SubtaskItem {
   resultSummary?: string;
   attempt?: number;
   attemptId?: string;
-  retryActionDigest?: string;
+  /** False once it ended and its machine offers no further attempt. */
   canRetry?: boolean;
+  retryOffer?: RetryOffer;
+  moves?: SubtaskMoves;
+  /** Set while the attempt waits for the reset of a usage limit. */
+  usagePause?: UsagePause;
   summary: string;
   pendingPrompt?: string;
+  /** It asked `pendingPrompt` itself. A reply that names this answers it. */
+  question?: TaskQuestion;
   updatedAt: number;
   ts: number;
 }
@@ -560,8 +810,12 @@ export interface ArtifactItem {
   artifactKind: "html" | "site" | "markdown" | "text" | "image";
   version: number;
   bytes: number;
+  /** How many files a site has. */
+  files?: number;
   mime: string;
   state: "active" | "deleted";
+  /** Its page may send messages to the thread. */
+  replies?: boolean;
   previewHtml?: string;
   previewText?: string;
   ts: number;
@@ -574,13 +828,38 @@ export interface ThreadResultItem {
   ts: number;
 }
 
+export interface StepListItem {
+  kind: "step_list";
+  id: string;
+  /** Words that come with the steps, or a plan that has none. */
+  md: string;
+  steps: { text: string; state: "pending" | "running" | "done" }[];
+  /** The turn still works on them. */
+  active: boolean;
+  ts: number;
+}
+
 export interface NoticeItem {
   kind: "notice";
   id: string;
   tone: "danger" | "warning" | "info" | "neutral";
   title: string;
   body: string;
+  /** The program's own words, when `body` explains them. */
+  detail?: string;
+  /** The agent that ran then. The thread can have another one now. */
+  runtime?: RuntimeLabel;
+  /** One line without a card: something that only happened. */
   quiet?: boolean;
+  /** It still goes on. */
+  busy?: boolean;
+  /** The run failed because the agent is signed out on its machine. */
+  signedOut?: boolean;
+  /** What the daemon calls it. */
+  code?: string;
+  fork?: ForkNotice;
+  /** The usage limit that stopped a run. */
+  limit?: { run: string; account: string; window: UsageLimitWindow; resetAt: number | null; message?: string };
   ts: number;
 }
 
@@ -596,6 +875,7 @@ export type TimelineItem =
   | SubtaskItem
   | ArtifactItem
   | NoticeItem
+  | StepListItem
   | ThreadResultItem;
 
 export interface QueuedMessage {
@@ -612,6 +892,8 @@ export interface ThreadSnapshot {
   queued: QueuedMessage[];
   contextUsedTokens?: number;
   contextLimitTokens?: number;
+  /** What each run used, oldest first. */
+  runUsage?: RunUsage[];
   changedFiles?: string[];
   fileDiffs?: UnifiedFileDiff[];
 }
@@ -636,12 +918,51 @@ export interface UsageBucket {
   label: string;
   byRuntimeCost: Partial<Record<RuntimeLabel, number>>;
   byRuntimeTokens: Partial<Record<RuntimeLabel, number>>;
+  /** The whole day, or the hour with its end. */
+  title?: string;
+  byRuntimeRequests?: Partial<Record<RuntimeLabel, number>>;
+  /** The requests among them that have no price. */
+  byRuntimeUnpriced?: Partial<Record<RuntimeLabel, number>>;
+  /** No machine reported this time, which is not the same as no usage. */
+  missing?: true;
 }
 
 export interface UsageFilter {
   range: UsageRange;
   machineId: MachineId | null;
   runtime: RuntimeLabel | null;
+  account?: string | null;
+}
+
+export interface UsageMachineRow {
+  machineId: MachineId;
+  name: string;
+  runtimes: RuntimeLabel[];
+  /** Null when nothing of it has a price. */
+  costUsd: number | null;
+  tokens: number;
+  /** Part of it has no price. */
+  partial: boolean;
+}
+
+/** One day of the calendar. */
+export interface UsageCalendarDay {
+  day: string;
+  tokens: number;
+  requests: number;
+  costUsd: number;
+  unpriced: number;
+  /** Not every machine reported it in full. */
+  partial: boolean;
+}
+
+/** A machine without a quota to show for one of its agents. */
+export interface QuotaGap {
+  machineId: MachineId;
+  machineName: string;
+  runtime: RuntimeLabel;
+  /** `login_unknown`: the machine could not read whether the agent is signed in. */
+  state: "logged_out" | "login_unknown" | "no_figures";
 }
 
 /** A machine that keeps the numbers of these agents back until someone allows them. */
@@ -695,6 +1016,12 @@ export interface QuotaLimitItem {
   limited?: boolean;
   /** Read before the last, failed refresh. */
   cached?: boolean;
+  /** The window starts with the next message. */
+  notStarted?: boolean;
+  /** Set when the reading is old or has no time: when it was taken. */
+  staleText?: string;
+  account?: string;
+  accountLabel?: string;
   resetAt?: number;
   /** For `tokens`: raw numeric count (formatted via compactNumber). */
   tokenCount?: number;
@@ -714,6 +1041,8 @@ export interface UsageCapabilities {
   /** False when no request of the selection has a price. */
   costAvailable?: boolean;
   notes?: string[];
+  /** Notes about prices, which only matter where costs are shown. */
+  costNotes?: string[];
 }
 
 export interface UsageSnapshot {
@@ -730,8 +1059,25 @@ export interface UsageSnapshot {
   limits: QuotaLimitItem[];
   /** Why quotas are missing or old, one line for each agent on a machine. */
   limitNotes?: string[];
+  limitGaps?: QuotaGap[];
+  requests?: number;
+  requestsByRuntime?: Partial<Record<RuntimeLabel, number>>;
+  /** What fast mode added to the cost, for the agents that say so. */
+  fastExtraByRuntime?: Partial<Record<RuntimeLabel, number>>;
+  machineRows?: UsageMachineRow[];
+  /** Token counts that agents and usage addresses report on their own. */
+  tokenReadings?: { runtime: string; blocks: { title: string; lines: { label: string; value: string }[] }[] }[];
+  /** The accounts to choose from, whatever the filter says. */
+  accounts?: { id: string; label: string }[];
   capabilities?: UsageCapabilities;
   consent?: UsageConsentRequest[];
+}
+
+/** A text that waits in the input box of a device. */
+export interface SyncedDraft {
+  device: string;
+  text: string;
+  at: number;
 }
 
 export interface DeviceRosterItem {
@@ -746,18 +1092,30 @@ export interface DeviceRosterItem {
   securityCode: string[];
 }
 
-export interface PendingDeviceJoin {
-  id: string;
-  device: string;
-  role: "client" | "machine";
+/**
+ * What a signed removal came to. Only the device list turns a device into a removed one, so `done` still waits for it. `uncertain`:
+ * no answer, and the removal may have been recorded.
+ */
+export type DeviceRemovalOutcome = { kind: "done" } | { kind: "uncertain" } | { kind: "refused"; text: string; retry: boolean };
+
+/**
+ * `ask` until the person has answered; `available` once they said no or starting it failed;
+ * `otherAccount` when this computer is in another account.
+ */
+export type LocalMachineOffer = "ask" | "available" | "otherAccount";
+
+/** The computer that the desktop app runs on. `step` is set only while it is being connected. */
+export interface LocalMachineInfo {
   name: string;
   platform: string;
-  sas: string;
-  expiresAt: number;
+  step?: LocalMachineStep;
+  /** Set only while the background service that should run here has a fault. */
+  fault?: "silent" | "restarting" | "failed" | "misplaced" | "updateWaits";
+  /** Set with `updateWaits`: the threads with a turn, and whether a terminal is open. */
+  waitsFor?: { threads: ThreadId[]; terminals: boolean };
 }
 
-/** `ask` until the person has answered; `available` once they said no or starting it failed. */
-export type LocalMachineOffer = "ask" | "available";
+export type LocalMachineStep = "installing" | "starting" | "pairing" | "connecting";
 
 export interface MachineInviteCandidate {
   readonly device: string;
@@ -796,6 +1154,10 @@ export interface CreateThreadInput {
   machineId: MachineId;
   projectId?: string;
   workspaceMode: WorkspaceMode;
+  /** The branch or commit that a new working tree starts from. Without it that is the project's current branch. */
+  base?: string;
+  /** Works in this one of the project's working trees instead of a new one. */
+  worktree?: string;
   runtimeId: RuntimeId;
   model?: string;
   effort?: string;
@@ -835,8 +1197,14 @@ export type DataEvent =
   | { type: "subtasks" }
   | { type: "usage" }
   | { type: "devices" }
-  | { type: "device_joins" }
   | { type: "automation" };
+
+/** A TAR or ZIP archive, and the page that opens first. */
+export interface ArtifactSite {
+  version: number;
+  archive: Uint8Array;
+  entry: string;
+}
 
 export interface BosunDataSource {
   readonly mode: "demo" | "live";
@@ -844,13 +1212,19 @@ export interface BosunDataSource {
   readonly relayUrl?: string | undefined;
   readonly deviceId?: string | undefined;
   connection(): ConnectionState;
+  /** Tries the server again now, instead of after the wait between two attempts. */
+  reconnect?(): Promise<void>;
   machines(): Machine[];
   threads(): ThreadSummary[];
   thread(threadId: ThreadId): ThreadSnapshot | undefined;
+  /** Whether the list of threads is still on its way after a connection. */
+  threadsLoading?(): boolean;
   /** Whether the thread was deleted for good, here or on another device. */
   isThreadDeleted?(threadId: ThreadId): boolean;
   /** Whether messages of the thread are still being fetched, or could not be read on this device. */
   isThreadIncomplete?(threadId: ThreadId): boolean;
+  /** The user is looking at this thread, so its messages are fetched before those of other threads. */
+  threadOpened?(threadId: ThreadId): void;
   attentionItems(): AttentionItem[];
   subtasks(): SubtaskItem[];
   /** Tasks that other machines sent and that were not decided when this was read. */
@@ -858,14 +1232,42 @@ export interface BosunDataSource {
   /** Signs one decision. With `remember` the target treats every later task of that machine the same way. */
   decideIncomingTask?(id: string, decision: IncomingTaskDecision, remember: boolean): Promise<IncomingTaskOutcome>;
   usage(filter: UsageFilter): UsageSnapshot;
+  /** The days of the last year with usage. Empty when no machine reports them. */
+  usageCalendar?(filter: Omit<UsageFilter, "range">): UsageCalendarDay[];
   devices(): DeviceRosterItem[];
-  pendingDeviceJoins?(): PendingDeviceJoin[];
-  respondDeviceJoin?(id: string, approve: boolean): Promise<void>;
+  /** What this client knows about the person who signed in. */
+  account?(): AccountProfile;
+  /** Lists and changes the ways to sign in. Absent where nobody signed in. */
+  readonly loginMethods?: LoginMethodsPort | undefined;
+  /** The account's own S3 storage. Absent where this client can't change it. */
+  readonly storage?: UserS3StoragePort | undefined;
+  /** Publishes artifacts as public websites. Only in the desktop app. */
+  readonly websites?: WebsitePublishPort | undefined;
+  /** The daemon on this computer. Absent where there is none to ask. */
+  readonly nativeHistory?: NativeHistoryPort | undefined;
+  /** Opens projects in the editors of this computer. Absent outside of the desktop app. */
+  readonly editors?: EditorPort | undefined;
+  /** Absent without an account. */
+  readonly machineTools?: MachineTools | undefined;
+  renameMachine?(machineId: MachineId, name: string): Promise<void>;
+  /** Signs a device out of the account for good. */
+  removeDevice?: ((device: string) => Promise<DeviceRemovalOutcome>) | undefined;
   /** Set in the desktop app while this computer could run tasks for the account and does not yet. */
   localMachineOffer?(): LocalMachineOffer | null;
+  /** The app is connected to its own computer only, because the server does not answer. */
+  serverAway?(): boolean;
+  localMachine?(): LocalMachineInfo | null;
   /** `true` installs the background service and adds this computer to the account. */
   answerLocalMachineOffer?(allow: boolean): Promise<void>;
-  inviteMachine?(signal?: AbortSignal): Promise<MachineInviteHandle>;
+  /** Updates the background service at once, which ends its turns and terminals. */
+  updateLocalMachine?(): Promise<void>;
+  /** Takes this computer out of the account it is in, and adds it to the one signed in to here. */
+  switchLocalMachineAccount?(): Promise<void>;
+  /** The desktop app has not shown the agents of this computer yet. */
+  agentSetupPending?(): boolean;
+  finishAgentSetup?(): Promise<void>;
+  setRuntimeEnabled?(machineId: MachineId, runtime: RuntimeId, enabled: boolean): Promise<void>;
+  inviteMachine?: ((signal?: AbortSignal) => Promise<MachineInviteHandle>) | undefined;
   refreshMachines?(): Promise<void>;
   subscribe(listener: (event: DataEvent) => void): () => void;
 
@@ -894,20 +1296,48 @@ export interface BosunDataSource {
   ): Promise<void>;
   provideSecret(threadId: ThreadId, itemId: string, value: string, delivery: SecretDelivery): Promise<void>;
   declineSecret(threadId: ThreadId, itemId: string): Promise<void>;
+  /** Has the machine delete a provided secret before its time. */
+  deleteSecret?(threadId: ThreadId, itemId: string): Promise<void>;
 
-  replyToSubtask(subtaskId: string, text: string): Promise<void>;
+  replyToSubtask(subtaskId: string, text: string, question?: string): Promise<void>;
   approveSubtask(subtaskId: string, decision: "approve_once" | "decline"): Promise<void>;
   cancelSubtask(subtaskId: string): Promise<void>;
   retrySubtask?(subtaskId: string): Promise<void>;
+  /** Resolves with whether the work goes on right now. */
+  resumeLimit?(input: LimitResumeInput): Promise<boolean>;
+  /** Moves a subtask to another place or gives its attempt up. A preview resolves with what would go along. */
+  moveSubtask?(command: TaskClientCommand): Promise<HandoffPreview | undefined>;
+  /** Absent while the settings of the account are not known. */
+  usageLimitChoice?(): UsageLimitChoice | undefined;
+  setUsageLimitChoice?(change: Partial<UsageLimitChoice>): Promise<void>;
   openArtifactExternal?(threadId: ThreadId, artifactId: string): Promise<void>;
   loadArtifactPreview?(threadId: ThreadId, artifactId: string): Promise<void>;
+  /** All files of a site whose preview was loaded, for its other pages and for 导出文件. */
+  artifactSite?(threadId: ThreadId, artifactId: string): ArtifactSite | undefined;
+  /** Sends what the page of an artifact wants to say to its thread. */
+  replyArtifact?(threadId: ThreadId, reply: ArtifactReply): Promise<ArtifactReplyReceipt>;
+  /** Deletes an artifact on all devices. */
+  deleteArtifact?(threadId: ThreadId, artifactId: string): Promise<void>;
 
   /** Throws `ThreadCreatedError` when the thread was created and only its first message failed. */
   createThread(input: CreateThreadInput): Promise<ThreadId>;
+  /** Starts a new thread from a message of another one. Asking again after no answer goes on with the same request. */
+  forkThread?(input: ForkThreadInput): Promise<ThreadId>;
+  /** What to do when nobody can tell whether the first turn of a fork got the excerpt. */
+  settleFork?(threadId: ThreadId, item: string, attempt: string, choice: ForkSeedChoice): Promise<void>;
   /** Opens the home folder of a machine, or moves on from a page it returned. A page expires after a few minutes. */
   browseFolders?(machineId: MachineId, navigation?: FolderNavigation): Promise<ProjectFolders>;
   /** Registers the folder a page shows. Returns its project ID, also when it was registered before. */
   addFolder?(machineId: MachineId, folder: string): Promise<string>;
+  /** Keeps this computer awake while an agent works on it, or lets it sleep. Fails when the system refuses. */
+  readonly keepAwake?: ((on: boolean) => Promise<void>) | undefined;
+  /** Removes the background service of this app, shows the app in Finder and quits it. */
+  readonly uninstall?: (() => Promise<void>) | undefined;
+  /**
+   * Shows the system's folder chooser of this computer and registers what the person picks. `machineId` is this computer.
+   * Returns `undefined` when they pick nothing.
+   */
+  readonly chooseLocalFolder?: ((machineId: MachineId) => Promise<string | undefined>) | undefined;
   /** Registers one of the machine's `discovered` directories. */
   addDiscovered?(machineId: MachineId, candidate: string): Promise<string>;
   /** Clones `remote` into a new directory `name` inside the folder a page shows, and registers it. */
@@ -923,6 +1353,22 @@ export interface BosunDataSource {
   setThreadBrief?(threadId: ThreadId, edit: ThreadBriefEdit): Promise<void>;
   /** Adds a ticket (`rev` 0) or changes one. Fails with `conflict` when `rev` is no longer the current one. */
   saveTicket?(chatId: ThreadId, edit: ProjectTicketEdit): Promise<void>;
+  /** Names a thread on every device. */
+  setThreadTitle?(threadId: ThreadId, title: string): Promise<void>;
+  /** `null` takes the key away. */
+  setThreadTicketKey?(threadId: ThreadId, key: string | null): Promise<void>;
+  /** Whether the server and the machine of the thread can delete it for good. */
+  canDeleteThread?(threadId: ThreadId): boolean;
+  /** Deletes the thread for good, on every device. Resolves only once its machine said that it is gone. */
+  deleteThread?(threadId: ThreadId): Promise<void>;
+  /** Says how far a task is, on every device. `null` leaves it to what its thread does. See `setTaskDone`. */
+  setThreadWorkStatus?(threadId: ThreadId, status: WorkStatus | null): Promise<void>;
+  /** Puts a task into one of the person's own groups, or takes it out. See `setTaskGroup`. */
+  setThreadGroup?(threadId: ThreadId, group: string | null): Promise<void>;
+  /** The same two for a ticket, which has no thread yet. */
+  setTicketMark?(chatId: ThreadId, ticketId: string, mark: TicketMark): Promise<void>;
+  /** Shows the account's other devices what is typed here and not sent. `null` takes it back. */
+  publishDraft?(threadId: ThreadId, text: string | null): Promise<void>;
   /** Deletes a ticket that was not started. */
   deleteTicket?(chatId: ThreadId, ticketId: string): Promise<void>;
   /** Links two Threads, or removes the link. Resolves once one of their machines, if one is online, recorded it. */
@@ -935,7 +1381,8 @@ export interface BosunDataSource {
   finishMove?(threadId: ThreadId): Promise<MoveThreadResult>;
   /** Gives the thread back to its machine. Fails while the new thread may still appear. */
   cancelMove?(threadId: ThreadId): Promise<void>;
-  setThreadModel(threadId: ThreadId, choice: ModelChoice): Promise<void>;
+  /** A thread that waits at a usage limit changes its runtime only when `pauseId` names that pause, which ends it. */
+  setThreadModel(threadId: ThreadId, choice: ModelChoice, pauseId?: string): Promise<void>;
   setThreadPermissionMode(threadId: ThreadId, mode: PermissionMode): Promise<void>;
   markThreadRead?(threadId: ThreadId): Promise<void>;
   setThreadPinned?(threadId: ThreadId, pinned: boolean): Promise<void>;
@@ -943,17 +1390,41 @@ export interface BosunDataSource {
   /** Changes one part of the machine's rules for tasks from other machines. Fails when they changed meanwhile. */
   setTaskPolicy?(machineId: MachineId, edit: TaskPolicyEdit): Promise<void>;
   setDevelopmentPorts?(machineId: MachineId, enabled: boolean): Promise<void>;
+  setTerminalsAllowed?(machineId: MachineId, allowed: boolean): Promise<void>;
+  /** Opens terminals on the machine of a thread. */
+  readonly terminals?: TerminalTransport | undefined;
   /** False when the service has no way for this client to talk to a machine directly. */
   readonly reachesDevelopmentServers?: boolean;
-  developmentServers?(threadId: ThreadId): Promise<DevelopmentServer[]>;
+  readonly developmentServers?: ((threadId: ThreadId) => Promise<DevelopmentServer[]>) | undefined;
   /** Reads the start page of a server on another computer once. */
-  readDevelopmentServer?(threadId: ThreadId, server: DevelopmentServer): Promise<DevelopmentServerPage>;
-  stopDevelopmentServer?(threadId: ThreadId, server: DevelopmentServer): Promise<void>;
+  readonly readDevelopmentServer?: ((threadId: ThreadId, server: DevelopmentServer) => Promise<DevelopmentServerPage>) | undefined;
+  readonly stopDevelopmentServer?: ((threadId: ThreadId, server: DevelopmentServer) => Promise<void>) | undefined;
+  /** Pull requests and issues of the thread's repository, read by its machine. */
+  readonly githubPreviews?: GitHubPreviewSource | undefined;
+  /** Squash merges the pull request at this commit. False when the thread's own record of it does not allow that. */
+  mergePullRequest?(threadId: ThreadId, target: PrDiffTarget): Promise<boolean>;
+  /** Switches the thread's folder to the pull request at this commit. `machineId` is the machine the person confirmed. */
+  checkoutPullRequest?(threadId: ThreadId, machineId: MachineId, target: PrDiffTarget): Promise<PrCheckoutResult>;
+  /** The uncommitted changes in the thread's folder, read from the machine now. */
+  workspaceChanges?(threadId: ThreadId): Promise<WorkspaceChanges>;
+  workspaceDiff?(threadId: ThreadId, file: WorkspaceChange): Promise<WorkspaceFileDiff>;
+  /** The files of the thread's project, read from its machine. A `truncated` directory is listed by its own path. */
+  listFiles?(threadId: ThreadId, path?: string): Promise<FileNode[]>;
+  readFile?(threadId: ThreadId, path: string): Promise<ProjectFile>;
+  /** Reads an image of the project as it is, up to 32 MB. */
+  readProjectImage?(threadId: ThreadId, path: string): Promise<Uint8Array>;
+  /** Reads a file that came with a message or that a tool made. Its error says why there is none. */
+  readAttachment?(threadId: ThreadId, itemId: string, attachmentId: string): Promise<Uint8Array>;
+  /** Saves a file to the downloads of this device. Left out where the browser does it. */
+  saveFile?(name: string, bytes: Uint8Array): Promise<void>;
   setWorkspaceCleanup(machineId: MachineId, after: WorkspaceCleanupAfter): Promise<void>;
   refreshUsage(machineId?: MachineId): Promise<void>;
   /** Lets a machine read the history and quota of these agents, on top of those it may read already. */
-  allowUsage?(machineId: MachineId, runtimes: readonly RuntimeId[]): Promise<void>;
+  allowUsage?(machineId: MachineId, runtimes: readonly RuntimeId[], allowed?: boolean): Promise<void>;
   refreshRuntimes?(machineId: MachineId): Promise<void>;
+  /** Switches an agent on or off on a machine, for every device of the account. */
+  setRuntimeEnabled?(machineId: MachineId, runtime: RuntimeId, enabled: boolean): Promise<void>;
+  setRuntimeUpdateChecks?(machineId: MachineId, enabled: boolean): Promise<void>;
   getWebPushCapability?(): { supported: boolean; vapidPublicKey?: string };
   getRegisteredWebPush?(): WebPushRegistrationPayload | null;
   isWebPushSessionStale?(): boolean;
@@ -969,6 +1440,8 @@ export interface BosunDataSource {
   cancelWake?(jobId: string): Promise<void>;
   deleteWake?(jobId: string): Promise<void>;
 
+  /** Reads the plans, decisions, webhooks and shared browsers of the machines again. */
+  refreshAutomation?(machineId?: MachineId): Promise<void>;
   webhookBindings?(): WebhookBindingRecord[];
   createWebhook?(input: CreateWebhookInput): Promise<WebhookBindingRecord>;
   ingestWebhook?(input: IngestWebhookInput): Promise<WebhookIngestOutcomeRecord>;
@@ -1006,6 +1479,8 @@ export interface BosunDataSource {
   cancelDeliveryWatch?(watchId: string): Promise<void>;
 
   browserShares?(): BrowserShareSessionRecord[];
+  /** The tabs on a machine that can be shared now. Undefined until it has answered. */
+  browserTabs?(machineId: MachineId): readonly BrowserTab[] | undefined;
   createBrowserShare?(input: CreateBrowserShareInput): Promise<BrowserShareSessionRecord>;
   revokeBrowserShare?(sessionId: string, reason?: string): Promise<void>;
 

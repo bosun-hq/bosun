@@ -109,7 +109,7 @@ describe("search in a project", () => {
     expect(screen.queryByTestId("task-row:thr_web_push")).not.toBeInTheDocument();
     const hit = screen.getByTestId("project-search-hit:thr_mobile_tabs:itm_mt_a1");
     expect(hit).toHaveTextContent("移动端安全区域与统一分段控件校准");
-    expect(hit).toHaveTextContent("Agent 的消息 · MacBook Pro");
+    expect(hit).toHaveTextContent("智能体的消息 · MacBook Pro");
     expect(hit.querySelector("mark")).toHaveTextContent("选中滑块");
     fireEvent.click(hit);
     expect(current()).toBe("thr_mobile_tabs");

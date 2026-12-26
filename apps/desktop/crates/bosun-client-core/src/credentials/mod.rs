@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::RwLock;
+use bosun_protocol::{DeviceIdentity, DeviceRole, export_device, import_device};
 use thiserror::Error;
 pub use zeroize::Zeroizing;
 
@@ -40,18 +41,24 @@ pub enum CredentialKey {
     /// `(relay, account)` pair, used to cleanly revoke stale self-enrollments on re-login without
     /// ever touching other devices.
     SelfDevices(String),
+    /// The client keys that this computer uses in an account. They stay after a sign-out, so that
+    /// signing in again does not add another device to the account.
+    AccountDevice(String),
     /// Signed-out local-mode client keys, isolated from cloud enrollment credentials.
     LocalModeDevice(String),
     WebsitePublish(String),
     Notification,
     /// Host-owned keys such as the SQLCipher database key.
     Host(String),
+    /// The same credential for another profile of the app (`profiles.rs`), under a name of its own.
+    InProfile { key: Box<CredentialKey>, account: String },
 }
 
 impl CredentialKey {
     /// Logical service namespace matching the Bosun client convention.
     pub fn service(&self) -> &'static str {
         let (release, development, staging) = match self {
+            Self::InProfile { key, .. } => return key.service(),
             Self::DeviceSigning
             | Self::DeviceEncryption
             | Self::FirstDeviceEnrollment
@@ -77,6 +84,11 @@ impl CredentialKey {
                 "dev.bosun.self-devices",
                 "dev.bosun.dev.self-devices",
                 "dev.bosun.staging.self-devices",
+            ),
+            Self::AccountDevice(_) => (
+                "dev.bosun.account-device-keys",
+                "dev.bosun.dev.account-device-keys",
+                "dev.bosun.staging.account-device-keys",
             ),
             Self::LocalModeDevice(_) => (
                 "dev.bosun.local-device-keys",
@@ -121,10 +133,12 @@ impl CredentialKey {
             | Self::RecoverySync(k)
             | Self::LocalRecoverySync(k)
             | Self::SelfDevices(k)
+            | Self::AccountDevice(k)
             | Self::LocalModeDevice(k)
             | Self::WebsitePublish(k) => k.as_str(),
             Self::Notification => "notification-key",
             Self::Host(k) => k.as_str(),
+            Self::InProfile { account, .. } => account,
         }
     }
 
@@ -135,7 +149,10 @@ impl CredentialKey {
 
     /// Whether this key is a host-only database or internal key.
     pub fn is_host(&self) -> bool {
-        matches!(self, Self::Host(_))
+        match self {
+            Self::InProfile { key, .. } => key.is_host(),
+            other => matches!(other, Self::Host(_)),
+        }
     }
 
     pub fn sqlcipher_key() -> Self {
@@ -195,6 +212,23 @@ pub trait CredentialStore: Send + Sync {
     fn get_bytes(&self, key: &CredentialKey) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialError>;
     fn set_bytes(&self, key: &CredentialKey, value: &[u8]) -> Result<(), CredentialError>;
     fn delete(&self, key: &CredentialKey) -> Result<(), CredentialError>;
+
+    /// The same as `get_bytes`, and the system may ask the person whether this build may read the secret.
+    /// Only for something the person just asked for. It waits for their answer.
+    fn get_bytes_asking(&self, key: &CredentialKey) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialError> {
+        self.get_bytes(key)
+    }
+
+    /// The client keys for an account in the newest profile of the app before `before`, or before this one
+    /// (`profiles.rs`), with the number of that profile. It asks as `get_bytes_asking` does.
+    fn earlier_device(
+        &self,
+        _relay_url: &str,
+        _account_id: &str,
+        _before: Option<u32>,
+    ) -> Result<Option<(u32, DeviceIdentity)>, CredentialError> {
+        Ok(None)
+    }
 }
 
 /// OS-native credential store (macOS Keychain, Linux Secret Service / encrypted file fallback).
@@ -248,6 +282,12 @@ impl CredentialStore for OsCredentialStore {
             let _ = key;
             Err(CredentialError::UnsupportedPlatform)
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn get_bytes_asking(&self, key: &CredentialKey) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialError> {
+        key.validate()?;
+        macos::get_asking(key).map(|v| v.map(Zeroizing::new))
     }
 
     fn set_bytes(&self, key: &CredentialKey, value: &[u8]) -> Result<(), CredentialError> {
@@ -339,7 +379,7 @@ pub fn clear_recovery_sync(creds: &dyn CredentialStore, account_id: &str) {
     let _ = creds.delete(&CredentialKey::LocalRecoverySync(slot));
 }
 
-fn self_devices_slot(relay_url: &str, account_id: &str) -> String {
+pub(crate) fn self_devices_slot(relay_url: &str, account_id: &str) -> String {
     let mut input = Vec::new();
     input.extend_from_slice(b"bosun/self-devices/v1\0");
     input.extend_from_slice(relay_url.trim().as_bytes());
@@ -406,6 +446,33 @@ pub fn add_self_device(
         ids.push(device_id.to_owned());
         set_self_devices(creds, relay_url, account_id, &ids);
     }
+}
+
+/// The client identity that this computer uses in `account_id`, if it was in that account before.
+pub fn load_account_device(creds: &dyn CredentialStore, relay_url: &str, account_id: &str) -> Option<DeviceIdentity> {
+    let slot = self_devices_slot(relay_url, account_id);
+    let bytes = creds.get_bytes(&CredentialKey::AccountDevice(slot)).ok().flatten()?;
+    parse_account_device(&bytes)
+}
+
+pub(crate) fn parse_account_device(bytes: &[u8]) -> Option<DeviceIdentity> {
+    let device = import_device(&serde_json::from_slice(bytes).ok()?).ok()?;
+    (device.role == DeviceRole::Client).then_some(device)
+}
+
+pub fn save_account_device(
+    creds: &dyn CredentialStore,
+    relay_url: &str,
+    account_id: &str,
+    device: &DeviceIdentity,
+) -> Result<(), CredentialError> {
+    let bytes = Zeroizing::new(serde_json::to_vec(&export_device(device)).map_err(|_| CredentialError::Unreadable)?);
+    creds.set_bytes(&CredentialKey::AccountDevice(self_devices_slot(relay_url, account_id)), &bytes)
+}
+
+/// The account removed this identity, so it can never be used there again.
+pub fn forget_account_device(creds: &dyn CredentialStore, relay_url: &str, account_id: &str) {
+    let _ = creds.delete(&CredentialKey::AccountDevice(self_devices_slot(relay_url, account_id)));
 }
 
 /// Thread-safe in-memory credential store with zeroized values (for unit/integration tests and demo mode).

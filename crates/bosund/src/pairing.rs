@@ -20,9 +20,9 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::crypto::{
     b64u, base32_encode, canonical_bytes, from_b64u, hkdf_sha256, is_account_id, random_bytes, sha256_parts,
-    xchacha20poly1305_open, xchacha20poly1305_seal, DeviceIdentity,
+    xchacha20poly1305_open, xchacha20poly1305_seal, DeviceIdentity, DeviceRole,
 };
-use crate::identity_ext::{parse_checkpoint, IdentityError, JoinRequest, ListCheckpoint};
+use crate::identity_ext::{parse_checkpoint, verify_join_request, IdentityError, JoinRequest, ListCheckpoint};
 use crate::upgrade::{is_relay_loopback, parse_relay_url, ParsedRelayUrl};
 
 pub(crate) const PAIR_TTL_MS: i64 = 300_000;
@@ -276,15 +276,25 @@ impl CPace {
         Self { scalar, share, sid }
     }
 
+    /// The key shared with the joiner, on the sponsor's side.
+    fn finish_as_sponsor(self, joiner: &[u8]) -> Result<[u8; 64]> {
+        let shared = self.shared_point(joiner)?;
+        Ok(Sha512::digest(length_values(&[DSI_ISK, &self.sid, &shared, joiner, b"", &self.share, b""])).into())
+    }
+
     /// The key shared with the sponsor. The joiner is always the initiator.
     fn finish(self, peer: &[u8], own_data: &[u8], peer_data: &[u8]) -> Result<[u8; 64]> {
+        let shared = self.shared_point(peer)?;
+        Ok(Sha512::digest(length_values(&[DSI_ISK, &self.sid, &shared, &self.share, own_data, peer, peer_data])).into())
+    }
+
+    fn shared_point(&self, peer: &[u8]) -> Result<[u8; 32]> {
         let point = CompressedRistretto::from_slice(peer)
             .ok()
             .and_then(|share| share.decompress())
             .filter(|point| !point.is_identity())
             .ok_or_else(|| PairError::new("bad_share", "invalid CPace share"))?;
-        let shared = (point * self.scalar).compress().to_bytes();
-        Ok(Sha512::digest(length_values(&[DSI_ISK, &self.sid, &shared, &self.share, own_data, peer, peer_data])).into())
+        Ok((point * self.scalar).compress().to_bytes())
     }
 }
 
@@ -321,6 +331,11 @@ impl Channel {
             sent: 0,
             received: 0,
         }
+    }
+
+    fn sponsor(isk: &[u8]) -> Self {
+        let joiner = Self::joiner(isk);
+        Self { send_key: joiner.receive_key, receive_key: joiner.send_key, ..joiner }
     }
 
     fn seal(&mut self, plain: &[u8]) -> Result<Vec<u8>> {
@@ -666,7 +681,7 @@ impl<P: JoinPrompts> Joiner<'_, P> {
             return cpace.finish(&room.receive().await?, b"", b"");
         }
         // The commitment keeps the other side from choosing a share that gives chosen digits.
-        room.send(&sha256_parts(&[b"bosun/pair-commit/v0", &share])).await?;
+        room.send(&share_commitment(&share)).await?;
         let peer = room.receive().await?;
         let isk = cpace.finish(&peer, b"", b"")?;
         room.send(&share).await?;
@@ -678,14 +693,7 @@ impl<P: JoinPrompts> Joiner<'_, P> {
             PairMode::SignIn { account, .. } => (Some(account), Some(&self.device.device)),
             _ => (None, None),
         };
-        let mut context = json!({
-            "v": 0, "t": "pair_ci", "mode": mode.name(), "relay": self.relay.origin(), "rv": b64u(mode.rv()),
-            "account": account, "joiner": joiner,
-        });
-        if proto == 1 {
-            context["proto"] = json!(1);
-        }
-        canonical_bytes(&context).map_err(|err| PairError::invalid(err.to_string()))
+        pair_context(mode.name(), self.relay, mode.rv(), account.map(String::as_str), joiner.map(String::as_str), proto)
     }
 
     /// An invitation gets one attempt, also after a restart, so nobody can guess at it repeatedly.
@@ -707,6 +715,130 @@ impl<P: JoinPrompts> Joiner<'_, P> {
             Ok(1) => Ok(()),
             Ok(_) => Err(PairError::new("rv_busy", "this invitation was used already")),
             Err(err) => Err(PairError::new("storage", format!("could not record the invitation: {err}"))),
+        }
+    }
+}
+
+fn share_commitment(share: &[u8]) -> [u8; 32] {
+    sha256_parts(&[b"bosun/pair-commit/v0", share])
+}
+
+fn pair_context(
+    mode: &str,
+    relay: &ParsedRelayUrl,
+    rv: &[u8],
+    account: Option<&str>,
+    joiner: Option<&str>,
+    proto: u8,
+) -> Result<Vec<u8>> {
+    let mut context = json!({
+        "v": 0, "t": "pair_ci", "mode": mode, "relay": relay.origin(), "rv": b64u(rv),
+        "account": account, "joiner": joiner,
+    });
+    if proto == 1 {
+        context["proto"] = json!(1);
+    }
+    canonical_bytes(&context).map_err(|err| PairError::invalid(err.to_string()))
+}
+
+// ---- sponsoring ----
+
+/// A device that signed in to the account and announced itself in the room `rv`.
+pub(crate) struct Announced {
+    pub(crate) rv: Vec<u8>,
+    pub(crate) account: String,
+    pub(crate) device: String,
+    pub(crate) role: DeviceRole,
+}
+
+/// The account's side of a sign-in: the key exchange that the joiner runs, without anybody to ask.
+/// The joiner has shown the account service its sign-in, and the exchange is bound to the account,
+/// the room and the device id that the service announced.
+pub(crate) struct Sponsor {
+    room: Room,
+    channel: Channel,
+    joining: Announced,
+}
+
+impl Sponsor {
+    pub(crate) async fn enter(relay: &ParsedRelayUrl, joining: Announced) -> Result<Self> {
+        let mut room = Room::join(relay, &joining.rv, 1).await?;
+        let context = pair_context("sas", relay, &joining.rv, Some(&joining.account), Some(&joining.device), room.proto)?;
+        let cpace = CPace::start(b"", &context, session_id(&joining.rv));
+        let commitment = room.receive().await?;
+        room.send(&cpace.share).await?;
+        let share = room.receive().await?;
+        if commitment != share_commitment(&share) {
+            return Err(PairError::new("bad_share", "the pairing share does not match its commitment"));
+        }
+        let channel = Channel::sponsor(&cpace.finish_as_sponsor(&share)?);
+        let mut sponsor = Self { room, channel, joining };
+        if sponsor.room.proto == 1 {
+            let preview = sponsor.expect("join_preview").await?;
+            sponsor.check_joiner(&preview).await?;
+        }
+        Ok(sponsor)
+    }
+
+    /// Tells the joiner which account this is, and returns its signed request to join that account.
+    pub(crate) async fn offer(&mut self, checkpoint: &ListCheckpoint, relay: &ParsedRelayUrl) -> Result<JoinRequest> {
+        let account = self.joining.account.clone();
+        self.send(json!({ "t": "pair_offer", "account": account, "ckpt": checkpoint, "relay": relay.endpoint() })).await?;
+        let request = self.expect("join_request").await?;
+        self.check_joiner(&request).await?;
+        if request["account"] != account.as_str() {
+            return self.refuse("wrong_account").await;
+        }
+        let text = |field: &str| request[field].as_str().unwrap_or_default().to_owned();
+        let request = JoinRequest {
+            device: text("device"), role: self.joining.role, sign: text("sign"), box_key: text("box"), proof: text("proof"),
+        };
+        if verify_join_request(&account, &request).is_err() {
+            return self.refuse("bad_proof").await;
+        }
+        Ok(request)
+    }
+
+    pub(crate) async fn done(&mut self, checkpoint: &ListCheckpoint) -> Result<()> {
+        self.send(json!({ "t": "pair_done", "account": self.joining.account, "ckpt": checkpoint })).await
+    }
+
+    pub(crate) async fn abort(mut self, reason: &str) {
+        let reason = if is_error_code(reason) { reason } else { "failed" };
+        let _ = self.send(json!({ "t": "pair_abort", "reason": reason })).await;
+        self.room.close().await;
+    }
+
+    pub(crate) async fn close(self) {
+        self.room.close().await;
+    }
+
+    /// Both messages name the joiner, and only the announced device gets the account's keys.
+    async fn check_joiner(&mut self, message: &Value) -> Result<()> {
+        if message["device"] != self.joining.device.as_str() || message["role"] != json!(self.joining.role) {
+            return self.refuse("wrong_device").await;
+        }
+        Ok(())
+    }
+
+    async fn refuse<T>(&mut self, code: &str) -> Result<T> {
+        let _ = self.send(json!({ "t": "pair_abort", "reason": code })).await;
+        Err(PairError::new(code, "the joining device did not prove who it is"))
+    }
+
+    async fn send(&mut self, message: Value) -> Result<()> {
+        let plain = canonical_bytes(&message).map_err(|err| PairError::invalid(err.to_string()))?;
+        let sealed = self.channel.seal(&plain)?;
+        self.room.send(&sealed).await
+    }
+
+    async fn expect(&mut self, kind: &str) -> Result<Value> {
+        let plain = self.channel.open(&self.room.receive().await?)?;
+        let message: Value = serde_json::from_slice(&plain).map_err(|_| PairError::invalid("invalid pairing message"))?;
+        match message["t"].as_str() {
+            Some(t) if t == kind => Ok(message),
+            Some("pair_abort") => Err(PairError::new("declined", "the joining device stopped")),
+            _ => Err(PairError::invalid("unexpected pairing message")),
         }
     }
 }

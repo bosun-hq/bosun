@@ -16,6 +16,9 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 #[cfg(unix)]
+use crate::state::LocalDaemonWork;
+
+#[cfg(unix)]
 use {
     socket2::{Domain, SockAddr, Socket, Type},
     std::{
@@ -33,8 +36,9 @@ use {
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const LOCAL_PAIR_MAX_BYTES: usize = 65_536;
-const LOCAL_RELAY_MAX_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const LOCAL_RELAY_MAX_BYTES: usize = 2 * 1024 * 1024;
 const COMMAND_FILE: &str = "editor-command.json";
+const COMMAND_MAX_BYTES: u64 = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum EditorError {
@@ -58,6 +62,7 @@ pub enum EditorError {
 #[serde(rename_all = "snake_case")]
 pub enum EditorId {
     Cursor,
+    #[serde(rename = "vscode")]
     VsCode,
     Zed,
     Xcode,
@@ -134,7 +139,16 @@ pub struct LocalDaemonStatus {
     /// The daemon waits on `pair.sock` for an account to join.
     #[serde(default)]
     pub can_pair: bool,
+    /// What the daemon was built from.
+    #[serde(default)]
+    pub commit: Option<String>,
     pub socket_path: Option<PathBuf>,
+    /// It is there and gives no answer.
+    #[serde(default)]
+    pub silent: bool,
+    /// It is there and hangs up on this app. Daemons up to 0.1.4-rc.10 do that to an app with another signature.
+    #[serde(default)]
+    pub refuses: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,9 +166,26 @@ pub struct EditorDiscovery {
 #[serde(rename_all = "camelCase")]
 pub struct LocalOpenRequest {
     pub machine_id: String,
-    pub editor: EditorId,
+    pub editor: LocalOpener,
+    /// The folder of the project. `path` is this folder or something inside it.
+    pub root: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<u32>,
+}
+
+/// What the daemon on this computer opens a path with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LocalOpener {
+    VsCode,
+    Cursor,
+    Zed,
+    Xcode,
+    /// The command in `COMMAND_FILE`.
+    Custom,
+    /// Finder or the file manager.
+    Reveal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,7 +222,7 @@ pub fn discover_editors() -> EditorDiscovery {
     let daemon = probe_local_daemon();
     let custom_command = state_home
         .as_deref()
-        .and_then(|dir| read_owner_file(&dir.join(COMMAND_FILE), 16 * 1024));
+        .and_then(|dir| read_owner_file(&dir.join(COMMAND_FILE), COMMAND_MAX_BYTES));
 
     let xcode = if cfg!(target_os = "macos") {
         locate_program(&[], "Xcode.app/Contents/Developer/usr/bin/xed")
@@ -291,12 +322,7 @@ pub fn open_via_local_daemon(request: &LocalOpenRequest) -> Result<(), EditorErr
         }
         let stream = connect_editor_socket(&info.state_dir, info.pid)
             .ok_or(EditorError::DaemonUnavailable)?;
-        let body = json!({
-            "machineId": request.machine_id,
-            "editor": request.editor,
-            "path": request.path,
-            "line": request.line,
-        });
+        let body = serde_json::to_value(request).map_err(|err| EditorError::Io(err.to_string()))?;
         match post_open(stream, &body, Duration::from_secs(5)) {
             Some(204) => Ok(()),
             Some(403) => Err(EditorError::WrongMachine),
@@ -312,6 +338,64 @@ pub fn open_via_local_daemon(request: &LocalOpenRequest) -> Result<(), EditorErr
         let _ = request;
         Err(EditorError::DaemonUnavailable)
     }
+}
+
+/// Keeps the user's own command for opening files, where the daemon reads it.
+pub fn save_custom_editor(command: &[String]) -> Result<(), EditorError> {
+    let dir = daemon_state_home().ok_or(EditorError::DaemonUnavailable)?;
+    save_custom_editor_in(&dir, command)
+}
+
+fn save_custom_editor_in(dir: &Path, command: &[String]) -> Result<(), EditorError> {
+    let failed = |err: std::io::Error| EditorError::Io(err.to_string());
+    let bytes = serde_json::to_vec(command).map_err(|err| EditorError::Io(err.to_string()))?;
+    if command.is_empty() || bytes.len() as u64 > COMMAND_MAX_BYTES {
+        return Err(EditorError::Io("the command is empty or too long".into()));
+    }
+    // The daemon made its folder private. Without one there is nothing that would run the command.
+    if !fs::symlink_metadata(dir).map_err(failed)?.is_dir() {
+        return Err(EditorError::DaemonUnavailable);
+    }
+    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(failed)?;
+    file.write_all(&bytes).map_err(failed)?;
+    file.persist(dir.join(COMMAND_FILE)).map_err(|err| failed(err.error))?;
+    Ok(())
+}
+
+/// The addresses that make an editor open a project over SSH. No other address goes to the system from here.
+const REMOTE_EDITOR_ADDRESSES: [&str; 4] = [
+    "vscode://vscode-remote/ssh-remote+",
+    "cursor://vscode-remote/ssh-remote+",
+    "zed://ssh/",
+    "jetbrains-gateway://connect#type=ssh&",
+];
+
+fn is_remote_editor_address(url: &str) -> bool {
+    url.len() <= 8192
+        && url.bytes().all(|byte| byte.is_ascii_graphic())
+        && REMOTE_EDITOR_ADDRESSES.iter().any(|start| url.starts_with(start))
+}
+
+/// Hands the address of a project on another machine to the editor that is registered for it.
+pub fn open_remote_editor(url: &str) -> Result<(), EditorError> {
+    if !is_remote_editor_address(url) {
+        return Err(EditorError::PathUnavailable);
+    }
+    let mut command = if cfg!(target_os = "macos") {
+        let mut open = Command::new("/usr/bin/open");
+        open.arg("--");
+        open
+    } else {
+        Command::new("xdg-open")
+    };
+    let status = command
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|err| EditorError::LaunchFailed(err.to_string()))?;
+    if status.success() { Ok(()) } else { Err(EditorError::LaunchFailed("no program opens this address".into())) }
 }
 
 /// Starts (or kickstarts) the local `bosund` user service if installed.
@@ -345,6 +429,27 @@ pub fn resolve_local_socket_dir(explicit_dir: Option<&Path>) -> Option<PathBuf> 
         return None;
     }
     run_directory()
+}
+
+/// Whether macOS runs the app of `cli` from a place that is gone later: the copy it makes of an app that was opened
+/// where it was downloaded, or a disk image.
+pub(crate) fn is_misplaced(cli: &Path) -> bool {
+    let path = fs::canonicalize(cli).unwrap_or_else(|_| cli.to_path_buf());
+    path.components().any(|part| part.as_os_str() == "AppTranslocation")
+        || (path.starts_with("/Volumes") && is_read_only(&path))
+}
+
+#[cfg(unix)]
+fn is_read_only(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
+    let mut info = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    unsafe { libc::statvfs(path.as_ptr(), info.as_mut_ptr()) == 0 && info.assume_init().f_flag & libc::ST_RDONLY != 0 }
+}
+
+#[cfg(not(unix))]
+fn is_read_only(_: &Path) -> bool {
+    false
 }
 
 /// Returns true when `path` (normalized) is a packaged macOS app helper CLI at
@@ -571,6 +676,48 @@ pub fn locate_bundled_bosun_cli(explicit_override: Option<&Path>) -> Option<Path
         .and_then(|path| canonicalize_valid_cli(&path))
 }
 
+/// Whether the daemon of this computer is a `launchd` service of the installed app.
+pub(crate) fn is_service_managed(cli: &Path, bosun_home: Option<&Path>, socket_dir: Option<&Path>) -> bool {
+    cfg!(target_os = "macos")
+        && is_app_bundle_helper_cli(cli)
+        && !should_skip_launchd_for_daemon(
+            cli,
+            bosun_home,
+            socket_dir,
+            env::var_os("BOSUN_HOME").as_deref(),
+            env::var_os("BOSUN_LOCAL_SOCKET_DIR").as_deref(),
+        )
+}
+
+/// Whether [`remove_local_service`] can remove anything: only the installed Mac app has a service of its own.
+pub fn has_local_service() -> bool {
+    locate_bundled_bosun_cli(None).is_some_and(|cli| is_service_managed(&cli, None, None))
+}
+
+/// Stops and removes the background service of this app. Returns the app, for the person to delete.
+pub fn remove_local_service() -> Result<PathBuf, EditorError> {
+    let cli = locate_bundled_bosun_cli(None)
+        .filter(|cli| is_service_managed(cli, None, None))
+        .ok_or(EditorError::DaemonUnavailable)?;
+    let output = Command::new(&cli)
+        .args(["service", "uninstall"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| EditorError::LaunchFailed(err.to_string()))?;
+    if !output.status.success() {
+        return Err(EditorError::LaunchFailed(String::from_utf8_lossy(&output.stderr).trim().to_owned()));
+    }
+    // `Bosun.app/Contents/Helpers/bosun`
+    cli.ancestors().nth(3).map(Path::to_path_buf).ok_or(EditorError::PathUnavailable)
+}
+
+/// What the daemon in this app was built from. Unknown for a development build.
+pub(crate) fn bundled_commit(cli: &Path) -> Option<String> {
+    let output = Command::new(cli).args(["version", "--json"]).stdin(Stdio::null()).output().ok()?;
+    let version: Value = serde_json::from_slice(&output.stdout).ok()?;
+    version["commit"].as_str().map(str::to_owned)
+}
+
 /// Starts the bundled Bosun daemon.
 ///
 /// - In packaged macOS app runs (no isolated `bosun_home` / `socket_dir` overrides, no
@@ -587,29 +734,21 @@ pub fn start_bundled_bosun_daemon(
 ) -> Result<Option<std::process::Child>, EditorError> {
     let resolved_cli = canonicalize_valid_cli(cli_path).ok_or(EditorError::DaemonUnavailable)?;
     let is_ts_script = resolved_cli.extension().and_then(|e| e.to_str()) == Some("ts");
-    let env_bosun_home = env::var_os("BOSUN_HOME");
-    let env_socket_dir = env::var_os("BOSUN_LOCAL_SOCKET_DIR");
-    let skip_launchd = should_skip_launchd_for_daemon(
-        &resolved_cli,
-        bosun_home,
-        socket_dir,
-        env_bosun_home.as_deref(),
-        env_socket_dir.as_deref(),
-    );
 
-    #[cfg(target_os = "macos")]
-    if !skip_launchd && is_app_bundle_helper_cli(&resolved_cli) {
-        let status = Command::new(&resolved_cli)
-            .arg("service")
-            .arg("install")
-            .arg("--bin")
+    if is_service_managed(&resolved_cli, bosun_home, socket_dir) {
+        let installed = Command::new(&resolved_cli)
+            .args(["service", "install", "--bin"])
             .arg(&resolved_cli)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if status.is_ok_and(|s| s.success()) {
-            return Ok(None);
+            .output();
+        match installed {
+            Ok(output) if output.status.success() => return Ok(None),
+            // It still runs until the computer restarts, and this app starts it again then.
+            Ok(output) => tracing::warn!(
+                reason = %String::from_utf8_lossy(&output.stderr).trim(),
+                "the background service was not installed, so the daemon starts without it"
+            ),
+            Err(err) => tracing::warn!(%err, "the background service was not installed, so the daemon starts without it"),
         }
     }
 
@@ -634,8 +773,7 @@ pub fn start_bundled_bosun_daemon(
     if let Some(sock_dir) = socket_dir {
         cmd.env("BOSUN_LOCAL_SOCKET_DIR", sock_dir);
     }
-    // Never weaken codesign peer verification for compiled binaries! Only allow unsigned peers when
-    // launching an uncompiled `.ts` script directly under `bun` in isolated dev/test harnesses.
+    // Only the TypeScript daemon, which tests start directly under `bun`, still asks for a signature.
     if is_ts_script {
         cmd.env("BOSUN_ALLOW_UNSIGNED_LOCAL_PEER", "1");
     }
@@ -646,6 +784,42 @@ pub fn start_bundled_bosun_daemon(
         .spawn()
         .map_err(|e| EditorError::LaunchFailed(e.to_string()))?;
     Ok(Some(child))
+}
+
+/// Asks the daemon on this computer whether it imports the Claude Code and Codex sessions found there.
+/// With `change` (account, device, choice) it applies the choice first. The daemon refuses one that was
+/// made for another account.
+#[cfg(unix)]
+pub fn native_history(change: Option<(&str, &str, bool)>) -> Result<Value, EditorError> {
+    let dir = resolve_local_socket_dir(None).ok_or(EditorError::LocalPairUnavailable)?;
+    native_history_at(&dir, change)
+}
+
+#[cfg(not(unix))]
+pub fn native_history(_change: Option<(&str, &str, bool)>) -> Result<Value, EditorError> {
+    Err(EditorError::LocalPairUnavailable)
+}
+
+#[cfg(unix)]
+fn native_history_at(dir: &Path, change: Option<(&str, &str, bool)>) -> Result<Value, EditorError> {
+    let request = match change {
+        None => json!({ "v": 0, "t": "native_history_get" }),
+        Some((account, device, enabled)) => {
+            json!({ "v": 0, "t": "native_history_set", "account": account, "device": device, "enabled": enabled })
+        }
+    };
+    let mut client = LocalPairClient::connect_path(&dir.join("native-history.sock"), LOCAL_PAIR_MAX_BYTES)?;
+    client.send_line(&request.to_string())?;
+    let line = client.recv_line(Duration::from_secs(5))?.ok_or(EditorError::LocalPairUnavailable)?;
+    let reply: Value = serde_json::from_str(&line).map_err(|err| EditorError::Io(err.to_string()))?;
+    match (&reply["t"], &reply["account"], &reply["device"], &reply["enabled"]) {
+        (Value::String(kind), Value::String(account), Value::String(device), Value::Bool(enabled))
+            if kind == "native_history_status" =>
+        {
+            Ok(json!({ "account": account, "device": device, "enabled": enabled }))
+        }
+        _ => Err(EditorError::LocalPairUnavailable),
+    }
 }
 
 /// Inspects the local Bosun daemon both via its verified same-UID `local-relay.sock` (`local_status`)
@@ -662,14 +836,20 @@ pub fn inspect_local_daemon(
             let sock_path = sock_dir.join("local-relay.sock");
             if let Ok(mut client) = LocalPairClient::connect_path(&sock_path, LOCAL_RELAY_MAX_BYTES) {
                 let probe = json!({ "v": 0, "t": "local_status" }).to_string();
-                if client.send_line(&probe).is_ok()
-                    && let Ok(Some(reply_line)) = client.recv_line(Duration::from_secs(2))
+                // Writing to a daemon that hung up fails, and reading then says that it did.
+                let _ = client.send_line(&probe);
+                let reply = client.recv_line(Duration::from_secs(2));
+                status.silent = reply.is_err();
+                status.refuses = matches!(reply, Ok(None));
+                status.running = status.refuses;
+                if let Ok(Some(reply_line)) = reply
                     && let Ok(val) = serde_json::from_str::<Value>(&reply_line)
                     && val.get("t").and_then(Value::as_str) == Some("local_status_result")
                 {
                     status.running = true;
                     status.socket_path = Some(sock_path);
                     status.can_pair = sock_dir.join("pair.sock").exists();
+                    status.commit = val.get("commit").and_then(Value::as_str).map(str::to_owned);
                     status.device_id = val
                         .get("device")
                         .and_then(Value::as_str)
@@ -735,6 +915,78 @@ pub fn inspect_local_daemon(
     }
     let _ = (socket_dir_override, bosun_home_override);
     status
+}
+
+/// The turns and terminals of the daemon, which its end would cut off. This comes from its files and processes,
+/// so an earlier version tells it too, and before this app has caught up with it. None if it has no work.
+#[cfg(unix)]
+pub(crate) fn daemon_work(bosun_home: Option<&Path>) -> Option<LocalDaemonWork> {
+    let home = bosun_home.map(Path::to_path_buf).or_else(daemon_state_home)?;
+    let terminals = daemon_pid(&home).is_some_and(has_terminals);
+    match open_turns(&home) {
+        Ok(threads) => (terminals || !threads.is_empty()).then_some(LocalDaemonWork { threads, terminals }),
+        Err(err) => {
+            tracing::warn!(%err, "whether the daemon has open turns is unknown, so it is left alone");
+            Some(LocalDaemonWork { threads: Vec::new(), terminals })
+        }
+    }
+}
+
+/// The threads with a turn. A message stays in delivery until its turn has ended.
+#[cfg(unix)]
+fn open_turns(home: &Path) -> rusqlite::Result<Vec<String>> {
+    let queue = home.join("queue.sqlite");
+    if !queue.exists() {
+        return Ok(Vec::new());
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = rusqlite::Connection::open_with_flags(&queue, flags)?;
+    conn.busy_timeout(Duration::from_millis(500))?;
+    conn.prepare("SELECT DISTINCT thread_id FROM message_queue WHERE status = 'delivering' ORDER BY thread_id")?
+        .query_map([], |row| row.get(0))?
+        .collect()
+}
+
+#[cfg(unix)]
+fn daemon_pid(home: &Path) -> Option<u64> {
+    let record: Value = serde_json::from_str(&read_owner_file(&home.join("bosund.pid"), 8192)?).ok()?;
+    record["pid"].as_u64()
+}
+
+/// Whether the daemon ended without having been asked to. One that is stopped takes its record away first.
+#[cfg(unix)]
+pub(crate) fn daemon_was_killed(bosun_home: Option<&Path>) -> bool {
+    let Some(pid) = bosun_home.map(Path::to_path_buf).or_else(daemon_state_home).and_then(|home| daemon_pid(&home)) else {
+        return false;
+    };
+    let Some(pid) = libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 1) else {
+        return false;
+    };
+    // This app may have started it, and then it stays in the list of processes until it is waited for.
+    let ended = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+    if ended == pid {
+        return true;
+    }
+    let signalled = unsafe { libc::kill(pid, 0) };
+    signalled != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Only what the daemon runs in a terminal has one. Its agents do not.
+#[cfg(unix)]
+fn has_terminals(daemon: u64) -> bool {
+    let Ok(output) = Command::new("ps").args(["-A", "-o", "ppid=", "-o", "tty="]).stdin(Stdio::null()).output() else {
+        return true;
+    };
+    lists_terminal_of(daemon, &String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(unix)]
+fn lists_terminal_of(daemon: u64, processes: &str) -> bool {
+    processes.lines().any(|line| {
+        let mut columns = line.split_whitespace();
+        columns.next().and_then(|parent| parent.parse().ok()) == Some(daemon)
+            && columns.next().is_some_and(|tty| !tty.starts_with('?') && tty != "-")
+    })
 }
 
 #[cfg(unix)]
@@ -920,6 +1172,7 @@ impl LocalPairClient {
                 Ok(0) => return Ok(None),
                 Ok(n) => self.buffer.extend_from_slice(&chunk[..n]),
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::ConnectionReset => return Ok(None),
                 Err(e) => return Err(EditorError::Io(e.to_string())),
             }
         }
@@ -1158,6 +1411,33 @@ fn socket_option<T>(stream: &UnixStream, level: libc::c_int, name: libc::c_int) 
     Some(unsafe { value.assume_init() })
 }
 
+/// Ends the daemon of `home` that gives no answer: as usual first, and by force when that does nothing. The
+/// process that holds its socket is the one that its pid file names, so no other process can be meant.
+#[cfg(unix)]
+pub(crate) fn stop_silent_daemon(home: Option<&Path>) -> Result<(), EditorError> {
+    let home = home.map(Path::to_path_buf).or_else(daemon_state_home).ok_or(EditorError::DaemonUnavailable)?;
+    let pid = || {
+        let record: Value = serde_json::from_str(&read_owner_file(&home.join("bosund.pid"), 8192)?).ok()?;
+        let pid = libc::pid_t::try_from(record["pid"].as_u64()?).ok().filter(|pid| *pid > 1)?;
+        connect_editor_socket(&home, pid).map(|_| pid)
+    };
+    let known = pid().ok_or(EditorError::DaemonUnavailable)?;
+    for (signal, wait) in [(libc::SIGTERM, 10), (libc::SIGKILL, 5)] {
+        if unsafe { libc::kill(known, signal) } != 0 {
+            break;
+        }
+        let deadline = Instant::now() + Duration::from_secs(wait);
+        while Instant::now() < deadline {
+            // The service manager may have started the next one already.
+            if pid() != Some(known) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    if pid() == Some(known) { Err(EditorError::DaemonUnavailable) } else { Ok(()) }
+}
+
 #[cfg(unix)]
 fn connect_editor_socket(directory: &Path, pid: libc::pid_t) -> Option<UnixStream> {
     let path = directory.join(format!("editor-{pid}.sock"));
@@ -1296,4 +1576,172 @@ pub fn inspect_project_directory(path: &Path) -> Result<PickedProjectDirectory, 
         inode: metadata.ino().to_string(),
         birthtime_ns: birthtime.to_string(),
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn a_daemon_that_hangs_up_refuses_this_app_and_is_not_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("local-relay.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        std::thread::spawn(move || {
+            drop(listener.accept());
+            // It may also read first.
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 8]);
+            drop(stream);
+            let (_quiet, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_secs(4));
+        });
+        let look = || {
+            let status = inspect_local_daemon(Some(dir.path()), Some(dir.path()));
+            (status.running, status.refuses, status.silent, status.socket_path)
+        };
+        assert_eq!(look(), (true, true, false, None));
+        assert_eq!(look(), (true, true, false, None));
+        assert_eq!(look(), (false, false, true, None));
+    }
+
+    #[test]
+    fn a_killed_daemon_leaves_its_record_and_a_stopped_one_does_not() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(!daemon_was_killed(Some(home.path())));
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let record = home.path().join("bosund.pid");
+        fs::write(&record, json!({ "pid": child.id() }).to_string()).unwrap();
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!daemon_was_killed(Some(home.path())));
+        child.kill().unwrap();
+        // Nobody waited for it yet.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(daemon_was_killed(Some(home.path())));
+        assert!(daemon_was_killed(Some(home.path())));
+    }
+
+    #[test]
+    fn a_daemon_with_a_turn_or_a_terminal_has_work() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(daemon_work(Some(home.path())), None);
+        let queue = rusqlite::Connection::open(home.path().join("queue.sqlite")).unwrap();
+        queue
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE message_queue (thread_id TEXT, status TEXT);
+                 INSERT INTO message_queue VALUES ('thr_done', 'delivered'), ('thr_next', 'queued');",
+            )
+            .unwrap();
+        assert_eq!(daemon_work(Some(home.path())), None, "a message that waits is kept for the new daemon");
+        queue.execute("INSERT INTO message_queue VALUES ('thr_now', 'delivering')", []).unwrap();
+        let work = daemon_work(Some(home.path())).unwrap();
+        assert_eq!((work.threads.as_slice(), work.terminals), (["thr_now".to_owned()].as_slice(), false));
+
+        // Unknown counts as work.
+        queue.execute("DROP TABLE message_queue", []).unwrap();
+        assert!(daemon_work(Some(home.path())).is_some());
+
+        let mac = "    1 ??      \n  501 ??      \n  501 ttys004 \n  900 ttys001 \n";
+        assert!(lists_terminal_of(501, mac) && lists_terminal_of(900, mac));
+        assert!(!lists_terminal_of(1, mac) && !lists_terminal_of(4, mac));
+        assert!(!lists_terminal_of(7, "7 ?\n8 pts/0\n"));
+    }
+
+    #[test]
+    fn an_app_in_a_place_that_goes_away_installs_no_service() {
+        let cli = |app: &str| PathBuf::from(format!("{app}/Contents/Helpers/bosun"));
+        assert!(is_misplaced(&cli("/private/var/folders/x/T/AppTranslocation/0A1B/d/Bosun.app")));
+        assert!(!is_misplaced(&cli("/Applications/Bosun.app")));
+        assert!(!is_misplaced(&cli("/Users/me/Applications/Bosun.app")));
+        // An external disk can be written to.
+        assert!(!is_misplaced(&cli("/Volumes/Work/Bosun.app")));
+    }
+
+    #[test]
+    fn the_daemon_is_asked_about_importing_earlier_sessions() {
+        let dir = env::temp_dir().join(format!("bosun_history_{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(native_history_at(&dir, None).is_err());
+
+        let path = dir.join("native-history.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let daemon = std::thread::spawn(move || {
+            [
+                json!({ "v": 0, "t": "native_history_status", "account": "acc", "device": "dev", "enabled": true }),
+                json!({ "v": 0, "t": "native_history_error", "reason": "invalid" }),
+            ]
+            .map(|reply| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                stream.write_all(format!("{reply}\n").as_bytes()).unwrap();
+                serde_json::from_str::<Value>(&line).unwrap()
+            })
+        });
+        let status = native_history_at(&dir, Some(("acc", "dev", true))).unwrap();
+        assert_eq!(status, json!({ "account": "acc", "device": "dev", "enabled": true }));
+        assert!(native_history_at(&dir, None).is_err());
+        assert_eq!(
+            daemon.join().unwrap(),
+            [
+                json!({ "v": 0, "t": "native_history_set", "account": "acc", "device": "dev", "enabled": true }),
+                json!({ "v": 0, "t": "native_history_get" }),
+            ]
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_the_daemon_is_asked_to_open() {
+        let mut request = LocalOpenRequest {
+            machine_id: "m".into(),
+            editor: LocalOpener::VsCode,
+            root: "/work".into(),
+            path: "/work/a.rs".into(),
+            line: None,
+        };
+        // The daemon refuses a line that is null.
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            json!({ "machineId": "m", "editor": "vscode", "root": "/work", "path": "/work/a.rs" })
+        );
+        request.editor = LocalOpener::Reveal;
+        request.line = Some(3);
+        let sent = serde_json::to_value(&request).unwrap();
+        assert_eq!((&sent["editor"], &sent["line"]), (&json!("reveal"), &json!(3)));
+    }
+
+    #[test]
+    fn the_custom_command_is_private_and_replaces_the_one_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = |name: &str| vec![name.to_owned(), "--".into(), "{path}".into()];
+        save_custom_editor_in(dir.path(), &command("/bin/one")).unwrap();
+        save_custom_editor_in(dir.path(), &command("/bin/two")).unwrap();
+        let file = dir.path().join(COMMAND_FILE);
+        assert_eq!(read_owner_file(&file, COMMAND_MAX_BYTES).unwrap(), r#"["/bin/two","--","{path}"]"#);
+        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+        assert!(save_custom_editor_in(dir.path(), &[]).is_err());
+        assert!(save_custom_editor_in(&dir.path().join("missing"), &command("/bin/one")).is_err());
+    }
+
+    #[test]
+    fn only_addresses_of_remote_projects_go_to_the_system() {
+        for good in [
+            "vscode://vscode-remote/ssh-remote+dev-vm/home/a/b.rs:1:1",
+            "zed://ssh/dev-vm/home/a",
+            "jetbrains-gateway://connect#type=ssh&host=dev-vm&projectPath=%2Fa",
+        ] {
+            assert!(is_remote_editor_address(good), "{good}");
+        }
+        for bad in ["https://example.com", "file:///etc/passwd", "vscode://extension/run", "zed://ssh/a b", "--help"] {
+            assert!(!is_remote_editor_address(bad), "{bad}");
+        }
+    }
 }

@@ -176,6 +176,19 @@ describe("buildWorkTasks", () => {
     expect(tasks.get("root")).toMatchObject({ status: "running", note: "1 个子任务未结束" });
   });
 
+  it("asks for the current attempt only and keeps the earlier ones in its history", () => {
+    const attempt = (n: number) => thread(`child_${n}`, { taskId: "s", taskAttempt: n, parentThreadId: "root", badge: "new_result" });
+    const input = (childThreadId?: string) => ({
+      threads: [thread("root"), attempt(2), attempt(1), attempt(3)],
+      subtasks: [subtask("s", { state: childThreadId ? "running" as const : "queued" as const, ...(childThreadId ? { childThreadId } : {}) })],
+    });
+    const tasks = tasksById(input("child_3"));
+    expect([...tasks.keys()].sort()).toEqual(["root", "s"]);
+    expect(tasks.get("s")!.earlierAttempts).toEqual([{ threadId: "child_1", attempt: 1 }, { threadId: "child_2", attempt: 2 }]);
+    // A queued attempt has no thread yet.
+    expect(tasksById(input()).get("s")!.earlierAttempts).toHaveLength(3);
+  });
+
   it("puts a child session's approval on the subtask only, and points at the exact item", () => {
     const tasks = tasksById({
       threads: [thread("root", { badge: "waiting_approval" }), thread("child", { parentThreadId: "root" })],
@@ -189,7 +202,7 @@ describe("buildWorkTasks", () => {
     expect(tasks.get("root")).toMatchObject({ status: "running", requests: [] });
   });
 
-  it("maps every session to one of the five states", () => {
+  it("maps every session to a state", () => {
     const status = (extra: Partial<ThreadSummary>) => tasksById({ threads: [thread("root", extra)] }).get("root")!.status;
     expect(status({ waiting: ["question"] })).toBe("needs_you");
     expect(status({ running: true, badge: "running" })).toBe("running");
@@ -205,9 +218,8 @@ describe("buildWorkTasks", () => {
     expect(task({ state: "paused" })).toMatchObject({ status: "running", note: "已暂停" });
     expect(task({ state: "running", machineOnline: false })).toMatchObject({ status: "running" });
     expect(task({ state: "done" }).status).toBe("done");
-    expect(task({ state: "done" }).unfinished).toBeUndefined();
-    expect(task({ state: "cancelled" })).toMatchObject({ status: "done", note: "已取消", unfinished: true });
-    expect(task({ state: "declined" })).toMatchObject({ status: "done", note: "已拒绝", unfinished: true });
+    expect(task({ state: "cancelled" })).toMatchObject({ status: "ended", note: "已取消" });
+    expect(task({ state: "declined" })).toMatchObject({ status: "ended", note: "已拒绝" });
     expect(task({ state: "not_started", errorDetail: "过期了" })).toMatchObject({ status: "needs_you", note: "没有启动", latest: "过期了" });
   });
 
@@ -215,7 +227,7 @@ describe("buildWorkTasks", () => {
     const task = (updatedAt: number) =>
       tasksById({ threads: [thread("root", { updatedAt })], subtasks: [subtask("s", { parentThreadId: "root", state: "failed", updatedAt: 200 })] }).get("s")!;
     expect(task(200)).toMatchObject({ status: "needs_you", note: "失败" });
-    expect(task(300)).toMatchObject({ status: "done", note: "失败", unfinished: true });
+    expect(task(300)).toMatchObject({ status: "ended", note: "失败" });
   });
 
   it("treats a pending check as running, and a failed one as waiting for the user until the session moves on", () => {

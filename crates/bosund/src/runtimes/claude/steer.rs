@@ -24,6 +24,16 @@ impl Unanswered {
         *self.lock() = None;
     }
 
+    /// Closes it unless a message still waits. Returns `false` when one does.
+    pub(super) fn finish(&self) -> bool {
+        let mut open = self.lock();
+        let done = open.as_ref().is_none_or(Vec::is_empty);
+        if done {
+            *open = None;
+        }
+        done
+    }
+
     pub(super) fn is_open(&self) -> bool {
         self.lock().is_some()
     }

@@ -56,7 +56,7 @@ const runtimeNotices = RUNTIMES.flatMap(runtime => (runtime.notices ?? []).map((
 /** Every code the daemon writes (the root test extracts them from the daemon's source) and the protocol documents. */
 const table = new Map<string, Entry>([
   // Stop, restart and recovery of the run.
-  ["interrupt_requested", line("已请求停止")],
+  ["interrupt_requested", line("已停止")],
   ["server_restarted", card("neutral", "守护进程已重启", "进行中的运行已停止。")],
   ["session_restarted", data => data.reason === "model_changed" ? NONE : ({
     form: "line", tone: "neutral", icon: "stop", body: "",

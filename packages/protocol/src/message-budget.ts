@@ -48,6 +48,16 @@ export class MessageBudget {
     return true;
   }
 
+  /** Takes what another process admitted for an account that this one is limiting. */
+  charge(account: string, at: number, messages: number, bytes: number): void {
+    const bucket = this.accounts.get(account);
+    if (!bucket) return;
+    this.accounts.set(account, { remaining: Math.max(-this.accountLimit.burst, allowance(this.accountLimit, bucket, at) - messages), at });
+    if (!this.byteLimit) return;
+    const left = allowance(this.byteLimit, this.accountBytes.get(account), at) - bytes;
+    this.accountBytes.set(account, { remaining: Math.max(-this.byteLimit.burst, left), at });
+  }
+
   prune(at: number): void {
     for (const [account, bucket] of this.accounts) {
       if (allowance(this.accountLimit, bucket, at) !== this.accountLimit.burst) continue;

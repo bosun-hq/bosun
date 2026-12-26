@@ -8,6 +8,7 @@
     "@better-auth/drizzle-adapter": "1.7.28",
     "@better-auth/passkey": "1.7.28",
     "@better-upload/server": "3.0.20",
+    "@bosun/cluster": "workspace:*",
     "@bosun/crypto": "workspace:*",
     "@bosun/identity": "workspace:*",
     "@bosun/protocol": "workspace:*",

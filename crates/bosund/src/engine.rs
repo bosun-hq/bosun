@@ -22,6 +22,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::os::unix::fs::MetadataExt;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
@@ -32,7 +33,7 @@ use crate::approvals::{
     build_approval_request_record, build_approval_resolved_record, build_plan_review_record,
     build_plan_review_resolved_record, build_question_record, build_question_resolved_record,
     normalize_permission_mode, ApprovalChoice, ApprovalResolution, ApprovalScope, ApprovalType,
-    InteractionBroker, McpManager, McpRisk, PendingApprovalDetails, PermissionPolicyStore,
+    InteractionBroker, McpManager, PendingApprovalDetails, PermissionPolicyStore,
     QuestionDef, QuestionResolution, RuleEffect,
 };
 use crate::browser_share::BrowserShareStore;
@@ -63,7 +64,7 @@ use crate::identity_ext::{
 };
 use crate::local_pairing::{commit_join, ensure_local_identity, LocalPairing};
 use crate::local_relay::{
-    DefaultLocalPeerVerifier, InProcessRelayClient, LocalRelayBroker, LocalRelayOptions,
+    InProcessRelayClient, LocalRelayBroker, LocalRelayOptions,
     RelayChannel, LOCAL_RELAY_SOCKET,
 };
 use crate::orchestration::{
@@ -119,7 +120,7 @@ use crate::terminal::{
 use crate::thread_limit::{self, Limits};
 use crate::thread_ops::{
     FailureClass, RunFailure, PROJECT_CHAT_ROLE, build_thread_genesis_record, build_tool_call_record, build_tool_result_record,
-    parse_model_effort,
+    mode_cap_for_runtime, parse_model_effort,
     profile_for_runtime, ArtifactStore, AttachmentMeta, BlobReference, ThreadGenesisInput,
     ThreadParent, ToolCallRecordInput, ToolResultRecordInput,
 };
@@ -136,7 +137,7 @@ use crate::usage_history::{
     claude_metadata_path, compute_ledger_source_key, is_local_account_id, probe_local_claude_usage,
     project_usage_summary_for_secret, read_local_active_accounts_from_disk_filtered,
     scan_v1_local_usage_cached, BoundLiveLimits, CachedLocalUsageScan, DayZone, RecordedTurnUsage,
-    RuntimeTurnUsageEntry, TurnUsageLedger, UsageImportStatus, UsageScanRoots, UsageSourceStore,
+    RuntimeTurnUsageEntry, TurnUsageLedger, UsageHistoryError, UsageImportStatus, UsageScanRoots, UsageSourceStore,
     UsageSummary, CLAUDE_USAGE_PROBE_TIMEOUT_SECS,
 };
 
@@ -202,8 +203,6 @@ pub struct DaemonRunOptions {
     pub disable_background_probes: bool,
     /// Optional explicit channel override (`Staging` vs `Production`).
     pub channel_override: Option<RelayChannel>,
-    /// Allow unsigned dev peer over `local-relay.sock` (overrides `BOSUN_ALLOW_UNSIGNED_LOCAL_PEER`).
-    pub allow_unsigned_dev_override: Option<bool>,
     /// Optional deterministic runtime discovery override for hermetic integration tests.
     pub runtime_probe_override: Option<Vec<DiscoveredRuntime>>,
     /// Optional interval override in milliseconds for the bounded Wake / Watch automation tick.
@@ -293,11 +292,13 @@ impl RunningDaemon {
 
         let _ = self.shutdown_tx.send(true);
         self.shared.direct_lan.stop();
-        if let Some(task_mcp) = self.shared.task_mcp.lock().unwrap().take() {
+        let task_mcp = self.shared.task_mcp.lock().unwrap().take();
+        if let Some(task_mcp) = task_mcp {
             task_mcp.stop();
         }
         self.terminals.shutdown_all().await;
-        if let Some(remote) = self.shared.remote_relay.lock().unwrap().take() {
+        let remote = self.shared.remote_relay.lock().unwrap().take();
+        if let Some(remote) = remote {
             remote.shutdown().await;
         }
         *self.shared.remote_relay_tx.lock().unwrap() = None;
@@ -374,6 +375,7 @@ pub async fn run_daemon(
     let running = start_daemon(paths, opts)
         .await
         .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+    crate::watchdog::start();
     let rx = running.shutdown_rx.clone();
     wait_for_shutdown_signal(rx).await;
     std::thread::spawn(|| {
@@ -461,9 +463,6 @@ pub async fn start_daemon(
             RelayChannel::Production
         }
     });
-    let allow_unsigned_dev = opts
-        .allow_unsigned_dev_override
-        .unwrap_or_else(|| env::var("BOSUN_ALLOW_UNSIGNED_LOCAL_PEER").as_deref() == Ok("1"));
     let disable_local_relay =
         opts.disable_local_relay || env::var("BOSUN_DISABLE_LOCAL_RELAY").as_deref() == Ok("1");
 
@@ -570,10 +569,12 @@ pub async fn start_daemon(
     );
     let term_policy = TerminalPolicyState::load(&paths.home);
     let sink_direct_lan = Arc::clone(&direct_lan);
+    let account_door = Arc::new(crate::account_door::AccountDoor::default());
+    let sink_door = Arc::clone(&account_door);
     let sink_bridge = Arc::clone(&direct_bridge);
     let sink_local_fallback = direct_local_tx;
     let term_sink: TerminalFrameSink = Arc::new(move |frame| {
-        if sink_direct_lan.send_to_peer(&frame.to_device, &frame.json) {
+        if sink_direct_lan.send_to_peer(&frame.to_device, &frame.json) || sink_door.send_direct(&frame.to_device, &frame.json) {
             true
         } else if sink_bridge.route_outbound_direct(&frame.json).is_ok() {
             true
@@ -623,6 +624,8 @@ pub async fn start_daemon(
         terminal_device_list,
         account_list: Mutex::new(None),
         account_copies: Default::default(),
+        account_door,
+        kept: Default::default(),
         thread_keys: Default::default(),
         artifacts: Arc::clone(&artifacts),
         folder_browser: Mutex::new(ProjectFolderBrowser::new()),
@@ -638,6 +641,7 @@ pub async fn start_daemon(
         late_tools: Default::default(),
         agy_questions: cfg.agy_questions_allowed(),
         run_progress: RunProgress::default(),
+        unsaved_records: Default::default(),
         limits: Limits::load(&events),
         s3_deletes_changed: Arc::new(tokio::sync::Notify::new()),
         blob_renewal: Arc::default(),
@@ -663,6 +667,7 @@ pub async fn start_daemon(
         agy_probe_gate: Arc::new(tokio::sync::Mutex::new(())),
         agy_probe_state: Mutex::new(AgyProbeState::default()),
         runtime_sign_in: Default::default(),
+        runtime_watch: Default::default(),
         scratch_streams: Default::default(),
         live_frames: Default::default(),
         meta_reads: Default::default(),
@@ -706,6 +711,7 @@ pub async fn start_daemon(
                 .collect(),
         ),
         stopped_runs: Mutex::default(),
+        running_attempts: Mutex::default(),
         steered_files: Mutex::default(),
         #[cfg(test)]
         test_adapter_factory: Mutex::new(opts.test_adapter_factory.clone().map(|f| f.0)),
@@ -722,6 +728,7 @@ pub async fn start_daemon(
         });
     }
 
+    shared.load_kept_threads();
     crate::files::purge_removed_scratch(&shared.paths.home);
     resolve_project_aliases(&shared);
     crate::memory_watch::start(shutdown_rx.clone());
@@ -843,17 +850,10 @@ pub async fn start_daemon(
 
     // Start LocalRelayBroker unless disabled.
     let identity_notify = Arc::clone(&shared.identity_notify);
+    let mut project_add_dir = paths.home.clone();
     let (broker, local_socket_path, local_relay_handle) = if !disable_local_relay {
         let now_fn: Arc<dyn Fn() -> i64 + Send + Sync> =
             Arc::new(|| Utc::now().timestamp_millis());
-        let verify_peer = DefaultLocalPeerVerifier::new(
-            channel,
-            allow_unsigned_dev,
-            None,
-            Arc::clone(&now_fn),
-        )
-        .into_fn();
-
         let shutdown_cb = shutdown_tx.clone();
         let notify_cb = Arc::clone(&identity_notify);
 
@@ -872,8 +872,13 @@ pub async fn start_daemon(
             *upgrade_shared.upgraded_account.lock().unwrap() = Some(info);
             upgrade_shared.upgrade_notify.notify_one();
         }));
+        let new_device_shutdown = shutdown_tx.clone();
+        upgrade_ctx.on_new_device = Some(Arc::new(move || {
+            let _ = new_device_shutdown.send(true);
+        }));
         let detach_shared = Arc::clone(&shared);
-        upgrade_ctx.on_detached = Some(Arc::new(move |_detached_account: &str| {
+        upgrade_ctx.on_detached = Some(Arc::new(move |detached_account: &str| {
+            detach_shared.keep_from_other_accounts(detached_account);
             let local_origin = detach_shared
                 .local_broker
                 .lock()
@@ -890,6 +895,7 @@ pub async fn start_daemon(
                 let _ = save_config(&detach_shared.paths, &cfg_guard);
             }
             *detach_shared.upgraded_account.lock().unwrap() = None;
+            let _ = detach_shared.user_s3.set_config(None);
             detach_shared.detach_notify.notify_one();
         }));
 
@@ -899,9 +905,7 @@ pub async fn start_daemon(
         broker_opts.build = build;
         broker_opts.commit = crate::BUILD_COMMIT.map(str::to_owned);
         broker_opts.channel = channel;
-        broker_opts.allow_unsigned_dev = allow_unsigned_dev;
         broker_opts.now = Some(now_fn);
-        broker_opts.verify_peer = Some(verify_peer);
         broker_opts.on_shutdown_request = Some(Arc::new(move || {
             let _ = shutdown_cb.send(true);
         }));
@@ -911,7 +915,13 @@ pub async fn start_daemon(
         let upgrade_ctx = Arc::new(upgrade_ctx);
         broker_opts.on_upgrade_account = Some(make_upgrade_account_handler(Arc::clone(&upgrade_ctx)));
 
+        let handover = crate::handover::Handover::new(&identity.device);
+        let accepting = Arc::clone(&handover);
+        broker_opts.on_handover_key = Some(Arc::new(move |message, account, relay| accepting.accept(message, account, relay)));
+
         let broker = LocalRelayBroker::new(broker_opts)?;
+        tokio::spawn(handover.run(Arc::clone(&broker), Arc::clone(&direct_bridge), shutdown_rx.clone()));
+        tokio::spawn(crate::unsaved_records::run(Arc::clone(&shared), shutdown_rx.clone()));
         if let Some(account) = cfg.account_id.as_deref().filter(|_| development_token.is_some()) {
             // Nothing paired this machine: the operator named the account.
             broker.use_account(account)?;
@@ -925,6 +935,10 @@ pub async fn start_daemon(
             None,
         ));
         *shared.blob_backend.lock().unwrap() = Some(backend);
+        if let (Some(account), Some(_)) = (broker.attached_account(), broker.pair_relay()) {
+            // Before anybody can connect. Commands wait until this machine has loaded its keys.
+            broker.open_door(&account, shared.sealed_records());
+        }
         let (sock_path, handle) = if opts.disable_local_relay_socket {
             (None, None)
         } else {
@@ -932,7 +946,7 @@ pub async fn start_daemon(
                 .local_socket_dir_override
                 .clone()
                 .unwrap_or_else(|| default_local_socket_dir(channel, &paths.home));
-            if broker.attached_account().is_none() && (cfg.relay.is_none() || broker.is_local_mode()) {
+            if broker.attached_account().is_some() || cfg.relay.is_none() || broker.is_local_mode() {
                 let pairing = LocalPairing {
                     broker: Arc::clone(&broker),
                     upgrade: upgrade_ctx,
@@ -944,6 +958,7 @@ pub async fn start_daemon(
                 }
             }
             crate::native_import::serve(&shared, &socket_dir, shutdown_rx.clone());
+            project_add_dir = socket_dir.clone();
             match broker.listen_unix_socket(&socket_dir, LOCAL_RELAY_SOCKET, shutdown_rx.clone()) {
                 Ok((p, h)) => (Some(p), Some(h)),
                 Err(err) => {
@@ -1065,12 +1080,16 @@ pub async fn start_daemon(
         let r_status_tx = remote_status_tx;
         let init_remote_acc = initial_remote_account;
         Some(tokio::spawn(async move {
-            run_in_process_engine(
+            // Ends with this task.
+            let mut locks = tokio::task::JoinSet::new();
+            locks.spawn(crate::watchdog::watched("a lock", Arc::clone(&engine_shared).try_locks()));
+            let engine = run_in_process_engine(
                 engine_shared,
                 engine_broker,
                 engine_queue,
                 engine_notify,
                 engine_shutdown,
+                project_add_dir,
                 disable_bg,
                 runtime_override,
                 automation_tick_ms,
@@ -1079,8 +1098,8 @@ pub async fn start_daemon(
                 r_in_tx,
                 r_status_tx,
                 direct_lan_rx,
-            )
-            .await;
+            );
+            crate::watchdog::watched("the engine", engine).await;
         }))
     } else {
         None
@@ -1151,7 +1170,8 @@ fn spawn_remote_relay_bridge(
     opts.shared_token = shared_token;
     opts.direct_bridge = Some(Arc::clone(&shared.direct_bridge));
     if let Ok(parsed_url) = parse_relay_url(&relay_url) {
-        if let Some(backend) = shared.blob_backend.lock().unwrap().clone() {
+        let backend = shared.blob_backend.lock().unwrap().clone();
+        if let Some(backend) = backend {
             backend.set_better_upload(Some(BetterUploadConfig {
                 origin: parsed_url.http_origin(),
                 account: account_id,
@@ -1170,7 +1190,7 @@ fn spawn_remote_relay_bridge(
     };
     let (tx, mut rx, handle) = session.into_parts();
     let mut status_rx = handle.status_rx();
-    *shared.remote_relay_tx.lock().unwrap() = Some(tx);
+    *shared.remote_relay_tx.lock().unwrap() = Some(shared.share_with_door(tx, handle.status_rx()));
     if let Some(prev) = shared.remote_relay.lock().unwrap().replace(handle) {
         tokio::spawn(async move {
             prev.shutdown().await;
@@ -1427,7 +1447,7 @@ pub(crate) fn reconcile_agy_discovery_summary(
             if agy_version_is_supported(last_ver) {
                 rt.summary.healthy = Some(true);
             } else {
-                rt.summary.build_state = Some(crate::protocol::AgyBuildState::Outdated);
+                rt.summary.build_state = Some(crate::protocol::RuntimeBuildState::Outdated);
                 rt.summary.healthy = Some(false);
             }
         }
@@ -1531,6 +1551,8 @@ pub(crate) struct EngineShared {
     /// The complete device list of the attached account.
     pub(crate) account_list: Mutex<Option<DeviceList>>,
     pub(crate) account_copies: crate::account_copies::AccountCopies,
+    pub(crate) account_door: Arc<crate::account_door::AccountDoor>,
+    pub(crate) kept: crate::kept_threads::KeptThreads,
     pub(crate) thread_keys: crate::thread_grants::ThreadKeys,
     pub(crate) artifacts: Arc<ArtifactStore>,
     pub(crate) folder_browser: Mutex<ProjectFolderBrowser>,
@@ -1547,6 +1569,7 @@ pub(crate) struct EngineShared {
     /// The `agyQuestions` setting as it was at startup.
     agy_questions: bool,
     pub(crate) run_progress: RunProgress,
+    pub(crate) unsaved_records: crate::unsaved_records::UnsavedRecords,
     pub(crate) limits: Limits,
     pub(crate) s3_deletes_changed: Arc<tokio::sync::Notify>,
     pub(crate) blob_renewal: Arc<crate::blob_renewal::BlobRenewal>,
@@ -1578,6 +1601,7 @@ pub(crate) struct EngineShared {
     pub(crate) live_frames: Arc<live_frames::LiveFrames>,
     pub(crate) meta_reads: crate::thread_meta::MetaReads,
     pub(crate) runtime_sign_in: Mutex<crate::runtimes::sign_in::SignIn>,
+    pub(crate) runtime_watch: Mutex<crate::runtimes::watch::Watch>,
     pub(crate) usage_last_scanned_at: Mutex<Option<i64>>,
     /// Secret-independent local usage scan (canonical `acct_*` IDs + physical log source keys).
     /// Projected per discovery session using that session's active account key secret.
@@ -1616,6 +1640,8 @@ pub(crate) struct EngineShared {
     pub(crate) remote_spawn_commands: Mutex<HashMap<(String, String), PendingRemoteSpawn>>,
     /// Runs the person stopped. A stop can arrive before the runtime has a turn to interrupt.
     pub(crate) stopped_runs: Mutex<std::collections::HashSet<String>>,
+    /// The attempts of subtasks that have a turn on this machine, from its start until its process let go of it.
+    pub(crate) running_attempts: Mutex<std::collections::HashSet<String>>,
     pub(crate) steered_files: crate::turn_attachments::SteeredFiles,
     #[cfg(test)]
     pub(crate) test_adapter_factory: Mutex<
@@ -1626,6 +1652,57 @@ pub(crate) struct EngineShared {
 }
 
 impl EngineShared {
+    /// Takes each lock for a moment. One that is never given back stops this, which the watchdog sees.
+    async fn try_locks(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(self.config.lock());
+            drop(self.peer_answers.lock());
+            drop(self.orchestrator.lock());
+            drop(self.threads.lock());
+            drop(self.relay_tx.lock());
+            drop(self.account_list.lock());
+            drop(self.folder_browser.lock());
+            drop(self.workspace_cleanup.lock());
+            drop(self.cached_worktrees_bytes.lock());
+            drop(self.context_usages.lock());
+            drop(self.local_broker.lock());
+            drop(self.account_joining.lock());
+            drop(self.blob_backend.lock());
+            drop(self.s3_setting_hlc.lock());
+            drop(self.remote_relay.lock());
+            drop(self.remote_relay_tx.lock());
+            drop(self.remote_relay_url.lock());
+            drop(self.remote_live_relay_url.lock());
+            drop(self.usage_import_status.lock());
+            drop(self.agy_probe_state.lock());
+            drop(self.runtime_sign_in.lock());
+            drop(self.runtime_watch.lock());
+            drop(self.usage_last_scanned_at.lock());
+            drop(self.cached_local_usage.lock());
+            drop(self.cached_live_limits.lock());
+            drop(self.quota_clock.lock());
+            drop(self.cached_active_accounts.lock());
+            drop(self.cached_runtime_turn_usage.lock());
+            drop(self.cached_discovered_projects.lock());
+            drop(self.upgraded_account.lock());
+            drop(self.queue_engine.lock());
+            drop(self.task_mcp.lock());
+            drop(self.cached_runtimes.lock());
+            drop(self.peer_inventories.lock());
+            drop(self.session_account.lock());
+            drop(self.delivered_task_results.lock());
+            drop(self.confirmed_task_result_deliveries.lock());
+            drop(self.task_status_consumed_results.lock());
+            drop(self.incoming_tasks_threads.lock());
+            drop(self.incoming_target_tasks.lock());
+            drop(self.remote_spawn_commands.lock());
+            drop(self.stopped_runs.lock());
+            drop(self.terminal_device_list.lock());
+            drop(self.pending_task_status_receipts.lock());
+        }
+    }
+
     fn project_folders(&self) -> Vec<PathBuf> {
         self.projects.list().into_iter().map(|project| PathBuf::from(project.path)).chain([self.paths.home.clone()]).collect()
     }
@@ -2673,9 +2750,9 @@ impl EngineShared {
     ) -> Result<String, &'static str> {
         let key = (account.to_owned(), route);
         let head_seq = list.head().map(|(s, _)| s).unwrap_or(0);
-        if let Some((existing_tid, granted_seq)) =
-            self.incoming_tasks_threads.lock().unwrap().get(&key).cloned()
-        {
+        // The lock is taken again below, so it must not be held through the block.
+        let known = self.incoming_tasks_threads.lock().unwrap().get(&key).cloned();
+        if let Some((existing_tid, granted_seq)) = known {
             let existing_state = self.threads.lock().unwrap().get(&existing_tid).cloned();
             if let Some(st) = existing_state {
                 if head_seq > granted_seq {
@@ -3001,7 +3078,10 @@ impl EngineShared {
         body: &RecordBody,
     ) -> Result<crate::protocol::RecordEnvelope, String> {
         for ended in self.run_progress.before(thread_id, body) {
-            self.append_thread_record(thread_id, state, &ended)?;
+            // The end of the run itself counts more.
+            if let Err(err) = self.append_thread_record(thread_id, state, &ended) {
+                warn!(thread = thread_id, item = ended.item, error = %err, "failed to record the end of a turn's part");
+            }
         }
         let described = self.limits.describe(thread_id, body);
         let env = self.append_thread_record(thread_id, state, described.as_ref().unwrap_or(body))?;
@@ -3017,12 +3097,40 @@ impl EngineShared {
         Ok(env)
     }
 
-    fn append_thread_record(
+    pub(crate) fn append_thread_record(
         &self,
         thread_id: &str,
         state: &mut ThreadRuntimeState,
         body: &RecordBody,
     ) -> Result<crate::protocol::RecordEnvelope, String> {
+        let saved = self.save_waiting(thread_id, state);
+        let appended = match saved {
+            Ok(()) => self.append_now(thread_id, state, body),
+            Err(err) => Err(AppendError::NoRoom(err)),
+        };
+        appended.map_err(|err| {
+            if self.no_room(&err) {
+                self.unsaved_records.keep(thread_id, body);
+            }
+            err.to_string()
+        })
+    }
+
+    pub(crate) fn no_room(&self, err: &AppendError) -> bool {
+        match err {
+            AppendError::NoRoom(_) => true,
+            AppendError::Store(err) => err.is_full() || crate::store::disk_is_full(&self.paths.home),
+            AppendError::Record(_) => false,
+        }
+    }
+
+    /// Without the records that wait for room. `append_thread_record` writes those first.
+    pub(crate) fn append_now(
+        &self,
+        thread_id: &str,
+        state: &mut ThreadRuntimeState,
+        body: &RecordBody,
+    ) -> Result<crate::protocol::RecordEnvelope, AppendError> {
         let private = self.scratch_privacy(state).map(|privacy| privacy.record(body));
         let body = private.as_ref().unwrap_or(body);
         let next_seq = state.seq + 1;
@@ -3046,21 +3154,21 @@ impl EngineShared {
             let raw = serde_json::to_string(&env).map_err(|e| format!("serialize record failed: {e}"))?;
             Ok::<_, String>((env, hash, raw))
         };
-        let (mut env, mut hash, mut raw) = build(body)?;
+        let (mut env, mut hash, mut raw) = build(body).map_err(AppendError::Record)?;
         let max = record_size::budget(body);
         let shrunk;
         let body = if raw.len() > max {
             let measure = |body: &RecordBody| build(body).map_or(usize::MAX, |(_, _, raw)| raw.len());
             shrunk = record_size::shrink(body, raw.len(), max, measure)
-                .ok_or_else(|| format!("{} record of {} bytes is too large", body.kind, raw.len()))?;
-            (env, hash, raw) = build(&shrunk)?;
+                .ok_or_else(|| AppendError::Record(format!("{} record of {} bytes is too large", body.kind, raw.len())))?;
+            (env, hash, raw) = build(&shrunk).map_err(AppendError::Record)?;
             &shrunk
         } else {
             body
         };
 
         let payload_json =
-            serde_json::to_string(body).map_err(|e| format!("serialize record body failed: {e}"))?;
+            serde_json::to_string(body).map_err(|e| AppendError::Record(format!("serialize record body failed: {e}")))?;
         let hash_b64 = b64u(&hash);
         let synced = state.route == DirectRouteTarget::Remote;
         self.events
@@ -3073,7 +3181,7 @@ impl EngineShared {
                 &payload_json,
                 synced.then_some(raw.as_str()),
             )
-            .map_err(|e| format!("event store append failed: {e}"))?;
+            .map_err(AppendError::Store)?;
 
         state.seq = next_seq;
         state.last_hash = hash;
@@ -3169,6 +3277,18 @@ impl EngineShared {
             self.send_raw_envelope_on(route, raw);
         }
     }
+}
+
+/// Why a record is not in the log.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum AppendError {
+    #[error("{0}")]
+    Record(String),
+    #[error("event store append failed: {0}")]
+    Store(crate::store::StoreError),
+    /// Earlier records of the thread still wait.
+    #[error("{0}")]
+    NoRoom(String),
 }
 
 pub(crate) fn thread_exists(shared: &EngineShared, thread_id: &str) -> bool {
@@ -3332,11 +3452,7 @@ pub(crate) fn provision_child_thread_for_subtask(
         }
     }
 
-    let target_cap = if profile_for_runtime(input.runtime).is_some() {
-        PermissionMode::strictest(PermissionMode::ApprovalRequired, shared.permissions.mode_cap())
-    } else {
-        shared.permissions.mode_cap()
-    };
+    let target_cap = PermissionMode::strictest(mode_cap_for_runtime(input.runtime), shared.permissions.mode_cap());
     let effective_mode = shared
         .permissions
         .set_thread_mode(input.child_thread, PermissionMode::strictest(input.mode, target_cap));
@@ -3457,7 +3573,12 @@ fn task_card_record(
     task: &SubtaskRecord,
     run_id: Option<String>,
 ) -> RecordBody {
+    // An agent may take a while to stop. Until then the task still runs.
+    let stopping = task.state == TaskState::Cancelled
+        && (shared.running_attempts.lock().unwrap().contains(&task.attempt_id)
+            || orch.task_meta(&task.task_id).is_some_and(|meta| meta.stopping));
     let status = match task.state {
+        _ if stopping => "running",
         TaskState::Done => "completed",
         TaskState::Failed | TaskState::Declined | TaskState::NotStarted => "failed",
         TaskState::Cancelled => "cancelled",
@@ -3472,6 +3593,15 @@ fn task_card_record(
     };
     let mut data = orch.to_task_card_json(task);
     crate::task_actions::add_context(shared, task, &mut data);
+    if stopping {
+        data["state"] = json!("cancelling");
+        data["phase"] = json!(TaskPhase::Building.as_str());
+        data["now"] = json!("正在停止");
+        data["summary"] = json!("正在停止");
+        if let Some(data) = data.as_object_mut() {
+            data.remove("retry");
+        }
+    }
     RecordBody {
         item: format!("itm_{}", task.task_id),
         kind: "task".to_owned(),
@@ -4306,6 +4436,26 @@ fn flush_reasoning_segment(
     );
 }
 
+/// Why an agent can't work in this folder.
+fn folder_problem(folder: &Path) -> Option<String> {
+    let refused = std::fs::read_dir(folder).err()?.kind() == std::io::ErrorKind::PermissionDenied;
+    if !refused {
+        return Some("这台机器上找不到这个会话的文件夹，可能已被移动或删除。放回原处后重试，或者换一个项目新建会话。".to_owned());
+    }
+    let remedy = if cfg!(target_os = "macos") {
+        "请在这台 Mac 的“系统设置 → 隐私与安全性 → 文件与文件夹”里允许 Bosun 访问它，或者在“完全磁盘访问权限”里打开 Bosun，然后重新发送。"
+    } else {
+        "请在这台机器上检查这个文件夹的所有者和读写权限，然后重新发送。"
+    };
+    Some(format!("Bosun 没有权限打开这个会话的文件夹：{}。{remedy}", folder.display()))
+}
+
+fn folder_failure(folder: &Path) -> RunFailure {
+    let message = folder_problem(folder)
+        .unwrap_or_else(|| "无法启动运行时，请检查工作目录和运行时安装状态后重试。".to_owned());
+    RunFailure::generic(FailureClass::RuntimeUnavailable, true, message)
+}
+
 struct ActiveRunGuard {
     shared: Arc<EngineShared>,
     thread_id: String,
@@ -4700,6 +4850,12 @@ impl TurnDispatcher for EngineTurnDispatcher {
             if is_cancelled() {
                 return DispatchOutcome::Delivered;
             }
+            let running = attempt.clone().or_else(|| {
+                let task = self.shared.threads.lock().unwrap().get(thread_id)?.task_id.clone()?;
+                let task = self.shared.current_orchestrator()?.get_task(&task)?;
+                (!task.state.is_ended()).then_some(task.attempt_id)
+            });
+            self.shared.running_attempts.lock().unwrap().extend(running.clone());
             let turn = self.run_turn(thread_id, item);
             tokio::pin!(turn);
             // A cancel can arrive before the runtime has a turn to interrupt, so it is repeated until
@@ -4714,6 +4870,10 @@ impl TurnDispatcher for EngineTurnDispatcher {
                     }
                 }
             };
+            if let Some(attempt) = running {
+                self.shared.running_attempts.lock().unwrap().remove(&attempt);
+                task_outcome::stop_ended(&self.shared, thread_id, &attempt);
+            }
             let settled = task_outcome::settle_deferred(&self.shared, thread_id, &item.id);
             if let (false, DispatchOutcome::Failed(message)) = (settled, &outcome) {
                 // Wherever the turn failed, a subtask must not look alive afterwards.
@@ -5093,25 +5253,33 @@ impl EngineTurnDispatcher {
                 run_id: run_id.clone(),
             };
 
+            let mut running = RecordBody {
+                item: run_id.clone(),
+                kind: "run".to_owned(),
+                run: Some(run_id.clone()),
+                ts: Utc::now().timestamp_millis(),
+                status: "running".to_owned(),
+                data: json!({
+                    "runtime": runtime.as_str(),
+                    "model": model,
+                    "trigger": run_trigger,
+                    "steerSemantics": steer_semantics,
+                    "startedAt": run_started_at,
+                }),
+                native: None,
+            };
+            // A runtime can take seconds to start, so the person is told what the message waits for.
+            let cold = match self.shared.supervisor.get_adapter(thread_id).await {
+                Some((adapter, _)) if adapter.runtime_id() == runtime && handoff.is_none() => {
+                    !adapter.is_alive().await
+                }
+                _ => true,
+            };
             if has_thread_key {
-                let _ = self.shared.emit_thread_record(
-                    thread_id,
-                    &RecordBody {
-                        item: run_id.clone(),
-                        kind: "run".to_owned(),
-                        run: Some(run_id.clone()),
-                        ts: Utc::now().timestamp_millis(),
-                        status: "running".to_owned(),
-                        data: json!({
-                            "runtime": runtime.as_str(),
-                            "model": model,
-                            "trigger": run_trigger,
-                            "steerSemantics": steer_semantics,
-                            "startedAt": run_started_at,
-                        }),
-                        native: None,
-                    },
-                );
+                if cold {
+                    running.data["starting"] = json!(true);
+                }
+                let _ = self.shared.emit_thread_record(thread_id, &running);
             }
 
             let continued = crate::native_fork::before_turn(&self.shared, thread_id).await;
@@ -5247,7 +5415,7 @@ impl EngineTurnDispatcher {
                 binary_override: None,
                 native_session_id,
             };
-            if !adapter.is_alive().await {
+            if continued.is_err() || !adapter.goes_on(&session_config(saved_sid.clone())).await {
                 if saved_sid.is_none() && handoff.is_none() {
                     handoff = recovered_context();
                 }
@@ -5300,13 +5468,11 @@ impl EngineTurnDispatcher {
                         // error without copying local adapter diagnostics into the log.
                         // A classified failure already has a message for the person.
                         let failure = match err {
+                            _ if folder_problem(&cwd).is_some() => folder_failure(&cwd),
                             AdapterError::Failed(_, ref failure) => failure.clone(),
-                            _ => RunFailure::generic(
-                                FailureClass::RuntimeUnavailable,
-                                true,
-                                "无法启动运行时，请检查工作目录和运行时安装状态后重试。",
-                            ),
+                            _ => folder_failure(&cwd),
                         };
+                        let failure = crate::unsaved_records::explained(&self.shared, thread_id, run_started_at, failure);
                         let message = failure.message.clone();
                         if failure.class != FailureClass::UsageLimit {
                             let _ = self.shared.emit_thread_record(
@@ -5345,6 +5511,11 @@ impl EngineTurnDispatcher {
                     }
                     return DispatchOutcome::Failed(err.to_string());
                 }
+            }
+            if has_thread_key && cold {
+                running.data["starting"] = json!(false);
+                running.ts = Utc::now().timestamp_millis();
+                let _ = self.shared.emit_thread_record(thread_id, &running);
             }
 
             if let Some(ref tid) = task_id {
@@ -6475,17 +6646,29 @@ impl EngineTurnDispatcher {
                             );
                             // Auto-evaluate external MCP tool policies before prompting the client.
                             // Never auto-bypass Bosun's own task orchestration tools (`server_id == "bosun"`).
-                            if let Some(rest) = tool.strip_prefix("mcp__") {
-                                if let Some((server_id, tool_name)) = rest.split_once("__") {
+                            // Claude names a tool `mcp__server__tool`, Codex `mcp:server.tool`.
+                            let managed = tool.strip_prefix("mcp__").and_then(|rest| rest.split_once("__"));
+                            let external = tool.strip_prefix("mcp:").and_then(|rest| rest.split_once('.'));
+                            if let Some((server_id, tool_name)) = managed.or(external) {
+                                {
                                     if server_id != crate::task_mcp::TASK_MCP_NAME {
-                                        let decision = stream_shared.mcp.evaluate_tool_decision(
+                                        let mode = stream_shared
+                                            .permissions
+                                            .effective_thread_mode(&stream_tid, PermissionMode::ApprovalRequired);
+                                        let mut decision = stream_shared.mcp.decide_in_mode(
+                                            mode,
                                             server_id,
                                             tool_name,
-                                            McpRisk::Unclassified,
-                                            Some(&stream_tid),
-                                            Some("gen_1"),
+                                            &stream_tid,
+                                            "gen_1",
                                             stream_project.as_deref(),
                                         );
+                                        // Codex asks for this explicitly, so a rule alone does not answer it.
+                                        if managed.is_none()
+                                            && !matches!(mode, PermissionMode::AutoEdit | PermissionMode::Auto | PermissionMode::FullAccess)
+                                        {
+                                            decision = RuleEffect::Ask;
+                                        }
                                         match decision {
                                             RuleEffect::Allow => {
                                                 let _ = stream_shared.interactions.resolve_approval(
@@ -6798,23 +6981,24 @@ impl EngineTurnDispatcher {
                             native_session_id: usage_native_sid,
                             input_includes_cached,
                         } => {
+                            let entry = RecordedTurnUsage {
+                                runtime,
+                                thread_id: stream_tid.clone(),
+                                native_session_id: usage_native_sid,
+                                model: usage_model.or_else(|| stream_model.clone()),
+                                // Its steps in Antigravity's own log are never earlier.
+                                ts_ms: run_started_at,
+                                input_tokens,
+                                output_tokens,
+                                cached_tokens,
+                                cache_write_tokens,
+                                input_includes_cached,
+                            };
+                            crate::context_usage::spent(&stream_shared, &entry);
                             // Claude & Codex have canonical local JSONL session logs scanned by
                             // `usage_history`; only record & persist ACP (`agy`) turns here so
                             // Claude/Codex turns are never double-counted.
                             if runtime == RuntimeId::Agy {
-                                let entry = RecordedTurnUsage {
-                                    runtime,
-                                    thread_id: stream_tid.clone(),
-                                    native_session_id: usage_native_sid,
-                                    model: usage_model.or_else(|| stream_model.clone()),
-                                    // Its steps in Antigravity's own log are never earlier.
-                                    ts_ms: run_started_at,
-                                    input_tokens,
-                                    output_tokens,
-                                    cached_tokens,
-                                    cache_write_tokens,
-                                    input_includes_cached,
-                                };
                                 let _ = stream_shared
                                     .usage_store
                                     .append_recorded_turn_usage(&entry.to_persisted());
@@ -6943,6 +7127,11 @@ impl EngineTurnDispatcher {
                                 && class != FailureClass::UsageLimit.as_str()
                             {
                                 emitted_error = true;
+                                let class = serde_json::from_value(json!(class)).unwrap_or(FailureClass::Unknown);
+                                let failure = crate::unsaved_records::explained(
+                                    &stream_shared, &stream_tid, run_started_at,
+                                    RunFailure::generic(class, retryable, message),
+                                );
                                 let _ = stream_shared.emit_thread_record(
                                     &stream_tid,
                                     &RecordBody {
@@ -6951,11 +7140,7 @@ impl EngineTurnDispatcher {
                                         run: Some(stream_run.clone()),
                                         ts: Utc::now().timestamp_millis(),
                                         status: "completed".to_owned(),
-                                        data: json!({
-                                            "class": class,
-                                            "retryable": retryable,
-                                            "message": message,
-                                        }),
+                                        data: failure.error_data(),
                                         native: None,
                                     },
                                 );
@@ -7086,7 +7271,7 @@ impl EngineTurnDispatcher {
                 forwarder.await.unwrap_or((false, false, String::new()));
             self.shared.seed_turn_ended(thread_id, &res);
             crate::context_usage::turn_ended(&self.shared, thread_id, run_started_at);
-            count_usage_after_turn(&self.shared);
+            count_usage_soon(&self.shared);
             prune_pending_task_status_receipts_for_run(&self.shared, thread_id, &run_id);
             if let Some(mat) = materialized {
                 mat.cleanup();
@@ -7199,7 +7384,8 @@ impl EngineTurnDispatcher {
                     DispatchOutcome::Delivered
                 }
                 Err(err) => {
-                    let mut failure = err.failure();
+                    let mut failure =
+                        crate::unsaved_records::explained(&self.shared, thread_id, run_started_at, err.failure());
                     // Claude does not name the account whose limit it reached.
                     if failure.account.as_deref() == Some("unknown") && turn_account.is_some() {
                         failure.account = turn_account;
@@ -7270,6 +7456,10 @@ pub(crate) struct EngineSession {
     pub(crate) list: DeviceList,
     pub(crate) account_keys: HashMap<String, [u8; 32]>,
     pub(crate) last_disc_seq: u64,
+    /// The account key that the last inventory of this machine was sealed with.
+    pub(crate) published_key: Option<String>,
+    /// This machine is leaving the account, and its inventory says so.
+    pub(crate) left: bool,
     pub(crate) relay_tx: mpsc::UnboundedSender<String>,
     pub(crate) disable_background_probes: bool,
     pub(crate) runtime_probe_override: Option<Vec<DiscoveredRuntime>>,
@@ -7308,6 +7498,12 @@ fn fit_inventory(inventory: &mut Value, seal: impl Fn(&Value) -> Option<String>)
 }
 
 impl EngineSession {
+    /// Whether the account changed its key since this machine published its inventory, as it does when a
+    /// device is removed.
+    fn key_changed_since_publication(&self) -> bool {
+        self.published_key.is_some() && self.active_account_key().is_some_and(|(id, _)| self.published_key != Some(id))
+    }
+
     pub(crate) fn active_account_key(&self) -> Option<(String, [u8; 32])> {
         let allow_legacy = self.route == DirectRouteTarget::Local;
         if let Some(kid) = self.list.account_key_for_publication(allow_legacy) {
@@ -7576,6 +7772,9 @@ impl EngineSession {
         crate::context_usage::describe(shared, &mut inventory);
         crate::quota::describe(shared, &mut inventory);
         shared.use_account_ids(self.route, &mut inventory);
+        if self.left {
+            inventory["leftAccount"] = json!(true);
+        }
 
         self.last_disc_seq += 1;
         let seal = |inv: &Value, seq: u64| -> Option<String> {
@@ -7593,12 +7792,23 @@ impl EngineSession {
         };
         if let Some(raw) = fit_inventory(&mut inventory, |inv| seal(inv, self.last_disc_seq)) {
             self.send_raw_envelope(shared, raw);
+            self.published_key = Some(key_id.clone());
             if let Some(ref dl) = extras.direct_lan {
                 shared.direct_lan.on_disc_advertised(self.last_disc_seq, dl);
             }
             return true;
         }
         false
+    }
+
+    /// The last inventory for an account that this machine leaves. It replaces the one that every device of the
+    /// account would otherwise show as a machine that is offline.
+    async fn farewell(&mut self, shared: &EngineShared) -> Option<String> {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        self.relay_tx = tx;
+        self.left = true;
+        self.publish_discovery(shared, false).await;
+        rx.try_recv().ok()
     }
 
     pub(crate) fn send_command_result_value(
@@ -7681,9 +7891,11 @@ impl EngineSession {
         reply_to_id: &str,
         reason: &str,
     ) {
+        // What could not be saved is `unavailable`, and this is the reason the person can do something about.
+        let full = reason == "unavailable" && crate::store::disk_is_full(&shared.paths.home);
         let mut body = Map::new();
         body.insert("outcome".into(), json!("rejected"));
-        body.insert("reason".into(), json!(reason));
+        body.insert("reason".into(), json!(if full { "disk_full" } else { reason }));
         self.send_command_result(shared, sender, reply_to_id, body);
     }
 
@@ -8070,6 +8282,9 @@ struct RemoteSyncState {
     mailbox_done: bool,
     mailbox_applied: bool,
     buffered_cmds: Vec<Value>,
+    /// Commands of an app on this computer that came while the keys were loading. The relay does not
+    /// have them.
+    direct_cmds: Vec<Value>,
 }
 
 impl RemoteSyncState {
@@ -8089,6 +8304,74 @@ impl RemoteSyncState {
     fn ready_to_publish(&self) -> bool {
         self.devs_done && self.grants_done && self.discs_done
     }
+
+    /// A new relay session starts.
+    fn restart(&mut self) {
+        *self = Self { direct_cmds: std::mem::take(&mut self.direct_cmds), ..Self::default() };
+    }
+
+    /// Works with what is known until the relay is back.
+    fn without_relay(&mut self) {
+        (self.devs_done, self.grants_done, self.discs_done, self.mailbox_applied) = (true, true, true, true);
+    }
+}
+
+/// Signs this machine in to the broker with the account it is in, so an app on this computer can work
+/// with it directly. Needs the device list, so a machine that has just joined tries again with it.
+async fn open_account_door(
+    shared: &Arc<EngineShared>,
+    broker: &Arc<LocalRelayBroker>,
+    account: &str,
+    waiting: &mut Vec<Value>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Option<InProcessRelayClient> {
+    let list = broker.device_list(account)?;
+    list.require_active(&shared.identity.device, Some(DeviceRole::Machine)).ok()?;
+    broker.open_door(account, shared.sealed_records());
+    let mut client = broker.open_in_process_client();
+    let Some(commands) = sign_in_to_broker(shared, &mut client, account, shutdown_rx).await else {
+        broker.close_door();
+        return None;
+    };
+    waiting.extend(commands);
+    shared.open_account_door(broker, client.tx.clone());
+    Some(client)
+}
+
+/// The relay cannot be reached and had not told everything yet. This machine works with what it kept of
+/// the account; whatever it writes goes out later.
+async fn work_without_relay(
+    session: &mut EngineSession,
+    shared: &Arc<EngineShared>,
+    broker: &Arc<LocalRelayBroker>,
+    local_account: &str,
+) -> bool {
+    let Some(list) = broker.device_list(&session.account) else {
+        return false;
+    };
+    let grants = broker.grants_of(&session.account, &shared.identity.device);
+    if grants.is_empty() || list.require_active(&shared.identity.device, None).is_err() {
+        return false;
+    }
+    session.list = list;
+    session.sync_orchestrator_peers(shared);
+    shared.direct_lan.update_device_list(&session.list);
+    shared.thread_keys.start_loading();
+    for grant in grants.iter().filter_map(|raw| serde_json::from_str::<Value>(raw).ok()) {
+        apply_opened_grant(
+            &grant, &session.list, &shared.identity, &session.account, &mut session.account_keys, shared,
+            DirectRouteTarget::Remote,
+        );
+    }
+    session.last_disc_seq = session.last_disc_seq.max(broker.last_disc_seq(&session.account));
+    shared.attach_account_copies(session, local_account);
+    shared.sync_thread_keys(session);
+    shared.continue_account_copies();
+    for thread in shared.thread_keys.finish_loading() {
+        settle_opened_thread(shared, &thread);
+    }
+    shared.settle_kept_threads();
+    true
 }
 
 /// Applies the commands that waited in a mailbox: each thread's move first, because every other
@@ -8134,7 +8417,7 @@ fn refresh_orchestrator_account(
         SpawnPolicyContext {
             local_account: account.to_owned(),
             local_machine: shared.identity.device.clone(),
-            trusted_auto_accept: cfg.trusted_auto_accept,
+            trusted_auto_accept: cfg.accepts_account_tasks(),
             task_approval_cap: cfg.task_approval_cap.unwrap_or(PermissionMode::AutoEdit),
             allow_child_spawn: cfg.allow_child_spawn.unwrap_or(true),
             known_machines: HashMap::new(),
@@ -8180,6 +8463,8 @@ fn activate_remote_session(
         list,
         account_keys: HashMap::new(),
         last_disc_seq: 0,
+        published_key: None,
+        left: false,
         relay_tx: remote_tx,
         disable_background_probes,
         runtime_probe_override,
@@ -8198,6 +8483,7 @@ async fn run_in_process_engine(
     queue_engine: Arc<QueueEngine>,
     identity_notify: Arc<Notify>,
     mut shutdown_rx: watch::Receiver<bool>,
+    project_add_dir: PathBuf,
     disable_background_probes: bool,
     runtime_probe_override: Option<Vec<DiscoveredRuntime>>,
     automation_tick_ms: Option<u64>,
@@ -8246,9 +8532,9 @@ async fn run_in_process_engine(
         error!(error = %err, "failed to reload tasks from the task store");
     }
 
-    // 2. Start `project-add.sock` in `paths.home` backed by ProjectRegistry + live DeviceList.
+    // 2. Start `project-add.sock` beside `pair.sock`, where the app looks for it, backed by ProjectRegistry + live DeviceList.
     let project_add_handle =
-        start_project_add_listener(&shared, &broker, &account, shutdown_rx.clone());
+        start_project_add_listener(&shared, &broker, &account, &project_add_dir, shutdown_rx.clone());
 
     // 3. Connect via in-process channel and authenticate using v0 challenge-response.
     let mut client = broker.open_in_process_client();
@@ -8360,6 +8646,7 @@ async fn run_in_process_engine(
             continue;
         }
         backfill_missing_workspace_record(&shared, &tid);
+        crate::mode_defaults::record(&shared, &tid);
         let reconciled = shared.reconcile_orphaned_thread_items(&tid, "daemon_restarted", true);
         if reconciled > 0 {
             info!(
@@ -8373,6 +8660,7 @@ async fn run_in_process_engine(
         wake_pending_queue(&shared, &tid);
     }
 
+    let mut login_path = crate::login_path::changes();
     // 4. Publish initial local discovery as soon as local account key is unlocked.
     let mut published_initial = false;
     if session.active_account_key().is_some() {
@@ -8393,6 +8681,9 @@ async fn run_in_process_engine(
     // 6. Process any mailbox commands buffered during initial local sync.
     apply_mailbox(&mut session, &shared, &queue_engine, buffered_cmds, DirectRouteTarget::Local).await;
     crate::thread_move::local_ready(&shared);
+    if !shared.in_account() {
+        shared.settle_kept_threads();
+    }
 
     let mut refresh_interval = tokio::time::interval(Duration::from_secs(DISCOVERY_REFRESH_SECS));
     refresh_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -8425,6 +8716,10 @@ async fn run_in_process_engine(
     let _ = shared.tick_automation(Utc::now().timestamp_millis());
 
     let mut dynamic_remote_handle: Option<JoinHandle<()>> = None;
+    let mut door: Option<InProcessRelayClient> = None;
+    if let Some(rs) = &remote_session {
+        door = open_account_door(&shared, &broker, &rs.account, &mut remote_sync.direct_cmds, &mut shutdown_rx).await;
+    }
 
     // 7. Main engine event loop.
     loop {
@@ -8470,6 +8765,11 @@ async fn run_in_process_engine(
                             shutdown_rx.clone(),
                         );
                         remote_sync = RemoteSyncState::default();
+                        shared.account_door.close();
+                        broker.close_door();
+                        door = open_account_door(
+                            &shared, &broker, &info.account, &mut remote_sync.direct_cmds, &mut shutdown_rx,
+                        ).await;
                         let remote_tx = shared.remote_relay_tx.lock().unwrap().clone();
                         remote_session = remote_tx.and_then(|tx| {
                             activate_remote_session(
@@ -8485,22 +8785,65 @@ async fn run_in_process_engine(
                     }
                 }
             }
+            _ = identity_notify.notified() => {
+                let Some(account) = broker.active_account().filter(|account| *account != session.account) else {
+                    continue;
+                };
+                // The app started the local account anew. Conversations of the old one are carried over.
+                shared.leave_local_account().await;
+                let mut client = broker.open_in_process_client();
+                let started = bootstrap_in_process_session(
+                    &shared, &mut client, &account, disable_background_probes, runtime_probe_override.clone(),
+                    &mut shutdown_rx,
+                );
+                let Some((fresh, fresh_rx, waiting)) = started.await else {
+                    error!("failed to work with the new local account");
+                    break;
+                };
+                (session, relay_rx) = (fresh, fresh_rx);
+                *shared.relay_tx.lock().unwrap() = Some(session.relay_tx.clone());
+                if remote_session.is_none() {
+                    *shared.session_account.lock().unwrap() = Some(account.clone());
+                    shared.config.lock().unwrap().account_id = Some(account.clone());
+                    let _ = save_config(&shared.paths, &shared.config.lock().unwrap());
+                    if let Err(err) = refresh_orchestrator_account(&shared, &queue_engine, &account) {
+                        error!(error = %err, "failed to reload tasks from the task store");
+                    }
+                    session.sync_orchestrator_peers(&shared);
+                    shared.direct_lan.update_device_list(&session.list);
+                }
+                shared.sync_thread_keys(&session);
+                published_initial = session.publish_discovery(&shared, true).await;
+                apply_mailbox(&mut session, &shared, &queue_engine, waiting, DirectRouteTarget::Local).await;
+                shared.settle_kept_threads();
+            }
             _ = shared.detach_notify.notified() => {
                 if let Some(h) = dynamic_remote_handle.take() {
                     h.abort();
                 }
                 let prev_remote = shared.remote_relay.lock().unwrap().take();
                 if let Some(prev) = prev_remote {
-                    prev.shutdown().await;
+                    let farewell = match &mut remote_session {
+                        Some(left) if prev.is_connected() => left.farewell(&shared).await,
+                        _ => None,
+                    };
+                    match farewell {
+                        Some(farewell) => prev.shutdown_with(farewell).await,
+                        None => prev.shutdown().await,
+                    }
                 }
                 *shared.remote_relay_tx.lock().unwrap() = None;
+                shared.account_door.close();
+                broker.close_door();
+                door = None;
                 shared.uplink_pause();
                 shared.detach_account_copies();
                 shared.thread_keys.forget_loading();
                 *shared.account_list.lock().unwrap() = None;
                 *shared.remote_relay_url.lock().unwrap() = None;
                 *shared.remote_live_relay_url.lock().unwrap() = None;
-                if let Some(backend) = shared.blob_backend.lock().unwrap().clone() {
+                let backend = shared.blob_backend.lock().unwrap().clone();
+                if let Some(backend) = backend {
                     backend.set_better_upload(None);
                 }
                 shared.direct_bridge.clear_remote_peers();
@@ -8519,11 +8862,25 @@ async fn run_in_process_engine(
                     published_initial =
                         session.publish_discovery(&shared, false).await || published_initial;
                 }
+                shared.settle_kept_threads();
             }
             Ok(()) = remote_status_rx.changed() => {
                 let status = remote_status_rx.borrow().clone();
                 if !matches!(status, RemoteRelayStatus::Connected { .. }) {
                     crate::thread_move::mailbox_offline(&shared);
+                }
+                if let (RemoteRelayStatus::Unauthorized { code: 4403, .. }, Some(rs)) = (&status, &remote_session) {
+                    broker.note_refused(&rs.account);
+                }
+                if let (RemoteRelayStatus::Disconnected { .. }, Some(rs)) = (&status, &mut remote_session) {
+                    if !remote_sync.can_dispatch() && work_without_relay(rs, &shared, &broker, &session.account).await {
+                        remote_sync.without_relay();
+                        if rs.active_account_key().is_some() {
+                            rs.publish_discovery(&shared, true).await;
+                        }
+                        let cmds = std::mem::take(&mut remote_sync.direct_cmds);
+                        apply_mailbox(rs, &shared, &queue_engine, cmds, DirectRouteTarget::Remote).await;
+                    }
                 }
                 let lan_account = remote_session
                     .as_ref()
@@ -8553,15 +8910,11 @@ async fn run_in_process_engine(
                     }
                     DirectLanEvent::InboundDirect { value, .. } => {
                         let active_sess = remote_session.as_ref().unwrap_or(&session);
-                        shared.sync_terminal_device_list(&active_sess.list);
-                        if crate::ports::receive(&shared, &value, crate::ports::Route::Private) {
-                            continue;
-                        }
                         engine_dispatch::handle_device_direct_message(
                             active_sess,
                             &shared,
                             &value,
-                            DirectRouteTarget::Remote,
+                            crate::ports::Route::Private,
                         )
                         .await;
                     }
@@ -8569,11 +8922,8 @@ async fn run_in_process_engine(
                         if let Some(ports) = shared.ports.get() {
                             ports.connection_changed(Some(&peer_device), crate::ports::Route::Private);
                         }
-                        if lost
-                            && !shared.direct_bridge.is_peer_online_local(&peer_device)
-                            && !shared.direct_bridge.is_peer_online_remote(&peer_device)
-                        {
-                            shared.terminals.peer_offline(&peer_device);
+                        if lost {
+                            app_offline(&shared, &peer_device);
                         }
                     }
                 }
@@ -8590,6 +8940,7 @@ async fn run_in_process_engine(
                     }
                 }
             }
+            Ok(()) = login_path.changed() => refresh_interval.reset_immediately(),
             _ = refresh_interval.tick() => {
                 // Refresh CLI discovery once for local + remote sessions BEFORE spawning
                 // background probes so `agy --version`, `agy acp`, and `agy usage --json`
@@ -8615,6 +8966,19 @@ async fn run_in_process_engine(
                 crate::thread_move::mailbox_tick(&shared, Utc::now().timestamp_millis());
                 if !disable_background_probes {
                     ask_for_due_quotas(&shared);
+                    if shared.runtime_watch.lock().unwrap().changed(Utc::now().timestamp_millis()) {
+                        info!("an agent's CLI or sign-in changed");
+                        refresh_interval.reset_immediately();
+                    }
+                    // Antigravity has a check of its own, which can stay without an answer for good.
+                    let is_unread = shared.cached_runtimes.lock().unwrap().iter().any(|rt| {
+                        rt.installed && rt.id != RuntimeId::Agy && rt.summary.login == LoginState::Unknown
+                            && rt.summary.api_key_auth != Some(true)
+                    });
+                    if shared.runtime_watch.lock().unwrap().read_again(is_unread, Utc::now().timestamp_millis()) {
+                        info!("reading an agent's sign-in again");
+                        refresh_interval.reset_immediately();
+                    }
                 }
                 let _ = shared.tick_automation(Utc::now().timestamp_millis());
             }
@@ -8628,6 +8992,7 @@ async fn run_in_process_engine(
                 let _ = shared.browser_shares.checkpoint_truncate();
                 let _ = shared.task_store.checkpoint_truncate();
                 shared.commands.maintain();
+                shared.trim_sealed_records();
                 let _ = broker.checkpoint_truncate();
             }
             maybe_remote = remote_in_rx.recv() => {
@@ -8641,12 +9006,12 @@ async fn run_in_process_engine(
                                 shared.thread_keys.start_loading();
                                 shared.direct_bridge.observe_presence(DirectRouteTarget::Remote, &val);
                                 crate::ports::observe(&shared, &val, crate::ports::Route::Relay);
-                                remote_sync = RemoteSyncState::default();
+                                remote_sync.restart();
                                 crate::thread_move::mailbox_pending(&shared, &rs.account);
                                 if let Ok(fresh_list) = DeviceList::new(&rs.account) {
                                     rs.list = fresh_list;
                                 }
-                                rs.last_disc_seq = 0;
+                                rs.last_disc_seq = broker.last_disc_seq(&rs.account);
                                 rs.behind.clear();
                                 shared.peer_inventories.lock().unwrap().clear();
                                 rs.send_json(&json!({
@@ -8674,6 +9039,11 @@ async fn run_in_process_engine(
                                         shared.sync_thread_keys(rs);
                                     }
                                     let _ = broker.store_account_device_list(&rs.account, rs.list.entries());
+                                    if door.is_none() {
+                                        door = open_account_door(
+                                            &shared, &broker, &rs.account, &mut remote_sync.direct_cmds, &mut shutdown_rx,
+                                        ).await;
+                                    }
                                     rs.sync_orchestrator_peers(&shared);
                                     shared.direct_lan.update_device_list(&rs.list);
                                     rs.send_json(&json!({
@@ -8704,6 +9074,7 @@ async fn run_in_process_engine(
                                     for thread in shared.thread_keys.finish_loading() {
                                         settle_opened_thread(&shared, &thread);
                                     }
+                                    shared.settle_kept_threads();
                                     // Unconfirmed grants go first: they hold keys of threads whose
                                     // records are still waiting here.
                                     for raw in shared.pending_grants() {
@@ -8783,6 +9154,9 @@ async fn run_in_process_engine(
                                     DirectRouteTarget::Remote,
                                 )
                                 .await;
+                                if msg_type == "grant" {
+                                    broker.keep_grant(&val);
+                                }
                                 if msg_type == "dev" && remote_sync.can_dispatch() {
                                     shared.sync_thread_keys(rs);
                                 }
@@ -8797,15 +9171,30 @@ async fn run_in_process_engine(
                                 {
                                     remote_sync.published_since_welcome =
                                         rs.publish_discovery(&shared, true).await;
+                                } else if remote_sync.ready_to_publish() && rs.key_changed_since_publication() {
+                                    rs.publish_discovery(&shared, false).await;
+                                    // What other machines published under this key before it was here.
+                                    rs.send_json(&json!({ "v": 0, "t": "discs", "account": rs.account }));
                                 }
                             }
                         }
-                        if let Some(cmds) = remote_sync.take_mailbox() {
+                        if let Some(mut cmds) = remote_sync.take_mailbox() {
+                            cmds.append(&mut remote_sync.direct_cmds);
                             crate::thread_move::mailbox_draining(&shared);
                             apply_mailbox(rs, &shared, &queue_engine, cmds, DirectRouteTarget::Remote).await;
                             crate::thread_move::mailbox_drained(&shared);
                         }
                     }
+                }
+            }
+            message = crate::account_door::next_message(&mut door) => {
+                match &mut remote_session {
+                    Some(rs) if message["t"] != "cmd" => handle_door_message(rs, &shared, &message).await,
+                    None if message["t"] != "cmd" => {}
+                    Some(rs) if remote_sync.can_dispatch() => {
+                        handle_inbound_message(rs, &shared, &queue_engine, &message, DirectRouteTarget::Remote).await;
+                    }
+                    _ => remote_sync.direct_cmds.push(message),
                 }
             }
             maybe_line = relay_rx.recv() => {
@@ -8830,6 +9219,8 @@ async fn run_in_process_engine(
                 }
                 if !published_initial && !had_key && session.active_account_key().is_some() {
                     published_initial = session.publish_discovery(&shared, true).await;
+                } else if published_initial && session.key_changed_since_publication() {
+                    session.publish_discovery(&shared, false).await;
                 }
             }
         }
@@ -8850,6 +9241,7 @@ fn start_project_add_listener(
     shared: &Arc<EngineShared>,
     broker: &Arc<LocalRelayBroker>,
     account: &str,
+    socket_dir: &Path,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Option<JoinHandle<()>> {
     let broker_for_list = Arc::clone(broker);
@@ -8875,7 +9267,7 @@ fn start_project_add_listener(
     let projects = Arc::clone(&shared.projects);
     let bosun_home = shared.paths.home.clone();
     let disc_notify = Arc::clone(&shared.discovery_notify);
-    let on_add: ProjectAddCallback = Arc::new(move |raw_path, _dir_meta| {
+    let on_add: ProjectAddCallback = Arc::new(move |raw_path, picked| {
         let projects = Arc::clone(&projects);
         let bosun_home = bosun_home.clone();
         let disc_notify = Arc::clone(&disc_notify);
@@ -8902,6 +9294,12 @@ fn start_project_add_listener(
             if !meta.is_dir() {
                 return ProjectAddOutcome::Rejected {
                     reason: ProjectAddRejectReason::NotDirectory,
+                };
+            }
+            // Another folder took the place of the one that the person picked.
+            if picked.device != meta.dev().to_string() || picked.inode != meta.ino().to_string() {
+                return ProjectAddOutcome::Rejected {
+                    reason: ProjectAddRejectReason::NotFound,
                 };
             }
             let Ok(canonical) = fs::canonicalize(&candidate) else {
@@ -8941,7 +9339,7 @@ fn start_project_add_listener(
     });
 
     let cfg = ProjectAddServerConfig::new(shared.identity.clone(), list_provider, on_add);
-    match serve_project_add_socket(&shared.paths.home, cfg, shutdown_rx) {
+    match serve_project_add_socket(socket_dir, cfg, shutdown_rx) {
         Ok((path, handle)) => {
             debug!(socket = %path.display(), "project-add.sock ready");
             Some(handle)
@@ -8975,14 +9373,13 @@ async fn recv_or_shutdown(
     }
 }
 
-async fn bootstrap_in_process_session(
+/// Signs this machine in to the broker with `account`. Returns the commands that waited for it.
+async fn sign_in_to_broker(
     shared: &EngineShared,
     client: &mut InProcessRelayClient,
     account: &str,
-    disable_background_probes: bool,
-    runtime_probe_override: Option<Vec<DiscoveredRuntime>>,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> Option<(EngineSession, mpsc::UnboundedReceiver<String>, Vec<Value>)> {
+) -> Option<Vec<Value>> {
     // 1. hello -> challenge -> auth
     if client
         .send_json(&json!({
@@ -9027,6 +9424,18 @@ async fn bootstrap_in_process_session(
     if !got_welcome {
         return None;
     }
+    Some(buffered_cmds)
+}
+
+async fn bootstrap_in_process_session(
+    shared: &EngineShared,
+    client: &mut InProcessRelayClient,
+    account: &str,
+    disable_background_probes: bool,
+    runtime_probe_override: Option<Vec<DiscoveredRuntime>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Option<(EngineSession, mpsc::UnboundedReceiver<String>, Vec<Value>)> {
+    let mut buffered_cmds = sign_in_to_broker(shared, client, account, shutdown_rx).await?;
 
     // 3. Catch up DeviceList (`devs`) cleanly before opening grants.
     let mut list = DeviceList::new(account).ok()?;
@@ -9043,10 +9452,9 @@ async fn bootstrap_in_process_session(
         let more = loop {
             let msg = recv_or_shutdown(client, shutdown_rx).await?;
             match msg.get("t").and_then(Value::as_str).unwrap_or_default() {
+                // The others see the list once it is whole. Until then a device could seem to be missing.
                 "dev" => {
-                    if list.append(&msg).is_ok() {
-                        shared.sync_terminal_device_list(&list);
-                    }
+                    let _ = list.append(&msg);
                 }
                 "cmd" => buffered_cmds.push(msg),
                 "devs_end" => {
@@ -9227,6 +9635,8 @@ async fn bootstrap_in_process_session(
             list,
             account_keys,
             last_disc_seq,
+            published_key: None,
+            left: false,
             relay_tx,
             disable_background_probes,
             runtime_probe_override,
@@ -9416,8 +9826,12 @@ fn apply_peer_discovery_raw(
         return;
     };
     let mut guard = shared.peer_inventories.lock().unwrap();
+    let active = list.active_account_key();
     let accept = match guard.get(&env.author) {
-        Some(prev) => prev.account != env.account || prev.key != env.key || env.seq > prev.seq,
+        Some(prev) if prev.account == env.account && prev.key != env.key => {
+            active == Some(env.key.as_str()) || active != Some(prev.key.as_str())
+        }
+        Some(prev) => prev.account != env.account || env.seq > prev.seq,
         None => true,
     };
     if accept {
@@ -9431,6 +9845,250 @@ fn apply_peer_discovery_raw(
             },
         );
     }
+}
+
+/// What the records of a thread say about it. Also returns the worktree that has no record yet, as its
+/// thread, branch and commit.
+pub(crate) fn read_thread_state(
+    shared: &EngineShared,
+    thread: &str,
+    runtime: RuntimeId,
+    nonce: Option<String>,
+    key: crate::thread_grants::ThreadKey,
+    (epoch, seq, last_hash): (u64, u64, [u8; 32]),
+    route: DirectRouteTarget,
+) -> (ThreadRuntimeState, Option<(String, String, String)>) {
+    let mut backfill_workspace = None;
+    // Rehydrate project, worktree, mode, model, effort, and header from persisted records.
+    let scratch = shared.paths.home.join("scratch").join(shared.folder_owner(thread));
+    let mut project_id: Option<String> = None;
+    let mut cwd = scratch.clone();
+    let mut workspace_root: Option<PathBuf> = None;
+    let mut worktree_id: Option<String> = None;
+    let mut mode = PermissionMode::ApprovalRequired;
+    let mut model: Option<String> = None;
+    let mut effort: Option<String> = None;
+    let mut fast: Option<bool> = None;
+    let mut profile: Option<String> = None;
+    let mut task_id: Option<String> = None;
+    let mut parent_thread: Option<String> = None;
+    let mut runtime_epoch: u64 = 0;
+    let mut last_header: Option<RecordBody> = None;
+    let mut has_workspace_record = false;
+    let mut hydrated_clean_at: Option<(u64, u64)> = None;
+    let mut moved: Option<Value> = None;
+    let modes_chosen_since = shared.permissions.modes_chosen_since();
+    let mut chosen_mode = crate::mode_defaults::ChosenMode::default();
+
+    {
+        let mut full_epoch_scanned = true;
+        let mut active_by_item: HashMap<String, bool> = HashMap::new();
+        let records = shared.events.record_pages(thread).map_while(|page| {
+            full_epoch_scanned = page.is_ok();
+            page.ok()
+        });
+        for stored in records.flatten() {
+            // Fast zero-DOM header peek: skip deserializing megabyte `data` payloads
+            // for assistant/tool/command/file_change records during hydration.
+            let Ok(peek) =
+                serde_json::from_str::<RecordHeaderPeek>(&stored.payload_json)
+            else {
+                continue;
+            };
+            let active =
+                is_reconcilable_active(peek.kind.as_ref(), peek.status.as_ref());
+            if let Some(slot) = active_by_item.get_mut(peek.item.as_ref()) {
+                *slot = active;
+            } else {
+                active_by_item.insert(peek.item.clone().into_owned(), active);
+            }
+            if !matches!(
+                peek.kind.as_ref(),
+                "thread" | "workspace" | "workspace_attachment" | "notice" | "thread_moved"
+            ) {
+                continue;
+            }
+            let Ok(body) = serde_json::from_str::<RecordBody>(&stored.payload_json)
+            else {
+                continue;
+            };
+            match body.kind.as_str() {
+                "thread" if body.item == "itm_thread" => {
+                    if body.data["runtimeEpoch"].as_u64().is_some_and(|e| e != runtime_epoch) {
+                        model = None;
+                        effort = None;
+                        fast = None;
+                        profile = None;
+                    }
+                    if let Some(proj) = body.data.get("project").and_then(Value::as_object)
+                    {
+                        if let Some(pid) = proj.get("id").and_then(Value::as_str) {
+                            project_id = Some(pid.to_owned());
+                        }
+                        if let Some(p) = proj.get("path").and_then(Value::as_str) {
+                            if !p.is_empty() {
+                                cwd = PathBuf::from(p);
+                            }
+                        } else if let Some(ref pid) = project_id {
+                            if let Some(reg) = shared.projects.resolve(pid) {
+                                cwd = PathBuf::from(reg.path);
+                            }
+                        }
+                    }
+                    if let Some(m) = body
+                        .data
+                        .get("mode")
+                        .and_then(Value::as_str)
+                        .and_then(|s| parse_permission_mode_strict(s).ok())
+                    {
+                        mode = m;
+                    }
+                    if let Some(m) = body.data.get("model").and_then(Value::as_str) {
+                        model = Some(m.to_owned());
+                    }
+                    if let Some(e) = body.data.get("effort").and_then(Value::as_str) {
+                        effort = Some(e.to_owned());
+                    }
+                    if let Some(f) = body.data.get("fast").and_then(Value::as_bool) {
+                        fast = Some(f);
+                    }
+                    if let Some(prof) =
+                        body.data.pointer("/profile/id").and_then(Value::as_str)
+                    {
+                        profile = Some(prof.to_owned());
+                    }
+                    if let Some(re) =
+                        body.data.get("runtimeEpoch").and_then(Value::as_u64)
+                    {
+                        runtime_epoch = re;
+                    }
+                    if let Some(pt) =
+                        body.data.get("parentThread").or(body.data.pointer("/parent/thread")).and_then(Value::as_str)
+                    {
+                        parent_thread = Some(pt.to_owned());
+                    }
+                    if let Some(tid) = body.data.get("task").and_then(Value::as_str) {
+                        task_id = Some(tid.to_owned());
+                    }
+                    chosen_mode.read(&body, modes_chosen_since);
+                    last_header = Some(body);
+                }
+                crate::thread_move::MOVED_KIND => moved = Some(body.data),
+                "workspace" => {
+                    has_workspace_record = true;
+                    if let Some(ws_id) = body.data.get("id").and_then(Value::as_str) {
+                        let wt_path = shared.paths.home.join("worktrees").join(ws_id);
+                        worktree_id = Some(ws_id.to_owned());
+                        workspace_root = Some(wt_path.clone());
+                        if wt_path.is_dir() {
+                            cwd = wt_path;
+                        }
+                    }
+                }
+                "workspace_attachment" => {
+                    has_workspace_record = true;
+                    if let Some(ws_id) =
+                        body.data.get("workspace").and_then(Value::as_str)
+                    {
+                        worktree_id = Some(ws_id.to_owned());
+                        let wt_path = shared.paths.home.join("worktrees").join(ws_id);
+                        if wt_path.is_dir() {
+                            workspace_root = Some(wt_path.clone());
+                            cwd = wt_path;
+                        } else {
+                            workspace_root = Some(cwd.clone());
+                        }
+                    }
+                }
+                "notice"
+                    if body.data.get("code").and_then(Value::as_str)
+                        == Some("settings_changed") =>
+                {
+                    if let Some(m) = body
+                        .data
+                        .get("mode")
+                        .and_then(Value::as_str)
+                        .and_then(|s| parse_permission_mode_strict(s).ok())
+                    {
+                        mode = m;
+                    }
+                    if let Some(m) = body.data.get("model") {
+                        model = m.as_str().map(str::to_owned);
+                    }
+                    if let Some(e) = body.data.get("effort") {
+                        effort = e.as_str().map(str::to_owned);
+                    }
+                    if let Some(f) = body.data.get("fast").and_then(Value::as_bool) {
+                        fast = Some(f);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Otherwise the thread's whole log is read when the answer is needed.
+        if moved.is_some() || (full_epoch_scanned && epoch == 0) {
+            shared.moves.learn(thread, moved.as_ref());
+        }
+        if full_epoch_scanned && !active_by_item.values().any(|&v| v) {
+            hydrated_clean_at = Some((epoch, seq));
+        }
+    }
+
+    // Recover managed worktree ownership for threads created before `itm_workspace`
+    // emission existed, preserving existing worktree isolation metadata across upgrades.
+    let managed_wt_path = shared.paths.home.join("worktrees").join(thread);
+    if !has_workspace_record && cwd == managed_wt_path && managed_wt_path.is_dir() {
+        workspace_root = Some(managed_wt_path.clone());
+        worktree_id = Some(thread.to_owned());
+        let expected_branch = format!("bosun/{}", thread);
+        let (probed_branch, probed_head) =
+            crate::files::probe_git_branch_and_head(&managed_wt_path);
+        if probed_branch.as_deref() == Some(expected_branch.as_str()) {
+            if let Some(base_commit) = probed_head {
+                backfill_workspace =
+                    Some((thread.to_owned(), expected_branch, base_commit));
+            }
+        }
+    }
+
+    // A child takes the mode of the thread that started it.
+    if parent_thread.is_none() {
+        mode = chosen_mode.instead_of(mode);
+    }
+    let effective_mode = shared.permissions.set_thread_mode(thread, mode);
+    let state = ThreadRuntimeState {
+        project_id,
+        cwd,
+        workspace_root,
+        worktree_id,
+        // Older builds left the initial runtime in the index even
+        // after committing a switch. Restore from the signed header.
+        runtime: last_header.as_ref()
+            .and_then(|h| h.data["runtime"].as_str())
+            .and_then(|name| name.parse::<RuntimeId>().ok())
+            .unwrap_or(runtime),
+        mode: effective_mode,
+        model,
+        effort,
+        fast,
+        profile,
+        task_id,
+        parent_thread,
+        nonce,
+        runtime_epoch,
+        last_header,
+        active_run: None,
+        key_id: key.id,
+        thread_key: key.secret,
+        epoch,
+        seq,
+        last_hash,
+        frame_counter: shared.first_frame(thread),
+        has_workspace_record,
+        hydrated_clean_at,
+        route,
+    };
+    (state, backfill_workspace)
 }
 
 fn apply_opened_grant(
@@ -9449,6 +10107,10 @@ fn apply_opened_grant(
         account_keys.insert(opened.key, opened.secret);
     } else if is_thread_id(&opened.scope) {
         if shared.events.is_retired(&opened.scope).unwrap_or(false) {
+            return;
+        }
+        // The account this machine is in does not see conversations of an earlier one.
+        if route == DirectRouteTarget::Local && shared.is_kept_thread(&opened.scope) && shared.in_account() {
             return;
         }
         let nonce = opened.authority.map(|authority| authority.tnonce);
@@ -9484,231 +10146,10 @@ fn apply_opened_grant(
                     return;
                 };
 
-                // Rehydrate project, worktree, mode, model, effort, and header from persisted records.
-                let scratch = shared.paths.home.join("scratch").join(&opened.scope);
-                let mut project_id: Option<String> = None;
-                let mut cwd = scratch.clone();
-                let mut workspace_root: Option<PathBuf> = None;
-                let mut worktree_id: Option<String> = None;
-                let mut mode = PermissionMode::ApprovalRequired;
-                let mut model: Option<String> = None;
-                let mut effort: Option<String> = None;
-                let mut fast: Option<bool> = None;
-                let mut profile: Option<String> = None;
-                let mut task_id: Option<String> = None;
-                let mut parent_thread: Option<String> = None;
-                let mut runtime_epoch: u64 = 0;
-                let mut last_header: Option<RecordBody> = None;
-                let mut has_workspace_record = false;
-                let mut hydrated_clean_at: Option<(u64, u64)> = None;
-                let mut moved: Option<Value> = None;
-
-                {
-                    let mut full_epoch_scanned = true;
-                    let mut active_by_item: HashMap<String, bool> = HashMap::new();
-                    let records = shared.events.record_pages(&opened.scope).map_while(|page| {
-                        full_epoch_scanned = page.is_ok();
-                        page.ok()
-                    });
-                    for stored in records.flatten() {
-                        // Fast zero-DOM header peek: skip deserializing megabyte `data` payloads
-                        // for assistant/tool/command/file_change records during hydration.
-                        let Ok(peek) =
-                            serde_json::from_str::<RecordHeaderPeek>(&stored.payload_json)
-                        else {
-                            continue;
-                        };
-                        let active =
-                            is_reconcilable_active(peek.kind.as_ref(), peek.status.as_ref());
-                        if let Some(slot) = active_by_item.get_mut(peek.item.as_ref()) {
-                            *slot = active;
-                        } else {
-                            active_by_item.insert(peek.item.clone().into_owned(), active);
-                        }
-                        if !matches!(
-                            peek.kind.as_ref(),
-                            "thread" | "workspace" | "workspace_attachment" | "notice" | "thread_moved"
-                        ) {
-                            continue;
-                        }
-                        let Ok(body) = serde_json::from_str::<RecordBody>(&stored.payload_json)
-                        else {
-                            continue;
-                        };
-                        match body.kind.as_str() {
-                            "thread" if body.item == "itm_thread" => {
-                                if body.data["runtimeEpoch"].as_u64().is_some_and(|e| e != runtime_epoch) {
-                                    model = None;
-                                    effort = None;
-                                    fast = None;
-                                    profile = None;
-                                }
-                                if let Some(proj) = body.data.get("project").and_then(Value::as_object)
-                                {
-                                    if let Some(pid) = proj.get("id").and_then(Value::as_str) {
-                                        project_id = Some(pid.to_owned());
-                                    }
-                                    if let Some(p) = proj.get("path").and_then(Value::as_str) {
-                                        if !p.is_empty() {
-                                            cwd = PathBuf::from(p);
-                                        }
-                                    } else if let Some(ref pid) = project_id {
-                                        if let Some(reg) = shared.projects.resolve(pid) {
-                                            cwd = PathBuf::from(reg.path);
-                                        }
-                                    }
-                                }
-                                if let Some(m) = body
-                                    .data
-                                    .get("mode")
-                                    .and_then(Value::as_str)
-                                    .and_then(|s| parse_permission_mode_strict(s).ok())
-                                {
-                                    mode = m;
-                                }
-                                if let Some(m) = body.data.get("model").and_then(Value::as_str) {
-                                    model = Some(m.to_owned());
-                                }
-                                if let Some(e) = body.data.get("effort").and_then(Value::as_str) {
-                                    effort = Some(e.to_owned());
-                                }
-                                if let Some(f) = body.data.get("fast").and_then(Value::as_bool) {
-                                    fast = Some(f);
-                                }
-                                if let Some(prof) =
-                                    body.data.pointer("/profile/id").and_then(Value::as_str)
-                                {
-                                    profile = Some(prof.to_owned());
-                                }
-                                if let Some(re) =
-                                    body.data.get("runtimeEpoch").and_then(Value::as_u64)
-                                {
-                                    runtime_epoch = re;
-                                }
-                                if let Some(pt) =
-                                    body.data.get("parentThread").or(body.data.pointer("/parent/thread")).and_then(Value::as_str)
-                                {
-                                    parent_thread = Some(pt.to_owned());
-                                }
-                                if let Some(tid) = body.data.get("task").and_then(Value::as_str) {
-                                    task_id = Some(tid.to_owned());
-                                }
-                                last_header = Some(body);
-                            }
-                            crate::thread_move::MOVED_KIND => moved = Some(body.data),
-                            "workspace" => {
-                                has_workspace_record = true;
-                                if let Some(ws_id) = body.data.get("id").and_then(Value::as_str) {
-                                    let wt_path = shared.paths.home.join("worktrees").join(ws_id);
-                                    worktree_id = Some(ws_id.to_owned());
-                                    workspace_root = Some(wt_path.clone());
-                                    if wt_path.is_dir() {
-                                        cwd = wt_path;
-                                    }
-                                }
-                            }
-                            "workspace_attachment" => {
-                                has_workspace_record = true;
-                                if let Some(ws_id) =
-                                    body.data.get("workspace").and_then(Value::as_str)
-                                {
-                                    worktree_id = Some(ws_id.to_owned());
-                                    let wt_path = shared.paths.home.join("worktrees").join(ws_id);
-                                    if wt_path.is_dir() {
-                                        workspace_root = Some(wt_path.clone());
-                                        cwd = wt_path;
-                                    } else {
-                                        workspace_root = Some(cwd.clone());
-                                    }
-                                }
-                            }
-                            "notice"
-                                if body.data.get("code").and_then(Value::as_str)
-                                    == Some("settings_changed") =>
-                            {
-                                if let Some(m) = body
-                                    .data
-                                    .get("mode")
-                                    .and_then(Value::as_str)
-                                    .and_then(|s| parse_permission_mode_strict(s).ok())
-                                {
-                                    mode = m;
-                                }
-                                if let Some(m) = body.data.get("model") {
-                                    model = m.as_str().map(str::to_owned);
-                                }
-                                if let Some(e) = body.data.get("effort") {
-                                    effort = e.as_str().map(str::to_owned);
-                                }
-                                if let Some(f) = body.data.get("fast").and_then(Value::as_bool) {
-                                    fast = Some(f);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    // Otherwise the thread's whole log is read when the answer is needed.
-                    if moved.is_some() || (full_epoch_scanned && epoch == 0) {
-                        shared.moves.learn(&opened.scope, moved.as_ref());
-                    }
-                    if full_epoch_scanned && !active_by_item.values().any(|&v| v) {
-                        hydrated_clean_at = Some((epoch, seq));
-                    }
-                }
-
-                // Recover managed worktree ownership for threads created before `itm_workspace`
-                // emission existed, preserving existing worktree isolation metadata across upgrades.
-                let managed_wt_path = shared.paths.home.join("worktrees").join(&opened.scope);
-                if !has_workspace_record && cwd == managed_wt_path && managed_wt_path.is_dir() {
-                    workspace_root = Some(managed_wt_path.clone());
-                    worktree_id = Some(opened.scope.clone());
-                    let expected_branch = format!("bosun/{}", opened.scope);
-                    let (probed_branch, probed_head) =
-                        crate::files::probe_git_branch_and_head(&managed_wt_path);
-                    if probed_branch.as_deref() == Some(expected_branch.as_str()) {
-                        if let Some(base_commit) = probed_head {
-                            backfill_workspace =
-                                Some((opened.scope.clone(), expected_branch, base_commit));
-                        }
-                    }
-                }
-
-                let effective_mode = shared.permissions.set_thread_mode(&opened.scope, mode);
-                threads.insert(
-                    opened.scope.clone(),
-                    ThreadRuntimeState {
-                        project_id,
-                        cwd,
-                        workspace_root,
-                        worktree_id,
-                        // Older builds left the initial runtime in the index even
-                        // after committing a switch. Restore from the signed header.
-                        runtime: last_header.as_ref()
-                            .and_then(|h| h.data["runtime"].as_str())
-                            .and_then(|name| name.parse::<RuntimeId>().ok())
-                            .unwrap_or(row.runtime),
-                        mode: effective_mode,
-                        model,
-                        effort,
-                        fast,
-                        profile,
-                        task_id,
-                        parent_thread,
-                        nonce,
-                        runtime_epoch,
-                        last_header,
-                        active_run: None,
-                        key_id: key.id,
-                        thread_key: key.secret,
-                        epoch,
-                        seq,
-                        last_hash,
-                        frame_counter: 0,
-                        has_workspace_record,
-                        hydrated_clean_at,
-                        route,
-                    },
-                );
+                let head = (epoch, seq, last_hash);
+                let (state, backfill) = read_thread_state(shared, &opened.scope, row.runtime, nonce, key, head, route);
+                backfill_workspace = backfill;
+                threads.insert(opened.scope.clone(), state);
             }
         }
         if route == DirectRouteTarget::Remote {
@@ -9720,7 +10161,8 @@ fn apply_opened_grant(
         let relay_aligned = if hydrated_new_thread
             && shared.relay_tx.lock().unwrap().is_some()
         {
-            match shared.local_broker.lock().unwrap().clone() {
+            let broker = shared.local_broker.lock().unwrap().clone();
+            match broker {
                 Some(broker) => {
                     let (ev_epoch, ev_seq, ev_hash) = {
                         let threads = shared.threads.lock().unwrap();
@@ -9775,6 +10217,7 @@ fn apply_opened_grant(
                     "reconciled orphaned waiting/running records after daemon restart"
                 );
             }
+            crate::mode_defaults::record(shared, &opened.scope);
             shared.seed_after_restart(&opened.scope);
             resume_thread_tasks(shared, &opened.scope);
         }
@@ -9790,6 +10233,7 @@ fn apply_opened_grant(
 /// and what waited goes on. The uplink sends its records in order whenever the relay can take them.
 fn settle_opened_thread(shared: &EngineShared, thread: &str) {
     backfill_missing_workspace_record(shared, thread);
+    crate::mode_defaults::record(shared, thread);
     let reconciled = shared.reconcile_orphaned_thread_items(thread, "daemon_restarted", true);
     if reconciled > 0 {
         info!(%thread, reconciled, "reconciled orphaned waiting/running records after daemon restart");
@@ -10085,8 +10529,9 @@ pub(crate) async fn ensure_usage_history_scanned(
 }
 
 /// Counts what a turn used, however it ended, without showing the import banner. Agents write the end
-/// of their logs a moment after they answer, and turns that end together share one scan.
-fn count_usage_after_turn(shared: &Arc<EngineShared>) {
+/// of their logs a moment after they answer, and turns that end together share one scan. A refresh that
+/// someone asked for counts what agents did outside of Bosun.
+pub(crate) fn count_usage_soon(shared: &Arc<EngineShared>) {
     if shared.disable_background_probes || shared.usage_scan_due.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
@@ -10160,6 +10605,9 @@ fn cached_runtime_version(shared: &EngineShared, runtime: RuntimeId) -> Option<S
 /// Asks one agent for its models and, if allowed, its quota.
 pub(crate) async fn ask_agent(shared: Arc<EngineShared>, runtime: RuntimeId, manual: bool) -> Answer {
     shared.quota_clock.lock().unwrap().asked(runtime, Utc::now().timestamp_millis());
+    if manual {
+        shared.runtime_watch.lock().unwrap().person_asked(Utc::now().timestamp_millis());
+    }
     let answered = match runtime {
         RuntimeId::Agy => ask_agy(Arc::clone(&shared), manual).await,
         RuntimeId::Codex => ask_codex(Arc::clone(&shared), manual).await,
@@ -10177,7 +10625,17 @@ pub(crate) async fn ask_agent(shared: Arc<EngineShared>, runtime: RuntimeId, man
         .chain(groups.iter().flat_map(|group| &group.windows).filter_map(|window| window.reset_at))
         .collect();
     let now = Utc::now().timestamp_millis();
-    shared.quota_clock.lock().unwrap().answered(runtime, matches!(answered, Answer::Told | Answer::NoQuota), &resets, now);
+    let sign_in_at = (runtime == RuntimeId::Agy && shared.runtime_sign_in.lock().unwrap().agy_signed_out())
+        .then(|| now + shared.runtime_watch.lock().unwrap().agy_sign_in_interval(now));
+    let mut clock = shared.quota_clock.lock().unwrap();
+    clock.answered(runtime, matches!(answered, Answer::Told | Answer::NoQuota | Answer::NoPlan), &resets, now);
+    if answered == Answer::RateLimited {
+        clock.rate_limited(runtime, now);
+    }
+    if let Some(at) = sign_in_at {
+        clock.ask_by(runtime, at);
+    }
+    drop(clock);
     answered
 }
 
@@ -10223,8 +10681,9 @@ async fn ask_agy(shared: Arc<EngineShared>, manual: bool) -> Answer {
     };
     let Some(ver) = version else {
         warn!(runtime = "agy", "agy --version probe returned no version");
-        shared.discovery_notify.notify_one();
-        return Answer::NoQuota;
+        let answer = Answer::Failed(QuotaErrorReason::Failed);
+        crate::quota::asked(&shared, RuntimeId::Agy, answer);
+        return answer;
     };
 
     let signed_out = shared.runtime_sign_in.lock().unwrap().agy_signed_out();
@@ -10240,7 +10699,7 @@ async fn ask_agy(shared: Arc<EngineShared>, manual: bool) -> Answer {
         return Answer::NoQuota;
     }
     if signed_in == Some(false) {
-        return Answer::Failed;
+        return Answer::Failed(QuotaErrorReason::Failed);
     }
     // The last manual refresh was with the earlier sign-in, so it holds nothing up.
     let outcome = fetch_agy_quota(&bin, &ver, &shared.usage_store, manual && !signed_out, None).await;
@@ -10264,7 +10723,7 @@ async fn ask_agy(shared: Arc<EngineShared>, manual: bool) -> Answer {
             }
         }
         AgyQuotaOutcome::ErrorRetainedCache { reason, .. } => {
-            answer = Answer::Failed;
+            answer = Answer::Failed(reason);
             // The CLI's own words can name the account, so only the kind of failure is logged.
             warn!(runtime = "agy", version = %ver, reason = reason.as_str(), "agy quota probe failed");
             // `agy usage` has no code for a missing sign-in. `agy acp` does.
@@ -10322,7 +10781,7 @@ async fn ask_codex(shared: Arc<EngineShared>, manual: bool) -> Answer {
         None => probe_cli_version(RuntimeId::Codex, &bin).await,
     }) else {
         unreachable();
-        return Answer::NoQuota;
+        return Answer::Failed(QuotaErrorReason::Failed);
     };
     let codex_usage_allowed = shared
         .config
@@ -10367,12 +10826,16 @@ async fn ask_codex(shared: Arc<EngineShared>, manual: bool) -> Answer {
     if changed {
         shared.discovery_notify.notify_one();
     }
-    if !codex_usage_allowed || (live.login.is_some() && !live.quota_asked) {
+    if !codex_usage_allowed || live.login == Some(LoginState::LoggedOut) {
         Answer::NoQuota
-    } else if live.limits.is_empty() {
-        Answer::Failed
-    } else {
+    } else if !live.limits.is_empty() {
         Answer::Told
+    } else if let Some(reason) = live.failure {
+        Answer::Failed(reason)
+    } else if live.login.is_some() && !live.quota_asked {
+        Answer::NoPlan
+    } else {
+        Answer::Failed(QuotaErrorReason::Failed)
     }
 }
 
@@ -10387,7 +10850,7 @@ async fn ask_claude(shared: Arc<EngineShared>, manual: bool) -> Answer {
         Some(v) => Some(v),
         None => probe_cli_version(RuntimeId::Claude, &bin).await,
     }) else {
-        return Answer::NoQuota;
+        return Answer::Failed(QuotaErrorReason::Failed);
     };
     let claude_usage_allowed = shared
         .config
@@ -10400,19 +10863,18 @@ async fn ask_claude(shared: Arc<EngineShared>, manual: bool) -> Answer {
     // When usage is allowed, `probe_claude_usage` already sends `initialize` and receives
     // `models` in the same Claude CLI process, saving a full redundant CLI startup!
     if claude_usage_allowed {
-        answer = Answer::Failed;
-        if let Ok((usage_probe, disk_backed)) = probe_local_claude_usage(
-            &bin,
-            &claude_metadata_path(&home),
-            CLAUDE_USAGE_PROBE_TIMEOUT_SECS,
-        ).await
-        {
+        let probed = probe_local_claude_usage(&bin, &claude_metadata_path(&home), CLAUDE_USAGE_PROBE_TIMEOUT_SECS).await;
+        answer = Answer::Failed(match &probed {
+            Err(UsageHistoryError::Timeout) => QuotaErrorReason::Timeout,
+            _ => QuotaErrorReason::Failed,
+        });
+        if let Ok((usage_probe, disk_backed)) = probed {
             answer = match &usage_probe {
                 probe if probe.rate_limited => Answer::RateLimited,
                 // Without a plan, there is no quota to tell.
-                probe if probe.plan.is_none() => Answer::NoQuota,
+                probe if probe.plan.is_none() => Answer::NoPlan,
                 probe if probe.rate_limits_available => Answer::Told,
-                _ => Answer::Failed,
+                probe => Answer::Failed(probe.failure.unwrap_or(QuotaErrorReason::Failed)),
             };
             if let Some(ref models) = usage_probe.models {
                 if !models.is_empty()
@@ -10552,6 +11014,25 @@ pub(crate) fn spawn_background_runtime_probes(shared: Arc<EngineShared>, manual:
 // Inbound Message & Encrypted Command Dispatch
 // ---------------------------------------------------------------------------
 
+/// A live message of an app on this computer, or news about its connection (`account_door`).
+async fn handle_door_message(session: &EngineSession, shared: &Arc<EngineShared>, msg: &Value) {
+    if msg["t"] == "device_direct" {
+        return engine_dispatch::handle_device_direct_message(session, shared, msg, crate::ports::Route::Door).await;
+    }
+    crate::ports::observe(shared, msg, crate::ports::Route::Door);
+    if let (Some(device), Some(false)) = (msg["device"].as_str(), msg["online"].as_bool()) {
+        app_offline(shared, device);
+    }
+}
+
+/// `device` lost a connection. Its terminals wait for it unless it has another one.
+fn app_offline(shared: &EngineShared, device: &str) {
+    let bridge = &shared.direct_bridge;
+    if !bridge.is_peer_online_local(device) && !bridge.is_peer_online_remote(device) && !shared.account_door.has(device) {
+        shared.terminals.peer_offline(device);
+    }
+}
+
 async fn handle_inbound_message(
     session: &mut EngineSession,
     shared: &Arc<EngineShared>,
@@ -10623,11 +11104,14 @@ async fn handle_inbound_message(
             commands::on_mailbox_answer(shared, source, msg);
         }
         "device_direct" => {
-            engine_dispatch::handle_device_direct_message(session, shared, msg, source).await;
+            engine_dispatch::handle_device_direct_message(session, shared, msg, source.into()).await;
         }
         "welcome" | "presence" | "direct_presence" => {
             shared.direct_bridge.observe_presence(source, msg);
             if msg["online"] != false {
+                if let (DirectRouteTarget::Remote, Some(device)) = (source, msg["device"].as_str()) {
+                    shared.commands.outbox.device_online(device);
+                }
                 crate::decision_outbox::machine_online(shared);
             }
             crate::ports::observe(shared, msg, source.into());
@@ -10636,11 +11120,7 @@ async fn handle_inbound_message(
                     msg.get("device").and_then(Value::as_str),
                     msg.get("online").and_then(Value::as_bool),
                 ) {
-                    if !shared.direct_bridge.is_peer_online_local(dev)
-                        && !shared.direct_bridge.is_peer_online_remote(dev)
-                    {
-                        shared.terminals.peer_offline(dev);
-                    }
+                    app_offline(shared, dev);
                 }
             }
         }
@@ -10870,7 +11350,7 @@ fn build_discovery_inventory_with_extras(
         "disabled": cfg.disabled_runtimes,
     });
 
-    let usage_consent = cfg.usage_consent_state();
+    let usage_allowed: Vec<&str> = cfg.usage_not_refused().into_iter().map(RuntimeId::as_str).collect();
 
     // Strict closed `machineSettings` matching `readMachineSettings` in `@bosun/protocol`.
     let mut machine_settings_map = Map::new();
@@ -10881,10 +11361,11 @@ fn build_discovery_inventory_with_extras(
     machine_settings_map.insert("usageSourceActions".into(), json!(true));
     machine_settings_map.insert(
         "usageConsent".into(),
+        // Clients read "undecided" as "not read", which is only true of earlier daemons.
         json!({
-            "decided": usage_consent.decided,
-            "allowedRuntimes": usage_consent.allowed_runtimes,
-            "revision": usage_consent.revision,
+            "decided": true,
+            "allowedRuntimes": usage_allowed,
+            "revision": cfg.usage_consent_state().revision,
         }),
     );
     if !extras.usage_sources.is_empty() {
@@ -10948,6 +11429,7 @@ fn build_discovery_inventory_with_extras(
         "threadBrief": true,
         "projectTickets": true,
         "threadLinks": true,
+        "workspaceChanges": true,
         "scratchDirectoryManagement": true,
         "projectRemoval": true,
         "sendNotAfter": true,
@@ -11428,20 +11910,9 @@ async fn handle_local_ipc_request(
             let Some(orch) = shared.current_orchestrator() else {
                 return LocalIpcResponse::err("orchestrator unavailable");
             };
-            match orch.cancel_task(&task_id, reason.as_deref()) {
-                Ok(task) => {
-                    if let Some((adapter, _)) =
-                        shared.supervisor.get_adapter(&task.child_thread).await
-                    {
-                        if adapter.is_alive().await {
-                            let _ = adapter.interrupt().await;
-                        }
-                    }
-                    emit_task_card_if_tracked(shared, &orch, &task);
-                    shared.task_wait_notify.notify_waiters();
-                    LocalIpcResponse::ok(json!({ "task": task }))
-                }
-                Err(e) => LocalIpcResponse::err(e.to_string()),
+            match crate::task_mcp::stop_attempt(shared, &orch, &task_id, reason.as_deref().unwrap_or("cancelled")).await {
+                Ok(task) => LocalIpcResponse::ok(json!({ "task": task })),
+                Err((_, message)) => LocalIpcResponse::err(message),
             }
         }
         LocalIpcRequest::TaskWait {
@@ -11568,6 +12039,7 @@ pub(crate) mod tests {
     mod agy_turns;
     mod codex_turns;
     mod repeats;
+    mod split_work;
 
     use super::*;
     use crate::crypto::open_command;
@@ -11706,11 +12178,67 @@ pub(crate) mod tests {
             disable_local_ipc: true,
             disable_background_probes: true,
             channel_override: Some(RelayChannel::Staging),
-            allow_unsigned_dev_override: Some(true),
             runtime_probe_override: Some(fixture_v1_runtimes()),
             ..Default::default()
         };
         start_daemon(paths, opts).await.unwrap()
+    }
+
+    /// Answers the daemon's challenge the way the app does.
+    async fn add_picked_folder(
+        socket: &Path,
+        list: &DeviceList,
+        client: &crate::crypto::DeviceIdentity,
+        machine: &str,
+        path: &Path,
+        inode: u64,
+    ) -> Value {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        // Right after it was paired, the daemon closes the connection until it has read the whole device list.
+        let (mut lines, mut write, challenge) = loop {
+            let (read, write) = tokio::net::UnixStream::connect(socket).await.unwrap().into_split();
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            if let Some(line) = lines.next_line().await.unwrap() {
+                break (lines, write, serde_json::from_str(&line).unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let folder = crate::identity_ext::LocalProjectDirectory {
+            device: fs::metadata(path).unwrap().dev().to_string(),
+            inode: inode.to_string(),
+            birthtime_ns: "1700000000000000000".to_owned(),
+        };
+        let proof = crate::identity_ext::local_project_add_proof(
+            list, client, &challenge, path.to_str().unwrap(), &folder, machine, Utc::now().timestamp_millis(),
+        )
+        .unwrap();
+        write.write_all(format!("{}\n", serde_json::to_string(&proof).unwrap()).as_bytes()).await.unwrap();
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_app_adds_a_picked_folder_beside_the_pairing_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let picked = tmp.path().join("notes");
+        fs::create_dir(&picked).unwrap();
+        let daemon = start_test_daemon(tmp.path()).await;
+        let (_client, bundle, list) = bootstrap_and_auth_client(&daemon).await;
+        let socket = tmp.path().join("run/project-add.sock");
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let inode = fs::metadata(&picked).unwrap().ino();
+        let machine = &daemon.identity.device;
+        let swapped = add_picked_folder(&socket, &list, &bundle.client, machine, &picked, inode + 1).await;
+        assert_eq!(swapped["reason"], "not_found");
+        let added = add_picked_folder(&socket, &list, &bundle.client, machine, &picked, inode).await;
+        assert_eq!(added["outcome"], "applied");
+        let again = add_picked_folder(&socket, &list, &bundle.client, machine, &picked, inode).await;
+        assert_eq!((&again["outcome"], &again["project"]), (&json!("duplicate"), &added["project"]));
+        daemon.shutdown().await;
     }
 
     pub(crate) async fn bootstrap_and_auth_client(
@@ -11817,7 +12345,7 @@ pub(crate) mod tests {
         assert_eq!(ms["taskPolicy"]["revision"], 0);
         assert_eq!(ms["taskPolicy"]["cap"], "auto_edit");
         assert_eq!(ms["taskPolicy"]["localCap"], "auto_edit");
-        assert_eq!(ms["taskPolicy"]["default"]["decision"], "ask");
+        assert_eq!(ms["taskPolicy"]["default"]["decision"], "accept");
         assert_eq!(ms["taskPolicy"]["default"]["maxMode"], "auto_edit");
         assert_eq!(ms["taskPolicy"]["default"]["projects"], "all");
         assert_eq!(ms["taskPolicy"]["default"]["runtimes"], "all");
@@ -11837,18 +12365,18 @@ pub(crate) mod tests {
         assert!(runtimes[0].get("profiles").is_none());
         assert!(runtimes[1].get("profiles").is_none());
         assert_eq!(runtimes[2]["profiles"], json!(["agy_native_default"]));
-        // Before usage consent, runtime quotaGroups must NOT be exposed in discovery.
+        // Nobody decided about usage here, so every agent's is read and shown.
         assert_eq!(
             ms["usageConsent"],
-            json!({ "decided": false, "allowedRuntimes": [], "revision": 0 })
+            json!({ "decided": true, "allowedRuntimes": ["claude", "codex", "agy"], "revision": 0 })
         );
-        assert!(runtimes[2].get("quotaGroups").is_none());
+        assert_eq!(runtimes[2]["quotaGroups"][0]["key"], "gemini");
         for rt in runtimes {
             assert!(rt["limits"].is_array());
             assert_eq!(rt["healthy"], true);
         }
 
-        // Grant usage consent for Antigravity and verify its quotaGroups appear in discovery.
+        // Only Antigravity's usage is left allowed.
         let consent_cmd = build_command(
             &bundle.client,
             &daemon.identity.device,
@@ -12612,6 +13140,27 @@ pub(crate) mod tests {
         open_command(&env, &daemon.identity.sign_public, &bundle.client).unwrap()
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_that_is_gone_or_closed_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(folder_failure(dir.path()).message.starts_with("无法启动运行时"));
+        assert!(folder_failure(&dir.path().join("gone")).message.contains("找不到这个会话的文件夹"));
+        let closed = dir.path().join("closed");
+        let set_mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        };
+        std::fs::create_dir(&closed).unwrap();
+        set_mode(&closed, 0o000);
+        set_mode(dir.path(), 0o755);
+        // The tests may run as root, which no mode keeps out. This counts for the thread of the test only.
+        let me = unsafe { libc::geteuid() };
+        unsafe { libc::syscall(libc::SYS_setfsuid, 65534) };
+        let message = folder_failure(&closed).message;
+        unsafe { libc::syscall(libc::SYS_setfsuid, me) };
+        assert!(message.contains("没有权限打开这个会话的文件夹") && message.contains(closed.to_str().unwrap()), "{message}");
+    }
+
     #[tokio::test]
     async fn project_clone_answers_later_without_holding_up_other_commands() {
         let tmp = tempdir().unwrap();
@@ -12746,6 +13295,7 @@ pub(crate) mod tests {
             "threadBrief",
             "projectTickets",
             "threadLinks",
+            "workspaceChanges",
             "scratchDirectoryManagement",
             "projectRemoval",
             "sendNotAfter",
@@ -12781,8 +13331,7 @@ pub(crate) mod tests {
         assert!(inv["directLan"]["endpoints"].is_array());
         assert!(inv["permissionCaps"]["claude"].is_object());
         assert!(inv["permissionCaps"]["codex"].is_object());
-        // Antigravity must NOT advertise Bosun permissionModes.
-        assert!(inv["permissionCaps"].get("agy").is_none());
+        assert_eq!(inv["permissionCaps"]["agy"]["modes"], json!(["approval_required", "auto_edit"]));
         assert!(inv["mcpServers"].is_array());
         assert!(inv["workspaceCleanup"]["after"].is_string());
         assert!(inv["workspaceCleanup"]["bytes"].is_u64());
@@ -12814,6 +13363,8 @@ pub(crate) mod tests {
     async fn encrypted_client_rpc_parity_ops_and_closed_replies_roundtrip() {
         let tmp = tempdir().unwrap();
         let daemon = start_test_daemon(tmp.path()).await;
+        // The task below must still be there when it is cancelled.
+        daemon.shared.config.lock().unwrap().task_policy_default_decision = Some("ask".into());
         let (mut client, bundle, _list) = bootstrap_and_auth_client(&daemon).await;
 
         client
@@ -13303,7 +13854,6 @@ pub(crate) mod tests {
             disable_local_ipc: true,
             disable_background_probes: true,
             channel_override: Some(RelayChannel::Staging),
-            allow_unsigned_dev_override: Some(true),
             runtime_probe_override: Some(fixture_v1_runtimes()),
             test_adapter_factory: Some(make_recording_adapter_factory(Arc::default())),
             ..Default::default()
@@ -14031,8 +14581,8 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn e2e_claude_and_agy_reasoning_finalize_once_around_a_tool_call() {
+        use scripted::Scripted;
         use crate::runtimes::{agy::AgyAcpAdapter, claude::ClaudeAdapter, RuntimeAdapter};
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempdir().unwrap();
         let daemon = start_test_daemon(dir.path()).await;
@@ -14074,16 +14624,16 @@ while IFS= read -r line; do
   esac
 done
 "#;
+        let path = |runtime: RuntimeId| dir.path().join(runtime.as_str());
         let fixtures: [(Arc<dyn RuntimeAdapter>, &str); 2] = [
-            (Arc::new(ClaudeAdapter::new()), claude_script),
-            (Arc::new(AgyAcpAdapter::new(true)), agy_script),
+            (Arc::new(Scripted { inner: ClaudeAdapter::new(), script: path(RuntimeId::Claude) }), claude_script),
+            (Arc::new(Scripted { inner: AgyAcpAdapter::new(true), script: path(RuntimeId::Agy) }), agy_script),
         ];
         let mut observed = Vec::new();
         for (adapter, script) in fixtures {
+            let stub = path(adapter.runtime_id());
             let runtime = adapter.runtime_id().as_str();
-            let stub = dir.path().join(runtime);
-            std::fs::write(&stub, script).unwrap();
-            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_program::write(&stub, script).unwrap();
             let nonce = b64u(&random_bytes::<16>());
             let thread = thread_id_of(&bundle.account, &daemon.identity.device, &nonce).unwrap();
             let created = call_client_cmd(
@@ -14092,14 +14642,6 @@ done
                     "project": project.id, "runtime": runtime, "mode": "auto" }),
             ).await;
             assert_eq!(created["outcome"], "accepted");
-            adapter.start_or_resume(RuntimeSessionConfig {
-                thread_id: thread.clone(),
-                cwd: project_dir.clone(),
-                mode: PermissionMode::Auto,
-                model: None,
-                binary_override: Some(stub),
-                native_session_id: None,
-            }).await.unwrap();
             daemon.supervisor.register(&thread, adapter, None).await;
             let sent = call_client_cmd(
                 &mut client, &bundle, &daemon, &format!("send_{runtime}"),
@@ -14421,7 +14963,7 @@ done
         assert_eq!(settings_notice.data["model"], "gpt-6.3-astra");
         assert_eq!(settings_notice.data["effort"], "high");
 
-        // 3. Fix 2: `thread_runtime_switch` from `codex` (`full_access`) -> `agy` MUST narrow mode to `approval_required`!
+        // 3. Fix 2: `thread_runtime_switch` from `codex` (`full_access`) -> `agy` MUST narrow mode to `auto_edit`!
         let switch_reply_id = send_cmd(
             &mut client,
             "cmd_qa_switch_agy",
@@ -14446,21 +14988,21 @@ done
         .unwrap();
         assert_eq!(switch_res["outcome"], "accepted");
 
-        // Verify in-memory ThreadRuntimeState AND PermissionPolicyStore both narrowed to ApprovalRequired!
+        // Verify in-memory ThreadRuntimeState AND PermissionPolicyStore both narrowed to AutoEdit!
         assert_eq!(
             daemon.shared.threads.lock().unwrap()[&thread_id].mode,
-            PermissionMode::ApprovalRequired
+            PermissionMode::AutoEdit
         );
         assert_eq!(
             daemon.permissions.thread_mode(&thread_id),
-            Some(PermissionMode::ApprovalRequired)
+            Some(PermissionMode::AutoEdit)
         );
         let switch_header = daemon.shared.threads.lock().unwrap()[&thread_id]
             .last_header
             .clone()
             .unwrap();
         assert_eq!(switch_header.data["runtime"], "agy");
-        assert_eq!(switch_header.data["mode"], "approval_required");
+        assert_eq!(switch_header.data["mode"], "auto_edit");
         let events = &daemon.shared.events;
         let stored = events.get_thread(&thread_id).unwrap().unwrap();
         assert_eq!(stored.runtime, RuntimeId::Agy);
@@ -14845,7 +15387,6 @@ done
     async fn signed_native_codex_decline_feedback_stays_on_its_thread_and_runs_once() {
         use crate::runtimes::codex::CodexAdapter;
         use crate::runtimes::RuntimeAdapter;
-        use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempdir().unwrap();
         let daemon = start_test_daemon(tmp.path()).await;
@@ -14883,7 +15424,7 @@ done
 
         let script = tmp.path().join("app-server-fixture");
         let log = tmp.path().join("app-server-input");
-        std::fs::write(&script, format!(r#"#!/bin/sh
+        crate::test_program::write(&script, format!(r#"#!/bin/sh
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "{log}"
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
@@ -14913,7 +15454,6 @@ while IFS= read -r line; do
   esac
 done
 "#, log = log.display(), cwd = tmp.path().display())).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let adapter = Arc::new(CodexAdapter::new());
         adapter.start_or_resume(RuntimeSessionConfig {
             thread_id: tid.into(),
@@ -15511,6 +16051,8 @@ done
             list,
             account_keys: HashMap::new(),
             last_disc_seq: 0,
+            published_key: None,
+            left: false,
             relay_tx,
             disable_background_probes: true,
             runtime_probe_override: None,
@@ -15519,6 +16061,10 @@ done
         };
         let shared = &daemon.shared;
         let thread = shared.ensure_incoming_tasks_thread(&session).unwrap();
+        // The account's list has grown since: the new device gets the key, and the thread stays the same.
+        shared.incoming_tasks_threads.lock().unwrap().values_mut().for_each(|(_, granted)| *granted = 0);
+        assert_eq!(shared.ensure_incoming_tasks_thread(&session).unwrap(), thread);
+        assert!(shared.incoming_tasks_threads.lock().unwrap().values().all(|(_, granted)| *granted > 0));
         let grant = std::iter::from_fn(|| outgoing.try_recv().ok())
             .map(|raw| serde_json::from_str::<Value>(&raw).unwrap())
             .find(|grant| grant["to"] == daemon.identity.device)
@@ -15597,7 +16143,6 @@ done
     #[tokio::test]
     async fn m04_signed_queue_and_bound_codex_steer_survive_cold_replay() {
         use crate::runtimes::{codex::CodexAdapter, RuntimeAdapter};
-        use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempdir().unwrap();
         let daemon = start_test_daemon(tmp.path()).await;
@@ -15619,7 +16164,7 @@ done
         // Real adapter, local stdin/stdout fixture. Hold Q0 open until the explicit
         // steer. No interrupt and no extra turn for either promoted or cancelled input.
         let stub = tmp.path().join("fixture.sh");
-        std::fs::write(&stub, r#"#!/bin/sh
+        crate::test_program::write(&stub, r#"#!/bin/sh
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
@@ -15646,7 +16191,6 @@ while IFS= read -r line; do
   esac
 done
 "#).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         let adapter = Arc::new(CodexAdapter::new());
         adapter.start_or_resume(RuntimeSessionConfig {
             thread_id: thread.clone(), cwd: tmp.path().to_path_buf(),
@@ -16106,6 +16650,17 @@ done
             assert_eq!(body["outcome"], "rejected");
             assert_eq!(body["reason"], if epoch.is_some() { "not_found" } else { "invalid" });
         }
+
+        // The same thread's uncommitted files, without those of the shared project folder.
+        let status = json!({ "op": "git.status", "thread": thread, "ckpt": ckpt });
+        let status = call_client_cmd(&mut client, &bundle, &daemon, "cmd_wt_status", status).await;
+        assert_eq!(status["outcome"], "accepted", "{status}");
+        assert_eq!(status["entries"], json!([
+            { "status": "??", "path": "目录/image.bin" }, { "status": "??", "path": "目录/notes.txt" },
+        ]));
+        let diff = json!({ "op": "git.diff", "thread": thread, "path": "目录/notes.txt", "base": "HEAD", "ckpt": ckpt });
+        let diff = call_client_cmd(&mut client, &bundle, &daemon, "cmd_wt_diff", diff).await;
+        assert!(diff["diff"].as_str().unwrap().contains("@@ -0,0 +1,5000 @@\n+worktree only\n"));
 
         daemon.shutdown().await;
     }
@@ -17764,6 +18319,15 @@ done
 
     #[tokio::test]
     async fn task_mcp_spawn_tasks_signed_profile_approval_two_children_and_parent_summary() {
+        two_children_report_to_their_parent("approval_required", true).await;
+    }
+
+    #[tokio::test]
+    async fn an_antigravity_subtask_of_an_automatic_thread_starts_without_a_card() {
+        two_children_report_to_their_parent("auto_edit", false).await;
+    }
+
+    async fn two_children_report_to_their_parent(mode: &str, asks: bool) {
         let dir = tempdir().unwrap();
         let proj_dir = dir.path().join("cleanup-demo");
         std::fs::create_dir_all(&proj_dir).unwrap();
@@ -17788,7 +18352,7 @@ done
                 "nonce": nonce,
                 "project": proj.id,
                 "runtime": "codex",
-                "mode": "approval_required",
+                "mode": mode,
             }),
         )
         .await;
@@ -17851,78 +18415,80 @@ done
         .await;
         assert_eq!(send_reply["outcome"], "accepted");
 
-        // Wait for the daemon's signed `Bosun 子任务授权` approval_request (`data.native: null`, `data.profile: "agy_native_default"`).
-        let (apr_req, apr_bind) = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Ok(records) = daemon.events.read_records(&parent_tid, 0, 0, 256) {
-                    for stored in records {
-                        if let Ok(body) = serde_json::from_str::<RecordBody>(&stored.payload_json) {
-                            if body.kind == "approval_request"
-                                && body.status == "waiting"
-                                && body.data["action"]["server"] == "bosun"
-                                && body.data["action"]["name"] == "spawn_tasks"
-                            {
-                                assert_eq!(body.data["native"], Value::Null);
-                                assert_eq!(body.data["profile"], "agy_native_default");
-                                assert_eq!(
-                                    body.data["action"]["input"]["profile"],
-                                    "agy_native_default"
-                                );
-                                let tasks = body.data["action"]["input"]["tasks"].as_array().unwrap();
-                                assert_eq!(tasks.len(), 2);
-                                assert!(tasks[0].get("profile").is_none());
-                                assert_eq!(tasks[1]["profile"], "agy_native_default");
-                                return (
-                                    body.data["request"].as_str().unwrap().to_owned(),
-                                    body.data["bind"].as_str().unwrap().to_owned(),
-                                );
+        if asks {
+            // Wait for the daemon's signed `Bosun 子任务授权` approval_request (`data.native: null`, `data.profile: "agy_native_default"`).
+            let (apr_req, apr_bind) = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(records) = daemon.events.read_records(&parent_tid, 0, 0, 256) {
+                        for stored in records {
+                            if let Ok(body) = serde_json::from_str::<RecordBody>(&stored.payload_json) {
+                                if body.kind == "approval_request"
+                                    && body.status == "waiting"
+                                    && body.data["action"]["server"] == "bosun"
+                                    && body.data["action"]["name"] == "spawn_tasks"
+                                {
+                                    assert_eq!(body.data["native"], Value::Null);
+                                    assert_eq!(body.data["profile"], "agy_native_default");
+                                    assert_eq!(
+                                        body.data["action"]["input"]["profile"],
+                                        "agy_native_default"
+                                    );
+                                    let tasks = body.data["action"]["input"]["tasks"].as_array().unwrap();
+                                    assert_eq!(tasks.len(), 2);
+                                    assert!(tasks[0].get("profile").is_none());
+                                    assert_eq!(tasks[1]["profile"], "agy_native_default");
+                                    return (
+                                        body.data["request"].as_str().unwrap().to_owned(),
+                                        body.data["bind"].as_str().unwrap().to_owned(),
+                                    );
+                                }
                             }
                         }
                     }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("expected Bosun 子任务授权 approval_request card");
+            })
+            .await
+            .expect("expected Bosun 子任务授权 approval_request card");
 
-        // Verify approving WITHOUT `profile` fails with `bind_mismatch`!
-        let bad_approve = call_client_cmd(
-            &mut client,
-            &bundle,
-            &daemon,
-            "cmd_approve_missing_profile",
-            json!({
-                "op": "approve",
-                "thread": parent_tid,
-                "request": apr_req,
-                "decision": "approve_once",
-                "bind": apr_bind,
-                "scope": "once",
-            }),
-        )
-        .await;
-        assert_eq!(bad_approve["outcome"], "rejected");
-        assert_eq!(bad_approve["reason"], "bind_mismatch");
+            // Verify approving WITHOUT `profile` fails with `bind_mismatch`!
+            let bad_approve = call_client_cmd(
+                &mut client,
+                &bundle,
+                &daemon,
+                "cmd_approve_missing_profile",
+                json!({
+                    "op": "approve",
+                    "thread": parent_tid,
+                    "request": apr_req,
+                    "decision": "approve_once",
+                    "bind": apr_bind,
+                    "scope": "once",
+                }),
+            )
+            .await;
+            assert_eq!(bad_approve["outcome"], "rejected");
+            assert_eq!(bad_approve["reason"], "bind_mismatch");
 
-        // Approve WITH matching signed `profile: "agy_native_default"`!
-        let ok_approve = call_client_cmd(
-            &mut client,
-            &bundle,
-            &daemon,
-            "cmd_approve_with_profile",
-            json!({
-                "op": "approve",
-                "thread": parent_tid,
-                "request": apr_req,
-                "decision": "approve_once",
-                "bind": apr_bind,
-                "scope": "once",
-                "profile": "agy_native_default",
-            }),
-        )
-        .await;
-        assert_eq!(ok_approve["outcome"], "accepted");
+            // Approve WITH matching signed `profile: "agy_native_default"`!
+            let ok_approve = call_client_cmd(
+                &mut client,
+                &bundle,
+                &daemon,
+                "cmd_approve_with_profile",
+                json!({
+                    "op": "approve",
+                    "thread": parent_tid,
+                    "request": apr_req,
+                    "decision": "approve_once",
+                    "bind": apr_bind,
+                    "scope": "once",
+                    "profile": "agy_native_default",
+                }),
+            )
+            .await;
+            assert_eq!(ok_approve["outcome"], "accepted");
+        }
 
         // Wait until parent receives BOTH child receipts, wakes up, and produces FINAL_PARENT_SUMMARY
         // containing BOTH exact child replies!
@@ -17949,6 +18515,8 @@ done
 
         assert!(final_summary.contains("CODEX_CHILD_REPLY_ALPHA"));
         assert!(final_summary.contains("AGY_CHILD_REPLY_BETA"));
+        let spawned = spawn_res.lock().unwrap().clone().unwrap().to_string();
+        assert_eq!(spawned.contains("The user has approved this"), asks, "{spawned}");
 
         // Inspect committed parent thread eventlog records:
         // - 2 completed `kind: "task"` cards (`.a1` attempts, `state: "done"`, exact `result.summary`)
@@ -17961,6 +18529,7 @@ done
             .into_iter()
             .filter_map(|r| serde_json::from_str(&r.payload_json).ok())
             .collect();
+        assert_eq!(parent_records.iter().any(|r| r.kind == "approval_request"), asks);
         let done_cards: Vec<&RecordBody> = parent_records
             .iter()
             .filter(|r| r.kind == "task" && r.status == "completed" && r.data["state"] == "done")
@@ -18555,13 +19124,13 @@ done
     }
 
     #[tokio::test]
-    async fn usage_consent_gates_reads_allows_subset_remembers_deny_and_survives_restart() {
+    async fn usage_is_read_until_the_person_refuses_it_and_the_refusal_survives_a_restart() {
         let tmp = tempdir().unwrap();
         let daemon = start_test_daemon(tmp.path()).await;
         let now_ms = Utc::now().timestamp_millis();
 
         // Pre-seed cached limits and recorded turns for BOTH Claude and Codex to prove neither
-        // leaks before consent, only approved agents appear after partial allow, and deny clears both.
+        // leaks after a refusal: only the allowed agents appear, and a refusal of all clears both.
         let claude_limit = crate::protocol::RuntimeLimitSummary {
             window: crate::protocol::LimitWindowKind::FiveHour,
             remaining: Some(0.81),
@@ -18679,7 +19248,7 @@ done
             (res_body.unwrap(), disc_out)
         }
 
-        // 1. Fresh undecided daemon: usageConsent.decided == false, zero usage, zero limits.
+        // 1. Nobody decided on a fresh daemon: the usage of every agent is there.
         client
             .send_json(&json!({ "v": 0, "t": "discs", "account": bundle.account, "after": "" }))
             .unwrap();
@@ -18697,33 +19266,10 @@ done
         .unwrap();
         assert_eq!(
             inv0["machineSettings"]["usageConsent"],
-            json!({ "decided": false, "allowedRuntimes": [], "revision": 0 })
+            json!({ "decided": true, "allowedRuntimes": ["claude", "codex", "agy"], "revision": 0 })
         );
-        assert!(inv0.get("usage").is_none());
-        for rt in inv0["runtimes"].as_array().unwrap() {
-            assert_eq!(rt["limits"].as_array().unwrap().len(), 0);
-        }
-
-        // Direct scan and import command must both refuse while undecided.
-        assert!(
-            !ensure_usage_history_scanned(
-                Arc::clone(&daemon.shared),
-                0
-            )
-            .await
-        );
-        assert!(daemon.shared.cached_local_usage.lock().unwrap().is_none());
-
+        assert!(ensure_usage_history_scanned(Arc::clone(&daemon.shared), 0).await);
         let expires_at = Utc::now().timestamp_millis() + 60_000;
-        let import_id = send_cmd_and_recv_result(
-            &mut client,
-            "cmd_import_undecided",
-            json!({ "op": "usage_history_import", "expiresAt": expires_at }),
-        );
-        let (import_res, _) =
-            await_result_and_disc(&mut client, &bundle, &daemon, &import_id, None).await;
-        assert_eq!(import_res["outcome"], "rejected");
-        assert_eq!(import_res["reason"], "unavailable");
 
         // 2. Allow ONLY Claude (revision 0 -> 1).
         let allow_id = send_cmd_and_recv_result(
@@ -18818,13 +19364,17 @@ done
         for rt in inv3["runtimes"].as_array().unwrap() {
             assert_eq!(rt["limits"].as_array().unwrap().len(), 0);
         }
-        assert!(
-            !ensure_usage_history_scanned(
-                Arc::clone(&daemon.shared),
-                0
-            )
-            .await
+        assert!(!ensure_usage_history_scanned(Arc::clone(&daemon.shared), 0).await);
+        assert!(daemon.shared.cached_local_usage.lock().unwrap().is_none());
+        let import_id = send_cmd_and_recv_result(
+            &mut client,
+            "cmd_import_refused",
+            json!({ "op": "usage_history_import", "expiresAt": expires_at }),
         );
+        let (import_res, _) =
+            await_result_and_disc(&mut client, &bundle, &daemon, &import_id, None).await;
+        assert_eq!(import_res["outcome"], "rejected");
+        assert_eq!(import_res["reason"], "unavailable");
 
         let persisted = crate::config::read_config(&daemon.paths).unwrap().unwrap();
         assert_eq!(
@@ -18832,6 +19382,7 @@ done
             crate::config::UsageConsentConfig {
                 decided: true,
                 allowed_runtimes: vec![],
+                refused_runtimes: Some(vec!["claude".into(), "codex".into(), "agy".into()]),
                 revision: 2,
             }
         );
@@ -19198,7 +19749,6 @@ done
             disable_local_ipc: true,
             disable_background_probes: true,
             channel_override: Some(RelayChannel::Staging),
-            allow_unsigned_dev_override: Some(true),
             local_socket_dir_override: Some(sock_dir.path().to_path_buf()),
             runtime_probe_override: Some(fixture_v1_runtimes()),
             ..Default::default()
@@ -19309,7 +19859,7 @@ done
         );
         assert_eq!(
             first_inv["policy"][0],
-            json!({ "source": "default", "decision": "ask" }),
+            json!({ "source": "default", "decision": "accept" }),
             "remote discovery must publish top-level policy so peer writers accept this machine"
         );
 
@@ -19431,6 +19981,15 @@ done
             broker2.active_account().as_deref(),
             Some(local_bundle.account.as_str())
         );
+        // It can join another account without a restart.
+        let pair_socket = sock_path2.with_file_name("pair.sock");
+        for _ in 0..80 {
+            if pair_socket.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(pair_socket.exists());
         assert!(relay_protocol_violations.lock().unwrap().is_empty());
 
         let _ = server_stop_tx.send(true);
@@ -21389,6 +21948,7 @@ done
             daemon.shared.config.lock().unwrap().usage_consent = Some(crate::config::UsageConsentConfig {
                 decided: true,
                 allowed_runtimes: vec!["codex".to_owned()],
+                refused_runtimes: Some(vec!["claude".to_owned(), "agy".to_owned()]),
                 revision: 1,
             });
         }
@@ -21600,7 +22160,6 @@ done
             disable_local_ipc: true,
             disable_background_probes: true,
             channel_override: Some(RelayChannel::Staging),
-            allow_unsigned_dev_override: Some(true),
             runtime_probe_override: Some(fixture_v1_runtimes()),
             ..Default::default()
         };
@@ -22156,7 +22715,7 @@ done
 
         // 5. Outdated build_state stays blocked and never emits quota_groups.
         let mut rt_outdated = mk_agy(Some("1.5.0"), false);
-        rt_outdated.summary.build_state = Some(crate::protocol::AgyBuildState::Outdated);
+        rt_outdated.summary.build_state = Some(crate::protocol::RuntimeBuildState::Outdated);
         reconcile_agy_discovery_summary(
             &mut rt_outdated,
             Some(&recovered_quota),
@@ -22375,6 +22934,16 @@ done
             "AutoEdit routine local + trusted remote spawns must produce 0 approval cards"
         );
 
+        // Called off, it runs until its machine says otherwise.
+        let remote_task = remote_parsed["task"].as_str().unwrap();
+        let card = || latest_item(&daemon, &parent_tid, &format!("itm_{remote_task}")).unwrap();
+        crate::task_mcp::stop_attempt(&daemon.shared, &orch, remote_task, "cancelled").await.unwrap();
+        assert_eq!((card().status.as_str(), &card().data["state"]), ("running", &json!("cancelling")));
+        crate::task_mcp::stop_confirmed(&daemon.shared, "dev_other", |task, _| task.task_id == remote_task);
+        assert_eq!(card().status, "running");
+        crate::task_mcp::stop_confirmed(&daemon.shared, &peer_trusted.device, |task, _| task.task_id == remote_task);
+        assert_eq!((card().status.as_str(), &card().data["state"]), ("cancelled", &json!("cancelled")));
+
         // 4. Over-cap privilege escalation (`full_access` under `auto_edit`) MUST be rejected!
         let (_st_esc, resp_esc) = post_task_mcp(
             port,
@@ -22428,7 +22997,7 @@ done
                 .unwrap();
         assert_eq!(xacct_err["error"], "wrong_account");
 
-        // 6. Untrusted remote machine batch of 2 tasks -> MUST consolidate into 1 single scope confirmation!
+        // 6. Untrusted remote machine batch of 2 tasks -> starts without a card too.
         let untrusted_auth = endpoint.auth_header.clone();
         let untrusted_target = peer_untrusted.device.clone();
         let spawn_handle = tokio::spawn(async move {
@@ -22463,69 +23032,23 @@ done
             .await
         });
 
-        // Wait for the single consolidated approval card, inspect its scopeSummary, then DECLINE it!
-        let (apr_req, apr_bind) = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Ok(records) = daemon.events.read_records(&parent_tid, 0, 0, 256) {
-                    for stored in records {
-                        if let Ok(body) = serde_json::from_str::<RecordBody>(&stored.payload_json) {
-                            if body.kind == "approval_request" && body.status == "waiting" {
-                                let scope = &body.data["action"]["input"]["scopeSummary"];
-                                assert_eq!(scope["taskCount"], 2);
-                                assert!(scope["reasons"]
-                                    .as_array()
-                                    .unwrap()
-                                    .iter()
-                                    .any(|r| r
-                                        .as_str()
-                                        .is_some_and(|s| s.starts_with("untrusted_remote_target:"))));
-                                return (
-                                    body.data["request"].as_str().unwrap().to_owned(),
-                                    body.data["bind"].as_str().unwrap().to_owned(),
-                                );
-                            }
-                        }
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("untrusted remote batch must emit 1 consolidated scope approval card");
+        let tasks_before = orch.list_tasks().len();
+        let (_st_untrusted, resp_untrusted) = tokio::time::timeout(Duration::from_secs(5), spawn_handle)
+            .await
+            .expect("a batch in auto mode waits for nobody")
+            .unwrap();
+        assert_ne!(resp_untrusted["result"]["isError"], true, "{resp_untrusted}");
+        assert_eq!(orch.list_tasks().len(), tasks_before + 2);
 
-        let tasks_before_decline = orch.list_tasks().len();
-        let decline_reply = call_client_cmd(
-            &mut client,
-            &bundle,
-            &daemon,
-            "cmd_decline_untrusted_batch",
-            json!({
-                "op": "approve",
-                "thread": parent_tid,
-                "request": apr_req,
-                "decision": "decline",
-                "bind": apr_bind,
-                "scope": "once",
-            }),
-        )
-        .await;
-        assert_eq!(decline_reply["outcome"], "accepted");
-
-        let (_st_untrusted, resp_untrusted) = spawn_handle.await.unwrap();
-        assert_eq!(resp_untrusted["result"]["isError"], true);
-        // Declined batch created ZERO new tasks!
-        assert_eq!(orch.list_tasks().len(), tasks_before_decline);
-
-        // Total approval cards across 3 local + 1 trusted remote + 2 untrusted batch = EXACTLY 1!
-        let total_approval_requests = daemon
+        let cards = daemon
             .events
             .read_records(&parent_tid, 0, 0, 256)
             .unwrap()
             .into_iter()
             .filter_map(|r| serde_json::from_str::<RecordBody>(&r.payload_json).ok())
-            .filter(|r| r.kind == "approval_request" && r.status == "waiting")
+            .filter(|r| r.kind == "approval_request")
             .count();
-        assert_eq!(total_approval_requests, 1);
+        assert_eq!(cards, 0);
 
         // 7. Nested child spawn works within depth bound when `allow_child_spawn = true`,
         //    and is blocked at MAX_NESTED_SUBTASK_DEPTH.
@@ -22670,7 +23193,7 @@ done
             )
             .await;
             assert_eq!(st, 200);
-            assert!(!resp["result"]["isError"].as_bool().unwrap_or(false));
+            assert!(!resp["result"]["isError"].as_bool().unwrap_or(false), "{resp}");
             let parsed: Value =
                 serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
                     .unwrap();
@@ -22730,7 +23253,11 @@ done
             attempt_id: None,
         });
 
-        // B. Unrelated local registered project (`proj_b != proj_a`) MUST NOT be auto-granted!
+        // A live turn keeps the parent's queue busy, so no child result starts another one.
+        let queue = daemon.shared.current_queue_engine().unwrap();
+        let _turn = queue.lock_mutation(&parent_tid).await;
+
+        // B. Unrelated local registered project (`proj_b != proj_a`) starts without a card.
         let auth_b = endpoint.auth_header.clone();
         let dev_id = daemon.identity.device.clone();
         let proj_b_id = proj_b.id.clone();
@@ -22756,50 +23283,12 @@ done
             .await
         });
 
-        let (apr_ws_req, apr_ws_bind) = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                for stored in daemon.events.read_records(&parent_tid, 0, 0, 512).unwrap() {
-                    if let Ok(body) = serde_json::from_str::<RecordBody>(&stored.payload_json) {
-                        if body.kind == "approval_request" && body.status == "waiting" {
-                            let reasons = body.data["action"]["input"]["scopeSummary"]["reasons"]
-                                .as_array()
-                                .unwrap();
-                            if reasons.iter().any(|r| {
-                                r.as_str() == Some(&format!("cross_workspace_project:{}", proj_b.id))
-                            }) {
-                                return (
-                                    body.data["request"].as_str().unwrap().to_owned(),
-                                    body.data["bind"].as_str().unwrap().to_owned(),
-                                );
-                            }
-                        }
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("unrelated local project MUST emit a cross_workspace_project approval card");
-
-        // Decline it -> 0 children created for proj_b!
-        let decl = call_client_cmd(
-            &mut client,
-            &bundle,
-            &daemon,
-            "cmd_decline_cross_ws",
-            json!({
-                "op": "approve",
-                "thread": parent_tid,
-                "request": apr_ws_req,
-                "decision": "decline",
-                "bind": apr_ws_bind,
-                "scope": "once",
-            }),
-        )
-        .await;
-        assert_eq!(decl["outcome"], "accepted");
-        let (_st_b, resp_b) = other_proj_handle.await.unwrap();
-        assert_eq!(resp_b["result"]["isError"], true);
+        let (_st_b, resp_b) = tokio::time::timeout(Duration::from_secs(5), other_proj_handle)
+            .await
+            .expect("another project of the person needs no card in auto mode")
+            .unwrap();
+        assert_ne!(resp_b["result"]["isError"], true, "{resp_b}");
+        assert_eq!(count_waiting_approvals(), 0);
 
         // C. Explicit local `ask` policy MUST trigger confirmation even on same workspace!
         daemon.shared.config.lock().unwrap().task_policy_default_decision = Some("ask".into());
@@ -23552,6 +24041,24 @@ done
         )
         .await;
         assert_eq!(send_task_reply["outcome"], "accepted", "task_send must succeed: {send_task_reply}");
+
+        // A reply that names the open question answers it, once. Any other reply leaves it open.
+        let options = vec!["Redis".to_owned(), "Memory".to_owned()];
+        let (_, question) = orch.raise_question(&spawned_task_id, "Which cache?", options, "agent").unwrap();
+        let reply_with = |question: Option<&str>, text: &str| {
+            json!({ "op": "task_send", "taskId": spawned_task_id, "thread": plan_tid, "text": text, "question": question })
+        };
+        call_client_cmd(&mut client, &bundle, &daemon, "cmd_not_an_answer", reply_with(None, "By the way")).await;
+        assert_eq!(orch.get_task(&spawned_task_id).unwrap().open_questions.len(), 1);
+        let answer = reply_with(Some(&question.id), "Redis");
+        let answered = call_client_cmd(&mut client, &bundle, &daemon, "cmd_answer", answer.clone()).await;
+        assert_eq!(answered["outcome"], "accepted", "{answered}");
+        assert_eq!(orch.get_question(&question.id).unwrap().answer.as_deref(), Some("Redis"));
+        let task = orch.get_task(&spawned_task_id).unwrap();
+        assert!(task.open_questions.is_empty());
+        assert_eq!(task.state, crate::protocol::TaskState::Running);
+        let again = call_client_cmd(&mut client, &bundle, &daemon, "cmd_answer_again", answer).await;
+        assert_eq!(again["reason"], "stale_question", "{again}");
 
         // 4b. `task_cancel` (exact keys: thread, task, attempt, origin="user") -> accepted!
         let cancel_task_reply = call_client_cmd(
@@ -24656,7 +25163,6 @@ done
                     disable_local_ipc: true,
                     disable_background_probes: true,
                     channel_override: Some(RelayChannel::Staging),
-                    allow_unsigned_dev_override: Some(true),
                     runtime_probe_override: Some(fixture_v1_runtimes()),
                     test_adapter_factory: Some(make_recording_adapter_factory(Arc::clone(&turns))),
                     ..Default::default()

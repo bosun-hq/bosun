@@ -26,6 +26,12 @@ export type ProjectView = "chat" | "tasks" | "context" | ProjectTool;
 
 const TOOLS = Object.keys(PROJECT_TOOL_TITLE) as ProjectTool[];
 
+/** Whether a stored value names a project and the section of it that was open. */
+export function isOpenProject(value: unknown): value is { key: string; view: ProjectView } {
+  const { key, view } = (value ?? {}) as { key?: unknown; view?: unknown };
+  return typeof key === "string" && ["chat", "tasks", "context", ...TOOLS].includes(view as ProjectView);
+}
+
 /** The sections of a project. A phone or a split pane has no room for all of them, so the tools share one tab there. */
 export function ProjectTabs({
   view,
@@ -192,17 +198,18 @@ export function ProjectScreen({
     </button>
   );
 
+  const iconOnly = beside || !desktop;
   const newTicketButton = source.saveTicket && (
     <button
       type="button"
       data-testid="project-new-ticket"
-      className={beside ? "bosun-icon-btn" : "btn btn--secondary btn--sm"}
+      className={iconOnly ? "bosun-icon-btn" : "btn btn--secondary btn--sm"}
       aria-haspopup="dialog"
-      {...(beside ? { "aria-label": "记到待做", title: "记到待做" } : {})}
+      {...(iconOnly ? { "aria-label": "记到待做", title: "记到待做" } : {})}
       onClick={() => setTicketOpen(true)}
     >
       <ListPlus size={16} strokeWidth={1.8} aria-hidden="true" />
-      {!beside && <span>记到待做</span>}
+      {!iconOnly && <span>记到待做</span>}
     </button>
   );
 
@@ -214,6 +221,7 @@ export function ProjectScreen({
           <TaskList
             source={scoped}
             desktop={desktop}
+            compact={beside}
             actions={
               <>
                 {desktop && hasDependencies && (

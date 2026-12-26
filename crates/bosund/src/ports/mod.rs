@@ -42,6 +42,8 @@ const PEER_PROOF_RETRY: Duration = Duration::from_millis(100);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Route {
     LocalRelay,
+    /// An app on this computer that works in the machine's account (`account_door`).
+    Door,
     Relay,
     Private,
 }

@@ -60,9 +60,10 @@ describe("project page", () => {
   it("shows the sections beside the project's name on a desktop", () => {
     setWidth(1440);
     render(<App initialSource={demo} />);
-    const pinned = screen.getByTestId("sidebar-pinned");
-    expect(within(pinned).getByTestId(`project-row:${BOSUN}`)).toBeInTheDocument();
-    expect(within(pinned).queryByTestId("project-row:project:inference-engine")).not.toBeInTheDocument();
+    // The pinned project comes first.
+    const groups = screen.getAllByTestId(/^thread-group:/);
+    expect(groups[0]).toHaveAttribute("data-testid", `thread-group:${BOSUN}`);
+    expect(within(groups[0]!).getByTestId(`project-row:${BOSUN}`)).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId(`project-row:${BOSUN}`));
     fireEvent.click(screen.getByTestId("project-beside-hide"));
@@ -75,6 +76,30 @@ describe("project page", () => {
     expect(screen.queryByTestId("task-row:thr_kv_cache")).not.toBeInTheDocument();
   });
 
+  it.each(["plans", "schedules", "browser"].flatMap(tool => [[tool, "answers"], [tool, "is offline"]] as const))(
+    "asks the machines once while %s is open and the machine %s",
+    async (tool, machine) => {
+      setWidth(1440);
+      let asked = 0;
+      // Every answer and every refusal changes something on the page.
+      const ask = async () => {
+        if (++asked > 50) return;
+        await Promise.resolve();
+        act(() => { (demo as unknown as { emit(event: DataEvent): void }).emit({ type: "automation" }); });
+        if (machine === "is offline") throw new Error("target_offline");
+      };
+      Object.assign(demo, { refreshAutomation: ask, refreshWakeJobs: ask });
+      render(<App initialSource={demo} />);
+      fireEvent.click(screen.getByTestId(`project-row:${BOSUN}`));
+      fireEvent.click(screen.getByTestId("project-beside-hide"));
+      asked = 0;
+      fireEvent.click(within(screen.getByTestId("project-tabs")).getByTestId(`project-tab:${tool}`));
+      await act(() => new Promise(resolve => setTimeout(resolve, 200)));
+      expect(asked).toBeGreaterThan(0);
+      expect(asked).toBeLessThanOrEqual(3);
+    },
+  );
+
   it("puts the tools under 更多 on a phone", () => {
     setWidth(375);
     render(<App initialSource={demo} />);
@@ -84,6 +109,34 @@ describe("project page", () => {
     fireEvent.click(screen.getByTestId("project-tab:more"));
     fireEvent.click(screen.getByTestId("project-more:plans"));
     expect(screen.getByTestId("plan-delivery-panel")).toBeInTheDocument();
+  });
+});
+
+describe("the desktop sidebar", () => {
+  afterEach(() => window.localStorage.removeItem("bosun.sidebar.groupBy"));
+
+  it("groups sessions by project with their machines, and remembers another choice", () => {
+    setWidth(1440);
+    const first = render(<App initialSource={demo} />);
+    const group = screen.getByTestId(`thread-group:${BOSUN}`);
+    expect(within(group).getByTestId(`group:${BOSUN}`)).toHaveTextContent(/Bosun.*台机器|Mac/i);
+    expect(within(group).getAllByTestId(/^thread-row:/).length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByTestId("sidebar-filter-options"));
+    fireEvent.click(screen.getByTestId("sidebar-group-mode:machine"));
+    first.unmount();
+
+    render(<App initialSource={demo} />);
+    expect(screen.getAllByTestId(/^thread-group:machine:/).length).toBeGreaterThan(0);
+    // Projects stay reachable in the other groupings.
+    expect(within(screen.getByTestId("sidebar-projects")).getByTestId(`project-row:${BOSUN}`)).toBeInTheDocument();
+  });
+
+  it("offers a new project when there is none", () => {
+    setWidth(1440);
+    const empty = Object.assign(Object.create(Object.getPrototypeOf(demo)), demo, { threads: () => [], machines: () => [] });
+    render(<App initialSource={empty} />);
+    fireEvent.click(screen.getByTestId("sidebar-new-project-row"));
+    expect(screen.getByRole("dialog")).toHaveTextContent("新建项目");
   });
 });
 

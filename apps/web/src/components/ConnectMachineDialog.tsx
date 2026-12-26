@@ -28,6 +28,7 @@ import {
 } from "@bosun/client-core";
 import { ProtocolError } from "@bosun/protocol";
 import { BottomSheet, SegmentedControl, StatusDot } from "./Primitives.tsx";
+import { ActionButton } from "./kit.tsx";
 
 type OnboardingStage =
   | { kind: "idle" }
@@ -42,6 +43,9 @@ type OnboardingStage =
   | { kind: "unsupported" };
 
 type InstallMode = "install_and_join" | "existing_cli";
+
+/** The app brings the command line program along, but not in the shell's search path. */
+const MACOS_APP_CLI = "/Applications/Bosun.app/Contents/Helpers/bosun";
 
 function defaultPlatform(): MachineCliPlatform {
   if (typeof navigator !== "undefined") {
@@ -108,6 +112,8 @@ export function ConnectMachineDialog({
   const runIdRef = useRef(0);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
+
+  const [reconnecting, setReconnecting] = useState(false);
 
   const revokeActiveInvite = useCallback(() => {
     runIdRef.current += 1;
@@ -197,6 +203,21 @@ export function ConnectMachineDialog({
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
   }, [open, cliRelease, startFreshInvite, revokeActiveInvite]);
+
+  const retryConnection = async () => {
+    if (reconnecting) return;
+    setReconnecting(true);
+    const run = runIdRef.current;
+    try {
+      if (source.connection() !== "connected") await source.reconnect?.();
+      for (let i = 0; i < 50 && source.connection() !== "connected"; i++) await new Promise(done => setTimeout(done, 200));
+    } catch {
+      // The notice that is still there says that there is no connection.
+    } finally {
+      setReconnecting(false);
+    }
+    if (runIdRef.current === run) void startFreshInvite();
+  };
 
   // 1-second countdown ticker while waiting / SAS / confirming.
   const activeExpiresAt =
@@ -398,15 +419,17 @@ export function ConnectMachineDialog({
               需要保持与中继服务器的连接才能签发一次性机器配对邀请。请等待重连或点击重试。
             </p>
           </div>
-          <button
+          <ActionButton
             type="button"
             className="btn btn--secondary btn--sm"
             data-testid="connect-machine-retry-btn"
-            onClick={() => void startFreshInvite()}
+            busy={reconnecting}
+            disabled={reconnecting}
+            onClick={() => retryConnection()}
           >
-            <RefreshCw size={13} strokeWidth={1.8} />
-            <span>重试</span>
-          </button>
+            <RefreshCw size={13} strokeWidth={1.8} className={reconnecting ? "bosun-spin" : ""} />
+            <span>{reconnecting ? "正在重连…" : "重试"}</span>
+          </ActionButton>
         </div>
       )}
 
@@ -447,15 +470,15 @@ export function ConnectMachineDialog({
                   剩余 {countdownText}
                 </span>
               )}
-              <button
+              <ActionButton
                 type="button"
                 className="bosun-inline-action"
                 data-testid="connect-invite-regenerate"
-                onClick={() => void startFreshInvite()}
+                onClick={() => startFreshInvite()}
               >
                 <RefreshCw size={12.5} strokeWidth={1.8} />
                 <span>重新生成</span>
-              </button>
+              </ActionButton>
             </div>
           </div>
 
@@ -505,7 +528,18 @@ export function ConnectMachineDialog({
 
           {!cliRelease && (
             <p className="bosun-connect-modal__subtext" data-testid="connect-release-unhosted-note">
-              当前构建未配置公开 CLI 下载地址。如目标机器尚未安装，请先安装对应平台的 Bosun CLI（{platformInfo.shortLabel}），再运行上方一次性配对命令。
+              {platform === "darwin-arm64" ? (
+                <>
+                  那台 Mac 还没有 Bosun？在上面安装 Bosun 桌面应用并登录这个账号（服务器地址要和这里一样），应用会询问是否连接那台 Mac，不需要运行命令。
+                  如果更想用命令，安装应用后把开头的 <code className="mono">bosun</code> 换成{" "}
+                  <code className="mono">{MACOS_APP_CLI}</code>。
+                </>
+              ) : (
+                <>
+                  运行前，那台机器上要先装好 Bosun 命令行程序（{platformInfo.shortLabel}）。
+                  你的服务器没有提供下载，请向部署它的人要安装包。
+                </>
+              )}
             </p>
           )}
 
@@ -536,24 +570,24 @@ export function ConnectMachineDialog({
             </p>
           </div>
           <div className="bosun-connect-modal__action-row">
-            <button
+            <ActionButton
               type="button"
               className="btn btn--secondary"
               data-testid="connect-sas-decline"
               disabled={busyAction}
-              onClick={() => void handleSasDecision(false)}
+              onClick={() => handleSasDecision(false)}
             >
               数字不一致，拒绝
-            </button>
-            <button
+            </ActionButton>
+            <ActionButton
               type="button"
               className="btn btn--primary"
               data-testid="connect-sas-approve"
               disabled={busyAction}
-              onClick={() => void handleSasDecision(true)}
+              onClick={() => handleSasDecision(true)}
             >
               {busyAction ? "等待确认…" : "验证码一致，继续"}
-            </button>
+            </ActionButton>
           </div>
         </div>
       )}
@@ -588,28 +622,28 @@ export function ConnectMachineDialog({
             </div>
             <div className="bosun-connect-modal__scope-note">
               <ShieldCheck size={14} strokeWidth={1.8} style={{ flexShrink: 0, marginTop: 1 }} />
-              <span>仅授予当前账号的端到端加密同步与任务执行权限，不会共享你的登录凭据。</span>
+              <span>这台机器只会同步当前账号的会话并执行任务，不会拿到你的登录凭据。</span>
             </div>
           </div>
           <div className="bosun-connect-modal__action-row">
-            <button
+            <ActionButton
               type="button"
               className="btn btn--secondary"
               data-testid="connect-confirm-decline"
               disabled={busyAction}
-              onClick={() => void handleCandidateDecision(false)}
+              onClick={() => handleCandidateDecision(false)}
             >
               拒绝
-            </button>
-            <button
+            </ActionButton>
+            <ActionButton
               type="button"
               className="btn btn--primary"
               data-testid="connect-confirm-approve"
               disabled={busyAction}
-              onClick={() => void handleCandidateDecision(true)}
+              onClick={() => handleCandidateDecision(true)}
             >
               {busyAction ? "正在授权…" : "确认添加机器"}
-            </button>
+            </ActionButton>
           </div>
         </div>
       )}
@@ -640,16 +674,16 @@ export function ConnectMachineDialog({
             </div>
           </div>
           <div className="bosun-connect-modal__action-row">
-            <button
+            <ActionButton
               type="button"
               className="btn btn--secondary"
               data-testid="connect-paired-refresh"
               disabled={refreshing}
-              onClick={() => void handleRefreshMachines()}
+              onClick={() => handleRefreshMachines()}
             >
               <RefreshCw size={13} strokeWidth={1.8} className={refreshing ? "bosun-spin" : undefined} />
               <span>刷新机器列表</span>
-            </button>
+            </ActionButton>
             <button
               type="button"
               className="btn btn--primary"
@@ -672,15 +706,15 @@ export function ConnectMachineDialog({
             </div>
             <p className="bosun-connect-modal__alert-desc">{stage.message}</p>
           </div>
-          <button
+          <ActionButton
             type="button"
             className="btn btn--primary btn--sm"
             data-testid="connect-machine-retry-btn"
-            onClick={() => void startFreshInvite()}
+            onClick={() => startFreshInvite()}
           >
             <RefreshCw size={13} strokeWidth={1.8} />
             <span>重新生成</span>
-          </button>
+          </ActionButton>
         </div>
       )}
 
@@ -731,16 +765,16 @@ export function ConnectMachineDialog({
         <div className="bosun-connect-modal__footer">
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             {source.refreshMachines && (
-              <button
+              <ActionButton
                 type="button"
                 className="btn btn--ghost btn--sm"
                 data-testid="connect-machine-refresh-btn"
                 disabled={refreshing}
-                onClick={() => void handleRefreshMachines()}
+                onClick={() => handleRefreshMachines()}
               >
                 <RefreshCw size={13} strokeWidth={1.8} className={refreshing ? "bosun-spin" : undefined} />
                 <span>刷新机器列表</span>
-              </button>
+              </ActionButton>
             )}
             {onOpenSettings && (
               <button
@@ -804,7 +838,7 @@ export function ConnectMachineDialog({
               连接机器
             </h3>
             <p className="bosun-connect-modal__desc">
-              在运行代理的 Linux 或 macOS 机器上执行一次性配对命令，完成端到端加密授权。
+              在运行代理的 Linux 或 macOS 机器上执行一次性配对命令，就能把它加入账号。
             </p>
           </div>
           <button

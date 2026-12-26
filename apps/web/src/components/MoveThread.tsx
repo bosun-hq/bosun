@@ -9,7 +9,7 @@ import {
   projectRemote,
   runtimeCatalogs,
   runtimeMeta,
-  strictestMode,
+  startingMode,
   successorOf,
   type BosunDataSource,
   type Machine,
@@ -25,6 +25,8 @@ import { AddRepositoryDialog, canCloneOn } from "./AddRepositoryDialog.tsx";
 import { ChoiceSelect } from "./FormControls.tsx";
 import { StatusDot } from "./Primitives.tsx";
 import { useModalFocus } from "./useModalFocus.ts";
+import { ActionButton } from "./kit.tsx";
+import { machinesInUse } from "../state/machine-roster.ts";
 
 /** Whether this thread can be carried on by another machine. */
 export function canMoveThread(source: BosunDataSource, thread: ThreadSummary | null | undefined): boolean {
@@ -81,7 +83,7 @@ function findTargets(source: BosunDataSource, homes: ProjectHomes, thread: Threa
   const { machineId, projectId } = thread.location;
   const members = [...(homes.ofThread(thread.id)?.members ?? []), ...(projectId ? [{ machineId, projectId }] : [])];
   const remote = projectId ? projectRemote([{ machineId, projectId }], machines) ?? projectRemote(members, machines) : undefined;
-  const targets = projectPlaces(members, machines).filter(p => p.machine.id !== machineId).map(({ machine, projectId: there }): Target => {
+  const targets = projectPlaces(members, machinesInUse(source)).filter(p => p.machine.id !== machineId).map(({ machine, projectId: there }): Target => {
     const able = Boolean(machine.supportsThreadMove && (thread.role !== "project" || machine.supportsProjectChat));
     const online = connected && machine.online;
     // Without a remote address, the whole repository travels with the thread.
@@ -228,8 +230,6 @@ export function MoveThreadDialog({
     const { model, effort, permissionMode } = thread.location;
     const known = same ? catalog.models.find(m => m.id === model) : undefined;
     const choice = known ? { model: known.id, effort } : buildModelChoice(catalog);
-    const cap = target.machine.permissionCaps?.[catalog.runtimeId] ?? target.machine.permissionCap;
-    const mode = catalog.runtimeId === "agy" ? "approval_required" : permissionMode;
     setPicked(target.machine.id);
     void run(() => source.moveThread!(threadId, {
       machineId: target.machine.id,
@@ -237,7 +237,7 @@ export function MoveThreadDialog({
       runtimeId: catalog.runtimeId,
       ...(choice.model ? { model: choice.model } : {}),
       ...(choice.effort ? { effort: choice.effort } : {}),
-      permissionMode: cap ? strictestMode(mode, cap) : mode,
+      permissionMode: startingMode(target.machine, catalog.runtimeId, permissionMode),
     }));
   };
 
@@ -530,7 +530,7 @@ export function ThreadMoveNotice({
       {!running && (
         <div>
           {source.cancelMove && cancelAt !== undefined && wait <= 0 && (
-            <button
+            <ActionButton
               type="button"
               className="btn btn--secondary btn--sm"
               data-testid="thread-move-cancel"
@@ -538,13 +538,13 @@ export function ThreadMoveNotice({
               onClick={() => {
                 setBusy(true);
                 setError(null);
-                source.cancelMove!(threadId)
+                return source.cancelMove!(threadId)
                   .catch((reason: unknown) => setError(moveError(reason)))
                   .finally(() => setBusy(false));
               }}
             >
               {busy ? "正在取消…" : "取消换机器"}
-            </button>
+            </ActionButton>
           )}
           {status?.canFinish && onFinish && (
             <button type="button" className="btn btn--primary btn--sm" data-testid="thread-move-finish" disabled={busy} onClick={onFinish}>

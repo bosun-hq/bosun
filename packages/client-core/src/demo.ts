@@ -1,6 +1,13 @@
+import { createDemoTerminals } from "./demo-terminal.ts";
+import { DEMO_PULL_REQUEST_SHA, demoGitHubPreview } from "./demo-github.ts";
+import { canMerge } from "./github/commands.ts";
+import { LiveGitHubPreviews } from "./github/previews.ts";
+import type { PrCheckoutResult, PrDiffTarget } from "@bosun/protocol";
+import { DemoMachineTools } from "./demo-machine-tools.ts";
+import type { MachineTools } from "./machine-tools.ts";
 import { ed25519Sign, sha256 } from "@bosun/crypto";
 import { createDevice } from "@bosun/identity";
-import { b64u, ProtocolError, type FolderNavigation, type MachineTaskPolicy, type PermissionMode, type ProjectFolders, type WorkspaceCleanupAfter } from "@bosun/protocol";
+import { b64u, ProtocolError, type FolderNavigation, type MachineTaskPolicy, type PermissionMode, type ProjectFolders, type TicketMark, type WorkspaceCleanupAfter, type WorkStatus } from "@bosun/protocol";
 import { formatClock } from "./models/format.ts";
 import {
   assertIncomingDecision,
@@ -9,10 +16,11 @@ import {
   type IncomingTaskDecision,
   type IncomingTaskOutcome,
 } from "./models/incoming-tasks.ts";
-import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
-import { usageConsentRequests } from "./models/usage-history.ts";
+import { PERMISSION_MODE_META, runtimeMeta, startingMode } from "./models/runtime-visibility.ts";
+import { bucketTitle, usageConsentRequests, withUsageAllowed } from "./models/usage-history.ts";
 import type {
   BrowserShareSessionRecord,
+  BrowserTab,
   ChildDecisionRecord,
   CreateBrowserShareInput,
   CreateWebhookInput,
@@ -28,10 +36,12 @@ import type {
   WebhookBindingRecord,
   WebhookIngestOutcomeRecord,
 } from "./automation.ts";
+import type { ArtifactReply, ArtifactReplyReceipt } from "./models/artifact-actions.ts";
 import type {
   ApprovalDecision,
   ApprovalItem,
   ApprovalReceipt,
+  ArtifactItem,
   AttentionItem,
   BosunDataSource,
   CloneProjectInput,
@@ -59,17 +69,24 @@ import type {
   UsageBucket,
   UsageModelRow,
   UsageRange,
+  UsageCalendarDay,
+  UsageFilter,
   UsageSnapshot,
   WaitingMessage,
+  ForkThreadInput,
   WebPushRegistrationPayload,
 } from "./types.ts";
+import { demoLoginMethods, profileOf, type AccountProfile, type LoginMethodsPort } from "./login-methods.ts";
 import { applyContextEdits, diffContext } from "./models/context-edits.ts";
 import { EMPTY_PROJECT_CONTEXT, type ProjectContext } from "./models/project-context.ts";
+import type { FileNode, ProjectFile } from "./models/project-files.ts";
 import { withTicket, type ProjectTicket, type ProjectTicketEdit, type ThreadBriefEdit } from "./models/thread-brief.ts";
 import { parseCloneAddress } from "./models/repositories.ts";
 import { applyTaskPolicyEdit, type TaskPolicyEdit } from "./models/task-policy.ts";
 import { isThreadHandedOver } from "./models/thread-chain.ts";
 import { linkHalves, mergeThreadLinks } from "./models/thread-links.ts";
+import { forkPoints } from "./models/thread-fork.ts";
+import { noticeItem } from "./models/notices.ts";
 import {
   ThreadMover,
   type MoveJob,
@@ -100,6 +117,18 @@ const DEMO_FOLDERS: Readonly<Record<string, readonly string[]>> = {
   work: ["bosun-site", "design-tokens", "playground"],
 };
 
+/** Every message of the person that is not a steer begins a turn. */
+function markTurns(items: TimelineItem[]): void {
+  let run: string | undefined;
+  for (const item of items) {
+    if (item.kind === "user" && !item.steer) {
+      run = `run_${item.id}`;
+      if (!item.subtaskResult) item.opensTurn = true;
+    }
+    if (run && (item.kind === "user" || item.kind === "assistant")) item.run = run;
+  }
+}
+
 function makeDemoBuckets(range: UsageRange, now: number, machineFilter: MachineId | null, runtimeFilter: RuntimeLabel | null): UsageBucket[] {
   const machineScale = machineFilter === "dev_macbook_pro" ? 0.64 : machineFilter === "dev_gpu_box_01" ? 0.36 : 1;
   const count = range === "24h" ? 24 : range === "7d" ? 7 : range === "90d" ? 90 : 30;
@@ -123,11 +152,13 @@ function makeDemoBuckets(range: UsageRange, now: number, machineFilter: MachineI
 
     const byRuntimeCost: Partial<Record<RuntimeLabel, number>> = {};
     const byRuntimeTokens: Partial<Record<RuntimeLabel, number>> = {};
+    const byRuntimeRequests: Partial<Record<RuntimeLabel, number>> = {};
 
     const add = (rt: RuntimeLabel, cost: number, tokPerUsd: number) => {
       if (runtimeFilter && runtimeFilter !== rt) return;
       byRuntimeCost[rt] = cost;
       byRuntimeTokens[rt] = Math.round(cost * tokPerUsd);
+      byRuntimeRequests[rt] = Math.round(cost * 9);
     };
 
     add("Claude Code", claudeCost, 3_150_000);
@@ -137,8 +168,11 @@ function makeDemoBuckets(range: UsageRange, now: number, machineFilter: MachineI
     buckets.push({
       key: `${range}:${i}`,
       label,
+      title: range === "24h" ? bucketTitle(new Date(Math.floor(ts / HOUR) * HOUR).toISOString(), true) : `${d.getMonth() + 1} 月 ${d.getDate()} 日`,
       byRuntimeCost,
       byRuntimeTokens,
+      byRuntimeRequests,
+      byRuntimeUnpriced: {},
     });
   }
   return buckets;
@@ -181,6 +215,35 @@ export function nextShanghaiWeekdayNineAmMs(nowMs: number): number {
   return nextWeekdayTimeAtFixedOffset(nowMs, 8 * 60, 9, 0);
 }
 
+const file = (path: string, name: string): FileNode => ({ name, path: path + name, kind: "file" });
+const directory = (path: string, name: string, children: FileNode[]): FileNode & { kind: "directory" } => ({ name, path: path + name, kind: "directory", children });
+const DEMO_FILES: FileNode[] = [
+  directory("", "apps", [
+    directory("apps/", "web", [
+      directory("apps/web/", "src", [
+        directory("apps/web/src/", "push", [file("apps/web/src/push/", "register.ts"), file("apps/web/src/push/", "service-worker.ts")]),
+        file("apps/web/src/", "App.tsx"),
+        file("apps/web/src/", "main.tsx"),
+      ]),
+      file("apps/web/", "index.html"),
+      file("apps/web/", "package.json"),
+    ]),
+  ]),
+  directory("", "docs", [file("docs/", "protocol.md"), file("docs/", "push.md")]),
+  file("", "package.json"),
+  file("", "README.md"),
+];
+const DEMO_FILE_TEXT: Record<string, string> = {
+  "README.md": "# Bosun\n\n在自己的机器上运行编程智能体，并在任何设备上继续工作。\n",
+  "apps/web/src/push/register.ts": `export async function registerPush(registration: ServiceWorkerRegistration, key: string) {
+  const subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+  return subscription.toJSON();
+}
+`,
+};
+
+const DEMO_TERMINAL_INSTANCE = "ZGVtby10ZXJtaW5hbHMtMQ";
+
 export class DemoDataSource implements BosunDataSource {
   readonly mode = "demo" as const;
   readonly accountId = "acc_demo_bosun_01j9x7m4p2";
@@ -202,6 +265,7 @@ export class DemoDataSource implements BosunDataSource {
   };
   private incomingTasksList: IncomingTask[] = [];
   private devicesList: DeviceRosterItem[];
+  readonly machineTools: MachineTools;
   private lastWebPushPayload: WebPushRegistrationPayload | null = null;
   private wakeJobsList: WakeJobRecord[] = [];
   private webhookBindingsList: WebhookBindingRecord[] = [];
@@ -305,12 +369,14 @@ export class DemoDataSource implements BosunDataSource {
         lastSeen: "刚刚",
         lastSeenAt: t - 12_000,
         workspaceCleanup: "24h",
+        permissionCaps: { agy: "auto_edit" },
         supportsWorktree: true,
         supportsScratch: true,
         supportsProjectChat: true,
         supportsProjectContext: true,
         supportsContextEdits: true,
         supportsThreadBrief: true,
+        supportsFork: true,
         supportsProjectTickets: true,
         supportsThreadLinks: true,
         supportsProjectFolders: true,
@@ -319,6 +385,8 @@ export class DemoDataSource implements BosunDataSource {
         supportsTaskPolicyReset: true,
         taskPolicy: demoTaskPolicy([{ source: "dev_gpu_box_01", decision: "accept" }]),
         developmentPorts: { enabled: false },
+        terminalInstance: DEMO_TERMINAL_INSTANCE,
+        terminalPolicy: { mode: "account", revision: 0, localOverride: null },
         disabledRuntimes: ["grok"],
         projects: [
           { id: "prj_bosun", name: "bosun", path: "/Users/demo/Desktop/project/bosun", remote: "github.com/bosun-hq/bosun", branch: "feat/web-push", dirty: true },
@@ -401,6 +469,8 @@ export class DemoDataSource implements BosunDataSource {
         supportsTaskPolicyReset: true,
         taskPolicy: demoTaskPolicy([{ source: "dev_macbook_pro", decision: "accept" }]),
         developmentPorts: { enabled: true },
+        terminalInstance: DEMO_TERMINAL_INSTANCE,
+        terminalPolicy: { mode: "account", revision: 0, localOverride: null },
         online: true,
         lastSeen: "刚刚",
         lastSeenAt: t - 18_000,
@@ -411,6 +481,7 @@ export class DemoDataSource implements BosunDataSource {
         supportsProjectContext: true,
         supportsContextEdits: true,
         supportsThreadBrief: true,
+        supportsFork: true,
         supportsProjectTickets: true,
         supportsThreadLinks: true,
         supportsProjectFolders: true,
@@ -464,6 +535,8 @@ export class DemoDataSource implements BosunDataSource {
         supportsTaskPolicyReset: true,
         taskPolicy: demoTaskPolicy([]),
         developmentPorts: { enabled: false },
+        terminalInstance: DEMO_TERMINAL_INSTANCE,
+        terminalPolicy: { mode: "account", revision: 0, localOverride: null },
         online: false,
         lastSeen: "18 分钟前",
         lastSeenAt: t - 18 * MINUTE,
@@ -474,6 +547,7 @@ export class DemoDataSource implements BosunDataSource {
         supportsProjectContext: true,
         supportsContextEdits: true,
         supportsThreadBrief: true,
+        supportsFork: true,
         supportsProjectTickets: true,
         supportsThreadLinks: true,
         supportsProjectFolders: true,
@@ -544,6 +618,13 @@ export class DemoDataSource implements BosunDataSource {
     this.seedThreads(t);
     this.seedAutomation(t);
     this.seedProjectChat(t);
+    for (const { items } of this.threadsMap.values()) markTurns(items);
+    this.machineTools = new DemoMachineTools({
+      machines: () => this.machinesList,
+      threads: () => [...this.threadsMap.values()].map(snap => snap.summary),
+      now: this.now,
+      changed: () => { this.emit({ type: "machines" }); this.emit({ type: "threads" }); },
+    });
   }
 
   private seedAutomation(t: number): void {
@@ -980,6 +1061,10 @@ export class DemoDataSource implements BosunDataSource {
       queued: [],
       contextUsedTokens: 21_400,
       contextLimitTokens: 200_000,
+      runUsage: [
+        { id: "use_1", ts: t - 40 * MINUTE, input: 182_400, cachedInput: 141_000, output: 9_300, costUsd: 0.41 },
+        { id: "use_2", ts: t - 3 * MINUTE, input: 64_200, cachedInput: 51_800, output: 4_120, costUsd: 0.16 },
+      ],
       changedFiles: [],
       items: [
         say("user", "itm_pm_u1", 64, "登录页在小屏上按钮被挡住了，修一下"),
@@ -1071,6 +1156,14 @@ export class DemoDataSource implements BosunDataSource {
         waiting: ["approval"],
         pinned: true,
         running: true,
+        pullRequest: {
+          repo: "bosun/bosun",
+          number: 412,
+          url: "https://github.com/bosun/bosun/pull/412",
+          title: "Web Push 改用 aes128gcm",
+          state: "checks_running",
+          record: { headSha: DEMO_PULL_REQUEST_SHA, state: "open", draft: false, checksPassed: false, checks: { passed: 3, total: 4 }, syncFailed: false },
+        },
         lastPreview: "等待批准运行测试命令、写入 apps/push/src/webpush.ts 及评论 PR",
       },
       queued: [
@@ -1082,6 +1175,10 @@ export class DemoDataSource implements BosunDataSource {
       ],
       contextUsedTokens: 64_200,
       contextLimitTokens: 200_000,
+      runUsage: [
+        { id: "use_1", ts: t - 40 * MINUTE, input: 182_400, cachedInput: 141_000, output: 9_300, costUsd: 0.41 },
+        { id: "use_2", ts: t - 3 * MINUTE, input: 64_200, cachedInput: 51_800, output: 4_120, costUsd: 0.16 },
+      ],
       changedFiles: ["apps/push/src/webpush.ts", "apps/push/src/vapid.ts", "packages/identity/src/push.ts"],
       items: [
         {
@@ -1222,6 +1319,8 @@ export function deriveWebPushCekAndNonce(
           cwd: "/Users/demo/Desktop/project/bosun",
           command: "bun test apps/push/src/webpush.test.ts packages/identity/src/push.test.ts",
           commandComplete: true,
+          scopes: ["session", "project", "machine"],
+          canStopTurn: true,
           reason: "验证 RFC 8291 Appendix A 向量与 Web Push 注册结构测试全部通过",
           state: "pending",
           ts: t - 3 * MINUTE,
@@ -1243,7 +1342,7 @@ export function deriveWebPushCekAndNonce(
             taskCount: 2,
             callerMode: "auto_edit",
             reasons: ["untrusted_remote_target:edge-node-03"],
-            impact: "向未受信远程机器 edge-node-03 派发 2 项隔离工作树任务（不高于 approval_required 上限）",
+            impact: "向未受信远程机器 edge-node-03 派发 2 项隔离工作树任务",
             targets: [
               {
                 machine: "edge-node-03",
@@ -1272,9 +1371,9 @@ export function deriveWebPushCekAndNonce(
             name: "spawn_tasks",
             writes: true,
             args: [
-              ["targets", "edge-node-03 (未受信 · cap=approval_required)"],
+              ["targets", "edge-node-03 （未受信）"],
               ["tasks", "2 项 · 隔离工作树回归验证 + Safari 推送探活"],
-              ["callerMode", "auto_edit（未映射为 full_access）"],
+              ["callerMode", "自动"],
             ],
           },
         },
@@ -1355,6 +1454,7 @@ export function deriveWebPushCekAndNonce(
           bytes: 14_820,
           mime: "text/html",
           state: "active",
+          replies: true,
           ts: t - 90_000,
           previewHtml: `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><style>body{font-family:-apple-system,system-ui,sans-serif;padding:24px;color:#1d1d1c;background:#fbfaf9;line-height:1.6}h1{font-size:20px;margin:0 0 8px}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid #e6dfd9;font-size:13px}.ok{color:#00684f;font-weight:600}</style></head><body><h1>RFC 8291 / 8292 Web Push 校验报告</h1><p>范围：零明文推送网关与移动端 PWA Service Worker</p><table><thead><tr><th>检查项</th><th>状态</th><th>说明</th></tr></thead><tbody><tr><td>RFC 8291 Appendix A</td><td class="ok">通过</td><td>16B salt + 0x02 定界符校验一致</td></tr><tr><td>VAPID ES256 签名</td><td class="ok">通过</td><td>aud 与 endpoint origin 精确匹配</td></tr><tr><td>零明文负载约束</td><td class="ok">通过</td><td>仅发送固定泛型文案（approval / task）</td></tr></tbody></table></body></html>`,
         },
@@ -1844,6 +1944,7 @@ export function deriveWebPushCekAndNonce(
   }
 
   private recomputeSummary(snap: ThreadSnapshot): void {
+    markTurns(snap.items);
     const waiting = new Set<ThreadSummary["waiting"][number]>();
     for (const item of snap.items) {
       if (item.kind === "approval" && item.state === "pending") waiting.add("approval");
@@ -1886,6 +1987,7 @@ export function deriveWebPushCekAndNonce(
     const snap = this.threadsMap.get(threadId);
     if (!snap) return undefined;
     return {
+      ...snap,
       summary: { ...snap.summary, location: { ...snap.summary.location }, waiting: [...snap.summary.waiting] },
       items: [...snap.items],
       queued: [...snap.queued],
@@ -1988,7 +2090,20 @@ export function deriveWebPushCekAndNonce(
     return [...fromThreads, ...this.extraSubtasks].sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
-  usage(filter: { range: UsageRange; machineId: MachineId | null; runtime: RuntimeLabel | null }): UsageSnapshot {
+  usageCalendar({ machineId, runtime }: Omit<UsageFilter, "range">): UsageCalendarDay[] {
+    const sum = (values: Partial<Record<RuntimeLabel, number>> = {}) => Object.values(values).reduce((a, b) => a + b, 0);
+    // Older days repeat the last ones, with some days off.
+    const recent = makeDemoBuckets("90d", this.now(), machineId, runtime);
+    return Array.from({ length: 280 }, (_, back) => back).filter(back => back % 7 < 5 || back % 4 === 0).map(back => {
+      const bucket = recent[recent.length - 1 - (back % recent.length)]!;
+      return {
+        day: new Date(this.now() - back * DAY).toISOString().slice(0, 10), tokens: sum(bucket.byRuntimeTokens),
+        requests: sum(bucket.byRuntimeRequests), costUsd: sum(bucket.byRuntimeCost), unpriced: 0, partial: false,
+      };
+    });
+  }
+
+  usage(filter: UsageFilter): UsageSnapshot {
     const t = this.now();
     const buckets = makeDemoBuckets(filter.range, t, filter.machineId, filter.runtime);
 
@@ -2147,6 +2262,17 @@ export function deriveWebPushCekAndNonce(
       tokenCosts: { uncachedInput: costOf(0.09), cacheRead: costOf(0.17), cacheWrite: costOf(0.1), output: costOf(0.64), other: 0 },
       buckets,
       models,
+      requests: buckets.reduce((sum, b) => sum + Object.values(b.byRuntimeRequests ?? {}).reduce((x, y) => x + y, 0), 0),
+      requestsByRuntime: Object.fromEntries(activeRuntimes.map(rt => [rt, buckets.reduce((sum, b) => sum + (b.byRuntimeRequests?.[rt] ?? 0), 0)])),
+      ...(claude.cost > 0 && { fastExtraByRuntime: { "Claude Code": claude.cost * 0.07 } }),
+      machineRows: [["dev_macbook_pro", 0.64], ["dev_gpu_box_01", 0.36]].flatMap(([id, share]) => {
+        const machine = this.machinesList.find(m => m.id === id && (!filter.machineId || filter.machineId === id));
+        const part = filter.machineId ? 1 : share as number;
+        return machine ? [{
+          machineId: machine.id, name: machine.name, runtimes: activeRuntimes,
+          costUsd: totalCostUsd * part, tokens: Math.round(totalTokens * part), partial: false,
+        }] : [];
+      }),
       limits: filteredLimits,
       consent: usageConsentRequests(this.machinesList, filter),
       capabilities: {
@@ -2157,6 +2283,13 @@ export function deriveWebPushCekAndNonce(
         cacheSavingsAvailable: true,
       },
     };
+  }
+
+  private readonly login = demoLoginMethods(() => this.emit({ type: "devices" }));
+  readonly loginMethods: LoginMethodsPort = this.login.port;
+
+  account(): AccountProfile {
+    return profileOf(this.login.list());
   }
 
   devices(): DeviceRosterItem[] {
@@ -2368,9 +2501,10 @@ export function deriveWebPushCekAndNonce(
       at,
       signaturePreview: sig.slice(0, 12),
       ...(feedback ? { feedback } : {}),
+      ...(decision === "approve_session" || decision === "approve_project" || decision === "approve_machine" ? { rule: `exact_${item.requestId}` } : {}),
     };
 
-    item.state = decision === "decline" ? "declined" : "approved";
+    item.state = decision === "cancel" ? "cancelled" : decision === "decline" ? "declined" : "approved";
     item.receipt = receipt;
     snap.summary.updatedAt = at;
     this.recomputeSummary(snap);
@@ -2465,6 +2599,7 @@ export function deriveWebPushCekAndNonce(
     const at = this.now();
     item.state = "saved";
     item.deliveredMode = delivery;
+    if (delivery !== "runtime_login") item.deleteAt = at + item.ttlHours * 60 * MINUTE;
     const modeLabel = delivery === "use" ? "HTTP 代理使用（Agent 不可见）" : delivery === "runtime_login" ? "运行时登录" : "0600 临时文件";
     item.resolution = `已加密送达 ${item.machine}（${modeLabel}）· ${formatClock(at)}`;
     snap.summary.updatedAt = at;
@@ -2486,6 +2621,15 @@ export function deriveWebPushCekAndNonce(
     this.emit({ type: "threads" });
   }
 
+  async deleteSecret(threadId: ThreadId, itemId: string): Promise<void> {
+    const snap = this.getThreadOrThrow(threadId);
+    const item = snap.items.find(i => i.kind === "secret" && i.id === itemId);
+    if (item?.kind !== "secret" || item.state !== "saved") return;
+    item.state = "deleted";
+    delete item.resolution;
+    this.emit({ type: "thread", threadId });
+  }
+
   private findSubtask(subtaskId: string): SubtaskItem | undefined {
     for (const snap of this.threadsMap.values()) {
       for (const item of snap.items) {
@@ -2501,6 +2645,7 @@ export function deriveWebPushCekAndNonce(
     task.state = "running";
     task.summary = `已收到回复：${text.slice(0, 80)}`;
     delete task.pendingPrompt;
+    delete task.question;
     task.updatedAt = this.now();
     this.emit({ type: "subtasks" });
     this.emit({ type: "thread", threadId: task.parentThreadId });
@@ -2639,9 +2784,7 @@ export function deriveWebPushCekAndNonce(
     const id = input.id?.thread ?? `thr_${ts.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     const title = input.title || input.text.trim().split("\n")[0]?.slice(0, 48) || "新建对话";
 
-    const effectiveMode: PermissionMode = input.runtimeId === "agy"
-      ? "approval_required"
-      : (input.permissionMode ?? "auto_edit");
+    const effectiveMode = startingMode(machine, input.runtimeId, input.permissionMode);
 
     const snap: ThreadSnapshot = {
       summary: {
@@ -2690,6 +2833,38 @@ export function deriveWebPushCekAndNonce(
     return id;
   }
 
+  async forkThread({ threadId, item, mode, workspace }: ForkThreadInput): Promise<ThreadId> {
+    const source = this.getThreadOrThrow(threadId);
+    const point = forkPoints(source.items, source.summary.running).get(item);
+    if (!point) throw new ProtocolError("unknown_item", "找不到这条消息");
+    await this.pretendToWork();
+    const { location } = source.summary;
+    const id = await this.createThread({
+      machineId: location.machineId,
+      ...(location.projectId ? { projectId: location.projectId } : {}),
+      workspaceMode: workspace === "worktree" ? "worktree" : "main",
+      runtimeId: location.runtimeId,
+      ...(location.model ? { model: location.model } : {}),
+      ...(location.effort ? { effort: location.effort } : {}),
+      permissionMode: mode,
+      text: "",
+      title: "新会话",
+    });
+    const fork = this.getThreadOrThrow(id);
+    const runs = [...new Set(source.items.flatMap(entry => ((entry.kind === "user" || entry.kind === "assistant") && entry.run) || []))];
+    const through = runs[point.kept - 1] ?? null;
+    fork.summary.forkedFrom = { sourceThread: threadId, anchor: item, through, method: "context", seed: through ? "excerpt" : "none" };
+    const changesNotCopied = workspace === "worktree";
+    const origin = fork.summary.forkedFrom;
+    fork.items.push({
+      ...noticeItem("notice", "itm_thread_forked", { code: "thread_forked", ...origin, changesNotCopied }, this.now())!,
+      fork: { code: "thread_forked", origin, changesNotCopied },
+    });
+    this.recomputeSummary(fork);
+    this.emit({ type: "threads" });
+    return id;
+  }
+
   async setThreadModel(threadId: ThreadId, choice: ModelChoice): Promise<void> {
     const snap = this.getThreadOrThrow(threadId);
     snap.summary.location.runtimeId = choice.runtimeId;
@@ -2708,6 +2883,23 @@ export function deriveWebPushCekAndNonce(
     snap.summary.location.permissionMode = mode;
     this.emit({ type: "thread", threadId });
     this.emit({ type: "threads" });
+  }
+
+  async listFiles(_threadId: ThreadId, path?: string): Promise<FileNode[]> {
+    let nodes = DEMO_FILES;
+    for (const name of path?.split("/") ?? []) nodes = nodes.flatMap(node => (node.kind === "directory" && node.name === name ? node.children : []));
+    return nodes;
+  }
+
+  async readFile(_threadId: ThreadId, path: string): Promise<ProjectFile> {
+    return { text: DEMO_FILE_TEXT[path] ?? `// ${path}\n`, truncated: false };
+  }
+
+  async readAttachment(threadId: ThreadId, itemId: string, attachmentId: string): Promise<Uint8Array> {
+    const item = this.getThreadOrThrow(threadId).items.find(entry => entry.id === itemId);
+    const url = item?.kind === "user" ? item.attachments?.find(file => file.id === attachmentId)?.previewUrl : undefined;
+    if (!url) throw new ProtocolError("attachment_not_synced", "还没同步到这台设备");
+    return new Uint8Array(await (await fetch(url)).arrayBuffer());
   }
 
   async markThreadRead(threadId: ThreadId): Promise<void> {
@@ -2772,6 +2964,78 @@ export function deriveWebPushCekAndNonce(
     if (known) this.showTicket(chatId, { ...known, rev: known.rev + 1, closed: true });
   }
 
+  async setThreadTitle(threadId: ThreadId, title: string): Promise<void> {
+    this.mark(threadId, "title", title);
+  }
+
+  async setThreadTicketKey(threadId: ThreadId, key: string | null): Promise<void> {
+    this.mark(threadId, "ticketKey", key);
+  }
+
+  canDeleteThread(): boolean {
+    return true;
+  }
+
+  private activeArtifact(threadId: ThreadId, artifactId: string): ArtifactItem {
+    const found = this.getThreadOrThrow(threadId).items.find((i): i is ArtifactItem => i.kind === "artifact" && i.id === artifactId);
+    if (found?.state !== "active") throw new ProtocolError("artifact_deleted", "The artifact was deleted");
+    return found;
+  }
+
+  async replyArtifact(threadId: ThreadId, { artifact, version, text, data }: ArtifactReply): Promise<ArtifactReplyReceipt> {
+    const { title } = this.activeArtifact(threadId, artifact);
+    const snap = this.getThreadOrThrow(threadId);
+    const ts = this.now();
+    snap.items.push({
+      kind: "user",
+      id: `itm_u_${ts.toString(36)}`,
+      md: [text ?? `来自产物「${title}」`, ...(data === undefined ? [] : ["```json\n" + JSON.stringify(data, null, 2) + "\n```"])].join("\n\n"),
+      ts,
+      via: { artifact, version },
+    });
+    this.emit({ type: "thread", threadId });
+    return { disposition: "dispatched" };
+  }
+
+  async deleteArtifact(threadId: ThreadId, artifactId: string): Promise<void> {
+    const { previewHtml: _html, previewText: _text, ...rest } = this.activeArtifact(threadId, artifactId);
+    const snap = this.getThreadOrThrow(threadId);
+    snap.items = snap.items.map(item => (item.kind === "artifact" && item.id === artifactId ? { ...rest, bytes: 0, state: "deleted" } : item));
+    this.emit({ type: "thread", threadId });
+  }
+
+  async deleteThread(threadId: ThreadId): Promise<void> {
+    this.getThreadOrThrow(threadId);
+    this.threadsMap.delete(threadId);
+    this.emit({ type: "threads" });
+  }
+
+  async setThreadWorkStatus(threadId: ThreadId, value: WorkStatus | null): Promise<void> {
+    this.mark(threadId, "workStatus", value ? { value, at: this.now() } : undefined);
+  }
+
+  async setThreadGroup(threadId: ThreadId, group: string | null): Promise<void> {
+    this.mark(threadId, "group", group ?? undefined);
+  }
+
+  async setTicketMark(chatId: ThreadId, ticketId: string, mark: TicketMark): Promise<void> {
+    this.mark(chatId, "ticketMarks", { ...this.getThreadOrThrow(chatId).summary.ticketMarks, [ticketId]: mark });
+  }
+
+  async publishDraft(threadId: ThreadId, text: string | null): Promise<void> {
+    const own = this.devicesList.find(device => device.current)?.device;
+    if (!own) return;
+    const others = this.getThreadOrThrow(threadId).summary.drafts?.filter(draft => draft.device !== own) ?? [];
+    this.mark(threadId, "drafts", [...others, ...(text?.trim() ? [{ device: own, text, at: this.now() }] : [])]);
+  }
+
+  private mark<K extends "title" | "workStatus" | "ticketKey" | "group" | "ticketMarks" | "drafts">(threadId: ThreadId, field: K, value: ThreadSummary[K] | undefined): void {
+    const { summary } = this.getThreadOrThrow(threadId);
+    if (value === undefined) delete summary[field];
+    else summary[field] = value;
+    this.emit({ type: "threads" });
+  }
+
   private showTicket(chatId: ThreadId, ticket: ProjectTicket): void {
     const { summary } = this.getThreadOrThrow(chatId);
     summary.tickets = withTicket(summary.tickets, ticket);
@@ -2799,10 +3063,58 @@ export function deriveWebPushCekAndNonce(
     this.emit({ type: "machines" });
   }
 
+  async setRuntimeEnabled(machineId: MachineId, runtime: RuntimeId, enabled: boolean): Promise<void> {
+    const machine = this.machinesList.find(m => m.id === machineId);
+    if (!machine) return;
+    const others = (machine.disabledRuntimes ?? []).filter(id => id !== runtime);
+    machine.disabledRuntimes = enabled ? others : [...others, runtime];
+    this.emit({ type: "machines" });
+  }
+
+  async setRuntimeUpdateChecks(machineId: MachineId, enabled: boolean): Promise<void> {
+    const machine = this.machinesList.find(m => m.id === machineId);
+    if (machine?.runtimeUpdateChecks) machine.runtimeUpdateChecks = { ...machine.runtimeUpdateChecks, enabled };
+    this.emit({ type: "machines" });
+  }
+
   async setDevelopmentPorts(machineId: MachineId, enabled: boolean): Promise<void> {
     const machine = this.machinesList.find(m => m.id === machineId);
     if (machine) machine.developmentPorts = { enabled };
     this.emit({ type: "machines" });
+  }
+
+  readonly terminals = createDemoTerminals();
+
+  async setTerminalsAllowed(machineId: MachineId, allowed: boolean): Promise<void> {
+    const machine = this.machinesList.find(m => m.id === machineId);
+    if (machine?.terminalPolicy) {
+      machine.terminalPolicy = { ...machine.terminalPolicy, mode: allowed ? "account" : "disabled", revision: machine.terminalPolicy.revision + 1 };
+      if (allowed) machine.terminalInstance = DEMO_TERMINAL_INSTANCE;
+      else delete machine.terminalInstance;
+    }
+    this.emit({ type: "machines" });
+  }
+
+  private readonly mergedPullRequests = new Set<number>();
+  readonly githubPreviews = new LiveGitHubPreviews("demo", undefined, async threadId => {
+    const { machineId, projectId = "" } = this.getThreadOrThrow(threadId).summary.location;
+    return { machine: machineId, project: projectId, epoch: 0, online: this.machinesList.find(({ id }) => id === machineId)?.online === true };
+  }, {
+    githubPreview: (_machine, request) => demoGitHubPreview(request, this.now(), this.mergedPullRequests.has(request.number)),
+  });
+
+  async mergePullRequest(threadId: ThreadId, target: PrDiffTarget): Promise<boolean> {
+    const { summary } = this.getThreadOrThrow(threadId);
+    if (!canMerge(summary.pullRequest, target)) return false;
+    this.mergedPullRequests.add(target.number);
+    summary.pullRequest = { ...summary.pullRequest!, state: "merged", record: { ...summary.pullRequest!.record!, state: "merged" } };
+    this.emit({ type: "thread", threadId });
+    this.emit({ type: "threads" });
+    return true;
+  }
+
+  async checkoutPullRequest(_threadId: ThreadId, _machineId: MachineId, { repo, number, expectedHeadSha }: PrDiffTarget): Promise<PrCheckoutResult> {
+    return { repo, number, headSha: expectedHeadSha };
   }
 
   async developmentServers(threadId: ThreadId): Promise<DevelopmentServer[]> {
@@ -2824,10 +3136,10 @@ export function deriveWebPushCekAndNonce(
     this.emit({ type: "machines" });
   }
 
-  async allowUsage(machineId: MachineId, runtimes: readonly RuntimeId[]): Promise<void> {
+  async allowUsage(machineId: MachineId, runtimes: readonly RuntimeId[], allowed = true): Promise<void> {
     const consent = this.machinesList.find(m => m.id === machineId)?.usageConsent;
     if (!consent) return;
-    consent.allowedRuntimes = [...new Set([...consent.allowedRuntimes, ...runtimes])];
+    consent.allowedRuntimes = withUsageAllowed(consent.allowedRuntimes, runtimes, allowed);
     consent.decided = true;
     consent.revision += 1;
     this.emit({ type: "machines" });
@@ -3265,19 +3577,18 @@ export function deriveWebPushCekAndNonce(
     return this.browserSharesList.map(s => ({ ...s, auditLog: [...s.auditLog] }));
   }
 
+  browserTabs(): readonly BrowserTab[] {
+    return [
+      { id: "tab_preview_01", url: "http://127.0.0.1:4173/preview/push", origin: "http://127.0.0.1:4173" },
+      { id: "tab_preview_02", url: "http://127.0.0.1:8080/", origin: "http://127.0.0.1:8080" },
+    ];
+  }
+
   async createBrowserShare(input: CreateBrowserShareInput): Promise<BrowserShareSessionRecord> {
-    let parsed: URL;
-    try {
-      parsed = new URL(input.allowedOrigin);
-    } catch {
-      throw new Error("请填写合法的 http:// 或 https:// 站点来源");
+    if (!this.browserTabs().some(tab => tab.id === input.allowedTabId && tab.origin === input.allowedOrigin)) {
+      throw new ProtocolError("browser_tab_unavailable", "这个标签页已经关闭或换了网站，请重新选择。");
     }
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      throw new Error("仅允许共享 http:// 或 https:// 页面");
-    }
-    if (!input.allowedTabId.trim()) {
-      throw new Error("必须指定要共享的标签页 ID");
-    }
+    const parsed = new URL(input.allowedOrigin);
     const now = this.now();
     const ttlMs = Math.max(60_000, Math.min(4 * HOUR, input.ttlMs));
     const rec: BrowserShareSessionRecord = {

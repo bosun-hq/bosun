@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
 use crate::command_ledger::{Admission, CommandLedger};
 use crate::crypto::{command_digest, open_command, random_bytes, user_message_item_id, DeviceRole};
@@ -24,12 +24,12 @@ use crate::local_relay::LocalRelayBroker;
 use crate::identity_ext::{parse_checkpoint, parse_command_envelope, DeviceInfo};
 use crate::queue::QueueEngine;
 use crate::repeats;
+use crate::result_outbox::{self, ResultOutbox};
 use crate::secrets::is_secret_op;
 use crate::upgrade::DirectRouteTarget;
 
 /// Commands kept back until the device list catches up with their sender's.
 const MAX_BEHIND: usize = 256;
-const MAX_RESULT_RETRY_MS: u64 = 30_000;
 
 /// Closes when the work before it is done.
 type Tail = watch::Receiver<()>;
@@ -71,8 +71,7 @@ impl Lanes {
 pub(crate) struct Commands {
     pub(crate) ledger: CommandLedger,
     lanes: Lanes,
-    /// How often the relay refused a result because the client's mailbox was full.
-    refused: Mutex<HashMap<String, u32>>,
+    pub(crate) outbox: ResultOutbox,
     /// Commands whose work goes on after their turn in the lane, by sender and id.
     open: Mutex<HashSet<(String, String)>>,
 }
@@ -100,7 +99,8 @@ impl Drop for Later {
 impl Commands {
     pub(crate) fn new(ledger: CommandLedger) -> Self {
         ledger.prune(Utc::now().timestamp_millis());
-        Self { ledger, lanes: Lanes::default(), refused: Mutex::default(), open: Mutex::default() }
+        forget_lists(&ledger);
+        Self { ledger, lanes: Lanes::default(), outbox: ResultOutbox::default(), open: Mutex::default() }
     }
 
     pub(crate) fn save_result(&self, sender: &str, id: &str, result_id: &str, result: &str) {
@@ -173,6 +173,22 @@ fn is_read(op: &str) -> bool {
                 | "read_ref" | "project_threads" | "project_context" | "project_links" | "project_recall" | "project_folders" | "project_workspaces" | "scratch_list"
                 | "task_handoff_preview"
         )
+}
+
+/// Lists that a page asks for again and again. An answer that came too late is of no use to anybody.
+const LISTS: [&str; 7] = [
+    "wake_list", "webhook_list", "plan_lifecycle_list", "child_decision_list", "delivery_watch_list", "browser_share_list",
+    "permission_rule_list",
+];
+
+/// Earlier versions saved the answers to lists, and a page that asked without end left tens of thousands.
+fn forget_lists(ledger: &CommandLedger) {
+    let digests: Vec<String> = LISTS.iter().filter_map(|op| command_digest(&json!({ "op": op })).ok()).collect();
+    match ledger.forget(&digests) {
+        Ok(0) => {}
+        Ok(removed) => info!(removed, "dropped saved answers to lists"),
+        Err(err) => warn!(error = %err, "failed to drop saved answers to lists"),
+    }
 }
 
 /// Operations that run in their conversation's lane. Everything else changes machine-wide state and
@@ -333,7 +349,7 @@ async fn apply(
     refused: Option<&'static str>,
 ) {
     // Answers to our own commands are not requests, and a read has nothing to protect.
-    let recorded = op != "command_result" && op != "result_frame" && !is_read(op);
+    let recorded = op != "command_result" && op != "result_frame" && !is_read(op) && !LISTS.contains(&op);
     if recorded {
         // Delivered again by a new connection while it still runs. Its answer is on the way.
         if shared.commands.is_open(&sender.device, id) {
@@ -343,13 +359,12 @@ async fn apply(
         if let Some(fields) = operation.as_object_mut() {
             fields.remove("ckpt");
         }
-        let admission = command_digest(&operation).map_err(|err| err.to_string()).and_then(|digest| {
-            shared
-                .commands
-                .ledger
-                .admit(&sender.device, id, &digest, session.route, Utc::now().timestamp_millis())
-                .map_err(|err| err.to_string())
-        });
+        let digest = match command_digest(&operation) {
+            Ok(digest) => digest,
+            Err(err) => return error!(command = id, error = %err, "failed to record a command"),
+        };
+        let now = Utc::now().timestamp_millis();
+        let admission = shared.commands.ledger.admit(&sender.device, id, &digest, session.route, now);
         match admission {
             Ok(Admission::New) => {}
             Ok(Admission::Done(result)) => {
@@ -367,6 +382,11 @@ async fn apply(
                 if settle_interrupted(session, shared, queue, sender, id, op, body).await {
                     return acknowledge(session, &sender.device, id);
                 }
+            }
+            Err(err) if err.is_full() => {
+                error!(command = id, "refused a command, the disk is full");
+                engine_dispatch::send_op_rejection(session, shared, sender, id, op, "disk_full");
+                return acknowledge(session, &sender.device, id);
             }
             Err(err) => {
                 // Without a record the command could run twice. The relay delivers it again.
@@ -461,8 +481,11 @@ async fn settle_interrupted(
 }
 
 /// Resends results the relay has not confirmed, at the start of a relay session.
-pub(crate) fn resend_results(shared: &EngineShared, route: DirectRouteTarget) {
-    match shared.commands.ledger.unsent_results(route, Utc::now().timestamp_millis()) {
+pub(crate) fn resend_results(shared: &Arc<EngineShared>, route: DirectRouteTarget) {
+    if route == DirectRouteTarget::Remote {
+        return result_outbox::start(shared, true);
+    }
+    match shared.commands.ledger.all_unsent_results(route, Utc::now().timestamp_millis()) {
         Ok(results) => {
             for result in results {
                 shared.send_raw_envelope_on(route, result);
@@ -478,26 +501,15 @@ pub(crate) fn on_mailbox_answer(shared: &Arc<EngineShared>, route: DirectRouteTa
         return;
     };
     if msg["t"] == "queued" {
-        shared.commands.refused.lock().unwrap().remove(id);
         if let Err(err) = shared.commands.ledger.mark_queued(id) {
             error!(error = %err, "failed to save that a command result was sent");
         }
-    } else if msg["code"] == "mailbox_full" {
-        let attempt = {
-            let mut refused = shared.commands.refused.lock().unwrap();
-            let attempt = refused.entry(id.to_owned()).or_default();
-            *attempt += 1;
-            *attempt
-        };
-        let longest = (1_000 << attempt.min(5)).min(MAX_RESULT_RETRY_MS);
-        let jitter = u64::from(u32::from_le_bytes(random_bytes::<4>()));
-        let wait = Duration::from_millis(1_000 + jitter % (longest - 999));
-        let (shared, id) = (Arc::clone(shared), id.to_owned());
-        tokio::spawn(async move {
-            tokio::time::sleep(wait).await;
-            if let Ok(Some(result)) = shared.commands.ledger.unsent_result(&id) {
-                shared.send_raw_envelope_on(route, result);
-            }
-        });
+        shared.commands.outbox.took(msg["to"].as_str(), id);
+    } else if msg["code"] == "mailbox_full" && route == DirectRouteTarget::Remote {
+        let recipient = msg["to"].as_str().map(str::to_owned).or_else(|| shared.commands.ledger.recipient_of(id));
+        // Other messages to a full mailbox are repeated by whoever sent them.
+        let Some(recipient) = recipient.filter(|_| shared.commands.ledger.is_unsent(id)) else { return };
+        shared.commands.outbox.was_full(&recipient, id);
+        result_outbox::start(shared, false);
     }
 }

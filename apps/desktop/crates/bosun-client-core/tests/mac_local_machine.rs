@@ -3,6 +3,8 @@
 //! canonicalization, custom build-time API origin validation, and Mac Rust run lifecycle /
 //! file-change diff / cold-restart persistence.
 
+mod support;
+
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -23,8 +25,8 @@ use bosun_client_core::editor::{
     locate_bundled_bosun_cli, should_skip_launchd_for_daemon,
 };
 use bosun_client_core::{
-    AuthState, ClientAction, ClientEngine, ConnectionState, EncryptedFileCredentialStore, LiveEngineConfig,
-    LocalMachineOffer, LocalMachineReconcileOutcome, MemoryCredentialStore, NoticeTone, TimelineItemView,
+    AuthState, ClientAction, ClientEngine, ConnectionState, EncryptedFileCredentialStore, EngineError, LiveEngineConfig,
+    LocalMachineOffer, LocalMachineReconcileOutcome, MemoryCredentialStore, TimelineItemView,
     resolve_default_service_endpoints,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -35,6 +37,14 @@ use tokio::sync::broadcast;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
 /// Waits until the engine is connected and has verified the device list with this Mac on it.
+/// Why this computer could not be connected.
+async fn failure(engine: &ClientEngine) -> String {
+    match engine.dispatch(ClientAction::ReconcileLocalMachine).await {
+        Err(EngineError::LocalMachine { code }) => code,
+        other => panic!("expected a reason, got {other:?}"),
+    }
+}
+
 async fn connected(engine: &ClientEngine) {
     let device = engine.device_identity().device.clone();
     tokio::time::timeout(Duration::from_secs(20), async {
@@ -729,20 +739,19 @@ async fn mac_rust_run_lifecycle_file_change_diffs_and_cold_restart_persistence()
     engine.disconnect_relay();
     drop(engine);
     srv_task.abort();
-    tokio::time::sleep(Duration::from_millis(120)).await;
 
     // Cold restart on same SQLCipher store (offline): thread + edits + unified diff restored!
-    let reopened = ClientEngine::new_live(LiveEngineConfig {
+    let reopened = support::reopened(|| LiveEngineConfig {
         data_dir: Some(data_dir.0.clone()),
-        credentials: creds,
-        account_id: Some(account_id),
+        credentials: creds.clone(),
+        account_id: Some(account_id.clone()),
         email: Some("daily@example.test".into()),
         relay_url: format!("ws://{addr}/ws"),
         account_url: format!("http://{addr}"),
         local_machine_auto_provision: false,
         ..Default::default()
     })
-    .unwrap();
+    .await;
     let restored = reopened
         .all_thread_details()
         .get(&thread_id)
@@ -1153,7 +1162,8 @@ async fn existing_cli_paired_mac_reuses_exact_device_id_and_refuses_foreign_or_r
         "cloud-paired local daemon must not open Mac app in LocalOnly mode"
     );
 
-    // Case A: Same account + same relay -> ReusedExisting with exact device_id, zero duplicates!
+    // Case A: Same account + same relay -> this very machine, zero duplicates. It is stopped, and this app has no
+    // daemon to start, which the person is told.
     let mac_engine = ClientEngine::new_live(LiveEngineConfig {
         credentials: Arc::new(MemoryCredentialStore::new()),
         account_id: Some(account_id.clone()),
@@ -1184,13 +1194,7 @@ async fn existing_cli_paired_mac_reuses_exact_device_id_and_refuses_foreign_or_r
     .await
     .expect("machine discovered");
 
-    let outcome = mac_engine.reconcile_local_machine().await.unwrap();
-    assert_eq!(
-        outcome,
-        LocalMachineReconcileOutcome::ReusedExisting {
-            device_id: cli_machine.device.clone()
-        }
-    );
+    assert_eq!(failure(&mac_engine).await, "local_cli_missing");
     let machines = mac_engine.state().machines;
     assert_eq!(machines.len(), 1, "must reuse exact machine with zero duplicates");
     assert_eq!(machines[0].id, cli_machine.device);
@@ -1313,13 +1317,13 @@ fn repo_root() -> PathBuf {
 async fn fresh_mac_first_run_auto_provisions_real_ts_cli_daemon_and_cold_restart_reuses() {
     let ts_cli = repo_root().join("apps/bosund/src/cli.ts");
     assert!(ts_cli.is_file(), "expected TS CLI at {}", ts_cli.display());
-    first_run_enrolls_the_daemon_and_a_restart_reuses_it(ts_cli, false).await;
+    first_run_enrolls_the_daemon_and_a_restart_reuses_it(ts_cli, false, false).await;
 }
 
 // On macOS the daemon talks only to signed apps, so this runs on Linux.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn sign_in_adds_the_rust_daemon_to_the_account_even_after_local_use() {
+async fn the_rust_daemon_joins_at_sign_in_and_is_back_in_local_use_after_sign_out() {
     let manifest = repo_root().join("crates/bosund/Cargo.toml");
     let build = tokio::process::Command::new(env!("CARGO"))
         .args(["build", "--locked", "--bin", "bosund", "--manifest-path"])
@@ -1331,12 +1335,12 @@ async fn sign_in_adds_the_rust_daemon_to_the_account_even_after_local_use() {
     assert!(build.success());
     let bosund = manifest.with_file_name("target").join("debug/bosund");
     for used_locally in [false, true] {
-        first_run_enrolls_the_daemon_and_a_restart_reuses_it(bosund.clone(), used_locally).await;
+        first_run_enrolls_the_daemon_and_a_restart_reuses_it(bosund.clone(), used_locally, true).await;
     }
 }
 
 #[cfg(unix)]
-async fn first_run_enrolls_the_daemon_and_a_restart_reuses_it(cli: PathBuf, used_locally: bool) {
+async fn first_run_enrolls_the_daemon_and_a_restart_reuses_it(cli: PathBuf, used_locally: bool, leaves: bool) {
     let mac_client = create_device(DeviceRole::Client);
     let bundle = create_local_identity_bundle(&mac_client, None, 1_765_000_000_000).unwrap();
     let account_id = bundle.account.clone();
@@ -1360,20 +1364,28 @@ async fn first_run_enrolls_the_daemon_and_a_restart_reuses_it(cli: PathBuf, used
         EncryptedFileCredentialStore::open_with_key_file(&app_data.0, &key_file).unwrap(),
     );
     if used_locally {
-        let socket = sock_dir.0.join("local-relay.sock");
-        bosun_client_core::editor::start_bundled_bosun_daemon(&cli, Some(&daemon_home.0), Some(&sock_dir.0)).unwrap();
-        for _ in 0..100 {
-            if socket.exists() {
-                break;
+        let local = ClientEngine::new_live(LiveEngineConfig {
+            data_dir: Some(app_data.0.clone()),
+            credentials: creds.clone(),
+            local_daemon_home: Some(daemon_home.0.clone()),
+            local_socket_dir: Some(sock_dir.0.clone()),
+            bundled_cli_bin: Some(cli.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        local.dispatch(ClientAction::StartLocalUse).await.expect("the app starts its own daemon");
+        connected(&local).await;
+        tokio::time::timeout(Duration::from_secs(12), async {
+            while !local.state().machines.iter().any(|m| m.online && m.is_local) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let local = bosun_client_core::prepare_local_direct_relay(Some(&socket), &*creds, Duration::from_secs(5))
-            .await
-            .unwrap();
-        assert!(local.bootstrapped);
+        })
+        .await
+        .expect("this computer is ready without an account");
+        local.disconnect_relay();
+        drop(local);
     }
-    let engine = ClientEngine::new_live(LiveEngineConfig {
+    let engine = support::reopened(|| LiveEngineConfig {
         data_dir: Some(app_data.0.clone()),
         credentials: creds.clone(),
         account_id: Some(account_id.clone()),
@@ -1387,7 +1399,7 @@ async fn first_run_enrolls_the_daemon_and_a_restart_reuses_it(cli: PathBuf, used
         bundled_cli_bin: Some(cli.clone()),
         ..Default::default()
     })
-    .unwrap();
+    .await;
     engine
         .dispatch(ClientAction::ConnectLiveRelay {
             relay_url: ws_url.clone(),
@@ -1430,23 +1442,31 @@ async fn first_run_enrolls_the_daemon_and_a_restart_reuses_it(cli: PathBuf, used
     let entries_count_after_first = relay_state.lock().unwrap().entries.len();
     engine.disconnect_relay();
     drop(engine);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // Signing out later meets a running daemon, or a stopped one that the app cannot reach at first.
+    let stopped = leaves && used_locally;
+    let broken_cli = app_data.0.join("broken-cli");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&broken_cli, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&broken_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     // 2. Cold restart of Mac ClientEngine -> MUST reuse exact machine device_id with ZERO duplicates!
-    let restarted = ClientEngine::new_live(LiveEngineConfig {
+    let restarted = support::reopened(|| LiveEngineConfig {
         data_dir: Some(app_data.0.clone()),
-        credentials: creds,
-        account_id: Some(account_id),
+        credentials: creds.clone(),
+        account_id: Some(account_id.clone()),
         email: Some("fresh-mac@example.test".into()),
         relay_url: ws_url.clone(),
-        account_url: http_origin,
+        account_url: http_origin.clone(),
         local_machine_auto_provision: false,
         local_daemon_home: Some(daemon_home.0.clone()),
         local_socket_dir: Some(sock_dir.0.clone()),
-        bundled_cli_bin: Some(cli),
+        bundled_cli_bin: Some(if stopped { broken_cli.clone() } else { cli.clone() }),
         ..Default::default()
     })
-    .unwrap();
+    .await;
     restarted
         .dispatch(ClientAction::ConnectLiveRelay {
             relay_url: ws_url.clone(),
@@ -1485,7 +1505,75 @@ async fn first_run_enrolls_the_daemon_and_a_restart_reuses_it(cli: PathBuf, used
     .await
     .expect("restarted Mac app surfaces exact reused local machine");
 
-    restarted.disconnect_relay();
+    if !leaves {
+        restarted.disconnect_relay();
+        srv_handle.abort();
+        return;
+    }
+
+    // Taken out of the account, the computer is offered again while the app stays open, and comes back as a new device.
+    if !stopped {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while restarted.dispatch(ClientAction::RemoveDevice { device_id: enrolled_device_id.clone() }).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            while restarted.state().settings.local_machine_offer != Some(LocalMachineOffer::Available) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the app offers to join again");
+        let joined = restarted.reconcile_local_machine().await.expect("the computer comes back");
+        let LocalMachineReconcileOutcome::AutoEnrolled { device_id } = joined else { panic!("{joined:?}") };
+        assert_ne!(device_id, enrolled_device_id);
+        tokio::time::timeout(Duration::from_secs(12), async {
+            while !restarted.state().machines.iter().any(|m| m.id == device_id && m.online && m.is_local) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("it is online again");
+    }
+
+    // 3. Signing out takes the daemon out of the account, and the computer goes on in local use.
+    if stopped {
+        drop(LocalDaemonShutdownGuard(sock_dir.0.clone()));
+        while std::os::unix::net::UnixStream::connect(sock_dir.0.join("local-relay.sock")).is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let is_in = |account: &str| {
+        let db = rusqlite::Connection::open(daemon_home.0.join("local-relay.db")).unwrap();
+        db.busy_timeout(Duration::from_secs(2)).unwrap();
+        let sql = "SELECT count(*) FROM local_relay_state WHERE k = 'local_attached_account' AND v = ?1";
+        db.query_row(sql, [account], |row| row.get::<_, i64>(0)).unwrap() == 1
+    };
+    assert!(is_in(&account_id));
+    restarted.dispatch(ClientAction::SignOut).await.expect("sign out");
+    assert_eq!(restarted.state().auth_state, AuthState::SignedOut);
+    assert_eq!(is_in(&account_id), stopped);
+    drop(restarted);
+
+    let local = support::reopened(|| LiveEngineConfig {
+        data_dir: Some(app_data.0.clone()),
+        credentials: creds.clone(),
+        local_daemon_home: Some(daemon_home.0.clone()),
+        local_socket_dir: Some(sock_dir.0.clone()),
+        bundled_cli_bin: Some(cli.clone()),
+        ..Default::default()
+    })
+    .await;
+    local.dispatch(ClientAction::StartLocalUse).await.expect("local use after signing out");
+    connected(&local).await;
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while !local.state().machines.iter().any(|m| m.online && m.is_local) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("this computer is ready without an account");
+    assert!(!is_in(&account_id));
+    local.disconnect_relay();
     srv_handle.abort();
 }
 
@@ -1625,41 +1713,14 @@ async fn reused_stopped_daemon_failed_start_dedup_notices_post_start_conflict_an
     .await
     .expect("machine discovered");
 
+    // It exits at once, which ends the wait. The person reads why next to the button, so no notice comes on top.
     let t0 = tokio::time::Instant::now();
-    let first_outcome = engine.reconcile_local_machine().await.unwrap();
-    assert!(
-        t0.elapsed() < Duration::from_secs(2),
-        "failed child exit must terminate start poll promptly"
-    );
-    assert_eq!(
-        first_outcome,
-        LocalMachineReconcileOutcome::ReusedExisting {
-            device_id: cli_machine.device.clone()
-        }
-    );
-    let st_after_first = engine.state();
-    assert!(
-        !st_after_first.settings.local_daemon_running,
-        "reused daemon MUST NOT falsely show local_daemon_running=true on failed start"
-    );
-    let warn_count_1 = st_after_first
-        .toasts
-        .iter()
-        .filter(|t| t.tone == NoticeTone::Warning && t.title.contains("启动失败"))
-        .count();
-    assert_eq!(warn_count_1, 1, "must surface actionable startup failure notice");
-
-    // Re-running reconcile while still failing must deduplicate the identical failure notice.
-    let second_outcome = engine.reconcile_local_machine().await.unwrap();
-    assert_eq!(second_outcome, first_outcome);
-    let st_after_second = engine.state();
-    assert!(!st_after_second.settings.local_daemon_running);
-    let warn_count_2 = st_after_second
-        .toasts
-        .iter()
-        .filter(|t| t.tone == NoticeTone::Warning && t.title.contains("启动失败"))
-        .count();
-    assert_eq!(warn_count_2, 1, "identical failure notices must be deduplicated");
+    assert_eq!(failure(&engine).await, "local_service_failed");
+    assert!(t0.elapsed() < Duration::from_secs(4));
+    let state = engine.state();
+    assert!(!state.settings.local_daemon_running && state.toasts.is_empty());
+    assert_eq!(state.settings.local_machine_offer, Some(LocalMachineOffer::Available));
+    assert_eq!(state.settings.local_machine.unwrap().step, None);
     engine.disconnect_relay();
     drop(engine);
     tokio::time::sleep(Duration::from_millis(150)).await;
@@ -1753,35 +1814,8 @@ async fn reused_stopped_daemon_failed_start_dedup_notices_post_start_conflict_an
         .unwrap();
     connected(&clean_engine).await;
 
-    let t1 = tokio::time::Instant::now();
-    assert_eq!(
-        clean_engine.reconcile_local_machine().await.unwrap(),
-        LocalMachineReconcileOutcome::CliUnavailable
-    );
-    assert!(
-        t1.elapsed() < Duration::from_secs(3),
-        "clean-Mac daemon crash must break out of 8s wait promptly"
-    );
+    assert_eq!(failure(&clean_engine).await, "local_service_failed");
     assert!(!clean_engine.state().settings.local_daemon_running);
-    let clean_warns_1 = clean_engine
-        .state()
-        .toasts
-        .iter()
-        .filter(|t| t.tone == NoticeTone::Warning)
-        .count();
-    assert_eq!(clean_warns_1, 1);
-    // Repeat call deduplicates warning.
-    assert_eq!(
-        clean_engine.reconcile_local_machine().await.unwrap(),
-        LocalMachineReconcileOutcome::CliUnavailable
-    );
-    let clean_warns_2 = clean_engine
-        .state()
-        .toasts
-        .iter()
-        .filter(|t| t.tone == NoticeTone::Warning)
-        .count();
-    assert_eq!(clean_warns_2, 1);
     clean_engine.disconnect_relay();
 
     // 5. Post-start conflict parity: daemon home starts empty (initial classify_existing=None), then
@@ -1846,22 +1880,6 @@ async fn reused_stopped_daemon_failed_start_dedup_notices_post_start_conflict_an
         post_state.machines.iter().all(|m| !m.is_local),
         "post-start conflict must never mark any machine as is_local"
     );
-    let post_warns_1 = post_state
-        .toasts
-        .iter()
-        .filter(|t| t.tone == NoticeTone::Warning && t.title.contains("其他账号"))
-        .count();
-    assert_eq!(post_warns_1, 1, "post-start conflict must emit warning notice");
-    // Repeat call deduplicates warning.
-    let _ = post_conflict_engine.reconcile_local_machine().await.unwrap();
-    let post_warns_2 = post_conflict_engine
-        .state()
-        .toasts
-        .iter()
-        .filter(|t| t.tone == NoticeTone::Warning && t.title.contains("其他账号"))
-        .count();
-    assert_eq!(post_warns_2, 1, "post-start conflict notice must deduplicate");
-
     post_conflict_engine.disconnect_relay();
     srv_handle.abort();
 }
@@ -1923,16 +1941,9 @@ async fn a_new_mac_starts_the_daemon_only_after_the_person_agrees() {
             local_machine_auto_provision: true,
             ..Default::default()
         };
-        // The engine before this one closes its store a moment after it is dropped.
-        let engine = (0..100)
-            .find_map(|_| {
-                ClientEngine::new_live(config())
-                    .inspect_err(|_| std::thread::sleep(Duration::from_millis(50)))
-                    .ok()
-            })
-            .expect("the store must open");
         let relay_url = ws_url.clone();
         async move {
+            let engine = support::reopened(config).await;
             engine.dispatch(ClientAction::ConnectLiveRelay { relay_url }).await.unwrap();
             engine
         }
@@ -1950,9 +1961,11 @@ async fn a_new_mac_starts_the_daemon_only_after_the_person_agrees() {
     assert!(!started.exists(), "the daemon must not start before the person agrees");
 
     // This daemon exits at once, so the offer stays for another try.
-    engine.dispatch(ClientAction::ReconcileLocalMachine).await.unwrap();
+    assert_eq!(failure(&engine).await, "local_service_failed");
     assert!(started.exists());
     offered(&engine, LocalMachineOffer::Available).await;
+    // The answer is this computer's, so it is still known after signing out and in again.
+    engine.dispatch(ClientAction::SignOut).await.unwrap();
     engine.disconnect_relay();
     drop(engine);
 

@@ -12,7 +12,7 @@ fn rank(value: &Value) -> Option<usize> {
 }
 
 /// `us.anthropic.claude-opus-5-5-20261101-v1:0[1m]` is `claude-opus-5-5`; an alias stays as it is.
-fn canonical(model: &str) -> String {
+pub(super) fn canonical(model: &str) -> String {
     let id = model.trim().to_lowercase();
     let id = id.strip_suffix("[1m]").unwrap_or(&id);
     let Some(name) = id.find("claude-").map(|at| &id[at..]) else { return id.to_owned() };

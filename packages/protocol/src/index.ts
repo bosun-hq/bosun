@@ -40,7 +40,7 @@ export { isPrCommit, isPrDiffTarget, parsePrDiff, PR_DIFF_BYTES, prDiffStats, pr
 export { matchesLimitResume, onInconclusiveLimitProbe, recoverLimitContinue, type ConfirmedLimitTurn, type LimitContinueIntent } from "./limit.ts";
 export {
   authenticateMeta, buildMeta, isWorkStatus, META_FUTURE_MS, parseMetaBody, parseMetaEnvelope, TICKET_MAX, WORK_STATUSES,
-  type DraftAttachment, type DraftReference, type MetaDraft, type MetaUpdate, type ReadPosition, type WorkStatus,
+  type DraftAttachment, type DraftReference, type MetaDraft, type MetaUpdate, type ReadPosition, type TicketMark, type WorkStatus,
 } from "./meta.ts";
 export { isRelayLoopback, relayAuthDigest, relayAuthResponse, type RelayAuthMode, type RelayChallenge } from "./relay-auth.ts";
 
@@ -113,7 +113,7 @@ export {
   type RuntimeQuotaMoney, type RuntimeQuotaSnapshot,
 } from "./runtime-quota.ts";
 export { MAX_SCRATCH_BYTES, MAX_SCRATCH_DIRECTORIES, MAX_SCRATCH_REMOVAL_TTL, SCRATCH_DIRECTORY_OPS,
-  parseScratchCommand, type ScratchCommand, type ScratchDirectory } from "./scratch.ts";
+  parseScratchCommand, parseScratchDirectories, type ScratchCommand, type ScratchDirectory } from "./scratch.ts";
 export { RateWindow } from "./rate-window.ts";
 export { MessageBudget } from "./message-budget.ts";
 export {
@@ -126,6 +126,7 @@ export {
   checkMachineSettingsDeadline, MACHINE_SETTINGS_NETWORK_OPS, MACHINE_SETTINGS_TTL_MS,
   parseMachineSettingsCommand, readMachineSettings,
   type UsageConsentState, type UsageSourceReport, type MachineSettings, type MachineSettingsCommand, type MachineSettingsReadOptions, type MachineTaskPolicy, type MachineTaskPolicyPatch,
+  readUsageConsent,
 } from "./machine-settings.ts";
 
 export { MAX_PROJECT_REMOVAL_TTL_MS, PROJECT_REMOVE, parseProjectRemove, parseProjectRemoveResult,

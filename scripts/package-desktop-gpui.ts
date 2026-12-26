@@ -479,6 +479,12 @@ function escapePlistXml(value: string): string {
     .replace(/'/g, "&apos;");
 }
 
+/** Why the system asks for these folders. The background service carries the same texts. */
+function folderUsage(): string {
+  const text = readFileSync(join(import.meta.dir, "../crates/bosund/Info.plist"), "utf8");
+  return [...text.matchAll(/ {2}<key>NS\w+FolderUsageDescription<\/key>\n.*\n| {2}<key>NSRemovableVolumesUsageDescription<\/key>\n.*\n/g)].join("");
+}
+
 export function buildInfoPlist(opts: PackageOptions, hasIcon: boolean): string {
   const iconEntry = hasIcon
     ? `  <key>CFBundleIconFile</key>\n  <string>AppIcon</string>\n`
@@ -530,8 +536,8 @@ ${apiOriginEntry}  <key>LSMinimumSystemVersion</key>
   <key>NSSupportsAutomaticGraphicsSwitching</key>
   <true/>
   <key>NSLocalNetworkUsageDescription</key>
-  <string>Connect directly to your paired Bosun machines on your local network.</string>
-  <key>NSAppTransportSecurity</key>
+  <string>用来在本地网络里直接连接你的其他电脑。</string>
+${folderUsage()}  <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsLocalNetworking</key>
     <true/>
@@ -564,7 +570,34 @@ export function buildStepEnv(
   // Always set explicitly — `bosun-client-core` reads it with `option_env!`,
   // and an inherited or missing value would silently ship production builds on dev storage.
   cargoEnv.BOSUN_RELEASE_STORAGE = opts.apiOrigin && !opts.releaseStorage ? "0" : "1";
+  // `desktopCargoBuild` names the target, so an inherited one must not move the output.
+  delete cargoEnv.CARGO_BUILD_TARGET;
   return { webEnv, cargoEnv };
+}
+
+/**
+ * The cargo command for `bosun-desktop` and the binary it writes. The macOS app is arm64 only,
+ * so any other host, such as an Intel Mac, cross-compiles it.
+ */
+export function desktopCargoBuild(
+  opts: Pick<PackageOptions, "repoRoot" | "target">,
+  host = `${process.platform}-${process.arch}`,
+  targetDir = process.env.CARGO_TARGET_DIR?.trim(),
+): { argv: string[]; binary: string } {
+  const desktop = join(opts.repoRoot, "apps", "desktop");
+  const rustTarget = opts.target === "macos" && host !== "darwin-arm64" ? "aarch64-apple-darwin" : undefined;
+  return {
+    argv: [
+      "cargo", "build", "--release", "--manifest-path", join(desktop, "Cargo.toml"), "--bin", "bosun-desktop",
+      ...(rustTarget ? ["--target", rustTarget] : []),
+    ],
+    binary: join(
+      targetDir ? resolve(opts.repoRoot, targetDir) : join(desktop, "target"),
+      ...(rustTarget ? [rustTarget] : []),
+      "release",
+      "bosun-desktop",
+    ),
+  };
 }
 
 async function runStep(
@@ -591,8 +624,7 @@ async function runStep(
 }
 
 export async function packageDesktopGpui(opts: PackageOptions): Promise<string> {
-  const manifestPath = join(opts.repoRoot, "apps", "desktop", "Cargo.toml");
-  const releaseBin = join(opts.repoRoot, "apps", "desktop", "target", "release", "bosun-desktop");
+  const { argv: cargoArgv, binary: releaseBin } = desktopCargoBuild(opts);
   const webDistDir = join(opts.repoRoot, "apps", "web", "dist");
   const iconPng = resolveMacosIconPng(opts.repoRoot);
   const { webEnv, cargoEnv } = buildStepEnv(opts);
@@ -611,7 +643,7 @@ export async function packageDesktopGpui(opts: PackageOptions): Promise<string> 
 
   // 2. Build the native desktop binary (`bosun-desktop`) with matching build-time BOSUN_DEFAULT_API_ORIGIN.
   await runStep(
-    ["cargo", "build", "--release", "--manifest-path", manifestPath, "--bin", "bosun-desktop"],
+    cargoArgv,
     opts.repoRoot,
     opts.dryRun,
     cargoEnv,

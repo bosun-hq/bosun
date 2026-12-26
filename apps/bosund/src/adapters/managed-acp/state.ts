@@ -2,7 +2,7 @@
 // the writer's persisted quarantine, the model catalog and the cached sign-in check. The runtime factory, the inventory
 // and the writer gate read the same instance, so a quarantine reaches all of them at once.
 import { join } from "node:path";
-import type { AgyBuildState } from "@bosun/identity";
+import type { RuntimeBuildState } from "@bosun/identity";
 import type { Failure } from "../types.ts";
 import { ManagedAcpCatalog } from "./catalog.ts";
 import type { ManagedAcpDialect } from "./dialect.ts";
@@ -30,7 +30,7 @@ export interface ManagedAcpStateOptions {
 
 export interface VersionGate {
   /** Absent when the CLI reported no version Bosun can compare. */
-  state?: AgyBuildState;
+  state?: RuntimeBuildState;
   failure: Failure;
 }
 

@@ -4,7 +4,7 @@ import {
   deviceSigner, genesisEntry, joinRequest, newKey, newThread, openCommand, signThreadDeleted, type DeviceIdentity,
 } from "@bosun/identity";
 import { b64u, buildRecord, compareHlc, genesisHash, type ContextEdit, type Hlc, type RecordBody } from "@bosun/protocol";
-import { applyContextEdits, linkedThreads, MemoryDeviceKeyStore, MemoryLocalStore, readProjectContext, saveDeviceKeys, shownContext, ThreadCreatedError, ThreadMovedError, WebLiveSession, type MoveThreadInput, type ProjectContext } from "./index.ts";
+import { applyContextEdits, linkedThreads, MemoryDeviceKeyStore, MemoryLocalStore, readProjectContext, saveDeviceKeys, shownContext, ThreadCreatedError, ThreadMovedError, unreadRuntimes, WebLiveSession, type MoveThreadInput, type ProjectContext } from "./index.ts";
 
 type Wire = Record<string, unknown>;
 
@@ -56,9 +56,14 @@ async function createWorld() {
       commitThreadKey(t.key, { account: keys.account, writer: t.machine.device, nonce: t.nonce }, t.machine),
       { id: to.device, box: to.box.publicKey }, t.machine, list,
     ) as unknown as Wire & { scope: typeof id };
+  const runtimes = [
+    { id: "claude", version: "2.1.48", login: "unknown", accountCount: null, healthy: true, limits: [] },
+    { id: "codex", version: "0.178.0", login: "unknown", accountCount: null, healthy: true, limits: [] },
+    { id: "agy", version: "1.6.4", login: "unknown", loginProbeFailed: true, accountCount: null, healthy: true, limits: [] },
+  ];
   const discovery = (m: DeviceIdentity, threadMove = true) => buildDiscovery({
     account: keys.account, author: m, seq: 1, accountKey: account.material,
-    inventory: { at: Date.now(), name: `m${machines.indexOf(m)}`, runtimes: [], projects: [], projectContext: true, projectContextEdits: true, threadBrief: true, projectTickets: true, threadLinks: true, ...(threadMove ? { threadMove: true } : {}) } as never,
+    inventory: { at: Date.now(), name: `m${machines.indexOf(m)}`, runtimes, projects: [], projectContext: true, projectContextEdits: true, threadBrief: true, projectTickets: true, threadLinks: true, ...(threadMove ? { threadMove: true } : {}) } as never,
   }) as unknown as Wire;
 
   class Socket {
@@ -312,6 +317,17 @@ describe("moving a thread whose machine is online", () => {
     // A Thread opened on a third machine needs a copy, also when the caller still names the old chat's successor.
     const child = await phone.createThread({ machineId: w.box.device, workspaceMode: "scratch", runtimeId: "codex", permissionMode: "auto_edit", home: threadId, title: "t", text: "" });
     expect(w.handled.find(h => h.body.thread === child)!.body).toMatchObject({ home: threadId, context: { goal: "上线" } });
+  });
+
+  test("an agent whose sign-in a machine could not read is known as such, and starts a thread", async () => {
+    const w = await createWorld();
+    const phone = await w.connect(w.phone);
+    const machine = () => phone.machines().find(m => m.id === w.box.device);
+    await until(() => (machine()?.runtimes.length ?? 0) > 0);
+    // Codex says the same before anybody signed in.
+    expect(unreadRuntimes(machine()).map(row => row.id)).toEqual(["claude", "agy"]);
+    const thread = await phone.createThread({ machineId: w.box.device, workspaceMode: "scratch", runtimeId: "claude", permissionMode: "auto_edit", title: "t", text: "" });
+    expect(w.handled.find(h => h.body.thread === thread)!.body).toMatchObject({ op: "thread_create", runtime: "claude" });
   });
 
   test("a Thread takes its brief along, and a main chat its open tickets", async () => {
@@ -706,6 +722,21 @@ describe("the first message of a new thread", () => {
 
     w.intercept(body => (body.op === "thread_create" ? { outcome: "rejected", reason: "unknown_project" } : undefined));
     expect(await failure()).not.toBeInstanceOf(ThreadCreatedError);
+  });
+
+  test("it leaves together with the thread, and once more only when it certainly got there first", async () => {
+    const w = await createWorld();
+    const phone = await w.connect(w.phone, undefined, { ackMs: 60 });
+    // The machine never answers about the thread, so nothing that waits for the answer could arrive.
+    w.intercept(body => (body.op === "thread_create" ? "silent" : undefined));
+    expect(await codeOf(phone.createThread(draft(w.mini)))).toBe("delivery_unknown");
+    expect(w.ops(w.mini)).toEqual(["thread_create", "send"]);
+
+    let refusals = 1;
+    w.intercept(body => (body.op === "send" && refusals-- > 0 ? { outcome: "rejected", reason: "unknown_thread" } : undefined));
+    const id = await phone.createThread(draft(w.box));
+    expect(w.ops(w.box)).toEqual(["thread_create", "send", "send"]);
+    await until(() => phone.thread(id)!.items.filter(i => i.kind === "user").length === 1);
   });
 
   test("a file that is too large creates nothing", async () => {

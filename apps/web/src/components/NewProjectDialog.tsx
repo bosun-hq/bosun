@@ -15,6 +15,8 @@ import { AddRepositoryDialog, canAddRepository } from "./AddRepositoryDialog.tsx
 import { createProjectChat } from "./createProjectChat.ts";
 import { ChoiceSelect, type ChoiceOption } from "./FormControls.tsx";
 import { useModalFocus } from "./useModalFocus.ts";
+import { ActionButton } from "./kit.tsx";
+import { machinesInUse } from "../state/machine-roster.ts";
 
 const NAME_MAX = 60;
 
@@ -32,7 +34,7 @@ export function NewProjectDialog({
   onOpenProject: (key: string) => void;
   onCreated: (threadId: ThreadId) => void;
 }) {
-  const all = source.machines();
+  const all = machinesInUse(source);
   const machines = all.filter(m => m.online);
   const [name, setName] = useState("");
   const [goal, setGoal] = useState("");
@@ -326,15 +328,15 @@ export function NewProjectDialog({
               <button type="button" className="btn btn--secondary" onClick={onClose} disabled={busy}>
                 取消
               </button>
-              <button
+              <ActionButton
                 type="submit"
                 className="btn btn--primary"
                 data-testid="new-project-submit"
-                aria-busy={busy || undefined}
+                busy={busy}
                 disabled={busy || (!existing && (Boolean(blocked) || !title))}
               >
                 {existing ? "打开项目" : busy ? "正在新建…" : "新建项目"}
-              </button>
+              </ActionButton>
             </>
           )}
         </footer>

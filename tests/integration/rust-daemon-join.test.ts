@@ -1,27 +1,26 @@
 // `bosund join` against the web app's "connect a machine" flow, with a real Rust binary in a real terminal.
 // Build it first with `cargo build` in crates/bosund, or name it in BOSUND_RUST_BIN.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { testAccountAuth } from "../../apps/api/src/access-fixture.ts";
 import { startRelay } from "../../apps/api/src/server.ts";
 import type { WebLiveSession } from "../../packages/client-core/src/index.ts";
 import { createSignedInWebSession, waitUntil } from "./web-session.ts";
+import { hasRustDaemon, RUST_BOSUND } from "./rust-daemon/binary.ts";
 
-const BOSUND = process.env.BOSUND_RUST_BIN ?? join(import.meta.dir, "../../crates/bosund/target/debug/bosund");
-
-describe.skipIf(!existsSync(BOSUND))("Rust bosund join", () => {
+describe.skipIf(!hasRustDaemon)("Rust bosund join", () => {
   let dir: string;
   let relay: ReturnType<typeof startRelay>;
   let session: WebLiveSession;
   let account: string;
   const running = new Set<Bun.Subprocess>();
 
-  const env = () => ({ PATH: process.env.PATH ?? "", HOME: dir, BOSUN_HOME: join(dir, "bosun"), XDG_RUNTIME_DIR: join(dir, "run") });
+  const env = () => ({ PATH: `${join(dir, "bin")}:${process.env.PATH}`, HOME: dir, BOSUN_HOME: join(dir, "bosun"), XDG_RUNTIME_DIR: join(dir, "run") });
 
   function daemon() {
-    const proc = Bun.spawn([BOSUND, "daemon"], { env: env(), stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+    const proc = Bun.spawn([RUST_BOSUND, "daemon"], { env: env(), stdin: "ignore", stdout: "ignore", stderr: "ignore" });
     running.add(proc);
     return proc;
   }
@@ -37,7 +36,7 @@ describe.skipIf(!existsSync(BOSUND))("Rust bosund join", () => {
       term.write(`${answer}\r`);
       setTimeout(() => { if (screen === before) type(term, answer); }, 1_000);
     };
-    const proc = Bun.spawn([BOSUND, ...args], {
+    const proc = Bun.spawn([RUST_BOSUND, ...args], {
       env: env(),
       terminal: {
         cols: 120, rows: 60,
@@ -53,6 +52,9 @@ describe.skipIf(!existsSync(BOSUND))("Rust bosund join", () => {
 
   beforeEach(async () => {
     dir = mkdtempSync(join(tmpdir(), "bosund-join-"));
+    // The inventory lists the agents of the computer, and not every computer that runs this has one.
+    mkdirSync(join(dir, "bin"));
+    symlinkSync(join(import.meta.dir, "rust-daemon.fixture.ts"), join(dir, "bin/codex"));
     const auth = testAccountAuth("open");
     relay = startRelay({ dbPath: ":memory:", accountAuth: auth.options, webOrigins: ["http://localhost:5173"] });
     await relay.ready;
@@ -103,13 +105,15 @@ describe.skipIf(!existsSync(BOSUND))("Rust bosund join", () => {
     // Only the inventory of the daemon tells which programs it can run.
     await waitUntil(() => session.machines()[0]!.runtimes.length > 0, 5_000, "inventory");
 
+    await waitUntil(() => session.machines()[0]!.taskPolicy !== undefined, 5_000, "task rules");
+    await session.setTaskPolicy(machine.device, { default: { decision: "ask" } });
     // The daemon's own command line acts for the account that it joined, and the web app gets its question.
-    const spawn = Bun.spawnSync([BOSUND, "task", "spawn", "--runtime", "codex", "--mode", "read_only", "--prompt", "写测试"], { env: env() });
+    const spawn = Bun.spawnSync([RUST_BOSUND, "task", "spawn", "--runtime", "codex", "--mode", "read_only", "--prompt", "写测试"], { env: env() });
     expect(JSON.parse(spawn.stdout.toString())).toMatchObject({ ok: true, data: { task: { state: "pending_policy" } } });
     await waitUntil(() => session.incomingTasks().some(task => task.text === "写测试"), 5_000, "request card");
 
     // A refused task fails for a script too, and says why.
-    const refused = Bun.spawnSync([BOSUND, "task", "spawn", "--runtime", "codex", "--mode", "full_access", "--prompt", "写测试"], { env: env() });
+    const refused = Bun.spawnSync([RUST_BOSUND, "task", "spawn", "--runtime", "codex", "--mode", "full_access", "--prompt", "写测试"], { env: env() });
     expect(refused.exitCode).toBe(1);
     expect(JSON.parse(refused.stdout.toString())).toMatchObject({ ok: false, error: "policy_rejected" });
     expect(refused.stderr.toString()).toContain("--mode");

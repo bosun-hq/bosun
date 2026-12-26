@@ -31,7 +31,8 @@ use serde_json::json;
 use thiserror::Error;
 use url::{Host, Url};
 
-use tar::{MAX_SITE_ARCHIVE_BYTES, TarIndex, is_safe_rel_path};
+use tar::MAX_SITE_ARCHIVE_BYTES;
+pub(crate) use tar::{TarIndex, is_safe_rel_path};
 
 const MAX_SESSIONS: usize = 8;
 const MAX_CONNECTIONS: usize = 16;
@@ -845,7 +846,11 @@ impl Session {
                         "Invalid site entry path".into(),
                     ));
                 }
-                let index = TarIndex::scan(&mut file).map_err(ArtifactHostError::InvalidInput)?;
+                let index = file
+                    .metadata()
+                    .map_err(|_| "Could not stat site archive".to_owned())
+                    .and_then(|about| TarIndex::scan(&mut file, about.len()))
+                    .map_err(ArtifactHostError::InvalidInput)?;
                 if !index.members.contains_key(&entry) {
                     return Err(ArtifactHostError::InvalidInput(
                         "Site entry file not found in archive".into(),

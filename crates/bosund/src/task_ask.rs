@@ -7,7 +7,7 @@ use crate::crypto::command_digest;
 use crate::engine_dispatch::target_policy_for_source;
 use crate::engine::{
     deliver_task_result_to_parent, emit_task_card_if_tracked, end_with_result, ChildThreadKeyMaterial, EngineShared,
-    IncomingTargetTask,
+    IncomingTargetTask, NO_PARENT_THREAD,
 };
 use crate::orchestration::{Orchestrator, SubtaskRecord};
 use crate::protocol::{PermissionMode, RecordBody, TaskSpawnRequest, TaskState};
@@ -212,7 +212,24 @@ fn end_own(shared: &EngineShared, entry: &IncomingTargetTask, state: TaskState, 
     if let Some(ended) = ended {
         emit_task_card_if_tracked(shared, &orch, &ended);
         deliver_task_result_to_parent(shared, &ended, &summary, true);
+        if entry.parent_thread == NO_PARENT_THREAD {
+            say_not_run(shared, entry, state, reason, &summary);
+        }
     }
+}
+
+/// A task without a parent has no other place that says why its thread stays empty.
+fn say_not_run(shared: &EngineShared, entry: &IncomingTargetTask, state: TaskState, reason: Option<&str>, summary: &str) {
+    let notice = RecordBody {
+        item: format!("ntc_{}", entry.attempt),
+        kind: "notice".to_owned(),
+        run: None,
+        ts: Utc::now().timestamp_millis(),
+        status: "completed".to_owned(),
+        data: json!({ "code": "task_not_run", "level": "info", "state": state, "reason": reason, "text": summary }),
+        native: None,
+    };
+    let _ = shared.emit_thread_record(&entry.child_key.thread, &notice);
 }
 
 /// Why the task may not start any more, though the user accepts it: the rules changed since it was offered.

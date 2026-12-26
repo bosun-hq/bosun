@@ -7,14 +7,9 @@ import {
   type BosunDataSource,
 } from "@bosun/client-core";
 import { App } from "./App.tsx";
-import {
-  ARTIFACT_EXTERNAL_WRAPPER_CSP,
-  ARTIFACT_PREVIEW_CSP,
-  ArtifactPreviewPane,
-  buildSandboxedArtifactSrcDoc,
-  buildWebExternalArtifactDocument,
-  openArtifactInSafeNewTab,
-} from "./components/ArtifactPreviewPane.tsx";
+import { ARTIFACT_EXTERNAL_WRAPPER_CSP, buildWebExternalArtifactDocument, openArtifactInSafeNewTab } from "./artifact/new-tab.ts";
+import { ARTIFACT_PAGE_CSP, ARTIFACT_SANDBOX, buildArtifactPage } from "./artifact/page.ts";
+import { ArtifactPreviewPane } from "./components/ArtifactPreviewPane.tsx";
 
 function setViewport(width: number, height = 900) {
   Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: width });
@@ -43,24 +38,24 @@ describe("HTML Artifact Right SplitPane Preview & Security", () => {
       '<table><thead><tr><th>列一</th><th>列二</th><th>列三</th></tr></thead><tbody><tr><td>A</td><td>B</td><td>C</td></tr></tbody></table>',
     ].join("");
 
-    const lightDoc = buildSandboxedArtifactSrcDoc(adversarialHtml, { theme: "light" });
-    const darkDoc = buildSandboxedArtifactSrcDoc(adversarialHtml, { theme: "dark" });
+    const lightDoc = buildArtifactPage(adversarialHtml, { theme: "light", hosted: true });
+    const darkDoc = buildArtifactPage(adversarialHtml, { theme: "dark", hosted: true });
 
     // Strict CSP is ALWAYS first inside our trusted outer `<head>`, BEFORE any untrusted byte.
-    const expectedPrefix = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${ARTIFACT_PREVIEW_CSP}">`;
-    expect(lightDoc.startsWith(expectedPrefix)).toBe(true);
-    expect(darkDoc.startsWith(expectedPrefix)).toBe(true);
-    expect(lightDoc.indexOf(ARTIFACT_PREVIEW_CSP)).toBeLessThan(lightDoc.indexOf("evil.example"));
-    expect(lightDoc).toContain("color-scheme: light");
-    expect(darkDoc).toContain("color-scheme: dark");
+    const start = (theme: string) => `<!doctype html><html lang="zh-CN" data-bosun-theme="${theme}"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${ARTIFACT_PAGE_CSP}">`;
+    expect(lightDoc.startsWith(start("light"))).toBe(true);
+    expect(darkDoc.startsWith(start("dark"))).toBe(true);
+    expect(lightDoc.indexOf(ARTIFACT_PAGE_CSP)).toBeLessThan(lightDoc.indexOf("evil.example"));
+    expect(lightDoc).toContain("color-scheme:light");
+    expect(darkDoc).toContain("color-scheme:dark");
     // Responsive table overflow guard prevents cramped table columns even when author CSS writes `table{width:100%}`.
     expect(lightDoc).toContain("html body table { border-collapse: collapse; min-width: 100%; width: max-content;");
     expect(lightDoc).toContain("html body th { white-space: nowrap; }");
 
-    // Web new-tab wrapper for HTML nests untrusted HTML inside a `sandbox=""` iframe in a trusted outer wrapper.
+    // Web new-tab wrapper for HTML nests untrusted HTML inside an iframe without an origin in a trusted outer wrapper.
     const wrapper = buildWebExternalArtifactDocument('Report "A" <script>', adversarialHtml, { theme: "dark" });
     expect(wrapper.startsWith(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${ARTIFACT_EXTERNAL_WRAPPER_CSP}">`)).toBe(true);
-    expect(wrapper).toContain('<iframe sandbox="" referrerpolicy="no-referrer"');
+    expect(wrapper).toContain('allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"');
     expect(wrapper).not.toContain('title="Report "A"');
     expect(wrapper).toContain('srcdoc="&lt;!doctype html&gt;');
 
@@ -88,7 +83,7 @@ describe("HTML Artifact Right SplitPane Preview & Security", () => {
     };
     expect(openArtifactInSafeNewTab(htmlItem, "light")).toBe(true);
     expect(createdBlobs[0]?.type).toBe("text/html;charset=utf-8");
-    expect(await createdBlobs[0]!.text()).toContain('<iframe sandbox="" referrerpolicy="no-referrer"');
+    expect(await createdBlobs[0]!.text()).toContain('allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"');
     expect(openSpy).toHaveBeenLastCalledWith("blob:test-1", "_blank", "noopener,noreferrer");
 
     const plainWithHtmlMime: ArtifactItem = {
@@ -161,17 +156,17 @@ describe("HTML Artifact Right SplitPane Preview & Security", () => {
       expect(externalCalls).toEqual([]);
 
       const rightPane = screen.getByTestId("desktop-split-pane");
-      expect(rightPane.className).toContain("bosun-split-pane--artifact");
+      expect(rightPane).toHaveAttribute("data-view", "artifact");
       expect(screen.getByTestId("artifact-right-pane")).toBeInTheDocument();
       expect(screen.getByTestId("artifact-pane-title")).toHaveTextContent("Web Push 协议校验报告.html");
 
       // Verify sandboxed iframe with strict CSP and ZERO untrusted HTML injected into host DOM
       const iframe = screen.getByTestId("artifact-preview-iframe") as HTMLIFrameElement;
-      expect(iframe.getAttribute("sandbox")).toBe("");
+      expect(iframe.getAttribute("sandbox")).toBe(ARTIFACT_SANDBOX);
       expect(iframe.getAttribute("referrerpolicy")).toBe("no-referrer");
       const srcDoc = iframe.getAttribute("srcdoc") ?? "";
-      expect(srcDoc.startsWith(`<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${ARTIFACT_PREVIEW_CSP}">`)).toBe(true);
-      expect(srcDoc).toContain(`color-scheme: ${theme}`);
+      expect(srcDoc.startsWith(`<!doctype html><html lang="zh-CN" data-bosun-theme="${theme}"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${ARTIFACT_PAGE_CSP}">`)).toBe(true);
+      expect(srcDoc).toContain(`color-scheme:${theme}`);
       expect(srcDoc).toContain("RFC 8291 / 8292 Web Push 校验报告");
       // Untrusted report heading must NOT exist in host app DOM (only inside iframe srcDoc)
       expect(screen.queryByText("RFC 8291 / 8292 Web Push 校验报告")).not.toBeInTheDocument();
@@ -194,13 +189,16 @@ describe("HTML Artifact Right SplitPane Preview & Security", () => {
       ).toBe("子会话草稿不可丢失");
 
       // 2. Artifact list path: open `产物` tab and click row -> switches right SplitPane back to HTML preview
-      fireEvent.click(screen.getByTestId("split-pane-tab:artifacts"));
+      fireEvent.click(screen.getByTestId("split-pane-add"));
+      fireEvent.click(screen.getByTestId("launcher:artifacts"));
       fireEvent.click(screen.getByTestId("split-artifact-open:itm_art_1"));
       expect(screen.getByTestId("artifact-right-pane")).toBeInTheDocument();
 
-      // Closing the artifact tab returns cleanly to the remaining child tab
+      // Closing the artifact tab moves to its neighbour, and the child tab is still there
       fireEvent.click(screen.getByTestId("artifact-pane-close"));
       expect(screen.queryByTestId("artifact-right-pane")).not.toBeInTheDocument();
+      expect(screen.getByTestId("split-pane-tab:artifacts")).toHaveAttribute("aria-selected", "true");
+      fireEvent.click(screen.getByTestId("split-pane-tab:child:thr_sub_sw_verify"));
       expect(screen.getByTestId("subtask-right-pane")).toBeInTheDocument();
 
       // 3. Search (`⌘K`) path: switch to Artifacts tab -> selected row shows inline preview (`预览产物`), clicking activates right SplitPane preview
@@ -330,9 +328,9 @@ describe("HTML Artifact Right SplitPane Preview & Security", () => {
       expect(screen.queryByTestId("mobile-bottom-nav")).not.toBeInTheDocument();
 
       const iframe = screen.getByTestId("artifact-preview-iframe") as HTMLIFrameElement;
-      expect(iframe.getAttribute("sandbox")).toBe("");
+      expect(iframe.getAttribute("sandbox")).toBe(ARTIFACT_SANDBOX);
       expect(iframe.getAttribute("referrerpolicy")).toBe("no-referrer");
-      expect(iframe.getAttribute("srcdoc")).toContain(`color-scheme: ${theme}`);
+      expect(iframe.getAttribute("srcdoc")).toContain(`color-scheme:${theme}`);
 
       // Back button returns cleanly to the exact thread with draft intact
       fireEvent.click(screen.getByTestId("artifact-mobile-back"));
@@ -342,7 +340,7 @@ describe("HTML Artifact Right SplitPane Preview & Security", () => {
       // Reopen and dismiss via Close button as well
       fireEvent.click(screen.getByTestId("artifact-card:itm_art_1"));
       expect(screen.getByTestId("mobile-artifact-screen")).toBeInTheDocument();
-      fireEvent.click(screen.getByTestId("artifact-pane-close"));
+      fireEvent.click(screen.getByTestId("artifact-mobile-back"));
       expect(screen.queryByTestId("mobile-artifact-screen")).not.toBeInTheDocument();
 
       unmount();
@@ -381,11 +379,11 @@ describe("HTML Artifact Right SplitPane Preview & Security", () => {
 
     expect(screen.getByTestId("artifact-right-pane")).toBeInTheDocument();
     const iframe = screen.getByTestId("artifact-preview-iframe") as HTMLIFrameElement;
-    expect(iframe.getAttribute("sandbox")).toBe("");
+    expect(iframe.getAttribute("sandbox")).toBe(ARTIFACT_SANDBOX);
     expect(iframe.getAttribute("referrerpolicy")).toBe("no-referrer");
     const srcdoc = iframe.getAttribute("srcdoc") ?? "";
-    expect(srcdoc).toContain("script-src 'none'");
-    expect(srcdoc).toContain("connect-src 'none'");
+    expect(srcdoc).toContain("default-src 'none'");
+    expect(srcdoc).toContain("connect-src data: blob:");
     expect(srcdoc).toContain("Multi-File Static Metrics");
     expect(srcdoc).toContain("data:image/svg+xml;base64,");
     expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("保留主会话草稿");
@@ -398,7 +396,7 @@ describe("HTML Artifact Right SplitPane Preview & Security", () => {
     fireEvent.click(screen.getByTestId("artifact-card:itm_site_bundle_1"));
     expect(screen.getByTestId("mobile-artifact-screen")).toBeInTheDocument();
     const mobIframe = screen.getByTestId("artifact-preview-iframe") as HTMLIFrameElement;
-    expect(mobIframe.getAttribute("sandbox")).toBe("");
+    expect(mobIframe.getAttribute("sandbox")).toBe(ARTIFACT_SANDBOX);
     expect(mobIframe.getAttribute("srcdoc")).toContain("Multi-File Static Metrics");
     unmountMob();
     demo.close();

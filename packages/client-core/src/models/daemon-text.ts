@@ -20,6 +20,9 @@ const REJECTION_TEXT: Readonly<Record<string, string>> = {
   target_offline: "这台机器不在线，等它上线后重试。",
   timeout: "这台机器没有回应，请重试。",
   unavailable: "这台机器现在无法处理这个操作，请稍后重试。",
+  disk_full: "这台机器的磁盘满了，没有执行这个操作。请在那台机器上腾出一些空间，再重试。",
+  app_disk_full: "这台电脑的磁盘满了，没有执行这个操作。请腾出一些空间，再重试。",
+  app_store_failed: "Bosun 没能在这台电脑上保存数据，没有执行这个操作。请重试；如果还是不行，请重新打开 Bosun。",
   internal_error: "这台机器处理时出错了，请重试。",
   busy: "这台机器正在处理别的请求，请稍后重试。",
   rate_limited: "操作太频繁，请稍后重试。",
@@ -32,6 +35,7 @@ const REJECTION_TEXT: Readonly<Record<string, string>> = {
   stale_request: "这个请求已经处理过或过期了，请查看最新内容。",
   stale_task: "这个任务已经不再等待处理，可能在别的设备上处理过，或者被撤回了。",
   stale_attempt: "这个任务已经重新开始，请查看最新的一次。",
+  breaker_not_open: "这个任务的启动保护没有触发，不需要重新打开。",
   stale_revision: "内容刚刚在别处改过，请查看后重试。",
   stale_runtime: "这个线程刚刚换了运行时，请查看后重试。",
   conflict: "内容刚刚在别处改过，请查看后重试。",
@@ -45,7 +49,18 @@ const REJECTION_TEXT: Readonly<Record<string, string>> = {
   decision_already_resolved: "这个问题已经有了决定。",
   expired: "这个请求已经过期，需要重新发起。",
   withdrawn: "这个请求已经撤回。",
+  already_resolved: "这个请求已经处理过了。",
+  already_dispatched: "这个任务已经派发出去了。",
+  completed: "这个任务已经完成。",
+  cancelled: "这个请求已经取消。",
+  stale_question: "这个问题已经回答过或过期了，请查看最新内容。",
+  stale_registration: "这台机器的信息刚刚变过，请重试。",
+  stale_rule: "这条规则刚刚在别处改过，请查看后重试。",
+  bind_mismatch: "这个请求的内容变了，没有执行。请让它重新发起。",
   // Something is gone
+  unknown_request: "没有找到这个请求，它可能已经处理过。",
+  unknown_rule: "没有找到这条规则，它可能已经被删除。",
+  unknown_item: "没有找到对应的内容，它可能已经被删除。",
   not_found: "没有找到对应的内容，它可能已经被删除。",
   unknown_thread: "这台机器上没有这个线程，它可能已经被删除。",
   missing_thread: "这台机器上没有这个线程，它可能已经被删除。",
@@ -53,13 +68,25 @@ const REJECTION_TEXT: Readonly<Record<string, string>> = {
   unknown_task: "没有找到这个任务，它可能已经结束。",
   unknown_subtask: "没有找到这个子任务，它可能已经结束。",
   unknown_project: "这台机器上没有这个项目目录，请先在那台机器上添加仓库。",
+  not_a_repo: "找不到这个项目的文件夹，或者它已经不是 Git 仓库。请在那台机器上检查这个文件夹。",
   unknown_target: "没有找到要派发的机器，它可能已经从账号中移除。",
   // Permission
+  choice_not_offered: "这个请求不能这样处理，请换一个选项。",
+  scope_not_offered: "这个请求只能批准这一次。",
+  delivery_not_offered: "这个请求不支持这种交付方式。",
+  feedback_unsupported: "这个请求不能附带说明，请直接拒绝。",
+  decision_unsupported: "这个请求不能这样处理，请换一个选项。",
+  risk_changed: "这个工具的风险等级变了，请重新选择。",
+  unclassified_tool: "这个工具还没有分类，只能逐次批准。",
+  approval_required: "这个操作需要先批准。",
+  read_only: "这个线程是只读的，不能执行这个操作。",
+  peer_denied: "对方机器没有允许这个操作。",
   denied: "这个操作没有被允许。",
   not_client: "这台设备没有处理这个请求的权限，请换一台已登录的设备。",
   fork: "设备列表不一致，为安全起见没有执行。请重新连接后再试。",
   device_revoked: "这台设备已从账号中移除，请重新登录。",
   wrong_account: "那台机器属于另一个账号。",
+  browser_tab_unavailable: "这个标签页已经关闭或换了网站，请重新选择。",
   wrong_target_machine: "这个线程在另一台机器上，请刷新后重试。",
   policy_rejected: "目标机器的接单规则不允许这个任务。",
   policy_changed: "目标机器的接单规则改过了，任务没有启动，需要重新派发。",
@@ -71,7 +98,20 @@ const REJECTION_TEXT: Readonly<Record<string, string>> = {
   exceeds_thread_permission_mode: "超过了这个线程当前的权限，请先调整线程权限。",
   project_scope_mismatch: "这个操作超出了线程所在的项目。",
   untrusted_continuation_source: "不能从这个来源继续线程。",
+  // Form
+  invalid: "内容不完整或格式不对，请检查后重试。",
+  invalid_answer: "回答不完整，请检查后重试。",
+  retry_limit: "重试次数已经用完。",
+  queue_full: "排队的任务太多了，请等一些完成后再试。",
   // Runtime
+  usage_limit: "这个运行时的额度用完了，请稍后再试或换一个运行时。",
+  limited: "这个线程正在等额度重置，消息可以先排队。",
+  not_limited: "这次暂停已经结束或变过了，请查看最新内容。",
+  no_reset_time: "不知道额度什么时候重置，不能排定自动继续。",
+  dispatch_unknown: "上次继续是否送达还不清楚，请用「现在重试」确认。",
+  carry_secret: "这个子会话处理过密钥，不能带上下文。",
+  target_not_revoked: "机器还不知道那台机器已经移除，请稍后再试。",
+  probe_unknown: "这台机器没能确认额度是否已重置，请稍后重试。",
   runtime_unavailable: "运行时没有安装或没有登录，请在那台机器上检查后重试。",
   runtime_disabled: "这个运行时已停用，请在机器设置中启用。",
   runtime_error: "运行时出错了，请重试。",
@@ -86,10 +126,57 @@ export function isRejectionCode(code: string): boolean {
   return Object.hasOwn(REJECTION_TEXT, code);
 }
 
-/** A sentence for a refusal. The code stays visible when there is nothing better to say, so it can be reported. */
+/** A sentence for a refusal. A code is for the log, so an unknown one is not shown. */
 export function rejectionText(code: string): string {
-  return isRejectionCode(code) ? REJECTION_TEXT[code]! : `这台机器没有接受这个操作（${code}）。`;
+  if (isRejectionCode(code)) return REJECTION_TEXT[code]!;
+  console.warn("Bosun: refused with", code);
+  return "这台机器没有接受这个操作，请重试。";
 }
+
+/** Why a task ended, where the general refusal says it badly or not at all. */
+const TASK_END_TEXT: Readonly<Record<string, string>> = {
+  cancelled: "已取消。",
+  stopped: "已停止。",
+  reassigned: "已经换成新的一次尝试。",
+  withdrawn: "任务已经撤回，没有运行。",
+  expired: "等待太久，任务已经过期，没有运行。",
+  start_breaker_open: "智能体连续三次没能启动，已停止自动重试。请在那台机器上确认它已安装并登录，再重新打开，或换一个智能体。",
+  breaker_open: "智能体连续三次没能启动，已停止自动重试。请在那台机器上确认它已安装并登录，再重新打开，或换一个智能体。",
+  runtime_unavailable: "智能体没能启动。请在那台机器上确认它已安装并登录，再重试。",
+  runtime_start_failed: "智能体没能启动。请在那台机器上确认它已安装并登录，再重试。",
+  native_start_refused: "智能体没能启动。请在那台机器上打开它看看是否正常，再重试。",
+  runtime_missing: "那台机器上没有安装这个智能体。请先安装，或换一个智能体。",
+  runtime_logged_out: "这个智能体在那台机器上还没有登录。请先登录，再重试。",
+  target_revoked: "那台机器已从账号中移除，任务没有完成。可以改派到别的机器。",
+  delivery_unconfirmed: "不确定任务有没有送到那台机器，没有自动重发。",
+  attachment_unavailable: "附件读取失败，任务没有完成。请检查连接后重试。",
+  history_unavailable: "之前的对话读取失败，任务没有完成。请重试。",
+};
+
+/** An agent that is signed out says so in English. */
+export const saysSignedOut = (raw: string): boolean => SIGNED_OUT.test(raw);
+const SIGNED_OUT = /\bnot logged in\b|\blogged out\b|please run \/login/i;
+
+/** What the programs behind the agents say in English, and what the person can do about it. */
+const PROGRAM_ERRORS: readonly (readonly [RegExp, string])[] = [
+  [SIGNED_OUT, "智能体还没有登录。请在那台机器上登录，再重试。"],
+  [/\bcould not start\b|\bfailed to start\b/i, TASK_END_TEXT.runtime_unavailable!],
+  [/\bstopped before the turn ended\b|\bdisconnected before\b/i, "和智能体的连接断开了，没有完成。请重试。"],
+  [/\breached the output token limit\b/i, "回复太长，超过了模型一次能写的长度。可以让它分几次完成。"],
+  [/^Claude (?:provider failed|returned an error result|reported an error)$/i, "模型服务没有正常回应。可以稍后重试，或换一个模型。"],
+  [/^Claude rejected the request$/i, "智能体没有接受这个请求。请检查所选的模型和设置，再重试。"],
+];
+
+/** An explanation for an error that a program wrote in English, when it is a known one. */
+export const programErrorText = (raw: string): string | undefined => PROGRAM_ERRORS.find(([pattern]) => pattern.test(raw))?.[1];
+
+/** A bare code, such as `runtime_unavailable`. */
+export const isBareCode = (value: string): boolean => /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/.test(value);
+/** Whether a text was written for the person, and not by a program in English. */
+export const isLocalText = (value: string): boolean => /\p{Script=Han}/u.test(value);
+
+const endCodeText = (code: string): string | undefined =>
+  (Object.hasOwn(TASK_END_TEXT, code) ? TASK_END_TEXT[code] : isRejectionCode(code) ? REJECTION_TEXT[code] : undefined);
 
 const EXACT_TEXT: Readonly<Record<string, string>> = {
   "Waiting for target machine": "等待目标机器响应",
@@ -102,7 +189,17 @@ const EXACT_TEXT: Readonly<Record<string, string>> = {
   "Interrupted by a Bosun restart": "因 Bosun 重启而中断",
   "Run interrupted by user": "你停止了这次运行",
   "Interrupted during previous shutdown.": "因上次关闭而中断",
+  "Paused at its usage limit": "用量到了上限，已暂停",
+  "Target declined the incoming task request.": "那台机器拒绝了这个任务。",
+  "Target did not start task.": "任务没有启动。",
+  "Subtask cancelled.": "已取消。",
+  "Subtask did not complete.": "子任务没有完成。",
+  "Subtask completed.": "子任务已完成。",
+  "Subtask failed without output.": "子任务没有完成，也没有返回内容。",
+  "Task failed: three consecutive failed starts.": TASK_END_TEXT.start_breaker_open!,
   "Cancelled by user": "已由你取消",
+  Cancelled: "已取消",
+  cancelled: "已取消",
   "Authentication failed. The runtime is retrying.": "登录验证失败，运行时正在重试。",
 };
 
@@ -124,7 +221,7 @@ function spawnReason(reason: string, nameOf: MachineNameOf): string | undefined 
     case "previously_declined_retry":
       return "之前拒绝过这个任务";
     case "profile_consent_required":
-      return "这个运行时会使用它自己的权限设置";
+      return "Antigravity 可能不经询问就运行命令或修改文件";
     case "explicit_confirmation_required":
       return "需要你确认";
     default:
@@ -146,11 +243,16 @@ export function daemonText(raw: string, nameOf: MachineNameOf = () => undefined)
   const impact = /^Dispatch (\d+) subtask\(s\) across (\d+) target machine\(s\)$/.exec(value);
   if (impact) return `向 ${impact[2]} 台机器派发 ${impact[1]} 个子任务`;
   const ended = /^Target ended task \((\w+)\): ([a-z_]+)$/.exec(value);
-  if (ended && isRejectionCode(ended[2]!)) return REJECTION_TEXT[ended[2]!]!;
+  if (ended) return daemonReason(ended[2]!, nameOf);
   const resumed = /^Resumed after answer from /.exec(value);
   if (resumed) return "收到回答后继续";
   const retrying = /^Retrying attempt \S+$/.exec(value);
   if (retrying) return "正在重试";
+  const cancelled = /^Cancelled: ([\s\S]+)$/.exec(value);
+  if (cancelled) {
+    const why = daemonText(cancelled[1]!, nameOf);
+    return why.startsWith("已") ? why : `已取消：${why}`;
+  }
   const blocked = /^Blocked: ([\s\S]+)$/.exec(value);
   if (blocked) return `等待回答：${blocked[1]}`;
   return raw;
@@ -158,65 +260,54 @@ export function daemonText(raw: string, nameOf: MachineNameOf = () => undefined)
 
 /** Why a task ended: a code the machine sent, or a text. */
 export function daemonReason(raw: string, nameOf?: MachineNameOf): string {
-  return isRejectionCode(raw.trim()) ? REJECTION_TEXT[raw.trim()]! : daemonText(raw, nameOf);
+  const value = raw.trim();
+  const known = endCodeText(value);
+  if (known) return known;
+  if (!isBareCode(value)) return daemonText(raw, nameOf);
+  console.warn("Bosun: a task ended with", value);
+  return "任务没有完成，可以重试。";
+}
+
+/** `text` is for the person. `original` is what the program wrote, when that says more than `text`. */
+export interface TaskEndText {
+  text: string;
+  original?: string;
+}
+
+/** What a task that ended without a result says. */
+export function taskEndText(raw: string, nameOf?: MachineNameOf): TaskEndText {
+  const value = raw.trim();
+  const wrapped = /^(?:Target ended task \(\w+\): |(?:Subtask failed on target|Target did not start task|Subtask cancelled) \()([\s\S]+?)\)?\.?$/.exec(value);
+  const said = wrapped?.[1] ?? value;
+  if (isBareCode(said) || endCodeText(said)) {
+    return { text: daemonReason(said, nameOf), ...(endCodeText(said) ? {} : { original: value }) };
+  }
+  if (wrapped && isLocalText(said)) return { text: said };
+  const text = daemonText(value, nameOf);
+  const known = isLocalText(text) || value.length > 500 ? undefined : programErrorText(value);
+  // Anything else can be the agent's own words.
+  return known ? { text: known, original: value } : { text };
+}
+
+/** One text of a subtask's card: what an agent says while it works, or why it ended. */
+export function subtaskText(state: SubtaskState, raw: string, nameOf?: MachineNameOf): string {
+  if (state === "done") return daemonText(raw, nameOf);
+  const ended = state === "failed" || state === "not_started" || state === "declined" || state === "cancelled";
+  return ended || isBareCode(raw.trim()) ? taskEndText(raw, nameOf).text : daemonText(raw, nameOf);
+}
+
+/** The number at the end of `<task>.a<number>`. */
+export function taskAttemptNumber(attempt: unknown): number | undefined {
+  const digits = typeof attempt === "string" ? /\.a(\d+)$/.exec(attempt)?.[1] : undefined;
+  return digits ? Number(digits) : undefined;
 }
 
 /** Why a task ended before it started, or undefined for a task in any other state. */
 export function unstartedText(state: SubtaskState, reason: unknown, nameOf?: MachineNameOf): string | undefined {
   const why = text(reason);
-  if (state === "declined") return isRejectionCode(why) ? daemonReason(why, nameOf) : "这个任务被拒绝了，没有运行。";
+  const known = endCodeText(why);
+  if (state === "declined") return known ?? "这个任务被拒绝了，没有运行。";
   if (state !== "not_started") return undefined;
-  if (isRejectionCode(why)) return daemonReason(why, nameOf);
-  return why ? `任务没有启动（${daemonText(why, nameOf)}）。` : "任务没有启动。";
-}
-
-export interface NoticeText {
-  title: string;
-  body: string;
-}
-
-/** What a `notice` or `error` record says. Notices with a code carry data instead of a text. */
-export function noticeText(kind: "notice" | "error", data: Record<string, unknown>, nameOf?: MachineNameOf): NoticeText {
-  const written = daemonText(text(data.body) || text(data.message) || text(data.text), nameOf);
-  const title = daemonText(text(data.title), nameOf);
-  // The run went on, so it is not a failure.
-  if (data.willRetry === true) return { title: "运行时遇到临时错误，已自动重试", body: written };
-  if (kind === "error") return { title: title || "运行异常", body: written || errorClassText(text(data.class)) };
-  switch (data.code) {
-    case "settings_changed":
-      return { title: "已更新线程设置", body: [text(data.model), text(data.effort)].filter(Boolean).join(" · ") };
-    case "runtime_handoff":
-      return {
-        title: "已切换运行时",
-        body: data.workspace === "same" ? "" : "新的运行时不在原来的工作目录里，请先确认改动还在。",
-      };
-    case "interrupt_requested":
-      return { title: "已请求停止", body: "" };
-    case "server_restarted":
-      return { title: "Bosun 在那台机器上重启了，这次运行已中断", body: "" };
-    case "agy_action_not_asked":
-      return {
-        title: "Antigravity 未经询问就修改了文件或运行了命令",
-        body: "哪些操作需要批准由 Antigravity 按自己的规则决定。这个操作已经完成，Bosun 只能显示它，无法事先拦下。",
-      };
-    case "agy_silent":
-      return { title: "Antigravity 很久没有任何进展", body: "它可能仍在工作。如果这一轮卡住了，你可以停止它。" };
-    case "task_result_delivered":
-      return { title: "子任务的结果已交回这个线程", body: "" };
-    default:
-      return title ? { title, body: written } : { title: written || "提示", body: "" };
-  }
-}
-
-function errorClassText(errorClass: string): string {
-  switch (errorClass) {
-    case "runtime_unavailable":
-      return REJECTION_TEXT.runtime_unavailable!;
-    case "permission_error":
-      return "没有足够的权限，请检查后重试。";
-    case "transport_error":
-      return "网络中断了，请重试。";
-    default:
-      return "";
-  }
+  if (known) return known;
+  return why && !isBareCode(why) ? `任务没有启动（${daemonText(why, nameOf)}）。` : "任务没有启动。";
 }

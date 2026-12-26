@@ -1,0 +1,15 @@
+.menu-sheet { flex-shrink: 0; overflow: hidden; border: 1px solid var(--hairline); border-radius: 16px; background: var(--surface); }
+.menu-sheet > button { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 48px; padding: 10px 16px; color: var(--title); font-size: 17px; line-height: 22px; text-align: left; }
+.menu-sheet > button + button { border-top: 1px solid var(--hairline); }
+.menu-sheet > button:active { background: var(--fill-weak); }
+.menu-sheet > button:disabled { opacity: .4; }
+.menu-sheet > button[aria-busy] { opacity: 1; }
+.menu-sheet > button[data-danger] { color: var(--danger); }
+.menu-sheet > button > span:first-child { display: flex; flex: 1; flex-direction: column; min-width: 0; overflow-wrap: anywhere; }
+.menu-sheet small { flex-shrink: 0; color: var(--description); font-size: 13px; line-height: 18px; }
+
+/* A long press opens the message's menu. "选择文字" there makes the text selectable. */
+@media (hover: none) and (pointer: coarse) {
+  .msg:not([data-select]), .task-result, .bosun-home-row { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  .msg[data-select] { -webkit-user-select: text; user-select: text; }
+}

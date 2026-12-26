@@ -284,6 +284,18 @@ pub(super) fn get(key: &CredentialKey) -> Result<Option<Vec<u8>>, Error> {
     })
 }
 
+/// macOS shows its own question when another build of the app saved the secret.
+pub(super) fn get_asking(key: &CredentialKey) -> Result<Option<Vec<u8>>, Error> {
+    if key.is_synchronizable() {
+        return get_sync(key);
+    }
+    with_keychain(key, false, || match generic_password(options(key)) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.code() == errSecItemNotFound => Ok(None),
+        Err(error) => Err(read_error(key, error.code())),
+    })
+}
+
 pub(super) fn set(key: &CredentialKey, value: &[u8]) -> Result<(), Error> {
     if key.is_synchronizable() {
         return set_sync(key, value);

@@ -5,8 +5,15 @@
 pub mod app;
 #[cfg(feature = "gui")]
 pub mod components;
+pub mod app_log;
+#[cfg(feature = "gui")]
+pub mod app_window;
 pub mod config;
+pub mod first_copy;
+mod page_storage;
+pub mod quit;
 pub mod runtime_bridge;
+pub mod startup_problem;
 #[cfg(feature = "gui")]
 pub mod theme;
 #[cfg(feature = "gui")]
@@ -14,15 +21,17 @@ pub mod views;
 pub mod web_host;
 #[cfg(feature = "gui")]
 pub mod webview;
+pub mod window_place;
 
 #[cfg(feature = "gui")]
 pub use app::{
-    BosunApp, CopyAction, CutAction, PasteAction, QuitAppAction, RedoAction, SelectAllAction,
+    traffic_lights,
+    BosunApp, CopyAction, CutAction, PasteAction, QuitAppAction, RedoAction, SelectAllAction, SwitchModelAction,
     UndoAction, bind_global_keys,
 };
 pub use config::{
     AppView, LaunchConfig, SettingsPage, ShortcutIntent, ShortcutOutcome, UiShellMode,
-    init_desktop_engine,
+    hand_over, init_desktop_engine,
 };
 pub use runtime_bridge::RuntimeBridge;
 #[cfg(feature = "gui")]

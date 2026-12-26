@@ -1,8 +1,16 @@
+import { secretTimes } from "./models/secret-times.ts";
+import { approvalReceipt } from "./models/approval-offers.ts";
+import { approvalDetails } from "./models/approval-details.ts";
+import { draftValue, isPublished } from "./models/synced-drafts.ts";
+import { taskMetaOf } from "./models/task-marks.ts";
+import { readProjectTicket, readThreadBrief, type ProjectTicketEdit, type ThreadBriefEdit } from "./models/thread-brief.ts";
+import { answerChildApproval } from "./child-approval.ts";
 import { MAX_BLOB_PLAINTEXT_BYTES } from "@bosun/crypto";
 import {
   LIMIT_WINDOWS,
   readDiscoveredProjects,
   readRuntimeQuotaError,
+  readRuntimeSummaries,
   readUsageSummary,
   type RuntimeLimitSummary,
   type RuntimeQuotaGroup,
@@ -11,14 +19,44 @@ import {
 } from "@bosun/identity";
 import {
   b64u,
+  fromB64u,
   ProtocolError,
   readProjectFolders,
+  readUsageConsent,
   WORKSPACE_CLEANUP_DELAYS,
+  parseForkedFrom,
   type FolderNavigation,
+  type ForkSeedChoice,
   type ProjectFolders,
   type RecordBody,
+  type TicketMark,
+  type WorkStatus,
+  parseHandoffPreview,
+  type HandoffPreview,
+  type PrCheckoutResult,
+  type PrDiffTarget,
+  type TaskClientCommand,
 } from "@bosun/protocol";
 import type { ScheduleWakeInput, WakeJobRecord } from "./automation.ts";
+import { CommandRejection } from "./command-rejection.ts";
+import { DesktopAccountSettings } from "./desktop-account-settings.ts";
+import { inviteMachineOnDesktop } from "./desktop-machine-invite.ts";
+import { MachineChanges, reachableMachine, readMachineReport, type MachineChange } from "./machine-settings.ts";
+import { checkThreadDeleted, threadDeleteCommand } from "./models/thread-actions.ts";
+import {
+  artifactDeleteCommand,
+  artifactReplyCommand,
+  checkArtifactDeleted,
+  readArtifactReplyReceipt,
+  type ArtifactReply,
+  type ArtifactReplyReceipt,
+} from "./models/artifact-actions.ts";
+import { compileStaticSiteBundle, rememberSite } from "./artifact-bundle.ts";
+import { MachineAutomation } from "./machine-automation.ts";
+import { readTaskQuestion } from "./models/task-question.ts";
+import { MachineTools } from "./machine-tools.ts";
+import { readThreadWorkspace } from "./models/workspace-chip.ts";
+import type { AccountSettingsStore } from "./indexeddb-local-store.ts";
 import { formatClock } from "./models/format.ts";
 import {
   collectAuthoritativeFileDiffs,
@@ -28,8 +66,14 @@ import {
   parseRecordFileChanges,
   parseSingleFileChange,
 } from "./models/diff-parser.ts";
+import { attachmentReadError } from "./models/attachment-errors.ts";
 import { assertAttachmentsFit, titleFromMessage } from "./models/first-message.ts";
+import type { LeftCopies } from "./web-session-auth.ts";
 import { readThreadMove } from "./models/thread-chain.ts";
+import type { TaskPolicyEdit } from "./models/task-policy.ts";
+import { readWorkspaceChanges, readWorkspaceDiff } from "./models/workspace-changes.ts";
+import { removalOutcome } from "./device-removal.ts";
+import { decodeTree, projectFile, type FileNode, type ProjectFile } from "./models/project-files.ts";
 import {
   ThreadCreatedError,
   threadMovedError,
@@ -40,9 +84,16 @@ import {
   type ThreadMoveStatus,
 } from "./thread-mover.ts";
 import { readProjectContext, readThreadResult, type ProjectContext } from "./models/project-context.ts";
-import type { FetchLike } from "./web-account.ts";
+import { AccountHttpError, type FetchLike } from "./web-account.ts";
 import { parseQuestionPrompts } from "./models/question-prompts.ts";
-import { daemonReason, daemonText, noticeText, rejectionText } from "./models/daemon-text.ts";
+import { localMachineErrorText } from "./models/local-machine-text.ts";
+import { compactionItem, noticeItem } from "./models/notices.ts";
+import { stepListItem } from "./models/step-list.ts";
+import { commandFailure } from "./models/command-failure.ts";
+import { readRetryOffer } from "./models/task-offers.ts";
+import { readSubtaskMoves } from "./models/reassign.ts";
+import { readAttemptPause, readThreadPause, usageLimitNotice } from "./models/usage-limits.ts";
+import { daemonText, rejectionText, subtaskText } from "./models/daemon-text.ts";
 import {
   assertIncomingDecision,
   incomingTaskAttention,
@@ -51,28 +102,38 @@ import {
   type IncomingTaskDecision,
   type IncomingTaskOutcome,
 } from "./models/incoming-tasks.ts";
+import { readPullRequest } from "./models/pull-requests.ts";
+import * as github from "./github/index.ts";
+import type { GitHubPreviewSource } from "./github/previews.ts";
 import { quotaFailures } from "./models/quota-error.ts";
+import { usageCalendar, withUsageAllowed } from "./models/usage-history.ts";
+import { usageSnapshot } from "./models/usage-snapshot.ts";
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
-import { followUpReply, readSubtaskResult, sendFollowUpReply } from "./models/thread-messages.ts";
+import { followUpReply, messageAttachments, parseQuestionAnswer, readSubtaskResult, sendFollowUpReply } from "./models/thread-messages.ts";
+import { formatDuration, toolRunOf } from "./models/tool-runs.ts";
 import type {
   ApprovalDecision,
+  ApprovalScopeName,
   ApprovalItem,
   ApprovalReceipt,
   ArtifactItem,
+  ArtifactSite,
   AttentionItem,
   BosunDataSource,
   CloneProjectInput,
   ConnectionState,
   CreateThreadInput,
   DataEvent,
+  DeviceRemovalOutcome,
   DeviceRosterItem,
   Machine,
   MachineId,
+  MachineInviteHandle,
   ModelChoice,
   PendingAttachment,
+  LocalMachineInfo,
   LocalMachineOffer,
-  PendingDeviceJoin,
   PermissionMode,
   PlanReviewItem,
   QuestionAnswer,
@@ -92,20 +153,57 @@ import type {
   TimelineItem,
   UnifiedFileDiff,
   UsageBucket,
+  ForkThreadInput,
+  LimitResumeInput,
+  UsageLimitChoice,
   UsageModelRow,
   UsageRange,
+  UsageCalendarDay,
+  UsageFilter,
   UsageSnapshot,
   WaitingKind,
   WaitingMessage,
   WorkspaceCleanupAfter,
   WorkspaceMode,
+  WorkspaceChange,
+  WorkspaceChanges,
+  WorkspaceFileDiff,
 } from "./types.ts";
+import { DesktopUserS3Storage, type DesktopStorageView } from "./desktop-storage.ts";
+import { DesktopWebsitePublisher } from "./models/website-publish.ts";
+import type { EditorHost, EditorPort } from "./editors.ts";
+import { DesktopDirect, type DesktopDirectEvent } from "./desktop-direct.ts";
+import type { TerminalTransport } from "./terminal.ts";
+import type { NativeHistoryPort, NativeHistoryStatus } from "./native-history-consent.ts";
+import { loginMethodsOf, loginMethodsPort, profileOf, type AccountProfile, type LoginMethodsPort } from "./login-methods.ts";
 
 export interface DesktopBridgeConfig {
   readonly baseUrl: string;
   readonly token: string;
   readonly client: "bosun-desktop";
   readonly artifactExternalBrowser?: boolean;
+  /** The host can keep account settings. Older ones cannot. */
+  readonly accountSettings?: boolean;
+  /** The host can invite machines. Older ones cannot. */
+  readonly machineInvites?: boolean;
+  /** The host can ask the daemon on this computer about sessions to import. */
+  readonly nativeHistory?: boolean;
+  /** The host can find editors on this computer and open projects in them. */
+  readonly editors?: boolean;
+  /** The host can keep files in the account's own S3 bucket. */
+  readonly storage?: boolean;
+  readonly websitePublishing?: boolean;
+  /** The host passes live messages to machines and back. Older ones cannot, so they offer no terminals. */
+  readonly directMessages?: boolean;
+  /** The host can keep this computer awake. */
+  readonly keepAwake?: boolean;
+  /** The app has a background service that it can remove. */
+  readonly uninstall?: boolean;
+  /** The host can show the system's folder chooser. */
+  readonly folderChooser?: boolean;
+  /** Of the app. The build is missing outside a bundle. */
+  readonly version?: string;
+  readonly build?: string | null;
 }
 
 declare global {
@@ -211,8 +309,12 @@ interface RustRuntimeStatus {
   quotaGroups?: unknown[];
   nativeUsage?: RuntimeSummary["nativeUsage"];
   quotaError?: unknown;
+  /** The parts of the machine's own row about usage, as it sent them. */
+  reportedUsage?: Record<string, unknown> | null;
   loginProbeFailed?: boolean;
   apiKeyAuth?: boolean;
+  /** `RUNTIME_REPORT_KEYS` of the runtime, as the daemon sent them. */
+  reported?: Record<string, unknown>;
   models?: RustRuntimeModel[];
 }
 
@@ -229,11 +331,31 @@ interface RustMachineView {
   supportsProjectContext?: boolean;
   supportsProjectFolders?: boolean;
   supportsProjectClone?: boolean;
+  supportsThreadBrief?: boolean;
+  supportsPauseActions?: boolean;
+  supportsProjectTickets?: boolean;
+  supportsCheckoutDetails?: boolean;
+  supportsWorkspaceChanges?: boolean;
   supportsThreadMove?: boolean;
   discovered?: unknown;
   usage?: unknown;
   workspaceCleanup?: string | null;
+  /** The settings of the machine, as its daemon sent them. */
+  reported?: Record<string, unknown>;
   runtimes: RustRuntimeStatus[];
+}
+
+/** Read as on the web, from the row the daemon sent. */
+function readRuntimeReport(rt: RustRuntimeStatus, at: number): Partial<Pick<RuntimeSummary, "accountCount" | "privacy" | "update" | "buildState" | "relaysQuestions">> {
+  if (!rt.reported) return {};
+  const row = { ...rt.reported, id: rt.id, version: rt.version, login: rt.loggedIn ? "logged_in" : rt.loginProbeFailed ? "unknown" : "logged_out" };
+  const read = readRuntimeSummaries([row], at)?.[0];
+  if (!read) return {};
+  const { accountCount, privacy, update, buildState, relaysQuestions } = read;
+  return {
+    accountCount, ...(privacy && { privacy }), ...(update && { update }), ...(buildState && { buildState }),
+    ...(relaysQuestions && { relaysQuestions }),
+  };
 }
 
 interface RustProjectView {
@@ -248,6 +370,8 @@ interface RustProjectView {
 interface RustThreadSummary {
   id: string;
   parentThreadId?: string | null;
+  taskId?: string;
+  taskAttempt?: number;
   title: string;
   machineId: string;
   machineName: string;
@@ -272,10 +396,20 @@ interface RustThreadSummary {
   createdAtMs?: number;
   homeThreadId?: string;
   continues?: string;
+  forkedFrom?: unknown;
   move?: unknown;
   movedTo?: string;
   localChanges?: boolean;
+  workspaceRecord?: { kind: string; data: Record<string, unknown> };
+  limit?: Record<string, unknown>;
+  pullRequest?: { data: Record<string, unknown> };
   projectContext?: unknown;
+  brief?: Record<string, unknown> & { ts: number };
+  briefBefore?: Record<string, unknown> & { ts: number };
+  ticketId?: string;
+  tickets?: (Record<string, unknown> & { ts: number })[];
+  imported?: boolean;
+  taskFields?: Record<string, { value: unknown; at: number }>;
   result?: { summary: string; ts: number };
 }
 
@@ -296,12 +430,15 @@ interface RustSubtaskView {
   progressCompleted?: number;
   progressTotal?: number;
   blockingReason?: string | null;
+  openQuestion?: unknown;
   errorDetail?: string | null;
   resultSummary?: string | null;
   attempt?: number;
   attemptId?: string | null;
   permissionMode?: string | null;
   canRetry?: boolean;
+  /** Parts of the task card, as its machine recorded them. */
+  offers?: Record<string, unknown> | null;
   latestOutput: string;
   updatedAtMs: number;
 }
@@ -311,10 +448,23 @@ interface RustThreadDetail {
   timeline: Record<string, unknown>[];
   streamingText?: string | null;
   isRunning: boolean;
+  isStarting?: boolean;
   queuedMessages: { id: string; text: string; queuedAtMs: number }[];
   contextUsedTokens?: number;
   contextLimitTokens?: number;
+  runUsage?: { id: string; tsMs: number; input: number; cachedInput: number; output: number; costMicros?: number | null }[];
   changedFiles?: string[];
+  /** The agents of the items that the thread's current agent did not write. */
+  itemRuntimes?: Record<string, string>;
+  /** The run of each message, and whether the person began it with that message. */
+  turns?: Record<string, { run: string; opens?: boolean }>;
+}
+
+/** A sign-in to another account waits until the person agrees that this computer leaves the old one. */
+export interface AccountSwitch {
+  from: string;
+  to: string;
+  threads: number;
 }
 
 interface RustAppState {
@@ -372,18 +522,21 @@ interface RustAppState {
     relayUrl?: string;
     accountUrl?: string;
     localMachineOffer?: LocalMachineOffer;
+    threadDeletion?: boolean;
+    localMachine?: LocalMachineInfo;
+    earlierSignInUnreadable?: boolean;
+    earlierSignInLocked?: boolean;
+    agentSetupDone?: boolean;
+    pendingAccount?: PendingAccount | null;
+    accountSwitch?: AccountSwitch;
+    usageLimit?: UsageLimitChoice | null;
+    storage?: DesktopStorageView | null;
   };
   removedMachineIds?: string[];
   deletedThreadIds?: string[];
-  pendingDeviceJoins?: {
-    id: string;
-    device: string;
-    role: string;
-    name: string;
-    platform: string;
-    sas: string;
-    expiresAtMs: number;
-  }[];
+  /** The server refused this device for good: it was removed (`revoked`), or the account is closed (`disabled`). */
+  accountRefusal?: string;
+  serverAway?: boolean;
   toasts?: {
     id: string;
     tone: string;
@@ -392,11 +545,19 @@ interface RustAppState {
   }[];
 }
 
-export interface DesktopPairingStarted {
-  pairingId: string;
-  sas: string;
-  expiresAt: number;
-  autoCompleting: boolean;
+/** A sign-in that waits for the keys from a device of the account. */
+export interface PendingAccount {
+  accountId: string;
+  email: string;
+  serviceUrl: string;
+  /** False once the session is gone; only a new sign-in helps then. */
+  active: boolean;
+  /** The keys came, but this computer could not store them. */
+  notSaved?: boolean;
+  /** A device of the account answered, and the keys are on their way. */
+  joining?: boolean;
+  /** The digits that both sides show. Only an earlier version of the app asks its person to compare them. */
+  code?: string;
 }
 
 export type DesktopAuthStateKind = "signed_out" | "signed_in" | "local_only";
@@ -419,6 +580,54 @@ export interface BridgeSnapshotPayload {
   threadDetails: Record<string, RustThreadDetail>;
   artifactPreviews?: Record<string, string>;
   buildInfo?: { client?: string; webDistDir?: string };
+}
+
+/** What is new since the last message of the event stream. */
+interface BridgeChanges {
+  /** Grows with every message. */
+  look: number;
+  /** The first message of a stream has everything. */
+  full?: boolean;
+  /** Only the parts that changed. */
+  state: Partial<RustAppState>;
+  stateGone: string[];
+  devices?: DeviceRosterItem[];
+  /** Each timeline starts after the first `kept` items, which stay as they are. */
+  threadDetails: Record<string, RustThreadDetail & { kept: number }>;
+  threadsGone: string[];
+  artifactPreviews: Record<string, string>;
+  buildInfo?: BridgeSnapshotPayload["buildInfo"];
+}
+
+/** How long an action waits until its outcome shows. */
+const OUTCOME_SHOWS_MS = 3000;
+
+function withChanges(old: BridgeSnapshotPayload | null, changes: BridgeChanges): BridgeSnapshotPayload {
+  const base = changes.full ? null : old;
+  const state = { ...base?.state, ...changes.state } as RustAppState;
+  for (const key of changes.stateGone) delete state[key as keyof RustAppState];
+  const threadDetails = { ...base?.threadDetails };
+  for (const id of changes.threadsGone) delete threadDetails[id];
+  for (const [id, { kept, ...detail }] of Object.entries(changes.threadDetails)) {
+    const before = threadDetails[id]?.timeline ?? [];
+    if (before.length < kept) throw new Error("a change without what it changes");
+    threadDetails[id] = { ...detail, timeline: [...before.slice(0, kept), ...detail.timeline] };
+  }
+  // The list has the newest summaries.
+  for (const summary of changes.state.threads ?? []) {
+    const detail = threadDetails[summary.id];
+    if (detail) threadDetails[summary.id] = { ...detail, summary };
+  }
+  for (const id of Object.keys(changes.threadDetails)) {
+    const summary = state.threads?.find(thread => thread.id === id);
+    if (summary && threadDetails[id]!.summary !== summary) threadDetails[id] = { ...threadDetails[id]!, summary };
+  }
+  const devices = changes.devices ?? base?.devices;
+  const buildInfo = changes.buildInfo ?? base?.buildInfo;
+  return {
+    state, threadDetails, artifactPreviews: { ...base?.artifactPreviews, ...changes.artifactPreviews },
+    ...(devices && { devices }), ...(buildInfo && { buildInfo }),
+  };
 }
 
 /** The Rust core sends no more with one message. */
@@ -473,6 +682,7 @@ const ATTACHMENT_ERROR_TEXT: Record<string, string> = {
   timeout: "附件上传超时，请重试。",
   transfer: "附件上传失败，请检查网络后重试。",
   rejected: "服务器拒绝了这次附件上传，请重试。",
+  own_storage: "附件没能存进你的 S3 存储，消息没有发出。请在“设置 → 存储”里测试连接。",
 };
 
 /** The Rust core reports `Attachment upload failed (<code>): …`; show the person a plain sentence. */
@@ -505,17 +715,14 @@ const ARTIFACT_ERROR_CODE: Record<string, string> = {
 
 /**
  * The Rust core reports `Artifact unavailable (<code>): …`; show the person the sentence the web
- * client uses for the same failure. `unsupported` has two causes the code does not tell apart: a
- * site has no inline preview, anything else is content kept in the user's own object storage.
+ * client uses for the same failure. `unsupported` is content in an S3 bucket that the account no longer names.
  */
-function localizeArtifactError(err: unknown, siteWithoutInlinePreview = false): unknown {
+function localizeArtifactError(err: unknown): unknown {
   const raw = err instanceof Error ? err.message : "";
   const code = /Artifact unavailable \(([a-z_]+)\)/.exec(raw)?.[1];
   if (!code) return err;
   const text = code === "unsupported"
-    ? siteWithoutInlinePreview
-      ? "站点类产物暂不支持在此内联预览，请在浏览器中打开"
-      : "该产物存储在个人对象存储中，桌面端暂无法读取"
+    ? "该产物存放在账号现在没有配置的 S3 存储中，无法读取"
     : ARTIFACT_ERROR_TEXT[code] ?? "产物下载失败";
   return new ProtocolError(ARTIFACT_ERROR_CODE[code] ?? "unavailable", text);
 }
@@ -653,6 +860,8 @@ function mapSubtaskState(raw: string): SubtaskState {
       return "declined";
     case "not_started":
       return "not_started";
+    case "paused":
+      return "paused";
     default:
       return "running";
   }
@@ -729,7 +938,16 @@ interface SnapshotIndex {
   threads: Map<ThreadId, ThreadSummary>;
 }
 
-export class DesktopBridgeDataSource implements BosunDataSource {
+function refusalText({ code, error }: { code?: string; error?: string }): string | undefined {
+  return localMachineErrorText(code) ?? (code && code !== "delivery_unknown" ? rejectionText(code) : undefined) ?? (error || undefined);
+}
+
+/** The one-time code was right and is used up, but the sign-in did not finish. */
+export class SignInUnfinishedError extends ProtocolError {}
+
+const AUTOMATION_DELAY_MS = 3_000;
+
+export class DesktopBridgeDataSource extends MachineAutomation implements BosunDataSource {
   readonly mode = "live" as const;
   readonly clientKind = "bosun-desktop" as const;
   accountId?: string | undefined;
@@ -742,22 +960,37 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   private readonly fetchImpl: FetchLike;
   private readonly listeners = new Set<(event: DataEvent) => void>();
   private snapshot: BridgeSnapshotPayload | null = null;
+  protected override readonly listsWakes = false;
+  private automationTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The account and the machines whose plans, webhooks and shared browsers were asked for on this connection. */
+  private automationAsked: { account: string; machines: Set<MachineId> } | null = null;
   private indexed: SnapshotIndex | null = null;
   /** Verified artifact previews by thread + artifact; an entry only counts for its own version. */
   private readonly artifactPreviewCache = new Map<string, BridgeArtifactPreview>();
   private readonly artifactPreviewLoads = new Map<string, Promise<void>>();
+  private readonly artifactSites = new Map<string, ArtifactSite>();
   private _authStateKind: DesktopAuthStateKind = "signed_out";
   private abortController: AbortController | null = null;
   private eventsStarted = false;
   private closed = false;
+  /** The number of the last message, while the event stream is open. */
+  private looked: number | undefined;
+  private readonly waitingForLook = new Set<() => void>();
+  private readonly lifetime = new AbortController();
   // The engine holds the keys and sends the commands. The order of the steps is the same as in the browser.
   private readonly mover: ThreadMover;
+  private readonly direct: DesktopDirect | undefined;
+  readonly developmentServers?: BosunDataSource["developmentServers"];
+  readonly readDevelopmentServer?: BosunDataSource["readDevelopmentServer"];
+  readonly stopDevelopmentServer?: BosunDataSource["stopDevelopmentServer"];
+  private readonly settings = new DesktopAccountSettings(action => this.dispatchAction(action));
 
   constructor(
     config: DesktopBridgeConfig,
     initialSnapshot?: BridgeSnapshotPayload,
     options?: { fetchImpl?: FetchLike },
   ) {
+    super();
     this.config = config;
     this.fetchImpl = options?.fetchImpl ?? ((input, init) => fetch(input, init));
     this.mover = new ThreadMover({
@@ -772,7 +1005,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       createSuccessor: async input => void (await this.createThread(input)),
       setMeta: async (threadId, { field, value }) => {
         switch (field) {
-          case "title": return void (await this.dispatchAction({ kind: "setThreadTitle", threadId, title: value }));
+          case "title": return void (await this.setThreadTitle(threadId, value));
           case "movedTo": return void (await this.dispatchAction({ kind: "setThreadMovedTo", threadId, to: value }));
           case "pinned": return this.setThreadPinned(threadId, value);
           case "archived": return this.setThreadArchived(threadId, value);
@@ -785,11 +1018,132 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         this.emit({ type: "threads" });
       },
     });
+    if (config.directMessages) {
+      const direct = this.direct = new DesktopDirect({
+        dispatch: action => this.dispatchAction(action),
+        connection: () => this.connection(),
+        machine: id => this.machines().find(machine => machine.id === id),
+        thread: id => this.index().threads.get(id),
+      });
+      this.developmentServers = async id => direct.ports.list(direct.serversOf(id));
+      this.readDevelopmentServer = async (id, server) => direct.ports.page(direct.serversOf(id), server);
+      this.stopDevelopmentServer = async (id, server) => direct.ports.stop(direct.serversOf(id), server);
+    }
     if (initialSnapshot) {
       this.applySnapshot(initialSnapshot);
     } else {
       void this.bootstrap();
     }
+  }
+
+  /** Where this device keeps settings of the signed-in account. The demo and a local-only app have no account to keep them for. */
+  get accountSettings(): AccountSettingsStore | undefined {
+    return this.config.accountSettings && this.accountId && !this.isDemo() ? this.settings : undefined;
+  }
+
+  get terminals(): TerminalTransport | undefined {
+    return this.isDemo() ? undefined : this.direct?.terminals;
+  }
+
+  private historyAccount = "";
+  private readonly history: NativeHistoryPort = {
+    read: () => this.askHistory({ kind: "nativeHistory" }),
+    set: (device, enabled) => this.askHistory({ kind: "setNativeHistory", accountId: this.historyAccount, device, enabled }),
+  };
+
+  private previews: { account: string; source: github.LiveGitHubPreviews } | undefined;
+
+  /** The demo has no machine that could ask GitHub. What one account read is not shown to the next. */
+  get githubPreviews(): GitHubPreviewSource | undefined {
+    if (this.isDemo()) return undefined;
+    const account = this.accountId ?? "";
+    if (this.previews?.account !== account) {
+      this.previews?.source.close();
+      const source = new github.LiveGitHubPreviews(account, this.accountSettings, async id => this.githubAccess(id), {
+        githubPreview: async (_machine, request) =>
+          github.githubPreviewOf(await this.githubCommand(request.thread, { ...request }), request),
+      });
+      this.previews = { account, source };
+    }
+    return this.previews.source;
+  }
+
+  private githubAccess(threadId: ThreadId): github.GitHubPreviewAccess | null | undefined {
+    const index = this.index();
+    if (index.deletedThreads.has(threadId)) return null;
+    const summary = index.threads.get(threadId);
+    if (!summary) return undefined;
+    const { machineId, projectId = "" } = summary.location;
+    if (index.removedMachines.has(machineId)) return null;
+    const online = this.connection() === "connected" && index.machines.get(machineId)?.online === true;
+    // The app deletes its copies when it may no longer read a thread, so there is no key epoch to compare.
+    return { machine: machineId, project: projectId, epoch: 0, online };
+  }
+
+  private async githubCommand(threadId: ThreadId, command: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return (await this.dispatchAction({ kind: "githubCommand", threadId, command })).answer as Record<string, unknown>;
+  }
+
+  async mergePullRequest(threadId: ThreadId, target: PrDiffTarget): Promise<boolean> {
+    return github.mergePullRequest(threadId, target, {
+      pullRequest: () => this.index().threads.get(threadId)?.pullRequest,
+      command: body => this.githubCommand(threadId, body),
+    });
+  }
+
+  async checkoutPullRequest(threadId: ThreadId, machineId: MachineId, target: PrDiffTarget): Promise<PrCheckoutResult> {
+    if (this.index().threads.get(threadId)?.location.machineId !== machineId) throw new ProtocolError("stale", rejectionText("stale"));
+    const details = this.machines().find(machine => machine.id === machineId)?.supportsCheckoutDetails === true;
+    return github.checkoutPullRequest(threadId, target, details, body => this.githubCommand(threadId, body));
+  }
+
+  private async askHistory(action: Record<string, unknown>): Promise<NativeHistoryStatus> {
+    const status = (await this.dispatchAction(action)).status as NativeHistoryStatus;
+    this.historyAccount = status.account;
+    return status;
+  }
+
+  get nativeHistory(): NativeHistoryPort | undefined {
+    return this.config.nativeHistory && this.accountId && !this.isDemo() ? this.history : undefined;
+  }
+
+  private readonly editorPort: EditorPort = {
+    discover: async () => (await this.dispatchAction({ kind: "editors" })).host as EditorHost,
+    openLocally: async request => void (await this.dispatchAction({ kind: "openLocally", request })),
+    openRemote: async url => void (await this.dispatchAction({ kind: "openRemoteEditor", url })),
+    saveCommand: async command => void (await this.dispatchAction({ kind: "saveCustomEditor", command })),
+  };
+
+  get editors(): EditorPort | undefined {
+    return this.config.editors && !this.isDemo() ? this.editorPort : undefined;
+  }
+
+  private readonly ownStorage = new DesktopUserS3Storage({
+    view: () => this.snapshot?.state.settings?.storage ?? undefined,
+    connected: () => this.connection() === "connected",
+    devices: () => this.devices(),
+    dispatch: action => this.dispatchAction(action),
+    subscribe: listener => this.subscribe(listener),
+  });
+
+  private readonly publisher = new DesktopWebsitePublisher(action => this.dispatchAction(action));
+
+  get websites(): DesktopWebsitePublisher | undefined {
+    return this.config.websitePublishing && this.accountId && !this.isDemo() ? this.publisher : undefined;
+  }
+
+  get storage(): DesktopUserS3Storage | undefined {
+    return this.config.storage && this.accountId && !this.isDemo() ? this.ownStorage : undefined;
+  }
+
+  /** Absent when the host is too old, or when no account is signed in that a machine could join. */
+  get inviteMachine(): ((signal?: AbortSignal) => Promise<MachineInviteHandle>) | undefined {
+    if (!this.config.machineInvites || !this.accountId || this.isDemo()) return undefined;
+    return signal =>
+      inviteMachineOnDesktop(
+        (action, init) => this.dispatchAction(action, init),
+        signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal,
+      );
   }
 
   authStateKind(): DesktopAuthStateKind {
@@ -853,38 +1207,64 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         }
         const reader = resp.body.getReader();
         const decoder = new TextDecoder();
-        let buffer = "";
+        // The parts of one message. A long one is not searched again with every part.
+        let parts: string[] = [];
         while (!this.closed) {
           const { done, value } = await reader.read();
           if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          let idx: number;
-          while ((idx = buffer.indexOf("\n\n")) >= 0) {
-            const frame = buffer.slice(0, idx);
-            buffer = buffer.slice(idx + 2);
-            const dataLines = frame
-              .split("\n")
-              .filter(line => line.startsWith("data:"))
-              .map(line => line.slice(5).trim());
-            if (dataLines.length > 0) {
-              try {
-                const payload = JSON.parse(dataLines.join("\n")) as BridgeSnapshotPayload;
-                this.applySnapshot(payload);
-              } catch {
-                // Ignore malformed SSE frame.
-              }
-            }
+          let text = decoder.decode(value, { stream: true });
+          if (text.startsWith("\n") && parts.at(-1)?.endsWith("\n")) text = parts.pop()! + text;
+          const frames = text.split("\n\n");
+          frames[0] = [...parts, frames[0]].join("");
+          parts = [frames.pop()!];
+          if (frames.length === 0) continue;
+          for (const frame of frames) {
+            const data = frame.split("\n").filter(line => line.startsWith("data:")).map(line => line.slice(5)).join("\n");
+            if (!data) continue;
+            const message = JSON.parse(data) as BridgeChanges | { direct: DesktopDirectEvent[] };
+            if ("direct" in message) this.direct?.receive(message.direct);
+            else this.applyChanges(message);
           }
         }
       } catch {
         if (this.closed) break;
         await new Promise(r => setTimeout(r, 1500));
+      } finally {
+        this.looked = undefined;
+        ctrl.abort();
+        // What machines sent in between is gone.
+        this.direct?.disconnected();
       }
     }
   }
 
+  private applyChanges(changes: BridgeChanges): void {
+    this.looked = changes.look;
+    this.applySnapshot(withChanges(this.snapshot, changes));
+    for (const seen of this.waitingForLook) seen();
+  }
+
+  /** Waits until the page shows what the app had at `look`. */
+  private async shows(look: number): Promise<void> {
+    const isShown = () => this.looked !== undefined && this.looked >= look;
+    if (isShown()) return;
+    await new Promise<void>(resolve => {
+      const finish = () => {
+        clearTimeout(timer);
+        this.waitingForLook.delete(seen);
+        resolve();
+      };
+      const seen = () => { if (isShown()) finish(); };
+      const timer = setTimeout(finish, OUTCOME_SHOWS_MS);
+      this.waitingForLook.add(seen);
+    });
+  }
+
   private applySnapshot(payload: BridgeSnapshotPayload): void {
+    const refusedBefore = this.accountRefusal() !== undefined;
+    const deletedBefore = this.previews && this.index().deletedThreads;
     this.snapshot = payload;
+    for (const id of payload.state.deletedThreadIds ?? []) if (deletedBefore?.has(id) === false) this.previews?.source.retireThread(id);
     this.relayUrl = payload.state.settings?.relayUrl;
     this.accountUrl = payload.state.settings?.accountUrl;
     const auth: unknown = payload.state.authState;
@@ -933,7 +1313,12 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       this.email = undefined;
     }
     // Previews belong to the signed-in account's verified records.
-    if (this._authStateKind === "signed_out") this.artifactPreviewCache.clear();
+    if (this._authStateKind === "signed_out") {
+      this.artifactPreviewCache.clear();
+      this.artifactSites.clear();
+    }
+    const refusal = this.accountRefusal();
+    if (refusal && !refusedBefore) this.emit({ type: "auth_error", ...refusal });
     this.emit({ type: "connection", state: this.connection() });
     this.emit({ type: "machines" });
     this.emit({ type: "threads" });
@@ -941,10 +1326,63 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     this.emit({ type: "automation" });
     this.emit({ type: "usage" });
     this.emit({ type: "devices" });
-    this.emit({ type: "device_joins" });
     for (const id of Object.keys(payload.threadDetails ?? {})) {
       this.emit({ type: "thread", threadId: id });
     }
+    this.direct?.stateChanged();
+    this.followAutomation();
+  }
+
+  /** The threads come first, so the machines are asked about the rest a moment after the connection is there. */
+  private followAutomation(): void {
+    const account = `${this._authStateKind}:${this.accountId ?? ""}`;
+    if (this.automationAsked && this.automationAsked.account !== account) this.clearAllAutomationCaches();
+    if (!this.automationReady) {
+      // What it knows stays on the page until the next connection.
+      if (this.automationAsked) this.automationAsked = { account, machines: new Set() };
+      return;
+    }
+    const asked = this.automationAsked?.account === account ? this.automationAsked.machines : new Set<MachineId>();
+    if (asked.size === 0) this.startAutomationConnection();
+    this.automationAsked = { account, machines: asked };
+    this.pruneInactiveAutomationMachines();
+    for (const { id, online } of this.machines()) {
+      if (!online) {
+        asked.delete(id);
+        this.forgetAutomationState(id);
+      }
+      else if (!asked.has(id)) {
+        asked.add(id);
+        this.automationTimer ??= setTimeout(() => {
+          this.automationTimer = undefined;
+          for (const { id, online } of this.machines()) if (online) this.scheduleMachineAutomationHydration(id);
+        }, AUTOMATION_DELAY_MS);
+      }
+    }
+  }
+
+  protected get automationReady(): boolean {
+    return !this.closed && this.connection() === "connected" && !this.isDemo();
+  }
+
+  protected get automationOnline(): boolean {
+    return this.connection() === "connected";
+  }
+
+  protected isAutomationMachine(id: MachineId): boolean {
+    return this.machines().some(machine => machine.id === id);
+  }
+
+  protected automationWriter(threadId: ThreadId): MachineId | undefined {
+    return this.thread(threadId)?.summary.location.machineId;
+  }
+
+  protected sendAutomation(machineId: MachineId, body: { op: string; [k: string]: unknown }): Promise<Record<string, unknown>> {
+    return this.changeMachine(machineId, body);
+  }
+
+  protected automationChanged(): void {
+    this.emit({ type: "automation" });
   }
 
   private emit(event: DataEvent): void {
@@ -959,10 +1397,14 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     }
   }
 
-  private async dispatchAction(action: Record<string, unknown>): Promise<Record<string, unknown>> {
+  private async dispatchAction(
+    action: Record<string, unknown>,
+    init?: { keepalive?: boolean },
+  ): Promise<Record<string, unknown>> {
     const resp = await this.fetchImpl(`${this.config.baseUrl}/api/desktop/action`, {
+      ...init,
       method: "POST",
-      headers: this.headers({ "Content-Type": "application/json" }),
+      headers: this.headers({ "Content-Type": "application/json", ...(this.looked !== undefined && { "X-Bosun-Follows": "1" }) }),
       body: JSON.stringify(action),
     });
     let data: {
@@ -970,8 +1412,11 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       error?: string;
       code?: string;
       to?: string;
+      account?: { code?: string; status?: number | null };
+      codeUsed?: boolean;
       outcome?: Record<string, unknown>;
       snapshot?: BridgeSnapshotPayload;
+      look?: number;
     } | null = null;
     try {
       data = (await resp.json()) as {
@@ -979,8 +1424,11 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         error?: string;
         code?: string;
         to?: string;
+        account?: { code?: string; status?: number | null };
+        codeUsed?: boolean;
         outcome?: Record<string, unknown>;
         snapshot?: BridgeSnapshotPayload;
+        look?: number;
       };
     } catch {
       data = null;
@@ -988,12 +1436,17 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     if (!resp.ok || data?.ok === false) {
       const moved = threadMovedError({ reason: data?.code, to: data?.to });
       if (moved) throw moved;
+      if (data?.codeUsed) throw new SignInUnfinishedError(data.account?.code ?? data.code ?? "internal", data.error ?? "");
+      if (data?.account?.code) {
+        throw new AccountHttpError(data.account.code, data.error ?? data.account.code, data.account.status ?? 0);
+      }
       const code = resp.status === 401 || resp.status === 403 ? "unauthorized" : (data?.code ?? "internal");
-      const refusal = data?.code && code !== "delivery_unknown" ? rejectionText(data.code) : undefined;
-      throw new ProtocolError(code, refusal ?? (data?.error || `这台电脑上的 Bosun 没有完成操作（${resp.status}），请重试。`));
+      throw new CommandRejection(code, refusalText(data ?? {}) ?? `这台电脑上的 Bosun 没有完成操作（${resp.status}），请重试。`, { ...data });
     }
     if (data?.snapshot) {
       this.applySnapshot(data.snapshot);
+    } else if (data?.look !== undefined) {
+      await this.shows(data.look);
     }
     return data?.outcome ?? {};
   }
@@ -1005,7 +1458,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   machines(): Machine[] {
     if (!this.snapshot) return [];
     const projects = this.snapshot.state.projects ?? [];
-    return (this.snapshot.state.machines ?? []).map(m => {
+    // Always in the same order, whichever machine answers first after a start.
+    const ordered = [...(this.snapshot.state.machines ?? [])]
+      .sort((a, b) => Number(Boolean(b.isLocal)) - Number(Boolean(a.isLocal)) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+    return ordered.map(m => {
       const mProjects = projects
         .filter(p => p.machineId === m.id)
         .map(p => ({
@@ -1043,6 +1499,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         ...(Object.keys(permissionCaps).length > 0 ? { permissionCaps } : {}),
         disabledRuntimes,
         ...(parsedUsage ? { usage: parsedUsage } : {}),
+        ...readMachineReport(m.reported ?? {}),
         ...(workspaceCleanup ? { workspaceCleanup } : {}),
         supportsWorktree: true,
         supportsScratch: true,
@@ -1050,11 +1507,17 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         ...(m.supportsProjectContext ? { supportsProjectContext: true } : {}),
         ...(m.supportsProjectFolders ? { supportsProjectFolders: true } : {}),
         ...(m.supportsProjectClone ? { supportsProjectClone: true } : {}),
+        ...(m.supportsThreadBrief ? { supportsThreadBrief: true } : {}),
+        ...(m.supportsPauseActions ? { supportsPauseActions: true } : {}),
+        ...(m.supportsProjectTickets ? { supportsProjectTickets: true } : {}),
+        ...(m.supportsCheckoutDetails ? { supportsCheckoutDetails: true } : {}),
+        ...(m.supportsWorkspaceChanges ? { supportsWorkspaceChanges: true } : {}),
         ...(m.supportsThreadMove ? { supportsThreadMove: true } : {}),
         ...(discovered.length > 0 ? { discovered } : {}),
         projects: mProjects,
         runtimes: m.runtimes.filter(rt => rt.installed !== false).map(rt => {
           const rtId = normalizeRuntimeId(rt.id);
+          const reported = readRuntimeReport(rt, m.lastSeenMs);
           // Prefer real structured limits/quotaGroups whenever the desktop host reports them.
           // When only scalar remainingFraction/limited is present, fall back to the original
           // `"unknown"` window with `resetAt: null` and a real timestamp — NEVER invent
@@ -1062,6 +1525,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           const parsedLimits = rt.loggedIn ? parseBridgeLimits(rt.limits) : [];
           const parsedQuotaGroups = rt.loggedIn ? parseBridgeQuotaGroups(rt.quotaGroups) : undefined;
           const quotaError = readRuntimeQuotaError(rt.quotaError);
+          const login = rt.loggedIn ? "logged_in" : rt.loginProbeFailed ? "unknown" : "logged_out";
+          const usageReport = rt.reportedUsage
+            ? readRuntimeSummaries([{ ...rt.reportedUsage, id: rtId, version: rt.version, login }])?.[0]
+            : undefined;
           let limits: RuntimeLimitSummary[] = parsedLimits;
           if (rt.loggedIn && limits.length === 0 && !parsedQuotaGroups?.length) {
             const quotaMatch = singleMachine
@@ -1089,14 +1556,20 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           return {
             id: rtId,
             version: rt.version ?? "",
-            login: rt.loggedIn ? "logged_in" : rt.loginProbeFailed ? "unknown" : "logged_out",
+            login,
             ...(rt.loginProbeFailed ? { loginProbeFailed: true as const } : {}),
             ...(rt.apiKeyAuth ? { apiKeyAuth: true as const } : {}),
             healthy: rt.healthy,
             accountCount: rt.loggedIn ? 1 : 0,
+            ...reported,
             limits,
             ...(parsedQuotaGroups ? { quotaGroups: parsedQuotaGroups } : {}),
             ...(quotaError ? { quotaError } : {}),
+            ...(usageReport?.quotaNone ? { quotaNone: true as const } : {}),
+            ...(usageReport?.turnUsage ? { turnUsage: usageReport.turnUsage } : {}),
+            ...(usageReport?.threadUsages ? { threadUsages: usageReport.threadUsages } : {}),
+            ...(usageReport?.contextUsage ? { contextUsage: usageReport.contextUsage } : {}),
+            ...(usageReport?.contextUsages ? { contextUsages: usageReport.contextUsages } : {}),
             ...(Array.isArray(rt.nativeUsage) && rt.nativeUsage.length > 0 ? { nativeUsage: rt.nativeUsage } : {}),
             models: (rt.models ?? []).map(mod => {
               const ctxText = typeof mod.contextWindow === "number" && mod.contextWindow > 0
@@ -1138,6 +1611,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     const index = this.index();
     const machine = index.machines.get(t.machineId);
     const machineRemoved = index.removedMachines.has(t.machineId);
+    const listsDefault = this.snapshot?.state?.machines?.find(m => m.id === t.machineId)?.runtimes
+      ?.find(rt => normalizeRuntimeId(rt.id) === rtId)?.models?.some(m => m.id === "default") === true;
     const waiting = new Set<WaitingKind>();
     if (detail && !machineRemoved) {
       for (const raw of detail.timeline) {
@@ -1148,10 +1623,12 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         else if (k === "secret_request" && raw.status === "pending") waiting.add("secret");
       }
     }
+    // Nobody can tell whether a run on a machine that can't be reached goes on.
+    const running = Boolean(detail?.isRunning) && !machineRemoved && !(machine && !machine.online && !machine.presenceUnknown);
     const badge: ThreadBadge =
       waiting.size > 0
         ? "waiting_approval"
-        : detail?.isRunning
+        : running
           ? "running"
           : t.unreadCount > 0
             ? "new_result"
@@ -1164,17 +1641,35 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       ? (index.projectPaths.get(`${t.machineId}\n${t.projectId}`) ?? index.projectPaths.get(t.projectId) ?? "")
       : "";
     const projectContext = readProjectContext(t.projectContext);
+    const brief = t.brief && readThreadBrief(t.brief, t.brief.ts);
+    const usagePause = t.limit && readThreadPause({ v: 0, item: "itm_limit", kind: "limit", ...t.limit });
+    const pullRequest = t.pullRequest && readPullRequest(t.pullRequest.data);
+    const briefBefore = t.briefBefore && readThreadBrief(t.briefBefore, t.briefBefore.ts);
+    const tickets = (t.tickets ?? []).flatMap(ticket => readProjectTicket(ticket, ticket.ts) ?? []);
     const move = readThreadMove(t.move, validBridgeTimestamp((t.move as { at?: unknown } | undefined)?.at));
+    const forkedFrom = parseForkedFrom(t.forkedFrom);
     const result = t.result ? readThreadResult(t.result, t.result.ts) : undefined;
     return {
       id: t.id,
       ...(derivedParent ? { parentThreadId: derivedParent } : {}),
+      ...(t.taskId ? { taskId: t.taskId } : {}),
+      ...(t.taskAttempt ? { taskAttempt: t.taskAttempt } : {}),
       ...(t.homeThreadId ? { homeThreadId: t.homeThreadId } : {}),
       ...(t.continues ? { continues: t.continues } : {}),
+      ...(forkedFrom && forkedFrom.sourceThread !== t.id ? { forkedFrom } : {}),
       ...(move ? { move } : {}),
       ...(t.movedTo ? { movedTo: t.movedTo } : {}),
       ...(t.localChanges ? { localChanges: true } : {}),
+      ...(t.workspaceRecord ? readThreadWorkspace(t.workspaceRecord) : {}),
       ...(projectContext ? { projectContext } : {}),
+      ...(brief ? { brief } : {}),
+      ...(briefBefore ? { briefBefore } : {}),
+      ...(usagePause ? { usagePause } : {}),
+      ...(pullRequest ? { pullRequest } : {}),
+      ...(t.ticketId ? { ticketId: t.ticketId } : {}),
+      ...(tickets.length > 0 ? { tickets } : {}),
+      ...taskMetaOf(t.taskFields),
+      ...(t.imported ? { imported: true } : {}),
       ...(result ? { result } : {}),
       ...(t.role === "project" ? { role: "project" as const } : {}),
       ...(typeof t.createdAtMs === "number" ? { createdAt: t.createdAtMs } : {}),
@@ -1187,9 +1682,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         project: t.projectName ?? "工作区",
         ...(t.projectId ? { projectId: t.projectId } : {}),
         path: projectPath,
-        branch: t.branch ?? "main",
+        branch: t.branch ?? "",
         workspaceMode: normalizeWorkspaceMode(t.workspaceMode),
-        model: t.model,
+        // "default" is no model's name, unless the runtime lists one by it.
+        model: t.model === "default" && !listsDefault ? "" : t.model,
         ...(t.effort ? { effort: t.effort } : {}),
         ...(t.fast ? { fast: true } : {}),
         permissionMode: normalizePermissionMode(t.permissionMode),
@@ -1199,12 +1695,13 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       updatedAt: t.updatedAtMs,
       badge,
       unread: t.unreadCount,
-      messageCount: detail?.timeline.length ?? 0,
+      // Without its content nobody can say that a thread is empty.
+      messageCount: detail ? detail.timeline.length : 1,
       waiting: [...waiting],
       archived: t.archived,
       pinned: t.pinned,
-      // Nobody can tell whether a run on a machine that can't be reached goes on.
-      running: Boolean(detail?.isRunning) && !(machine && !machine.online && !machine.presenceUnknown),
+      running,
+      ...(detail?.isRunning && detail.isStarting ? { starting: true } : {}),
       lastPreview: t.preview,
     };
   }
@@ -1265,6 +1762,12 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     const effectiveMode: PermissionMode = capMode && modeRank(rawMode) > modeRank(capMode)
       ? capMode
       : rawMode;
+    const state = mapSubtaskState(sub.status);
+    const usagePause = state === "paused"
+      ? readAttemptPause(sub.offers?.limit, sub.attemptId ?? undefined, Number(sub.offers?.ts ?? sub.updatedAtMs)) : undefined;
+    const retryOffer = readRetryOffer(sub.offers);
+    const question = readTaskQuestion(sub.openQuestion);
+    const moves = sub.offers ? readSubtaskMoves(sub.offers, sub.threadId) : undefined;
     return {
       kind: "subtask",
       id: sub.id,
@@ -1277,21 +1780,25 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       machineOnline: sub.machineOnline ?? true,
       runtime: runtimeMeta(rtId).label,
       permissionMode: effectiveMode,
-      state: mapSubtaskState(sub.status),
+      state,
+      ...(usagePause ? { usagePause } : {}),
       ...(phase ? { phase } : {}),
-      ...(sub.currentAction ? { currentAction: daemonText(sub.currentAction, this.machineNameOf) } : {}),
+      ...(sub.currentAction ? { currentAction: subtaskText(state, sub.currentAction, this.machineNameOf) } : {}),
       ...(sub.dependsOn && sub.dependsOn.length > 0 ? { dependsOn: sub.dependsOn } : {}),
       ...(sub.progressTotal && sub.progressTotal > 0
         ? { progress: { completed: sub.progressCompleted ?? 0, total: sub.progressTotal } }
         : {}),
       ...(sub.blockingReason ? { blockingReason: sub.blockingReason } : {}),
-      ...(sub.blockingReason && mapSubtaskState(String(sub.status)) === "waiting_input" ? { pendingPrompt: sub.blockingReason } : {}),
-      ...(sub.errorDetail ? { errorDetail: daemonReason(sub.errorDetail, this.machineNameOf) } : {}),
-      ...(sub.resultSummary ? { resultSummary: sub.resultSummary } : {}),
+      ...(sub.blockingReason && state === "waiting_input" ? { pendingPrompt: sub.blockingReason } : {}),
+      ...(question && state === "waiting_input" ? { question } : {}),
+      ...(sub.errorDetail ? { errorDetail: subtaskText(state, sub.errorDetail, this.machineNameOf) } : {}),
+      ...(sub.resultSummary ? { resultSummary: subtaskText(state, sub.resultSummary, this.machineNameOf) } : {}),
       ...(sub.attempt ? { attempt: sub.attempt } : {}),
       ...(sub.attemptId ? { attemptId: sub.attemptId } : {}),
-      ...(sub.canRetry ? { canRetry: true } : {}),
-      summary: daemonText(sub.latestOutput ?? "", this.machineNameOf),
+      ...(sub.canRetry || state === "failed" || state === "cancelled" ? { canRetry: Boolean(sub.canRetry) } : {}),
+      ...(retryOffer ? { retryOffer } : {}),
+      ...(moves ? { moves } : {}),
+      summary: subtaskText(state, sub.latestOutput ?? "", this.machineNameOf),
       updatedAt: sub.updatedAtMs,
       ts: sub.updatedAtMs,
     };
@@ -1310,11 +1817,17 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     const subtasksById = new Map((this.snapshot.state.subtasks ?? []).map(s => [s.id, s]));
     const previews = this.snapshot.artifactPreviews ?? {};
 
+    const turnOf = (id: string) => {
+      const turn = detail.turns?.[id];
+      return turn && { run: turn.run, ...(turn.opens ? { opensTurn: true as const } : {}) };
+    };
     const items: TimelineItem[] = [];
     for (const raw of detail.timeline) {
       const kind = String(raw.kind ?? "");
       const id = String(raw.id ?? "");
       const ts = Number(raw.ts_ms ?? raw.tsMs ?? Date.now());
+      const earlier = detail.itemRuntimes?.[id];
+      const runtime = earlier === undefined ? summary.location.runtime : runtimeMeta(normalizeRuntimeId(earlier)).label;
       if (kind === "user_message") {
         items.push({
           kind: "user",
@@ -1322,6 +1835,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           ...readSubtaskResult(id, String(raw.text ?? "")),
           ts,
           from: "这台设备",
+          ...(raw.steer ? { steer: true } : {}),
+          ...(raw.via ? { via: raw.via as { artifact: string; version: number } } : {}),
+          ...turnOf(id),
+          ...messageAttachments(raw.files),
         });
       } else if (kind === "assistant_message") {
         items.push({
@@ -1330,6 +1847,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           md: String(raw.markdown ?? ""),
           streaming: Boolean(raw.streaming),
           ...(raw.interrupted ? { interrupted: true } : {}),
+          ...turnOf(id),
+          runtime,
           ts,
         });
       } else if (kind === "reasoning") {
@@ -1339,8 +1858,12 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           summary: String(raw.summary ?? "思考过程"),
           text: String(raw.text ?? ""),
           durationMs: Number(raw.duration_ms ?? raw.durationMs ?? 0),
+          ...(raw.streaming ? { streaming: true } : {}),
           ts,
         });
+      } else if (kind === "tool_call" && raw.record && typeof raw.record === "object") {
+        const run = toolRunOf({ ...(raw.record as Pick<RecordBody, "kind" | "status" | "data">), item: id }, ts);
+        if (run) items.push(run);
       } else if (kind === "tool_call") {
         const statusRaw = String(raw.status ?? "completed").toLowerCase();
         const status = statusRaw === "failed" || statusRaw === "error"
@@ -1362,7 +1885,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
               title: String(raw.title ?? raw.tool ?? "执行"),
               ...(typeof raw.command === "string" ? { code: raw.command } : {}),
               ...(typeof raw.output === "string" ? { output: raw.output } : {}),
-              duration: ms > 0 ? `${(ms / 1000).toFixed(1)}s` : "0.1s",
+              duration: formatDuration(ms),
             },
           ],
         });
@@ -1405,7 +1928,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
                 ? raw.summary
                 : `${verbOf(diffObj.kind)} ${diffObj.path}`,
               code: diffObj.path,
-              duration: "0.2s",
+              duration: "",
               diff: diffObj,
             })),
           });
@@ -1424,6 +1947,13 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         const decisionId = typeof (raw.decision_id ?? raw.decisionId) === "string"
           ? String(raw.decision_id ?? raw.decisionId)
           : undefined;
+        const receipt: ApprovalReceipt | undefined = approvalReceipt(raw.resolution, {
+          bind: raw.bind, ts, machine: summary.location.machineName, nameOf: device => (device === this.deviceId ? "这台设备" : this.machineNameOf(device)),
+        // Answered here, and the machine's record is still on its way.
+        }) ?? (decisionId ? {
+          decision: state === "declined" ? "decline" : stRaw === "approved_session" ? "approve_session" : "approve_once",
+          by: "Bosun Desktop", at: ts, signaturePreview: decisionId.slice(0, 12),
+        } : undefined);
         const rawDiffList = raw.diffs ?? raw.changes;
         let approvalDiffs = parseRecordFileChanges(rawDiffList, { ...(projectPath ? { projectPath } : {}) });
         if (approvalDiffs.length === 0 && typeof raw.diff === "string" && typeof raw.path === "string") {
@@ -1432,7 +1962,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         }
         const rawType = String(raw.approval_type ?? raw.type ?? raw.tool ?? "").toLowerCase();
         const approvalType: ApprovalItem["type"] =
-          rawType === "file_change" || rawType.includes("file") || approvalDiffs.length > 0
+          rawType === "file_change" || (raw.approval_type == null && (rawType.includes("file") || approvalDiffs.length > 0))
             ? "file_change"
             : rawType === "network"
               ? "network"
@@ -1441,6 +1971,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
               : rawType === "tool"
                 ? "tool"
                 : "command";
+        // Reading a file names a path as well, and changes nothing.
+        if (approvalType === "tool") approvalDiffs = [];
         const command = approvalType === "permissions" ? formatApprovalCommand({ type: rawType }, []) : formatApprovalCommand(raw, approvalDiffs);
         const grants = approvalGrants(raw.grants);
         const hosts = Array.isArray(raw.hosts) ? raw.hosts.filter((h): h is string => typeof h === "string" && h.length > 0) : [];
@@ -1449,8 +1981,13 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           id: requestId,
           requestId,
           bindDigest: String(raw.bind ?? requestId),
+          ...(typeof raw.profile === "string" && raw.profile ? { profile: raw.profile } : {}),
+          ...(raw.once_only === true ? { onceOnly: true } : {}),
+          ...(Array.isArray(raw.scopes) ? { scopes: raw.scopes.filter((s): s is ApprovalScopeName => s === "session" || s === "project" || s === "machine") } : {}),
+          ...(raw.can_stop_turn === true ? { canStopTurn: true as const } : {}),
+          ...(raw.decline_note === "none" || raw.decline_note === "next_turn" ? { declineNote: raw.decline_note } : {}),
           type: approvalType,
-          who: `${summary.location.runtime} · ${summary.location.machineName}`,
+          who: `${runtime} · ${summary.location.machineName}`,
           cwd: typeof raw.cwd === "string" ? raw.cwd : "",
           command,
           ...(raw.command_complete === true && raw.approval_type === "command" && raw.command === command
@@ -1460,21 +1997,9 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           state,
           ...(hosts.length > 0 ? { hosts } : {}),
           ...(grants.length > 0 ? { grants } : {}),
+          ...approvalDetails({ type: rawType, action: raw.action }, this.machineNameOf),
           ...(approvalDiffs.length > 0 ? { diffs: approvalDiffs } : {}),
-          ...(decisionId
-            ? {
-                receipt: {
-                  decision: stRaw === "denied" || stRaw === "declined"
-                    ? "decline"
-                    : stRaw === "approved_session"
-                      ? "approve_session"
-                      : "approve_once",
-                  by: "Bosun Desktop",
-                  at: ts,
-                  signaturePreview: decisionId.slice(0, 12),
-                },
-              }
-            : {}),
+          ...(receipt ? { receipt } : {}),
           ts,
         });
       } else if (kind === "question_card") {
@@ -1490,9 +2015,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           kind: "question",
           id: requestId,
           machine: summary.location.machineName,
-          runtime: summary.location.runtime,
+          runtime,
           state: raw.skipped ? "skipped" : raw.answered || this.replyIsOnItsWay(threadId, raw) ? "answered" : "waiting",
           ...(raw.follow_up === true ? { followUp: true as const } : {}),
+          ...(raw.answered && !raw.skipped && raw.answers && typeof raw.answers === "object" ? { answer: parseQuestionAnswer(raw.answers) } : {}),
           questions: signedQuestions.length > 0 ? signedQuestions : [
             {
               id: "q0",
@@ -1563,8 +2089,9 @@ export class DesktopBridgeDataSource implements BosunDataSource {
             ? { planHash: String(raw.plan_hash ?? raw.planHash) }
             : {}),
           machine: summary.location.machineName,
-          runtime: summary.location.runtime,
+          runtime,
           title: String(raw.title ?? "执行计划"),
+          ...(typeof raw.markdown === "string" && raw.markdown.trim() ? { markdown: raw.markdown } : {}),
           steps,
           ...(rawDecisions && rawDecisions.length > 0 ? { decisions: rawDecisions } : {}),
           continuousAutoRun: Boolean(raw.continuous_auto_run ?? raw.continuousAutoRun),
@@ -1597,20 +2124,18 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           kind: "secret",
           id: requestId,
           machine: summary.location.machineName,
-          runtime: summary.location.runtime,
+          runtime,
           label: String(raw.env_name ?? raw.envName ?? "SECRET"),
           reason: String(raw.description ?? ""),
           ...(typeof url === "string" && url ? { url } : {}),
           consumer: typeof consumerHost === "string" ? { kind: "http", host: consumerHost } : null,
           login: typeof loginRuntime === "string" ? { runtime: loginRuntime } : null,
-          // Whole hours where possible, two decimals otherwise; never shown as zero.
-          ttlHours:
-            typeof ttlSecs === "number" && ttlSecs > 0 ? Math.max(0.01, Math.round(ttlSecs / 36) / 100) : 2,
+          ...secretTimes({ ttl: ttlSecs, expiresAt: raw.expires_at, deleteAt: raw.delete_at, cancelReason: raw.cancel_reason }, deliveredMode),
           state:
             stRaw === "submitted"
               ? "saved"
               : stRaw === "cancelled" || stRaw === "deleted"
-                ? stRaw
+                ? stRaw === "cancelled" && raw.cancel_reason === "expired" ? "expired" : stRaw
                 : "waiting",
           ...(deliveredMode === "use" || deliveredMode === "runtime_login" || deliveredMode === "file"
             ? { deliveredMode }
@@ -1634,7 +2159,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
             machineOnline: true,
             runtime: summary.location.runtime,
             state: mapSubtaskState(String(raw.status ?? "running")),
-            summary: daemonText(String(raw.summary ?? ""), this.machineNameOf),
+            summary: subtaskText(mapSubtaskState(String(raw.status ?? "running")), String(raw.summary ?? ""), this.machineNameOf),
             updatedAt: ts,
             ts,
           });
@@ -1669,26 +2194,29 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           artifactKind,
           version,
           bytes: deleted || !Number.isFinite(rawBytes) || rawBytes < 0 ? 0 : rawBytes,
+          ...(typeof raw.files === "number" ? { files: raw.files } : {}),
           mime,
           state: deleted ? "deleted" : "active",
+          ...(raw.replies === true && !deleted ? { replies: true } : {}),
           ...(previewHtml !== undefined ? { previewHtml } : {}),
           ...(previewText !== undefined ? { previewText } : {}),
           ts,
         });
       } else if (kind === "thread_result") {
         items.push({ kind: "thread_result", id, md: String(raw.markdown ?? ""), ts });
+      } else if (kind === "step_list") {
+        const list = stepListItem(id, raw.status, (raw.data ?? {}) as Record<string, unknown>, ts);
+        if (list) items.push(list);
       } else if (kind === "notice") {
-        const toneRaw = String(raw.tone ?? "info");
-        const tone = toneRaw === "error" ? "danger" : toneRaw === "warning" ? "warning" : toneRaw === "info" ? "info" : "neutral";
-        items.push({
-          kind: "notice",
-          id,
-          tone,
-          ...noticeText(tone === "danger" ? "error" : "notice", {
-            ...(raw.data && typeof raw.data === "object" ? (raw.data as Record<string, unknown>) : { [tone === "danger" ? "message" : "title"]: raw.text }),
-          }, this.machineNameOf),
-          ts,
-        });
+        const failed = raw.tone === "error";
+        const data = raw.data && typeof raw.data === "object" ? (raw.data as Record<string, unknown>)
+          : { [failed ? "message" : "title"]: raw.text, level: raw.tone };
+        const notice = typeof raw.compaction === "string"
+          ? compactionItem(id, raw.compaction, data, ts)
+          : data.code === "usage_limited" && data.failure
+          ? usageLimitNotice({ item: String(data.item), status: "failed", data: { failure: data.failure, runtime: data.runtime, endedAt: ts }, ts })
+          : noticeItem(failed ? "error" : "notice", id, data, ts, this.machineNameOf);
+        if (notice) items.push(notice);
       }
     }
 
@@ -1739,8 +2267,19 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         text: q.text,
         createdAt: q.queuedAtMs,
       })),
-      ...(typeof detail.contextUsedTokens === "number" ? { contextUsedTokens: detail.contextUsedTokens } : {}),
-      ...(typeof detail.contextLimitTokens === "number" ? { contextLimitTokens: detail.contextLimitTokens } : {}),
+      // Zero says that no run has reported how full its context is.
+      ...(detail.contextUsedTokens && detail.contextLimitTokens
+        ? { contextUsedTokens: detail.contextUsedTokens, contextLimitTokens: detail.contextLimitTokens }
+        : {}),
+      ...(detail.runUsage?.length
+        ? {
+            runUsage: detail.runUsage.map(({ tsMs, costMicros, ...run }) => ({
+              ...run,
+              ts: tsMs,
+              ...(costMicros != null ? { costUsd: costMicros / 1_000_000 } : {}),
+            })),
+          }
+        : {}),
       ...(mergedChangedFiles.length > 0 ? { changedFiles: mergedChangedFiles } : {}),
       ...(fileDiffs.length > 0 ? { fileDiffs } : {}),
     };
@@ -1795,6 +2334,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
               ? "secret"
               : "approval";
       const sub = a.kind === "subtask_input" ? subtasksById.get(a.requestId) : undefined;
+      const asks = sub?.openQuestion || sub?.blockingReason;
       const thr = threadsById.get(a.threadId);
       const machineId = sub?.machineId ?? thr?.machineId ?? "";
       const runtimeId = normalizeRuntimeId(sub?.runtime ?? thr?.runtime);
@@ -1805,7 +2345,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         machineId,
         machineName: a.machineName,
         runtime: runtimeMeta(runtimeId).label,
-        kind,
+        kind: asks ? "question" : kind,
         itemId: a.requestId,
         title: daemonText(a.title, this.machineNameOf),
         subtitle: daemonText(a.subtitle, this.machineNameOf),
@@ -1819,7 +2359,14 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     return (this.snapshot.state.subtasks ?? []).map(s => this.mapSubtaskView(s));
   }
 
-  usage(filter: { range: UsageRange; machineId: MachineId | null; runtime: RuntimeLabel | null }): UsageSnapshot {
+  usageCalendar(filter: Omit<UsageFilter, "range">): UsageCalendarDay[] {
+    return usageCalendar(this.machines(), filter, Date.now());
+  }
+
+  usage(filter: UsageFilter): UsageSnapshot {
+    const reporting = this.machines();
+    // An app of an earlier version hands over only totals.
+    if (reporting.some(machine => machine.usage || machine.usageConsent)) return usageSnapshot(reporting, filter, Date.now());
     const u = this.snapshot?.state.usage;
     const allDaily = u?.daily ?? [];
     const supportedRanges: UsageRange[] =
@@ -2046,6 +2593,40 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     };
   }
 
+  private known: { account: string; profile: AccountProfile } | undefined;
+  private readonly loginPort = loginMethodsPort({
+    request: async (operation, body) => {
+      const { status, body: reply } = await this.dispatchAction({ kind: "loginMethods", operation, body: body ?? null });
+      return { status: Number(status), body: reply };
+    },
+    email: () => this.account().email,
+    opensLinks: true,
+    close: () => void this.dispatchAction({ kind: "loginMethods", operation: "close" }).catch(() => {}),
+    seen: list => this.remember(profileOf(list)),
+  });
+
+  get loginMethods(): LoginMethodsPort | undefined {
+    return this.accountId && !this.isDemo() ? this.loginPort : undefined;
+  }
+
+  private remember(profile: AccountProfile): void {
+    if (!this.accountId) return;
+    this.known = { account: this.accountId, profile };
+    this.emit({ type: "devices" });
+  }
+
+  account(): AccountProfile {
+    const account = this.accountId;
+    if (account && !this.isDemo() && this.known?.account !== account) {
+      this.known = { account, profile: {} };
+      // The engine keeps the list it read when this device signed in.
+      void this.dispatchAction({ kind: "loginMethods", operation: "known" })
+        .then(reply => { if (reply.status === 200 && this.accountId === account) this.remember(profileOf(loginMethodsOf(reply.body))); })
+        .catch(() => {});
+    }
+    return { ...this.known?.profile, ...(this.email && { email: this.email }) };
+  }
+
   devices(): DeviceRosterItem[] {
     if (Array.isArray(this.snapshot?.devices) && (this.snapshot.devices.length > 0 || !this.isDemo())) {
       return this.snapshot.devices.map(d => ({ ...d }));
@@ -2065,34 +2646,62 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     return [];
   }
 
-  pendingDeviceJoins(): PendingDeviceJoin[] {
-    const raw = this.snapshot?.state.pendingDeviceJoins;
-    if (!Array.isArray(raw)) return [];
-    return raw.map(item => ({
-      id: item.id,
-      device: item.device,
-      role: item.role === "machine" ? "machine" : "client",
-      name: item.name,
-      platform: item.platform,
-      sas: item.sas,
-      expiresAt: item.expiresAtMs,
-    }));
-  }
-
-  async respondDeviceJoin(id: string, approve: boolean): Promise<void> {
-    await this.dispatchAction({
-      kind: "respondDeviceJoin",
-      id,
-      approve,
-    });
-  }
-
   localMachineOffer(): LocalMachineOffer | null {
     return this.snapshot?.state.settings?.localMachineOffer ?? null;
   }
 
+  localMachine(): LocalMachineInfo | null {
+    return this.snapshot?.state.settings?.localMachine ?? null;
+  }
+
   async answerLocalMachineOffer(allow: boolean): Promise<void> {
     await this.dispatchAction({ kind: allow ? "reconcileLocalMachine" : "declineLocalMachine" });
+  }
+
+  async updateLocalMachine(): Promise<void> {
+    await this.dispatchAction({ kind: "updateLocalMachine" });
+  }
+
+  /** Takes this computer out of the account it is in, and adds it to the one signed in to here. */
+  async switchLocalMachineAccount(): Promise<void> {
+    await this.dispatchAction({ kind: "switchLocalMachineAccount" });
+  }
+
+  /** An app that does not report it has no such page to remember. */
+  agentSetupPending(): boolean {
+    return this.snapshot?.state.settings?.agentSetupDone === false;
+  }
+
+  async finishAgentSetup(): Promise<void> {
+    await this.dispatchAction({ kind: "finishAgentSetup" });
+  }
+
+  /** Works on this computer without an account; starts its daemon if none runs. */
+  async startLocalUse(): Promise<void> {
+    await this.dispatchAction({ kind: "startLocalUse" });
+  }
+
+  /** The same on a computer that is in an account. It leaves the account and keeps its conversations. */
+  async leaveAccountForLocalUse(): Promise<void> {
+    await this.dispatchAction({ kind: "leaveAccountForLocalUse" });
+  }
+
+  /** The app was replaced by another build, and the system keeps the keys of the earlier one for the person to release. */
+  earlierSignInLocked(): boolean {
+    return this.snapshot?.state.settings?.earlierSignInLocked === true;
+  }
+
+  /** Finishes the waiting sign-in with those keys. The system asks the person first. */
+  async unlockEarlierSignIn(): Promise<void> {
+    await this.dispatchAction({ kind: "unlockEarlierSignIn" });
+  }
+
+  pendingAccount(): PendingAccount | null {
+    return this.snapshot?.state.settings?.pendingAccount ?? null;
+  }
+
+  async forgetPendingAccount(): Promise<void> {
+    await this.dispatchAction({ kind: "forgetPendingAccount" });
   }
 
   toasts(): { id: string; tone: string; title: string; detail?: string | null }[] {
@@ -2301,25 +2910,28 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     await this.dispatchAction({ kind: "declineSecret", threadId, requestId: itemId });
   }
 
+  async deleteSecret(threadId: ThreadId, itemId: string): Promise<void> {
+    await this.dispatchAction({ kind: "deleteSecret", threadId, requestId: itemId });
+  }
+
   private findSubtaskThreadId(subtaskId: string): string {
     return this.subtasks().find(s => s.id === subtaskId)?.parentThreadId ?? "";
   }
 
-  async replyToSubtask(subtaskId: string, text: string): Promise<void> {
+  async replyToSubtask(subtaskId: string, text: string, question?: string): Promise<void> {
     await this.dispatchAction({
       kind: "replySubtask",
       threadId: this.findSubtaskThreadId(subtaskId),
       subtaskId,
       text,
+      ...(question ? { question } : {}),
     });
   }
 
   async approveSubtask(subtaskId: string, decision: "approve_once" | "decline"): Promise<void> {
-    if (decision === "decline") {
-      await this.cancelSubtask(subtaskId);
-    } else {
-      await this.replyToSubtask(subtaskId, "Approved");
-    }
+    const task = this.subtasks().find(s => s.id === subtaskId);
+    if (!task) throw new Error(rejectionText("unknown_task"));
+    await answerChildApproval(this, task, decision);
   }
 
   async cancelSubtask(subtaskId: string): Promise<void> {
@@ -2338,6 +2950,23 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     });
   }
 
+  async resumeLimit({ threadId, ...pause }: LimitResumeInput): Promise<boolean> {
+    return (await this.dispatchAction({ kind: "resumeLimit", thread: threadId, ...pause })).goesOn === true;
+  }
+
+  async moveSubtask(command: TaskClientCommand): Promise<HandoffPreview | undefined> {
+    const { handoff } = await this.dispatchAction({ kind: "moveSubtask", command });
+    return command.op === "task_handoff_preview" ? parseHandoffPreview(handoff) : undefined;
+  }
+
+  usageLimitChoice(): UsageLimitChoice | undefined {
+    return this.connection() === "connected" ? this.snapshot?.state.settings?.usageLimit ?? undefined : undefined;
+  }
+
+  async setUsageLimitChoice(change: Partial<UsageLimitChoice>): Promise<void> {
+    await this.dispatchAction({ kind: "setUsageLimitChoice", ...change });
+  }
+
   async openArtifactExternal(threadId: ThreadId, artifactId: string): Promise<void> {
     try {
       await this.dispatchAction({
@@ -2349,6 +2978,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     } catch (err) {
       throw localizeArtifactError(err);
     }
+  }
+
+  artifactSite(threadId: ThreadId, artifactId: string): ArtifactSite | undefined {
+    return this.artifactSites.get(artifactPreviewKey(threadId, artifactId));
   }
 
   /**
@@ -2373,10 +3006,13 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       try {
         outcome = await this.dispatchAction({ kind: "loadArtifactPreview", threadId, artifactId });
       } catch (err) {
-        throw localizeArtifactError(err, current.artifactKind === "site");
+        throw localizeArtifactError(err);
       }
       const version = Number(outcome.version);
-      const html = typeof outcome.html === "string" ? outcome.html : undefined;
+      const site = outcome.site as { archive: string; entry?: string | null } | undefined;
+      const archive = site && fromB64u(site.archive);
+      const compiled = archive && await compileStaticSiteBundle(archive, site.entry ? { entry: site.entry } : {});
+      const html = compiled ? compiled.html : typeof outcome.html === "string" ? outcome.html : undefined;
       const text = typeof outcome.text === "string" ? outcome.text : undefined;
       if (
         this.closed ||
@@ -2387,6 +3023,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       ) {
         return;
       }
+      if (compiled) rememberSite(this.artifactSites, key, { version, archive, entry: compiled.entry });
       this.artifactPreviewCache.delete(key);
       this.artifactPreviewCache.set(key, html !== undefined ? { version, html } : { version, text: text! });
       while (this.artifactPreviewCache.size > MAX_BRIDGE_ARTIFACT_PREVIEWS) {
@@ -2416,6 +3053,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       machineId: input.machineId,
       ...(input.projectId ? { projectId: input.projectId } : {}),
       workspaceMode: input.workspaceMode,
+      ...(input.base ? { base: input.base } : {}),
+      ...(input.worktree ? { worktree: input.worktree } : {}),
       runtimeId: input.runtimeId,
       ...(input.model ? { model: input.model } : {}),
       permissionMode: input.permissionMode,
@@ -2423,14 +3062,21 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       ...(input.home ? { home: input.home } : {}),
       ...(title ? { title } : {}),
       ...(input.effort ? { effort: input.effort } : {}),
-      text: "",
+      // Files go apart, once the thread is there.
+      text: files.length ? "" : input.text,
+      ...(input.home && input.brief?.text.trim() ? { brief: { text: input.brief.text, by: input.brief.by } } : {}),
+      ...(input.home && input.ticket ? { ticket: input.ticket } : {}),
+      ...(input.tickets?.length ? { tickets: input.tickets.map(({ id, title, text, by, createdAt }) => ({ id, title, text, by, createdAt })) } : {}),
       ...(input.id && input.continues
         ? { successor: { nonce: input.id.nonce, continues: input.continues, expiresAt: input.expiresAt, ...(context ? { context } : {}) } }
         : {}),
     });
     const threadId = String(outcome.threadId ?? "");
-    // Sent apart, so that a message that fails still tells which thread was created.
-    if (files.length || input.text.trim()) {
+    const unsent = outcome.unsent as { code: string; error?: string } | undefined;
+    if (unsent) {
+      throw new ThreadCreatedError(threadId, new ProtocolError(unsent.code, refusalText(unsent) ?? "请稍后重试。"));
+    }
+    if (files.length) {
       try {
         await this.deliver("sendMessage", threadId, input.text, files);
       } catch (err) {
@@ -2440,6 +3086,94 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     return threadId;
   }
 
+  /** Forks whose answer never came, by what they start from. */
+  private readonly unansweredForks = new Map<string, string>();
+
+  async forkThread({ threadId, item, mode, workspace }: ForkThreadInput): Promise<ThreadId> {
+    const key = `${threadId}\n${item}`;
+    const nonce = this.unansweredForks.get(key) ?? b64u(crypto.getRandomValues(new Uint8Array(16)));
+    this.unansweredForks.set(key, nonce);
+    try {
+      const outcome = await this.dispatchAction({ kind: "forkThread", thread: threadId, item, nonce, mode, workspace });
+      this.unansweredForks.delete(key);
+      return String(outcome.threadId ?? "");
+    } catch (err) {
+      if (commandFailure(err).kind !== "unknown") this.unansweredForks.delete(key);
+      throw err;
+    }
+  }
+
+  async settleFork(threadId: ThreadId, item: string, attempt: string, choice: ForkSeedChoice): Promise<void> {
+    await this.dispatchAction({ kind: "settleFork", thread: threadId, item, attempt, choice });
+  }
+
+  private async changeTask(threadId: ThreadId, change: Record<string, unknown> & { type: string }): Promise<void> {
+    await this.dispatchAction({ kind: "changeTask", threadId, change });
+  }
+
+  async setThreadBrief(threadId: ThreadId, { rev, text }: ThreadBriefEdit): Promise<void> {
+    await this.changeTask(threadId, { type: "saveBrief", rev, text });
+  }
+
+  async saveTicket(chatId: ThreadId, { id, rev, title, text }: ProjectTicketEdit): Promise<void> {
+    await this.changeTask(chatId, { type: "saveTicket", ticket: id, rev, title, text });
+  }
+
+  async deleteTicket(chatId: ThreadId, ticketId: string): Promise<void> {
+    await this.changeTask(chatId, { type: "closeTicket", ticket: ticketId });
+  }
+
+  async setThreadTitle(threadId: ThreadId, title: string): Promise<void> {
+    await this.dispatchAction({ kind: "setThreadTitle", threadId, title });
+  }
+
+  async setThreadTicketKey(threadId: ThreadId, key: string | null): Promise<void> {
+    await this.changeTask(threadId, { type: "ticketKey", key });
+  }
+
+  private machineOf(threadId: ThreadId): Machine | undefined {
+    const id = this.threads().find(thread => thread.id === threadId)?.location.machineId;
+    return this.machines().find(machine => machine.id === id);
+  }
+
+  canDeleteThread(threadId: ThreadId): boolean {
+    return this.snapshot?.state.settings?.threadDeletion === true && this.machineOf(threadId)?.supportsThreadDeletion === true;
+  }
+
+  async deleteThread(threadId: ThreadId): Promise<void> {
+    const machine = reachableMachine(this.machineOf(threadId));
+    checkThreadDeleted(await this.changeMachine(machine.id, threadDeleteCommand(threadId)), threadId);
+  }
+
+  async replyArtifact(threadId: ThreadId, reply: ArtifactReply): Promise<ArtifactReplyReceipt> {
+    const machine = reachableMachine(this.machineOf(threadId));
+    return readArtifactReplyReceipt(await this.changeMachine(machine.id, { ...artifactReplyCommand(threadId, reply) }), threadId);
+  }
+
+  async deleteArtifact(threadId: ThreadId, artifactId: string): Promise<void> {
+    const machine = reachableMachine(this.machineOf(threadId));
+    checkArtifactDeleted(await this.changeMachine(machine.id, { ...artifactDeleteCommand(threadId, artifactId) }), threadId);
+  }
+
+  async setThreadWorkStatus(threadId: ThreadId, value: WorkStatus | null): Promise<void> {
+    await this.changeTask(threadId, { type: "workStatus", value });
+  }
+
+  async setThreadGroup(threadId: ThreadId, name: string | null): Promise<void> {
+    await this.changeTask(threadId, { type: "group", name });
+  }
+
+  async publishDraft(threadId: ThreadId, text: string | null): Promise<void> {
+    const own = this.devices().find(device => device.current)?.device;
+    const value = draftValue(text);
+    if (!own || isPublished(this.thread(threadId)?.summary, own, value)) return;
+    await this.changeTask(threadId, { type: "draft", text: value?.text ?? null });
+  }
+
+  async setTicketMark(chatId: ThreadId, ticketId: string, { done, group }: TicketMark): Promise<void> {
+    await this.changeTask(chatId, { type: "ticketMark", ticket: ticketId, done, group });
+  }
+
   async browseFolders(machineId: MachineId, navigation?: FolderNavigation): Promise<ProjectFolders> {
     const outcome = await this.dispatchAction({ kind: "browseFolders", machineId, ...navigation });
     const page = readProjectFolders(outcome.projectFolders);
@@ -2447,9 +3181,83 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     return page;
   }
 
+  async workspaceChanges(threadId: ThreadId): Promise<WorkspaceChanges> {
+    try {
+      const outcome = await this.dispatchAction({ kind: "readWorkspace", threadId });
+      return readWorkspaceChanges(outcome.workspace);
+    } catch (err) {
+      if (err instanceof ProtocolError && err.code === "not_a_repo") return { git: false, files: [], truncated: false };
+      throw err;
+    }
+  }
+
+  async workspaceDiff(threadId: ThreadId, file: WorkspaceChange): Promise<WorkspaceFileDiff> {
+    const outcome = await this.dispatchAction({ kind: "readWorkspace", threadId, path: file.path });
+    return readWorkspaceDiff(outcome.workspace, file);
+  }
+
+  private async readProjectFile(threadId: ThreadId, path: string, list: boolean) {
+    return this.fileOf(await this.dispatchAction({ kind: "readProjectFile", threadId, path, list }));
+  }
+
+  async readProjectImage(threadId: ThreadId, path: string): Promise<Uint8Array> {
+    return this.fileOf(await this.dispatchAction({ kind: "readProjectFile", threadId, path, list: false, whole: true })).bytes;
+  }
+
+  async readAttachment(threadId: ThreadId, itemId: string, attachmentId: string): Promise<Uint8Array> {
+    try {
+      return this.fileOf(await this.dispatchAction({ kind: "readAttachment", threadId, itemId, attachmentId })).bytes;
+    } catch (error) {
+      throw attachmentReadError(error);
+    }
+  }
+
+  async saveFile(name: string, bytes: Uint8Array): Promise<void> {
+    await this.dispatchAction({ kind: "saveFile", name, data: b64u(bytes) });
+  }
+
+  private fileOf({ file }: Record<string, unknown>) {
+    const { format, data, truncated } = (file ?? {}) as Record<string, unknown>;
+    if (typeof format !== "string" || typeof data !== "string" || typeof truncated !== "boolean") {
+      throw new ProtocolError("invalid", "机器返回的文件无法识别");
+    }
+    return { format, bytes: fromB64u(data), truncated };
+  }
+
+  async listFiles(threadId: ThreadId, path = ""): Promise<FileNode[]> {
+    const { bytes, truncated } = await this.readProjectFile(threadId, path, true);
+    return decodeTree(bytes, truncated, path);
+  }
+
+  async readFile(threadId: ThreadId, path: string): Promise<ProjectFile> {
+    const { format, bytes, truncated } = await this.readProjectFile(threadId, path, false);
+    return projectFile(format, bytes, truncated);
+  }
+
   async addFolder(machineId: MachineId, folder: string): Promise<string> {
     const outcome = await this.dispatchAction({ kind: "addFolder", machineId, folder });
     return String(outcome.projectId);
+  }
+
+  get keepAwake(): ((on: boolean) => Promise<void>) | undefined {
+    if (!this.config.keepAwake || this.isDemo()) return undefined;
+    return async on => {
+      const { failed } = await this.dispatchAction({ kind: "setKeepAwake", on });
+      if (failed) throw new ProtocolError("unavailable", "无法启用防休眠");
+    };
+  }
+
+  get uninstall(): (() => Promise<void>) | undefined {
+    if (!this.config.uninstall || this.isDemo()) return undefined;
+    return async () => void (await this.dispatchAction({ kind: "uninstall" }));
+  }
+
+  get chooseLocalFolder(): ((machineId: MachineId) => Promise<string | undefined>) | undefined {
+    if (!this.config.folderChooser || this.isDemo()) return undefined;
+    return async machineId => {
+      const { projectId } = await this.dispatchAction({ kind: "chooseLocalFolder", machineId });
+      return typeof projectId === "string" ? projectId : undefined;
+    };
   }
 
   async addDiscovered(machineId: MachineId, candidate: string): Promise<string> {
@@ -2467,7 +3275,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     await this.dispatchAction({ kind: "setProjectContext", threadId: chatId, context });
   }
 
-  async setThreadModel(threadId: ThreadId, choice: ModelChoice): Promise<void> {
+  async setThreadModel(threadId: ThreadId, choice: ModelChoice, pauseId?: string): Promise<void> {
     const existing = this.snapshot?.state.threads?.find(t => t.id === threadId);
     const expectedRuntimeEpoch =
       typeof existing?.runtimeEpoch === "number" ? existing.runtimeEpoch : undefined;
@@ -2479,6 +3287,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       ...(choice.model ? { model: choice.model } : {}),
       ...(choice.effort ? { effort: choice.effort } : {}),
       ...(choice.fast !== undefined ? { fast: choice.fast } : {}),
+      ...(pauseId ? { pauseId } : {}),
     });
   }
 
@@ -2496,6 +3305,59 @@ export class DesktopBridgeDataSource implements BosunDataSource {
 
   async setThreadArchived(threadId: ThreadId, archived: boolean): Promise<void> {
     await this.dispatchAction({ kind: "setThreadArchived", threadId, archived });
+  }
+
+  private async changeMachine(machineId: MachineId, command: MachineChange): Promise<Record<string, unknown>> {
+    const { answer } = await this.dispatchAction({ kind: "changeMachine", machineId, command });
+    return (answer ?? {}) as Record<string, unknown>;
+  }
+
+  private readonly tools = new MachineTools(
+    id => this.machines().find(machine => machine.id === id),
+    (id, change) => this.changeMachine(id, change),
+  );
+
+  get machineTools(): MachineTools | undefined {
+    return this.isDemo() ? undefined : this.tools;
+  }
+
+  private readonly machineChanges = new MachineChanges(
+    id => this.machines().find(machine => machine.id === id),
+    (id, change) => this.changeMachine(id, change),
+  );
+
+  setTaskPolicy(machineId: MachineId, edit: TaskPolicyEdit): Promise<void> {
+    return this.machineChanges.setTaskPolicy(machineId, edit);
+  }
+
+  setDevelopmentPorts(machineId: MachineId, enabled: boolean): Promise<void> {
+    return this.machineChanges.setDevelopmentPorts(machineId, enabled);
+  }
+
+  setTerminalsAllowed(machineId: MachineId, allowed: boolean): Promise<void> {
+    return this.machineChanges.setTerminalsAllowed(machineId, allowed);
+  }
+
+  setRuntimeEnabled(machineId: MachineId, runtime: RuntimeId, enabled: boolean): Promise<void> {
+    return this.machineChanges.setRuntimeEnabled(machineId, runtime, enabled);
+  }
+
+  renameMachine(machineId: MachineId, name: string): Promise<void> {
+    return this.machineChanges.rename(machineId, name);
+  }
+
+  setRuntimeUpdateChecks(machineId: MachineId, enabled: boolean): Promise<void> {
+    return this.machineChanges.setRuntimeUpdateChecks(machineId, enabled);
+  }
+
+  allowUsage(machineId: MachineId, runtimes: readonly RuntimeId[], allowed = true): Promise<void> {
+    return this.machineChanges.allowUsage(machineId, runtimes, allowed);
+  }
+
+  /** Absent without an account: a local-only app and the demo have no list of devices to change. */
+  get removeDevice(): ((device: string) => Promise<DeviceRemovalOutcome>) | undefined {
+    if (!this.accountId || this.isDemo()) return undefined;
+    return device => removalOutcome(async () => void (await this.dispatchAction({ kind: "removeDevice", device })));
   }
 
   async setWorkspaceCleanup(machineId: MachineId, after: WorkspaceCleanupAfter): Promise<void> {
@@ -2611,22 +3473,43 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     };
   }
 
-  async startDesktopPairing(
-    serviceUrl: string,
-    accountId: string,
-    email?: string,
-  ): Promise<DesktopPairingStarted> {
-    const outcome = await this.dispatchAction({
+  /**
+   * Gets the account's keys from one of its devices that is online. Resolves once this app is signed in,
+   * and throws if the keys did not arrive.
+   */
+  async joinDesktopAccount(
+    account: Pick<PendingAccount, "serviceUrl" | "accountId" | "email">,
+    onCode?: (code: string) => void,
+  ): Promise<void> {
+    await this.dispatchAction({
       kind: "startDevicePairing",
-      serviceUrl,
-      accountId,
-      ...(email?.trim() ? { email: email.trim() } : {}),
+      serviceUrl: account.serviceUrl,
+      accountId: account.accountId,
+      ...(account.email.trim() ? { email: account.email.trim() } : {}),
     });
+    await new Promise<void>((resolve, reject) => {
+      let unsubscribe = () => {};
+      let told: string | undefined;
+      const check = () => {
+        const code = this.pendingAccount()?.code;
+        if (code && code !== told) onCode?.(told = code);
+        if (this.authStateKind() === "signed_in") resolve();
+        else if (!this.pendingAccount()?.joining) reject(new ProtocolError("handover_failed", "没能收到账号密钥"));
+        else return false;
+        unsubscribe();
+        return true;
+      };
+      if (!check()) unsubscribe = this.subscribe(check);
+    });
+  }
+
+  /** Asks whether a device that can hand over the account's keys is there. */
+  async checkDesktopSponsors(): Promise<{ sponsorOnline: boolean; sponsorReachable: boolean; pairV1: boolean }> {
+    const outcome = await this.dispatchAction({ kind: "checkDeviceSponsors" });
     return {
-      pairingId: String(outcome.pairingId ?? ""),
-      sas: String(outcome.sas ?? ""),
-      expiresAt: typeof outcome.expiresAt === "number" ? outcome.expiresAt : Date.now() + 5 * 60_000,
-      autoCompleting: outcome.autoCompleting === true,
+      sponsorOnline: outcome.sponsorOnline === true,
+      sponsorReachable: outcome.sponsorReachable === true,
+      pairV1: outcome.pairV1 === true,
     };
   }
 
@@ -2641,11 +3524,52 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     });
   }
 
+  async reconnect(): Promise<void> {
+    if (this._authStateKind !== "signed_in" || !this.relayUrl || this.connection() === "connected") return;
+    await this.connectDesktopRelay(this.relayUrl);
+  }
+
+  /** What the sign-in page says to someone who was signed in before the app was updated. */
+  signInNotice(): string | null {
+    return this.snapshot?.state.settings?.earlierSignInUnreadable
+      ? "这个版本读不到之前的登录信息，请重新登录。原来的数据没有删除，对话会从账号和这台电脑上取回。"
+      : null;
+  }
+
+  serverAway(): boolean {
+    return this.snapshot?.state.serverAway === true;
+  }
+
+  /** Why the server takes this device no more. The app has stopped connecting by then. */
+  accountRefusal(): { code: string; message: string } | undefined {
+    const code = this.snapshot?.state.accountRefusal;
+    if (!code || this._authStateKind !== "signed_in") return undefined;
+    return {
+      code,
+      message: code === "disabled" ? "该账号已被停用，请重新登录。" : "这台设备已被移出账号，请重新登录。",
+    };
+  }
+
+  /** What the app still keeps of the account that refused this device. */
+  leftCopies(): LeftCopies | undefined {
+    const threads = this.accountRefusal() ? this.snapshot?.state.threads.length ?? 0 : 0;
+    if (threads === 0) return undefined;
+    return { threads, remove: async () => void (await this.dispatchAction({ kind: "deleteAccountCopies" })) };
+  }
+
+  accountSwitch(): AccountSwitch | undefined {
+    return this.snapshot?.state.settings?.accountSwitch;
+  }
+
+  async answerAccountSwitch(accept: boolean): Promise<void> {
+    await this.dispatchAction({ kind: "answerAccountSwitch", accept });
+  }
+
   async signOutDesktop(): Promise<void> {
     await this.dispatchAction({ kind: "signOut" });
   }
 
-  wakeJobs(): WakeJobRecord[] {
+  override wakeJobs(): WakeJobRecord[] {
     const raw = this.snapshot?.state.wakeJobs;
     if (!Array.isArray(raw)) return [];
     return raw.map(job => ({
@@ -2654,7 +3578,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     }));
   }
 
-  async refreshWakeJobs(machineId?: MachineId): Promise<void> {
+  override async refreshWakeJobs(machineId?: MachineId): Promise<void> {
     if (this.connection() !== "connected") {
       throw new ProtocolError("disconnected", "未连接本地守护进程或中继");
     }
@@ -2667,7 +3591,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     }
   }
 
-  async scheduleWake(input: ScheduleWakeInput): Promise<WakeJobRecord> {
+  override async scheduleWake(input: ScheduleWakeInput): Promise<WakeJobRecord> {
     if (this.connection() !== "connected") {
       throw new ProtocolError("disconnected", "未连接本地守护进程或中继");
     }
@@ -2698,7 +3622,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     return job;
   }
 
-  async pauseWake(jobId: string): Promise<void> {
+  override async pauseWake(jobId: string): Promise<void> {
     if (this.connection() !== "connected") {
       throw new ProtocolError("disconnected", "未连接本地守护进程或中继");
     }
@@ -2709,7 +3633,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     }
   }
 
-  async resumeWake(jobId: string): Promise<void> {
+  override async resumeWake(jobId: string): Promise<void> {
     if (this.connection() !== "connected") {
       throw new ProtocolError("disconnected", "未连接本地守护进程或中继");
     }
@@ -2720,7 +3644,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     }
   }
 
-  async cancelWake(jobId: string): Promise<void> {
+  override async cancelWake(jobId: string): Promise<void> {
     if (this.connection() !== "connected") {
       throw new ProtocolError("disconnected", "未连接本地守护进程或中继");
     }
@@ -2731,7 +3655,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     }
   }
 
-  async deleteWake(jobId: string): Promise<void> {
+  override async deleteWake(jobId: string): Promise<void> {
     if (this.connection() !== "connected") {
       throw new ProtocolError("disconnected", "未连接本地守护进程或中继");
     }
@@ -2763,10 +3687,15 @@ export class DesktopBridgeDataSource implements BosunDataSource {
 
   close(): void {
     this.mover.close();
+    this.previews?.source.close();
+    this.direct?.stop();
     this.closed = true;
+    clearTimeout(this.automationTimer);
+    this.lifetime.abort();
     this.abortController?.abort();
     this.listeners.clear();
     this.artifactPreviewCache.clear();
+    this.artifactSites.clear();
     this.artifactPreviewLoads.clear();
   }
 }

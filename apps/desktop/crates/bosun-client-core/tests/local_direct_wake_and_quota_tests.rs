@@ -24,7 +24,7 @@ use bosun_client_core::bosun_protocol::{
     open_command, open_grant, relay_auth_digest,
 };
 use bosun_client_core::{
-    ActionOutcome, AuthState, ClientAction, ClientEngine, ConnectionState,
+    ActionOutcome, AuthState, ClientAction, ClientEngine, ConnectionState, EngineError,
     EncryptedFileCredentialStore, LiveEngineConfig, LocalStore, ScheduleWakeInput, WakeJobView,
     CreateThreadRequest,
 };
@@ -63,6 +63,9 @@ struct MockLocalDaemonState {
     disc_seq: u64,
     claude_remaining: f64,
     cleanup_after: String,
+    /// The agents turned off, and how often that changed.
+    disabled: Vec<String>,
+    runtime_revision: u64,
 }
 
 impl MockLocalDaemonState {
@@ -80,6 +83,8 @@ impl MockLocalDaemonState {
             disc_seq: 1,
             claude_remaining: 0.42,
             cleanup_after: "2h".into(),
+            disabled: Vec::new(),
+            runtime_revision: 1,
         }
     }
 
@@ -96,6 +101,10 @@ impl MockLocalDaemonState {
             "os": "macOS",
             "at": now,
             "workspaceCleanup": { "after": self.cleanup_after, "bytes": 0 },
+            "machineSettings": {
+                "runtimePreferences": { "revision": self.runtime_revision, "disabled": self.disabled },
+                "usageConsent": { "decided": true, "allowedRuntimes": ["claude", "codex", "agy"], "revision": 4 }
+            },
             "runtimes": [
                 {
                     "id": "claude",
@@ -127,6 +136,7 @@ impl MockLocalDaemonState {
                     "login": "logged_in",
                     "healthy": true,
                     "version": "1.5.0",
+                    "turnUsage": [{ "thread": "", "day": "2026-01-01", "at": now, "input": 3, "output": 4, "cached": 0 }],
                     "quotaGroups": [
                         {
                             "key": "gemini",
@@ -501,8 +511,29 @@ fn spawn_mock_local_relay(
                                             "reason": "applied",
                                         })
                                     }
+                                    "machine_usage_consent_set" if body["ifRevision"] == 4 => json!({
+                                        "op": "command_result",
+                                        "replyTo": env.id,
+                                        "outcome": "accepted",
+                                        "disposition": "applied",
+                                    }),
                                     "workspace_cleanup_settings" => {
                                         guard.cleanup_after = body["after"].as_str().unwrap().into();
+                                        extra_disc = Some(guard.build_disc_envelope());
+                                        json!({
+                                            "op": "command_result",
+                                            "replyTo": env.id,
+                                            "outcome": "accepted",
+                                            "disposition": "applied",
+                                        })
+                                    }
+                                    "machine_runtime_set" if body["ifRevision"] == guard.runtime_revision => {
+                                        let runtime = body["runtime"].as_str().unwrap().to_owned();
+                                        guard.disabled.retain(|id| *id != runtime);
+                                        if body["enabled"] == false {
+                                            guard.disabled.push(runtime);
+                                        }
+                                        guard.runtime_revision += 1;
                                         extra_disc = Some(guard.build_disc_envelope());
                                         json!({
                                             "op": "command_result",
@@ -648,6 +679,8 @@ async fn local_direct_mode_wake_crud_restart_readback_and_structured_quota_windo
             machine_id: daemon_device_id.clone(),
             project_id: Some("prj_local".into()),
             workspace_mode: WorkspaceMode::MainDir,
+            base: None,
+            worktree: None,
             runtime: RuntimeId::Claude,
             model: None,
             permission_mode: PermissionMode::AutoEdit,
@@ -657,6 +690,9 @@ async fn local_direct_mode_wake_crud_restart_readback_and_structured_quota_windo
             role: None,
             home: None,
             successor: None,
+            brief: None,
+            ticket: None,
+            tickets: vec![],
         }))
         .await
         .expect("the local daemon accepts the thread id");
@@ -699,6 +735,31 @@ async fn local_direct_mode_wake_crud_restart_readback_and_structured_quota_windo
         .expect("set workspace cleanup");
     assert_eq!(daemon_state.lock().unwrap().cleanup_after, "6h");
     assert_eq!(cleanup().as_deref(), Some("6h"));
+
+    // So does the switch of an agent, with the revision the user saw. An older revision is refused, and only
+    // settings can be sent as a setting.
+    let claude_on = || {
+        let st = engine1.state();
+        let machine = st.machines.iter().find(|m| m.id == daemon_device_id).unwrap();
+        machine.runtimes.iter().find(|r| r.id == RuntimeId::Claude).unwrap().enabled
+    };
+    let switch = |enabled| ClientAction::SetRuntimeEnabled {
+        machine_id: daemon_device_id.clone(),
+        runtime: RuntimeId::Claude,
+        enabled,
+    };
+    engine1.dispatch(switch(false)).await.expect("turn an agent off");
+    assert_eq!(daemon_state.lock().unwrap().disabled, ["claude"]);
+    assert!(!claude_on());
+    engine1.dispatch(switch(true)).await.expect("turn it on again");
+    assert!(daemon_state.lock().unwrap().disabled.is_empty());
+    assert!(claude_on());
+    let change = |command| ClientAction::ChangeMachine { machine_id: daemon_device_id.clone(), command };
+    let stale = json!({ "op": "machine_runtime_set", "runtime": "claude", "enabled": false, "ifRevision": 1 });
+    assert!(engine1.dispatch(change(stale)).await.is_err());
+    let other = json!({ "op": "wake_list" });
+    assert!(matches!(engine1.dispatch(change(other)).await, Err(EngineError::InvalidInput(_))));
+    assert!(claude_on());
 
     // Verify Track 2: Real Wake/Cron CRUD over local-relay.sock
     let created1 = match engine1
@@ -917,4 +978,103 @@ async fn local_direct_mode_wake_crud_restart_readback_and_structured_quota_windo
 
     engine2.disconnect_relay();
     server_handle.abort();
+}
+
+fn local_engine(root: &std::path::Path, socket_dir: &std::path::Path) -> ClientEngine {
+    let data_dir = root.join("client-data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let cred_key = root.join("cred.key");
+    std::fs::write(&cred_key, [42u8; 32]).unwrap();
+    ClientEngine::new_live(LiveEngineConfig {
+        credentials: Arc::new(
+            EncryptedFileCredentialStore::open_with_key_file(&data_dir, &cred_key).unwrap(),
+        ),
+        data_dir: Some(data_dir),
+        local_socket_dir: Some(socket_dir.to_path_buf()),
+        local_daemon_home: Some(root.join("daemon-home")),
+        bundled_cli_bin: Some(root.join("no-such-bosun")),
+        ..LiveEngineConfig::default()
+    })
+    .unwrap()
+}
+
+fn local_machine_code(err: &EngineError) -> &str {
+    match err {
+        EngineError::LocalMachine { code } => code,
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn local_use_needs_no_account_and_the_next_launch_returns_to_it() {
+    let tmp = TempDirGuard::new("bosun_local_use");
+    let engine = local_engine(&tmp.0, &tmp.0);
+    assert_eq!(engine.state().auth_state, AuthState::SignedOut);
+    let missing = engine.dispatch(ClientAction::StartLocalUse).await.unwrap_err();
+    assert_eq!(local_machine_code(&missing), "local_cli_missing");
+    assert_eq!(engine.state().auth_state, AuthState::SignedOut);
+
+    let daemon = Arc::new(Mutex::new(MockLocalDaemonState::new()));
+    let device = daemon.lock().unwrap().daemon.device.clone();
+    let server = spawn_mock_local_relay(tmp.0.join("local-relay.sock"), Arc::clone(&daemon));
+    engine.dispatch(ClientAction::StartLocalUse).await.unwrap();
+    engine.dispatch(ClientAction::StartLocalUse).await.expect("a second press changes nothing");
+    let shows_machine = |engine: &ClientEngine| {
+        engine.state().machines.iter().any(|m| m.id == device && m.is_local && m.online)
+    };
+    assert!(wait_until(Duration::from_secs(3), || shows_machine(&engine)).await);
+    assert_eq!(engine.state().auth_state, AuthState::LocalOnly);
+
+    engine
+        .dispatch(ClientAction::SetRuntimeEnabled {
+            machine_id: device.clone(),
+            runtime: RuntimeId::Codex,
+            enabled: false,
+        })
+        .await
+        .unwrap();
+    assert!(daemon.lock().unwrap().received_ops.iter().any(|op| op == "machine_runtime_set"));
+
+    let machine = engine.state().machines.into_iter().find(|m| m.id == device).unwrap();
+    assert_eq!(machine.reported.as_ref().unwrap()["machineSettings"]["usageConsent"]["revision"], 4);
+    let agy = machine.runtimes.iter().find(|rt| rt.id == RuntimeId::Agy).unwrap();
+    assert_eq!(agy.reported_usage.as_ref().unwrap()["turnUsage"][0]["output"], 4);
+    engine
+        .dispatch(ClientAction::ChangeMachine {
+            machine_id: device.clone(),
+            command: json!({
+                "op": "machine_usage_consent_set",
+                "allowedRuntimes": ["claude"],
+                "ifRevision": 4,
+                "expiresAt": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + 60_000,
+            }),
+        })
+        .await
+        .unwrap();
+    assert!(daemon.lock().unwrap().received_ops.iter().any(|op| op == "machine_usage_consent_set"));
+
+    assert!(!engine.state().settings.agent_setup_done);
+    engine.dispatch(ClientAction::FinishAgentSetup).await.unwrap();
+    assert!(engine.state().settings.agent_setup_done);
+    engine.disconnect_relay();
+    drop(engine);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let again = local_engine(&tmp.0, &tmp.0);
+    assert_eq!(again.state().auth_state, AuthState::LocalOnly);
+    assert!(again.state().settings.agent_setup_done);
+    again.resume_local_use().await;
+    assert!(wait_until(Duration::from_secs(3), || shows_machine(&again)).await);
+    assert!(again.state().toasts.is_empty());
+
+    // The daemon answers only the app that set it up.
+    let other = TempDirGuard::new("bosun_local_use_other");
+    let refused = local_engine(&other.0, &tmp.0);
+    let err = refused.dispatch(ClientAction::StartLocalUse).await.unwrap_err();
+    assert_eq!(local_machine_code(&err), "local_in_use");
+    refused.resume_local_use().await;
+    assert_eq!(refused.state().auth_state, AuthState::SignedOut);
+
+    again.disconnect_relay();
+    server.abort();
 }

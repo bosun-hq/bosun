@@ -1,0 +1,24 @@
+[
+  {
+    "mode": "device",
+    "account": "acc_ybndrfg8ejkmcpqxot1uwisza3",
+    "device": "dev_ybndrfg8ejkmcpqxot1uwisza3",
+    "challenge": {
+      "nonce": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+      "relay": "https://relay.example.test",
+      "at": 1765000000000
+    },
+    "digest": "MUc4HiEOzzIkPXfmIwb67QgPkDjthkaYqpI3Hg6L_As"
+  },
+  {
+    "mode": "recovery",
+    "account": "acc_ybndrfg8ejkmcpqxot1uwisza3",
+    "device": "dev_ybndrfg8ejkmcpqxot1uwisza3",
+    "challenge": {
+      "nonce": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+      "relay": "https://relay.example.test",
+      "at": 1765000000000
+    },
+    "digest": "TwoLTiBcNBdIGICukYxF0679-h3AkulXnxj6oP60jFM"
+  }
+]

@@ -257,7 +257,7 @@ impl Places {
             let project = self.projects.iter().find(|known| known.id == *project);
             return Place { cwd: project.map(|_| real), project, candidate: None };
         }
-        if files::validate_project_path(&real, &user_home(), &self.bosun_home).is_err() {
+        if !files::may_show_folder(&real, &user_home(), &self.bosun_home) {
             return Place::default();
         }
         let project = closest(&self.projects, &real, |known| &known.path);
@@ -696,7 +696,7 @@ async fn continue_import(session: &EngineSession, shared: &EngineShared, body: &
         return Err("runtime_unavailable");
     }
 
-    let mode = strictest_mode(PermissionMode::ApprovalRequired, shared.permissions.mode_cap());
+    let mode = strictest_mode(PermissionMode::AutoEdit, shared.permissions.mode_cap());
     let mut genesis = build_thread_genesis_record(&ThreadGenesisInput {
         writer: shared.identity.device.clone(),
         machine: shared.identity.device.clone(),

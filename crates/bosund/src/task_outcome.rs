@@ -158,8 +158,8 @@ fn diff_lines(diff: &str) -> (u64, u64) {
     (added, removed)
 }
 
-/// Adds how much the child edited, without paths or patch contents.
-fn with_edits(text: &str, records: &[Value]) -> String {
+/// Adds how much the child edited, without patch contents, and `conflict` with another task.
+fn with_edits(text: &str, records: &[Value], conflict: Option<&str>) -> String {
     let mut paths = HashSet::new();
     let (mut added, mut removed, mut complete) = (0, 0, true);
     for data in records {
@@ -187,7 +187,10 @@ fn with_edits(text: &str, records: &[Value]) -> String {
     }
     let files = if paths.len() == 1 { "file" } else { "files" };
     let lines = if complete { format!(" (+{added} / −{removed})") } else { String::new() };
-    let summary = format!("Recorded edits: {} {files}{lines}.", paths.len());
+    let mut summary = format!("Recorded edits: {} {files}{lines}.", paths.len());
+    if let Some(conflict) = conflict {
+        summary = format!("{conflict}\n\n{summary}");
+    }
     if text.is_empty() {
         return summary;
     }
@@ -195,23 +198,36 @@ fn with_edits(text: &str, records: &[Value]) -> String {
     format!("{}{tail}", cut_utf8(text, MAX_RESULT_BYTES - tail.len()))
 }
 
-/// The latest completed version of every file change in the child thread.
-fn file_changes(shared: &EngineShared, thread: &str) -> Vec<Value> {
+/// What a child thread recorded: its file changes in the order they began, and when its records began and ended.
+pub(crate) struct Changes {
+    pub(crate) items: Vec<Value>,
+    pub(crate) span: Option<(i64, i64)>,
+}
+
+/// Reads the latest completed version of every file change in the child thread.
+pub(crate) fn read_changes(shared: &EngineShared, thread: &str) -> Changes {
     let epoch = shared.events.head(thread).ok().flatten().map_or(0, |head| head.epoch);
-    let mut items: BTreeMap<String, Value> = BTreeMap::new();
-    for page in shared.events.record_pages(thread).map_while(Result::ok) {
-        for record in page {
-            if record.epoch != epoch || !record.payload_json.contains("\"file_change\"") {
-                continue;
-            }
-            if let Ok(body) = serde_json::from_str::<RecordBody>(&record.payload_json) {
-                if body.kind == "file_change" && body.status == "completed" {
-                    items.insert(body.item, body.data);
+    let mut items: Vec<(String, Value)> = Vec::new();
+    let mut span: Option<(i64, i64)> = None;
+    for record in shared.events.record_pages(thread).map_while(Result::ok).flatten() {
+        if record.epoch != epoch {
+            continue;
+        }
+        let at = record.appended_at;
+        span = Some(span.map_or((at, at), |(first, last)| (first.min(at), last.max(at))));
+        if !record.payload_json.contains("\"file_change\"") {
+            continue;
+        }
+        if let Ok(body) = serde_json::from_str::<RecordBody>(&record.payload_json) {
+            if body.kind == "file_change" && body.status == "completed" {
+                match items.iter_mut().find(|(item, _)| *item == body.item) {
+                    Some((_, data)) => *data = body.data,
+                    None => items.push((body.item, body.data)),
                 }
             }
         }
     }
-    items.into_values().collect()
+    Changes { items: items.into_iter().map(|(_, data)| data).collect(), span }
 }
 
 /// Another message is waiting for the child, so its work goes on with the next turn.
@@ -228,6 +244,25 @@ pub(crate) fn is_cancelled(shared: &EngineShared, thread: &str, attempt: &str) -
             task.child_thread == thread && task.attempt_id == attempt && task.state == TaskState::Cancelled
         })
     })
+}
+
+/// The turn of a subtask that was called off is over, and nothing of it runs any more.
+pub(crate) fn stop_ended(shared: &EngineShared, thread: &str, attempt: &str) {
+    let Some(orch) = shared.current_orchestrator() else { return };
+    let Some(task) = orch.list_tasks().into_iter().find(|task| {
+        task.child_thread == thread && task.attempt_id == attempt && task.state == TaskState::Cancelled
+    }) else {
+        return;
+    };
+    if task.source_machine == shared.identity.device {
+        emit_task_card_if_tracked(shared, &orch, &task);
+    } else {
+        shared.send_task_ack_to_source(shared.thread_route(thread), &task.source_machine, &cancelled_ack(&task));
+    }
+}
+
+pub(crate) fn cancelled_ack(task: &SubtaskRecord) -> Value {
+    json!({ "op": "task_ack", "task": task.task_id, "attempt": task.attempt_id, "state": "cancelled" })
 }
 
 /// The end of a turn that did not settle its task, because another message waited.
@@ -336,7 +371,11 @@ pub(crate) fn finish_turn(shared: &EngineShared, thread: &str, run: &str, item: 
     }
     let (phase, state, failure, text, json) = match end {
         TurnEnd::Completed(text) => match contract(shared, &task.attempt_id) {
-            None => (TaskPhase::Done, "done", None, with_edits(text, &file_changes(shared, thread)), None),
+            None => {
+                let changes = read_changes(shared, thread);
+                let conflict = crate::edit_conflicts::note(shared, &orch, &task, &changes);
+                (TaskPhase::Done, "done", None, with_edits(text, &changes.items, conflict.as_deref()), None)
+            }
             Some(contract) => match structured_result(shared, &task, run, contract) {
                 Ok(json) => (TaskPhase::Done, "done", None, json.text(thread), Some(json)),
                 Err(message) => {
@@ -455,12 +494,12 @@ mod tests {
     fn a_result_names_the_recorded_edits_within_its_size_limit() {
         let diff = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1,2 @@\n-a\n+b\n+c";
         let one = json!({ "changes": [{ "path": "x", "diff": diff }] });
-        assert_eq!(with_edits("ok", &[one.clone()]), "ok\n\nRecorded edits: 1 file (+2 / −1).");
+        assert_eq!(with_edits("ok", &[one.clone()], None), "ok\n\nRecorded edits: 1 file (+2 / −1).");
         let counted = json!({ "changes": [{ "path": "y", "additions": 3, "deletions": 0 }] });
-        assert_eq!(with_edits("", &[one.clone(), counted]), "Recorded edits: 2 files (+5 / −1).");
-        assert_eq!(with_edits("ok", &[json!({ "changes": [{ "path": "z" }] })]), "ok\n\nRecorded edits: 1 file.");
-        assert_eq!(with_edits("ok", &[]), "ok");
-        let long = with_edits(&"é".repeat(MAX_RESULT_BYTES), &[one]);
+        assert_eq!(with_edits("", &[one.clone(), counted], None), "Recorded edits: 2 files (+5 / −1).");
+        assert_eq!(with_edits("ok", &[json!({ "changes": [{ "path": "z" }] })], None), "ok\n\nRecorded edits: 1 file.");
+        assert_eq!(with_edits("ok", &[], None), "ok");
+        let long = with_edits(&"é".repeat(MAX_RESULT_BYTES), &[one], None);
         assert!(long.len() <= MAX_RESULT_BYTES && long.ends_with("(+2 / −1)."));
     }
 }

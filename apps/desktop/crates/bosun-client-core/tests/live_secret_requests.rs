@@ -498,7 +498,7 @@ async fn live_secret_requests_are_projected_sealed_to_the_machine_and_never_fake
                             new_bodies.push(unbound);
                             accepted.clone()
                         }
-                        "secret_provide" | "secret_decline" => {
+                        "secret_provide" | "secret_decline" | "secret_delete" => {
                             // bosund `applyAuthorized`: only these fields, then request checks.
                             let mut allowed = vec!["op", "thread", "item", "request", "bind", "origin"];
                             if op == "secret_provide" {
@@ -527,8 +527,22 @@ async fn live_secret_requests_are_projected_sealed_to_the_machine_and_never_fake
                                 }
                                 None => rejected("stale_secret"),
                                 Some((&id, _)) if id == "sec_expired" => rejected("expired"),
-                                Some((&id, _)) if !waiting.contains(id) => {
+                                Some((&id, _)) if op != "secret_delete" && !waiting.contains(id) => {
                                     rejected("already_resolved")
+                                }
+                                Some((&id, spec)) if op == "secret_delete" => {
+                                    new_bodies.push(secret_record(
+                                        id,
+                                        spec,
+                                        "cancelled",
+                                        7_000,
+                                        json!({
+                                            "reason": "deleted",
+                                            "resolution": { "by": client_dev, "at": 5_000, "delivery": "use", "deleteAt": 9_000 },
+                                        }),
+                                        &machine_for_server.device,
+                                    ));
+                                    accepted.clone()
                                 }
                                 Some((&id, spec)) if op == "secret_decline" => {
                                     waiting.remove(id);
@@ -681,6 +695,8 @@ async fn live_secret_requests_are_projected_sealed_to_the_machine_and_never_fake
             machine_id: machine_id.device.clone(),
             project_id: None,
             workspace_mode: WorkspaceMode::Scratch,
+            base: None,
+            worktree: None,
             runtime: RuntimeId::Claude,
             model: None,
             permission_mode: PermissionMode::AutoEdit,
@@ -690,6 +706,9 @@ async fn live_secret_requests_are_projected_sealed_to_the_machine_and_never_fake
             role: None,
             home: None,
             successor: None,
+            brief: None,
+            ticket: None,
+            tickets: vec![],
         }))
         .await
         .unwrap();
@@ -729,6 +748,7 @@ async fn live_secret_requests_are_projected_sealed_to_the_machine_and_never_fake
             ttl_secs,
             delivered_mode,
             ts_ms,
+            ..
         } => {
             assert_eq!(id, "itm_sec_use");
             assert_eq!(request_id, "sec_use");
@@ -1058,18 +1078,12 @@ async fn live_secret_requests_are_projected_sealed_to_the_machine_and_never_fake
     // 8. Later records of the machine move the cards on. A cancelled record carries its
     //    cancellation code in `reason`; the card keeps the description it had.
     let requests = machine_requests();
-    publish_tx
-        .send(secret_record(
-            "sec_use",
-            &requests["sec_use"],
-            "cancelled",
-            7_000,
-            json!({
-                "reason": "deleted",
-                "resolution": { "by": client_id.device, "at": 5_000, "delivery": "use", "deleteAt": 9_000 },
-            }),
-            &machine_id.device,
-        ))
+    engine
+        .dispatch(ClientAction::DeleteSecret {
+            thread_id: thread_id.clone(),
+            request_id: "sec_use".into(),
+        })
+        .await
         .unwrap();
     publish_tx
         .send(secret_record(
@@ -1082,7 +1096,7 @@ async fn live_secret_requests_are_projected_sealed_to_the_machine_and_never_fake
         ))
         .unwrap();
     wait_until("the deleted and expired records", || {
-        card_status(&engine, &thread_id, "sec_use").0 == SecretRequestStatus::Deleted
+        matches!(secret_card(&engine, &thread_id, "sec_use"), Some(TimelineItemView::SecretRequest { status: SecretRequestStatus::Deleted, ts_ms: 7_000, delete_at: Some(9_000), .. }))
             && card_status(&engine, &thread_id, "sec_expired").0 == SecretRequestStatus::Cancelled
     })
     .await;
@@ -1091,7 +1105,9 @@ async fn live_secret_requests_are_projected_sealed_to_the_machine_and_never_fake
         ("sec_expired", "Asked half an hour ago"),
     ] {
         match secret_card(&engine, &thread_id, request_id).unwrap() {
-            TimelineItemView::SecretRequest { description: shown, .. } => {
+            TimelineItemView::SecretRequest { description: shown, cancel_reason, .. } => {
+                let reason = if request_id == "sec_use" { "deleted" } else { "expired" };
+                assert_eq!(cancel_reason.as_deref(), Some(reason));
                 assert_eq!(shown, description, "{request_id} keeps its description")
             }
             other => panic!("unexpected card {other:?}"),

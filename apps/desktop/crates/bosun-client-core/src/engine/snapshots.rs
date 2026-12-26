@@ -126,7 +126,7 @@ pub(super) fn take_record(
         Some(Start::Loading { .. }) => false,
         Some(Start::Asked(asked)) => raw["seq"] == 1 && asked.is_none_or(|asked| asked == epoch),
         // The first records can wait for their key, and then the others wait for them.
-        Some(Start::FullHistory) if !d.pending_records.iter().any(|(id, _)| id == thread) => false,
+        Some(Start::FullHistory) if !d.pending_records.contains(thread) => false,
         _ => return false,
     };
     if !is_start {
@@ -419,7 +419,7 @@ fn install(
         admit_meta_envelope(d, store_mutex, &proof, digest);
     }
     recompute_thread_unread_from_meta(d, thread);
-    sync_keep_awake(d);
+    let _ = sync_keep_awake(d);
 }
 
 /// A snapshot lists items by first appearance. The timeline shows a message that waited in the queue where it was sent

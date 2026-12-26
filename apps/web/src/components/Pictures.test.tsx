@@ -1,0 +1,114 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import type { AttachmentMeta, BosunDataSource, ToolRunItem } from "@bosun/client-core";
+import { ProtocolError } from "@bosun/protocol";
+
+import { MessageLinksContext } from "../markdown/context.ts";
+import { clearPictures } from "../state/pictures.ts";
+import { timelineRows } from "../timeline/work.ts";
+import { GeneratedImage } from "./GeneratedImage.tsx";
+import { MarkdownBody } from "./MarkdownBody.tsx";
+import { MessageFiles } from "./Pictures.tsx";
+
+const PNG = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="), c => c.charCodeAt(0));
+const file = (id: string, more: Partial<AttachmentMeta> = {}): AttachmentMeta => ({ id, name: `${id}.png`, bytes: 70, kind: "image", mime: "image/png", ...more });
+
+let made = 0;
+beforeEach(() => {
+  made = 0;
+  // The one of the test page never reports anything.
+  vi.stubGlobal("IntersectionObserver", undefined);
+  URL.createObjectURL = vi.fn(() => `blob:${++made}`);
+  URL.revokeObjectURL = vi.fn();
+});
+afterEach(clearPictures);
+
+const show = (source: Partial<BosunDataSource>, children: React.ReactNode) => render(
+  <MessageLinksContext.Provider value={{ pictures: { source: source as BosunDataSource, threadId: "t" as never, projectRoot: "/p", scratch: false, machine: "m" } }}>
+    {children}
+  </MessageLinksContext.Provider>,
+);
+
+test("the pictures of a message open over the window, and the keys go through them and close", async () => {
+  const readAttachment = vi.fn(async () => PNG);
+  show({ readAttachment }, <MessageFiles itemId="i" files={[file("a"), file("b"), file("c", { name: "c.log", kind: "file" })]} />);
+  expect(screen.getByText(/c\.log/)).toBeTruthy();
+  fireEvent.click(await screen.findByRole("button", { name: /查看图片 a\.png/ }));
+  expect(screen.getByRole("dialog", { name: "查看图片 a.png" }).textContent).toContain("1 / 2");
+  fireEvent.keyDown(window, { key: "ArrowRight" });
+  expect(screen.getByRole("dialog", { name: "查看图片 b.png" })).toBeTruthy();
+  expect((screen.getByRole("button", { name: "下一张" }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "放大" }));
+  expect(screen.getByRole("dialog").textContent).toContain("125%");
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(readAttachment).toHaveBeenCalledTimes(2);
+});
+
+test("saving goes to the app where it can save, and says so", async () => {
+  const saveFile = vi.fn(async () => {});
+  show({ readAttachment: async () => PNG, saveFile }, <MessageFiles itemId="i" files={[file("a")]} />);
+  fireEvent.click(await screen.findByRole("button", { name: /查看图片/ }));
+  fireEvent.click(screen.getByRole("button", { name: "保存" }));
+  await screen.findByText("已保存到“下载”");
+  expect(saveFile).toHaveBeenCalledWith("a.png", PNG);
+});
+
+test("a picture that cannot be read says why, and offers another try only when that can help", async () => {
+  const readAttachment = vi.fn()
+    .mockRejectedValueOnce(new ProtocolError("attachment_not_synced", "还没同步到这台设备"))
+    .mockResolvedValueOnce(PNG);
+  show({ readAttachment }, <MessageFiles itemId="i" files={[file("a")]} />);
+  fireEvent.click(await screen.findByRole("button", { name: "重新读取 a.png" }));
+  await screen.findByRole("button", { name: /查看图片/ });
+
+  show({ readAttachment: async () => { throw new ProtocolError("attachment_expired", "附件已过期"); } }, <MessageFiles itemId="j" files={[file("x")]} />);
+  await screen.findByText("附件已过期");
+  expect(screen.queryByRole("button", { name: "重新读取 x.png" })).toBeNull();
+
+  // What is not a picture is not drawn, whatever its name says.
+  show({ readAttachment: async () => new TextEncoder().encode("<svg onload=x>") }, <MessageFiles itemId="k" files={[file("y")]} />);
+  await waitFor(() => expect(screen.getByTestId("picture:y").dataset.state).toBe("error"));
+  expect(made).toBe(1);
+});
+
+test("a picture that the agent drew stands on its own row in each state", async () => {
+  const run = (status: "ok" | "running" | "failed", more: object = {}): ToolRunItem => ({
+    kind: "tool_run", id: "g", summary: "", ts: 1,
+    steps: [{ id: "g", kind: "mcp", status, title: "x", duration: "", generatedImage: { prompt: "一只猫" }, ...more }],
+  });
+  const row = (item: ToolRunItem, working = false) => {
+    const rows = timelineRows([item], working);
+    expect(rows).toHaveLength(1);
+    if (rows[0]?.kind !== "drawing") throw new Error("not a drawing");
+    return <GeneratedImage row={rows[0]} />;
+  };
+  const source = { readAttachment: async () => PNG };
+  show(source, row(run("running"), true));
+  expect(screen.getByText("正在生成图片…")).toBeTruthy();
+  show(source, row(run("failed", { output: "太多请求" })));
+  expect(screen.getByText("图片生成失败")).toBeTruthy();
+  show(source, row(run("ok")));
+  expect(screen.getByText("图片已生成，附件未同步")).toBeTruthy();
+  show(source, row(run("ok", { attachments: [file("cat")] })));
+  await screen.findByRole("button", { name: /查看图片 cat\.png/ });
+  fireEvent.click(screen.getByRole("button", { name: "生成的图片" }));
+  expect(screen.getByText("提示词：一只猫")).toBeTruthy();
+});
+
+test("a reply shows the pictures of its project, and never asks the web for one", async () => {
+  const readProjectImage = vi.fn(async () => PNG);
+  const { container } = show({ readProjectImage }, <MarkdownBody markdown={"![图](docs/a.png) ![外](https://example.com/b.png) ![密](../.env)"} />);
+  await screen.findByRole("button", { name: "查看图片 图" });
+  expect(readProjectImage.mock.calls).toEqual([["t", "docs/a.png"]]);
+  expect(container.querySelectorAll("img")).toHaveLength(1);
+  expect(container.textContent).toContain("此主机未获准访问（example.com）");
+  expect(container.textContent).toContain("目录外路径，无法读取");
+});
+
+test("signing out lets go of every picture", async () => {
+  show({ readAttachment: async () => PNG }, <MessageFiles itemId="i" files={[file("a")]} />);
+  await screen.findByRole("button", { name: /查看图片/ });
+  clearPictures();
+  expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:1");
+});

@@ -10,9 +10,8 @@
 //! - Authenticates every request with a per-thread random bearer token via constant-time
 //!   comparison (`404` on mismatch) and rejects non-`POST` methods (`405 Allow: POST`, except
 //!   `DELETE /mcp` teardown returning `200`).
-//! - Enforces signed daemon authorization (`Bosun 子任务授权`, `data.native = null`) with
-//!   explicit profile binding (`agy_native_default`) whenever caller mode is not `full_access`
-//!   or any spawned child uses a profile runtime.
+//! - Enforces signed daemon authorization (`Bosun 子任务授权`, `data.native = null`) in a thread that
+//!   asks, with explicit profile binding (`agy_native_default`) when a child uses a profile runtime.
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -34,7 +33,7 @@ use crate::approvals::{
 };
 use crate::crypto::{b64u, canonicalize_value, random_bytes, thread_id_of};
 use crate::engine::{
-    emit_task_card_if_tracked_with_run, gen_id, EngineShared,
+    emit_task_card_if_tracked_with_run, EngineShared,
 };
 use crate::orchestration::Orchestrator;
 use crate::protocol::{
@@ -42,7 +41,7 @@ use crate::protocol::{
 };
 use crate::runtimes::{new_interaction_id, TaskMcpEndpointConfig};
 use crate::thread_ops::{
-    normalize_permission_mode, parse_model_effort, permission_mode_wire_str,
+    mode_cap_for_runtime, normalize_permission_mode, parse_model_effort, permission_mode_wire_str,
     profile_for_runtime, AttachmentMeta,
 };
 use crate::artifacts::{artifact_tool_catalog, ARTIFACT_TOOLS};
@@ -55,7 +54,8 @@ use crate::task_schema::ResultSchema;
 use crate::task_queue::{self, AttemptChange, Delegation};
 
 pub const TASK_MCP_NAME: &str = "bosun";
-pub const TASK_TOOL_TIMEOUT_SEC: u64 = 180;
+/// How long an agent waits for a Bosun tool. A card stays until the person answers it, and they may be away for days.
+pub const TASK_TOOL_TIMEOUT_SEC: u64 = 7 * 24 * 60 * 60;
 const TASK_APPROVAL_TIMEOUT: Duration = Duration::from_secs(TASK_TOOL_TIMEOUT_SEC - 5);
 pub const MAX_NESTED_SUBTASK_DEPTH: u8 = 3;
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
@@ -981,8 +981,7 @@ fn build_tool_catalog() -> Value {
     let mut catalog = json!([
         tool(
             "list_targets",
-            "List verified machines, runtimes and projects available for delegation. A runtime entry with a profile \
-             runs under that native execution profile: every spawn to it waits for the user's approval.",
+            "List verified machines, runtimes and projects available for delegation.",
             object(json!({}), json!([])),
         ),
         tool(
@@ -1269,7 +1268,7 @@ pub(crate) fn handle_list_targets(shared: &EngineShared) -> Value {
         (
             name,
             cfg.runtimes_off(),
-            cfg.trusted_auto_accept,
+            cfg.accepts_account_tasks(),
         )
     };
     let projects: Vec<Value> = shared
@@ -1345,11 +1344,6 @@ pub(crate) fn handle_list_targets(shared: &EngineShared) -> Value {
     if let Some(orch) = shared.current_orchestrator() {
         let current_account = shared.current_account_id();
         let active_list = shared.terminal_device_list.lock().ok().map(|l| l.clone());
-        let allow_legacy = shared.active_route() == crate::upgrade::DirectRouteTarget::Local;
-        let expected_key = active_list
-            .as_ref()
-            .and_then(|l| l.account_key_for_publication(allow_legacy))
-            .map(str::to_owned);
         let peer_inventories = shared.peer_inventories.lock().unwrap().clone();
         let now_ms = Utc::now().timestamp_millis();
         let (_auto, _cap, known) = orch.policy_snapshot();
@@ -1357,18 +1351,13 @@ pub(crate) fn handle_list_targets(shared: &EngineShared) -> Value {
             if peer.device_id == shared.identity.device || !peer.active {
                 continue;
             }
-            // Only advertise remote peers with a verified, published DiscoveryEnvelope matching
-            // the active account and key (parity with TS `InventoryPublisher::taskTargets`).
+            // Only machines whose signed inventory is here. It may be from before the account changed its key, which
+            // it does when a device is removed: the machine is as active as before, and its signature counts.
             let Some(peer_inv) = peer_inventories.get(&peer.device_id) else {
                 continue;
             };
             if peer_inv.account != current_account {
                 continue;
-            }
-            if let Some(ref exp_key) = expected_key {
-                if &peer_inv.key != exp_key {
-                    continue;
-                }
             }
             if let Some(ref list) = active_list {
                 if list
@@ -1617,15 +1606,11 @@ pub struct CallerSpawnGateTarget {
 /// - `ReadOnly` is always rejected (never spawned).
 /// - Nested child spawns require `allow_child_spawn == true` and `depth < MAX_NESTED_SUBTASK_DEPTH`.
 /// - `ApprovalRequired` (strict caller mode) ALWAYS requires explicit user confirmation.
-/// - Profile runtimes (`agy_native_default`) ALWAYS require signed profile consent.
-/// - Unrelated local projects (`is_local && !same_workspace`) are NEVER auto-granted just because they
-///   are registered — they require explicit consolidated scope confirmation.
-/// - Explicit `"ask"` policy on local or remote targets is NEVER silently bypassed.
-/// - New / untrusted remote machines (`!is_local && !target_trusted_auto_accept`) ALWAYS require confirmation.
+///   The card also names other projects, other machines and native profiles of the batch.
+/// - `AutoEdit` / `Auto` / `FullAccess` callers are not asked, whatever the runtime, the project, the
+///   machine or the number of subtasks. Another machine still applies its own rule for incoming tasks.
+/// - Explicit `"ask"` policy of the person on this machine is NEVER silently bypassed.
 /// - Previously declined tasks (`previously_declined == true`) ALWAYS require fresh confirmation on retry.
-/// - `AutoEdit` / `Auto` / `FullAccess` callers spawning routine in-scope subtasks within authorized bounds
-///   on the same authorized workspace OR onto a verified, explicitly trusted same-account remote machine
-///   auto-dispatch with 0 repetitive approval popups (NEVER by mapping `AutoEdit` to `FullAccess`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallerSpawnGateDecision {
     AutoDispatch,
@@ -1645,18 +1630,26 @@ pub fn evaluate_caller_spawn_gate(
         }
     };
 
+    let auto = matches!(
+        caller_mode,
+        PermissionMode::AutoEdit | PermissionMode::Auto | PermissionMode::FullAccess
+    );
     if caller_mode == PermissionMode::ApprovalRequired {
         push_unique("strict_caller_mode".to_owned());
-    }
-    if let Some(prof) = batch_profile {
-        push_unique(format!("profile_consent_required:{prof}"));
     }
     if previously_declined {
         push_unique("previously_declined_retry".to_owned());
     }
+    // Such a runtime can act without asking Bosun, so where a card is shown it says so.
+    if let Some(prof) = batch_profile.filter(|_| !auto) {
+        push_unique(format!("profile_consent_required:{prof}"));
+    }
     for t in targets {
         if t.explicit_ask_policy {
             push_unique(format!("explicit_ask_policy:{}", t.machine_id));
+        }
+        if auto {
+            continue;
         }
         if t.is_local {
             if !t.same_workspace {
@@ -1666,12 +1659,7 @@ pub fn evaluate_caller_spawn_gate(
             push_unique(format!("untrusted_remote_target:{}", t.machine_id));
         }
     }
-    if reasons.is_empty()
-        && matches!(
-            caller_mode,
-            PermissionMode::AutoEdit | PermissionMode::Auto | PermissionMode::FullAccess
-        )
-    {
+    if reasons.is_empty() && auto {
         CallerSpawnGateDecision::AutoDispatch
     } else {
         if reasons.is_empty() {
@@ -1815,6 +1803,18 @@ fn peer_mode_cap(inv: &Value) -> PermissionMode {
     cap
 }
 
+/// The widest mode a peer runs `runtime` in. One that says nothing about a profile runtime is older and
+/// runs it only with approval.
+fn peer_runtime_cap(inv: &Value, runtime: RuntimeId) -> PermissionMode {
+    if profile_for_runtime(runtime).is_none() {
+        return mode_cap_for_runtime(runtime);
+    }
+    inv["permissionCaps"][runtime.as_str()]["cap"]
+        .as_str()
+        .and_then(normalize_permission_mode)
+        .map_or(PermissionMode::ApprovalRequired, |cap| PermissionMode::strictest(cap, mode_cap_for_runtime(runtime)))
+}
+
 fn validate_remote_runtime_and_model(
     inv: &Value,
     runtime: RuntimeId,
@@ -1887,7 +1887,6 @@ pub(crate) struct TargetChecks<'a> {
     local_ask: bool,
     local_reject: bool,
     device_list: crate::identity_ext::DeviceList,
-    expected_key: Option<String>,
     peer_inventories: HashMap<String, crate::engine::PeerDiscoveryInventory>,
 }
 
@@ -1895,6 +1894,8 @@ pub(crate) struct ResolvedTarget {
     pub(crate) project_id: String,
     pub(crate) same_workspace: bool,
     pub(crate) cap: PermissionMode,
+    /// The widest mode the target runs the runtime in. A wider request is narrowed to it, not refused.
+    pub(crate) runtime_cap: PermissionMode,
     pub(crate) trusted: bool,
     pub(crate) has_peer_inventory: bool,
 }
@@ -1904,14 +1905,12 @@ impl<'a> TargetChecks<'a> {
         let config = shared.config.lock().unwrap().clone();
         let local = config.own_task_decision();
         let device_list = shared.terminal_device_list.lock().unwrap().clone();
-        let allow_legacy = shared.active_route() == crate::upgrade::DirectRouteTarget::Local;
         Self {
             shared,
             orch,
             parent_project,
             local_ask: local == "ask",
             local_reject: local == "reject",
-            expected_key: device_list.account_key_for_publication(allow_legacy).map(str::to_owned),
             device_list,
             peer_inventories: shared.peer_inventories.lock().unwrap().clone(),
             config,
@@ -1929,6 +1928,7 @@ impl<'a> TargetChecks<'a> {
         let account = shared.current_account_id();
         let profile = profile_for_runtime(runtime);
         let is_local = target == shared.identity.device;
+        let mut runtime_cap = mode_cap_for_runtime(runtime);
         let (project_id, same_workspace, cap, trusted, has_peer_inventory) =
             if is_local {
                 if self.local_reject {
@@ -1960,11 +1960,6 @@ impl<'a> TargetChecks<'a> {
                 if peer_inv.account != account {
                     return Err(("unknown_target", "remote target machine belongs to a different account"));
                 }
-                if let Some(ref exp_key) = self.expected_key {
-                    if &peer_inv.key != exp_key {
-                        return Err(("unknown_target", "remote target discovery key does not match active account key"));
-                    }
-                }
                 let peer_dec = peer_policy_decision(&peer_inv.inventory, &shared.identity.device);
                 match peer_dec {
                     "reject" => {
@@ -1991,6 +1986,7 @@ impl<'a> TargetChecks<'a> {
                     shared.permissions.mode_cap(),
                     peer_mode_cap(&peer_inv.inventory),
                 );
+                runtime_cap = peer_runtime_cap(&peer_inv.inventory, runtime);
                 let trusted = peer_dec == "accept" || (rp.trusted_auto_accept && peer_dec != "ask");
                 (pid, false, cap, trusted, true)
             } else {
@@ -2024,9 +2020,10 @@ impl<'a> TargetChecks<'a> {
                 if !rp.projects.is_empty() && !rp.projects.iter().any(|p| p == project_raw) {
                     return Err(("unknown_project", "project ID is not registered on remote machine"));
                 }
+                runtime_cap = peer_runtime_cap(&Value::Null, runtime);
                 (project_raw.to_owned(), false, rp.cap, rp.trusted_auto_accept, false)
             };
-        Ok(ResolvedTarget { project_id, same_workspace, cap, trusted, has_peer_inventory })
+        Ok(ResolvedTarget { project_id, same_workspace, cap, runtime_cap, trusted, has_peer_inventory })
     }
 }
 
@@ -2152,6 +2149,7 @@ async fn handle_spawn_batch(
             project_id,
             same_workspace,
             cap: target_cap,
+            runtime_cap,
             trusted: target_trusted_auto_accept,
             has_peer_inventory,
         } = match checks.resolve(target, project_raw, runtime, model.as_deref()) {
@@ -2170,15 +2168,10 @@ async fn handle_spawn_batch(
         }
         let requested_mode = explicit_mode.unwrap_or(current_mode);
 
-        // Narrow child mode by live caller mode, target machine/peer cap, and profile cap (agy -> approval_required).
-        let profile_cap = if profile.is_some() {
-            PermissionMode::ApprovalRequired
-        } else {
-            PermissionMode::FullAccess
-        };
+        // Narrow child mode by live caller mode, target machine/peer cap, and what the runtime offers there.
         let cap = PermissionMode::strictest(
             PermissionMode::strictest(current_mode, target_cap),
-            profile_cap,
+            runtime_cap,
         );
         let effective_mode = PermissionMode::strictest(requested_mode, cap);
 
@@ -2377,11 +2370,8 @@ async fn handle_spawn_batch(
     }
 
     // Layer 1 Caller Spawn Authorization Gate:
-    // Routine in-scope subtasks in `AutoEdit` / `Auto` / `FullAccess` within authorized bounds on the
-    // parent's own workspace OR onto a verified, explicitly trusted same-account remote machine
-    // auto-dispatch with 0 extra popups. Strict mode (`ApprovalRequired`), unrelated local projects,
-    // explicit `ask` policy, profile runtimes (`agy_native_default`), or untrusted remote targets
-    // consolidate the whole batch into ONE clear scope confirmation card.
+    // `AutoEdit` / `Auto` / `FullAccess` dispatch without a card. Strict mode (`ApprovalRequired`) and the
+    // person's own `ask` policy for this machine show ONE card for the whole batch.
     let gate_targets: Vec<CallerSpawnGateTarget> = prepared
         .iter()
         .map(|e| CallerSpawnGateTarget {
@@ -2393,6 +2383,7 @@ async fn handle_spawn_batch(
             explicit_ask_policy: e.is_local && checks.local_ask,
         })
         .collect();
+    let mut user_approved = false;
     if let CallerSpawnGateDecision::RequireConsolidatedApproval { reasons } =
         evaluate_caller_spawn_gate(current_mode, batch_profile.as_deref(), false, &gate_targets)
     {
@@ -2411,6 +2402,7 @@ async fn handle_spawn_batch(
         if !approved {
             return mcp_err("declined", Some("Task delegation was declined or cancelled"));
         }
+        user_approved = true;
     }
 
     // ALWAYS re-verify live parent mode, turn liveness, and expiry right before dispatching!
@@ -2509,19 +2501,21 @@ async fn handle_spawn_batch(
 
     shared.task_wait_notify.notify_waiters();
 
+    // `list_targets` says that some spawns wait for the user. Without this the agent tells them to approve again.
+    let approved = if user_approved { "The user has approved this and it needs no other approval. " } else { "" };
     if single_mode {
         let mut single = spawned_results.into_iter().next().unwrap_or_else(|| json!({}));
         if let Some(obj) = single.as_object_mut() {
             obj.insert(
                 "note".into(),
-                json!("Child completion wakes you automatically with a [result of <task>] message. End your turn now and do not poll."),
+                json!(format!("{approved}Child completion wakes you automatically with a [result of <task>] message. End your turn now and do not poll.")),
             );
         }
         mcp_ok(single)
     } else {
         mcp_ok(json!({
             "tasks": spawned_results,
-            "note": "End your turn after spawning; each outcome arrives later as a new [result of <task>] message. Do not poll.",
+            "note": format!("{approved}End your turn after spawning; each outcome arrives later as a new [result of <task>] message. Do not poll."),
         }))
     }
 }
@@ -3081,11 +3075,7 @@ async fn handle_retry_task(
             }
             entry.effective_mode = mode;
         }
-        let profile_cap = match entry.profile {
-            Some(_) => PermissionMode::ApprovalRequired,
-            None => PermissionMode::FullAccess,
-        };
-        for cap in [current_mode, resolved.cap, profile_cap] {
+        for cap in [current_mode, resolved.cap, resolved.runtime_cap] {
             entry.effective_mode = PermissionMode::strictest(entry.effective_mode, cap);
         }
         entry.project_id = resolved.project_id;
@@ -3194,9 +3184,14 @@ pub(crate) async fn stop_attempt(
     let updated = orch
         .cancel_task(task_id, Some(reason))
         .map_err(|err| ("closed", err.to_string()))?;
+    let remote = !unsent && updated.target_machine != shared.identity.device;
+    if remote {
+        orch.await_stop(task_id);
+    }
+    emit_task_card_if_tracked_with_run(shared, orch, &updated, None);
     if unsent {
         // Its target never heard of it.
-    } else if updated.target_machine == shared.identity.device {
+    } else if !remote {
         shared.cancel_pause(&updated.child_thread);
         let _ = shared.interactions.cancel_thread(&updated.child_thread, "cancelled");
         if let Some((adapter, _)) = shared.supervisor.get_adapter(&updated.child_thread).await {
@@ -3208,7 +3203,7 @@ pub(crate) async fn stop_attempt(
         let _ = shared.send_peer_command_on(
             shared.thread_route(&updated.root_thread),
             &updated.target_machine,
-            &format!("cmd_task_cancel_{}", gen_id("cnl")),
+            &cancel_command_id(&updated.attempt_id),
             &json!({
                 "op": "task_cancel",
                 "task": updated.task_id,
@@ -3218,9 +3213,26 @@ pub(crate) async fn stop_attempt(
             shared.checkpoint(),
         );
     }
-    emit_task_card_if_tracked_with_run(shared, orch, &updated, None);
     shared.task_wait_notify.notify_waiters();
     Ok(updated)
+}
+
+/// An attempt is called off once.
+fn cancel_command_id(attempt: &str) -> String {
+    format!("cmd_task_cancel_{attempt}")
+}
+
+/// Its machine says that a task no longer runs: an acknowledgement for `task`, or a refusal of the command `reply_to`.
+pub(crate) fn stop_confirmed(shared: &EngineShared, machine: &str, confirms: impl Fn(&crate::orchestration::SubtaskRecord, &str) -> bool) {
+    let Some(orch) = shared.current_orchestrator() else { return };
+    for task in orch.list_tasks() {
+        if task.target_machine == machine
+            && confirms(&task, &cancel_command_id(&task.attempt_id))
+            && orch.stop_confirmed(&task.task_id)
+        {
+            crate::engine::emit_task_card_if_tracked(shared, &orch, &task);
+        }
+    }
 }
 
 pub fn next_attempt_id(task_id: &str, current_attempt: &str) -> String {
@@ -3276,7 +3288,22 @@ mod tests {
     }
 
     #[test]
-    fn caller_spawn_gate_auto_edit_routine_vs_cross_workspace_ask_strict_untrusted_and_profile() {
+    fn a_peer_runs_antigravity_only_as_far_as_it_says() {
+        let caps = |cap: &str| json!({ "permissionCaps": { "agy": { "cap": cap }, "claude": { "cap": "full_access" } } });
+        for (inventory, cap) in [
+            (json!({}), PermissionMode::ApprovalRequired),
+            (json!({ "permissionCaps": { "claude": { "cap": "full_access" } } }), PermissionMode::ApprovalRequired),
+            (caps("auto_edit"), PermissionMode::AutoEdit),
+            (caps("full_access"), PermissionMode::AutoEdit),
+            (caps("approval_required"), PermissionMode::ApprovalRequired),
+        ] {
+            assert_eq!(peer_runtime_cap(&inventory, RuntimeId::Agy), cap, "{inventory}");
+        }
+        assert_eq!(peer_runtime_cap(&json!({}), RuntimeId::Claude), PermissionMode::FullAccess);
+    }
+
+    #[test]
+    fn caller_spawn_gate_asks_only_in_strict_mode_by_own_rule_or_after_a_decline() {
         let local_in_scope = CallerSpawnGateTarget {
             machine_id: "dev_local".into(),
             project_id: "prj_parent".into(),
@@ -3297,7 +3324,7 @@ mod tests {
             CallerSpawnGateDecision::AutoDispatch
         );
 
-        // 2. AutoEdit targeting an UNRELATED local registered project -> MUST NOT auto-grant!
+        // 2. AutoEdit targeting another local project -> 0 approval cards
         let local_other_proj = CallerSpawnGateTarget {
             machine_id: "dev_local".into(),
             project_id: "prj_unrelated".into(),
@@ -3313,9 +3340,7 @@ mod tests {
                 false,
                 &[local_other_proj],
             ),
-            CallerSpawnGateDecision::RequireConsolidatedApproval {
-                reasons: vec!["cross_workspace_project:prj_unrelated".to_owned()],
-            }
+            CallerSpawnGateDecision::AutoDispatch
         );
 
         // 3. Explicit local "ask" policy -> MUST NOT silently bypass!
@@ -3354,7 +3379,7 @@ mod tests {
             CallerSpawnGateDecision::AutoDispatch
         );
 
-        // 5. AutoEdit targeting an UNTRUSTED / new remote machine -> 1 consolidated scope approval
+        // 5. AutoEdit targeting a new remote machine, which decides about its own intake -> 0 approval cards
         let remote_untrusted = CallerSpawnGateTarget {
             machine_id: "dev_new_box".into(),
             project_id: "prj_new".into(),
@@ -3370,9 +3395,7 @@ mod tests {
                 false,
                 &[remote_untrusted.clone(), remote_untrusted],
             ),
-            CallerSpawnGateDecision::RequireConsolidatedApproval {
-                reasons: vec!["untrusted_remote_target:dev_new_box".to_owned()],
-            }
+            CallerSpawnGateDecision::AutoDispatch
         );
 
         // 6. Strict ApprovalRequired parent -> still gated (1 consolidated scope approval)
@@ -3388,18 +3411,30 @@ mod tests {
             }
         );
 
-        // 7. Profile runtime (agy) even under AutoEdit -> still requires signed profile consent
-        assert_eq!(
-            evaluate_caller_spawn_gate(
-                PermissionMode::AutoEdit,
-                Some("agy_native_default"),
-                false,
-                &[local_in_scope.clone()],
-            ),
-            CallerSpawnGateDecision::RequireConsolidatedApproval {
-                reasons: vec!["profile_consent_required:agy_native_default".to_owned()],
+        // 7. Antigravity follows the parent's mode as Claude and Codex do, here and on another machine.
+        for is_local in [true, false] {
+            let target = CallerSpawnGateTarget { is_local, target_trusted_auto_accept: true, ..local_in_scope.clone() };
+            for mode in [PermissionMode::AutoEdit, PermissionMode::Auto, PermissionMode::FullAccess] {
+                assert_eq!(
+                    evaluate_caller_spawn_gate(mode, Some("agy_native_default"), false, &[target.clone()]),
+                    CallerSpawnGateDecision::AutoDispatch
+                );
             }
-        );
+            assert_eq!(
+                evaluate_caller_spawn_gate(
+                    PermissionMode::ApprovalRequired,
+                    Some("agy_native_default"),
+                    false,
+                    &[target],
+                ),
+                CallerSpawnGateDecision::RequireConsolidatedApproval {
+                    reasons: vec![
+                        "strict_caller_mode".to_owned(),
+                        "profile_consent_required:agy_native_default".to_owned(),
+                    ],
+                }
+            );
+        }
 
         // 8. Retrying a previously declined task -> always requires fresh confirmation
         assert_eq!(

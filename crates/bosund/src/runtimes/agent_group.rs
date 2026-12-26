@@ -56,11 +56,31 @@ impl AgentGroup {
         let current = self.0.lock().unwrap();
         #[cfg(unix)]
         if *current == Some(pid) {
+            // An agent gives its commands groups of their own. One that ends by itself ends them too.
+            if kill && leader_runs(pid) {
+                for child in descendants(pid) {
+                    let _ = crate::service::signal_process(child, libc::SIGKILL);
+                }
+            }
             unsafe { libc::killpg(pid as libc::pid_t, if kill { libc::SIGKILL } else { libc::SIGTERM }) };
         }
         #[cfg(not(unix))]
         let _ = (current, pid, kill);
     }
+}
+
+/// Every process below `pid`.
+#[cfg(unix)]
+fn descendants(pid: u32) -> Vec<u32> {
+    let parents: Vec<(u32, u32)> =
+        crate::service::all_pids().into_iter().filter_map(|pid| Some((pid, crate::service::parent_pid(pid)?))).collect();
+    let mut found = vec![pid];
+    let mut next = 0;
+    while let Some(&parent) = found.get(next) {
+        found.extend(parents.iter().filter(|(_, of)| *of == parent).map(|(pid, _)| *pid));
+        next += 1;
+    }
+    found.split_off(1)
 }
 
 /// Whether the group's first process still runs, as opposed to waiting to be reaped.
@@ -121,10 +141,18 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn stop_ends_a_stubborn_agent_and_its_helpers() {
+        // An agent starts its commands in the group of the agent, or each in a session of its own.
+        for start in ["sleep 300", "setsid sleep 300"] {
+            ends_with_its_helper(start).await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn ends_with_its_helper(start: &str) {
         let dir = tempfile::tempdir().unwrap();
         let helper = dir.path().join("helper");
         let mut cmd = Command::new("sh");
-        cmd.args(["-c", "trap '' TERM; sleep 300 & echo $! > \"$0\"; while :; do sleep 300; done"])
+        cmd.args(["-c", &format!("trap '' TERM; {start} & echo $! > \"$0\"; while :; do sleep 300; done")])
             .arg(&helper)
             .stdin(Stdio::null());
         AgentGroup::prepare(&mut cmd);

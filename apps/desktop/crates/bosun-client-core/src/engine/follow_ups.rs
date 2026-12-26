@@ -43,7 +43,7 @@ mod tests {
     use super::*;
 
     fn message(id: &str) -> TimelineItemView {
-        TimelineItemView::UserMessage { id: id.into(), text: "x".into(), attachments: vec![], ts_ms: 1 }
+        TimelineItemView::UserMessage { id: id.into(), text: "x".into(), attachments: vec![], files: vec![], steer: false, via: None, ts_ms: 1 }
     }
 
     fn question(follow_up: bool) -> TimelineItemView {
@@ -57,6 +57,7 @@ mod tests {
             questions: vec![],
             selected: vec![],
             freeform_answer: None,
+            answers: Default::default(),
             answered: true,
             skipped: false,
             follow_up,

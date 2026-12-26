@@ -12,11 +12,13 @@ import {
 import { IncomingTaskCard } from "./IncomingTaskCard.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { PullRequestLink, TaskAsks, taskMeta, taskOffline, taskOpener } from "./TaskRow.tsx";
+import { TaskMarks } from "./TaskMarks.tsx";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
 
 /** One task on one line. What it asks for, and what it is doing now, unfolds under it. */
 export function TaskLine({
   task,
+  groups,
   showProject = false,
   source,
   onOpenTarget,
@@ -24,6 +26,8 @@ export function TaskLine({
   onOpenSubtask,
 }: {
   task: WorkTask;
+  /** The groups it can go into. Without them it cannot be marked here. */
+  groups?: readonly string[];
   showProject?: boolean;
   source: BosunDataSource;
   onOpenTarget: (target: WorkTaskTarget) => void;
@@ -51,7 +55,7 @@ export function TaskLine({
           <span className="bosun-task-line__code" data-testid={`task-code:${task.id}`}>
             {task.code}
           </span>
-          <TaskStatusIcon status={task.status} size={16} unfinished={task.unfinished ?? false} />
+          <TaskStatusIcon status={task.status} size={16} />
           <span className="truncate bosun-task-line__title">{task.title}</span>
           {!request && task.note && (
             <span data-testid={`task-status:${task.id}`} className="truncate bosun-task-line__note">
@@ -91,7 +95,7 @@ export function TaskLine({
             <CloudOff size={14} strokeWidth={1.8} />
           </span>
         )}
-        <RuntimeLogo runtime={task.runtime} size={14} />
+        {!task.notStarted && <RuntimeLogo runtime={task.runtime} size={14} />}
         <span className="tabular bosun-task-line__when">{formatRelativeTime(task.updatedAt)}</span>
         <button
           type="button"
@@ -126,6 +130,7 @@ export function TaskLine({
             <PullRequestLink key={p.url} pr={p} />
           ))}
           <TaskAsks task={task} source={source} onOpenTarget={onOpenTarget} onOpenThread={onOpenThread} {...(onOpenSubtask ? { onOpenSubtask } : {})} />
+          {groups && <TaskMarks task={task} source={source} groups={groups} />}
         </div>
       )}
     </div>

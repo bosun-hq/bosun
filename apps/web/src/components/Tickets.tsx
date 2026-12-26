@@ -1,5 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
-import { X } from "lucide-react";
+import React, { useState } from "react";
 import {
   briefBytes,
   briefHeadline,
@@ -11,7 +10,7 @@ import {
   MAX_TICKET_TITLE,
   newTicketId,
   runtimeCatalogs,
-  strictestMode,
+  startingMode,
   type BosunDataSource,
   type CreateThreadInput,
   type Machine,
@@ -25,7 +24,9 @@ import {
 import { unsentStart, type UnsentStart } from "../screens/NewThreadScreen.tsx";
 import { ChoiceSelect } from "./FormControls.tsx";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
-import { useModalFocus } from "./useModalFocus.ts";
+import { TicketModal } from "./TicketModal.tsx";
+import { ActionButton } from "./kit.tsx";
+import { machinesInUse } from "../state/machine-roster.ts";
 
 /** Why tickets of this project cannot be written now. */
 export function ticketsBlocked(source: BosunDataSource, home: ProjectHome): string | null {
@@ -65,7 +66,7 @@ export function ticketStart(source: BosunDataSource, home: ProjectHome, choice: 
     .filter(t => t.id === chat?.id || (chat && t.homeThreadId === chat.id)
       || members.some(m => m.machineId === t.location.machineId && m.projectId === t.location.projectId))
     .map(t => t.id));
-  const machine = machines.find(m => m.id === choice.machineId) ?? defaultMachine(members, machines, lastMachineOf(threads, id => own.has(id)));
+  const machine = machines.find(m => m.id === choice.machineId) ?? defaultMachine(members, machinesInUse(source), lastMachineOf(threads, id => own.has(id)));
   if (!machine) return { catalogs: [], reason: "还没有已连接的机器。" };
 
   const catalogs = runtimeCatalogs(machine);
@@ -79,13 +80,12 @@ export function ticketStart(source: BosunDataSource, home: ProjectHome, choice: 
       : members.length > 0 && !project
         ? `${machine.name} 上还没有这个仓库，请换一台机器。`
         : !catalog
-          ? `${machine.name} 上没有可用的 Agent。`
+          ? `${machine.name} 上没有可用的智能体。`
           : undefined;
   if (!catalog) return { machine, catalogs, ...(reason ? { reason } : {}) };
 
   const wanted = choice.model ?? (catalog.runtimeId === chat?.location.runtimeId ? chat.location.model : undefined);
   const picked = buildModelChoice(catalog, catalog.models.some(m => m.id === wanted) ? wanted : undefined);
-  const cap = machine.permissionCaps?.[catalog.runtimeId] ?? machine.permissionCap;
   return {
     machine,
     catalogs,
@@ -99,7 +99,7 @@ export function ticketStart(source: BosunDataSource, home: ProjectHome, choice: 
         runtimeId: catalog.runtimeId,
         ...(picked.model ? { model: picked.model } : {}),
         ...(picked.effort ? { effort: picked.effort } : {}),
-        permissionMode: catalog.runtimeId === "agy" ? "approval_required" : strictestMode("auto_edit", cap),
+        permissionMode: startingMode(machine, catalog.runtimeId),
       },
     }),
   };
@@ -113,6 +113,8 @@ export function TicketRow({
   ticket,
   code,
   line,
+  done = false,
+  marks,
   projectName,
   onOpenThread,
   onCreatedUnsent,
@@ -125,6 +127,10 @@ export function TicketRow({
   code: string;
   /** Shows it on one line. */
   line: boolean;
+  /** The person marked it as finished without starting it. */
+  done?: boolean;
+  /** The buttons to mark and group it. */
+  marks?: React.ReactNode;
   projectName?: string;
   onOpenThread: (threadId: ThreadId) => void;
   onCreatedUnsent?: (unsent: UnsentStart) => void;
@@ -161,25 +167,26 @@ export function TicketRow({
   };
 
   const latest = briefHeadline(ticket.text);
-  const meta = [line ? null : code, projectName, `${ticket.by === "agent" ? "Agent " : ""}${formatRelativeTime(ticket.createdAt)}记下`].filter(Boolean).join(" · ");
-  const actions = (
-    <span className="bosun-ticket__actions">
+  const meta = [line ? null : code, projectName, `${ticket.by === "agent" ? "智能体 " : ""}${formatRelativeTime(ticket.createdAt)}记下`].filter(Boolean).join(" · ");
+  const actions = (<>
+    {marks}
+    {!done && <span className="bosun-ticket__actions">
       <button type="button" data-testid={`ticket-choose:${ticket.id}`} className="btn btn--ghost btn--sm" aria-haspopup="dialog" disabled={busy} onClick={() => setDialog("start")}>
         选择机器
       </button>
-      <button
+      <ActionButton
         type="button"
         data-testid={`ticket-start:${ticket.id}`}
         className="btn btn--secondary btn--sm"
-        aria-busy={(busy && !dialog) || undefined}
+        busy={busy && !dialog}
         disabled={busy}
         {...(usual.input ? { title: `在 ${usual.machine!.name} 上用 ${usual.catalog!.runtime} 开始` } : {})}
-        onClick={() => (usual.input ? void start(usual.input) : setDialog("start"))}
+        onClick={() => (usual.input ? start(usual.input) : setDialog("start"))}
       >
         {busy && !dialog ? "正在开始…" : "开始"}
-      </button>
-    </span>
-  );
+      </ActionButton>
+    </span>}
+  </>);
   return (
     <div data-testid={`ticket:${ticket.id}`} className={line ? "bosun-task-line" : "bosun-task-row"}>
       {line ? (
@@ -193,14 +200,14 @@ export function TicketRow({
             onClick={() => setDialog("edit")}
           >
             <span className="bosun-task-line__code">{code}</span>
-            <TaskStatusIcon status="todo" size={16} />
+            <TaskStatusIcon status={done ? "done" : "todo"} size={16} />
             <span className="truncate bosun-task-line__title">{ticket.title}</span>
           </button>
           {actions}
         </div>
       ) : (
         <div className="bosun-task-row__thread bosun-ticket">
-          <TaskStatusIcon status="todo" />
+          <TaskStatusIcon status={done ? "done" : "todo"} />
           <button type="button" data-testid={`ticket-open:${ticket.id}`} className="bosun-task-row__link" aria-haspopup="dialog" onClick={() => setDialog("edit")}>
             <span className="truncate bosun-task-row__title">{ticket.title}</span>
             {latest && <span className="truncate bosun-task-row__latest">{latest}</span>}
@@ -217,72 +224,6 @@ export function TicketRow({
           setError(null);
         }} />
       )}
-    </div>
-  );
-}
-
-function TicketModal({
-  title,
-  testId,
-  busy,
-  onClose,
-  onSubmit,
-  footer,
-  children,
-}: {
-  title: string;
-  testId: string;
-  busy: boolean;
-  onClose: () => void;
-  onSubmit: () => void;
-  footer: React.ReactNode;
-  children: React.ReactNode;
-}) {
-  const dialog = useRef<HTMLFormElement>(null);
-  useModalFocus(dialog);
-  const close = () => {
-    if (!busy) onClose();
-  };
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing) close();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  });
-  useEffect(() => {
-    if (!dialog.current?.contains(document.activeElement)) dialog.current?.focus();
-  }, []);
-  return (
-    <div
-      className="bosun-modal-backdrop"
-      data-testid={testId}
-      onMouseDown={e => {
-        if (e.target === e.currentTarget) close();
-      }}
-    >
-      <form
-        ref={dialog}
-        className="bosun-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-label={title}
-        tabIndex={-1}
-        onSubmit={e => {
-          e.preventDefault();
-          e.stopPropagation();
-          onSubmit();
-        }}
-      >
-        <header className="bosun-modal__head">
-          <h2 className="bosun-modal__title">{title}</h2>
-          <button type="button" className="bosun-modal__close" aria-label="关闭" onClick={close} disabled={busy}>
-            <X size={16} strokeWidth={1.8} aria-hidden="true" />
-          </button>
-        </header>
-        <div className="bosun-modal__body">{children}</div>
-        <footer className="bosun-modal__foot">{footer}</footer>
-      </form>
     </div>
   );
 }
@@ -358,7 +299,7 @@ export function TicketDialog({
     const { id } = draft;
     const text = { title: draft.title.trim(), text: draft.text.trim() };
     if (!ticket) update({ base: text });
-    void run(async () => {
+    return run(async () => {
       if (!current || !sameText(text, current)) await source.saveTicket!(home.chat!.id, { id, rev: current?.rev ?? 0, ...text });
     });
   };
@@ -374,9 +315,9 @@ export function TicketDialog({
         <>
           <span className="bosun-modal__question" role="alert">删除这一条？</span>
           <button type="button" className="btn btn--secondary" disabled={busy} onClick={() => setDeleting(false)}>保留</button>
-          <button type="button" className="btn btn--danger" data-testid="ticket-delete-confirm" disabled={busy} onClick={() => void run(() => source.deleteTicket!(home.chat!.id, ticket!.id))}>
+          <ActionButton type="button" className="btn btn--danger" data-testid="ticket-delete-confirm" disabled={busy} onClick={() => run(() => source.deleteTicket!(home.chat!.id, ticket!.id))}>
             删除
-          </button>
+          </ActionButton>
         </>
       ) : (
         <>
@@ -391,9 +332,9 @@ export function TicketDialog({
           }}>
             {dirty ? "放弃修改" : "取消"}
           </button>
-          <button type="submit" className="btn btn--primary" data-testid="ticket-save" aria-busy={busy || undefined} disabled={!ready}>
+          <ActionButton type="submit" className="btn btn--primary" data-testid="ticket-save" disabled={!ready}>
             {busy ? "正在保存…" : "保存"}
-          </button>
+          </ActionButton>
         </>
       )}
     >
@@ -417,7 +358,7 @@ export function TicketDialog({
         <textarea
           className="field bosun-ticket__text"
           data-testid="ticket-text"
-          placeholder="写清为什么要做、怎样算完成。开始后 Agent 会按它工作。"
+          placeholder="写清为什么要做、怎样算完成。开始后智能体会按它工作。"
           disabled={Boolean(blocked) || busy}
           value={draft.text}
           onChange={e => update({ text: e.target.value })}
@@ -465,9 +406,9 @@ function StartTicketDialog({
       footer={
         <>
           <button type="button" className="btn btn--secondary" disabled={busy} onClick={onClose}>取消</button>
-          <button type="submit" className="btn btn--primary" data-testid="ticket-start-confirm" aria-busy={busy || undefined} disabled={busy || !start.input}>
+          <ActionButton type="submit" className="btn btn--primary" data-testid="ticket-start-confirm" disabled={busy || !start.input}>
             {busy ? "正在开始…" : "开始"}
-          </button>
+          </ActionButton>
         </>
       }
     >
@@ -480,16 +421,16 @@ function StartTicketDialog({
           testId="ticket-machine"
           disabled={busy}
           value={machine?.id ?? ""}
-          options={source.machines().map(m => ({ value: m.id, label: m.online ? m.name : `${m.name}（离线）`, disabled: !m.online }))}
+          options={machinesInUse(source).map(m => ({ value: m.id, label: m.online ? m.name : `${m.name}（离线）`, disabled: !m.online }))}
           onChange={machineId => setChoice({ ...choice, machineId })}
         />
       </div>
       <div className="bosun-form-field">
-        <span className="bosun-form-field__label">Agent</span>
+        <span className="bosun-form-field__label">智能体</span>
         <ChoiceSelect<string>
           fullWidth
           align="start"
-          ariaLabel="Agent"
+          ariaLabel="智能体"
           testId="ticket-runtime"
           disabled={busy}
           value={catalog?.runtimeId ?? ""}

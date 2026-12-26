@@ -48,6 +48,7 @@ import {
   MemoryLocalStore,
   PASTE_TEXT_LIMIT,
   permissionModesUpTo,
+  modeCeiling,
   processPastedText,
   runtimeCatalogs,
   saveDeviceKeys,
@@ -542,6 +543,11 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
 
     // Plan review strictly enforces thread permission ceiling & accepts inline step edits + decision forks
     expect(permissionModesUpTo("auto_edit")).toEqual(["read_only", "approval_required", "auto_edit"]);
+    expect(permissionModesUpTo("auto_edit", "agy")).toEqual(["approval_required", "auto_edit"]);
+    expect(modeCeiling({ permissionCap: "full_access", permissionCaps: { agy: "auto_edit" } }, "agy")).toBe("auto_edit");
+    // A daemon that names no modes for Antigravity only lets it ask.
+    expect(modeCeiling({ permissionCap: "full_access", permissionCaps: { claude: "full_access" } }, "agy")).toBe("approval_required");
+    expect(modeCeiling({ permissionCap: "full_access" }, "codex")).toBe("full_access");
     await expect(
       demo.reviewPlan("thr_kv_cache", "itm_kv_plan1", { start: true, mode: "full_access" }),
     ).rejects.toThrow(/权限上限/);
@@ -1127,7 +1133,7 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
         if (new URL(req.url).pathname !== "/api/desktop/action") return Response.json({ ok: true });
         dispatched.push((await req.json()) as Record<string, unknown>);
         return refusal
-          ? Response.json({ ok: false, error: refusal }, { status: 400 })
+          ? Response.json({ ok: false, error: refusal, ...(refusal === "not_a_repo" ? { code: refusal } : {}) }, { status: 400 })
           : Response.json({ ok: true, outcome: {} });
       },
     });
@@ -1162,6 +1168,11 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
                 ],
                 selected: [], answered: false, ts_ms: 1,
               },
+              {
+                kind: "question_card", id: "itm_3", request_id: "req_3", prompt: "Color?", options: [{ label: "Blue" }],
+                questions: [{ id: "color", prompt: "Color?", options: [{ label: "Blue" }] }, { id: "why", prompt: "Why?", allowOther: true, options: [] }],
+                selected: ["Blue"], answers: { color: { selected: ["Blue"] }, why: { selected: [], other: "calm" } }, answered: true, ts_ms: 1,
+              },
               { kind: "question_card", id: "itm_2", request_id: "req_2", prompt: "Skip?", options: [], selected: [], answered: true, skipped: true, ts_ms: 1 },
             ],
             isRunning: false,
@@ -1175,7 +1186,9 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
     try {
       const questions = bridge.thread("thr_1")!.items.flatMap(i => (i.kind === "question" ? [i] : []));
       expect(questions[0]?.questions.map(q => [q.id, q.allowOther])).toEqual([["db", false], ["notes", true]]);
-      expect(questions.map(q => q.state)).toEqual(["waiting", "skipped"]);
+      expect(questions.map(q => q.state)).toEqual(["waiting", "answered", "skipped"]);
+      expect(questions[1]?.answer).toMatchObject({ color: { selected: ["Blue"] }, why: { other: "calm" } });
+      expect(questions[2]?.answer).toBeUndefined();
       expect(bridge.machines().map(m => m.workspaceCleanup)).toEqual(["6h", undefined]);
       await bridge.editQueued("thr_1", "itm_q", "Edited");
       const receipt = await bridge.approve("thr_1", "apr_1", "decline", "Use trash instead");
@@ -1205,6 +1218,15 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
       expect(dispatched).toEqual([
         { kind: "answerQuestion", threadId: "thr_1", requestId: "req_1", answers: answer },
         { kind: "answerQuestion", threadId: "thr_1", requestId: "req_2", skip: true },
+      ]);
+      dispatched.length = 0;
+      const file = { path: "out.txt", kind: "add" as const };
+      await expect(bridge.workspaceDiff("thr_1", file)).rejects.toMatchObject({ code: "invalid" });
+      refusal = "not_a_repo";
+      expect(await bridge.workspaceChanges("thr_1")).toEqual({ git: false, files: [], truncated: false });
+      expect(dispatched).toEqual([
+        { kind: "readWorkspace", threadId: "thr_1", path: "out.txt" },
+        { kind: "readWorkspace", threadId: "thr_1" },
       ]);
       refusal = "unsupported_op";
       await expect(bridge.declineSecret("thr_1", "sec_1")).rejects.toThrow("unsupported_op");
@@ -1787,9 +1809,11 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
     const keyStore = new MemoryDeviceKeyStore();
     await saveDeviceKeys(keyStore, clientDev);
     const localStore = new MemoryLocalStore();
+    await localStore.setSetting(null, `acct/v0/${keys.account}/${clientDev.device}/settings.storage.s3`, acctSettingEnv);
     const emitRef: { send: ((payload: object) => void) | null } = { send: null };
     const s3Downloads: string[] = [];
 
+    let refuseSettings = false;
     class MockExtendedArtifactSocket {
       readyState: number = WebSocket.OPEN;
       onopen: (() => void) | null = null;
@@ -1821,6 +1845,11 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
         } else if (msg.t === "accts") {
           emitRef.send?.(acctSettingEnv);
           emitRef.send?.({ v: 0, t: "accts_end", account: keys.account, count: 1, more: false });
+        } else if (msg.t === "acct") {
+          const { account, author, key, slot, rev } = msg;
+          emitRef.send?.(refuseSettings
+            ? { v: 0, t: "rejected", account, code: "stale" }
+            : { v: 0, t: "acct_stored", account, author, key, slot, rev, cursor: "AAAAAAAAAAA", duplicate: false });
         } else if (msg.t === "sub" && msg.thread === thr.thread) {
           emitRef.send?.(r1.envelope);
           emitRef.send?.(r2.envelope);
@@ -1880,14 +1909,27 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
     const loadedS3 = session.thread(thr.thread)?.items.find(i => i.id === "art_byos_s3_02");
     expect(loadedS3?.kind === "artifact" ? loadedS3.previewHtml : "").toContain("BYOS S3 Artifact OK");
 
-    // 3. Multi-file static TAR bundle unpacks, inlines CSS + SVG, strips scripts
+    // 3. Multi-file static TAR bundle unpacks, inlines CSS + SVG, keeps its own scripts
     await session.loadArtifactPreview(thr.thread, "art_site_tar_03");
     const loadedSite = session.thread(thr.thread)?.items.find(i => i.id === "art_site_tar_03");
     const siteHtml = loadedSite?.kind === "artifact" ? (loadedSite.previewHtml ?? "") : "";
     expect(siteHtml).toContain("Multi-File Static Site");
     expect(siteHtml).toContain(".bundle-ok { color: #123456; }");
     expect(siteHtml).toContain("data:image/svg+xml;base64,");
-    expect(siteHtml).not.toContain("<script");
+    expect(siteHtml).toContain("<script");
+
+    // 4. A change of the storage reaches the account, and a refused one changes nothing
+    const storage = session.storage;
+    expect(storage.status()).toMatchObject({ mode: "user_s3_paused", ready: true });
+    await storage.setEnabled(true);
+    expect(storage.status().mode).toBe("user_s3");
+    refuseSettings = true;
+    expect(await storage.setEnabled(false).catch((error: ProtocolError) => error.code)).toBe("stale");
+    expect(storage.status().mode).toBe("user_s3");
+    refuseSettings = false;
+    await storage.deleteConfig();
+    expect(storage.status()).toMatchObject({ mode: "server", ready: true });
+    expect(storage.status().config).toBeUndefined();
 
     session.close();
   });
@@ -2061,6 +2103,18 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
     const plain = await session.createThread({ ...base, text: "", attachments: [file] });
     expect(sent).toEqual([[plain, "", [file]]]);
     expect(created[0]).not.toHaveProperty("role");
+
+    // Antigravity starts in the same mode, unless its machine still runs a daemon that only lets it ask.
+    const agy = { ...base, runtimeId: "agy" as const, text: "" };
+    const { machinesMap } = session as unknown as { machinesMap: Map<string, unknown> };
+    for (const permissionCaps of [{ claude: "full_access" }, { claude: "full_access", agy: "full_access" }]) {
+      machinesMap.set(base.machineId, { id: base.machineId, permissionCaps });
+      await session.createThread(agy);
+    }
+    machinesMap.delete(base.machineId);
+    expect(created.splice(1).map(body => [body.mode, body.profile])).toEqual([
+      ["approval_required", "agy_native_default"], ["auto_edit", "agy_native_default"],
+    ]);
 
     const chat = await session.createThread({ ...base, role: "project", title: "接口性能", text: "" });
     expect(created[1]).toMatchObject({ role: "project", title: "接口性能", project: null });

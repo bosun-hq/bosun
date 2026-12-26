@@ -1,7 +1,7 @@
 // StatusBar readings, duration/reset formatting, and responsive density/slot math
 // ported verbatim from `apps/client/src/data/status.ts` (origin/main b57ea271).
 import { runtimeLimitIsCurrent, USAGE_CLOCK_SKEW_MS, USAGE_STALE_MS, type RuntimeSummary } from "@bosun/identity";
-import { compactNumber } from "./format.ts";
+import { compactNumber, formatMoney } from "./format.ts";
 import { formatLimitReset } from "./limit-reset.ts";
 import {
   hasCurrentQuotaGroups,

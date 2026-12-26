@@ -1,28 +1,31 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Loader2 } from "lucide-react";
 import {
-  ArrowRight,
-  ArrowUp,
-  FileText,
-  Folder,
-  GitBranch,
-  Image as ImageIcon,
-  ListEnd,
-  Paperclip,
-  Plus,
-  Square,
-  X,
-} from "lucide-react";
-import {
+  addQuote,
+  withQuotes,
+  type DraftQuote,
+  buildFileMenuEntries,
   buildLocalCommands,
+  dispatchDraft,
   clearCommandTrigger,
+  collectDirectoryPaths,
+  composerPlaceholder,
   createPendingAttachmentFromFile,
+  tooLargeText,
   detectComposerTrigger,
-  filterFileMenuEntries,
   filterLocalCommands,
-  formatBytes,
+  firstEnabledIndex,
+  inferCursorAfterEdit,
+  insertDirectoryPrefix,
   insertFileMention,
+  navigateParentDirectoryPrefix,
+  nextEnabledIndex,
   processPastedText,
+  reconcileMentionEdit,
+  removeMentionToken,
   runtimeCatalogs,
+  modeCeiling,
+  type DispatchMachine,
   type FileMenuEntry,
   type FilteredCommand,
   type LocalCommandId,
@@ -33,13 +36,28 @@ import {
   type PermissionMode,
   type WorkspaceMode,
 } from "@bosun/client-core";
+import { QuoteChips } from "./ComposerDrafts.tsx";
 import { usePreferences } from "../state/preferences.tsx";
+import { shortcutHint } from "../state/shortcuts.ts";
+import { recentFiles, recordRecentFile } from "../state/recent-files.ts";
+import { AttachmentTray } from "./AttachmentTray.tsx";
+import { caretPosition } from "./caretPosition.ts";
 import { ComposerMentionChips, ComposerMenuPopup } from "./ComposerMenu.tsx";
+import { DispatchMenu, useDispatchPicker } from "./DispatchPicker.tsx";
+import { Icon } from "./Icon.tsx";
+import { RuntimeLogo } from "./RuntimeLogo.tsx";
+import { Button } from "./kit.tsx";
 import { ModePicker } from "./ModePicker.tsx";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { ChoiceSheet } from "./Sheets.tsx";
+import { useProjectFiles, type ProjectFiles } from "./useProjectFiles.ts";
+
+import "../styles/composer.css";
 
 type ActionMode = "send" | "steer" | "queue" | "stop";
+
+const ACTION_ICON: Record<ActionMode, string> = { send: "arrow-up", steer: "arrow-right", queue: "queue", stop: "stop" };
+const ACTION_MODES = Object.keys(ACTION_ICON) as ActionMode[];
 
 const ACTION_LABEL: Record<ActionMode, string> = {
   send: "发送",
@@ -60,6 +78,7 @@ function ActionSlot({
   ready,
   submitLabel,
   hasAlternate,
+  stopPending,
   onPrimary,
   onStop,
   onOpenChoices,
@@ -68,6 +87,7 @@ function ActionSlot({
   ready: boolean;
   submitLabel?: string;
   hasAlternate: boolean;
+  stopPending: boolean;
   onPrimary: () => void;
   onStop: () => void;
   onOpenChoices: () => void;
@@ -76,7 +96,7 @@ function ActionSlot({
   const longPressedRef = useRef(false);
 
   const stopping = mode === "stop";
-  const disabled = !stopping && !ready;
+  const disabled = stopping ? stopPending : !ready;
   const testId =
     mode === "stop"
       ? "interrupt-btn"
@@ -85,12 +105,13 @@ function ActionSlot({
         : mode === "queue"
           ? "queue-btn"
           : "send-btn";
-  const label = mode === "send" && submitLabel ? submitLabel : ACTION_LABEL[mode];
+  const label = stopping && stopPending ? "正在停止" : mode === "send" && submitLabel ? submitLabel : ACTION_LABEL[mode];
+  const alternate = shortcutHint("alternate-send", { modEnter: usePreferences().sendKey === "mod_enter" });
   const tooltip =
     mode === "steer"
-      ? "插话 · 立即参考（⇧⌘↵ 排队）"
+      ? `插话 · 立即参考（${alternate} 排队）`
       : mode === "queue"
-        ? "排队 · 本轮后发（⇧⌘↵ 插话）"
+        ? hasAlternate ? `排队 · 本轮后发（${alternate} 插话）` : label
         : label;
 
   const clearTimer = () => {
@@ -108,6 +129,7 @@ function ActionSlot({
       aria-label={label}
       title={tooltip}
       disabled={disabled}
+      aria-busy={stopping && stopPending}
       className={`bosun-action-slot${stopping ? " bosun-action-slot--stop" : ready ? " bosun-action-slot--primary" : " bosun-action-slot--idle"}`}
       onPointerDown={() => {
         longPressedRef.current = false;
@@ -135,18 +157,18 @@ function ActionSlot({
         else if (ready) onPrimary();
       }}
     >
-      {mode === "stop" ? (
-        <Square size={11} fill="currentColor" strokeWidth={0} />
-      ) : mode === "steer" ? (
-        <ArrowRight size={16} strokeWidth={2} />
-      ) : mode === "queue" ? (
-        <ListEnd size={15} strokeWidth={2} />
-      ) : (
-        <ArrowUp size={16} strokeWidth={2} />
-      )}
+      {ACTION_MODES.map(face => (
+        <span key={face} className={`bosun-action-slot__face${face === mode ? " bosun-action-slot__face--shown" : ""}`}>
+          {face === "stop" && stopPending
+            ? <Loader2 size={16} strokeWidth={2} className="bosun-spin" aria-hidden="true" />
+            : <Icon name={ACTION_ICON[face]} />}
+        </span>
+      ))}
     </button>
   );
 }
+
+const NO_QUOTES: readonly DraftQuote[] = [];
 
 export interface MobileComposerProps {
   machine: Machine | null | undefined;
@@ -154,10 +176,10 @@ export interface MobileComposerProps {
   permissionMode: PermissionMode;
   /** Highest allowed mode by machine/runtime policy cap. */
   permissionCeiling?: PermissionMode;
-  /** When true (e.g. `agy` native profile `agy_native_default`), locks mode to `approval_required`. */
-  nativeProfileLocked?: boolean;
   /** True inside an existing thread (runtime switch shows handover confirmation). */
   inThread?: boolean;
+  /** False while the thread has no message, so that there is nothing to hand to another runtime. */
+  started?: boolean;
   /** True on desktop workspace layout (>= 900px). */
   desktop?: boolean;
   /** Optional metadata shown in the quiet row beneath the desktop composer card. */
@@ -165,11 +187,16 @@ export interface MobileComposerProps {
     machineName: string;
     machineOnline: boolean;
     projectName: string;
+    projectPath?: string | undefined;
+    /** The directory the thread works in, instead of the branch alone. */
+    workspace?: React.ReactNode;
     branch?: string;
     workspaceMode?: WorkspaceMode;
   };
-  /** Optional files for `@` mention popup. */
-  mentionFiles?: readonly string[];
+  /** The project's files for the `@` menu. Absent where there is no project to read. */
+  files?: ProjectFiles | undefined;
+  /** The thread was started by another thread. */
+  subtask?: boolean;
   /** Pending approval count shown as informational note in ModePicker. */
   pendingApprovalCount?: number;
   running?: boolean;
@@ -177,6 +204,10 @@ export interface MobileComposerProps {
   placeholder?: string;
   /** Accessible label for the round send ActionSlot when starting a new thread (never widens the button). */
   submitLabel?: string;
+  /** Where a new thread will work. The row stands under the card on the desktop and above it on a phone, with the permission mode at its end. */
+  location?: React.ReactNode;
+  /** Keeps the text as a task that is started later. Rejects with what to tell the person. */
+  onSaveTodo?: ((text: string) => Promise<void>) | undefined;
   /** Disables submitting a draft (e.g. when no machine or usable runtime is available). */
   submitDisabled?: boolean;
   /** Optional externally controlled draft text so navigation never drops unsent text. */
@@ -185,6 +216,13 @@ export interface MobileComposerProps {
   /** Optional externally controlled unsent attachments so navigation never drops pending files. */
   attachments?: PendingAttachment[];
   onAttachmentsChange?: React.Dispatch<React.SetStateAction<PendingAttachment[]>>;
+  /** Pieces of the conversation that go before the text. */
+  quotes?: readonly DraftQuote[];
+  onQuotesChange?: React.Dispatch<React.SetStateAction<DraftQuote[]>>;
+  /** The message goes to a subtask instead of this thread. */
+  replyTo?: { runtime: string; label: string; onRemove: () => void } | undefined;
+  /** Shown at the top of the box, about what was typed earlier or elsewhere. */
+  drafts?: React.ReactNode;
   /** Use paperclip icon on desktop NewThread matching `apps/client/src/ui/NewThread.tsx:509`. */
   attachIcon?: "plus" | "paperclip";
   /** False where the session cannot send files. The composer then takes text only. */
@@ -197,6 +235,8 @@ export interface MobileComposerProps {
   focusRequest?: number;
   onModelChange: (choice: ModelChoice) => void | Promise<void>;
   onModeChange: (mode: PermissionMode) => void | Promise<void>;
+  /** The message is shown elsewhere while it is sent. If that fails, it comes back here. */
+  clearsAtOnce?: boolean;
   onSend: (text: string, attachments: PendingAttachment[]) => Promise<void>;
   onSteer?: (text: string, attachments: PendingAttachment[]) => Promise<void>;
   onQueue?: (text: string, attachments: PendingAttachment[]) => Promise<void>;
@@ -204,6 +244,20 @@ export interface MobileComposerProps {
   onNewThread?: () => void;
   onToggleTerminal?: () => void;
   onOpenMachineSettings?: () => void;
+  /** Lets the machine look again whether its agents are signed in. */
+  onRecheckRuntimes?: (() => Promise<void>) | undefined;
+  /** Offers `/dispatch` with these machines. */
+  dispatchTo?: readonly DispatchMachine[] | undefined;
+  /** A mode that was asked for and waits for the thread to stop. */
+  pendingMode?: PermissionMode | undefined;
+  /** Something that went wrong with the settings below the text. */
+  notice?: string | undefined;
+  /** Joined to the top edge of the box. */
+  strip?: React.ReactNode;
+  /** Shown in the box above the text. */
+  above?: React.ReactNode;
+  /** Set while the machine keeps every message for later. What waits is shown in the box. */
+  held?: { placeholder: string; queue: React.ReactNode } | undefined;
 }
 
 /**
@@ -222,20 +276,27 @@ export function MobileComposer({
   modelChoice,
   permissionMode,
   permissionCeiling,
-  nativeProfileLocked = false,
   inThread = false,
+  started = true,
   desktop = false,
   meta,
-  mentionFiles = [],
+  files,
+  subtask = false,
   pendingApprovalCount = 0,
   running = false,
   placeholder,
   submitLabel,
+  location,
+  onSaveTodo,
   submitDisabled = false,
   draft,
   onDraftChange,
   attachments: controlledAttachments,
   onAttachmentsChange,
+  quotes = NO_QUOTES,
+  onQuotesChange,
+  replyTo,
+  drafts,
   attachIcon = "plus",
   sendsFiles = true,
   tallInput = false,
@@ -243,6 +304,7 @@ export function MobileComposer({
   focusRequest = 0,
   onModelChange,
   onModeChange,
+  clearsAtOnce = false,
   onSend,
   onSteer,
   onQueue,
@@ -250,6 +312,13 @@ export function MobileComposer({
   onNewThread,
   onToggleTerminal,
   onOpenMachineSettings,
+  onRecheckRuntimes,
+  dispatchTo,
+  pendingMode,
+  notice,
+  strip,
+  above,
+  held,
 }: MobileComposerProps) {
   const { sendKey, duringRun } = usePreferences();
   const [internalText, setInternalText] = useState("");
@@ -273,11 +342,38 @@ export function MobileComposer({
   };
   const [pasteNotice, setPasteNotice] = useState<string | null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [stopPending, setStopPending] = useState(false);
+  const [stopError, setStopError] = useState<string | null>(null);
   const [modelOpenReq, setModelOpenReq] = useState(0);
   const [modeOpenReq, setModeOpenReq] = useState(0);
   const [sendChoicesOpen, setSendChoicesOpen] = useState(false);
   const [sending, setSending] = useState(false);
+  const latestText = useRef(text);
+  latestText.current = text;
   const [focusPulse, setFocusPulse] = useState(false);
+
+  // The run ends a moment after the machine takes the request. One that goes on can be stopped again.
+  useEffect(() => {
+    if (!running) {
+      setStopPending(false);
+      setStopError(null);
+    } else if (stopPending) {
+      const timer = setTimeout(() => setStopPending(false), 15_000);
+      return () => clearTimeout(timer);
+    }
+    return undefined;
+  }, [running, stopPending]);
+  const stopRun = async () => {
+    if (!onInterrupt || stopPending) return;
+    setStopPending(true);
+    setStopError(null);
+    try {
+      await onInterrupt();
+    } catch (err) {
+      setStopPending(false);
+      setStopError(err instanceof Error && err.message ? err.message : "请重试。");
+    }
+  };
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -331,72 +427,124 @@ export function MobileComposer({
   const hasVisibleRuntimes = catalogs.length > 0;
 
   const effectiveCeiling = useMemo<PermissionMode>(() => {
-    if (nativeProfileLocked) return "approval_required";
     if (permissionCeiling) return permissionCeiling;
     const rtId = modelChoice?.runtimeId;
-    const rtCap = rtId ? machine?.permissionCaps?.[rtId] : undefined;
-    return rtCap ?? machine?.permissionCap ?? "full_access";
-  }, [nativeProfileLocked, permissionCeiling, modelChoice?.runtimeId, machine]);
+    return rtId ? modeCeiling(machine, rtId) : machine?.permissionCap ?? "full_access";
+  }, [permissionCeiling, modelChoice?.runtimeId, machine]);
 
   const localCommands = useMemo(
     () =>
       buildLocalCommands({
         canModel: hasVisibleRuntimes,
-        canMode: !nativeProfileLocked,
+        canMode: true,
         canNew: Boolean(onNewThread),
         stopState: inThread ? (running ? "running" : "idle") : "omit",
         canTerminal: desktop && Boolean(onToggleTerminal),
+        canDispatch: dispatchTo !== undefined,
       }),
-    [hasVisibleRuntimes, nativeProfileLocked, onNewThread, inThread, running, desktop, onToggleTerminal],
+    [hasVisibleRuntimes, onNewThread, inThread, running, desktop, onToggleTerminal, dispatchTo !== undefined],
   );
 
-  const canMentionFiles = mentionFiles.length > 0;
+  const canMentionFiles = files !== undefined;
+  const [composing, setComposing] = useState(false);
+  /** Where the `@` of the directory that is being browsed stands. Its name can contain spaces. */
+  const [browsedFrom, setBrowsedFrom] = useState<number | null>(null);
+  const [directories, setDirectories] = useState<readonly string[]>([]);
   const rawTrigger = useMemo(() => {
-    if (!focused || !text) return null;
-    return detectComposerTrigger(text, cursor, {
+    if (!focused || composing || !text) return null;
+    return detectComposerTrigger(text, Math.min(cursor, text.length), {
       allowFiles: canMentionFiles,
       allowCommands: localCommands.length > 0,
       mentions,
+      activeFileStart: browsedFrom,
+      knownDirectories: directories,
     });
-  }, [focused, text, cursor, canMentionFiles, localCommands.length, mentions]);
+  }, [focused, composing, text, cursor, canMentionFiles, localCommands.length, mentions, browsedFrom, directories]);
 
   const triggerSignature = rawTrigger ? `${rawTrigger.kind}:${rawTrigger.start}:${rawTrigger.query}` : null;
   const activeTrigger = triggerSignature && triggerSignature !== dismissedTrigger ? rawTrigger : null;
+  const fileQuery = activeTrigger?.kind === "file" ? activeTrigger.query : null;
 
   const filteredCommands = useMemo<FilteredCommand[]>(
     () => (activeTrigger?.kind === "command" ? filterLocalCommands(localCommands, activeTrigger.query) : []),
     [activeTrigger, localCommands],
   );
-  const filteredFiles = useMemo<FileMenuEntry[]>(
-    () => (activeTrigger?.kind === "file" ? filterFileMenuEntries(mentionFiles, activeTrigger.query) : []),
-    [activeTrigger, mentionFiles],
+  const browsed = fileQuery?.endsWith("/") ? fileQuery.slice(0, -1) : "";
+  const [cutShort, setCutShort] = useState<string | null>(null);
+  const projectFiles = useProjectFiles(files, fileQuery !== null, browsed && cutShort === browsed ? browsed : null);
+  const listing = useMemo(
+    () => buildFileMenuEntries(projectFiles.tree, fileQuery ?? "", files ? recentFiles(files.scope) : [], projectFiles.subtrees),
+    // The list of recent files is read again whenever the menu opens or its text changes.
+    [projectFiles.tree, projectFiles.subtrees, fileQuery, files?.scope],
+  );
+  const needsDirectory = listing.needsSubtreeFetch ? listing.directory : null;
+  useEffect(() => setCutShort(needsDirectory), [needsDirectory]);
+  useEffect(
+    () => setDirectories(collectDirectoryPaths(projectFiles.tree, projectFiles.subtrees)),
+    [projectFiles.tree, projectFiles.subtrees],
   );
 
-  const menuMode = activeTrigger
-    ? activeTrigger.kind === "command"
+  const menuItems =
+    activeTrigger?.kind === "command"
+      ? filteredCommands.map(entry => ({ disabled: Boolean(entry.command.disabled) }))
+      : fileQuery !== null
+        ? listing.items.map(() => ({ disabled: false }))
+        : [];
+  const quiet = projectFiles.status === "idle" || (projectFiles.status === "loading" && !projectFiles.waited);
+  const menuMode = !activeTrigger
+    ? null
+    : activeTrigger.kind === "command"
       ? filteredCommands.length > 0
         ? "command"
         : null
-      : "file"
-    : null;
+      : quiet
+        ? null
+        : "file";
+  const firstChoice = firstEnabledIndex(menuItems);
+  useEffect(() => setHighlightIdx(firstChoice), [triggerSignature, firstChoice, menuItems.length]);
 
-  const menuItemCount = menuMode === "command" ? filteredCommands.length : menuMode === "file" ? filteredFiles.length : 0;
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  const [menuPosition, setMenuPosition] = useState<React.CSSProperties>({});
+  const menuStart = menuMode && activeTrigger ? activeTrigger.start : null;
+  // On a desktop the menu stands above the line that is typed, else it is as wide as the composer.
+  useLayoutEffect(() => {
+    const field = textareaRef.current;
+    const box = boxRef.current;
+    if (menuStart === null || !field || !box) return;
+    const outer = box.getBoundingClientRect();
+    if (!desktop) return setMenuPosition({ width: outer.width });
+    const inner = field.getBoundingClientRect();
+    const caret = caretPosition(field, cursor);
+    const width = Math.max(220, Math.min(380, outer.width));
+    const left = Math.min(inner.left - outer.left + caret.left, window.innerWidth - 8 - width - outer.left);
+    setMenuPosition({ width, left: Math.max(8 - outer.left, left), bottom: outer.bottom - inner.top - Math.max(0, caret.top) + 6 });
+  }, [menuStart, cursor, desktop, text]);
 
-  // Exact original placeholders (`apps/client/src/data/composer-menu.ts`)
   const resolvedPlaceholder =
+    held?.placeholder ??
     placeholder ??
-    (desktop
-      ? [
-          inThread ? "回复" : "描述任务",
-          ...(canMentionFiles ? ["@ 引用文件"] : []),
-          ...(localCommands.length > 0 ? ["/ 命令"] : []),
-        ].join("，")
-      : inThread
-        ? "回复"
-        : "描述任务");
+    composerPlaceholder({
+      kind: desktop ? (inThread ? (subtask ? "subtask" : "thread") : "new") : inThread ? "mobile" : "mobile-new",
+      canMentionFiles,
+      canSlashCommands: localCommands.length > 0,
+      working: running,
+    });
 
-  const hasContent = text.trim().length > 0 || attachments.length > 0;
-  const canSubmit = hasContent && !sending && !submitDisabled;
+  const hasContent = text.trim().length > 0 || attachments.length > 0 || quotes.length > 0;
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const canSubmit = hasContent && !attachments.some(a => a.lost) && !sending && !saving && !submitDisabled;
+  const saveTodo = async () => {
+    setSaving(true);
+    setSaveError(null);
+    try {
+      await onSaveTodo!(text.trim());
+    } catch (err) {
+      setSaveError(err instanceof Error && err.message ? err.message : "待做任务保存结果未确认，请先查看任务列表。");
+    } finally {
+      setSaving(false);
+    }
+  };
 
   // Exact original `ActionSlot` mode rule (`apps/client/src/ui/Composer.tsx:533-534`)
   const primaryRunningAction: "queue" | "steer" =
@@ -409,7 +557,7 @@ export function MobileComposer({
         : "queue";
 
   const alternateRunningAction: "queue" | "steer" | null =
-    running && onQueue && onSteer
+    running && !held && onQueue && onSteer
       ? primaryRunningAction === "queue"
         ? "steer"
         : "queue"
@@ -418,9 +566,11 @@ export function MobileComposer({
   const actionMode: ActionMode =
     running && !hasContent && onInterrupt
       ? "stop"
-      : !running
-        ? "send"
-        : primaryRunningAction;
+      : held
+        ? "queue"
+        : !running
+          ? "send"
+          : primaryRunningAction;
 
   const autoResize = (el: HTMLTextAreaElement | null) => {
     if (!el) return;
@@ -440,46 +590,75 @@ export function MobileComposer({
         onNewThread?.();
         break;
       case "stop":
-        void onInterrupt?.();
+        void stopRun();
         break;
       case "terminal":
         onToggleTerminal?.();
         break;
+      case "dispatch":
+        dispatchPicker.open();
+        break;
     }
   };
 
-  const acceptCommand = (entry: FilteredCommand) => {
-    if (entry.command.disabled || !activeTrigger || activeTrigger.kind !== "command") return;
-    const next = clearCommandTrigger(text, activeTrigger);
-    setText(next.text);
-    setCursor(next.cursor);
-    setDismissedTrigger(null);
-    setHighlightIdx(0);
-    runLocalCommand(entry.command.id);
-  };
-
-  const acceptFile = (entry: FileMenuEntry) => {
-    if (!activeTrigger || activeTrigger.kind !== "file") return;
-    const next = insertFileMention(text, activeTrigger, entry.path, mentions);
+  const commitDraft = (next: { text: string; cursor: number; tokens: MentionToken[] }) => {
     setText(next.text);
     setCursor(next.cursor);
     setMentions(next.tokens);
     setDismissedTrigger(null);
-    setHighlightIdx(0);
     requestAnimationFrame(() => {
-      textareaRef.current?.focus();
-      textareaRef.current?.setSelectionRange(next.cursor, next.cursor);
+      const el = textareaRef.current;
+      el?.focus();
+      el?.setSelectionRange(next.cursor, next.cursor);
+      autoResize(el);
     });
   };
 
-  const removeMention = (token: MentionToken) => {
-    const before = text.slice(0, token.start);
-    const after = text.slice(token.end).replace(/^ /, "");
-    const nextText = `${before}${after}`;
-    setText(nextText);
-    setMentions(prev =>
-      prev.filter(t => !(t.start === token.start && t.path === token.path)),
-    );
+  // Edits in front of the instruction keep the `@` names where they are.
+  const dispatchPicker = useDispatchPicker(dispatchTo ?? [], choice => {
+    const next = dispatchDraft(text, choice);
+    commitDraft({ text: next, cursor: next.length, tokens: mentions });
+  });
+
+  const acceptCommand = (entry: FilteredCommand) => {
+    if (entry.command.disabled || activeTrigger?.kind !== "command") return;
+    commitDraft(clearCommandTrigger(text, activeTrigger, mentions));
+    runLocalCommand(entry.command.id);
+  };
+
+  const acceptFile = (entry: FileMenuEntry) => {
+    if (activeTrigger?.kind !== "file") return;
+    if (entry.kind === "directory") {
+      setBrowsedFrom(activeTrigger.start);
+      commitDraft(insertDirectoryPrefix(text, activeTrigger, entry.path, mentions));
+      return;
+    }
+    setBrowsedFrom(null);
+    if (files) recordRecentFile(files.scope, entry.path);
+    commitDraft(insertFileMention(text, activeTrigger, entry.path, mentions));
+  };
+
+  const openParentDirectory = () => {
+    if (activeTrigger?.kind !== "file" || !listing.directory) return;
+    const { parentDir, ...next } = navigateParentDirectoryPrefix(text, activeTrigger, listing.directory, mentions);
+    setBrowsedFrom(parentDir ? activeTrigger.start : null);
+    commitDraft(next);
+  };
+
+  const removeMention = (token: MentionToken) => commitDraft(removeMentionToken(text, mentions, token));
+
+  const handleChange = (el: HTMLTextAreaElement) => {
+    setDismissedTrigger(null);
+    const edited = reconcileMentionEdit(text, el.value, mentions, { composing, prevCursor: cursor });
+    // Deleting into a file name removes the whole name.
+    if (edited.collapsed && edited.cursor !== undefined) {
+      commitDraft({ text: edited.text, tokens: edited.tokens, cursor: edited.cursor });
+      return;
+    }
+    setText(edited.text);
+    setMentions(edited.tokens);
+    setCursor(el.selectionStart ?? inferCursorAfterEdit(text, edited.text, cursor));
+    autoResize(el);
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -493,11 +672,12 @@ export function MobileComposer({
         return;
       }
       const added: PendingAttachment[] = [];
-      for (const file of Array.from(dt.files)) {
+      const { fits, notice: over } = tooLargeText(Array.from(dt.files));
+      setPasteNotice(over);
+      for (const file of Array.from(dt.files).filter(fits)) {
         added.push(createPendingAttachmentFromFile(file, "clipboard-image.png"));
       }
       setAttachments(prev => [...prev, ...added]);
-      setPasteNotice(`已添加 ${added.length} 个剪贴板附件`);
       return;
     }
 
@@ -507,14 +687,15 @@ export function MobileComposer({
     if (processed.converted) {
       e.preventDefault();
       setAttachments(prev => [...prev, processed.attachment]);
-      setPasteNotice(processed.notice);
     }
   };
 
   const handlePickFiles = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
-    const added = Array.from(files).map(f => createPendingAttachmentFromFile(f));
+    const { fits, notice: over } = tooLargeText(Array.from(files));
+    setPasteNotice(over);
+    const added = Array.from(files).filter(fits).map(f => createPendingAttachmentFromFile(f));
     setAttachments(prev => [...prev, ...added]);
     e.target.value = "";
   };
@@ -523,8 +704,20 @@ export function MobileComposer({
     if (!canSubmit) return;
     setSending(true);
     setSendError(null);
-    const body = text.trim();
+    const typed = text.trim();
+    const quoted = [...quotes];
+    const body = withQuotes(quoted, typed);
     const files = [...attachments];
+    const clear = () => {
+      setText("");
+      setCursor(0);
+      setMentions([]);
+      setAttachments([]);
+      onQuotesChange?.([]);
+      setPasteNotice(null);
+      if (textareaRef.current) textareaRef.current.style.height = "auto";
+    };
+    if (clearsAtOnce) clear();
     try {
       if (kind === "steer" && onSteer) {
         await onSteer(body, files);
@@ -533,14 +726,14 @@ export function MobileComposer({
       } else {
         await onSend(body, files);
       }
-      setText("");
-      setCursor(0);
-      setMentions([]);
-      setAttachments([]);
-      setPasteNotice(null);
-      if (textareaRef.current) textareaRef.current.style.height = "auto";
+      if (!clearsAtOnce) clear();
     } catch (err) {
       // The draft stays, so the user can send it again.
+      if (clearsAtOnce) {
+        setText([typed, latestText.current].filter(part => part.trim()).join("\n\n"));
+        setAttachments(prev => [...files, ...prev]);
+        if (quoted.length > 0) onQuotesChange?.(prev => prev.reduce(addQuote, quoted));
+      }
       setSendError(err instanceof Error && err.message ? err.message : "请稍后重试。");
     } finally {
       setSending(false);
@@ -548,7 +741,9 @@ export function MobileComposer({
   };
 
   const handlePrimarySubmit = () => {
-    if (!running) {
+    if (held) {
+      void dispatch("queue");
+    } else if (!running) {
       void dispatch("send");
     } else {
       void dispatch(primaryRunningAction);
@@ -556,8 +751,8 @@ export function MobileComposer({
   };
 
   const handleAlternateSubmit = () => {
-    if (!running) {
-      void dispatch("send");
+    if (held || !running) {
+      handlePrimarySubmit();
     } else if (alternateRunningAction) {
       void dispatch(alternateRunningAction);
     } else {
@@ -569,7 +764,7 @@ export function MobileComposer({
   // - `sendKey === "enter"`: Enter = primary, Shift+Enter = newline, Mod+Enter / Mod+Shift+Enter = alternate (queue <-> steer)
   // - `sendKey === "mod+enter"`: Enter = newline, Mod+Enter = primary, Mod+Shift+Enter = alternate
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing) return;
+    if (e.nativeEvent.isComposing || dispatchPicker.onKey(e)) return;
 
     if (menuMode) {
       if (e.key === "Escape") {
@@ -577,33 +772,22 @@ export function MobileComposer({
         setDismissedTrigger(triggerSignature);
         return;
       }
-      if (e.key === "ArrowDown" && menuItemCount > 0) {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
-        setHighlightIdx(prev => (prev + 1) % menuItemCount);
+        setHighlightIdx(idx => nextEnabledIndex(menuItems, idx, e.key === "ArrowDown" ? 1 : -1));
         return;
       }
-      if (e.key === "ArrowUp" && menuItemCount > 0) {
+      const choice = menuItems[highlightIdx]?.disabled === false;
+      if ((e.key === "Tab" || e.key === "Enter") && choice) {
         e.preventDefault();
-        setHighlightIdx(prev => (prev - 1 + menuItemCount) % menuItemCount);
+        if (menuMode === "command") acceptCommand(filteredCommands[highlightIdx]!);
+        else acceptFile(listing.items[highlightIdx]!);
         return;
       }
-      if ((e.key === "Tab" || e.key === "Enter") && menuItemCount > 0) {
-        const idx = Math.min(highlightIdx, menuItemCount - 1);
-        if (menuMode === "command") {
-          const item = filteredCommands[idx];
-          if (item && !item.command.disabled) {
-            e.preventDefault();
-            acceptCommand(item);
-            return;
-          }
-        } else if (menuMode === "file") {
-          const item = filteredFiles[idx];
-          if (item) {
-            e.preventDefault();
-            acceptFile(item);
-            return;
-          }
-        }
+      // Nothing to pick: Enter must not send a half-typed name, but it may still start a new line.
+      if (e.key === "Enter" && !e.shiftKey && (sendKey === "enter" || e.metaKey || e.ctrlKey)) {
+        e.preventDefault();
+        return;
       }
     }
 
@@ -636,101 +820,79 @@ export function MobileComposer({
         ? "临时对话"
         : "主目录";
 
+  const modePicker = (
+    <ModePicker
+      value={permissionMode}
+      ceiling={effectiveCeiling}
+      {...(modelChoice ? { runtime: modelChoice.runtimeId } : {})}
+      pendingApprovalCount={pendingApprovalCount}
+      {...(pendingMode ? { pending: pendingMode } : {})}
+      openRequest={modeOpenReq}
+      compact={!desktop}
+      below={desktop && Boolean(location)}
+      onSelect={onModeChange}
+    />
+  );
+  const locationRow = location && (
+    <div className="nt-row">
+      {location}
+      {modePicker}
+    </div>
+  );
+
   return (
     <div
       className={desktop ? "composer-wrap composer-wrap--desktop" : "composer-wrap"}
       data-testid="mobile-composer"
     >
       <div className="composer-inner">
-        {sendError && (
-          <div role="alert" className="bosun-paste-notice">
-            <span>发送未完成：{sendError}</span>
-            <button
-              type="button"
-              aria-label="关闭提示"
-              style={{ color: "var(--info-fg)", padding: 4 }}
-              onClick={() => setSendError(null)}
-            >
-              <X size={14} strokeWidth={1.8} />
-            </button>
-          </div>
-        )}
-        {pasteNotice && (
-          <div data-testid="paste-notice" className="bosun-paste-notice">
-            <span>{pasteNotice}</span>
-            <button
-              type="button"
-              aria-label="关闭提示"
-              style={{ color: "var(--info-fg)", padding: 4 }}
-              onClick={() => setPasteNotice(null)}
-            >
-              <X size={14} strokeWidth={1.8} />
-            </button>
-          </div>
-        )}
-
+        {!desktop && locationRow}
         <div className="composer-box-wrap">
           <ComposerMenuPopup
             mode={menuMode}
             commands={filteredCommands}
-            files={filteredFiles}
+            files={projectFiles}
+            listing={listing}
             highlightIndex={highlightIdx}
             query={activeTrigger?.query ?? ""}
             onHover={setHighlightIdx}
             onSelectCommand={acceptCommand}
             onSelectFile={acceptFile}
+            onUp={openParentDirectory}
+            position={menuPosition}
           />
+          <DispatchMenu picker={dispatchPicker} width={boxRef.current?.offsetWidth} />
 
+          {strip}
           <div
+            ref={boxRef}
             className={`${desktop ? "composer-box composer-box--desktop" : "composer-box"}${focused ? " composer-box--focused" : ""}${focusPulse ? " composer-box--focus-pulse" : ""}`}
             data-testid="composer-card"
             data-focused={focused ? "true" : "false"}
             data-focus-pulse={focusPulse ? "true" : "false"}
           >
-            <ComposerMentionChips mentions={mentions} onRemove={removeMention} />
-
-            {attachments.length > 0 && (
-              <div
-                data-testid="attachment-tray"
-                style={{ display: "flex", gap: 8, overflowX: "auto", padding: "6px 12px 2px" }}
-              >
-                {attachments.map(att => (
-                  <div
-                    key={att.id}
-                    data-testid={`attachment-chip:${att.name}`}
-                    className="bosun-att-chip"
-                  >
-                    {att.kind === "image" && att.previewUrl ? (
-                      <img
-                        src={att.previewUrl}
-                        alt={att.name}
-                        style={{ width: 26, height: 26, borderRadius: 6, objectFit: "cover" }}
-                      />
-                    ) : att.kind === "image" ? (
-                      <ImageIcon size={15} strokeWidth={1.8} style={{ color: "var(--description)" }} />
-                    ) : (
-                      <FileText size={15} strokeWidth={1.8} style={{ color: "var(--description)" }} />
-                    )}
-                    <div style={{ minWidth: 0 }}>
-                      <div className="truncate mono" style={{ fontSize: 12, color: "var(--title)" }}>
-                        {att.name}
-                      </div>
-                      <div className="tabular" style={{ fontSize: 11, color: "var(--description)" }}>
-                        {formatBytes(att.bytes)}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      aria-label={`移除附件 ${att.name}`}
-                      style={{ padding: 4, color: "var(--description)" }}
-                      onClick={() => setAttachments(prev => prev.filter(a => a.id !== att.id))}
-                    >
-                      <X size={13} strokeWidth={1.8} />
-                    </button>
-                  </div>
-                ))}
+            {drafts}
+            {held?.queue}
+            {above}
+            {replyTo && (
+              <div className="bosun-composer-chips">
+                <span className="bosun-chip" data-testid="reply-target">
+                  <RuntimeLogo runtime={replyTo.runtime} size={14} />
+                  <span className="truncate" style={{ fontSize: 12, color: "var(--subtitle)" }}>{replyTo.label}</span>
+                  <button type="button" className="bosun-chip__remove" aria-label="改为回复主线程" onClick={replyTo.onRemove}>
+                    <Icon name="x" size={12} />
+                  </button>
+                </span>
               </div>
             )}
+            <QuoteChips quotes={quotes} desktop={desktop} onRemove={id => onQuotesChange?.(prev => prev.filter(q => q.id !== id))} />
+            <AttachmentTray
+              attachments={attachments}
+              state={sending ? "sending" : sendError ? "failed" : "idle"}
+              onRemove={id => setAttachments(prev => prev.filter(a => a.id !== id))}
+            />
+            {pasteNotice && <p className="bosun-composer-note" role="status">{pasteNotice}</p>}
+            <ComposerMentionChips mentions={mentions} onRemove={removeMention} />
 
             <div className={desktop ? "composer-input-wrap composer-input-wrap--desktop" : "composer-input-wrap"}>
               <textarea
@@ -745,15 +907,9 @@ export function MobileComposer({
                 onPaste={handlePaste}
                 onKeyDown={handleKeyDown}
                 onSelect={e => setCursor(e.currentTarget.selectionStart ?? e.currentTarget.value.length)}
-                onChange={e => {
-                  const nextVal = e.target.value;
-                  setText(nextVal);
-                  setCursor(e.target.selectionStart ?? nextVal.length);
-                  setDismissedTrigger(null);
-                  setHighlightIdx(0);
-                  setMentions(prev => prev.filter(m => nextVal.slice(m.start, m.end) === `@${m.path}`));
-                  autoResize(e.target);
-                }}
+                onCompositionStart={() => setComposing(true)}
+                onCompositionEnd={() => setComposing(false)}
+                onChange={e => handleChange(e.currentTarget)}
               />
             </div>
 
@@ -778,36 +934,34 @@ export function MobileComposer({
                     onClick={() => fileInputRef.current?.click()}
                   >
                     {attachIcon === "paperclip" ? (
-                      <Paperclip size={15} strokeWidth={1.8} />
+                      <Icon name="paperclip" />
                     ) : (
-                      <Plus size={desktop ? 17 : 20} strokeWidth={1.8} />
+                      <Icon name="plus" size={desktop ? 16 : 20} />
                     )}
                   </button>
                 </>
               )}
 
-              <ModePicker
-                value={nativeProfileLocked ? "approval_required" : permissionMode}
-                ceiling={effectiveCeiling}
-                {...(modelChoice ? { runtime: modelChoice.runtimeId } : {})}
-                nativeProfileLocked={nativeProfileLocked}
-                pendingApprovalCount={pendingApprovalCount}
-                openRequest={modeOpenReq}
-                compact={!desktop}
-                onSelect={onModeChange}
-              />
+              {!location && modePicker}
 
               {(desktop || !machine) && <div className="composer-toolbar__spacer" />}
+
+              {notice && <span className="composer-toolbar__notice" role="status">{notice}</span>}
 
               <ModelPicker
                 machine={machine}
                 value={modelChoice}
-                inThread={inThread}
+                inThread={inThread && started}
                 compact={!desktop}
                 openRequest={modelOpenReq}
                 onSelect={onModelChange}
                 {...(onOpenMachineSettings ? { onOpenMachineSettings } : {})}
+                onRecheck={onRecheckRuntimes}
               />
+
+              {onSaveTodo && (saving || (hasContent && attachments.length === 0)) && (
+                <Button testId="save-todo-thread" compact variant="tertiary" label="存为待做" busyLabel="保存中…" busy={saving} disabled={submitDisabled || sending} onClick={() => saveTodo()} />
+              )}
 
               <ActionSlot
                 mode={actionMode}
@@ -815,12 +969,24 @@ export function MobileComposer({
                 {...(submitLabel ? { submitLabel } : {})}
                 hasAlternate={Boolean(alternateRunningAction)}
                 onPrimary={handlePrimarySubmit}
-                onStop={() => void onInterrupt?.()}
+                stopPending={stopPending}
+                onStop={() => void stopRun()}
                 onOpenChoices={() => setSendChoicesOpen(true)}
               />
             </div>
           </div>
         </div>
+
+        {saveError && <p role="alert" data-testid="composer-save-error" className="bosun-composer-error">{saveError}</p>}
+        {desktop && locationRow}
+        {stopError && (
+          <p role="alert" data-testid="composer-stop-error" className="bosun-composer-error">没有停下来。{stopError}</p>
+        )}
+        {sendError && (
+          <p role="alert" data-testid="composer-send-error" className="bosun-composer-error">
+            消息发送失败。{sendError}
+          </p>
+        )}
 
         {/* Quiet metadata strip directly below desktop composer card (`apps/client/src/ui/Composer.tsx:545-578`) */}
         {desktop && meta && (
@@ -828,25 +994,25 @@ export function MobileComposer({
             <span className="bosun-composer-meta__item">
               <span
                 className="status-dot"
-                style={{ background: meta.machineOnline ? "var(--success)" : "var(--helper)" }}
+                style={{ background: meta.machineOnline ? "var(--success)" : "var(--fill-strong)" }}
               />
               <span>{meta.machineName}</span>
             </span>
-            <span className="bosun-composer-meta__item">
-              <Folder size={13} strokeWidth={1.8} />
-              <span className="truncate">{meta.projectName}</span>
-            </span>
-            {meta.branch && (
-              <span className="bosun-composer-meta__item mono">
-                <GitBranch size={13} strokeWidth={1.8} />
-                <span className="truncate">{meta.branch}</span>
-                {meta.workspaceMode && (
-                  <span style={{ color: "var(--helper)", fontFamily: "var(--font-sans)" }}>
-                    · {workspaceModeLabel}
-                  </span>
-                )}
+            {meta.workspaceMode !== "scratch" && (
+              <span className="bosun-composer-meta__item" title={meta.projectPath || undefined}>
+                <Icon name="folder" size={13} />
+                <span className="truncate">{meta.projectName}</span>
               </span>
             )}
+            {meta.workspace ?? (meta.branch && (
+              <span className="bosun-composer-meta__item">
+                <Icon name="branch" size={13} />
+                <span className="truncate">{meta.branch}</span>
+                {meta.workspaceMode && (
+                  <span className="bosun-composer-meta__mode">· {workspaceModeLabel}</span>
+                )}
+              </span>
+            ))}
           </div>
         )}
       </div>

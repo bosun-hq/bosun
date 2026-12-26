@@ -7,8 +7,10 @@ import {
   type BosunDataSource,
   type IncomingTask,
   type IncomingTaskDecision,
+  modelText,
 } from "@bosun/client-core";
 import { useModalFocus } from "./useModalFocus.ts";
+import { ActionButton } from "./kit.tsx";
 
 function timeLeft(ms: number): string {
   if (ms < 60_000) return "不到 1 分钟后过期";
@@ -61,7 +63,7 @@ function RequestDetails({ decision }: { decision: Decision }) {
   const { task, now, block, error, settled, remember, setRemember, busy } = decision;
   const rows: [string, React.ReactNode][] = [
     ["来自", task.sourceName],
-    ["运行在", [task.targetName, task.location.runtime, task.location.model, task.location.effort && `推理强度${effortLabel(task.location.effort)}`].filter(Boolean).join(" · ")],
+    ["运行在", [task.targetName, task.location.runtime, modelText(task.location.model), task.location.effort && `推理强度${effortLabel(task.location.effort)}`].filter(Boolean).join(" · ")],
     [
       "目录",
       <>
@@ -123,24 +125,24 @@ function DecisionButtons({ decision, size }: { decision: Decision; size?: "sm" }
   const small = size ? " btn--sm" : "";
   return (
     <>
-      <button
+      <ActionButton
         type="button"
         className={`btn btn--secondary${small}`}
         data-testid={`incoming-decline:${task.requestId}`}
         disabled={busy || Boolean(block && !block.decline)}
-        onClick={() => void decide("decline")}
+        onClick={() => decide("decline")}
       >
         拒绝
-      </button>
-      <button
+      </ActionButton>
+      <ActionButton
         type="button"
         className={`btn btn--primary${small}`}
         data-testid={`incoming-accept:${task.requestId}`}
         disabled={busy || Boolean(block)}
-        onClick={() => void decide("accept")}
+        onClick={() => decide("accept")}
       >
         接受
-      </button>
+      </ActionButton>
     </>
   );
 }
