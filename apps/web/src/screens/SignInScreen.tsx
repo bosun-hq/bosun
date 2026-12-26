@@ -343,6 +343,12 @@ export function SignInScreen({
     const timer = setTimeout(() => setCodeRequest("slow"), SLOW_CODE_MS);
     return () => clearTimeout(timer);
   }, [codeRequest]);
+  /** What the page said before is over once the person signs in. */
+  const [started, setStarted] = useState(false);
+  useEffect(() => setStarted(false), [notice]);
+  useEffect(() => {
+    if (busy || step !== "email") setStarted(true);
+  }, [busy, step]);
   const [startingLocal, setStartingLocal] = useState(false);
   const [workflowPaused, setWorkflowPaused] = useState(false);
   const [reducedMotion, setReducedMotion] = useState<boolean>(() => readReducedMotionPreference());
@@ -1623,7 +1629,7 @@ export function SignInScreen({
                 )}
               </div>
 
-              {notice && (
+              {notice && !(started && !canRetryRestore) && (
                 <div role="status" data-testid="signin-notice" className="bosun-signin__notice">
                   <span className="bosun-signin__notice-text">{notice}</span>
                   {canRetryRestore && onRetryRestore && (

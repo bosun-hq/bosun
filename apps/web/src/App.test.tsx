@@ -1541,7 +1541,8 @@ describe("Bosun Mobile Web PWA", () => {
     //    and highlight the outer rounded `.composer-box` surface without changing border width or padding.
     expect(appCss).toMatch(/button:focus-visible,[\s\S]*textarea:focus-visible,[\s\S]*outline:\s*2px solid var\(--focus\)/);
     expect(appCss).toMatch(/\.composer-textarea:focus,\s*\.composer-textarea:focus-visible\s*\{\s*outline:\s*none;\s*box-shadow:\s*none;\s*\}/);
-    expect(appCss).toMatch(/\.composer-box--focused,[\s\S]*\.composer-box:has\(\.composer-textarea:focus-visible\)\s*\{[\s\S]*border-color:\s*var\(--composer-focus-border\);[\s\S]*box-shadow:\s*0 0 0 2px var\(--composer-focus-ring\)/);
+    // The message box keeps its grey border, as the earlier app had it: the caret shows the focus.
+    expect(appCss).not.toMatch(/\.composer-box:has\(\.composer-textarea:focus\)/);
 
     const lightBlock = tokensCss.split(':root[data-theme="dark"]')[0] ?? "";
     const darkBlock = tokensCss.split(':root[data-theme="dark"]')[1] ?? "";
@@ -2823,7 +2824,7 @@ describe("Bosun Mobile Web PWA", () => {
     expect(document.documentElement.dataset.theme).toBe("dark");
     expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("保留草稿：单栏搜索测试");
 
-    // Verify CSS: single-column ~748px max width, results-fitted bounded height, NO persistent two-column split
+    // Verify CSS: single-column ~580px max width, results-fitted bounded height, NO persistent two-column split
     const nodeProcess = Reflect.get(globalThis, "process") as {
       cwd: () => string;
       getBuiltinModule: (id: string) => unknown;
@@ -2831,7 +2832,7 @@ describe("Bosun Mobile Web PWA", () => {
     const fsMod = nodeProcess.getBuiltinModule("node:fs") as { readFileSync: (p: string, enc: string) => string };
     const pathMod = nodeProcess.getBuiltinModule("node:path") as { resolve: (...parts: string[]) => string };
     const css = fsMod.readFileSync(pathMod.resolve(nodeProcess.cwd(), "src/styles/app.css"), "utf8");
-    expect(css).toMatch(/\.bosun-palette\s*\{[^}]*width:\s*min\(748px,\s*calc\(100vw - 32px\)\)/);
+    expect(css).toMatch(/\.bosun-palette\s*\{[^}]*width:\s*min\(580px,\s*calc\(100vw - 32px\)\)/);
     expect(css).toMatch(/\.bosun-palette__body\s*\{[^}]*max-height:\s*min\(472px,\s*calc\(100vh - 196px\)\)/);
     expect(css).not.toContain(".bosun-palette__split");
     expect(css).not.toContain(".bosun-palette__preview {");

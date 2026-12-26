@@ -340,6 +340,8 @@ export function CommandPalette({
   const [includeArchived, setIncludeArchived] = useState(false);
   const [filterOpen, setFilterOpen] = useState(false);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  /** The person typed, picked a kind, or went to a row. */
+  const [moved, setMoved] = useState(false);
   const [mobileDetailKey, setMobileDetailKey] = useState<string | null>(null);
   const [visualViewportBox, setVisualViewportBox] = useState<{ top: number; height: number } | null>(null);
 
@@ -377,6 +379,7 @@ export function CommandPalette({
       setIncludeArchived(false);
       setFilterOpen(false);
       setSelectedKey(null);
+      setMoved(false);
       setMobileDetailKey(null);
       lastHoverCoordRef.current = null;
       composingRef.current = false;
@@ -1215,11 +1218,13 @@ export function CommandPalette({
     if (e.key === "ArrowDown") {
       e.preventDefault();
       const next = moveSelection(allKeys, selectedKey, 1);
+      setMoved(true);
       setSelectedKey(next);
       scrollKeyIntoView(next);
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       const next = moveSelection(allKeys, selectedKey, -1);
+      setMoved(true);
       setSelectedKey(next);
       scrollKeyIntoView(next);
     } else if (e.key === "Enter") {
@@ -1237,6 +1242,7 @@ export function CommandPalette({
       return;
     }
     lastHoverCoordRef.current = { x, y };
+    setMoved(true);
     if (selectedKey !== key) {
       setSelectedKey(key);
     }
@@ -1304,6 +1310,8 @@ export function CommandPalette({
 
   // Build concise, markdown-stripped in-place preview for ONLY the currently selected row (zero side effects!)
   const renderInlinePreview = (entry: PaletteEntry) => {
+    // As the palette opens, a preview would push the commands out of sight.
+    if (!moved && words.length === 0 && category === "all") return null;
     if (entry.kind === "session" || entry.kind === "message") {
       const threadId = entry.kind === "session" ? entry.session.id : entry.hit.threadId;
       const snap = source.thread(threadId);

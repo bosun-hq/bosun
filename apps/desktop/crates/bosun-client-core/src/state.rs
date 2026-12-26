@@ -665,6 +665,9 @@ pub enum TimelineItemView {
         questions: Vec<serde_json::Value>,
         selected: Vec<String>,
         freeform_answer: Option<String>,
+        /// What was answered to each question, by its id.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        answers: BTreeMap<String, QuestionAnswer>,
         answered: bool,
         /// Closed without an answer (skipped, cancelled or expired).
         #[serde(default)]

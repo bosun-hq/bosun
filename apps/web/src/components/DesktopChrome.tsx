@@ -1183,6 +1183,7 @@ export function DesktopTopBar({
   sidebarOpen,
   activeRoute,
   thread,
+  homes,
   projectName,
   newThreadPlace,
   projectTabs,
@@ -1211,6 +1212,8 @@ export function DesktopTopBar({
   sidebarOpen: boolean;
   activeRoute: DesktopRoute;
   thread: ThreadSummary | null;
+  /** Names the thread's project as the sidebar does. */
+  homes: ProjectHomes;
   /** Set while a project page is open. */
   projectName?: string;
   /** The new-thread page is open: the project it starts in, or `null` without one. */
@@ -1305,7 +1308,7 @@ export function DesktopTopBar({
           <div className="bosun-breadcrumb">
             <span className="bosun-breadcrumb__project">
               <Icon name="folder" size={14} color="var(--description)" />
-              {!projectName && <span className="truncate">{thread.location.project}</span>}
+              {!projectName && <span className="truncate">{homes.ofThread(thread.id)?.name ?? (thread.location.project || "无项目")}</span>}
             </span>
             {!projectName && <span style={{ color: "var(--helper)", flexShrink: 0 }}>/</span>}
             <ThreadMenuButton
@@ -1561,7 +1564,7 @@ export function DesktopStatusBar({
 
   const awake = useKeepAwake(source);
   const oldest = attention.reduce<AttentionItem | undefined>((first, item) => (first && first.ts <= item.ts ? first : item), undefined);
-  const runningThreads = threads.filter(t => t.running && !t.archived);
+  const runningThreads = threads.filter(t => t.running && !t.archived && t.waiting.length === 0 && t.badge !== "waiting_approval");
   const onlineMachines = machines.filter(m => m.online).length;
 
   // Exact `apps/client/src/data/status.ts` responsive density & slot calculation so left quota

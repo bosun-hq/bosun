@@ -43,6 +43,20 @@ describe("thread details", () => {
     expect(screen.getByTestId("details-usage-none")).toHaveTextContent("还没有上报");
   });
 
+  it("lists three threads of the same folder, and the others when asked", () => {
+    const threads = new DemoDataSource().threads();
+    const own = threads.find(thread => thread.id === "thr_web_push")!;
+    const others = Array.from({ length: 9 }, (_, i) => ({ ...own, id: `thr_same_${i}`, title: `同目录 ${i}` }));
+    const spy = vi.spyOn(DemoDataSource.prototype, "threads").mockReturnValue([own, ...others]);
+    open();
+    expect(screen.getAllByTestId(/^workspace-sharer:/)).toHaveLength(3);
+    const more = screen.getByTestId("workspace-sharers-more");
+    expect(more).toHaveTextContent("再显示 6 个");
+    fireEvent.click(more);
+    expect(screen.getAllByTestId(/^workspace-sharer:/)).toHaveLength(9);
+    spy.mockRestore();
+  });
+
   it("closes with Escape only while it covers the thread", () => {
     const onClose = open(undefined, false);
     fireEvent.keyDown(window, { key: "Escape" });

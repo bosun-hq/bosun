@@ -23,8 +23,12 @@ export function useWorkspace(source: BosunDataSource, thread: ThreadSummary, unr
 }
 type Workspace = ReturnType<typeof useWorkspace>;
 
+/** A folder can have dozens of threads. More of them would push the figures below out of sight. */
+const LISTED_SHARERS = 3;
+
 function WorkspaceDetails({ workspace, onOpenThread }: { workspace: Workspace; onOpenThread: ((id: ThreadId) => void) | undefined }) {
   const { chip, sharers, actions, threads } = workspace;
+  const [all, setAll] = useState(false);
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 30_000);
@@ -32,6 +36,7 @@ function WorkspaceDetails({ workspace, onOpenThread }: { workspace: Workspace; o
   }, []);
   if (!chip) return null;
   const shared = sharersLine(chip.sharers);
+  const listed = all ? sharers : sharers.slice(0, LISTED_SHARERS);
   return (
     <div className="ws-details" data-testid="workspace-details">
       <div className="ws-details__head">
@@ -66,13 +71,18 @@ function WorkspaceDetails({ workspace, onOpenThread }: { workspace: Workspace; o
       {shared && (
         <div className="ws-details__threads">
           <p data-testid="workspace-sharers" title={SHARING_LIMITS}>{shared}</p>
-          {sharers.map(thread => (
+          {listed.map(thread => (
             <button key={thread.id} type="button" disabled={!onOpenThread} data-testid={`workspace-sharer:${thread.id}`} aria-label={`打开 ${thread.title}`} onClick={() => onOpenThread?.(thread.id)}>
               {(thread.badge === "running" || thread.badge === "waiting_approval") && <i aria-label="运行中" />}
               <span className="truncate">{thread.title}</span>
               <small>{thread.location.machineName}</small>
             </button>
           ))}
+          {sharers.length > LISTED_SHARERS && (
+            <button type="button" aria-expanded={all} data-testid="workspace-sharers-more" onClick={() => setAll(!all)}>
+              {all ? "收起" : `再显示 ${sharers.length - LISTED_SHARERS} 个`}
+            </button>
+          )}
         </div>
       )}
       {actions.available && chip.actions.length > 0 && (

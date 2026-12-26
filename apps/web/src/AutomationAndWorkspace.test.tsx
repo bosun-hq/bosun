@@ -418,7 +418,8 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     expect(tokensCss).toContain("--composer-focus-ring:");
     expect(appCss).toMatch(/button:focus-visible,[\s\S]*?a:focus-visible,[\s\S]*?\[tabindex\]:focus-visible\s*\{[\s\S]*?outline:\s*2px solid var\(--focus\)/);
     expect(appCss).toMatch(/\.composer-textarea:focus,\s*\.composer-textarea:focus-visible\s*\{[\s\S]*?outline:\s*none;[\s\S]*?box-shadow:\s*none;/);
-    expect(appCss).toMatch(/\.composer-box--focused,[\s\S]*?\.composer-box:has\(\.composer-textarea:focus-visible\)\s*\{[\s\S]*?border-color:\s*var\(--composer-focus-border\);[\s\S]*?box-shadow:\s*0 0 0 2px var\(--composer-focus-ring\)/);
+    // The message box keeps its grey border, as the earlier app had it: the caret shows the focus.
+    expect(appCss).not.toMatch(/\.composer-box:has\(\.composer-textarea:focus\)/);
     expect(appCss).toMatch(/\.field:focus,\s*\.field:focus-visible\s*\{[\s\S]*?outline:\s*none;[\s\S]*?border-color:\s*var\(--composer-focus-border\);[\s\S]*?box-shadow:\s*0 0 0 2px var\(--composer-focus-ring\)/);
     expect(appCss).toMatch(/@media\s*\(forced-colors:\s*active\)\s*\{[\s\S]*?\.composer-box--focused[\s\S]*?\.field:focus-visible[\s\S]*?outline:\s*2px solid Highlight/);
 
