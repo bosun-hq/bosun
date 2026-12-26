@@ -9,10 +9,10 @@ use bosun_desktop::{
     BosunApp, CopyAction, CutAction, DesktopWebHost, LaunchConfig, PasteAction, QuitAppAction,
     RedoAction, RuntimeBridge, SelectAllAction, SwitchModelAction, UndoAction, bind_global_keys, hand_over, init_desktop_engine,
     resolve_web_dist_dir, startup_problem, webview,
-    window_place::{self, Rect, WindowPlace},
+    window_place::{Keeper, Rect, Screen, WindowPlace},
 };
 use gpui::{
-    App, AppContext, Bounds, Menu, MenuItem, OsAction, Pixels, TaskExt, TitlebarOptions, WindowBounds,
+    App, AppContext, Bounds, Menu, MenuItem, OsAction, Pixels, PlatformDisplay, TaskExt, TitlebarOptions, WindowBounds,
     WindowOptions, point, px, size,
 };
 use gpui_component::Root;
@@ -149,9 +149,17 @@ fn main() {
 
         const SMALLEST: (f32, f32) = (960., 600.);
         let place_dir = config.persistent_data_dir();
-        let screens: Vec<Rect> = cx.displays().iter().map(|screen| rect_of(screen.visible_bounds())).collect();
-        let window_bounds = match place_dir.as_deref().and_then(|dir| WindowPlace::load(dir, &screens, SMALLEST)) {
-            Some(WindowPlace { rect: Rect { x, y, width, height }, maximized, fullscreen }) => {
+        let mut displays = cx.displays();
+        let main_display = cx.primary_display().map(|display| display.id());
+        displays.sort_by_key(|display| Some(display.id()) != main_display);
+        let screens: Vec<Screen> = displays
+            .iter()
+            .map(|display| Screen { id: screen_id(display.as_ref()), rect: rect_of(display.visible_bounds()) })
+            .collect();
+        let place = place_dir.as_deref().and_then(|dir| WindowPlace::load(dir, &screens, SMALLEST));
+        let display_id = place.as_ref().map(|(_, screen)| displays[*screen].id());
+        let window_bounds = match place {
+            Some((WindowPlace { rect: Rect { x, y, width, height }, maximized, fullscreen, .. }, _)) => {
                 let bounds = Bounds::new(point(px(x), px(y)), size(px(width), px(height)));
                 match (fullscreen, maximized) {
                     (true, _) => WindowBounds::Fullscreen(bounds),
@@ -161,9 +169,17 @@ fn main() {
             }
             None => WindowBounds::centered(None, size(px(1440.), px(900.)), cx),
         };
-        let places = place_dir.map(window_place::keeper);
+        let places = place_dir.map(Keeper::start);
+        if let Some(places) = places.clone() {
+            cx.on_app_quit(move |_| {
+                places.write();
+                async {}
+            })
+            .detach();
+        }
         let options = WindowOptions {
             window_bounds: Some(window_bounds),
+            display_id,
             window_min_size: Some(size(px(SMALLEST.0), px(SMALLEST.1))),
             titlebar: Some(TitlebarOptions {
                 title: Some("Bosun".into()),
@@ -182,9 +198,10 @@ fn main() {
         cx.open_window(options, move |window, cx| {
             let app_view = cx.new(|cx| {
                 if let Some(places) = places {
-                    cx.observe_window_bounds(window, move |_, window, _| {
+                    cx.observe_window_bounds(window, move |_, window, cx| {
                         let bounds = window.window_bounds();
-                        let _ = places.send(WindowPlace {
+                        places.moved(WindowPlace {
+                            screen: window.display(cx).and_then(|display| screen_id(display.as_ref())),
                             rect: rect_of(bounds.get_bounds()),
                             maximized: matches!(bounds, WindowBounds::Maximized(_)),
                             fullscreen: matches!(bounds, WindowBounds::Fullscreen(_)),
@@ -207,6 +224,10 @@ fn main() {
 
         cx.activate(true);
     });
+}
+
+fn screen_id(display: &dyn PlatformDisplay) -> Option<String> {
+    display.uuid().ok().map(|id| id.to_string())
 }
 
 fn rect_of(bounds: Bounds<Pixels>) -> Rect {
