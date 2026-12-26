@@ -1880,6 +1880,7 @@ function BosunShell({
             sidebarOpen={sidebarOpen}
             activeRoute={desktopRoute}
             thread={activeThreadSummary}
+            homes={homes}
             {...(openHome ? { projectName: openHome.name } : {})}
             {...(showsNewThread ? { newThreadPlace } : {})}
             {...(openHome && !isMultiPane && !beside
@@ -1962,6 +1963,7 @@ function BosunShell({
 
           <div className={`bosun-desktop-workspace-row${panelExpanded ? " bosun-desktop-workspace-row--expanded" : ""}`}>
             {/* Floating rounded-[24px] surface card (`apps/client/src/AppShell.tsx`) */}
+            <div className="bosun-workspace-column">
             <main className={`bosun-workspace-card${showsDetails && detailsBeside ? " bosun-workspace-card--details" : ""}`} data-testid="desktop-workspace-card">
               <LocalMachineFaultNotice source={source} />
               {/* Quiet on-demand Multi-Desktop & Split-Pane strip (hidden in default 1-desktop 1-pane view) */}
@@ -2230,10 +2232,12 @@ function BosunShell({
                 />
               )}
 
-              {terminalOpen && activeSnapshot && (
-                <TerminalDock key={activeSnapshot.summary.id} terminals={terminals} snapshot={activeSnapshot} onClose={() => setTerminalThread(null)} />
-              )}
             </main>
+
+            {terminalOpen && activeSnapshot && (
+              <TerminalDock key={activeSnapshot.summary.id} terminals={terminals} snapshot={activeSnapshot} onClose={() => setTerminalThread(null)} />
+            )}
+            </div>
 
             {/* The panel beside the thread: changes, subtasks, artifacts and the subtasks' own threads */}
             {desktopRoute === "threads" && panel?.open && activeSnapshot && (

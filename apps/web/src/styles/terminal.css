@@ -145,7 +145,6 @@
 .terminal-dock {
   flex: 0 0 auto;
   height: clamp(160px, 44vh, 260px);
-  margin: 0 12px 12px;
   display: flex;
   border-radius: 16px;
   overflow: hidden;

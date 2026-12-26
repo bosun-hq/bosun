@@ -20,6 +20,7 @@ pub mod window_place;
 
 #[cfg(feature = "gui")]
 pub use app::{
+    traffic_lights,
     BosunApp, CopyAction, CutAction, PasteAction, QuitAppAction, RedoAction, SelectAllAction, SwitchModelAction,
     UndoAction, bind_global_keys,
 };

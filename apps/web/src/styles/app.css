@@ -1983,6 +1983,11 @@ a:focus-visible,
   color: var(--title);
 }
 
+.bosun-breadcrumb > .bosun-crumb-title,
+.bosun-breadcrumb > :last-child > .bosun-crumb-title {
+  margin-left: -6px;
+}
+
 .bosun-crumb-title:hover {
   background: var(--fill-weak);
 }
@@ -2031,7 +2036,18 @@ a:focus-visible,
   border-radius: 24px;
   border: 1px solid var(--hairline);
   background: var(--surface);
+  --conversation-bg: var(--surface);
   box-shadow: var(--shadow-default);
+}
+
+/* The terminal is a card of its own under the thread. */
+.bosun-workspace-column {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 
 /* What a thread runs on, in a card at the top right of the thread */
@@ -3440,7 +3456,7 @@ button.status-list__line:hover,
 /* Command Palette (`⌘K`, calm single-column surface <= 748px with icon filter popover & in-place preview) */
 .bosun-palette {
   position: relative;
-  width: min(748px, calc(100vw - 32px));
+  width: min(580px, calc(100vw - 32px));
   max-height: calc(100vh - 48px);
   display: flex;
   flex-direction: column;
@@ -4922,13 +4938,6 @@ button.status-list__line:hover,
   flex-direction: column;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
   transition: border-color 140ms var(--ease-move), box-shadow 140ms var(--ease-move);
-}
-
-.composer-box--focused,
-.composer-box:has(.composer-textarea:focus),
-.composer-box:has(.composer-textarea:focus-visible) {
-  border-color: var(--composer-focus-border);
-  box-shadow: 0 0 0 2px var(--composer-focus-ring), 0 1px 2px rgba(0, 0, 0, 0.04);
 }
 
 .composer-box--focus-pulse {
@@ -6873,6 +6882,11 @@ button.status-list__line:hover,
 .bosun-settings-search-wrap {
   margin: 8px 12px 4px;
   flex: 0 0 auto;
+  height: 34px;
+}
+
+.bosun-settings-search-wrap .bosun-composite-input {
+  font-size: 13px;
 }
 
 .bosun-settings-nav__scroll {

@@ -8,7 +8,7 @@
 }
 
 .md-body {
-  --md-surface: var(--bg);
+  --md-surface: var(--conversation-bg, var(--bg));
   display: flex;
   flex-direction: column;
   gap: 11.7px;
@@ -90,8 +90,9 @@
   font-size: 12px;
 }
 
-.md-link { color: var(--primary); text-decoration: underline; text-underline-offset: 2px; }
-button.md-link { display: inline; padding: 0; border: 0; background: none; font: inherit; color: var(--primary); cursor: pointer; }
+/* A link goes to the next line whole. Only one that is wider than the text breaks. */
+.md-link { display: inline-block; max-width: 100%; vertical-align: bottom; color: var(--primary); text-decoration: underline; text-underline-offset: 2px; }
+button.md-link { padding: 0; border: 0; background: none; font: inherit; color: var(--primary); cursor: pointer; }
 .md-link--inert { cursor: default; }
 
 .md-image {
@@ -193,7 +194,7 @@ button.md-link { display: inline; padding: 0; border: 0; background: none; font:
 .code-block__more:hover { background: var(--fill); }
 .code-block__more:active { background: var(--fill-strong); }
 
-.syntax-comment { color: var(--syntax-comment); font-style: italic; }
+.syntax-comment { color: var(--syntax-comment); }
 .syntax-string { color: var(--syntax-string); }
 .syntax-number { color: var(--syntax-number); }
 .syntax-keyword { color: var(--syntax-keyword); }

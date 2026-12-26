@@ -83,6 +83,7 @@ import { DraftElsewhere, DraftRecovery } from "../components/ComposerDrafts.tsx"
 import { ArtifactCard } from "../components/TimelineCards.tsx";
 import { ApprovalCard, type FullAccess } from "../components/cards/ApprovalCard.tsx";
 import { PlanReviewCard } from "../components/cards/PlanReviewCard.tsx";
+import { approvalPlace } from "../components/cards/approval-place.ts";
 import { docksQuestion, QuestionCard } from "../components/cards/QuestionCard.tsx";
 import { SecretCard } from "../components/cards/SecretCard.tsx";
 
@@ -270,6 +271,7 @@ export function ThreadScreen({
   };
 
   const jumpToItem = (itemId: string) => {
+    if (itemId === dockedQuestion?.id && dockedAtEnd) return goToNewest();
     if (pendingApprovals.some(item => item.id === itemId)) setAskedApproval(itemId);
     setHighlightedId(itemId);
     const el = document.getElementById(`timeline-item-${itemId}`);
@@ -415,13 +417,6 @@ export function ThreadScreen({
 
   const machineCap = modeCeiling(machine, summary.location.runtimeId);
 
-  const commandPlace = (cwd: string): string => {
-    const branch = summary.workspace?.branch ?? summary.attachment?.branch?.replace(/^refs\/heads\//, "");
-    const name = [location.project, branch].filter(Boolean).join(" · ");
-    const inside = location.path && (cwd === location.path || cwd.startsWith(`${location.path}/`)) ? cwd.slice(location.path.length + 1) : cwd;
-    if (!inside || inside === ".") return name || location.machineName;
-    return /^[/~]/.test(inside) || !name ? inside : `${name}/${inside}`;
-  };
   const fullAccess: FullAccess = {
     ...(machineCap && machineCap !== "full_access" ? { blocked: "受本机权限上限限制，无法开启" }
       : location.permissionMode === "full_access" ? { blocked: "本线程已开启「完全放行」模式" }
@@ -487,6 +482,8 @@ export function ThreadScreen({
   const lastMessage = items.findLast(item => (item.kind === "user" && !item.subtaskResult) || (item.kind === "assistant" && answers.owners.has(item.id)))?.id;
   const offline = isMachineOffline(machine ?? undefined, source.connection() === "connected");
   const lastRow = rows.at(-1);
+  // Its place needs no mark when the question itself comes right under it.
+  const dockedAtEnd = dockedQuestion !== undefined && lastRow?.id === dockedQuestion.id;
   // Something that moves already says that the agent works.
   const thinking = summary.running && summary.waiting.length === 0 && !findNeedle && !(
     (lastRow?.kind === "assistant" && lastRow.streaming) ||
@@ -708,7 +705,7 @@ export function ThreadScreen({
             highlighted={highlightedId === item.id}
             machine={location.machineName}
             runtime={location.runtime}
-            place={commandPlace(item.cwd)}
+            place={approvalPlace(summary, item.cwd)}
             others={pendingApprovals.length - 1}
             onShow={item.id === openApproval?.id ? undefined : () => setAskedApproval(item.id)}
             fullAccess={fullAccess}
@@ -720,6 +717,7 @@ export function ThreadScreen({
         );
 
       case "question":
+        if (dockedAtEnd && item.id === dockedQuestion?.id) return null;
         return (
           <QuestionCard
             item={item}

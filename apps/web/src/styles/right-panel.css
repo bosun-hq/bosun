@@ -28,7 +28,7 @@
   position: relative;
 }
 
-.bosun-desktop-workspace-row--expanded > .bosun-workspace-card {
+.bosun-desktop-workspace-row--expanded > .bosun-workspace-column {
   position: absolute;
   inset: 0 12px 12px;
   visibility: hidden;

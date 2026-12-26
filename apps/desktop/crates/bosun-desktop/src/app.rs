@@ -30,6 +30,11 @@ use crate::webview::{DesktopWebView, attach_desktop_webview};
 
 const SHARED_WEB_TOP_INSET_PX: f64 = 0.0;
 
+/// Where the window's buttons go: in the middle of the page's 48 px top bar.
+pub fn traffic_lights() -> gpui::Point<gpui::Pixels> {
+    gpui::point(px(12.), px(17.))
+}
+
 actions!(
     bosun_desktop,
     [
@@ -1182,6 +1187,9 @@ impl Render for BosunApp {
                 wv.sync_frame(window, SHARED_WEB_TOP_INSET_PX);
                 wv.set_visible(true);
             }
+            // AppKit puts them back in its own place when it lays out the title bar.
+            #[cfg(target_os = "macos")]
+            window.set_traffic_light_position(traffic_lights());
 
             return div()
                 .id("bosun-root")

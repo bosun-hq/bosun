@@ -8,7 +8,7 @@ use bosun_client_core::{AuthState, ClientAction};
 use bosun_desktop::{
     BosunApp, CopyAction, CutAction, DesktopWebHost, LaunchConfig, PasteAction, QuitAppAction,
     RedoAction, RuntimeBridge, SelectAllAction, SwitchModelAction, UndoAction, bind_global_keys, hand_over, init_desktop_engine,
-    resolve_web_dist_dir, startup_problem, webview,
+    resolve_web_dist_dir, startup_problem, traffic_lights, webview,
     window_place::{self, Rect, WindowPlace},
 };
 use gpui::{
@@ -168,7 +168,7 @@ fn main() {
             titlebar: Some(TitlebarOptions {
                 title: Some("Bosun".into()),
                 appears_transparent: true,
-                traffic_light_position: Some(point(px(12.), px(14.))),
+                traffic_light_position: Some(traffic_lights()),
             }),
             app_id: Some("dev.bosun.client".into()),
             ..Default::default()
