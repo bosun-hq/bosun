@@ -1200,6 +1200,8 @@ export interface BosunDataSource {
   isThreadDeleted?(threadId: ThreadId): boolean;
   /** Whether messages of the thread are still being fetched, or could not be read on this device. */
   isThreadIncomplete?(threadId: ThreadId): boolean;
+  /** The user is looking at this thread, so its messages are fetched before those of other threads. */
+  threadOpened?(threadId: ThreadId): void;
   attentionItems(): AttentionItem[];
   subtasks(): SubtaskItem[];
   /** Tasks that other machines sent and that were not decided when this was read. */

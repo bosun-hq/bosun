@@ -45,3 +45,6 @@ rusqlite = { version = "0.37", features = ["bundled-sqlcipher-vendored-openssl",
 secret-service.workspace = true
 zbus.workspace = true
 zruntime.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

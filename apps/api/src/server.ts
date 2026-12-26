@@ -314,7 +314,7 @@ export function serveRelay(
   // A machine that reconnects sends its whole outbox at once. Below its size the machine would never get past this.
   const maxPendingMessages = opts.maxPendingMessages ?? 256;
   const maxPendingBytes = opts.maxPendingBytes ?? 4 * MIB;
-  const maxSubscriptions = opts.maxSubscriptions ?? 256;
+  const maxSubscriptions = opts.maxSubscriptions ?? 4096;
   const helloTimeoutMs = opts.helloTimeoutMs ?? 5000;
   const heartbeatIntervalMs = opts.heartbeatIntervalMs ?? 20_000;
   const heartbeatTimeoutMs = opts.heartbeatTimeoutMs ?? 10_000;
@@ -2114,7 +2114,7 @@ export function serveRelay(
     const direct = opts.relayTransport;
     const advertisePush = role === "machine" ? pushAnyEnabled : Boolean(pushCaps?.apns);
     send(ws, { v: 0, t: "welcome", device, online: [...online], ...(mode === "device" && {
-      metaResume: true, metaReject: true,
+      metaResume: true, metaReject: true, maxSubscriptions,
       ...(push && pushCaps && {
         ...(advertisePush && { push: true }),
         ...(pushCaps.fcm && { pushFcm: true }),

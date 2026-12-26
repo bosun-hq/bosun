@@ -281,6 +281,7 @@ import {
 import { LiveUserS3Storage } from "./s3-storage.ts";
 import { ProjectContextSync } from "./project-context-sync.ts";
 import { isSnapshotPosition, orderSnapshotItems, snapshotItemPosition } from "./snapshot-start.ts";
+import { SubscriptionPacer } from "./subscription-pacer.ts";
 import { buildWebPushRegisterMessage, validateRelayUrl, WebAccountClient, type FetchLike } from "./web-account.ts";
 import { loadDeviceKeys, type DeviceKeyStore } from "./web-device-keys.ts";
 
@@ -1220,6 +1221,15 @@ export class WebLiveSession implements BosunDataSource {
   private socket: WebSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
+  /** Connections in a row that the relay closed for too many messages. */
+  private overloads = 0;
+  private readonly subscriptions = new SubscriptionPacer({
+    send: message => void this.sendWire(message),
+    rank: threadId => this.threadsMap.get(threadId)?.summary.updatedAt ?? 0,
+    held: threadId => {
+      if (this.catchingUp.delete(threadId)) this.emit({ type: "threads" });
+    },
+  });
   private closed = false;
   private readonly requireExistingKeys: boolean;
   private authenticatedOnce = false;
@@ -1455,6 +1465,7 @@ export class WebLiveSession implements BosunDataSource {
 
   close(): void {
     this.closed = true;
+    this.subscriptions.reset();
     this.githubPreviews.close();
     this.mover.close();
     this.projectContexts.close();
@@ -1548,6 +1559,10 @@ export class WebLiveSession implements BosunDataSource {
 
   isThreadIncomplete(threadId: ThreadId): boolean {
     return [this.catchingUp, this.snapshotStarts, this.blockedThreads, this.skippedFrom].some(open => open.has(threadId));
+  }
+
+  threadOpened(threadId: ThreadId): void {
+    this.subscriptions.open(threadId);
   }
 
   thread(threadId: ThreadId): ThreadSnapshot | undefined {
@@ -1973,6 +1988,7 @@ export class WebLiveSession implements BosunDataSource {
       this.pendingSetting?.settle(new ProtocolError("offline", "连接中断"));
       this.blobs.disconnect();
       this.link.disconnected();
+      this.subscriptions.reset();
       this.ports.disconnected();
       this.terminals.disconnect();
       this.followedThreads.clear();
@@ -2026,7 +2042,11 @@ export class WebLiveSession implements BosunDataSource {
       if (this.closed) return;
       this.emit({ type: "devices" });
       this.setState("reconnecting");
-      const delay = Math.min(15_000, 1000 * 2 ** Math.min(this.reconnectAttempt, 4));
+      this.overloads = closeCode === 1013 ? this.overloads + 1 : 0;
+      // All devices of the account share the relay's message rate, so an early retry would be cut off again.
+      const delay = this.overloads > 0
+        ? Math.min(60_000, 2_000 * 2 ** Math.min(this.overloads, 5)) + Math.random() * 1_000
+        : Math.min(15_000, 1000 * 2 ** Math.min(this.reconnectAttempt, 4));
       this.reconnectAttempt++;
       this.reconnectTimer = setTimeout(() => this.connect(), delay);
     };
@@ -2059,6 +2079,7 @@ export class WebLiveSession implements BosunDataSource {
     if (fromSocket && this.socket !== fromSocket) return;
     if (this.blobs.receive(msg)) return;
     const type = msg.t;
+    this.subscriptions.receive(msg);
 
     if (type === "challenge" && this.device) {
       const auth = relayAuthResponse(msg, this.socketUrl, this.accountId, this.device.device, this.device.sign.seed);
@@ -2098,6 +2119,13 @@ export class WebLiveSession implements BosunDataSource {
         await this.localStore.acknowledge(msg.id);
         return;
       }
+      if (code === "subscription_limit" && typeof msg.thread === "string") {
+        this.catchingUp.delete(msg.thread);
+        // A subscription cannot be given back, so a new connection starts with the threads the user opened.
+        if (this.subscriptions.refused(msg.thread)) this.socket?.close();
+        this.emit({ type: "threads" });
+        return;
+      }
       const start = typeof msg.thread === "string" ? this.snapshotStarts.get(msg.thread) : undefined;
       if (code === "invalid" && start && start.epoch === undefined) {
         // This relay cannot pick the latest epoch.
@@ -2127,6 +2155,7 @@ export class WebLiveSession implements BosunDataSource {
 
     if (type === "welcome") {
       this.reconnectAttempt = 0;
+      this.subscriptions.reset(msg.maxSubscriptions);
       this.pushWireTainted = false;
       this.devsSynced = false;
       this.automationConnectionEpoch += 1;
@@ -2611,7 +2640,7 @@ export class WebLiveSession implements BosunDataSource {
 
   private startRemovedWriterRead(threadId: ThreadId, from: RemovedWriterRead["from"]): void {
     this.removedWriterReads.set(threadId, { from, raws: [] });
-    this.sendWire({ v: 0, t: "sub", thread: threadId, epoch: from.epoch, after: from.seq });
+    this.subscriptions.subscribe({ v: 0, t: "sub", thread: threadId, epoch: from.epoch, after: from.seq });
   }
 
   private async finishRemovedWriterRead(threadId: ThreadId): Promise<void> {
@@ -2707,6 +2736,7 @@ export class WebLiveSession implements BosunDataSource {
     await this.saveSetting(SETTING_DELETIONS, { after: cursor, threads: [...this.deletedThreads] });
     if (!fresh.length) return;
     for (const id of fresh) {
+      this.subscriptions.forget(id);
       for (const state of [
         this.threadsMap, this.threadHeads, this.threadStreams, this.threadRuns, this.threadLatestPos,
         this.threadLatestIncomingPos, this.threadMetaStates, this.threadMetaCursors, this.activeMetaSubs,
@@ -3354,7 +3384,7 @@ export class WebLiveSession implements BosunDataSource {
       }
       const id = b64u(crypto.getRandomValues(new Uint8Array(16)));
       this.activeMetaSubs.set(threadId, { id, live: false, cursor: { ...cursor } });
-      this.sendWire({
+      this.subscriptions.subscribe({
         v: 0,
         t: "sub",
         thread: threadId,
@@ -3362,7 +3392,7 @@ export class WebLiveSession implements BosunDataSource {
         metaResume: { id, after: cursor, reject: true },
       });
     } else {
-      this.sendWire({ v: 0, t: "sub", thread: threadId, ...position, meta: true });
+      this.subscriptions.subscribe({ v: 0, t: "sub", thread: threadId, ...position, meta: true });
     }
     const existingSnap = this.threadsMap.get(threadId);
     if (existingSnap && this.syncThreadStatus(threadId, existingSnap)) {
@@ -5193,6 +5223,7 @@ export class WebLiveSession implements BosunDataSource {
     try {
       // Its key usually comes before the answer. Following it a second time would start the catch-up again.
       const followed = this.activeMetaSubs.has(descriptor.thread) && !this.blockedThreads.has(descriptor.thread);
+      this.subscriptions.open(descriptor.thread);
       const following = followed ? Promise.resolve() : this.followThread(descriptor.thread);
       if (early) {
         // The message is on its way whether or not this device can read the thread yet.
@@ -5266,6 +5297,7 @@ export class WebLiveSession implements BosunDataSource {
     }
     this.emit({ type: "threads" });
     if (!this.activeMetaSubs.has(descriptor.thread) || this.blockedThreads.has(descriptor.thread)) {
+      this.subscriptions.open(descriptor.thread);
       // The thread is there, whether or not this device can read it yet.
       await this.followThread(descriptor.thread).catch(() => {});
     }

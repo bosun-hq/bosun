@@ -4,6 +4,7 @@
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,6 +12,7 @@ use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
@@ -130,6 +132,59 @@ pub struct RelayConfig {
     pub identity: DeviceIdentity,
 }
 
+/// Holds back records, grants and metadata when many are due at once, for example the threads of a machine that just
+/// joined an account. All devices of an account share the relay's message rate, and the relay cuts a connection that
+/// sends too much. Everything else, such as the text of a running answer, goes out at once.
+struct BulkPacer {
+    waiting: VecDeque<String>,
+    tokens: f64,
+    refilled: Instant,
+}
+
+impl BulkPacer {
+    /// The oldest supported relay allows 32 unhandled messages on a connection, and 250 a second for an account.
+    const BURST: f64 = 24.0;
+    const PER_SECOND: f64 = 80.0;
+
+    fn new() -> Self {
+        Self { waiting: VecDeque::new(), tokens: Self::BURST, refilled: Instant::now() }
+    }
+
+    fn is_bulk(raw: &str) -> bool {
+        #[derive(Deserialize)]
+        struct Kind<'a> {
+            #[serde(borrow, default)]
+            t: std::borrow::Cow<'a, str>,
+        }
+        serde_json::from_str::<Kind>(raw).is_ok_and(|kind| matches!(&*kind.t, "rec" | "grant" | "meta" | "meta_publish"))
+    }
+
+    /// Returns the message if it can go out now. Bulk messages keep their order.
+    fn accept(&mut self, raw: String) -> Option<String> {
+        if !Self::is_bulk(&raw) {
+            return Some(raw);
+        }
+        self.waiting.push_back(raw);
+        self.next()
+    }
+
+    fn next(&mut self) -> Option<String> {
+        let now = Instant::now();
+        self.tokens = Self::BURST.min(self.tokens + now.duration_since(self.refilled).as_secs_f64() * Self::PER_SECOND);
+        self.refilled = now;
+        if self.waiting.is_empty() || self.tokens < 1.0 {
+            return None;
+        }
+        self.tokens -= 1.0;
+        self.waiting.pop_front()
+    }
+
+    fn due(&self) -> Option<Instant> {
+        (!self.waiting.is_empty())
+            .then(|| self.refilled + Duration::from_secs_f64((1.0 - self.tokens).max(0.0) / Self::PER_SECOND + 0.001))
+    }
+}
+
 /// Connects to the Bosun WebSocket relay with automatic exponential backoff,
 /// heartbeat pings, §11.10 signed challenge authentication, and E2E frame dispatch.
 pub async fn run_relay_loop(
@@ -139,6 +194,8 @@ pub async fn run_relay_loop(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut backoff = BackoffSchedule::default();
+    let mut bulk = BulkPacer::new();
+    let mut overloaded = false;
 
     loop {
         if *shutdown_rx.borrow() {
@@ -148,12 +205,16 @@ pub async fn run_relay_loop(
         match tokio_tungstenite::connect_async(&config.url).await {
             Ok((ws_stream, _)) => {
                 info!(url = %config.url, "connected to Bosun relay");
-                backoff.reset();
+                // The relay cut the last connection for too many messages. An early retry would be cut again.
+                if !std::mem::take(&mut overloaded) {
+                    backoff.reset();
+                }
                 let (mut ws_tx, mut ws_rx) = ws_stream.split();
                 let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
                 heartbeat.tick().await; // consume initial tick
 
                 loop {
+                    let due = bulk.due();
                     tokio::select! {
                         _ = shutdown_rx.changed() => {
                             if *shutdown_rx.borrow() {
@@ -172,6 +233,14 @@ pub async fn run_relay_loop(
                                 warn!("dropping outbound frame exceeding MAX_ENVELOPE_BYTES");
                                 continue;
                             }
+                            let Some(out_json) = bulk.accept(out_json) else { continue };
+                            if let Err(err) = ws_tx.send(Message::Text(out_json.into())).await {
+                                warn!(error = %err, "relay send failed");
+                                break;
+                            }
+                        }
+                        _ = async { tokio::time::sleep_until(due.unwrap()).await }, if due.is_some() => {
+                            let Some(out_json) = bulk.next() else { continue };
                             if let Err(err) = ws_tx.send(Message::Text(out_json.into())).await {
                                 warn!(error = %err, "relay send failed");
                                 break;
@@ -209,6 +278,11 @@ pub async fn run_relay_loop(
                                     let _ = ws_tx.send(Message::Pong(payload)).await;
                                 }
                                 Some(Ok(Message::Pong(_))) => {}
+                                Some(Ok(Message::Close(Some(frame)))) if u16::from(frame.code) == 1013 => {
+                                    warn!("relay closed the connection: too many messages");
+                                    overloaded = true;
+                                    break;
+                                }
                                 Some(Ok(Message::Close(_))) | None => {
                                     warn!("relay connection closed");
                                     break;
@@ -519,6 +593,23 @@ mod tests {
         assert_eq!(b.next_delay(), Duration::from_secs(60));
         b.reset();
         assert_eq!(b.next_delay(), Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_backlog_goes_out_in_order_below_the_relays_rate_and_live_text_does_not_wait() {
+        let mut pacer = BulkPacer::new();
+        let record = |n: usize| format!(r#"{{"v":0,"t":"rec","seq":{n}}}"#);
+        let mut sent: Vec<String> = (0..200).filter_map(|n| pacer.accept(record(n))).collect();
+        assert_eq!(sent.len(), 24);
+        assert!(pacer.accept(r#"{"v":0,"t":"frm"}"#.to_owned()).is_some());
+        let started = Instant::now();
+        while let Some(due) = pacer.due() {
+            tokio::time::sleep_until(due).await;
+            sent.extend(pacer.next());
+        }
+        assert_eq!(sent, (0..200).map(record).collect::<Vec<_>>());
+        let seconds = started.elapsed().as_secs_f64();
+        assert!((2.0..3.0).contains(&seconds), "{seconds}");
     }
 
     #[test]

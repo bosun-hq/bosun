@@ -1995,6 +1995,9 @@ enum CommandFailure {
 }
 
 enum OutboundSyncAction {
+    OpenThread {
+        thread_id: String,
+    },
     SendRaw {
         raw: Value,
     },
@@ -3827,6 +3830,7 @@ impl ClientEngine {
     async fn carry_out(&self, action: ClientAction) -> Result<ActionOutcome, EngineError> {
         match action {
             ClientAction::SelectThread { thread_id } => {
+                let opened = thread_id.clone();
                 let mut outbound_meta_raw: Vec<(RelayHandle, String)> = Vec::new();
                 self.mutate(|d| {
                     if let Some(ref tid) = thread_id {
@@ -3882,6 +3886,10 @@ impl ClientEngine {
                 })?;
                 for (rh, raw_json) in outbound_meta_raw {
                     let _ = rh.submit_meta_raw(raw_json).await;
+                }
+                let relay = self.inner.data.lock().unwrap_or_else(|e| e.into_inner()).relay_handle.clone();
+                if let (Some(relay), Some(thread)) = (relay, opened) {
+                    let _ = relay.open_thread(thread).await;
                 }
                 Ok(ActionOutcome::Ok)
             }
@@ -4595,6 +4603,7 @@ impl ClientEngine {
                             guard.subscribed_threads.insert(tid.clone());
                             prepare_meta_resume_for_thread(&mut guard, &tid)
                         };
+                        let _ = rh.open_thread(tid.clone()).await;
                         let _ = rh.subscribe_thread_with_meta(tid.clone(), 0, 0, meta_resume).await;
                     }
                     tid
@@ -8729,6 +8738,7 @@ impl ClientEngine {
                 d.subscribed_threads.insert(thread_id.clone());
                 prepare_meta_resume_for_thread(&mut d, &thread_id)
             };
+            let _ = relay.open_thread(thread_id.clone()).await;
             let _ = relay.subscribe_thread_with_meta(thread_id.clone(), 0, 0, meta_resume).await;
         }
         Ok(thread_id)
@@ -9493,7 +9503,17 @@ impl ClientEngine {
                                 device_profiles::request(d, &mut outbound);
                             }
                             if let Some(kr) = d.keyring.as_ref() {
-                                let known = kr.known_threads();
+                                let mut known = kr.known_threads();
+                                // The relay connection asks for the last one first.
+                                let updated: HashMap<_, _> =
+                                    d.state.threads.iter().map(|thread| (&thread.id, thread.updated_at_ms)).collect();
+                                known.sort_by_key(|thread| updated.get(thread).copied().unwrap_or(i64::MAX));
+                                if let (Some(relay), Some(selected)) = (&d.relay_handle, &d.state.selected_thread_id) {
+                                    outbound.push((
+                                        relay.clone(),
+                                        OutboundSyncAction::OpenThread { thread_id: selected.clone() },
+                                    ));
+                                }
                                 queue_thread_subscriptions(d, known, &mut outbound);
                             }
                             if let Some(rh) = d.relay_handle.clone() {
@@ -9888,6 +9908,9 @@ async fn send_outbound(outbound: Vec<(RelayHandle, OutboundSyncAction)>) {
             }
             OutboundSyncAction::SendRaw { raw } => {
                 let _ = rh.submit_command_raw(raw).await;
+            }
+            OutboundSyncAction::OpenThread { thread_id } => {
+                let _ = rh.open_thread(thread_id).await;
             }
             OutboundSyncAction::RequestDevs { account, after } => {
                 let _ = rh.request_devs(account, after).await;

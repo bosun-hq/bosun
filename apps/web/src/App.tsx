@@ -510,6 +510,9 @@ function BosunShell({
   }, [initialSource, restoreAttempt, authServices, getAuthStore, getKeyStore]);
 
   const activeSource = auth.status === "authenticated" ? auth.source : null;
+  useEffect(() => {
+    if (activeThreadId) activeSource?.threadOpened?.(activeThreadId);
+  }, [activeSource, activeThreadId]);
   const isNativeLocal = auth.status === "authenticated" && auth.nativeLocal && !auth.source.accountId;
 
   const accountHandover = useAccountHandover(

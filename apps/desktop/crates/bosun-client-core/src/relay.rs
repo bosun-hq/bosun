@@ -39,6 +39,7 @@ use url::Url;
 use crate::credentials::{CredentialKey, CredentialStore};
 #[cfg(unix)]
 use crate::editor;
+use subscription_pacer::SubscriptionPacer;
 
 /// A shorter session with the daemon counts as a failed one.
 #[cfg(unix)]
@@ -46,6 +47,7 @@ const STABLE_AFTER: Duration = Duration::from_secs(10);
 
 #[cfg(unix)]
 mod account_link;
+mod subscription_pacer;
 #[cfg(unix)]
 pub use account_link::spawn_account_link;
 
@@ -64,6 +66,9 @@ pub enum RelayError {
     /// The server takes this device no more (`revoked`), or nobody of its account (`disabled`).
     #[error("Relay refused this device: {0}")]
     Refused(&'static str),
+    /// The account sent more than the relay accepts. All its devices share that limit.
+    #[error("Relay closed connection: too many messages")]
+    Overloaded,
     #[error("Relay channel closed")]
     Closed,
     /// The daemon of this computer could not be reached or ended the talk.
@@ -77,6 +82,7 @@ fn closed_by_relay(frame: Option<CloseFrame>) -> RelayError {
         Some(frame) if u16::from(frame.code) == 4403 => {
             RelayError::Refused(if frame.reason.as_str() == "disabled" { "disabled" } else { "revoked" })
         }
+        Some(frame) if u16::from(frame.code) == 1013 => RelayError::Overloaded,
         frame => RelayError::Transport(format!("Relay closed connection: {frame:?}")),
     }
 }
@@ -216,6 +222,10 @@ pub enum RelayOutbound {
     },
     Raw(Value),
     RawText(String),
+    /// Never sent: the user is looking at this thread, so its subscription goes before the others.
+    Open {
+        thread: String,
+    },
 }
 
 impl RelayOutbound {
@@ -238,6 +248,8 @@ pub enum RelayWireMessage {
         meta_resume: bool,
         /// The account has thread deletion enabled, so blob exchanges must name their thread.
         thread_delete: bool,
+        /// Subscriptions the relay accepts on this connection.
+        max_subscriptions: Option<usize>,
     },
     /// Reply to a `blob_put` / `blob_commit` exchange (`id` starts with `blob:`), passed through
     /// untyped: a `rejected` reply must keep its `id` so the waiting upload can be failed.
@@ -426,6 +438,10 @@ pub fn parse_relay_message(text: &str) -> Result<RelayWireMessage, RelayError> {
                 online,
                 meta_resume,
                 thread_delete,
+                max_subscriptions: val
+                    .get("maxSubscriptions")
+                    .and_then(Value::as_u64)
+                    .and_then(|limit| usize::try_from(limit).ok()),
             })
         }
         "dev" => Ok(RelayWireMessage::Devs {
@@ -944,6 +960,11 @@ impl RelayHandle {
         self.submit_command_raw(env).await
     }
 
+    /// Fetches this thread before the others that still wait for their turn.
+    pub async fn open_thread(&self, thread: impl Into<String>) -> Result<(), RelayError> {
+        self.send(RelayOutbound::Open { thread: thread.into() }).await
+    }
+
     /// Sends a signed envelope that was already serialized, for example to repeat it after a reconnect.
     pub async fn submit_command_raw(&self, envelope: Value) -> Result<(), RelayError> {
         self.send(RelayOutbound::Raw(envelope)).await
@@ -991,6 +1012,8 @@ impl RelayClient {
 
         tokio::spawn(async move {
             let mut attempt: u32 = 0;
+            let mut overloads: u32 = 0;
+            let mut pacer = SubscriptionPacer::new();
             loop {
                 if *shut_rx.borrow() {
                     break;
@@ -1005,6 +1028,7 @@ impl RelayClient {
                     &ev_tx,
                     &mut shut_rx,
                     &mut established,
+                    &mut pacer,
                 )
                 .await
                 {
@@ -1023,7 +1047,15 @@ impl RelayClient {
                             // backoff instead of penalising every later drop with the max delay.
                             attempt = 1;
                         }
-                        let delay = config.backoff.delay_for_attempt(attempt);
+                        let mut delay = config.backoff.delay_for_attempt(attempt);
+                        if matches!(err, RelayError::Overloaded) {
+                            // An early retry would be cut off again, and so would the account's other devices.
+                            overloads = (overloads + 1).min(5);
+                            let jitter = u64::from(random_bytes::<1>()[0]) * 4;
+                            delay = delay.max(Duration::from_millis(2_000 * (1 << overloads) + jitter));
+                        } else {
+                            overloads = 0;
+                        }
                         warn!(%err, attempt, retry_ms = delay.as_millis() as u64, "relay disconnected");
                         let _ = ev_tx
                             .send(RelayEvent::Disconnected {
@@ -1060,7 +1092,7 @@ impl RelayClient {
             .map_err(|_| RelayError::Transport("Connection timed out".into()))?
             .map_err(|e| RelayError::Transport(e.to_string()))?;
 
-        let (device, online, meta_resume, thread_delete) = perform_handshake(&config, &mut ws).await?;
+        let (device, online, meta_resume, thread_delete, max_subscriptions) = perform_handshake(&config, &mut ws).await?;
 
         let (out_tx, mut out_rx) = mpsc::channel::<RelayOutbound>(128);
         let (ev_tx, ev_rx) = mpsc::channel::<RelayEvent>(256);
@@ -1076,7 +1108,9 @@ impl RelayClient {
             .await;
 
         tokio::spawn(async move {
-            let res = pump_session(ws, &mut out_rx, &ev_tx, &mut shut_rx).await;
+            let mut pacer = SubscriptionPacer::new();
+            pacer.reset(max_subscriptions);
+            let res = pump_session(ws, &mut out_rx, &ev_tx, &mut shut_rx, &mut pacer).await;
             if let Err(err) = res {
                 let event = match err {
                     RelayError::Refused(code) => RelayEvent::Refused { code },
@@ -1104,6 +1138,7 @@ async fn run_single_session(
     ev_tx: &mpsc::Sender<RelayEvent>,
     shut_rx: &mut watch::Receiver<bool>,
     established: &mut bool,
+    pacer: &mut SubscriptionPacer,
 ) -> Result<(), RelayError> {
     let url = config.validate_url()?;
     let connect = async {
@@ -1115,11 +1150,12 @@ async fn run_single_session(
         Ok::<_, RelayError>((ws, welcome))
     };
     // A server that does not answer must not keep a closed session alive.
-    let (ws, (device, online, meta_resume, thread_delete)) = tokio::select! {
+    let (ws, (device, online, meta_resume, thread_delete, max_subscriptions)) = tokio::select! {
         connected = connect => connected?,
         _ = shut_rx.wait_for(|closed| *closed) => return Ok(()),
     };
     *established = true;
+    pacer.reset(max_subscriptions);
     let _ = ev_tx
         .send(RelayEvent::Connected {
             device,
@@ -1131,13 +1167,13 @@ async fn run_single_session(
 
     // Higher layers (`ClientEngine`) drive ordered incremental `devs` -> `grants` + `discs` + `sub`
     // paging from verified persisted cursors on receiving `RelayEvent::Connected`.
-    pump_session(ws, out_rx, ev_tx, shut_rx).await
+    pump_session(ws, out_rx, ev_tx, shut_rx, pacer).await
 }
 
 async fn perform_handshake<S>(
     config: &RelayClientConfig,
     ws: &mut tokio_tungstenite::WebSocketStream<S>,
-) -> Result<(String, Vec<String>, bool, bool), RelayError>
+) -> Result<(String, Vec<String>, bool, bool, Option<usize>), RelayError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -1172,7 +1208,8 @@ where
             online,
             meta_resume,
             thread_delete,
-        } => Ok((device, online, meta_resume, thread_delete)),
+            max_subscriptions,
+        } => Ok((device, online, meta_resume, thread_delete, max_subscriptions)),
         RelayWireMessage::Challenge(challenge) => {
             let auth = relay_auth_response(&config.account_id, &config.identity, &challenge)
                 .map_err(|e| RelayError::AuthFailed(e.to_string()))?;
@@ -1188,7 +1225,8 @@ where
                     online,
                     meta_resume,
                     thread_delete,
-                } => Ok((device, online, meta_resume, thread_delete)),
+                    max_subscriptions,
+                } => Ok((device, online, meta_resume, thread_delete, max_subscriptions)),
                 RelayWireMessage::Error { code, message, .. } => {
                     Err(RelayError::AuthFailed(format!("{code}: {message}")))
                 }
@@ -1234,6 +1272,7 @@ async fn pump_session<S>(
     out_rx: &mut mpsc::Receiver<RelayOutbound>,
     ev_tx: &mpsc::Sender<RelayEvent>,
     shut_rx: &mut watch::Receiver<bool>,
+    pacer: &mut SubscriptionPacer,
 ) -> Result<(), RelayError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -1242,7 +1281,15 @@ where
     ping_interval.tick().await;
 
     loop {
+        let due = pacer.due();
         tokio::select! {
+            _ = async { tokio::time::sleep_until(due.unwrap()).await }, if due.is_some() => {
+                while let Some(message) = pacer.next() {
+                    ws.send(Message::Text(message.to_wire_json()?.into()))
+                        .await
+                        .map_err(|e| RelayError::Transport(e.to_string()))?;
+                }
+            }
             _ = shut_rx.changed() => {
                 if *shut_rx.borrow() {
                     let _ = ws.close(None).await;
@@ -1259,6 +1306,7 @@ where
                     let _ = ws.close(None).await;
                     return Ok(());
                 };
+                let Some(msg) = pacer.accept(msg) else { continue };
                 let text = msg.to_wire_json()?;
                 ws.send(Message::Text(text.into()))
                     .await
@@ -1269,6 +1317,18 @@ where
                     Some(Ok(Message::Text(text))) => {
                         match parse_relay_message(text.as_str()) {
                             Ok(parsed) => {
+                                pacer.receive(&parsed);
+                                if matches!(parsed, RelayWireMessage::Error { .. })
+                                    && let Ok(error) = serde_json::from_str::<Value>(text.as_str())
+                                {
+                                    if pacer.refused(&error) {
+                                        return Err(RelayError::Transport("No subscription left for an opened thread".into()));
+                                    }
+                                    // The thread keeps waiting until the user opens it. This is no error to show.
+                                    if error["code"] == "subscription_limit" {
+                                        continue;
+                                    }
+                                }
                                 if ev_tx.send(RelayEvent::Message(parsed)).await.is_err() {
                                     return Ok(());
                                 }
@@ -1864,6 +1924,9 @@ impl LocalSession {
                         let _ = write_half.shutdown().await;
                         return Ok(());
                     };
+                    if matches!(msg, RelayOutbound::Open { .. }) {
+                        continue;
+                    }
                     editor::verify_local_relay_inode(&verified_path, uid, inode)
                         .map_err(|e| RelayError::Transport(e.to_string()))?;
                     let text = msg.to_wire_json()?;

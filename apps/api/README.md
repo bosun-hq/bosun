@@ -171,7 +171,7 @@ account's capability available.
 | 250 admitted messages/second per account (or for the shared-token development namespace), burst 500 | `1013 message rate limit` |
 | 1,000 admitted messages/second across those namespaces, burst 2,000 | `1013 message rate limit` |
 | 256 pending handlers or 4 MiB of pending message payload per socket | `1013 pending message limit` |
-| 256 thread and account subscriptions combined per socket | Scoped `subscription_limit` error with existing subscriptions still active |
+| 4096 thread and account subscriptions combined per socket, named as `maxSubscriptions` in `welcome` | Scoped `subscription_limit` error with existing subscriptions still active |
 | 1 MiB inbound WebSocket message, or 2 MiB for device-authenticated `meta_publish` | WebSocket message rejected |
 | 4 MiB Bun send buffer threshold per socket | `1013 backpressure` if a required send is dropped |
 | 5 seconds to send hello | `1008 hello timeout` |
