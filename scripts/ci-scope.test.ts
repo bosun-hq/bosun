@@ -30,9 +30,7 @@ test("every path in the rules exists", () => {
 test("the workflow has a job for every rule and reports on all of them", () => {
   const { jobs } = Bun.YAML.parse(read(".github/workflows/ci.yml")) as { jobs: Record<string, { if?: string; needs?: string[] }> };
   for (const lane of all) expect(jobs[lane]?.if).toBe(`contains(fromJSON(needs.scope.outputs.lanes), '${lane}')`);
-  // Builds the page for `ios-app`.
-  expect(jobs["ios-page"]?.if).toBe(jobs["ios-app"]!.if);
-  expect(jobs.result!.needs!.toSorted()).toEqual(["scope", "test", "ios-page", ...all].toSorted());
+  expect(jobs.result!.needs!.toSorted()).toEqual(["scope", "test", ...all].toSorted());
 });
 
 // A test must not import a file that its job's rule leaves out, or a change of that file would go unnoticed.

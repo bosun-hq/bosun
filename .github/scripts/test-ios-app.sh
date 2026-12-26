@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # Builds the iOS app for the simulator and runs its tests there. Leaves the app, the test results and the
-# screenshots in the given directory. A second directory has the built page, which is built here without it.
+# screenshots in the given directory.
 set -euo pipefail
 
 out="$1"
-page="${2:-}"
 if ! command -v xcodegen >/dev/null; then
   # Homebrew has no build of XcodeGen for Intel Macs and compiles it there, which takes about ten minutes.
   tools="$(mktemp -d "$RUNNER_TEMP/bosun-xcodegen.XXXXXX")"
@@ -36,7 +35,7 @@ until [[ -s "$out/server" ]]; do sleep 0.2; done
 # xcodebuild passes TEST_RUNNER_* to the tests without the prefix.
 status=0
 TEST_RUNNER_BOSUN_TEST_SERVER="$(cat "$out/server")" \
-  bun scripts/build-ios-app.ts simulator --out "$out" --test "$device" ${page:+--web "$page"} || status=$?
+  bun scripts/build-ios-app.ts simulator --out "$out" --test "$device" || status=$?
 if [[ -d "$out/Tests.xcresult" ]]; then
   xcrun xcresulttool export attachments --path "$out/Tests.xcresult" --output-path "$out/screenshots" || true
 fi

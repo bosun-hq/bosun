@@ -28,12 +28,6 @@ test("a device build names its channel, version and service", () => {
   expect(() => parseIosBuild([...device, "--channel", "production", "--api-origin", `https://${staging}`], {})).toThrow("staging");
 });
 
-test("a page that is already built keeps its own address", () => {
-  expect(parseIosBuild(["simulator", "--out", "out", "--web", "page"], {}).web).toBe(resolve("page"));
-  expect(() => parseIosBuild(["simulator", "--out", "out", "--web", "page", "--api-origin", origin], {})).toThrow("--web");
-  expect(() => parseIosBuild([...device, "--channel", "production", "--api-origin", origin, "--web", "page"], {})).toThrow("--web");
-});
-
 test("only the production app has the production identity and Keychain entries", () => {
   const settings = (...args: string[]) => xcodeSettings(parseIosBuild(args, {}));
   const production = settings(...device, "--channel", "production", "--api-origin", origin);

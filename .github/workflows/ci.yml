@@ -373,33 +373,9 @@ jobs:
           if [[ -n "${BOSUN_CI_NSH_DIR:-}" ]]; then
             rm -rf -- "$BOSUN_CI_NSH_DIR"
           fi
-  ios-page:
-    # Builds the page of the iOS app. This takes seconds here and minutes on the macOS runner.
-    needs: scope
-    if: contains(fromJSON(needs.scope.outputs.lanes), 'ios-app')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: 1.4.3
-      - run: bun install --frozen-lockfile
-      - run: bun x vite build
-        working-directory: apps/web
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ios-page
-          path: apps/web/dist/
-          if-no-files-found: error
-          retention-days: 1
   ios-app:
-    # Puts the shared web UI into the iOS app and runs the app's own tests on a simulator.
-    needs: [scope, ios-page]
+    # Builds the shared web UI into the iOS app and runs the app's own tests on a simulator.
+    needs: scope
     if: contains(fromJSON(needs.scope.outputs.lanes), 'ios-app')
     # GitHub cancels the job after 15 minutes when its arm64 macOS pool has no free runner. The Intel pool has them.
     runs-on: macos-26-intel
@@ -414,12 +390,8 @@ jobs:
         with:
           bun-version: 1.4.3
       - run: bun install --frozen-lockfile
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: ios-page
-          path: ${{ runner.temp }}/ios-page
       - name: Test the app on an iPhone simulator
-        run: bash .github/scripts/test-ios-app.sh "$RUNNER_TEMP/ios" "$RUNNER_TEMP/ios-page"
+        run: bash .github/scripts/test-ios-app.sh "$RUNNER_TEMP/ios"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
@@ -488,7 +460,7 @@ jobs:
         run: cargo test --locked --manifest-path apps/desktop/Cargo.toml --workspace --no-fail-fast
   result:
     # One check that says whether everything this change needs has passed.
-    needs: [scope, test, web, daemon-tests, api-tests, replica-tests, integration-tests, rust-daemon-tests, desktop-sync-tests, bosund-rust, desktop-rust, ios-page, ios-app]
+    needs: [scope, test, web, daemon-tests, api-tests, replica-tests, integration-tests, rust-daemon-tests, desktop-sync-tests, bosund-rust, desktop-rust, ios-app]
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ubuntu-latest
     permissions: {}

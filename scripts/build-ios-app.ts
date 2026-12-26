@@ -2,12 +2,11 @@
 /**
  * Builds the iOS app: the shared web UI (`apps/web`) inside the native shell of `apps/ios`.
  *
- *   bun scripts/build-ios-app.ts simulator --out DIR [--api-origin https://...] [--test SIMULATOR_UDID] [--web DIR]
+ *   bun scripts/build-ios-app.ts simulator --out DIR [--api-origin https://...] [--test SIMULATOR_UDID]
  *   bun scripts/build-ios-app.ts device --out DIR --version X.Y.Z --build N --channel production|staging --api-origin https://...
  *
  * Both leave an unsigned `Bosun.app` in DIR. The device build is signed by `scripts/package-ios-release.py`.
- * Without `--api-origin` the app uses the default address of the web UI. `--web` takes a page that is already built,
- * with its address in it, instead of building one.
+ * Without `--api-origin` the app uses the default address of the web UI.
  */
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -31,8 +30,6 @@ export interface IosBuild {
   apiOrigin?: string;
   /** The simulator on which to run the app's tests after the build. It may still be starting. */
   test?: string;
-  /** A built page to use instead of building one. */
-  web?: string;
 }
 
 export function parseIosBuild(argv: string[], env: Record<string, string | undefined> = process.env): IosBuild {
@@ -40,7 +37,7 @@ export function parseIosBuild(argv: string[], env: Record<string, string | undef
     args: argv, allowPositionals: true,
     options: {
       out: { type: "string" }, version: { type: "string" }, build: { type: "string" },
-      channel: { type: "string" }, "api-origin": { type: "string" }, test: { type: "string" }, web: { type: "string" },
+      channel: { type: "string" }, "api-origin": { type: "string" }, test: { type: "string" },
     },
   });
   const [target] = positionals;
@@ -57,10 +54,8 @@ export function parseIosBuild(argv: string[], env: Record<string, string | undef
     throw new Error("A device build needs --channel production or staging, and a simulator build has none.");
   }
   if (target === "device" && values.test) throw new Error("--test needs a simulator build.");
-  if (target === "device" && values.web !== undefined) throw new Error("--web needs a simulator build.");
   // The same rules that the web build applies to the address it compiles in.
   const origin = resolveBosunApiOrigin(values["api-origin"] ?? env.VITE_BOSUN_API_ORIGIN);
-  if (values.web !== undefined && origin) throw new Error("--web cannot be combined with a service address: the page has its own.");
   if (target === "device" && !origin) throw new Error("A device build needs --api-origin.");
   if (channel === "production" && origin!.host === new URL(defaultStagingRelayUrl).host) {
     throw new Error("A production build cannot use the staging service.");
@@ -70,7 +65,6 @@ export function parseIosBuild(argv: string[], env: Record<string, string | undef
     channel: channel as IosChannel, out: resolve(values.out), version, build,
     ...(origin ? { apiOrigin: origin.httpsOrigin } : {}),
     ...(values.test ? { test: values.test } : {}),
-    ...(values.web !== undefined ? { web: resolve(values.web) } : {}),
   };
 }
 
@@ -91,18 +85,14 @@ function run(argv: string[], cwd: string, env: Record<string, string | undefined
 }
 
 /** Assembles the Xcode project in a directory of its own, so that a build leaves nothing in the repository. */
-export function prepareIosProject(work: string, { apiOrigin, web: built }: Pick<IosBuild, "apiOrigin" | "web">): string {
+export function prepareIosProject(work: string, apiOrigin?: string): string {
   const project = join(work, "project");
   cpSync(join(root, "apps/ios"), project, { recursive: true });
   const web = join(project, "Generated/web");
   mkdirSync(web, { recursive: true });
-  if (built) {
-    cpSync(built, web, { recursive: true });
-  } else {
-    run([process.execPath, "x", "vite", "build", "--outDir", web, "--emptyOutDir"], join(root, "apps/web"), {
-      ...process.env, VITE_BOSUN_API_ORIGIN: apiOrigin ?? "",
-    });
-  }
+  run([process.execPath, "x", "vite", "build", "--outDir", web, "--emptyOutDir"], join(root, "apps/web"), {
+    ...process.env, VITE_BOSUN_API_ORIGIN: apiOrigin ?? "",
+  });
   if (!existsSync(join(web, "index.html"))) throw new Error("The web build has no index.html.");
   // The app is its own copy of the page and receives notifications from Apple.
   for (const file of ["sw.js", "manifest.webmanifest"]) rmSync(join(web, file));
@@ -115,7 +105,7 @@ export function buildIosApp(options: IosBuild): string {
   if (existsSync(app)) throw new Error(`${app} already exists.`);
   const work = mkdtempSync(join(tmpdir(), "bosun-ios-"));
   try {
-    const project = prepareIosProject(work, options);
+    const project = prepareIosProject(work, options.apiOrigin);
     run(["xcodegen", "generate", "--spec", "project.yml"], project);
     const configuration = options.channel === "development" ? "Debug" : "Release";
     const simulator = options.test ? `id=${options.test}` : "generic/platform=iOS Simulator";
