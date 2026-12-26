@@ -68,7 +68,7 @@ import {
 } from "./components/AccountHandover.tsx";
 import { NewDeviceNotice } from "./components/AccountDevices.tsx";
 import { AgentSetupPage } from "./components/AgentSetupPage.tsx";
-import { LocalMachineModal } from "./components/LocalMachineModal.tsx";
+import { LocalMachineFaultNotice, LocalMachineModal } from "./components/LocalMachineModal.tsx";
 import { NotificationBanners, type LocalNotificationBanner } from "./components/NotificationBanners.tsx";
 import { MobileDockNav } from "./components/Primitives.tsx";
 import { SessionCheckSkeleton } from "./components/SessionSkeleton.tsx";
@@ -1737,7 +1737,8 @@ function BosunShell({
   if (isDesktop) {
     if (desktopSettings) {
       return withThreadActions(
-        <div className="bosun-desktop-app" data-testid="bosun-app-shell">
+        <div className="bosun-desktop-app" style={{ flexDirection: "column" }} data-testid="bosun-app-shell">
+          <LocalMachineFaultNotice source={source} />
           <DesktopSettingsPage
             source={source}
             accountKey={activeIdentityKey}
@@ -1962,6 +1963,7 @@ function BosunShell({
           <div className={`bosun-desktop-workspace-row${panelExpanded ? " bosun-desktop-workspace-row--expanded" : ""}`}>
             {/* Floating rounded-[24px] surface card (`apps/client/src/AppShell.tsx`) */}
             <main className={`bosun-workspace-card${showsDetails && detailsBeside ? " bosun-workspace-card--details" : ""}`} data-testid="desktop-workspace-card">
+              <LocalMachineFaultNotice source={source} />
               {/* Quiet on-demand Multi-Desktop & Split-Pane strip (hidden in default 1-desktop 1-pane view) */}
               {desktopRoute === "threads" && showWorkspaceStrip && (
                 <div className="bosun-workspace-strip" data-testid="workspace-desktop-strip">
@@ -2376,6 +2378,7 @@ function BosunShell({
 
   return withThreadActions(
     <div className={`app-shell${showMobileDock ? " app-shell--has-dock" : ""}`} data-testid="bosun-app-shell">
+      <LocalMachineFaultNotice source={source} />
       <main className="shell-main">
         {tab === "threads" && (
           <>

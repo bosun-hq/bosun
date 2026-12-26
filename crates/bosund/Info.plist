@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>dev.bosun.bosund</string>
+  <key>CFBundleName</key>
+  <string>Bosun</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>智能体在执行你交给它的任务时，需要操作这个应用。</string>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>智能体需要读写你放在“桌面”里的项目。</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>智能体需要读写你放在“文稿”里的项目。</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>智能体需要读写你放在“下载”里的项目。</string>
+  <key>NSRemovableVolumesUsageDescription</key>
+  <string>智能体需要读写你放在外接磁盘上的项目。</string>
+</dict>
+</plist>

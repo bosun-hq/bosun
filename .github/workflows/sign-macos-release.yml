@@ -99,7 +99,8 @@ jobs:
           mkdir -p dist/release/daemons
           CARGO_TARGET_DIR="$signing/cargo-bosund" RUSTFLAGS="-D warnings" \
             cargo test --locked --manifest-path crates/bosund/Cargo.toml
-          CARGO_TARGET_DIR="$signing/cargo-bosund" \
+          # The app replaces the running daemon of an earlier version when this differs.
+          BOSUN_BUILD_COMMIT="$GITHUB_SHA" CARGO_TARGET_DIR="$signing/cargo-bosund" \
             bun scripts/build-bosund.ts darwin-arm64 dist/release/daemons/bosun-darwin-arm64
           test "$(/usr/bin/lipo -archs dist/release/daemons/bosun-darwin-arm64)" = arm64
           dist/release/daemons/bosun-darwin-arm64 version

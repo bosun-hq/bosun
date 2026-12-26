@@ -479,6 +479,12 @@ function escapePlistXml(value: string): string {
     .replace(/'/g, "&apos;");
 }
 
+/** Why the system asks for these folders. The background service carries the same texts. */
+function folderUsage(): string {
+  const text = readFileSync(join(import.meta.dir, "../crates/bosund/Info.plist"), "utf8");
+  return [...text.matchAll(/ {2}<key>NS\w+FolderUsageDescription<\/key>\n.*\n| {2}<key>NSRemovableVolumesUsageDescription<\/key>\n.*\n/g)].join("");
+}
+
 export function buildInfoPlist(opts: PackageOptions, hasIcon: boolean): string {
   const iconEntry = hasIcon
     ? `  <key>CFBundleIconFile</key>\n  <string>AppIcon</string>\n`
@@ -530,8 +536,8 @@ ${apiOriginEntry}  <key>LSMinimumSystemVersion</key>
   <key>NSSupportsAutomaticGraphicsSwitching</key>
   <true/>
   <key>NSLocalNetworkUsageDescription</key>
-  <string>Connect directly to your paired Bosun machines on your local network.</string>
-  <key>NSAppTransportSecurity</key>
+  <string>用来在本地网络里直接连接你的其他电脑。</string>
+${folderUsage()}  <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsLocalNetworking</key>
     <true/>

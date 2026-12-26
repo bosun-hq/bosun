@@ -1241,6 +1241,22 @@ pub struct LocalMachineView {
     /// Set only while the computer is being connected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<LocalMachineStep>,
+    /// Set only while the daemon that should run here has a fault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault: Option<LocalMachineFault>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LocalMachineFault {
+    /// It is there and gives no answer.
+    Silent,
+    /// It is replaced.
+    Restarting,
+    /// It was ended, and no new one started.
+    Failed,
+    /// macOS runs the app from a place that is gone later, so no service can be installed from there.
+    Misplaced,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

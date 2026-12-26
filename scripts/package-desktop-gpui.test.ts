@@ -100,6 +100,14 @@ describe("package-desktop-gpui.ts", () => {
     expect(plist).toContain("<string>dev.bosun.client</string>");
     expect(plist).toContain("<string>0.1.4</string>");
     expect(plist).toContain("<string>60</string>");
+    // What the system says when it asks for these, for the app and for the service, which has no bundle of its own.
+    const daemon = readFileSync(join(import.meta.dir, "../crates/bosund/Info.plist"), "utf8");
+    for (const place of ["DesktopFolder", "DocumentsFolder", "DownloadsFolder", "RemovableVolumes"]) {
+      const text = new RegExp(`<key>NS${place}UsageDescription</key>\\n  <string>.+</string>`).exec(daemon)?.[0];
+      expect(text).toBeDefined();
+      expect(plist).toContain(text!);
+    }
+    expect(daemon).toContain("<key>NSAppleEventsUsageDescription</key>");
     // The browser page after a sign-in links back to the app.
     expect(plist).toMatch(/<key>CFBundleURLSchemes<\/key>\s*<array>\s*<string>bosun<\/string>/);
   });

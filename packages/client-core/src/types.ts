@@ -1081,6 +1081,8 @@ export interface LocalMachineInfo {
   name: string;
   platform: string;
   step?: LocalMachineStep;
+  /** Set only while the background service that should run here has a fault. */
+  fault?: "silent" | "restarting" | "failed" | "misplaced";
 }
 
 export type LocalMachineStep = "installing" | "starting" | "pairing" | "connecting";

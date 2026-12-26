@@ -4,16 +4,18 @@
 //! being taken, and each way to fail has a code that the app explains (`local-machine-text.ts`).
 
 use super::*;
-use crate::state::{LocalMachineStep, LocalMachineView};
+use crate::state::{LocalMachineFault, LocalMachineStep, LocalMachineView};
 use LocalMachineReconcileOutcome as Outcome;
 
 /// How long a daemon that was just started, or that just left an account, may take to be ready.
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a computer that joined may take to come online for the account.
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(30);
-/// How often a daemon that gives no answer is asked again, each time for two seconds, before it is restarted.
-const SILENT_TRIES: u32 = 4;
-const LOOK_EVERY: Duration = Duration::from_secs(30);
+/// How often a daemon that gives no answer is asked, each time for two seconds, before it is replaced.
+const SILENT_TRIES: u32 = 5;
+const LOOK_EVERY: Duration = Duration::from_secs(10);
+/// How often a new daemon is started in place of one that gave no answer.
+const START_TRIES: u32 = 3;
 const PAIR_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) fn local_error(code: &str) -> EngineError {
@@ -26,6 +28,7 @@ pub(super) fn this_computer() -> LocalMachineView {
         name: crate::device_name::computer_name(),
         platform: std::env::consts::OS.to_owned(),
         step: None,
+        fault: None,
     }
 }
 
@@ -67,10 +70,22 @@ impl LocalDaemon {
     /// Installs or starts the service. It also replaces a running daemon that came with an earlier app.
     pub(super) fn start(&self) -> Result<Option<std::process::Child>, &'static str> {
         let cli = editor::locate_bundled_bosun_cli(self.cli.as_deref()).ok_or("local_cli_missing")?;
+        // The service of an app at its right place stays as it is.
+        if editor::is_misplaced(&cli) {
+            return Err("local_app_misplaced");
+        }
         editor::start_bundled_bosun_daemon(&cli, self.home.as_deref(), self.sockets.as_deref()).map_err(|err| {
             tracing::warn!(%err, "the daemon of this computer did not start");
             "local_service_failed"
         })
+    }
+
+    pub(super) fn start_unless_running(&self) -> Result<(), &'static str> {
+        if self.inspect().socket_path.is_some() {
+            return Ok(());
+        }
+        let child = self.start()?;
+        self.wait(child, |new| new.socket_path.is_some()).map(|_| ())
     }
 
     /// Waits until `ready` says so. A process that ended without getting there will not get there later.
@@ -93,7 +108,7 @@ impl LocalDaemon {
     /// Whether the daemon that runs is the one of an earlier version of this app.
     pub(super) fn is_outdated(&self, status: &editor::LocalDaemonStatus) -> bool {
         status.running
-            && editor::locate_bundled_bosun_cli(self.cli.as_deref()).is_some_and(|cli| {
+            && editor::locate_bundled_bosun_cli(self.cli.as_deref()).filter(|cli| !editor::is_misplaced(cli)).is_some_and(|cli| {
                 editor::is_service_managed(&cli, self.home.as_deref(), self.sockets.as_deref())
                     && editor::bundled_commit(&cli).is_some_and(|commit| status.commit.as_ref() != Some(&commit))
             })
@@ -182,6 +197,7 @@ impl ClientEngine {
             };
             if let Some(daemon) = local_only {
                 Box::pin(self.restart_for_local_use(daemon)).await?;
+                self.local_machine_fault(None);
                 return Ok(Outcome::Skipped);
             }
         }
@@ -224,56 +240,71 @@ impl ClientEngine {
             }
             Ok(())
         });
-        if online { Ok(outcome) } else { Err(local_error("local_not_online")) }
+        if online {
+            self.local_machine_fault(None);
+            Ok(outcome)
+        } else {
+            Err(local_error("local_not_online"))
+        }
     }
 
-    /// Stops the daemon of this computer if it is there and gives no answer, also not after a while. Whether it did.
+    /// Replaces the daemon of this computer if it is there and gives no answer, also not after a while. Whether it did.
+    /// It ran, so the new one needs no other yes. One caller at a time does it, and the others then find the new one.
     #[cfg(unix)]
-    async fn stop_if_silent(&self, daemon: &LocalDaemon) -> Result<bool, EngineError> {
-        for _ in 0..=SILENT_TRIES {
+    pub(super) async fn replace_if_silent(&self, daemon: &LocalDaemon) -> Result<bool, EngineError> {
+        let _alone = self.inner.daemon_replacement.lock().await;
+        let silent = || {
             let asked = daemon.clone();
-            if !blocking(move || Ok(asked.inspect().silent)).await? {
+            blocking(move || Ok(asked.inspect().silent))
+        };
+        for asked in 1..=SILENT_TRIES {
+            if !silent().await? {
+                self.clear_local_machine_fault(LocalMachineFault::Silent);
                 return Ok(false);
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            // Once can be a busy moment.
+            if asked == 2 {
+                self.local_machine_fault(Some(LocalMachineFault::Silent));
+            }
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
         }
-        let _ = self.mutate(|d| {
-            push_toast(
-                &mut d.state,
-                NoticeTone::Info,
-                "后台服务没有反应，正在重新启动".into(),
-                Some("正在进行的回复可能会中断，会话和任务都不会丢。".into()),
-            );
-            Ok(())
-        });
-        self.local_machine_step(LocalMachineStep::Starting);
-        let home = daemon.home.clone();
-        blocking(move || {
-            editor::stop_silent_daemon(home.as_deref()).map_err(|err| {
-                tracing::warn!(%err, "the daemon that gives no answer could not be stopped");
-                "local_service_failed"
-            })
-        })
-        .await?;
-        Ok(true)
+        self.local_machine_fault(Some(LocalMachineFault::Restarting));
+        let result = self.replace_silent_daemon(daemon).await;
+        self.local_machine_fault(result.is_err().then_some(LocalMachineFault::Failed));
+        result.map(|()| true)
     }
 
-    /// The same for an app that is used without an account, which connects again by itself.
+    #[cfg(unix)]
+    async fn replace_silent_daemon(&self, daemon: &LocalDaemon) -> Result<(), EngineError> {
+        let old = daemon.clone();
+        blocking(move || match editor::stop_silent_daemon(old.home.as_deref()) {
+            Err(err) if old.inspect().silent => {
+                tracing::warn!(%err, "the daemon that gives no answer could not be stopped");
+                Err("local_service_failed")
+            }
+            _ => Ok(()),
+        })
+        .await?;
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let new = daemon.clone();
+            match blocking(move || new.start_unless_running()).await {
+                Err(err) if tries < START_TRIES => {
+                    tracing::warn!(%err, tries, "no daemon runs in place of the one that gave no answer");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                started => return started,
+            }
+        }
+    }
+
+    /// Starts the daemon again for an app that is used without an account, which connects again by itself.
     #[cfg(unix)]
     async fn restart_for_local_use(&self, daemon: LocalDaemon) -> Result<(), EngineError> {
-        let result = match self.stop_if_silent(&daemon).await {
-            Ok(_) => {
-                blocking(move || match daemon.inspect().socket_path {
-                    Some(_) => Ok(()),
-                    None => {
-                        let child = daemon.start()?;
-                        daemon.wait(child, |new| new.socket_path.is_some()).map(|_| ())
-                    }
-                })
-                .await
-            }
-            Err(err) => Err(err),
-        };
+        self.replace_if_silent(&daemon).await?;
+        self.local_machine_step(LocalMachineStep::Starting);
+        let result = blocking(move || daemon.start_unless_running()).await;
         let _ = self.mutate(|d| {
             if let Some(local) = d.state.settings.local_machine.as_mut() {
                 local.step = None;
@@ -283,9 +314,14 @@ impl ClientEngine {
         result
     }
 
-    /// While the app is open: a daemon that is there and gives no answer is restarted. One that the person
+    /// While the app is open: a daemon that is there and gives no answer is replaced. One that the person
     /// stopped is left alone.
     pub async fn watch_local_machine(&self) {
+        let cli = LocalDaemon::of(&self.inner.data.lock().unwrap_or_else(|e| e.into_inner())).cli;
+        if editor::locate_bundled_bosun_cli(cli.as_deref()).is_some_and(|cli| editor::is_misplaced(&cli)) {
+            self.local_machine_fault(Some(LocalMachineFault::Misplaced));
+            return;
+        }
         #[cfg(unix)]
         loop {
             tokio::time::sleep(LOOK_EVERY).await;
@@ -298,27 +334,38 @@ impl ClientEngine {
                 (LocalDaemon::of(&d), local_only)
             };
             // One that is about to end gives no answer for a moment either, and is not to be started again.
-            let restarted = match self.stop_if_silent(&daemon).await {
-                Ok(false) => continue,
-                Ok(true) if !local_only => self.reconcile_local_machine_and_offer(false).await.map(|_| ()),
-                Ok(true) => self.restart_for_local_use(daemon).await,
-                Err(err) => Err(err),
-            };
-            if let Err(err) = restarted {
-                let _ = self.mutate(|d| {
-                    if let Some(local) = d.state.settings.local_machine.as_mut() {
-                        local.step = None;
+            match self.replace_if_silent(&daemon).await {
+                Ok(true) if !local_only => {
+                    let _ = self.reconcile_local_machine_and_offer(false).await;
+                }
+                Ok(false) if self.has_local_machine_fault() => {
+                    if blocking(move || Ok(daemon.inspect().running)).await.unwrap_or(false) {
+                        self.local_machine_fault(None);
                     }
-                    push_dedup_local_machine_notice(
-                        d,
-                        &err.to_string(),
-                        NoticeTone::Warning,
-                        "后台服务没能重新启动".into(),
-                        Some("可以到“设置 → 机器与服务”里重试。".into()),
-                    );
-                    Ok(())
-                });
+                }
+                _ => {}
             }
+        }
+    }
+
+    fn has_local_machine_fault(&self) -> bool {
+        self.state().settings.local_machine.is_some_and(|local| local.fault.is_some())
+    }
+
+    pub(super) fn local_machine_fault(&self, fault: Option<LocalMachineFault>) {
+        let _ = self.mutate(|d| {
+            let local = d.state.settings.local_machine.get_or_insert_with(this_computer);
+            // Only opening the app from another place changes that.
+            if local.fault != Some(LocalMachineFault::Misplaced) {
+                local.fault = fault;
+            }
+            Ok(())
+        });
+    }
+
+    fn clear_local_machine_fault(&self, fault: LocalMachineFault) {
+        if self.state().settings.local_machine.is_some_and(|local| local.fault == Some(fault)) {
+            self.local_machine_fault(None);
         }
     }
 
@@ -420,18 +467,10 @@ impl ClientEngine {
                     let _ = relay.subscribe_discovery_after(target.account.clone(), None).await;
                 }
             }
-            // Who pressed the button reads the reason there. Otherwise a notice says it once.
+            // Who pressed the button reads the reason there. Otherwise a line on the page says it.
             Err(err) if !agreed => {
-                let _ = self.mutate(|d| {
-                    push_dedup_local_machine_notice(
-                        d,
-                        &err.to_string(),
-                        NoticeTone::Warning,
-                        "这台电脑没有接入".into(),
-                        Some("可以到“设置 → 机器与服务”里重试。".into()),
-                    );
-                    Ok(())
-                });
+                tracing::warn!(%err, "this computer did not come into the account");
+                self.local_machine_fault(Some(LocalMachineFault::Failed));
             }
             Err(_) => {}
         }
@@ -454,7 +493,8 @@ impl ClientEngine {
             });
         };
         let (mut outdated, mut status) = inspect().await?;
-        if status.silent && Box::pin(self.stop_if_silent(&target.daemon)).await? {
+        if status.silent {
+            Box::pin(self.replace_if_silent(&target.daemon)).await?;
             (outdated, status) = inspect().await?;
         }
         set_running(status.running);
@@ -584,7 +624,6 @@ impl ClientEngine {
                 let device_id = joined.machine_device_id;
                 self.mutate(|d| {
                     apply_verified_dev_entries(d, joined.updated_entries, &self.inner.store);
-                    d.local_machine_last_notice_key = None;
                     Ok(())
                 })?;
                 Ok(Outcome::AutoEnrolled { device_id })

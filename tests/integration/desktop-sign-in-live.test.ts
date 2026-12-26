@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { copyFileSync, existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, rmSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createDevice, runPairJoiner, WebSocketRendezvous, type DeviceIdentity } from "@bosun/identity";
@@ -317,7 +317,8 @@ describe("signing in is the only step", () => {
       ids.forEach(id => process.kill(id, "SIGSTOP"));
       return ids;
     };
-    return { openApp, signInApp, restart, stopDaemon, freezeDaemon, daemons, makeUnreadable };
+    const hideDaemonProgram = (hidden: boolean) => renameSync(...(hidden ? [daemonBin, `${daemonBin}.off`] : [`${daemonBin}.off`, daemonBin]) as [string, string]);
+    return { openApp, signInApp, restart, stopDaemon, freezeDaemon, hideDaemonProgram, daemons, makeUnreadable };
   };
 
   test.skipIf(!existsSync(PROBE_BIN) || !existsSync(BOSUND_BIN))(
@@ -521,12 +522,28 @@ describe("signing in is the only step", () => {
       const machine = await waitFor(() => app.machines().find(m => m.online)?.id);
       const [second] = mac.freezeDaemon();
       // One look: between two, the old one ends before the next one is there.
-      await waitFor(() => mac.daemons().some(id => id !== second), 100_000);
+      await waitFor(() => app.localMachine()?.fault === "silent", 25_000);
+      await waitFor(() => app.localMachine()?.fault === "restarting", 25_000);
+      await waitFor(() => mac.daemons().some(id => id !== second), 25_000);
       await waitFor(() => app.machines().some(m => m.id === machine && m.online), 30_000);
+
+      await waitFor(() => app.localMachine()?.fault === undefined, 25_000);
+
+      // The page says it when no new one comes, and its button works.
+      const [third] = mac.freezeDaemon();
+      mac.hideDaemonProgram(true);
+      await waitFor(() => app.localMachine()?.fault === "failed", 60_000);
+      expect(mac.daemons()).toEqual([]);
+      mac.hideDaemonProgram(false);
+      await app.answerLocalMachineOffer(true);
+      expect(mac.daemons()).not.toContain(third);
+      expect(mac.daemons()).toHaveLength(1);
+      expect(app.localMachine()?.fault).toBeUndefined();
 
       await mac.stopDaemon();
       await Bun.sleep(35_000);
       expect(mac.daemons()).toEqual([]);
+      expect(app.localMachine()?.fault).toBeUndefined();
     },
     300_000,
   );

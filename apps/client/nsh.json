@@ -2,7 +2,7 @@
   "name": "Bosun",
   "id": "dev.bosun.client.dev",
   "version": "0.1.4",
-  "build": 59,
+  "build": 1000,
   "nsh": ">=0.6.1, <0.7",
   "singleInstance": true,
   "appearance": "system",

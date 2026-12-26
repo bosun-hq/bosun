@@ -4,6 +4,7 @@
 
 use super::local_machine::{LocalDaemon, blocking, local_error};
 use super::*;
+use crate::state::LocalMachineFault;
 
 const SETTING_LOCAL_USE: &str = "local-use-v0";
 const SETTING_AGENT_SETUP_DONE: &str = "agent-setup-done-v0";
@@ -152,6 +153,8 @@ impl ClientEngine {
 
         // A sign-out may have been cut off before the daemon heard of it.
         self.finish_leaving_account().await;
+        #[cfg(unix)]
+        self.replace_if_silent(&daemon).await?;
         let engine = self.clone();
         blocking(move || {
             let mut status = daemon.inspect();
@@ -201,15 +204,7 @@ impl ClientEngine {
                 Ok(())
             });
         } else {
-            let _ = self.mutate(|d| {
-                push_toast(
-                    &mut d.state,
-                    NoticeTone::Error,
-                    "没能在这台电脑上启动 Bosun".into(),
-                    Some("请退出 Bosun 再打开。".into()),
-                );
-                Ok(())
-            });
+            self.local_machine_fault(Some(LocalMachineFault::Failed));
         }
     }
 

@@ -1,6 +1,7 @@
 /** Why this computer could not be connected: what happened, then what to do. */
 const LOCAL_MACHINE_ERROR: Readonly<Record<string, readonly [problem: string, fix: string]>> = {
   local_cli_missing: ["应用里缺少运行任务用的程序。", "请重新安装 Bosun，再试一次。"],
+  local_app_misplaced: ["Bosun 还没有放进“应用程序”文件夹。", "请退出 Bosun，把它拖进“应用程序”，再从那里打开。"],
   local_service_failed: ["后台服务没能启动。", "请重试。如果系统提示是否允许 Bosun 在后台运行，请选择允许。"],
   local_service_timeout: ["后台服务启动太久，没有回应。", "请稍等片刻再重试，还不行就重启这台电脑。"],
   local_app_refused: ["后台服务没有接受这个应用。", "它可能还是旧版本。请退出并重新打开 Bosun，再试一次。"],

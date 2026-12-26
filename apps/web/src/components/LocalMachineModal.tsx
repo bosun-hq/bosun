@@ -3,6 +3,7 @@ import { Check, CircleAlert, Laptop, Loader2 } from "lucide-react";
 import {
   LOCAL_MACHINE_ERROR_FALLBACK,
   localMachineErrorText,
+  type BosunDataSource,
   type LocalMachineStep,
 } from "@bosun/client-core";
 import { ProtocolError } from "@bosun/protocol";
@@ -74,6 +75,30 @@ export function LocalMachineError({ text }: { text: string }) {
     <div role="alert" className="bosun-local-error" data-testid="local-machine-error">
       <CircleAlert size={15} strokeWidth={1.8} aria-hidden="true" />
       <span>{text}</span>
+    </div>
+  );
+}
+
+const FAULTS = {
+  silent: "后台服务没有反应，如果它还不回应，Bosun 会自动重新启动它。",
+  restarting: "后台服务没有反应，正在重新启动。正在进行的回复可能会中断，会话和任务都不会丢。",
+  failed: "后台服务没有正常启动，这台电脑上的智能体暂时不能工作。",
+  misplaced: "Bosun 还没有放进“应用程序”文件夹。请退出 Bosun，把它拖进“应用程序”，再从那里打开。",
+} as const;
+
+/** Says that the background service of this computer has a fault, on every page. */
+export function LocalMachineFaultNotice({ source }: { source: BosunDataSource }) {
+  const fault = source.localMachine?.()?.fault;
+  const { busy, error, answer } = useLocalMachineAnswer(allow => source.answerLocalMachineOffer!(allow));
+  if (!fault) return null;
+  return (
+    <div className="bosun-subtask-notice" role="status" data-testid="local-machine-fault">
+      <span style={{ flex: 1, minWidth: 0 }}>{error && fault === "failed" ? error : FAULTS[fault]}</span>
+      {fault === "failed" && source.answerLocalMachineOffer && (
+        <ActionButton className="btn btn--secondary btn--sm" busy={busy !== null} onClick={() => answer(true)}>
+          重新启动
+        </ActionButton>
+      )}
     </div>
   );
 }

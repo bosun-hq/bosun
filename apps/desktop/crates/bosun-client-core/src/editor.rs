@@ -425,6 +425,27 @@ pub fn resolve_local_socket_dir(explicit_dir: Option<&Path>) -> Option<PathBuf> 
     run_directory()
 }
 
+/// Whether macOS runs the app of `cli` from a place that is gone later: the copy it makes of an app that was opened
+/// where it was downloaded, or a disk image.
+pub(crate) fn is_misplaced(cli: &Path) -> bool {
+    let path = fs::canonicalize(cli).unwrap_or_else(|_| cli.to_path_buf());
+    path.components().any(|part| part.as_os_str() == "AppTranslocation")
+        || (path.starts_with("/Volumes") && is_read_only(&path))
+}
+
+#[cfg(unix)]
+fn is_read_only(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
+    let mut info = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    unsafe { libc::statvfs(path.as_ptr(), info.as_mut_ptr()) == 0 && info.assume_init().f_flag & libc::ST_RDONLY != 0 }
+}
+
+#[cfg(not(unix))]
+fn is_read_only(_: &Path) -> bool {
+    false
+}
+
 /// Returns true when `path` (normalized) is a packaged macOS app helper CLI at
 /// `*.app/Contents/Helpers/bosun`.
 pub fn is_app_bundle_helper_cli(path: &Path) -> bool {
@@ -1296,7 +1317,7 @@ pub(crate) fn stop_silent_daemon(home: Option<&Path>) -> Result<(), EditorError>
         connect_editor_socket(&home, pid).map(|_| pid)
     };
     let known = pid().ok_or(EditorError::DaemonUnavailable)?;
-    for (signal, wait) in [(libc::SIGTERM, 25), (libc::SIGKILL, 5)] {
+    for (signal, wait) in [(libc::SIGTERM, 10), (libc::SIGKILL, 5)] {
         if unsafe { libc::kill(known, signal) } != 0 {
             break;
         }
@@ -1457,6 +1478,16 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn an_app_in_a_place_that_goes_away_installs_no_service() {
+        let cli = |app: &str| PathBuf::from(format!("{app}/Contents/Helpers/bosun"));
+        assert!(is_misplaced(&cli("/private/var/folders/x/T/AppTranslocation/0A1B/d/Bosun.app")));
+        assert!(!is_misplaced(&cli("/Applications/Bosun.app")));
+        assert!(!is_misplaced(&cli("/Users/me/Applications/Bosun.app")));
+        // An external disk can be written to.
+        assert!(!is_misplaced(&cli("/Volumes/Work/Bosun.app")));
+    }
 
     #[test]
     fn the_daemon_is_asked_about_importing_earlier_sessions() {

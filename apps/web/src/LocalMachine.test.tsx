@@ -125,3 +125,28 @@ it("shows one empty state in a client that is not on a machine", () => {
   expect(screen.getByTestId("settings-machines-empty-guide")).toBeInTheDocument();
   expect(screen.queryByTestId("settings-local-machine-card")).toBeNull();
 });
+
+it("says on every page that the background service gives no answer, and offers a start when it did not come back", async () => {
+  const { calls, change } = setup({ local: MAC, machines: [own] } as Parameters<typeof setup>[0]);
+  expect(screen.queryByTestId("local-machine-fault")).toBeNull();
+  change({ local: { ...MAC, fault: "silent" } });
+  expect(screen.getByTestId("local-machine-fault")).toHaveTextContent("后台服务没有反应");
+  change({ local: { ...MAC, fault: "restarting" } });
+  openMachines();
+  const notice = screen.getByTestId("local-machine-fault");
+  expect(notice).toHaveTextContent("正在重新启动");
+  expect(within(notice).queryByRole("button")).toBeNull();
+
+  change({ local: { ...MAC, fault: "failed" } });
+  fireEvent.click(within(notice).getByRole("button", { name: "重新启动" }));
+  expect(calls).toHaveLength(1);
+  expect(within(notice).getByRole("button")).toBeDisabled();
+  await act(async () => calls[0]!.reject(new ProtocolError("local_service_failed", "x")));
+  expect(notice).toHaveTextContent("后台服务没能启动。");
+  expect(within(notice).getByRole("button")).toBeEnabled();
+  change({ local: MAC });
+  expect(screen.queryByTestId("local-machine-fault")).toBeNull();
+
+  change({ local: { ...MAC, fault: "misplaced" } });
+  expect(screen.getByTestId("local-machine-fault")).toHaveTextContent("应用程序");
+});

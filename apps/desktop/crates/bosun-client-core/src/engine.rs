@@ -2299,7 +2299,6 @@ struct EngineData {
     local_machine_reconciled_key: Option<(String, String)>,
     local_machine_reconcile_in_flight: bool,
     /// Deduplication key for local-daemon startup/pairing/conflict notices on this session.
-    local_machine_last_notice_key: Option<String>,
     /// Authoritative running `run` item ID per thread so intermediate completed assistant
     /// commentary never clears `is_running` before the run reaches a terminal state.
     active_run_items: HashMap<String, String>,
@@ -2365,6 +2364,8 @@ struct EngineInner {
     oauth_browser_opener: Mutex<BrowserOpener>,
     /// Signalled when the browser brings an OAuth sign-in back to this machine.
     oauth_returned: Arc<Notify>,
+    /// Held by who replaces a daemon that gives no answer, until the new one runs.
+    daemon_replacement: tokio::sync::Mutex<()>,
     tx: broadcast::Sender<AppState>,
     watch_tx: watch::Sender<AppState>,
     direct: broadcast::Sender<DirectEvent>,
@@ -2467,7 +2468,6 @@ impl ClientEngine {
                 bundled_cli_bin: None,
                 local_machine_reconciled_key: None,
                 local_machine_reconcile_in_flight: false,
-                local_machine_last_notice_key: None,
                 active_run_items: HashMap::new(),
                 wake_jobs_by_machine: HashMap::new(),
                 wake_owner_machine: HashMap::new(),
@@ -2481,6 +2481,7 @@ impl ClientEngine {
             artifact_host: ArtifactHost::new(),
             oauth_browser_opener: Mutex::new(Arc::new(open_in_system_browser) as BrowserOpener),
                 oauth_returned: Arc::default(),
+                daemon_replacement: tokio::sync::Mutex::default(),
             tx,
             watch_tx,
             device_removal: Default::default(),
@@ -2869,7 +2870,6 @@ impl ClientEngine {
             bundled_cli_bin: config.bundled_cli_bin,
             local_machine_reconciled_key: None,
             local_machine_reconcile_in_flight: false,
-            local_machine_last_notice_key: None,
             active_run_items: HashMap::new(),
             wake_jobs_by_machine: HashMap::new(),
             wake_owner_machine: HashMap::new(),
@@ -2902,6 +2902,7 @@ impl ClientEngine {
                 artifact_host: ArtifactHost::new(),
             oauth_browser_opener: Mutex::new(Arc::new(open_in_system_browser) as BrowserOpener),
                 oauth_returned: Arc::default(),
+                daemon_replacement: tokio::sync::Mutex::default(),
                 tx,
                 watch_tx,
                 device_removal: Default::default(),
@@ -6836,7 +6837,6 @@ impl ClientEngine {
                 d.local_machine_device_id = None;
                 d.local_machine_reconciled_key = None;
                 d.local_machine_reconcile_in_flight = false;
-                d.local_machine_last_notice_key = None;
                 d.state.settings.local_machine_offer = None;
                 d.active_run_items.clear();
                 d.wake_jobs_by_machine.clear();
@@ -7576,7 +7576,6 @@ impl ClientEngine {
             d.local_machine_device_id = None;
             d.local_machine_reconciled_key = None;
             d.local_machine_reconcile_in_flight = false;
-            d.local_machine_last_notice_key = None;
             d.state.settings.local_machine_offer = None;
             d.active_run_items.clear();
             d.wake_jobs_by_machine.clear();
@@ -7727,7 +7726,6 @@ impl ClientEngine {
             d.local_machine_device_id = None;
             d.local_machine_reconciled_key = None;
             d.local_machine_reconcile_in_flight = false;
-            d.local_machine_last_notice_key = None;
             d.state.settings.local_machine_offer = None;
             d.active_run_items.clear();
             d.wake_jobs_by_machine.clear();
@@ -14164,21 +14162,6 @@ fn push_toast(state: &mut AppState, tone: NoticeTone, title: String, detail: Opt
     if state.toasts.len() > 8 {
         state.toasts.remove(0);
     }
-}
-
-fn push_dedup_local_machine_notice(
-    d: &mut EngineData,
-    key: &str,
-    tone: NoticeTone,
-    title: String,
-    detail: Option<String>,
-) {
-    if d.local_machine_last_notice_key.as_deref() == Some(key) {
-        return;
-    }
-    d.local_machine_last_notice_key = Some(key.to_owned());
-    d.state.toasts.retain(|t| t.title != title);
-    push_toast(&mut d.state, tone, title, detail);
 }
 
 fn now_ms() -> i64 {
