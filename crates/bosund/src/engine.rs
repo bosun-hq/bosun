@@ -3527,7 +3527,7 @@ fn task_card_record(
     task: &SubtaskRecord,
     run_id: Option<String>,
 ) -> RecordBody {
-    // An agent may take a while to stop, and its machine may be away. Until then the task still runs.
+    // An agent may take a while to stop. Until then the task still runs.
     let stopping = task.state == TaskState::Cancelled
         && (shared.running_attempts.lock().unwrap().contains(&task.attempt_id)
             || orch.task_meta(&task.task_id).is_some_and(|meta| meta.stopping));

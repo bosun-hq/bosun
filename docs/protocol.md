@@ -5843,6 +5843,8 @@ workspaces (§5.2.1).
   retry and queue admission. A cancelled unsent task has no outgoing
   command. For a possibly delivered attempt the reply confirms the
   durable cancel intent and the state stays `cancelling` until end proof.
+  While the target is away, nothing can prove the end, so the card says
+  `cancelled` and the target still gets the cancel when it is back.
 - **Ordering**: the relay delivers one recipient's mailbox in FIFO order per sender. On every (re)connect the target **drains the whole mailbox (up to the relay's `mailbox_end`, §9) before starting any attempt**: it applies all `task_cancel`s first, then starts only the spawns whose attempt is not tombstoned. So a spawn followed by a cancel, both queued while the target was offline, never starts.
 - **When cancel becomes terminal**:
   - In **every** case the parent writes `cancelling` first. A missing ack is not evidence that a spawn never started: the target may have received and started it just before disconnecting.
