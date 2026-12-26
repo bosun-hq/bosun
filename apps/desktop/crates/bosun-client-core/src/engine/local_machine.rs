@@ -95,20 +95,30 @@ impl LocalDaemon {
         self.wait(child, |new| new.socket_path.is_some()).map(|_| ())
     }
 
-    /// Waits until `ready` says so. A process that ended without getting there will not get there later.
+    /// Waits until `ready` says so. One that ends before that is started again a few times: the daemon before it
+    /// closes its sockets first and lets go of its files a moment later.
     pub(super) fn wait(
         &self,
         mut child: Option<std::process::Child>,
         ready: impl Fn(&editor::LocalDaemonStatus) -> bool,
     ) -> Result<editor::LocalDaemonStatus, &'static str> {
+        let mut tries = 1;
+        let mut started = std::time::Instant::now();
         ask_until(READY_TIMEOUT, || {
             let ended = child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))));
             let status = self.inspect();
-            match ready(&status) {
-                true => Ok(Some(status)),
-                false if ended => Err("local_service_failed"),
-                false => Ok(None),
+            if ready(&status) {
+                return Ok(Some(status));
             }
+            if ended && started.elapsed() >= Duration::from_secs(1) {
+                if tries == START_TRIES {
+                    return Err("local_service_failed");
+                }
+                tries += 1;
+                started = std::time::Instant::now();
+                child = self.start()?;
+            }
+            Ok(None)
         })
     }
 
@@ -882,6 +892,36 @@ mod tests {
             presence.look(true, false);
         }
         assert_eq!([presence.look(false, true), presence.look(false, true)], [Gone::No, Gone::Killed]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_daemon_that_ends_at_once_is_started_again_a_few_times() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("bosun");
+        // It works at the start number that `lasts` says, as if the one before it still held its files.
+        let run = |lasts: u32| {
+            let (starts, up) = (dir.path().join("starts"), dir.path().join("up"));
+            let _ = std::fs::remove_file(&starts);
+            let _ = std::fs::remove_file(&up);
+            let script = format!(
+                "#!/bin/sh\necho x >> '{0}'\n[ $(wc -l < '{0}') -eq {lasts} ] || exit 1\ntouch '{1}'\n",
+                starts.display(),
+                up.display()
+            );
+            std::fs::write(&cli, script).unwrap();
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let daemon = LocalDaemon {
+                sockets: Some(dir.path().join("sockets")),
+                home: Some(dir.path().join("home")),
+                cli: Some(cli.clone()),
+            };
+            let result = daemon.wait(daemon.start().unwrap(), |_| up.exists()).map(|_| ());
+            (result, std::fs::read_to_string(&starts).unwrap().lines().count())
+        };
+        assert_eq!(run(2), (Ok(()), 2));
+        assert_eq!(run(START_TRIES + 1), (Err("local_service_failed"), START_TRIES as usize));
     }
 
     #[test]

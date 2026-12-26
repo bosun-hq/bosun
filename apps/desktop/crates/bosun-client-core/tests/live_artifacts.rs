@@ -9,6 +9,8 @@
 //!    link, and never shows or serves content that failed verification;
 //! 4. serves verified content from a loopback preview session (`OpenArtifact`).
 
+mod support;
+
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -781,8 +783,7 @@ async fn artifact_cards_follow_verified_records_and_only_move_forward() {
         task.abort();
     }
     drop(h.engine);
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    let restarted = ClientEngine::new_live((h.config)()).unwrap();
+    let restarted = support::reopened(|| (h.config)()).await;
     let replayed: Vec<TimelineItemView> = restarted
         .all_thread_details()
         .get(&thread_id)

@@ -9,6 +9,8 @@
 //! 3. refuses an attachment that arrived without its content instead of silently dropping it;
 //! 4. restores the complete persisted timeline (beyond one 200-row store page) on cold start.
 
+mod support;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -705,18 +707,17 @@ async fn live_answers_batch_approvals_and_messages_reach_the_daemon_without_loca
     server_task.abort();
     engine.disconnect_relay();
     drop(engine);
-    tokio::time::sleep(Duration::from_millis(80)).await;
 
-    let restored = ClientEngine::new_live(LiveEngineConfig {
+    let restored = support::reopened(|| LiveEngineConfig {
         data_dir: Some(live_dir.clone()),
         credentials: live_creds.clone(),
-        relay_url,
-        account_id: Some(account_id),
+        relay_url: relay_url.clone(),
+        account_id: Some(account_id.clone()),
         email: Some("desktop-live@bosun.test".into()),
-        device_identity: Some(client_id),
+        device_identity: Some(client_id.clone()),
         ..Default::default()
     })
-    .unwrap();
+    .await;
     assert_eq!(shown(&restored), kept);
     let restored_detail = restored.all_thread_details().remove(&thread_id).unwrap();
     assert_eq!(

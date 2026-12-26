@@ -3,6 +3,8 @@
 //! canonicalization, custom build-time API origin validation, and Mac Rust run lifecycle /
 //! file-change diff / cold-restart persistence.
 
+mod support;
+
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -737,20 +739,19 @@ async fn mac_rust_run_lifecycle_file_change_diffs_and_cold_restart_persistence()
     engine.disconnect_relay();
     drop(engine);
     srv_task.abort();
-    tokio::time::sleep(Duration::from_millis(120)).await;
 
     // Cold restart on same SQLCipher store (offline): thread + edits + unified diff restored!
-    let reopened = ClientEngine::new_live(LiveEngineConfig {
+    let reopened = support::reopened(|| LiveEngineConfig {
         data_dir: Some(data_dir.0.clone()),
-        credentials: creds,
-        account_id: Some(account_id),
+        credentials: creds.clone(),
+        account_id: Some(account_id.clone()),
         email: Some("daily@example.test".into()),
         relay_url: format!("ws://{addr}/ws"),
         account_url: format!("http://{addr}"),
         local_machine_auto_provision: false,
         ..Default::default()
     })
-    .unwrap();
+    .await;
     let restored = reopened
         .all_thread_details()
         .get(&thread_id)
@@ -1338,19 +1339,6 @@ async fn the_rust_daemon_joins_at_sign_in_and_is_back_in_local_use_after_sign_ou
     }
 }
 
-/// Opens the app's store once the engine before it has let go of it. A command without an answer holds it for 15 seconds.
-#[cfg(unix)]
-async fn opened(config: impl Fn() -> LiveEngineConfig) -> ClientEngine {
-    let started = std::time::Instant::now();
-    loop {
-        match ClientEngine::new_live(config()) {
-            Ok(engine) => return engine,
-            Err(err) if started.elapsed() > Duration::from_secs(30) => panic!("{err}"),
-            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
-        }
-    }
-}
-
 #[cfg(unix)]
 async fn first_run_enrolls_the_daemon_and_a_restart_reuses_it(cli: PathBuf, used_locally: bool, leaves: bool) {
     let mac_client = create_device(DeviceRole::Client);
@@ -1397,7 +1385,7 @@ async fn first_run_enrolls_the_daemon_and_a_restart_reuses_it(cli: PathBuf, used
         local.disconnect_relay();
         drop(local);
     }
-    let engine = opened(|| LiveEngineConfig {
+    let engine = support::reopened(|| LiveEngineConfig {
         data_dir: Some(app_data.0.clone()),
         credentials: creds.clone(),
         account_id: Some(account_id.clone()),
@@ -1465,7 +1453,7 @@ async fn first_run_enrolls_the_daemon_and_a_restart_reuses_it(cli: PathBuf, used
     }
 
     // 2. Cold restart of Mac ClientEngine -> MUST reuse exact machine device_id with ZERO duplicates!
-    let restarted = opened(|| LiveEngineConfig {
+    let restarted = support::reopened(|| LiveEngineConfig {
         data_dir: Some(app_data.0.clone()),
         credentials: creds.clone(),
         account_id: Some(account_id.clone()),
@@ -1566,7 +1554,7 @@ async fn first_run_enrolls_the_daemon_and_a_restart_reuses_it(cli: PathBuf, used
     assert_eq!(is_in(&account_id), stopped);
     drop(restarted);
 
-    let local = opened(|| LiveEngineConfig {
+    let local = support::reopened(|| LiveEngineConfig {
         data_dir: Some(app_data.0.clone()),
         credentials: creds.clone(),
         local_daemon_home: Some(daemon_home.0.clone()),
@@ -1953,16 +1941,9 @@ async fn a_new_mac_starts_the_daemon_only_after_the_person_agrees() {
             local_machine_auto_provision: true,
             ..Default::default()
         };
-        // The engine before this one closes its store a moment after it is dropped.
-        let engine = (0..100)
-            .find_map(|_| {
-                ClientEngine::new_live(config())
-                    .inspect_err(|_| std::thread::sleep(Duration::from_millis(50)))
-                    .ok()
-            })
-            .expect("the store must open");
         let relay_url = ws_url.clone();
         async move {
+            let engine = support::reopened(config).await;
             engine.dispatch(ClientAction::ConnectLiveRelay { relay_url }).await.unwrap();
             engine
         }
