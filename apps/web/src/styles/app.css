@@ -17,8 +17,14 @@ body,
   font-family: var(--font-sans);
   font-size: 14px;
   line-height: 1.5;
-  -webkit-font-smoothing: antialiased;
   -webkit-tap-highlight-color: transparent;
+}
+
+/* On an ordinary screen the thin smoothing takes strokes away from small Chinese characters. */
+@media (-webkit-min-device-pixel-ratio: 2), (min-resolution: 2dppx) {
+  html {
+    -webkit-font-smoothing: antialiased;
+  }
 }
 
 button,

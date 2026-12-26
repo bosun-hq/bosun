@@ -5,7 +5,7 @@ import { barWidth, clamp, HBAR, hbarColumns, hbarDomain, hbarRadii, hbarSpan, mo
 import { labelTarget, thinLabels, yGutter } from "./fish/scale.ts";
 import { type BarChart, type Chart, formatValue, type XYChart } from "./spec.ts";
 
-const FAMILY = '"Bosun Chart", system-ui, sans-serif';
+const FAMILY = '"Bosun Chart", "Bosun Han", system-ui, sans-serif';
 const color = (name: string) => getComputedStyle(document.documentElement).getPropertyValue(`--${name}`).trim();
 const font = (size: number, weight = 400) => `${weight} ${size}px ${FAMILY}`;
 

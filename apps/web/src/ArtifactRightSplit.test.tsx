@@ -42,7 +42,7 @@ describe("HTML Artifact Right SplitPane Preview & Security", () => {
     const darkDoc = buildArtifactPage(adversarialHtml, { theme: "dark", hosted: true });
 
     // Strict CSP is ALWAYS first inside our trusted outer `<head>`, BEFORE any untrusted byte.
-    const start = (theme: string) => `<!doctype html><html data-bosun-theme="${theme}"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${ARTIFACT_PAGE_CSP}">`;
+    const start = (theme: string) => `<!doctype html><html lang="zh-CN" data-bosun-theme="${theme}"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${ARTIFACT_PAGE_CSP}">`;
     expect(lightDoc.startsWith(start("light"))).toBe(true);
     expect(darkDoc.startsWith(start("dark"))).toBe(true);
     expect(lightDoc.indexOf(ARTIFACT_PAGE_CSP)).toBeLessThan(lightDoc.indexOf("evil.example"));
@@ -165,7 +165,7 @@ describe("HTML Artifact Right SplitPane Preview & Security", () => {
       expect(iframe.getAttribute("sandbox")).toBe(ARTIFACT_SANDBOX);
       expect(iframe.getAttribute("referrerpolicy")).toBe("no-referrer");
       const srcDoc = iframe.getAttribute("srcdoc") ?? "";
-      expect(srcDoc.startsWith(`<!doctype html><html data-bosun-theme="${theme}"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${ARTIFACT_PAGE_CSP}">`)).toBe(true);
+      expect(srcDoc.startsWith(`<!doctype html><html lang="zh-CN" data-bosun-theme="${theme}"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${ARTIFACT_PAGE_CSP}">`)).toBe(true);
       expect(srcDoc).toContain(`color-scheme:${theme}`);
       expect(srcDoc).toContain("RFC 8291 / 8292 Web Push 校验报告");
       // Untrusted report heading must NOT exist in host app DOM (only inside iframe srcDoc)

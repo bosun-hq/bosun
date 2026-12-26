@@ -37,7 +37,12 @@ export function artifactThemeCss(scheme: Scheme): string {
     const value = app.getPropertyValue(token).trim();
     return `--${name}:${SAFE_COLOR.test(value) ? value : scheme === "dark" ? dark : light};`;
   });
-  return `:root{color-scheme:${scheme};${colors.join("")}--font-sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;--font-mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;}`;
+  return `:root{color-scheme:${scheme};${colors.join("")}--font-sans:-apple-system,BlinkMacSystemFont,"PingFang SC","Noto Sans SC","Segoe UI",Roboto,sans-serif;--font-mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"PingFang SC","Noto Sans SC",monospace;}`;
+}
+
+/** The language that a page names itself. Ours is Chinese, so that its characters come in their simplified Chinese forms. */
+function pageLanguage(html: string): string {
+  return /<html\b[^>]*?\slang\s*=\s*["']?([A-Za-z0-9-]{2,35})/i.exec(html)?.[1] ?? "zh-CN";
 }
 
 /**
@@ -47,7 +52,7 @@ export function artifactThemeCss(scheme: Scheme): string {
  */
 export function buildArtifactPage(html: string, { theme, kept = {}, hosted, pass }: { theme: Scheme; kept?: Record<string, string>; hosted: boolean; pass?: string }): string {
   return (
-    `<!doctype html><html data-bosun-theme="${theme}"><head><meta charset="utf-8">` +
+    `<!doctype html><html lang="${pageLanguage(html)}" data-bosun-theme="${theme}"><head><meta charset="utf-8">` +
     `<meta http-equiv="Content-Security-Policy" content="${ARTIFACT_PAGE_CSP}">` +
     `<meta name="viewport" content="width=device-width, initial-scale=1">` +
     `<style id="bosun-theme-vars">${artifactThemeCss(theme)}</style>` +
