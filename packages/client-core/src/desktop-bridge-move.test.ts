@@ -180,3 +180,10 @@ test("an answer to a follow-up question reaches an agent at work at once, and is
   await expect(bridge.answerQuestion(OLD, "q", answer)).rejects.toMatchObject({ code: "delivery_unknown" });
   expect(sent().slice(3)).toEqual([["steer", "蓝"]]);
 });
+
+test("a run on a machine that cannot be reached counts as running nowhere", () => {
+  open({ timeline: [], running: true });
+  expect(bridge.threads()[0]).toMatchObject({ running: true, badge: "running" });
+  open({ online: false, timeline: [], running: true });
+  expect(bridge.threads()[0]).toMatchObject({ running: false, badge: null });
+});

@@ -16,6 +16,7 @@ type Dialog =
   | { kind: "email" }
   | { kind: "verify" }
   | { kind: "delete"; id: string; name: string }
+  | { kind: "unlink"; method: Social }
   | { kind: "blocked"; what: "passkey" | SocialProvider; name: string };
 
 type Phase = "loading" | "ready" | "failed" | "unsupported" | "forbidden" | "verify";
@@ -117,11 +118,16 @@ export function LoginMethodsPage({ port, heading = true }: { port: LoginMethodsP
     }
   };
 
-  const unlink = async (method: Social) => {
+  const blockedBy = (method: Social): Dialog => ({ kind: "blocked", what: method.kind, name: SOCIAL_NAMES[method.kind] });
+  const askToUnlink = (method: Social) => {
     if (busy) return;
     setNotice(null);
-    const blocked: Dialog = { kind: "blocked", what: method.kind, name: SOCIAL_NAMES[method.kind] };
-    if (only(method.id)) return setDialog(blocked);
+    setDialog(only(method.id) ? blockedBy(method) : { kind: "unlink", method });
+  };
+
+  const unlink = async (method: Social) => {
+    if (busy) return;
+    setDialog(null);
     setBusy(method.kind);
     try {
       await port.unlink(method.kind, method.id, alive.current.signal);
@@ -129,7 +135,7 @@ export function LoginMethodsPage({ port, heading = true }: { port: LoginMethodsP
     } catch (failure) {
       const kind = classifyLoginMethodsError(failure);
       if (kind === "reauth_required") reverify();
-      else if (kind === "last_method") { await refresh(); setDialog(blocked); }
+      else if (kind === "last_method") { await refresh(); setDialog(blockedBy(method)); }
       else {
         // A lost reply may have been applied: the list decides.
         const read = isDefinite(kind) ? undefined : await refresh();
@@ -213,7 +219,7 @@ export function LoginMethodsPage({ port, heading = true }: { port: LoginMethodsP
               return rows.map(method => (
                 <MethodRow key={`${provider}:${method.id}`} id={`login-${provider}`} icon={provider} name={method.login ?? name} meta={methodMeta(method, Date.now())} below={failure}>
                   <Button testId={`login-${provider}-unlink`} label="取消关联" busyLabel="正在取消关联…" compact variant="tertiary"
-                    busy={busy === provider} disabled={busy !== null} dim={only(method.id)} onClick={() => unlink(method)} />
+                    busy={busy === provider} disabled={busy !== null} dim={only(method.id)} onClick={() => askToUnlink(method)} />
                 </MethodRow>
               ));
             }
@@ -264,6 +270,15 @@ export function LoginMethodsPage({ port, heading = true }: { port: LoginMethodsP
             return !!read && !read.methods.some(method => method.id === dialog.id);
           }}
         />
+      )}
+      {dialog?.kind === "unlink" && (
+        <Modal id="login-unlink-dialog" title={`取消关联 ${SOCIAL_NAMES[dialog.method.kind]}？`} onClose={() => setDialog(null)}
+          footer={request => <>
+            <Button testId="login-unlink-cancel" label="取消" variant="tertiary" onClick={request} />
+            <Button testId="login-unlink-confirm" label="取消关联" variant="danger-soft" onClick={() => void unlink(dialog.method)} />
+          </>}>
+          <Bullets lines={[`之后不能再用${dialog.method.login ? `「${dialog.method.login}」` : `这个 ${SOCIAL_NAMES[dialog.method.kind]} 账号`}登录 Bosun`, "已经登录的设备不受影响", "以后可以重新关联"]} />
+        </Modal>
       )}
       {dialog?.kind === "blocked" && (
         <Modal id="login-blocked-dialog" title={dialog.what === "passkey" ? "无法删除" : "无法取消关联"} onClose={() => setDialog(null)}
