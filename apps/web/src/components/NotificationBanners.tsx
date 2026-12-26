@@ -16,10 +16,12 @@ export interface LocalNotificationBanner {
 /** Long enough to read. What is asked for stays in the sidebar. */
 export const BANNER_MS = 8_000;
 
+const inBack = () => document.visibilityState === "hidden" || !document.hasFocus();
+
 /**
  * Compact in-app notification banners matching `apps/client/src/ui/Notifications.tsx:73-127`.
  * Always names the thread. Its command or question shows only with `notifyShowContent`. Goes by itself, unless the pointer or the
- * focus is on it, or nobody sees the window.
+ * focus is on it, or the window is not in front.
  */
 export function NotificationBanners({
   banners,
@@ -35,11 +37,17 @@ export function NotificationBanners({
   onMuteThread: (threadId: ThreadId) => void;
 }) {
   const [held, setHeld] = useState(false);
-  const [away, setAway] = useState(() => document.visibilityState === "hidden");
+  const [away, setAway] = useState(inBack);
   useEffect(() => {
-    const look = () => setAway(document.visibilityState === "hidden");
+    const look = () => setAway(inBack());
     document.addEventListener("visibilitychange", look);
-    return () => document.removeEventListener("visibilitychange", look);
+    window.addEventListener("focus", look);
+    window.addEventListener("blur", look);
+    return () => {
+      document.removeEventListener("visibilitychange", look);
+      window.removeEventListener("focus", look);
+      window.removeEventListener("blur", look);
+    };
   }, []);
   const dismiss = useRef(onDismiss);
   dismiss.current = onDismiss;

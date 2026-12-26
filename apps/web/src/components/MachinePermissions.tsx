@@ -93,15 +93,6 @@ function TaskPermissions({ source, machine, phone }: { source: BosunDataSource; 
 
   const rows: Row[] = [
     {
-      key: "trust",
-      label: "信任同账号机器（一键自动接单）",
-      detail: decision === "accept" ? "已开启：同账号机器派发自动接单" : "未开启：新任务需手动确认",
-      control: (
-        <Toggle testId="task-policy-trust" label="信任同账号机器（一键自动接单）" checked={decision === "accept"} disabled={disabled}
-          onChange={on => edit({ default: { decision: on ? "accept" : "ask" } })} />
-      ),
-    },
-    {
       key: "default",
       label: "接受其他机器派来的任务",
       detail: "没有单独设置的机器都按这个来。",

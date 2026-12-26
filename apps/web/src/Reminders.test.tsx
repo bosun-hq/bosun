@@ -1,7 +1,10 @@
 import React from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { DesktopBridgeDataSource, tooLargeText, type ThreadSummary } from "@bosun/client-core";
+import {
+  buildProjectHomes, DemoDataSource, DesktopBridgeDataSource, tooLargeText,
+  type AttentionItem, type BosunDataSource, type DataEvent, type ThreadSummary,
+} from "@bosun/client-core";
 import { App } from "./App.tsx";
 import { BANNER_MS, NotificationBanners } from "./components/NotificationBanners.tsx";
 import { buildSidebarGroups } from "./components/sidebar-model.ts";
@@ -13,10 +16,12 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 it("goes by itself after a few seconds, and stays while the pointer is on it", () => {
   vi.useFakeTimers();
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
   const gone = vi.fn();
   render(<NotificationBanners
     banners={[{ id: "a", threadId: "thr_1", itemId: "i", title: "修登录页", body: "rm -rf build", ask: "等你批准", ts: 0 }]}
@@ -57,6 +62,42 @@ it("shows in the app for a thread that is not open", async () => {
   await act(async () => void (source as unknown as { applySnapshot: (s: unknown) => void }).applySnapshot(snapshot(true)));
   expect(await screen.findByTestId("notify-banner:att_1")).toHaveTextContent("修登录页");
   source.close();
+});
+
+it("shows on the page of a project without a chat, for the thread that was open before", async () => {
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  const demo = new DemoDataSource();
+  const listeners = new Set<(e: DataEvent) => void>();
+  let more: AttentionItem[] = [];
+  const source: BosunDataSource = Object.assign(Object.create(Object.getPrototypeOf(demo)), demo, {
+    attentionItems: () => [...more, ...demo.attentionItems()],
+    subscribe: (fn: (e: DataEvent) => void) => {
+      listeners.add(fn);
+      return () => void listeners.delete(fn);
+    },
+  });
+  const empty = buildProjectHomes(demo.machines(), demo.threads()).list.find(home => !home.chat)!;
+  render(<App initialSource={source} />);
+  fireEvent.click(screen.getByTestId("thread-row:thr_web_push"));
+  fireEvent.click(screen.getByTestId(`project-row:${empty.key}`));
+  more = [{ ...demo.attentionItems().find(i => i.threadId === "thr_web_push")!, id: "att_new" }];
+  act(() => listeners.forEach(fn => fn({ type: "threads" })));
+  expect(await screen.findByTestId("notify-banner:att_new")).toBeInTheDocument();
+  demo.close();
+});
+
+it("waits for the window to come to the front", () => {
+  vi.useFakeTimers();
+  const front = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+  const gone = vi.fn();
+  render(<NotificationBanners banners={[{ id: "a", threadId: "thr_1", itemId: "i", title: "修登录页", body: "", ask: "等你批准", ts: 0 }]}
+    showContent={false} onOpen={() => {}} onDismiss={gone} onMuteThread={() => {}} />);
+  act(() => void vi.advanceTimersByTime(BANNER_MS * 3));
+  expect(gone).not.toHaveBeenCalled();
+  front.mockReturnValue(true);
+  fireEvent.focus(window);
+  act(() => void vi.advanceTimersByTime(BANNER_MS));
+  expect(gone).toHaveBeenCalledWith("a");
 });
 
 it("names the file that is too large to be sent", () => {

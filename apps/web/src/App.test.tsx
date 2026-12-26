@@ -2543,17 +2543,18 @@ describe("Bosun Mobile Web PWA", () => {
     fireEvent.click(screen.getByTestId("sidebar-settings-btn"));
     fireEvent.click(screen.getByTestId("settings-nav:machines"));
     expect(document.querySelectorAll("select").length).toBe(0);
-    const cleanupCombo = screen.getByTestId("settings-workspace-cleanup");
+    fireEvent.click(screen.getByTestId("settings-machine-cleanup-link"));
+    const cleanupCombo = screen.getByTestId("settings-project-cleanup:dev_macbook_pro");
     fireEvent.click(cleanupCombo);
-    const cleanupMenu = screen.getByTestId("settings-workspace-cleanup:menu");
+    const cleanupMenu = screen.getByTestId("settings-project-cleanup:dev_macbook_pro:menu");
     expect(cleanupMenu.parentElement).toBe(document.body);
     fireEvent.keyDown(window, { key: "Escape" });
-    expect(screen.queryByTestId("settings-workspace-cleanup:menu")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("settings-project-cleanup:dev_macbook_pro:menu")).not.toBeInTheDocument();
     expect(screen.getByTestId("chat-settings")).toBeInTheDocument();
     // Reopen and pick 6h
     fireEvent.click(cleanupCombo);
-    fireEvent.click(screen.getByTestId("settings-workspace-cleanup:6h"));
-    expect(screen.getByTestId("settings-workspace-cleanup")).toHaveTextContent("6 小时后");
+    fireEvent.click(screen.getByTestId("settings-project-cleanup:dev_macbook_pro:6h"));
+    expect(screen.getByTestId("settings-project-cleanup:dev_macbook_pro")).toHaveTextContent("6 小时后");
     fireEvent.click(screen.getByTestId("chat-settings-close"));
 
     // Verify CSS hygiene: inner composite & palette inputs + standalone .field/.bosun-orch-textarea use rounded focus ring,

@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { removalNote, type BosunDataSource, type InactiveMachine, type Machine, type WorkspaceCleanupAfter } from "@bosun/client-core";
-import { ChoiceSelect, type ChoiceOption } from "../components/FormControls.tsx";
+import type { ChoiceOption } from "../components/FormControls.tsx";
 import { Button, ErrorLine } from "../components/kit.tsx";
 import { Icon } from "../components/Icon.tsx";
 import { MachinePermissions } from "../components/MachinePermissions.tsx";
@@ -21,7 +21,11 @@ export const CLEANUP_CHOICES: readonly ChoiceOption<WorkspaceCleanupAfter>[] = [
 const machineGlyph = (machine: Machine) => machine.os === "Linux" ? "server-thin" : /mini/i.test(machine.name) ? "mini" : "notebook";
 
 /** One machine: its name and state, what other machines may do there, and removing it from the account. */
-export function MachinePage({ source, machine }: { source: BosunDataSource; machine: Machine }) {
+export function MachinePage({ source, machine, onOpenProjects }: {
+  source: BosunDataSource;
+  machine: Machine;
+  onOpenProjects?: () => void;
+}) {
   const [dialog, setDialog] = useState<"rename" | "remove">();
   const { removalOf, remove } = useRemovals(source);
   const removal = removalOf(machine.id);
@@ -47,7 +51,13 @@ export function MachinePage({ source, machine }: { source: BosunDataSource; mach
     </header>
     {old && <OldMachine old={old} onRestore={() => restore(machine.id)} />}
     {machine.isLocal && !machine.online && !machine.presenceUnknown && <RestartService source={source} />}
-    <WorkspaceCleanup key={machine.id} source={source} machine={machine} />
+    {onOpenProjects && (
+      <Section title="工作区">
+        <Row last label="工作区清理" detail="自动清理的时间和立即清理都在“项目与工作区”里。">
+          <Button testId="settings-machine-cleanup-link" label="去设置" compact onClick={onOpenProjects} />
+        </Row>
+      </Section>
+    )}
     <MachinePermissions source={source} machine={machine} />
     {(canHide || source.removeDevice) && <div className="set-divided">
       {canHide && (
@@ -94,27 +104,5 @@ function OldMachine({ old, onRestore }: { old: InactiveMachine; onRestore: () =>
       </div>
       {!joined && <Button testId="settings-machine-restore" label="恢复显示" compact onClick={onRestore} />}
     </div>
-  );
-}
-
-function WorkspaceCleanup({ source, machine }: { source: BosunDataSource; machine: Machine }) {
-  const [saving, setSaving] = useState<WorkspaceCleanupAfter>();
-  const [failed, setFailed] = useState(false);
-  const change = async (after: WorkspaceCleanupAfter) => {
-    setSaving(after);
-    setFailed(false);
-    try { await source.setWorkspaceCleanup(machine.id, after); }
-    catch { setFailed(true); }
-    finally { setSaving(undefined); }
-  };
-  return (
-    <Section title="工作区">
-      <Row last label="自动清理隔离工作区" detail="自动清理已完成线程留下的隔离工作树。">
-        <ChoiceSelect<WorkspaceCleanupAfter> ariaLabel="自动清理隔离工作区" testId="settings-workspace-cleanup"
-          disabled={!machine.online || saving !== undefined} value={saving ?? machine.workspaceCleanup ?? "24h"} options={CLEANUP_CHOICES}
-          onChange={after => void change(after)} />
-      </Row>
-      {failed && <ErrorLine>未能保存，请重试。</ErrorLine>}
-    </Section>
   );
 }

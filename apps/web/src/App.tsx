@@ -697,7 +697,10 @@ function BosunShell({
       return;
     }
     const visibleThreadIds = new Set<ThreadId>();
-    if (!desktopSettings && !creatingThread && tab === "threads") {
+    // The page of a project without a main chat covers the thread that was open before.
+    const covered = emptyProjectKey !== null
+      && buildProjectHomes(activeSource.machines(), activeSource.threads()).byKey.has(emptyProjectKey);
+    if (!desktopSettings && !creatingThread && tab === "threads" && !covered) {
       if (isDesktop) {
         const allT = activeSource.threads();
         const topT = allT.filter(t => !t.parentThreadId);
@@ -751,6 +754,7 @@ function BosunShell({
     desktopSettings,
     creatingThread,
     tab,
+    emptyProjectKey,
     activeThreadId,
     workspace.activeDesktop.panes,
     workspace.focusedPane.threadId,

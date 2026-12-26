@@ -656,7 +656,7 @@ export function DesktopSettingsPage({
                       )}
                     </div>
                   </SettingSection>
-                ) : !(localPending && activeMachine === thisComputer) && <MachinePage source={source} machine={activeMachine} />}
+                ) : !(localPending && activeMachine === thisComputer) && <MachinePage source={source} machine={activeMachine} onOpenProjects={() => setSection("projects")} />}
               </div>
             )}
 
