@@ -123,6 +123,12 @@ export function settleStops(items: readonly TimelineItem[], working: boolean): r
   return out;
 }
 
+/** Whether the last turn took a stop. The run ends a moment later. */
+export function stopTaken(items: readonly TimelineItem[]): boolean {
+  return items.slice(Math.max(0, items.findLastIndex(startsTurn)))
+    .some(item => item.kind === "notice" && item.code === "interrupt_requested");
+}
+
 /**
  * Puts the note about a switch of agents above the turn that the new agent answered first. The machine writes it when that
  * turn is over, because only then it knows that the new agent has the conversation.

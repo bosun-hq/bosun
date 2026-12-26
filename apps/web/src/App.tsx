@@ -345,6 +345,8 @@ function BosunShell({
   const [linkingId, setLinkingId] = useState<ThreadId | null>(null);
   const [moves, setMoves] = useState<readonly { threadId: ThreadId; resume: boolean; away: boolean }[]>([]);
   const [newThreadFocusSeq, setNewThreadFocusSeq] = useState(0);
+  /** The thread that was just started here: the person goes on typing in it. */
+  const [startedThreadId, setStartedThreadId] = useState<ThreadId | null>(null);
   const [newThreadDraft, setNewThreadDraft] = useState("");
   const [newThreadAttachments, setNewThreadAttachments] = useState<PendingAttachment[]>([]);
   /** What was typed on a project's own pages: `start:` its first message, `thread:` a new Thread in it. */
@@ -1412,6 +1414,7 @@ function BosunShell({
       setIncomingTaskId(incoming);
       return;
     }
+    setStartedThreadId(null);
     setTab("threads");
     setCreatingThread(false);
     setStartOnMachineId(undefined);
@@ -1451,6 +1454,10 @@ function BosunShell({
   openNextWaitingRef.current = openNextWaiting;
 
   const openThreadAt = (threadId: ThreadId, itemId?: string) => openThread(threadId, itemId);
+  const openStarted = (threadId: ThreadId) => {
+    openThread(threadId);
+    setStartedThreadId(threadId);
+  };
 
   const triggerArtifactPreviewLoad = (targetThreadId: ThreadId, artifactId: string) => {
     if (!source.loadArtifactPreview) return;
@@ -2071,7 +2078,7 @@ function BosunShell({
                   onAttachmentsChange={setNewThreadAttachments}
                   focusRequest={newThreadFocusSeq}
                   onBack={() => setCreatingThread(false)}
-                  onCreated={id => openThread(id)}
+                  onCreated={openStarted}
                   onCreatedUnsent={unsent => openUnsent(unsent)}
                   onOpenMachineSettings={openMachineSettings}
                   onOpenConnectMachine={openConnectMachine}
@@ -2085,6 +2092,7 @@ function BosunShell({
                   key={`${focusedPane.id}:${effectiveThreadId}`}
                   source={source}
                   threadId={effectiveThreadId}
+                  focusSeq={startedThreadId === effectiveThreadId ? 1 : 0}
                   focusItemId={focusedPane.focusItemId ?? focusItemId}
                   showBackButton={false}
                   desktop
@@ -2133,6 +2141,7 @@ function BosunShell({
                             key={`${pane.id}:${paneThreadId}`}
                             source={source}
                             threadId={paneThreadId}
+                            focusSeq={startedThreadId === paneThreadId ? 1 : 0}
                             focusItemId={pane.focusItemId ?? null}
                             showBackButton={false}
                             desktop
@@ -2174,7 +2183,10 @@ function BosunShell({
                             onAttachmentsChange={setNewThreadAttachments}
                             focusRequest={newThreadFocusSeq}
                             onBack={() => workspace.removePane(pane.id)}
-                            onCreated={id => workspace.assignThreadToPane(pane.id, id)}
+                            onCreated={id => {
+                              workspace.assignThreadToPane(pane.id, id);
+                              setStartedThreadId(id);
+                            }}
                             onCreatedUnsent={unsent => openUnsent(unsent, pane.id)}
                             onOpenMachineSettings={openMachineSettings}
                             onOpenConnectMachine={openConnectMachine}

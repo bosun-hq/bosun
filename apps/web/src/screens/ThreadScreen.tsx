@@ -47,7 +47,7 @@ import { ThinkingLine, ThoughtLine, ToolRunRow } from "../components/ToolCalls.t
 import { ForkedCard, ForkLines, ForkUncertainCard } from "../components/Fork.tsx";
 import { useThreadActions } from "../components/ThreadActions.tsx";
 import { Notice, Warnings } from "../components/Notices.tsx";
-import { filterToolSteps, settleStops, switchesInPlace, timelineRows, turnAnswers, type TimelineRow } from "../timeline/work.ts";
+import { filterToolSteps, settleStops, switchesInPlace, stopTaken, timelineRows, turnAnswers, type TimelineRow } from "../timeline/work.ts";
 import { PromptNav } from "../components/PromptNav.tsx";
 import { type SubtaskReplyTarget, usePreferences } from "../state/preferences.tsx";
 import { MessageLinksContext } from "../markdown/context.ts";
@@ -261,7 +261,13 @@ export function ThreadScreen({
   };
   const showNewest = () => {
     const el = scrollRef.current;
-    if (!el || !following.current || el.scrollHeight <= el.clientHeight) return;
+    if (!el) return;
+    if (el.scrollHeight <= el.clientHeight) {
+      // All of it is in view.
+      if (el.clientHeight > 0 && !following.current) follow(true);
+      return;
+    }
+    if (!following.current) return;
     el.scrollTop = el.scrollHeight;
     lastTop.current = el.scrollTop;
   };
@@ -271,7 +277,6 @@ export function ThreadScreen({
   };
 
   const jumpToItem = (itemId: string) => {
-    if (itemId === dockedQuestion?.id && dockedAtEnd) return goToNewest();
     if (pendingApprovals.some(item => item.id === itemId)) setAskedApproval(itemId);
     setHighlightedId(itemId);
     const el = document.getElementById(`timeline-item-${itemId}`);
@@ -316,7 +321,7 @@ export function ThreadScreen({
     } else {
       rootRef.current?.focus({ preventScroll: true });
     }
-  }, [focusSeq, threadId]);
+  }, [focusSeq, threadId, Boolean(snapshot)]);
 
   useLayoutEffect(() => {
     goToNewest();
@@ -482,10 +487,10 @@ export function ThreadScreen({
   const lastMessage = items.findLast(item => (item.kind === "user" && !item.subtaskResult) || (item.kind === "assistant" && answers.owners.has(item.id)))?.id;
   const offline = isMachineOffline(machine ?? undefined, source.connection() === "connected");
   const lastRow = rows.at(-1);
-  // Its place needs no mark when the question itself comes right under it.
-  const dockedAtEnd = dockedQuestion !== undefined && lastRow?.id === dockedQuestion.id;
+  // The machine ends the run a moment after it took the stop.
+  const stopping = summary.running && stopTaken(items);
   // Something that moves already says that the agent works.
-  const thinking = summary.running && summary.waiting.length === 0 && !findNeedle && !(
+  const thinking = summary.running && !stopping && summary.waiting.length === 0 && !findNeedle && !(
     (lastRow?.kind === "assistant" && lastRow.streaming) ||
     (lastRow?.kind === "thought" && lastRow.parts.at(-1)!.streaming) ||
     (lastRow?.kind === "calls" && lastRow.calls.some(call => call.status === "running" || call.thought?.at(-1)?.streaming)) ||
@@ -717,7 +722,6 @@ export function ThreadScreen({
         );
 
       case "question":
-        if (dockedAtEnd && item.id === dockedQuestion?.id) return null;
         return (
           <QuestionCard
             item={item}
@@ -1052,7 +1056,7 @@ export function ThreadScreen({
             }
           : {})}
         dispatchTo={desktop && machine?.runsSubtasks && location.workspaceMode !== "scratch" ? dispatchTargets(machine.id, machinesInUse(source)) : undefined}
-        running={summary.running}
+        running={summary.running && !stopping}
         {...(draft !== undefined ? { draft } : {})}
         {...(onDraftChange ? { onDraftChange } : {})}
         {...(attachments !== undefined ? { attachments } : {})}

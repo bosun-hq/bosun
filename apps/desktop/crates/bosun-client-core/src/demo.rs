@@ -468,6 +468,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 ],
                 selected: vec![],
                 freeform_answer: None,
+                answers: Default::default(),
                 answered: false,
                 ts_ms: DEMO_BASE_TS - 95_000,
             },

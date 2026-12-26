@@ -97,11 +97,11 @@
 .ask-receipt__more .ask__code { font-size: 12px; max-height: 240px; overflow-y: auto; }
 
 .ask-plan { min-width: 0; padding: 12px 14px; border-radius: 12px; background: var(--fill-weak); color: var(--title); }
-.ask-plan ol { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; list-style: none; counter-reset: step; font-size: 14px; line-height: 22px; }
-.ask-plan li { display: flex; gap: 10px; overflow-wrap: anywhere; }
-.ask-plan li > span:first-child { flex-shrink: 0; min-width: 16px; color: var(--description); font-variant-numeric: tabular-nums; }
-.ask-plan li > svg { flex-shrink: 0; margin-top: 4px; color: var(--success-fg); }
-.ask-plan li[data-state="running"] { font-weight: 500; }
+.ask-plan > ol { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; list-style: none; counter-reset: step; font-size: 14px; line-height: 22px; }
+.ask-plan > ol > li { display: flex; gap: 10px; overflow-wrap: anywhere; }
+.ask-plan > ol > li > span:first-child { flex-shrink: 0; min-width: 16px; color: var(--description); font-variant-numeric: tabular-nums; }
+.ask-plan > ol > li > svg { flex-shrink: 0; margin-top: 4px; color: var(--success-fg); }
+.ask-plan > ol > li[data-state="running"] { font-weight: 500; }
 .ask-plan .ask__field { background: var(--surface); }
 .ask-plan .ask__row { flex-wrap: nowrap; }
 .ask-choices { display: flex; flex-wrap: wrap; gap: 6px; }

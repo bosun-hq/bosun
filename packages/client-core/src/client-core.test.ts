@@ -1168,6 +1168,11 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
                 ],
                 selected: [], answered: false, ts_ms: 1,
               },
+              {
+                kind: "question_card", id: "itm_3", request_id: "req_3", prompt: "Color?", options: [{ label: "Blue" }],
+                questions: [{ id: "color", prompt: "Color?", options: [{ label: "Blue" }] }, { id: "why", prompt: "Why?", allowOther: true, options: [] }],
+                selected: ["Blue"], answers: { color: { selected: ["Blue"] }, why: { selected: [], other: "calm" } }, answered: true, ts_ms: 1,
+              },
               { kind: "question_card", id: "itm_2", request_id: "req_2", prompt: "Skip?", options: [], selected: [], answered: true, skipped: true, ts_ms: 1 },
             ],
             isRunning: false,
@@ -1181,7 +1186,9 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
     try {
       const questions = bridge.thread("thr_1")!.items.flatMap(i => (i.kind === "question" ? [i] : []));
       expect(questions[0]?.questions.map(q => [q.id, q.allowOther])).toEqual([["db", false], ["notes", true]]);
-      expect(questions.map(q => q.state)).toEqual(["waiting", "skipped"]);
+      expect(questions.map(q => q.state)).toEqual(["waiting", "answered", "skipped"]);
+      expect(questions[1]?.answer).toMatchObject({ color: { selected: ["Blue"] }, why: { other: "calm" } });
+      expect(questions[2]?.answer).toBeUndefined();
       expect(bridge.machines().map(m => m.workspaceCleanup)).toEqual(["6h", undefined]);
       await bridge.editQueued("thr_1", "itm_q", "Edited");
       const receipt = await bridge.approve("thr_1", "apr_1", "decline", "Use trash instead");

@@ -5143,6 +5143,7 @@ impl ClientEngine {
                             questions,
                             selected,
                             freeform_answer,
+                            answers: given,
                             answered,
                             skipped,
                             ..
@@ -5161,6 +5162,9 @@ impl ClientEngine {
                             }) {
                                 *selected = answer.selected.clone();
                                 *freeform_answer = answer.other.clone();
+                            }
+                            if let Some(answers) = &answers {
+                                *given = answers.clone();
                             }
                         }
                     }
@@ -13400,11 +13404,15 @@ fn apply_verified_record_body(
             let questions =
                 data.get("questions").and_then(Value::as_array).cloned().unwrap_or_default();
             let first_q = questions.first();
-            let first_answer = first_q
-                .and_then(|q| q.get("id"))
-                .and_then(Value::as_str)
-                .and_then(|id| data.get("answer")?.get(id))
-                .and_then(|a| serde_json::from_value::<QuestionAnswer>(a.clone()).ok());
+            let answers: BTreeMap<String, QuestionAnswer> = data
+                .get("answer")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter_map(|(id, a)| Some((id.clone(), serde_json::from_value(a.clone()).ok()?)))
+                .collect();
+            let first_answer =
+                first_q.and_then(|q| q.get("id")).and_then(Value::as_str).and_then(|id| answers.get(id)).cloned();
             let prompt = first_q
                 .and_then(|q| q.get("prompt"))
                 .and_then(Value::as_str)
@@ -13446,6 +13454,7 @@ fn apply_verified_record_body(
                 questions,
                 selected,
                 freeform_answer,
+                answers,
                 answered: status != "waiting",
                 skipped: !matches!(status, "waiting" | "completed"),
                 follow_up: data.get("delivery").and_then(Value::as_str) == Some("follow_up"),

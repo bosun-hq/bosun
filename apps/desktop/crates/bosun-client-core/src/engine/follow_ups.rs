@@ -57,6 +57,7 @@ mod tests {
             questions: vec![],
             selected: vec![],
             freeform_answer: None,
+            answers: Default::default(),
             answered: true,
             skipped: false,
             follow_up,

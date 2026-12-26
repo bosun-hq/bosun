@@ -107,7 +107,7 @@ import { usageCalendar, withUsageAllowed } from "./models/usage-history.ts";
 import { usageSnapshot } from "./models/usage-snapshot.ts";
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
-import { followUpReply, messageAttachments, readSubtaskResult, sendFollowUpReply } from "./models/thread-messages.ts";
+import { followUpReply, messageAttachments, parseQuestionAnswer, readSubtaskResult, sendFollowUpReply } from "./models/thread-messages.ts";
 import { formatDuration, toolRunOf } from "./models/tool-runs.ts";
 import type {
   ApprovalDecision,
@@ -1541,6 +1541,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     const index = this.index();
     const machine = index.machines.get(t.machineId);
     const machineRemoved = index.removedMachines.has(t.machineId);
+    const listsDefault = this.snapshot?.state?.machines?.find(m => m.id === t.machineId)?.runtimes
+      ?.find(rt => normalizeRuntimeId(rt.id) === rtId)?.models?.some(m => m.id === "default") === true;
     const waiting = new Set<WaitingKind>();
     if (detail && !machineRemoved) {
       for (const raw of detail.timeline) {
@@ -1610,7 +1612,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         path: projectPath,
         branch: t.branch ?? "main",
         workspaceMode: normalizeWorkspaceMode(t.workspaceMode),
-        model: t.model,
+        // "default" is no model's name, unless the runtime lists one by it.
+        model: t.model === "default" && !listsDefault ? "" : t.model,
         ...(t.effort ? { effort: t.effort } : {}),
         ...(t.fast ? { fast: true } : {}),
         permissionMode: normalizePermissionMode(t.permissionMode),
@@ -1942,6 +1945,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           runtime,
           state: raw.skipped ? "skipped" : raw.answered || this.replyIsOnItsWay(threadId, raw) ? "answered" : "waiting",
           ...(raw.follow_up === true ? { followUp: true as const } : {}),
+          ...(raw.answered && !raw.skipped && raw.answers && typeof raw.answers === "object" ? { answer: parseQuestionAnswer(raw.answers) } : {}),
           questions: signedQuestions.length > 0 ? signedQuestions : [
             {
               id: "q0",

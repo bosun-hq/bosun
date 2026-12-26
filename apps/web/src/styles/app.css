@@ -4572,6 +4572,17 @@ button.status-list__line:hover,
   padding: 20px 24px 16px;
 }
 
+/* A short thread stands right above the composer. */
+.scroll-body:has(> .timeline--desktop) {
+  display: flex;
+  flex-direction: column;
+}
+
+.scroll-body > .timeline--desktop {
+  flex: none;
+  margin-top: auto;
+}
+
 /* Understated Approval Dock immediately above Composer (`apps/client/src/ui/cards/ApprovalBatchBar.tsx`) */
 .bosun-approval-dock {
   padding: 4px 12px 4px;

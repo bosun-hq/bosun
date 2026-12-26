@@ -1564,7 +1564,7 @@ export function DesktopStatusBar({
 
   const awake = useKeepAwake(source);
   const oldest = attention.reduce<AttentionItem | undefined>((first, item) => (first && first.ts <= item.ts ? first : item), undefined);
-  const runningThreads = threads.filter(t => t.running && !t.archived);
+  const runningThreads = threads.filter(t => t.running && !t.archived && t.waiting.length === 0 && t.badge !== "waiting_approval");
   const onlineMachines = machines.filter(m => m.online).length;
 
   // Exact `apps/client/src/data/status.ts` responsive density & slot calculation so left quota
