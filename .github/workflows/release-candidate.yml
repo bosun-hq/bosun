@@ -6,22 +6,18 @@ name: macOS release candidate
 on:
   push:
     tags: ["rc/*"]
-  pull_request:
-    paths:
-      - ".github/workflows/release-candidate.yml"
-      - "scripts/package-desktop-gpui.ts"
-      - "scripts/build-bosund.ts"
+  # Takes about 45 minutes, so pull requests do not run it. Start it by hand to check a change to the packaging.
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
   group: release-candidate-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   macos:
-    if: github.event_name == 'push' && github.event.deleted == false || github.event_name == 'pull_request' && !github.event.pull_request.draft
+    if: github.event_name != 'push' || github.event.deleted == false
     # Apple Silicon runners are often unavailable, so this cross-compiles on Intel.
     runs-on: macos-26-intel
     timeout-minutes: 90
