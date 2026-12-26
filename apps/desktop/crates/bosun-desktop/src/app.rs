@@ -25,6 +25,7 @@ use crate::config::{
     UiOverlayFlags, UiShellMode, UsageBreakdownTab, UsageTab, UsageWindow, resolve_shortcut,
 };
 use crate::runtime_bridge::RuntimeBridge;
+use crate::app_window;
 use crate::theme::{BosunTheme, sync_gpui_component_theme};
 use crate::web_host::DesktopWebHost;
 use crate::webview::{DesktopWebView, attach_desktop_webview};
@@ -331,6 +332,7 @@ impl BosunApp {
 
         let mut subscriptions = Vec::new();
 
+        app_window::keep_when_closed(window, cx);
         keep_traffic_lights(window, cx);
         subscriptions.push(cx.observe_window_activation(window, |_, window, cx| keep_traffic_lights(window, cx)));
         subscriptions.push(cx.observe_window_bounds(window, |_, window, cx| keep_traffic_lights(window, cx)));
@@ -421,9 +423,10 @@ impl BosunApp {
         cx.spawn(async move |this, cx| {
             loop {
                 engine_for_oauth.oauth_returned().await;
-                if this.update(cx, |_, cx| cx.activate(true)).is_err() {
+                if this.upgrade().is_none() {
                     break;
                 }
+                app_window::show(cx).await;
             }
         })
         .detach();

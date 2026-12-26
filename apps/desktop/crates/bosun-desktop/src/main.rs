@@ -8,7 +8,7 @@ use bosun_client_core::{AuthState, ClientAction};
 use bosun_desktop::{
     BosunApp, CopyAction, CutAction, DesktopWebHost, LaunchConfig, PasteAction, QuitAppAction,
     RedoAction, RuntimeBridge, SelectAllAction, SwitchModelAction, UndoAction, bind_global_keys, hand_over, init_desktop_engine,
-    app_log, resolve_web_dist_dir, startup_problem, traffic_lights, webview,
+    app_log, app_window, first_copy, resolve_web_dist_dir, startup_problem, traffic_lights, webview,
     window_place::{Keeper, Rect, Screen, WindowPlace},
 };
 use gpui::{
@@ -33,13 +33,22 @@ fn main() {
     if let Some(dir) = config.persistent_data_dir() {
         app_log::start(&dir);
     }
+    let shown_by_first_copy = || config.persistent_data_dir().is_some_and(|dir| first_copy::show(&dir));
+    if shown_by_first_copy() {
+        return;
+    }
     let (engine, should_auto_connect) = loop {
         match init_desktop_engine(&config) {
             Ok(opened) => break opened,
+            // The other copy may have been starting too.
+            Err(_) if shown_by_first_copy() => return,
             Err(err) if startup_problem::ask_again(&startup_problem::explain(&err)) => {}
             Err(_) => std::process::exit(1),
         }
     };
+    let other_copies = config.persistent_data_dir().and_then(|dir| {
+        first_copy::listen(&dir).inspect_err(|err| tracing::warn!("another copy can't show this window: {err}")).ok()
+    });
     let bridge = RuntimeBridge::new(engine.clone()).expect("failed to start Bosun Tokio runtime");
 
     if should_auto_connect {
@@ -99,7 +108,18 @@ fn main() {
         }
     });
 
-    application().with_assets(AllAssets).run(move |cx: &mut App| {
+    let app = application().with_assets(AllAssets);
+    app.on_reopen(|cx| cx.spawn(async move |cx| app_window::show(cx).await).detach());
+    app.run(move |cx: &mut App| {
+        if let Some(other_copies) = other_copies {
+            cx.spawn(async move |cx| {
+                while let Ok(request) = other_copies.recv().await {
+                    app_window::show(cx).await;
+                    request.shown();
+                }
+            })
+            .detach();
+        }
         gpui_component::init(cx);
         bind_global_keys(cx);
         cx.on_action(|_: &QuitAppAction, cx| {
