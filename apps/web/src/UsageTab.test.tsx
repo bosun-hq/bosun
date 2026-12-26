@@ -4,6 +4,7 @@ import { DemoDataSource, quotaErrorText, type UsageFilter, type UsageViewTab } f
 import { describe, expect, it, vi } from "vitest";
 import { UsageBarActions, UsageTab, useUsageRefresh, type UsageController } from "./screens/UsageTab.tsx";
 import { PreferencesProvider } from "./state/preferences.tsx";
+import { labelSlots } from "./usage/scale.ts";
 
 const show = (source: DemoDataSource, desktop: boolean, tab: UsageViewTab = "cost") =>
   render(<PreferencesProvider>{desktop ? <Desktop source={source} tab={tab} /> : <UsageTab source={source} />}</PreferencesProvider>);
@@ -248,7 +249,7 @@ it("says once where older usage can be imported", () => {
   localStorage.clear();
   const source = new DemoDataSource();
   const machine = source.machines().find(m => m.online)!;
-  Object.assign(machine, { usageImport: "idle", usageConsent: { decided: true, allowedRuntimes: ["codex"], revision: 1 } });
+  Object.assign(machine, { usageImport: "failed", usageConsent: { decided: true, allowedRuntimes: ["codex"], revision: 1 } });
   Object.assign(source, { machineTools: source.machineTools ?? {} });
   const settings = vi.fn();
   const page = <PreferencesProvider><UsageTab source={source} desktop onOpenUsageSettings={settings} /></PreferencesProvider>;
@@ -259,4 +260,29 @@ it("says once where older usage can be imported", () => {
   unmount();
   render(page);
   expect(screen.queryByTestId("usage-import-intro")).toBeNull();
+});
+
+it.each(["idle", "running", "complete"])("does not ask to import what the machine reads by itself (%s)", usageImport => {
+  localStorage.clear();
+  const source = new DemoDataSource();
+  Object.assign(source.machines().find(m => m.online)!, { usageImport, usageConsent: { decided: true, allowedRuntimes: ["codex"], revision: 1 } });
+  render(<PreferencesProvider><UsageTab source={source} desktop onOpenUsageSettings={() => {}} /></PreferencesProvider>);
+  expect(screen.queryByTestId("usage-import-intro")).toBeNull();
+});
+
+it("labels the axis at equal distances, with the last day", () => {
+  expect(labelSlots(30, 5)).toEqual([0, 8, 16, 24, 29]);
+  expect(labelSlots(30, 10)).toEqual([0, 4, 8, 12, 16, 20, 24, 29]);
+  expect(labelSlots(3, 5)).toEqual([0, 1, 2]);
+});
+
+it("speaks of missing prices only where costs are shown", () => {
+  const source = new DemoDataSource();
+  const usage = source.usage.bind(source);
+  source.usage = filter => ({ ...usage(filter), capabilities: { ...usage(filter).capabilities!, costNotes: ["有 3 次请求没有价格，没有算进费用。"] } });
+  const { unmount } = show(source, true, "tokens");
+  expect(screen.queryByText(/没有价格/)).toBeNull();
+  unmount();
+  show(source, true, "cost");
+  expect(screen.getByText(/没有价格/)).toBeInTheDocument();
 });

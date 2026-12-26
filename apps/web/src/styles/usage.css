@@ -70,6 +70,10 @@
 .usage-plot__axis span { position: absolute; right: 0; transform: translateY(50%); white-space: nowrap; }
 .usage-plot__main { display: flex; flex: 1; flex-direction: column; gap: 6px; min-width: 0; }
 .usage-plot__area { position: relative; }
+.usage-plot__missing { position: absolute; inset: 0 auto 0 0; display: grid; place-items: center; font-size: 12px; color: var(--description); }
+.usage-plot__scale { position: relative; height: 16px; font-size: 11px; color: var(--description); }
+.usage-plot__label { position: absolute; width: 56px; white-space: nowrap; }
+.usage-plot__label--on { font-weight: 500; color: var(--title); }
 .usage-plot__line { position: absolute; right: 0; left: 0; height: 1px; background: var(--fish-grid); }
 .usage-plot__line:first-child { background: var(--fish-baseline); }
 .usage-plot__hits, .usage-bars { position: absolute; inset: 0; display: flex; }
@@ -77,7 +81,7 @@
 .usage-plot__hit--on { background: var(--fish-hover); }
 .usage-plot .usage-tip { bottom: auto; top: 4px; }
 .usage-bars > div { display: flex; flex: 1 1 0; flex-direction: column-reverse; align-items: center; gap: 1px; min-width: 0; }
-.usage-bars span { width: 62%; max-width: 24px; min-height: 1px; border-radius: 2px; transition: opacity 220ms var(--ease-out); }
+.usage-bars > div > span { width: 62%; max-width: 40px; min-height: 1px; border-radius: 2px; transition: opacity 220ms var(--ease-out); }
 
 .usage-cumulative { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 36px; }
 .usage-cumulative--column { grid-template-columns: minmax(0, 1fr); gap: 24px; }

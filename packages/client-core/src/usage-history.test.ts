@@ -102,6 +102,16 @@ describe("usage history of the machines", () => {
     expect(usageHeatmap([], DAY, "tokens")).toEqual([]);
   });
 
+  test("the calendar also holds the complete days before the last 90", () => {
+    const usage = report([{ input: 5, output: 1 }], { source: SOURCE_A });
+    const day = shiftUsageDay(DAY, -200);
+    usage.calendar = { from: shiftUsageDay(DAY, -370), days: [{ day, runtime: "codex", account: null, input: 7, output: 2, requests: 1, unpriced: 0, costUsd: 0.5 }] };
+    const machines = [machine("mac", { usage })];
+    const days = usageCalendar(machines, { machineId: null, runtime: null }, NOW).filter(entry => entry.tokens > 0);
+    expect(days).toMatchObject([{ day, tokens: 9, requests: 1, costUsd: 0.5, partial: false }, { day: DAY, tokens: 6 }]);
+    expect(usageHistory(machines, { ...ALL, range: "90d" }, NOW).totalTokens).toBe(6);
+  });
+
   test("names the machines whose quota is missing, and why", () => {
     const rt = machine("x").runtimes[0]!;
     const gaps = (over: Partial<Machine>) => usageSnapshot([machine("mac", over)], ALL, NOW).limitGaps?.map(gap => gap.state);
@@ -197,7 +207,7 @@ describe("usage history of the machines", () => {
     const all = usageHistory([machine("mac", { usage })], ALL, NOW);
     expect(all.buckets.at(-1)).toMatchObject({ byRuntimeTokens: { Codex: 10, "Claude Code": 10 }, byRuntimeCost: { "Claude Code": 3 } });
     expect(all.buckets.at(-1)!.byRuntimeCost).not.toHaveProperty("Codex");
-    expect(all.capabilities).toMatchObject({ costAvailable: true, notes: ["有 3 次请求没有价格，没有算进费用。"] });
+    expect(all.capabilities).toMatchObject({ costAvailable: true, costNotes: ["有 3 次请求没有价格，没有算进费用。"] });
   });
 
   test("does not turn missing prices or missing history into zeros", () => {

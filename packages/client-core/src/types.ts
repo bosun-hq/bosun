@@ -1015,6 +1015,8 @@ export interface UsageCapabilities {
   /** False when no request of the selection has a price. */
   costAvailable?: boolean;
   notes?: string[];
+  /** Notes about prices, which only matter where costs are shown. */
+  costNotes?: string[];
 }
 
 export interface UsageSnapshot {

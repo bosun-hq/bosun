@@ -1,10 +1,10 @@
 import React, { useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  formatMoney, formatPercent, runtimeMeta,
+  formatMoney, formatPercent,
   type RuntimeLabel, type UsageBucket, type UsageChartStyle, type UsageMetric, type UsageSnapshot,
 } from "@bosun/client-core";
 import { RuntimeLogo } from "../components/RuntimeLogo.tsx";
-import { axisLabel, axisTicks, exactValue, labelSlots, metricSum, metricValue } from "./scale.ts";
+import { axisLabel, axisTicks, chartColor, exactValue, fullValue, labelCount, labelSlots, metricSum, metricValue } from "./scale.ts";
 import "../styles/usage.css";
 
 interface ChartProps { data: UsageSnapshot; metric: UsageMetric; phone: boolean }
@@ -44,12 +44,14 @@ function chartLines(data: UsageSnapshot, metric: UsageMetric): Line[] {
   });
 }
 
-/** Follows the pointer or the tapped column, and stays inside the chart. */
-function Tooltip({ at, count, children }: { at: number; count: number; children: React.ReactNode }) {
+/** Follows the pointer or the tapped column, and stays inside the chart. `beside` keeps it off the column. */
+function Tooltip({ at, count, beside = false, children }: { at: number; count: number; beside?: boolean; children: React.ReactNode }) {
   const center = ((at + 0.5) / count) * 100;
+  const after = at < count / 2;
+  const gap = `min(calc(${((after ? at + 1 : count - at) / count) * 100}% + 10px), calc(100% - 248px))`;
   return (
     <div className="usage-tip" role="status" data-testid="usage-tooltip"
-      style={{ left: `clamp(0px, calc(${center}% - 124px), calc(100% - 248px))` }}>
+      style={beside ? { [after ? "left" : "right"]: gap } : { left: `clamp(0px, calc(${center}% - 124px), calc(100% - 248px))` }}>
       {children}
     </div>
   );
@@ -68,7 +70,7 @@ function Cells({ data, metric, runtime, max, matrix = false, phone }: ChartProps
   const [active, setActive] = useState<number | null>(null);
   const { buckets } = data;
   const height = matrix || phone ? 22 : 36;
-  const color = runtimeMeta(runtime).colorVar;
+  const color = chartColor(runtime);
   const shown = active === null ? undefined : buckets[active];
   return (
     <div className="usage-cells" style={{ height }} onMouseLeave={() => setActive(null)}>
@@ -145,11 +147,27 @@ function Swimlanes(props: ChartProps & { narrow: boolean }) {
   );
 }
 
+/** The labels stand below their own columns. */
+function PlotScale({ buckets, count, active }: { buckets: readonly UsageBucket[]; count: number; active: number | null }) {
+  return (
+    <div className="usage-plot__scale tabular">
+      {labelSlots(buckets.length, count).map(i => (
+        <span key={i} className={active === i ? "usage-plot__label usage-plot__label--on" : "usage-plot__label"}
+          style={{ left: `clamp(0px, calc(${((i + 0.5) / buckets.length) * 100}% - 28px), calc(100% - 56px))`, textAlign: i === 0 ? "left" : i === buckets.length - 1 ? "right" : "center" }}>
+          {buckets[i]!.label}
+        </span>
+      ))}
+    </div>
+  );
+}
+
 /** Grid lines, axis and time scale around `children`, which draw the marks. */
-function Plot({ buckets, max, height, tip, children }: {
+function Plot({ kind, buckets, max, height, tip, children }: {
+  kind: "bars" | "line";
   buckets: readonly UsageBucket[]; max: number; height: number;
-  tip: (bucket: UsageBucket, index: number) => React.ReactNode; children: (top: number) => React.ReactNode;
+  tip: (bucket: UsageBucket, index: number) => React.ReactNode; children: (top: number, active: number | null) => React.ReactNode;
 }) {
+  const [ref, width] = useWidth<HTMLDivElement>();
   const [active, setActive] = useState<number | null>(null);
   const ticks = axisTicks(max);
   const top = ticks.at(-1)!;
@@ -158,10 +176,10 @@ function Plot({ buckets, max, height, tip, children }: {
       <div className="usage-plot__axis tabular" style={{ height }}>
         {ticks.map(tick => <span key={tick} style={{ bottom: `${(tick / top) * 100}%` }}>{axisLabel(tick)}</span>)}
       </div>
-      <div className="usage-plot__main">
+      <div ref={ref} className="usage-plot__main">
         <div className="usage-plot__area" style={{ height }} onMouseLeave={() => setActive(null)}>
           {ticks.map(tick => <i key={tick} className="usage-plot__line" style={{ bottom: `${(tick / top) * 100}%` }} />)}
-          {children(top)}
+          {children(top, active)}
           <div className="usage-plot__hits">
             {buckets.map((bucket, i) => (
               <button key={bucket.key} type="button" tabIndex={-1} aria-label={bucket.label}
@@ -170,13 +188,13 @@ function Plot({ buckets, max, height, tip, children }: {
             ))}
           </div>
           {active !== null && buckets[active] && (
-            <Tooltip at={active} count={buckets.length}>
+            <Tooltip at={active} count={buckets.length} beside>
               <span className="usage-tip__title">{title(buckets[active])}</span>
               {tip(buckets[active], active)}
             </Tooltip>
           )}
         </div>
-        <TimeScale buckets={buckets} count={5} />
+        <PlotScale buckets={buckets} count={labelCount(kind, width)} active={active} />
       </div>
     </div>
   );
@@ -186,6 +204,7 @@ function Stacked({ data, metric, phone, narrow }: ChartProps & { narrow: boolean
   const [focus, setFocus] = useState<RuntimeLabel | null>(null);
   const { buckets, activeRuntimes } = data;
   const focused = focus && activeRuntimes.includes(focus) ? focus : null;
+  const reported = buckets.findIndex(b => !b.missing);
   const max = Math.max(0, ...buckets.map(b => metricSum([b], activeRuntimes, metric) ?? 0));
   return (
     <div data-testid="usage-chart-stacked" className="usage-stacked">
@@ -197,7 +216,7 @@ function Stacked({ data, metric, phone, narrow }: ChartProps & { narrow: boolean
               className={`usage-stacked__card${on ? " usage-stacked__card--on" : focused ? " usage-stacked__card--off" : ""}`}
               onClick={() => setFocus(on ? null : line.runtime)}>
               <span className="usage-stacked__name">
-                <i style={{ background: runtimeMeta(line.runtime).colorVar }} />
+                <i style={{ background: chartColor(line.runtime) }} />
                 <RuntimeLogo runtime={line.runtime} size={14} />
                 <span className="truncate">{line.runtime}</span>
                 <span className="usage-tick tabular">{line.share}</span>
@@ -210,25 +229,26 @@ function Stacked({ data, metric, phone, narrow }: ChartProps & { narrow: boolean
           );
         })}
       </div>
-      <Plot buckets={buckets} max={max} height={phone ? 156 : 196} tip={bucket => (
+      <Plot kind="bars" buckets={buckets} max={max} height={phone ? 156 : 196} tip={bucket => (
         <>
           {!bucket.missing && activeRuntimes.filter(rt => (bucket.byRuntimeTokens[rt] ?? 0) > 0).map(rt => (
             <span key={rt} className="usage-tip__row">
-              <span><i style={{ background: runtimeMeta(rt).colorVar }} />{rt}</span><span>{exactValue(bucket, [rt], metric)}</span>
+              <span><i style={{ background: chartColor(rt) }} />{rt}</span><span>{exactValue(bucket, [rt], metric)}</span>
             </span>
           ))}
           <span className="usage-tip__row"><span>合计</span><b>{exactValue(bucket, activeRuntimes, metric)}</b></span>
         </>
       )}>
-        {top => (
+        {(top, active) => (
           <div className="usage-bars">
-            {buckets.map(bucket => (
+            {reported > 0 && <span className="usage-plot__missing" style={{ width: `${(reported / buckets.length) * 100}%` }}>暂无数据</span>}
+            {buckets.map((bucket, i) => (
               <div key={bucket.key}>
                 {activeRuntimes.map(rt => {
                   const value = values(bucket, metric)[rt] ?? 0;
                   return value > 0 && (
                     <span key={rt} style={{
-                      height: `${(value / top) * 100}%`, background: runtimeMeta(rt).colorVar, opacity: focused && focused !== rt ? 0.14 : 1,
+                      height: `${(value / top) * 100}%`, background: chartColor(rt), opacity: focused && focused !== rt ? 0.14 : active !== null && active !== i ? 0.28 : 1,
                     }} />
                   );
                 })}
@@ -256,10 +276,10 @@ function Cumulative(props: ChartProps & { narrow: boolean }) {
     <div data-testid="usage-chart-cumulative-matrix" className={`usage-cumulative${phone || narrow ? " usage-cumulative--column" : ""}`}>
       <div className="usage-cumulative__curve">
         <div className="usage-row"><span className="usage-heading">{metric === "tokens" ? "累计 token" : "累计费用"}</span><span className="usage-tick">虚线表示均匀速率</span></div>
-        <Plot buckets={buckets} max={total} height={178} tip={(bucket, i) => (
+        <Plot kind="line" buckets={buckets} max={total} height={178} tip={(bucket, i) => (
           bucket.missing ? <span>暂无数据</span> : <>
             <b>{exactValue(bucket, activeRuntimes, metric)}</b>
-            <span className="usage-tip__row"><span>{points[i]!.partial ? "累计（部分）" : "累计"}</span><b>{metricValue(points[i]!.amount, metric)}</b></span>
+            <span className="usage-tip__row"><span>{points[i]!.partial ? "累计（部分）" : "累计"}</span><b>{fullValue(points[i]!.amount, metric)}</b></span>
           </>
         )}>
           {top => {
