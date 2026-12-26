@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { commandDigest, frameHandoff, retryActionDigest, type RetryAction } from "@bosun/protocol";
 import { closeSessions, createAccountHarness, until, type Wire } from "./live-session-account.fixture.ts";
 import {
-  carryBlocked, DesktopBridgeDataSource, giveUpCommand, moveNotes, previewCommand, readSubtaskMoves, reassignCommand, reassignLines, reassignRows,
+  carryBlocked, carryStatements, DesktopBridgeDataSource, giveUpCommand, moveNotes, previewCommand, readSubtaskMoves, reassignCommand, reassignLines, reassignRows,
   removalNote, sharedReassignRows, type Machine, type SubtaskItem,
 } from "./index.ts";
 
@@ -133,8 +133,28 @@ test("a place that cannot take the subtask says why", () => {
   expect(carryBlocked([offer], there, machines)).toBeUndefined();
   expect(carryBlocked([{ ...offer, noCarry: "secret_request" }], here, machines)).toBe("该子会话处理过密钥，不能带上下文");
   expect(carryBlocked([offer, second], here, machines)).toBe("批量改派只能在原机器上带上下文");
-  expect(reassignLines(offer, there, true, false)).toContain("摘要会加密发送给 dev_b。");
+  // The dialog says these next to the switch, so the confirmation doesn't say them a second time.
+  expect(carryStatements([offer], there)).toContain("摘要会加密发送给 dev_b。");
+  const lines = reassignLines(offer, there, true, false);
+  expect(lines).toContain("会带上子会话摘要和已改文件清单。");
+  expect(lines.filter(line => carryStatements([offer], there).includes(line))).toEqual([]);
   expect(reassignLines(offer, there, false, false)[0]).toBe("新的尝试在 dev_b 上，项目 web，运行时 Codex，模型 codex-1，权限最多「自动」。");
+});
+
+test("an agent that would refuse the subtask or stop again at once is not offered", () => {
+  const offer = readSubtaskMoves(cardOf("thr_1", "dev_a"), "thr_1")!.reassign!;
+  const why = (target: Parameters<typeof machine>[1], runtime: string, own: Parameters<typeof machine>[1] = {}) => {
+    const row = reassignRows(offer, [machine("dev_a", own), machine("dev_b", target)], "dev_a").find(({ key }) => key === `dev_b:${runtime}`)!;
+    return row.move ? "offered" : row.disabled;
+  };
+  expect(why({}, "agy")).toBe("offered");
+  expect(why({}, "agy", { runsSubtaskProfiles: false })).toBe("dev_a 的 Bosun 版本不支持派发 Antigravity 子任务");
+  expect(why({ permissionCaps: { agy: "read_only" } }, "agy")).toBe("Antigravity 不能只读运行，这台机器只允许它读");
+  expect(why({ taskPolicy: { default: { decision: "reject" }, peers: [] } as never }, "codex")).toBe("这台机器拒绝来自当前机器的任务");
+  const spent = machine("dev_b").runtimes.map(row => row.id === "agy"
+    ? { ...row, limits: [{ kind: "five_hour", remaining: 0, limited: true, resetAt: Date.now() + 3_600_000 }] } : row) as never;
+  expect(why({ runtimes: spent }, "agy")).toBe("它的用量也已用完，重置后再改派");
+  expect(why({ runtimes: spent }, "codex")).toBe("offered");
 });
 
 test("the card says what became of an attempt that may still run", () => {

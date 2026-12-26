@@ -65,6 +65,15 @@ function ruleFor(target: Machine, source: MachineId) {
   return peer ? { decision: peer.decision } : policy.default;
 }
 
+/** Why the task policy of `target` turns down this work from `source`. */
+export function policyRefusal(target: Machine, source: MachineId, runtime: RuntimeId, project: string): string | undefined {
+  const rule = target.id === source ? undefined : ruleFor(target, source);
+  const limits = rule as { runtimes?: "all" | readonly string[]; projects?: "all" | readonly string[] } | undefined;
+  if (rule?.decision === "reject") return REASONS.rejects;
+  if (!allows(limits?.runtimes, runtime)) return REASONS.runtimeNotAllowed;
+  return allows(limits?.projects, project) ? undefined : REASONS.projectNotAllowed;
+}
+
 function runtimeReason(row: RuntimeSummary, target: Machine, source: Machine | undefined, allowed: "all" | readonly string[] | undefined): string | undefined {
   if (row.login === "logged_out") return REASONS.loggedOut;
   if (row.login === "unknown") return REASONS.loginUnknown;

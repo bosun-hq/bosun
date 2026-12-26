@@ -20,9 +20,9 @@ import {
 } from "@bosun/protocol";
 import type { BosunDataSource, Machine, MachineId, ProjectInfo, RuntimeId, SubtaskItem } from "../types.ts";
 import type { MachineNameOf } from "./daemon-text.ts";
-import { SUBTASK_RUNTIMES } from "./dispatch-targets.ts";
+import { policyRefusal, SUBTASK_RUNTIMES } from "./dispatch-targets.ts";
 import { runtimeBlock } from "./runtime-setup.ts";
-import { PERMISSION_MODE_META, runtimeById, visibleMachineRuntimes } from "./runtime-visibility.ts";
+import { modeCeiling, PERMISSION_MODE_META, runtimeById, tightestWindow, visibleMachineRuntimes } from "./runtime-visibility.ts";
 
 /** Moving a subtask that is paused or whose machine is gone to another place (`docs/protocol.md` §8.8). */
 
@@ -116,9 +116,10 @@ function destinationProject(machines: readonly Machine[], from: { target: string
   return matches.length === 1 ? matches[0] : undefined;
 }
 
-/** Every machine and agent the subtask could move to. */
-export function reassignRows(offer: ReassignOffer, machines: readonly Machine[]): ReassignRow[] {
+/** Every machine and agent the subtask could move to. `writer` is the machine of the parent thread, which hands it over. */
+export function reassignRows(offer: ReassignOffer, machines: readonly Machine[], writer?: MachineId): ReassignRow[] {
   const base = offer.action;
+  const from = machines.find(({ id }) => id === writer);
   return machines.flatMap(machine => machine.runtimes.filter(({ id }) => SUBTASK_RUNTIMES.includes(id)).map(runtime => {
     const project = destinationProject(machines, base, machine);
     const row = {
@@ -130,8 +131,14 @@ export function reassignRows(offer: ReassignOffer, machines: readonly Machine[])
     if (!visibleMachineRuntimes(machine).some(({ id }) => id === runtime.id)) {
       return { ...row, disabled: runtimeBlock(runtime, machine.name) ?? "该机器现在不能使用这个运行时" };
     }
+    if (runtime.id === "agy" && from && !from.runsSubtaskProfiles) return { ...row, disabled: `${from.name} 的 Bosun 版本不支持派发 Antigravity 子任务` };
     if (runtime.id === "agy" && offer.mode === "read_only") return { ...row, disabled: "Antigravity 不能只读运行，这个子任务只允许读" };
+    if (runtime.id === "agy" && modeCeiling(machine, "agy") === "read_only") return { ...row, disabled: "Antigravity 不能只读运行，这台机器只允许它读" };
+    // It would only stop there again.
+    if (runtime.limits && tightestWindow(runtime)?.limited) return { ...row, disabled: "它的用量也已用完，重置后再改派" };
     if (!project) return { ...row, disabled: "该机器上没有这个项目" };
+    const refusal = writer && policyRefusal(machine, writer, runtime.id, project.id);
+    if (refusal) return { ...row, disabled: refusal };
     const to = { target: machine.id, project: project.id, runtime: runtime.id };
     const action = reassignAction(base, to, runtime.models?.find(model => model.default)?.id);
     return action ? { ...row, move: { to, action } } : { ...row, disabled: "该机器没有这个运行时的默认模型" };
@@ -139,8 +146,8 @@ export function reassignRows(offer: ReassignOffer, machines: readonly Machine[])
 }
 
 /** The rows for several subtasks at once: a place is offered only when each of them can go there. */
-export function sharedReassignRows(offers: readonly ReassignOffer[], machines: readonly Machine[]): ReassignRow[] {
-  const [first = [], ...rest] = offers.map(offer => reassignRows(offer, machines));
+export function sharedReassignRows(offers: readonly ReassignOffer[], machines: readonly Machine[], writer?: MachineId): ReassignRow[] {
+  const [first = [], ...rest] = offers.map(offer => reassignRows(offer, machines, writer));
   return first.map(row => {
     const disabled = [row, ...rest.map(rows => rows.find(({ key }) => key === row.key))].find(other => !other?.move);
     const { move, ...shown } = row;
@@ -170,12 +177,13 @@ export const carryStatements = (offers: readonly ReassignOffer[], row: ReassignR
 export const excerptSize = ({ bytes, entries }: Pick<HandoffPreview, "bytes" | "entries">): string =>
   `${bytes < 1024 ? `${bytes} 字节` : `${(bytes / 1024).toFixed(1)} KB`} · ${entries} 段`;
 
+/** What is confirmed. `carryStatements` stands next to the switch that turns the context on, so it is not said again here. */
 export function reassignLines(offer: ReassignOffer, row: ReassignRow, carry: boolean, mayHaveRun: boolean): string[] {
   return [
     `新的尝试在 ${row.machine} 上，项目 ${row.project || "未命名项目"}，运行时 ${row.runtime}，模型 ${row.move!.action.model}，权限最多「${PERMISSION_MODE_META[offer.mode].label}」。`,
     `${ACCOUNT_NOTE}。`,
     `将用掉 1 次重试（已用 ${offer.used}/${offer.limit}）。`,
-    ...(carry ? ["会带上子会话摘要和已改文件清单。", ...carryStatements([offer], row)] : ["不带上下文。"]),
+    ...(carry ? ["会带上子会话摘要和已改文件清单。"] : ["不带上下文。"]),
     ...(offer.unsent ? [] : [
       "原尝试会被停止。如果它在停止前已完成，新尝试仍会运行，这次重试不退还。",
       "原机器确认停止之前，新尝试不会开始。如果原机器再也无法回来，需要先把它从账号移除，再放弃原尝试。",
