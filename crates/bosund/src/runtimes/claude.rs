@@ -4,6 +4,7 @@
 
 mod kept;
 mod outcome;
+mod plan;
 mod policy;
 mod steer;
 mod subagents;
@@ -42,13 +43,22 @@ use crate::usage_history::read_local_active_accounts_from_disk_filtered;
 use crate::runtimes::{
     build_unified_diff, ensure_loopback_no_proxy, is_native_secret_prompt, merge_extra_env, model_effort_str, new_interaction_id,
     parse_shell_command_segments, scrubbed_base_env, unified_diff_hunk, AdapterError,
-    AdapterFuture, RuntimeAdapter, RuntimeInteractionCtx, RuntimeSessionConfig,
+    AdapterFuture, McpFailures, RuntimeAdapter, RuntimeInteractionCtx, RuntimeSessionConfig,
     RuntimeSessionExtras, TurnEvent, TurnRequest, TurnResult,
 };
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
 /// How the CLI names Bosun in its transcripts.
 const ENTRYPOINT: &str = "bosun";
+
+/// The first version with `--effort`. An older one ends at once, because it knows no such option.
+pub const CLAUDE_MINIMUM_VERSION: &str = "2.1.38";
+
+/// Whether `version` is known to be too old. One that can't be read is not.
+pub fn claude_is_outdated(version: &str) -> bool {
+    let number = |version| crate::runtimes::agy::parse_semver_triple(version);
+    number(version).is_some_and(|version| Some(version) < number(CLAUDE_MINIMUM_VERSION))
+}
 
 fn claude_config_dir() -> PathBuf {
     std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| user_home().join(".claude"))
@@ -176,7 +186,7 @@ pub fn classify_claude_tool(name: &str) -> &'static str {
     match name {
         "Bash" => "command",
         "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => "file_change",
-        "TodoWrite" => "plan",
+        "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet" => "plan",
         "Agent" | "Task" => "subagent",
         "AskUserQuestion" => "question",
         "ExitPlanMode" => "plan_review",
@@ -2042,6 +2052,8 @@ struct ClaudeState {
     kept: Option<kept::Kept>,
     session_id: Option<String>,
     config: Option<RuntimeSessionConfig>,
+    plan: plan::Plan,
+    mcp: McpFailures,
 }
 
 impl ClaudeState {
@@ -2078,6 +2090,8 @@ impl ClaudeAdapter {
                 kept: None,
                 session_id: None,
                 config: None,
+                plan: plan::Plan::default(),
+                mcp: McpFailures::default(),
             }),
             hooks: Arc::new(StdMutex::new(ClaudeHooks::default())),
             active_stdin: Arc::new(Mutex::new(None)),
@@ -2393,6 +2407,7 @@ impl RuntimeAdapter for ClaudeAdapter {
                 return Err(AdapterError::Unavailable(RuntimeId::Claude, "claude process missing".into()));
             };
             let runtime_gen = process.runtime_gen.clone();
+            let binary = process.launch.binary.clone();
 
             // With a chosen way to pay, the message waits until the CLI has said which account it uses.
             let mut held = self.chosen_billing().map(|(gate, _)| (gate, user_msg.clone()));
@@ -2427,6 +2442,9 @@ impl RuntimeAdapter for ClaudeAdapter {
             }
 
             let mut turn = turn::Turn::new(events_tx.clone(), cwd.clone(), st.session_id.clone());
+            turn.plan = std::mem::take(&mut st.plan);
+            turn.mcp = std::mem::take(&mut st.mcp);
+            turn.plan.begin_turn();
             let plan_checks = policy::PlanChecks::default();
             let mut waiting: HashMap<String, oneshot::Sender<()>> = HashMap::new();
             let mut control_tasks = tokio::task::JoinSet::new();
@@ -2614,12 +2632,18 @@ impl RuntimeAdapter for ClaudeAdapter {
                 self.alive.store(false, Ordering::SeqCst);
             }
             let interrupted = self.interrupt_flag.load(Ordering::SeqCst);
+            if turn.ending.is_silent() && !turn.auth_failed && !interrupted {
+                turn.outdated = crate::runtimes::discovery::probe_cli_version(RuntimeId::Claude, &binary).await
+                    .filter(|version| claude_is_outdated(version));
+            }
             if let Some((gate, _)) = held.filter(|_| !interrupted && !turn.auth_failed) {
                 refused = gate.admit(None).err();
             }
             if let Some(err) = refused {
                 return Err(err);
             }
+            st.plan = std::mem::take(&mut turn.plan);
+            st.mcp = std::mem::take(&mut turn.mcp);
             let result = turn.session.clone();
             let settled = turn.settle(interrupted);
             st.session_id = match settled {

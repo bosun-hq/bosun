@@ -710,6 +710,7 @@ pub async fn start_daemon(
                 .collect(),
         ),
         stopped_runs: Mutex::default(),
+        running_attempts: Mutex::default(),
         steered_files: Mutex::default(),
         #[cfg(test)]
         test_adapter_factory: Mutex::new(opts.test_adapter_factory.clone().map(|f| f.0)),
@@ -1444,7 +1445,7 @@ pub(crate) fn reconcile_agy_discovery_summary(
             if agy_version_is_supported(last_ver) {
                 rt.summary.healthy = Some(true);
             } else {
-                rt.summary.build_state = Some(crate::protocol::AgyBuildState::Outdated);
+                rt.summary.build_state = Some(crate::protocol::RuntimeBuildState::Outdated);
                 rt.summary.healthy = Some(false);
             }
         }
@@ -1636,6 +1637,8 @@ pub(crate) struct EngineShared {
     pub(crate) remote_spawn_commands: Mutex<HashMap<(String, String), PendingRemoteSpawn>>,
     /// Runs the person stopped. A stop can arrive before the runtime has a turn to interrupt.
     pub(crate) stopped_runs: Mutex<std::collections::HashSet<String>>,
+    /// The attempts of subtasks that have a turn on this machine, from its start until its process let go of it.
+    pub(crate) running_attempts: Mutex<std::collections::HashSet<String>>,
     pub(crate) steered_files: crate::turn_attachments::SteeredFiles,
     #[cfg(test)]
     pub(crate) test_adapter_factory: Mutex<
@@ -3524,7 +3527,12 @@ fn task_card_record(
     task: &SubtaskRecord,
     run_id: Option<String>,
 ) -> RecordBody {
+    // An agent may take a while to stop, and its machine may be away. Until then the task still runs.
+    let stopping = task.state == TaskState::Cancelled
+        && (shared.running_attempts.lock().unwrap().contains(&task.attempt_id)
+            || orch.task_meta(&task.task_id).is_some_and(|meta| meta.stopping));
     let status = match task.state {
+        _ if stopping => "running",
         TaskState::Done => "completed",
         TaskState::Failed | TaskState::Declined | TaskState::NotStarted => "failed",
         TaskState::Cancelled => "cancelled",
@@ -3539,6 +3547,15 @@ fn task_card_record(
     };
     let mut data = orch.to_task_card_json(task);
     crate::task_actions::add_context(shared, task, &mut data);
+    if stopping {
+        data["state"] = json!("cancelling");
+        data["phase"] = json!(TaskPhase::Building.as_str());
+        data["now"] = json!("正在停止");
+        data["summary"] = json!("正在停止");
+        if let Some(data) = data.as_object_mut() {
+            data.remove("retry");
+        }
+    }
     RecordBody {
         item: format!("itm_{}", task.task_id),
         kind: "task".to_owned(),
@@ -4373,6 +4390,26 @@ fn flush_reasoning_segment(
     );
 }
 
+/// Why an agent can't work in this folder.
+fn folder_problem(folder: &Path) -> Option<String> {
+    let refused = std::fs::read_dir(folder).err()?.kind() == std::io::ErrorKind::PermissionDenied;
+    if !refused {
+        return Some("这台机器上找不到这个会话的文件夹，可能已被移动或删除。放回原处后重试，或者换一个项目新建会话。".to_owned());
+    }
+    let remedy = if cfg!(target_os = "macos") {
+        "请在这台 Mac 的“系统设置 → 隐私与安全性 → 文件与文件夹”里允许 Bosun 访问它，或者在“完全磁盘访问权限”里打开 Bosun，然后重新发送。"
+    } else {
+        "请在这台机器上检查这个文件夹的所有者和读写权限，然后重新发送。"
+    };
+    Some(format!("Bosun 没有权限打开这个会话的文件夹：{}。{remedy}", folder.display()))
+}
+
+fn folder_failure(folder: &Path) -> RunFailure {
+    let message = folder_problem(folder)
+        .unwrap_or_else(|| "无法启动运行时，请检查工作目录和运行时安装状态后重试。".to_owned());
+    RunFailure::generic(FailureClass::RuntimeUnavailable, true, message)
+}
+
 struct ActiveRunGuard {
     shared: Arc<EngineShared>,
     thread_id: String,
@@ -4767,6 +4804,12 @@ impl TurnDispatcher for EngineTurnDispatcher {
             if is_cancelled() {
                 return DispatchOutcome::Delivered;
             }
+            let running = attempt.clone().or_else(|| {
+                let task = self.shared.threads.lock().unwrap().get(thread_id)?.task_id.clone()?;
+                let task = self.shared.current_orchestrator()?.get_task(&task)?;
+                (!task.state.is_ended()).then_some(task.attempt_id)
+            });
+            self.shared.running_attempts.lock().unwrap().extend(running.clone());
             let turn = self.run_turn(thread_id, item);
             tokio::pin!(turn);
             // A cancel can arrive before the runtime has a turn to interrupt, so it is repeated until
@@ -4781,6 +4824,10 @@ impl TurnDispatcher for EngineTurnDispatcher {
                     }
                 }
             };
+            if let Some(attempt) = running {
+                self.shared.running_attempts.lock().unwrap().remove(&attempt);
+                task_outcome::stop_ended(&self.shared, thread_id, &attempt);
+            }
             let settled = task_outcome::settle_deferred(&self.shared, thread_id, &item.id);
             if let (false, DispatchOutcome::Failed(message)) = (settled, &outcome) {
                 // Wherever the turn failed, a subtask must not look alive afterwards.
@@ -5375,16 +5422,9 @@ impl EngineTurnDispatcher {
                         // error without copying local adapter diagnostics into the log.
                         // A classified failure already has a message for the person.
                         let failure = match err {
+                            _ if folder_problem(&cwd).is_some() => folder_failure(&cwd),
                             AdapterError::Failed(_, ref failure) => failure.clone(),
-                            _ => RunFailure::generic(
-                                FailureClass::RuntimeUnavailable,
-                                true,
-                                if cwd.is_dir() {
-                                    "无法启动运行时，请检查工作目录和运行时安装状态后重试。"
-                                } else {
-                                    "这台机器上找不到这个会话的文件夹，可能已被移动或删除。放回原处后重试，或者换一个项目新建会话。"
-                                },
-                            ),
+                            _ => folder_failure(&cwd),
                         };
                         let message = failure.message.clone();
                         if failure.class != FailureClass::UsageLimit {
@@ -7802,9 +7842,11 @@ impl EngineSession {
         reply_to_id: &str,
         reason: &str,
     ) {
+        // What could not be saved is `unavailable`, and this is the reason the person can do something about.
+        let full = reason == "unavailable" && crate::store::disk_is_full(&shared.paths.home);
         let mut body = Map::new();
         body.insert("outcome".into(), json!("rejected"));
-        body.insert("reason".into(), json!(reason));
+        body.insert("reason".into(), json!(if full { "disk_full" } else { reason }));
         self.send_command_result(shared, sender, reply_to_id, body);
     }
 
@@ -8569,6 +8611,7 @@ async fn run_in_process_engine(
         wake_pending_queue(&shared, &tid);
     }
 
+    let mut login_path = crate::login_path::changes();
     // 4. Publish initial local discovery as soon as local account key is unlocked.
     let mut published_initial = false;
     if session.active_account_key().is_some() {
@@ -8848,6 +8891,7 @@ async fn run_in_process_engine(
                     }
                 }
             }
+            Ok(()) = login_path.changed() => refresh_interval.reset_immediately(),
             _ = refresh_interval.tick() => {
                 // Refresh CLI discovery once for local + remote sessions BEFORE spawning
                 // background probes so `agy --version`, `agy acp`, and `agy usage --json`
@@ -11805,20 +11849,9 @@ async fn handle_local_ipc_request(
             let Some(orch) = shared.current_orchestrator() else {
                 return LocalIpcResponse::err("orchestrator unavailable");
             };
-            match orch.cancel_task(&task_id, reason.as_deref()) {
-                Ok(task) => {
-                    if let Some((adapter, _)) =
-                        shared.supervisor.get_adapter(&task.child_thread).await
-                    {
-                        if adapter.is_alive().await {
-                            let _ = adapter.interrupt().await;
-                        }
-                    }
-                    emit_task_card_if_tracked(shared, &orch, &task);
-                    shared.task_wait_notify.notify_waiters();
-                    LocalIpcResponse::ok(json!({ "task": task }))
-                }
-                Err(e) => LocalIpcResponse::err(e.to_string()),
+            match crate::task_mcp::stop_attempt(shared, &orch, &task_id, reason.as_deref().unwrap_or("cancelled")).await {
+                Ok(task) => LocalIpcResponse::ok(json!({ "task": task })),
+                Err((_, message)) => LocalIpcResponse::err(message),
             }
         }
         LocalIpcRequest::TaskWait {
@@ -13044,6 +13077,27 @@ pub(crate) mod tests {
         .await;
         let env: CommandEnvelope = serde_json::from_value(msg).unwrap();
         open_command(&env, &daemon.identity.sign_public, &bundle.client).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_that_is_gone_or_closed_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(folder_failure(dir.path()).message.starts_with("无法启动运行时"));
+        assert!(folder_failure(&dir.path().join("gone")).message.contains("找不到这个会话的文件夹"));
+        let closed = dir.path().join("closed");
+        let set_mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        };
+        std::fs::create_dir(&closed).unwrap();
+        set_mode(&closed, 0o000);
+        set_mode(dir.path(), 0o755);
+        // The tests may run as root, which no mode keeps out. This counts for the thread of the test only.
+        let me = unsafe { libc::geteuid() };
+        unsafe { libc::syscall(libc::SYS_setfsuid, 65534) };
+        let message = folder_failure(&closed).message;
+        unsafe { libc::syscall(libc::SYS_setfsuid, me) };
+        assert!(message.contains("没有权限打开这个会话的文件夹") && message.contains(closed.to_str().unwrap()), "{message}");
     }
 
     #[tokio::test]
@@ -22600,7 +22654,7 @@ done
 
         // 5. Outdated build_state stays blocked and never emits quota_groups.
         let mut rt_outdated = mk_agy(Some("1.5.0"), false);
-        rt_outdated.summary.build_state = Some(crate::protocol::AgyBuildState::Outdated);
+        rt_outdated.summary.build_state = Some(crate::protocol::RuntimeBuildState::Outdated);
         reconcile_agy_discovery_summary(
             &mut rt_outdated,
             Some(&recovered_quota),
@@ -22818,6 +22872,16 @@ done
             approval_count_after_auto, 0,
             "AutoEdit routine local + trusted remote spawns must produce 0 approval cards"
         );
+
+        // Called off, it runs until its machine says otherwise.
+        let remote_task = remote_parsed["task"].as_str().unwrap();
+        let card = || latest_item(&daemon, &parent_tid, &format!("itm_{remote_task}")).unwrap();
+        crate::task_mcp::stop_attempt(&daemon.shared, &orch, remote_task, "cancelled").await.unwrap();
+        assert_eq!((card().status.as_str(), &card().data["state"]), ("running", &json!("cancelling")));
+        crate::task_mcp::stop_confirmed(&daemon.shared, "dev_other", |task, _| task.task_id == remote_task);
+        assert_eq!(card().status, "running");
+        crate::task_mcp::stop_confirmed(&daemon.shared, &peer_trusted.device, |task, _| task.task_id == remote_task);
+        assert_eq!((card().status.as_str(), &card().data["state"]), ("cancelled", &json!("cancelled")));
 
         // 4. Over-cap privilege escalation (`full_access` under `auto_edit`) MUST be rejected!
         let (_st_esc, resp_esc) = post_task_mcp(

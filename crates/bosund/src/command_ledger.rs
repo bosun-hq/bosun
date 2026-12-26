@@ -181,6 +181,12 @@ impl CommandLedger {
         }
     }
 
+    /// SQLite answers like this when the disk is full.
+    #[cfg(test)]
+    pub(crate) fn fill_up(&self) {
+        self.conn.lock().unwrap().query_row("PRAGMA max_page_count = 1", [], |_| Ok(())).unwrap();
+    }
+
     pub(crate) fn checkpoint_truncate(&self) -> Result<(i64, i64, i64), StoreError> {
         checkpoint_truncate_conn(&self.conn.lock().unwrap())
     }
@@ -189,6 +195,17 @@ impl CommandLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_disk_is_told_from_other_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = CommandLedger::open(&dir.path().join("commands.sqlite")).unwrap();
+        let admit = |id: &str| ledger.admit("dev_a", id, &"d".repeat(4096), DirectRouteTarget::Remote, 10);
+        ledger.fill_up();
+        assert!(admit("cmd_1").unwrap_err().is_full());
+        ledger.conn.lock().unwrap().execute_batch("DROP TABLE command_ledger").unwrap();
+        assert!(!admit("cmd_2").unwrap_err().is_full());
+    }
 
     #[test]
     fn a_repeated_command_gets_its_saved_result_after_a_reopen() {

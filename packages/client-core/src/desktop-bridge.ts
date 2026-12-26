@@ -88,6 +88,7 @@ import { AccountHttpError, type FetchLike } from "./web-account.ts";
 import { parseQuestionPrompts } from "./models/question-prompts.ts";
 import { localMachineErrorText } from "./models/local-machine-text.ts";
 import { compactionItem, noticeItem } from "./models/notices.ts";
+import { stepListItem } from "./models/step-list.ts";
 import { commandFailure } from "./models/command-failure.ts";
 import { readRetryOffer } from "./models/task-offers.ts";
 import { readSubtaskMoves } from "./models/reassign.ts";
@@ -2197,6 +2198,9 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
         });
       } else if (kind === "thread_result") {
         items.push({ kind: "thread_result", id, md: String(raw.markdown ?? ""), ts });
+      } else if (kind === "step_list") {
+        const list = stepListItem(id, raw.status, (raw.data ?? {}) as Record<string, unknown>, ts);
+        if (list) items.push(list);
       } else if (kind === "notice") {
         const failed = raw.tone === "error";
         const data = raw.data && typeof raw.data === "object" ? (raw.data as Record<string, unknown>)

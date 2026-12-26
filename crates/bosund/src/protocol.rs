@@ -148,7 +148,7 @@ pub enum ModelEffort {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AgyBuildState {
+pub enum RuntimeBuildState {
     Outdated,
     Quarantined,
     QuarantineUnsaved,
@@ -230,7 +230,7 @@ pub struct RuntimeSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<RuntimeModel>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub build_state: Option<AgyBuildState>,
+    pub build_state: Option<RuntimeBuildState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relays_questions: Option<bool>,
 }

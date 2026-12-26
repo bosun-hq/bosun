@@ -513,3 +513,50 @@ fn plan_mode_asks_bosun_instead_of_a_classifier() {
     let settings = args.windows(2).find(|w| w[0] == "--settings").unwrap();
     assert_eq!(serde_json::from_str::<Value>(&settings[1]).unwrap()["useAutoModeDuringPlan"], false);
 }
+
+#[tokio::test]
+async fn the_steps_of_the_agent_are_a_list_and_not_tool_calls() {
+    let f = Fixture::new(r#"begin
+say '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"TaskCreate","input":{"subject":"Read","description":"d"}}]}}'
+say '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"Task #1 created"}]},"tool_use_result":{"task":{"id":"1","subject":"Read"}}}'
+say '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"TaskUpdate","input":{"taskId":"1","status":"in_progress"}}]}}'
+say '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":"Updated task #1"}]},"tool_use_result":{"success":true}}'
+result u1 done
+"#, None).await;
+    let (_, events) = f.run().await;
+    let shown: Vec<_> = events.iter().filter_map(|event| match event {
+        TurnEvent::PlanUpdated { steps, .. } => Some(json!(steps)),
+        TurnEvent::ToolCallStarted { .. } | TurnEvent::ToolCallCompleted { .. } => panic!("{event:?}"),
+        _ => None,
+    }).collect();
+    assert_eq!(shown, [json!([{ "text": "Read", "status": "pending" }]), json!([{ "text": "Read", "status": "running" }])]);
+}
+
+#[tokio::test]
+async fn a_version_that_is_too_old_is_named() {
+    let old = r#"[ "$1" = --version ] && { echo '2.1.30 (Claude Code)'; exit; }
+echo "error: unknown option '--effort'" >&2; exit 1
+"#;
+    let reason = failure(Fixture::new(old, None).await.run().await.0);
+    assert_eq!(reason.class, FailureClass::RuntimeUnavailable);
+    assert!(reason.message.contains("2.1.30") && reason.message.contains(CLAUDE_MINIMUM_VERSION), "{}", reason.message);
+    let current = failure(Fixture::new(&old.replace("2.1.30", "2.1.38"), None).await.run().await.0);
+    assert_eq!(current.class, FailureClass::TransportError);
+}
+
+#[tokio::test]
+async fn an_mcp_server_that_fails_is_named_once() {
+    let init = r#"say '{"type":"system","subtype":"init","session_id":"s1","model":"m","mcp_servers":[{"name":"search","status":"failed"},{"name":"files","status":"connected"},{"name":"slow","status":"pending"}]}'"#;
+    let f = Fixture::new(&format!("IFS= read -r _; IFS= read -r _; {init}; text hi; result r1 hi"), None).await;
+    let mut notices = Vec::new();
+    for _ in 0..2 {
+        let (result, events) = f.run().await;
+        result.unwrap();
+        notices.extend(events.into_iter().filter_map(|event| match event {
+            TurnEvent::Notice { code, text, .. } => Some((code, text)),
+            _ => None,
+        }));
+    }
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].0 == "mcp_server_failed" && notices[0].1.contains("“search”"), "{notices:?}");
+}

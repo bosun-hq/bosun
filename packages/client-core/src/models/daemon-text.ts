@@ -20,6 +20,7 @@ const REJECTION_TEXT: Readonly<Record<string, string>> = {
   target_offline: "这台机器不在线，等它上线后重试。",
   timeout: "这台机器没有回应，请重试。",
   unavailable: "这台机器现在无法处理这个操作，请稍后重试。",
+  disk_full: "这台机器的磁盘满了，没有执行这个操作。请在那台机器上腾出一些空间，再重试。",
   internal_error: "这台机器处理时出错了，请重试。",
   busy: "这台机器正在处理别的请求，请稍后重试。",
   rate_limited: "操作太频繁，请稍后重试。",

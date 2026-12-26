@@ -81,6 +81,11 @@ impl Ending {
         }) && self.rejected.is_none()
     }
 
+    /// The CLI ended without a word about the turn.
+    pub(super) fn is_silent(&self) -> bool {
+        self.result.is_none() && self.rejected.is_none() && self.assistant_error.is_none() && !self.executed
+    }
+
     fn result_text(&self) -> String {
         let Some(result) = &self.result else { return String::new() };
         let errors: Vec<&str> =

@@ -8,7 +8,7 @@ use std::sync::{Mutex, OnceLock};
 
 use super::integrity::Breach;
 use super::AGY_MINIMUM_VERSION;
-use crate::protocol::AgyBuildState;
+use crate::protocol::RuntimeBuildState;
 use crate::thread_ops::{FailureClass, RunFailure};
 
 /// Raised when a release changes how it checks the CLI.
@@ -100,7 +100,7 @@ pub(super) fn gate(data_dir: Option<&Path>, version: Option<&str>) -> Option<Run
         ));
     }
     match state(data_dir?, version)? {
-        AgyBuildState::QuarantineUnsaved => {
+        RuntimeBuildState::QuarantineUnsaved => {
             refuse(format!("Antigravity {version} is stopped on this writer, and the stop could not be saved"))
         }
         _ => refuse(format!(
@@ -109,17 +109,17 @@ pub(super) fn gate(data_dir: Option<&Path>, version: Option<&str>) -> Option<Run
     }
 }
 
-pub(super) fn state(data_dir: &Path, version: &str) -> Option<AgyBuildState> {
+pub(super) fn state(data_dir: &Path, version: &str) -> Option<RuntimeBuildState> {
     let file = data_dir.join(FILE);
     let held = held().lock().unwrap_or_else(|e| e.into_inner());
     let here = held.get(&file).map_or(&[][..], Vec::as_slice);
     let names = |records: &[Record]| records.iter().any(|r| r.version == version && !r.superseded());
     if read(&file).map_or(true, |records| names(&records)) {
-        return Some(AgyBuildState::Quarantined);
+        return Some(RuntimeBuildState::Quarantined);
     }
     names(here).then(|| {
         save(&file, here);
-        AgyBuildState::QuarantineUnsaved
+        RuntimeBuildState::QuarantineUnsaved
     })
 }
 

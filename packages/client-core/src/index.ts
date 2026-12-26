@@ -29,6 +29,7 @@ export * from "./models/attachment-errors.ts";
 export * from "./models/media-safety.ts";
 export { runStage, runStageText, type RunStage } from "./models/run-stage.ts";
 export * from "./models/notices.ts";
+export * from "./models/step-list.ts";
 export * from "./models/usage-limits.ts";
 export * from "./models/reassign.ts";
 export { canRetrySubtask, retryConfirmation, retryCount, textStart } from "./models/task-offers.ts";

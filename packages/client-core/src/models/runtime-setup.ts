@@ -1,4 +1,4 @@
-import { AGY_UPDATE_MINIMUM_VERSION, canonicalRuntimeVersion, compareCanonical, runtimeUpdateView, type RuntimeSummary, type RuntimeUpdate } from "@bosun/identity";
+import { AGY_UPDATE_MINIMUM_VERSION, CLAUDE_MINIMUM_VERSION, canonicalRuntimeVersion, compareCanonical, runtimeUpdateView, type RuntimeSummary, type RuntimeUpdate } from "@bosun/identity";
 import type { RuntimeId } from "../types.ts";
 
 /** Which subscription or key the agents run on, shown wherever they are listed. */
@@ -69,13 +69,16 @@ const SETUP: Partial<Record<RuntimeId, RuntimeSetup>> = {
 
 export const runtimeSetup = (id: RuntimeId): RuntimeSetup => SETUP[id] ?? NONE;
 
-/** Why Antigravity cannot run on `machine`. Its rows say so; the other runtimes' don't. */
-export function runtimeBlock(row: Pick<RuntimeSummary, "id" | "login" | "healthy" | "buildState">, machine: string): string | undefined {
+/** Why an agent cannot run on `machine`. */
+export function runtimeBlock(row: Pick<RuntimeSummary, "id" | "login" | "healthy" | "buildState" | "version">, machine: string): string | undefined {
+  const old = (name: string, minimum: string, update: string) =>
+    `${machine} 上的 ${name} ${row.version ? `是 ${row.version}，` : ""}版本过旧（需要 ${minimum} 或更新），在终端运行 ${update} 后再用。`;
+  if (row.id === "claude" && row.buildState === "outdated") return old("Claude Code", CLAUDE_MINIMUM_VERSION, "claude update");
   if (row.id !== "agy") return;
   const cli = `${machine} 上的 Antigravity CLI`;
   switch (row.buildState) {
     case undefined: break;
-    case "outdated": return `${cli} 版本过旧（需要 ${AGY_UPDATE_MINIMUM_VERSION} 或更新），在终端运行 agy update 后再用。`;
+    case "outdated": return old("Antigravity CLI", AGY_UPDATE_MINIMUM_VERSION, "agy update");
     case "quarantined":
     case "quarantine_unsaved":
       return `Antigravity 报告的操作与批准的不同，或者询问过的操作未经批准就完成、被拒绝后到回合结束时仍被报告为运行中。${machine} 上的 Bosun 已停用这个版本的 Antigravity CLI，直到 CLI 换成其他版本，或 Bosun 的新版本解除这次停用。`;

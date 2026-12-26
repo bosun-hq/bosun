@@ -662,6 +662,9 @@ export function CommandPalette({
         } else if (item.kind === "plan_review") {
           senderLabel = "计划";
           haystack = [item.title, ...item.steps].join(" · ");
+        } else if (item.kind === "step_list") {
+          senderLabel = "任务清单";
+          haystack = [item.md, ...item.steps.map(step => step.text)].filter(Boolean).join(" · ");
         } else if (item.kind === "question") {
           senderLabel = "提问";
           haystack = item.questions.map(q => `${q.header} ${q.prompt}`).join(" · ");

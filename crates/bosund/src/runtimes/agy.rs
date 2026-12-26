@@ -116,7 +116,7 @@ pub const TOKEN_COUNTERS: [&str; 5] = [
 ];
 
 /// Whether this machine stopped `version` after a breach.
-pub(crate) fn quarantined(data_dir: &Path, version: &str) -> Option<crate::protocol::AgyBuildState> {
+pub(crate) fn quarantined(data_dir: &Path, version: &str) -> Option<crate::protocol::RuntimeBuildState> {
     quarantine::state(data_dir, version)
 }
 

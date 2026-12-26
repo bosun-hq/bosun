@@ -226,6 +226,9 @@ impl BosunApp {
             TimelineItemView::Notice { tone, text, .. } => {
                 self.render_notice_card(*tone, text, theme)
             }
+            TimelineItemView::StepList { .. } => {
+                self.render_notice_card(NoticeTone::Info, &item.searchable_text(), theme)
+            }
             TimelineItemView::ThreadResult { markdown, .. } => {
                 self.render_notice_card(NoticeTone::Success, markdown, theme)
             }

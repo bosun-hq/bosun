@@ -48,8 +48,10 @@ describe("inventory readers", () => {
     const rows = readRuntimeSummaries([
       { id: "agy", login: "unknown", version: "1.5.26", healthy: false, buildState: "outdated", profiles: ["agy_native_default"] },
       { id: "dsh", login: "logged_in", buildState: "outdated" },
+      { id: "claude", login: "logged_in", version: "2.1.30", healthy: false, buildState: "outdated" },
     ])!;
     expect(rows.find(row => row.id === "agy")).toMatchObject({ version: "1.5.26", healthy: false, buildState: "outdated" });
+    expect(rows.find(row => row.id === "claude")).toMatchObject({ buildState: "outdated" });
     expect(rows.find(row => row.id === "dsh")).not.toHaveProperty("buildState");
     expect(readRuntimeSummaries([{ id: "agy", login: "unknown", buildState: "maybe" }])![0]).not.toHaveProperty("buildState");
   });

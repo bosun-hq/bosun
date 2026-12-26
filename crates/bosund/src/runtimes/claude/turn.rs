@@ -47,6 +47,10 @@ pub(super) struct Turn {
     text: String,
     tools: HashMap<String, (String, Option<String>)>,
     hidden_calls: HashSet<String>,
+    /// Calls that change the step list, until their result arrives.
+    plan_calls: HashMap<String, (String, Value)>,
+    pub plan: plan::Plan,
+    pub mcp: McpFailures,
     seen_results: HashSet<String>,
     usage: Option<Usage>,
     models: HashSet<String>,
@@ -55,6 +59,8 @@ pub(super) struct Turn {
     auth_reported: bool,
     /// Retrying the sign-in will not help. The process must go.
     pub auth_failed: bool,
+    /// The version of a CLI that is too old to run.
+    pub outdated: Option<String>,
 }
 
 impl Turn {
@@ -78,6 +84,9 @@ impl Turn {
             text: String::new(),
             tools: HashMap::new(),
             hidden_calls: HashSet::new(),
+            plan_calls: HashMap::new(),
+            plan: plan::Plan::default(),
+            mcp: McpFailures::default(),
             seen_results: HashSet::new(),
             usage: None,
             models: HashSet::new(),
@@ -85,6 +94,7 @@ impl Turn {
             auth_retries: 0,
             auth_reported: false,
             auth_failed: false,
+            outdated: None,
         }
     }
 
@@ -119,6 +129,18 @@ impl Turn {
                 .is_some_and(|(name, _)| name == "Monitor");
             for event in self.agents.commands(message, monitor) {
                 self.send(event);
+            }
+            // One that still connects is told by the next turn.
+            let servers = message["mcp_servers"].as_array().filter(|_| message["subtype"] == "init");
+            for server in servers.into_iter().flatten() {
+                let failed = match server["status"].as_str() {
+                    Some("failed") => true,
+                    Some("connected") => false,
+                    _ => continue,
+                };
+                if let Some(event) = self.mcp.note(server["name"].as_str().unwrap_or_default(), failed) {
+                    self.send(event);
+                }
             }
             if let Some(event) = self.agents.system(message) {
                 self.send(event);
@@ -301,11 +323,7 @@ impl Turn {
         let kind = classify_claude_tool(&name);
         match kind {
             "plan" => {
-                self.hidden_calls.insert(call_id);
-                let steps = plan_steps(&input);
-                if !steps.is_empty() {
-                    self.send(TurnEvent::PlanUpdated { text: None, steps });
-                }
+                self.plan_calls.insert(call_id, (name, input));
             }
             // Their own cards come from the permission request.
             "question" | "plan_review" => {
@@ -344,6 +362,15 @@ impl Turn {
                 continue;
             };
             if self.hidden_calls.remove(call_id) {
+                continue;
+            }
+            if let Some((name, input)) = self.plan_calls.remove(call_id) {
+                let steps = (block["is_error"] != true)
+                    .then(|| self.plan.apply(&name, &input, &message["tool_use_result"]))
+                    .flatten();
+                if let Some(steps) = steps.filter(|steps| !steps.is_empty()) {
+                    self.send(TurnEvent::PlanUpdated { text: None, steps });
+                }
                 continue;
             }
             if let Some(event) = self.agents.result(block) {
@@ -442,7 +469,11 @@ impl Turn {
             });
         }
         if !clean && !interrupted {
-            let failure = if self.auth_failed {
+            let failure = if let Some(version) = &self.outdated {
+                RunFailure::generic(FailureClass::RuntimeUnavailable, false, format!(
+                    "这台机器上的 Claude Code 是 {version}，版本太旧。请更新到 {CLAUDE_MINIMUM_VERSION} 或更新的版本，再重新发送。"
+                ))
+            } else if self.auth_failed {
                 RunFailure::generic(FailureClass::RuntimeUnavailable, false, AUTH_FAILED)
             } else {
                 self.ending.failure()
@@ -466,20 +497,4 @@ impl Turn {
         });
         Ok(TurnResult { text, native_session_id: self.session, interrupted })
     }
-}
-
-fn plan_steps(input: &Value) -> Vec<Value> {
-    let todos = input["todos"].as_array().map(Vec::as_slice).unwrap_or_default();
-    todos
-        .iter()
-        .filter_map(|todo| {
-            let label = todo["content"].as_str().or_else(|| todo["text"].as_str())?.trim();
-            let status = match todo["status"].as_str() {
-                Some("completed") => "completed",
-                Some("in_progress" | "inProgress" | "running") => "running",
-                _ => "pending",
-            };
-            (!label.is_empty()).then(|| json!({ "text": label, "status": status }))
-        })
-        .collect()
 }

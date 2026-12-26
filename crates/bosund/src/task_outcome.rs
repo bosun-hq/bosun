@@ -230,6 +230,25 @@ pub(crate) fn is_cancelled(shared: &EngineShared, thread: &str, attempt: &str) -
     })
 }
 
+/// The turn of a subtask that was called off is over, and nothing of it runs any more.
+pub(crate) fn stop_ended(shared: &EngineShared, thread: &str, attempt: &str) {
+    let Some(orch) = shared.current_orchestrator() else { return };
+    let Some(task) = orch.list_tasks().into_iter().find(|task| {
+        task.child_thread == thread && task.attempt_id == attempt && task.state == TaskState::Cancelled
+    }) else {
+        return;
+    };
+    if task.source_machine == shared.identity.device {
+        emit_task_card_if_tracked(shared, &orch, &task);
+    } else {
+        shared.send_task_ack_to_source(shared.thread_route(thread), &task.source_machine, &cancelled_ack(&task));
+    }
+}
+
+pub(crate) fn cancelled_ack(task: &SubtaskRecord) -> Value {
+    json!({ "op": "task_ack", "task": task.task_id, "attempt": task.attempt_id, "state": "cancelled" })
+}
+
 /// The end of a turn that did not settle its task, because another message waited.
 #[derive(Serialize, Deserialize)]
 struct DeferredEnd {

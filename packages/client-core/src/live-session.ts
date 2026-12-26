@@ -239,6 +239,7 @@ import { MachineChanges, reachableMachine, readMachineReport } from "./machine-s
 import { MachineTools } from "./machine-tools.ts";
 import { readThreadWorkspace } from "./models/workspace-chip.ts";
 import { compactionItem, noticeItem } from "./models/notices.ts";
+import { stepListItem } from "./models/step-list.ts";
 import { opensTurn } from "./models/thread-fork.ts";
 import { commandFailure } from "./models/command-failure.ts";
 import { readRetryOffer } from "./models/task-offers.ts";
@@ -1025,6 +1026,8 @@ function recordBodyToTimelineItem(
       return noticeItem(body.kind, body.item, data, ts, nameOf);
     case "compaction":
       return compactionItem(body.item, body.status, data, ts);
+    case "plan":
+      return stepListItem(body.item, body.status, data, ts);
     default:
       return null;
   }

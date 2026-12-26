@@ -33,7 +33,7 @@ use crate::approvals::{
 };
 use crate::crypto::{b64u, canonicalize_value, random_bytes, thread_id_of};
 use crate::engine::{
-    emit_task_card_if_tracked_with_run, gen_id, EngineShared,
+    emit_task_card_if_tracked_with_run, EngineShared,
 };
 use crate::orchestration::Orchestrator;
 use crate::protocol::{
@@ -3184,9 +3184,14 @@ pub(crate) async fn stop_attempt(
     let updated = orch
         .cancel_task(task_id, Some(reason))
         .map_err(|err| ("closed", err.to_string()))?;
+    let remote = !unsent && updated.target_machine != shared.identity.device;
+    if remote {
+        orch.await_stop(task_id);
+    }
+    emit_task_card_if_tracked_with_run(shared, orch, &updated, None);
     if unsent {
         // Its target never heard of it.
-    } else if updated.target_machine == shared.identity.device {
+    } else if !remote {
         shared.cancel_pause(&updated.child_thread);
         let _ = shared.interactions.cancel_thread(&updated.child_thread, "cancelled");
         if let Some((adapter, _)) = shared.supervisor.get_adapter(&updated.child_thread).await {
@@ -3198,7 +3203,7 @@ pub(crate) async fn stop_attempt(
         let _ = shared.send_peer_command_on(
             shared.thread_route(&updated.root_thread),
             &updated.target_machine,
-            &format!("cmd_task_cancel_{}", gen_id("cnl")),
+            &cancel_command_id(&updated.attempt_id),
             &json!({
                 "op": "task_cancel",
                 "task": updated.task_id,
@@ -3208,9 +3213,26 @@ pub(crate) async fn stop_attempt(
             shared.checkpoint(),
         );
     }
-    emit_task_card_if_tracked_with_run(shared, orch, &updated, None);
     shared.task_wait_notify.notify_waiters();
     Ok(updated)
+}
+
+/// An attempt is called off once.
+fn cancel_command_id(attempt: &str) -> String {
+    format!("cmd_task_cancel_{attempt}")
+}
+
+/// Its machine says that a task no longer runs: an acknowledgement for `task`, or a refusal of the command `reply_to`.
+pub(crate) fn stop_confirmed(shared: &EngineShared, machine: &str, confirms: impl Fn(&crate::orchestration::SubtaskRecord, &str) -> bool) {
+    let Some(orch) = shared.current_orchestrator() else { return };
+    for task in orch.list_tasks() {
+        if task.target_machine == machine
+            && confirms(&task, &cancel_command_id(&task.attempt_id))
+            && orch.stop_confirmed(&task.task_id)
+        {
+            crate::engine::emit_task_card_if_tracked(shared, &orch, &task);
+        }
+    }
 }
 
 pub fn next_attempt_id(task_id: &str, current_attempt: &str) -> String {

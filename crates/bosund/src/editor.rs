@@ -35,7 +35,7 @@ const REVEAL_TIMEOUT: Duration = Duration::from_secs(30);
 struct EditorServer {
     directory: PathBuf,
     machine_id: String,
-    path: String,
+    path: Box<dyn Fn() -> String + Send + Sync>,
     revealing: Arc<AtomicBool>,
 }
 
@@ -56,7 +56,7 @@ pub fn serve_editor(
     let server = Arc::new(EditorServer {
         directory: directory.to_path_buf(),
         machine_id: machine_id.to_owned(),
-        path: env::var("PATH").unwrap_or_default(),
+        path: Box::new(search_path),
         revealing: Arc::default(),
     });
     Ok(tokio::spawn(async move {
@@ -198,7 +198,7 @@ impl EditorServer {
         ) else {
             return 422;
         };
-        let program = discover_editor(editor, &self.path);
+        let program = discover_editor(editor, &(self.path)());
         let Some(mut argv) = editor_argv(editor, destination, line, program.as_deref(), custom.as_ref()) else {
             return 422;
         };
@@ -239,7 +239,7 @@ impl EditorServer {
         if !path.is_dir() {
             return 404;
         }
-        let Some(argv) = file_manager(&self.path).and_then(|program| reveal_argv(env::consts::OS, path, &program)) else {
+        let Some(argv) = file_manager(&(self.path)()).and_then(|program| reveal_argv(env::consts::OS, path, &program)) else {
             return 422;
         };
         // One launcher at a time, so a caller cannot stack windows.
@@ -281,6 +281,10 @@ fn launch(argv: &[String], cwd: &Path) -> io::Result<tokio::process::Child> {
         .stderr(Stdio::null())
         .process_group(0)
         .spawn()
+}
+
+fn search_path() -> String {
+    crate::login_path::current_path().and_then(|path| path.into_string().ok()).unwrap_or_default()
 }
 
 fn find_program(name: &str, path: &str) -> Option<String> {
@@ -446,7 +450,7 @@ mod tests {
         let server = EditorServer {
             directory: root,
             machine_id: "dev_me".into(),
-            path: bin.to_string_lossy().into_owned(),
+            path: Box::new(move || bin.to_string_lossy().into_owned()),
             revealing: Arc::default(),
         };
         Fixture { base, project, log, server }

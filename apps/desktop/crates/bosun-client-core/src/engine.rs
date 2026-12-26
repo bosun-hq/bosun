@@ -13889,6 +13889,15 @@ fn apply_verified_record_body(
                 }
             }
         }
+        "plan" => {
+            let view = TimelineItemView::StepList { id: item_id.clone(), status: status.to_owned(), data, ts_ms: ts };
+            if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                match detail.timeline.iter_mut().find(|it| it.id() == item_id) {
+                    Some(slot) => *slot = view,
+                    None => detail.timeline.push(view),
+                }
+            }
+        }
         "compaction" => {
             let view = TimelineItemView::Notice {
                 id: item_id.clone(),

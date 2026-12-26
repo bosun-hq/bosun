@@ -415,6 +415,24 @@ async fn a_stop_that_codex_ignores_or_refuses_ends_the_turn_anyway() {
     }
 }
 
+#[tokio::test]
+async fn a_command_that_finds_the_disk_full_is_refused_at_once() {
+    let mut f = Fixture::new("auto_edit", "").await;
+    f.daemon.shared.commands.ledger.fill_up();
+    let thread = f.thread.clone();
+    let text = "x".repeat(8192);
+    let mut refused = json!(null);
+    // Some commands still fit in the last page.
+    for _ in 0..200 {
+        refused = f.command(json!({ "op": "thread_settings", "thread": thread, "title": text })).await;
+        if refused["reason"] == "disk_full" {
+            break;
+        }
+    }
+    assert_eq!((&refused["outcome"], &refused["reason"]), (&json!("rejected"), &json!("disk_full")), "{refused}");
+    f.daemon.shutdown().await;
+}
+
 impl Fixture {
     /// Stores an encrypted file, as a client does before it sends a message.
     fn upload(&self, name: &str, mime: &str, bytes: &[u8]) -> Value {
