@@ -33,6 +33,11 @@ it("lists what waits and what runs in the status bar, and opens it", async () =>
   fireEvent.click(screen.getByTestId("status-running"));
   const list = await screen.findByTestId("status-tasks");
   const item = demo.attentionItems().find(i => i.kind === "secret")!;
+  // The same numbers as in the sidebar.
+  const rows = waitingRows(demo.attentionItems(), demo.threads(), () => undefined).length;
+  expect(screen.getByTestId("status-waiting")).toHaveTextContent(`${rows} 等你`);
+  const tab = screen.getByTestId("sidebar-status:running").getAttribute("aria-label");
+  expect(screen.getByTestId("status-running")).toHaveAccessibleName(`${tab!.replace("，", " ").replace(" 个", "")}，查看运行与等待列表`);
   const row = within(list).getByTestId(`status-task:${item.id}`);
   expect(row).toHaveTextContent("等你填写密钥");
   fireEvent.click(row);

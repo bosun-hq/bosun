@@ -52,7 +52,7 @@ export function NotificationsPage({ source, accountKey, activeThreadId, pushEnv 
               || (!demo && (!supported || permission === "denied"))} />
         </Row>
         <Row label="系统通知权限"><span className="set-value" data-testid="web-push-permission">{PERMISSIONS[permission]}</span></Row>
-        <Row label="通知中显示内容" detail="只影响窗口里的提醒。推送始终只发固定的提醒。" last>
+        <Row label="通知中显示内容" detail="窗口里的提醒总会写明是哪个线程，打开后还会显示命令或问题。推送始终只发固定的提醒。" last>
           <Toggle testId="notify-content-toggle" label="窗口内提醒显示内容" checked={notifyShowContentForAccount(accountKey)}
             onChange={show => setNotifyShowContentForAccount(accountKey, show)} />
         </Row>

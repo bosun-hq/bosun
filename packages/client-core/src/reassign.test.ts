@@ -168,6 +168,6 @@ test("the card says what became of an attempt that may still run", () => {
   expect(say(task({ retirement, giveUp: { attempt: "tsk_1.a1", target: "dev_gone" } }))).toStartWith("另一台机器 已从账号移除");
   expect(say(task({}), true)).toBe("上下文：待确认");
   expect(say(task({}), true, "上下文已送入（3 段，略去 0 段）")).toBe("上下文已送入（3 段，略去 0 段）");
-  expect(removalNote([task({}, { state: "running" })], "dev_b")).toContain("放弃原尝试");
+  expect(removalNote([task({}, { state: "running", title: "改登录页" })], "dev_b")).toBe("移除后，“改登录页”需要在任务卡上放弃原尝试，才能继续。");
   expect(removalNote([task({})], "dev_b")).toBeUndefined();
 });

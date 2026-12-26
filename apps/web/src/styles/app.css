@@ -4583,16 +4583,12 @@ button.status-list__line:hover,
   margin-top: auto;
 }
 
-/* Understated Approval Dock immediately above Composer (`apps/client/src/ui/cards/ApprovalBatchBar.tsx`) */
+/* What decides several requests at once, after the last of them. */
 .bosun-approval-dock {
-  padding: 4px 12px 4px;
-  background: var(--bg);
-  flex-shrink: 0;
-}
-
-.bosun-approval-dock--desktop {
-  padding: 4px 24px 4px;
-  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
 }
 
 /* Authoritative Next-Wake Strip directly above Composer */
@@ -13402,7 +13398,7 @@ pre.bosun-server-preview__frame {
   background: linear-gradient(transparent, var(--bg));
 }
 
-.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) :is(.bosun-approval-dock, .bosun-wake-dock) {
+.bosun-thread-bottom:not(.bosun-thread-bottom--desktop) .bosun-wake-dock {
   padding-inline: 12px;
 }
 

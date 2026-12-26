@@ -145,6 +145,19 @@ export function shortBranchLabel(branch: string | null | undefined, ticket: stri
   return raw;
 }
 
+/** The subtasks of each thread. */
+export function subtasksOfThreads(subtasks: readonly SubtaskItem[], threads: readonly ThreadSummary[]): Map<ThreadId, SubtaskItem[]> {
+  const map = new Map<ThreadId, SubtaskItem[]>();
+  // A subtask's own thread can wait, for its plan for one, before the parent's record says so.
+  const waits = new Set(threads.filter(t => t.waiting.length > 0).map(t => t.id));
+  for (const s of subtasks) {
+    const list = map.get(s.parentThreadId) ?? [];
+    list.push(s.state === "running" && s.childThreadId && waits.has(s.childThreadId) ? { ...s, state: "waiting_approval" } : s);
+    map.set(s.parentThreadId, list);
+  }
+  return map;
+}
+
 export function threadTaskStatus(
   thread: ThreadSummary,
   threadSubtasks: readonly SubtaskItem[] = [],
@@ -232,8 +245,10 @@ export interface SidebarGroup {
   showProjectOnRows: boolean;
 }
 
-function sortGroupThreads(threads: readonly ThreadSummary[]): ThreadSummary[] {
-  return [...threads].sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt);
+/** What was put aside to do later stands after the threads that go on. */
+function sortGroupThreads(threads: readonly ThreadSummary[], statusOf: (t: ThreadSummary) => TaskStatus): ThreadSummary[] {
+  const later = (t: ThreadSummary) => Number(!t.pinned && statusOf(t) === "todo");
+  return [...threads].sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || later(a) - later(b) || b.updatedAt - a.updatedAt);
 }
 
 function foldGroupThreads(
@@ -317,7 +332,7 @@ export function buildSidebarGroups(input: {
 
   if (filter.groupBy === "status") {
     const buckets = new Map<TaskStatus, ThreadSummary[]>();
-    for (const t of sortGroupThreads(filtered)) {
+    for (const t of sortGroupThreads(filtered, statusOf)) {
       const st = statusOf(t);
       const list = buckets.get(st) ?? [];
       list.push(t);
@@ -365,7 +380,7 @@ export function buildSidebarGroups(input: {
     return keys.map(machineId => {
       const key = `machine:${machineId}`;
       const m = machineMap.get(machineId);
-      const list = sortGroupThreads(byMachine.get(machineId)!);
+      const list = sortGroupThreads(byMachine.get(machineId)!, statusOf);
       const folded = foldGroupThreads(list, statusOf, { expanded: hasQuery || expandedGroups.has(key), selectedId, limit });
       return {
         key,
@@ -453,7 +468,7 @@ export function buildSidebarGroups(input: {
   });
 
   return ordered.map(bucket => {
-    const list = sortGroupThreads(bucket.threads);
+    const list = sortGroupThreads(bucket.threads, statusOf);
     const machineIds = [...bucket.machineIds];
     const singleMachineId = machineIds.length === 1 ? machineIds[0] : undefined;
     const folded = foldGroupThreads(list, statusOf, {

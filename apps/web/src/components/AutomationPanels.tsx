@@ -967,7 +967,7 @@ export function PlanAndDeliveryPanel({
                   <div className="bosun-auto-card__text">
                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                       {dec.state === "resolved_by_parent" ? (
-                        <span className="badge badge--success">父 Agent 已自动处理</span>
+                        <span className="badge badge--success">父智能体已自动处理</span>
                       ) : dec.state === "pending_user" ? (
                         <span className="badge badge--warning">升级等你决策</span>
                       ) : dec.state === "resolved_by_user" ? (
@@ -1702,7 +1702,7 @@ export function BrowserSharePanel({
       <div className="bosun-auto-policy-note">
         <ShieldCheck size={16} strokeWidth={1.8} aria-hidden="true" style={{ flexShrink: 0, color: "var(--info-fg)" }} />
         <span>
-          只共享你指定的站点和标签页，到期自动停止，也可以随时停止。Agent 不能读取 Cookie、本地存储和个人配置，也不能输入密码或提交支付。
+          只共享你指定的站点和标签页，到期自动停止，也可以随时停止。智能体不能读取 Cookie、本地存储和个人配置，也不能输入密码或提交支付。
         </span>
       </div>
       {errorText && (

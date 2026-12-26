@@ -111,7 +111,7 @@ export function NewThreadScreen({
   onCreated: (threadId: ThreadId) => void;
   /** The thread is there, but what was written for it is not. */
   onCreatedUnsent?: (unsent: UnsentStart) => void;
-  onOpenMachineSettings: (machineId?: string) => void;
+  onOpenMachineSettings: (machineId?: string, page?: "machines" | "runtimes") => void;
   onOpenConnectMachine?: () => void;
 }) {
   const allMachines = source.machines();
@@ -474,7 +474,7 @@ export function NewThreadScreen({
     clearsAtOnce: true,
     onSend: handleCreate,
     onSaveTodo: !project && canStart && source.setThreadWorkStatus && onCreatedUnsent ? saveTodo : undefined,
-    ...(activeMachine ? { onOpenMachineSettings: () => onOpenMachineSettings(activeMachine.id) } : {}),
+    ...(activeMachine ? { onOpenMachineSettings: () => onOpenMachineSettings(activeMachine.id, "runtimes") } : {}),
     onRecheckRuntimes: activeMachine && source.refreshRuntimes ? () => source.refreshRuntimes!(activeMachine.id) : undefined,
   };
 

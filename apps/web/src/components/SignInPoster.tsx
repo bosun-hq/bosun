@@ -206,7 +206,7 @@ export function SignInPoster({
             </span>
             <span className="bosun-poster__line-mask">
               <span className="bosun-poster__line" style={{ animationDelay: "0.82s" }}>
-                拆给多个 Agent 同时做。
+                拆给多个智能体同时做。
               </span>
             </span>
           </p>

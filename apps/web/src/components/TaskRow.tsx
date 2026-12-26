@@ -101,9 +101,9 @@ function PullRequestFixRow({ fix, source, threadId }: { fix: PullRequestFix; sou
         {fix.kind === "review" ? " 要求修改" : ""}
       </span>
       {typeof state === "object" && state && <span role="alert" className="truncate" style={{ color: "var(--danger)" }}>发送未完成：{state.error}</span>}
-      {sent && state !== "sending" && <span className="bosun-thread-pr__sent">已发给 Agent</span>}
+      {sent && state !== "sending" && <span className="bosun-thread-pr__sent">已发给智能体</span>}
       <ActionButton type="button" className="btn btn--secondary btn--sm" disabled={state === "sending"} onClick={() => send()}>
-        {state === "sending" ? "发送中…" : sent ? "再发一次" : fix.kind === "checks" ? "让 Agent 修复" : "让 Agent 修改"}
+        {state === "sending" ? "发送中…" : sent ? "再发一次" : fix.kind === "checks" ? "让智能体修复" : "让智能体修改"}
       </ActionButton>
     </div>
   );

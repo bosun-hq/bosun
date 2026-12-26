@@ -77,7 +77,7 @@ export function ThreadBriefBar({ source, threadId }: { source: BosunDataSource; 
         {brief?.text && (
           <span className="bosun-brief-bar__when tabular">
             {unseen && <StatusDot tone="info" />}
-            {brief.by === "agent" ? "Agent " : ""}
+            {brief.by === "agent" ? "智能体 " : ""}
             {formatRelativeTime(brief.ts)}更新
           </span>
         )}
@@ -190,9 +190,9 @@ function ThreadBriefDialog({
           <p className="bosun-project-context__note bosun-brief__note">
             <span>
               {brief.rev > 0 && brief.ts > 0
-                ? `${brief.by === "agent" ? "Agent" : "你"} ${formatRelativeTime(brief.ts)}更新。`
+                ? `${brief.by === "agent" ? "智能体" : "你"} ${formatRelativeTime(brief.ts)}更新。`
                 : "写清要做什么、为什么。"}
-              Agent 每轮都按它工作。
+              智能体每轮都按它工作。
             </span>
             {from !== undefined && (
               <button type="button" data-testid="thread-brief-compare" aria-pressed={comparing} onClick={() => setComparing(v => !v)}>

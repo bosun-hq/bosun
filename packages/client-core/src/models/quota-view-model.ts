@@ -621,7 +621,9 @@ export function buildPopoverQuotaView(
         const meta = runtimeById(rt.id);
         if (!meta) continue;
         const runtime = meta.label;
-        const extracted = extractRuntimeQuotaGroups(machine, rt, now, accountNumbers);
+        // A window without any number says nothing: the reason stands there instead.
+        const extracted = extractRuntimeQuotaGroups(machine, rt, now, accountNumbers)
+          .filter(group => group.limited || group.windows.some(w => w.remaining !== null || w.resetAt !== null));
         if (extracted.length > 0) {
           const slot = slotOf(runtime);
           slot.machinesWithData.add(machine.id);

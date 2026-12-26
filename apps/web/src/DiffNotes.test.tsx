@@ -170,17 +170,17 @@ it("asks the agent to fix failed checks, and says when it was asked", async () =
   render(<Screen />);
   const row = () => screen.getByTestId("thread-pr-fix:checks");
   expect(row()).toHaveTextContent("未通过：lint");
-  fireEvent.click(within(row()).getByText("让 Agent 修复"));
-  await waitFor(() => expect(row()).toHaveTextContent("已发给 Agent再发一次"));
+  fireEvent.click(within(row()).getByText("让智能体修复"));
+  await waitFor(() => expect(row()).toHaveTextContent("已发给智能体再发一次"));
 
   // Another device only has the conversation.
   cleanup();
   render(<Screen />);
-  expect(row()).toHaveTextContent("已发给 Agent再发一次");
+  expect(row()).toHaveTextContent("已发给智能体再发一次");
   cleanup();
   snapshot.summary.pullRequest = pr("b".repeat(40));
   render(<Screen />);
-  expect(row()).toHaveTextContent("让 Agent 修复");
+  expect(row()).toHaveTextContent("让智能体修复");
   expect(row()).not.toHaveTextContent("已发给");
 });
 

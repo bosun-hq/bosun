@@ -57,7 +57,7 @@ const MORE_PAGES = [
 ] as const;
 
 const CHART_STYLES: readonly { id: UsageChartStyle; label: string }[] = [
-  { id: "swimlanes", label: "多 Agent 泳道" },
+  { id: "swimlanes", label: "多智能体泳道" },
   { id: "stacked", label: "交互堆叠细柱" },
   { id: "cumulative_matrix", label: "累计与活跃矩阵" },
 ];

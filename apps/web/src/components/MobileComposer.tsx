@@ -11,6 +11,7 @@ import {
   collectDirectoryPaths,
   composerPlaceholder,
   createPendingAttachmentFromFile,
+  tooLargeText,
   detectComposerTrigger,
   filterLocalCommands,
   firstEnabledIndex,
@@ -671,7 +672,9 @@ export function MobileComposer({
         return;
       }
       const added: PendingAttachment[] = [];
-      for (const file of Array.from(dt.files)) {
+      const { fits, notice: over } = tooLargeText(Array.from(dt.files));
+      setPasteNotice(over);
+      for (const file of Array.from(dt.files).filter(fits)) {
         added.push(createPendingAttachmentFromFile(file, "clipboard-image.png"));
       }
       setAttachments(prev => [...prev, ...added]);
@@ -690,7 +693,9 @@ export function MobileComposer({
   const handlePickFiles = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
-    const added = Array.from(files).map(f => createPendingAttachmentFromFile(f));
+    const { fits, notice: over } = tooLargeText(Array.from(files));
+    setPasteNotice(over);
+    const added = Array.from(files).filter(fits).map(f => createPendingAttachmentFromFile(f));
     setAttachments(prev => [...prev, ...added]);
     e.target.value = "";
   };

@@ -63,6 +63,19 @@ export function processPastedText(text: string, now = new Date()): PasteTextResu
   };
 }
 
+/** What a machine takes, for a picture and for any other file. */
+const MAX_IMAGE_BYTES = 10_000_000;
+const MAX_FILE_BYTES = 50_000_000;
+
+/** Why some of the files cannot be sent, by name. */
+export function tooLargeText(files: readonly { name: string; type: string; size: number }[]): { fits: (file: { type: string; size: number }) => boolean; notice: string | null } {
+  const fits = (file: { type: string; size: number }) => file.size <= (file.type.startsWith("image/") ? MAX_IMAGE_BYTES : MAX_FILE_BYTES);
+  const over = files.filter(file => !fits(file));
+  const limit = over.every(file => file.type.startsWith("image/")) ? "图片不能超过 10 MB"
+    : over.some(file => file.type.startsWith("image/")) ? "文件不能超过 50 MB，图片不能超过 10 MB" : "文件不能超过 50 MB";
+  return { fits, notice: over.length ? `没有添加 ${over.map(file => `“${file.name}”`).join("、")}：${limit}` : null };
+}
+
 export function createPendingAttachmentFromFile(file: File | Blob, fallbackName = "attachment"): PendingAttachment {
   const name = "name" in file && typeof file.name === "string" && file.name.trim()
     ? file.name.trim()

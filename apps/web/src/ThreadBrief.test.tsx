@@ -34,7 +34,7 @@ describe("the brief of a Thread", () => {
   it("tells that the agent changed it, shows the change and takes it back", async () => {
     render(<Bar />);
     const bar = screen.getByTestId("thread-brief");
-    expect(bar).toHaveTextContent(/浏览器推送改用 aes128gcm.*Agent .*更新/);
+    expect(bar).toHaveTextContent(/浏览器推送改用 aes128gcm.*智能体.*更新/);
     expect(bar.querySelector(".status-dot")).toBeInTheDocument();
     fireEvent.click(bar);
     expect(within(screen.getByTestId("thread-brief-body")).getByRole("heading", { name: "为什么" })).toBeInTheDocument();

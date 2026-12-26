@@ -3,7 +3,6 @@ import {
   compactSpan,
   runtimeByLabel,
   runtimeShort,
-  type AttentionItem,
   type BosunDataSource,
   type Machine,
   type ThreadId,
@@ -12,7 +11,7 @@ import {
   type ToolCallKind,
 } from "@bosun/client-core";
 import { Icon } from "./Icon.tsx";
-import { sidebarConnectionLabel, waitingWord } from "./sidebar-model.ts";
+import { sidebarConnectionLabel, waitingWord, type WaitingRow } from "./sidebar-model.ts";
 import { Toggle } from "./kit.tsx";
 
 const age = (since: number, now: number) => (now - since >= 60_000 ? compactSpan(now - since) : "刚刚");
@@ -43,17 +42,15 @@ function currentStep(thread: ThreadSummary, open: ThreadSnapshot | undefined): s
 }
 
 /** What waits for the user, then what runs. */
-export function StatusTasks({ source, now, activeThreadId, attention, running, onOpen, onOpenTasks }: {
+export function StatusTasks({ source, now, activeThreadId, waiting, running, onOpen, onOpenTasks }: {
   source: BosunDataSource;
   now: number;
   activeThreadId?: ThreadId | null;
-  attention: readonly AttentionItem[];
+  waiting: readonly WaitingRow[];
   running: readonly ThreadSummary[];
   onOpen: (threadId: ThreadId, itemId?: string) => void;
   onOpenTasks: () => void;
 }) {
-  const waits = new Set(attention.map(item => item.threadId));
-  const active = running.filter(t => !waits.has(t.id));
   const row = (key: string, dot: string, title: string, machine: string, since: number, step: string, open: () => void) => (
     <button key={key} type="button" className="status-list__row" data-testid={`status-task:${key}`} onClick={open}>
       <span className="status-dot" style={{ background: dot }} />
@@ -69,12 +66,12 @@ export function StatusTasks({ source, now, activeThreadId, attention, running, o
   return (
     <div className="status-list" data-testid="status-tasks">
       <div className="status-list__scroll">
-        {attention.length + active.length === 0 && <p className="status-list__empty">没有运行中或等你处理的任务</p>}
-        {attention.map(item =>
+        {waiting.length + running.length === 0 && <p className="status-list__empty">没有运行中或等你处理的任务</p>}
+        {waiting.map(({ item }) =>
           row(item.id, "var(--warning)", item.kind === "task_request" ? item.title : item.threadTitle, item.machineName, item.ts,
             item.kind === "task_request" ? "等你接受" : `等你${waitingWord(item)}`, () => onOpen(item.threadId, item.itemId)))}
-        {attention.length > 0 && active.length > 0 && <hr />}
-        {active.map(t =>
+        {waiting.length > 0 && running.length > 0 && <hr />}
+        {running.map(t =>
           row(t.id, runtimeByLabel(t.location.runtime)?.colorVar ?? "var(--helper)", t.title, t.location.machineName, t.updatedAt,
             currentStep(t, t.id === activeThreadId ? source.thread(t.id) : undefined), () => onOpen(t.id)))}
       </div>

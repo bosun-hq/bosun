@@ -726,7 +726,7 @@ export function TaskOrchestratorModal({
                         {workers.length >= 2
                           ? peersEnabled
                             ? "已开启：各子任务可通过 peers 相互同步中间结果与约定。"
-                            : "已关闭：各子任务独立向主控 Agent 汇报。"
+                            : "已关闭：各子任务独立向主控智能体汇报。"
                           : "添加 2 个及以上子任务后自动开启跨机互联协作。"}
                       </div>
                     </div>

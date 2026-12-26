@@ -334,7 +334,7 @@ export function ModelPicker({
           className="bosun-model-empty-pill truncate"
           onClick={() => onOpenMachineSettings?.()}
         >
-          去机器页启用或登录
+          去设置里启用或登录
         </button>
       </div>
     );

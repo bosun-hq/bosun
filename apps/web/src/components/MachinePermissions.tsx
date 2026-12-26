@@ -23,9 +23,9 @@ const PROJECT_SCOPES: readonly ChoiceOption<"all" | "some">[] = [
 ];
 
 const OWN_TASKS: Readonly<Record<TaskPolicyDecision, { rule: string; detail: string }>> = {
-  accept: { rule: "直接运行", detail: "Agent 在自己的项目里派任务不会问你，派到别的项目会先问。想每次都问，把默认重新选成“先问我”。" },
-  ask: { rule: "先问我", detail: "这台机器上的 Agent 每次派任务都会先问你，跟随默认。" },
-  reject: { rule: "拒绝", detail: "这台机器上的 Agent 不能在本机派任务，跟随默认。" },
+  accept: { rule: "直接运行", detail: "智能体在自己的项目里派任务不会问你，派到别的项目会先问。想每次都问，把默认重新选成“先问我”。" },
+  ask: { rule: "先问我", detail: "这台机器上的智能体每次派任务都会先问你，跟随默认。" },
+  reject: { rule: "拒绝", detail: "这台机器上的智能体不能在本机派任务，跟随默认。" },
 };
 
 type Row = { key: string; label: string; detail?: React.ReactNode; control: React.ReactNode };

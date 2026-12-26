@@ -9,6 +9,7 @@ import {
   followTail, holdTail, lineLabel, lineText, pinsLabel, pinsText, reveal, revealPins, showAll, windowLabel, windowOf,
   type WindowState, type WindowStep,
 } from "../timeline/run-window.ts";
+import { MarkdownBody } from "./MarkdownBody.tsx";
 import { liveThoughtPreview, opens, thoughtDuration, thoughtGroupRow, type ThoughtRow } from "../timeline/thought-row.ts";
 import { callLabel, callState, commandLine, runHeader, runMarks, type CallState, type ToolCall } from "../timeline/tool-run.ts";
 import type { ThoughtPart, WorkRow } from "../timeline/work.ts";
@@ -122,6 +123,7 @@ function CallLine({ call, tiled, turn }: { call: ToolCall; tiled: boolean; turn:
   const canOpen = !thought || opens(thought);
   const open = canOpen && (chosen ?? call.status === "failed");
   const state = callState(call, turn, thought?.mode === "streaming");
+  const elapsed = useElapsed(state === "running" && !thought, call.startedAt);
   const exit = !call.noMatches && call.exitCode ? call.exitCode : undefined;
   const icon = tileIcon(call);
   const { openFile, pictures } = useContext(MessageLinksContext);
@@ -145,7 +147,7 @@ function CallLine({ call, tiled, turn }: { call: ToolCall; tiled: boolean; turn:
       {call.noMatches && <span className="work-line__note">无匹配</span>}
       {exit && <span className="work-line__note work-line__note--bad">退出码 {exit}</span>}
       {(state === "interrupted" || state === "unknown") && <span className="work-line__note">{stateWords[state]}</span>}
-      {call.duration && <span className="work-line__note">{call.duration}</span>}
+      {(call.duration || elapsed) && <span className="work-line__note tabular">{call.duration || elapsed}</span>}
       {canOpen && <Chevron open={open} />}
     </>
   );
@@ -176,7 +178,7 @@ function CallLine({ call, tiled, turn }: { call: ToolCall; tiled: boolean; turn:
       </div>
       {call.attachments && <div className="work-files"><MessageFiles itemId={call.id} files={call.attachments} /></div>}
       {open && (thought
-        ? <div className="work-detail"><p className="work-thought">{opens(thought) ? thought.text : ""}</p></div>
+        ? <div className="work-detail"><div className="work-thought">{opens(thought) && <MarkdownBody markdown={thought.text} streaming={thought.mode === "streaming"} size="card" />}</div></div>
         : <CallDetail call={call} state={state} />)}
     </div>
   );
@@ -328,6 +330,7 @@ function Ticker({ calls }: { calls: readonly ToolCall[] }) {
     return () => clearTimeout(timer);
   }, [latest, state]);
   const call = work.find(c => c.id === state.shown) ?? work.at(-1);
+  const elapsed = useElapsed(call !== undefined && callState(call, true) === "running", call?.startedAt);
   if (!call) return null;
   const icon = tileIcon(call);
   return (
@@ -335,6 +338,7 @@ function Ticker({ calls }: { calls: readonly ToolCall[] }) {
       <StateMark state={callState(call, true)} />
       {icon && <span className="work-tile"><Icon name={icon} size={12} /></span>}
       <span className="work-line__text">{callLabel(call)}</span>
+      {elapsed && <span className="work-run__clock">{elapsed}</span>}
     </span>
   );
 }
@@ -436,7 +440,7 @@ export function ThoughtLine({ row }: { row: Extract<WorkRow, { kind: "thought" }
         {clock}
         {streaming && <Chevron open={open} size={12} />}
       </button>
-      {open && <p className="work-opened work-opened--text">{thought.text}</p>}
+      {open && <div className="work-opened work-opened--text"><MarkdownBody markdown={thought.text} streaming={streaming} size="card" /></div>}
     </div>
   );
 }
