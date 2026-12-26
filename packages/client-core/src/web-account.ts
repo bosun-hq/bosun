@@ -573,7 +573,7 @@ export class WebAccountClient {
     await this.jsonRequest("/api/auth/email-otp/send-verification-otp", {
       method: "POST",
       body: JSON.stringify({ email: email.trim(), type: "sign-in" }),
-      ...(signal ? { signal } : {}),
+      signal: signal ?? AbortSignal.timeout(30_000),
     });
   }
 
