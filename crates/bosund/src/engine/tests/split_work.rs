@@ -151,19 +151,10 @@ async fn split_work_runs_on_three_runtimes_and_every_outcome_reaches_the_main_ag
     };
     assert_eq!(cards().len(), 0);
 
-    // Antigravity can act without asking Bosun, so the person agrees to its subtask first.
+    // Antigravity follows the thread's mode like the other two.
     let batch = spawn(2, vec![task("agy", "TEST")]);
-    let approve = async {
-        let card = until("the card for agy", || cards().pop()).await;
-        assert!(!prompts.lock().unwrap().iter().any(|(_, _, p)| p.contains("TEST")));
-        let answer = call_client_cmd(&mut client, &bundle, &daemon, "cmd_agree", json!({
-            "op": "approve", "thread": parent, "request": card["request"], "bind": card["bind"],
-            "decision": "approve_once", "scope": "once",
-            "profile": card["profile"],
-        })).await;
-        assert_eq!(answer["outcome"], "accepted", "{answer}");
-    };
-    let ((_, reply), ()) = tokio::join!(post_task_mcp(mcp.port(), &endpoint.auth_header, &batch), approve);
+    let (_, reply) = tokio::time::timeout(Duration::from_secs(10), post_task_mcp(mcp.port(), &endpoint.auth_header, &batch))
+        .await.expect("no card holds up Antigravity in auto mode");
     assert_ne!(reply["result"]["isError"], true, "{reply}");
     drop(guard);
     drop(turn);
@@ -215,6 +206,6 @@ async fn split_work_runs_on_three_runtimes_and_every_outcome_reaches_the_main_ag
     until("the stopped row", || (row(&endless.task_id).as_deref() == Some("cancelled")).then_some(())).await;
     assert_eq!(state(&build.task_id), TaskState::Done);
 
-    assert_eq!(cards().len(), 1);
+    assert_eq!(cards().len(), 0);
     daemon.shutdown().await;
 }

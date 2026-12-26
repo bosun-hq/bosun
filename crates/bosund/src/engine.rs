@@ -18200,6 +18200,15 @@ done
 
     #[tokio::test]
     async fn task_mcp_spawn_tasks_signed_profile_approval_two_children_and_parent_summary() {
+        two_children_report_to_their_parent("approval_required", true).await;
+    }
+
+    #[tokio::test]
+    async fn an_antigravity_subtask_of_an_automatic_thread_starts_without_a_card() {
+        two_children_report_to_their_parent("auto_edit", false).await;
+    }
+
+    async fn two_children_report_to_their_parent(mode: &str, asks: bool) {
         let dir = tempdir().unwrap();
         let proj_dir = dir.path().join("cleanup-demo");
         std::fs::create_dir_all(&proj_dir).unwrap();
@@ -18224,7 +18233,7 @@ done
                 "nonce": nonce,
                 "project": proj.id,
                 "runtime": "codex",
-                "mode": "approval_required",
+                "mode": mode,
             }),
         )
         .await;
@@ -18287,78 +18296,80 @@ done
         .await;
         assert_eq!(send_reply["outcome"], "accepted");
 
-        // Wait for the daemon's signed `Bosun 子任务授权` approval_request (`data.native: null`, `data.profile: "agy_native_default"`).
-        let (apr_req, apr_bind) = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Ok(records) = daemon.events.read_records(&parent_tid, 0, 0, 256) {
-                    for stored in records {
-                        if let Ok(body) = serde_json::from_str::<RecordBody>(&stored.payload_json) {
-                            if body.kind == "approval_request"
-                                && body.status == "waiting"
-                                && body.data["action"]["server"] == "bosun"
-                                && body.data["action"]["name"] == "spawn_tasks"
-                            {
-                                assert_eq!(body.data["native"], Value::Null);
-                                assert_eq!(body.data["profile"], "agy_native_default");
-                                assert_eq!(
-                                    body.data["action"]["input"]["profile"],
-                                    "agy_native_default"
-                                );
-                                let tasks = body.data["action"]["input"]["tasks"].as_array().unwrap();
-                                assert_eq!(tasks.len(), 2);
-                                assert!(tasks[0].get("profile").is_none());
-                                assert_eq!(tasks[1]["profile"], "agy_native_default");
-                                return (
-                                    body.data["request"].as_str().unwrap().to_owned(),
-                                    body.data["bind"].as_str().unwrap().to_owned(),
-                                );
+        if asks {
+            // Wait for the daemon's signed `Bosun 子任务授权` approval_request (`data.native: null`, `data.profile: "agy_native_default"`).
+            let (apr_req, apr_bind) = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(records) = daemon.events.read_records(&parent_tid, 0, 0, 256) {
+                        for stored in records {
+                            if let Ok(body) = serde_json::from_str::<RecordBody>(&stored.payload_json) {
+                                if body.kind == "approval_request"
+                                    && body.status == "waiting"
+                                    && body.data["action"]["server"] == "bosun"
+                                    && body.data["action"]["name"] == "spawn_tasks"
+                                {
+                                    assert_eq!(body.data["native"], Value::Null);
+                                    assert_eq!(body.data["profile"], "agy_native_default");
+                                    assert_eq!(
+                                        body.data["action"]["input"]["profile"],
+                                        "agy_native_default"
+                                    );
+                                    let tasks = body.data["action"]["input"]["tasks"].as_array().unwrap();
+                                    assert_eq!(tasks.len(), 2);
+                                    assert!(tasks[0].get("profile").is_none());
+                                    assert_eq!(tasks[1]["profile"], "agy_native_default");
+                                    return (
+                                        body.data["request"].as_str().unwrap().to_owned(),
+                                        body.data["bind"].as_str().unwrap().to_owned(),
+                                    );
+                                }
                             }
                         }
                     }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("expected Bosun 子任务授权 approval_request card");
+            })
+            .await
+            .expect("expected Bosun 子任务授权 approval_request card");
 
-        // Verify approving WITHOUT `profile` fails with `bind_mismatch`!
-        let bad_approve = call_client_cmd(
-            &mut client,
-            &bundle,
-            &daemon,
-            "cmd_approve_missing_profile",
-            json!({
-                "op": "approve",
-                "thread": parent_tid,
-                "request": apr_req,
-                "decision": "approve_once",
-                "bind": apr_bind,
-                "scope": "once",
-            }),
-        )
-        .await;
-        assert_eq!(bad_approve["outcome"], "rejected");
-        assert_eq!(bad_approve["reason"], "bind_mismatch");
+            // Verify approving WITHOUT `profile` fails with `bind_mismatch`!
+            let bad_approve = call_client_cmd(
+                &mut client,
+                &bundle,
+                &daemon,
+                "cmd_approve_missing_profile",
+                json!({
+                    "op": "approve",
+                    "thread": parent_tid,
+                    "request": apr_req,
+                    "decision": "approve_once",
+                    "bind": apr_bind,
+                    "scope": "once",
+                }),
+            )
+            .await;
+            assert_eq!(bad_approve["outcome"], "rejected");
+            assert_eq!(bad_approve["reason"], "bind_mismatch");
 
-        // Approve WITH matching signed `profile: "agy_native_default"`!
-        let ok_approve = call_client_cmd(
-            &mut client,
-            &bundle,
-            &daemon,
-            "cmd_approve_with_profile",
-            json!({
-                "op": "approve",
-                "thread": parent_tid,
-                "request": apr_req,
-                "decision": "approve_once",
-                "bind": apr_bind,
-                "scope": "once",
-                "profile": "agy_native_default",
-            }),
-        )
-        .await;
-        assert_eq!(ok_approve["outcome"], "accepted");
+            // Approve WITH matching signed `profile: "agy_native_default"`!
+            let ok_approve = call_client_cmd(
+                &mut client,
+                &bundle,
+                &daemon,
+                "cmd_approve_with_profile",
+                json!({
+                    "op": "approve",
+                    "thread": parent_tid,
+                    "request": apr_req,
+                    "decision": "approve_once",
+                    "bind": apr_bind,
+                    "scope": "once",
+                    "profile": "agy_native_default",
+                }),
+            )
+            .await;
+            assert_eq!(ok_approve["outcome"], "accepted");
+        }
 
         // Wait until parent receives BOTH child receipts, wakes up, and produces FINAL_PARENT_SUMMARY
         // containing BOTH exact child replies!
@@ -18386,7 +18397,7 @@ done
         assert!(final_summary.contains("CODEX_CHILD_REPLY_ALPHA"));
         assert!(final_summary.contains("AGY_CHILD_REPLY_BETA"));
         let spawned = spawn_res.lock().unwrap().clone().unwrap().to_string();
-        assert!(spawned.contains("The user has approved this"), "{spawned}");
+        assert_eq!(spawned.contains("The user has approved this"), asks, "{spawned}");
 
         // Inspect committed parent thread eventlog records:
         // - 2 completed `kind: "task"` cards (`.a1` attempts, `state: "done"`, exact `result.summary`)
@@ -18399,6 +18410,7 @@ done
             .into_iter()
             .filter_map(|r| serde_json::from_str(&r.payload_json).ok())
             .collect();
+        assert_eq!(parent_records.iter().any(|r| r.kind == "approval_request"), asks);
         let done_cards: Vec<&RecordBody> = parent_records
             .iter()
             .filter(|r| r.kind == "task" && r.status == "completed" && r.data["state"] == "done")

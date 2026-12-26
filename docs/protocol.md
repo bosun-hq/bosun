@@ -6127,9 +6127,9 @@ A mode is never widened (hard rule 4).
 
 **Profile subtasks.** DSH runs only under `dsh_native_default` (§§5.3,
 10.4). The Rust writer offers agy as a subtask runtime under
-`agy_native_default`. It always needs the source consent below, in every
-mode and on every machine, because it can act without asking Bosun. To another
-machine it is
+`agy_native_default`. Whether it needs the source consent below depends on
+the parent's mode, as for Claude and Codex subtasks. Where a card is shown,
+it says that agy can act without asking Bosun. To another machine it is
 sent as `approval_required` unless the target's `permissionCaps` has an
 `agy` entry. A writer that does not offer it never lists it in
 `list_targets` and returns `unsupported_target` before any approval or
@@ -6152,8 +6152,11 @@ attempt runs on and drops any profile an earlier attempt carried.
   its inherited ceiling, the requested `mode` or the target cap is
   `read_only`, the source refuses with `unsupported_target`; a wider one
   is narrowed to `approval_required`.
-- **Source consent.** The spawn approval is always raised for a profile
-  attempt, whatever the caller's mode and also on its own machine. Its action `input`
+- **Source consent.** For DSH, the spawn approval is always raised for a
+  profile attempt, whatever the caller's mode and also on its own machine.
+  For agy it is raised when a Claude or Codex subtask would raise it: in an
+  `approval_required` thread, by an `ask` policy of the machine, and on a
+  retry after a decline. Its action `input`
   includes `profile`, and the `approval_request` carries the same
   `profile` beside the action. A signed `approve` must carry `profile`
   equal to it; a missing or different value is `bind_mismatch`, and so is

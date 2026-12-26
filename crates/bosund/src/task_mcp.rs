@@ -10,9 +10,8 @@
 //! - Authenticates every request with a per-thread random bearer token via constant-time
 //!   comparison (`404` on mismatch) and rejects non-`POST` methods (`405 Allow: POST`, except
 //!   `DELETE /mcp` teardown returning `200`).
-//! - Enforces signed daemon authorization (`Bosun 子任务授权`, `data.native = null`) with
-//!   explicit profile binding (`agy_native_default`) whenever caller mode is not `full_access`
-//!   or any spawned child uses a profile runtime.
+//! - Enforces signed daemon authorization (`Bosun 子任务授权`, `data.native = null`) in a thread that
+//!   asks, with explicit profile binding (`agy_native_default`) when a child uses a profile runtime.
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -1641,8 +1640,8 @@ pub fn evaluate_caller_spawn_gate(
     if previously_declined {
         push_unique("previously_declined_retry".to_owned());
     }
-    // Such a runtime can act without asking Bosun, so a person agrees to it first, whatever the mode.
-    if let Some(prof) = batch_profile {
+    // Such a runtime can act without asking Bosun, so where a card is shown it says so.
+    if let Some(prof) = batch_profile.filter(|_| !auto) {
         push_unique(format!("profile_consent_required:{prof}"));
     }
     for t in targets {
@@ -3390,17 +3389,27 @@ mod tests {
             }
         );
 
-        // 7. Antigravity can act without asking Bosun, so a person agrees first, here and on another machine.
+        // 7. Antigravity follows the parent's mode as Claude and Codex do, here and on another machine.
         for is_local in [true, false] {
+            let target = CallerSpawnGateTarget { is_local, target_trusted_auto_accept: true, ..local_in_scope.clone() };
+            for mode in [PermissionMode::AutoEdit, PermissionMode::Auto, PermissionMode::FullAccess] {
+                assert_eq!(
+                    evaluate_caller_spawn_gate(mode, Some("agy_native_default"), false, &[target.clone()]),
+                    CallerSpawnGateDecision::AutoDispatch
+                );
+            }
             assert_eq!(
                 evaluate_caller_spawn_gate(
-                    PermissionMode::AutoEdit,
+                    PermissionMode::ApprovalRequired,
                     Some("agy_native_default"),
                     false,
-                    &[CallerSpawnGateTarget { is_local, ..local_in_scope.clone() }],
+                    &[target],
                 ),
                 CallerSpawnGateDecision::RequireConsolidatedApproval {
-                    reasons: vec!["profile_consent_required:agy_native_default".to_owned()],
+                    reasons: vec![
+                        "strict_caller_mode".to_owned(),
+                        "profile_consent_required:agy_native_default".to_owned(),
+                    ],
                 }
             );
         }
