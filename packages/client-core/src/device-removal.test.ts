@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { closeSessions, createAccountHarness, settle, until, type Wire } from "./live-session-account.fixture.ts";
+import { createDevice } from "@bosun/identity";
 import { MemoryLocalStore } from "./index.ts";
 
 afterEach(closeSessions);
@@ -30,6 +31,35 @@ describe("removing a device from the account", () => {
     const fresh = await h.connect(h.laptop);
     await until(() => h.items(fresh).length === 2);
     expect(fresh.thread(h.thread)!.summary.location.machineRemoved).toBe(true);
+  });
+
+  test("a removed machine leaves the open page at once, on the device that removed it and on another", async () => {
+    const h = await withThread();
+    const session = await h.connect(h.phone);
+    const other = await h.connect(h.laptop);
+    await until(() => h.items(session).length === 2 && h.items(other).length === 2);
+    h.announce({ name: "Mac mini" });
+    await until(() => session.machines().length === 1 && other.machines().length === 1);
+    let told = 0;
+    session.subscribe(() => { if (session.machines().length === 0) told += 1; });
+
+    expect(await session.removeDevice(h.machine.device)).toEqual({ kind: "done" });
+    expect(session.machines()).toEqual([]);
+    expect(told).toBeGreaterThan(0);
+    expect(session.thread(h.thread)!.summary.location.machineRemoved).toBe(true);
+    await until(() => other.machines().length === 0);
+    expect(other.devices().find(d => d.device === h.machine.device)?.revokedAt).toBeDefined();
+  });
+
+  test("an entry of the device list that got lost is asked for, instead of holding back the removal", async () => {
+    const h = await withThread();
+    const session = await h.connect(h.phone);
+    await until(() => h.items(session).length === 2);
+    h.announce({ name: "Mac mini" });
+    await until(() => session.machines().length === 1);
+    h.addDevice(createDevice("client"));
+    h.broadcast(h.removeMachine());
+    await until(() => session.machines().length === 0);
   });
 
   test("a client is removed without a cutoff", async () => {

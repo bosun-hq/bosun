@@ -379,6 +379,9 @@ pub(super) fn mark_removed_machines(d: &mut EngineData) {
             rename(summary);
         }
     }
+    // Nothing it announces is taken any more, so it leaves the lists now and not only after a restart.
+    d.state.machines.retain(|machine| !removed.contains(&machine.id));
+    d.state.projects.retain(|project| !removed.contains(&project.machine_id));
     d.state.removed_machine_ids = removed;
     let _ = sync_keep_awake(d);
     recompute_attention(&mut d.state, &d.thread_details);
