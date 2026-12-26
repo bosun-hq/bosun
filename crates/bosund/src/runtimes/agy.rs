@@ -486,6 +486,14 @@ pub async fn fetch_agy_quota(
 
     // 2. Zero-turn circuit breaker gate.
     if let Ok(Some(tripped)) = usage_store.agy_circuit_breaker(agy_version) {
+        // A good reading of another version in between has cleared the reason.
+        let stopped = QuotaErrorReason::Stopped.as_str();
+        let said = usage_store.load_quota(RuntimeId::Agy).ok().flatten().and_then(|known| known.last_error);
+        if said.as_deref() != Some(stopped) {
+            if let Err(err) = usage_store.record_quota_error(RuntimeId::Agy, stopped, now) {
+                warn!(error = %err, "that agy quota is no longer read was not saved");
+            }
+        }
         return AgyQuotaOutcome::CircuitBreakerTripped {
             agy_version: tripped.agy_version,
             counters_json: tripped.counters_json,
@@ -617,7 +625,11 @@ pub fn apply_agy_usage_reading(
         AgyUsageReading::Failed(error) => {
             keep_cache(usage_store, QuotaErrorReason::of_message(&error), error, observed_ms)
         }
-        AgyUsageReading::Drift(error) => keep_cache(usage_store, QuotaErrorReason::Unreadable, error, observed_ms),
+        AgyUsageReading::Drift(error) => {
+            // Bosun's own words about the shape of the answer, so they name no account.
+            warn!(agy_version = %agy_version, error = %error, "the answer of `agy usage --json` was not readable");
+            keep_cache(usage_store, QuotaErrorReason::Unreadable, error, observed_ms)
+        }
     }
 }
 
@@ -2057,6 +2069,14 @@ mod tests {
             blocked,
             AgyQuotaOutcome::CircuitBreakerTripped { .. }
         ));
+        let saved = || usage.load_quota(RuntimeId::Agy).unwrap().unwrap().last_error;
+        assert_eq!(saved().as_deref(), Some("stopped"));
+
+        // Another version read it since, and this one is back.
+        usage.save_quota_good(RuntimeId::Agy, "agy_active", &[], now_ms + 600_000).unwrap();
+        assert_eq!(saved(), None);
+        fetch_agy_quota(Path::new("/nonexistent/agy"), "1.5.25", &usage, false, Some(now_ms + 700_000)).await;
+        assert_eq!(saved().as_deref(), Some("stopped"));
     }
 
     #[test]
