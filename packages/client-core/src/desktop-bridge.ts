@@ -1616,10 +1616,12 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
         else if (k === "secret_request" && raw.status === "pending") waiting.add("secret");
       }
     }
+    // Nobody can tell whether a run on a machine that can't be reached goes on.
+    const running = Boolean(detail?.isRunning) && !machineRemoved && !(machine && !machine.online && !machine.presenceUnknown);
     const badge: ThreadBadge =
       waiting.size > 0
         ? "waiting_approval"
-        : detail?.isRunning
+        : running
           ? "running"
           : t.unreadCount > 0
             ? "new_result"
@@ -1691,8 +1693,7 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
       waiting: [...waiting],
       archived: t.archived,
       pinned: t.pinned,
-      // Nobody can tell whether a run on a machine that can't be reached goes on.
-      running: Boolean(detail?.isRunning) && !(machine && !machine.online && !machine.presenceUnknown),
+      running,
       ...(detail?.isRunning && detail.isStarting ? { starting: true } : {}),
       lastPreview: t.preview,
     };

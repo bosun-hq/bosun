@@ -350,6 +350,12 @@ test("linking GitHub goes through a page that names the account, also when the a
     expect(methods).toMatchObject({ google: [], canLink: { github: true, google: false }, email: { address: "me@example.test" } });
     expect(methods.github).toHaveLength(1);
 
+    // "返回 Bosun" leads back to where the person came from.
+    const last = async (path: string) => (await request(path)).text();
+    expect(await last("/v0/auth/oauth/linked?provider=github")).toContain('href="bosun://auth/callback"');
+    expect(await last(`/v0/auth/oauth/linked?provider=github&web=${encodeURIComponent(origin)}`)).toContain(`href="${origin}/"`);
+    expect(await last("/v0/auth/oauth/linked?provider=github&web=https%3A%2F%2Fevil.example")).toContain('href="bosun://auth/callback"');
+
     // Unlinked, then linked again on purpose.
     expect((await call("/github/unlink", cookie, { id: methods.github[0]!.id })).status).toBe(200);
     const again = await start();

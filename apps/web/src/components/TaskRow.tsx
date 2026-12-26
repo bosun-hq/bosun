@@ -15,6 +15,7 @@ import {
   type WorkTask,
   type WorkTaskPullRequest,
   type WorkTaskTarget,
+  stripMarkdown,
 } from "@bosun/client-core";
 import { useSendText } from "./DiffNotesBar.tsx";
 import { IncomingTaskCard } from "./IncomingTaskCard.tsx";
@@ -251,7 +252,7 @@ export function TaskRow({
           </span>
           {task.latest && (
             <span data-testid={`task-latest:${task.id}`} className="truncate bosun-task-row__latest">
-              {task.latest}
+              {stripMarkdown(task.latest)}
             </span>
           )}
           {offline && (

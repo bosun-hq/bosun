@@ -10,6 +10,7 @@ import {
   type ThreadId,
   type ThreadSnapshot,
   type UnifiedFileDiff,
+  stripMarkdown,
 } from "@bosun/client-core";
 import { usePanelOpeners } from "../state/panel-openers.ts";
 import type { PanelKind, PanelTab } from "../state/right-panel.ts";
@@ -180,7 +181,7 @@ function SubtasksPanel({ snapshot, subtasks, openTabs, onOpenSubtask }: PanelVie
                 </div>
                 {sub.summary && (
                   <div style={{ fontSize: 12, color: "var(--subtitle)", marginTop: 4, textAlign: "left" }}>
-                    {sub.summary}
+                    {stripMarkdown(sub.summary)}
                   </div>
                 )}
               </button>

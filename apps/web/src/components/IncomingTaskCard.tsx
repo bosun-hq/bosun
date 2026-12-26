@@ -7,6 +7,7 @@ import {
   type BosunDataSource,
   type IncomingTask,
   type IncomingTaskDecision,
+  modelText,
 } from "@bosun/client-core";
 import { useModalFocus } from "./useModalFocus.ts";
 import { ActionButton } from "./kit.tsx";
@@ -62,7 +63,7 @@ function RequestDetails({ decision }: { decision: Decision }) {
   const { task, now, block, error, settled, remember, setRemember, busy } = decision;
   const rows: [string, React.ReactNode][] = [
     ["来自", task.sourceName],
-    ["运行在", [task.targetName, task.location.runtime, task.location.model, task.location.effort && `推理强度${effortLabel(task.location.effort)}`].filter(Boolean).join(" · ")],
+    ["运行在", [task.targetName, task.location.runtime, modelText(task.location.model), task.location.effort && `推理强度${effortLabel(task.location.effort)}`].filter(Boolean).join(" · ")],
     [
       "目录",
       <>

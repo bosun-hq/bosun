@@ -133,7 +133,8 @@ class Extractor {
             continue;
           }
         }
-        out += src.slice(i, i + 2);
+        // The rest of this mark is still on its way.
+        if (!last || next !== undefined) out += src.slice(i, i + 2);
         i += 2;
         continue;
       }
@@ -144,7 +145,7 @@ class Extractor {
             take(src.slice(i + 2, close), true, close + 2);
             continue;
           }
-          if (close < 0 && openTail(i) && src.slice(i + 2).trim()) {
+          if (close < 0 && openTail(i)) {
             take(src.slice(i + 2), true, src.length, true);
             continue;
           }
@@ -155,6 +156,12 @@ class Extractor {
         const close = /^(?:[^$\n\\`]|\\.)+(?=\$)/.exec(src.slice(i + 1))?.[0];
         if (close !== undefined && isInlineFormula(close, src[i - 1] ?? "", src[i + close.length + 2] ?? "")) {
           take(close, false, i + close.length + 2);
+          continue;
+        }
+        // One that is still being written, once something only a formula has stands in it.
+        const rest = src.slice(i + 1);
+        if (last && !/[$\n`]/.test(rest) && /^\S/.test(rest) && !/[\w$\\]/.test(src[i - 1] ?? "") && !CJK.test(rest) && /\\[a-zA-Z]|[\^_]/.test(rest)) {
+          take(rest, false, src.length, true);
           continue;
         }
       }

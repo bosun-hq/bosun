@@ -8,6 +8,7 @@ import { MessageTextContext, useMessageText } from "../markdown/context.ts";
 import { CHART_LANGS, fenceTables, openFence, type ChartLang } from "../markdown/fences.ts";
 import { FormulaView } from "../markdown/formula.tsx";
 import { extractMath, markMath, MATH_ELEMENT, restoreMath } from "../markdown/math.ts";
+import { closeOpenMarks } from "../markdown/writing.ts";
 import { MessageImage } from "../markdown/MessageImage.tsx";
 import { MessageLink } from "../markdown/MessageLink.tsx";
 import { Icon } from "./Icon.tsx";
@@ -84,7 +85,7 @@ export const MarkdownBody = React.memo(function MarkdownBody({ markdown, streami
 }) {
   const message = useMemo(() => {
     const { text, formulas } = extractMath(markdown, streaming);
-    return { text: fenceTables(text), formulas, streaming };
+    return { text: fenceTables(streaming ? closeOpenMarks(text) : text), formulas, streaming };
   }, [markdown, streaming]);
   const { text, formulas } = message;
   const open = useMemo(() => (streaming ? openFence(text) : null), [streaming, text]);

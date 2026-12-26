@@ -12,6 +12,7 @@ import {
   type ThreadId,
   type ThreadSummary,
 } from "@bosun/client-core";
+import { MarkdownBody } from "./MarkdownBody.tsx";
 import { DesktopSegGroup } from "../screens/UsageTab.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { ActionButton, Button } from "./kit.tsx";
@@ -1074,7 +1075,7 @@ export function OrchestrationMapView({
                 {selectedNode.kind === "task" && (selectedNode.task.currentAction || selectedNode.task.summary) && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
                     <div data-testid="task-map-details-latest" style={{ fontSize: 13, color: "var(--subtitle)", lineHeight: 1.5 }}>
-                      {selectedNode.task.currentAction ?? selectedNode.task.summary}
+                      <MarkdownBody markdown={selectedNode.task.currentAction ?? selectedNode.task.summary} size="card" />
                     </div>
                     <div className="tabular" style={{ fontSize: 12, color: "var(--description)" }}>
                       更新于 {formatRelativeTime(selectedNode.task.updatedAt)}

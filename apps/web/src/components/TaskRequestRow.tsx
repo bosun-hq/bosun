@@ -12,9 +12,9 @@ function answerable(source: BosunDataSource, request: WorkTaskRequest): Approval
   const item = source
     .thread(target.threadId)
     ?.items.find(i => i.id === target.itemId || ((i.kind === "approval" || i.kind === "question") && i.requestId === target.itemId));
-  // Only a whole command is fully visible in a row. Every other approval has more to read before the user signs it.
+  // Only a whole command of one line is fully visible in a row. Every other approval has more to read before the user signs it.
   if (item?.kind === "approval") {
-    const complete = item.type === "command" && item.commandComplete && !item.scopeSummary && !item.diffs?.length && !item.hosts?.length;
+    const complete = item.type === "command" && item.commandComplete && !/[\r\n]/.test(item.command?.trim() ?? "") && !item.scopeSummary && !item.diffs?.length && !item.hosts?.length;
     return item.state === "pending" && complete ? item : null;
   }
   if (item?.kind !== "question" || item.state !== "waiting" || item.questions.length !== 1) return null;

@@ -95,7 +95,11 @@ it("links and unlinks a third-party account once the person proved who they are"
   await verify();
   await act(async () => click("login-google-link"));
   expect(await screen.findByTestId("login-google-unlink")).toBeInTheDocument();
-  await act(async () => click("login-google-unlink"));
+  click("login-google-unlink");
+  click("login-unlink-cancel");
+  expect(screen.getByTestId("login-google-unlink")).toBeInTheDocument();
+  click("login-google-unlink");
+  await act(async () => click("login-unlink-confirm"));
   expect(await screen.findByTestId("login-google-link")).toBeInTheDocument();
 });
 

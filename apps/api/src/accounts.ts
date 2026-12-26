@@ -806,7 +806,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
         if (!exact()) return reject("invalid", 400);
         const provider = op === "/google/link" ? "google" : "github";
         if (!options[provider]) return reject("unavailable", 503);
-        const started = await startLink(headers, user, provider, clientIp);
+        const started = await startLink(headers, user, provider, clientIp, webPageOf(req));
         return started ? json({ url: started }) : reject("unavailable", 503);
       }
       if (op === "/passkeys/delete" || op === "/github/unlink" || op === "/google/unlink") {
@@ -868,20 +868,28 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
    */
   const LINK_TICKET_MS = 5 * 60_000;
   const linkTicketId = (ticket: string) => `bosun:social-link:${b64u(sha256(utf8.encode("bosun/social-link/v1"), utf8.encode(ticket)))}`;
-  interface LinkAttempt { userId: string; email: string; provider: SocialProvider; url: string; cookies: string[] }
+  interface LinkAttempt { userId: string; email: string; provider: SocialProvider; url: string; cookies: string[]; web?: string }
 
-  async function startLink(session: Headers, user: { id: string; email: string }, provider: SocialProvider, clientIp: string): Promise<string | null> {
+  /** The web page that asks. Only a browser sends `Sec-Fetch-Site`; the apps ask from outside one. */
+  function webPageOf(req: Request): string | undefined {
+    const origin = req.headers.get("Origin") ?? "";
+    return req.headers.has("Sec-Fetch-Site") && /^https?:/.test(origin) && allowedOrigins.has(origin) ? origin : undefined;
+  }
+  /** Where "返回 Bosun" leads: back to the web page, or into the app. */
+  const linkReturn = (web: string | null | undefined) => (web && /^https?:/.test(web) && allowedOrigins.has(web) ? `${web}/` : "bosun://auth/callback");
+
+  async function startLink(session: Headers, user: { id: string; email: string }, provider: SocialProvider, clientIp: string, web?: string): Promise<string | null> {
     const headers = new Headers(session);
     headers.set("Content-Type", "application/json");
     if (clientIp) headers.set(CLIENT_IP_HEADER, clientIp);
-    const page = `${options.origin}/v0/auth/oauth/linked?provider=${provider}`;
+    const page = `${options.origin}/v0/auth/oauth/linked?provider=${provider}${web ? `&web=${encodeURIComponent(web)}` : ""}`;
     const response = await auth.handler(new Request(options.origin + "/api/auth/link-social", {
       method: "POST", headers, body: JSON.stringify({ provider, callbackURL: page, errorCallbackURL: page, disableRedirect: true }),
     }));
     const body = response.ok ? await response.json().catch(() => null) as { url?: unknown } | null : null;
     if (typeof body?.url !== "string") return null;
     const attempt: LinkAttempt = {
-      userId: user.id, email: user.email, provider, url: body.url,
+      userId: user.id, email: user.email, provider, url: body.url, ...(web && { web }),
       cookies: response.headers.getSetCookie().filter(cookie => /^(?:__Secure-)?better-auth\.state=/.test(cookie)),
     };
     const ticket = b64u(crypto.getRandomValues(new Uint8Array(32)));
@@ -920,7 +928,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     }
     await adapter.deleteMany({ model: "verification", where });
     if (req.method === "POST" && params.get("decision") !== "allow") {
-      return oauthPage({ result: "failed", title: "没有关联", detail: "已取消，这个页面可以关掉了。", link: "bosun://auth/callback" });
+      return oauthPage({ result: "failed", title: "没有关联", detail: "已取消，这个页面可以关掉了。", link: linkReturn(attempt.web) });
     }
     const headers = new Headers({ ...noStore, Location: attempt.url, "Referrer-Policy": "no-referrer" });
     for (const cookie of attempt.cookies) headers.append("Set-Cookie", cookie);
@@ -930,7 +938,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
   function linkedPage(params: URLSearchParams): Response {
     const name = params.get("provider") === "google" ? "Google" : "GitHub";
     const error = params.get("error");
-    const link = "bosun://auth/callback";
+    const link = linkReturn(params.get("web"));
     if (!error) return oauthPage({ result: "done", title: `已关联 ${name}`, detail: "请回到 Bosun，这个页面可以关掉了。", link });
     return oauthPage({
       result: "failed", title: `没有关联 ${name}`, link,
