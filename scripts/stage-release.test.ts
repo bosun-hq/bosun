@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sha256 } from "./bosund-artifact";
@@ -136,10 +136,47 @@ test("the release tag gate checks the current GitHub ref and peels annotated tag
   const dispatch = { ...context, eventName: "workflow_dispatch", payload: {} };
   await expect(verify(dispatch, {})).rejects.toThrow("permitted dispatch");
   await verify(dispatch, github(commit), { RELEASE_ALLOW_DISPATCH: "true" });
-  const relayRef = "refs/tags/relay-v1.2.3-rc.1";
-  const relay = { ...context, ref: relayRef, payload: { deleted: false, ref: relayRef } };
-  await expect(verify(relay, {})).rejects.toThrow("of a release tag");
-  await verify(relay, github(commit, relayRef), { RELEASE_TAG_KIND: "relay" });
+  const images = { RELEASE_TAG_KIND: "images" };
+  await verify(context, github(commit), images);
+  const candidateRef = "refs/tags/rc/1.2.3-rc.1";
+  const candidate = { ...context, ref: candidateRef, payload: { deleted: false, ref: candidateRef } };
+  await expect(verify(candidate, {})).rejects.toThrow("of a release tag");
+  await verify(candidate, github(commit, candidateRef), images);
+  const oldRef = "refs/tags/relay-v1.2.3";
+  await expect(verify({ ...context, ref: oldRef, payload: { deleted: false, ref: oldRef } }, {}, images)).rejects.toThrow("of a release tag");
+});
+
+test("every version tag publishes the server images of its own version", async () => {
+  const workflow = Bun.YAML.parse(await Bun.file(join(import.meta.dir, "../.github/workflows/relay-image.yml")).text()) as {
+    on: { push: unknown }; jobs: Record<string, { steps: { id?: string; name?: string; run?: string }[] }>;
+  };
+  expect(workflow.on.push).toEqual({ tags: ["v*", "rc/*"] });
+  const steps = workflow.jobs.publish!.steps;
+  const directory = mkdtempSync(join(tmpdir(), "bosun-image-version-"));
+  const run = (script: string, env: Record<string, string>) => Bun.spawnSync(["bash", "-e", "-c", script], {
+    cwd: directory, env: { PATH: process.env.PATH!, ...env },
+  }).exitCode;
+  const version = (tag: string) => {
+    const output = join(directory, "output");
+    writeFileSync(output, "");
+    const code = run(steps.find(step => step.id === "version")!.run!,
+      { GITHUB_EVENT_NAME: "push", GITHUB_REF_NAME: tag, GITHUB_OUTPUT: output, INPUT_VERSION: "" });
+    return code === 0 ? readFileSync(output, "utf8") : code;
+  };
+  try {
+    expect(version("v1.2.3")).toBe("value=v1.2.3\nstable=true\n");
+    expect(version("rc/1.2.3-rc.4")).toBe("value=v1.2.3-rc.4\nstable=false\n");
+    expect(version("version-2")).toBe(1);
+    mkdirSync(join(directory, "apps/bosund"), { recursive: true });
+    writeFileSync(join(directory, "apps/bosund/package.json"), '{"version":"1.2.3"}');
+    const matches = (value: string) =>
+      run(steps.find(step => step.name === "Match the tag to the version in the source")!.run!, { VERSION: value, GITHUB_REF_NAME: value });
+    expect(matches("v1.2.3")).toBe(0);
+    expect(matches("v1.2.3-rc.4")).toBe(0);
+    expect(matches("v1.2.4")).toBe(1);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("the release workflow verifies the tag with the action from the checked-out source", async () => {

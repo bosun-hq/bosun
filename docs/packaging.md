@@ -243,6 +243,8 @@ git push origin rc/0.1.4-rc.9
 
 The **macOS release candidate** run uploads the app for Apple Silicon with the Rust daemon inside, the daemon as a separate archive, and `SHA256SUMS`. It needs no secrets. The files are ad hoc signed and not notarized, so macOS blocks a copy downloaded with a browser until you allow it. Do not replace an installed Bosun with this app: it has the same bundle ID, but its signature does not match the one that the Keychain items trust. The run does not create a GitHub release.
 
+The same tag publishes `bosun-api` and `bosun-relay` as `vMAJOR.MINOR.PATCH-rc.N` if its commit is on `main`. See [Publish the images](../deploy/relay/README.md#publish-the-images).
+
 Pull requests do not run it, because it takes about 45 minutes. After a change to the packaging, start **macOS release candidate** by hand on the branch from the Actions page.
 
 ## Tag release candidates
@@ -257,6 +259,8 @@ Use a protected, immutable release tag `vMAJOR.MINOR.PATCH` on the first-parent 
 Set the Actions environment variable `BOSUN_PRODUCTION_RELAY_URL` to the complete secure WebSocket endpoint, such as `wss://relay.example.test/ws`. Configure it in `bosun-release` for Linux. The job passes the URL to the packager, which uses it for the client default and the NSH network capability. The macOS release (`apps/desktop`) and the iOS release (`apps/ios`) use `BOSUN_PRODUCTION_API_ORIGIN` instead: the HTTPS origin of the production account service (`bosun-api`), such as `https://api.example.test`, with no path. Configure it in both `bosun-release-signing` and `bosun-ios-release`. A production build requires its value. Restrict all three release environments to version tags.
 
 A push of a valid release tag starts **stage release**. It checks the live tag, versions and main history, confirms that the signing settings below are set, and builds the Linux, macOS and iOS bundles on GitHub-hosted runners. The desktop assembly job downloads both desktop clients and both daemons by their producing jobs' artifact IDs and rechecks the live tag. It uploads the desktop candidate as `bosun-release-vMAJOR.MINOR.PATCH`. The signed IPA is a separate artifact in the same run. Android has no release bundle: it uses the [hosted web app](#android). The workflow's built-in token has read-only repository access.
+
+The same tag also starts **server images**, which publishes `bosun-api` and `bosun-relay` as `vMAJOR.MINOR.PATCH` and `latest`. It does not wait for the bundles and deploys nothing. If the environment `bosun-relay-release` is limited to certain tags, allow `v*` and `rc/*`.
 
 The settings check lists every missing name for each platform and stops the run before the build jobs. Add the missing settings and re-run the failed jobs on the same tag. It checks only that each setting has a value. The build jobs validate the certificates and keys, and assembly checks the tag page or download directory. If an environment requires approval, expect a request for this check and another for each later stage that uses it: one for each of the Linux and macOS builds, and two for iOS (the preflight jobs, then TestFlight). `release.yml` passes environment secrets to the workflows it calls with `secrets: inherit`. Without it, GitHub gives those workflows empty values even when the secrets are set.
 

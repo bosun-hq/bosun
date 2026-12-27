@@ -97,7 +97,9 @@ Check readiness with `curl --fail http://127.0.0.1:3000/health/ready`. `/health/
 
 The [server image workflow](https://github.com/bosun-hq/bosun/blob/main/.github/workflows/relay-image.yml) in `bosun-hq/bosun` publishes
 `ghcr.io/bosun-hq/bosun-relay` and `ghcr.io/bosun-hq/bosun-api` for Linux
-amd64 and arm64 on `relay-v*` tag pushes or manual dispatch from `main`. The
+amd64 and arm64 when a version tag is pushed: `v1.2.3` publishes `v1.2.3`, and
+`rc/1.2.3-rc.1` publishes `v1.2.3-rc.1`. The tag must be on `main` and match the
+version in `apps/bosund/package.json`. A manual run from `main` is still possible. The
 publishing job uses the repository's automatic `GITHUB_TOKEN` with
 `packages: write` and promotes each verified stable digest to `latest`.
 

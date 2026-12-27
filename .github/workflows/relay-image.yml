@@ -1,5 +1,8 @@
 name: server images
 
+# A version tag publishes the images of its commit beside the apps: v1.2.3 from v1.2.3, v1.2.3-rc.1 from rc/1.2.3-rc.1.
+# It runs on its own, so that neither the images nor the apps wait for the other. Nothing is deployed.
+
 on:
   pull_request:
     paths:
@@ -8,7 +11,7 @@ on:
       - "apps/relay/Containerfile*"
       - "apps/api/Containerfile*"
   push:
-    tags: ["relay-v*"]
+    tags: ["v*", "rc/*"]
   workflow_dispatch:
     inputs:
       version:
@@ -70,7 +73,8 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            version="${GITHUB_REF_NAME#relay-}"
+            version="$GITHUB_REF_NAME"
+            if [[ "$version" == rc/* ]]; then version="v${version#rc/}"; fi
           else
             version="$INPUT_VERSION"
           fi
@@ -90,7 +94,14 @@ jobs:
         if: github.event_name == 'push'
         uses: ./.github/actions/verify-live-release-tag
         with:
-          kind: relay
+          kind: images
+      - name: Match the tag to the version in the source
+        if: github.event_name == 'push'
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          source="$(jq -er .version apps/bosund/package.json)"
+          [[ "${VERSION%%-*}" == "v$source" ]] || { echo "::error::$GITHUB_REF_NAME does not match version $source"; exit 1; }
       - name: Require a commit from main
         run: git merge-base --is-ancestor HEAD refs/remotes/origin/main
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0

@@ -2,7 +2,7 @@ name: Verify live release tag
 description: Confirm the release tag still points to its event commit on GitHub.
 inputs:
   kind:
-    description: Release tag family (client or relay).
+    description: Release tag family (client for v* tags, images for v* and rc/* tags).
     default: client
   allow-dispatch:
     description: Accept a manual workflow dispatched on a release tag.
@@ -20,11 +20,11 @@ runs:
         script: |
           const { eventName, payload, ref, repo, sha } = context;
           const clientRef = /^refs\/tags\/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
-          const relayRef = /^refs\/tags\/relay-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$/;
-          const releaseRef = process.env.RELEASE_TAG_KIND === 'relay' ? relayRef : clientRef;
+          const candidateRef = /^refs\/tags\/rc\/(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.[1-9][0-9]*$/;
+          const release = clientRef.test(ref) || (process.env.RELEASE_TAG_KIND === 'images' && candidateRef.test(ref));
           const push = eventName === 'push' && payload.deleted === false && payload.ref === ref;
           const dispatch = eventName === 'workflow_dispatch' && process.env.RELEASE_ALLOW_DISPATCH === 'true';
-          if (!releaseRef.test(ref) || (!push && !dispatch)) {
+          if (!release || (!push && !dispatch)) {
             throw new Error('Expected a non-deletion push or permitted dispatch of a release tag.');
           }
 
