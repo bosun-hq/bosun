@@ -65,7 +65,7 @@ const BY_CODE: Record<string, Shown | ((data: Data, nameOf?: MachineNameOf) => S
   plan_changed: card("warning", "计划已变化或无法读取", "请让智能体重新提交审阅。"),
   plan_unavailable: card("warning", "无法读取这个会话的计划", "请让智能体写出可读的计划再提交。"),
   record_too_large: card("warning", "计划太长，无法完整显示", "请让智能体提交更短的计划。"),
-  thread_writer_conflict: card("warning", "此线程在另一个 Codex 客户端中打开", "先在那里关闭，再重试。"),
+  thread_writer_conflict: card("warning", "另一个 Codex 客户端正在使用这条会话", "请先在那里关闭这条会话，再回到这里重试。"),
   agy_action_not_asked: card("warning", "Antigravity 未经询问就修改了文件或运行了命令",
     "哪些操作需要批准由 Antigravity 按自己的规则决定。这个操作已经完成，Bosun 只能显示它，无法事先拦下。"),
   agy_ended_declined: line("操作被拒绝，没有执行。Antigravity 随后结束了这一轮", "warning"),
@@ -177,6 +177,11 @@ export function noticeItem(kind: "notice" | "error", id: string, data: Data, ts:
 
   // The run went on, so it is not a failure.
   if (data.willRetry === true) return item({ tone: "neutral", title: "运行时遇到临时错误，已自动重试", ...(isLocalText(words) || !words ? { body: words } : { body: "", detail: words }) });
+  // Its class is a permission error, and what helps is in the notice of its code.
+  if (code === "thread_writer_conflict") {
+    const shown = shownByCode(code, data, nameOf);
+    return item(shown ? { ...shown, ...(words && !isLocalText(words) && { detail: words }) } : null);
+  }
   const known = failure ? undefined : shownByCode(code, data, nameOf);
   if (known !== undefined) return item(known);
   // The notice of the stop says it already.

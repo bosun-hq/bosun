@@ -4,6 +4,7 @@
 
 - Conversations from before a sign-in are listed once in the Mac app after it starts again. The app kept their local originals in its cache, and listed them next to the copies in the account. An update from 0.1.5 or 0.1.6 removes the originals from that cache only: the daemon keeps them, and a draft or an open conversation goes on with the copy.
 - On the web a reply appears word by word instead of in lumps, and what an agent is doing shows once while it works. A link in a reply opens in the browser from the Mac app. Linking a GitHub or Google account asks for the verification before a page opens.
+- When another Codex client holds a conversation, Bosun says so and how to go on, instead of reporting a missing permission.
 - The archived section of the sidebar closes while one of its conversations is open, and keeps its state after a restart. On a phone the archived list is still there after a conversation was open.
 - A computer that was set up again is listed once. Its old enrollment leaves the device lists and the choices for new work on every client of the account, and its conversations stay as history under the current machine. A folder without a Git remote stays one project when the same path is added again, and a conversation can go on in it. Where Bosun cannot tell by itself, it asks once. No server update is needed; clients of an earlier version keep listing both.
 - What was written for a new conversation keeps its machine, project, agent, model and permission. If one of them is gone, Bosun asks for a new choice instead of sending elsewhere.
