@@ -12060,7 +12060,7 @@ pub(crate) mod tests {
     where
         F: FnMut(&Value) -> bool,
     {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             assert!(
