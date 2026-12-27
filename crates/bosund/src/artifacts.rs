@@ -451,7 +451,7 @@ fn pack(request: &PublishRequest, folder: &Path) -> Result<Packed> {
         }
         let limit = format!("Site archive exceeds the {MAX_ARTIFACT_SITE_ARCHIVE_BYTES} byte limit.");
         let tar = read_below(&root, &parts, MAX_ARTIFACT_SITE_ARCHIVE_BYTES, &limit)?;
-        let (entry, files) = validate_site_tar(&tar)?;
+        let (tar, entry, files) = build_site_tar(read_site_tar(&tar)?)?;
         return Ok(site(tar, entry, files, title_or(&name[..name.len() - 4], "Site artifact"), Vec::new()));
     }
     if is_media(&ext) && matches!(request.kind, None | Some(ArtifactKind::Site)) {
@@ -535,6 +535,7 @@ impl Walk<'_> {
                     self.directory(parts, &relative, depth + 1)?;
                     parts.pop();
                 }
+                Ok(kind) if kind.is_file() && is_apple_double(&name) => {}
                 Ok(kind) if kind.is_file() => {
                     if self.members.len() as u64 >= MAX_ARTIFACT_SITE_FILES {
                         return fail("too_large", format!("Site exceeds the {MAX_ARTIFACT_SITE_FILES} file limit."));
@@ -752,14 +753,21 @@ fn read_pax_path(mut data: &[u8]) -> Result<Option<String>> {
     Ok(path)
 }
 
-/// Checks a tar the caller made. Nothing is extracted; only plain files and folders pass.
-fn validate_site_tar(tar: &[u8]) -> Result<(String, u64)> {
+/// macOS keeps a file's extended attributes in a second file next to it, where the format or the disk has no room for them.
+fn is_apple_double(path: &str) -> bool {
+    path.rsplit('/').next().is_some_and(|name| name.starts_with("._"))
+}
+
+/// The files of a tar the caller made. Only plain files and folders pass. The site gets a tar of its own from them, so
+/// that a viewer meets nothing that only some tar programs write.
+fn read_site_tar(tar: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
     if tar.is_empty() || tar.len() % BLOCK != 0 {
         return fail("invalid", "Site tar archive must be non-empty and 512-byte aligned.");
     }
     let mut at = 0;
     let mut long_path: Option<String> = None;
     let mut seen = BTreeSet::new();
+    let mut members = Vec::new();
     let mut content = 0u64;
     while at < tar.len() {
         let header = &tar[at..at + BLOCK];
@@ -822,21 +830,25 @@ fn validate_site_tar(tar: &[u8]) -> Result<(String, u64)> {
         if !seen.insert(path.to_owned()) {
             return fail("invalid", "Tar archive contains duplicate member paths.");
         }
-        if seen.len() as u64 > MAX_ARTIFACT_SITE_FILES {
-            return fail("too_large", format!("Site exceeds the {MAX_ARTIFACT_SITE_FILES} file limit."));
-        }
         content += size as u64;
         if content > MAX_ARTIFACT_SITE_CONTENT_BYTES {
             return fail("too_large", format!("Site content exceeds the {MAX_ARTIFACT_SITE_CONTENT_BYTES} byte limit."));
         }
+        if is_apple_double(path) {
+            continue;
+        }
+        if members.len() as u64 >= MAX_ARTIFACT_SITE_FILES {
+            return fail("too_large", format!("Site exceeds the {MAX_ARTIFACT_SITE_FILES} file limit."));
+        }
+        members.push((path.to_owned(), tar[start..start + size].to_vec()));
     }
     if long_path.is_some() {
         return fail("invalid", "Dangling PAX header at end of tar.");
     }
-    if seen.is_empty() {
+    if members.is_empty() {
         return fail("invalid", "Site tar archive contains no regular files.");
     }
-    Ok((site_entry(seen.iter().map(String::as_str))?, seen.len() as u64))
+    Ok(members)
 }
 
 #[cfg(test)]
@@ -856,6 +868,10 @@ pub(crate) mod tests {
         result.unwrap_err().code
     }
 
+    fn validate_site_tar(tar: &[u8]) -> Result<(String, u64)> {
+        build_site_tar(read_site_tar(tar)?).map(|(_, entry, files)| (entry, files))
+    }
+
     #[test]
     fn a_directory_becomes_a_repeatable_tar_that_real_tar_can_read() {
         let dir = tempfile::tempdir().unwrap();
@@ -866,6 +882,7 @@ pub(crate) mod tests {
         fs::write(site.join("index.html"), "<h1>hi</h1>").unwrap();
         fs::write(site.join(&deep), vec![7u8; 700]).unwrap();
         fs::write(site.join(".git/config"), "x").unwrap();
+        fs::write(site.join("._index.html"), "attributes").unwrap();
         std::os::unix::fs::symlink("/etc/passwd", site.join("leak")).unwrap();
 
         let packed = pack(&path_request("site"), dir.path()).unwrap();
@@ -927,6 +944,27 @@ pub(crate) mod tests {
         assert_eq!(with_record(b"16 com.apple=\xff\x00\n19 path=start.html\n"), Ok(("start.html".into(), 1)));
         assert_eq!(with_record(b"10 path=\xff\n"), Err("Malformed PAX header.".into()));
         assert!(with_record(b"14 path=../up\n").unwrap_err().contains("unsafe"));
+        // What tar on a Mac makes of one page: its attributes as a file of their own, and binary records.
+        let mut mac = Vec::new();
+        for (name, body) in [("./._start.html", b"\x00\x05\x16\x07".as_slice()), ("./start.html", b"<p>"), ("./._css/a.css", b"a")] {
+            for (header, body) in [
+                (tar_header("PaxHeaders", "", 16, b'x'), b"16 com.apple=\xff\x00\n".as_slice()),
+                (tar_header(name, "", body.len(), b'0'), body),
+            ] {
+                mac.extend_from_slice(&header);
+                mac.extend_from_slice(body);
+                mac.resize(mac.len().next_multiple_of(BLOCK), 0);
+            }
+        }
+        mac.resize(mac.len() + 2 * BLOCK, 0);
+        fs::write(dir.path().join("mac.tar"), &mac).unwrap();
+        let packed = pack(&path_request("mac.tar"), dir.path()).unwrap();
+        assert_eq!((packed.entry.as_deref(), packed.files), (Some("start.html"), Some(2)));
+        let plain = build_site_tar(vec![("start.html".into(), b"<p>".to_vec()), ("._css/a.css".into(), b"a".to_vec())]).unwrap();
+        assert_eq!(packed.bytes, plain.0);
+        assert_eq!(member("../._up", b'0'), Err("invalid"));
+        assert_eq!(member("._link", b'2'), Err("invalid"));
+        assert_eq!(member("._ok.html", b'0'), Ok(("index.html".into(), 1)));
         let mut broken = good.clone();
         broken[0] ^= 1;
         assert!(validate_site_tar(&broken).unwrap_err().message.contains("checksum"));
