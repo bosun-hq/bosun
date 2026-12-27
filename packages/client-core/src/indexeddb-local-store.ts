@@ -457,6 +457,28 @@ function txUpdate<T>(db: IDBDatabase, store: string, key: string, update: (prev:
   });
 }
 
+/**
+ * Raises the mark of a sender that is known, in one durable transaction. Every piece of a live answer waits for this, and each
+ * further transaction would wait for the page to draw, so a slow phone fell seconds behind.
+ */
+function raiseFrameMark(db: IDBDatabase, key: string, n: number, at: number): Promise<"accepted" | "replay" | undefined> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORES.frames, "readwrite");
+    const objects = tx.objectStore(STORES.frames);
+    const req = objects.get(key);
+    let result: "accepted" | "replay" | undefined;
+    req.onsuccess = () => {
+      const existing = req.result as FrameBootTrack | undefined;
+      if (!existing) return;
+      result = n <= existing.lastN ? "replay" : "accepted";
+      if (result === "accepted") objects.put({ ...existing, lastN: n, lastAt: Math.max(existing.lastAt, at) }, key);
+    };
+    tx.oncomplete = () => resolve(result);
+    tx.onerror = () => reject(tx.error ?? new Error("IndexedDB update failed"));
+    tx.onabort = () => reject(tx.error ?? new Error("IndexedDB update aborted"));
+  });
+}
+
 function txDelete(db: IDBDatabase, store: string, key: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(store, "readwrite");
@@ -525,16 +547,8 @@ export class IndexedDbLocalStore implements WebLocalStore {
 
     const db = await this.db();
     const key = frameCompositeKey(thread, author, boot);
-    const existing = await txGet<FrameBootTrack>(db, STORES.frames, key);
-    if (existing) {
-      if (n <= existing.lastN) return "replay";
-      await txPut(db, STORES.frames, key, {
-        ...existing,
-        lastN: n,
-        lastAt: Math.max(existing.lastAt, at),
-      });
-      return "accepted";
-    }
+    const known = await raiseFrameMark(db, key, n, at);
+    if (known) return known;
 
     const allFrames = await txGetAll<FrameBootTrack>(db, STORES.frames);
     let activeBoots = 0;

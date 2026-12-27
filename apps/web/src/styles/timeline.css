@@ -46,6 +46,10 @@ button.task-result__head:hover { background: var(--fill-weak); }
 .work-run { display: flex; align-items: center; gap: 6px; align-self: flex-start; min-width: 0; max-width: 100%; min-height: 24px; color: var(--description); font-size: 14px; line-height: 20px; text-align: left; }
 .work-run__sentence { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .work-run[data-live] .work-run__sentence { color: var(--body); }
+/* Thinking starts where the settled line starts, so nothing moves when it ends. */
+.work-run[data-thinking] .work-run__sentence { animation: thinking-pulse 1800ms ease-in-out infinite; }
+.work-run__lead { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 13px; }
+.work-run__thinking { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; color: var(--description); font-size: 12px; line-height: 16px; }
 .work-run__ok { display: flex; color: var(--success-fg); }
 .work-run__marks { flex-shrink: 0; font-size: 12px; line-height: 16px; font-variant-numeric: tabular-nums; }
 .work-run__marks[data-failed] { color: var(--danger); }
@@ -154,14 +158,16 @@ button.work-line[aria-expanded="true"]:not([data-thought]) { background: var(--f
 .timeline--phone .msg-actions { opacity: 1; }
 .timeline--phone .work-run .thinking-dot { display: none; }
 .timeline--phone .work-run { min-height: 44px; color: var(--subtitle); font-size: 15px; }
+.timeline--phone .work-run__preview { flex-shrink: 100; }
 .timeline--phone .work-run[data-live] .work-run__sentence { color: inherit; }
 @media (hover: none) { .msg-actions { opacity: 1; } }
 
 @keyframes work-pulse { 50% { opacity: 0.22; } }
+@keyframes thinking-pulse { 50% { opacity: 0.5; } }
 @keyframes work-spin { to { transform: rotate(360deg); } }
 @keyframes work-swap { from { opacity: 0; transform: translateY(8px); } }
 @media (prefers-reduced-motion: reduce) {
-  .thinking-dot, .work-state svg, .work-opened, .work-detail, .work-ticker { animation: none !important; }
+  .thinking-dot, .work-run__sentence, .work-state svg, .work-opened, .work-detail, .work-ticker { animation: none !important; }
   .work-chevron { transition: none; }
 }
 

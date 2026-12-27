@@ -1197,6 +1197,8 @@ export type DataEvent =
   | { type: "machines" }
   | { type: "threads" }
   | { type: "thread"; threadId: ThreadId }
+  /** More of an answer that is being written. A `thread` event follows within half a second, for all that is not its text. */
+  | { type: "text"; threadId: ThreadId; itemId: string }
   | { type: "subtasks" }
   | { type: "usage" }
   | { type: "devices" }

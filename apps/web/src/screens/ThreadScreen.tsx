@@ -42,13 +42,14 @@ import { ApprovalBatchBar, ApprovalReviewControl } from "../components/ApprovalC
 import { ActiveBrowserShareBanner, ThreadWakeBar } from "../components/AutomationPanels.tsx";
 import { ChoiceSelect, SearchInput } from "../components/FormControls.tsx";
 import { FileChangesCard, TurnFiles } from "../components/FileChanges.tsx";
+import type { FollowText } from "../components/LiveMarkdown.tsx";
 import { AssistantMessage, TaskResult, UserMessage } from "../components/Messages.tsx";
 import { GeneratedImage } from "../components/GeneratedImage.tsx";
 import { ThinkingLine, ThoughtLine, ToolRunRow } from "../components/ToolCalls.tsx";
 import { ForkedCard, ForkLines, ForkUncertainCard } from "../components/Fork.tsx";
 import { useThreadActions } from "../components/ThreadActions.tsx";
 import { Notice, Warnings } from "../components/Notices.tsx";
-import { filterToolSteps, settleStops, switchesInPlace, stopTaken, timelineRows, turnAnswers, type TimelineRow } from "../timeline/work.ts";
+import { filterToolSteps, settleStops, switchesInPlace, stopTaken, timelineRows, wentOn, turnAnswers, type TimelineRow } from "../timeline/work.ts";
 import { PromptNav } from "../components/PromptNav.tsx";
 import { type SubtaskReplyTarget, usePreferences } from "../state/preferences.tsx";
 import { MessageLinksContext } from "../markdown/context.ts";
@@ -246,6 +247,12 @@ export function ThreadScreen({
     },
     phone: !desktop,
   }), [onOpenThread, source, threadId, projectRoot, workspaceMode, machineName, opensFiles, opensDiff, opensGitHub, desktop]);
+  const writing = snapshot?.items.findLast(item => item.kind === "assistant" && item.streaming)?.id;
+  const followText = useMemo<FollowText | undefined>(() => writing === undefined ? undefined : onText => source.subscribe(event => {
+    if (event.type !== "text" || event.threadId !== threadId || event.itemId !== writing) return;
+    const item = source.thread(threadId)?.items.findLast(entry => entry.id === writing);
+    if (item?.kind === "assistant") onText(item.md);
+  }), [source, threadId, writing]);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
@@ -547,18 +554,29 @@ export function ThreadScreen({
   })();
 
   // A search looks through everything, so it also shows what the settings hide.
-  const rows = timelineRows(findNeedle ? visibleItems : filterToolSteps(visibleItems, chat.toolDisplay), summary.running);
+  const shownItems = findNeedle ? visibleItems : filterToolSteps(visibleItems, chat.toolDisplay);
+  const offline = isMachineOffline(machine ?? undefined, source.connection() === "connected");
+  // An answer without a word yet is not a row: the line of the run stands there until it has one.
+  const rows = timelineRows(
+    offline ? shownItems : shownItems.filter(item => !(item.kind === "assistant" && item.streaming && summary.running && !item.md.trim())),
+    summary.running,
+  );
   const answers = turnAnswers(items);
   const lastMessage = items.findLast(item => (item.kind === "user" && !item.subtaskResult) || (item.kind === "assistant" && answers.owners.has(item.id)))?.id;
-  const offline = isMachineOffline(machine ?? undefined, source.connection() === "connected");
   const lastRow = rows.at(-1);
   // The machine ends the run a moment after it took the stop.
   const stopping = summary.running && stopTaken(items);
+  const working = summary.running && !stopping && summary.waiting.length === 0 && !findNeedle;
+  const stage = runStage(snapshot);
+  const thinkingWords = wentOn(rows) ? "继续思考中" : "思考中";
+  // The agent thinks on in its last row: after a thought, or after calls that all ended. That row says so, and no second one.
+  const thinksIn = working && (lastRow?.kind === "thought" ||
+    (lastRow?.kind === "calls" && !(desktop && lastRow.calls.length === 1) && lastRow.calls.every(call => call.status !== "running")))
+    ? lastRow.id : undefined;
   // Something that moves already says that the agent works.
-  const thinking = summary.running && !stopping && summary.waiting.length === 0 && !findNeedle && !(
+  const thinking = working && !thinksIn && !(
     (lastRow?.kind === "assistant" && lastRow.streaming) ||
-    (lastRow?.kind === "thought" && lastRow.parts.at(-1)!.streaming) ||
-    (lastRow?.kind === "calls" && lastRow.calls.some(call => call.status === "running" || call.thought?.at(-1)?.streaming)) ||
+    (lastRow?.kind === "calls" && lastRow.calls.some(call => call.status === "running")) ||
     (lastRow?.kind === "files" && lastRow.files.some(file => file.status === "running"))
   );
 
@@ -740,13 +758,16 @@ export function ThreadScreen({
 
       case "assistant": {
         const live = !!item.streaming && summary.running;
+        const open = live || (item.id === answers.tail && summary.running);
         return (
           <AssistantMessage
             item={item}
             phone={!desktop}
             live={live}
-            footer={answers.owners.has(item.id)}
-            open={live || (item.id === answers.tail && summary.running)}
+            follow={item.id === writing ? followText : undefined}
+            // While the run goes on, only the text that still arrives keeps the place of its footer.
+            footer={answers.owners.has(item.id) && (live || !open)}
+            open={open}
             last={item.id === lastMessage}
             onQuote={quote}
             onFork={forkFrom(item.id)}
@@ -757,10 +778,10 @@ export function ThreadScreen({
       }
 
       case "thought":
-        return <ThoughtLine row={item} />;
+        return <ThoughtLine row={item} live={item.id === thinksIn ? thinkingWords : undefined} />;
 
       case "calls":
-        return <ToolRunRow row={item} waiting={summary.waiting.length > 0} desktop={desktop} />;
+        return <ToolRunRow row={item} waiting={summary.waiting.length > 0} desktop={desktop} thinking={item.id === thinksIn ? thinkingWords : undefined} />;
 
       case "files":
         return <FileChangesCard row={item} {...(canSend ? { notesFor: threadId } : {})} />;
@@ -986,8 +1007,8 @@ export function ThreadScreen({
             );
           })}
 
-          {(thinking || preparing) && (
-            <div data-row="work"><ThinkingLine label={thinking ? runStageText(runStage(snapshot), summary.location.runtime) : "已送达，正在准备"} /></div>
+          {(thinking || (preparing && !thinksIn)) && (
+            <div data-row="work"><ThinkingLine label={!thinking ? "已送达，正在准备" : stage === "thinking" ? thinkingWords : runStageText(stage, summary.location.runtime)} /></div>
           )}
 
           {/* Queued messages render as right-aligned dashed bubbles at the end of the timeline (`apps/client/src/ui/QueuedBubbles.tsx`) */}

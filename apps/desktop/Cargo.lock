@@ -758,6 +758,7 @@ name = "bosun-desktop"
 version = "0.1.7"
 dependencies = [
  "async-channel",
+ "block2 0.6.2",
  "bosun-client-core",
  "bosun-crypto",
  "bosun-protocol",

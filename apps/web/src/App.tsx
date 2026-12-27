@@ -922,6 +922,8 @@ function BosunShell({
         if (!initialSource && !desktop) void leaveRefusedAccount(getAuthStore(), activeSource.accountId, event.message).then(refreshLeftCopies);
         return;
       }
+      // The answer that is on the screen follows its text itself.
+      if (event.type === "text") return;
       setTick(t => t + 1);
     });
   }, [activeSource, initialSource, resetTransientUi, getAuthStore, refreshLeftCopies]);

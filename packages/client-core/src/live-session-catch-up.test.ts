@@ -57,3 +57,61 @@ test("a change made by the user is heard at once during a catch-up", async () =>
   expect(pinned).toContain(true);
   expect(session.thread(h.thread)!.items.length).toBeLessThan(300);
 });
+
+test("a growing answer is heard as text each time, and the rest of the app hears of it now and then", async () => {
+  const h = await createAccountHarness();
+  h.header();
+  const session = await h.connect(h.phone);
+  await until(() => session.thread(h.thread) !== undefined);
+  h.publish({ item: "run", kind: "run", status: "running" });
+  h.delta("reply", 0, "0 ");
+  await until(() => h.md(session, "reply") === "0 ");
+  let texts = 0;
+  let threads = 0;
+  session.subscribe(event => {
+    if (event.type === "text") {
+      texts += 1;
+      expect(event).toEqual({ type: "text", threadId: h.thread, itemId: "reply" });
+    }
+    if (event.type === "thread") threads += 1;
+  });
+  for (let idx = 1; idx <= 40; idx++) {
+    h.delta("reply", idx, `${idx} `);
+    await Bun.sleep(10);
+  }
+  await until(() => texts === 40);
+  expect(threads).toBeLessThan(5);
+  // Its end is heard at once, also right after more text.
+  h.delta("reply", 41, "41 ");
+  threads = 0;
+  h.publish(h.text("reply", "done"));
+  await Bun.sleep(100);
+  expect(h.md(session, "reply")).toBe("done");
+  expect(threads).toBeGreaterThan(0);
+});
+
+test("frames that wait while the storage is slow are stored together and all shown", async () => {
+  class SlowFrames extends MemoryLocalStore {
+    marks: number[] = [];
+    override async acceptFrame(...args: Parameters<MemoryLocalStore["acceptFrame"]>) {
+      this.marks.push(args[3]);
+      await Bun.sleep(30);
+      return super.acceptFrame(...args);
+    }
+  }
+  const h = await createAccountHarness();
+  h.header();
+  const store = new SlowFrames();
+  const session = await h.connect(h.phone, store);
+  await until(() => session.thread(h.thread) !== undefined);
+  h.publish({ item: "run", kind: "run", status: "running" });
+  let whole = "";
+  for (let idx = 0; idx < 60; idx++) {
+    h.delta("reply", idx, `${idx} `);
+    whole += `${idx} `;
+    await Bun.sleep(2);
+  }
+  await until(() => h.md(session, "reply") === whole);
+  expect(store.marks.length).toBeLessThan(20);
+  expect(store.marks).toEqual([...store.marks].sort((a, b) => a - b));
+});

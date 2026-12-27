@@ -10,6 +10,7 @@ import { MarkdownBody } from "./MarkdownBody.tsx";
 import { Original } from "./Notices.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { selectedIn, selectionQuote, useMessageMenu } from "./message-menu.tsx";
+import { LiveMarkdown, type FollowText } from "./LiveMarkdown.tsx";
 import { ThinkingLine } from "./ToolCalls.tsx";
 
 function CopyAction({ md }: { md: string }) {
@@ -128,10 +129,12 @@ export function UserMessage({ item, last, phone = false, artifact, onQuote, onFo
  * What the agent said. Only the answer that ends a turn has a footer (`footer`); while the turn goes on (`open`) its line is
  * reserved, so nothing moves when it ends.
  */
-export function AssistantMessage({ item, live, footer, open, last, phone = false, meta, warning, onQuote, onFork }: {
+export function AssistantMessage({ item, live, follow, footer, open, last, phone = false, meta, warning, onQuote, onFork }: {
   item: AssistantItem;
   /** The text still arrives. */
   live: boolean;
+  /** Where that text comes from between two draws of the thread. */
+  follow?: FollowText | undefined;
   footer: boolean;
   open: boolean;
   last: boolean;
@@ -152,7 +155,7 @@ export function AssistantMessage({ item, live, footer, open, last, phone = false
     <div ref={text} className="msg msg--assistant" data-testid={`${live ? "assistant-streaming" : "msg-body"}:${item.id}`} {...on}>
       {menu}
       {live && !empty && <span className="msg-live" aria-hidden="true" />}
-      {empty && live ? <ThinkingLine /> : <MarkdownBody markdown={item.md} streaming={live} />}
+      {empty && live ? <ThinkingLine /> : live ? <LiveMarkdown markdown={item.md} follow={follow} /> : <MarkdownBody markdown={item.md} />}
       {onQuote && !live && <QuoteSelection itemId={item.id} within={text} onQuote={onQuote} />}
       {footer ? (
         <div className="msg-footer">
