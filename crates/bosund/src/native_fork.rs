@@ -332,8 +332,16 @@ fn open(path: &Path, options: &mut OpenOptions) -> Option<File> {
 
 /// Keeps every Codex process from writing to the session until it is dropped.
 struct Hold {
-    _session: File,
-    _directory: File,
+    session: File,
+    directory: File,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        // Closing alone can leave the locks for a moment to a program that another task starts meanwhile.
+        let _ = self.session.unlock();
+        let _ = self.directory.unlock();
+    }
 }
 
 fn hold(home: &Path, session: &str) -> Option<Hold> {
@@ -342,7 +350,7 @@ fn hold(home: &Path, session: &str) -> Option<Hold> {
     // Codex removes idle lock files, but not while the directory is locked.
     let directory = lock(open(&dir.join(".coordination.lock"), OpenOptions::new().read(true))?, libc::LOCK_SH)?;
     let file = open(&dir.join(format!("{session}.lock")), OpenOptions::new().read(true).write(true).create(true))?;
-    Some(Hold { _session: lock(file, libc::LOCK_EX)?, _directory: directory })
+    Some(Hold { session: lock(file, libc::LOCK_EX)?, directory })
 }
 
 struct Found {

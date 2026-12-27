@@ -341,10 +341,10 @@ pub struct FileLockGuard {
     _file: File,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl Drop for FileLockGuard {
     fn drop(&mut self) {
-        // Linux flock is tied to the open file description. A concurrent fork
+        // A flock is tied to the open file description, on Linux and on macOS. A concurrent fork
         // can retain it until exec even with O_CLOEXEC. Release the lock at
         // the operation boundary, before closing our descriptor.
         let _ = self._file.unlock();
@@ -410,6 +410,8 @@ pub fn existing_file_lock_held(path: &Path) -> bool {
     };
     // SAFETY: fd is valid while `file` is open.
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    // As in `FileLockGuard`: closing alone can leave the lock to a child for a moment.
+    let _ = file.unlock();
     rc != 0
 }
 
@@ -1559,7 +1561,6 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn private_lock_releases_even_if_a_child_still_holds_the_descriptor() {
         let dir = tempdir().unwrap();
