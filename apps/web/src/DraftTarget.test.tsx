@@ -1,6 +1,6 @@
 // A draft goes to the machine, agent and model that it was written for, or nowhere.
 import { DemoDataSource, type Machine, type RuntimeId } from "@bosun/client-core";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import { App } from "./App.tsx";
 
@@ -281,4 +281,74 @@ it("starts a conversation that goes on with its own agent when the default one i
   await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
   expect(send.mock.calls[0]![0]).toBe(thread.id);
   expect(create).not.toHaveBeenCalled();
+});
+
+describe("a draft for a project", () => {
+  const folder = (name: string) => ({ id: `prj_${name}`, name, path: `/Users/k/${name}` });
+  const pick = async (testId: string, name: RegExp) => {
+    click(testId);
+    await act(async () => { fireEvent.click((await within(await screen.findByRole("dialog")).findAllByRole("button", { name }))[0]!); });
+  };
+  const comeBack = () => {
+    leave();
+    expect(screen.queryByTestId("new-thread-screen")).toBeNull();
+    click("new-thread-btn");
+  };
+  /** pm1 is on both machines, and pm2 only on the first. */
+  const openTwo = () => {
+    const [first] = list;
+    list = [{ ...first!, name: "one", projects: [folder("pm1"), folder("pm2")] }, { ...first!, id: "dev_two", name: "two", isLocal: false, projects: [folder("pm1")] }];
+    open();
+  };
+  const blocked = async (project: string) => {
+    expect(screen.getByTestId("location-pill")).toHaveTextContent(project);
+    expect(screen.getByTestId("send-btn")).toBeDisabled();
+    fireEvent.keyDown(input(), { key: "Enter" });
+    await settle();
+    expect(create).not.toHaveBeenCalled();
+  };
+
+  it("keeps it on a machine without it, after the page was left, until another one is picked", async () => {
+    openTwo();
+    await pick("new-thread-project-btn", /pm2/);
+    await pick("new-thread-machine-btn", /two/);
+    expect(note()).toHaveTextContent("只在 one 上");
+    write("看一下测试");
+    await blocked("pm2");
+    for (let n = 0; n < 2; n++) {
+      comeBack();
+      expect(input()).toHaveValue("看一下测试");
+      expect(note()).toHaveTextContent("只在 one 上");
+      await blocked("pm2");
+    }
+    // Back on the machine that has it, it can go.
+    await pick("new-thread-machine-btn", /one/);
+    click("send-btn");
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    expect(create.mock.calls[0]![0]).toMatchObject({ machineId: list[0]!.id, projectId: "prj_pm2" });
+  });
+
+  it("does not take the first project when the one that was picked goes away", async () => {
+    openTwo();
+    await pick("new-thread-project-btn", /pm2/);
+    change(m => ({ ...m, projects: m.projects.filter(p => p.id !== "prj_pm2") }));
+    write("看一下测试");
+    expect(note()).toHaveTextContent("没有 pm2");
+    await blocked("pm2");
+    comeBack();
+    await blocked("pm2");
+    await pick("new-thread-machine-btn", /two/);
+    await blocked("pm2");
+    comeBack();
+    await blocked("pm2");
+  });
+});
+
+it("sends once for clicks in the same instant", async () => {
+  open();
+  write("只建一个");
+  hold();
+  const button = screen.getByTestId("send-btn");
+  await act(async () => { for (let n = 0; n < 3; n++) button.click(); });
+  expect(create).toHaveBeenCalledTimes(1);
 });

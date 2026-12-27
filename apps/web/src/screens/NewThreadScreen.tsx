@@ -65,7 +65,12 @@ export function unsentStart(err: unknown, text: string, attachments: PendingAtta
 }
 
 /** Where a draft will go. It stays there until the user picks something else. */
-type Destination = Pick<DraftTarget, "machineId" | "machineName" | "projectId" | "projectName" | "scratch">;
+type Destination = Pick<DraftTarget, "machineId" | "machineName" | "projectId" | "projectName" | "projectOn" | "scratch">;
+
+/** The project of a destination, if it has one. */
+const projectOf = (to: Destination | null) => (to?.projectId
+  ? { projectId: to.projectId, ...(to.projectName && { projectName: to.projectName }), ...(to.projectOn && { projectOn: to.projectOn }) }
+  : undefined);
 
 /** Stands for a machine that is not in the list, so that nothing takes its place. */
 const absentMachine = ({ machineId, machineName }: Destination): Machine =>
@@ -196,7 +201,7 @@ export function NewThreadScreen({
   }, [allMachines, machines, members, lastUsed, selectedMachineId, meant]);
   const [projectId, setProjectId] = useState<string>(activeMachine?.projects[0]?.id ?? "");
   /** Nothing to pick: a machine without a repository starts a session outside of one. */
-  const noRepository = Boolean(members.length === 0 && activeMachine && activeMachine.projects.length === 0 && !kept?.projectId);
+  const noRepository = Boolean(members.length === 0 && activeMachine && activeMachine.projects.length === 0 && !meant?.projectId);
   const { defaultMode } = usePreferences();
   const [pickedMode, setPermissionMode] = useState<PermissionMode>();
   /** What the draft was written for when this page was last open. */
@@ -222,10 +227,10 @@ export function NewThreadScreen({
   const signedOut = signedOutRuntime(activeMachine, effectiveChoice?.runtimeId);
   const problem = activeMachine && effectiveChoice ? choiceProblem(activeMachine, effectiveChoice) : null;
   const written = Boolean(draft?.trim() || (attachments && attachments.length > 0));
-  const pickMachine = (id: string) => {
+  const pickMachine = (id: string, wanted?: Pick<Destination, "projectId" | "projectName" | "projectOn">) => {
     setSelectedMachineId(id);
     const next = allMachines.find(m => m.id === id);
-    setPickedMachine({ machineId: id, machineName: next?.name ?? id });
+    setPickedMachine({ machineId: id, machineName: next?.name ?? id, ...wanted });
     // Nothing is written yet, so an agent that the new machine lacks gives way to one it has.
     if (!written && next && customChoice && choiceProblem(next, customChoice)) setCustomChoice(null);
   };
@@ -258,9 +263,12 @@ export function NewThreadScreen({
         ? "中继离线 · 连接机器"
         : "连接机器";
   const hasProjects = Boolean(activeMachine && activeMachine.projects.length > 0);
-  const activeProject = kept?.projectId
-    ? activeMachine?.projects.find(p => p.id === kept.projectId)
-    : (activeMachine?.projects.find(p => p.id === projectId) ?? activeMachine?.projects[0]);
+  // Only a page that nobody chose a project on starts with the first one.
+  const activeProject = meant?.projectId && !meant.projectOn
+    ? activeMachine?.projects.find(p => p.id === meant.projectId)
+    : meant?.projectOn && members.length === 0
+      ? undefined
+      : (activeMachine?.projects.find(p => p.id === projectId) ?? activeMachine?.projects[0]);
   const workspace = useNewThreadWorkspace({
     source,
     machine: activeMachine,
@@ -270,6 +278,8 @@ export function NewThreadScreen({
     restored,
   });
   const scratch = workspace.current === "scratch";
+  const missingRepository = Boolean(activeMachine && members.length > 0 && !hasProjects && !scratch);
+  const projectGone = Boolean(meant?.projectId && !activeProject && !scratch && !missingRepository);
   // Its files were on a machine that is gone. Somewhere else it goes on only when the person says where.
   const lastPlace = scope && members.length === 0 ? scope.chat?.location : undefined;
   const folderGone = Boolean(
@@ -280,19 +290,25 @@ export function NewThreadScreen({
   const [sent, setSent] = useState(false);
   if (written && target && !placed) {
     setPlaced(true);
-    const { machineId, machineName, projectId, projectName, scratch, choice } = target;
+    const { machineId, machineName, projectId, projectName, projectOn, scratch, choice } = target;
     setRestored(target);
     if (choice) setPinnedChoice(choice);
-    setKept({ machineId, machineName, ...(projectId && { projectId }), ...(projectName && { projectName }), ...(scratch && { scratch }) });
+    // The page may have opened for another project than the one that was picked on it.
+    if (projectId && !scratch && target.workspace !== "scratch" && (projectOn || pickedKey)) setPickedKey(homeOf(projectOn ?? machineId, projectId)?.key);
+    setKept({ machineId, machineName, ...(projectId && { projectId }), ...(projectName && { projectName }), ...(projectOn && { projectOn }), ...(scratch && { scratch }) });
   } else if (written) {
     if (sent) setSent(false);
     if (!pinnedChoice && !customChoice && effectiveChoice) setPinnedChoice(effectiveChoice);
-    if (activeMachine && (!kept || (!kept.projectId && !kept.scratch && activeProject))) {
+    if (activeMachine && (!kept || ((!kept.projectId || kept.projectOn) && !kept.scratch && activeProject))) {
       setPlaced(true);
       setKept({
         machineId: activeMachine.id,
         machineName: activeMachine.name,
-        ...(activeProject ? { projectId: activeProject.id, projectName: activeProject.name } : noRepository ? { scratch: true } : {}),
+        ...(activeProject
+          ? { projectId: activeProject.id, projectName: activeProject.name }
+          : picked && missingRepository
+            ? { projectId: members[0]!.projectId, projectName: picked.name, projectOn: members[0]!.machineId }
+            : projectOf(pickedMachine) ?? (noRepository ? { scratch: true } : {})),
       });
     }
   } else if (!sent) {
@@ -306,7 +322,7 @@ export function NewThreadScreen({
         ...kept,
         ...(effectiveChoice ? { choice: effectiveChoice } : {}),
         ...(askedMode ? { permissionMode: askedMode } : {}),
-        ...(workspace.target.workspace === "scratch" || kept.projectId ? workspace.target : {}),
+        ...(workspace.target.workspace === "scratch" || (kept.projectId && !kept.projectOn) ? workspace.target : {}),
       }
     : undefined;
   const reported = JSON.stringify((written && draftTarget) || null);
@@ -333,8 +349,6 @@ export function NewThreadScreen({
   // Antigravity cannot be kept to reading. A draft that asked for that does not get more without a word.
   const modeWidened = askedMode === "read_only" && effectivePermissionMode !== "read_only";
   const canStart = Boolean(activeMachine && effectiveChoice && hasTarget && workspace.complete && !chatUnsupported && !machineOffline && !presenceUnknown && !machineGone && !folderGone && !problem && !modeWidened);
-  const projectGone = Boolean(kept?.projectId && hasProjects && !activeProject && !scratch);
-  const missingRepository = Boolean(activeMachine && members.length > 0 && !hasProjects && !scratch);
   const remote = projectRemote(members, allMachines);
 
   const mounted = useRef(false);
@@ -414,7 +428,7 @@ export function NewThreadScreen({
       ? `要在 ${ownHome?.name ?? activeProject!.name} 里做什么？`
       : "想做什么？";
 
-  const projectName = activeProject?.name ?? (projectGone ? kept?.projectName : missingRepository ? scope?.name : undefined);
+  const projectName = activeProject?.name ?? (projectGone ? meant?.projectName : missingRepository ? scope?.name : undefined);
 
   const place = scratch ? null : projectName ?? null;
   useEffect(() => onPlace?.(place), [onPlace, place]);
@@ -439,7 +453,9 @@ export function NewThreadScreen({
       : presenceUnknown
         ? `还不知道 ${activeMachine.name} 是否在线，确认后才能开始。也可以换一台机器。`
       : projectGone
-        ? `${activeMachine.name} 上已经没有 ${kept!.projectName}，请换一个项目。`
+        ? meant!.projectName
+          ? `${activeMachine.name} 上${meant!.projectOn ? "" : "已经"}没有 ${meant!.projectName}，请换一个项目。`
+          : `还没有读到 ${activeMachine.name} 上刚添加的仓库，请稍等，或换一个项目。`
       : missingRepository
         ? remote
           ? canAdd
@@ -507,7 +523,9 @@ export function NewThreadScreen({
           onSelect={id => {
             setKept(null);
             leaveRestored(restored?.workspace === "scratch");
-            pickMachine(id);
+            // A project that is gone does not give way to the first one of the other machine.
+            const lost = projectGone && !scope ? projectOf(meant) : undefined;
+            pickMachine(id, lost && { projectOn: activeMachine.id, ...lost });
             if (!scope && activeProject) setPickedKey(homeOf(activeMachine.id, activeProject?.id)?.key);
             const next = machines.find(m => m.id === id);
             setProjectId(next?.projects[0]?.id ?? "");
@@ -527,7 +545,8 @@ export function NewThreadScreen({
             setProjectId(id);
             leaveRestored(false);
             // The machine is part of what the user sees and confirms here.
-            pickMachine(machineId);
+            const name = allMachines.find(m => m.id === machineId)?.projects.find(p => p.id === id)?.name;
+            pickMachine(machineId, { projectId: id, ...(name && { projectName: name }) });
             workspace.toProject();
             if (!home) setPickedKey(homeOf(machineId, id)?.key);
           }}
@@ -560,7 +579,7 @@ export function NewThreadScreen({
           onAdded={(machineId, id) => {
             setKept(null);
             leaveRestored(false);
-            pickMachine(machineId);
+            pickMachine(machineId, { projectId: id });
             setProjectId(id);
             workspace.toProject();
             if (!home && !adding.repository) setPickedKey(homeOf(machineId, id)?.key);

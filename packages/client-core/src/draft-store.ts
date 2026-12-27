@@ -12,6 +12,8 @@ export interface DraftTarget {
   machineName: string;
   projectId?: string;
   projectName?: string;
+  /** The machine that `projectId` is on, when the chosen one does not have the project. */
+  projectOn?: MachineId;
   /** Started without a repository, so that one that shows up later does not take the draft. */
   scratch?: boolean;
   choice?: ModelChoice;

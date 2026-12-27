@@ -552,7 +552,11 @@ export function MobileComposer({
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const canSubmit = hasContent && !attachments.some(a => a.lost) && !sending && !saving && !submitDisabled;
+  /** Set at once, for a second click before the page has drawn the first one. */
+  const busy = useRef(false);
   const saveTodo = async () => {
+    if (busy.current) return;
+    busy.current = true;
     setSaving(true);
     setSaveError(null);
     try {
@@ -560,6 +564,7 @@ export function MobileComposer({
     } catch (err) {
       setSaveError(err instanceof Error && err.message ? err.message : "待做任务保存结果未确认，请先查看任务列表。");
     } finally {
+      busy.current = false;
       setSaving(false);
     }
   };
@@ -719,7 +724,8 @@ export function MobileComposer({
   };
 
   const dispatch = async (kind: "send" | "steer" | "queue") => {
-    if (!canSubmit) return;
+    if (!canSubmit || busy.current) return;
+    busy.current = true;
     setSending(true);
     setSendError(null);
     const typed = text.trim();
@@ -757,6 +763,7 @@ export function MobileComposer({
       }
       setSendError(message);
     } finally {
+      busy.current = false;
       setSending(false);
     }
   };
