@@ -113,11 +113,27 @@ fn service_dry_run_prints_the_unit_and_changes_nothing() {
     let home = Home::new();
     let result = home.run(&["service", "install", "--dry-run", "--bin", "/opt/bosun/bin/bosun"]);
     assert_eq!(result.code, Some(0), "{}", result.err);
-    let unit = home.path().join(".config/systemd/user/bosund.service");
-    assert!(result.out.starts_with(&format!("# {}\n[Unit]\n", unit.display())));
-    assert!(result.out.contains("ExecStart=:/opt/bosun/bin/bosun daemon\n"));
-    assert!(result.out.contains(&format!("Environment=BOSUN_HOME={}\n", home.state().display())));
-    assert!(result.out.contains(r#"#   ["systemctl","--user","enable","--now","--","bosund.service"]"#));
+    let mac = cfg!(target_os = "macos");
+    let variable = |path: PathBuf| {
+        let path = path.display();
+        if mac { format!("<key>BOSUN_HOME</key>\n    <string>{path}</string>\n") } else { format!("Environment=BOSUN_HOME={path}\n") }
+    };
+    let (unit, expected) = if mac {
+        let unit = home.path().join("Library/LaunchAgents/dev.bosun.bosund.plist");
+        let step = format!(r#"#   ["launchctl","bootstrap","gui/{}","{}"]"#, unsafe { libc::getuid() }, unit.display());
+        let start = "    <string>/opt/bosun/bin/bosun</string>\n    <string>daemon</string>\n";
+        (unit, ["<?xml version=\"1.0\"".to_owned(), start.to_owned(), step])
+    } else {
+        (home.path().join(".config/systemd/user/bosund.service"), [
+            "[Unit]\n".to_owned(),
+            "ExecStart=:/opt/bosun/bin/bosun daemon\n".to_owned(),
+            r#"#   ["systemctl","--user","enable","--now","--","bosund.service"]"#.to_owned(),
+        ])
+    };
+    assert!(result.out.starts_with(&format!("# {}\n{}", unit.display(), expected[0])), "{}", result.out);
+    for text in [&expected[1], &expected[2], &variable(home.state())] {
+        assert!(result.out.contains(text.as_str()), "{text} in {}", result.out);
+    }
     assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
 
     // Staging never takes this shell's BOSUN_HOME.
@@ -131,7 +147,7 @@ fn service_dry_run_prints_the_unit_and_changes_nothing() {
             let err = String::from_utf8(output.stderr).unwrap();
             assert!(err.contains("run headless service management as the intended non-root user"));
         } else {
-            assert!(text.contains(&format!("Environment=BOSUN_HOME={}\n", expected.display())), "{text}");
+            assert!(text.contains(&variable(expected)), "{text}");
         }
     }
 }

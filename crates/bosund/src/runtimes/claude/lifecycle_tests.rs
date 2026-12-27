@@ -564,7 +564,7 @@ echo "error: unknown option '--effort'" >&2; exit 1
 #[tokio::test]
 async fn an_mcp_server_that_fails_is_named_once() {
     let init = r#"say '{"type":"system","subtype":"init","session_id":"s1","model":"m","mcp_servers":[{"name":"search","status":"failed"},{"name":"files","status":"connected"},{"name":"slow","status":"pending"}]}'"#;
-    let f = Fixture::new(&format!("IFS= read -r _; IFS= read -r _; {init}; text hi; result r1 hi"), None).await;
+    let f = Fixture::new(&format!("IFS= read -r _\nwhile IFS= read -r _; do {init}; text hi; result r1 hi; done"), None).await;
     let mut notices = Vec::new();
     for _ in 0..2 {
         let (result, events) = f.run().await;

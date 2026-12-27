@@ -875,7 +875,9 @@ impl Link {
                 build_acp_policy_and_binding(&bound, &self.cwd, &root, ctx.project_id.as_deref());
             if matches!(policy.kind, Some(ActionKind::Edit | ActionKind::Create)) {
                 // An edit of an unknown shape may touch more than the path it names.
-                policy.path_targets_unknown |= !is_known_edit(&merged);
+                let known = is_known_edit(&merged);
+                policy.path_targets_unknown |= !known;
+                policy.temporary &= known;
                 crate::runtimes::protected_paths::guard(&mut policy, &ctx, &root, Some(user_home().join(".gemini"))).await;
                 let now = guard(&self.tools).get(&tool).cloned();
                 if now.is_some_and(|now| bound_action(&now) != bound) {

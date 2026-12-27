@@ -33,11 +33,22 @@ update "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"w90\",\"status\
 }
 
 #[tokio::test]
+async fn a_temporary_file_is_written_without_a_card() {
+    let (f, _home) = auto("write 90 /tmp/bosun-test/new.txt").await;
+    let (result, events) = f.run().await;
+    result.unwrap();
+    assert!(f.log().contains(r#""optionId":"yes""#));
+    assert!(!events.iter().any(|e| matches!(e, TurnEvent::ApprovalRequested { .. })), "{events:?}");
+}
+
+#[tokio::test]
 async fn what_the_mode_does_not_cover_still_gets_a_card() {
     for (what, turn) in [
         ("outside", r#"write 90 /elsewhere/new.txt"#),
         ("protected", r#"write 90 "$here/.git/hooks/pre-commit""#),
         ("shows another file", r#"write 90 "$here/new.txt" /elsewhere/new.txt"#),
+        ("shows another file than its temporary one", r#"write 90 /tmp/bosun-test/new.txt /elsewhere/new.txt"#),
+        ("unknown edit of a temporary file", r#"request 90 t patch_files edit '{"Path":"/tmp/bosun-test/a"}' '[]'"#),
         ("unknown edit", r#"request 90 t patch_files edit "{\"Path\":\"$here/a\"}" "[]""#),
         ("command", r#"request 90 t run_command execute '{"CommandLine":"rm -rf /elsewhere"}' '[]'"#),
     ] {

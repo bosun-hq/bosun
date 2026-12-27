@@ -36,6 +36,8 @@ struct EditorServer {
     directory: PathBuf,
     machine_id: String,
     path: Box<dyn Fn() -> String + Send + Sync>,
+    /// Folders with apps, on macOS.
+    applications: Vec<PathBuf>,
     revealing: Arc<AtomicBool>,
 }
 
@@ -57,6 +59,7 @@ pub fn serve_editor(
         directory: directory.to_path_buf(),
         machine_id: machine_id.to_owned(),
         path: Box::new(search_path),
+        applications: vec!["/Applications".into(), user_home().join("Applications")],
         revealing: Arc::default(),
     });
     Ok(tokio::spawn(async move {
@@ -198,7 +201,7 @@ impl EditorServer {
         ) else {
             return 422;
         };
-        let program = discover_editor(editor, &(self.path)());
+        let program = discover_editor(editor, &(self.path)(), &self.applications);
         let Some(mut argv) = editor_argv(editor, destination, line, program.as_deref(), custom.as_ref()) else {
             return 422;
         };
@@ -296,7 +299,7 @@ fn find_program(name: &str, path: &str) -> Option<String> {
         .map(|file| file.to_string_lossy().into_owned())
 }
 
-fn discover_editor(editor: &str, path: &str) -> Option<String> {
+fn discover_editor(editor: &str, path: &str, applications: &[PathBuf]) -> Option<String> {
     let (commands, bundle): (&[&str], &str) = match editor {
         "vscode" => (&["code"], "Visual Studio Code.app/Contents/Resources/app/bin/code"),
         "cursor" => (&["cursor"], "Cursor.app/Contents/Resources/app/bin/cursor"),
@@ -305,8 +308,7 @@ fn discover_editor(editor: &str, path: &str) -> Option<String> {
         _ => return None,
     };
     if cfg!(target_os = "macos") {
-        let bundles = [Path::new("/Applications").join(bundle), user_home().join("Applications").join(bundle)];
-        if let Some(found) = bundles.iter().find(|file| is_executable_file(file)) {
+        if let Some(found) = applications.iter().map(|folder| folder.join(bundle)).find(|file| is_executable_file(file)) {
             return Some(found.to_string_lossy().into_owned());
         }
     }
@@ -453,6 +455,8 @@ mod tests {
             directory: root,
             machine_id: "dev_me".into(),
             path: Box::new(move || bin.to_string_lossy().into_owned()),
+            // Never an editor that is installed on this machine.
+            applications: Vec::new(),
             revealing: Arc::default(),
         };
         Fixture {
@@ -469,8 +473,16 @@ mod tests {
             self.server.open(&json!({ "editor": editor, "root": root, "path": path })).await
         }
 
-        fn argv(&self) -> Vec<String> {
-            fs::read_to_string(&self.log).unwrap_or_default().lines().map(str::to_owned).collect()
+        /// The arguments of all starts so far, once there are `count`: the program may still be writing them.
+        async fn argv(&self, count: usize) -> Vec<String> {
+            for _ in 0..500 {
+                let text = fs::read_to_string(&self.log).unwrap_or_default();
+                if text.ends_with('\n') && text.lines().count() >= count {
+                    return text.lines().map(str::to_owned).collect();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the program did not write {count} arguments");
         }
     }
 
@@ -483,12 +495,12 @@ mod tests {
             assert_eq!(f.open("reveal", &f.project, &f.project.join(refused)).await, 404, "{refused}");
         }
         assert_eq!(f.open("reveal", &f.project, Path::new("relative")).await, 400);
-        assert_eq!(f.argv(), [f.project.join("src").to_str().unwrap()]);
+        assert_eq!(f.argv(1).await, [f.project.join("src").to_str().unwrap()]);
 
         let link = f.server.directory.join("link");
         symlink(&f.project, &link).unwrap();
         assert_eq!(f.open("reveal", &link, &link).await, 204);
-        assert_eq!(f.argv()[1], f.project.to_str().unwrap());
+        assert_eq!(f.argv(2).await[1], f.project.to_str().unwrap());
     }
 
     #[cfg(target_os = "linux")]
@@ -512,7 +524,7 @@ mod tests {
         let file = f.project.join("README.md");
         let body = json!({ "editor": "vscode", "root": f.project, "path": file, "line": 7 });
         assert_eq!(f.server.open(&body).await, 204);
-        assert_eq!(f.argv(), ["--goto", "--", &format!("{}:7:1", file.display())]);
+        assert_eq!(f.argv(3).await, ["--goto", "--", &format!("{}:7:1", file.display())]);
         assert_eq!(f.open("emacs", &f.project, &file).await, 422);
         assert_eq!(f.server.open(&json!({ "editor": "vscode", "root": f.project, "path": file, "line": 0 })).await, 400);
     }
@@ -524,7 +536,7 @@ mod tests {
         let worktree = f.server.directory.join("worktrees").join(thread);
         fs::create_dir_all(worktree.join("src")).unwrap();
         assert_eq!(f.open("vscode", &worktree, &worktree).await, 204);
-        assert_eq!(f.argv(), ["--wait", "--", worktree.to_str().unwrap()]);
+        assert_eq!(f.argv(3).await, ["--wait", "--", worktree.to_str().unwrap()]);
         let leases = || fs::read_to_string(f.server.directory.join(format!("worktree-cleanup/{thread}.json"))).unwrap();
         assert!(!leases().contains("\"editors\": []"), "{}", leases());
         while !leases().contains("\"editors\": []") {

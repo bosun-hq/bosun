@@ -743,9 +743,9 @@ fn read_pax_path(mut data: &[u8]) -> Result<Option<String>> {
         if length <= space + 1 || length > data.len() || data[length - 1] != b'\n' {
             return Err(malformed());
         }
-        let record = std::str::from_utf8(&data[space + 1..length - 1]).map_err(|_| malformed())?;
-        if let Some(value) = record.strip_prefix("path=") {
-            path = Some(value.to_owned());
+        // Other records are not used and may be binary: tar on a Mac stores extended attributes this way.
+        if let Some(value) = data[space + 1..length - 1].strip_prefix(b"path=") {
+            path = Some(std::str::from_utf8(value).map_err(|_| malformed())?.to_owned());
         }
         data = &data[length..];
     }
@@ -916,6 +916,17 @@ pub(crate) mod tests {
         assert_eq!(member("link", b'2'), Err("invalid"));
         assert_eq!(member("index.html", b'0'), Err("invalid"));
         assert_eq!(member(".env", b'0'), Err("denied"));
+        let with_record = |record: &[u8]| {
+            let mut tar = tar_header("PaxHeaders", "", record.len(), b'x').to_vec();
+            tar.extend_from_slice(record);
+            tar.resize(tar.len().next_multiple_of(BLOCK), 0);
+            tar.extend_from_slice(&good);
+            validate_site_tar(&tar).map_err(|err| err.message)
+        };
+        assert_eq!(with_record(b"16 com.apple=\xff\x00\n"), Ok(("index.html".into(), 1)));
+        assert_eq!(with_record(b"16 com.apple=\xff\x00\n19 path=start.html\n"), Ok(("start.html".into(), 1)));
+        assert_eq!(with_record(b"10 path=\xff\n"), Err("Malformed PAX header.".into()));
+        assert!(with_record(b"14 path=../up\n").unwrap_err().contains("unsafe"));
         let mut broken = good.clone();
         broken[0] ^= 1;
         assert!(validate_site_tar(&broken).unwrap_err().message.contains("checksum"));
