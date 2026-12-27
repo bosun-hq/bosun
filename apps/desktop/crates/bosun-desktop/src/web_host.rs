@@ -1366,6 +1366,9 @@ enum DesktopBridgeAction {
         #[serde(default)]
         subtasks: Option<bool>,
     },
+    ReplaceMachines {
+        changes: bosun_client_core::Replacements,
+    },
     TestStorage {
         #[serde(default)]
         draft: Option<bosun_client_core::S3Draft>,
@@ -2154,6 +2157,7 @@ async fn handle_bridge_action(
         DesktopBridgeAction::LeaveAccountForLocalUse => ClientAction::LeaveAccountForLocalUse,
         DesktopBridgeAction::UnlockEarlierSignIn => ClientAction::UnlockEarlierSignIn,
         DesktopBridgeAction::SetUsageLimitChoice { on_limit, subtasks } => ClientAction::SetUsageLimitChoice { on_limit, subtasks },
+        DesktopBridgeAction::ReplaceMachines { changes } => ClientAction::ReplaceMachines(changes),
         DesktopBridgeAction::TestStorage { draft, rotate_only } => ClientAction::TestStorage { draft, rotate_only },
         DesktopBridgeAction::SaveStorage { draft, rotate_only } => ClientAction::SaveStorage { draft, rotate_only },
         DesktopBridgeAction::SwitchStorage { enabled } => ClientAction::SwitchStorage { enabled },

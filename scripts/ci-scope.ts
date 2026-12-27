@@ -62,7 +62,7 @@ export function selectLanes(files: readonly string[]): Lane[] {
   return allLanes.filter(lane => files.some(file => !file.endsWith(".md") && within(file, lanes[lane])));
 }
 
-const desktopSync = /^tests\/integration\/desktop-(mobile-sync|rust-relay|sign-in)-live\.test\.ts$/;
+const desktopSync = /^tests\/integration\/desktop-(mobile-sync|reinstall|rust-relay|sign-in)-live\.test\.ts$/;
 
 const rustDaemon = /^tests\/integration\/(rust-daemon-[a-z-]+|desktop-rust-(direct|invite|snapshots))\.test\.ts$/;
 

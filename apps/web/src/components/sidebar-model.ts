@@ -307,15 +307,17 @@ function matchesWords(t: ThreadSummary, query: string, machineName: string | und
 }
 
 /** Archived threads have no state to filter by, so only the machine and the typed words count. */
-export function shownArchivedThreads(threads: readonly ThreadSummary[], machines: readonly Machine[], filter: Pick<SidebarFilterState, "query" | "machineId">): ThreadSummary[] {
+export function shownArchivedThreads(threads: readonly ThreadSummary[], machines: readonly Machine[], filter: Pick<SidebarFilterState, "query" | "machineId">, replaced?: ReadonlyMap<MachineId, Machine>): ThreadSummary[] {
   return threads.filter(t => t.archived && !t.parentThreadId &&
-    (!filter.machineId || t.location.machineId === filter.machineId) &&
+    (!filter.machineId || t.location.machineId === filter.machineId || replaced?.get(t.location.machineId)?.id === filter.machineId) &&
     matchesWords(t, filter.query, machines.find(m => m.id === t.location.machineId)?.name));
 }
 
 export function buildSidebarGroups(input: {
   threads: readonly ThreadSummary[];
   machines: readonly Machine[];
+  /** The current machine of each old enrollment. Its threads are history of that machine. */
+  replaced?: ReadonlyMap<MachineId, Machine>;
   subtasksByParent: ReadonlyMap<ThreadId, readonly SubtaskItem[]>;
   filter: SidebarFilterState;
   expandedGroups: ReadonlySet<string>;
@@ -324,7 +326,7 @@ export function buildSidebarGroups(input: {
   /** Lets a project group open its page, and keeps work under the project whose main chat started it. */
   homes?: ProjectHomes;
 }): SidebarGroup[] {
-  const { filter, machines, subtasksByParent, expandedGroups, selectedId } = input;
+  const { filter, machines, subtasksByParent, expandedGroups, selectedId, replaced = new Map<MachineId, Machine>() } = input;
   const limit = input.groupLimit ?? DEFAULT_GROUP_LIMIT;
   const machineMap = new Map(machines.map(m => [m.id, m]));
   const statusOf = (t: ThreadSummary) => threadTaskStatus(t, subtasksByParent.get(t.id) ?? []);
@@ -333,7 +335,7 @@ export function buildSidebarGroups(input: {
   const hasFilter = hasQuery || filter.machineId !== null || filter.status !== "all";
 
   const filtered = input.threads.filter(t => {
-    if (filter.machineId && t.location.machineId !== filter.machineId) return false;
+    if (filter.machineId && t.location.machineId !== filter.machineId && replaced.get(t.location.machineId)?.id !== filter.machineId) return false;
     const st = statusOf(t);
     if (!matchesStatusFilter(st, filter.status)) return false;
     if (filter.status === "all" && filter.groupBy !== "status" && !hasQuery && t.id !== selectedId && isPutAside(t, st)) return false;
@@ -371,14 +373,21 @@ export function buildSidebarGroups(input: {
     return groups;
   }
 
+  const historyKey = (now: Machine) => `history:${now.id}`;
+  const historyLine = (now: Machine, count: number) => `${now.rawName ?? now.name} 重装前 · ${count} 个会话`;
+
   if (filter.groupBy === "machine") {
     const byMachine = new Map<MachineId, ThreadSummary[]>();
     for (const t of filtered) {
-      const list = byMachine.get(t.location.machineId) ?? [];
+      const now = replaced.get(t.location.machineId);
+      const id = now ? historyKey(now) : t.location.machineId;
+      const list = byMachine.get(id) ?? [];
       list.push(t);
-      byMachine.set(t.location.machineId, list);
+      byMachine.set(id, list);
     }
     const keys = [...byMachine.keys()].sort((a, b) => {
+      const historyDiff = Number(a.startsWith("history:")) - Number(b.startsWith("history:"));
+      if (historyDiff !== 0) return historyDiff;
       const ma = machineMap.get(a);
       const mb = machineMap.get(b);
       const onlineDiff = Number(Boolean(mb?.online)) - Number(Boolean(ma?.online));
@@ -388,10 +397,17 @@ export function buildSidebarGroups(input: {
       return tb - ta || (ma?.name ?? a).localeCompare(mb?.name ?? b);
     });
     return keys.map(machineId => {
-      const key = `machine:${machineId}`;
-      const m = machineMap.get(machineId);
       const list = sortGroupThreads(byMachine.get(machineId)!, statusOf);
+      const now = replaced.get(list[0]!.location.machineId);
+      const key = now ? machineId : `machine:${machineId}`;
+      const m = machineMap.get(machineId);
       const folded = foldGroupThreads(list, statusOf, { expanded: hasQuery || expandedGroups.has(key), selectedId, limit });
+      if (now) {
+        return {
+          key, kind: "machine", name: "历史会话", machineIds: [...new Set(list.map(t => t.location.machineId))], presence: "none",
+          secondLine: historyLine(now, list.length), threads: list, ...folded, counts: countGroup(list, statusOf), showMachineOnRows: false, showProjectOnRows: true,
+        };
+      }
       return {
         key,
         kind: "machine",
@@ -417,6 +433,8 @@ export function buildSidebarGroups(input: {
     threads: ThreadSummary[];
     machineIds: Set<MachineId>;
     fallbackMachineName: string;
+    /** Threads outside of a project, from before this machine was set up again. */
+    history?: Machine;
   };
   const projects = buildProjectIndex(machines);
   const buckets = new Map<string, ProjectBucket>();
@@ -448,6 +466,13 @@ export function buildSidebarGroups(input: {
 
   for (const t of filtered) {
     const project = input.homes?.ofThread(t.id) ?? projects.resolve(t.location);
+    const now = replaced.get(t.location.machineId);
+    if (now && project.key.startsWith("scratch:")) {
+      const bucket = ensureBucket({ key: historyKey(now), name: "历史会话" }, t.location.machineId, t.location.machineName);
+      bucket.history = now;
+      bucket.threads.push(t);
+      continue;
+    }
     ensureBucket(project, t.location.machineId, t.location.machineName).threads.push(t);
   }
 
@@ -455,6 +480,7 @@ export function buildSidebarGroups(input: {
   if (!hasFilter) {
     for (const project of projects.registered) {
       for (const { machineId } of project.members) {
+        if (replaced.has(machineId)) continue;
         ensureBucket(project, machineId, machineMap.get(machineId)?.name ?? machineId);
       }
     }
@@ -471,6 +497,8 @@ export function buildSidebarGroups(input: {
     const aHas = a.threads.length > 0 ? 1 : 0;
     const bHas = b.threads.length > 0 ? 1 : 0;
     if (aHas !== bHas) return bHas - aHas;
+    const historyDiff = Number(Boolean(a.history)) - Number(Boolean(b.history));
+    if (historyDiff !== 0) return historyDiff;
     const aMax = a.threads.reduce((m, t) => Math.max(m, t.updatedAt), 0);
     const bMax = b.threads.reduce((m, t) => Math.max(m, t.updatedAt), 0);
     if (aMax !== bMax) return bMax - aMax;
@@ -479,7 +507,10 @@ export function buildSidebarGroups(input: {
 
   return ordered.map(bucket => {
     const list = sortGroupThreads(bucket.threads, statusOf);
-    const machineIds = [...bucket.machineIds];
+    const all = [...bucket.machineIds];
+    const current = all.filter(id => !replaced.has(id));
+    // An old enrollment is not another machine of the project.
+    const machineIds = current.length > 0 ? current : all;
     const singleMachineId = machineIds.length === 1 ? machineIds[0] : undefined;
     const folded = foldGroupThreads(list, statusOf, {
       expanded: hasQuery || expandedGroups.has(bucket.key),
@@ -488,10 +519,13 @@ export function buildSidebarGroups(input: {
     });
     let presence: "online" | "offline" | "none" = "none";
     let secondLine = "";
-    if (singleMachineId) {
+    if (current.length === 0 && all.length > 0) {
+      const now = replaced.get(all[0]!)!;
+      secondLine = historyLine(now, list.length);
+    } else if (singleMachineId) {
       const m = machineMap.get(singleMachineId);
       const mName = m?.name ?? bucket.fallbackMachineName;
-      presence = m ? (m.online ? "online" : "offline") : "none";
+      presence = m && !m.presenceUnknown ? (m.online ? "online" : "offline") : "none";
       secondLine = presence === "offline" ? `${mName} · 离线` : mName;
     } else if (machineIds.length > 1) {
       const onlineCount = machineIds.filter(id => machineMap.get(id)?.online).length;
@@ -508,14 +542,14 @@ export function buildSidebarGroups(input: {
       kind: "project",
       name: bucket.name,
       ...(bucket.home ? { home: bucket.home } : {}),
-      ...(singleMachineId ? { machineId: singleMachineId } : {}),
+      ...(singleMachineId && !bucket.history ? { machineId: singleMachineId } : {}),
       machineIds,
       presence,
       secondLine,
       threads: list,
       ...folded,
       counts: countGroup(list, statusOf),
-      showMachineOnRows: machineIds.length > 1,
+      showMachineOnRows: !bucket.history && all.length > 1,
       showProjectOnRows: false,
     };
   });

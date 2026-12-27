@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type SetStateAction } from "react";
-import { addQuote, type DraftQuote, type PendingAttachment, type ThreadId } from "@bosun/client-core";
+import { addQuote, type DraftQuote, type DraftTarget, type PendingAttachment, type ThreadId } from "@bosun/client-core";
 
 export interface WorkspacePane {
   id: string;
@@ -23,6 +23,8 @@ export interface PaneDraftState {
   text: string;
   attachments: PendingAttachment[];
   quotes: DraftQuote[];
+  /** What a draft without a conversation is meant for. */
+  target?: DraftTarget | undefined;
 }
 
 interface ScopedWorkspaceState {
@@ -127,8 +129,19 @@ export function joinDrafts(first: PaneDraftState, second: PaneDraftState): PaneD
     text: [...new Set([first.text, second.text])].filter(t => t.trim()).join("\n\n"),
     attachments: [...first.attachments, ...second.attachments],
     quotes: second.quotes.reduce(addQuote, first.quotes),
+    ...(second.target ?? first.target ? { target: second.target ?? first.target } : {}),
   };
 }
+
+/** Whether two drafts were written for the same place, model and permission. */
+export const sameTarget = (a: DraftTarget | undefined, b: DraftTarget | undefined): boolean => {
+  const key = (t: DraftTarget | undefined) => t && JSON.stringify([
+    t.machineId, t.projectId, t.scratch, t.choice?.runtimeId, t.choice?.model, t.permissionMode, t.workspace, t.base, t.worktree]);
+  return key(a) === key(b);
+};
+
+export const isEmptyDraft = ({ text, attachments, quotes }: PaneDraftState): boolean =>
+  !text.trim() && attachments.length === 0 && quotes.length === 0;
 
 /** Panes that close leave what was typed in them to another one. */
 function handDraftsOver(

@@ -7,7 +7,9 @@ import { MachinePermissions } from "../components/MachinePermissions.tsx";
 import { RemoveDialog, RenameDialog, UninstallDialog, useRemovals } from "./device-dialogs.tsx";
 import { RestartService } from "./ThisComputer.tsx";
 import { Row, Section, StateDot } from "./parts.tsx";
-import { useMachineRoster } from "../state/machine-roster.ts";
+import { ReplacementQuestion } from "../components/ReplacementQuestion.tsx";
+import { answerQuestion } from "../state/machine-replacements.ts";
+import { replacementsOf, useMachineRoster } from "../state/machine-roster.ts";
 import "../styles/settings.css";
 
 export const CLEANUP_CHOICES: readonly ChoiceOption<WorkspaceCleanupAfter>[] = [
@@ -49,7 +51,8 @@ export function MachinePage({ source, machine, onOpenProjects }: {
         <Button testId="settings-machine-rename" label="重命名" variant="tertiary" compact disabled={!reachable} onClick={() => setDialog("rename")} />
       )}
     </header>
-    {old && <OldMachine old={old} onRestore={() => restore(machine.id)} />}
+    {old && <OldMachine source={source} old={old} onRestore={() => restore(machine.id)} />}
+    <ReplacementQuestion source={source} about={machine.id} />
     {machine.isLocal && !machine.online && !machine.presenceUnknown && <RestartService source={source} />}
     {onOpenProjects && (
       <Section title="工作区">
@@ -87,7 +90,7 @@ export function MachinePage({ source, machine, onOpenProjects }: {
 }
 
 /** Why a machine is left out of the lists, and the way back when the user hid it. */
-function OldMachine({ old, onRestore }: { old: InactiveMachine; onRestore: () => void }) {
+function OldMachine({ source, old, onRestore }: { source: BosunDataSource; old: InactiveMachine; onRestore: () => void }) {
   const joined = old.reason === "superseded" ? old.by.name : undefined;
   const unknown = old.machine.presenceUnknown;
   if (old.reason === "left") {
@@ -103,14 +106,28 @@ function OldMachine({ old, onRestore }: { old: InactiveMachine; onRestore: () =>
   return (
     <div className="set-old" data-testid={joined ? "settings-machine-superseded-banner" : "settings-machine-retired-banner"}>
       <div>
-        <b>{joined ? `已自动归并至在线机器 ${joined}` : `此离线设备已停用并隐藏${unknown ? "（在线状态未知）" : ""}`}</b>
+        <b>{joined ? `已归并至 ${joined}` : `此离线设备已停用并隐藏${unknown ? "（在线状态未知）" : ""}`}</b>
         <p>{joined
-          ? `该离线记录与 ${joined} 共享已校验的物理日志来源，已从在线数量与实时额度中归并；历史对话与用量已保留。`
+          ? `${replacementsOf(source).get(old.machine.id)?.sure ? `你确认过这是 ${joined} 重装前的注册。` : `该离线记录与 ${joined} 共享已校验的物理日志来源。`}它已从在线数量与实时额度中归并；历史对话与用量已保留，账号权限也没有撤销。`
           : unknown
             ? "当前无法确认该设备是否在线；它已从在线数量与实时额度中隐藏，历史对话与用量仍完整保留。"
             : "该设备不再计入在线数量或实时额度离线提示，历史对话与用量仍完整保留。"}</p>
       </div>
+      {old.reason === "superseded" && <SplitMachine source={source} old={old} />}
       {!joined && <Button testId="settings-machine-restore" label="恢复显示" compact onClick={onRestore} />}
     </div>
   );
+}
+
+/** Takes back that two enrollments are one machine. */
+export function SplitMachine({ source, old }: { source: BosunDataSource; old: Extract<InactiveMachine, { reason: "superseded" }> }) {
+  const [state, setState] = useState<"busy" | "failed">();
+  if (!source.canReplaceMachines?.()) return null;
+  return <>
+    <Button testId="settings-machine-split" label="不是同一台，恢复显示" busyLabel="正在保存…" compact busy={state === "busy"} onClick={() => {
+      setState("busy");
+      answerQuestion(source, old.machine.id, old.by.id, false).then(() => setState(undefined), () => setState("failed"));
+    }} />
+    {state === "failed" && <ErrorLine>没有保存成功，请重试。</ErrorLine>}
+  </>;
 }

@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ChevronLeft, PanelLeft, Plus, X } from "lucide-react";
 import {
+  isReachable,
+  preferredMachine,
   detectWebPushEnvironment,
   type BosunDataSource,
   type Machine,
@@ -242,9 +244,7 @@ export function DesktopSettingsPage({
   const activeMachine: Machine | undefined =
     // An old machine has only its own page.
     (selectedMachineId ? (currentPage === "machines" ? roster.all : machines).find(m => m.id === selectedMachineId) : undefined) ??
-    machines.find(m => m.isLocal && m.online) ??
-    machines.find(m => m.isLocal) ??
-    machines[0];
+    preferredMachine(machines);
   const loginMethods = currentPage === "account" && showLoginMethods ? source.loginMethods : undefined;
   const thisComputer = roster.all.find(m => m.isLocal);
   const localPending = localMachinePending(source);
@@ -386,7 +386,7 @@ export function DesktopSettingsPage({
                                       setSection("machines");
                                     }}
                                   >
-                                    <StateDot on={m.online} />
+                                    <StateDot on={isReachable(m)} />
                                     <span
                                       className="truncate"
                                       style={{

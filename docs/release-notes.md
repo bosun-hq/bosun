@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A computer that was set up again is listed once. Its old enrollment leaves the device lists and the choices for new work on every client of the account, and its conversations stay as history under the current machine. Where Bosun cannot tell by itself, it asks once. No server update is needed; clients of an earlier version keep listing both.
+- What was written for a new conversation keeps its machine, project, agent, model and permission. If one of them is gone, Bosun asks for a new choice instead of sending elsewhere.
 - `bosun-api` and `bosun-relay` can run as several replicas and be updated without interruption when they share a Redis. The first deployment that adds Redis must stop the old API before the new one starts. See [Running several replicas](high-availability.md#first-change-from-a-single-instance).
 - Streamed replies no longer fall behind when PostgreSQL is some distance away from the API. The API used to run several queries for each part of a reply. Storing messages and commands, and opening a conversation, need fewer round trips as well.
 - The API closes a connection for too many pending messages at 256 instead of 32, and the daemon sends a backlog in parts, so a machine with many unsent results no longer reconnects in a loop.

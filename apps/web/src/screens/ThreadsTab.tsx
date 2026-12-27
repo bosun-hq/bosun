@@ -12,7 +12,9 @@ import {
   type ThreadId,
   type ThreadSummary,
 } from "@bosun/client-core";
-import { ThreadListState, useLoadPhase } from "../components/Loading.tsx";
+import { ReplacementQuestion } from "../components/ReplacementQuestion.tsx";
+import { useMachineRoster } from "../state/machine-roster.ts";
+import { MoreThreadsLoading, ThreadListState, useLoadPhase } from "../components/Loading.tsx";
 import { isPutAside, threadTaskStatus, waitingByProject, waitingOf } from "../components/sidebar-model.ts";
 import { projectActivity, ProjectRow } from "../components/ProjectNav.tsx";
 import { SearchInput } from "../components/FormControls.tsx";
@@ -169,6 +171,7 @@ export function ThreadsTab({
   const connecting = connection === "connecting" || connection === "reconnecting";
   const lost = useLoadPhase(connecting) === "slow" || connection === "offline";
   const threads = source.threads().filter(t => !t.parentThreadId && !homes.ofChat(t.id));
+  const { replaced } = useMachineRoster(source);
   const archivedCount = threads.filter(t => t.archived).length;
   const activity = projectActivity(buildWorkTasks(workTaskInput(source)), homes, waitingByProject(waitingOf(source), homes, source.incomingTasks?.()));
 
@@ -220,6 +223,8 @@ export function ThreadsTab({
 
   const later = (t: ThreadSummary) => isPutAside(t, threadTaskStatus(t));
   const rest = shown.filter(t => !waits(t) && !later(t));
+  /** From before its machine was set up again, and not in a project, as in the sidebar. */
+  const past = (t: ThreadSummary) => t.location.workspaceMode === "scratch" && replaced.has(t.location.machineId);
   const projects = showArchived ? [] : homes.list.filter(h => inProject(h) && matches(h.name));
   const rows = (list: readonly ThreadSummary[]) => list.map(t => threadRow(t));
   const groups: { key: string; name: string; projects: readonly ProjectHome[]; rows: readonly Row[] }[] = showArchived
@@ -229,7 +234,8 @@ export function ThreadsTab({
         { key: "pinned", name: "置顶", projects: projects.filter(h => h.pinned), rows: rows(rest.filter(t => t.pinned)) },
         { key: "running", name: "进行中", projects: [], rows: rows(rest.filter(t => !t.pinned && t.running)) },
         { key: "projects", name: "项目", projects: projects.filter(h => !h.pinned), rows: [] },
-        { key: "sessions", name: "最近", projects: [], rows: rows(rest.filter(t => !t.pinned && !t.running)) },
+        { key: "sessions", name: "最近", projects: [], rows: rows(rest.filter(t => !t.pinned && !t.running && !past(t))) },
+        { key: "history", name: "历史会话", projects: [], rows: rows(rest.filter(t => !t.pinned && !t.running && past(t))) },
         { key: "todo", name: "待做", projects: [], rows: rows(shown.filter(t => !waits(t) && later(t))) },
       ];
   const filled = groups.filter(g => g.projects.length + g.rows.length > 0);
@@ -297,6 +303,8 @@ export function ThreadsTab({
       )}
 
       <div className="scroll-body bosun-home__scroll">
+        <ReplacementQuestion source={source} />
+        {filled.length > 0 && <MoreThreadsLoading source={source} />}
         {filled.length === 0 ? (
           <ThreadListState
             source={source}

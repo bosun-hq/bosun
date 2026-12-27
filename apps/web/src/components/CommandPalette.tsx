@@ -466,7 +466,7 @@ export function CommandPalette({
   // Machine-scoped projects: projects with identical name or ID on different machines NEVER mix or disappear!
   const allProjects = useMemo<PaletteProjectHit[]>(() => {
     const map = new Map<string, PaletteProjectHit>();
-    for (const m of machines) {
+    for (const m of listedMachines) {
       for (const p of m.projects) {
         const pKey = projectKeyOf(m.id, p.id, p.name);
         if (!map.has(pKey)) {
@@ -515,7 +515,7 @@ export function CommandPalette({
         a.name.localeCompare(b.name) ||
         a.machineName.localeCompare(b.machineName),
     );
-  }, [machines, threads, machineMap, includeArchived]);
+  }, [listedMachines, threads, machineMap, includeArchived]);
 
   const projectNameCounts = useMemo(() => {
     const counts = new Map<string, number>();

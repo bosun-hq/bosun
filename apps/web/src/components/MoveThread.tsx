@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Check, X } from "lucide-react";
 import {
+  isReachable,
   buildModelChoice,
   formatRelativeTime,
   isMachineOffline,
@@ -85,7 +86,7 @@ function findTargets(source: BosunDataSource, homes: ProjectHomes, thread: Threa
   const remote = projectId ? projectRemote([{ machineId, projectId }], machines) ?? projectRemote(members, machines) : undefined;
   const targets = projectPlaces(members, machinesInUse(source)).filter(p => p.machine.id !== machineId).map(({ machine, projectId: there }): Target => {
     const able = Boolean(machine.supportsThreadMove && (thread.role !== "project" || machine.supportsProjectChat));
-    const online = connected && machine.online;
+    const online = connected && isReachable(machine);
     // Without a remote address, the whole repository travels with the thread.
     const missing = Boolean(remote && !there);
     return {

@@ -92,6 +92,8 @@ mod account_choices;
 mod account_rows;
 mod account_settings;
 mod device_profiles;
+mod machine_replacements;
+pub use machine_replacements::{MachineReplacement, Replacements};
 mod device_removal;
 mod direct;
 mod ended_threads;
@@ -746,6 +748,8 @@ pub enum ClientAction {
     MoveSubtask(SubtaskMove),
     /// What the account wants to happen at a usage limit. A field that is absent stays as it is.
     SetUsageLimitChoice { on_limit: Option<String>, subtasks: Option<bool> },
+    /// Decisions about old enrollments of a computer, by their id.
+    ReplaceMachines(Replacements),
     /// Writes, reads and deletes a small object in the bucket of `draft`, or in the saved one.
     TestStorage { draft: Option<S3Draft>, rotate_only: bool },
     /// Keeps files in this bucket from now on. With `rotate_only`, only its keys change.
@@ -1114,6 +1118,7 @@ impl std::fmt::Debug for ClientAction {
                 .field("on_limit", on_limit)
                 .field("subtasks", subtasks)
                 .finish(),
+            Self::ReplaceMachines(changes) => f.debug_tuple("ReplaceMachines").field(changes).finish(),
             Self::TestStorage { .. } => f.write_str("TestStorage"),
             Self::SaveStorage { .. } => f.write_str("SaveStorage"),
             Self::SwitchStorage { enabled } => f.debug_struct("SwitchStorage").field("enabled", enabled).finish(),
@@ -2287,6 +2292,7 @@ struct EngineData {
     switch_answer: Option<oneshot::Sender<bool>>,
     device_profiles: device_profiles::DeviceProfiles,
     account_choices: account_choices::AccountChoices,
+    machine_replacements: machine_replacements::MachineReplacements,
     storage_log: user_storage::StorageLog,
     /// The single in-progress browser OAuth sign-in, if any.
     pending_oauth: Option<PendingOAuthSignIn>,
@@ -2472,6 +2478,7 @@ impl ClientEngine {
                 snapshots: Default::default(),
                 device_profiles: Default::default(),
                 account_choices: Default::default(),
+                machine_replacements: Default::default(),
             storage_log: Default::default(),
                 pending_account_session: None,
                 switch_answer: None,
@@ -2804,6 +2811,7 @@ impl ClientEngine {
                 agent_setup_done: first_run.agent_setup_done,
                 account_switch: None,
                 usage_limit: None,
+                machine_replacements: Default::default(),
                 storage: None,
                 pending_account: first_run.pending_account,
                 default_workspace_mode: WorkspaceMode::Worktree,
@@ -2880,6 +2888,7 @@ impl ClientEngine {
             snapshots: Default::default(),
             device_profiles: Default::default(),
             account_choices: Default::default(),
+            machine_replacements: Default::default(),
             storage_log: Default::default(),
             pending_account_session: None,
             switch_answer: None,
@@ -6770,6 +6779,10 @@ impl ClientEngine {
                 self.set_usage_limit_choice(on_limit.as_deref(), subtasks).await?;
                 Ok(ActionOutcome::Ok)
             }
+            ClientAction::ReplaceMachines(changes) => {
+                self.replace_machines(changes).await?;
+                Ok(ActionOutcome::Ok)
+            }
             ClientAction::TestStorage { draft, rotate_only } => Ok(self.test_storage(draft, rotate_only).await),
             ClientAction::SaveStorage { draft, rotate_only } => {
                 self.save_storage(draft, rotate_only).await?;
@@ -7033,6 +7046,8 @@ impl ClientEngine {
             d.snapshots = Default::default();
             d.device_profiles = Default::default();
             d.account_choices = Default::default();
+            d.machine_replacements = Default::default();
+            d.state.settings.machine_replacements = Default::default();
             d.state.settings.usage_limit = None;
             d.storage_log = Default::default();
             d.state.settings.storage = None;
@@ -10340,7 +10355,7 @@ fn drain_verified_discoveries(d: &mut EngineData, store_mutex: &Mutex<Option<Loc
             d.verified_disc_envelopes.insert(env.author.clone(), raw);
             persisted_changed = true;
         }
-        apply_verified_discovery_inventory(d, &env.author, &inventory);
+        apply_verified_discovery_inventory(d, &env.author, &env.key, &inventory);
     }
     if persisted_changed {
         let acc = active_account_id(d);
@@ -10405,7 +10420,7 @@ fn reported_usage(row: &Value) -> Option<Value> {
     (!parts.is_empty()).then_some(Value::Object(parts))
 }
 
-fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inventory: &Value) {
+fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, account_key: &str, inventory: &Value) {
     let name = inventory
         .get("name")
         .and_then(Value::as_str)
@@ -10678,6 +10693,7 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
         supports_thread_move: inventory.get("threadMove").and_then(Value::as_bool) == Some(true),
         discovered: inventory.get("discovered").cloned(),
         permission_cap: machine_cap,
+        usage_key: machine_usage.is_some().then(|| account_key.to_owned()),
         usage: machine_usage,
         workspace_cleanup: inventory
             .pointer("/workspaceCleanup/after")
@@ -11916,6 +11932,8 @@ fn restore_verified_state_from_store(
         }
     }
 
+    machine_replacements::restore(d, store.get_setting(Some(account_id), machine_replacements::SETTING_KEPT)?);
+
     // 3. Re-verify persisted encrypted `disc` envelopes via `verify_and_open_discovery`.
     if devs_ok
         && let (Some(list), Some(keyring)) = (d.device_list.as_ref(), d.keyring.as_ref())
@@ -11935,7 +11953,7 @@ fn restore_verified_state_from_store(
         for (env, inv, raw) in restored_discs {
             d.latest_discovery_seq.insert(env.author.clone(), env.seq);
             d.verified_disc_envelopes.insert(env.author.clone(), raw);
-            apply_verified_discovery_inventory(d, &env.author, &inv);
+            apply_verified_discovery_inventory(d, &env.author, &env.key, &inv);
         }
     }
 

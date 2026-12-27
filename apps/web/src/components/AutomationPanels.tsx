@@ -41,6 +41,7 @@ import {
 import { ChoiceSelect } from "./FormControls.tsx";
 import { SegmentedControl } from "./Primitives.tsx";
 import { ActionForm, ActionButton } from "./kit.tsx";
+import { useMachineRoster } from "../state/machine-roster.ts";
 
 const WAKE_RECONCILE_COALESCE_MS = 1_000;
 const WAKE_DUE_GRACE_MS = 500;
@@ -1128,7 +1129,9 @@ export function WakeAndWebhookPanel({
   useWakeListReconciler(source, jobs);
   const webhooks = source.webhookBindings?.() ?? [];
   const allThreads = source.threads();
-  const topThreads = allThreads.filter(t => !t.parentThreadId);
+  const { replaced } = useMachineRoster(source);
+  // An old enrollment would never act on it.
+  const topThreads = allThreads.filter(t => !t.parentThreadId && !replaced.has(t.location.machineId));
   const threads = topThreads.length > 0 ? topThreads : allThreads;
   const machines = source.machines();
   const wakeSupported = Boolean(source.scheduleWake);

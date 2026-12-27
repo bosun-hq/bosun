@@ -6,6 +6,7 @@ use bosun_protocol::{ArtifactKind, PermissionMode, RuntimeId, WorkStatus, Worksp
 use serde::{Deserialize, Serialize};
 
 use crate::editor::EditorId;
+use crate::engine::Replacements;
 
 /// Account / session authentication state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,6 +182,9 @@ pub struct MachineView {
     pub permission_cap: Option<PermissionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<serde_json::Value>,
+    /// The account key that the ids of its log sources were made under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_key: Option<String>,
     /// How long finished worktrees are kept (`off`, `1h`, `2h`, `6h`, `24h`), as the machine reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_cleanup: Option<String>,
@@ -1171,6 +1175,9 @@ pub struct SettingsView {
     /// Absent until the settings of the account were read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_limit: Option<UsageLimitChoice>,
+    /// Which old enrollments of a computer a newer one replaced.
+    #[serde(default, skip_serializing_if = "Replacements::is_empty")]
+    pub machine_replacements: Replacements,
     /// Absent until the settings of the account were read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<StorageView>,

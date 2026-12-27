@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { unsentStart } from "../screens/NewThreadScreen.tsx";
 import { ChevronDown, FileText, Folder, Plus, X } from "lucide-react";
 import {
+  isReachable,
   createPendingAttachmentFromFile,
   defaultMachine,
   EMPTY_PROJECT_CONTEXT,
@@ -35,7 +36,7 @@ export function NewProjectDialog({
   onCreated: (threadId: ThreadId) => void;
 }) {
   const all = machinesInUse(source);
-  const machines = all.filter(m => m.online);
+  const machines = all.filter(isReachable);
   const [name, setName] = useState("");
   const [goal, setGoal] = useState("");
   const [machineId, setMachineId] = useState(() => defaultMachine([], machines)?.id ?? "");
@@ -238,7 +239,7 @@ export function NewProjectDialog({
                   ariaLabel="机器"
                   testId="new-project-machine"
                   value={machineId}
-                  options={all.map(m => ({ value: m.id, label: m.online ? m.name : `${m.name}（离线）`, disabled: !m.online }))}
+                  options={all.map(m => ({ value: m.id, label: m.online ? m.name : `${m.name}（离线）`, disabled: !isReachable(m) }))}
                   onChange={id => {
                     setMachineId(id);
                     if (id !== machineId) setFolderId(null);

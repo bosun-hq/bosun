@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Plus, X } from "lucide-react";
 import {
+  isReachable,
   runtimeMeta,
   PERMISSION_MODE_META,
   startingMode,
@@ -51,7 +52,7 @@ export interface OrchestrationPlan {
 
 /** Online machines that have at least one registered project (exact `TaskOrchestrator.tsx:53`). */
 export function orchestratableMachines(machines: readonly Machine[]): Machine[] {
-  return machines.filter(m => m.online && m.projects.length > 0);
+  return machines.filter(m => isReachable(m) && m.projects.length > 0);
 }
 
 /** Visible runnable runtimes on `machine` (`installed && enabled && logged_in && healthy`). */
@@ -356,7 +357,7 @@ export function TaskOrchestratorModal({
     const resolvedWorkers: OrchestrationWorkerSpec[] = [];
     for (let idx = 0; idx < workers.length; idx++) {
       const w = workers[idx]!;
-      const targetMachine = liveMachines.find(m => m.id === w.machineId && m.online);
+      const targetMachine = liveMachines.find(m => m.id === w.machineId && isReachable(m));
       if (!targetMachine) {
         setError(`子任务 ${idx + 1} 的目标机器当前离线或不可用，请重新选择。`);
         return;

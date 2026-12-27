@@ -4,8 +4,10 @@ import type { ThreadId } from "@bosun/client-core";
 
 export interface LocalNotificationBanner {
   id: string;
-  threadId: ThreadId;
-  itemId: string;
+  threadId?: ThreadId;
+  itemId?: string;
+  /** The draft of a new conversation that has the text again. */
+  draftKey?: string;
   title: string;
   body: string;
   /** Says what is asked for, without the command or the question itself. */
@@ -113,18 +115,18 @@ export function NotificationBanners({
               >
                 查看
               </button>
-              <button
+              {banner.itemId !== undefined && <button
                 type="button"
                 className="btn btn--ghost btn--sm"
                 style={{ minHeight: 26, padding: "0 8px", fontSize: 12 }}
                 data-testid={`notify-banner-mute:${banner.id}`}
                 onClick={() => {
-                  onMuteThread(banner.threadId);
+                  onMuteThread(banner.threadId!);
                   onDismiss(banner.id);
                 }}
               >
                 静音此对话
-              </button>
+              </button>}
             </div>
           </div>
         );

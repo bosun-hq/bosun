@@ -9,9 +9,10 @@ export const UNNAMED = "未命名设备";
 
 /**
  * Splits what the account lists into the devices a person knows, and leftovers of earlier sign-ins:
+ * enrollments of a machine that has a newer one,
  * clients that are not there and have no name, or the name of a newer entry. Nothing is removed.
  */
-export function splitDevices(active: readonly DeviceRosterItem[]): { shown: DeviceRosterItem[]; old: DeviceRosterItem[] } {
+export function splitDevices(active: readonly DeviceRosterItem[], replaced: Pick<ReadonlySet<string>, "has"> = new Set()): { shown: DeviceRosterItem[]; old: DeviceRosterItem[] } {
   const shown: DeviceRosterItem[] = [];
   const old: DeviceRosterItem[] = [];
   for (const dev of active) {
@@ -28,7 +29,7 @@ export function splitDevices(active: readonly DeviceRosterItem[]): { shown: Devi
             other.platform === dev.platform &&
             (other.current || other.online === true || other.addedAt > dev.addedAt),
         ));
-    (leftover ? old : shown).push(dev);
+    (leftover || replaced.has(dev.device) ? old : shown).push(dev);
   }
   return { shown, old };
 }

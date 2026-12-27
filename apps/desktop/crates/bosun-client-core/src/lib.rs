@@ -51,6 +51,7 @@ pub use editor::{
     probe_local_daemon, start_bundled_bosun_daemon, start_local_daemon_service,
 };
 pub use engine::{
+    MachineReplacement, Replacements,
     ActionOutcome, SiteArchive, ClientAction, ClientEngine, CreateThreadRequest, DirectEvent, DirectRequest, DirectoryAction, EngineError, ForkSettlement,
     LimitResume, ThreadFork,
     SubtaskMove, SuccessorRequest, TaskChange, ThreadMovePhase,

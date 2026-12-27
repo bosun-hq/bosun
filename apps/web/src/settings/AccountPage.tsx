@@ -6,6 +6,7 @@ import {
 import { Bullets, Button, ErrorLine, Field, Modal, MoreMenu, TextButton, type MenuEntry } from "../components/kit.tsx";
 import { Icon } from "../components/Icon.tsx";
 import { BottomSheet } from "../components/Primitives.tsx";
+import { useMachineRoster } from "../state/machine-roster.ts";
 import { OldDevices, splitDevices, UNNAMED } from "../components/AccountDevices.tsx";
 import { Section, StateDot } from "./parts.tsx";
 import { Group, ValueRow } from "./phone-kit.tsx";
@@ -51,7 +52,7 @@ export function AccountPage({ source, onSignOut, onAddDevice, onOpenLoginMethods
 
   const { removalOf, remove } = useRemovals(source);
 
-  const { shown, old } = splitDevices(devices.filter(d => d.revokedAt === undefined));
+  const { shown, old } = splitDevices(devices.filter(d => d.revokedAt === undefined), useMachineRoster(source).replaced);
   const groups = [
     { id: "clients", title: "客户端", items: shown.filter(d => d.role === "client") },
     { id: "machines", title: "机器", items: shown.filter(d => d.role === "machine") },

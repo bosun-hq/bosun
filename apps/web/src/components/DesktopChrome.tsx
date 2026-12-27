@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Columns2, Layers } from "lucide-react";
 import {
+  isReachable,
+  preferredMachine,
   buildWorkTasks,
   workTaskInput,
   type ProjectHome,
@@ -25,9 +27,10 @@ import {
   modelText,
   buildProjectHomes,
 } from "@bosun/client-core";
+import { ReplacementQuestion } from "./ReplacementQuestion.tsx";
 import { Icon } from "./Icon.tsx";
 import { ThreadMenuButton, ThreadRowShell } from "./ThreadMenu.tsx";
-import { ThreadListState, useLoadPhase } from "./Loading.tsx";
+import { MoreThreadsLoading, ThreadListState, useLoadPhase } from "./Loading.tsx";
 import { useThreadActions } from "./ThreadActions.tsx";
 import { SearchInput } from "./FormControls.tsx";
 import { SegmentedControl } from "./Primitives.tsx";
@@ -318,8 +321,12 @@ export function DesktopSidebar({
   };
 
   const macInset = isMacDesktopBridge();
-  const machines = source.machines();
-  const machineMap = useMemo(() => new Map(machines.map(m => [m.id, m])), [machines]);
+  // An old machine that is hidden is not counted or offered. Its threads stay.
+  const { active: listedMachines, all: machines, inactiveOf, replaced } = useMachineRoster(source);
+  // Whatever the old enrollment was called, the list of machines says who is who.
+  const machineMap = new Map(machines.map(m => [m.id, m]));
+  // A filter for a machine that is not listed any more would hide the sessions of the current one.
+  if (machineFilter && inactiveOf(machineFilter)) setMachineFilter(null);
   const threads = source.threads();
   const attention = source.attentionItems();
   const subtasks = source.subtasks();
@@ -328,23 +335,22 @@ export function DesktopSidebar({
 
   const subtasksByParent = useMemo(() => subtasksOfThreads(subtasks, threads), [subtasks, threads]);
 
-  // An old machine that is hidden is not counted or offered. Its threads stay.
-  const { active: listedMachines, inactiveOf } = useMachineRoster(source);
-  const onlineMachines = listedMachines.filter(m => m.online).length;
+  const onlineMachines = listedMachines.filter(isReachable).length;
   const lowQuotaWarning = usage.limits.some(
     l => !inactiveOf(l.machineId) && (l.limited || (l.kind === "percent" && l.remainingPct !== undefined && l.remainingPct <= 15)),
   );
 
   const activeThreads = useMemo(() => threads.filter(t => !t.archived && !t.parentThreadId && !homes.ofChat(t.id)), [threads, homes]);
   const archivedThreads = useMemo(
-    () => shownArchivedThreads(threads, machines, { query: filterText, machineId: machineFilter }),
+    () => shownArchivedThreads(threads, machines, { query: filterText, machineId: machineFilter }, replaced),
     [threads, machines, filterText, machineFilter],
   );
   const archivedTotal = useMemo(() => threads.filter(t => t.archived && !t.parentThreadId).length, [threads]);
   const archivedShown = archivedOpen || (activeRoute === "threads" && archivedThreads.some(t => t.id === activeThreadId));
 
+  const currentMachineId = (t: ThreadSummary) => replaced.get(t.location.machineId)?.id ?? t.location.machineId;
   const machineScopedThreads = useMemo(
-    () => (machineFilter ? activeThreads.filter(t => t.location.machineId === machineFilter) : activeThreads),
+    () => (machineFilter ? activeThreads.filter(t => currentMachineId(t) === machineFilter) : activeThreads),
     [activeThreads, machineFilter],
   );
 
@@ -361,6 +367,7 @@ export function DesktopSidebar({
       buildSidebarGroups({
         threads: activeThreads,
         machines,
+        replaced,
         subtasksByParent,
         filter: { query: filterText, machineId: machineFilter, status: statusFilter, groupBy },
         expandedGroups,
@@ -859,7 +866,7 @@ export function DesktopSidebar({
                     {machineFilter === null && <Icon name="check" size={12} />}
                   </button>
                   {listedMachines.map(m => {
-                    const mCount = activeThreads.filter(t => t.location.machineId === m.id).length;
+                    const mCount = activeThreads.filter(t => currentMachineId(t) === m.id).length;
                     return (
                       <button
                         key={m.id}
@@ -873,7 +880,7 @@ export function DesktopSidebar({
                       >
                         <span
                           className="status-dot"
-                          style={{ background: m.online ? "var(--success)" : "var(--fill-strong)" }}
+                          style={{ background: isReachable(m) ? "var(--success)" : "var(--fill-strong)" }}
                         />
                         <span className="truncate" style={{ flex: 1 }}>{m.name}</span>
                         <span className="tabular" style={{ fontSize: 11, color: "var(--description)" }}>{mCount}</span>
@@ -1031,6 +1038,7 @@ export function DesktopSidebar({
 
         {/* Grouped Thread Tree (`Sidebar.tsx:371-469`) */}
         {groups.map(renderGroup)}
+        {threads.length > 0 && <MoreThreadsLoading source={source} />}
 
         {hasActiveFilter && groups.length === 0 && (statusFilter !== "all" || archivedThreads.length === 0) && (groupBy === "project" || shownProjects.length === 0) && (
           <div className="bosun-sidebar-empty" data-testid="sidebar-filter-empty">
@@ -1134,6 +1142,7 @@ export function DesktopSidebar({
       )}
 
       {/* SidebarFooter (`h-[30px]`, no top border, aligned with right StatusBar, `Sidebar.tsx:710-751`) */}
+      <ReplacementQuestion source={source} />
       <div className="bosun-sidebar-footer" data-testid="sidebar-footer">
         <span
           data-testid="sidebar-connection"
@@ -1150,8 +1159,7 @@ export function DesktopSidebar({
             aria-label={`机器与设备，${onlineMachines} 台在线，共 ${listedMachines.length} 台`}
             title={`机器与设备（${onlineMachines}/${listedMachines.length} 在线）`}
             onClick={() => {
-              if (listedMachines[0]) onOpenMachineSettings(listedMachines[0].id);
-              else onOpenMachineSettings();
+              onOpenMachineSettings(preferredMachine(listedMachines)?.id);
             }}
           >
             <Icon name="monitor" size={14} />
