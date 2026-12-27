@@ -5,7 +5,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
-  answerReplacement, DesktopBridgeDataSource, MemoryDeviceKeyStore, MemoryLocalStore, partitionMachines, prepareAccountLocalStore,
+  answerReplacement, DesktopBridgeDataSource, MemoryDeviceKeyStore, MemoryLocalStore, partitionMachines, prepareAccountLocalStore, projectHomesOf,
   replacementQuestions, replacementUpdates, saveDeviceKeys, WebAccountClient, WebLiveSession, type BosunDataSource, type FetchLike,
 } from "../../packages/client-core/src/index.ts";
 import { testAccountAuth } from "../../apps/api/src/access-fixture.ts";
@@ -62,6 +62,7 @@ function computer(name: string) {
   symlinkSync(join(import.meta.dir, "rust-daemon.fixture.ts"), join(home, "bin/codex"));
   let installs = 0;
   return {
+    home,
     async install(session: WebLiveSession) {
       const data = join(home, `install-${++installs}`);
       for (const dir of [data, join(data, "run")]) mkdirSync(dir, { mode: 0o700 });
@@ -211,6 +212,15 @@ test("a computer that is set up again is one machine on every client, and its co
   const mini = computer("mini");
   const enrollments: Awaited<ReturnType<typeof mini.install>>[] = [];
   const threads: string[] = [];
+  // A folder without Git is known only by its path.
+  const notes = join(mini.home, "notes");
+  mkdirSync(notes);
+  let noted = "";
+  const addNotes = async (machineId: string) => {
+    const top = await web.browseFolders!(machineId);
+    const page = await web.browseFolders!(machineId, { folder: top.folder, child: top.names.indexOf("notes") });
+    return web.addFolder!(machineId, page.folder);
+  };
   for (let n = 0; n < 4; n++) {
     const now = await mini.install(web);
     now.start();
@@ -221,6 +231,12 @@ test("a computer that is set up again is one machine on every client, and its co
     if (n < 2) {
       threads.push(await web.createThread({ machineId: now.id, workspaceMode: "scratch", runtimeId: "codex", permissionMode: "auto_edit", text: `第 ${n + 1} 次安装的会话` }));
       await until("a reply", () => web.thread(threads[n]!)?.items.some(item => item.kind === "assistant" && !item.streaming));
+    }
+    if (n === 0) {
+      const projectId = await addNotes(now.id);
+      noted = await web.createThread({ machineId: now.id, projectId, workspaceMode: "main", runtimeId: "codex", permissionMode: "auto_edit", text: "整理笔记" });
+      await until("a reply", () => web.thread(noted)?.items.some(item => item.kind === "assistant" && !item.streaming));
+      await until("the project everywhere", () => clients().every(([, client]) => client.machines().find(m => m.id === now.id)?.projects.length === 1));
     }
     if (n < 3) {
       await now.stop();
@@ -238,6 +254,20 @@ test("a computer that is set up again is one machine on every client, and its co
     }
     expect(client.threads().filter(thread => threads.includes(thread.id))).toHaveLength(2);
   }
+  // The folder is added again: it is the same project on every client, and its conversation goes on in it.
+  const again = await addNotes(last.id);
+  for (const [name, client] of clients()) {
+    await until(`one project, ${name}`, () => client.machines().find(m => m.id === last.id)?.projects.length === 1);
+    const homes = projectHomesOf(client);
+    expect(homes.list.map(home => home.members.map(m => m.machineId))).toEqual([[last.id, old[0]!]]);
+    expect(homes.ofThread(noted)?.key).toBe(homes.list[0]!.key);
+  }
+  const { threadId: moved } = await web.moveThread(noted, { machineId: last.id, projectId: again, workspaceMode: "main", runtimeId: "codex", permissionMode: "auto_edit" });
+  await web.sendMessage(moved, "接着整理", []);
+  await until("a reply in the folder", () => web.thread(moved)?.items.some(item => item.kind === "assistant" && !item.streaming));
+  await until("its place", () => web.thread(moved)?.summary.location.path === notes);
+  expect(web.thread(moved)?.summary).toMatchObject({ continues: noted, location: { machineId: last.id, projectId: again, workspaceMode: "main" } });
+
   // Nothing was removed from the account.
   expect(web.devices().filter(d => d.role === "machine" && d.revokedAt === undefined)).toHaveLength(4);
 

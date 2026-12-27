@@ -16,7 +16,7 @@ test("an offline machine that came back under another id counts as the new one",
   const { active, inactive, all } = partitionMachines([old, now], new Set());
   expect(active).toEqual([now]);
   expect(inactive).toEqual([{ machine: expect.objectContaining({ id: "dev_old1", name: "mini (old1)" }), reason: "superseded", by: now }]);
-  expect(all.map(m => m.name)).toEqual(["mini (old1)", "mini"]);
+  expect(all.map(m => m.name)).toEqual(["mini（重装前）", "mini"]);
 });
 
 test("a name, a partial match, or an unknown presence never joins two machines", () => {

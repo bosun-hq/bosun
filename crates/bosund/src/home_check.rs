@@ -85,7 +85,8 @@ fn directory(path: &Path, entry: &str, uid: u32, create: bool) -> io::Result<boo
 }
 
 fn own_file(meta: &Metadata, entry: &str, uid: u32) -> io::Result<()> {
-    if !meta.is_file() || meta.uid() != uid || meta.nlink() != 1 {
+    // None are left when a closing SQLite connection removes its journal meanwhile.
+    if !meta.is_file() || meta.uid() != uid || meta.nlink() > 1 {
         return Err(refused(entry, "use a regular file owned by the bosun user without other hard links"));
     }
     Ok(())
@@ -191,6 +192,20 @@ mod tests {
 
     fn private_dir(path: &Path) {
         DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+
+    #[test]
+    fn a_file_removed_meanwhile_is_not_refused_but_a_second_link_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, other) = (dir.path().join("journal"), dir.path().join("other"));
+        let file = File::create(&path).unwrap();
+        let uid = file.metadata().unwrap().uid();
+        fs::hard_link(&path, &other).unwrap();
+        assert!(own_file(&file.metadata().unwrap(), "journal", uid).is_err());
+        fs::remove_file(&other).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(file.metadata().unwrap().nlink(), 0);
+        assert!(own_file(&file.metadata().unwrap(), "journal", uid).is_ok());
     }
 
     fn refusal(paths: &BosunPaths) -> String {

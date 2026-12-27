@@ -2,7 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Link2 } from "lucide-react";
 import {
   isReachable,
-  buildProjectHomes,
+  currentMachines,
+  projectHomesOf,
   choiceProblem,
   choiceProblemText,
   defaultMachine,
@@ -139,7 +140,8 @@ export function NewThreadScreen({
   const allMachines = source.machines();
   const { active: usedMachines, inactiveOf } = useMachineRoster(source);
   const allThreads = source.threads();
-  const allHomes = useMemo(() => buildProjectHomes(allMachines, allThreads), [allMachines, allThreads]);
+  const reinstalled = [...currentMachines(source)].join();
+  const allHomes = useMemo(() => projectHomesOf(source), [source, allMachines, allThreads, reinstalled]);
   const homes = allHomes.list;
   const [pickedKey, setPickedKey] = useState(startIn?.key);
   // Follows the project over all machines, so that one without its repository can offer to clone it.

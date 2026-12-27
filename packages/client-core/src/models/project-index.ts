@@ -1,4 +1,4 @@
-import type { Machine, MachineId, ThreadLocation } from "../types.ts";
+import type { Machine, MachineId, ProjectInfo, ThreadLocation } from "../types.ts";
 
 /** One project as the user sees it. It can span several registered directories on several machines. */
 export interface LogicalProject {
@@ -26,6 +26,8 @@ interface RegisteredEntry {
   machineId: MachineId;
   projectId: string;
   name: string;
+  /** The directory on the computer it is on now, the same for every enrollment of that computer. */
+  place: string;
 }
 
 function hasTwoOnOneMachine(entries: readonly RegisteredEntry[]): boolean {
@@ -49,9 +51,10 @@ function groupBy<T>(items: readonly T[], keyOf: (item: T) => string): Map<string
  * - The same Git remote on different machines is one project, whatever each machine calls it.
  * - Two directories of one remote on the same machine (a monorepo's packages, or two clones) stay apart. Their
  *   names then decide which directory on another machine they belong with.
- * - A directory without a remote belongs only to the machine that registered it.
+ * - A directory without a remote belongs only to the computer it is on. When that was set up again, the same path is the
+ *   same directory. `replaced` has the current machine of each old enrollment, from `currentMachines`.
  */
-export function buildProjectIndex(machines: readonly Machine[]): ProjectIndex {
+export function buildProjectIndex(machines: readonly Machine[], replaced: ReadonlyMap<MachineId, MachineId> = new Map()): ProjectIndex {
   const projects = new Map<string, LogicalProject>();
   const byMember = new Map<string, LogicalProject>();
   const byName = new Map<string, Set<LogicalProject>>();
@@ -80,9 +83,19 @@ export function buildProjectIndex(machines: readonly Machine[]): ProjectIndex {
 
   const withRemote: (RegisteredEntry & { remote: string })[] = [];
   const withoutRemote: RegisteredEntry[] = [];
-  for (const machine of machines) {
+  /** The first directory without a remote, or a current one with it, that is known at each place. */
+  const atPlace = new Map<string, RegisteredEntry>();
+  const again: { entry: RegisteredEntry; first: RegisteredEntry }[] = [];
+  for (const machine of [...machines].sort((a, b) => Number(replaced.has(a.id)) - Number(replaced.has(b.id)))) {
     for (const p of machine.projects) {
-      const entry = { machineId: machine.id, projectId: p.id, name: p.name.trim() || p.id };
+      const place = `${replaced.get(machine.id) ?? machine.id}:${p.path || p.id}`;
+      const entry = { machineId: machine.id, projectId: p.id, name: p.name.trim() || p.id, place };
+      const first = replaced.has(machine.id) && !p.remote ? atPlace.get(place) : undefined;
+      if (first) {
+        again.push({ entry, first });
+        continue;
+      }
+      if (!replaced.has(machine.id) || !p.remote) atPlace.set(place, entry);
       if (p.remote) withRemote.push({ ...entry, remote: p.remote.toLowerCase() });
       else withoutRemote.push(entry);
     }
@@ -103,6 +116,11 @@ export function buildProjectIndex(machines: readonly Machine[]): ProjectIndex {
     }
   }
 
+  for (const { entry, first } of again) {
+    const project = byMember.get(memberKey(first.machineId, first.projectId))!;
+    add(project.key, project.name, entry);
+  }
+
   const registered = [...projects.values()];
 
   return {
@@ -114,6 +132,10 @@ export function buildProjectIndex(machines: readonly Machine[]): ProjectIndex {
       }
       const known = location.projectId && byMember.get(memberKey(location.machineId, location.projectId));
       if (known) return known;
+      // An old enrollment may no longer list its directories. The id comes from the path, so the computer has it still.
+      const now = replaced.get(location.machineId);
+      const same = now && location.projectId && byMember.get(memberKey(now, location.projectId));
+      if (same) return same;
 
       // The machine's inventory is missing or no longer lists this directory, so only the name is left. Join a
       // registered project when the name can mean only one, and this machine has no other directory in it.
@@ -127,4 +149,11 @@ export function buildProjectIndex(machines: readonly Machine[]): ProjectIndex {
       return { key, name, scratch: false, members: [] };
     },
   };
+}
+
+/** The directory on the current machine that a project of its old enrollment is in: the one with the same path. */
+export function sameDirectory(old: Machine | undefined, projectId: string, now: Machine): ProjectInfo | undefined {
+  const path = old?.projects.find(p => p.id === projectId)?.path;
+  // The id comes from the path. An old enrollment may no longer list its directories.
+  return now.projects.find(p => (path ? p.path === path : p.id === projectId));
 }

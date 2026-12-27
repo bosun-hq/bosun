@@ -110,3 +110,62 @@ it("shows earlier conversations once, as history, and starts nothing on the old 
   expect(within(screen.getByTestId("thread-screen")).queryByTestId("composer-input")).toBeNull();
   expect(send).not.toHaveBeenCalled();
 });
+
+/** A thread in a folder without Git, on the old enrollment. Returns its row and an opener of the move window. */
+async function inFolder(current: { projects: Machine["projects"] }, workspaceMode: "main" | "worktree" = "main") {
+  const folder = { id: "prj_notes_1", name: "notes", path: "/Users/k/notes" };
+  list = list.map(m => ({ ...m, supportsThreadMove: true, projects: m.id === "dev_before" ? [folder] : current.projects }));
+  const row = { ...demo.threads()[1]!, title: "整理笔记" };
+  row.location = { ...row.location, project: "notes", projectId: folder.id, workspaceMode };
+  vi.spyOn(demo, "threads").mockImplementation(() => [row]);
+  const snapshot = { ...demo.thread("thr_kv_cache")!, items: [] };
+  vi.spyOn(demo, "thread").mockImplementation(id => (id === row.id ? { ...snapshot, summary: row } : undefined));
+  await demo.replaceMachines(new Map([["dev_before", { by: "dev_now", sure: true }]]));
+  const move = vi.spyOn(demo, "moveThread").mockReturnValue(new Promise(() => {}));
+  await open();
+  click(`thread-row:${row.id}`);
+  return { folder, move, start: () => click("offline-move-btn") };
+}
+
+it("moves an old conversation to the same folder of the current machine", async () => {
+  const { folder, move, start } = await inFolder({ projects: [{ id: "prj_notes_1", name: "notes", path: "/Users/k/notes" }] });
+  start();
+  const warning = screen.getByTestId("move-offline-warning");
+  expect(warning).toHaveTextContent("mini 重装前的注册已经归档");
+  expect(warning).toHaveTextContent(`直接在原来的项目文件夹 ${folder.path} 里继续`);
+  expect(warning).not.toHaveTextContent("联系不上");
+  expect(warning).not.toHaveTextContent("可能还在继续工作");
+  click("move-submit");
+  expect(move.mock.calls[0]![1]).toMatchObject({ machineId: "dev_now", projectId: folder.id, workspaceMode: "main" });
+});
+
+it("gives a conversation from a worktree a new one of the same folder", async () => {
+  const { folder, move, start } = await inFolder({ projects: [{ id: "prj_notes_1", name: "notes", path: "/Users/k/notes" }] }, "worktree");
+  start();
+  expect(screen.getByTestId("move-offline-warning")).toHaveTextContent("的最新提交开始");
+  click("move-submit");
+  expect(move.mock.calls[0]![1].projectId).toBe(folder.id);
+  expect(move.mock.calls[0]![1].workspaceMode).toBeUndefined();
+});
+
+it("says before the move that the folder is not there", async () => {
+  const { move, start } = await inFolder({ projects: [{ id: "prj_notes_2", name: "notes", path: "/tmp/notes" }] });
+  start();
+  expect(screen.getByTestId("move-target:dev_now")).toHaveTextContent("没有登记这个项目文件夹");
+  expect(screen.getByTestId("move-offline-warning")).toHaveTextContent("新线程只有对话，没有文件。mini 上还没有登记原来的项目文件夹");
+  click("move-submit");
+  expect(move.mock.calls[0]![1].projectId).toBeUndefined();
+});
+
+it("does not take the folder of another computer with the same name and path", async () => {
+  const folder = { id: "prj_notes_1", name: "notes", path: "/Users/k/notes" };
+  list = [...list, { ...list[1]!, id: "dev_other" }];
+  const { move, start } = await inFolder({ projects: [folder] });
+  start();
+  expect(screen.getByTestId("move-target:dev_other")).not.toHaveTextContent("文件夹");
+  fireEvent.click(within(screen.getByTestId("move-target:dev_other")).getByRole("radio"));
+  expect(screen.getByTestId("move-offline-warning")).toHaveTextContent("新线程只有对话，没有文件。");
+  click("move-submit");
+  expect(move.mock.calls[0]![1].machineId).toBe("dev_other");
+  expect(move.mock.calls[0]![1].projectId).toBeUndefined();
+});

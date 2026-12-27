@@ -18,6 +18,13 @@ test("lists every other machine, and rules of machines that are gone", () => {
   ]);
 });
 
+test("leaves out old enrollments, also their rules, and keeps another computer of the same name", () => {
+  const named = (id: string) => ({ ...machine(id), name: "mini" });
+  expect(taskPolicySources(policy, "one", [named("one"), named("two"), named("three")], new Map([["two", "one"], ["gone", "one"]]))).toEqual([
+    { id: "three", name: "mini" },
+  ]);
+});
+
 test("names the projects that tasks may use", () => {
   const scope = (projects: "all" | string[]) => taskPolicyProjects({ ...policy, default: { ...policy.default, projects } }, machine("one"));
   expect(scope("all")).toBe("所有已登记的项目");

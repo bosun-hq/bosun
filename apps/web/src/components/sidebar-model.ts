@@ -436,7 +436,7 @@ export function buildSidebarGroups(input: {
     /** Threads outside of a project, from before this machine was set up again. */
     history?: Machine;
   };
-  const projects = buildProjectIndex(machines);
+  const projects = buildProjectIndex(machines, new Map([...replaced].map(([old, now]) => [old, now.id])));
   const buckets = new Map<string, ProjectBucket>();
   const ensureBucket = (project: Pick<LogicalProject, "key" | "name">, machineId?: MachineId, machineName = ""): ProjectBucket => {
     const home = input.homes?.byKey.get(project.key);

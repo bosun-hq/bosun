@@ -4,7 +4,7 @@
 // the account (`docs/protocol.md` §6.1.2), so that a source that goes missing does not bring the old enrollment back.
 import { isUsageLogSourceId } from "@bosun/identity";
 import { MAX_NOT_REPLACED_BY, type MachineReplacement, type MachineReplacementMap } from "@bosun/identity/machine-replacements";
-import type { Machine, MachineId } from "../types.ts";
+import type { BosunDataSource, Machine, MachineId } from "../types.ts";
 
 const MAX_RETIRED_MACHINES = 200;
 
@@ -159,6 +159,10 @@ function matchedMachines(machines: readonly Machine[], replacements: MachineRepl
   return superseded;
 }
 
+/** The id of the current machine of each old enrollment that was replaced. */
+export const currentMachines = (source: Pick<BosunDataSource, "machines" | "machineReplacements">): Map<MachineId, MachineId> =>
+  supersededMachines(source.machines(), source.machineReplacements?.());
+
 /** The current machine of each old enrollment that was replaced. */
 export function replacedMachines(roster: Pick<PartitionedMachines, "inactive">): Map<MachineId, Machine> {
   return new Map(roster.inactive.flatMap(entry => (entry.reason === "superseded" ? [[entry.machine.id, entry.by] as const] : [])));
@@ -302,6 +306,9 @@ export function disambiguateMachineNames(machines: readonly Machine[]): Machine[
   });
 }
 
+/** What an old enrollment of this machine is called. */
+export const earlierName = (now: Machine): string => `${now.name}（重装前）`;
+
 /** Splits the machines of an account. Those in use are told apart only from each other, so that hiding a duplicate gives the other one its plain name back. */
 export function partitionMachines(
   machines: readonly Machine[],
@@ -349,7 +356,11 @@ export function partitionMachines(
     inactive.push({ machine: inactiveMachine, reason: entry.reason === "left" ? "left" : "retired" });
   }
 
-  const all = machines.map(raw => byIdActive.get(raw.id) ?? byIdCollided.get(raw.id) ?? raw);
+  // Next to current machines, a tag would make an old enrollment look like another computer.
+  const earlier = new Map(inactive.flatMap(entry => (entry.reason === "superseded"
+    ? [[entry.machine.id, { ...entry.machine, name: earlierName(entry.by), rawName: entry.machine.rawName ?? entry.machine.name }] as const]
+    : [])));
+  const all = machines.map(raw => byIdActive.get(raw.id) ?? earlier.get(raw.id) ?? byIdCollided.get(raw.id) ?? raw);
 
   return { active, inactive, all };
 }

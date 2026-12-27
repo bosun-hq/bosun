@@ -25,10 +25,18 @@ export interface TaskPolicySource {
   decision?: TaskPolicyDecision;
 }
 
-/** Every machine that could send `target` a task, and those that a rule is remembered for though they are gone. */
-export function taskPolicySources(policy: MachineTaskPolicy, target: MachineId, machines: readonly Machine[]): TaskPolicySource[] {
-  const decisions = new Map(policy.peers.filter(p => p.source !== target).map(p => [p.source, p.decision]));
-  const known = machines.filter(m => m.id !== target).map(m => {
+/**
+ * Every machine that could send `target` a task, and those that a rule is remembered for though they are gone. An old
+ * enrollment in `replaced` sends nothing any more, and a rule for it does not count for the current machine.
+ */
+export function taskPolicySources(
+  policy: MachineTaskPolicy,
+  target: MachineId,
+  machines: readonly Machine[],
+  replaced: Pick<ReadonlyMap<MachineId, unknown>, "has"> = new Map(),
+): TaskPolicySource[] {
+  const decisions = new Map(policy.peers.filter(p => p.source !== target && !replaced.has(p.source)).map(p => [p.source, p.decision]));
+  const known = machines.filter(m => m.id !== target && !replaced.has(m.id)).map(m => {
     const decision = decisions.get(m.id);
     decisions.delete(m.id);
     return { id: m.id, name: m.name, ...(decision ? { decision } : {}) };

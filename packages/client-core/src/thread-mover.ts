@@ -18,6 +18,8 @@ export interface MoveThreadInput {
   machineId: MachineId;
   /** The project's directory on that machine. Without one the thread gets a directory of its own. */
   projectId?: string;
+  /** `main` goes on in that directory itself, for a thread that worked in it. Otherwise it gets a worktree. */
+  workspaceMode?: "main" | "worktree";
   runtimeId: RuntimeId;
   model?: string;
   effort?: string;
@@ -347,7 +349,7 @@ export class ThreadMover {
         expiresAt,
         machineId: input.machineId,
         ...(input.projectId ? { projectId: input.projectId } : {}),
-        workspaceMode: input.projectId ? "worktree" : "scratch",
+        workspaceMode: input.projectId ? input.workspaceMode ?? "worktree" : "scratch",
         runtimeId: input.runtimeId,
         ...(input.model ? { model: input.model } : {}),
         ...(input.effort ? { effort: input.effort } : {}),

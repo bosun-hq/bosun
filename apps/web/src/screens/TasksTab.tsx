@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { ArrowLeft, Clock, GitPullRequest, Globe, Plus } from "lucide-react";
 import {
-  buildProjectHomes,
+  projectHomesOf,
   projectSource,
   type BosunDataSource,
   type SubtaskItem,
@@ -123,7 +123,7 @@ export function TasksTab({
   const connection = source.connection();
   const loading = useLoadPhase(tasks.length === 0 && (connection === "connecting" || connection === "reconnecting" || source.threadsLoading?.() === true));
 
-  const homes = buildProjectHomes(source.machines(), source.threads());
+  const homes = projectHomesOf(source);
   const loose = projectSource(source, homes, null);
   const looseTools = toolsInUse(loose);
 

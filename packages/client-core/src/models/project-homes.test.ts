@@ -130,3 +130,42 @@ describe("projectSource", () => {
     source.close();
   });
 });
+
+describe("projects of a computer that was set up again", () => {
+  const notes = (id: string, path = "/Users/k/notes") => machine(id, [{ id: "prj_notes_1", name: "notes", path }]);
+  const at = (id: string, machineId: string) => thread(id, { location: { ...thread(id).location, machineId, project: "notes", projectId: "prj_notes_1" } });
+  const replaced = new Map([["old1", "now"], ["old2", "now"]]);
+
+  it("lists a folder without a remote once, with the threads of every enrollment", () => {
+    const threads = [at("t1", "old1"), at("t2", "old2"), at("t3", "now")];
+    const homes = buildProjectHomes([notes("old1"), notes("old2"), notes("now")], threads, replaced);
+    expect(homes.list).toHaveLength(1);
+    expect(homes.list[0]!.members.map(m => m.machineId)).toEqual(["now", "old1", "old2"]);
+    for (const { id } of threads) expect(homes.ofThread(id)).toBe(homes.list[0]!);
+    // Also when the old enrollment no longer lists its folders.
+    expect(buildProjectHomes([machine("old1", []), notes("now")], threads, replaced).ofThread("t1")?.members[0]?.machineId).toBe("now");
+  });
+
+  it("keeps another computer of the same name and path apart", () => {
+    const machines = [notes("old1"), notes("now"), notes("other")];
+    const homes = buildProjectHomes(machines, [at("t1", "old1"), at("t2", "other")], replaced);
+    expect(homes.list).toHaveLength(2);
+    expect(homes.ofThread("t1")!.members.map(m => m.machineId)).toEqual(["now", "old1"]);
+    expect(homes.ofThread("t2")!.members.map(m => m.machineId)).toEqual(["other"]);
+    // Nobody said that they are one computer.
+    expect(buildProjectHomes(machines, []).list).toHaveLength(3);
+  });
+
+  it("keeps folders of other paths apart", () => {
+    const homes = buildProjectHomes([notes("old1", "/tmp/notes"), notes("now")], [at("t1", "old1")], replaced);
+    expect(homes.list).toHaveLength(2);
+  });
+
+  it("lists a folder that only the old enrollments had once, while it has threads", () => {
+    const machines = [notes("old1"), notes("old2"), machine("now", [])];
+    expect(buildProjectHomes(machines, [at("t1", "old1"), at("t2", "old2")], replaced).list).toHaveLength(1);
+    expect(buildProjectHomes(machines, [], replaced).list).toHaveLength(0);
+    // A repository can still be cloned to the current machine.
+    expect(buildProjectHomes([machine("old1"), machine("now", [])], [], replaced).list).toHaveLength(1);
+  });
+});

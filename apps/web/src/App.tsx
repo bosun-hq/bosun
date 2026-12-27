@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { BarChart3, Columns2, ListTodo, MessageSquare, PanelRightOpen, Plus, Settings, X } from "lucide-react";
 import {
-  buildProjectHomes,
+  projectHomesOf,
   buildWorkTasks,
   workTaskInput,
   clearAllPendingOtp,
@@ -696,7 +696,7 @@ function BosunShell({
     const visibleThreadIds = new Set<ThreadId>();
     // The page of a project without a main chat covers the thread that was open before.
     const covered = emptyProjectKey !== null
-      && buildProjectHomes(activeSource.machines(), activeSource.threads()).byKey.has(emptyProjectKey);
+      && projectHomesOf(activeSource).byKey.has(emptyProjectKey);
     if (!desktopSettings && !creatingThread && tab === "threads" && !covered) {
       if (isDesktop) {
         const allT = activeSource.threads();
@@ -1184,7 +1184,7 @@ function BosunShell({
 
   const source = auth.source;
 
-  const homes = buildProjectHomes(source.machines(), source.threads());
+  const homes = projectHomesOf(source);
   const newThreadProject = newThreadProjectKey ? homes.byKey.get(newThreadProjectKey) : undefined;
 
   const otherNewDrafts = Object.entries(projectDrafts)

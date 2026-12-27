@@ -17,6 +17,22 @@ const choose = (testId: string, label: string) => {
 };
 
 describe("what a machine allows other machines", () => {
+  it("lists a computer that was set up again once, and another one of the same name apart", async () => {
+    const { source, machine } = setup();
+    const mini = { ...source.machines().find(m => m.id === "dev_macbook_pro")!, name: "mini", isLocal: false };
+    delete (mini as Partial<Machine>).usage;
+    const list = [machine, { ...mini, id: "dev_old1", online: false }, { ...mini, id: "dev_now2" }, { ...mini, id: "dev_else3" }, { ...machine, id: "dev_before", online: false }];
+    source.machines = () => list;
+    await source.replaceMachines(new Map([["dev_old1", { by: "dev_now2", sure: true }], ["dev_before", { by: machine.id, sure: true }]]));
+    const policy = { ...machine.taskPolicy!, peers: [{ source: "dev_old1", decision: "accept" as const }] };
+    render(<MachinePermissions source={source} machine={{ ...machine, taskPolicy: policy }} />);
+    const peers = screen.getByTestId("machine-task-peers");
+    expect(within(peers).getAllByText(/^mini/).map(el => el.textContent)).toEqual(["mini (now2)", "mini (lse3)"]);
+    expect(within(peers).queryByTestId("task-policy-peer:dev_old1")).toBeNull();
+    // The rule for the old enrollment does not count for the current one.
+    expect(screen.getByTestId("task-policy-peer:dev_now2")).toHaveTextContent("默认");
+  });
+
   it("says each rule in words, and changes and forgets it", async () => {
     const { source, machine } = setup();
     const edits: TaskPolicyEdit[] = [];

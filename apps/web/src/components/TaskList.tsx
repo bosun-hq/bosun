@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { ChevronDown, ChevronRight, ListTodo, Pencil } from "lucide-react";
 import {
-  buildProjectHomes,
+  projectHomesOf,
   canMarkTask,
   renameTaskGroup,
   taskGroups,
@@ -299,7 +299,7 @@ export function TaskList({
   ];
 
   // Tickets of one project share their start, and working it out reads every thread.
-  const chats = tasks.some(t => t.ticket) ? (homes ?? buildProjectHomes(machines, source.threads())) : undefined;
+  const chats = tasks.some(t => t.ticket) ? (homes ?? projectHomesOf(source)) : undefined;
   const starts = new Map<ThreadId, ReturnType<typeof ticketStart>>();
   const ticketRow = (task: WorkTask, ticket: ProjectTicket) => {
     const home = chats?.ofChat(task.threadId);

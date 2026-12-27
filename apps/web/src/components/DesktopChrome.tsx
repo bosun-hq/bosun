@@ -25,7 +25,7 @@ import {
   type ThreadSnapshot,
   type ThreadSummary,
   modelText,
-  buildProjectHomes,
+  projectHomesOf,
 } from "@bosun/client-core";
 import { ReplacementQuestion } from "./ReplacementQuestion.tsx";
 import { Icon } from "./Icon.tsx";
@@ -1604,7 +1604,7 @@ export function DesktopStatusBar({
   const oldest = attention.reduce<AttentionItem | undefined>((first, item) => (first && first.ts <= item.ts ? first : item), undefined);
   // Counted like in the sidebar: one for each thread that waits or runs, together with its subtasks.
   const waiting = waitingOf(source);
-  const homes = useMemo(() => buildProjectHomes(knownMachines, threads), [knownMachines, threads]);
+  const homes = useMemo(() => projectHomesOf(source), [source, knownMachines, threads]);
   const subtasksByParent = subtasksOfThreads(source.subtasks(), threads);
   const runningTasks = threads.filter(t => !t.archived && !t.parentThreadId && !homes.ofChat(t.id)
     && threadTaskStatus(t, subtasksByParent.get(t.id) ?? []) === "running");
