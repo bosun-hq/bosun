@@ -1,3 +1,4 @@
+import type { MachineReplacementMap, ReplacementChanges } from "./models/machine-roster.ts";
 import type { RetryOffer } from "./models/task-offers.ts";
 import type { ArtifactReply, ArtifactReplyReceipt } from "./models/artifact-actions.ts";
 import type { SubtaskMoves } from "./models/reassign.ts";
@@ -108,6 +109,8 @@ export interface Machine {
   blockedRuntimes?: RuntimeId[];
   projects: ProjectInfo[];
   usage?: UsageSummary;
+  /** The account key that the ids of its log sources were made under. Ids of different keys cannot be compared. */
+  usageKey?: string;
   /** Whose history and quota the machine may read. Older machines say nothing. */
   usageConsent?: UsageConsentState;
   usageImport?: "idle" | "running" | "complete" | "failed";
@@ -1215,6 +1218,11 @@ export interface BosunDataSource {
   /** Tries the server again now, instead of after the wait between two attempts. */
   reconnect?(): Promise<void>;
   machines(): Machine[];
+  /** Which old enrollments of a computer a newer one replaced, as the account keeps it. */
+  machineReplacements?(): MachineReplacementMap;
+  /** Whether `replaceMachines` can write now: the account is connected and its decisions were read. */
+  canReplaceMachines?(): boolean;
+  replaceMachines?(changes: ReplacementChanges): Promise<void>;
   threads(): ThreadSummary[];
   thread(threadId: ThreadId): ThreadSnapshot | undefined;
   /** Whether the list of threads is still on its way after a connection. */

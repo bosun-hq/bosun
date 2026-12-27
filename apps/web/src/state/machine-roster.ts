@@ -2,10 +2,12 @@ import { useMemo, useSyncExternalStore } from "react";
 import {
   partitionMachines,
   readRetiredMachines,
+  replacedMachines,
   type BosunDataSource,
   type InactiveMachine,
   type Machine,
   type MachineId,
+  type MachineReplacementMap,
   type PartitionedMachines,
 } from "@bosun/client-core";
 
@@ -59,8 +61,13 @@ function change(source: BosunDataSource, edit: (ids: MachineId[]) => MachineId[]
   for (const listener of listeners) listener();
 }
 
+const NONE: MachineReplacementMap = new Map();
+export const replacementsOf = (source: BosunDataSource): MachineReplacementMap => source.machineReplacements?.() ?? NONE;
+export const hiddenMachines = (source: BosunDataSource, text = stored()): ReadonlySet<MachineId> =>
+  new Set(readRetiredMachines(parse(text)[accountOf(source)]));
+
 function partition(source: BosunDataSource, text: string): PartitionedMachines {
-  return partitionMachines(source.machines(), new Set(readRetiredMachines(parse(text)[accountOf(source)])));
+  return partitionMachines(source.machines(), hiddenMachines(source, text), replacementsOf(source));
 }
 
 /** The machines to offer or count: without the old ones that are hidden or came back under another id. */
@@ -68,8 +75,13 @@ export function machinesInUse(source: BosunDataSource): Machine[] {
   return partition(source, stored()).active;
 }
 
+/** The current machine that took over from this old enrollment, if one did. */
+export const replacedBy = (source: BosunDataSource, id: MachineId): Machine | undefined => replacedMachines(partition(source, stored())).get(id);
+
 export interface MachineRoster extends PartitionedMachines {
   inactiveOf: (id: MachineId | undefined) => InactiveMachine | undefined;
+  /** The current machine of each old enrollment. */
+  replaced: ReadonlyMap<MachineId, Machine>;
   hide: (id: MachineId) => void;
   restore: (id: MachineId) => void;
 }
@@ -82,7 +94,7 @@ export function useMachineRoster(source: BosunDataSource): MachineRoster {
     restore: (id: MachineId) => change(source, ids => ids.filter(other => other !== id)),
   }), [source]);
   const roster = partition(source, text);
-  return { ...roster, ...actions, inactiveOf: id => roster.inactive.find(entry => entry.machine.id === id) };
+  return { ...roster, ...actions, replaced: replacedMachines(roster), inactiveOf: id => roster.inactive.find(entry => entry.machine.id === id) };
 }
 
 /** What a list says next to an old machine. */

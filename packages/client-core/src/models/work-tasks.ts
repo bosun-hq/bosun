@@ -17,6 +17,7 @@ import type {
   WaitingKind,
 } from "../types.ts";
 import { incomingTaskTitle, type IncomingTask } from "./incoming-tasks.ts";
+import { currentMachines } from "./machine-roster.ts";
 import { buildProjectIndex, type LogicalProject } from "./project-index.ts";
 import { pullRequestsByOwner, type WorkTaskPullRequest } from "./pull-requests.ts";
 import { isNotStarted } from "./task-marks.ts";
@@ -91,6 +92,8 @@ export interface WorkTaskInput {
   threads: readonly ThreadSummary[];
   subtasks: readonly SubtaskItem[];
   machines: readonly Machine[];
+  /** The current machine of each old enrollment, from `currentMachines`. */
+  replaced?: ReadonlyMap<MachineId, MachineId>;
   attentionItems: readonly AttentionItem[];
   incomingTasks?: readonly IncomingTask[];
   plans?: readonly PlanLifecycleRecord[];
@@ -178,10 +181,12 @@ export function workTaskInput(source: BosunDataSource): WorkTaskInput {
   const childDecisions = source.childDecisions?.();
   const deliveryWatches = source.deliveryWatches?.();
   const wakeJobs = source.wakeJobs?.();
+  const replaced = currentMachines(source);
   return {
     threads: source.threads(),
     subtasks: source.subtasks(),
     machines: source.machines(),
+    ...(replaced.size > 0 ? { replaced } : {}),
     attentionItems: source.attentionItems(),
     ...(incomingTasks?.length ? { incomingTasks } : {}),
     ...(plans ? { plans } : {}),
@@ -193,7 +198,7 @@ export function workTaskInput(source: BosunDataSource): WorkTaskInput {
 
 /** Turns sessions and dispatched subtasks into one list of tasks, most recently updated first in each state. */
 export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
-  const projects = buildProjectIndex(input.machines);
+  const projects = buildProjectIndex(input.machines, input.replaced);
   // Subtasks of a thread that moved belong to the one that carries on.
   const threadById = new Map(input.threads.flatMap(t => [t, ...(t.earlier ?? [])].map(e => [e.id, t] as const)));
   const subtaskByChild = new Map(input.subtasks.flatMap(s => (s.childThreadId ? [[s.childThreadId, s] as const] : [])));

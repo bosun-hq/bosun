@@ -1,5 +1,7 @@
-import type { BosunDataSource, Machine, ThreadId, ThreadLocation, ThreadSummary } from "../types.ts";
+import type { BosunDataSource, Machine, MachineId, ThreadId, ThreadLocation, ThreadSummary } from "../types.ts";
 import { buildProjectIndex, type LogicalProject, type ProjectIndex } from "./project-index.ts";
+import { currentMachines } from "./machine-roster.ts";
+import { projectRemote } from "./repositories.ts";
 
 /** A project as a place to work: its directories, and the main chat where the user asks for things. */
 export interface ProjectHome {
@@ -45,9 +47,15 @@ function chatProjectKey(chat: ThreadSummary, projects: ProjectIndex): string {
  *
  * Two devices can start a main chat for the same project at once. The one created first is used, and the other shows
  * as a normal session. An archived chat is never used, so archiving it lets the user start over.
+ *
+ * `replaced` has the current machine of each old enrollment, from `currentMachines`.
  */
-export function buildProjectHomes(machines: readonly Machine[], threads: readonly ThreadSummary[]): ProjectHomes {
-  const projects = buildProjectIndex(machines);
+export function buildProjectHomes(
+  machines: readonly Machine[],
+  threads: readonly ThreadSummary[],
+  replaced: ReadonlyMap<MachineId, MachineId> = new Map(),
+): ProjectHomes {
+  const projects = buildProjectIndex(machines, replaced);
   const byKey = new Map<string, ProjectHome>();
   for (const project of projects.registered) {
     byKey.set(project.key, { key: project.key, name: project.name, pinned: false, members: project.members });
@@ -88,7 +96,10 @@ export function buildProjectHomes(machines: readonly Machine[], threads: readonl
     const home = ofThread(thread.id);
     if (home) activeAt.set(home.key, Math.max(activeAt.get(home.key) ?? 0, thread.updatedAt));
   }
-  const list = [...byKey.values()].sort(
+  // Nothing is left to open in a directory that only an old enrollment had, and no other machine can get it.
+  const gone = (home: ProjectHome) => home.members.length > 0 && !home.chat && !activeAt.has(home.key)
+    && home.members.every(m => replaced.has(m.machineId)) && !projectRemote(home.members, machines);
+  const list = [...byKey.values()].filter(home => !gone(home)).sort(
     (a, b) =>
       Number(b.pinned) - Number(a.pinned) ||
       (activeAt.get(b.key) ?? 0) - (activeAt.get(a.key) ?? 0) ||
@@ -96,6 +107,10 @@ export function buildProjectHomes(machines: readonly Machine[], threads: readonl
   );
   return { list, byKey, ofChat: id => byChat.get(id), ofThread, ofLocation: location => byKey.get(projects.resolve(location).key) };
 }
+
+/** The projects of an account, with those of a computer that was set up again under its current machine. */
+export const projectHomesOf = (source: BosunDataSource): ProjectHomes =>
+  buildProjectHomes(source.machines(), source.threads(), currentMachines(source));
 
 /** The same data source, showing only one project. A null key shows what belongs to no project. */
 export function projectSource(source: BosunDataSource, homes: ProjectHomes, projectKey: string | null): BosunDataSource {

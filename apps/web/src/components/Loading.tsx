@@ -33,6 +33,12 @@ export function OpeningThreads() {
   return useLoadPhase(true) === "idle" ? null : <SkeletonRows testId="opening-threads" label="正在读取线程…" />;
 }
 
+/** Says that older threads are still on their way, under the ones that are there. */
+export function MoreThreadsLoading({ source }: { source: BosunDataSource }) {
+  if (source.connection() !== "connected" || !source.threadsLoading?.()) return null;
+  return <p className="bosun-more-threads" role="status" data-testid="threads-syncing">正在同步历史会话…</p>;
+}
+
 /** What stands where the threads go while there are none: that they are on their way, that they could not be read, or `empty`. */
 export function ThreadListState({ source, empty = null }: { source: BosunDataSource; empty?: ReactNode }) {
   const connection = source.connection();

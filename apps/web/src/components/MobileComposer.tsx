@@ -170,6 +170,16 @@ function ActionSlot({
 
 const NO_QUOTES: readonly DraftQuote[] = [];
 
+/** What a box had when it could not be sent. */
+export interface UnsentDraft {
+  text: string;
+  attachments: PendingAttachment[];
+  quotes: DraftQuote[];
+  message: string;
+  /** The person has gone somewhere else since. */
+  late: boolean;
+}
+
 export interface MobileComposerProps {
   machine: Machine | null | undefined;
   modelChoice: ModelChoice | null;
@@ -210,6 +220,8 @@ export interface MobileComposerProps {
   onSaveTodo?: ((text: string) => Promise<void>) | undefined;
   /** Disables submitting a draft (e.g. when no machine or usable runtime is available). */
   submitDisabled?: boolean;
+  /** Takes back what could not be sent, also after this box is gone. Without it, the text comes back here. */
+  onRestore?: ((unsent: UnsentDraft) => void) | undefined;
   /** Optional externally controlled draft text so navigation never drops unsent text. */
   draft?: string;
   onDraftChange?: (next: string) => void;
@@ -291,6 +303,7 @@ export function MobileComposer({
   submitDisabled = false,
   draft,
   onDraftChange,
+  onRestore,
   attachments: controlledAttachments,
   onAttachmentsChange,
   quotes = NO_QUOTES,
@@ -348,6 +361,11 @@ export function MobileComposer({
   const [modeOpenReq, setModeOpenReq] = useState(0);
   const [sendChoicesOpen, setSendChoicesOpen] = useState(false);
   const [sending, setSending] = useState(false);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const latestText = useRef(text);
   latestText.current = text;
   const [focusPulse, setFocusPulse] = useState(false);
@@ -534,7 +552,11 @@ export function MobileComposer({
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const canSubmit = hasContent && !attachments.some(a => a.lost) && !sending && !saving && !submitDisabled;
+  /** Set at once, for a second click before the page has drawn the first one. */
+  const busy = useRef(false);
   const saveTodo = async () => {
+    if (busy.current) return;
+    busy.current = true;
     setSaving(true);
     setSaveError(null);
     try {
@@ -542,6 +564,7 @@ export function MobileComposer({
     } catch (err) {
       setSaveError(err instanceof Error && err.message ? err.message : "待做任务保存结果未确认，请先查看任务列表。");
     } finally {
+      busy.current = false;
       setSaving(false);
     }
   };
@@ -701,7 +724,8 @@ export function MobileComposer({
   };
 
   const dispatch = async (kind: "send" | "steer" | "queue") => {
-    if (!canSubmit) return;
+    if (!canSubmit || busy.current) return;
+    busy.current = true;
     setSending(true);
     setSendError(null);
     const typed = text.trim();
@@ -728,14 +752,18 @@ export function MobileComposer({
       }
       if (!clearsAtOnce) clear();
     } catch (err) {
+      const message = err instanceof Error && err.message ? err.message : "请稍后重试。";
       // The draft stays, so the user can send it again.
-      if (clearsAtOnce) {
+      if (clearsAtOnce && onRestore) {
+        onRestore({ text: typed, attachments: files, quotes: quoted, message, late: !mounted.current });
+      } else if (clearsAtOnce) {
         setText([typed, latestText.current].filter(part => part.trim()).join("\n\n"));
         setAttachments(prev => [...files, ...prev]);
         if (quoted.length > 0) onQuotesChange?.(prev => prev.reduce(addQuote, quoted));
       }
-      setSendError(err instanceof Error && err.message ? err.message : "请稍后重试。");
+      setSendError(message);
     } finally {
+      busy.current = false;
       setSending(false);
     }
   };

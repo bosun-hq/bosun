@@ -8,6 +8,7 @@
     ".": "./src/index.ts",
     "./account-settings": "./src/account-settings.ts",
     "./device-profile": "./src/device-profile.ts",
+    "./machine-replacements": "./src/machine-replacements.ts",
     "./usage-pricing": "./src/usage-pricing.ts",
     "./vectors.json": "./vectors.json"
   },

@@ -14,6 +14,7 @@ import {
   type ThreadId,
   type UsageChartStyle,
 } from "@bosun/client-core";
+import { ReplacementQuestion } from "../components/ReplacementQuestion.tsx";
 import { Icon } from "../components/Icon.tsx";
 import { RestartService } from "../settings/ThisComputer.tsx";
 import { ActionButton, Button, ErrorLine, Spinner, Toggle } from "../components/kit.tsx";
@@ -24,7 +25,7 @@ import { UsageLimitSettings } from "../components/UsageLimits.tsx";
 import { DRAFT_SYNC_NOTE, SUBTASK_REPLIES, TOOL_DISPLAYS } from "../settings/ChatPage.tsx";
 import { PERMISSIONS } from "../settings/NotificationsPage.tsx";
 import { LoginMethodsPage } from "../settings/LoginMethodsPage.tsx";
-import { CLEANUP_CHOICES } from "../settings/MachinePage.tsx";
+import { CLEANUP_CHOICES, SplitMachine } from "../settings/MachinePage.tsx";
 import { ImportPage } from "../settings/ImportPage.tsx";
 import { StateDot } from "../settings/parts.tsx";
 import { PrivacyPage } from "../settings/PrivacyPage.tsx";
@@ -145,6 +146,8 @@ export function MachineScreen({ source, machine, onBack, onOpenRuntime }: {
 
       {machine.isLocal && !machine.online && !machine.presenceUnknown && <RestartService source={source} />}
 
+      <ReplacementQuestion source={source} about={machine.id} />
+
       <Group label="可用运行时" testId="machine-runtimes-section" note="运行时启停与用量来源请在该电脑的桌面端设置中管理。">
         {runtimes.map(rt => {
           const { label, experimental } = runtimeMeta(rt.id);
@@ -194,12 +197,13 @@ export function MachineScreen({ source, machine, onBack, onOpenRuntime }: {
         <Group label="旧设备状态" testId="mobile-machine-inactive-block">
           <div className="settings-old">
             <p>{old.reason === "superseded"
-              ? `已与在线机器 ${old.by.name} 自动归并（共享已校验物理日志来源），历史对话与用量已保留。`
+              ? `已归并至 ${old.by.name}，不再计入机器列表和在线统计。历史对话与用量已保留，账号权限也没有撤销。`
               : old.reason === "left"
               ? "这台电脑已经退出这个账号，历史会话和用量都还在。它重新加入后会恢复显示。"
               : machine.presenceUnknown
                 ? "在线状态未知：当前无法确认该设备是否在线；它已停用并隐藏，历史对话与用量已保留。"
                 : "此离线设备已停用并隐藏，不计入在线统计或实时额度离线提示；历史对话与用量已保留。"}</p>
+            {old.reason === "superseded" && <SplitMachine source={source} old={old} />}
             {old.reason === "retired" && <Button testId="mobile-machine-restore" label="恢复显示" compact onClick={() => restore(machine.id)} />}
           </div>
         </Group>
@@ -449,7 +453,7 @@ export function SettingsTab({
           <span aria-hidden>{name.slice(0, 1).toUpperCase()}</span>
           <div>
             <b className="truncate">{name}</b>
-            <small>{devices.filter(d => d.revokedAt === undefined).length} 台设备 · {demo ? "演示模式" : "云端加密同步已开启"}</small>
+            <small>{devices.filter(d => d.revokedAt === undefined && !roster.replaced.has(d.device)).length} 台设备 · {demo ? "演示模式" : "云端加密同步已开启"}</small>
           </div>
           <Icon name="chevron-right" size={14} color="var(--helper)" />
         </button>
@@ -489,7 +493,7 @@ export function SettingsTab({
               <span className="settings-runtime">
                 <b>{entry.machine.name}</b>
                 <span className="truncate">
-                  {entry.reason === "superseded" ? `已自动归并至 ${entry.by.name}`
+                  {entry.reason === "superseded" ? `已归并至 ${entry.by.name}`
                     : entry.reason === "left" ? "已退出账号"
                     : entry.machine.presenceUnknown ? "在线状态未知 · 已停用（可恢复）" : "已停用（可恢复）"}
                 </span>

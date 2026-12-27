@@ -1,5 +1,9 @@
 import React, { useState } from "react";
 import {
+  choiceProblem,
+  choiceProblemText,
+  isReachable,
+  signInHint,
   briefBytes,
   briefHeadline,
   buildModelChoice,
@@ -26,7 +30,7 @@ import { ChoiceSelect } from "./FormControls.tsx";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
 import { TicketModal } from "./TicketModal.tsx";
 import { ActionButton } from "./kit.tsx";
-import { machinesInUse } from "../state/machine-roster.ts";
+import { machinesInUse, replacedBy } from "../state/machine-roster.ts";
 
 /** Why tickets of this project cannot be written now. */
 export function ticketsBlocked(source: BosunDataSource, home: ProjectHome): string | null {
@@ -35,6 +39,8 @@ export function ticketsBlocked(source: BosunDataSource, home: ProjectHome): stri
   if (!source.saveTicket || !machine?.supportsProjectTickets) {
     return `${machine?.name ?? home.chat.location.machineName} 上的 Bosun 版本还不支持待做，请先升级。`;
   }
+  const now = replacedBy(source, machine.id);
+  if (now) return `主聊天在 ${machine.name} 上，那份注册已经被 ${now.name} 取代。先把主聊天搬过去，再修改待做。`;
   return machine.online && source.connection() === "connected" ? null : `${machine.name} 离线，重新连接后可以修改。`;
 }
 
@@ -70,17 +76,21 @@ export function ticketStart(source: BosunDataSource, home: ProjectHome, choice: 
   if (!machine) return { catalogs: [], reason: "还没有已连接的机器。" };
 
   const catalogs = runtimeCatalogs(machine);
+  // What the user picked stays: another agent or model only takes its place when they say so.
+  const problem = choice.runtimeId ? choiceProblem(machine, { runtimeId: choice.runtimeId, ...(choice.model && { model: choice.model }) }) : null;
   const catalog = catalogs.find(c => c.runtimeId === choice.runtimeId)
     ?? catalogs.find(c => c.runtimeId === chat?.location.runtimeId) ?? catalogs[0];
   const project = machine.projects.find(p => members.some(m => m.machineId === machine.id && m.projectId === p.id));
   const reason = source.connection() !== "connected"
     ? "当前已离线，重新连接后可以开始。"
-    : !machine.online
+    : !isReachable(machine)
       ? `${machine.name} 离线，请换一台机器。`
       : members.length > 0 && !project
         ? `${machine.name} 上还没有这个仓库，请换一台机器。`
         : !catalog
           ? `${machine.name} 上没有可用的智能体。`
+          : problem
+            ? problem === "signed_out" ? signInHint(choice.runtimeId!, machine.name) : choiceProblemText(problem, { runtimeId: choice.runtimeId!, ...(choice.model && { model: choice.model }) }, machine.name)
           : undefined;
   if (!catalog) return { machine, catalogs, ...(reason ? { reason } : {}) };
 
@@ -421,7 +431,7 @@ function StartTicketDialog({
           testId="ticket-machine"
           disabled={busy}
           value={machine?.id ?? ""}
-          options={machinesInUse(source).map(m => ({ value: m.id, label: m.online ? m.name : `${m.name}（离线）`, disabled: !m.online }))}
+          options={machinesInUse(source).map(m => ({ value: m.id, label: m.online ? m.name : `${m.name}（离线）`, disabled: !isReachable(m) }))}
           onChange={machineId => setChoice({ ...choice, machineId })}
         />
       </div>

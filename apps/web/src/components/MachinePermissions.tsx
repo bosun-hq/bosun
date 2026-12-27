@@ -13,6 +13,7 @@ import {
 } from "@bosun/client-core";
 import { ChoiceSelect, type ChoiceOption } from "./FormControls.tsx";
 import { Toggle } from "./kit.tsx";
+import { useMachineRoster } from "../state/machine-roster.ts";
 
 const DECISIONS = (["accept", "ask", "reject"] as const).map(value => ({ value, label: TASK_POLICY_TEXT[value] }));
 const MODES = (["read_only", "approval_required", "auto_edit", "full_access"] as const)
@@ -82,6 +83,7 @@ function useChange(machine: Machine) {
 
 function TaskPermissions({ source, machine, phone }: { source: BosunDataSource; machine: Machine; phone: boolean }) {
   const { disabled, change, note } = useChange(machine);
+  const { active, inactive, replaced } = useMachineRoster(source);
   const policy = machine.taskPolicy!;
   const cap = taskPolicyCap(policy);
   const { decision, projects } = policy.default;
@@ -140,7 +142,9 @@ function TaskPermissions({ source, machine, phone }: { source: BosunDataSource; 
       };
     })),
   ];
-  const peers = taskPolicySources(policy, machine.id, source.machines()).map((from): Row => ({
+  // One that the user hid is only listed for its rule.
+  const sources = [...active, ...inactive.map(entry => entry.machine).filter(m => policy.peers.some(p => p.source === m.id))];
+  const peers = taskPolicySources(policy, machine.id, sources, replaced).map((from): Row => ({
       key: from.id,
       label: from.name,
       detail: describe(from.decision ?? decision),

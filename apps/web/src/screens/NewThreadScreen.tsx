@@ -1,7 +1,11 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Link2 } from "lucide-react";
 import {
-  buildProjectHomes,
+  isReachable,
+  currentMachines,
+  projectHomesOf,
+  choiceProblem,
+  choiceProblemText,
   defaultMachine,
   isMachineOffline,
   lastMachineOf,
@@ -11,6 +15,7 @@ import {
   startingMode,
   todoTitle,
   type BosunDataSource,
+  type DraftTarget,
   type Machine,
   type ModelChoice,
   type PendingAttachment,
@@ -24,7 +29,7 @@ import {
 import { AddRepositoryDialog, canAddRepository, canCloneOn } from "../components/AddRepositoryDialog.tsx";
 import { keepFirstMessage, SendingBubble } from "../components/SendingMessages.tsx";
 import { ThinkingLine } from "../components/ToolCalls.tsx";
-import { MobileComposer } from "../components/MobileComposer.tsx";
+import { MobileComposer, type UnsentDraft } from "../components/MobileComposer.tsx";
 import { Icon } from "../components/Icon.tsx";
 import { Button } from "../components/kit.tsx";
 import { useNewThreadWorkspace, WorkspacePill, WorkspaceSegments } from "../components/NewThreadWorkspace.tsx";
@@ -33,7 +38,7 @@ import { ChoiceSheet } from "../components/Sheets.tsx";
 import { linkableThreads, LinkThreadsDialog } from "../components/ThreadLinks.tsx";
 import { lastModel, rememberModel, startingModel } from "../state/last-model.ts";
 import { usePreferences } from "../state/preferences.tsx";
-import { useMachineRoster } from "../state/machine-roster.ts";
+import { machinesInUse, useMachineRoster } from "../state/machine-roster.ts";
 
 /** The first line of what the user asked for names the Thread. */
 export function threadTitle(text: string, attachments: readonly PendingAttachment[] = []): string {
@@ -47,6 +52,8 @@ export interface UnsentStart {
   text: string;
   attachments: PendingAttachment[];
   message?: string;
+  /** The person has gone somewhere else since. */
+  late?: boolean;
 }
 
 /** Reads an error of `createThread`: the thread can be there although its first message or a file failed. */
@@ -58,13 +65,16 @@ export function unsentStart(err: unknown, text: string, attachments: PendingAtta
 }
 
 /** Where a draft will go. It stays there until the user picks something else. */
-interface Destination {
-  machine: Machine;
-  projectId?: string;
-  projectName?: string;
-  /** Started without a repository, so that one that shows up later does not take the draft. */
-  scratch?: boolean;
-}
+type Destination = Pick<DraftTarget, "machineId" | "machineName" | "projectId" | "projectName" | "projectOn" | "scratch">;
+
+/** The project of a destination, if it has one. */
+const projectOf = (to: Destination | null) => (to?.projectId
+  ? { projectId: to.projectId, ...(to.projectName && { projectName: to.projectName }), ...(to.projectOn && { projectOn: to.projectOn }) }
+  : undefined);
+
+/** Stands for a machine that is not in the list, so that nothing takes its place. */
+const absentMachine = ({ machineId, machineName }: Destination): Machine =>
+  ({ id: machineId, name: machineName, os: "macOS", online: false, lastSeen: "", runtimes: [], projects: [] });
 
 /**
  * Unified NewThread screen matching original `apps/client/src/ui/NewThread.tsx` (desktop centered
@@ -81,13 +91,18 @@ export function NewThreadScreen({
   desktop = false,
   draft,
   onDraftChange,
+  onRestoreDraft,
   attachments,
   onAttachmentsChange,
+  target,
+  onTargetChange,
   focusRequest = 0,
   onPlace,
   onBack,
   onCreateState,
   onCreated,
+  onCreatedLate,
+  otherDrafts = [],
   onCreatedUnsent,
   onOpenMachineSettings,
   onOpenConnectMachine,
@@ -104,24 +119,34 @@ export function NewThreadScreen({
   tabs?: React.ReactNode;
   desktop?: boolean;
   draft?: string;
-  onDraftChange?: (next: string) => void;
+  onDraftChange?: (next: React.SetStateAction<string>) => void;
+  /** Takes back what could not be sent, with what it was meant for. */
+  onRestoreDraft?: (unsent: UnsentDraft & { target: DraftTarget | undefined }) => void;
+  /** Drafts for other places, which this page does not show. */
+  otherDrafts?: readonly { key: string; label: string; onOpen: () => void }[];
   attachments?: PendingAttachment[];
   onAttachmentsChange?: React.Dispatch<React.SetStateAction<PendingAttachment[]>>;
+  /** What the draft was meant for when this page was last open. */
+  target?: DraftTarget | undefined;
+  onTargetChange?: (next: DraftTarget | undefined) => void;
   focusRequest?: number;
   /** The project that the thread will start in, for the bar above the page. */
   onPlace?: (project: string | null) => void;
   onBack: () => void;
   onCreateState?: (state: "creating" | "failed" | "done") => void;
   onCreated: (threadId: ThreadId) => void;
+  /** The thread is there, but the person has left this page meanwhile. */
+  onCreatedLate?: (threadId: ThreadId, title: string) => void;
   /** The thread is there, but what was written for it is not. */
   onCreatedUnsent?: (unsent: UnsentStart) => void;
   onOpenMachineSettings: (machineId?: string, page?: "machines" | "runtimes") => void;
   onOpenConnectMachine?: () => void;
 }) {
   const allMachines = source.machines();
-  const { active: usedMachines } = useMachineRoster(source);
+  const { active: usedMachines, inactiveOf } = useMachineRoster(source);
   const allThreads = source.threads();
-  const allHomes = useMemo(() => buildProjectHomes(allMachines, allThreads), [allMachines, allThreads]);
+  const reinstalled = [...currentMachines(source)].join();
+  const allHomes = useMemo(() => projectHomesOf(source), [source, allMachines, allThreads, reinstalled]);
   const homes = allHomes.list;
   const [pickedKey, setPickedKey] = useState(startIn?.key);
   // Follows the project over all machines, so that one without its repository can offer to clone it.
@@ -156,39 +181,66 @@ export function NewThreadScreen({
     return lastMachineOf(threads, id => own.has(id));
   }, [source, source.threads(), chatId, members]);
   const [selectedMachineId, setSelectedMachineId] = useState<string | null>(startOn ?? null);
+  /** Picked by hand on this page. Nothing takes its place when it goes away. */
+  const [pickedMachine, setPickedMachine] = useState<Destination | null>(null);
   const [kept, setKept] = useState<Destination | null>(null);
-  const machineGone = Boolean(kept && !machines.some(m => m.id === kept.machine.id));
+  /** The page has placed a draft itself, so what an earlier visit left no longer counts. */
+  const [placed, setPlaced] = useState(false);
+  const meant = kept ?? pickedMachine;
+  const machineGone = Boolean(meant && !machines.some(m => m.id === meant.machineId));
   const activeMachine = useMemo(() => {
-    if (kept) return machines.find(m => m.id === kept.machine.id) ?? { ...kept.machine, online: false };
+    if (meant) {
+      const old = allMachines.find(m => m.id === meant.machineId);
+      return machines.find(m => m.id === meant.machineId) ?? (old ? { ...old, online: false } : absentMachine(meant));
+    }
     if (selectedMachineId) {
       const explicit = machines.find(m => m.id === selectedMachineId);
       if (explicit) return explicit;
     }
     return defaultMachine(members, machines, lastUsed) ?? null;
-  }, [machines, members, lastUsed, selectedMachineId, kept]);
+  }, [allMachines, machines, members, lastUsed, selectedMachineId, meant]);
   const [projectId, setProjectId] = useState<string>(activeMachine?.projects[0]?.id ?? "");
   /** Nothing to pick: a machine without a repository starts a session outside of one. */
-  const noRepository = Boolean(members.length === 0 && activeMachine && activeMachine.projects.length === 0 && !kept?.projectId);
+  const noRepository = Boolean(members.length === 0 && activeMachine && activeMachine.projects.length === 0 && !meant?.projectId);
   const { defaultMode } = usePreferences();
   const [pickedMode, setPermissionMode] = useState<PermissionMode>();
-  const permissionMode = pickedMode ?? defaultMode;
+  /** What the draft was written for when this page was last open. */
+  const [restored, setRestored] = useState<DraftTarget>();
+  const askedMode = pickedMode ?? restored?.permissionMode;
+  const permissionMode = askedMode ?? defaultMode;
 
   const catalogs = useMemo(() => runtimeCatalogs(activeMachine), [activeMachine]);
   const [customChoice, setCustomChoice] = useState<ModelChoice | null>(null);
-  const effectiveChoice = useMemo(() => {
-    if (customChoice && catalogs.some(c => c.runtimeId === customChoice.runtimeId)) {
-      return customChoice;
-    }
+  /** What the draft was started for without a pick. */
+  const [pinnedChoice, setPinnedChoice] = useState<ModelChoice | null>(null);
+  const effectiveChoice = useMemo<ModelChoice | null>(() => {
     // Another agent only takes its place when the person says so.
-    const wanted = customChoice ?? lastModel();
+    if (customChoice ?? pinnedChoice) return customChoice ?? pinnedChoice;
+    const wanted = lastModel();
     const signedOut = signedOutRuntime(activeMachine, wanted?.runtimeId);
     if (signedOut) {
       const { id } = signedOut;
       return { runtimeId: id, runtime: runtimeMeta(id).label, ...(wanted?.model ? { model: wanted.model } : {}) };
     }
     return startingModel(catalogs, activeMachine);
-  }, [customChoice, catalogs, activeMachine]);
+  }, [customChoice, pinnedChoice, catalogs, activeMachine]);
   const signedOut = signedOutRuntime(activeMachine, effectiveChoice?.runtimeId);
+  const problem = activeMachine && effectiveChoice ? choiceProblem(activeMachine, effectiveChoice) : null;
+  const written = Boolean(draft?.trim() || (attachments && attachments.length > 0));
+  const pickMachine = (id: string, wanted?: Pick<Destination, "projectId" | "projectName" | "projectOn">) => {
+    setSelectedMachineId(id);
+    const next = allMachines.find(m => m.id === id);
+    setPickedMachine({ machineId: id, machineName: next?.name ?? id, ...wanted });
+    // Nothing is written yet, so an agent that the new machine lacks gives way to one it has.
+    if (!written && next && customChoice && choiceProblem(next, customChoice)) setCustomChoice(null);
+  };
+  /** Another place was picked: the folder of the old one no longer counts, its model and permission do. */
+  const leaveRestored = (keepsWorkspace: boolean) =>
+    setRestored(prev => {
+      if (!prev || keepsWorkspace) return prev;
+      const { workspace: _workspace, base: _base, worktree: _worktree, ...rest } = prev;
+      return rest;
+    });
   const pickModel = (choice: ModelChoice) => {
     setCustomChoice(choice);
     rememberModel(choice);
@@ -211,32 +263,74 @@ export function NewThreadScreen({
         ? "中继离线 · 连接机器"
         : "连接机器";
   const hasProjects = Boolean(activeMachine && activeMachine.projects.length > 0);
-  const activeProject = kept?.projectId
-    ? activeMachine?.projects.find(p => p.id === kept.projectId)
-    : (activeMachine?.projects.find(p => p.id === projectId) ?? activeMachine?.projects[0]);
+  // Only a page that nobody chose a project on starts with the first one.
+  const activeProject = meant?.projectId && !meant.projectOn
+    ? activeMachine?.projects.find(p => p.id === meant.projectId)
+    : meant?.projectOn && members.length === 0
+      ? undefined
+      : (activeMachine?.projects.find(p => p.id === projectId) ?? activeMachine?.projects[0]);
   const workspace = useNewThreadWorkspace({
     source,
     machine: activeMachine,
     project: activeProject,
     only: noRepository ? "scratch" : project ? "main" : undefined,
     startsScratch: Boolean(kept?.scratch || scope?.members.length === 0),
+    restored,
   });
   const scratch = workspace.current === "scratch";
+  const missingRepository = Boolean(activeMachine && members.length > 0 && !hasProjects && !scratch);
+  const projectGone = Boolean(meant?.projectId && !activeProject && !scratch && !missingRepository);
   // Its files were on a machine that is gone. Somewhere else it goes on only when the person says where.
   const lastPlace = scope && members.length === 0 ? scope.chat?.location : undefined;
   const folderGone = Boolean(
     lastPlace && lastPlace.workspaceMode !== "scratch" && !workspace.picked && !allMachines.some(m => m.id === lastPlace.machineId),
   );
   // Machines go away and lists change while the user writes. The draft must not end up in another repository.
-  const written = Boolean(draft?.trim() || (attachments && attachments.length > 0));
-  if (written && activeMachine && (!kept || (!kept.projectId && !kept.scratch && activeProject))) {
-    setKept({
-      machine: activeMachine,
-      ...(activeProject ? { projectId: activeProject.id, projectName: activeProject.name } : noRepository ? { scratch: true } : {}),
-    });
-  } else if (!written && kept) {
-    setKept(null);
+  /** The box is empty while its text is sent. If that fails, the text comes back and is still meant for the same. */
+  const [sent, setSent] = useState(false);
+  if (written && target && !placed) {
+    setPlaced(true);
+    const { machineId, machineName, projectId, projectName, projectOn, scratch, choice } = target;
+    setRestored(target);
+    if (choice) setPinnedChoice(choice);
+    // The page may have opened for another project than the one that was picked on it.
+    if (projectId && !scratch && target.workspace !== "scratch" && (projectOn || pickedKey)) setPickedKey(homeOf(projectOn ?? machineId, projectId)?.key);
+    setKept({ machineId, machineName, ...(projectId && { projectId }), ...(projectName && { projectName }), ...(projectOn && { projectOn }), ...(scratch && { scratch }) });
+  } else if (written) {
+    if (sent) setSent(false);
+    if (!pinnedChoice && !customChoice && effectiveChoice) setPinnedChoice(effectiveChoice);
+    if (activeMachine && (!kept || ((!kept.projectId || kept.projectOn) && !kept.scratch && activeProject))) {
+      setPlaced(true);
+      setKept({
+        machineId: activeMachine.id,
+        machineName: activeMachine.name,
+        ...(activeProject
+          ? { projectId: activeProject.id, projectName: activeProject.name }
+          : picked && missingRepository
+            ? { projectId: members[0]!.projectId, projectName: picked.name, projectOn: members[0]!.machineId }
+            : projectOf(pickedMachine) ?? (noRepository ? { scratch: true } : {})),
+      });
+    }
+  } else if (!sent) {
+    if (kept) setKept(null);
+    if (pinnedChoice) setPinnedChoice(null);
+    if (restored) setRestored(undefined);
   }
+  /** While it is sent, the box is empty and the text still belongs here. */
+  const draftTarget: DraftTarget | undefined = kept
+    ? {
+        ...kept,
+        ...(effectiveChoice ? { choice: effectiveChoice } : {}),
+        ...(askedMode ? { permissionMode: askedMode } : {}),
+        ...(workspace.target.workspace === "scratch" || (kept.projectId && !kept.projectOn) ? workspace.target : {}),
+      }
+    : undefined;
+  const reported = JSON.stringify((written && draftTarget) || null);
+  useEffect(() => {
+    onTargetChange?.((JSON.parse(reported) as DraftTarget | null) ?? undefined);
+    // The callback is a new one on every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reported]);
   // Never silently downgrade a project workspace request to scratch; require an explicit project or explicit scratch opt-in.
   const hasTarget = Boolean(activeMachine && (scratch || activeProject));
   const ownHome = home ?? (picked && picked.members.length === 0 ? picked : undefined)
@@ -247,16 +341,21 @@ export function NewThreadScreen({
   const links = pickedLinks.filter(id => linkable.some(t => t.id === id));
   const chatUnsupported = Boolean(project && activeMachine && !activeMachine.supportsProjectChat);
   const machineOffline = isMachineOffline(activeMachine ?? undefined, connection === "connected");
-  const canStart = Boolean(activeMachine && effectiveChoice && hasTarget && workspace.complete && !chatUnsupported && !machineOffline && !machineGone && !folderGone && !signedOut);
-  const projectGone = Boolean(kept?.projectId && hasProjects && !activeProject && !scratch);
-  const missingRepository = Boolean(activeMachine && members.length > 0 && !hasProjects && !scratch);
-  const remote = projectRemote(members, allMachines);
-
+  const presenceUnknown = Boolean(connection === "connected" && activeMachine?.presenceUnknown);
   const activeRuntimeId = effectiveChoice?.runtimeId ?? "claude";
   const isNativeProfileRuntime = effectiveChoice?.runtimeId === "agy";
   const machineCap = modeCeiling(activeMachine, activeRuntimeId);
   const effectivePermissionMode = startingMode(activeMachine, activeRuntimeId, permissionMode);
+  // Antigravity cannot be kept to reading. A draft that asked for that does not get more without a word.
+  const modeWidened = askedMode === "read_only" && effectivePermissionMode !== "read_only";
+  const canStart = Boolean(activeMachine && effectiveChoice && hasTarget && workspace.complete && !chatUnsupported && !machineOffline && !presenceUnknown && !machineGone && !folderGone && !problem && !modeWidened);
+  const remote = projectRemote(members, allMachines);
 
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const [starting, setStarting] = useState<{ text: string; files: number } | null>(null);
   /** What the new thread is created with, whatever it is asked to do. */
   const threadInput = (title: string) => ({
@@ -272,8 +371,18 @@ export function NewThreadScreen({
     ...(inProject ? { home: ownHome!.chat!.id, title } : {}),
     ...(links.length > 0 ? { links } : {}),
   });
+  /** Nothing is created for another machine, agent or model than the ones on the page. The list can be newer than the page. */
+  const checkTarget = () => {
+    const machine = machinesInUse(source).find(m => m.id === activeMachine?.id);
+    const now = machine && effectiveChoice ? choiceProblem(machine, effectiveChoice) : null;
+    if (canStart && machine && !now && !isMachineOffline(machine, source.connection() === "connected")) return;
+    throw new Error(now && now !== "signed_out"
+      ? choiceProblemText(now, effectiveChoice!, machine!.name)
+      : machineNote ?? "所选的机器或智能体刚刚变了，请看一下再发送。");
+  };
   const handleCreate = async (text: string, attachments: PendingAttachment[]) => {
-    if (!canStart) return;
+    setSent(true);
+    checkTarget();
     onCreateState?.("creating");
     setStarting({ text, files: attachments.length });
     rememberModel(effectiveChoice!);
@@ -286,18 +395,19 @@ export function NewThreadScreen({
         throw err;
       }
       onCreateState?.("done");
-      onCreatedUnsent!(unsent);
+      onCreatedUnsent!(mounted.current ? unsent : { ...unsent, late: true });
       return null;
     });
     if (id === null) return;
     keepFirstMessage(id, text, attachments.length);
     onCreateState?.("done");
-    onCreated(id);
+    if (mounted.current || !onCreatedLate) onCreated(id);
+    else onCreatedLate(id, threadTitle(text, attachments));
   };
 
   /** Creates the thread without a first message. The text waits in its composer. */
   const saveTodo = async (text: string) => {
-    if (!canStart) return;
+    checkTarget();
     const title = todoTitle(text);
     rememberModel(effectiveChoice!);
     workspace.remember();
@@ -307,8 +417,9 @@ export function NewThreadScreen({
       return created.threadId;
     });
     const marked = await Promise.all([source.setThreadTitle?.(id, title), source.setThreadWorkStatus!(id, "todo")]).then(() => true, () => false);
-    onDraftChange?.("");
-    onCreatedUnsent!({ threadId: id, text, attachments: [], ...(marked ? {} : { message: "线程已创建，部分任务信息未同步。请检查标题和待做状态。" }) });
+    // After the person left, the box may hold something else.
+    onDraftChange?.(mounted.current ? "" : cur => cur.trim() === text ? "" : cur);
+    onCreatedUnsent!({ threadId: id, text, attachments: [], ...(mounted.current ? {} : { late: true }), ...(marked ? {} : { message: "线程已创建，部分任务信息未同步。请检查标题和待做状态。" }) });
   };
 
   const desktopTitle = project
@@ -317,26 +428,34 @@ export function NewThreadScreen({
       ? `要在 ${ownHome?.name ?? activeProject!.name} 里做什么？`
       : "想做什么？";
 
-  const projectName = activeProject?.name ?? (projectGone ? kept?.projectName : missingRepository ? scope?.name : undefined);
+  const projectName = activeProject?.name ?? (projectGone ? meant?.projectName : missingRepository ? scope?.name : undefined);
 
   const place = scratch ? null : projectName ?? null;
   useEffect(() => onPlace?.(place), [onPlace, place]);
 
   const canAdd = Boolean(
-    activeMachine?.online &&
+    activeMachine && isReachable(activeMachine) &&
       connection === "connected" &&
       (missingRepository ? remote && canCloneOn(source, activeMachine) : noRepository && canAddRepository(source)),
   );
   const machineNote = !activeMachine
     ? null
     : machineGone
-      ? `${activeMachine.name} 已经不在账号里，请换一台机器。`
+      ? allMachines.length === 0
+        ? null
+        : inactiveOf(activeMachine.id)
+          ? `${activeMachine.name} 是以前的注册，不再接收新内容，请换一台机器。`
+          : `${activeMachine.name} 已经不在账号里，请换一台机器。`
     : folderGone
       ? `${scope!.name} 的文件夹在 ${lastPlace!.machineName} 上，那台机器已经不在账号里。请先选择在哪里继续。`
     : machineOffline
       ? `${activeMachine.name} 离线，上线后才能开始。也可以换一台机器。`
+      : presenceUnknown
+        ? `还不知道 ${activeMachine.name} 是否在线，确认后才能开始。也可以换一台机器。`
       : projectGone
-        ? `${activeMachine.name} 上已经没有 ${kept!.projectName}，请换一个项目。`
+        ? meant!.projectName
+          ? `${activeMachine.name} 上${meant!.projectOn ? "" : "已经"}没有 ${meant!.projectName}，请换一个项目。`
+          : `还没有读到 ${activeMachine.name} 上刚添加的仓库，请稍等，或换一个项目。`
       : missingRepository
         ? remote
           ? canAdd
@@ -345,11 +464,23 @@ export function NewThreadScreen({
           : `这个目录没有远程地址，只在 ${allMachines.find(m => m.id === members[0]?.machineId)?.name ?? "另一台机器"} 上。`
         : signedOut
           ? `${signInHint(signedOut.id, activeMachine.name)}${catalogs.length > 0 ? "也可以在下面换一个智能体。" : ""}`
-          : null;
-  const machineHint = (machineNote || canAdd || isNativeProfileRuntime) && (
+          : problem && problem !== "signed_out"
+            ? choiceProblemText(problem, effectiveChoice!, activeMachine.name)
+            : workspace.lost
+              ? "这份草稿选的工作区现在不能用，请重新选择在哪里工作。"
+            : modeWidened
+              ? `这份草稿选了只读，${runtimeMeta(activeRuntimeId).label} 不支持只读。请重新选择权限，或换一个智能体。`
+            : null;
+  const machineHint = (machineNote || canAdd || isNativeProfileRuntime || otherDrafts.length > 0) && (
     <div className="bosun-new-thread__machine-note" data-testid="new-thread-machine-note">
       {machineNote && <span role="status">{machineNote}</span>}
       {isNativeProfileRuntime && !machineNote && <span role="status">Antigravity 不能派子任务。要把工作拆给几个智能体，请选 Claude Code 或 Codex。</span>}
+      {otherDrafts.map(({ key, label, onOpen }) => (
+        <span key={key} data-testid="new-thread-other-draft">
+          {label}
+          <Button testId={`open-draft:${key}`} label="打开" variant="tertiary" compact onClick={onOpen} />
+        </span>
+      ))}
       {folderGone && (
         <Button testId="new-thread-pick-place" label="选择项目" variant="secondary" compact onClick={() => setProjectSheetOpen(true)} />
       )}
@@ -387,11 +518,14 @@ export function NewThreadScreen({
           choices={machines.map(m => ({
             id: m.id,
             label: m.name,
-            subtitle: `${m.isLocal ? "本机 · " : ""}${m.os} · ${m.online ? "在线" : "离线"}${members.length > 0 && m.projects.length === 0 ? " · 没有这个仓库" : ""}`,
+            subtitle: `${m.isLocal ? "本机 · " : ""}${m.os} · ${m.presenceUnknown ? "在线状态未知" : m.online ? "在线" : "离线"}${members.length > 0 && m.projects.length === 0 ? " · 没有这个仓库" : ""}`,
           }))}
           onSelect={id => {
             setKept(null);
-            setSelectedMachineId(id);
+            leaveRestored(restored?.workspace === "scratch");
+            // A project that is gone does not give way to the first one of the other machine.
+            const lost = projectGone && !scope ? projectOf(meant) : undefined;
+            pickMachine(id, lost && { projectOn: activeMachine.id, ...lost });
             if (!scope && activeProject) setPickedKey(homeOf(activeMachine.id, activeProject?.id)?.key);
             const next = machines.find(m => m.id === id);
             setProjectId(next?.projects[0]?.id ?? "");
@@ -409,14 +543,17 @@ export function NewThreadScreen({
           onPick={(machineId, id) => {
             setKept(null);
             setProjectId(id);
+            leaveRestored(false);
             // The machine is part of what the user sees and confirms here.
-            setSelectedMachineId(machineId);
+            const name = allMachines.find(m => m.id === machineId)?.projects.find(p => p.id === id)?.name;
+            pickMachine(machineId, { projectId: id, ...(name && { projectName: name }) });
             workspace.toProject();
             if (!home) setPickedKey(homeOf(machineId, id)?.key);
           }}
           onPickNone={scratchOffered ? machineId => {
             setKept(null);
-            if (machineId) setSelectedMachineId(machineId);
+            leaveRestored(false);
+            if (machineId) pickMachine(machineId);
             workspace.set("scratch");
           } : undefined}
           onAdd={!home && connection === "connected" && canAddRepository(source) ? machineId => setAdding(machineId ? { machineId } : {}) : undefined}
@@ -441,7 +578,8 @@ export function NewThreadScreen({
           onClose={() => setAdding(null)}
           onAdded={(machineId, id) => {
             setKept(null);
-            setSelectedMachineId(machineId);
+            leaveRestored(false);
+            pickMachine(machineId, { projectId: id });
             setProjectId(id);
             workspace.toProject();
             if (!home && !adding.repository) setPickedKey(homeOf(machineId, id)?.key);
@@ -492,6 +630,7 @@ export function NewThreadScreen({
     submitDisabled: !canStart,
     ...(draft !== undefined ? { draft } : {}),
     ...(onDraftChange ? { onDraftChange } : {}),
+    onRestore: onRestoreDraft && ((unsent: UnsentDraft) => onRestoreDraft({ ...unsent, target: draftTarget })),
     ...(attachments !== undefined ? { attachments } : {}),
     ...(onAttachmentsChange ? { onAttachmentsChange } : {}),
     onModelChange: pickModel,

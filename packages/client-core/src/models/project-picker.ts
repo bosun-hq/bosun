@@ -1,5 +1,6 @@
 // The rows of the project palette: the projects of every machine, the one used last first. A repository on several
 // machines is one row that opens into its machines.
+import { isReachable } from "./machine-roster.ts";
 import type { DiscoveredProject } from "@bosun/identity";
 import type { Machine, MachineId, ProjectInfo, ThreadSummary } from "../types.ts";
 
@@ -83,7 +84,7 @@ export function pickerRows(machines: readonly Machine[], uses: ReadonlyMap<strin
 export function pickerFound(machines: readonly Machine[], { query, machineId }: PickerFilter): PickerFound[] {
   const needle = query.trim().toLowerCase();
   return machines
-    .filter(machine => machine.online && (!machineId || machine.id === machineId))
+    .filter(machine => isReachable(machine) && (!machineId || machine.id === machineId))
     .flatMap(machine => (machine.discovered ?? []).map(found => ({ machine, found, key: `found:${machine.id}/${found.candidate}` })))
     .filter(({ machine, found }) => [found.name, found.path, machine.name].some(text => text.toLowerCase().includes(needle)));
 }

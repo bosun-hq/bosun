@@ -192,6 +192,40 @@ export function signedOutRuntime(
     row.id === id && row.login === "logged_out" && isRuntimeVisibleOnMachine({ ...row, login: "logged_in", healthy: true }, machine));
 }
 
+/** Why `machine` cannot start `choice` now. */
+export type ChoiceProblem = "unread" | "signed_out" | "disabled" | "missing" | "unavailable" | "model_gone";
+
+/**
+ * What keeps `choice` from running on `machine`, or null. The model list of a machine is the last one that its agent
+ * gave, and the machine refuses models outside of it, so a model that left the list is gone. An empty list says nothing.
+ */
+export function choiceProblem(
+  machine: Pick<Machine, "runtimes" | "disabledRuntimes" | "blockedRuntimes">,
+  choice: Pick<ModelChoice, "runtimeId" | "model">,
+): ChoiceProblem | null {
+  if (machine.runtimes.length === 0) return "unread";
+  const row: ExtendedRuntimeSummary | undefined = machine.runtimes.find(rt => rt.id === choice.runtimeId);
+  if (machine.disabledRuntimes?.includes(choice.runtimeId) || row?.enabled === false) return "disabled";
+  if (!row || row.installed === false) return "missing";
+  if (signedOutRuntime(machine, choice.runtimeId)) return "signed_out";
+  if (unreadRuntimes(machine).some(rt => rt.id === choice.runtimeId)) return null;
+  if (!isRuntimeVisibleOnMachine(row, machine)) return "unavailable";
+  const { model } = choice;
+  return model && row.models?.length && !row.models.some(entry => entry.id === model) ? "model_gone" : null;
+}
+
+/** What to tell about it. A sign-in that ended has its own hint, `signInHint`. */
+export function choiceProblemText(problem: Exclude<ChoiceProblem, "signed_out">, choice: Pick<ModelChoice, "runtimeId" | "model">, machineName: string): string {
+  const { label } = runtimeMeta(choice.runtimeId);
+  switch (problem) {
+    case "unread": return `还没有读到 ${machineName} 上的智能体，读到后才能开始。`;
+    case "disabled": return `${label} 已在 ${machineName} 上停用。请重新选择，或者等它重新启用。`;
+    case "missing": return `${machineName} 上没有 ${label}。请重新选择。`;
+    case "unavailable": return `${label} 在 ${machineName} 上暂时不能用。请重新选择，或者等它恢复。`;
+    case "model_gone": return `${machineName} 上的 ${label} 已经没有模型 ${choice.model}。请重新选择模型。`;
+  }
+}
+
 /** Agents that are there, but whose sign-in the machine could not read. They stay out of the lists until it can. */
 export function unreadRuntimes(
   machine: Pick<Machine, "runtimes" | "disabledRuntimes" | "blockedRuntimes"> | null | undefined,

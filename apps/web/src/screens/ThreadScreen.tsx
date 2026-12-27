@@ -37,6 +37,7 @@ import {
   forkMachine, forkOrigin, forkPoints, provenFork,
   github, pullRequestsOpenedIn,
 } from "@bosun/client-core";
+import { replacedBy } from "../state/machine-roster.ts";
 import { ApprovalBatchBar, ApprovalReviewControl } from "../components/ApprovalControls.tsx";
 import { ActiveBrowserShareBanner, ThreadWakeBar } from "../components/AutomationPanels.tsx";
 import { ChoiceSelect, SearchInput } from "../components/FormControls.tsx";
@@ -68,7 +69,7 @@ import { SendingBubble, usePreparing, useSendingMessages } from "../components/S
 import { MachineOfflineNotice } from "../components/MachineOfflineNotice.tsx";
 import { canMoveThread, EarlierPartLink, isThreadMovedOrMoving, ThreadMoveNotice } from "../components/MoveThread.tsx";
 import { ThreadMobileHeader } from "../components/MobileHeader.tsx";
-import { MobileComposer } from "../components/MobileComposer.tsx";
+import { MobileComposer, type UnsentDraft } from "../components/MobileComposer.tsx";
 import { LimitDivider, LimitNotice, LimitQueueChips, LimitStripBar, useLimitStrip } from "../components/UsageLimits.tsx";
 import { useRuntimeSwitch } from "../components/PausedRuntimeSwitch.tsx";
 import { DisabledRuntimeNotice } from "../components/DisabledRuntimeNotice.tsx";
@@ -129,6 +130,7 @@ export function ThreadScreen({
   findOpen = false,
   draft,
   onDraftChange,
+  onRestoreDraft,
   attachments,
   onAttachmentsChange,
   quotes: keptQuotes,
@@ -169,6 +171,8 @@ export function ThreadScreen({
   findOpen?: boolean;
   draft?: string;
   onDraftChange?: (next: string) => void;
+  /** Takes back a message that could not be sent. */
+  onRestoreDraft?: (unsent: UnsentDraft) => void;
   attachments?: PendingAttachment[];
   onAttachmentsChange?: React.Dispatch<React.SetStateAction<PendingAttachment[]>>;
   quotes?: DraftQuote[];
@@ -458,7 +462,9 @@ export function ThreadScreen({
   };
   const missingWorktree = summary.attachment?.state === "missing";
   const runtimeDisabled = machine?.disabledRuntimes?.includes(location.runtimeId) ?? false;
-  const canSend = !movedOrMoving && !location.machineRemoved && !missingWorktree && !runtimeDisabled;
+  /** The machine was set up again under another enrollment. This one gets nothing new. */
+  const replacement = replacedBy(source, location.machineId);
+  const canSend = !movedOrMoving && !replacement && !location.machineRemoved && !missingWorktree && !runtimeDisabled;
   const openTaskThread = (id: ThreadId, itemId?: string) => {
     if (id === threadId && itemId) jumpToItem(itemId);
     else onOpenThread?.(id, itemId);
@@ -1073,7 +1079,7 @@ export function ThreadScreen({
         <div className="composer-wrap" role="note" style={{ color: "var(--description)", textAlign: "center" }}>
           运行这个会话的机器已被移除，历史仍可查看，但不能继续发送消息。
         </div>
-      ) : missingWorktree ? (
+      ) : replacement ? null : missingWorktree ? (
         <MissingWorktreeBar desktop={desktop} onNewThread={onNewThread} />
       ) : runtimeDisabled ? (
         <DisabledRuntimeNotice source={source} machine={machine!} runtimeId={location.runtimeId} runtime={location.runtime} desktop={desktop} running={summary.running} onStop={() => source.interrupt(threadId)} />
@@ -1122,6 +1128,7 @@ export function ThreadScreen({
         running={summary.running && !stopping}
         {...(draft !== undefined ? { draft } : {})}
         {...(onDraftChange ? { onDraftChange } : {})}
+        onRestore={onRestoreDraft}
         {...(attachments !== undefined ? { attachments } : {})}
         {...(onAttachmentsChange ? { onAttachmentsChange } : {})}
         quotes={quotes}
@@ -1145,8 +1152,8 @@ export function ThreadScreen({
         onModelChange={choice => {
           // The machine changes the runtime of a paused thread only along with the end of the pause.
           if (summary.usagePause && choice.runtimeId !== summary.location.runtimeId) return runtimeSwitch.ask(choice);
-          rememberModel(choice);
-          return source.setThreadModel(threadId, choice);
+          // The next conversation starts with what worked last, not with what a machine refused.
+          return source.setThreadModel(threadId, choice).then(() => rememberModel(choice));
         }}
         onModeChange={modeRequest.send}
         clearsAtOnce

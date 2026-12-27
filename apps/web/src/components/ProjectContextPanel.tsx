@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { Pencil, Plus, Trash2 } from "lucide-react";
 import {
+  isReachable,
   applyContextEdit,
   defaultMachine,
   EMPTY_PROJECT_CONTEXT,
@@ -15,6 +16,7 @@ import {
   type ProjectHome,
   type ThreadId,
 } from "@bosun/client-core";
+import { machinesInUse } from "../state/machine-roster.ts";
 import { createProjectChat } from "./createProjectChat.ts";
 import { ActionButton } from "./kit.tsx";
 
@@ -52,8 +54,8 @@ export function ProjectContextPanel({
 function NoContextYet({ source, home, onOpenChat }: { source: BosunDataSource; home: ProjectHome; onOpenChat: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const machines = source.machines().filter(m =>
-    m.online && m.supportsProjectChat && m.supportsProjectContext && home.members.some(x => x.machineId === m.id));
+  const machines = machinesInUse(source).filter(m =>
+    isReachable(m) && m.supportsProjectChat && m.supportsProjectContext && home.members.some(x => x.machineId === m.id));
   const machine = source.connection() === "connected" ? defaultMachine([], machines) : null;
 
   const start = async () => {

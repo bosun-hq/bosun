@@ -1,5 +1,6 @@
 import type { Machine, MachineId, ThreadId, ThreadSummary } from "../types.ts";
 import type { LogicalProject } from "./project-index.ts";
+import { isReachable } from "./machine-roster.ts";
 import { runtimeCatalogs } from "./runtime-visibility.ts";
 
 export interface CloneAddress {
@@ -75,7 +76,7 @@ export function defaultMachine(
   lastUsed?: MachineId,
 ): Machine | undefined {
   const score = ({ machine, projectId }: ProjectPlace) =>
-    (machine.online ? 16 : 0) +
+    (isReachable(machine) ? 16 : 0) +
     (projectId || members.length === 0 ? 8 : 0) +
     (runtimeCatalogs(machine).length > 0 ? 4 : 0) +
     (machine.id === lastUsed ? 2 : 0) +

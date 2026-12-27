@@ -120,6 +120,10 @@ fn take(d: &mut EngineData, raw: Value) {
         d.device_profiles.insert(envelope.author, row);
         return;
     }
+    if d.machine_replacements.take(&raw, &envelope.author, &envelope.key, envelope.rev, secret) {
+        machine_replacements::show(d);
+        return;
+    }
     d.account_choices.take(&raw, &envelope.author, &envelope.key, secret);
     if d.device_profiles.read {
         account_choices::show(d);
@@ -139,6 +143,7 @@ pub(super) fn settle(
         return;
     }
     account_choices::show(d);
+    machine_replacements::settle(d, store, out);
     let (Some(list), Some(keyring), Some(rh)) =
         (d.device_list.as_ref(), d.keyring.as_ref(), d.relay_handle.clone())
     else {

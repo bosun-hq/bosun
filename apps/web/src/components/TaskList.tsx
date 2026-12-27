@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { ChevronDown, ChevronRight, ListTodo, Pencil } from "lucide-react";
 import {
-  buildProjectHomes,
+  projectHomesOf,
   canMarkTask,
   renameTaskGroup,
   taskGroups,
@@ -27,7 +27,7 @@ import { TicketRow, ticketStart } from "./Tickets.tsx";
 import { orchestratableMachines } from "./TaskOrchestratorModal.tsx";
 import { useStoredState } from "./useStoredState.ts";
 import type { UnsentStart } from "../screens/NewThreadScreen.tsx";
-import { machinesInUse } from "../state/machine-roster.ts";
+import { machinesInUse, useMachineRoster } from "../state/machine-roster.ts";
 
 const DONE_PAGE = 20;
 
@@ -269,10 +269,13 @@ export function TaskList({
 
   const activeProject = projectKey ? projects.get(projectKey) : undefined;
   const inProject = activeProject ? tasks.filter(t => projectOf(t).key === activeProject.key) : tasks;
-  const machineNames = new Map(inProject.flatMap(t => (t.machineId ? [[t.machineId, t.machineName] as const] : [])));
+  // Work of an old enrollment is found under the machine that took over.
+  const { replaced } = useMachineRoster(source);
+  const machineOf = (id: string | undefined) => (id && replaced.get(id)?.id) ?? id;
+  const machineNames = new Map(inProject.flatMap(t => (t.machineId ? [[machineOf(t.machineId)!, replaced.get(t.machineId)?.name ?? t.machineName] as const] : [])));
   const onMachine = machineNames.has(machineFilter) ? machineFilter : "all";
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-  const scoped = inProject.filter(t => (onMachine === "all" || t.machineId === onMachine) && matches(t, words));
+  const scoped = inProject.filter(t => (onMachine === "all" || machineOf(t.machineId) === onMachine) && matches(t, words));
   const narrowed = words.length > 0 || onMachine !== "all" || statusFilter !== "all";
   const byStatus = new Map<WorkTaskStatus, WorkTask[]>(WORK_TASK_STATUS_ORDER.map(s => [s, []]));
   for (const task of scoped) byStatus.get(task.status)!.push(task);
@@ -284,7 +287,7 @@ export function TaskList({
   const filtered = onMachine !== "all" || statusFilter !== "all";
   const only = filtered
     ? new Set(inProject.filter(t =>
-        !t.ticket && (onMachine === "all" || t.machineId === onMachine) && (statusFilter === "all" || t.status === statusFilter),
+        !t.ticket && (onMachine === "all" || machineOf(t.machineId) === onMachine) && (statusFilter === "all" || t.status === statusFilter),
       ).map(t => t.threadId))
     : null;
   const listed = new Set(visibleStatuses.flatMap(s => byStatus.get(s)!).map(t => t.ticket?.id ?? t.threadId));
@@ -296,7 +299,7 @@ export function TaskList({
   ];
 
   // Tickets of one project share their start, and working it out reads every thread.
-  const chats = tasks.some(t => t.ticket) ? (homes ?? buildProjectHomes(machines, source.threads())) : undefined;
+  const chats = tasks.some(t => t.ticket) ? (homes ?? projectHomesOf(source)) : undefined;
   const starts = new Map<ThreadId, ReturnType<typeof ticketStart>>();
   const ticketRow = (task: WorkTask, ticket: ProjectTicket) => {
     const home = chats?.ofChat(task.threadId);

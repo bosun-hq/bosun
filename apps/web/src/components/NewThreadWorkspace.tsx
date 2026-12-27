@@ -3,7 +3,7 @@ import {
   ATTACH_EMPTY, ATTACH_FOOTER, ATTACH_LABEL, ATTACH_RECHECK, ATTACH_TRUNCATED, attachLine, attachRows, BASE_SEARCH_OVER, baseLabel, baseMenu,
   checkoutSharers, defaultWorkspace, DIRTY_WORKTREE_REASON, formatRelativeTime, isRunning, projectKey, readRememberedBases, readRememberedWorkspaces,
   rememberBase, rememberWorkspace, runningSharers, runningWarning, searchBase, sharedLabel, SHARING_LIMITS, sharingIndex, withoutWorktrees, workspaceOffered, workspaceOptions,
-  type BaseMenu, type BosunDataSource, type CreateThreadInput, type Machine, type ProjectInfo, type WorkspaceChoice, type WorkspaceMode,
+  type BaseMenu, type DraftTarget, type BosunDataSource, type CreateThreadInput, type Machine, type ProjectInfo, type WorkspaceChoice, type WorkspaceMode,
 } from "@bosun/client-core";
 import { Icon } from "./Icon.tsx";
 import { Button } from "./kit.tsx";
@@ -36,7 +36,9 @@ export const keepWorkspace = (key: string, choice: WorkspaceMode) =>
   store(WORKSPACES_KEY, rememberWorkspace(stored(WORKSPACES_KEY, readRememberedWorkspaces), key, choice));
 
 /** The directory a new thread will work in. Each project keeps its own choice while the page is open. */
-export function useNewThreadWorkspace({ source, machine, project, only, startsScratch }: {
+export type DraftWorkspace = Pick<DraftTarget, "workspace" | "base" | "worktree">;
+
+export function useNewThreadWorkspace({ source, machine, project, only, startsScratch, restored }: {
   source: BosunDataSource;
   machine: Machine | null;
   project: ProjectInfo | undefined;
@@ -44,6 +46,8 @@ export function useNewThreadWorkspace({ source, machine, project, only, startsSc
   only?: WorkspaceMode | undefined;
   /** Without a choice, the thread starts outside of a project. */
   startsScratch: boolean;
+  /** What the draft on this page was written for. The first one counts until the person picks something else. */
+  restored?: DraftWorkspace | undefined;
 }) {
   const [scratch, setScratch] = useState<boolean | null>(null);
   const [picked, setPicked] = useState<Record<string, WorkspaceChoice>>({});
@@ -60,9 +64,15 @@ export function useNewThreadWorkspace({ source, machine, project, only, startsSc
   // The project says what was there when it was added; the listing is read when the page opens.
   const dirty = listing.listing?.checkout.dirty ?? project?.dirty;
   const fallback = defaultWorkspace(project && dirty !== undefined ? { ...project, dirty } : project, offers, key ? rememberedWorkspace(key) : undefined);
-  const chosen = key ? picked[key] : undefined;
+  // Picks of this page come first. One that was restored is never replaced by another.
+  const asked = restored?.workspace;
+  const kept = scratch === null && (!key || !(key in picked)) ? asked : undefined;
+  const chosen = key ? picked[key] ?? (asked === "scratch" ? undefined : asked) : undefined;
   const valid = chosen && workspaceOffered(chosen, offers) ? chosen : undefined;
-  const current: WorkspaceChoice = only ?? ((scratch ?? startsScratch) ? "scratch" : valid ?? fallback.choice);
+  /** The draft was written for another kind of folder than the machine offers now. */
+  const lost = kept !== undefined && (only ? only !== kept : kept === "scratch" ? machine?.supportsScratch === false : !valid);
+  const current: WorkspaceChoice = only ?? (lost ? kept : undefined)
+    ?? ((scratch ?? (asked ? asked === "scratch" : startsScratch)) ? "scratch" : valid ?? fallback.choice);
 
   const threads = source.threads();
   const lookup = {
@@ -70,14 +80,25 @@ export function useNewThreadWorkspace({ source, machine, project, only, startsSc
     running: (id: string) => threads.some(thread => thread.id === id && isRunning(thread.badge)),
   };
   const rows = listing.listing ? attachRows(listing.listing, lookup, at => formatRelativeTime(at)) : [];
-  const worktree = key ? listing.listing?.worktrees.find(row => row.worktree === worktrees[key] && !row.blocked) : undefined;
+  const wantedWorktree = key ? worktrees[key] ?? restored?.worktree : undefined;
+  const worktree = listing.listing?.worktrees.find(row => row.worktree === wantedWorktree && !row.blocked);
+  const pickedBase = key && key in bases ? bases[key] : restored?.base;
   const base = key && listing.listing
-    ? baseMenu(listing.listing, key in bases ? bases[key] : stored(BASES_KEY, readRememberedBases)[key])
+    ? baseMenu(listing.listing, pickedBase !== undefined ? pickedBase : stored(BASES_KEY, readRememberedBases)[key])
     : undefined;
+  /** The branch or commit of the draft is gone. */
+  const baseLost = kept === "worktree" && typeof restored?.base === "string" && pickedBase === restored.base && base !== undefined && base.selected !== restored.base;
   const sharers = machine && project ? checkoutSharers(machine.id, project.id, sharingIndex(threads)) : [];
 
   return {
     current,
+    lost: lost || baseLost,
+    /** What a draft has to keep to be sent to the same folder later. */
+    target: {
+      workspace: current,
+      ...(current === "attach" && wantedWorktree ? { worktree: wantedWorktree } : {}),
+      ...(current === "worktree" && pickedBase !== undefined ? { base: pickedBase } : {}),
+    } satisfies DraftWorkspace,
     /** The person picked a place on this page. */
     picked: scratch !== null,
     options: workspaceOptions(offers, noGit),
@@ -91,7 +112,7 @@ export function useNewThreadWorkspace({ source, machine, project, only, startsSc
     line: worktree ? attachLine(worktree, id => lookup.title(id) !== undefined) : null,
     worktreeRunning: rows.some(row => row.id === worktree?.worktree && row.running),
     base,
-    complete: current !== "attach" || worktree !== undefined,
+    complete: !lost && !baseLost && (current !== "attach" || worktree !== undefined),
     set(next: WorkspaceChoice) {
       setScratch(next === "scratch");
       if (next !== "scratch" && key) setPicked(prev => ({ ...prev, [key]: next }));

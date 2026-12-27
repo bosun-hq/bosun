@@ -5,6 +5,7 @@ import {
   loadDrafts,
   type AccountSettingsStore,
   type DraftQuote,
+  type DraftTarget,
   type StoredDraft,
   type ThreadId,
 } from "@bosun/client-core";
@@ -16,6 +17,8 @@ export interface Draft {
   quotes?: readonly DraftQuote[];
   /** Names of its files, which are not kept. */
   files?: readonly string[];
+  /** Before the conversation exists: where it is to run, and with what. */
+  target?: DraftTarget | undefined;
 }
 export type Drafts = Readonly<Record<string, Draft>>;
 
@@ -63,11 +66,12 @@ export function browserDraftStore(storage: Storage): AccountSettingsStore {
 }
 
 const isEmpty = (draft: Draft) => !draft.text.trim() && !draft.quotes?.length && !draft.files?.length;
-const contentOf = ({ threadId, text, quotes, files }: Draft) => ({
+const contentOf = ({ threadId, text, quotes, files, target }: Draft) => ({
   ...(threadId ? { threadId } : {}),
   text,
   ...(quotes?.length ? { quotes: [...quotes] } : {}),
   ...(files?.length ? { files: [...files] } : {}),
+  ...(target ? { target } : {}),
 });
 const same = (a: Draft, b: Draft) => JSON.stringify(contentOf(a)) === JSON.stringify(contentOf(b));
 

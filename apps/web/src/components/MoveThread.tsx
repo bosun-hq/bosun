@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Check, X } from "lucide-react";
 import {
+  isReachable,
   buildModelChoice,
   formatRelativeTime,
   isMachineOffline,
@@ -9,6 +10,7 @@ import {
   projectRemote,
   runtimeCatalogs,
   runtimeMeta,
+  sameDirectory,
   startingMode,
   successorOf,
   type BosunDataSource,
@@ -16,6 +18,7 @@ import {
   type MachineId,
   type MoveThreadResult,
   type ProjectHomes,
+  type ProjectInfo,
   type RuntimeId,
   type ThreadId,
   type ThreadMoveStatus,
@@ -26,7 +29,7 @@ import { ChoiceSelect } from "./FormControls.tsx";
 import { StatusDot } from "./Primitives.tsx";
 import { useModalFocus } from "./useModalFocus.ts";
 import { ActionButton } from "./kit.tsx";
-import { machinesInUse } from "../state/machine-roster.ts";
+import { machinesInUse, replacedBy } from "../state/machine-roster.ts";
 
 /** Whether this thread can be carried on by another machine. */
 export function canMoveThread(source: BosunDataSource, thread: ThreadSummary | null | undefined): boolean {
@@ -71,6 +74,8 @@ interface Target {
   machine: Machine;
   /** The project's directory there. */
   projectId?: string;
+  /** The same directory on a computer that was set up again. Its files are still there. */
+  folder?: ProjectInfo;
   note: string;
   /** Can be chosen now. */
   ready: boolean;
@@ -83,14 +88,19 @@ function findTargets(source: BosunDataSource, homes: ProjectHomes, thread: Threa
   const { machineId, projectId } = thread.location;
   const members = [...(homes.ofThread(thread.id)?.members ?? []), ...(projectId ? [{ machineId, projectId }] : [])];
   const remote = projectId ? projectRemote([{ machineId, projectId }], machines) ?? projectRemote(members, machines) : undefined;
-  const targets = projectPlaces(members, machinesInUse(source)).filter(p => p.machine.id !== machineId).map(({ machine, projectId: there }): Target => {
+  const now = replacedBy(source, machineId)?.id;
+  const targets = projectPlaces(members, machinesInUse(source)).filter(p => p.machine.id !== machineId).map(({ machine, projectId: known }): Target => {
+    const folder = machine.id === now && projectId ? sameDirectory(machines.find(m => m.id === machineId), projectId, machine) : undefined;
+    // Without a remote address, a directory of the same name on another computer is not this project.
+    const there = folder?.id ?? (remote ? known : undefined);
     const able = Boolean(machine.supportsThreadMove && (thread.role !== "project" || machine.supportsProjectChat));
-    const online = connected && machine.online;
+    const online = connected && isReachable(machine);
     // Without a remote address, the whole repository travels with the thread.
     const missing = Boolean(remote && !there);
     return {
       machine,
-      ...(remote && there ? { projectId: there } : {}),
+      ...(there ? { projectId: there } : {}),
+      ...(folder ? { folder } : {}),
       note: isMachineOffline(machine, connected)
         ? `离线${machine.lastSeenAt ? `，最后同步 ${formatRelativeTime(machine.lastSeenAt)}` : ""}`
         : !able
@@ -99,7 +109,11 @@ function findTargets(source: BosunDataSource, homes: ProjectHomes, thread: Threa
             ? "没有这个仓库"
             : remote
               ? "已有仓库"
-              : "在线",
+              : folder
+                ? "已有这个项目文件夹"
+                : projectId && machine.id === now
+                  ? "没有登记这个项目文件夹"
+                  : "在线",
       ready: online && able && !missing && runtimeCatalogs(machine).length > 0,
       clonable: online && able && missing && canCloneOn(source, machine),
     };
@@ -169,6 +183,10 @@ export function MoveThreadDialog({
   const old = source.machines().find(m => m.id === thread?.location.machineId);
   const oldName = old?.name ?? thread?.location.machineName ?? "";
   const oldOffline = isMachineOffline(old, connected);
+  const current = thread && replacedBy(source, thread.location.machineId);
+  const folder = target?.folder;
+  // A thread that worked in the project's directory itself goes on with every file in it.
+  const inFolder = Boolean(folder && thread?.location.workspaceMode === "main");
   const status = source.threadMove?.(threadId);
 
   const run = async (work: () => Promise<MoveThreadResult>) => {
@@ -234,6 +252,7 @@ export function MoveThreadDialog({
     void run(() => source.moveThread!(threadId, {
       machineId: target.machine.id,
       ...(target.projectId ? { projectId: target.projectId } : {}),
+      ...(inFolder ? { workspaceMode: "main" as const } : {}),
       runtimeId: catalog.runtimeId,
       ...(choice.model ? { model: choice.model } : {}),
       ...(choice.effort ? { effort: choice.effort } : {}),
@@ -256,7 +275,7 @@ export function MoveThreadDialog({
   const stays = [
     ...(oldOffline
       ? [
-          ...(inRepo ? ["没有推送的提交和改动"] : ["临时目录里的文件"]),
+          ...(inFolder ? [] : [folder ? "原来工作树里的改动" : inRepo ? "没有推送的提交和改动" : "临时目录里的文件"]),
           "排队的消息",
         ]
       : [
@@ -372,10 +391,16 @@ export function MoveThreadDialog({
 
                 {oldOffline && (
                   <div className="bosun-move__warning" role="note" data-testid="move-offline-warning">
-                    <strong>联系不上 {oldName}</strong>
+                    <strong>{current ? `${current.name} 重装前的注册已经归档` : `联系不上 ${oldName}`}</strong>
                     <p>
                       {old?.lastSeenAt ? `最后同步 ${formatRelativeTime(old.lastSeenAt)}。` : ""}
-                      它可能还在继续工作。{remote ? "新线程从新机器的仓库里能找到的最新提交开始。" : "新线程只有对话，没有文件。"}
+                      {current ? "这个线程不会在那里继续工作。" : "它可能还在继续工作。"}
+                      {folder
+                        ? inFolder ? `新线程直接在原来的项目文件夹 ${folder.path} 里继续。` : `新线程从项目文件夹 ${folder.path} 的最新提交开始。`
+                        : remote ? "新线程从新机器的仓库里能找到的最新提交开始。"
+                        : "新线程只有对话，没有文件。"}
+                      {local && !folder && current && target?.machine.id === current.id
+                        ? `${current.name} 上还没有登记原来的项目文件夹，要在里面继续，请先添加它。` : ""}
                     </p>
                   </div>
                 )}

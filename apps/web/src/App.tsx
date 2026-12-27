@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { BarChart3, Columns2, ListTodo, MessageSquare, PanelRightOpen, Plus, Settings, X } from "lucide-react";
 import {
-  buildProjectHomes,
+  projectHomesOf,
   buildWorkTasks,
   workTaskInput,
   clearAllPendingOtp,
@@ -31,6 +31,7 @@ import {
   type BosunDataSource,
   type DeviceKeyStore,
   type DraftQuote,
+  type DraftTarget,
   type StoredDraft,
   type MachineId,
   type PendingAttachment,
@@ -73,7 +74,9 @@ import { waitingOf, waitingWord } from "./components/sidebar-model.ts";
 import { NotificationBanners, type LocalNotificationBanner } from "./components/NotificationBanners.tsx";
 import { MobileDockNav } from "./components/Primitives.tsx";
 import { SessionCheckSkeleton } from "./components/SessionSkeleton.tsx";
-import { NewThreadScreen, type UnsentStart } from "./screens/NewThreadScreen.tsx";
+import { useReplacementSync } from "./state/machine-replacements.ts";
+import type { UnsentDraft } from "./components/MobileComposer.tsx";
+import { NewThreadScreen, threadTitle, type UnsentStart } from "./screens/NewThreadScreen.tsx";
 import { SettingsTab, type SettingsSubpage } from "./screens/SettingsTab.tsx";
 import {
   isLoopbackBrowserOrigin,
@@ -127,7 +130,7 @@ import {
 import { PreferencesProvider, usePreferences } from "./state/preferences.tsx";
 import { useDraftSyncOff } from "./state/draft-sync.ts";
 import { browserDraftStore, clearDrafts, keepDrafts, openDrafts, type Draft } from "./state/drafts.ts";
-import { joinDrafts, paneDraftKey, useWorkspaceLayout, type PaneDraftState } from "./state/workspace-layout.tsx";
+import { isEmptyDraft, joinDrafts, paneDraftKey, sameTarget, useWorkspaceLayout, type PaneDraftState } from "./state/workspace-layout.tsx";
 import { mobileLinkRoute } from "@bosun/client-core/mobile";
 import { attachMobilePush, mobilePushFor, mobileShell } from "./mobile/shell.ts";
 
@@ -348,10 +351,10 @@ function BosunShell({
   const [newThreadFocusSeq, setNewThreadFocusSeq] = useState(0);
   /** The thread that was just started here: the person goes on typing in it. */
   const [startedThreadId, setStartedThreadId] = useState<ThreadId | null>(null);
-  const [newThreadDraft, setNewThreadDraft] = useState("");
-  const [newThreadAttachments, setNewThreadAttachments] = useState<PendingAttachment[]>([]);
-  /** What was typed on a project's own pages: `start:` its first message, `thread:` a new Thread in it. */
   const [newThreadPlace, setNewThreadPlace] = useState<string | null>(null);
+  /** The draft that the page for a new conversation shows. Each project it was opened from has its own. */
+  const [newDraftKey, setNewDraftKey] = useState(NEW_THREAD_DRAFT);
+  /** `new` drafts, and what was typed on a project's own pages: `start:` its first message, `thread:` a new Thread in it. */
   const [projectDrafts, setProjectDrafts] = useState<Readonly<Record<string, PaneDraftState>>>({});
   /** The project whose main chat is being created, or could not be created completely. */
   const [projectStart, setProjectStart] = useState<{ key: string; failed: boolean } | null>(null);
@@ -572,8 +575,6 @@ function BosunShell({
     setArtifactLoadByKey({});
     setFindOpen(false);
     setCreatingThread(false);
-    setNewThreadDraft("");
-    setNewThreadAttachments([]);
     setProjectDrafts({});
     setProjectStart(null);
     setThreadListView(DEFAULT_THREAD_LIST_VIEW);
@@ -588,8 +589,6 @@ function BosunShell({
   useEffect(() => {
     if (prevIdentityKeyRef.current !== activeIdentityKey) {
       prevIdentityKeyRef.current = activeIdentityKey;
-      setNewThreadDraft("");
-      setNewThreadAttachments([]);
       setProjectDrafts({});
       setProjectStart(null);
       setThreadListView(DEFAULT_THREAD_LIST_VIEW);
@@ -617,6 +616,8 @@ function BosunShell({
   useDraftSyncOff(activeSource ?? undefined, chat.syncDrafts);
   // The desktop app can sign in or out while its source stays the same.
   const notesAccount = activeSource?.accountId ?? "";
+  const latestAccount = useRef(notesAccount);
+  latestAccount.current = notesAccount;
   useEffect(
     () => (activeSource ? openDiffNotes(notesAccount, accountStore) : undefined),
     [activeSource, notesAccount, accountStore],
@@ -626,6 +627,8 @@ function BosunShell({
     () => (activeSource ? openArtifactStorage(notesAccount, accountStore) : undefined),
     [activeSource, notesAccount, accountStore],
   );
+
+  useReplacementSync(activeSource);
 
   const latestWorkspace = useRef(workspace);
   latestWorkspace.current = workspace;
@@ -646,12 +649,7 @@ function BosunShell({
           const id = paneDraftKey(paneId, entry.threadId);
           return id === entry.id ? entry : { ...entry, id };
         }
-        if (entry.id === NEW_THREAD_DRAFT) {
-          setNewThreadDraft(cur => joinDrafts(draft, { ...NO_DRAFT, text: cur }).text);
-          setNewThreadAttachments(cur => [...draft.attachments, ...cur]);
-        } else {
-          setProjectDrafts(prev => ({ ...prev, [entry.id]: joinDrafts(draft, prev[entry.id] ?? NO_DRAFT) }));
-        }
+        setProjectDrafts(prev => putDraftBack(prev, entry.id, draft));
         return entry;
       });
     });
@@ -661,7 +659,6 @@ function BosunShell({
       ...Object.fromEntries(Object.entries(workspace.paneDrafts).map(([key, draft]) =>
         [key, keptDraft(draft, key.slice(key.indexOf("::") + 2))])),
       ...Object.fromEntries(Object.entries(projectDrafts).map(([key, draft]) => [key, keptDraft(draft)])),
-      [NEW_THREAD_DRAFT]: keptDraft({ ...NO_DRAFT, text: newThreadDraft, attachments: newThreadAttachments }),
     }));
 
   // A thread that moved has no composer any more, whoever moved it. What was typed for it belongs to its successor.
@@ -699,7 +696,7 @@ function BosunShell({
     const visibleThreadIds = new Set<ThreadId>();
     // The page of a project without a main chat covers the thread that was open before.
     const covered = emptyProjectKey !== null
-      && buildProjectHomes(activeSource.machines(), activeSource.threads()).byKey.has(emptyProjectKey);
+      && projectHomesOf(activeSource).byKey.has(emptyProjectKey);
     if (!desktopSettings && !creatingThread && tab === "threads" && !covered) {
       if (isDesktop) {
         const allT = activeSource.threads();
@@ -737,7 +734,7 @@ function BosunShell({
     const activeIds = new Set(items.map(i => i.id));
     setInAppBanners(prev => {
       const kept = prev.filter(
-        b => activeIds.has(b.id) && !isThreadMuted(activeIdentityKey, b.threadId),
+        b => b.itemId === undefined || (activeIds.has(b.id) && !isThreadMuted(activeIdentityKey, b.threadId!)),
       );
       if (fresh.length === 0) {
         return kept.length === prev.length ? prev : kept;
@@ -1187,19 +1184,41 @@ function BosunShell({
 
   const source = auth.source;
 
-  const homes = buildProjectHomes(source.machines(), source.threads());
+  const homes = projectHomesOf(source);
   const newThreadProject = newThreadProjectKey ? homes.byKey.get(newThreadProjectKey) : undefined;
+
+  const otherNewDrafts = Object.entries(projectDrafts)
+    .filter(([key, draft]) => key !== newDraftKey && isNewDraft(key) && !isEmptyDraft(draft))
+    .map(([key, { target }]) => ({
+      key,
+      label: target ? `还有一份写给 ${[target.machineName, target.workspace === "scratch" || target.scratch ? "临时对话" : target.projectName].filter(Boolean).join(" / ")} 的草稿。` : "还有一份没发送的草稿。",
+      onOpen: () => openDraft(key),
+    }));
+
+  const tellLater = ({ title, body, ...to }: { title: string; body: string; threadId?: ThreadId; draftKey?: string }) =>
+    setInAppBanners(prev => [...prev, { id: `later:${crypto.randomUUID()}`, title, body, ask: "", ts: Date.now(), ...to }].slice(-3));
 
   const draftProps = (draftKey: string) => {
     const change = (next: (cur: PaneDraftState) => PaneDraftState) =>
       setProjectDrafts(prev => ({ ...prev, [draftKey]: next(prev[draftKey] ?? NO_DRAFT) }));
-    const { text, attachments } = projectDrafts[draftKey] ?? NO_DRAFT;
+    const { text, attachments, target } = projectDrafts[draftKey] ?? NO_DRAFT;
     return {
       draft: text,
-      onDraftChange: (next: string) => change(cur => ({ ...cur, text: next })),
+      onDraftChange: (next: React.SetStateAction<string>) => change(cur => ({ ...cur, text: typeof next === "function" ? next(cur.text) : next })),
+      onRestoreDraft: ({ target: meant, message, late, ...unsent }: UnsentDraft & { target: DraftTarget | undefined }) => {
+        // What one account wrote never shows in another.
+        if (latestAccount.current !== notesAccount) return;
+        setProjectDrafts(prev => putDraftBack(prev, draftKey, { ...unsent, target: meant }));
+        if (late) tellLater({ title: "新会话没有建成，内容还在草稿里", body: message, draftKey });
+      },
+      onCreatedLate: (threadId: ThreadId, title: string) => {
+        if (latestAccount.current === notesAccount) tellLater({ title: "新会话已建好", body: title, threadId });
+      },
       attachments,
       onAttachmentsChange: (next: React.SetStateAction<PendingAttachment[]>) =>
         change(cur => ({ ...cur, attachments: typeof next === "function" ? next(cur.attachments) : next })),
+      target,
+      onTargetChange: (next: DraftTarget | undefined) => change(cur => ({ ...cur, target: next })),
     };
   };
 
@@ -1208,6 +1227,14 @@ function BosunShell({
     return {
       draft: text,
       onDraftChange: (next: string) => workspace.setPaneDraftText(paneId, threadId, next),
+      onRestoreDraft: ({ message, late, ...unsent }: UnsentDraft) => {
+        if (latestAccount.current !== notesAccount) return;
+        // The pane can be closed by now.
+        const { layout, focusedPane, updatePaneDraft } = latestWorkspace.current;
+        const open = paneId === "right-split" || layout.desktops.some(d => d.panes.some(p => p.id === paneId));
+        updatePaneDraft(open ? paneId : focusedPane.id, threadId, cur => joinDrafts(unsent, cur));
+        if (late) tellLater({ title: "消息没有发送成功，内容还在草稿里", body: message, threadId });
+      },
       attachments,
       onAttachmentsChange: (next: React.SetStateAction<PendingAttachment[]>) => workspace.setPaneDraftAttachments(paneId, threadId, next),
       quotes,
@@ -1238,7 +1265,14 @@ function BosunShell({
   };
 
   /** Opens a thread that was created without what was written for it, and puts that in its composer. */
-  const openUnsent = ({ threadId, text, attachments, message }: UnsentStart, paneId = workspace.focusedPane.id) => {
+  const openUnsent = ({ threadId, text, attachments, message, late }: UnsentStart, paneId = workspace.focusedPane.id) => {
+    if (late) {
+      if (latestAccount.current !== notesAccount) return;
+      const { focusedPane, updatePaneDraft } = latestWorkspace.current;
+      updatePaneDraft(focusedPane.id, threadId, cur => joinDrafts({ ...NO_DRAFT, text, attachments }, cur));
+      tellLater({ title: message ? "新会话已建好，但有内容没有送达" : "已存为待做", body: message ?? threadTitle(text), threadId });
+      return;
+    }
     if (paneId === workspace.focusedPane.id) openThread(threadId);
     else workspace.assignThreadToPane(paneId, threadId);
     workspace.setPaneDraftText(paneId, threadId, text);
@@ -1599,10 +1633,20 @@ function BosunShell({
     setConnectMachineOpen(true);
   };
 
+  const openDraft = (draftKey: string) => {
+    openNewThread();
+    setNewThreadProjectKey(projectOfDraft(draftKey));
+    setNewDraftKey(draftKey);
+  };
+
   const openNewThread = () => {
     // The project on screen is the most likely one for the next Thread.
     const shownThreadId = isDesktop ? (workspace.focusedPane.threadId ?? activeThreadId) : activeThreadId;
-    if (!creatingThread) setNewThreadProjectKey(emptyProjectKey ?? (shownThreadId ? homes.ofThread(shownThreadId)?.key : undefined));
+    if (!creatingThread) {
+      const key = emptyProjectKey ?? (shownThreadId ? homes.ofThread(shownThreadId)?.key : undefined);
+      setNewThreadProjectKey(key);
+      setNewDraftKey(newDraftKeyOf(key));
+    }
     setDesktopSettings(null);
     setPaletteOpen(false);
     setFindOpen(false);
@@ -1714,6 +1758,7 @@ function BosunShell({
           onDone={() => {
             openNewThread();
             setNewThreadProjectKey(undefined);
+            setNewDraftKey(NEW_THREAD_DRAFT);
             setStartOnMachineId(thisComputer?.id);
           }}
         />
@@ -1731,7 +1776,8 @@ function BosunShell({
       onOpen={banner => {
         setInAppBanners(prev => prev.filter(b => b.id !== banner.id));
         setDesktopSettings(null);
-        openThread(banner.threadId, banner.itemId);
+        if (banner.threadId) openThread(banner.threadId, banner.itemId);
+        else if (banner.draftKey) openDraft(banner.draftKey);
       }}
       onDismiss={id => setInAppBanners(prev => prev.filter(b => b.id !== id))}
       onMuteThread={threadId => {
@@ -2079,16 +2125,14 @@ function BosunShell({
 
               {showsNewThread && (
                 <NewThreadScreen
-                  key={newThreadProjectKey}
+                  key={newDraftKey}
                   source={source}
                   onPlace={setNewThreadPlace}
                   {...(newThreadProject ? { startIn: newThreadProject } : {})}
                   {...(startOnMachineId ? { startOn: startOnMachineId } : {})}
                   desktop
-                  draft={newThreadDraft}
-                  onDraftChange={setNewThreadDraft}
-                  attachments={newThreadAttachments}
-                  onAttachmentsChange={setNewThreadAttachments}
+                  {...draftProps(newDraftKey)}
+                  otherDrafts={otherNewDrafts}
                   focusRequest={newThreadFocusSeq}
                   onBack={() => setCreatingThread(false)}
                   onCreated={openStarted}
@@ -2185,15 +2229,13 @@ function BosunShell({
                           ))
                         ) : (
                           <NewThreadScreen
-                            key={newThreadProjectKey}
+                            key={newDraftKey}
                             source={source}
                             {...(newThreadProject ? { startIn: newThreadProject } : {})}
                   {...(startOnMachineId ? { startOn: startOnMachineId } : {})}
                             desktop
-                            draft={newThreadDraft}
-                            onDraftChange={setNewThreadDraft}
-                            attachments={newThreadAttachments}
-                            onAttachmentsChange={setNewThreadAttachments}
+                            {...draftProps(newDraftKey)}
+                            otherDrafts={otherNewDrafts}
                             focusRequest={newThreadFocusSeq}
                             onBack={() => workspace.removePane(pane.id)}
                             onCreated={id => {
@@ -2436,14 +2478,12 @@ function BosunShell({
             {creatingThread && (
               <div className="shell-detail-pane">
                 <NewThreadScreen
-                  key={newThreadProjectKey}
+                  key={newDraftKey}
                   source={source}
                   {...(newThreadProject ? { startIn: newThreadProject } : {})}
                   {...(startOnMachineId ? { startOn: startOnMachineId } : {})}
-                  draft={newThreadDraft}
-                  onDraftChange={setNewThreadDraft}
-                  attachments={newThreadAttachments}
-                  onAttachmentsChange={setNewThreadAttachments}
+                  {...draftProps(newDraftKey)}
+                  otherDrafts={otherNewDrafts}
                   focusRequest={newThreadFocusSeq}
                   onBack={() => setCreatingThread(false)}
                   onCreated={id => openThread(id)}
@@ -2716,17 +2756,32 @@ const PROJECT_BESIDE_MIN_WIDTH = 960;
 
 const NO_DRAFT: PaneDraftState = { text: "", attachments: [], quotes: [] };
 const NEW_THREAD_DRAFT = "new";
+const newDraftKeyOf = (projectKey: string | undefined): string => (projectKey ? `${NEW_THREAD_DRAFT}:${projectKey}` : NEW_THREAD_DRAFT);
+const isNewDraft = (key: string): boolean => /^new(?=$|[:#])/.test(key);
+/** A second draft from the same place has `#` and a random part at its end. */
+const SPLIT = /#[0-9a-f-]{36}$/;
+const projectOfDraft = (key: string): string | undefined => key.replace(SPLIT, "").slice(NEW_THREAD_DRAFT.length + 1) || undefined;
 
-const keptDraft = ({ text, attachments, quotes }: PaneDraftState, threadId?: ThreadId): Draft => ({
+/** Puts a draft where it was, before what is there now. What was written for something else since stays on its own. */
+const putDraftBack = (drafts: Readonly<Record<string, PaneDraftState>>, key: string, draft: PaneDraftState): Record<string, PaneDraftState> => {
+  const now = drafts[key];
+  if (!now || isEmptyDraft(now)) return { ...drafts, [key]: draft };
+  if (!isNewDraft(key) || !draft.target || !now.target || sameTarget(draft.target, now.target)) return { ...drafts, [key]: joinDrafts(draft, now) };
+  return { ...drafts, [`${key.replace(SPLIT, "")}#${crypto.randomUUID()}`]: draft };
+};
+
+const keptDraft = ({ text, attachments, quotes, target }: PaneDraftState, threadId?: ThreadId): Draft => ({
   ...(threadId ? { threadId } : {}),
   text,
   quotes,
   files: attachments.map(a => a.name),
+  target,
 });
 const restoredDraft = (entry: StoredDraft): PaneDraftState => ({
   text: entry.text,
   attachments: (entry.files ?? []).map(lostAttachment),
   quotes: entry.quotes ?? [],
+  target: entry.target,
 });
 
 const hasChat = (home: ProjectHome): home is ProjectHome & { chat: ThreadSummary } => home.chat !== undefined;

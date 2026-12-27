@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Check, FolderGit2, Folder, X } from "lucide-react";
 import {
+  isReachable,
+  preferredMachine,
   cloneUrls,
   isMachineOffline,
   parseCloneAddress,
@@ -62,7 +64,7 @@ export function AddRepositoryDialog({
   const connected = source.connection() === "connected";
   const machines = machinesInUse(source);
   const [machineId, setMachineId] = useState(
-    () => firstMachine ?? (machines.find(m => m.isLocal && m.online) ?? machines.find(m => m.online) ?? machines[0])?.id ?? "",
+    () => firstMachine ?? preferredMachine(machines)?.id ?? "",
   );
   const machine = machines.find(m => m.id === machineId);
   const clones = Boolean(machine && canCloneOn(source, machine));
@@ -78,7 +80,7 @@ export function AddRepositoryDialog({
   useModalFocus(dialog);
 
   const offline = isMachineOffline(machine, connected);
-  const reachable = connected && Boolean(machine?.online) && Boolean(machine?.supportsProjectFolders && source.browseFolders);
+  const reachable = connected && Boolean(machine && isReachable(machine)) && Boolean(machine?.supportsProjectFolders && source.browseFolders);
   const folders = useFolders(source, reachable ? machineId : undefined);
   const discovered = (way === "folder" && folders.names.length === 0 && machine?.online && source.addDiscovered && machine.discovered) || [];
   const suggested = discovered.filter(d => folders.matches(`${d.name} ${d.remote ?? ""} ${d.path}`));
@@ -224,7 +226,7 @@ export function AddRepositoryDialog({
               options={machines.map(m => ({
                 value: m.id,
                 label: isMachineOffline(m, connected) ? `${m.name}（离线）` : m.name,
-                disabled: !m.online,
+                disabled: !isReachable(m),
               }))}
               onChange={id => {
                 setMachineId(id);

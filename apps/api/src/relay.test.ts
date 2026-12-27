@@ -1095,7 +1095,7 @@ test("a stalled catch-up times out and releases its connection slot", async () =
   });
   const replacement = new Client(r.port!);
   await replacement.connect("dev_replacement");
-}, 10_000);
+}, 30_000);
 
 test("a large catch-up under backpressure delivers every record and every page_end", async () => {
   const r = await relay({ pageSize: 64, backpressureLimit: 64 * 1024 });

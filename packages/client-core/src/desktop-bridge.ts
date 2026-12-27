@@ -57,6 +57,8 @@ import { readTaskQuestion } from "./models/task-question.ts";
 import { MachineTools } from "./machine-tools.ts";
 import { readThreadWorkspace } from "./models/workspace-chip.ts";
 import type { AccountSettingsStore } from "./indexeddb-local-store.ts";
+import { readReplacements } from "@bosun/identity/machine-replacements";
+import type { MachineReplacementMap, ReplacementChanges } from "./models/machine-roster.ts";
 import { formatClock } from "./models/format.ts";
 import {
   collectAuthoritativeFileDiffs,
@@ -339,6 +341,7 @@ interface RustMachineView {
   supportsThreadMove?: boolean;
   discovered?: unknown;
   usage?: unknown;
+  usageKey?: string;
   workspaceCleanup?: string | null;
   /** The settings of the machine, as its daemon sent them. */
   reported?: Record<string, unknown>;
@@ -530,6 +533,7 @@ interface RustAppState {
     pendingAccount?: PendingAccount | null;
     accountSwitch?: AccountSwitch;
     usageLimit?: UsageLimitChoice | null;
+    machineReplacements?: unknown;
     storage?: DesktopStorageView | null;
   };
   removedMachineIds?: string[];
@@ -1498,7 +1502,7 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
         ...(permissionCap ? { permissionCap } : {}),
         ...(Object.keys(permissionCaps).length > 0 ? { permissionCaps } : {}),
         disabledRuntimes,
-        ...(parsedUsage ? { usage: parsedUsage } : {}),
+        ...(parsedUsage ? { usage: parsedUsage, ...(m.usageKey && { usageKey: m.usageKey }) } : {}),
         ...readMachineReport(m.reported ?? {}),
         ...(workspaceCleanup ? { workspaceCleanup } : {}),
         supportsWorktree: true,
@@ -2957,6 +2961,19 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
   async moveSubtask(command: TaskClientCommand): Promise<HandoffPreview | undefined> {
     const { handoff } = await this.dispatchAction({ kind: "moveSubtask", command });
     return command.op === "task_handoff_preview" ? parseHandoffPreview(handoff) : undefined;
+  }
+
+  machineReplacements(): MachineReplacementMap {
+    return readReplacements(this.snapshot?.state.settings?.machineReplacements);
+  }
+
+  canReplaceMachines(): boolean {
+    // The host reads all settings of the account at once.
+    return this.usageLimitChoice() !== undefined;
+  }
+
+  async replaceMachines(changes: ReplacementChanges): Promise<void> {
+    await this.dispatchAction({ kind: "replaceMachines", changes: Object.fromEntries(changes) });
   }
 
   usageLimitChoice(): UsageLimitChoice | undefined {

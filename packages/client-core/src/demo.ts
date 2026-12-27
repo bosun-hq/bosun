@@ -8,6 +8,7 @@ import type { MachineTools } from "./machine-tools.ts";
 import { ed25519Sign, sha256 } from "@bosun/crypto";
 import { createDevice } from "@bosun/identity";
 import { b64u, ProtocolError, type FolderNavigation, type MachineTaskPolicy, type PermissionMode, type ProjectFolders, type TicketMark, type WorkspaceCleanupAfter, type WorkStatus } from "@bosun/protocol";
+import { stampReplacements, type MachineReplacementMap, type ReplacementChanges } from "./models/machine-roster.ts";
 import { formatClock } from "./models/format.ts";
 import {
   assertIncomingDecision,
@@ -1971,6 +1972,21 @@ export function deriveWebPushCekAndNonce(
 
   machines(): Machine[] {
     return this.machinesList;
+  }
+
+  private replacements: MachineReplacementMap = new Map();
+
+  machineReplacements(): MachineReplacementMap {
+    return this.replacements;
+  }
+
+  canReplaceMachines(): boolean {
+    return true;
+  }
+
+  async replaceMachines(changes: ReplacementChanges): Promise<void> {
+    this.replacements = new Map([...this.replacements, ...stampReplacements(changes, this.replacements, Date.now())]);
+    this.emit({ type: "machines" });
   }
 
   threads(): ThreadSummary[] {

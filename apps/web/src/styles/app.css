@@ -13546,3 +13546,19 @@ pre.bosun-server-preview__frame {
 .composer-toolbar--mobile .bosun-action-slot {
   margin-left: 4px;
 }
+
+/* Asks whether an offline machine is an earlier enrollment of one that is online. */
+.bosun-replacement {
+  display: grid;
+  gap: 8px;
+  margin: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.bosun-replacement p { margin: 0; }
+.bosun-replacement small { display: block; margin-top: 4px; color: var(--description); }
+.bosun-replacement > div { display: flex; flex-wrap: wrap; gap: 6px; }
+.bosun-more-threads { margin: 6px 12px; font-size: 12px; color: var(--description); }

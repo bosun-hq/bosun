@@ -1,5 +1,5 @@
 import React, { useEffect, useState, type ReactNode } from "react";
-import type { Machine } from "@bosun/client-core";
+import { isReachable, type Machine } from "@bosun/client-core";
 import { DesktopSegGroup } from "../screens/UsageTab.tsx";
 
 /** A titled part of a settings page. */
@@ -12,7 +12,7 @@ export function Section({ title, action, children }: { title: string; action?: R
   );
 }
 
-export const reachable = (machine: Machine): boolean => machine.online && !machine.presenceUnknown;
+export const reachable = isReachable;
 
 /** Which machine the sections below are about. Not drawn for a single one. */
 export function MachineTabs({ id, machines, value, onChange }: { id: string; machines: readonly Machine[]; value: string; onChange: (id: string) => void }) {

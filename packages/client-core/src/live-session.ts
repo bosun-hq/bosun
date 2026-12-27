@@ -18,6 +18,7 @@ import {
   type AccountSettingValue,
 } from "@bosun/identity/account-settings";
 import { DeviceProfiles, sealDeviceProfile } from "@bosun/identity/device-profile";
+import { MachineReplacements, readReplacements, sealMachineReplacements, type MachineReplacementMap } from "@bosun/identity/machine-replacements";
 import {
   authenticateThreadMeta,
   buildCommand,
@@ -237,6 +238,7 @@ import { loginMethodsPort, profileOf, type AccountProfile, type LoginMethodsPort
 import { DeviceRemoval, removalOutcome } from "./device-removal.ts";
 import { MachineChanges, reachableMachine, readMachineReport } from "./machine-settings.ts";
 import { MachineTools } from "./machine-tools.ts";
+import { stampReplacements, type ReplacementChanges } from "./models/machine-roster.ts";
 import { readThreadWorkspace } from "./models/workspace-chip.ts";
 import { compactionItem, noticeItem } from "./models/notices.ts";
 import { stepListItem } from "./models/step-list.ts";
@@ -321,6 +323,8 @@ const UNREAD_TITLE = "正在读取的会话";
 const EMPTY_TITLE = "新会话";
 const SETTING_DEVS_CACHE = "sync.devs.v0";
 const SETTING_DEVICE_PROFILE_REV = "device_profile_rev.v0";
+const SETTING_REPLACEMENTS = "machine_replacements.v0";
+const SETTING_REPLACEMENTS_REV = "machine_replacements_rev.v0";
 const SETTING_GRANTS_CACHE = "sync.grants.v0";
 const GRANTS_SAVE_MS = 1_000;
 const SETTING_DELETIONS = "sync.deletions.v0";
@@ -1082,6 +1086,9 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
   private readonly allowInsecureLoopback: boolean;
   private accountSettingsSub: AccountSettingsSubscription | null = null;
   private deviceProfiles: DeviceProfiles | null = null;
+  /** Known before the rows of the account arrive, so an old enrollment does not show for a moment. */
+  private savedReplacements: MachineReplacementMap = new Map();
+  private replacements: MachineReplacements | null = null;
   /** This connection has read every row of the account, so a missing own name really is missing. */
   private deviceProfilesRead = false;
   private readonly ownProfile = browserDeviceProfile();
@@ -1849,6 +1856,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     // Re-verify cached DeviceList entries and sealed grant envelopes (never plaintext keys).
     const savedWaiting = await this.localStore.getSetting(this.accountId, SETTING_WAITING_MESSAGES);
     if (Array.isArray(savedWaiting)) this.waiting = savedWaiting as typeof this.waiting;
+    this.savedReplacements = readReplacements(await this.localStore.getSetting(this.accountId, SETTING_REPLACEMENTS));
     const savedDevs = await this.localStore.getSetting(this.accountId, SETTING_DEVS_CACHE);
     if (Array.isArray(savedDevs)) {
       for (const entry of savedDevs) {
@@ -2434,9 +2442,12 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
       else this.pendingAcctMessages.push(msg);
       if (type === "acct") {
         if (this.deviceProfiles?.receive(msg)) this.emit({ type: "devices" });
+        if (this.replacements?.receive(msg)) this.emit({ type: "machines" });
       } else if (msg.more === false && msg.account === this.accountId) {
         this.deviceProfilesRead = true;
         await this.settleDeviceProfiles();
+        // The page can write what it sees now that every decision was read.
+        this.emit({ type: "machines" });
       }
       this.storage.refresh();
       // Settings of the account show on pages that follow the devices.
@@ -2934,7 +2945,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
         ...(Object.keys(permissionCaps).length > 0 ? { permissionCaps } : {}),
         runtimes,
         ...(disabledRuntimes ? { disabledRuntimes } : {}),
-        ...(usage ? { usage } : {}),
+        ...(usage ? { usage, usageKey: opened.envelope.key } : {}),
         ...readMachineReport(invAny),
         projects,
         supportsWorktree: true,
@@ -5893,6 +5904,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     }
     this.accountSettingsSub = null;
     this.deviceProfiles ??= new DeviceProfiles({ list: this.list, accountKeys });
+    this.replacements ??= new MachineReplacements({ list: this.list, accountKeys }, this.savedReplacements);
     this.deviceProfilesRead = false;
     this.pendingAcctMessages.length = 0;
     const sub = new AccountSettingsSubscription(
@@ -5969,8 +5981,58 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     }
   }
 
+  machineReplacements(): MachineReplacementMap {
+    return this.replacements?.merged(Date.now()) ?? this.savedReplacements;
+  }
+
+  canReplaceMachines(): boolean {
+    return this.state === "connected" && this.deviceProfilesRead && this.device !== null && this.replacements !== null;
+  }
+
+  async replaceMachines(changes: ReplacementChanges): Promise<void> {
+    if (!this.canReplaceMachines() || !this.replacements) throw new ProtocolError("offline", "未连接账号服务");
+    this.replacements.keep(stampReplacements(changes, this.replacements.merged(Date.now()), Date.now()));
+    this.emit({ type: "machines" });
+    await this.settleReplacements();
+  }
+
+  /** Reads decisions that waited for a key, keeps them for the next start, and copies them into the row of this device. */
+  private async settleReplacements(): Promise<void> {
+    const { replacements, device } = this;
+    if (!replacements) return;
+    if (replacements.retryWaiting()) this.emit({ type: "machines" });
+    const known = replacements.merged(Date.now());
+    replacements.keep(known);
+    let envelope: ReturnType<typeof sealMachineReplacements>;
+    try {
+      if (known.size > 0) await this.localStore.updateSetting(this.accountId, SETTING_REPLACEMENTS, () => Object.fromEntries(known));
+      const next = device && this.deviceProfilesRead ? replacements.next(device.device, known) : null;
+      if (!next || !device) return;
+      const rev = await this.takeRevision(SETTING_REPLACEMENTS_REV, next);
+      const ctx = { list: this.list, accountKeys: this.keyrings.get(this.accountId)! };
+      envelope = sealMachineReplacements(ctx, device, next.entries, rev, Date.now());
+    } catch {
+      return; // As for the name of this device: the next connection tries again.
+    }
+    if (this.socket?.readyState !== WebSocket.OPEN) return;
+    this.sendWire(envelope as unknown as Record<string, unknown>);
+    replacements.receive(envelope);
+  }
+
+  /** Another tab of this browser is the same device: each revision is taken once, and before it is sent. */
+  private async takeRevision(setting: string, next: { key: string; rev: number }): Promise<number> {
+    let rev = next.rev;
+    await this.localStore.updateSetting(this.accountId, setting, stored => {
+      const used = stored as { key?: unknown; rev?: unknown } | null | undefined;
+      if (used?.key === next.key && typeof used.rev === "number") rev = Math.max(rev, used.rev + 1);
+      return { key: next.key, rev };
+    });
+    return rev;
+  }
+
   /** Reads names that waited for a key, and tells the account what this browser is called. */
   private async settleDeviceProfiles(): Promise<void> {
+    await this.settleReplacements();
     const profiles = this.deviceProfiles;
     if (!profiles) return;
     if (profiles.retryWaiting()) this.emit({ type: "devices" });
@@ -5979,13 +6041,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     if (!next || !this.device) return;
     let envelope: ReturnType<typeof sealDeviceProfile>;
     try {
-      // Another tab of this browser is the same device: each revision is taken once, and before it is sent.
-      let rev = next.rev;
-      await this.localStore.updateSetting(this.accountId, SETTING_DEVICE_PROFILE_REV, stored => {
-        const used = stored as { key?: unknown; rev?: unknown } | null | undefined;
-        if (used?.key === next.key && typeof used.rev === "number") rev = Math.max(rev, used.rev + 1);
-        return { key: next.key, rev };
-      });
+      const rev = await this.takeRevision(SETTING_DEVICE_PROFILE_REV, next);
       envelope = sealDeviceProfile(ctx, this.device, this.ownProfile, rev, Date.now());
     } catch {
       return; // Storage is closed, or this device was just removed. The next connection tries again.
