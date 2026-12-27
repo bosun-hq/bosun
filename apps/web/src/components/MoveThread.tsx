@@ -396,7 +396,7 @@ export function MoveThreadDialog({
                       {old?.lastSeenAt ? `最后同步 ${formatRelativeTime(old.lastSeenAt)}。` : ""}
                       {current ? "这个线程不会在那里继续工作。" : "它可能还在继续工作。"}
                       {folder
-                        ? inFolder ? `新线程直接在原来的项目文件夹 ${folder.path} 里继续。` : `新线程从项目文件夹 ${folder.path} 的最新提交开始。`
+                        ? inFolder ? `新线程直接在原来的项目文件夹 ${folder.path || folder.name} 里继续。` : `新线程从项目文件夹 ${folder.path || folder.name} 的最新提交开始。`
                         : remote ? "新线程从新机器的仓库里能找到的最新提交开始。"
                         : "新线程只有对话，没有文件。"}
                       {local && !folder && current && target?.machine.id === current.id

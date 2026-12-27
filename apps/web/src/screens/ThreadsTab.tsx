@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, FolderPlus, MessageSquare, Pin, Plus } from "lucide-react";
 import {
   buildWorkTasks,
@@ -30,6 +30,8 @@ import { ThreadLimitMark } from "../components/UsageLimits.tsx";
 export interface ThreadListView {
   /** The project whose sessions show. Null shows all. */
   project: string | null;
+  /** Only the archived sessions show. */
+  archived?: boolean;
   collapsed: readonly string[];
 }
 
@@ -165,14 +167,17 @@ export function ThreadsTab({
   onOpenSearch?: () => void;
 }) {
   const [query, setQuery] = useState("");
-  const [showArchived, setShowArchived] = useState(false);
 
+  const showArchived = view.archived === true;
   const connection = source.connection();
   const connecting = connection === "connecting" || connection === "reconnecting";
   const lost = useLoadPhase(connecting) === "slow" || connection === "offline";
   const threads = source.threads().filter(t => !t.parentThreadId && !homes.ofChat(t.id));
   const { replaced } = useMachineRoster(source);
   const archivedCount = threads.filter(t => t.archived).length;
+  useEffect(() => {
+    if (showArchived && archivedCount === 0) onViewChange({ ...view, archived: false });
+  }, [showArchived, archivedCount]);
   const activity = projectActivity(buildWorkTasks(workTaskInput(source)), homes, waitingByProject(waitingOf(source), homes, source.incomingTasks?.()));
 
   const needle = query.trim().toLowerCase();
@@ -240,10 +245,7 @@ export function ThreadsTab({
       ];
   const filled = groups.filter(g => g.projects.length + g.rows.length > 0);
 
-  const pick = (key: string | null) => {
-    setShowArchived(false);
-    onViewChange({ ...view, project: key });
-  };
+  const pick = (key: string | null) => onViewChange({ ...view, project: key, archived: false });
   const toggle = (key: string) =>
     onViewChange({
       ...view,
@@ -294,7 +296,7 @@ export function ThreadsTab({
               type="button"
               aria-pressed={showArchived}
               data-testid="toggle-archived-threads"
-              onClick={() => setShowArchived(prev => !prev)}
+              onClick={() => onViewChange({ ...view, archived: !showArchived })}
             >
               已归档 ({archivedCount})
             </button>
@@ -313,7 +315,7 @@ export function ThreadsTab({
                 icon={<MessageSquare size={24} strokeWidth={1.8} />}
                 message={needle ? "没有匹配的对话记录。" : showArchived ? "没有已归档的对话。" : "还没有进行中的对话。"}
                 {...(showArchived
-                  ? { actionLabel: "返回活跃对话", onAction: () => setShowArchived(false) }
+                  ? { actionLabel: "返回活跃对话", onAction: () => onViewChange({ ...view, archived: false }) }
                   : { actionLabel: "新建对话", onAction: onNewThread })}
               />
             }

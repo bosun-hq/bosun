@@ -91,6 +91,7 @@ use crate::state::{
 mod account_choices;
 mod account_rows;
 mod account_settings;
+mod before_sign_in;
 mod device_profiles;
 mod machine_replacements;
 pub use machine_replacements::{MachineReplacement, Replacements};
@@ -1442,7 +1443,7 @@ const SETTING_ACCOUNT_PROFILE: &str = "account-profile-v0";
 /// Whether the person lets this computer run a background daemon for the account.
 const SETTING_LOCAL_MACHINE_ALLOWED: &str = "local-machine-allowed-v0";
 const SETTING_SYNC_DEVS: &str = "sync.devs.v0";
-const SETTING_SYNC_GRANTS: &str = "sync.grants.v0";
+const SETTING_SYNC_GRANTS: &str = crate::local_store::GRANTS_KEY;
 const GRANTS_SAVE_EVERY: Duration = Duration::from_secs(1);
 const SETTING_SYNC_GRANT_CURSOR: &str = "sync.grant_cursor.v0";
 const SETTING_SYNC_DISCS: &str = "sync.discs.v0";
@@ -2294,6 +2295,7 @@ struct EngineData {
     account_choices: account_choices::AccountChoices,
     machine_replacements: machine_replacements::MachineReplacements,
     storage_log: user_storage::StorageLog,
+    copies_of_earlier_threads: HashMap<String, String>,
     /// The single in-progress browser OAuth sign-in, if any.
     pending_oauth: Option<PendingOAuthSignIn>,
     /// The HTTP session that changes sign-in methods. Lives in memory only.
@@ -2478,6 +2480,7 @@ impl ClientEngine {
                 snapshots: Default::default(),
                 device_profiles: Default::default(),
                 account_choices: Default::default(),
+                copies_of_earlier_threads: Default::default(),
                 machine_replacements: Default::default(),
             storage_log: Default::default(),
                 pending_account_session: None,
@@ -2889,6 +2892,7 @@ impl ClientEngine {
             device_profiles: Default::default(),
             account_choices: Default::default(),
             machine_replacements: Default::default(),
+            copies_of_earlier_threads: Default::default(),
             storage_log: Default::default(),
             pending_account_session: None,
             switch_answer: None,
@@ -2918,7 +2922,11 @@ impl ClientEngine {
 
         // 3. Cryptographically re-verify cached envelopes & restore verified offline state from SQLCipher.
         if let Some(ref acc_id) = effective_account_id {
+            // Up to 0.1.6 a sign-in left the threads from before it in the store.
+            store.drop_threads_of_other_accounts(acc_id)?;
             restore_verified_state_from_store(&mut engine_data, &store, acc_id, &mut startup_warnings)?;
+            engine_data.copies_of_earlier_threads = before_sign_in::copies(&engine_data);
+            before_sign_in::move_unsent(&store, acc_id, &engine_data.copies_of_earlier_threads)?;
         }
 
         for (title, detail) in startup_warnings {
@@ -7611,7 +7619,12 @@ impl ClientEngine {
                 old.close();
             }
             if matches!(d.state.auth_state, AuthState::LocalOnly) {
+                // The grants tell later whose threads these were.
+                save_grants(d, &self.inner.store);
                 local_use::clear_local_workspace(d);
+            }
+            if let Some(store) = self.inner.store.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                store.drop_threads_of_other_accounts(account_id)?;
             }
             d.mode = EngineMode::Live;
             d.local_direct_account_id = None;

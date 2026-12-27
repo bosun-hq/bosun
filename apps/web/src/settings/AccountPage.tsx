@@ -212,7 +212,7 @@ export function AccountPage({ source, onSignOut, onAddDevice, onOpenLoginMethods
           <Bullets lines={[
             "这台设备上的登录信息和密钥会被清除",
             "还没有发送的草稿和附件会被清除",
-            "下次只需使用邮箱、GitHub 或 Google 登录即可自动同步工作区",
+            "请先留一台设备登录着这个账号。没有其他设备登录时，下次登录会打不开以前的会话",
           ]} />
         </Modal>
       )}

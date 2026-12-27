@@ -156,6 +156,24 @@ describe("projects of a computer that was set up again", () => {
     expect(buildProjectHomes(machines, []).list).toHaveLength(3);
   });
 
+  it("knows a folder that was removed and added again, unless two could be meant", () => {
+    const folder = (id: string, ...ids: string[]) => machine(id, ids.map(p => ({ id: p, name: "notes", path: "" })));
+    const [base, second] = ["prj_notes_0a1b2c3d", "prj_notes_0a1b2c3d-2"];
+    const list = (...machines: Machine[]) => buildProjectHomes(machines, [
+      thread("t1", { location: { ...thread("t1").location, machineId: "old1", project: "notes", projectId: second } }),
+    ], replaced);
+    const homes = list(folder("old1", second), folder("now", base));
+    expect(homes.list).toHaveLength(1);
+    expect(homes.ofThread("t1")?.members.map(m => m.machineId)).toEqual(["now", "old1"]);
+    // Also when the old enrollment lists nothing any more.
+    expect(list(folder("old1"), folder("now", base)).ofThread("t1")?.members[0]?.machineId).toBe("now");
+    // The exact one counts first, and one of two others is not guessed.
+    expect(list(folder("old1", second), folder("now", base, second)).ofThread("t1")?.members[0]).toEqual({ machineId: "now", projectId: second });
+    expect(list(folder("old1", second), folder("now", base, `${base}-3`)).list).toHaveLength(3);
+    // Another computer is never taken for it.
+    expect(list(folder("old1", second), folder("now"), folder("other", base)).list).toHaveLength(2);
+  });
+
   it("keeps folders of other paths apart", () => {
     const homes = buildProjectHomes([notes("old1", "/tmp/notes"), notes("now")], [at("t1", "old1")], replaced);
     expect(homes.list).toHaveLength(2);

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Conversations from before a sign-in are listed once in the Mac app after it starts again. The app kept their local originals in its cache, and listed them next to the copies in the account. An update from 0.1.5 or 0.1.6 removes the originals from that cache only: the daemon keeps them, and a draft or an open conversation goes on with the copy.
+- The archived section of the sidebar closes while one of its conversations is open, and keeps its state after a restart. On a phone the archived list is still there after a conversation was open.
 - A computer that was set up again is listed once. Its old enrollment leaves the device lists and the choices for new work on every client of the account, and its conversations stay as history under the current machine. A folder without a Git remote stays one project when the same path is added again, and a conversation can go on in it. Where Bosun cannot tell by itself, it asks once. No server update is needed; clients of an earlier version keep listing both.
 - What was written for a new conversation keeps its machine, project, agent, model and permission. If one of them is gone, Bosun asks for a new choice instead of sending elsewhere.
 - `bosun-api` and `bosun-relay` can run as several replicas and be updated without interruption when they share a Redis. The first deployment that adds Redis must stop the old API before the new one starts. See [Running several replicas](high-availability.md#first-change-from-a-single-instance).

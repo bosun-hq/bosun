@@ -56,7 +56,7 @@ impl Fixture {
 
     async fn run(&self) -> (Result<TurnResult, AdapterError>, Vec<TurnEvent>) {
         let (turn, mut rx) = self.start();
-        let result = tokio::time::timeout(Duration::from_secs(8), turn).await.expect("the turn hangs").unwrap();
+        let result = tokio::time::timeout(BACKGROUND_LIMIT * 2, turn).await.expect("the turn hangs").unwrap();
         let mut events = Vec::new();
         while let Some(event) = rx.recv().await {
             events.push(event);

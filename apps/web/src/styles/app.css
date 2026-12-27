@@ -1651,14 +1651,6 @@ a:focus-visible,
   padding-left: 8px;
 }
 
-.bosun-sidebar-thread--depth0:hover {
-  background: var(--fill-weak);
-}
-
-.bosun-sidebar-thread--depth0.bosun-sidebar-thread--active {
-  background: var(--fill);
-}
-
 .bosun-sidebar-thread__body {
   min-width: 0;
   flex: 1 1 auto;

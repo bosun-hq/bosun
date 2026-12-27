@@ -26,6 +26,8 @@ use zeroize::Zeroizing;
 
 use crate::credentials::{CredentialKey, CredentialStore};
 
+/// The verified grants of an account, as the engine keeps them.
+pub(crate) const GRANTS_KEY: &str = "sync.grants.v0";
 const PROJECTION_ACCOUNT_KEY: &str = "projection-account-v0";
 const ACCOUNT_PROFILE_KEY: &str = "account-profile-v0";
 /// Only the old desktop client (`apps/client`) writes this setting.
@@ -236,6 +238,44 @@ impl LocalStore {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Drops the cached threads that are proven to be of another account than `account`, such as those from before the
+    /// sign-in. A thread id commits to its account, and a grant names what the id was made from. Their own machine
+    /// keeps them, and serves them to a client of their account again.
+    pub fn drop_threads_of_other_accounts(&mut self, account: &str) -> Result<usize, LocalStoreError> {
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let foreign = {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT t.id, s.owner, g.value ->> '$.writer', g.value ->> '$.tnonce'
+                 FROM settings s, json_each(s.value) g JOIN threads t ON t.id = g.value ->> '$.scope'
+                 WHERE s.scope='account' AND s.owner<>?1 AND s.key=?2 AND json_type(s.value)='array'
+                   AND json_type(g.value, '$.writer')='text' AND json_type(g.value, '$.tnonce')='text'",
+            )?;
+            let rows = stmt.query_map([account, GRANTS_KEY], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+            })?;
+            let mut foreign = std::collections::BTreeSet::new();
+            for row in rows {
+                let (thread, owner, writer, nonce) = row?;
+                if bosun_crypto::thread_id_of(&owner, &writer, &nonce).is_ok_and(|id| id == thread) {
+                    foreign.insert(thread);
+                }
+            }
+            foreign
+        };
+        for thread in &foreign {
+            for sql in [
+                "DELETE FROM attachment_cache WHERE id IN (SELECT id FROM attachments WHERE thread_id=?1)",
+                "DELETE FROM history_stage WHERE thread_id=?1",
+                "DELETE FROM frame_counters WHERE thread=?1",
+                "DELETE FROM threads WHERE id=?1",
+            ] {
+                tx.execute(sql, [thread])?;
+            }
+        }
+        tx.commit()?;
+        Ok(foreign.len())
     }
 
     pub fn apply_projection(&mut self, batch: ProjectionBatch) -> Result<(), LocalStoreError> {
