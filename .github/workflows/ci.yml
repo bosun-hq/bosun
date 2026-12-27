@@ -432,6 +432,25 @@ jobs:
           echo "bosund version: $actual_version"
           test "$actual_version" = "bosun $expected_version"
           crates/bosund/target/release/bosund __check-event-loop-watchdog
+  bosund-macos:
+    # The macOS release runs the same tests with the same flags, and code for one system warns only there.
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.lanes), 'bosund-macos')
+    # An Intel runner for the reason given at ios-app. The daemon has no code of its own for either processor.
+    runs-on: macos-26-intel
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: bash .github/scripts/install-rust.sh
+      - name: Test native Rust bosund on macOS
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo test --locked --manifest-path crates/bosund/Cargo.toml --no-fail-fast
   desktop-rust:
     needs: scope
     if: contains(fromJSON(needs.scope.outputs.lanes), 'desktop-rust')
@@ -460,7 +479,7 @@ jobs:
         run: cargo test --locked --manifest-path apps/desktop/Cargo.toml --workspace --no-fail-fast
   result:
     # One check that says whether everything this change needs has passed.
-    needs: [scope, test, web, daemon-tests, api-tests, replica-tests, integration-tests, rust-daemon-tests, desktop-sync-tests, bosund-rust, desktop-rust, ios-app]
+    needs: [scope, test, web, daemon-tests, api-tests, replica-tests, integration-tests, rust-daemon-tests, desktop-sync-tests, bosund-rust, bosund-macos, desktop-rust, ios-app]
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ubuntu-latest
     permissions: {}

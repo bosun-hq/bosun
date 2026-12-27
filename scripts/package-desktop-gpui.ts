@@ -347,7 +347,7 @@ export function parseArgs(
     env.BOSUN_DEFAULT_API_ORIGIN?.trim() || env.VITE_BOSUN_API_ORIGIN?.trim() || undefined;
   let cliReleaseUrl: string | undefined = env.VITE_BOSUN_CLI_RELEASE_URL?.trim() || undefined;
   let cliVersion: string | undefined = env.VITE_BOSUN_CLI_VERSION?.trim() || undefined;
-  let version = "0.1.4";
+  let version = "0.1.5";
   let buildNumber = "60";
   let releaseChannel = "rc";
   let releaseLabel = "0.1.4-rc.7";

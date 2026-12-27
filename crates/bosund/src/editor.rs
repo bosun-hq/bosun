@@ -430,7 +430,9 @@ mod tests {
     use tempfile::{tempdir, TempDir};
 
     struct Fixture {
-        base: TempDir,
+        /// Removes the directory when the test ends.
+        _base: TempDir,
+        #[cfg(target_os = "linux")]
         project: PathBuf,
         log: PathBuf,
         server: EditorServer,
@@ -453,7 +455,13 @@ mod tests {
             path: Box::new(move || bin.to_string_lossy().into_owned()),
             revealing: Arc::default(),
         };
-        Fixture { base, project, log, server }
+        Fixture {
+            _base: base,
+            #[cfg(target_os = "linux")]
+            project,
+            log,
+            server,
+        }
     }
 
     impl Fixture {
@@ -477,7 +485,7 @@ mod tests {
         assert_eq!(f.open("reveal", &f.project, Path::new("relative")).await, 400);
         assert_eq!(f.argv(), [f.project.join("src").to_str().unwrap()]);
 
-        let link = f.base.path().join("link");
+        let link = f.server.directory.join("link");
         symlink(&f.project, &link).unwrap();
         assert_eq!(f.open("reveal", &link, &link).await, 204);
         assert_eq!(f.argv()[1], f.project.to_str().unwrap());

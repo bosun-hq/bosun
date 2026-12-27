@@ -43,7 +43,7 @@ describe("machine-onboarding helpers", () => {
   });
 
   test("validateCliReleaseVersion validates semver/prerelease strings", () => {
-    expect(validateCliReleaseVersion(undefined)).toBe("0.1.4");
+    expect(validateCliReleaseVersion(undefined)).toBe("0.1.5");
     expect(validateCliReleaseVersion("0.1.4-beta.1")).toBe("0.1.4-beta.1");
     expect(() => validateCliReleaseVersion("v0.1.4")).toThrow();
     expect(() => validateCliReleaseVersion("0.1.4;id")).toThrow();

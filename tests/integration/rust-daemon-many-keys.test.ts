@@ -32,9 +32,9 @@ test.skipIf(!hasRustDaemon)("keys of many threads leave room for the account's o
   sent.length = 0;
   await daemon.removeClient(removed);
   await Bun.sleep(200);
-  const started = performance.now();
   await daemon.createThread(client);
-  expect(performance.now() - started).toBeLessThan(1_500);
+  // It did not wait for the keys of the other threads, however slow this machine is.
+  expect(grants()).toBeLessThan(THREADS * 3);
   await all(THREADS * 3);
   const bulk = sent.filter(message => message.type === "grant" || message.type === "rec");
   const busiest = Math.max(...bulk.map(({ at }) => bulk.filter(other => other.at >= at && other.at < at + 1_000).length));

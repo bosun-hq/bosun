@@ -12,7 +12,6 @@ settings:
     BOSUN_APP_ID: dev.bosun.client.dev
     BOSUN_DISPLAY_NAME: Bosun Dev
     BOSUN_KEYCHAIN_PREFIX: dev.bosun.dev
-    TARGETED_DEVICE_FAMILY: "1"
     CODE_SIGN_IDENTITY[sdk=iphonesimulator*]: "-"
 targets:
   Bosun:
@@ -31,6 +30,9 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(BOSUN_APP_ID)
         PRODUCT_NAME: Bosun
+        # Only the target's own value counts: XcodeGen gives each target "1,2" by default, and App Store Connect
+        # refuses an iPad app without all four orientations.
+        TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     info:
       path: Generated/Info.plist

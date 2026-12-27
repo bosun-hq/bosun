@@ -31,6 +31,7 @@ export const lanes = {
   ],
   "desktop-sync-tests": ["tests/integration", "apps/desktop", "apps/web", "apps/bosund", "apps/api", "crates/bosund", "packages"],
   "bosund-rust": ["crates/bosund", "apps/bosund/package.json", "apps/bosund/src/native-history/fixtures", "packages"],
+  "bosund-macos": ["crates/bosund", "apps/bosund/package.json", "apps/bosund/src/native-history/fixtures", "packages"],
   // One test starts the TypeScript daemon.
   "desktop-rust": ["apps/desktop", "apps/bosund", "packages"],
   "ios-app": [

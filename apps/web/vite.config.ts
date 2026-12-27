@@ -64,7 +64,7 @@ export function resolveBosunCliRelease(
       throw new Error("Invalid VITE_BOSUN_CLI_RELEASE_URL: invalid path segment");
     }
   }
-  const version = (rawVersion ?? "0.1.4").trim() || "0.1.4";
+  const version = (rawVersion ?? "0.1.5").trim() || "0.1.5";
   if (!CLI_RELEASE_VERSION.test(version)) {
     throw new Error("Invalid VITE_BOSUN_CLI_VERSION: expected semver (e.g. 0.1.4 or 0.1.4-beta.1)");
   }
