@@ -52,7 +52,7 @@ The native app uses NSH 0.6.1. With the platform dependencies installed, run `ns
 
 The iOS job uploads the signed IPA to TestFlight. Android uses the [hosted web app](docs/packaging.md#android), which Chrome installs on the phone. Set `BOSUN_PRODUCTION_RELAY_URL` for Linux and `BOSUN_PRODUCTION_API_ORIGIN` for macOS and iOS in the release environments before tagging. See [release configuration and artifacts](docs/packaging.md#tag-release-candidates).
 
-The [server image workflow](.github/workflows/relay-image.yml) publishes `ghcr.io/bosun-hq/bosun-relay` and `ghcr.io/bosun-hq/bosun-api` for Linux amd64 and arm64. Push a `relay-vMAJOR.MINOR.PATCH` tag to `bosun-hq/bosun` or run the workflow manually from its `main` branch. See the [GHCR release instructions](deploy/relay/README.md#publish-the-images) for first-time package visibility.
+The [server image workflow](.github/workflows/relay-image.yml) publishes `ghcr.io/bosun-hq/bosun-relay` and `ghcr.io/bosun-hq/bosun-api` for Linux amd64 and arm64. Every release tag (`vMAJOR.MINOR.PATCH`) and test tag (`rc/MAJOR.MINOR.PATCH-rc.N`) publishes them with the same version as the apps. Nothing is deployed. See the [GHCR release instructions](deploy/relay/README.md#publish-the-images) for first-time package visibility.
 
 ## Documentation
 
