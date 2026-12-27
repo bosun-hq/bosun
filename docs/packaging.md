@@ -243,6 +243,8 @@ git push origin rc/0.1.4-rc.9
 
 The **macOS release candidate** run uploads the app for Apple Silicon with the Rust daemon inside, the daemon as a separate archive, and `SHA256SUMS`. It needs no secrets. The files are ad hoc signed and not notarized, so macOS blocks a copy downloaded with a browser until you allow it. Do not replace an installed Bosun with this app: it has the same bundle ID, but its signature does not match the one that the Keychain items trust. The run does not create a GitHub release.
 
+Pull requests do not run it, because it takes about 45 minutes. After a change to the packaging, start **macOS release candidate** by hand on the branch from the Actions page.
+
 ## Tag release candidates
 
 Use a protected, immutable release tag `vMAJOR.MINOR.PATCH` on the first-parent history of `main`. Before tagging, set the same version in `apps/client/nsh.json`, `apps/bosund/package.json` and `apps/desktop/Cargo.toml`, add 1000 to `build` in `apps/client/nsh.json` (release candidates use the numbers in between, so that macOS always takes the newer app), and refresh and commit the Bun lockfile if it changes.
