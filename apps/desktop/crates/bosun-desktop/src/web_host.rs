@@ -255,6 +255,11 @@ impl DesktopWebHost {
         let (choose_folder, folder_requests) = mpsc::unbounded_channel();
         let folder_chooser = Arc::new(AtomicBool::new(false));
 
+        let mut page_storage = PageStorage::open(data_dir);
+        if let Some((account, copies)) = engine.copies_of_earlier_threads() {
+            page_storage = page_storage.rename_threads(&account, &copies);
+        }
+
         let addr = bridge.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let local_addr = listener.local_addr()?;
@@ -264,7 +269,7 @@ impl DesktopWebHost {
                 page_access: Arc::clone(&page_access),
                 web_dist: canonical_dist.clone(),
                 engine,
-                page_storage: PageStorage::open(data_dir),
+                page_storage,
                 look_now: watch::Sender::new(()),
                 choose_folder,
                 folder_chooser: Arc::clone(&folder_chooser),

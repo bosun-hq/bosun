@@ -236,9 +236,19 @@ export function timelineRows(items: readonly TimelineItem[], working: boolean): 
   closeChanges();
   closeTurn(working);
 
-  const trailing = rows.findLast(row => row.kind === "calls");
+  // What follows the calls, such as a message, says that the agent went on from them.
+  const trailing = rows.at(-1);
   if (trailing?.kind === "calls" && trailing.turn) trailing.trailing = true;
   return rows;
+}
+
+/** Whether the turn that goes on has shown work or words above its last row, so that a thought there is not its first. */
+export function wentOn(rows: readonly TimelineRow[]): boolean {
+  const turn = rows.slice(rows.findLastIndex(row => row.kind === "user" && !row.steer) + 1);
+  const last = turn.at(-1);
+  // A thought or a run of calls that ends the turn is where the agent thinks now.
+  const above = last?.kind === "thought" || last?.kind === "calls" ? turn.slice(0, -1) : turn;
+  return above.some(row => row.kind === "assistant" || row.kind === "thought" || row.kind === "calls" || row.kind === "files" || row.kind === "drawing");
 }
 
 /** The answers that end a turn. What an agent writes between its commands belongs to the turn and has no footer of its own. */

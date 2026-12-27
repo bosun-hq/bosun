@@ -10549,6 +10549,7 @@ A desktop app running on the same host as its bundled `bosund` MAY operate witho
 - When the user signs in to a remote account on the same machine:
   - Once the desktop client itself is in the account (as its first device, with the recovery code, or by §11.8.1), it enrolls the same-host bundled `bosund` over the verified local socket without another prompt.
   - Conversations that the daemon made before it was in any account are copied to the account it joins, so that they stay in sight after the sign-in. The app says so before the sign-in. The originals stay on the computer.
+  - A signed-in client lists the copies and never the originals, also not from what it stored before the sign-in. A thread id commits to its account (§11.3), so the grant of a stored thread proves whose it is. Threads are never taken for the same one because of their title or content.
 - **One account per computer.** If the daemon is in another account, the client asks once: "把这台电脑换到这个账号？". After a yes it detaches the daemon (`local_upgrade_account` with `action: "detach"`), and enrolls it in the new account. After a no nothing changes, and Settings still offers it.
   - Conversations of the old account stay in the daemon's store on this computer. They MUST NOT be copied to the new account, and return when the computer goes back to the old one.
   - Its last inventory says that it left (`leftAccount`, §11.5). The machine stays in the old account's device list, without access to new content, until a client of that account removes it.

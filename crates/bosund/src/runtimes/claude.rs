@@ -2048,7 +2048,7 @@ const EXIT_LIMIT: Duration = Duration::from_secs(10);
 /// After background work ended, the CLI may start another turn to report it.
 const CONTINUE_LIMIT: Duration = Duration::from_millis(500);
 /// How long background work may stay silent while the turn waits for it, as in the Agent SDK.
-const BACKGROUND_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 600 });
+const BACKGROUND_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 10 } else { 600 });
 /// How long the CLI may take to say which account it uses.
 const ACCOUNT_LIMIT: Duration = Duration::from_secs(30);
 

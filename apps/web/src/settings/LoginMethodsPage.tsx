@@ -14,7 +14,8 @@ import "../styles/settings.css";
 
 type Dialog =
   | { kind: "email" }
-  | { kind: "verify" }
+  /** `then`: what the person asked for, which goes on once they proved who they are. */
+  | { kind: "verify"; then?: (() => void) | undefined }
   | { kind: "delete"; id: string; name: string }
   | { kind: "unlink"; method: Social }
   | { kind: "blocked"; what: "passkey" | SocialProvider; name: string };
@@ -33,6 +34,8 @@ export function LoginMethodsPage({ port, heading = true }: { port: LoginMethodsP
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [busy, setBusy] = useState<SocialProvider | null>(null);
   const [waiting, setWaiting] = useState<SocialProvider | null>(null);
+  /** The page of a link that the browser did not let open without a click. */
+  const [blocked, setBlocked] = useState<{ provider: SocialProvider; url: string } | null>(null);
   const [notice, setNotice] = useState<{ provider: SocialProvider; text: string } | null>(null);
   const alive = useRef(new AbortController());
   const latest = useRef<LoginMethodsList | null>(null);
@@ -40,10 +43,10 @@ export function LoginMethodsPage({ port, heading = true }: { port: LoginMethodsP
   latest.current = list;
 
   /** The service wants a fresh verification before it says or changes anything. */
-  const reverify = useCallback(() => {
+  const reverify = useCallback((then?: () => void) => {
     generation.current++;
     if (!latest.current) setPhase("verify");
-    setDialog({ kind: "verify" });
+    setDialog({ kind: "verify", then });
   }, []);
 
   /** Resolves to the list, or to nothing when it could not be read. What was read before stays on the page. */
@@ -94,24 +97,32 @@ export function LoginMethodsPage({ port, heading = true }: { port: LoginMethodsP
   const emails = methods.filter(method => method.kind === "email");
   const passkeys = methods.filter(method => method.kind === "passkey");
 
+  /** Opens the page of a link in a tab of its own. A browser lets that happen only soon after a click. */
+  const openLink = (provider: SocialProvider, url: string) => {
+    const tab = window.open("", "_blank");
+    if (tab) { tab.opener = null; tab.location.href = url; }
+    setBlocked(tab ? null : { provider, url });
+    setWaiting(tab ? provider : null);
+  };
+
   const link = async (provider: SocialProvider) => {
     if (busy) return;
     setNotice(null);
-    // A browser only lets a click open a tab, so it is opened before the address is known.
-    const tab = port.opensLinks ? null : window.open("", "_blank");
+    setBlocked(null);
     setBusy(provider);
+    const { signal } = alive.current;
     try {
-      const url = await port.link(provider, alive.current.signal);
-      if (url && !port.opensLinks) {
-        if (tab) { tab.opener = null; tab.location.href = url; }
-        else window.location.assign(url);
-      }
-      if (!alive.current.signal.aborted) setWaiting(provider);
+      // No tab opens before the address is known: the service may ask for a verification first, or refuse.
+      const url = await port.link(provider, signal);
+      if (signal.aborted) return;
+      if (port.opensLinks) setWaiting(provider);
+      else if (url) openLink(provider, url);
+      else return setNotice({ provider, text: loginMethodsErrorText("unknown", "link") });
       void refresh();
     } catch (failure) {
-      tab?.close();
+      if (signal.aborted) return;
       const kind = classifyLoginMethodsError(failure);
-      if (kind === "reauth_required") reverify();
+      if (kind === "reauth_required") reverify(() => void link(provider));
       else if (kind !== "cancelled") setNotice({ provider, text: loginMethodsErrorText(kind, "link") });
     } finally {
       setBusy(null);
@@ -225,12 +236,14 @@ export function LoginMethodsPage({ port, heading = true }: { port: LoginMethodsP
             }
             const offered = list.linkable?.includes(provider);
             const pending = waiting === provider;
+            const page = blocked?.provider === provider ? blocked.url : undefined;
             return (
               <MethodRow key={provider} id={`login-${provider}`} icon={provider} name={name} below={failure}
-                meta={pending ? "请在浏览器里完成关联，完成后这里会自动更新。" : offered ? `没有关联。关联后可以用 ${name} 账号登录`
+                meta={pending ? "请在浏览器里完成关联，完成后这里会自动更新。" : page ? `浏览器没有自动打开 ${name}，请点右边的按钮继续。` : offered ? `没有关联。关联后可以用 ${name} 账号登录`
                   : list.linkable ? "这个服务器没有开启这种登录方式" : "没有关联。这个服务器的版本较旧，更新后才能在这里关联"}>
                 {pending
                   ? <Button testId={`login-${provider}-stop`} label="不再等待" compact variant="tertiary" onClick={() => setWaiting(null)} />
+                  : page ? <Button testId={`login-${provider}-open`} label={`打开 ${name}`} compact variant="primary" onClick={() => openLink(provider, page)} />
                   : offered && <Button testId={`login-${provider}-link`} label="关联" busyLabel="正在打开…" compact
                       busy={busy === provider} disabled={busy !== null} onClick={() => link(provider)} />}
               </MethodRow>
@@ -247,14 +260,20 @@ export function LoginMethodsPage({ port, heading = true }: { port: LoginMethodsP
           id="login-verify" title="验证身份" port={port} known={port.email}
           send={port.sendCode} confirm={port.verifyCode} confirmLabels={["验证", "正在验证…"]} action="verify"
           onClose={() => setDialog(null)}
-          onDone={() => { setDialog(null); if (!latest.current) setPhase("loading"); void refresh(); }}
+          onDone={() => {
+            setDialog(null);
+            // What goes on reads the list itself.
+            if (latest.current && dialog.then) return dialog.then();
+            if (!latest.current) setPhase("loading");
+            void refresh();
+          }}
         />
       )}
       {dialog?.kind === "email" && (
         <CodeDialog
           id="login-email" title="更改登录邮箱" port={port} current={emails[0]?.address}
           send={port.startChangeEmail} confirm={port.confirmChangeEmail} confirmLabels={["确认更改", "正在确认…"]} action="confirm"
-          onClose={() => setDialog(null)} onReauth={reverify}
+          onClose={() => setDialog(null)} onReauth={() => reverify()}
           applied={async address => {
             const read = await refresh();
             return !!read?.methods.some(method => method.kind === "email" && method.address.trim().toLowerCase() === address.trim().toLowerCase());
@@ -264,7 +283,7 @@ export function LoginMethodsPage({ port, heading = true }: { port: LoginMethodsP
       )}
       {dialog?.kind === "delete" && (
         <DeleteDialog
-          name={dialog.name} remove={signal => port.removePasskey(dialog.id, signal)} onClose={() => setDialog(null)} onReauth={reverify}
+          name={dialog.name} remove={signal => port.removePasskey(dialog.id, signal)} onClose={() => setDialog(null)} onReauth={() => reverify()}
           onLast={() => { void refresh(); setDialog({ kind: "blocked", what: "passkey", name: dialog.name }); }}
           gone={async () => {
             const read = await refresh();

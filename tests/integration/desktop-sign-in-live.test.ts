@@ -1,11 +1,14 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, copyFileSync, existsSync, mkdtempSync, rmSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createDevice, runPairJoiner, WebSocketRendezvous, type DeviceIdentity } from "@bosun/identity";
 import { b64u } from "@bosun/protocol";
 import {
+  answerReplacement,
+  changeDrafts,
   DesktopBridgeDataSource,
+  loadDrafts,
   MemoryDeviceKeyStore,
   MemoryLocalStore,
   MemoryRecoverySyncStore,
@@ -13,6 +16,7 @@ import {
   saveDeviceKeys,
   WebAccountClient,
   WebLiveSession,
+  type BosunDataSource,
   type FetchLike,
 } from "../../packages/client-core/src/index.ts";
 import { testAccountAuth } from "../../apps/api/src/access-fixture.ts";
@@ -259,9 +263,9 @@ describe("signing in is the only step", () => {
 
     const env = { ...process.env, HOME: root, CODEX_HOME: codex, PATH: `${bin}:${process.env.PATH}`, BOSUN_HOME: home, BOSUN_LOCAL_SOCKET_DIR: run, BOSUN_CLIENT_CREDENTIAL_KEY_FILE: join(root, "cred.key") };
 
-    const openApp = async (data = "app") => {
+    const openApp = async (data = "app", relayUrl = wsUrl) => {
       const proc = Bun.spawn(
-        [PROBE_BIN, "--relay", wsUrl, "--data-dir", join(root, data), "--credential-key-file", join(root, "cred.key"), "--web-dist", dist],
+        [PROBE_BIN, "--relay", relayUrl, "--data-dir", join(root, data), "--credential-key-file", join(root, "cred.key"), "--web-dist", dist],
         {
           stdin: "pipe", stdout: "pipe", stderr: "inherit",
           env: { ...env, BOSUN_BUNDLED_CLI_BIN: daemonBin, BOSUN_CLIENT_DATA_DIR: join(root, data), BOSUN_ALLOW_UNSIGNED_LOCAL_PEER: "1" },
@@ -284,7 +288,7 @@ describe("signing in is the only step", () => {
         return fetch(input, { ...init, headers });
       };
       const state = await (await fetchImpl(`${ready.webHostUrl}/api/desktop/state`)).json();
-      const app = new DesktopBridgeDataSource({ baseUrl: ready.webHostUrl, token, client: "bosun-desktop" }, state as never, { fetchImpl });
+      const app = new DesktopBridgeDataSource({ baseUrl: ready.webHostUrl, token, client: "bosun-desktop", accountSettings: true }, state as never, { fetchImpl });
       app.startEvents();
       const quit = async () => {
         app.close();
@@ -336,7 +340,10 @@ describe("signing in is the only step", () => {
         if (existsSync(kept)) renameSync(kept, keys);
       }
     };
-    return { openApp, refuseKeys, signInApp, restart, stopDaemon, freezeDaemon, hideDaemonProgram, startRefusingDaemon, daemons, makeUnreadable };
+    /** The messages that the agent got, each as often as it ran. */
+    const turns = () => readFileSync(join(codex, "fake-codex.log"), "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line))
+      .filter(call => call.method === "turn/start").map(call => (call.params.input as { text?: string }[]).map(part => part.text ?? "").join("\n"));
+    return { turns, openApp, refuseKeys, signInApp, restart, stopDaemon, freezeDaemon, hideDaemonProgram, startRefusingDaemon, daemons, makeUnreadable };
   };
 
   test.skipIf(!process.env.CI && !(existsSync(PROBE_BIN) && existsSync(BOSUND_BIN)))(
@@ -439,6 +446,126 @@ describe("signing in is the only step", () => {
       await waitFor(() => live.machines().find(m => m.id === machine)?.leftAccount);
     },
     180_000,
+  );
+
+  test.skipIf(!process.env.CI && !(existsSync(PROBE_BIN) && existsSync(BOSUND_BIN)))(
+    "conversations from before the sign-in are there once, also after the app starts again without the relay",
+    async () => {
+      const email = "handover-once@example.test";
+      const start = (source: BosunDataSource, machineId: string) =>
+        source.createThread({ machineId, runtimeId: "codex", permissionMode: "auto_edit", workspaceMode: "scratch", text: "Hello" });
+      const answers = (source: BosunDataSource, id: string) =>
+        source.thread(id)?.items.filter(item => item.kind === "assistant" && !item.streaming).length ?? 0;
+      const ready = (source: BosunDataSource) =>
+        waitFor(() => source.machines().find(m => m.online && m.runtimes.some(rt => rt.id === "codex" && rt.login === "logged_in"))?.id, 30_000);
+      const ids = (source: BosunDataSource) => source.threads().map(t => t.id).sort();
+
+      // An earlier installation, with two conversations of its own.
+      const before = computer();
+      const earlier = await before.openApp();
+      const account = await before.signInApp(earlier.app, email);
+      await earlier.app.answerLocalMachineOffer(true);
+      const oldMachine = await ready(earlier.app);
+      const history = [await start(earlier.app, oldMachine), await start(earlier.app, oldMachine)];
+      await waitFor(() => history.every(id => answers(earlier.app, id) === 1));
+
+      const mac = computer();
+      let { app, quit } = await mac.openApp();
+      await app.startLocalUse();
+      const local = await ready(app);
+      // Two that have the same name and the same words, and are not the same.
+      const originals = [await start(app, local), await start(app, local)];
+      await waitFor(() => originals.every(id => answers(app, id) === 1));
+
+      await app.sendDesktopEmailOtp(origin, email);
+      await app.signInDesktopEmailOtp(origin, email, auth.sent.get(email)!);
+      await app.joinDesktopAccount(app.pendingAccount()!);
+      await waitFor(() => app.connection() === "connected");
+      await app.answerLocalMachineOffer(true);
+      const machine = await waitFor(() => app.machines().find(m => m.online && m.id !== oldMachine)?.id);
+      await waitFor(() => ids(app).length === 4 && ids(app).every(id => answers(app, id) === 1));
+      const all = ids(app);
+      const copies = all.filter(id => !history.includes(id));
+      expect(copies.filter(id => originals.includes(id))).toEqual([]);
+
+      const phone = browser();
+      await signIn(phone.client, email);
+      const joining = await phone.client.startSecondaryPairing({ accountId: account });
+      const { live } = await openSession(account, joining.device, (await joining.waitForCompletion()).list.entries);
+      await waitFor(() => ids(live).length === 4 && all.every(id => answers(live, id) === 1));
+      expect(ids(live)).toEqual(all);
+      await earlier.quit();
+      await before.stopDaemon();
+      await waitFor(() => [app, live].every(source => source.machines().some(m => m.id === oldMachine && !m.online)));
+
+      /** The list and the counts, from the first moment on and once everything has arrived. */
+      const isOnce = async () => {
+        expect(ids(app)).toEqual(all);
+        await waitFor(() => app.machines().some(m => m.id === machine && m.online), 30_000);
+        await Bun.sleep(1_000);
+        expect(ids(app)).toEqual(all);
+        expect(app.threads().map(t => t.unread)).toEqual(app.threads().map(t => live.thread(t.id)!.summary.unread));
+      };
+      const reopen = async (relayUrl?: string) => {
+        await quit();
+        ({ app, quit } = await mac.openApp("app", relayUrl));
+      };
+      // Typed for one of the originals, which the list of 0.1.6 still had after a restart.
+      const draft = { text: "还没有发出的话", at: 1 };
+      await changeDrafts(app.accountSettings!, account, { put: [{ ...draft, id: `pane_1::${originals[0]}`, threadId: originals[0]! }] });
+      await reopen();
+      await isOnce();
+      const [kept, ...more] = await loadDrafts(app.accountSettings!, account);
+      expect(more).toEqual([]);
+      expect(copies).toContain(kept!.threadId!);
+      expect(kept).toEqual({ ...draft, id: `pane_1::${kept!.threadId}`, threadId: kept!.threadId! });
+      // The earlier installation is put away as the same computer.
+      await waitFor(() => app.canReplaceMachines?.());
+      await app.replaceMachines!(answerReplacement(oldMachine, machine, true, app.machineReplacements!()));
+      await waitFor(() => [app, live].every(source => source.machineReplacements!().get(oldMachine)?.by === machine));
+      expect([ids(app), ids(live)]).toEqual([all, all]);
+      // The relay is away, and this computer is not.
+      await reopen("ws://127.0.0.1:9/ws");
+      await isOnce();
+      // Neither is there, and then the computer comes first.
+      await mac.stopDaemon();
+      await reopen("ws://127.0.0.1:9/ws");
+      expect(ids(app)).toEqual(all);
+      await mac.restart();
+      await isOnce();
+      await reopen();
+      await isOnce();
+
+      // Each message runs once, and is there once on both sides.
+      const [first, second] = copies as [string, string];
+      const ran = mac.turns().length;
+      await waitFor(() => app.connection() === "connected");
+      await app.sendMessage(first, "从 Mac 继续", []);
+      await waitFor(() => [app, live].every(source => answers(source, first) === 2), 30_000);
+      await live.sendMessage(first, "从网页继续", []);
+      await waitFor(() => [app, live].every(source => answers(source, first) === 3), 30_000);
+      await Bun.sleep(1_000);
+      expect(mac.turns().slice(ran).map(text => ["从 Mac 继续", "从网页继续"].filter(sent => text.includes(sent)))).toEqual([["从 Mac 继续"], ["从网页继续"]]);
+      for (const source of [app, live]) {
+        const said = source.thread(first)!.items.flatMap(item => (item.kind === "user" ? [item.md] : []));
+        expect(said).toEqual(["Hello", "从 Mac 继续", "从网页继续"]);
+        expect(answers(source, second)).toBe(1);
+        expect(ids(source)).toEqual(all);
+      }
+      await reopen();
+      await isOnce();
+
+      // Without the account the same conversations are here, and signing in again brings none twice.
+      await app.signOutDesktop();
+      await app.startLocalUse();
+      await waitFor(() => app.threads().length === 2, 30_000);
+      expect(await mac.signInApp(app, email)).toBe(account);
+      await app.answerLocalMachineOffer(true);
+      await waitFor(() => ids(app).join() === all.join() && app.machines().some(m => m.id === machine && m.online), 30_000);
+      await reopen();
+      await isOnce();
+    },
+    240_000,
   );
 
   test.skipIf(!process.env.CI && !(existsSync(PROBE_BIN) && existsSync(BOSUND_BIN)))(

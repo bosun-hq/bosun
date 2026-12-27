@@ -344,7 +344,14 @@ function Ticker({ calls }: { calls: readonly ToolCall[] }) {
 }
 
 /** Commands and tools that ran one after another: one call is its own row, more are a sentence that opens to them. */
-export function ToolRunRow({ row, waiting, desktop }: { row: Extract<WorkRow, { kind: "calls" }>; /** The thread waits for the user. */ waiting: boolean; desktop: boolean }) {
+export function ToolRunRow({ row, waiting, desktop, thinking }: {
+  row: Extract<WorkRow, { kind: "calls" }>;
+  /** The thread waits for the user. */
+  waiting: boolean;
+  desktop: boolean;
+  /** All calls ended and the agent thinks about what is next: the words for that. */
+  thinking?: string | undefined;
+}) {
   const { calls } = row;
   const [chosen, setChosen] = useState<boolean>();
   const head = useRef<HTMLButtonElement>(null);
@@ -352,10 +359,10 @@ export function ToolRunRow({ row, waiting, desktop }: { row: Extract<WorkRow, { 
   const open = chosen ?? failed;
   const turn = row.turn && !waiting;
   const header = runHeader(calls, {
-    live: row.trailing && !waiting,
+    live: row.trailing && !waiting && !thinking,
     turn,
     waiting: row.turn && waiting,
-    thinking: turn && calls.some(call => call.thought?.at(-1)?.streaming),
+    thinking: !thinking && turn && calls.some(call => call.thought?.at(-1)?.streaming),
   });
   if (desktop && calls.length === 1) {
     return <div className="work" data-testid={`tool-run:${row.id}`}><CallList calls={calls} turn={turn} /></div>;
@@ -372,28 +379,32 @@ export function ToolRunRow({ row, waiting, desktop }: { row: Extract<WorkRow, { 
         type="button"
         ref={head}
         className="work-run"
-        data-live={header.live || undefined}
+        data-live={header.live || !!thinking || undefined}
         aria-expanded={open}
         aria-label={[header.sentence, marks, header.succeeded ? "已完成" : ""].filter(Boolean).join("，")}
         onClick={() => setChosen(!open)}
       >
         {desktop ? (
           <>
-            {header.succeeded
-              ? <span className="work-run__ok"><Icon name="check" size={13} /></span>
-              : header.live ? <ThinkingDot /> : <Chevron open={open} size={12} />}
+            <span className="work-run__lead">
+              {header.live || thinking ? <ThinkingDot />
+                : header.succeeded ? <span className="work-run__ok"><Icon name="check" size={13} /></span>
+                : <Chevron open={open} size={12} />}
+            </span>
             <span className="work-run__sentence">{header.sentence}</span>
             {showMarks && <span className="work-run__marks" data-failed={header.failed > 0 || undefined}>· {marks}</span>}
-            {(header.succeeded || header.live) && <Chevron open={open} size={12} />}
+            {(header.succeeded || header.live || thinking) && <Chevron open={open} size={12} />}
             {header.live && !open && <Ticker calls={calls} />}
           </>
         ) : (
           <>
             {header.live && <ThinkingDot />}
             <span className="work-run__sentence">工作记录 · {calls.length} 步</span>
+            {header.latest && !open && <span className="work-run__preview">{header.latest}</span>}
             <Chevron open={open} size={12} />
           </>
         )}
+        {thinking && <ThinkingNote label={thinking} />}
       </button>
       {open && (
         <div className="work-opened">
@@ -419,26 +430,42 @@ export function useElapsed(active: boolean, from?: number): string {
   return active && elapsed >= 1000 ? thoughtDuration(elapsed) : "";
 }
 
-/** "思考了 12 秒", which opens to the text. */
-export function ThoughtLine({ row }: { row: Extract<WorkRow, { kind: "thought" }> }) {
+/** Thinking after the calls of a run, in the line of the run. */
+function ThinkingNote({ label }: { label: string }) {
+  const elapsed = useElapsed(true);
+  return (
+    <span className="work-run__thinking" data-testid="thread-running-indicator">
+      <span>{label}</span>
+      {elapsed && <span className="work-run__clock">{elapsed}</span>}
+    </span>
+  );
+}
+
+/** "思考了 12 秒", which opens to the text. `live`: the agent goes on from this thought, and these are the words for that. */
+export function ThoughtLine({ row, live }: { row: Extract<WorkRow, { kind: "thought" }>; live?: string | undefined }) {
   const [open, setOpen] = useState(false);
-  const thought = thoughtOf(row.parts);
-  const streaming = thought.mode === "streaming";
-  const elapsed = useElapsed(streaming, row.parts[0]!.startedAt);
+  const settled = thoughtOf(row.parts);
+  const streaming = settled.mode === "streaming" || live !== undefined;
+  const thought: ThoughtRow = streaming
+    ? { mode: "streaming", label: live ?? "思考中", text: opens(settled) ? settled.text : "" }
+    : settled;
+  // A thought that ended has the time of its end.
+  const [first] = row.parts;
+  const [from] = useState(first!.streaming ? first!.startedAt : first!.startedAt - first!.ms);
+  const elapsed = useElapsed(streaming, from);
   if (thought.mode === "none") return null;
   const clock = elapsed && <span className="work-run__clock">{elapsed}</span>;
   if (!opens(thought)) {
-    return <div className="work"><div className="work-run">{streaming && <ThinkingDot />}<span className="work-run__sentence">{thought.label}</span>{clock}</div></div>;
+    return <div className="work"><div className="work-run" data-thinking={streaming || undefined}><span className="work-run__sentence">{thought.label}</span>{clock}</div></div>;
   }
   const preview = streaming && !open ? liveThoughtPreview(thought.text) : undefined;
   return (
     <div className="work" data-testid={`thought:${row.id}`}>
-      <button type="button" className="work-run" aria-expanded={open} onClick={() => setOpen(!open)}>
-        {streaming ? <ThinkingDot /> : <Chevron open={open} size={12} />}
+      <button type="button" className="work-run" data-thinking={streaming || undefined} aria-expanded={open} onClick={() => setOpen(!open)}>
         <span className="work-run__sentence">{thought.label}</span>
         {preview && <span className="work-run__preview">· {preview}</span>}
         {clock}
-        {streaming && <Chevron open={open} size={12} />}
+        <Chevron open={open} size={12} />
       </button>
       {open && <div className="work-opened work-opened--text"><MarkdownBody markdown={thought.text} streaming={streaming} size="card" /></div>}
     </div>
@@ -449,8 +476,7 @@ export function ThoughtLine({ row }: { row: Extract<WorkRow, { kind: "thought" }
 export function ThinkingLine({ label = "思考中" }: { label?: string }) {
   const elapsed = useElapsed(true);
   return (
-    <div className="work-run" data-testid="thread-running-indicator">
-      <ThinkingDot />
+    <div className="work-run" data-thinking="true" data-testid="thread-running-indicator">
       <span className="work-run__sentence">{label}</span>
       {elapsed && <span className="work-run__clock">{elapsed}</span>}
     </div>

@@ -93,7 +93,7 @@
 /* A link goes to the next line whole. Only one that is wider than the text breaks. */
 .md-link { display: inline-block; max-width: 100%; vertical-align: bottom; color: var(--primary); text-decoration: underline; text-underline-offset: 2px; }
 button.md-link { padding: 0; border: 0; background: none; font: inherit; color: var(--primary); cursor: pointer; }
-.md-link--inert { cursor: default; }
+.md-link--inert { color: inherit; text-decoration-style: dotted; cursor: default; }
 
 .md-image {
   display: inline-flex;

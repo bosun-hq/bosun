@@ -602,6 +602,8 @@ async fn a_thread_another_program_holds_is_explained_and_kept() {
     f.send("three").await;
     assert_eq!(f.ended(3).await.status, "completed");
     assert!(f.of_kind("notice").is_empty(), "the native session goes on");
+    // The refused message does not run later by itself.
+    assert_eq!((f.trace("thread/start").len(), f.trace("turn/start").len()), (1, 2));
     f.daemon.shutdown().await;
 }
 

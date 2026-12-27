@@ -106,7 +106,7 @@ export function validateCliReleaseUrl(raw: string | undefined): string | null {
   return `${parsed.origin}${normalizedPath}`;
 }
 
-export function validateCliReleaseVersion(raw: string | undefined, fallback = "0.1.6"): string {
+export function validateCliReleaseVersion(raw: string | undefined, fallback = "0.1.7"): string {
   if (raw === undefined || raw.trim() === "") return fallback;
   const trimmed = raw.trim();
   if (!RELEASE_VERSION.test(trimmed)) {

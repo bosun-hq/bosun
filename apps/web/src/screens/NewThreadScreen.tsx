@@ -199,6 +199,25 @@ export function NewThreadScreen({
     }
     return defaultMachine(members, machines, lastUsed) ?? null;
   }, [allMachines, machines, members, lastUsed, selectedMachineId, meant]);
+  /** The project this page was last on, for when it goes away. */
+  const lastPicked = useRef<{ home: ProjectHome; machine: Machine }>(undefined);
+  if (picked && activeMachine) lastPicked.current = { home: picked, machine: activeMachine };
+  else if (!project && !home) {
+    const before = pickedKey ? lastPicked.current : undefined;
+    const wanted = meant?.projectOn ? [{ machineId: meant.projectOn, projectId: meant.projectId! }] : before?.home.members ?? [];
+    const again = homes.find(h => h.members.some(x => wanted.some(w => w.machineId === x.machineId && w.projectId === x.projectId)));
+    if (again) setPickedKey(again.key);
+    else if (before && wanted.length > 0) {
+      // Nothing takes its place, also when nothing is written yet.
+      const { id: machineId, name: machineName } = before.machine;
+      const own = wanted.find(w => w.machineId === machineId);
+      setPickedKey(undefined);
+      if (!meant?.projectId) {
+        const lost = own ?? wanted[0]!;
+        setPickedMachine({ machineId, machineName, projectId: lost.projectId, projectName: before.home.name, ...(!own && { projectOn: lost.machineId }) });
+      }
+    }
+  }
   const [projectId, setProjectId] = useState<string>(activeMachine?.projects[0]?.id ?? "");
   /** Nothing to pick: a machine without a repository starts a session outside of one. */
   const noRepository = Boolean(members.length === 0 && activeMachine && activeMachine.projects.length === 0 && !meant?.projectId);

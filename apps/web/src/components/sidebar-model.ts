@@ -39,6 +39,18 @@ export function isSidebarGroupMode(value: unknown): value is SidebarGroupMode {
   return value === "project" || value === "machine" || value === "status";
 }
 
+/** Whether the archived threads show in the sidebar, and which one was open when the person closed them. */
+export interface ArchivedSection {
+  open: boolean;
+  closedOver?: ThreadId;
+}
+
+export function isArchivedSection(value: unknown): value is ArchivedSection {
+  const section = value as ArchivedSection | null;
+  return typeof section === "object" && typeof section?.open === "boolean"
+    && (section.closedOver === undefined || typeof section.closedOver === "string");
+}
+
 export const GROUP_MODE_LABEL: Readonly<Record<SidebarGroupMode, string>> = {
   project: "按项目",
   machine: "按机器",

@@ -112,8 +112,8 @@ it("shows earlier conversations once, as history, and starts nothing on the old 
 });
 
 /** A thread in a folder without Git, on the old enrollment. Returns its row and an opener of the move window. */
-async function inFolder(current: { projects: Machine["projects"] }, workspaceMode: "main" | "worktree" = "main") {
-  const folder = { id: "prj_notes_1", name: "notes", path: "/Users/k/notes" };
+async function inFolder(current: { projects: Machine["projects"] }, workspaceMode: "main" | "worktree" = "main", path = "/Users/k/notes") {
+  const folder = { id: "prj_notes_1", name: "notes", path };
   list = list.map(m => ({ ...m, supportsThreadMove: true, projects: m.id === "dev_before" ? [folder] : current.projects }));
   const row = { ...demo.threads()[1]!, title: "整理笔记" };
   row.location = { ...row.location, project: "notes", projectId: folder.id, workspaceMode };
@@ -139,10 +139,11 @@ it("moves an old conversation to the same folder of the current machine", async 
   expect(move.mock.calls[0]![1]).toMatchObject({ machineId: "dev_now", projectId: folder.id, workspaceMode: "main" });
 });
 
+// Real machines report no path, only an id that comes from it.
 it("gives a conversation from a worktree a new one of the same folder", async () => {
-  const { folder, move, start } = await inFolder({ projects: [{ id: "prj_notes_1", name: "notes", path: "/Users/k/notes" }] }, "worktree");
+  const { folder, move, start } = await inFolder({ projects: [{ id: "prj_notes_1", name: "notes", path: "" }] }, "worktree", "");
   start();
-  expect(screen.getByTestId("move-offline-warning")).toHaveTextContent("的最新提交开始");
+  expect(screen.getByTestId("move-offline-warning")).toHaveTextContent("从项目文件夹 notes 的最新提交开始");
   click("move-submit");
   expect(move.mock.calls[0]![1].projectId).toBe(folder.id);
   expect(move.mock.calls[0]![1].workspaceMode).toBeUndefined();

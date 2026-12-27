@@ -92,8 +92,8 @@ it("asks before it drops a name that was typed", async () => {
 it("links and unlinks a third-party account once the person proved who they are", async () => {
   await methods();
   await act(async () => click("login-google-link"));
+  // The link goes on by itself after the verification.
   await verify();
-  await act(async () => click("login-google-link"));
   expect(await screen.findByTestId("login-google-unlink")).toBeInTheDocument();
   click("login-google-unlink");
   click("login-unlink-cancel");
@@ -116,6 +116,76 @@ it("waits for a link that is finished in the browser, and reads the list again w
   list = linked;
   await act(async () => { window.dispatchEvent(new Event("focus")); });
   expect(await screen.findByTestId("login-github-unlink")).toBeInTheDocument();
+});
+
+const unlinked = { ...demoLoginMethods(() => {}).list(), methods: [{ kind: "email" as const, id: "email", address: "user@example.test" }] };
+const newTab = () => ({ opener: {}, location: { href: "" }, close: vi.fn() });
+
+it.each(["github", "google"] as const)("opens no page for %s before the person proved who they are", async provider => {
+  const tab = newTab();
+  const open = vi.spyOn(window, "open").mockReturnValue(tab as unknown as Window);
+  let verified = false;
+  const link = vi.fn(async () => {
+    if (!verified) throw new LoginMethodsFailure("reauth_required");
+    return "https://account.example/link";
+  });
+  await methods({ opensLinks: false, list: async () => unlinked, link, verifyCode: async (_, code) => {
+    if (code === "000000") throw new LoginMethodsFailure("invalid_code");
+    verified = true;
+  } });
+  // Called off.
+  await act(async () => click(`login-${provider}-link`));
+  await act(async () => click("login-verify-cancel"));
+  await waitFor(() => expect(screen.queryByTestId("login-verify-dialog")).toBeNull());
+  expect(screen.getByTestId(`login-${provider}-link`)).toBeEnabled();
+  // A wrong code.
+  await act(async () => click(`login-${provider}-link`));
+  await act(async () => click("login-verify-send"));
+  type("login-verify-otp", "000000");
+  await act(async () => click("login-verify-confirm"));
+  expect(screen.getByTestId("login-verify-error")).toBeInTheDocument();
+  expect(open).not.toHaveBeenCalled();
+  expect(link).toHaveBeenCalledTimes(2);
+  type("login-verify-otp", "123456");
+  await act(async () => click("login-verify-confirm"));
+  await waitFor(() => expect(tab.location.href).toBe("https://account.example/link"));
+  expect(open).toHaveBeenCalledOnce();
+  expect(tab.opener).toBeNull();
+  expect(screen.getByTestId(`login-${provider}`)).toHaveTextContent("请在浏览器里完成关联");
+});
+
+it("opens no page when a link could not start, and none after the page was left", async () => {
+  const open = vi.spyOn(window, "open").mockReturnValue(null);
+  let answer = (_: string) => {};
+  const link = vi.fn<LoginMethodsPort["link"]>().mockRejectedValueOnce(new LoginMethodsFailure("offline"))
+    .mockImplementationOnce(() => new Promise(resolve => { answer = resolve; }));
+  await methods({ opensLinks: false, list: async () => unlinked, link });
+  await act(async () => click("login-github-link"));
+  expect(screen.getByTestId("login-methods-notice")).toHaveTextContent("关联没有开始");
+  await act(async () => click("login-github-link"));
+  cleanup();
+  await act(async () => answer("https://account.example/link"));
+  expect(open).not.toHaveBeenCalled();
+});
+
+it("offers the page when the browser keeps it from opening", async () => {
+  const tab = newTab();
+  const open = vi.spyOn(window, "open").mockReturnValueOnce(null).mockReturnValue(tab as unknown as Window);
+  await methods({ opensLinks: false, list: async () => unlinked, link: async () => "https://account.example/link" });
+  await act(async () => click("login-github-link"));
+  expect(screen.getByTestId("login-github")).toHaveTextContent("浏览器没有自动打开 GitHub");
+  await act(async () => click("login-github-open"));
+  expect(open).toHaveBeenCalledTimes(2);
+  expect(tab.location.href).toBe("https://account.example/link");
+  expect(screen.getByTestId("login-github")).toHaveTextContent("请在浏览器里完成关联");
+});
+
+it("leaves the browser to the app that opens links itself", async () => {
+  const open = vi.spyOn(window, "open");
+  await methods({ opensLinks: true, list: async () => unlinked, link: async () => undefined });
+  await act(async () => click("login-github-link"));
+  expect(open).not.toHaveBeenCalled();
+  expect(screen.getByTestId("login-github")).toHaveTextContent("请在浏览器里完成关联");
 });
 
 it("calls a sign-in off only when the server says so, not when an older server doesn't say", async () => {

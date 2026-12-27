@@ -4,7 +4,7 @@
 //! The host fills it from this file before the app's own scripts run, and the page sends it back whenever
 //! it changes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -47,6 +47,22 @@ impl PageStorage {
             saved: Mutex::new(Saved { revision: 0, shown: 0, values }),
             launch: uuid::Uuid::new_v4().simple().to_string(),
         }
+    }
+
+    /// What the page keeps for `account`, such as the open thread, names other threads from now on. Thread ids are long
+    /// and random, so no other text is one.
+    pub fn rename_threads(self, account: &str, renamed: &HashMap<String, String>) -> Self {
+        {
+            let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
+            for (_, value) in saved.values.iter_mut().filter(|(key, _)| key.contains(account)) {
+                for (from, to) in renamed {
+                    if value.contains(from.as_str()) {
+                        *value = value.replace(from.as_str(), to);
+                    }
+                }
+            }
+        }
+        self
     }
 
     /// The JavaScript that fills `localStorage`, safe inside a `<script>`.
@@ -126,6 +142,20 @@ mod tests {
         assert!(!send(&script, "late"));
         assert!(!storage.save(b"[]").unwrap());
         assert!(PageStorage::open(Some(dir.clone())).script().contains("theme"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_open_thread_is_the_one_that_replaced_it() {
+        let dir = std::env::temp_dir().join(format!("bosun_page_storage_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let values = json!({ "layout:acc_a": "{\"threadId\":\"thr_old\"}", "layout:acc_b": "{\"threadId\":\"thr_old\"}" });
+        std::fs::write(dir.join(FILE), values.to_string()).unwrap();
+        let renamed = HashMap::from([("thr_old".to_owned(), "thr_new".to_owned())]);
+        let storage = PageStorage::open(Some(dir.clone())).rename_threads("acc_a", &renamed);
+        let saved = storage.saved.lock().unwrap();
+        assert_eq!(saved.values["layout:acc_a"], "{\"threadId\":\"thr_new\"}");
+        assert_eq!(saved.values["layout:acc_b"], "{\"threadId\":\"thr_old\"}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

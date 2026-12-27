@@ -328,6 +328,27 @@ describe("a draft for a project", () => {
     expect(create.mock.calls[0]![0]).toMatchObject({ machineId: list[0]!.id, projectId: "prj_pm2" });
   });
 
+  it("does not take the first project when the page was opened from one that goes away", async () => {
+    const thread = demo.threads().find(t => !t.archived && !t.parentThreadId && t.role !== "project")!;
+    const row = { ...thread, location: { ...thread.location, machineId: list[0]!.id, project: "pm2", projectId: "prj_pm2", workspaceMode: "main" as const } };
+    vi.spyOn(demo, "threads").mockImplementation(() => [row]);
+    list = [{ ...list[0]!, name: "one", projects: [folder("pm1"), folder("pm2")] }];
+    render(<App initialSource={demo} />);
+    click(`thread-row:${row.id}`);
+    click("new-thread-btn");
+    expect(screen.getByTestId("location-pill")).toHaveTextContent("pm2");
+    const all = list;
+    change(m => ({ ...m, projects: [folder("pm1")] }));
+    expect(note()).toHaveTextContent("已经没有 pm2");
+    write("看一下测试");
+    await blocked("pm2");
+    // It is there again.
+    change(() => all[0]!);
+    click("send-btn");
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    expect(create.mock.calls[0]![0]).toMatchObject({ projectId: "prj_pm2" });
+  });
+
   it("does not take the first project when the one that was picked goes away", async () => {
     openTwo();
     await pick("new-thread-project-btn", /pm2/);

@@ -1511,7 +1511,8 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
         machine.release("go");
         await until(() => machine.tools("read_ref").length === 1, 15_000, "read_ref");
         expect(answers(machine, "read_ref")).toMatchObject([{ text: "alpha" }]);
-        expect(machine.prompts().at(-1)).toContain(`open these shared references: ["${ref}"]`);
+        // The parent runs here too, and can already have the result of the child.
+        expect(machine.prompts().filter(p => p.includes(`open these shared references: ["${ref}"]`))).toHaveLength(1);
       }
     }, 90_000);
 

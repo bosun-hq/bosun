@@ -49,6 +49,7 @@ import {
   DEFAULT_GROUP_LIMIT,
   type SidebarGroup,
   GROUP_MODE_LABEL,
+  isArchivedSection,
   isSidebarGroupMode,
   groupSummaryBadges,
   shortBranchLabel,
@@ -63,6 +64,7 @@ import {
   taskDisplayTitle,
   threadTaskStatus,
   threadTicket,
+  type ArchivedSection,
   type SidebarGroupMode,
   type SidebarStatusFilter,
   subtasksOfThreads,
@@ -270,7 +272,7 @@ export function DesktopSidebar({
   const [groupBy, setGroupBy] = useStoredState<SidebarGroupMode>("bosun.sidebar.groupBy", "project", isSidebarGroupMode);
   const [machineFilter, setMachineFilter] = useState<string | null>(null);
   const [filterPopoverOpen, setFilterPopoverOpen] = useState(false);
-  const [archivedOpen, setArchivedOpen] = useState(false);
+  const [archivedSection, setArchivedSection] = useStoredState<ArchivedSection>("bosun.sidebar.archived", { open: false }, isArchivedSection);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
   const [openRowMenuId, setOpenRowMenuId] = useState<string | null>(null);
@@ -346,7 +348,10 @@ export function DesktopSidebar({
     [threads, machines, filterText, machineFilter],
   );
   const archivedTotal = useMemo(() => threads.filter(t => t.archived && !t.parentThreadId).length, [threads]);
-  const archivedShown = archivedOpen || (activeRoute === "threads" && archivedThreads.some(t => t.id === activeThreadId));
+  // An archived thread that opens shows its row, unless the section was closed over it.
+  const openedArchived = activeRoute === "threads" && archivedThreads.some(t => t.id === activeThreadId) ? activeThreadId : null;
+  const archivedOpen = archivedSection.open || (openedArchived !== null && openedArchived !== archivedSection.closedOver);
+  const toggleArchived = () => setArchivedSection(archivedOpen ? { open: false, ...(openedArchived ? { closedOver: openedArchived } : {}) } : { open: true });
 
   const currentMachineId = (t: ThreadSummary) => replaced.get(t.location.machineId)?.id ?? t.location.machineId;
   const machineScopedThreads = useMemo(
@@ -894,18 +899,18 @@ export function DesktopSidebar({
                       <button
                         type="button"
                         role="menuitemcheckbox"
-                        aria-checked={archivedShown}
+                        aria-checked={archivedOpen}
                         data-testid="sidebar-show-archived"
-                        className={`bosun-popover-item${archivedShown ? " bosun-popover-item--active" : ""}`}
+                        className={`bosun-popover-item${archivedOpen ? " bosun-popover-item--active" : ""}`}
                         onClick={() => {
-                          setArchivedOpen(!archivedShown);
+                          toggleArchived();
                           setStatusFilter("all");
                           setFilterPopoverOpen(false);
                         }}
                       >
                         <span style={{ flex: 1 }}>显示已归档</span>
                         <span className="tabular" style={{ fontSize: 11, color: "var(--description)" }}>{archivedTotal}</span>
-                        {archivedShown && <Icon name="check" size={12} />}
+                        {archivedOpen && <Icon name="check" size={12} />}
                       </button>
                     </>
                   )}
@@ -1064,14 +1069,14 @@ export function DesktopSidebar({
             <button
               type="button"
               data-testid="toggle-archived-threads"
-              aria-expanded={archivedShown}
+              aria-expanded={archivedOpen}
               className="bosun-sidebar-archived-head"
-              onClick={() => setArchivedOpen(v => !v)}
+              onClick={toggleArchived}
             >
               <span>已归档 · {archivedThreads.length}</span>
-              {archivedShown ? <Icon name="chevron-down" size={12} /> : <Icon name="chevron-right" size={12} />}
+              {archivedOpen ? <Icon name="chevron-down" size={12} /> : <Icon name="chevron-right" size={12} />}
             </button>
-            {archivedShown &&
+            {archivedOpen &&
               archivedThreads.map(thread => {
                 const selected = activeRoute === "threads" && activeThreadId === thread.id;
                 const ticket = threadTicket(thread);
@@ -1086,6 +1091,7 @@ export function DesktopSidebar({
                     <div
                       role="button"
                       tabIndex={0}
+                      aria-current={selected ? "page" : undefined}
                       data-testid={`thread-row:${thread.id}`}
                       className={`bosun-sidebar-thread bosun-sidebar-thread--depth0${selected ? " bosun-sidebar-thread--active" : ""}`}
                       onClick={() => onSelectThread(thread.id)}

@@ -513,6 +513,8 @@ const HANDOVERS_PER_HOUR = 5;
 const CLONE_TIMEOUT_MS = 10 * 60_000;
 /** How often listeners hear about changed threads while many relay messages wait. */
 const CATCH_UP_ANNOUNCE_MS = 500;
+/** While an answer is written, how often the rest of the app hears of it. The answer itself follows its text. */
+const TEXT_ANNOUNCE_MS = 500;
 
 function registeredProject(result: Record<string, unknown>): string {
   if (!isProjectId(result.project)) throw new ProtocolError("invalid", "机器没有返回项目 ID");
@@ -1192,9 +1194,14 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
   /** Relay messages are applied one at a time, in arrival order. */
   private inbound: Promise<void> = Promise.resolve();
   private inboundLeft = 0;
+  /** Live frames of one thread at the end of the queue, which are handled together. */
+  private waitingFrames: { thread: string; messages: (() => Promise<void> | void)[]; frames: Record<string, unknown>[] } | null = null;
   /** Threads that relay messages changed and listeners have not heard about yet. */
   private readonly unannounced = new Set<ThreadId>();
   private announcedAt = 0;
+  private textTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Something other than the text of an answer changed, which is not to wait for `textTimer`. */
+  private announceNow = false;
   /** The thread rows as this session last stored them. */
   private readonly storedFlags = new Map<ThreadId, string>();
   private readonly threadHeads = new Map<ThreadId, ThreadHead>();
@@ -1473,6 +1480,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
   close(): void {
     this.closed = true;
     clearTimeout(this.grantsTimer);
+    clearTimeout(this.textTimer);
     this.closeLanes();
     this.subscriptions.reset();
     this.githubPreviews.close();
@@ -1807,13 +1815,37 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
 
   /** Runs after the relay messages that arrived before it. */
   private enqueueInbound(work: () => Promise<void> | void): void {
+    this.waitingFrames = null;
     this.inboundLeft += 1;
     this.inbound = this.inbound.then(work).catch(() => {
       // One bad message must not stop the ones after it.
     }).then(() => {
       this.inboundLeft -= 1;
+      if (!this.announceNow) return;
       if (this.inboundLeft === 0 || Date.now() - this.announcedAt >= CATCH_UP_ANNOUNCE_MS) this.announceThreads();
     });
+  }
+
+  /**
+   * Puts a relay message in the queue. Frames of one thread that come in while the queue is busy go through it as one,
+   * because each frame alone waits for a durable write and a slow device would fall further behind with every frame.
+   */
+  private enqueueMessage(msg: Record<string, unknown>, handle: (frames?: Record<string, unknown>[]) => Promise<void> | void): void {
+    if (msg.t !== "frm" || typeof msg.thread !== "string") return this.enqueueInbound(() => handle());
+    const thread = msg.thread;
+    if (this.waitingFrames?.thread === thread) {
+      const { messages, frames } = this.waitingFrames;
+      messages.push(() => handle(frames));
+      return;
+    }
+    const run: NonNullable<typeof this.waitingFrames> = { thread, messages: [], frames: [] };
+    run.messages.push(() => handle(run.frames));
+    this.enqueueInbound(async () => {
+      if (this.waitingFrames === run) this.waitingFrames = null;
+      for (const receive of run.messages) await Promise.resolve(receive()).catch(() => {});
+      if (run.frames.length > 0) await this.handleFrames(thread, run.frames);
+    });
+    this.waitingFrames = run;
   }
 
   /**
@@ -1823,10 +1855,22 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
   private threadChanged(threadId: ThreadId): void {
     this.mover.threadsChanged();
     this.unannounced.add(threadId);
+    this.announceNow = true;
     if (this.inboundLeft === 0) this.announceThreads();
   }
 
+  /** An answer grew and nothing else changed. To draw the app again for each word would hold up the next ones. */
+  private textGrew(threadId: ThreadId, itemId: string): void {
+    this.mover.threadsChanged();
+    this.emit({ type: "text", threadId, itemId });
+    this.unannounced.add(threadId);
+    this.textTimer ??= setTimeout(() => this.announceThreads(), TEXT_ANNOUNCE_MS);
+  }
+
   private announceThreads(): void {
+    clearTimeout(this.textTimer);
+    this.textTimer = undefined;
+    this.announceNow = false;
     if (this.unannounced.size === 0) return;
     this.announcedAt = Date.now();
     const changed = [...this.unannounced];
@@ -2002,7 +2046,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
         void this.handleMessage(msg, data, ws).catch(() => {});
         return;
       }
-      this.enqueueInbound(() => this.handleMessage(msg, data, ws));
+      this.enqueueMessage(msg, frames => this.handleMessage(msg, data, ws, frames));
     };
     ws.onclose = event => {
       if (this.socket !== ws) return;
@@ -2103,7 +2147,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
         this.laneOverloaded = code === 1013;
         main.close();
       },
-      message: (msg, raw) => this.enqueueInbound(async () => { if (current()) await this.handleMessage(msg, raw, main); }),
+      message: (msg, raw) => this.enqueueMessage(msg, async frames => { if (current()) await this.handleMessage(msg, raw, main, frames); }),
     });
     this.lanes.push(lane);
   }
@@ -2141,7 +2185,10 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     return true;
   }
 
-  private async handleMessage(msg: Record<string, unknown>, rawText: string, fromSocket?: WebSocket): Promise<void> {
+  /** A frame is added to `frames` if they are given, for the caller to handle together. */
+  private async handleMessage(
+    msg: Record<string, unknown>, rawText: string, fromSocket?: WebSocket, frames?: Record<string, unknown>[],
+  ): Promise<void> {
     if (fromSocket && this.socket !== fromSocket) return;
     if (this.blobs.receive(msg)) return;
     const type = msg.t;
@@ -2529,7 +2576,8 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     }
 
     if (type === "frm" && typeof msg.thread === "string") {
-      await this.handleFrame(msg.thread, msg);
+      if (frames) frames.push(msg);
+      else await this.handleFrames(msg.thread, [msg]);
       return;
     }
 
@@ -4720,35 +4768,55 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     }
   }
 
-  private async handleFrame(threadId: ThreadId, raw: Record<string, unknown>): Promise<void> {
+  /** Opens frames of one thread, stores how far they went in one durable write, and then shows them in order. */
+  private async handleFrames(threadId: ThreadId, raws: Record<string, unknown>[]): Promise<void> {
     const keyring = this.keyrings.get(threadId);
     if (!keyring) return;
     const { cursor, frameKey } = this.headOf(threadId);
     if (!frameKey) return;
+    const marks = new Map<string, Parameters<Parameters<typeof openThreadFrame>[1]["acceptFrame"]>[0]>();
+    const opened: { body: Record<string, unknown>; mark: string }[] = [];
+    for (const raw of raws) {
+      let key = "";
+      try {
+        const frame = await openThreadFrame(raw, {
+          list: this.list,
+          keyring,
+          appliedEpoch: cursor.epoch,
+          appliedKey: frameKey,
+          acceptFrame: async mark => {
+            const { thread, author, boot, n, at, now } = mark;
+            const own = await this.frameWindow.acceptFrame(thread, author, boot, n, at, now);
+            if (own !== "accepted") return own;
+            key = `${thread}:${author}:${boot}`;
+            // Another tab of this device can record the same frame first. Only one recorded before this session
+            // started is a replay.
+            if (n <= (this.earlierFrameMarks.get(key) ?? -1)) return "replay";
+            marks.set(key, mark); // This session's own window lets only rising marks through.
+            return own;
+          },
+        });
+        opened.push({ body: frame.body as Record<string, unknown>, mark: key });
+      } catch {
+        // Dropped frame error.
+      }
+    }
+    for (const [key, { thread, author, boot, n, at, now }] of marks) {
+      try {
+        const stored = await this.localStore.acceptFrame(thread, author, boot, n, at, now);
+        if (stored === "accepted" || stored === "replay") marks.delete(key);
+      } catch {
+        marks.delete(key); // Storage failed. This session's own window still rejects repeats.
+      }
+    }
+    // What is left was refused by the store.
+    for (const { body, mark } of opened) if (!marks.has(mark)) this.showFrame(threadId, body);
+  }
+
+  private showFrame(threadId: ThreadId, body: Record<string, unknown>): void {
     try {
-      const opened = await openThreadFrame(raw, {
-        list: this.list,
-        keyring,
-        appliedEpoch: cursor.epoch,
-        appliedKey: frameKey,
-        acceptFrame: async ({ thread, author, boot, n, at, now }) => {
-          const own = await this.frameWindow.acceptFrame(thread, author, boot, n, at, now);
-          if (own !== "accepted") return own;
-          let stored: string;
-          try {
-            stored = await this.localStore.acceptFrame(thread, author, boot, n, at, now);
-          } catch {
-            return own; // Storage failed. This session's own window still rejects repeats.
-          }
-          // Another tab of this device can record the same frame first. Only one recorded before this session
-          // started is a replay.
-          const seenBefore = n <= (this.earlierFrameMarks.get(`${thread}:${author}:${boot}`) ?? -1);
-          return stored === "replay" && !seenBefore ? "accepted" : stored;
-        },
-      });
       const snap = this.threadsMap.get(threadId);
       if (!snap) return;
-      const body = opened.body as Record<string, unknown>;
       if ((body.kind !== "delta" && body.kind !== "delta_snapshot") || typeof body.text !== "string" || typeof body.item !== "string") {
         return;
       }
@@ -4797,6 +4865,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
       if (!applyStreamFrame(streamState.assistant, body)) return;
       const assembled = assembleStreamItem(streamState.assistant);
       const existing = snap.items.find(i => i.kind === "assistant" && i.id === itemId);
+      const grew = existing?.kind === "assistant" && existing.streaming && existing.md !== "";
       if (existing && existing.kind === "assistant") {
         existing.md = assembled;
         existing.streaming = true;
@@ -4812,9 +4881,10 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
       }
       const runState = this.runStateOf(threadId);
       if (runState.latestRunId === null) runState.untrackedStreaming = true;
-      this.syncThreadStatus(threadId, snap);
+      const status = this.syncThreadStatus(threadId, snap);
       snap.summary.updatedAt = Math.max(snap.summary.updatedAt, at);
-      this.threadChanged(threadId);
+      if (grew && !status) this.textGrew(threadId, itemId);
+      else this.threadChanged(threadId);
     } catch {
       // Dropped frame error.
     }

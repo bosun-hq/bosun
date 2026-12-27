@@ -265,6 +265,14 @@ describe("texts from the machine", () => {
     expect(notice({ code: "runtime_auth_retry", text: "Authentication failed. The runtime is retrying." })).toMatchObject({ tone: "warning" });
     expect(notice({ code: "constructor", text: "own\u202e words", level: "warning" })).toMatchObject({ tone: "warning", title: "own words" });
     expect(noticeItem("error", "n", { message: "Reconnecting", willRetry: true }, 1)).toMatchObject({ tone: "neutral", title: "运行时遇到临时错误，已自动重试" });
+    // Another program holds the session: that is what the person can change, not an account or a folder.
+    const held = { class: "permission_error", code: "thread_writer_conflict", retryable: true, message: "This thread is open in another Codex client. Close it there, then try again." };
+    const warning = { tone: "warning", title: "另一个 Codex 客户端正在使用这条会话", body: "请先在那里关闭这条会话，再回到这里重试。", detail: held.message, code: held.code };
+    expect(noticeItem("error", "n", held, 1)).toMatchObject(warning);
+    expect(noticeItem("error", "n", { code: held.code, message: held.message }, 1)).toMatchObject(warning);
+    expect(noticeItem("error", "n", { ...held, willRetry: true }, 1)).toMatchObject({ tone: "neutral", title: "运行时遇到临时错误，已自动重试" });
+    expect(noticeItem("error", "n", { class: "permission_error", message: "Access denied" }, 1)).toMatchObject({ tone: "danger", title: "没有权限", detail: "Access denied" });
+    expect(noticeItem("error", "n", { class: "permission_error", code: "something_new", message: "Access denied" }, 1)).toMatchObject({ tone: "danger", title: "没有权限" });
     expect(noticeItem("error", "n", { message: "boom" }, 1)).toMatchObject({ tone: "danger", title: "出错了", detail: "boom" });
     expect(noticeItem("error", "n", { class: "runtime_unavailable", message: "Claude Code could not start (bad_config)" }, 1)).toMatchObject({
       title: "运行时不可用", body: expect.stringContaining("没能启动"), detail: "Claude Code could not start (bad_config)",

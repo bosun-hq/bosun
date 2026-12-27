@@ -26,8 +26,6 @@ interface RegisteredEntry {
   machineId: MachineId;
   projectId: string;
   name: string;
-  /** The directory on the computer it is on now, the same for every enrollment of that computer. */
-  place: string;
 }
 
 function hasTwoOnOneMachine(entries: readonly RegisteredEntry[]): boolean {
@@ -83,19 +81,24 @@ export function buildProjectIndex(machines: readonly Machine[], replaced: Readon
 
   const withRemote: (RegisteredEntry & { remote: string })[] = [];
   const withoutRemote: RegisteredEntry[] = [];
-  /** The first directory without a remote, or a current one with it, that is known at each place. */
-  const atPlace = new Map<string, RegisteredEntry>();
-  const again: { entry: RegisteredEntry; first: RegisteredEntry }[] = [];
+  const byId = new Map(machines.map(m => [m.id, m]));
+  /** The enrollments of each computer so far, the current one first. */
+  const enrollments = new Map<MachineId, Machine[]>();
+  const again: { entry: RegisteredEntry; first: string }[] = [];
   for (const machine of [...machines].sort((a, b) => Number(replaced.has(a.id)) - Number(replaced.has(b.id)))) {
+    const owner = replaced.get(machine.id) ?? machine.id;
+    const before = enrollments.get(owner) ?? [];
+    enrollments.set(owner, [...before, machine]);
     for (const p of machine.projects) {
-      const place = `${replaced.get(machine.id) ?? machine.id}:${p.path || p.id}`;
-      const entry = { machineId: machine.id, projectId: p.id, name: p.name.trim() || p.id, place };
-      const first = replaced.has(machine.id) && !p.remote ? atPlace.get(place) : undefined;
+      const entry = { machineId: machine.id, projectId: p.id, name: p.name.trim() || p.id };
+      const first = p.remote ? undefined : before.flatMap(other => {
+        const same = sameDirectory(machine, p.id, other);
+        return same && (other.id === owner || !same.remote) ? [memberKey(other.id, same.id)] : [];
+      })[0];
       if (first) {
         again.push({ entry, first });
         continue;
       }
-      if (!replaced.has(machine.id) || !p.remote) atPlace.set(place, entry);
       if (p.remote) withRemote.push({ ...entry, remote: p.remote.toLowerCase() });
       else withoutRemote.push(entry);
     }
@@ -117,7 +120,7 @@ export function buildProjectIndex(machines: readonly Machine[], replaced: Readon
   }
 
   for (const { entry, first } of again) {
-    const project = byMember.get(memberKey(first.machineId, first.projectId))!;
+    const project = byMember.get(first)!;
     add(project.key, project.name, entry);
   }
 
@@ -132,10 +135,9 @@ export function buildProjectIndex(machines: readonly Machine[], replaced: Readon
       }
       const known = location.projectId && byMember.get(memberKey(location.machineId, location.projectId));
       if (known) return known;
-      // An old enrollment may no longer list its directories. The id comes from the path, so the computer has it still.
-      const now = replaced.get(location.machineId);
-      const same = now && location.projectId && byMember.get(memberKey(now, location.projectId));
-      if (same) return same;
+      const now = byId.get(replaced.get(location.machineId) ?? "");
+      const same = now && location.projectId ? sameDirectory(byId.get(location.machineId), location.projectId, now) : undefined;
+      if (now && same) return byMember.get(memberKey(now.id, same.id))!;
 
       // The machine's inventory is missing or no longer lists this directory, so only the name is left. Join a
       // registered project when the name can mean only one, and this machine has no other directory in it.
@@ -151,9 +153,20 @@ export function buildProjectIndex(machines: readonly Machine[], replaced: Readon
   };
 }
 
-/** The directory on the current machine that a project of its old enrollment is in: the one with the same path. */
+/** The id that a machine makes from a path. It adds a number when the directory was removed and is added again. */
+const idOfPath = (id: string): string => /^(prj_.*_[0-9a-f]{8})-\d+$/.exec(id)?.[1] ?? id;
+
+/**
+ * The directory on the current machine that a project of its old enrollment is in: the one with the same path. Machines
+ * report no path over the relay, but the id comes from it.
+ */
 export function sameDirectory(old: Machine | undefined, projectId: string, now: Machine): ProjectInfo | undefined {
+  // An old enrollment may no longer list its directories.
   const path = old?.projects.find(p => p.id === projectId)?.path;
-  // The id comes from the path. An old enrollment may no longer list its directories.
-  return now.projects.find(p => (path ? p.path === path : p.id === projectId));
+  const known = now.projects.filter(p => !path || !p.path || p.path === path);
+  const exact = known.find(p => (path && p.path ? true : p.id === projectId));
+  if (exact) return exact;
+  const alike = (p: ProjectInfo) => idOfPath(p.id) === idOfPath(projectId);
+  const [only, ...more] = known.filter(alike);
+  return more.length === 0 && (old?.projects.filter(alike).length ?? 0) <= 1 ? only : undefined;
 }

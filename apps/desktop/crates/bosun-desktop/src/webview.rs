@@ -18,12 +18,36 @@ pub enum EditAction {
     SelectAll,
 }
 
+/// Whether a link of the page goes to the browser or the mail app. The page checks its links itself (`web-url.ts`); this
+/// lets nothing else through, such as a file or the address of another app.
+#[cfg(any(target_os = "macos", test))]
+fn opens_outside(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once(':') else { return false };
+    match scheme.to_ascii_lowercase().as_str() {
+        "http" | "https" => rest.strip_prefix("//").is_some_and(|rest| !rest.is_empty() && !rest.starts_with(['/', '?', '#'])),
+        "mailto" => !rest.is_empty(),
+        _ => false,
+    }
+}
+
+/// Whether going to `to` would put another site in the place of the app, which the page `from` is.
+#[cfg(any(target_os = "macos", test))]
+fn leaves_app(from: &str, to: &str) -> bool {
+    fn origin(url: &str) -> Option<String> {
+        let (scheme, rest) = url.split_once("://")?;
+        let host = rest.split(['/', '?', '#']).next()?;
+        Some(format!("{scheme}://{host}").to_ascii_lowercase())
+    }
+    opens_outside(to) && origin(from).is_some() && origin(from) != origin(to)
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use std::ffi::{CStr, c_char, c_int, c_void};
     use std::sync::OnceLock;
 
-    use super::EditAction;
+    use super::{EditAction, leaves_app, opens_outside};
+    use block2::Block;
     use gpui::Window;
     use objc2::encode::{Encode, Encoding};
     use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
@@ -328,9 +352,111 @@ mod imp {
                     on_web_content_terminated
                         as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
                 );
+                builder.add_method(
+                    sel!(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:),
+                    on_new_window
+                        as extern "C" fn(
+                            *mut AnyObject,
+                            Sel,
+                            *mut AnyObject,
+                            *mut AnyObject,
+                            *mut AnyObject,
+                            *mut AnyObject,
+                        ) -> *mut AnyObject,
+                );
+                builder.add_method(
+                    sel!(webView:decidePolicyForNavigationAction:decisionHandler:),
+                    on_navigation
+                        as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut Block<dyn Fn(isize)>),
+                );
             }
             builder.register()
         })
+    }
+
+    unsafe fn address_of(url: *mut AnyObject) -> Option<String> {
+        unsafe {
+            if url.is_null() {
+                return None;
+            }
+            let text: *mut AnyObject = msg_send![url, absoluteString];
+            if text.is_null() {
+                return None;
+            }
+            let utf8: *const c_char = msg_send![text, UTF8String];
+            (!utf8.is_null()).then(|| CStr::from_ptr(utf8).to_string_lossy().into_owned())
+        }
+    }
+
+    unsafe fn target_of(action: *mut AnyObject) -> *mut AnyObject {
+        unsafe {
+            if action.is_null() {
+                return action;
+            }
+            let request: *mut AnyObject = msg_send![action, request];
+            if request.is_null() { request } else { msg_send![request, URL] }
+        }
+    }
+
+    unsafe fn open_outside(url: *mut AnyObject) {
+        unsafe {
+            let Some(cls) = AnyClass::get(c"NSWorkspace") else { return };
+            let workspace: *mut AnyObject = msg_send![cls, sharedWorkspace];
+            if !workspace.is_null() {
+                let _: Bool = msg_send![workspace, openURL: url];
+            }
+        }
+    }
+
+    /// A link with `target="_blank"`, or `window.open`. The app has one window, so the browser opens it.
+    extern "C" fn on_new_window(
+        _this: *mut AnyObject,
+        _cmd: Sel,
+        _webview: *mut AnyObject,
+        _configuration: *mut AnyObject,
+        action: *mut AnyObject,
+        _features: *mut AnyObject,
+    ) -> *mut AnyObject {
+        unsafe {
+            let url = target_of(action);
+            if address_of(url).is_some_and(|address| opens_outside(&address)) {
+                open_outside(url);
+            }
+        }
+        std::ptr::null_mut()
+    }
+
+    /// Keeps the app in its window, also for "Open Link" in the menu of a link.
+    extern "C" fn on_navigation(
+        _this: *mut AnyObject,
+        _cmd: Sel,
+        webview: *mut AnyObject,
+        action: *mut AnyObject,
+        decide: *mut Block<dyn Fn(isize)>,
+    ) {
+        const CANCEL: isize = 0;
+        const ALLOW: isize = 1;
+        unsafe {
+            let frame: *mut AnyObject = if action.is_null() { action } else { msg_send![action, targetFrame] };
+            let main = !frame.is_null() && {
+                let main: Bool = msg_send![frame, isMainFrame];
+                main.as_bool()
+            };
+            let mut policy = ALLOW;
+            if main && !webview.is_null() {
+                let url = target_of(action);
+                let here: *mut AnyObject = msg_send![webview, URL];
+                if let (Some(from), Some(to)) = (address_of(here), address_of(url))
+                    && leaves_app(&from, &to)
+                {
+                    open_outside(url);
+                    policy = CANCEL;
+                }
+            }
+            if let Some(decide) = decide.as_ref() {
+                decide.call((policy,));
+            }
+        }
     }
 
     extern "C" fn on_script_message(
@@ -521,6 +647,8 @@ mod imp {
 
                 if !delegate.is_null() {
                     let _: () = msg_send![webview, setNavigationDelegate: delegate];
+                    // Without one, WebKit drops every link that asks for a new window.
+                    let _: () = msg_send![webview, setUIDelegate: delegate];
                 }
 
                 let mask: usize = NS_VIEW_WIDTH_SIZABLE | NS_VIEW_HEIGHT_SIZABLE;
@@ -581,6 +709,7 @@ mod imp {
                 if !self.webview.is_null() {
                     let nil: *mut AnyObject = std::ptr::null_mut();
                     let _: () = msg_send![self.webview, setNavigationDelegate: nil];
+                    let _: () = msg_send![self.webview, setUIDelegate: nil];
                     let cfg: *mut AnyObject = msg_send![self.webview, configuration];
                     if !cfg.is_null() {
                         let ucc: *mut AnyObject = msg_send![cfg, userContentController];
@@ -648,6 +777,36 @@ pub fn attach_desktop_webview(
     top_inset_px: f64,
 ) -> Result<DesktopWebView, String> {
     DesktopWebView::attach(window, url, top_inset_px)
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::{leaves_app, opens_outside};
+
+    #[test]
+    fn only_web_and_mail_addresses_open_outside() {
+        for url in ["https://www.cwl.gov.cn/", "HTTP://example.com/a?b#c", "http://localhost:3000", "mailto:a@example.com"] {
+            assert!(opens_outside(url), "{url}");
+        }
+        for url in ["", "about:blank", "file:///etc/passwd", "javascript:alert(1)", "data:text/html,x", "blob:http://127.0.0.1/x",
+            "bosun://thread/a", "ssh://host", "https:///x", "https://", "mailto:"]
+        {
+            assert!(!opens_outside(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn the_app_stays_in_its_window() {
+        let app = "http://127.0.0.1:49152/#/thread/a";
+        assert!(leaves_app(app, "https://www.cwl.gov.cn/"));
+        assert!(leaves_app(app, "http://127.0.0.1:3000/"));
+        assert!(leaves_app(app, "mailto:a@example.com"));
+        assert!(!leaves_app(app, "http://127.0.0.1:49152/?reload"));
+        assert!(!leaves_app(app, "blob:http://127.0.0.1:49152/x"));
+        // The first page of the window.
+        assert!(!leaves_app("", "http://127.0.0.1:49152/"));
+        assert!(!leaves_app("about:blank", "http://127.0.0.1:49152/"));
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

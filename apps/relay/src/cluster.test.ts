@@ -373,8 +373,9 @@ describe.skipIf(!testRedisUrl)("live relay replicas", () => {
     const stopping = second.stop();
     expect([await status(second, "/health/ready"), await status(second, "/health/live")]).toEqual([503, 200]);
     await exchange(); // Still serving during the delay.
-    expect((await machine.closed()).code).toBe(1012);
+    // The phone can hear that the machine went away before the machine sees its socket close.
     phone.inbox.length = 0;
+    expect((await machine.closed()).code).toBe(1012);
     machine = await f.connect(third, f.machine);
     expect([await phone.next(), await phone.next()]).toEqual([presence(f.machine, false), presence(f.machine, true)]);
     await stopping;
