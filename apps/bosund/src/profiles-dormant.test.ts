@@ -95,8 +95,8 @@ async function flows() {
 
 test("a digest with a queue ID prefix keeps its hash identity and does not renumber queue IDs", () => {
   const hash = "q_" + "A".repeat(41);
-  expect(normalized([{ hash }, { hash }, { hash: "B".repeat(42) + "A" }, { id: "q_abcdef12" }])).toEqual([
-    { hash: "<opaque1>" }, { hash: "<opaque1>" }, { hash: "<opaque2>" }, { id: "<q1>" },
+  expect(normalized([{ hash }, { action: hash }, { hash: "B".repeat(42) + "A" }, { id: "q_abcdef12" }])).toEqual([
+    { hash: "<opaque1>" }, { action: "<opaque1>" }, { hash: "<opaque2>" }, { id: "<q1>" },
   ]);
 });
 
