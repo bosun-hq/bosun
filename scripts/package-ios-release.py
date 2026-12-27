@@ -104,6 +104,8 @@ def check_app(bundle, bundle_id, version, build):
         "CFBundleVersion": build,
         "CFBundleShortVersionString": version,
         "CFBundleSupportedPlatforms": ["iPhoneOS"],
+        # An iPhone app. App Store Connect refuses an iPad app that has only the portrait orientation.
+        "UIDeviceFamily": [1],
     }
     if any(info.get(key) != value for key, value in required.items()):
         raise ValueError(f"Incorrect iOS device bundle metadata for {bundle_id}")

@@ -54,7 +54,7 @@ class IOSReleaseTest(unittest.TestCase):
                 (assets.parents[1] / "Info.plist").write_bytes(plistlib.dumps({
                     "CFBundleIdentifier": release.BUNDLE_ID, "CFBundleVersion": args.build,
                     "CFBundleShortVersionString": args.version, "CFBundleSupportedPlatforms": ["iPhoneOS"],
-                    "CFBundleExecutable": "Bosun",
+                    "CFBundleExecutable": "Bosun", "UIDeviceFamily": [1],
                 } | metadata))
 
             with (mock.patch.dict(os.environ, {"SDKROOT": "/fixture/MacOSX.sdk"}),
@@ -78,6 +78,8 @@ class IOSReleaseTest(unittest.TestCase):
                 self.build(args, metadata, page=b'"https://elsewhere.example.test"')
             with self.assertRaisesRegex(ValueError, "privacy manifest"):
                 self.build(args, metadata, privacy=False)
+            with self.assertRaisesRegex(ValueError, "bundle metadata"):
+                self.build(args, metadata | {"UIDeviceFamily": [1, 2]})
 
     def test_entitlements_are_only_push_and_the_apps_own_keychain_group(self):
         allowed = {

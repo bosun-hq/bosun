@@ -36,7 +36,9 @@ struct Fixture {
 impl Fixture {
     fn new(cases: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let stub = dir.path().join("agy");
+        // Without links, as the project of a thread is. macOS reaches its temporary files through one.
+        let root = dir.path().canonicalize().unwrap();
+        let stub = root.join("agy");
         crate::test_program::write(&stub, format!("{HELPERS}{cases}\n  esac\ndone\n")).unwrap();
         let permissions =
             Arc::new(PermissionPolicyStore::open(dir.path(), "dev", PermissionMode::FullAccess).unwrap());
@@ -46,12 +48,12 @@ impl Fixture {
             broker: Arc::clone(&broker),
             permissions: Arc::clone(&permissions),
             project_id: None,
-            project_root: Some(dir.path().to_path_buf()),
+            project_root: Some(root.clone()),
             mode: PermissionMode::ApprovalRequired,
         });
         let config = RuntimeSessionConfig {
             thread_id: "thr".into(),
-            cwd: dir.path().to_path_buf(),
+            cwd: root,
             mode: PermissionMode::ApprovalRequired,
             model: None,
             binary_override: Some(stub),
@@ -446,7 +448,7 @@ impl Fixture {
             broker: Arc::clone(&self.broker),
             permissions: Arc::new(permissions),
             project_id: None,
-            project_root: Some(self.dir.path().to_path_buf()),
+            project_root: Some(self.config.cwd.clone()),
             mode,
         });
         home

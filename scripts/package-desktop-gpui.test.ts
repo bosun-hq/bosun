@@ -98,7 +98,7 @@ describe("package-desktop-gpui.ts", () => {
     expect(plist).toContain("<key>BosunDefaultApiOrigin</key>");
     expect(plist).toContain("<string>https://beta.example.test</string>");
     expect(plist).toContain("<string>dev.bosun.client</string>");
-    expect(plist).toContain("<string>0.1.4</string>");
+    expect(plist).toContain("<string>0.1.5</string>");
     expect(plist).toContain("<string>60</string>");
     // What the system says when it asks for these, for the app and for the service, which has no bundle of its own.
     const daemon = readFileSync(join(import.meta.dir, "../crates/bosund/Info.plist"), "utf8");

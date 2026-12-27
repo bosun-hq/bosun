@@ -840,7 +840,7 @@ fn build_acp_policy_and_binding(
                 outside_project: cls.outside_project,
                 path_targets_unknown: !cls.resolved || !one_file,
                 protected_edit: cls.protected_path || (!temporary && cls.regular_file_or_new != Some(true)),
-                temporary,
+                temporary: temporary && one_file,
                 ..Default::default()
             };
             let summary = format!("{raw_name} {raw_path}");

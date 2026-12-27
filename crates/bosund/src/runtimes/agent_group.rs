@@ -128,7 +128,7 @@ impl Drop for AgentGroupGuard {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::process::Stdio;
@@ -138,7 +138,6 @@ mod tests {
         std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |s| s.contains(") Z "))
     }
 
-    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn stop_ends_a_stubborn_agent_and_its_helpers() {
         // An agent starts its commands in the group of the agent, or each in a session of its own.
@@ -147,7 +146,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     async fn ends_with_its_helper(start: &str) {
         let dir = tempfile::tempdir().unwrap();
         let helper = dir.path().join("helper");
