@@ -2539,7 +2539,8 @@ configuration and withhold the affected capability.
   the reply to `initialize` reports a version below 2.1.345 or a provider
   other than `firstParty`, or when Claude Code refuses a call with
   `auto_mode_no_check_in_session` (notice `claude_review_unavailable`; that
-  one call stays refused). It does not ask for the mode when the Claude
+  one call stays refused, and the turn still completes with Claude's
+  answer). It does not ask for the mode when the Claude
   settings of the person or the project set `ANTHROPIC_BASE_URL` to a
   gateway. A Claude Code that refuses the mode, for example because its
   settings disable it, stays in `acceptEdits`, where Bosun's rules decide.

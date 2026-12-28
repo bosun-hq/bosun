@@ -2679,7 +2679,8 @@ impl RuntimeAdapter for ClaudeAdapter {
                 }
                 if turn.handle(&message) {
                     self.unanswered.answered(&message);
-                    if message["is_error"] == true || self.interrupt_flag.load(Ordering::SeqCst) {
+                    if (message["is_error"] == true && !outcome::only_unchecked(&message))
+                        || self.interrupt_flag.load(Ordering::SeqCst) {
                         self.unanswered.close();
                     }
                     if self.unanswered.waits() {

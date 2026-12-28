@@ -594,6 +594,10 @@ async fn automatic_mode_is_left_to_the_check_of_claude_where_it_has_one() {
         ("2.1.358", "firstParty", DENIED, true),
     ] {
         let case = format!("{version} {provider} {event}");
+        // Claude Code marks the whole turn as an error for the call that it refused.
+        let end = if event.is_empty() { "result u1 ok" } else {
+            r#"say '{"type":"result","subtype":"success","uuid":"u1","session_id":"s1","is_error":true,"result":"ok","errors":["Auto mode could not check some actions Claude tried, so they did not run: Bash. [auto_mode_unchecked]"],"usage":{"input_tokens":10}}'"#
+        };
         let script = format!(r#"log() {{ say "$1" >> "$(dirname "$0")/log"; }}
 hook() {{ say "{{\"type\":\"control_request\",\"request_id\":\"$1\",\"request\":{{\"subtype\":\"hook_callback\",\"input\":{{\"hook_event_name\":\"PreToolUse\",\"permission_mode\":\"$2\",\"tool_name\":\"Bash\",\"tool_use_id\":\"tu_r1\",\"tool_input\":{{\"command\":\"make\"}}}}}}}}"; IFS= read -r a; log "$a"; }}
 IFS= read -r _initialize; IFS= read -r a; log "$a"; IFS= read -r _prompt
@@ -604,7 +608,7 @@ mode=auto
 if {back}; then IFS= read -r a; log "$a"; mode=acceptEdits; fi
 hook h1 $mode
 ask r1 Bash '{{"command":"make"}}'; IFS= read -r a; log "$a"
-result u1 ok
+{end}
 "#);
         let f = Fixture::in_mode(PermissionMode::AutoEdit, &script, None).await;
         let (turn, mut rx) = f.start();
@@ -612,7 +616,8 @@ result u1 ok
             let (request, bind) = next_approval(&mut rx).await;
             f.broker.resolve_approval("thr", &request, &bind, ApprovalChoice::ApproveOnce, ApprovalScope::Once, None, None, "phone").unwrap();
         }
-        tokio::time::timeout(Duration::from_secs(20), turn).await.expect(&case).unwrap().unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(20), turn).await.expect(&case).unwrap().unwrap();
+        assert_eq!(answer.text, "ok", "{case}");
         let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         assert!(!events.iter().any(|e| matches!(e, TurnEvent::ApprovalRequested { .. })), "{case}");
         let told = events.iter().any(|e| matches!(e, TurnEvent::Notice { code, .. } if code == "claude_review_unavailable"));

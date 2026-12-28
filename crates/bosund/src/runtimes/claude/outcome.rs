@@ -62,6 +62,18 @@ fn account_limit(text: &str) -> bool {
     })
 }
 
+/// Whether an error result only says that calls stayed refused because nothing could check them. Claude knew of it and
+/// still answered in full.
+pub(super) fn only_unchecked(result: &Value) -> bool {
+    result["subtype"] == "success"
+        && result["api_error_status"].is_null()
+        && result["result"].as_str().is_some_and(|text| !text.is_empty())
+        && result["errors"].as_array().is_some_and(|errors| {
+            !errors.is_empty()
+                && errors.iter().all(|e| e.as_str().is_some_and(|e| e.ends_with("[auto_mode_unchecked]")))
+        })
+}
+
 /// How the turn ended, from everything the CLI reported before it closed its output.
 #[derive(Default)]
 pub(super) struct Ending {
@@ -77,7 +89,8 @@ impl Ending {
     /// A result without an error also settles an error that Claude recovered from.
     pub(super) fn is_clean(&self) -> bool {
         self.result.as_ref().is_some_and(|r| {
-            r["is_error"] != true && !r["subtype"].as_str().is_some_and(|s| s.starts_with("error"))
+            (r["is_error"] != true || (only_unchecked(r) && self.assistant_error.is_none()))
+                && !r["subtype"].as_str().is_some_and(|s| s.starts_with("error"))
         }) && self.rejected.is_none()
     }
 
@@ -116,7 +129,7 @@ impl Ending {
 
     pub(super) fn is_auth(&self) -> bool {
         self.assistant_error.as_ref().is_some_and(|(code, _)| is_claude_auth_error_code(code))
-            || (self.result.as_ref().is_some_and(|r| r["is_error"] == true)
+            || (self.result.as_ref().is_some_and(|r| r["is_error"] == true && !only_unchecked(r))
                 && super::is_claude_auth_error_text(&self.result_text()))
     }
 
@@ -304,6 +317,30 @@ mod tests {
         assert_eq!(limited.class, UsageLimit);
         assert!(limited.reset_at.flatten().is_some());
         assert_eq!(Ending::default().failure().class, TransportError);
+    }
+
+    #[test]
+    fn a_call_that_nothing_could_check_does_not_fail_an_answer() {
+        const UNCHECKED: &str = "Auto mode could not check some actions Claude tried: Bash. [auto_mode_unchecked]";
+        let result = |change: Value| {
+            let mut result = json!({ "subtype": "success", "is_error": true, "api_error_status": null,
+                "result": "Please run /login on the server", "errors": [UNCHECKED] });
+            result.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            Ending { result: Some(result), ..Default::default() }
+        };
+        let answered = result(json!({}));
+        assert!(answered.is_clean() && !answered.is_auth());
+        for change in [
+            json!({ "result": "" }),
+            json!({ "errors": [] }),
+            json!({ "errors": [UNCHECKED, "aborted"] }),
+            json!({ "api_error_status": 529 }),
+            json!({ "subtype": "error_during_execution" }),
+        ] {
+            assert!(!result(change.clone()).is_clean(), "{change}");
+        }
+        let assistant_error = Some(("overloaded".to_owned(), "x".to_owned()));
+        assert!(!Ending { assistant_error, ..result(json!({})) }.is_clean());
     }
 
     #[test]
