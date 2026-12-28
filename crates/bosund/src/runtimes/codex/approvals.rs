@@ -91,9 +91,14 @@ impl ApprovalRequests {
         self.reply(json!({ "decision": decision })).await;
     }
 
+    /// Codex's reviewer already decided what automatic mode does alone, and left this to the person.
+    fn is_left_to_person(&self) -> bool {
+        self.rpc.reviewed.load(Ordering::SeqCst) && canonical_permission_mode(self.mode) == PermissionMode::AutoEdit
+    }
+
     fn evaluate(&self, ctx: &RuntimeInteractionCtx, action: &ApprovalPolicyAction) -> RuleEffect {
         ctx.permissions.evaluate(
-            self.mode,
+            if self.is_left_to_person() { PermissionMode::ApprovalRequired } else { self.mode },
             action,
             &PolicyEvalContext {
                 project: ctx.project_id.clone(),
@@ -361,7 +366,7 @@ impl ApprovalRequests {
             return self.reply(answer(Map::new())).await;
         };
         let mode = canonical_permission_mode(PermissionMode::strictest(self.mode, ctx.permissions.mode_cap()));
-        if mode == PermissionMode::AutoEdit && writes_stay_inside(&requested["fileSystem"], ctx.project_root.as_deref().unwrap_or(&self.cwd)) {
+        if mode == PermissionMode::AutoEdit && !self.is_left_to_person() && writes_stay_inside(&requested["fileSystem"], ctx.project_root.as_deref().unwrap_or(&self.cwd)) {
             return self.reply(answer(granted)).await;
         }
         let card = Card {

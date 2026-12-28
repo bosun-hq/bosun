@@ -3005,6 +3005,7 @@ async fn run_better_upload_presign_and_put(
     auth_header: &str,
     payload_bytes: &[u8],
     ciphertext: &[u8],
+    scoped: bool,
     allow_insecure_loopback: bool,
     timeout: Duration,
 ) -> Result<(), S3StorageError> {
@@ -3034,10 +3035,8 @@ async fn run_better_upload_presign_and_put(
     .await?;
 
     if !(200..300).contains(&presign_resp.status) {
-        return Err(classify_better_upload_http_error(
-            presign_resp.status,
-            &presign_resp.body,
-        ));
+        return Err(refused_upload("presign", presign_resp.status, scoped,
+            classify_better_upload_http_error(presign_resp.status, &presign_resp.body)));
     }
 
     // Older account servers return their generic landing response when blob storage is disabled.
@@ -3103,7 +3102,7 @@ async fn run_better_upload_presign_and_put(
     .await?;
 
     if !(200..300).contains(&put_resp.status) {
-        return Err(if put_resp.status == 403 {
+        return Err(refused_upload("put", put_resp.status, scoped, if put_resp.status == 403 {
             S3StorageError::AccessDenied("presigned S3 upload forbidden".into())
         } else {
             S3StorageError::ServerError {
@@ -3111,9 +3110,30 @@ async fn run_better_upload_presign_and_put(
                 message: format!("direct S3 PUT failed (HTTP {})", put_resp.status),
                 retryable: put_resp.status == 429 || put_resp.status >= 500,
             }
-        });
+        }));
     }
     Ok(())
+}
+
+/// Without a session the machine does not know whether the account takes files that name their thread. It then
+/// names one, and the service refuses the request itself, not the access.
+fn is_refused_scope(err: &S3StorageError) -> bool {
+    matches!(err, S3StorageError::ServerError { status: 400, message, .. } if message == "invalid")
+}
+
+/// Logs the step of an upload that was refused. Never the signed address, a header, or what the storage wrote.
+fn refused_upload(stage: &str, http: u16, scoped: bool, err: S3StorageError) -> S3StorageError {
+    // The account service answers with a code of its own, which `classify_better_upload_http_error` checked.
+    let reason = match &err {
+        S3StorageError::ServerError { message, .. } if is_reason(message) => message.as_str(),
+        _ => err.code(),
+    };
+    tracing::warn!(stage, http, reason, scoped, "attachment upload rejected");
+    err
+}
+
+fn is_reason(text: &str) -> bool {
+    (1..=40).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
 }
 
 fn build_better_upload_presign_body(
@@ -3171,6 +3191,7 @@ pub async fn execute_better_upload_ticket(
         &auth_header,
         &body_bytes,
         ciphertext,
+        thread.is_some(),
         allow_insecure_loopback,
         timeout,
     )
@@ -3313,6 +3334,7 @@ impl BetterUploadClient {
             &auth_header,
             &body_bytes,
             ciphertext,
+            thread.is_some(),
             self.allow_insecure_loopback,
             remaining()?,
         )
@@ -3523,7 +3545,8 @@ impl BetterUploadClient {
         )
         .await?;
         if !(200..300).contains(&resp.status) {
-            return Err(classify_better_upload_http_error(resp.status, &resp.body));
+            return Err(refused_upload("commit", resp.status, thread.is_some(),
+                classify_better_upload_http_error(resp.status, &resp.body)));
         }
         let json: Value = serde_json::from_slice(&resp.body).map_err(|_| {
             S3StorageError::ServerError {
@@ -3654,9 +3677,11 @@ impl DaemonBlobBackend {
     }
 
     /// Sends a file that so far is only on this machine to the storage of the account. False when this
-    /// machine has no such file: it came from the account in the first place.
+    /// machine has no such file: it came from the account in the first place. `account` is the one the file
+    /// belongs to. The machine may have changed to another since the caller looked.
     pub(crate) async fn publish_local_blob(
         &self,
+        account: &str,
         thread: Option<&str>,
         reference: &BlobReference,
     ) -> Result<bool, S3StorageError> {
@@ -3668,27 +3693,36 @@ impl DaemonBlobBackend {
         let Some(ciphertext) = ciphertext else {
             return Ok(false);
         };
-        self.account_storage()?.upload_sealed(reference, &ciphertext, thread, self.timeout).await?;
+        let storage = self.account_storage()?;
+        if storage.account != account {
+            return Err(S3StorageError::StorageUnavailable("the machine changed its account".into()));
+        }
+        storage.upload_sealed(reference, &ciphertext, thread, self.timeout).await?;
         Ok(true)
     }
 
+    /// The account whose storage this machine writes to.
+    pub(crate) fn storage_account(&self) -> Option<String> {
+        self.better_upload.read().unwrap().as_ref().map(|config| config.account.clone())
+    }
+
     /// Stores a part of a snapshot where every device of the account can read it.
-    pub(crate) async fn store_snapshot_part(&self, thread: &str, plaintext: &[u8]) -> Result<BlobReference, S3StorageError> {
+    pub(crate) async fn store_snapshot_part(&self, thread: Option<&str>, plaintext: &[u8]) -> Result<BlobReference, S3StorageError> {
         let (reference, ciphertext) =
             seal_blob(plaintext).map_err(|err| S3StorageError::IntegrityFailed(err.to_string()))?;
         if let Some(config) = self.user_s3.active_upload_config() {
             return UserS3Client::new(config)?.upload_sealed_blob(&reference, &ciphertext, SNAPSHOT_TIMEOUT).await;
         }
-        self.account_storage()?.upload_sealed(&reference, &ciphertext, Some(thread), SNAPSHOT_TIMEOUT).await
+        self.account_storage()?.upload_sealed(&reference, &ciphertext, thread, SNAPSHOT_TIMEOUT).await
     }
 
     pub(crate) async fn download_account_ciphertext(
         &self,
-        thread: &str,
+        thread: Option<&str>,
         blob: &str,
         bytes: usize,
     ) -> Result<Vec<u8>, S3StorageError> {
-        self.account_storage()?.download_ciphertext(blob, bytes, Some(thread), self.timeout).await
+        self.account_storage()?.download_ciphertext(blob, bytes, thread, self.timeout).await
     }
 
     fn account_storage(&self) -> Result<BetterUploadClient, S3StorageError> {
@@ -3751,6 +3785,7 @@ impl DaemonBlobBackend {
                 Err(err)
                     if preserve_on_writer
                         && (matches!(err, S3StorageError::StorageUnavailable(_))
+                            || is_refused_scope(&err)
                             || err.is_retryable()) =>
                 {
                     tracing::warn!(code = err.code(), "keeping the generated image on its writer");
@@ -4651,6 +4686,8 @@ mod tests {
         let responder = tokio::spawn(async move {
             for (status, reason, body) in [
                 (200, "OK", &b"bosun-relay\n"[..]),
+                // An account that takes no thread, asked while the machine had no session to know.
+                (400, "Bad Request", &br#"{"error":{"type":"rejected","message":"invalid"}}"#[..]),
                 (403, "Forbidden", &br#"{"code":"forbidden"}"#[..]),
             ] {
                 let (mut stream, _) = listener.accept().await.unwrap();
@@ -4686,6 +4723,12 @@ mod tests {
         let ciphertext = cache.get_ciphertext(&reference.blob).unwrap().unwrap();
         assert_eq!(&ciphertext[..4], b"BSB0");
         assert_eq!(open_blob(&reference, &ciphertext).unwrap(), plain);
+        // A file of the account that the machine just left goes nowhere.
+        assert!(matches!(
+            backend.publish_local_blob("acc_other", None, &reference).await,
+            Err(S3StorageError::StorageUnavailable(_))
+        ));
+        assert!(backend.store_synced_tool_image(Some(THREAD), plain).await.unwrap().1);
         assert!(matches!(
             backend.store_synced_tool_image(Some(THREAD), plain).await,
             Err(S3StorageError::AccessDenied(_))

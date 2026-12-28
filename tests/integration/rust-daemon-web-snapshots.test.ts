@@ -43,9 +43,11 @@ const ended = (session: WebLiveSession, thread: string, text: string) => () => {
 };
 
 describe.skipIf(!hasRustDaemon)("a new browser and a long thread of a Rust daemon", () => {
-  for (const [place, storage] of [["in the record", false], ["in the account's storage", true]] as const) {
+  for (const [place, storage, threadDelete] of [
+    ["in the record", false, true], ["in the account's storage", true, true], ["in the storage of an account without deletion", true, false],
+  ] as const) {
     test(`it starts at the snapshot, with the state ${place}`, async () => {
-      daemon = await Daemon.create({ storage: true });
+      daemon = await Daemon.create({ storage: true, threadDelete });
       const { client, account, relay } = daemon.fx;
       daemon.start();
       const thread = await daemon.createThread(client, { workspace: "shared", mode: "approval_required" });

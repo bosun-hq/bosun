@@ -143,6 +143,49 @@ pub fn codex_policy(mode: PermissionMode) -> (&'static str, &'static str) {
     }
 }
 
+/// The first Codex whose own reviewer decides about what leaves the sandbox. An earlier one refuses the name of
+/// the reviewer, or ignores it and asks nobody.
+const FIRST_AUTO_REVIEW: (u64, u64) = (0, 124);
+
+/// Whether the app-server that answered `initialize` has the reviewer. A version that can't be read has none.
+fn has_auto_review(hello: &Value) -> bool {
+    let version = hello["userAgent"].as_str().and_then(|agent| agent.split_once('/')).map_or("", |(_, rest)| rest);
+    let mut parts = version.split(['.', ' ', '-']).map(|part| part.parse::<u64>());
+    let (Some(Ok(major)), Some(Ok(minor))) = (parts.next(), parts.next()) else { return false };
+    (major, minor) >= FIRST_AUTO_REVIEW
+}
+
+/// Who may decide about what leaves the sandbox. Codex refuses a turn that names somebody else.
+#[derive(Clone, Copy, Default)]
+struct Reviewers {
+    codex: bool,
+    person: bool,
+}
+
+impl Reviewers {
+    /// From `configRequirements/read`: what the organization that manages this Codex leaves to its users.
+    fn allowed_by(answer: &Value) -> Self {
+        let allows = |list: &str, values: &[&str]| {
+            answer["requirements"][list].as_array()
+                .is_none_or(|allowed| allowed.iter().any(|entry| values.iter().any(|value| entry == value)))
+        };
+        Self {
+            codex: allows("allowedApprovalPolicies", &["on-request"])
+                && allows("allowedApprovalsReviewers", &["auto_review", "guardian_subagent"]),
+            person: allows("allowedApprovalsReviewers", &["user"]),
+        }
+    }
+}
+
+/// Whether the person wrote a rule that Codex would not know of. Its sandbox runs commands without asking, so
+/// such a thread goes on asking Bosun about each one.
+fn has_own_limits(ctx: &RuntimeInteractionCtx, thread: &str) -> bool {
+    let context = PolicyEvalContext { project: ctx.project_id.clone(), thread: Some(thread.to_owned()), runtime_gen: None };
+    ctx.permissions.applicable_rules(&context).iter().any(|rule| {
+        rule.effect != RuleEffect::Allow && !matches!(rule.pattern, crate::approvals::RulePattern::McpTool { .. })
+    })
+}
+
 /// The folders where package managers keep downloads. Installing packages fails if they can't write there.
 fn package_caches(home: &Path) -> Vec<String> {
     [
@@ -165,8 +208,8 @@ pub fn codex_turn_policies(mode: PermissionMode, cwd: &str) -> (&'static str, Va
             let project = (!cwd.is_empty()).then(|| cwd.to_owned());
             let roots: Vec<String> = project.into_iter().chain(package_caches(&crate::config::user_home())).collect();
             (
-                // Codex asks Bosun about each command, and Bosun's own rules decide which ones a person sees.
-                // With `on-request` it would run whatever the sandbox allows, and nobody would know.
+                // For a Codex without its own reviewer, or a person with rules of their own: Codex asks Bosun about
+                // each command, and Bosun's rules decide which ones a person sees. See `reviewed_turn_policies`.
                 "untrusted",
                 json!({
                     "type": "workspaceWrite",
@@ -179,6 +222,14 @@ pub fn codex_turn_policies(mode: PermissionMode, cwd: &str) -> (&'static str, Va
         }
         PermissionMode::FullAccess => ("never", json!({ "type": "dangerFullAccess" })),
     }
+}
+
+/// Automatic mode with Codex's own reviewer. The sandbox runs what stays in the project. Whatever needs more,
+/// the network too, goes to the reviewer, and only what Codex leaves to a person reaches Bosun.
+fn reviewed_turn_policies(cwd: &str) -> (&'static str, Value) {
+    let (_, mut sandbox) = codex_turn_policies(PermissionMode::AutoEdit, cwd);
+    sandbox["networkAccess"] = json!(false);
+    ("on-request", sandbox)
 }
 
 /// One user message: the text, with the paths of its files, and its images.
@@ -895,6 +946,10 @@ pub fn parse_codex_notifications(method: &str, params: &Value) -> Vec<TurnEvent>
                 .map(str::trim)
                 .filter(|text| !text.is_empty())
                 .unwrap_or("Codex configuration notice");
+            // Codex also reports each request that its reviewer let through.
+            if method == "guardianWarning" && text.starts_with("Automatic approval review approved") {
+                return Vec::new();
+            }
             vec![TurnEvent::Notice {
                 level: "warning".to_owned(),
                 code: method.to_owned(),
@@ -1766,6 +1821,8 @@ struct CodexRpc {
     alive: AtomicBool,
     /// The commands a person approved, by item. Codex asks a second time when its sandbox got in the way.
     approved: StdMutex<HashMap<String, Value>>,
+    /// Codex's own reviewer decides in this turn. What still arrives is meant for a person.
+    reviewed: AtomicBool,
 }
 
 impl CodexRpc {
@@ -1944,6 +2001,7 @@ impl CodexProcess {
             next_id: AtomicU64::new(1),
             alive: AtomicBool::new(true),
             approved: StdMutex::default(),
+            reviewed: AtomicBool::new(false),
         });
         let active_turn_tx: Arc<Mutex<Option<mpsc::UnboundedSender<TurnEvent>>>> =
             Arc::new(Mutex::new(None));
@@ -2577,6 +2635,8 @@ const STOP_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 }
 
 struct CodexState {
     process: Option<CodexProcess>,
+    /// None may be named when this app-server has no reviewer of its own.
+    reviewers: Reviewers,
     thread_id: Option<String>,
     active_turn_id: Option<String>,
     config: Option<RuntimeSessionConfig>,
@@ -2598,6 +2658,7 @@ impl CodexAdapter {
             group: AgentGroup::default(),
             state: Mutex::new(CodexState {
                 process: None,
+                reviewers: Reviewers::default(),
                 thread_id: None,
                 active_turn_id: None,
                 config: None,
@@ -2730,7 +2791,14 @@ impl RuntimeAdapter for CodexAdapter {
                 &self.group,
             )
             .await?;
-            proc.initialize().await?;
+            let hello = proc.initialize().await?;
+            let mut reviewers = Reviewers::default();
+            if has_auto_review(&hello) {
+                match proc.request_with_timeout("configRequirements/read", Value::Null, Duration::from_secs(3)).await {
+                    Ok(answer) => reviewers = Reviewers::allowed_by(&answer),
+                    Err(err) => warn!(error = %err, "Codex did not say what its organization allows"),
+                }
+            }
 
             let (sandbox, approval_policy) = codex_policy(effective_mode);
             let mut open_config = Map::new();
@@ -2868,6 +2936,7 @@ impl RuntimeAdapter for CodexAdapter {
 
             let mut st = self.state.lock().await;
             st.process = Some(proc);
+            st.reviewers = reviewers;
             st.thread_id = Some(native_tid.clone());
             st.config = Some(config);
             st.provider = provider;
@@ -2935,8 +3004,13 @@ impl RuntimeAdapter for CodexAdapter {
                     .as_ref()
                     .map(|c| c.cwd.to_string_lossy().into_owned())
                     .unwrap_or_default();
+                let interaction = self.hooks.lock().unwrap_or_else(|e| e.into_inner()).interaction_ctx.clone();
+                let reviewers = st.reviewers;
+                let reviewed = reviewers.codex
+                    && crate::approvals::canonical_permission_mode(effective_mode) == PermissionMode::AutoEdit
+                    && interaction.is_some_and(|ctx| !has_own_limits(&ctx, &bosun_tid));
                 let (approval_policy, sandbox_policy) =
-                    codex_turn_policies(effective_mode, &cwd_str);
+                    if reviewed { reviewed_turn_policies(&cwd_str) } else { codex_turn_policies(effective_mode, &cwd_str) };
                 let proc = st.process.as_ref().ok_or_else(|| {
                     AdapterError::Unavailable(RuntimeId::Codex, "codex not running".into())
                 })?;
@@ -2949,6 +3023,7 @@ impl RuntimeAdapter for CodexAdapter {
                     bun.refresh();
                 }
                 proc.interrupt_requested.store(false, Ordering::SeqCst);
+                proc.rpc.reviewed.store(reviewed, Ordering::SeqCst);
                 proc.turn_gen.fetch_add(1, Ordering::SeqCst);
                 proc.dispatches.fetch_add(1, Ordering::SeqCst);
                 proc.turn_error.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -2968,6 +3043,12 @@ impl RuntimeAdapter for CodexAdapter {
                     "approvalPolicy": approval_policy,
                     "sandboxPolicy": sandbox_policy,
                 });
+                // The reviewer stays with the native thread, so every turn names it.
+                if reviewed {
+                    params["approvalsReviewer"] = json!("auto_review");
+                } else if reviewers.person {
+                    params["approvalsReviewer"] = json!("user");
+                }
                 if let Some(ref item) = extras.message_item {
                     params["clientUserMessageId"] = json!(item);
                 }

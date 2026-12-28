@@ -268,8 +268,9 @@ impl EngineShared {
                         }
                         rows = Vec::new();
                         let backend = self.blob_backend.lock().unwrap().clone()?;
+                        let scope = self.account_files_are_scoped()?.then_some(head.thread);
                         for (blob, size) in checkpoint.parts {
-                            let part = backend.download_account_ciphertext(head.thread, &blob, size).await.ok()?;
+                            let part = backend.download_account_ciphertext(scope, &blob, size).await.ok()?;
                             rows.extend(open_part(blob, &part, &checkpoint.key)?);
                         }
                         cursor = checkpoint.base;

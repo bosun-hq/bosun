@@ -93,6 +93,7 @@ const ANTIGRAVITY: RuntimeId = "agy";
 export function modeMenuDescription(mode: PermissionMode, runtime?: RuntimeId | RuntimeLabel): string {
   const isCodex = runtime === "codex" || runtime === "Codex";
   if (isCodex && mode === "approval_required") return "除了只读命令，其他操作先问你";
+  if (isCodex && mode === "auto_edit") return "在项目里直接改文件、跑命令；联网、推送和改项目外的文件由 Codex 自动审查，它不能决定的才问你";
   // It decides itself what it asks for.
   if ((runtime === ANTIGRAVITY || runtime === "Antigravity") && mode === "approval_required") return "它请求批准时先问你";
   return PERMISSION_MODE_META[mode].description;

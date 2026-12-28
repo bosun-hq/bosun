@@ -270,6 +270,78 @@ async fn automatic_mode_shows_risky_commands_once_and_nothing_else() {
     adapter.shutdown().await.unwrap();
 }
 
+/// The reviewer of Codex decides in automatic mode where there is one. Bosun shows what Codex leaves to a person,
+/// and nothing it would have asked about itself.
+#[tokio::test]
+async fn automatic_mode_is_left_to_the_reviewer_of_codex_where_there_is_one() {
+    use crate::approvals::{RuleInput, RulePattern, RuleTarget};
+    const REVIEWED: &str = r#"{"requirements":null}"#;
+    const MANAGED: &str = r#"{"requirements":{"allowedApprovalsReviewers":["user"]}}"#;
+    const REVIEWED_ONLY: &str = r#"{"requirements":{"allowedApprovalsReviewers":["auto_review"]}}"#;
+    let deny = RuleInput {
+        target: RuleTarget::Machine, tool: "Bash".to_owned(), effect: RuleEffect::Deny,
+        pattern: RulePattern::ArgvPrefix { argv: vec!["git".to_owned(), "push".to_owned()] },
+    };
+    for (agent, requirements, mode, rule, reviewer) in [
+        ("Bosun/0.180.0 (Ubuntu)", REVIEWED, PermissionMode::AutoEdit, None, Some("auto_review")),
+        ("Bosun/0.124.0 (Ubuntu)", REVIEWED, PermissionMode::Auto, None, Some("auto_review")),
+        ("Bosun/0.123.0 (Ubuntu)", REVIEWED, PermissionMode::AutoEdit, None, None),
+        ("unknown", REVIEWED, PermissionMode::AutoEdit, None, None),
+        ("Bosun/0.180.0 (Ubuntu)", MANAGED, PermissionMode::AutoEdit, None, Some("user")),
+        ("Bosun/0.180.0 (Ubuntu)", REVIEWED, PermissionMode::ApprovalRequired, None, Some("user")),
+        ("Bosun/0.180.0 (Ubuntu)", REVIEWED_ONLY, PermissionMode::ApprovalRequired, None, None),
+        ("Bosun/0.180.0 (Ubuntu)", REVIEWED, PermissionMode::AutoEdit, Some(deny), Some("user")),
+    ] {
+        let reviewed = reviewer == Some("auto_review");
+        let case = format!("{agent} {requirements} {mode:?} {rule:?}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = fake(dir.path(), &format!(
+            r#"*'"method":"initialize"'*) reply '{{"userAgent":"{agent}"}}';;
+            *'"method":"configRequirements/read"'*) reply '{requirements}';;
+            *'"method":"turn/start"'*) {START}
+              printf '{{"id":901,"method":"item/commandExecution/requestApproval","params":{{"threadId":"native-1","turnId":"t1","itemId":"a","command":"npm install","cwd":"%s"}}}}\n' "$PWD"
+              IFS= read -r answer; printf '%s\n' "$answer" >> answers
+              {DONE};;"#
+        ));
+        config.cwd = dir.path().to_owned();
+        config.mode = mode;
+        let permissions = Arc::new(PermissionPolicyStore::open(dir.path(), "dev", PermissionMode::FullAccess).unwrap());
+        if let Some(rule) = rule {
+            permissions.upsert_rule(rule, None, None, "phone", "cmd_1", 1).unwrap();
+        }
+        let broker = Arc::new(InteractionBroker::new("dev", Some(Arc::clone(&permissions))));
+        let adapter = Arc::new(CodexAdapter::new());
+        adapter.set_interaction_ctx(RuntimeInteractionCtx {
+            broker: Arc::clone(&broker), permissions, project_id: None, project_root: Some(dir.path().to_owned()), mode,
+        });
+        adapter.start_or_resume(config).await.unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let running = tokio::spawn({
+            let adapter = Arc::clone(&adapter);
+            async move { adapter.send_turn(TurnRequest { prompt: "go".to_owned(), model: None }, Some(tx)).await }
+        });
+        let mut cards = 0;
+        while let Some(event) = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await.expect("the turn must end") {
+            if let TurnEvent::ApprovalRequested { request_id, bind, .. } = event {
+                cards += 1;
+                broker.resolve_approval("thr_1", &request_id, &bind, ApprovalChoice::Decline, ApprovalScope::Once, None, None, "phone").unwrap();
+            }
+        }
+        running.await.unwrap().unwrap();
+        let trace = trace(dir.path());
+        let start = &trace.iter().find(|line| line["method"] == "turn/start").unwrap()["params"];
+        assert_eq!(start["approvalsReviewer"].as_str(), reviewer, "{case}");
+        assert_eq!(start["approvalPolicy"], if reviewed { "on-request" } else { "untrusted" }, "{case}");
+        if mode != PermissionMode::ApprovalRequired {
+            assert_eq!(start["sandboxPolicy"]["type"], "workspaceWrite", "{case}");
+            assert_eq!(start["sandboxPolicy"]["networkAccess"], !reviewed, "{case}");
+        }
+        // Bosun alone lets the command run in automatic mode.
+        assert_eq!(cards, usize::from(reviewed || mode == PermissionMode::ApprovalRequired), "{case}");
+        adapter.shutdown().await.unwrap();
+    }
+}
+
 /// A choice for the session holds for exactly the command on the card.
 #[tokio::test]
 async fn a_command_remembered_for_the_session_asks_once_and_another_one_asks_again() {

@@ -118,13 +118,14 @@ impl EngineShared {
         let (items, earlier) = tokio::task::spawn_blocking(move || shared.project_records(&id))
             .await.map_err(|err| err.to_string())??;
         let backend = self.blob_backend.lock().unwrap().clone().ok_or("no storage")?;
+        let scope = self.account_files_are_scoped().ok_or("no session")?.then_some(thread);
         for meta in earlier {
             if let Some(inline) = meta["inline"].as_array() {
                 proofs.extend(inline.iter().cloned());
             }
             for part in meta["parts"].as_array().into_iter().flatten() {
                 let part: BlobReference = serde_json::from_value(part.clone()).map_err(|err| err.to_string())?;
-                let part = backend.download_attachment_blob(Some(thread), &part).await.map_err(|err| err.to_string())?;
+                let part = backend.download_attachment_blob(scope, &part).await.map_err(|err| err.to_string())?;
                 proofs.extend(serde_json::from_slice::<Vec<Value>>(&part).map_err(|err| err.to_string())?);
             }
         }
@@ -157,7 +158,7 @@ impl EngineShared {
                 async move {
                     let mut references = Vec::new();
                     for part in parts {
-                        references.push(backend.store_snapshot_part(thread, &part).await.map_err(|err| err.to_string())?);
+                        references.push(backend.store_snapshot_part(scope, &part).await.map_err(|err| err.to_string())?);
                     }
                     Ok::<_, String>(references)
                 }

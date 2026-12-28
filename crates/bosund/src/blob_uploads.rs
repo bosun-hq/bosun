@@ -14,7 +14,7 @@ use crate::engine::EngineShared;
 use crate::files::FILE_BLOB_LIMIT;
 use crate::s3_storage::S3StorageError;
 use crate::thread_ops::{decrypt_blob_reference, BlobReference};
-use crate::upgrade::{DirectRouteTarget, RemoteRelayStatus};
+use crate::upgrade::DirectRouteTarget;
 
 const FIRST_WAIT: Duration = Duration::from_secs(5);
 const LONGEST_WAIT: Duration = Duration::from_secs(10 * 60);
@@ -97,12 +97,14 @@ impl EngineShared {
                 return Pass::Again;
             }
         };
-        let scoped = match self.remote_relay.lock().unwrap().as_ref().map(|relay| relay.status_rx().borrow().clone()) {
-            Some(RemoteRelayStatus::Connected { welcome, .. }) => welcome.thread_delete,
-            // The next session starts another pass.
-            _ => return Pass::Over,
+        // The next session starts another pass.
+        let Some(scoped) = self.account_files_are_scoped() else {
+            return Pass::Over;
         };
         let Some(backend) = self.blob_backend.lock().unwrap().clone() else {
+            return Pass::Over;
+        };
+        let Some(account) = backend.storage_account() else {
             return Pass::Over;
         };
         let mut pass = Pass::Over;
@@ -121,7 +123,7 @@ impl EngineShared {
             if original == thread && !self.is_relay_thread(&thread) {
                 continue;
             }
-            match backend.publish_local_blob(scoped.then_some(thread.as_str()), &reference).await {
+            match backend.publish_local_blob(&account, scoped.then_some(thread.as_str()), &reference).await {
                 Ok(sent) => {
                     forget();
                     if sent {

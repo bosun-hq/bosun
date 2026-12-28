@@ -707,7 +707,13 @@ impl BosunApp {
         } else {
             Some(self.draft_runtime)
         };
-        let modes = MODES.into_iter().filter(move |(mode, _)| {
+        let modes = MODES.map(|(mode, desc)| match (runtime, mode) {
+            (Some(RuntimeId::Codex), PermissionMode::AutoEdit) => {
+                (mode, "在项目里直接改文件、跑命令；联网、推送和改项目外的文件由 Codex 自动审查，它不能决定的才问你")
+            }
+            _ => (mode, desc),
+        });
+        let modes = modes.into_iter().filter(move |(mode, _)| {
             runtime != Some(RuntimeId::Agy) || *mode != PermissionMode::ReadOnly
         });
         let hover_weak = theme.fill_weak;

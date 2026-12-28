@@ -2530,10 +2530,23 @@ configuration and withhold the affected capability.
 - **Codex.** For `approval_required` Bosun requests the `read-only`
   command sandbox with `networkAccess: false` and
   `approvalPolicy: "untrusted"`, and launches with built-in web search
-  disabled. For `auto_edit` it requests `approvalPolicy: "untrusted"` too,
-  so that the rules of that mode see each command, with the
-  `workspace-write` sandbox, network access, the temporary folders and the
-  existing caches of package managers. When the sandbox stops a command
+  disabled. In `auto_edit` Codex decides itself: Bosun requests
+  `approvalPolicy: "on-request"` and `approvalsReviewer: "auto_review"`,
+  with the `workspace-write` sandbox, the temporary folders and the existing
+  caches of package managers, without network access. What the sandbox
+  allows runs at once. What needs more goes to Codex's own reviewer, and
+  Bosun shows a card for each request that Codex still leaves to a person.
+  The list under *Automatic mode* does not apply to such a turn.
+  Bosun does so only if all of this holds, and checks it for every turn:
+  the app-server is version 0.124 or later, `configRequirements/read` allows
+  that policy and reviewer, and no `ask` or `deny` rule of the person
+  applies to the thread, because Codex would not know of it. MCP rules do
+  not count, since those calls take their own path. Otherwise, also when the
+  version or the requirements can't be read, Bosun requests
+  `approvalPolicy: "untrusted"`, so that the rules of *Automatic mode* see
+  each command, with network access in the same sandbox. A rule or a
+  narrower mode that comes during a turn applies to the requests that still
+  arrive, and in full from the next turn. When the sandbox stops a command
   that a person approved, the retry without it is part of that approval.
   These are settings Bosun requests. Which commands are trusted
   and run without a request under `untrusted` is app-server policy. Bosun
@@ -2728,7 +2741,9 @@ coverage cannot be proven, writes, commands, network operations, skills,
 and task spawn, retry, send, cancel and result submission keep their
 existing approval and execution checks.
 
-**Automatic mode.** `auto_edit` works without asking. It allows edits of
+**Automatic mode.** `auto_edit` works without asking. Codex decides with its
+own sandbox and reviewer where it can (see above). For the other runtimes,
+and for Codex where it can't, `auto_edit` allows edits of
 files in the project and of temporary files, commands, web access, reads
 and other tools, including managed MCP tools without a rule of their own.
 It still asks about:

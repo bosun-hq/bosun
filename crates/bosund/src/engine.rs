@@ -4772,6 +4772,15 @@ impl EngineShared {
         attachment_thread_scoped(self.thread_route(thread), status.as_deref())
             .then(|| thread.to_owned())
     }
+
+    /// Whether the account keeps the files of a thread under its name. An account without thread deletion
+    /// refuses a file that names one. None without a session, which alone tells.
+    pub(crate) fn account_files_are_scoped(&self) -> Option<bool> {
+        let relay = self.remote_relay.lock().unwrap().as_ref().map(RemoteRelayHandle::status_rx)?;
+        let status = relay.borrow();
+        matches!(&*status, RemoteRelayStatus::Connected { .. })
+            .then(|| attachment_thread_scoped(DirectRouteTarget::Remote, Some(&*status)))
+    }
 }
 
 // The broker resolves a signed request once. The forwarder consumes its matching

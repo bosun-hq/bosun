@@ -58,9 +58,9 @@ async function fromMachine(client: TestClient, thread: string, path: string, epo
 }
 
 /** What a device gets from the storage of the account. */
-async function fromStorage(client: TestClient, thread: string, { size, blob, fileKey }: BlobReference) {
+async function fromStorage(client: TestClient, thread: string, { size, blob, fileKey }: BlobReference, threadDelete = true) {
   const socket = client.ws!;
-  const transfer = new BlobTransfer(relayUrl(daemon.fx.relay.port!), message => { socket.send(JSON.stringify({ ...message, thread })); return true; }, fetch, { allowInsecureLoopback: true });
+  const transfer = new BlobTransfer(relayUrl(daemon.fx.relay.port!), message => { socket.send(JSON.stringify({ ...message, ...(threadDelete && { thread }) })); return true; }, fetch, { allowInsecureLoopback: true });
   const receive = (event: MessageEvent) => transfer.receive(JSON.parse(String(event.data)));
   socket.addEventListener("message", receive);
   try { return await transfer.download({ size, blob, fileKey }); }
@@ -101,9 +101,9 @@ async function threadOf(kind: "after" | "before"): Promise<{ thread: string; loc
 }
 
 describe.skipIf(!hasRustDaemon)("pictures of a Rust daemon", () => {
-  for (const kind of ["before", "after"] as const) for (const outage of ["not configured", "offline"] as const) {
-    test(`a thread from ${kind} the sign-in, storage ${outage}: shown on its machine, then everywhere`, async () => {
-      daemon = await Daemon.create({ paired: kind === "after", storage: true, unconfigured: outage === "not configured" });
+  for (const kind of ["before", "after"] as const) for (const outage of ["not configured", "offline"] as const) for (const threadDelete of [true, false]) {
+    test(`a thread from ${kind} the sign-in, storage ${outage}, deletion ${threadDelete ? "on" : "off"}: shown on its machine, then everywhere`, async () => {
+      daemon = await Daemon.create({ paired: kind === "after", storage: true, unconfigured: outage === "not configured", threadDelete });
       const { client } = daemon.fx;
       const { objects, state } = daemon.storage!;
       state.down = outage === "offline";
@@ -117,7 +117,7 @@ describe.skipIf(!hasRustDaemon)("pictures of a Rust daemon", () => {
 
       // The storage has nothing. The machine itself does, for its own app and for the other device.
       expect(objects.size).toBe(0);
-      await expect(fromStorage(client, thread, file)).rejects.toThrow();
+      await expect(fromStorage(client, thread, file, threadDelete)).rejects.toThrow();
       for (const [device, id] of [[local, original], [client, thread]] as const) {
         const answer = await fromMachine(device, id, path);
         expect(answer.result).toMatchObject({ outcome: "accepted", thread: id });
@@ -149,7 +149,7 @@ describe.skipIf(!hasRustDaemon)("pictures of a Rust daemon", () => {
         await reconnect(client);
       }
       await until(() => unsent() === 0, 20_000, "the upload");
-      expect(Buffer.from(await fromStorage(client, thread, file)).equals(bytes)).toBe(true);
+      expect(Buffer.from(await fromStorage(client, thread, file, threadDelete)).equals(bytes)).toBe(true);
       if (outage === "offline") await until(() => announced(client, thread, file.blob) === 1, 5000, "the notice");
       const { writes } = state;
       expect(writes).toBe(1);
@@ -169,17 +169,20 @@ describe.skipIf(!hasRustDaemon)("pictures of a Rust daemon", () => {
     }, 90_000);
   }
 
-  test("a storage that works gets the picture at once", async () => {
-    daemon = await Daemon.create({ storage: true });
-    const { client } = daemon.fx;
-    daemon.start();
-    const thread = await daemon.createThread(client);
-    const bytes = png();
-    const { file } = await generate(client, thread, bytes);
-    expect(file.writerLocal).toBeUndefined();
-    expect(Buffer.from(await fromStorage(client, thread, file)).equals(bytes)).toBe(true);
-    expect(unsent()).toBe(0);
-  }, 60_000);
+  for (const kind of ["before", "after"] as const) for (const threadDelete of [true, false]) {
+    test(`a storage that works gets the picture of a thread from ${kind} the sign-in at once, deletion ${threadDelete ? "on" : "off"}`, async () => {
+      daemon = await Daemon.create({ paired: kind === "after", storage: true, threadDelete });
+      const { client } = daemon.fx;
+      daemon.start();
+      const { thread } = await threadOf(kind);
+      const bytes = png();
+      const { file } = await generate(client, thread, bytes);
+      expect(file.writerLocal).toBeUndefined();
+      await until(() => unsent() === 0, 10_000, "the upload");
+      expect(Buffer.from(await fromStorage(client, thread, file, threadDelete)).equals(bytes)).toBe(true);
+      expect(daemon.storage!.state.writes).toBe(1);
+    }, 60_000);
+  }
 
   test("a file that cannot be read on its machine keeps waiting, and is sent once it can", async () => {
     daemon = await Daemon.create({ storage: true });

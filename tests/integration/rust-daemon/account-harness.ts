@@ -122,15 +122,17 @@ export class Daemon {
   }
 
   /** `sharedToken`: a development relay that knows no device signatures. `split`: live messages take a relay of their own. */
-  static async create({ paired = true, sharedToken = false, split = false, push, storage: withStorage = false, unconfigured = false }: {
+  static async create({ paired = true, sharedToken = false, split = false, push, storage: withStorage = false, unconfigured = false, threadDelete = true }: {
     paired?: boolean; sharedToken?: boolean; split?: boolean; push?: NonNullable<Parameters<typeof fixture>[0]>["push"]; storage?: boolean;
     /** The account service starts without its storage, until `configureStorage`. */
     unconfigured?: boolean;
+    /** `false`: the service has not turned deletion on for the account, so it refuses files that name a thread. */
+    threadDelete?: boolean;
   } = {}): Promise<Daemon> {
     const received: string[] = [];
     const storage = withStorage ? await accountStorage() : undefined;
     const live = split ? await startSplitRelay() : undefined;
-    const daemon = new Daemon(await fixture({ ...live?.fixture, activatedAccountKey: true, ...(!sharedToken && { signedRelay: true, deletionFixture: true }), ...(push && { push }),
+    const daemon = new Daemon(await fixture({ ...live?.fixture, activatedAccountKey: true, ...(!sharedToken && { signedRelay: true, ...(threadDelete && { deletionFixture: true }) }), ...(push && { push }),
       ...(storage && { port: storage.port, ...(!unconfigured && { blobs: storage.blobs }), metaPrune: true }),
       observeFrame: (direction, text) => { if (direction === "received") received.push(text); } }), received);
     if (storage) daemon.storage = storage;
