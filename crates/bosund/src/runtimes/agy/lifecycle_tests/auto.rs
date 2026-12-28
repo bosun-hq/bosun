@@ -95,3 +95,60 @@ async fn an_edit_that_did_not_ask_is_told_only_where_bosun_would_have_asked() {
         assert_eq!(has_notice(&f.run().await.1, "agy_action_not_asked"), told, "{path}");
     }
 }
+
+/// A CLI whose session offers its own review, or says so and refuses it.
+async fn offering(refuses: bool, turn: &str) -> (Fixture, tempfile::TempDir) {
+    let set = if refuses { "fail '{\"code\":-32602,\"message\":\"no\"}'" } else {
+        r#"reply '{}'; update '{"sessionUpdate":"current_mode_update","currentModeId":"auto"}'"#
+    };
+    let f = Fixture::with_first(
+        &format!(r#"*'"modeId":"auto"'*) log "$line"; {set} ;;"#),
+        &format!(
+            r#"*'"method":"session/new"'*|*'"method":"session/resume"'*) reply '{{"sessionId":"s1","modes":{{"currentModeId":"default","availableModes":[{{"id":"default"}},{{"id":"auto"}}]}}}}' ;;
+*'"method":"session/prompt"'*)
+{REQUEST}{turn}
+{END} ;;"#
+        ),
+    );
+    let home = f.set_mode(PermissionMode::AutoEdit);
+    f.adapter.start_or_resume(f.config.clone()).await.unwrap();
+    (f, home)
+}
+
+fn modes_set(f: &Fixture) -> Vec<String> {
+    f.log().lines()
+        .filter_map(|line| Some(serde_json::from_str::<Value>(line).ok()?["params"]["modeId"].as_str()?.to_owned()))
+        .collect()
+}
+
+/// The review of Antigravity decides where the account has it. Bosun answers nothing for the person then, and
+/// does not tell them about what ran without a question.
+#[tokio::test]
+async fn automatic_mode_is_left_to_the_review_of_antigravity_where_it_is_offered() {
+    const UNASKED: &str = r#"run r1 completed "git push""#;
+    for (refuses, modes) in [(false, vec!["auto"]), (true, vec!["auto"])] {
+        let (f, _home) = offering(refuses, &format!("{UNASKED}\nwrite 90 \"$here/new.txt\"")).await;
+        let (turn, mut rx) = f.start();
+        if !refuses {
+            f.decide(&mut rx, ApprovalChoice::Decline).await;
+        }
+        let (result, events) = finish(turn, rx).await;
+        result.unwrap();
+        assert_eq!(modes_set(&f), modes, "{refuses}");
+        assert_eq!(f.answers(), [if refuses { "yes" } else { "no" }], "{refuses}");
+        assert_eq!(has_notice(&events, "agy_action_not_asked"), refuses, "{refuses}");
+    }
+}
+
+#[tokio::test]
+async fn a_narrower_mode_takes_antigravity_out_of_its_review_with_the_next_turn() {
+    let (f, _home) = offering(false, "").await;
+    f.run().await.0.unwrap();
+    let _narrow = f.set_mode(PermissionMode::ApprovalRequired);
+    f.run().await.0.unwrap();
+    f.run().await.0.unwrap();
+    assert_eq!(modes_set(&f), ["auto", "default"]);
+    let _auto = f.set_mode(PermissionMode::AutoEdit);
+    f.run().await.0.unwrap();
+    assert_eq!(modes_set(&f), ["auto", "default", "auto"]);
+}

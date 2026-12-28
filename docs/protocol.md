@@ -1290,7 +1290,7 @@ The one item, `itm_links`, with a thread's own half of its links to other thread
 { "item": "itm_n1", "kind": "notice", "status": "completed",
   "data": { "level": "info", "code": "server_restarted", "text": "bosund restarted; the run was cancelled." } }
 ```
-Codes include `session_restarted` (§10.2), `worktree_cleaned` (§5.11), `server_restarted`, `context_recovered` (T3 "Recovered context"), `runtime_updated`, `hash_chain_break`, and for §5.7 `usage_limited`, `limit_postponed`, `limit_resume_stopped`, `limit_resumed`, and, for §10.5, `agy_question_unavailable` and `agy_secret_unsupported` (`{ code, level: "warning", text }`, carrying no question content), `agy_action_not_asked` and `agy_silent`.
+Codes include `session_restarted` (§10.2), `worktree_cleaned` (§5.11), `server_restarted`, `context_recovered` (T3 "Recovered context"), `runtime_updated`, `hash_chain_break`, and for §5.7 `usage_limited`, `limit_postponed`, `limit_resume_stopped`, `limit_resumed`, and, for §10.5, `agy_question_unavailable` and `agy_secret_unsupported` (`{ code, level: "warning", text }`, carrying no question content), `agy_action_not_asked` and `agy_silent`, and, for §5.3, `claude_review_unavailable`.
 
 The parent writer appends a completed `notice` once per verified native
 receipt of a final subtask outcome (§8.4). The closed data shape is
@@ -2527,6 +2527,23 @@ configuration and withhold the affected capability.
   for which the runtime emits neither a hook event nor a callback is not
   seen by Bosun. Hook delivery across Claude Code versions is not
   verified.
+  In `auto_edit` Claude Code decides itself: Bosun sends
+  `set_permission_mode` with `auto` before the first message, and the guard
+  leaves a call to Claude Code's own safety check whenever the hook event
+  reports `permission_mode: "auto"`. The list under *Automatic mode* does
+  not apply to such a call. The guard still runs for each call. It denies
+  and asks by the person's `deny` and `ask` rules, allows what an `allow`
+  rule, a remembered grant or an intrinsic read covers, and denies
+  `dangerouslyDisableSandbox`. A call that comes back through `canUseTool`
+  gets a card. Bosun leaves this mode, and its own rules decide again, when
+  the reply to `initialize` reports a version below 2.1.345 or a provider
+  other than `firstParty`, or when Claude Code refuses a call with
+  `auto_mode_no_check_in_session` (notice `claude_review_unavailable`; that
+  one call stays refused). It does not ask for the mode when the Claude
+  settings of the person or the project set `ANTHROPIC_BASE_URL` to a
+  gateway. A Claude Code that refuses the mode, for example because its
+  settings disable it, stays in `acceptEdits`, where Bosun's rules decide.
+  A narrower Bosun mode applies to the next call.
 - **Codex.** For `approval_required` Bosun requests the `read-only`
   command sandbox with `networkAccess: false` and
   `approvalPolicy: "untrusted"`, and launches with built-in web search
@@ -2741,9 +2758,9 @@ coverage cannot be proven, writes, commands, network operations, skills,
 and task spawn, retry, send, cancel and result submission keep their
 existing approval and execution checks.
 
-**Automatic mode.** `auto_edit` works without asking. Codex decides with its
-own sandbox and reviewer where it can (see above). For the other runtimes,
-and for Codex where it can't, `auto_edit` allows edits of
+**Automatic mode.** `auto_edit` works without asking. Codex, Claude Code and
+agy decide with their own review where they have one (see above and §10.5).
+Where they have none, `auto_edit` allows edits of
 files in the project and of temporary files, commands, web access, reads
 and other tools, including managed MCP tools without a rule of their own.
 It still asks about:
@@ -7378,7 +7395,7 @@ command or network confinement.
 ### 10.5 Antigravity CLI (`agy`) over ACP
 
 agy runs only under the `agy_native_default` execution profile (§5.3), as
-agy mode `default`, with `agy acp` over ACP version 1 on stdio, one
+agy mode `default` or, in `auto_edit`, `auto` (Modes), with `agy acp` over ACP version 1 on stdio, one
 process per thread adapter and no further argument: never
 `--dangerously-skip-permissions`, `--process-per-session`, `--sandbox` or
 `--add-dir`. agy is offered as experimental. Bosun configures no
@@ -7610,20 +7627,25 @@ filesystem, command or network confinement for it.
   at once, without a card; every other request gets its card. An edit is
   allowed only for `edit_file` and `write_file`, when each diff shown names the
   file of the input. The grant is checked like any other (Grant integrity).
-  The native mode stays `default`: `auto_edit` changes what Bosun answers,
-  not what agy asks. A writer advertises `auto_edit` for agy in
+  Where the session lists `auto` in `modes.availableModes`, which depends on
+  the account, `auto_edit` runs in that native mode instead: agy reviews its
+  actions itself, every request it still sends gets a card, and
+  `agy_action_not_asked` is not written. When agy does not confirm `auto`,
+  and in `approval_required`, the native mode is `default`. A writer advertises `auto_edit` for agy in
   `permissionCaps` (§11.5); toward a writer that does not, only
   `approval_required` is sent, for a thread or a subtask.
-- **Native mode.** After every open the adapter confirms native mode
-  `default`. When the open reported another mode or none it sends
-  `session/set_mode` and requires its result and a matching mode update;
-  before every prompt the tracked mode must be `default`. On a mode change
+- **Native mode.** After every open the adapter confirms the native mode
+  that fits the thread's mode (Modes). When the open reported another mode
+  or none it sends `session/set_mode` and requires its result and a matching
+  mode update; before every prompt it does so again if the thread's mode
+  changed, and the tracked mode must be the one it set. A change of the
+  thread's mode during a turn reaches agy with the next prompt. On a mode change
   Bosun did not request it stops granting, sends `session/cancel`,
   answers outstanding requests cancelled (`reason: "mode_changed"`),
   writes notice `agy_mode_changed`, closes the process if the turn does
   not end within 10 seconds, and fails the run with `permission_error`.
   The adapter is then closed, so the next prompt opens and confirms
-  `default` again.
+  the mode again.
 - **Rules.** While an applicable `deny` or `ask` rule exists, of any
   scope or tool, agy execution is refused at admission and at every
   handoff (§5.3), and approvals are refused. A rule that takes effect

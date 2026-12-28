@@ -3913,7 +3913,7 @@ impl PermissionPolicyStore {
     }
 
     /// Whether a rule of the person's asks for this action, whatever the mode allows.
-    fn has_ask_rule(&self, action: &ApprovalPolicyAction, context: &PolicyEvalContext) -> bool {
+    pub(crate) fn has_ask_rule(&self, action: &ApprovalPolicyAction, context: &PolicyEvalContext) -> bool {
         self.applicable_rules(context)
             .iter()
             .any(|rule| rule.effect == RuleEffect::Ask && rule_matches(rule, action))

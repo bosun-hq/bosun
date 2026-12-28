@@ -17,7 +17,10 @@ const OPEN_LIMIT: Duration = Duration::from_secs(30);
 const MODE_LIMIT: Duration = Duration::from_secs(5);
 /// Time for the CLI to exit by itself once its input is closed.
 const EXIT_LIMIT: Duration = Duration::from_secs(2);
+/// The CLI's mode in which it asks.
 const NATIVE_MODE: &str = "default";
+/// The CLI's mode in which its own review decides, and asks only about what that leaves open.
+const REVIEWED_MODE: &str = "auto";
 
 pub(super) type Reply = Result<Value, AdapterError>;
 
@@ -162,6 +165,10 @@ pub(super) struct Link {
     integrity: StdMutex<GrantIntegrity>,
     pub native: StdMutex<Native>,
     mode_changed: Notify,
+    /// The mode Bosun put the session into. Any other one the CLI reports is a change nobody asked for.
+    pinned: StdMutex<&'static str>,
+    /// Whether the session offers the CLI's own review. That depends on the account.
+    offers_review: AtomicBool,
     pub session: StdMutex<Option<String>>,
     pub version: StdMutex<Option<String>>,
     halt: StdMutex<Option<Halt>>,
@@ -257,21 +264,45 @@ impl Link {
         if is_set(options, id, value) { Ok(()) } else { Err(outcome::configuration(None, what)) }
     }
 
-    /// Keeps the CLI in the mode in which it asks. A session can come back in another one, or in one the
-    /// CLI does not name.
+    /// Puts the CLI into the mode that fits the thread's: its own review in automatic mode, where the session
+    /// offers one, and otherwise the mode in which it asks. A session can come back in another one, or in one
+    /// the CLI does not name.
     pub(super) async fn pin_mode(&self) -> Result<(), AdapterError> {
+        if self.wants_review() {
+            if self.set_mode(REVIEWED_MODE).await? {
+                return Ok(());
+            }
+            warn!("agy offered its own review and did not turn it on");
+            self.offers_review.store(false, Ordering::SeqCst);
+        }
+        if self.set_mode(NATIVE_MODE).await? { Ok(()) } else { Err(outcome::permission(outcome::MODE)) }
+    }
+
+    fn wants_review(&self) -> bool {
+        self.offers_review.load(Ordering::SeqCst)
+            && guard(&self.hooks).interaction_ctx.as_ref().is_some_and(|ctx| self.is_automatic(ctx))
+    }
+
+    /// Whether the thread's mode has changed since the CLI's was set.
+    pub(super) fn needs_other_mode(&self) -> bool {
+        *guard(&self.pinned) != if self.wants_review() { REVIEWED_MODE } else { NATIVE_MODE }
+    }
+
+    /// Whether the CLI confirmed the mode.
+    async fn set_mode(&self, mode: &'static str) -> Result<bool, AdapterError> {
+        *guard(&self.pinned) = mode;
         if self.in_native_mode() {
-            return Ok(());
+            return Ok(true);
         }
         let session = guard(&self.session).clone();
         self.configuring.store(true, Ordering::SeqCst);
-        let set = self.request("session/set_mode", json!({ "sessionId": session, "modeId": NATIVE_MODE })).await;
+        let set = self.request("session/set_mode", json!({ "sessionId": session, "modeId": mode })).await;
         let confirmed = tokio::time::timeout(MODE_LIMIT, async {
             loop {
                 let changed = self.mode_changed.notified();
                 tokio::pin!(changed);
                 changed.as_mut().enable();
-                if guard(&self.native).mode.as_deref() == Some(NATIVE_MODE) {
+                if self.in_native_mode() {
                     break;
                 }
                 changed.await;
@@ -281,13 +312,13 @@ impl Link {
         self.configuring.store(false, Ordering::SeqCst);
         match set {
             Err(error @ AdapterError::Rpc { code: Some(-32000), .. }) => Err(outcome::classify(error, false)),
-            _ if confirmed => Ok(()),
-            _ => Err(outcome::permission(outcome::MODE)),
+            _ => Ok(confirmed),
         }
     }
 
+    /// Whether the CLI is in the mode Bosun put it into.
     pub(super) fn in_native_mode(&self) -> bool {
-        guard(&self.native).mode.as_deref() == Some(NATIVE_MODE)
+        guard(&self.native).mode.as_deref() == Some(*guard(&self.pinned))
     }
 
     pub(super) fn data_dir(&self) -> Option<PathBuf> {
@@ -310,11 +341,21 @@ impl Link {
         self.rules_apply().then_some(Halt::Rules)
     }
 
-    /// Whether the thread's mode lets a call run without asking the person, by the rules the other runtimes
-    /// follow. Without `auto_edit` every request gets a card.
-    fn runs_by_mode(&self, ctx: &RuntimeInteractionCtx, action: &ApprovalPolicyAction) -> bool {
+    fn is_automatic(&self, ctx: &RuntimeInteractionCtx) -> bool {
         let mode = ctx.permissions.thread_mode(&self.thread_id).unwrap_or(ctx.mode);
         PermissionMode::AutoEdit.within_cap(PermissionMode::strictest(mode, ctx.permissions.mode_cap()))
+    }
+
+    /// The CLI's own review decides in this session.
+    fn is_reviewed(&self) -> bool {
+        *guard(&self.pinned) == REVIEWED_MODE
+    }
+
+    /// Whether Bosun answers a request for the person, by the rules of automatic mode. Without `auto_edit` every
+    /// request gets a card, and so does what the CLI's own review left open.
+    fn runs_by_mode(&self, ctx: &RuntimeInteractionCtx, action: &ApprovalPolicyAction) -> bool {
+        self.is_automatic(ctx)
+            && !self.is_reviewed()
             && ctx.permissions.evaluate(PermissionMode::AutoEdit, action, &self.policy_scope(ctx)) == RuleEffect::Allow
     }
 
@@ -537,6 +578,11 @@ impl Link {
         let mode = result.pointer("/modes/currentModeId").and_then(Value::as_str);
         let mut native = guard(&self.native);
         native.observe(options);
+        let offered = result.pointer("/modes/availableModes").and_then(Value::as_array);
+        self.offers_review.store(
+            offered.is_some_and(|modes| modes.iter().any(|mode| mode["id"] == REVIEWED_MODE)),
+            Ordering::SeqCst,
+        );
         if let Some(mode) = mode.or_else(|| option_value(options, "mode")) {
             native.mode = Some(mode.to_owned());
         }
@@ -605,7 +651,7 @@ impl Link {
         let before = guard(&self.native).mode.replace(mode.to_owned());
         self.mode_changed.notify_waiters();
         // What a process still says while it is being closed stops nothing: the next open checks the mode again.
-        if mode != NATIVE_MODE && before.as_deref() != Some(mode) && guard(&self.session).is_some() && self.is_alive() {
+        if mode != *guard(&self.pinned) && before.as_deref() != Some(mode) && guard(&self.session).is_some() && self.is_alive() {
             self.stop(Halt::Drift).await;
         }
     }
@@ -639,9 +685,12 @@ impl Link {
         }
     }
 
-    /// Whether Bosun would have let the call run without asking.
+    /// Whether the thread's mode lets the call run without asking.
     fn would_run(&self, merged: &Value) -> bool {
         let Some(ctx) = guard(&self.hooks).interaction_ctx.clone() else { return false };
+        if self.is_reviewed() && self.is_automatic(&ctx) {
+            return true;
+        }
         let root = ctx.project_root.as_deref().unwrap_or(&self.cwd);
         let (policy, ..) = build_acp_policy_and_binding(merged, &self.cwd, root, ctx.project_id.as_deref());
         self.runs_by_mode(&ctx, &policy)
@@ -1218,6 +1267,8 @@ impl AcpProcess {
             integrity: Default::default(),
             native: Default::default(),
             mode_changed: Notify::new(),
+            pinned: StdMutex::new(NATIVE_MODE),
+            offers_review: AtomicBool::new(false),
             session: Default::default(),
             version: Default::default(),
             halt: Default::default(),

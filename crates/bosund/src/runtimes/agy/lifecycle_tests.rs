@@ -35,11 +35,16 @@ struct Fixture {
 
 impl Fixture {
     fn new(cases: &str) -> Self {
+        Self::with_first("", cases)
+    }
+
+    /// `first` is asked before the CLI's usual answers.
+    fn with_first(first: &str, cases: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         // Without links, as the project of a thread is. macOS reaches its temporary files through one.
         let root = dir.path().canonicalize().unwrap();
         let stub = root.join("agy");
-        crate::test_program::write(&stub, format!("{HELPERS}{cases}\n  esac\ndone\n")).unwrap();
+        crate::test_program::write(&stub, format!("{}{cases}\n  esac\ndone\n", HELPERS.replace("  case \"$line\" in\n", &format!("  case \"$line\" in\n{first}\n")))).unwrap();
         let permissions =
             Arc::new(PermissionPolicyStore::open(dir.path(), "dev", PermissionMode::FullAccess).unwrap());
         let broker = Arc::new(InteractionBroker::new("dev", Some(Arc::clone(&permissions))));
