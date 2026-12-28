@@ -11,7 +11,7 @@
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
-use tracing::{error, warn};
+use tracing::error;
 
 use crate::crypto::{
     b64u, build_frame, build_record, from_b64u_fixed, genesis_hash, hkdf_sha256, thread_id_of,
@@ -23,7 +23,6 @@ use crate::identity_ext::{commit_thread_key, CommittedKey, DeviceList};
 use crate::thread_grants::{is_exposed, rotation_record, ThreadKey};
 use crate::snapshots::Position;
 use crate::protocol::{FrameBody, FrameCounter, RecordBody};
-use crate::thread_ops::BlobReference;
 use crate::upgrade::DirectRouteTarget;
 
 /// Records copied before other threads get a turn to write.
@@ -150,7 +149,7 @@ impl EngineShared {
             for original in originals {
                 while shared.copy_next_records(&original) {}
             }
-            shared.upload_copied_blobs();
+            shared.send_blobs(true);
         });
     }
 
@@ -282,6 +281,9 @@ impl EngineShared {
                 copy.seq += 1;
                 copy.last_hash = hash;
                 self.uplink_pump(&copy.id);
+                if !blobs.is_empty() {
+                    self.send_blobs(false);
+                }
                 true
             }
             Err(err) => {
@@ -317,7 +319,6 @@ impl EngineShared {
         } else {
             while self.copy_page(attached, original, state) {}
         }
-        self.upload_copied_blobs();
     }
 
     pub(crate) fn copy_frame(&self, original: &str, frame: &FrameBody) {
@@ -532,41 +533,6 @@ impl EngineShared {
                 }
             }
         }
-    }
-
-    /// Files of local threads are only on this machine. A file that cannot be sent waits for the next
-    /// record with a file, or the next session.
-    fn upload_copied_blobs(&self) {
-        let pending = match self.events.unsent_blobs() {
-            Ok(pending) if !pending.is_empty() => pending,
-            Ok(_) => return,
-            Err(err) => return error!(error = %err, "failed to read files for the account"),
-        };
-        let (Some(backend), Ok(runtime)) =
-            (self.blob_backend.lock().unwrap().clone(), tokio::runtime::Handle::try_current())
-        else {
-            return;
-        };
-        let events = Arc::clone(&self.events);
-        runtime.spawn(async move {
-            for (thread, blob) in pending {
-                let Ok(reference) = serde_json::from_str::<BlobReference>(&blob) else {
-                    let _ = events.remove_unsent_blob(&thread, &blob);
-                    continue;
-                };
-                match backend.publish_local_blob(&thread, &reference).await {
-                    Ok(()) => {
-                        let _ = events.remove_unsent_blob(&thread, &blob);
-                    }
-                    Err(err) => {
-                        warn!(%thread, code = err.code(), "a file of a local thread did not reach the account");
-                        if err.is_retryable() {
-                            return;
-                        }
-                    }
-                }
-            }
-        });
     }
 }
 

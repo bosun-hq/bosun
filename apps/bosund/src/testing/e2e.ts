@@ -24,7 +24,7 @@ import { Store } from "../../../api/src/store.ts";
 import { FakeRuntimeAdapter } from "../adapters/fake.ts";
 import { Bosund, type BosundOptions } from "../bosund.ts";
 import { bosunPaths, ensureHome } from "../config.ts";
-import { isFileOperation, resultFrameId } from "../files/results.ts";
+import { type FileOperation, isFileOperation, resultFrameId } from "../files/results.ts";
 import { SqliteEventLog } from "../eventlog.ts";
 import { profilesEnforced } from "../profile-enforcement.ts";
 import { MachineIdentity } from "../identity.ts";
@@ -238,10 +238,12 @@ export class TestClient {
       const op = typeof replyTo === "string" && this.outstanding.get(replyTo);
       if (!op || typeof replyTo !== "string") throw new ProtocolError("invalid", "unexpected result");
       const request = { from: this.keys.device, to: this.machine.device, id: replyTo };
-      if (isFileOperation(op) || op === "read_ref" || op === CAPTURE_REF) this.list.acceptCheckpoint(body.ckpt);
+      // Only the Rust daemon knows the last one.
+      const framed = isFileOperation(op) || op === "fs.readAttachment";
+      if (framed || op === "read_ref" || op === CAPTURE_REF) this.list.acceptCheckpoint(body.ckpt);
       if (body.op === "result_frame") {
-        if (!isFileOperation(op) || typeof body.seq !== "number" || !Number.isSafeInteger(body.seq) || body.seq < 0 ||
-            env.id !== resultFrameId(request, op, body.seq)) throw new ProtocolError("invalid", "frame id");
+        if (!framed || typeof body.seq !== "number" || !Number.isSafeInteger(body.seq) || body.seq < 0 ||
+            env.id !== resultFrameId(request, op as FileOperation, body.seq)) throw new ProtocolError("invalid", "frame id");
       } else {
         const result = parseCommandResult(body);
         if (env.id !== resultCommandId(request)) throw new ProtocolError("invalid", "result id");
@@ -425,7 +427,8 @@ export interface Fixture {
   createThread(runtime?: string, extra?: Record<string, unknown>): Promise<string>;
   /** Wait until the client holds the key of `thread`, then subscribe. */
   follow(thread: string): Promise<void>;
-  restartRelay(duringOutage?: () => Promise<void>): Promise<void>;
+  /** `changed`: options that the deployment has from now on. */
+  restartRelay(duringOutage?: () => Promise<void>, changed?: Partial<RelayOptions>): Promise<void>;
   cleanup(): Promise<void>;
 }
 
@@ -613,7 +616,8 @@ export async function fixture({ signedRelay = false, activatedAccountKey = false
       if (opts.waitForDrain) await until(() => logs.filter((l) => l.startsWith("mailbox drained")).length > drained, 3000, "mailbox drained");
       return { bosund, store, identity };
     },
-    async restartRelay(duringOutage) {
+    async restartRelay(duringOutage, changed) {
+      if (changed) Object.assign(relayOptions, changed);
       await relay.stop();
       try {
         await duringOutage?.();

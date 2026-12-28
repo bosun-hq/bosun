@@ -127,6 +127,7 @@ fn without_timeline(detail: &ThreadDetailView) -> ThreadDetailView {
         run_usage,
         item_runtimes,
         turns,
+        attachments_ready,
         // A window gets only what follows from the first two, and nothing of the third.
         item_runs: _,
         run_runtimes: _,
@@ -146,6 +147,7 @@ fn without_timeline(detail: &ThreadDetailView) -> ThreadDetailView {
         run_usage: run_usage.clone(),
         item_runtimes: item_runtimes.clone(),
         turns: turns.clone(),
+        attachments_ready: *attachments_ready,
         item_runs: HashMap::new(),
         run_runtimes: HashMap::new(),
         attachment_refs: HashMap::new(),

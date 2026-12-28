@@ -3000,7 +3000,7 @@ fn remove_dir_no_follow(parent_dir: &Path, child_name: &str) -> Result<(), &'sta
 
 /// Official §5.6 framed file operations (`apps/bosund/src/files/results.ts:isFileOperation`).
 pub fn is_framed_file_op(op: &str) -> bool {
-    matches!(op, "fs.listTree" | "fs.readFile" | "fs.readBlob")
+    matches!(op, "fs.listTree" | "fs.readFile" | "fs.readBlob" | "fs.readAttachment")
 }
 
 /// Returns `true` for all file browser, search, and Git status/diff operations handled by
@@ -3011,6 +3011,7 @@ pub fn is_file_op(op: &str) -> bool {
         "fs.listTree"
             | "fs.readFile"
             | "fs.readBlob"
+            | "fs.readAttachment"
             | "fs.search"
             | "fs.gitStatus"
             | "fs.gitDiff"
@@ -3028,7 +3029,7 @@ pub struct FileRequest {
     pub path: String,
 }
 
-/// Validates a §5.6 framed file request (`fs.listTree`, `fs.readFile`, `fs.readBlob`).
+/// Validates a §5.6 framed file request (`fs.listTree`, `fs.readFile`, `fs.readBlob`, `fs.readAttachment`).
 pub fn parse_file_request(body: &Value) -> Result<FileRequest, &'static str> {
     let map = body.as_object().ok_or("invalid")?;
     let op = map.get("op").and_then(Value::as_str).ok_or("invalid")?;
@@ -3602,12 +3603,24 @@ pub fn prepare_file_result(
         }
         _ => return Err("invalid"),
     };
+    Ok(frame_file_result(&request.op, format, truncated, &payload, from, to, cmd_id))
+}
 
+/// Splits what was read into the frames of a §5.6 reply.
+pub fn frame_file_result(
+    op: &str,
+    format: &'static str,
+    truncated: bool,
+    payload: &[u8],
+    from: &str,
+    to: &str,
+    cmd_id: &str,
+) -> PreparedFileResult {
     let mut frames = Vec::new();
     let mut hasher = Sha256::new();
     let mut total_bytes = 0usize;
     for (seq, chunk) in payload.chunks(FILE_BLOB_CHUNK_SIZE).enumerate() {
-        let id = result_frame_id(from, to, cmd_id, &request.op, seq);
+        let id = result_frame_id(from, to, cmd_id, op, seq);
         hasher.update(chunk);
         total_bytes += chunk.len();
         frames.push(PreparedResultFrame {
@@ -3622,7 +3635,7 @@ pub fn prepare_file_result(
         });
     }
     let digest = b64u(&hasher.finalize());
-    Ok(PreparedFileResult {
+    PreparedFileResult {
         blob: FileBlobManifest {
             format: format.to_owned(),
             count: frames.len(),
@@ -3631,7 +3644,7 @@ pub fn prepare_file_result(
         },
         file: FileResultMeta { truncated },
         frames,
-    })
+    }
 }
 
 #[inline]

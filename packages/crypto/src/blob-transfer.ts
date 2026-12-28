@@ -108,6 +108,11 @@ export class BlobTransfer {
     this.storageState = "unavailable";
   }
 
+  /** The relay said when it welcomed this device that it stores files. */
+  markStorageAvailable(): void {
+    this.storageState = "available";
+  }
+
   resetStorageAvailability(): void {
     this.storageState = "unknown";
   }
@@ -115,7 +120,8 @@ export class BlobTransfer {
   /**
    * Zero-side-effect probe using `blob_touch` with an empty list:
    * - Servers with S3_BUCKET reply `blob_touched` -> "available"
-   * - Servers without S3_BUCKET reply `{ t: "error", code: "unknown_type" }` -> "unavailable"
+   * - Servers without S3_BUCKET reply `rejected` with `storage_unavailable`, and before 0.1.8
+   *   `{ t: "error", code: "unknown_type" }` -> "unavailable"
    * - Offline/timeout -> "unknown" (does not cache permanent refusal)
    */
   async probeStorageAvailable(deadline?: AbortSignal): Promise<ServerBlobStorageState> {
@@ -300,15 +306,20 @@ export class BlobTransfer {
   /** Call from the socket's message handler before routing unrelated replies. */
   receive(msg: Record<string, unknown>): boolean {
     if (msg.v !== 0 || typeof msg.t !== "string") return false;
-    // Account server without S3_BUCKET replies `{ v: 0, t: "error", code: "unknown_type" }` without `id`.
+    // An account server before 0.1.8 without S3_BUCKET replies `{ v: 0, t: "error", code: "unknown_type" }` without `id`.
     // Only consume untagged `unknown_type` for explicit `probeStorageAvailable()` calls so unrelated
-    // protocol errors (e.g. push registration) during normal uploads are never swallowed or misattributed.
+    // protocol errors (e.g. push registration) during normal transfers are never swallowed or misattributed.
     if (msg.t === "error" && msg.code === "unknown_type" && msg.id === undefined) {
+      if (this.storageState === "available") return false;
       const probes: [string, Exchange][] = [];
       for (const entry of this.pending) {
         if (entry[1].probing) probes.push(entry);
       }
-      if (probes.length === 0) return false;
+      if (probes.length === 0) {
+        // It may be the answer to a transfer. Asking tells, and the transfer goes on until then.
+        if (this.pending.size > 0) void this.endWithoutStorage();
+        return false;
+      }
       this.storageState = "unavailable";
       const err = new BlobStorageUnavailableError();
       for (const [id, exchange] of probes) {
@@ -333,6 +344,12 @@ export class BlobTransfer {
     else if (exchange.expected.includes(msg.t)) exchange.resolve(msg);
     else return false;
     return true;
+  }
+
+  /** Ends what waits for an answer, once the server says that it has no storage. */
+  private async endWithoutStorage(): Promise<void> {
+    if (await this.probeStorageAvailable() !== "unavailable") return;
+    for (const exchange of this.pending.values()) exchange.reject(new BlobStorageUnavailableError());
   }
 
   disconnect(): void {
@@ -418,6 +435,12 @@ export class ThreadBlobTransfers {
     return this.legacy.probeStorageAvailable(deadline);
   }
 
+  /** What the relay said about its storage when it welcomed this device. Earlier versions say nothing about having none. */
+  noteStorage(available: boolean): void {
+    if (available) this.legacy.markStorageAvailable();
+    else this.legacy.markStorageUnavailable();
+  }
+
   resetStorageAvailability(): void {
     this.legacy.resetStorageAvailability();
     for (const transfer of this.active.keys()) transfer.resetStorageAvailability();
@@ -484,6 +507,7 @@ export class ThreadBlobTransfers {
   }
 
   private async read(thread: string, run: (transfer: BlobTransfer) => Promise<Uint8Array>): Promise<Uint8Array> {
+    if (this.storageAvailability() === "unavailable") throw new BlobStorageUnavailableError();
     if (this.enabled()) {
       const generation = this.generation;
       try {
@@ -511,6 +535,7 @@ export class ThreadBlobTransfers {
     if (!this.enabled() || this.active.size >= 32) throw unavailable();
     const transfer: BlobTransfer = new BlobTransfer(this.url, message =>
       this.active.has(transfer) && this.enabled() && this.send({ ...message, thread }), this.request, this.options);
+    if (this.legacy.storageAvailability() === "available") transfer.markStorageAvailable();
     this.active.set(transfer, thread);
     try {
       const result = await run(transfer);

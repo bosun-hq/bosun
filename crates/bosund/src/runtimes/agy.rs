@@ -785,15 +785,12 @@ fn build_acp_policy_and_binding(
                 .or_else(|| raw_input.get("command"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            let place = crate::runtimes::risky_command::Place { cwd, project: project_root };
             let pa = ApprovalPolicyAction {
                 kind: Some(ActionKind::Command),
                 tool: "Bash".to_owned(),
                 shell_segments: parse_shell_command_segments(cmd),
-                needs_person: cmd.is_empty()
-                    || crate::runtimes::risky_command::needs_person(
-                        cmd,
-                        &crate::runtimes::risky_command::Place { cwd, project: project_root },
-                    ),
+                needs_person: cmd.is_empty() || crate::runtimes::risky_command::needs_person(cmd, &place),
                 ..Default::default()
             };
             let summary = if cmd.is_empty() {
@@ -805,6 +802,7 @@ fn build_acp_policy_and_binding(
                 "command": { "shell": cmd },
                 "cwd": cwd_str,
                 "rawInput": raw_input,
+                "effects": crate::runtimes::risky_command::card_effects(&json!(cmd), &place),
             });
             (pa, ApprovalType::Command, "Bash".to_owned(), summary, detail)
         } else if raw_kind == Some("edit")

@@ -1,4 +1,4 @@
-import type { ApprovalItem, ApprovalTask } from "../types.ts";
+import type { ApprovalEffects, ApprovalItem, ApprovalTask } from "../types.ts";
 import type { MachineNameOf } from "./daemon-text.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./runtime-visibility.ts";
 
@@ -20,9 +20,35 @@ function readTask(raw: unknown, nameOf: MachineNameOf): ApprovalTask | null {
   return { text: raw.text, where: where.filter(Boolean) };
 }
 
-/** What a tool approval would run: the subtasks of one of Bosun's own tools, or a tool with its input. */
-export function approvalDetails(data: Record<string, unknown>, nameOf: MachineNameOf): Pick<ApprovalItem, "tasks" | "tool"> {
+/** The codes of the machine, and the file each is about. */
+const WHY: Record<string, (target: string) => string> = {
+  administrator: () => "会以管理员身份运行",
+  credentials: target => `会读到登录凭据或密钥${target}`,
+  protected_settings: target => `会改动受保护的设置，或不能确定只是读取${target}`,
+  outside_project: target => `会写到项目以外${target}`,
+  unknown_target: target => `不能确定会写到哪里${target}`,
+  deletes_outside: target => `会删除项目以外或受保护的内容${target}`,
+  publishes: () => "会把提交推送到远程仓库",
+  unknown_script: target => `会运行事先读不到内容的脚本${target}`,
+  system: () => "会改动磁盘或关闭这台电脑",
+  stops_bosun: () => "会停止 Bosun",
+};
+
+function readEffects(raw: unknown): ApprovalEffects | undefined {
+  if (!isObject(raw)) return undefined;
+  const files = (value: unknown) => Array.isArray(value) ? value.filter((file): file is string => typeof file === "string" && file !== "") : [];
+  const why = typeof raw.why === "string" && Object.hasOwn(WHY, raw.why)
+    ? WHY[raw.why]!(typeof raw.target === "string" && raw.target ? `：${raw.target}` : "") : undefined;
+  return { ...(why ? { why } : {}), reads: files(raw.reads), writes: files(raw.writes), deletes: files(raw.deletes), more: raw.more === true };
+}
+
+/** What a tool approval would run: the subtasks of one of Bosun's own tools, or a tool with its input. For a command, what it does to files. */
+export function approvalDetails(data: Record<string, unknown>, nameOf: MachineNameOf): Pick<ApprovalItem, "tasks" | "tool" | "effects"> {
   const { action } = data;
+  if (data.type === "command") {
+    const effects = readEffects(data.effects);
+    return effects ? { effects } : {};
+  }
   if (data.type !== "tool" || !isObject(action) || typeof action.name !== "string") return {};
   const server = typeof action.server === "string" ? action.server : "";
   const input = isObject(action.input) ? action.input : {};

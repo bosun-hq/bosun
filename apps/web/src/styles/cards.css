@@ -22,6 +22,14 @@
 .ask__error { font-size: 12px; line-height: 16px; color: var(--danger); }
 .ask__mono { font-family: var(--font-mono); font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
 .ask__code { min-width: 0; padding: 8px 10px; border-radius: 8px; background: var(--fill-weak); color: var(--title); font-family: var(--font-mono); font-size: 13px; line-height: 18px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.ask__code--command { max-height: min(44vh, 420px); overflow-y: auto; overscroll-behavior: contain; }
+.ask__code--command:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+.ask-effects { display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: 12px; line-height: 18px; color: var(--subtitle); }
+.ask-effects__why { display: flex; align-items: flex-start; gap: 6px; color: var(--warning-fg); overflow-wrap: anywhere; }
+.ask-effects__why > svg { flex-shrink: 0; margin-top: 2px; }
+.ask-effects dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 10px; margin: 0; }
+.ask-effects dt { color: var(--description); }
+.ask-effects dd { margin: 0; font-family: var(--font-mono); color: var(--title); overflow-wrap: anywhere; }
 .ask__box { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 10px 12px; border-radius: 10px; background: var(--fill-weak); }
 .ask__row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
 .ask__row > .ask__space { flex: 1; }

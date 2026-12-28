@@ -457,6 +457,7 @@ interface RustThreadDetail {
   contextLimitTokens?: number;
   runUsage?: { id: string; tsMs: number; input: number; cachedInput: number; output: number; costMicros?: number | null }[];
   changedFiles?: string[];
+  attachmentsReady?: number;
   /** The agents of the items that the thread's current agent did not write. */
   itemRuntimes?: Record<string, string>;
   /** The run of each message, and whether the person began it with that message. */
@@ -2001,7 +2002,7 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
           state,
           ...(hosts.length > 0 ? { hosts } : {}),
           ...(grants.length > 0 ? { grants } : {}),
-          ...approvalDetails({ type: rawType, action: raw.action }, this.machineNameOf),
+          ...approvalDetails({ type: rawType, action: raw.action, effects: raw.effects }, this.machineNameOf),
           ...(approvalDiffs.length > 0 ? { diffs: approvalDiffs } : {}),
           ...(receipt ? { receipt } : {}),
           ts,
@@ -2286,6 +2287,7 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
         : {}),
       ...(mergedChangedFiles.length > 0 ? { changedFiles: mergedChangedFiles } : {}),
       ...(fileDiffs.length > 0 ? { fileDiffs } : {}),
+      ...(detail.attachmentsReady ? { attachmentsReady: detail.attachmentsReady } : {}),
     };
   }
 

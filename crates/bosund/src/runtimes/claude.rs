@@ -1058,6 +1058,7 @@ fn build_claude_policy_and_binding(
                     }
                 }
             }
+            let place = crate::runtimes::risky_command::Place { cwd, project: project_root };
             let action = json!({
                 "command": { "shell": cmd },
                 "cwd": cwd_str,
@@ -1067,10 +1068,7 @@ fn build_claude_policy_and_binding(
                 kind: Some(ActionKind::Command),
                 tool: "Bash".to_owned(),
                 shell_segments: parse_shell_command_segments(cmd),
-                needs_person: crate::runtimes::risky_command::needs_person(
-                    cmd,
-                    &crate::runtimes::risky_command::Place { cwd, project: project_root },
-                ),
+                needs_person: crate::runtimes::risky_command::needs_person(cmd, &place),
                 ..Default::default()
             };
             let summary = if cmd.is_empty() {
@@ -1082,6 +1080,7 @@ fn build_claude_policy_and_binding(
                 "command": { "shell": cmd },
                 "cwd": cwd_str,
                 "input": input,
+                "effects": crate::runtimes::risky_command::card_effects(&json!(cmd), &place),
             });
             (pa, ApprovalType::Command, action, summary, detail)
         }

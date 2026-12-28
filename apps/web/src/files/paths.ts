@@ -1,8 +1,14 @@
-import type { BosunDataSource, FileNode, ThreadSnapshot, ThreadSummary } from "@bosun/client-core";
+import { inScratchFolder, type BosunDataSource, FileNode, ThreadSnapshot, ThreadSummary } from "@bosun/client-core";
 
 /** Whether the files of the thread's project can be read here. */
 export const canBrowseFiles = (source: BosunDataSource | undefined, { location }: ThreadSummary): boolean =>
   Boolean(source?.listFiles && source.readFile && location.projectId && location.workspaceMode !== "scratch" && !location.machineRemoved);
+
+/** Whether a link of the thread can open a file that its agent wrote. A thread without a project has a folder of its own, which only its messages lead to: it is no project to look around in. */
+export const canOpenLinkedFiles = (source: BosunDataSource | undefined, summary: ThreadSummary): boolean =>
+  canBrowseFiles(source, summary) || Boolean(source?.readFile && isScratch(summary) && !summary.location.machineRemoved);
+
+export const isScratch = ({ location }: ThreadSummary): boolean => location.workspaceMode === "scratch";
 
 /** A path that a tool or a change recorded, from the project's folder. Nothing for a path outside of it. */
 export function pathInProject(path: string, root: string): string | undefined {
@@ -28,6 +34,12 @@ export function linkedFile(href: string, root: string, folder = ""): { path: str
   }
   if (/^[a-z][a-z\d+.-]*:/i.test(written) || written.startsWith("//")) return;
   let path: string | undefined = written;
+  // A machine names its folder for a thread without a project only by this word.
+  const own = inScratchFolder(written);
+  if (own !== undefined) {
+    written = own;
+    folder = "";
+  }
   if (!written.startsWith("/")) {
     const parts: string[] = [];
     for (const part of `${folder}/${written}`.split("/")) {

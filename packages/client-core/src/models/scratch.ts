@@ -5,6 +5,9 @@ import type { RemovalFailure } from "./project-removal.ts";
 export type { ScratchDirectory };
 
 /** At the limit the machine stops counting, so the size is at least this much. */
+/** The path in the scratch folder of a thread that a message names. Undefined for any other path. */
+export const inScratchFolder = (path: string): string | undefined => path.startsWith("[scratch]/") ? path.slice("[scratch]/".length) : undefined;
+
 export const scratchAtLimit = (bytes: number | null): boolean => bytes !== null && bytes >= MAX_SCRATCH_BYTES;
 
 export function scratchSizeText(bytes: number | null): string {

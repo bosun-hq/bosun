@@ -3,7 +3,7 @@ import { canonicalBytes, sha256 } from "@bosun/crypto";
 import { base32 } from "@bosun/identity";
 import { b64u, commandDigest, fromB64u, parseCommandResult, ProtocolError, resultCommandId, type CommandEnvelope, type CommandRef } from "@bosun/protocol";
 
-export type FileOperation = "fs.listTree" | "fs.readFile" | "fs.readBlob";
+export type FileOperation = "fs.listTree" | "fs.readFile" | "fs.readBlob" | "fs.readAttachment";
 export type FileRequest = { op: FileOperation; thread: string; epoch: number; path: string };
 type Format = "tree" | "utf8" | "binary" | "blob";
 type Manifest = { format: Format; count: number; bytes: number; sha256: string; truncated: boolean };
@@ -15,6 +15,7 @@ const rules = {
   "fs.listTree": { limit: 4 * 1024 * 1024, formats: ["tree"] },
   "fs.readFile": { limit: 1024 * 1024, formats: ["utf8", "binary"] },
   "fs.readBlob": { limit: 32 * 1024 * 1024, formats: ["blob"] },
+  "fs.readAttachment": { limit: 32 * 1024 * 1024, formats: ["blob"] },
 } satisfies Record<FileOperation, { limit: number; formats: Format[] }>;
 
 const encoder = new TextEncoder();

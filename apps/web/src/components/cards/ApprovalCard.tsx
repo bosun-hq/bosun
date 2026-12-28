@@ -11,7 +11,7 @@ import {
 import { DiffView } from "../DiffView.tsx";
 import { Icon } from "../Icon.tsx";
 import { Menu } from "../Menu.tsx";
-import { Button, Modal } from "../kit.tsx";
+import { Button, CopyButton, Modal } from "../kit.tsx";
 import { Card, CardError, Choice, errorText, Kbd, useSettled } from "./Card.tsx";
 
 /** What 本线程不再询问 changes, and whether it can be turned on from here. */
@@ -31,7 +31,7 @@ const FOLD_CHARS = 480;
 const CONFIRM_MS = 20_000;
 
 const SCOPES: Record<ApprovalScopeName, { decision: ApprovalDecision; title: string; note: string; place: string; receipt: string }> = {
-  session: { decision: "approve_session", title: "本次会话总是允许", note: "仅记住本会话内的这一个精确操作", place: "本会话", receipt: "（本会话）" },
+  session: { decision: "approve_session", title: "本会话记住这条操作", note: "只对本会话里完全相同的操作生效，换一条命令仍会询问", place: "本会话", receipt: "（本会话）" },
   project: { decision: "approve_project", title: "本项目总是允许", note: "仅记住此项目内的这一个精确操作，可撤销", place: "此项目", receipt: "（始终 · 此项目）" },
   machine: { decision: "approve_machine", title: "本机总是允许", note: "仅记住这台机器上的这一个精确操作，可撤销", place: "这台机器", receipt: "（始终 · 这台机器）" },
 };
@@ -184,6 +184,24 @@ function DispatchScope({ id, scope }: { id: string; scope: ApprovalScopeSummary 
   );
 }
 
+const listed = (files: string[]) => files.join("、");
+
+/** What a command does, in a few lines above its text. */
+function CommandEffects({ item }: { item: ApprovalItem }) {
+  const { effects } = item;
+  if (!effects) return null;
+  const { why, reads, writes, deletes, more } = effects;
+  const rows = ([["读取", reads], ["写入", writes], ["删除", deletes]] as const).filter(([, files]) => files.length > 0);
+  if (!why && rows.length === 0) return null;
+  return (
+    <div className="ask-effects" data-testid={`command-effects:${item.id}`}>
+      {why && <p className="ask-effects__why"><Icon name="shield" size={14} /><span>需要确认：{why}</span></p>}
+      {rows.length > 0 && <dl>{rows.map(([what, files]) => <React.Fragment key={what}><dt>{what}</dt><dd>{listed(files)}</dd></React.Fragment>)}</dl>}
+      {more && <p>还会运行其他程序，它们会改动哪些文件从命令里看不出来。</p>}
+    </div>
+  );
+}
+
 /** What is being approved. `whole` is for a request that was decided: only the exact action. */
 function ApprovalBody({ item, place, shownCommand, whole = false }: { item: ApprovalItem; place?: string | undefined; shownCommand?: string; whole?: boolean }) {
   const { tool } = item;
@@ -192,8 +210,16 @@ function ApprovalBody({ item, place, shownCommand, whole = false }: { item: Appr
     <>
       {item.type === "command" ? (
         <>
-          {!whole && <p>想在{place ? ` ${place} ` : ""}执行</p>}
-          {item.command && <div className="ask__code" data-testid={`approval-command:${item.id}`}>{shownCommand ?? item.command}</div>}
+          <div className="ask__row">
+            {!whole && <span>想在{place ? ` ${place} ` : ""}执行</span>}
+            <span className="ask__space" />
+            {item.command && <CopyButton inline text={item.command} name="复制完整命令" testId={`copy-command:${item.id}`} />}
+          </div>
+          {!whole && <CommandEffects item={item} />}
+          {item.command && (
+            // It scrolls by itself, so that the buttons stay in reach. The keyboard has to get there too.
+            <div className="ask__code ask__code--command" tabIndex={0} role="region" aria-label="完整命令" data-testid={`approval-command:${item.id}`}>{shownCommand ?? item.command}</div>
+          )}
         </>
       ) : item.type === "tool" && tool && !ownTool(item) ? (
         <div className="ask__lead">
@@ -312,7 +338,8 @@ function OpenApproval({ item, highlighted, onApprove, machine, runtime, place, o
   const [sending, setSending] = useState<Pressed>();
   const inFlight = useRef(false);
   const [error, setError] = useState<string>();
-  const [unfolded, setUnfolded] = useState(false);
+  // All of it is there from the start. Who folds it has to open it again before they approve.
+  const [unfolded, setUnfolded] = useState(true);
   const [menu, setMenu] = useState(false);
   const [scope, setScope] = useState<ApprovalScopeName>();
   const [fullOpen, setFullOpen] = useState(false);
@@ -399,7 +426,7 @@ function OpenApproval({ item, highlighted, onApprove, machine, runtime, place, o
             <div className="ask__row">
               <Choice
                 testId={`remember-confirm:${id}`} label={face(SCOPES[scope].decision, "确认", "正在批准…")} variant="primary" compact
-                busy={sending === SCOPES[scope].decision} disabled={locked || !scopeSettled} onClick={() => send(SCOPES[scope].decision)}
+                busy={sending === SCOPES[scope].decision} disabled={locked || folded || !scopeSettled} onClick={() => send(SCOPES[scope].decision)}
               />
               <Choice testId={`remember-cancel:${id}`} label="取消" variant="tertiary" compact disabled={sending !== undefined} onClick={() => setScope(undefined)} />
             </div>

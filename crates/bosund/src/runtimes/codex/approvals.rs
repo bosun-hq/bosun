@@ -78,6 +78,8 @@ struct Card {
     command: Option<Value>,
     changes: Option<Value>,
     exact_key: Option<String>,
+    /// What the card says about a command besides its text.
+    effects: Value,
 }
 
 impl ApprovalRequests {
@@ -89,9 +91,14 @@ impl ApprovalRequests {
         self.reply(json!({ "decision": decision })).await;
     }
 
+    /// Codex's reviewer already decided what automatic mode does alone, and left this to the person.
+    fn is_left_to_person(&self) -> bool {
+        self.rpc.reviewed.load(Ordering::SeqCst) && canonical_permission_mode(self.mode) == PermissionMode::AutoEdit
+    }
+
     fn evaluate(&self, ctx: &RuntimeInteractionCtx, action: &ApprovalPolicyAction) -> RuleEffect {
         ctx.permissions.evaluate(
-            self.mode,
+            if self.is_left_to_person() { PermissionMode::ApprovalRequired } else { self.mode },
             action,
             &PolicyEvalContext {
                 project: ctx.project_id.clone(),
@@ -209,6 +216,8 @@ impl ApprovalRequests {
         if feedback {
             action["declineFeedback"] = json!(NATIVE_DECLINE_FEEDBACK);
         }
+        let effects =
+            if kind == ApprovalType::Command { risky_command::card_effects(&raw_cmd, &place) } else { Value::Null };
         let card = Card {
             kind,
             action_kind: if kind == ApprovalType::Network { ActionKind::Unknown } else { ActionKind::Command },
@@ -218,6 +227,7 @@ impl ApprovalRequests {
             scopes: self.scopes(&ctx, rememberable),
             summary: summary.chars().take(200).collect(),
             cwd,
+            effects,
             command: (!command.is_null()).then_some(command),
             changes: None,
             exact_key,
@@ -320,6 +330,7 @@ impl ApprovalRequests {
             )),
             cwd,
             exact_key,
+            effects: Value::Null,
         };
         let Asked::Answered(choice) = self.ask(ctx, params, card, false, changed).await else {
             return true;
@@ -355,7 +366,7 @@ impl ApprovalRequests {
             return self.reply(answer(Map::new())).await;
         };
         let mode = canonical_permission_mode(PermissionMode::strictest(self.mode, ctx.permissions.mode_cap()));
-        if mode == PermissionMode::AutoEdit && writes_stay_inside(&requested["fileSystem"], ctx.project_root.as_deref().unwrap_or(&self.cwd)) {
+        if mode == PermissionMode::AutoEdit && !self.is_left_to_person() && writes_stay_inside(&requested["fileSystem"], ctx.project_root.as_deref().unwrap_or(&self.cwd)) {
             return self.reply(answer(granted)).await;
         }
         let card = Card {
@@ -370,6 +381,7 @@ impl ApprovalRequests {
             command: None,
             changes: None,
             exact_key: None,
+            effects: Value::Null,
         };
         if let Asked::Answered(choice) = self.ask(&ctx, &params, card, false, std::future::pending()).await {
             self.reply(answer(if choice == Some(ApprovalChoice::ApproveOnce) { granted } else { Map::new() })).await;
@@ -405,6 +417,9 @@ impl ApprovalRequests {
         } else {
             detail["command"] = card.command.clone().unwrap_or(Value::Null);
             detail["cwd"] = json!(card.cwd);
+            if !card.effects.is_null() {
+                detail["effects"] = card.effects;
+            }
         }
         let details = PendingApprovalDetails {
             item_id: item.clone(),

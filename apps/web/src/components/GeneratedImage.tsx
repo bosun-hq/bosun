@@ -1,10 +1,10 @@
-import { useContext, useId, useState } from "react";
+import { useContext, useId, useRef, useState } from "react";
 
 import { MessageLinksContext } from "../markdown/context.ts";
 import type { WorkRow } from "../timeline/work.ts";
 import { callState, type CallState } from "../timeline/tool-run.ts";
 import { Icon } from "./Icon.tsx";
-import { MessageFiles } from "./Pictures.tsx";
+import { DRAWN, MessageFiles } from "./Pictures.tsx";
 import { Chevron } from "./ToolCalls.tsx";
 import { Spinner } from "./kit.tsx";
 
@@ -21,12 +21,17 @@ export function GeneratedImage({ row: { step, turn } }: { row: Extract<WorkRow, 
   const state = callState(step, turn);
   const files = pictures?.source.readAttachment ? step.attachments?.filter(file => file.kind === "image") ?? [] : [];
   const prompt = step.generatedImage?.prompt;
+  // Who watched the place while the agent drew keeps it as it is, so that nothing around it moves when the picture comes.
+  const held = useRef(files.length === 0);
+  if (files.length > 1) held.current = false;
   return (
     <div className="drawing" data-testid={`generated-image:${step.id}`}>
-      {files.length ? <MessageFiles itemId={step.id} files={files} large /> : (
-        <div className="drawing__none" role="status">
-          {state === "running" ? <Spinner /> : <Icon name="image" size={16} />}
-          <span>{instead[state]}</span>
+      {files.length ? <MessageFiles itemId={step.id} files={files} large frame={held.current ? DRAWN : undefined} /> : (
+        <div className="pic" data-large data-state={state === "running" ? "loading" : "none"} style={{ width: DRAWN.width, aspectRatio: `${DRAWN.width} / ${DRAWN.height}` }}>
+          <div className="pic-wait" role="status">
+            {state === "running" ? <Spinner /> : <Icon name={state === "ok" ? "image" : "image-off"} size={16} />}
+            <span>{instead[state]}</span>
+          </div>
         </div>
       )}
       <button type="button" className="drawing__caption" aria-expanded={open} aria-controls={details} title={prompt} onClick={() => setOpen(!open)}>

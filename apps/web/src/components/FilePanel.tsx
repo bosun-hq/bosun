@@ -1,11 +1,11 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { formatBytes, type BosunDataSource, type ThreadId } from "@bosun/client-core";
 import { useEditors } from "../editors/editors.ts";
-import { changedFiles, findFiles, visibleRows, type FileMark } from "../files/paths.ts";
+import { changedFiles, findFiles, isScratch, visibleRows, type FileMark } from "../files/paths.ts";
 import { saveBlob } from "../files/save.ts";
 import { isMarkdown, previewKind, useFilePreview } from "../files/useFilePreview.ts";
 import { countLines, highlightCode, languageOfPath, runsByLine, type CodeRun } from "../markdown/code-highlight.ts";
-import { useFlash } from "../markdown/CodeBlock.tsx";
+import { copyText, useFlash } from "../markdown/CodeBlock.tsx";
 import { MessageLinksContext, type MessageLinks } from "../markdown/context.ts";
 import { isApple, isShortcut, shortcutHint } from "../state/shortcuts.ts";
 import { usePicture, type Picture } from "../state/pictures.ts";
@@ -81,8 +81,8 @@ interface PreviewProps {
 }
 
 /** The head over a file. Its download is the whole file, also when only the start of it is shown. */
-function Head({ path, badge, save, onEdit, onClose }: {
-  path: string; badge?: string; save?: () => Promise<boolean>; onEdit: PreviewProps["onEdit"]; onClose: () => void;
+function Head({ path, badge, text, save, onEdit, onClose }: {
+  path: string; badge?: string; text?: string | undefined; save?: () => Promise<boolean>; onEdit: PreviewProps["onEdit"]; onClose: () => void;
 }) {
   const [said, say] = useFlash<string>();
   return (
@@ -96,6 +96,17 @@ function Head({ path, badge, save, onEdit, onClose }: {
       {onEdit && (
         <ActionButton className="bosun-chrome-icon-btn" data-testid="file-open-editor" aria-label="在编辑器中打开" title="在编辑器中打开" onClick={onEdit}>
           <Icon name="edit" size={14} />
+        </ActionButton>
+      )}
+      {text !== undefined && (
+        <ActionButton
+          className="bosun-chrome-icon-btn"
+          data-testid="file-preview-copy"
+          aria-label="复制全文"
+          title="复制全文"
+          onClick={() => copyText(text).then(() => say("已复制"), () => say("复制失败"))}
+        >
+          <Icon name="copy" size={14} />
         </ActionButton>
       )}
       {save && (
@@ -128,10 +139,10 @@ function Failed({ message, retry, again }: { message: string; retry: boolean; ag
   );
 }
 
-function ImagePreview({ source, threadId, asked: { path }, onEdit, onClose }: PreviewProps) {
+function ImagePreview({ source, threadId, asked: { path }, reachable, onEdit, onClose }: PreviewProps) {
   const box = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState<Picture>();
-  const state = usePicture(box, `${threadId}\nproject\n${path}`, path, () => source.readProjectImage!(threadId, path));
+  const state = usePicture(box, `${threadId}\nproject\n${path}`, path, () => source.readProjectImage!(threadId, path), String(reachable));
   const picture = state.phase === "ready" ? state.picture : undefined;
   return (
     <>
@@ -175,7 +186,7 @@ function TextPreview({ source, threadId, asked, machineName, reachable, onEdit, 
   const binary = content && !content.blob && content.text === undefined;
   return (
     <>
-      <Head path={path} onEdit={onEdit} onClose={onClose} {...(state.phase === "ready" ? { badge: state.badge } : {})} {...(save && !binary ? { save } : {})} />
+      <Head path={path} text={content?.truncated ? undefined : content?.text} onEdit={onEdit} onClose={onClose} {...(state.phase === "ready" ? { badge: state.badge } : {})} {...(save && !binary ? { save } : {})} />
       <div className="file-preview__body" data-testid="file-preview">
         {state.phase === "loading" && <Loading />}
         {state.phase === "error" && <Failed {...state} />}
@@ -215,7 +226,9 @@ export function FilePanel({ source, snapshot, tab }: PanelViewProps<"files">) {
   const connection = source?.connection() ?? "offline";
   const machineOnline = machine?.online ?? true;
   const reachable = machineOnline && connection === "connected";
-  const files = useProjectFiles(source?.listFiles ? {
+  // The links of the conversation lead to single files here, and nothing lists the others.
+  const linksOnly = isScratch(snapshot.summary);
+  const files = useProjectFiles(source?.listFiles && !linksOnly ? {
     scope: `${location.machineId}:${location.projectId}:${threadId}`,
     machineName: location.machineName,
     machineOnline,
@@ -238,22 +251,22 @@ export function FilePanel({ source, snapshot, tab }: PanelViewProps<"files">) {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || !isShortcut(event, "file-search") || document.querySelector('[aria-modal="true"]')) return;
+      if (linksOnly || event.defaultPrevented || !isShortcut(event, "file-search") || document.querySelector('[aria-modal="true"]')) return;
       event.preventDefault();
       setQuery(now => now ?? "");
       search.current?.focus();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [linksOnly]);
 
   const links = useMemo((): MessageLinks => source && asked ? {
     pictures: {
       source, threadId, projectRoot: location.path, folder: folderOf(asked.path),
-      scratch: location.workspaceMode === "scratch", machine: location.machineName,
+      scratch: false, machine: location.machineName,
     },
     openFile: (path, line) => setAsked({ path, ...(line ? { line } : {}) }),
-  } : {}, [source, threadId, asked, location.path, location.workspaceMode, location.machineName]);
+  } : {}, [source, threadId, asked, location.path, location.machineName]);
 
   if (!source) return null;
   const toggle = (path: string, cut: boolean) => {
@@ -279,7 +292,8 @@ export function FilePanel({ source, snapshot, tab }: PanelViewProps<"files">) {
   return (
     <div className="files-panel" data-testid="files-panel" data-preview={asked ? true : undefined}>
       {editError && <p className="files-panel__failure" role="alert">{editError}</p>}
-      <div className="files-panel__tree">
+      {linksOnly && !preview && <p className="files-panel__status">点对话里的文件链接，在这里查看。</p>}
+      {!linksOnly && <div className="files-panel__tree">
         {query !== undefined && (
           <div className="files-panel__search">
             <input
@@ -367,7 +381,7 @@ export function FilePanel({ source, snapshot, tab }: PanelViewProps<"files">) {
             <kbd aria-hidden="true">{shortcutHint("file-search")}</kbd>
           </button>
         )}
-      </div>
+      </div>}
       {preview && (
         <div className="file-preview">
           <MessageLinksContext.Provider value={links}>

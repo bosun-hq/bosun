@@ -32,7 +32,7 @@ pub(super) fn open(config: RelayClientConfig, events: mpsc::Sender<LaneEvent>) -
                 .await
                 .map_err(|_| RelayError::Transport("Connection timed out".into()))?
                 .map_err(|e| RelayError::Transport(e.to_string()))?;
-            let limit = perform_handshake(&config, &mut ws).await?.4;
+            let limit = perform_handshake(&config, &mut ws).await?.5;
             Ok::<_, RelayError>((ws, limit))
         };
         let connected = tokio::select! {

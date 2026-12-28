@@ -282,6 +282,9 @@ Mount credentials and set `S3_ACCESS_KEY_ID_FILE`, `S3_SECRET_ACCESS_KEY_FILE` a
 `S3_SESSION_TOKEN_FILE` (environment fallbacks `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`,
 `S3_SESSION_TOKEN` are also accepted when secret files are not mounted). The S3 URL must be
 reachable over HTTPS by uploading and receiving devices.
+To check a deployment, open `/v0/capabilities`: `{"attachments":true}` means that the service started with a bucket. It does not
+test the credentials. The `listening` line in the log says the same, and `attachment_storage_off` names the `S3_*` settings that are
+set while `S3_BUCKET` is empty, never their values.
 Keep the attachment bucket and relay database together through cutover and recovery.
 The reverse proxy should allow `POST` control requests up to 32 KiB at `/v0/upload`,
 `/v0/upload/commit`, and `/v0/upload/download`, and legacy `PUT` requests up to 67,125,268 bytes

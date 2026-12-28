@@ -21,14 +21,69 @@ it("says exactly what is remembered before it remembers it", () => {
   expect(onApprove).toHaveBeenCalledWith("ap", "approve_project", undefined);
 });
 
-it("takes a long command only after all of it was shown", () => {
-  const command = Array.from({ length: 9 }, (_, n) => `echo ${n}`).join("\n");
-  render(<ApprovalCard item={approval({ command })} onApprove={vi.fn()} />);
+const lines = (count: number) => Array.from({ length: count }, (_, n) => `echo ${n}`).join("\n");
+
+it.each([
+  ["six lines", lines(6), false], ["seven lines", lines(7), true],
+  ["480 characters", "x".repeat(480), false], ["481 characters", "x".repeat(481), true],
+  ["many long lines", Array.from({ length: 14 }, (_, n) => `${n} `.padEnd(300, "字")).join("\n"), true],
+])("shows all of a command of %s from the start, and does not approve it by itself", (_, command, folds) => {
+  const onApprove = vi.fn(async () => {});
+  render(<ApprovalCard item={approval({ command })} onApprove={onApprove} />);
+  expect(screen.getByTestId("approval-command:ap").textContent).toBe(command);
+  expect(screen.queryByTestId("command-hidden:ap")).not.toBeInTheDocument();
+  expect(screen.queryByTestId("command-toggle:ap") !== null).toBe(folds);
+  expect(onApprove).not.toHaveBeenCalled();
+  expect(screen.getByTestId("approve-once:ap")).toBeEnabled();
+});
+
+it("takes a command that the person folded only after all of it is shown again", () => {
+  const onApprove = vi.fn(async () => {});
+  const access = { machine: "工作站", folder: "/w", turnOn: vi.fn() } satisfies FullAccess;
+  render(<ApprovalCard item={approval({ command: lines(9) })} fullAccess={access} onApprove={onApprove} />);
+  fireEvent.click(screen.getByTestId("allow-menu:ap"));
+  fireEvent.click(screen.getByTestId("approve-session:ap"));
+  fireEvent.click(screen.getByTestId("command-toggle:ap"));
   expect(screen.getByTestId("command-hidden:ap")).toHaveTextContent("还有 3 行未显示");
-  expect(screen.getByTestId("approve-once:ap")).toBeDisabled();
+  for (const button of ["approve-once:ap", "remember-confirm:ap"]) expect(screen.getByTestId(button)).toBeDisabled();
+  expect(screen.getByTestId("decline-btn:ap")).toBeEnabled();
   fireEvent.click(screen.getByTestId("command-toggle:ap"));
   expect(screen.getByTestId("approval-command:ap")).toHaveTextContent("echo 8");
-  expect(screen.getByTestId("approve-once:ap")).toBeEnabled();
+  fireEvent.click(screen.getByTestId("approve-once:ap"));
+  fireEvent.click(screen.getByTestId("approve-once:ap"));
+  expect(onApprove).toHaveBeenCalledTimes(1);
+});
+
+it("gives no full access for a command that is folded", () => {
+  const access = { machine: "工作站", folder: "/w", turnOn: vi.fn() } satisfies FullAccess;
+  render(<ApprovalCard item={approval({ command: lines(9) })} fullAccess={access} onApprove={vi.fn()} />);
+  fireEvent.click(screen.getByTestId("command-toggle:ap"));
+  fireEvent.click(screen.getByTestId("allow-menu:ap"));
+  expect(screen.getByTestId("allow-full-access:ap")).toHaveTextContent("请先展开并看完整条命令");
+  fireEvent.click(screen.getByTestId("allow-full-access:ap"));
+  expect(screen.queryByTestId("full-access-confirm-dialog")).not.toBeInTheDocument();
+});
+
+it("says above a command why it asks and which files it touches, and copies all of it", async () => {
+  const writeText = vi.fn(async () => {});
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  const effects = { why: "会写到项目以外：~/Desktop/a.png", reads: ["~/.codex/a.png"], writes: ["~/Desktop/a.png", "out/prompt.txt"], deletes: [], more: true };
+  const { rerender } = render(<ApprovalCard item={approval({ command: lines(9), effects })} onApprove={vi.fn()} />);
+  const said = screen.getByTestId("command-effects:ap");
+  expect(said).toHaveTextContent("需要确认：会写到项目以外：~/Desktop/a.png");
+  expect(said).toHaveTextContent("读取~/.codex/a.png写入~/Desktop/a.png、out/prompt.txt还会运行其他程序");
+  expect(said.compareDocumentPosition(screen.getByTestId("approval-command:ap"))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  fireEvent.click(screen.getByTestId("copy-command:ap"));
+  await waitFor(() => expect(writeText).toHaveBeenCalledWith(lines(9)));
+  // A machine from before this says nothing about files.
+  rerender(<ApprovalCard item={approval()} onApprove={vi.fn()} />);
+  expect(screen.queryByTestId("command-effects:ap")).not.toBeInTheDocument();
+});
+
+it("names the approval for the conversation by the one operation it covers", () => {
+  render(<ApprovalCard item={approval()} onApprove={vi.fn()} />);
+  fireEvent.click(screen.getByTestId("allow-menu:ap"));
+  expect(screen.getByTestId("approve-session:ap")).toHaveTextContent("本会话记住这条操作");
 });
 
 it("stops the turn, and declines from the keyboard only while a decision has the focus", () => {

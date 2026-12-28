@@ -227,7 +227,12 @@ try {
   console.error(JSON.stringify({ ev: "store_incompatible", ...e.detail, action: "check the development SQLite format" }));
   process.exit(2);
 }
-console.log(JSON.stringify({ ev: "listening", port: relay.port, replicas: redisUrl !== undefined }));
+console.log(JSON.stringify({ ev: "listening", port: relay.port, replicas: redisUrl !== undefined, attachments: Boolean(bucket) }));
+// Text works without storage, so a setting that is misnamed or empty would otherwise go unnoticed. Names only, never values.
+const unusedStorageSettings = bucket ? [] : Object.keys(Bun.env).filter(name => name.startsWith("S3_")).sort();
+if (unusedStorageSettings.length > 0) {
+  console.warn(JSON.stringify({ ev: "attachment_storage_off", reason: "S3_BUCKET is empty", settings: unusedStorageSettings }));
+}
 let readingRelayKeys = false;
 let shuttingDown = false;
 const reloadRelayKeys = relayTransport && configuredKeysPath !== undefined ? setInterval(async () => {

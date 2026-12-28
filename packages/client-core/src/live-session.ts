@@ -268,7 +268,7 @@ import { readProjectContext, readThreadResult, type ProjectContext } from "./mod
 import {
   readProjectTicket, readThreadBrief, withTicket, type ProjectTicket, type ProjectTicketEdit, type ThreadBriefEdit,
 } from "./models/thread-brief.ts";
-import { attachmentReadError } from "./models/attachment-errors.ts";
+import { attachmentReadError, readStoredOrKept } from "./models/attachment-errors.ts";
 import { assertAttachmentsFit, titleFromMessage } from "./models/first-message.ts";
 import { isThreadHandedOver, readThreadMove } from "./models/thread-chain.ts";
 import { keepsLinks, linkCard, linkHalves, mergeThreadLinks, readThreadLinks, type ThreadLink } from "./models/thread-links.ts";
@@ -2289,6 +2289,9 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
       this.pushWebSupported = msg.pushWeb === true;
       this.apnsSupported = msg.push === true;
       this.threadDeleteSupported = msg.threadDelete === true;
+      // Servers before 0.1.8 only tell when they have storage, and only in this way.
+      if (typeof msg.attachments === "boolean") this.blobs.noteStorage(msg.attachments);
+      else if (msg.metaCompact === true) this.blobs.noteStorage(true);
       this.pushVapidPublicKey = typeof msg.webPushPublicKey === "string" && msg.webPushPublicKey
         ? msg.webPushPublicKey
         : undefined;
@@ -4221,7 +4224,8 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
       const refs = this.attachmentRefs.get(threadId) ?? new Map<string, Record<string, unknown>[]>();
       this.attachmentRefs.set(threadId, refs);
       // An older version of the record can come later. It must not take a file away.
-      refs.set(body.item, [...body.data.attachments.filter(file => this.isRecordObject(file)), ...refs.get(body.item) ?? []]
+      const files = body.data.attachments.filter(file => this.isRecordObject(file)).map((file): Record<string, unknown> => ({ ...file, at: body.ts }));
+      refs.set(body.item, [...files, ...refs.get(body.item) ?? []]
         .filter((file, index, all) => all.findIndex(other => other.id === file.id) === index));
     }
     if (body.kind === "task_request" || (body.kind === "thread" && isIncomingTasksHeader(body.data))) {
@@ -4817,6 +4821,11 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     try {
       const snap = this.threadsMap.get(threadId);
       if (!snap) return;
+      if (body.kind === "attachment_ready") {
+        snap.attachmentsReady = (snap.attachmentsReady ?? 0) + 1;
+        this.threadChanged(threadId);
+        return;
+      }
       if ((body.kind !== "delta" && body.kind !== "delta_snapshot") || typeof body.text !== "string" || typeof body.item !== "string") {
         return;
       }
@@ -5938,20 +5947,30 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
   }
 
   async readAttachment(threadId: ThreadId, itemId: string, attachmentId: string): Promise<Uint8Array> {
-    try {
-      const file = this.attachmentRefs.get(threadId)?.get(itemId)?.find(ref => ref.id === attachmentId);
-      if (!file) throw new ProtocolError("attachment_not_synced", "");
-      const { size, blob, fileKey, storageId, writerLocal } = file;
-      if (writerLocal === true) throw new ProtocolError("attachment_writer_local", "");
-      if (typeof size !== "number" || typeof blob !== "string" || typeof fileKey !== "string") {
-        throw new ProtocolError("attachment_corrupted", "");
-      }
-      if (storageId === undefined) return await this.blobs.download(threadId, { size, blob, fileKey });
-      if (typeof storageId !== "string") throw new ProtocolError("unsupported_storage", "");
-      return await this.storage.downloadBlob({ size, blob, fileKey, storageId } as BlobReference);
-    } catch (error) {
-      throw attachmentReadError(error);
-    }
+    const file = this.attachmentRefs.get(threadId)?.get(itemId)?.find(ref => ref.id === attachmentId);
+    if (!file) throw attachmentReadError(new ProtocolError("attachment_not_synced", ""));
+    const { size, blob, fileKey, storageId, at } = file;
+    const machine = this.machinesMap.get(this.writerOf(threadId));
+    return readStoredOrKept({
+      at: typeof at === "number" ? at : 0,
+      writerLocal: file.writerLocal === true,
+      storage: async () => {
+        if (typeof size !== "number" || typeof blob !== "string" || typeof fileKey !== "string") {
+          throw new ProtocolError("attachment_corrupted", "");
+        }
+        if (storageId === undefined) return await this.blobs.download(threadId, { size, blob, fileKey });
+        if (typeof storageId !== "string") throw new ProtocolError("unsupported_storage", "");
+        return await this.storage.downloadBlob({ size, blob, fileKey, storageId } as BlobReference);
+      },
+      machine: machine?.supportsAttachmentRead ? {
+        online: this.online && machine.online,
+        read: async () => {
+          const { bytes } = await this.readProjectFile(threadId, "fs.readAttachment", `${itemId}/${attachmentId}`);
+          if (bytes.length !== size) throw new ProtocolError("integrity", "");
+          return bytes;
+        },
+      } : undefined,
+    });
   }
 
   async readFile(threadId: ThreadId, path: string): Promise<ProjectFile> {

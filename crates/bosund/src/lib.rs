@@ -110,6 +110,7 @@ mod thread_brief;
 mod thread_deletion;
 mod thread_fork;
 mod blob_renewal;
+mod blob_uploads;
 mod record_projection;
 mod snapshots;
 mod thread_metadata;

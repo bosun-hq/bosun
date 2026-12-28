@@ -221,6 +221,10 @@ impl Harness {
             account_id: Some(self.account.clone()),
             email: Some("snapshots@bosun.test".into()),
             device_identity: Some(self.desktop.clone()),
+            // The daemon of the computer that runs the tests stays out of them.
+            local_machine_auto_provision: false,
+            local_socket_dir: Some(self.dir.path().join("run")),
+            local_daemon_home: Some(self.dir.path().join("daemon")),
             ..Default::default()
         })
         .unwrap()
@@ -660,9 +664,8 @@ async fn a_restart_after_a_snapshot_shows_the_same_and_goes_on_from_there() {
     h.say("a4", "after the snapshot");
     h.shown(&fresh, "a4").await;
     let before = h.detail(&fresh).unwrap();
-    fresh.disconnect_relay();
+    fresh.close().await;
     drop(fresh);
-    settle().await;
 
     let offline = h.open("fresh");
     let after = h.detail(&offline).unwrap();
@@ -709,9 +712,8 @@ async fn what_an_agent_wrote_keeps_its_name_after_a_switch() {
     let fresh = h.connect("fresh").await;
     h.shown(&fresh, "a2").await;
     h.assert_same(&fresh, &live).await;
-    fresh.disconnect_relay();
+    fresh.close().await;
     drop(fresh);
-    settle().await;
     assert_eq!(json!(h.detail(&h.open("fresh")))["itemRuntimes"], earlier);
 }
 

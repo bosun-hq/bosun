@@ -653,6 +653,9 @@ pub enum TimelineItemView {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         grants: Option<serde_json::Value>,
         reason: Option<String>,
+        /// What the machine found in the text of a command: why it asks, and the files it reads, writes and deletes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effects: Option<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diff: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -921,6 +924,13 @@ pub struct ThreadDetailView {
     /// Where the files of each message and tool are kept, with their keys, by item. They never reach the page.
     #[serde(skip)]
     pub attachment_refs: HashMap<String, Vec<serde_json::Value>>,
+    /// Rises when a file that was only on its machine has reached the storage of the account.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub attachments_ready: u32,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

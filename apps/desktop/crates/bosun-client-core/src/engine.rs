@@ -91,6 +91,7 @@ use crate::state::{
 mod account_choices;
 mod account_rows;
 mod account_settings;
+mod background;
 mod before_sign_in;
 mod device_profiles;
 mod machine_replacements;
@@ -1439,6 +1440,10 @@ enum EngineMode {
     Live,
 }
 
+/// The most a machine sends of one file.
+const FILE_BLOB_LIMIT: usize = 32 * 1024 * 1024;
+/// The storage of the account keeps a file for this long after somebody last read it.
+const STORED_FILE_KEPT_MS: i64 = 90 * 24 * 60 * 60 * 1000;
 const SETTING_ACCOUNT_PROFILE: &str = "account-profile-v0";
 /// Whether the person lets this computer run a background daemon for the account.
 const SETTING_LOCAL_MACHINE_ALLOWED: &str = "local-machine-allowed-v0";
@@ -2285,6 +2290,8 @@ struct EngineData {
     pending_blob_exchanges: HashMap<String, oneshot::Sender<Value>>,
     /// The relay's `welcome` said this account binds stored blobs to their thread.
     relay_thread_delete: bool,
+    /// The connected relay said that it stores files.
+    relay_stores_files: bool,
     ended: ended_threads::EndedThreads,
     snapshots: snapshots::Snapshots,
     /// Authenticated HTTP account session retained solely for completing pending device approval.
@@ -2400,6 +2407,7 @@ struct EngineInner {
     publishing: publish_website::PublishDesk,
     /// Held while this computer is taken out of an account.
     leaving: tokio::sync::Mutex<()>,
+    background: Mutex<background::Background>,
 }
 
 /// Thread-safe, cheaply cloneable Bosun Desktop client engine for GPUI.
@@ -2421,6 +2429,7 @@ impl ClientEngine {
 
         let inner = EngineInner {
             leaving: Default::default(),
+            background: Default::default(),
             direct: broadcast::Sender::new(DIRECT_EVENTS),
             data: Mutex::new(EngineData {
                 mode: EngineMode::Demo,
@@ -2476,6 +2485,7 @@ impl ClientEngine {
                 record_titles: HashMap::new(),
                 pending_blob_exchanges: HashMap::new(),
                 relay_thread_delete: false,
+                relay_stores_files: false,
                 ended: Default::default(),
                 snapshots: Default::default(),
                 device_profiles: Default::default(),
@@ -2887,6 +2897,7 @@ impl ClientEngine {
             record_titles: HashMap::new(),
             pending_blob_exchanges: HashMap::new(),
             relay_thread_delete: false,
+            relay_stores_files: false,
             ended: Default::default(),
             snapshots: Default::default(),
             device_profiles: Default::default(),
@@ -2940,6 +2951,7 @@ impl ClientEngine {
         Ok(Self {
             inner: Arc::new(EngineInner {
                 leaving: Default::default(),
+            background: Default::default(),
             direct: broadcast::Sender::new(DIRECT_EVENTS),
                 data: Mutex::new(engine_data),
                 store: Mutex::new(Some(store)),
@@ -3097,7 +3109,9 @@ impl ClientEngine {
     }
 
     /// Stops any active live Relay session cleanly and drops pending reconnects.
+    /// The store stays open for this engine. To open its folder again, wait for `close`.
     pub fn disconnect_relay(&self) {
+        self.end_background_work();
         let _ = self.mutate(|d| {
             if let Some(old) = d.relay_handle.take() {
                 old.close();
@@ -4724,6 +4738,7 @@ impl ClientEngine {
                         item_runs: Default::default(),
                 turns: Default::default(),
                         attachment_refs: Default::default(),
+                        attachments_ready: 0,
                         run_runtimes: Default::default(),
                     };
 
@@ -7765,6 +7780,7 @@ impl ClientEngine {
             d.pending_cmd_acks.clear();
             d.pending_blob_exchanges.clear();
             d.relay_thread_delete = false;
+            d.relay_stores_files = false;
             d.state.settings.thread_deletion = false;
             d.pending_account_session = None;
             d.pending_oauth = None;
@@ -8776,6 +8792,7 @@ impl ClientEngine {
                     item_runs: Default::default(),
                     turns: Default::default(),
                     attachment_refs: Default::default(),
+                    attachments_ready: 0,
                     run_runtimes: Default::default(),
                 },
             );
@@ -8905,7 +8922,7 @@ impl ClientEngine {
         let command = json!({ "op": "project_ticket_close", "thread": home, "ticket": ticket, "startedAs": thread });
         let Some(machine) = machine else { return };
         let engine = self.clone();
-        tokio::spawn(async move {
+        self.in_background(async move {
             if let Err(err) = engine.send_live_command_and_await_ack(&machine, &command).await {
                 tracing::debug!("the ticket stays open until its machine hears of the thread: {err}");
             }
@@ -9028,7 +9045,9 @@ impl ClientEngine {
         Ok(ActionOutcome::Workspace(body))
     }
 
-    /// Fetches a file by the reference in its signed record. The refusal's code says why there is none.
+    /// Reads a file of a message from the storage of the account, or from the machine that has the
+    /// thread. That machine is asked first when it is this computer, which needs no server. The refusal's
+    /// code says why there is none.
     async fn read_attachment(
         &self,
         thread_id: &str,
@@ -9036,21 +9055,87 @@ impl ClientEngine {
         attachment_id: &str,
     ) -> Result<ActionOutcome, EngineError> {
         let refused = |code: &str| EngineError::CommandRejected(code.to_owned());
-        let entry = {
+        let (entry, machine) = {
             let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-            guard
+            let detail = guard
                 .thread_details
                 .get(thread_id)
-                .ok_or_else(|| EngineError::ThreadNotFound(thread_id.to_owned()))?
+                .ok_or_else(|| EngineError::ThreadNotFound(thread_id.to_owned()))?;
+            let entry = detail
                 .attachment_refs
                 .get(item_id)
                 .and_then(|files| files.iter().find(|file| file["id"] == attachment_id))
                 .cloned()
-                .ok_or_else(|| refused("attachment_not_synced"))?
+                .ok_or_else(|| refused("attachment_not_synced"))?;
+            let machine = guard
+                .state
+                .machines
+                .iter()
+                .find(|machine| machine.id == detail.summary.machine_id)
+                .filter(|machine| machine.reported.as_ref().is_some_and(|row| row["attachmentRead"] == true))
+                .map(|machine| (machine.online, machine.is_local));
+            (entry, machine)
         };
-        if entry["writerLocal"] == true {
-            return Err(refused("attachment_writer_local"));
+        let picture = |bytes| Ok(ActionOutcome::ProjectFile { format: "blob".into(), bytes, truncated: false });
+        let size = entry["size"].as_u64().and_then(|size| usize::try_from(size).ok()).unwrap_or(0);
+        let path = format!("{item_id}/{attachment_id}");
+        let ask = || async {
+            match self.read_file_of_thread(thread_id, "fs.readAttachment", FILE_BLOB_LIMIT, path.clone()).await {
+                Ok(ActionOutcome::ProjectFile { bytes, .. }) if bytes.len() == size => Ok(bytes),
+                Ok(_) => Err("invalid".to_owned()),
+                Err(EngineError::CommandRejected(code)) => Err(code),
+                Err(_) => Err("unavailable".to_owned()),
+            }
+        };
+        let mut answer = None;
+        if machine == Some((true, true)) {
+            match ask().await {
+                Ok(bytes) => return picture(bytes),
+                Err(code) => answer = Some(code),
+            }
         }
+        let missing = match self.read_stored_attachment(thread_id, &entry, size).await {
+            Ok(bytes) => return picture(bytes),
+            Err(EngineError::CommandRejected(code)) => code,
+            Err(other) => return Err(other),
+        };
+        if missing == "unsupported_storage" {
+            return Err(refused(&missing));
+        }
+        let writer_local = entry["writerLocal"] == true;
+        let Some((online, _)) = machine else {
+            return Err(refused(if writer_local { "attachment_writer_local" } else { &missing }));
+        };
+        if online {
+            if answer.is_none() {
+                match ask().await {
+                    Ok(bytes) => return picture(bytes),
+                    Err(code) => answer = Some(code),
+                }
+            }
+            return Err(refused(match answer.as_deref() {
+                Some("not_found") if writer_local => "attachment_expired",
+                Some("not_found") => &missing,
+                _ => "attachment_not_synced",
+            }));
+        }
+        let old = entry["at"].as_i64().is_some_and(|at| now_ms() - at > STORED_FILE_KEPT_MS);
+        Err(refused(match missing.as_str() {
+            "storage_unavailable" => "attachment_waits_without_storage",
+            "attachment_corrupted" => &missing,
+            "attachment_expired" if old && !writer_local => &missing,
+            "attachment_not_synced" if !writer_local => &missing,
+            _ => "attachment_waits_for_machine",
+        }))
+    }
+
+    async fn read_stored_attachment(
+        &self,
+        thread_id: &str,
+        entry: &Value,
+        size: usize,
+    ) -> Result<Vec<u8>, EngineError> {
+        let refused = |code: &str| EngineError::CommandRejected(code.to_owned());
         let storage_id = entry["storageId"].as_str().map(str::to_owned);
         if storage_id.is_none() && !entry["storageId"].is_null() {
             return Err(refused("unsupported_storage"));
@@ -9058,22 +9143,22 @@ impl ClientEngine {
         let reference = BlobReference {
             blob: entry["blob"].as_str().unwrap_or_default().to_owned(),
             file_key: entry["fileKey"].as_str().unwrap_or_default().to_owned(),
-            size: entry["size"].as_u64().and_then(|size| usize::try_from(size).ok()).unwrap_or(0),
+            size,
             storage_id,
         };
         if !is_blob_id(&reference.blob) {
             return Err(refused("attachment_corrupted"));
         }
-        let bytes = self.download_blob(thread_id, &reference).await.map_err(|error| match error {
+        self.download_blob(thread_id, &reference).await.map_err(|error| match error {
             EngineError::ArtifactLoad { code, .. } => refused(match code.as_str() {
                 "not_found" => "attachment_expired",
                 "integrity" | "too_large" => "attachment_corrupted",
                 "unsupported" => "unsupported_storage",
+                "storage_unavailable" => "storage_unavailable",
                 _ => "attachment_not_synced",
             }),
             other => other,
-        })?;
-        Ok(ActionOutcome::ProjectFile { format: "blob".into(), bytes, truncated: false })
+        })
     }
 
     async fn read_project_file(
@@ -9082,6 +9167,23 @@ impl ClientEngine {
         path: String,
         list: bool,
         whole: bool,
+    ) -> Result<ActionOutcome, EngineError> {
+        let (op, limit) = if list {
+            ("fs.listTree", 4 * 1024 * 1024)
+        } else if whole {
+            ("fs.readBlob", FILE_BLOB_LIMIT)
+        } else {
+            ("fs.readFile", 1024 * 1024)
+        };
+        self.read_file_of_thread(thread_id, op, limit, path).await
+    }
+
+    async fn read_file_of_thread(
+        &self,
+        thread_id: &str,
+        op: &str,
+        limit: usize,
+        path: String,
     ) -> Result<ActionOutcome, EngineError> {
         let (machine_id, epoch) = {
             let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -9098,13 +9200,6 @@ impl ClientEngine {
                 .and_then(|keys| keys.thread_epoch(thread_id))
                 .ok_or_else(|| EngineError::CommandRejected("not_found".into()))?;
             (detail.summary.machine_id.clone(), epoch)
-        };
-        let (op, limit) = if list {
-            ("fs.listTree", 4 * 1024 * 1024)
-        } else if whole {
-            ("fs.readBlob", 32 * 1024 * 1024)
-        } else {
-            ("fs.readFile", 1024 * 1024)
         };
         let payload = json!({ "op": op, "thread": thread_id, "epoch": epoch, "path": path });
         let (_, body) = self
@@ -9401,6 +9496,7 @@ impl ClientEngine {
                     online,
                     meta_resume,
                     thread_delete,
+                    stores_files,
                     server_away,
                     ..
                 } => {
@@ -9408,6 +9504,7 @@ impl ClientEngine {
                     d.state.server_away = server_away;
                     d.relay_supports_meta_resume = meta_resume;
                     d.relay_thread_delete = thread_delete;
+                    d.relay_stores_files = stores_files;
                     d.state.settings.thread_deletion = thread_delete;
                     // Replies to exchanges of the previous socket can never arrive.
                     d.pending_blob_exchanges.clear();
@@ -9890,10 +9987,13 @@ impl ClientEngine {
                             let _ = waiter.send(reply);
                         }
                     }
-                    // A relay without blob storage answers blob requests with an untagged
-                    // `unknown_type`: fail the waiting uploads instead of raising a stray toast.
+                    // A relay before 0.1.8 without blob storage answers blob requests with an untagged
+                    // `unknown_type`: fail the waiting uploads instead of raising a stray toast. One
+                    // that has storage means another request.
                     RelayWireMessage::Error { code, id: None, .. }
-                        if code == "unknown_type" && !d.pending_blob_exchanges.is_empty() =>
+                        if code == "unknown_type"
+                            && !d.relay_stores_files
+                            && !d.pending_blob_exchanges.is_empty() =>
                     {
                         for (_, waiter) in d.pending_blob_exchanges.drain() {
                             let _ = waiter.send(json!({
@@ -9927,7 +10027,7 @@ impl ClientEngine {
         tokio::spawn(send_outbound(outbound));
         if let Some(target_machine) = hydrate_local_wakes {
             let engine = self.clone();
-            tokio::spawn(async move {
+            self.in_background(async move {
                 let _ = engine.refresh_wake_jobs_live(Some(target_machine)).await;
             });
         }
@@ -9954,7 +10054,7 @@ impl ClientEngine {
         }
         if trigger_local_reconcile {
             let engine = self.clone();
-            tokio::spawn(async move {
+            self.in_background(async move {
                 engine.finish_leaving_account().await;
                 if let Ok(outcome) = engine.reconcile_local_machine_and_offer(false).await {
                     engine.local_machine_checked(&outcome);
@@ -11156,6 +11256,13 @@ fn handle_verified_frame(
     }
 
     let snapshot_through = match body.kind.as_str() {
+        "attachment_ready" => {
+            if let Some(detail) = d.thread_details.get_mut(&env.thread) {
+                detail.attachments_ready += 1;
+            }
+            sync_selected_if_matches(d, &env.thread);
+            return;
+        }
         "delta" | "text_delta" => None,
         "delta_snapshot" => match body.extra.get("through").and_then(Value::as_u64) {
             Some(through) => Some(through),
@@ -12133,6 +12240,7 @@ fn restore_verified_state_from_store(
                 item_runs: Default::default(),
                 turns: Default::default(),
                 attachment_refs: Default::default(),
+                attachments_ready: 0,
                 run_runtimes: Default::default(),
             },
         );
@@ -12441,6 +12549,7 @@ const MACHINE_REPORT_KEYS: &[&str] = &[
     "workspaceAttach",
     "scratchDirectoryManagement",
     "projectRemoval",
+    "attachmentRead",
     "threadDeletion",
     "threadFork",
     "nativeImport",
@@ -12603,6 +12712,7 @@ fn apply_verified_record_body(
                 item_runs: Default::default(),
                 turns: Default::default(),
                 attachment_refs: Default::default(),
+                attachments_ready: 0,
                 run_runtimes: Default::default(),
             },
         );
@@ -13324,6 +13434,7 @@ fn apply_verified_record_body(
                     .get("reason")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                effects: data.get("effects").filter(|effects| effects.is_object()).cloned(),
                 diff: combined_diff,
                 changes,
                 status: ap_status,
@@ -13992,7 +14103,12 @@ fn apply_verified_record_body(
         }
         detail.attribute_record(kind, &item_id, run, runtime);
         match attachments {
-            Some(files) => detail.attachment_refs.insert(item_id, files),
+            Some(mut files) => {
+                for file in files.iter_mut().filter(|file| file.is_object()) {
+                    file["at"] = json!(ts);
+                }
+                detail.attachment_refs.insert(item_id, files)
+            }
             None => detail.attachment_refs.remove(&item_id),
         };
     }

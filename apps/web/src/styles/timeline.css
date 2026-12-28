@@ -199,12 +199,15 @@ button.work-line[aria-expanded="true"]:not([data-thought]) { background: var(--f
 .pic[data-large] img,
 .pic--project img { object-fit: contain; }
 .pic--project { width: 440px; height: 200px; margin-block: 4px; }
+/* A soft light that goes over the place while the picture is drawn or read. It says nothing about how far that is. */
+.pic[data-large][data-state="loading"]::before { content: ""; position: absolute; inset: 0; background: linear-gradient(100deg, transparent 30%, var(--fill) 50%, transparent 70%); transform: translateX(-100%); animation: pic-wait 1.8s ease-in-out infinite; }
+@keyframes pic-wait { to { transform: translateX(100%); } }
+.pic[data-large] > .pic-wait { position: relative; }
 .pic-wait { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; width: 100%; height: 100%; padding: 8px 10px; color: var(--description); font-size: 12px; line-height: 16px; text-align: center; }
 .work-files { margin: 0 10px 6px 34px; }
 .work-files .msg-chips { justify-content: flex-start; margin-top: 6px; }
 
 .drawing { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; max-width: 100%; }
-.drawing__none { display: flex; align-items: center; gap: 8px; max-width: 100%; min-height: 48px; padding: 8px 12px; border: 1px solid var(--hairline); border-radius: 12px; background: var(--fill-weak); color: var(--description); font-size: 12px; line-height: 16px; }
 .drawing__caption { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; color: var(--description); font-size: 12px; line-height: 16px; }
 .drawing__caption:hover { color: var(--subtitle); }
 .drawing__details { display: flex; flex-direction: column; gap: 4px; max-width: min(480px, 100%); padding: 8px 10px; border-radius: 8px; background: var(--fill-weak); color: var(--subtitle); font-size: 12px; line-height: 18px; overflow-wrap: anywhere; white-space: pre-wrap; animation: bosun-fade-in 180ms var(--ease-out); }
@@ -242,6 +245,7 @@ button.work-line[aria-expanded="true"]:not([data-thought]) { background: var(--f
 }
 @media (prefers-reduced-motion: reduce) {
   .lightbox, .pic img, .drawing__details { animation: none; }
+  .pic[data-large][data-state="loading"]::before { transform: none; background: none; animation: none; }
 }
 
 /* What a program wrote itself, under the sentence that explains it */

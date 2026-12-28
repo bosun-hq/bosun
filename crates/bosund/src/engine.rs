@@ -645,6 +645,7 @@ pub async fn start_daemon(
         limits: Limits::load(&events),
         s3_deletes_changed: Arc::new(tokio::sync::Notify::new()),
         blob_renewal: Arc::default(),
+        blob_uploads: Arc::default(),
         snapshots: Arc::default(),
         push: push::Push::default(),
         local_broker: Mutex::new(None),
@@ -1573,6 +1574,7 @@ pub(crate) struct EngineShared {
     pub(crate) limits: Limits,
     pub(crate) s3_deletes_changed: Arc<tokio::sync::Notify>,
     pub(crate) blob_renewal: Arc<crate::blob_renewal::BlobRenewal>,
+    pub(crate) blob_uploads: Arc<crate::blob_uploads::BlobUploads>,
     pub(crate) snapshots: Arc<crate::snapshots::Snapshots>,
     pub(crate) native_imports: crate::native_import::NativeImports,
     pub(crate) push: push::Push,
@@ -4157,6 +4159,9 @@ async fn seal_extracted_images_meta(
     };
     let (attachments, access_denied) =
         seal_tool_images_with_outcome(images, &backend, destination).await;
+    let kept: Vec<String> =
+        attachments.iter().filter(|file| file["writerLocal"] == true).map(Value::to_string).collect();
+    shared.queue_blobs(thread_id, &kept);
     if access_denied {
         // The tool itself succeeded. Report the separate upload failure without failing the run.
         let _ = shared.emit_thread_record(
@@ -4766,6 +4771,15 @@ impl EngineShared {
         let status = relay.as_ref().map(|rx| rx.borrow());
         attachment_thread_scoped(self.thread_route(thread), status.as_deref())
             .then(|| thread.to_owned())
+    }
+
+    /// Whether the account keeps the files of a thread under its name. An account without thread deletion
+    /// refuses a file that names one. None without a session, which alone tells.
+    pub(crate) fn account_files_are_scoped(&self) -> Option<bool> {
+        let relay = self.remote_relay.lock().unwrap().as_ref().map(RemoteRelayHandle::status_rx)?;
+        let status = relay.borrow();
+        matches!(&*status, RemoteRelayStatus::Connected { .. })
+            .then(|| attachment_thread_scoped(DirectRouteTarget::Remote, Some(&*status)))
     }
 }
 
@@ -8693,6 +8707,7 @@ async fn run_in_process_engine(
     thread_limit::spawn(&shared);
     crate::s3_deletes::spawn(&shared);
     crate::blob_renewal::spawn(&shared);
+    crate::blob_uploads::spawn(&shared);
     live_frames::spawn(&shared);
     crate::snapshots::spawn(&shared);
     crate::native_import::spawn(&shared);
@@ -11433,6 +11448,7 @@ fn build_discovery_inventory_with_extras(
         "scratchDirectoryManagement": true,
         "projectRemoval": true,
         "sendNotAfter": true,
+        "attachmentRead": true,
         "threadDeletion": true,
         "taskOrchestrationV1": true,
         "taskProfileChildren": true,
@@ -13298,6 +13314,7 @@ pub(crate) mod tests {
             "workspaceChanges",
             "scratchDirectoryManagement",
             "projectRemoval",
+            "attachmentRead",
             "sendNotAfter",
             "threadDeletion",
             "taskOrchestrationV1",

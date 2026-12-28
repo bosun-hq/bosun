@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { AttachmentMeta, BosunDataSource, ToolRunItem } from "@bosun/client-core";
 import { ProtocolError } from "@bosun/protocol";
@@ -94,6 +94,86 @@ test("a picture that the agent drew stands on its own row in each state", async 
   await screen.findByRole("button", { name: /查看图片 cat\.png/ });
   fireEvent.click(screen.getByRole("button", { name: "生成的图片" }));
   expect(screen.getByText("提示词：一只猫")).toBeTruthy();
+});
+
+test("the place of a drawn picture has one size from the first moment to the picture, whatever comes in between", async () => {
+  const run = (status: "ok" | "running" | "failed" | "interrupted", attachments?: AttachmentMeta[]): ToolRunItem => ({
+    kind: "tool_run", id: "g", summary: "", ts: 1,
+    steps: [{ id: "g", kind: "mcp", status, title: "x", duration: "", generatedImage: {}, ...(attachments ? { attachments } : {}) }],
+  });
+  const readAttachment = vi.fn().mockRejectedValueOnce(new ProtocolError("attachment_not_synced", "还没同步")).mockResolvedValue(PNG);
+  const drawn = (item: ToolRunItem, working = false) => {
+    const row = timelineRows([item], working)[0];
+    if (row?.kind !== "drawing") throw new Error("not a drawing");
+    return (
+      <MessageLinksContext.Provider value={{ pictures: { source: { readAttachment } as unknown as BosunDataSource, threadId: "t" as never, projectRoot: "/p", scratch: false, machine: "m" } }}>
+        <GeneratedImage row={row} />
+      </MessageLinksContext.Provider>
+    );
+  };
+  const { container, rerender } = render(drawn(run("running"), true));
+  const places = () => [...container.querySelectorAll<HTMLElement>(".pic")];
+  const size = () => { expect(places()).toHaveLength(1); return [places()[0]!.style.width, places()[0]!.style.aspectRatio]; };
+  const first = size();
+  expect(first).toEqual(["480px", "480 / 320"]);
+  expect(places()[0]!.dataset.state).toBe("loading");
+  // The picture is there, and its file comes later. It is higher than wide.
+  rerender(drawn(run("ok")));
+  expect(size()).toEqual(first);
+  expect(places()[0]!.dataset.state).toBe("none");
+  rerender(drawn(run("ok", [file("tall", { width: 1024, height: 1536 })])));
+  expect(size()).toEqual(first);
+  fireEvent.click(await screen.findByRole("button", { name: "重新读取 tall.png" }));
+  await screen.findByRole("button", { name: /查看图片 tall\.png/ });
+  expect(size()).toEqual(first);
+  expect(container.querySelectorAll("img")).toHaveLength(1);
+  expect(screen.queryByRole("status")).toBeNull();
+
+  for (const [status, words] of [["failed", "图片生成失败"], ["interrupted", "图片生成已中断"]] as const) {
+    rerender(drawn(run(status)));
+    expect(size()).toEqual(first);
+    expect(places()[0]!.dataset.state).toBe("none");
+    expect(screen.getByRole("status").textContent).toBe(words);
+  }
+  // A turn that ended without a word about the picture leaves nothing turning.
+  rerender(drawn(run("running"), false));
+  expect(screen.getByRole("status").textContent).toBe("图片生成已中断");
+});
+
+test("a picture that is already there when the conversation opens stands in its own shape", async () => {
+  show({ readAttachment: async () => PNG }, <MessageFiles itemId="i" large files={[file("tall", { width: 1024, height: 1536 })]} />);
+  expect(screen.getByTestId("picture:tall").style.aspectRatio).toBe("320 / 480");
+});
+
+test("a picture that could not be read is tried again by itself, ever more seldom, and at once when its machine is back", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const later = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms).then(() => {}));
+  try {
+    const readAttachment = vi.fn(async (): Promise<Uint8Array> => { throw new ProtocolError("attachment_not_synced", "还没同步到这台设备"); });
+    const at = (reach: string) => (
+      <MessageLinksContext.Provider value={{ pictures: { source: { readAttachment } as unknown as BosunDataSource, threadId: "t" as never, projectRoot: "/p", scratch: false, machine: "m", reach } }}>
+        <MessageFiles itemId="i" files={[file("a")]} />
+      </MessageLinksContext.Provider>
+    );
+    const { rerender } = render(at("off"));
+    await screen.findByText("还没同步到这台设备，会自动重试");
+    expect(readAttachment).toHaveBeenCalledTimes(1);
+    await later(5_000);
+    expect(readAttachment).toHaveBeenCalledTimes(2);
+    await later(5_000);
+    expect(readAttachment).toHaveBeenCalledTimes(2);
+    // It gives up in the end, and the button stays.
+    for (let minute = 0; minute < 60; minute++) await later(60_000);
+    expect(readAttachment).toHaveBeenCalledTimes(7);
+    expect(screen.getByText("还没同步到这台设备")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "重新读取 a.png" })).toBeTruthy();
+    readAttachment.mockResolvedValue(PNG);
+    rerender(at("on"));
+    await screen.findByRole("button", { name: /查看图片/ });
+    expect(readAttachment).toHaveBeenCalledTimes(8);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test("a reply shows the pictures of its project, and never asks the web for one", async () => {

@@ -1110,6 +1110,8 @@ Each change may carry `tokens`: highlighted rows for its `diff` (§3.5).
             "bind": "b64url(sha256(canonical({request, type, action, choices, scope, native, runtimeGen})))",
             "native": { "provider": "codex", "requestId": 17, "thread": "th_…", "turn": "tu_…", "item": "it_…" } } }
 ```
+An approval of `type: "command"` may add `effects: { reads, writes, deletes, more, why?, target? }`: the files that the writer found the command to read, write and delete, whether there are more than it lists, and why it asks (`administrator`, `credentials`, `protected_settings`, `outside_project`, `unknown_target`, `deletes_outside`, `publishes`, `unknown_script`, `system` or `stops_bosun`) with the file or name that this is about. It is for display only. `bind` does not cover it, and a reader that does not know a value of `why` shows none.
+
 `type`: `command` \| `file_change` \| `permissions` \| `tool` \| `network`. `choices` mirrors what the runtime offers (`approve_once`, `approve_session`, `decline`, `cancel`). For a verified runtime version and request kind, the writer may additionally bind a once-only `decline` when native refusal rejects only the bound action and allows the turn to continue, with acceptance and remembering still limited to the native offer and no fallback from `decline` to `cancel`. `bind` is what the client signs (section 5.3) and covers the **full kind-specific action** the UI shows:
 
 | `type` | `action` hashed into `bind` |
@@ -1586,6 +1588,7 @@ An account may configure a user-managed S3-compatible bucket (AWS S3, Cloudflare
 
 When the account service is configured with internal S3-compatible object storage (`S3_BUCKET`), it also exposes a `@better-upload/server` HTTP upload API on the account HTTPS origin so desktop, iPhone, `bosund`, and standalone HTTP clients upload end-to-end encrypted `BSB0` ciphertext directly to internal S3 without buffering through account-server RAM:
 
+- **Whether there is storage.** `welcome` has `attachments: true` or `false`. An older relay says nothing when it has none, and `metaCompact: true` when it has. A relay without storage answers `blob_put`, `blob_get`, `blob_commit` and `blob_touch` that have an `id` with `{ v: 0, t: "rejected", id, code: "storage_unavailable" }`. `GET /v0/capabilities` returns `{ "attachments": <boolean> }` without authentication and says nothing else about the deployment.
 - **Zero plaintext on the wire.** Callers ALWAYS encrypt locally with `sealBlob` before requesting an upload URL. Each entry in `files[]` carries `name: "<blob>"` (the 43-character base64url SHA-256 of ciphertext), `size: <exact ciphertext bytes>`, and `type: "application/octet-stream"`. Original filenames and MIME types are rejected and never leave the device.
 - **Over WebSocket sessions (`BlobTransfer` / `ThreadBlobTransfers`).** `blob_put_ticket` includes optional `uploadUrl` (`https://<origin>/v0/upload`, strictly pinned to the account origin) and `uploadRoute` (`"blobs"`). Clients post to `uploadUrl` with `Authorization: Bosun-Ticket <ticket>`, `PUT` ciphertext directly to the presigned S3 URL (whose SigV4 signature locks `Content-Length` and `Content-Type: application/octet-stream`), and complete via `blob_commit`. Legacy `PUT /v0/blobs/<blob>` remains supported for older clients and local-only Unix socket mode (§11.15).
 - **Standalone HTTP calls (`Bosun-Device`).** Enrolled devices without an open WebSocket authenticate `POST /v0/upload` (routes `"blobs"` and `"attachments"`, 1–10 files per batch), `POST /v0/upload/commit`, and `POST /v0/upload/download` using `Authorization: Bosun-Device <base64url(JSON)>` containing `{ v: 0, account, device, ts, nonce, sig }`, where `sig` is an Ed25519 signature over `sha256(JCS({ v: 0, t: "http_device_auth", origin, method, path, account, device, ts, nonce, bodySha256 }))`. The server checks the account's active verified `DeviceList` (rejecting disabled accounts and revoked devices), enforces `±60s` clock skew and single-use nonce replay protection, and caps control bodies at 32 KiB.
@@ -1614,6 +1617,7 @@ No `seq`, no `prev`. `ct` = XChaCha20-Poly1305(thread key `key`, `nonce`, canoni
 |---|---|---|
 | `delta` | `item`, `part` (`text` \| `reasoning` \| `output`), `idx`, `text` | Streaming. `idx` increases per `(item, part)`. A client that sees a gap waits for a valid snapshot or the final record. |
 | `delta_snapshot` | `item`, `part` (same enum as `delta`), `through`, `text` | Complete current render prefix through delta index `through`, for sender-side coalescing (§11.13). The relay gives no frames to a reader that is still catching up, so a writer repeats a short unfinished text twice a second at first, also when it did not grow, and every 2 s later. |
+| `attachment_ready` | `blob` | The storage of the account now has a file that it lacked (§5.6.5). |
 | `heartbeat` | `run`, `state`, `at` | Every 15 s while a run is active; drives `stalled` (section 8). |
 | `typing` | `device` | Optional presence. `device` must equal the envelope `author`, else the frame is dropped (#123 N5). |
 
@@ -1726,6 +1730,7 @@ The closed command registry below excludes live terminal operations (§5.12).
 | `fs.listTree` | `thread`, `epoch`, `path` | Lists the thread project's directory, bounded by depth and count (§5.6). |
 | `fs.readFile` | `thread`, `epoch`, `path` | Returns a capped text preview or a binary classification (§5.6). |
 | `fs.readBlob` | `thread`, `epoch`, `path` | Returns the complete file as private frames with a verified terminal digest (§5.6). |
+| `fs.readAttachment` | `thread`, `epoch`, `path` | Returns a file of one of the thread's messages that the writer still has, as `fs.readBlob` does (§5.6.5). |
 | `git.status` | `thread` | Lists the uncommitted changes in the folder the thread works in (§5.6.4). |
 | `git.diff` | `thread`, `path`?, `base`?, `staged`? | Returns a bounded diff of those changes, or of one file (§5.6.4). |
 | `pr.diff` | `thread`, `repo`, `number`, `expectedHeadSha` | Returns a private, bounded unified diff for this thread's tracked GitHub PR (§5.6.1). |
@@ -2525,10 +2530,23 @@ configuration and withhold the affected capability.
 - **Codex.** For `approval_required` Bosun requests the `read-only`
   command sandbox with `networkAccess: false` and
   `approvalPolicy: "untrusted"`, and launches with built-in web search
-  disabled. For `auto_edit` it requests `approvalPolicy: "untrusted"` too,
-  so that the rules of that mode see each command, with the
-  `workspace-write` sandbox, network access, the temporary folders and the
-  existing caches of package managers. When the sandbox stops a command
+  disabled. In `auto_edit` Codex decides itself: Bosun requests
+  `approvalPolicy: "on-request"` and `approvalsReviewer: "auto_review"`,
+  with the `workspace-write` sandbox, the temporary folders and the existing
+  caches of package managers, without network access. What the sandbox
+  allows runs at once. What needs more goes to Codex's own reviewer, and
+  Bosun shows a card for each request that Codex still leaves to a person.
+  The list under *Automatic mode* does not apply to such a turn.
+  Bosun does so only if all of this holds, and checks it for every turn:
+  the app-server is version 0.124 or later, `configRequirements/read` allows
+  that policy and reviewer, and no `ask` or `deny` rule of the person
+  applies to the thread, because Codex would not know of it. MCP rules do
+  not count, since those calls take their own path. Otherwise, also when the
+  version or the requirements can't be read, Bosun requests
+  `approvalPolicy: "untrusted"`, so that the rules of *Automatic mode* see
+  each command, with network access in the same sandbox. A rule or a
+  narrower mode that comes during a turn applies to the requests that still
+  arrive, and in full from the next turn. When the sandbox stops a command
   that a person approved, the retry without it is part of that approval.
   These are settings Bosun requests. Which commands are trusted
   and run without a request under `untrusted` is app-server policy. Bosun
@@ -2723,7 +2741,9 @@ coverage cannot be proven, writes, commands, network operations, skills,
 and task spawn, retry, send, cancel and result submission keep their
 existing approval and execution checks.
 
-**Automatic mode.** `auto_edit` works without asking. It allows edits of
+**Automatic mode.** `auto_edit` works without asking. Codex decides with its
+own sandbox and reviewer where it can (see above). For the other runtimes,
+and for Codex where it can't, `auto_edit` allows edits of
 files in the project and of temporary files, commands, web access, reads
 and other tools, including managed MCP tools without a rule of their own.
 It still asks about:
@@ -3063,11 +3083,11 @@ A writer may have at most two in-flight framed reads per requesting device, with
 
 ### 5.6 Private project file reads (BOS-505)
 
-Scratch threads have no registered project root (§5.2.1).
+Scratch threads have no registered project root (§5.2.1). Their root is the folder that the writer made for the thread.
 
 **Requests.** The signed, sealed §5.1 request to the thread's writer has a closed body containing exactly `op`, `thread`, `epoch`, `path` and the common `ckpt`. `epoch` is a nonnegative safe integer naming the current thread-key epoch. Machines receive `not_client`, including a machine with a task grant for an exact `read_ref`.
 
-**V0 authorization.** The requester must be a non-revoked client device of the account in the writer's verified device list. The list must pass the sensitive-operation checkpoint rule (§11.2), including the frozen and forked state checks. The named thread must resolve locally to this writer, and the request epoch must equal the writer's current key epoch for that thread. The writer resolves the project from the verified genesis binding and requires a current local registration for its canonical root. These checks are the v0 read policy, independent of runtime execution mode or thread write permissions. Return `not_found` uniformly for an unknown or wrong-writer thread, an epoch mismatch, or a thread with no current registered project, including a temporary thread. Check authorization before any path lookup.
+**V0 authorization.** The requester must be a non-revoked client device of the account in the writer's verified device list. The list must pass the sensitive-operation checkpoint rule (§11.2), including the frozen and forked state checks. The named thread must resolve locally to this writer, and the request epoch must equal the writer's current key epoch for that thread. The writer resolves the project from the verified genesis binding and requires a current local registration for its canonical root. These checks are the v0 read policy, independent of runtime execution mode or thread write permissions. A thread without a project opens only its own folder below the writer's scratch directory. Return `not_found` uniformly for an unknown or wrong-writer thread, an epoch mismatch, or a thread that has neither a current registered project nor such a folder. Check authorization before any path lookup.
 
 A later-added active client is eligible under the same rule. The writer does not inspect or verify the requester's individual thread-key grant or require proof of key possession. Per-grant read authorization would require a separate contract for writer-verifiable evidence and is future work. Reject revoked devices before application under §5.1. A revocation, a frozen or forked list, an epoch rotation, or a change or removal of the registered root stops in-flight delivery and payload replay under §5.5.2.
 
@@ -3596,6 +3616,16 @@ part of a repository. Ignored files are not listed. Names on the denylist of §5
 
 **Refusals.** `not_a_repo` when the folder does not use Git, `invalid_path`, `denied`, `invalid_base`, and
 `unavailable` when Git took longer than five seconds.
+
+#### 5.6.5 Files of messages (`fs.readAttachment`)
+
+The storage of the account can lack a file that a message names: it was off or away when an agent drew a picture, the thread is from before the machine joined the account, or the file expired. The writer may still have it. A writer that hands such files out advertises `attachmentRead: true` in its inventory. Only literal `true` enables this.
+
+`path` is `<item>/<attachment id>`, split at its last slash. It names an entry with a `fileKey` in the latest record of that item in that thread, so a request reaches no other file and names no path of the machine. Authorization, epoch and framing are those of `fs.readBlob`, with `format: "blob"` and the same limit. The writer opens the ciphertext it kept and returns the plaintext. It answers `not_found` when the thread has no such entry or the file is gone, and `unavailable` when it is there and cannot be read or opened.
+
+A client reads from the storage first, and from the machine when that fails for any reason. The app on the writer's own computer asks the writer first, over the local socket (§11.15), which needs neither an account nor a server. A reader checks the length against the `size` of the entry.
+
+**Sending it later.** A writer keeps every file that the storage of the account did not take, including those with `writerLocal: true`, in a durable list and sends the same ciphertext under the same `blob` once it can. It tries again after 5 s, 10 s, 20 s and so on up to every 10 min, at once when it connects, and at once when a client asks for such a file. A file that cannot be read on the writer stays on the list. The storage answers a `blob` that it already has without another upload. Then the writer sends the frame `{ kind: "attachment_ready", blob }` (§4) to the thread, and readers that failed to read a file try again. The record does not change, so a reader ignores `writerLocal` until the storage and the machine have both failed.
 
 ### 5.7 Usage limits and auto-resume
 
@@ -7010,7 +7040,7 @@ JSON value from the request, so validate it before using it.
 | `invalid` | The request was malformed or failed validation. Correct it before retrying. |
 | `invalid_json` | The message could not be parsed as JSON. |
 | `unsupported_version` | The request used a protocol version the relay does not support. |
-| `unknown_type` | The relay does not recognize the authenticated request type. |
+| `unknown_type` | The relay does not recognize the authenticated request type. Before 0.1.8, one without attachment storage also answered `blob_*` requests with it. It has no `id`, so a client must not read it as the answer to a transfer unless it asked for nothing but the storage. |
 | `not_client`, `not_machine` | A push request came from the wrong device role (§11.11). |
 | `rate_limit`, `push_limit` | Back off. For `push_limit`, clear an unused registration before enabling another device. |
 | `stale_push_key`, `unknown_push_target` | Refresh the signed activity registration or target list before writing. |
@@ -7869,6 +7899,7 @@ The parent machine picks the child thread with the **target as writer** (`thread
   of the active writer advertises support for the `pr.checkout` request
   opt-in in §5.6.3. Only literal boolean `true` from a verified machine
   has capability effect.
+- `attachmentRead: true` advertises §5.6.5. Only literal `true` enables this capability.
 - `threadDeletion: true` advertises §5.2.4. Only literal boolean `true` has
   capability effect. The writer also requires a capable account service (§7.1).
 - `permissionCaps` has at most one entry per advertised runtime and at

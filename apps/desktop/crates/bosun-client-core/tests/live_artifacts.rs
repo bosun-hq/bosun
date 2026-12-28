@@ -1155,7 +1155,8 @@ async fn images_of_messages_and_tools_are_read_by_id_and_their_keys_stay_out_of_
     assert_eq!(attachment(&h, "itm_ask", "shot").await.as_deref(), Ok(&b"screenshot"[..]));
     assert_eq!(attachment(&h, "itm_draw", "drawn").await.as_deref(), Ok(&b"drawing"[..]));
     assert_eq!(attachment(&h, "itm_ask", "drawn").await, Err("attachment_not_synced".into()));
-    assert_eq!(attachment(&h, "itm_draw", "local").await, Err("attachment_writer_local".into()));
+    // Its machine has sent it since the record was written.
+    assert_eq!(attachment(&h, "itm_draw", "local").await.as_deref(), Ok(&b"drawing"[..]));
     assert_eq!(attachment(&h, "itm_draw", "own").await, Err("unsupported_storage".into()));
 
     let page = serde_json::to_string(&h.engine.all_thread_details()[&h.thread_id]).unwrap();
@@ -1169,4 +1170,8 @@ async fn images_of_messages_and_tools_are_read_by_id_and_their_keys_stay_out_of_
     h.storage.lock().unwrap().tampered = false;
     h.storage.lock().unwrap().objects.clear();
     assert_eq!(attachment(&h, "itm_ask", "shot").await, Err("attachment_expired".into()));
+    assert_eq!(attachment(&h, "itm_draw", "local").await, Err("attachment_writer_local".into()));
+    // A relay without storage says so.
+    *h.relay.lock().unwrap() = Relay::Absent;
+    assert_eq!(attachment(&h, "itm_ask", "shot").await, Err("storage_unavailable".into()));
 }

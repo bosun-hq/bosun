@@ -21,7 +21,7 @@ function reason(src: string): string {
 function ProjectPicture({ from, path, name }: { from: PictureSource; path: string; name: string }) {
   const box = useRef<HTMLSpanElement>(null);
   const [open, setOpen] = useState(false);
-  const state = usePicture(box, `${from.threadId}\nproject\n${path}`, path, () => from.source.readProjectImage!(from.threadId, path));
+  const state = usePicture(box, `${from.threadId}\nproject\n${path}`, path, () => from.source.readProjectImage!(from.threadId, path), from.reach);
   return (
     <span ref={box} className="pic pic--project" data-state={state.phase} data-testid={`project-picture:${path}`}>
       {state.phase === "ready" ? (

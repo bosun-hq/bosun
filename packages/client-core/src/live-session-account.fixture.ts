@@ -418,7 +418,7 @@ export async function createAccountHarness() {
       for (const socket of sockets) if (socket.device.device === envelope.from) socket.push(result);
     },
     /** Answers a file read the way the machine does: the content in frames, then the result. */
-    replyFile(envelope: Wire, format: "tree" | "utf8", content: Uint8Array, digest = b64u(sha256(content))) {
+    replyFile(envelope: Wire, format: "tree" | "utf8" | "blob", content: Uint8Array, digest = b64u(sha256(content))) {
       const request = this.openBody(envelope);
       const command = { from: String(envelope.from), to: String(envelope.to), id: String(envelope.id) };
       const send = (id: string, body: Wire) => {
@@ -435,6 +435,13 @@ export async function createAccountHarness() {
         op: "command_result", outcome: "accepted", disposition: "applied", thread: request.thread, at: Date.now(),
         blob: { format, count, bytes: content.length, sha256: digest }, file: { truncated: false },
       });
+    },
+    /** Refuses a file read the way the machine does. */
+    refuseFile(envelope: Wire, reason: string) {
+      const command = { from: String(envelope.from), to: String(envelope.to), id: String(envelope.id) };
+      const reply = buildCommand({ list, from: machine, to: command.from, id: resultCommandId(command),
+        body: { op: "command_result", replyTo: command.id, outcome: "rejected", reason, at: Date.now() } as never });
+      for (const socket of sockets) if (socket.device.device === command.from) socket.push(reply as unknown as Wire);
     },
     openBody: (envelope: Wire) => openCommand(envelope, { list, me: machine }).body as Wire,
     drop() {
