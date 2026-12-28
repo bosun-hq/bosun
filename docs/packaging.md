@@ -332,7 +332,7 @@ A public candidate requires a **Developer ID Application** identity for `dev.bos
 
 Provision an Apple Silicon signing Mac with Xcode command-line tools, Git, Bun 1.4.3, and Rust 1.100.0. The staging client also needs NSH 0.6.1 (2f51d86). Import the approved certificate and private key interactively into the signing account's Keychain. Keep the private key there. In the signing account, use `xcrun notarytool store-credentials` to save scoped credentials under a named profile. Supply the password via its interactive prompt or a protected App Store Connect API key file via the `--key` file argument. Keep credential material out of shell arguments, environment variables and logs. [Apple's Keychain profile setup](https://developer.apple.com/documentation/technotes/tn3147-migrating-to-the-latest-notarization-tool)
 
-The tag workflow builds on a GitHub-hosted Apple Silicon runner. After a read-only job verifies the live tag and main history, the signing job checks the tag again and imports its signing certificate and notarization credentials in a temporary Keychain. Configure `bosun-release-signing` to require release approval and allow deployments from version tags.
+The tag workflow cross-compiles on a GitHub-hosted Intel runner, because Apple Silicon runners are often unavailable. That runner cannot start the arm64 binaries, so start the finished app and daemon on an Apple Silicon Mac before you hand them out. After a read-only job verifies the live tag and main history, the signing job checks the tag again and imports its signing certificate and notarization credentials in a temporary Keychain. Configure `bosun-release-signing` to require release approval and allow deployments from version tags.
 
 Set these variables in `bosun-release-signing`:
 
@@ -399,8 +399,8 @@ The tarball extracts to `Bosun/`. Run `./Bosun/Bosun` with its adjacent `nsh/` d
 The iOS app is the shared web UI (`apps/web`) inside a small native shell. See
 [apps/ios](../apps/ios/README.md) for how it works and for simulator builds.
 
-The iOS release jobs build and sign on a GitHub-hosted Apple Silicon `macos-26`
-runner with Xcode and the iOS SDK version 26 or later. Both jobs use the same
+The iOS release jobs build and sign on a GitHub-hosted Intel
+`macos-26-intel` runner with Xcode and the iOS SDK version 26 or later. Both jobs use the same
 tool setup: Bun 1.4.3, ASC CLI 6.6.1, Python 3.9 or later, and XcodeGen, whose
 installed version is recorded. The preflight builds the unsigned arm64 app from
 the tagged production source before signing starts, without signing credentials.

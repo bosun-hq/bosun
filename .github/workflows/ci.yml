@@ -398,6 +398,8 @@ jobs:
           name: ios-app-screenshots
           path: ${{ runner.temp }}/ios/screenshots
           retention-days: 14
+      - name: Check that the release tools run on this runner
+        run: bash scripts/setup-ios-release-tools.sh
       - name: Test the packager, and build the unsigned device app after a merge
         env:
           PYTHONDONTWRITEBYTECODE: "1"
