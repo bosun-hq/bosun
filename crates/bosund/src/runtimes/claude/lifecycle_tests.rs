@@ -19,6 +19,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new(script: &str, session: Option<&str>) -> Self {
+        Self::in_mode(PermissionMode::ApprovalRequired, script, session).await
+    }
+
+    async fn in_mode(mode: PermissionMode, script: &str, session: Option<&str>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let stub = dir.path().join("claude");
         crate::test_program::write(&stub, format!("{HELPERS}{script}")).unwrap();
@@ -31,13 +35,13 @@ impl Fixture {
             permissions,
             project_id: None,
             project_root: Some(dir.path().to_path_buf()),
-            mode: PermissionMode::ApprovalRequired,
+            mode,
         });
         adapter
             .start_or_resume(RuntimeSessionConfig {
                 thread_id: "thr".into(),
                 cwd: dir.path().to_path_buf(),
-                mode: PermissionMode::ApprovalRequired,
+                mode,
                 model: None,
                 binary_override: Some(stub),
                 native_session_id: session.map(str::to_owned),
@@ -576,4 +580,64 @@ async fn an_mcp_server_that_fails_is_named_once() {
     }
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(notices[0].0 == "mcp_server_failed" && notices[0].1.contains("“search”"), "{notices:?}");
+}
+
+/// In automatic mode Claude Code checks calls itself if it can, and a person sees what it leaves open. Otherwise it
+/// goes back to the mode in which Bosun decides.
+#[tokio::test]
+async fn automatic_mode_is_left_to_the_check_of_claude_where_it_has_one() {
+    const DENIED: &str = r#"say '{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_use_id":"x","decision_reason_code":"auto_mode_no_check_in_session"}'"#;
+    for (version, provider, event, back) in [
+        ("2.1.345", "firstParty", "", false),
+        ("2.1.344", "firstParty", "", true),
+        ("2.1.358", "bedrock", "", true),
+        ("2.1.358", "firstParty", DENIED, true),
+    ] {
+        let case = format!("{version} {provider} {event}");
+        let script = format!(r#"log() {{ say "$1" >> "$(dirname "$0")/log"; }}
+hook() {{ say "{{\"type\":\"control_request\",\"request_id\":\"$1\",\"request\":{{\"subtype\":\"hook_callback\",\"input\":{{\"hook_event_name\":\"PreToolUse\",\"permission_mode\":\"$2\",\"tool_name\":\"Bash\",\"tool_use_id\":\"tu_r1\",\"tool_input\":{{\"command\":\"make\"}}}}}}}}"; IFS= read -r a; log "$a"; }}
+IFS= read -r _initialize; IFS= read -r a; log "$a"; IFS= read -r _prompt
+say '{{"type":"control_response","response":{{"subtype":"success","request_id":"ini_1","response":{{"claude_code_version":"{version}","account":{{"apiProvider":"{provider}"}}}}}}}}'
+say '{{"type":"system","subtype":"init","session_id":"s1","model":"m"}}'
+{event}
+mode=auto
+if {back}; then IFS= read -r a; log "$a"; mode=acceptEdits; fi
+hook h1 $mode
+ask r1 Bash '{{"command":"make"}}'; IFS= read -r a; log "$a"
+result u1 ok
+"#);
+        let f = Fixture::in_mode(PermissionMode::AutoEdit, &script, None).await;
+        let (turn, mut rx) = f.start();
+        if !back {
+            let (request, bind) = next_approval(&mut rx).await;
+            f.broker.resolve_approval("thr", &request, &bind, ApprovalChoice::ApproveOnce, ApprovalScope::Once, None, None, "phone").unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(20), turn).await.expect(&case).unwrap().unwrap();
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(!events.iter().any(|e| matches!(e, TurnEvent::ApprovalRequested { .. })), "{case}");
+        let told = events.iter().any(|e| matches!(e, TurnEvent::Notice { code, .. } if code == "claude_review_unavailable"));
+        assert_eq!(told, !event.is_empty(), "{case}");
+        let log: Vec<Value> = f.log().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let modes: Vec<_> = log.iter().filter_map(|line| line["request"]["mode"].as_str()).collect();
+        assert_eq!(modes, if back { vec!["auto", "acceptEdits"] } else { vec!["auto"] }, "{case}");
+        let hook = &log[log.len() - 2]["response"]["response"];
+        assert_eq!(hook["hookSpecificOutput"]["permissionDecision"].as_str(), back.then_some("allow"), "{case}");
+        assert_eq!(log.last().unwrap()["response"]["response"]["behavior"], "allow", "{case}");
+    }
+}
+
+#[test]
+fn a_gateway_in_the_settings_keeps_automatic_mode_with_bosun() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, cwd) = (dir.path().join("state"), dir.path().join("project"));
+    std::fs::create_dir_all(cwd.join(".claude")).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    assert!(!uses_gateway(&state, &cwd));
+    for (url, gateway) in [("https://api.anthropic.com/", false), ("", false), ("https://gateway.example", true)] {
+        for file in [state.join("settings.json"), cwd.join(".claude/settings.json"), cwd.join(".claude/settings.local.json")] {
+            std::fs::write(&file, json!({ "env": { "ANTHROPIC_BASE_URL": url } }).to_string()).unwrap();
+            assert_eq!(uses_gateway(&state, &cwd), gateway, "{url} {}", file.display());
+            std::fs::remove_file(file).unwrap();
+        }
+    }
 }

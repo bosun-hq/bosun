@@ -7,8 +7,16 @@ use std::path::{Component, Path};
 
 use super::*;
 
-/// Calls for which Claude Code's own plan mode wants a person's answer, whatever Bosun's mode allows.
-pub(super) type PlanChecks = Arc<StdMutex<HashSet<String>>>;
+/// Calls that the hook left to Claude Code. If one comes back, it wants a person's answer.
+#[derive(Default)]
+pub(super) struct Left {
+    /// To its plan mode, whatever Bosun's mode allows.
+    pub plan: HashSet<String>,
+    /// To its own safety check, in automatic mode.
+    pub reviewed: HashSet<String>,
+}
+
+pub(super) type Checks = Arc<StdMutex<Left>>;
 
 /// Tools that only manage the session itself. What a subagent does is checked call by call.
 fn manages_session(tool: &str) -> bool {
@@ -19,6 +27,8 @@ fn manages_session(tool: &str) -> bool {
     )
 }
 
+/// `reviewed` says that Claude Code's own check decides in automatic mode. Then Bosun allows only what the person
+/// allowed before, and what is no more than a read in the project.
 pub(super) fn decide(
     ctx: &RuntimeInteractionCtx,
     thread: &str,
@@ -26,6 +36,7 @@ pub(super) fn decide(
     tool: &str,
     input: &Value,
     action: &ApprovalPolicyAction,
+    reviewed: bool,
 ) -> RuleEffect {
     if tool == "Bash" && !matches!(input["dangerouslyDisableSandbox"], Value::Null | Value::Bool(false)) {
         return RuleEffect::Deny;
@@ -42,7 +53,14 @@ pub(super) fn decide(
             _ => RuleEffect::Allow,
         };
     }
+    let mode = if reviewed && crate::approvals::canonical_permission_mode(mode) == PermissionMode::AutoEdit { PermissionMode::ApprovalRequired } else { mode };
     ctx.permissions.decide(mode, action, &scope)
+}
+
+/// Whether Bosun's mode is the automatic one now. The CLI learns of another one only with the next turn.
+fn is_automatic(ctx: &RuntimeInteractionCtx, thread: &str) -> bool {
+    let mode = strictest_mode(ctx.permissions.thread_mode(thread).unwrap_or(ctx.mode), ctx.permissions.mode_cap());
+    crate::approvals::canonical_permission_mode(mode) == PermissionMode::AutoEdit
 }
 
 /// Answers a `PreToolUse` hook. It runs for every call, also those Claude Code would allow itself.
@@ -52,7 +70,7 @@ pub(super) fn pre_tool_use(
     cwd: &Path,
     runtime_gen: &str,
     has_task_mcp: bool,
-    plan_checks: &PlanChecks,
+    checks: &Checks,
     hook: &Value,
 ) -> Value {
     let tool = hook["tool_name"].as_str().unwrap_or("");
@@ -85,10 +103,22 @@ pub(super) fn pre_tool_use(
     let (action, ..) = build_claude_policy_and_binding(
         tool, input, cwd, root, ctx.project_id.as_deref(), ctx.permissions.attachments_dir(thread).as_deref(),
     );
-    let effect = decide(ctx, thread, runtime_gen, tool, input, &action);
+    // The CLI says in each call whether its check is on, also for a subagent and after a change of its mode.
+    let reviewed = hook["permission_mode"] == REVIEWED_MODE && is_automatic(ctx, thread);
+    let effect = decide(ctx, thread, runtime_gen, tool, input, &action, reviewed);
+    if reviewed && effect == RuleEffect::Ask {
+        let scope = PolicyEvalContext { project: ctx.project_id.clone(), thread: Some(thread.to_owned()), runtime_gen: None };
+        if ctx.permissions.has_ask_rule(&action, &scope) {
+            return answer("ask", None);
+        }
+        if let Some(id) = hook["tool_use_id"].as_str() {
+            checks.lock().unwrap_or_else(|e| e.into_inner()).reviewed.insert(id.to_owned());
+        }
+        return json!({});
+    }
     if planning && effect != RuleEffect::Deny && action.kind != Some(ActionKind::Read) && !manages_session(tool) {
         if let Some(id) = hook["tool_use_id"].as_str() {
-            plan_checks.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_owned());
+            checks.lock().unwrap_or_else(|e| e.into_inner()).plan.insert(id.to_owned());
         }
         if effect == RuleEffect::Allow {
             return json!({});
@@ -201,7 +231,7 @@ mod tests {
     struct Setup {
         dir: tempfile::TempDir,
         ctx: RuntimeInteractionCtx,
-        checks: PlanChecks,
+        checks: Checks,
     }
 
     fn setup(mode: PermissionMode) -> Setup {
@@ -215,7 +245,7 @@ mod tests {
             project_root: Some(dir.path().canonicalize().unwrap()),
             mode,
         };
-        Setup { dir, ctx, checks: PlanChecks::default() }
+        Setup { dir, ctx, checks: Checks::default() }
     }
 
     impl Setup {
@@ -324,6 +354,46 @@ mod tests {
         assert_eq!(bash("git push"), "ask", "the person's own rule holds");
     }
 
+    /// Claude Code's own check decides where it is on. Bosun adds only what the person decided before.
+    #[test]
+    fn where_claude_checks_calls_itself_only_the_persons_rules_come_first() {
+        let s = setup(PermissionMode::AutoEdit);
+        let root = s.dir.path().canonicalize().unwrap();
+        for (word, effect) in [("rm", RuleEffect::Deny), ("git", RuleEffect::Ask)] {
+            let rule = crate::approvals::RuleInput {
+                target: crate::approvals::RuleTarget::Machine,
+                effect,
+                tool: "Bash".to_owned(),
+                pattern: crate::approvals::RulePattern::ArgvPrefix { argv: vec![word.to_owned()] },
+            };
+            s.ctx.permissions.upsert_rule(rule, None, None, "dev", word, 1).unwrap();
+        }
+        let env = json!({ "file_path": root.join(".env") });
+        let settings = json!({ "file_path": root.join(".claude/settings.json"), "content": "" });
+        for (tool, input, reviewed, own) in [
+            ("Bash", json!({ "command": "make" }), "none", "allow"),
+            ("Bash", json!({ "command": "cp a.txt /etc/x" }), "none", "ask"),
+            ("Bash", json!({ "command": "rm x" }), "deny", "deny"),
+            ("Bash", json!({ "command": "git push" }), "ask", "ask"),
+            ("Bash", json!({ "command": "make", "dangerouslyDisableSandbox": true }), "deny", "deny"),
+            ("Write", settings, "none", "ask"),
+            ("Write", json!({ "file_path": "/etc/x", "content": "" }), "none", "ask"),
+            ("Read", env, "none", "ask"),
+            ("Read", json!({ "file_path": root.join("a.txt") }), "allow", "allow"),
+            ("AskUserQuestion", json!({}), "ask", "ask"),
+            ("mcp__bosun__list_targets", json!({}), "allow", "allow"),
+        ] {
+            s.checks.lock().unwrap().reviewed.clear();
+            assert_eq!(s.hook(tool, input.clone(), json!({ "permission_mode": "auto" })), reviewed, "{tool} {input}");
+            // What comes back from Claude is for the person.
+            assert_eq!(s.checks.lock().unwrap().reviewed.contains("tu"), reviewed == "none", "{tool} {input}");
+            assert_eq!(s.hook(tool, input.clone(), json!({ "permission_mode": "acceptEdits" })), own, "{tool} {input}");
+        }
+        // The person chose a narrower mode during the turn. The CLI is still in its own.
+        s.ctx.permissions.set_thread_mode("thr", PermissionMode::ApprovalRequired);
+        assert_eq!(s.hook("Bash", json!({ "command": "make" }), json!({ "permission_mode": "auto" })), "ask");
+    }
+
     #[test]
     fn full_access_still_honours_the_persons_rules() {
         let s = setup(PermissionMode::FullAccess);
@@ -347,13 +417,13 @@ mod tests {
         let file = s.dir.path().canonicalize().unwrap().join("a.txt");
         let plan = json!({ "permission_mode": "plan" });
         assert_eq!(s.hook("Write", json!({ "file_path": file, "content": "" }), plan.clone()), "none");
-        assert!(s.checks.lock().unwrap().remove("tu"));
+        assert!(s.checks.lock().unwrap().plan.remove("tu"));
         let own = user_home().join(".claude/plans/some-plan.md");
         if std::env::var_os("CLAUDE_CONFIG_DIR").is_none() {
             assert_eq!(s.hook("Write", json!({ "file_path": own, "content": "" }), plan), "none");
             assert_eq!(s.hook("Write", json!({ "file_path": own, "content": "" }), json!({})), "ask");
         }
-        assert!(s.checks.lock().unwrap().is_empty());
+        assert!(s.checks.lock().unwrap().plan.is_empty());
     }
 
     #[test]

@@ -106,6 +106,46 @@ pub fn claude_permission_flag(mode: PermissionMode) -> &'static str {
     }
 }
 
+/// Claude Code's own mode in which its safety check decides instead of Bosun.
+const REVIEWED_MODE: &str = "auto";
+
+/// The first Claude Code that keeps this check after 16 February 2027. An earlier one then asks about everything
+/// or refuses it, and may bill each check apart.
+const FIRST_AUTO_REVIEW: (u64, u64, u64) = (2, 1, 345);
+
+/// Whether the CLI that answered `initialize` can check calls itself. What it doesn't say counts as a no.
+fn has_auto_review(hello: &Value) -> bool {
+    let version = hello["claude_code_version"].as_str().and_then(crate::runtimes::agy::parse_semver_triple);
+    hello["account"]["apiProvider"] == "firstParty" && version.is_some_and(|version| version >= FIRST_AUTO_REVIEW)
+}
+
+/// Whether the person's settings send requests through a gateway. Few pass the check on, and without it Claude Code
+/// refuses each call that needs one.
+fn uses_gateway(state: &Path, cwd: &Path) -> bool {
+    [state.join("settings.json"), cwd.join(".claude/settings.json"), cwd.join(".claude/settings.local.json")]
+        .iter()
+        .filter_map(|file| serde_json::from_slice::<Value>(&std::fs::read(file).ok()?).ok())
+        .any(|settings| {
+            settings["env"]["ANTHROPIC_BASE_URL"].as_str()
+                .is_some_and(|url| !url.is_empty() && url.trim_end_matches('/') != "https://api.anthropic.com")
+        })
+}
+
+/// Claude Code refused a call because nothing checks calls in this session.
+fn lacks_review(message: &Value) -> bool {
+    message["type"] == "system"
+        && message["subtype"] == "permission_denied"
+        && message["decision_reason_code"] == "auto_mode_no_check_in_session"
+}
+
+fn set_mode_request(mode: &str) -> Value {
+    json!({
+        "type": "control_request",
+        "request_id": new_interaction_id("mod"),
+        "request": { "subtype": "set_permission_mode", "mode": mode },
+    })
+}
+
 /// Builds the official `claude` `stream-json` CLI arguments, including `--resume` when resuming
 /// after an idle release or daemon restart.
 pub fn build_claude_args(config: &RuntimeSessionConfig) -> Vec<String> {
@@ -1280,7 +1320,7 @@ pub(crate) async fn handle_claude_control_request<W: AsyncWrite + Unpin>(
     let (_open, withdrawn) = oneshot::channel();
     answer_control_request(
         request_id, subtype, request, thread_id, cwd, fallback_mode, runtime_gen, stdin, events_tx,
-        interaction_ctx, has_task_mcp, policy::PlanChecks::default(), withdrawn,
+        interaction_ctx, has_task_mcp, policy::Checks::default(), Arc::default(), withdrawn,
     )
     .await;
 }
@@ -1309,13 +1349,14 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
     events_tx: Option<mpsc::UnboundedSender<TurnEvent>>,
     interaction_ctx: Option<RuntimeInteractionCtx>,
     has_task_mcp: bool,
-    plan_checks: policy::PlanChecks,
+    checks: policy::Checks,
+    unreviewed: Arc<AtomicBool>,
     withdrawn: oneshot::Receiver<()>,
 ) {
     if subtype == "hook_callback" {
         let answer = match &interaction_ctx {
             Some(ctx) => policy::pre_tool_use(
-                ctx, &thread_id, &cwd, &runtime_gen, has_task_mcp, &plan_checks, &request["input"],
+                ctx, &thread_id, &cwd, &runtime_gen, has_task_mcp, &checks, &request["input"],
             ),
             None => json!({}),
         };
@@ -1627,7 +1668,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                 // Leaves plan mode in the mode the person chose.
                 allow["response"]["response"]["updatedPermissions"] = json!([{
                     "type": "setMode",
-                    "mode": claude_permission_flag(res.effective_mode.unwrap_or(live_mode)),
+                    "mode": native_mode(res.effective_mode.unwrap_or(live_mode), &unreviewed),
                     "destination": "session",
                 }]);
                 allow
@@ -1757,14 +1798,15 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
             return;
         }
     }
-    let plan_check = tool_use_id.as_deref().is_some_and(|id| {
-        plan_checks.lock().unwrap_or_else(|e| e.into_inner()).remove(id)
+    let (plan_check, reviewed) = tool_use_id.as_deref().map_or((false, false), |id| {
+        let mut checks = checks.lock().unwrap_or_else(|e| e.into_inner());
+        (checks.plan.remove(id), checks.reviewed.remove(id))
     });
     let policy_tool = tool_name.clone();
     let bound_paths = policy_action.paths.clone();
     let bound_changes = action["changes"].clone();
 
-    match policy::decide(&ctx, &thread_id, &runtime_gen, &tool_name, &input, &policy_action) {
+    match policy::decide(&ctx, &thread_id, &runtime_gen, &tool_name, &input, &policy_action, reviewed) {
         RuleEffect::Allow if !plan_check => {
             let allow = build_claude_control_allow(&request_id, input, tool_use_id.as_deref());
             answer_claude(&stdin, events_tx.as_ref(), &allow).await;
@@ -1867,7 +1909,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                 let (now, _, now_action, ..) = build_claude_policy_and_binding(
                     &policy_tool, &input, &cwd, &project_root, ctx.project_id.as_deref(), attachments.as_deref(),
                 );
-                if policy::decide(&ctx, &thread_id, &runtime_gen, &policy_tool, &input, &now) == RuleEffect::Deny {
+                if policy::decide(&ctx, &thread_id, &runtime_gen, &policy_tool, &input, &now, reviewed) == RuleEffect::Deny {
                     Some("Bosun policy denies this action.")
                 } else if now.paths != bound_paths || now_action["changes"] != bound_changes {
                     Some("The file changed while the request waited. Try again.")
@@ -1951,6 +1993,14 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
 const MAX_PLAN_BYTES: usize = (crate::protocol::MAX_ENVELOPE_BYTES - 2048) * 3 / 4;
 
 const UNGUARDED: &str = "Claude Code did not accept Bosun's permission check, so the turn was stopped. Update Claude Code and try again.";
+
+const NO_REVIEW: &str = "Claude Code can't check actions itself over this connection and refused one. Bosun checks them again from now on. Ask Claude to try once more.";
+
+/// The mode a session that asks Bosun is put into.
+fn native_mode(mode: PermissionMode, unreviewed: &AtomicBool) -> &'static str {
+    let automatic = crate::approvals::canonical_permission_mode(mode) == PermissionMode::AutoEdit;
+    if automatic && !unreviewed.load(Ordering::SeqCst) { REVIEWED_MODE } else { claude_permission_flag(mode) }
+}
 
 /// The reply to `initialize` says that no tool call would ask Bosun first.
 fn is_unguarded(response: &Value) -> bool {
@@ -2091,6 +2141,8 @@ pub struct ClaudeAdapter {
     hooks: Arc<StdMutex<ClaudeHooks>>,
     active_stdin: Arc<Mutex<Option<Arc<Mutex<ChildStdin>>>>>,
     alive: Arc<AtomicBool>,
+    /// Claude Code can't check calls itself here, so automatic mode stays with Bosun's rules.
+    unreviewed: Arc<AtomicBool>,
     interrupt_flag: Arc<AtomicBool>,
     closing: AtomicBool,
     unanswered: steer::Unanswered,
@@ -2113,6 +2165,7 @@ impl ClaudeAdapter {
             hooks: Arc::new(StdMutex::new(ClaudeHooks::default())),
             active_stdin: Arc::new(Mutex::new(None)),
             alive: Arc::new(AtomicBool::new(false)),
+            unreviewed: Arc::default(),
             interrupt_flag: Arc::new(AtomicBool::new(false)),
             closing: AtomicBool::new(false),
             unanswered: steer::Unanswered::default(),
@@ -2259,6 +2312,15 @@ impl ClaudeAdapter {
                 },
             });
             write_claude_stdin(&stdin, &initialize).await;
+            if uses_gateway(&claude_config_dir(), &launch.cwd) {
+                self.unreviewed.store(true, Ordering::SeqCst);
+            }
+            // Before the first message, since the check belongs to the request. A CLI that knows no such mode, or
+            // whose settings forbid it, refuses this and stays in the mode of its arguments.
+            let mode = self.snapshot_hooks().2.unwrap_or(config.mode);
+            if native_mode(mode, &self.unreviewed) == REVIEWED_MODE {
+                write_claude_stdin(&stdin, &set_mode_request(REVIEWED_MODE)).await;
+            }
         }
 
         Ok(ClaudeProcess {
@@ -2274,6 +2336,18 @@ impl ClaudeAdapter {
 }
 
 impl ClaudeAdapter {
+    /// Goes back to Bosun's own rules for automatic mode. False if they were in use already.
+    async fn leave_review(&self, stdin: Option<&Arc<Mutex<ChildStdin>>>, fallback: PermissionMode) -> bool {
+        if self.unreviewed.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        let mode = self.snapshot_hooks().2.unwrap_or(fallback);
+        if let Some(stdin) = stdin {
+            write_claude_stdin(stdin, &set_mode_request(claude_permission_flag(mode))).await;
+        }
+        true
+    }
+
     /// Closing the input tells the CLI to leave. Every holder of it must let go first.
     async fn release_stdin(
         &self,
@@ -2442,11 +2516,9 @@ impl RuntimeAdapter for ClaudeAdapter {
                 // The agent may have left the CLI in its plan mode, which a new process would not be in.
                 let mode = self.snapshot_hooks().2.unwrap_or(fallback_mode);
                 if let Some(stdin) = &process.stdin {
-                    write_claude_stdin(stdin, &json!({
-                        "type": "control_request",
-                        "request_id": new_interaction_id("mod"),
-                        "request": { "subtype": "set_permission_mode", "mode": claude_permission_flag(mode) },
-                    })).await;
+                    let interactive = self.snapshot_hooks().0.is_some();
+                    let native = if interactive { native_mode(mode, &self.unreviewed) } else { claude_permission_flag(mode) };
+                    write_claude_stdin(stdin, &set_mode_request(native)).await;
                 }
             }
             let mut refused = None;
@@ -2462,7 +2534,7 @@ impl RuntimeAdapter for ClaudeAdapter {
             turn.plan = std::mem::take(&mut st.plan);
             turn.mcp = std::mem::take(&mut st.mcp);
             turn.plan.begin_turn();
-            let plan_checks = policy::PlanChecks::default();
+            let checks = policy::Checks::default();
             let mut waiting: HashMap<String, oneshot::Sender<()>> = HashMap::new();
             let mut control_tasks = tokio::task::JoinSet::new();
             let mut answered = false;
@@ -2552,7 +2624,8 @@ impl RuntimeAdapter for ClaudeAdapter {
                             events_tx.clone(),
                             ctx,
                             extras.task_mcp.is_some(),
-                            Arc::clone(&plan_checks),
+                            Arc::clone(&checks),
+                            Arc::clone(&self.unreviewed),
                             withdrawn,
                         ));
                         continue;
@@ -2571,6 +2644,10 @@ impl RuntimeAdapter for ClaudeAdapter {
                         break;
                     }
                     Some("control_response") => {
+                        let hello = &message["response"];
+                        if hello["request_id"].as_str().is_some_and(|id| id.starts_with("ini")) && !has_auto_review(&hello["response"]) {
+                            self.leave_review(process.stdin.as_ref(), fallback_mode).await;
+                        }
                         let account = &message["response"]["response"]["account"];
                         if !account.is_object() {
                             continue;
@@ -2589,6 +2666,15 @@ impl RuntimeAdapter for ClaudeAdapter {
                         continue;
                     }
                     Some("keep_alive") => continue,
+                    _ if lacks_review(&message) && self.leave_review(process.stdin.as_ref(), fallback_mode).await => {
+                        if let Some(tx) = &events_tx {
+                            let _ = tx.send(TurnEvent::Notice {
+                                level: "warning".to_owned(),
+                                code: "claude_review_unavailable".to_owned(),
+                                text: NO_REVIEW.to_owned(),
+                            });
+                        }
+                    }
                     _ => {}
                 }
                 if turn.handle(&message) {
@@ -3221,6 +3307,7 @@ printf '{{"type":"result","result":"all done","session_id":"claude_int_1","is_er
             r#"#!/bin/sh
 IFS= read -r _initialize
 printf '{{"type":"system","subtype":"init","session_id":"claude_auto_1"}}\n'
+IFS= read -r _mode
 IFS= read -r _user
 # Confined Edit under AutoEdit MUST be auto-allowed immediately without prompting
 printf '{{"type":"control_request","request_id":"creq_auto_1","request":{{"subtype":"can_use_tool","tool_name":"Edit","tool_use_id":"toolu_auto_1","input":{{"file_path":"{}","old_string":"old","new_string":"new"}}}}}}\n'

@@ -69,6 +69,8 @@ const BY_CODE: Record<string, Shown | ((data: Data, nameOf?: MachineNameOf) => S
   agy_action_not_asked: card("warning", "Antigravity 未经询问就修改了文件或运行了命令",
     "哪些操作需要批准由 Antigravity 按自己的规则决定。这个操作已经完成，Bosun 只能显示它，无法事先拦下。"),
   agy_ended_declined: line("操作被拒绝，没有执行。Antigravity 随后结束了这一轮", "warning"),
+  claude_review_unavailable: card("warning", "Claude Code 在当前连接下无法自动审查，拒绝了一个操作",
+    "之后改由 Bosun 判断。让 Claude 再试一次就行。"),
   agy_silent: card("warning", "Antigravity 很久没有任何进展", "它可能仍在工作。如果这一轮卡住了，你可以停止它。"),
   thread_forked: data => card("neutral", data.seed === "none" ? "这个线程从另一线程分叉而来，不带之前的对话" : "这个线程从另一线程的一条消息处分叉",
     data.changesNotCopied === true ? `${FORK_COPY.intact}${FORK_COPY.uncommitted}` : FORK_COPY.intact),

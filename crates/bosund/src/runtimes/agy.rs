@@ -1476,6 +1476,9 @@ impl RuntimeAdapter for AgyAcpAdapter {
                     link.configure("thought_level", effort, "thought level").await?;
                 }
             }
+            if link.halted().is_none() && link.needs_other_mode() {
+                link.pin_mode().await?;
+            }
             // Setting them may have shown another mode. The next message opens the session again.
             if let Some(failure) = link.halted().and_then(halt_failure) {
                 return Err(failure);
