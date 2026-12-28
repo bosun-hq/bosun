@@ -2716,7 +2716,12 @@ fn handle_file_command(
         let current_root = || {
             let threads = shared.threads.lock().unwrap();
             let st = threads.get(&req.thread)?;
-            (st.epoch == req.epoch).then(|| st.workspace_root.as_ref().unwrap_or(&st.cwd).clone())
+            let root = st.workspace_root.as_ref().unwrap_or(&st.cwd);
+            // Without a project, only the folder that was made for the thread is open to clients.
+            let shown = st.project_id.is_some()
+                || req.op == "fs.readAttachment"
+                || root.starts_with(shared.paths.home.join("scratch"));
+            (st.epoch == req.epoch && shown).then(|| root.clone())
         };
         let Some(root) = current_root() else {
             return session.send_rejected(shared, sender, cmd_id, "not_found");
@@ -2724,13 +2729,15 @@ fn handle_file_command(
         let Ok(ckpt) = session.list.checkpoint() else {
             return session.send_rejected(shared, sender, cmd_id, "unavailable");
         };
-        let prepared = match files::prepare_file_result(
-            &req,
-            &root,
-            &sender.device,
-            &shared.identity.device,
-            cmd_id,
-        ) {
+        let (from, to) = (&sender.device, &shared.identity.device);
+        let prepared = if req.op == "fs.readAttachment" {
+            shared
+                .read_attachment(session.route, &req.thread, &req.path)
+                .map(|bytes| files::frame_file_result(&req.op, "blob", false, &bytes, from, to, cmd_id))
+        } else {
+            files::prepare_file_result(&req, &root, from, to, cmd_id)
+        };
+        let prepared = match prepared {
             Ok(p) => p,
             Err(code) => return session.send_rejected(shared, sender, cmd_id, code),
         };

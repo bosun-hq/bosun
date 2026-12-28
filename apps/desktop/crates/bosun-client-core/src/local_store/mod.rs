@@ -36,7 +36,18 @@ const OLD_CLIENT_IDENTITY_KEY: &str = "device-identity-v0";
 /// Encrypted local projection, search index, settings, and durable command outbox.
 pub struct LocalStore {
     db: Connection,
-    _lock: Option<fs::File>,
+    /// Closed after the database.
+    _lock: Option<StoreLock>,
+}
+
+/// Held by the one engine that uses the folder.
+struct StoreLock(fs::File);
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        // Closing the file is not enough: a process that is being started right now has a copy of it.
+        let _ = self.0.unlock();
+    }
 }
 
 impl LocalStore {
@@ -826,7 +837,7 @@ fn create_backup_directory(directory: &Path) -> Result<PathBuf, LocalStoreError>
     }
 }
 
-fn lock_store(directory: &Path) -> Result<fs::File, LocalStoreError> {
+fn lock_store(directory: &Path) -> Result<StoreLock, LocalStoreError> {
     let path = directory.join("initialize.lock");
     let mut options = fs::OpenOptions::new();
     options.create(true).truncate(false).write(true);
@@ -842,7 +853,7 @@ fn lock_store(directory: &Path) -> Result<fs::File, LocalStoreError> {
         fs::TryLockError::WouldBlock => LocalStoreError::Busy,
         fs::TryLockError::Error(io_err) => LocalStoreError::Io(io_err),
     })?;
-    Ok(lock)
+    Ok(StoreLock(lock))
 }
 
 fn classify_read_error(error: rusqlite::Error) -> LocalStoreError {

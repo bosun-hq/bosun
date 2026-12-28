@@ -311,6 +311,58 @@ describe("what a device shows after a restart", () => {
     await expect(read("att_other")).rejects.toMatchObject({ code: "attachment_not_synced" });
   });
 
+  test("a picture that the storage does not have comes from its machine, once that is there", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    const bytes = new Uint8Array(100_000).map((_, n) => n);
+    const kept = sealBlob(bytes);
+    const DAY = 24 * 60 * 60 * 1000;
+    const draw = (item: string, ts: number, more: object = {}) => h.append({
+      item, kind: "tool_call", ts,
+      data: { server: "codex", name: "imageGeneration", output: "[image]", attachments: [{ id: "att_1", name: "a.png", mime: "image/png", ...kept.reference, ...more }] } as RecordBody["data"],
+    });
+    draw("itm_copied", Date.now());
+    draw("itm_local", Date.now(), { writerLocal: true });
+    draw("itm_old", Date.now() - 100 * DAY);
+    const session = await h.connect(h.phone, new MemoryLocalStore());
+    await until(() => h.items(session).includes("itm_old"));
+    const online = (on: boolean) => h.broadcast({ v: 0, t: "presence", device: h.machine.device, online: on });
+    const read = (item: string) => session.readAttachment(h.thread, item, "att_1");
+    const code = async (item: string) => (await read(item).then(() => ({ code: "read" }), error => error)).code;
+
+    h.announce({});
+    await until(() => session.machines().some(m => m.id === h.machine.device && m.online));
+    expect(await code("itm_copied")).toBe("attachment_expired");
+    expect(await code("itm_local")).toBe("attachment_writer_local");
+
+    h.announce({ attachmentRead: true });
+    await until(() => session.machines().some(m => m.supportsAttachmentRead));
+    const asked: Wire[] = [];
+    h.onCommand(envelope => { asked.push(h.openBody(envelope)); h.replyFile(envelope, "blob", bytes); });
+    expect(await read("itm_copied")).toEqual(bytes);
+    expect(await read("itm_local")).toEqual(bytes);
+    expect(asked.map(({ op, path }) => ({ op, path }))).toEqual([
+      { op: "fs.readAttachment", path: "itm_copied/att_1" }, { op: "fs.readAttachment", path: "itm_local/att_1" },
+    ]);
+    h.onCommand(envelope => h.replyFile(envelope, "blob", bytes.subarray(1)));
+    expect(await code("itm_copied")).toBe("attachment_not_synced");
+    h.onCommand(envelope => h.refuseFile(envelope, "not_found"));
+    expect(await code("itm_copied")).toBe("attachment_expired");
+
+    online(false);
+    await until(() => session.machines().every(m => !m.online));
+    await expect(read("itm_copied")).rejects.toMatchObject({ code: "attachment_waits_for_machine", message: "仅保存在原机上，原机上线后可查看" });
+    expect(await code("itm_local")).toBe("attachment_waits_for_machine");
+    expect(await code("itm_old")).toBe("attachment_expired");
+
+    // The machine sent it to the storage. Whoever looks at the thread hears of it.
+    expect(session.thread(h.thread)!.attachmentsReady).toBeUndefined();
+    h.blobs.set(kept.reference.blob, kept.ciphertext);
+    h.frame({ kind: "attachment_ready", blob: kept.reference.blob });
+    await until(() => session.thread(h.thread)!.attachmentsReady === 1);
+    for (const item of ["itm_copied", "itm_local", "itm_old"]) expect(await read(item)).toEqual(bytes);
+  });
+
   test("the files of a thread's project are listed and read from its machine, and a damaged reply is refused", async () => {
     const h = await createAccountHarness();
     h.header();

@@ -199,6 +199,31 @@ pub(super) async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(work).await.map_err(|_| local_error("local_service_failed"))?.map_err(local_error)
 }
 
+#[cfg(unix)]
+async fn replace_silent_daemon(daemon: LocalDaemon) -> Result<(), EngineError> {
+    let old = daemon.clone();
+    blocking(move || match editor::stop_silent_daemon(old.home.as_deref()) {
+        Err(err) if { let status = old.inspect(); status.silent || status.refuses } => {
+            tracing::warn!(%err, "the daemon that gives no answer could not be stopped");
+            Err("local_service_failed")
+        }
+        _ => Ok(()),
+    })
+    .await?;
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let new = daemon.clone();
+        match blocking(move || new.start_unless_running()).await {
+            Err(err) if tries < START_TRIES => {
+                tracing::warn!(%err, tries, "no daemon runs in place of the one that gave no answer");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            started => return started,
+        }
+    }
+}
+
 /// Whose the daemon of this computer is, by verified account, relay and device list, never by its name.
 enum Found {
     Ours(String),
@@ -372,34 +397,11 @@ impl ClientEngine {
             }
         }
         self.local_machine_fault(Some(LocalMachineFault::Restarting));
-        let result = self.replace_silent_daemon(daemon).await;
+        // Between the end of the old one and the start of the new one nothing may cut this short.
+        let replacing = tokio::spawn(replace_silent_daemon(daemon.clone()));
+        let result = replacing.await.unwrap_or_else(|_| Err(local_error("local_service_failed")));
         self.local_machine_fault(result.is_err().then_some(LocalMachineFault::Failed));
         result.map(|()| true)
-    }
-
-    #[cfg(unix)]
-    async fn replace_silent_daemon(&self, daemon: &LocalDaemon) -> Result<(), EngineError> {
-        let old = daemon.clone();
-        blocking(move || match editor::stop_silent_daemon(old.home.as_deref()) {
-            Err(err) if { let status = old.inspect(); status.silent || status.refuses } => {
-                tracing::warn!(%err, "the daemon that gives no answer could not be stopped");
-                Err("local_service_failed")
-            }
-            _ => Ok(()),
-        })
-        .await?;
-        let mut tries = 0;
-        loop {
-            tries += 1;
-            let new = daemon.clone();
-            match blocking(move || new.start_unless_running()).await {
-                Err(err) if tries < START_TRIES => {
-                    tracing::warn!(%err, tries, "no daemon runs in place of the one that gave no answer");
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                }
-                started => return started,
-            }
-        }
     }
 
     /// Starts the daemon again for an app that is used without an account, which connects again by itself.
@@ -600,7 +602,7 @@ impl ClientEngine {
     pub(super) fn offer_to_join_again(&self) {
         self.set_local_machine_allowed(false);
         let engine = self.clone();
-        tokio::spawn(async move {
+        self.in_background(async move {
             // The app may be looking at the daemon just now.
             for _ in 0..50 {
                 match engine.reconcile_local_machine_and_offer(false).await {

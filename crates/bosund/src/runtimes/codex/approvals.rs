@@ -78,6 +78,8 @@ struct Card {
     command: Option<Value>,
     changes: Option<Value>,
     exact_key: Option<String>,
+    /// What the card says about a command besides its text.
+    effects: Value,
 }
 
 impl ApprovalRequests {
@@ -209,6 +211,8 @@ impl ApprovalRequests {
         if feedback {
             action["declineFeedback"] = json!(NATIVE_DECLINE_FEEDBACK);
         }
+        let effects =
+            if kind == ApprovalType::Command { risky_command::card_effects(&raw_cmd, &place) } else { Value::Null };
         let card = Card {
             kind,
             action_kind: if kind == ApprovalType::Network { ActionKind::Unknown } else { ActionKind::Command },
@@ -218,6 +222,7 @@ impl ApprovalRequests {
             scopes: self.scopes(&ctx, rememberable),
             summary: summary.chars().take(200).collect(),
             cwd,
+            effects,
             command: (!command.is_null()).then_some(command),
             changes: None,
             exact_key,
@@ -320,6 +325,7 @@ impl ApprovalRequests {
             )),
             cwd,
             exact_key,
+            effects: Value::Null,
         };
         let Asked::Answered(choice) = self.ask(ctx, params, card, false, changed).await else {
             return true;
@@ -370,6 +376,7 @@ impl ApprovalRequests {
             command: None,
             changes: None,
             exact_key: None,
+            effects: Value::Null,
         };
         if let Asked::Answered(choice) = self.ask(&ctx, &params, card, false, std::future::pending()).await {
             self.reply(answer(if choice == Some(ApprovalChoice::ApproveOnce) { granted } else { Map::new() })).await;
@@ -405,6 +412,9 @@ impl ApprovalRequests {
         } else {
             detail["command"] = card.command.clone().unwrap_or(Value::Null);
             detail["cwd"] = json!(card.cwd);
+            if !card.effects.is_null() {
+                detail["effects"] = card.effects;
+            }
         }
         let details = PendingApprovalDetails {
             item_id: item.clone(),

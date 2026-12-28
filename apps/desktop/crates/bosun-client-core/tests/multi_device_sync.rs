@@ -63,6 +63,8 @@ struct RelayState {
     reply: Value,
     /// Sent before `reply`.
     reply_frames: Vec<Value>,
+    /// How it refuses to hand out files.
+    no_file: Option<&'static str>,
 }
 
 /// One account with this desktop, a laptop and a writer machine, behind a relay that replays its log on `sub`.
@@ -294,16 +296,22 @@ impl Harness {
 
     /// A cold engine on this device's store, without a connection.
     fn open(&self) -> ClientEngine {
+        self.open_with(LiveEngineConfig { local_machine_auto_provision: false, ..Default::default() }).unwrap()
+    }
+
+    /// The daemon of the computer that runs the tests stays out of them.
+    fn open_with(&self, config: LiveEngineConfig) -> Result<ClientEngine, EngineError> {
         ClientEngine::new_live(LiveEngineConfig {
+            local_socket_dir: Some(self.dir.path().join("run")),
+            local_daemon_home: Some(self.dir.path().join("daemon")),
             data_dir: Some(self.dir.path().to_owned()),
             credentials: self.credentials.clone(),
             relay_url: self.url.clone(),
             account_id: Some(self.account.clone()),
             email: Some("sync@bosun.test".into()),
             device_identity: Some(self.desktop.clone()),
-            ..Default::default()
+            ..config
         })
-        .unwrap()
     }
 
     async fn connect(&self) -> ClientEngine {
@@ -465,6 +473,11 @@ async fn serve(
                             let head = relay.deletions.len();
                             out.push(json!({ "v": 0, "t": "thread_deletions_page", "id": msg["id"], "after": after, "next": head, "head": head, "entries": entries }).to_string());
                         }
+                        Some("blob_get") => {
+                            if let Some(code) = relay.no_file {
+                                out.push(json!({ "v": 0, "t": "rejected", "id": msg["id"], "code": code }).to_string());
+                            }
+                        }
                         Some("cmd") => {
                             relay.commands.push(msg.clone());
                             if relay.drop_commands > 0 {
@@ -524,9 +537,8 @@ async fn a_restart_keeps_the_order_shown_before_it() {
     wait_until(|| h.items(&engine).len() == 3).await;
     settle().await;
     assert_eq!(h.items(&engine), ["m1", "t1", "a1"]);
-    engine.disconnect_relay();
+    engine.close().await;
     drop(engine);
-    settle().await;
 
     let cached = h.open();
     assert_eq!(h.items(&cached), ["m1", "t1", "a1"]);
@@ -799,6 +811,89 @@ async fn a_project_file_is_put_together_from_its_frames_and_checked() {
 }
 
 #[tokio::test]
+async fn a_file_the_storage_does_not_have_comes_from_its_machine_or_says_where_it_is() {
+    let mut h = Harness::new().await;
+    let picture = vec![7u8; 1000];
+    let (reference, _) = bosun_client_core::bosun_crypto::seal_blob(&picture).unwrap();
+    let file = |more: Value| {
+        let mut file = json!({
+            "id": "att_1", "name": "a.png", "mime": "image/png", "size": reference.size,
+            "blob": reference.blob, "fileKey": reference.file_key,
+        });
+        file.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        json!({ "server": "codex", "name": "imageGeneration", "attachments": [file] })
+    };
+    h.append("itm_copied", "tool_call", "completed", file(json!({})));
+    h.append("itm_local", "tool_call", "completed", file(json!({ "writerLocal": true })));
+    let engine = h.connect().await;
+    wait_until(|| h.items(&engine).len() == 2).await;
+    let read = async |item: &str| {
+        let read = ClientAction::ReadAttachment { thread_id: h.thread.clone(), item_id: item.into(), attachment_id: "att_1".into() };
+        match engine.dispatch(read).await {
+            Ok(ActionOutcome::ProjectFile { bytes, .. }) => {
+                assert_eq!(bytes, picture);
+                "read".to_owned()
+            }
+            Err(EngineError::CommandRejected(code)) => code,
+            other => panic!("{other:?}"),
+        }
+    };
+    let both = async |code: &'static str| {
+        h.relay.lock().unwrap().no_file = Some(code);
+        [read("itm_copied").await, read("itm_local").await]
+    };
+    let machine = |seq: u64, more: Value| {
+        let mut inventory = json!({ "name": "Mac", "os": "macOS", "at": now_ms(), "runtimes": [], "projects": [] });
+        inventory.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        h.send(&serde_json::to_value(build_discovery(&h.account, &h.machine, seq, "k1", &h.account_key, &inventory, None).unwrap()).unwrap());
+    };
+    let reports = || engine.state().machines.iter().any(|m| m.online && m.reported.as_ref().is_some_and(|row| row["attachmentRead"] == true));
+
+    // An older machine cannot be asked.
+    machine(1, json!({}));
+    wait_until(|| engine.state().machines.iter().any(|m| m.name == "Mac")).await;
+    assert_eq!(both("not_found").await, ["attachment_expired", "attachment_writer_local"]);
+    assert_eq!(both("storage_unavailable").await, ["storage_unavailable", "attachment_writer_local"]);
+    assert!(h.relay.lock().unwrap().commands.is_empty());
+
+    machine(2, json!({ "attachmentRead": true }));
+    wait_until(reports).await;
+    {
+        let mut relay = h.relay.lock().unwrap();
+        relay.reply_frames = vec![json!({ "op": "result_frame", "seq": 0, "data": b64u(&picture) })];
+        relay.reply = json!({
+            "blob": { "format": "blob", "count": 1, "bytes": 1000, "sha256": b64u(&bosun_client_core::bosun_crypto::sha256(&picture)) },
+            "file": { "truncated": false },
+        });
+    }
+    assert_eq!(both("not_found").await, ["read", "read"]);
+    assert_eq!(both("storage_unavailable").await, ["read", "read"]);
+    {
+        let mut relay = h.relay.lock().unwrap();
+        relay.reply_frames.clear();
+        relay.reply = json!({ "outcome": "rejected", "reason": "not_found" });
+    }
+    assert_eq!(both("storage_unavailable").await, ["storage_unavailable", "attachment_expired"]);
+    h.relay.lock().unwrap().reply = json!({ "outcome": "rejected", "reason": "unavailable" });
+    assert_eq!(both("not_found").await, ["attachment_not_synced", "attachment_not_synced"]);
+
+    h.send(&json!({ "v": 0, "t": "presence", "device": h.machine.device, "online": false }));
+    wait_until(|| !reports()).await;
+    assert_eq!(both("not_found").await, ["attachment_waits_for_machine", "attachment_waits_for_machine"]);
+    assert_eq!(both("storage_unavailable").await, ["attachment_waits_without_storage", "attachment_waits_without_storage"]);
+}
+
+#[tokio::test]
+async fn windows_hear_when_a_file_has_reached_the_storage() {
+    let mut h = Harness::new().await;
+    let engine = h.connect().await;
+    let ready = || engine.all_thread_details().get(&h.thread).map(|detail| detail.attachments_ready);
+    wait_until(|| ready() == Some(0)).await;
+    h.frame("attachment_ready", json!({ "blob": "x" }));
+    wait_until(|| engine.all_thread_details().get(&h.thread).is_some_and(|detail| detail.attachments_ready == 1)).await;
+}
+
+#[tokio::test]
 async fn directory_commands_name_folders_by_handle_and_are_not_kept_for_later() {
     let h = Harness::new().await;
     let engine = h.connect().await;
@@ -898,9 +993,8 @@ async fn a_thread_deleted_on_another_device_disappears_and_stays_gone() {
     wait_until(|| engine.state().threads.is_empty()).await;
     assert_eq!(engine.state().deleted_thread_ids, [h.thread.clone()]);
     assert!(engine.all_thread_details().is_empty());
-    engine.disconnect_relay();
+    engine.close().await;
     drop(engine);
-    settle().await;
 
     // An old grant that arrives again must not bring it back.
     let grant = h.grant(0);
@@ -952,9 +1046,8 @@ async fn a_new_device_reads_a_removed_machine_up_to_the_signed_cutoff() {
     assert_eq!(state.removed_machine_ids, [h.machine.device.clone()]);
     assert_eq!(state.threads[0].machine_name, "已移除的机器");
     assert!(state.attention.is_empty());
-    engine.disconnect_relay();
+    engine.close().await;
     drop(engine);
-    settle().await;
 
     let engine = h.open();
     assert_eq!(h.markdown(&engine, "a1").as_deref(), Some("真实内容"));
@@ -1128,9 +1221,8 @@ async fn a_task_from_another_machine_is_a_request_and_never_a_thread() {
     let again = engine.dispatch(decide(false)).await;
     assert!(matches!(again, Err(EngineError::CommandRejected(reason)) if reason == "stale_task"));
 
-    engine.disconnect_relay();
+    engine.close().await;
     drop(engine);
-    settle().await;
     let cached = h.open().state();
     assert!(cached.threads.is_empty(), "{:?}", cached.threads);
     assert_eq!(cached.incoming_tasks.len(), 1);
@@ -1209,9 +1301,8 @@ async fn a_move_between_machines_reads_the_same_after_a_restart() {
             .is_some_and(|m| m.state == ThreadMoveState::Moved && m.to == next && m.at > 0)
     };
     wait_until(|| moved(&engine)).await;
-    engine.disconnect_relay();
+    engine.close().await;
     drop(engine);
-    settle().await;
     let restarted = h.open();
     assert!(moved(&restarted));
     assert_eq!(project(&restarted).moved_to.as_ref(), Some(&next));
@@ -1238,10 +1329,48 @@ async fn a_name_for_the_next_thread_from_another_device_is_kept() {
         summary.project.moved_to.as_deref() == Some("thr_next")
     })
     .await;
-    engine.disconnect_relay();
+    engine.close().await;
     drop(engine);
-    settle().await;
     let project = h.open().state().threads[0].project.clone();
     assert_eq!(project.continues, Some(old));
     assert_eq!(project.moved_to.as_deref(), Some("thr_next"));
+}
+
+/// A daemon from another build hangs up on this app at once, and the app then looks a few times before it does
+/// anything about it. That took longer than a person needs to switch accounts, and the store stayed locked.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_store_opens_again_as_soon_as_the_engine_is_closed() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Harness::new().await;
+    h.append("a1", "assistant_message", "completed", json!({ "text": "kept" }));
+    let run = h.dir.path().join("run");
+    std::fs::create_dir(&run).unwrap();
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = run.join("local-relay.sock");
+    let daemon = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let looks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let looked = looks.clone();
+    std::thread::spawn(move || {
+        while let Ok((stream, _)) = daemon.accept() {
+            drop(stream);
+            looked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    for _ in 0..3 {
+        let engine = h
+            .open_with(LiveEngineConfig { local_machine_auto_provision: true, ..Default::default() })
+            .expect("the last engine is closed");
+        let before = looks.load(std::sync::atomic::Ordering::SeqCst);
+        engine.dispatch(ClientAction::ConnectLiveRelay { relay_url: h.url.clone() }).await.unwrap();
+        wait_until(|| looks.load(std::sync::atomic::Ordering::SeqCst) > before && h.items(&engine).len() == 1).await;
+        // Something of the app still holds the engine, such as a request that runs.
+        let held = engine.clone();
+        engine.close().await;
+        drop(engine);
+        assert_eq!(h.items(&h.open()), ["a1"]);
+        assert_eq!(h.items(&held), ["a1"]);
+    }
 }

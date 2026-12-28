@@ -54,6 +54,10 @@ pub enum EditorError {
     LaunchFailed(String),
     #[error("Same-user local pairing socket is unavailable")]
     LocalPairUnavailable,
+    #[error("The local daemon closed the connection")]
+    HungUp,
+    #[error("The local daemon gave no answer in time")]
+    NoAnswer,
     #[error("{0}")]
     Io(String),
 }
@@ -839,8 +843,11 @@ pub fn inspect_local_daemon(
                 // Writing to a daemon that hung up fails, and reading then says that it did.
                 let _ = client.send_line(&probe);
                 let reply = client.recv_line(Duration::from_secs(2));
-                status.silent = reply.is_err();
-                status.refuses = matches!(reply, Ok(None));
+                status.silent = matches!(reply, Err(EditorError::NoAnswer));
+                status.refuses = matches!(reply, Ok(None) | Err(EditorError::HungUp));
+                if let Err(err @ EditorError::Io(_)) = &reply {
+                    tracing::warn!(%err, "the state of the local daemon could not be read");
+                }
                 status.running = status.refuses;
                 if let Ok(Some(reply_line)) = reply
                     && let Ok(val) = serde_json::from_str::<Value>(&reply_line)
@@ -1131,15 +1138,16 @@ impl LocalPairClient {
         self.confirm_live()?;
         self.stream
             .set_write_timeout(Some(Duration::from_secs(5)))
-            .map_err(|e| EditorError::Io(e.to_string()))?;
+            .map_err(socket_error)?;
         let mut frame = Vec::with_capacity(text.len() + 1);
         frame.extend_from_slice(text.as_bytes());
         frame.push(b'\n');
         self.stream
             .write_all(&frame)
-            .map_err(|e| EditorError::Io(e.to_string()))
+            .map_err(socket_error)
     }
 
+    /// None if the daemon hung up.
     pub fn recv_line(&mut self, timeout: Duration) -> Result<Option<String>, EditorError> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -1162,18 +1170,24 @@ impl LocalPairClient {
                 return Err(EditorError::Io("Local pair frame exceeded limit".into()));
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return Err(EditorError::Io("Local pair read timed out".into()));
+                return Err(EditorError::NoAnswer);
             };
-            self.stream
-                .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
-                .map_err(|e| EditorError::Io(e.to_string()))?;
+            if let Err(err) = self.stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1)))) {
+                match socket_error(err) {
+                    // Reading does not wait then, and what the daemon sent before it hung up can still be read.
+                    EditorError::HungUp => {}
+                    err => return Err(err),
+                }
+            }
             let mut chunk = [0u8; 4096];
             match self.stream.read(&mut chunk) {
                 Ok(0) => return Ok(None),
                 Ok(n) => self.buffer.extend_from_slice(&chunk[..n]),
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == ErrorKind::ConnectionReset => return Ok(None),
-                Err(e) => return Err(EditorError::Io(e.to_string())),
+                Err(e) => match socket_error(e) {
+                    EditorError::HungUp => return Ok(None),
+                    err => return Err(err),
+                },
             }
         }
     }
@@ -1187,6 +1201,17 @@ impl LocalPairClient {
 
     pub fn close(self) {
         let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
+/// What a failed call on a connected socket says about the daemon at its other end.
+#[cfg(unix)]
+fn socket_error(err: std::io::Error) -> EditorError {
+    match err.raw_os_error() {
+        // macOS refuses to set a timeout on a socket whose other end is closed, with EINVAL.
+        Some(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN | libc::ECONNABORTED | libc::EINVAL) => EditorError::HungUp,
+        _ if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => EditorError::NoAnswer,
+        _ => EditorError::Io(err.to_string()),
     }
 }
 
@@ -1607,6 +1632,36 @@ mod tests {
         assert_eq!(look(), (true, true, false, None));
         assert_eq!(look(), (true, true, false, None));
         assert_eq!(look(), (false, false, true, None));
+    }
+
+    #[test]
+    fn a_failed_call_on_a_socket_says_how_the_daemon_is() {
+        let of = |code| socket_error(std::io::Error::from_raw_os_error(code));
+        // 22 is what macOS says when the timeout of a socket is set after the other end closed it.
+        for gone in [22, libc::EPIPE, libc::ECONNRESET, libc::ENOTCONN] {
+            assert!(matches!(of(gone), EditorError::HungUp), "{gone}");
+        }
+        assert!(matches!(of(libc::EAGAIN), EditorError::NoAnswer));
+        assert!(matches!(socket_error(ErrorKind::TimedOut.into()), EditorError::NoAnswer));
+        for other in [libc::EIO, libc::EBADF, libc::EACCES] {
+            assert!(matches!(of(other), EditorError::Io(_)), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_line_that_came_before_the_daemon_hung_up_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("local-relay.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut client = LocalPairClient::connect_path(&path, 1024).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.write_all(b"last\n").unwrap();
+        drop(stream);
+        assert_eq!(client.recv_line(Duration::from_secs(2)).unwrap().as_deref(), Some("last"));
+        assert_eq!(client.recv_line(Duration::from_secs(2)).unwrap(), None);
+        assert!(matches!(client.send_line("{}"), Ok(()) | Err(EditorError::HungUp)));
     }
 
     #[test]

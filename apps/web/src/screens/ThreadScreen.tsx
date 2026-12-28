@@ -53,7 +53,7 @@ import { filterToolSteps, settleStops, switchesInPlace, stopTaken, timelineRows,
 import { PromptNav } from "../components/PromptNav.tsx";
 import { type SubtaskReplyTarget, usePreferences } from "../state/preferences.tsx";
 import { MessageLinksContext } from "../markdown/context.ts";
-import { canBrowseFiles } from "../files/paths.ts";
+import { canOpenLinkedFiles } from "../files/paths.ts";
 import { usePanelOpeners } from "../state/panel-openers.ts";
 import { machinesInUse } from "../state/machine-roster.ts";
 import "../styles/timeline.css";
@@ -219,12 +219,14 @@ export function ThreadScreen({
   const openers = usePanelOpeners();
   const latestOpeners = useRef(openers);
   latestOpeners.current = openers;
-  const opensFiles = Boolean(openers.openFile && snapshot && canBrowseFiles(source, snapshot.summary));
+  const opensFiles = Boolean(openers.openFile && snapshot && canOpenLinkedFiles(source, snapshot.summary));
   const opensDiff = Boolean(openers.openDiff);
   const opensGitHub = Boolean(openers.openGitHub);
+  const machineInReach = source.machines().some(m => m.id === snapshot?.summary.location.machineId && m.online);
+  const reach = `${source.connection()} ${machineInReach} ${snapshot?.attachmentsReady ?? 0}`;
   const messageLinks = useMemo(() => ({
     ...(onOpenThread ? { openThread: (id: string) => onOpenThread(id as ThreadId) } : {}),
-    pictures: { source, threadId, projectRoot, scratch: workspaceMode === "scratch", machine: machineName },
+    pictures: { source, threadId, projectRoot, scratch: workspaceMode === "scratch" && !opensFiles, machine: machineName, reach },
     ...(opensFiles ? { openFile: (path: string, line?: number) => latestOpeners.current.openFile?.(threadId, path, line) } : {}),
     ...(opensDiff ? { openDiff: (path: string) => latestOpeners.current.openDiff?.(threadId, path) } : {}),
     ...(opensGitHub ? {
@@ -246,7 +248,7 @@ export function ThreadScreen({
       };
     },
     phone: !desktop,
-  }), [onOpenThread, source, threadId, projectRoot, workspaceMode, machineName, opensFiles, opensDiff, opensGitHub, desktop]);
+  }), [onOpenThread, source, threadId, projectRoot, workspaceMode, machineName, opensFiles, opensDiff, opensGitHub, desktop, reach]);
   const writing = snapshot?.items.findLast(item => item.kind === "assistant" && item.streaming)?.id;
   const followText = useMemo<FollowText | undefined>(() => writing === undefined ? undefined : onText => source.subscribe(event => {
     if (event.type !== "text" || event.threadId !== threadId || event.itemId !== writing) return;

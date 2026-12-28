@@ -250,6 +250,8 @@ pub enum RelayWireMessage {
         meta_resume: bool,
         /// The account has thread deletion enabled, so blob exchanges must name their thread.
         thread_delete: bool,
+        /// The relay said that it stores files.
+        stores_files: bool,
         /// Subscriptions the relay accepts on this connection.
         max_subscriptions: Option<usize>,
     },
@@ -373,6 +375,8 @@ pub enum RelayEvent {
         online: Vec<String>,
         meta_resume: bool,
         thread_delete: bool,
+        /// The relay said that it stores files.
+        stores_files: bool,
         /// Only this computer's daemon is there. The account's relay does not answer.
         server_away: bool,
     },
@@ -442,6 +446,12 @@ pub fn parse_relay_message(text: &str) -> Result<RelayWireMessage, RelayError> {
                 online,
                 meta_resume,
                 thread_delete,
+                // Relays before 0.1.8 say it only in this way, and nothing when they do not.
+                stores_files: val
+                    .get("attachments")
+                    .or_else(|| val.get("metaCompact"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
                 max_subscriptions: val
                     .get("maxSubscriptions")
                     .and_then(Value::as_u64)
@@ -1097,7 +1107,7 @@ impl RelayClient {
             .map_err(|_| RelayError::Transport("Connection timed out".into()))?
             .map_err(|e| RelayError::Transport(e.to_string()))?;
 
-        let (device, online, meta_resume, thread_delete, max_subscriptions) = perform_handshake(&config, &mut ws).await?;
+        let (device, online, meta_resume, thread_delete, stores_files, max_subscriptions) = perform_handshake(&config, &mut ws).await?;
 
         let (out_tx, mut out_rx) = mpsc::channel::<RelayOutbound>(128);
         let (ev_tx, ev_rx) = mpsc::channel::<RelayEvent>(256);
@@ -1109,6 +1119,7 @@ impl RelayClient {
                 online: online.clone(),
                 meta_resume,
                 thread_delete,
+                stores_files,
                 server_away: false,
             })
             .await;
@@ -1156,7 +1167,7 @@ async fn run_single_session(
         Ok::<_, RelayError>((ws, welcome))
     };
     // A server that does not answer must not keep a closed session alive.
-    let (ws, (device, online, meta_resume, thread_delete, max_subscriptions)) = tokio::select! {
+    let (ws, (device, online, meta_resume, thread_delete, stores_files, max_subscriptions)) = tokio::select! {
         connected = connect => connected?,
         _ = shut_rx.wait_for(|closed| *closed) => return Ok(()),
     };
@@ -1168,6 +1179,7 @@ async fn run_single_session(
             online,
             meta_resume,
             thread_delete,
+            stores_files,
             server_away: false,
         })
         .await;
@@ -1180,7 +1192,7 @@ async fn run_single_session(
 async fn perform_handshake<S>(
     config: &RelayClientConfig,
     ws: &mut tokio_tungstenite::WebSocketStream<S>,
-) -> Result<(String, Vec<String>, bool, bool, Option<usize>), RelayError>
+) -> Result<(String, Vec<String>, bool, bool, bool, Option<usize>), RelayError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -1215,8 +1227,9 @@ where
             online,
             meta_resume,
             thread_delete,
+            stores_files,
             max_subscriptions,
-        } => Ok((device, online, meta_resume, thread_delete, max_subscriptions)),
+        } => Ok((device, online, meta_resume, thread_delete, stores_files, max_subscriptions)),
         RelayWireMessage::Challenge(challenge) => {
             let auth = relay_auth_response(&config.account_id, &config.identity, &challenge)
                 .map_err(|e| RelayError::AuthFailed(e.to_string()))?;
@@ -1232,8 +1245,9 @@ where
                     online,
                     meta_resume,
                     thread_delete,
+                    stores_files,
                     max_subscriptions,
-                } => Ok((device, online, meta_resume, thread_delete, max_subscriptions)),
+                } => Ok((device, online, meta_resume, thread_delete, stores_files, max_subscriptions)),
                 RelayWireMessage::Error { code, message, .. } => {
                     Err(RelayError::AuthFailed(format!("{code}: {message}")))
                 }
@@ -1839,6 +1853,7 @@ async fn run_single_local_unix_session(
             meta_resume: session.meta_resume,
             // The local daemon socket has no blob storage behind it.
             thread_delete: false,
+            stores_files: false,
             server_away: false,
         })
         .await;

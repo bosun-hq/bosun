@@ -3653,23 +3653,23 @@ impl DaemonBlobBackend {
         Ok(reference)
     }
 
-    /// Sends a file that so far is only on this machine to the storage of the account.
+    /// Sends a file that so far is only on this machine to the storage of the account. False when this
+    /// machine has no such file: it came from the account in the first place.
     pub(crate) async fn publish_local_blob(
         &self,
-        thread: &str,
+        thread: Option<&str>,
         reference: &BlobReference,
-    ) -> Result<(), S3StorageError> {
-        let Some(config) = self.better_upload.read().unwrap().clone() else {
-            return Err(S3StorageError::StorageUnavailable("no account storage".into()));
+    ) -> Result<bool, S3StorageError> {
+        // A file that is there and cannot be read now is not sent, so it keeps waiting.
+        let ciphertext = self
+            .local_blobs
+            .get_ciphertext(&reference.blob)
+            .map_err(|err| S3StorageError::Io(std::io::Error::other(err.to_string())))?;
+        let Some(ciphertext) = ciphertext else {
+            return Ok(false);
         };
-        // Without the file there is nothing to send: it came from the account in the first place.
-        let Ok(Some(ciphertext)) = self.local_blobs.get_ciphertext(&reference.blob) else {
-            return Ok(());
-        };
-        BetterUploadClient::new(config)?
-            .upload_sealed(reference, &ciphertext, Some(thread), self.timeout)
-            .await
-            .map(|_| ())
+        self.account_storage()?.upload_sealed(reference, &ciphertext, thread, self.timeout).await?;
+        Ok(true)
     }
 
     /// Stores a part of a snapshot where every device of the account can read it.

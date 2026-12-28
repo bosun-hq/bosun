@@ -1,6 +1,7 @@
 // A stand-in for `codex app-server` that streams its reply. `STREAM [pieces, ms]` sends the pieces that far apart,
 // `WAIT` never ends, `SILENT` never says anything, `ASK` wants a command approved,
-// `SERVE` starts a web server on this machine, `LIMIT` ends at the usage limit, `LARGE n` answers with n characters, and every other prompt is echoed.
+// `SERVE` starts a web server on this machine, `LIMIT` ends at the usage limit, `LARGE n` answers with n characters,
+// `IMAGE base64` generates that picture, and every other prompt is echoed.
 // A file `version` in the Codex home sets the version it claims to be.
 import { appendFileSync, existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -61,6 +62,12 @@ async function turn(prompt: string, live: NonNullable<typeof active>) {
     text += piece;
     send({ method: "item/agentMessage/delta", params: { ...at, itemId: item.id, delta: piece } });
     await Bun.sleep(gap);
+  }
+  const image = /IMAGE (\S+)/.exec(prompt);
+  if (image) {
+    const picture = { type: "imageGeneration", id: `ig_${crypto.randomUUID()}`, revisedPrompt: "a picture", status: "completed", result: image[1] };
+    send({ method: "item/started", params: { ...at, item: { ...picture, status: "inProgress", result: null } } });
+    send({ method: "item/completed", params: { ...at, item: picture } });
   }
   const context = /CONTEXT (\d+)/.exec(prompt);
   if (context) {

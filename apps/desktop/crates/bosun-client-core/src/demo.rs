@@ -414,6 +414,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 hosts: vec![],
                 grants: None,
                 reason: Some("Verify crypto vectors, SQLCipher FTS, and relay handshake".into()),
+                effects: None,
                 diff: None,
                 changes: vec![],
                 status: ApprovalStatus::Pending,
@@ -440,6 +441,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 hosts: vec![],
                 grants: None,
                 reason: Some("Confirm zero compiler or clippy warnings before handoff".into()),
+                effects: None,
                 diff: None,
                 changes: vec![],
                 status: ApprovalStatus::Pending,
@@ -561,6 +563,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         turns: Default::default(),
         run_runtimes: Default::default(),
         attachment_refs: Default::default(),
+        attachments_ready: 0,
     };
 
     let thr2_summary = ThreadSummaryView {
@@ -624,6 +627,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         turns: Default::default(),
         run_runtimes: Default::default(),
         attachment_refs: Default::default(),
+        attachments_ready: 0,
     };
 
     let thr3_summary = ThreadSummaryView {
@@ -687,6 +691,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         turns: Default::default(),
         run_runtimes: Default::default(),
         attachment_refs: Default::default(),
+        attachments_ready: 0,
     };
 
     let thr4_summary = ThreadSummaryView {
@@ -739,6 +744,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         turns: Default::default(),
         run_runtimes: Default::default(),
         attachment_refs: Default::default(),
+        attachments_ready: 0,
     };
 
     let subtasks = vec![

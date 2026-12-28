@@ -17,33 +17,38 @@ export function fitSize(width: number, height: number, max: number): { width: nu
   return { width: Math.round(width * scale), height: Math.round(height * scale) };
 }
 
+/** The place of a picture that the agent draws, before its size is known. Most of them are drawn in this shape. */
+export const DRAWN = { width: LARGE, height: LARGE / 1.5 };
+
 /** What stands in the box of a picture until it is there, or why it is not. */
 export function PictureWait({ state, name, onRetry }: { state: Exclude<PictureState, { phase: "ready" }>; name: string; onRetry: () => void }) {
   if (state.phase === "loading") {
-    return <span className="pic-wait" role="status" aria-label={`正在读取 ${name}`}><Spinner /><span>读取中…</span></span>;
+    return <span className="pic-wait" role="status" aria-label={`正在读取 ${name}`}><Spinner /><span>正在读取图片…</span></span>;
   }
   return (
     <span className="pic-wait" role="group" aria-label={`${name}：${state.message}`}>
       <Icon name="image-off" size={16} />
-      <span>{state.message}</span>
+      <span>{state.message}{state.waits && "，会自动重试"}</span>
       {state.retry && <Button compact label="重试" ariaLabel={`重新读取 ${name}`} onClick={onRetry} />}
     </span>
   );
 }
 
-function Thumb({ from, itemId, file, large, onReady, onOpen }: {
+function Thumb({ from, itemId, file, large, frame, onReady, onOpen }: {
   from: PictureSource;
   itemId: string;
   file: AttachmentMeta;
   large: boolean;
+  frame?: Frame | undefined;
   onReady: (picture: Picture) => void;
   onOpen: () => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
-  const state = usePicture(box, `${from.threadId}\n${itemId}\n${file.id}`, file.name, () => from.source.readAttachment!(from.threadId, itemId, file.id));
+  const state = usePicture(box, `${from.threadId}\n${itemId}\n${file.id}`, file.name, () => from.source.readAttachment!(from.threadId, itemId, file.id), from.reach);
   const max = large ? LARGE : THUMB;
-  const { width: w, height: h } = state.phase === "ready" ? state.picture : { width: file.width ?? 240, height: file.height ?? 160 };
-  const size = fitSize(w, h, max);
+  const unknown = large ? DRAWN : { width: 240, height: 160 };
+  const { width: w, height: h } = state.phase === "ready" ? state.picture : file.width && file.height ? { width: file.width, height: file.height } : unknown;
+  const size = frame ?? fitSize(w, h, max);
   const width = Math.max(72, size.width);
   if (state.phase === "ready") onReady(state.picture);
   return (
@@ -64,8 +69,10 @@ function Thumb({ from, itemId, file, large, onReady, onOpen }: {
   );
 }
 
-/** The files of a message or a tool: pictures as thumbnails that open, the others by name. */
-export function MessageFiles({ itemId, files, large = false }: { itemId: string; files: readonly AttachmentMeta[]; large?: boolean }) {
+export interface Frame { width: number; height: number }
+
+/** The files of a message or a tool: pictures as thumbnails that open, the others by name. With a `frame`, each picture stands whole in a box of that size. */
+export function MessageFiles({ itemId, files, large = false, frame }: { itemId: string; files: readonly AttachmentMeta[]; large?: boolean; frame?: Frame | undefined }) {
   const { pictures: from } = useContext(MessageLinksContext);
   const ready = useRef(new Map<string, Picture>());
   const [open, setOpen] = useState<{ shown: Shown[]; at: number }>();
@@ -89,6 +96,7 @@ export function MessageFiles({ itemId, files, large = false }: { itemId: string;
               itemId={itemId}
               file={file}
               large={large}
+              frame={frame}
               onReady={picture => ready.current.set(file.id, picture)}
               onOpen={() => show(file.id)}
             />

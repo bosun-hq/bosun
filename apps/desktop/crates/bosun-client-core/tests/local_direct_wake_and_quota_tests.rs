@@ -17,10 +17,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bosun_client_core::bosun_crypto::{b64u, ed25519_verify, random_bytes, thread_id_of};
+use bosun_client_core::bosun_crypto::{b64u, ed25519_verify, genesis_hash, random_bytes, seal_blob, sha256, thread_id_of};
 use bosun_client_core::bosun_protocol::{
-    WorkspaceMode,    CommandEnvelope, DeviceIdentity, DeviceList, DeviceRole, PermissionMode, RelayAuthChallenge,
-    RelayAuthMode, RuntimeId, build_command, build_discovery, create_device, join_request,
+    WorkspaceMode, CommandEnvelope, DeviceIdentity, DeviceList, DeviceRole, PermissionMode, RelayAuthChallenge,
+    RelayAuthMode, RecordBody, RuntimeId, build_command, build_discovery, build_record, build_thread_grant, commit_thread_key,
+    create_device, join_request,
     open_command, open_grant, relay_auth_digest,
 };
 use bosun_client_core::{
@@ -66,6 +67,8 @@ struct MockLocalDaemonState {
     /// The agents turned off, and how often that changed.
     disabled: Vec<String>,
     runtime_revision: u64,
+    /// Threads begin with this picture, which only the daemon has.
+    picture: Option<Vec<u8>>,
 }
 
 impl MockLocalDaemonState {
@@ -85,6 +88,7 @@ impl MockLocalDaemonState {
             cleanup_after: "2h".into(),
             disabled: Vec::new(),
             runtime_revision: 1,
+            picture: None,
         }
     }
 
@@ -100,6 +104,7 @@ impl MockLocalDaemonState {
             "name": "Local MacBook Pro",
             "os": "macOS",
             "at": now,
+            "attachmentRead": true,
             "workspaceCleanup": { "after": self.cleanup_after, "bytes": 0 },
             "machineSettings": {
                 "runtimePreferences": { "revision": self.runtime_revision, "disabled": self.disabled },
@@ -187,6 +192,25 @@ impl MockLocalDaemonState {
             .expect("build discovery");
         serde_json::to_value(env).unwrap()
     }
+}
+
+/// The key of a new thread, its header and a drawing. The account has no storage that could have its file.
+fn thread_with_picture(state: &MockLocalDaemonState, create: &Value, picture: &[u8]) -> Vec<Value> {
+    let (account, thread, nonce) = (state.account.as_ref().unwrap(), create["thread"].as_str().unwrap(), create["nonce"].as_str().unwrap());
+    let key = commit_thread_key(account, thread, nonce, "k1", random_bytes::<32>(), 0, &state.daemon).unwrap();
+    let mut messages = build_thread_grant(&key, state.device_list.as_ref().unwrap(), &state.daemon).unwrap();
+    let (reference, _) = seal_blob(picture).unwrap();
+    let drawing = json!({ "server": "codex", "name": "imageGeneration", "attachments": [{
+        "id": "att_1", "name": "a.png", "mime": "image/png", "size": reference.size, "blob": reference.blob, "fileKey": reference.file_key,
+    }] });
+    let mut previous = genesis_hash();
+    for (seq, item, kind, data) in [(1, "itm_thread", "thread", json!({ "mode": "auto_edit", "runtime": "claude", "title": "T" })), (2, "itm_draw", "tool_call", drawing)] {
+        let body = RecordBody { item: item.into(), kind: kind.into(), run: None, ts: 1_765_000_000_000, status: "completed".into(), data, native: None };
+        let (record, hash) = build_record(thread, 0, seq, &previous, &body, "k1", &key.secret, &state.daemon, None).unwrap();
+        previous = hash;
+        messages.push(serde_json::to_value(record).unwrap());
+    }
+    messages
 }
 
 async fn write_line(w: &mut tokio::net::unix::OwnedWriteHalf, val: &Value) {
@@ -392,7 +416,7 @@ fn spawn_mock_local_relay(
                         "cmd" => {
                             let env: CommandEnvelope = serde_json::from_value(msg).unwrap();
                             write_line(&mut w, &json!({ "v": 0, "t": "queued", "id": env.id, "ok": true })).await;
-                            let (reply_env, maybe_disc) = {
+                            let (frames, reply_env, maybe_disc, later) = {
                                 let mut guard = st.lock().unwrap();
                                 let list = guard.device_list.as_ref().unwrap();
                                 let sender = list
@@ -406,6 +430,7 @@ fn spawn_mock_local_relay(
                                 let account_id = guard.account.clone().unwrap();
                                 let machine_id = guard.daemon.device.clone();
                                 let mut extra_disc: Option<Value> = None;
+                                let mut frames: Vec<Value> = Vec::new();
 
                                 let result_body = match op.as_str() {
                                     "wake_list" => {
@@ -566,6 +591,18 @@ fn spawn_mock_local_relay(
                                             "reason": if ok { "applied" } else { "bad_thread_id" },
                                         })
                                     }
+                                    "fs.readAttachment" if body["path"] == "itm_draw/att_1" => {
+                                        let bytes = guard.picture.clone().unwrap();
+                                        frames.push(json!({ "op": "result_frame", "replyTo": env.id, "seq": 0, "data": b64u(&bytes) }));
+                                        json!({
+                                            "op": "command_result",
+                                            "replyTo": env.id,
+                                            "outcome": "accepted",
+                                            "disposition": "applied",
+                                            "blob": { "format": "blob", "count": 1, "bytes": bytes.len(), "sha256": b64u(&sha256(&bytes)) },
+                                            "file": { "truncated": false },
+                                        })
+                                    }
                                     _ => json!({
                                         "op": "command_result",
                                         "replyTo": env.id,
@@ -573,6 +610,19 @@ fn spawn_mock_local_relay(
                                         "reason": "unsupported_op",
                                     }),
                                 };
+                                let later = match (&guard.picture, op.as_str()) {
+                                    (Some(picture), "thread_create") => thread_with_picture(&guard, &body, picture),
+                                    _ => Vec::new(),
+                                };
+                                let frames: Vec<Value> = frames
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(seq, frame)| {
+                                        let id = format!("frm_{seq}_{}", env.id);
+                                        let frame = build_command(&guard.daemon, &env.from, &sender.box_pub, &id, frame, None, None);
+                                        serde_json::to_value(frame.unwrap()).unwrap()
+                                    })
+                                    .collect();
                                 let reply = build_command(
                                     &guard.daemon,
                                     &env.from,
@@ -583,12 +633,14 @@ fn spawn_mock_local_relay(
                                     None,
                                 )
                                 .unwrap();
-                                (serde_json::to_value(reply).unwrap(), extra_disc)
+                                (frames, serde_json::to_value(reply).unwrap(), extra_disc, later)
                             };
                             if let Some(disc) = maybe_disc {
                                 write_line(&mut w, &disc).await;
                             }
-                            write_line(&mut w, &reply_env).await;
+                            for message in frames.iter().chain([&reply_env]).chain(&later) {
+                                write_line(&mut w, message).await;
+                            }
                         }
                         _ => {}
                     }
@@ -607,6 +659,55 @@ async fn wait_until<F: Fn() -> bool>(timeout: Duration, cond: F) -> bool {
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
     cond()
+}
+
+#[tokio::test]
+async fn before_the_sign_in_a_picture_comes_from_the_daemon_of_this_computer() {
+    let tmp = TempDirGuard::new("bosun_local_picture");
+    let socket = tmp.0.join("local-relay.sock");
+    let picture: Vec<u8> = (0..30_000u32).map(|n| (n % 251) as u8).collect();
+    let state = Arc::new(Mutex::new(MockLocalDaemonState { picture: Some(picture.clone()), ..MockLocalDaemonState::new() }));
+    let machine = state.lock().unwrap().daemon.device.clone();
+    let server = spawn_mock_local_relay(socket.clone(), Arc::clone(&state));
+    let engine = ClientEngine::new_live(LiveEngineConfig {
+        data_dir: Some(tmp.0.join("client-data")),
+        credentials: Arc::new(bosun_client_core::MemoryCredentialStore::new()),
+        ..LiveEngineConfig::default()
+    })
+    .unwrap();
+    engine.dispatch(ClientAction::ConnectLocalRelay { socket_path: Some(socket) }).await.unwrap();
+    assert!(wait_until(Duration::from_secs(3), || engine.state().machines.iter().any(|m| m.id == machine && m.online)).await);
+    let created = engine
+        .dispatch(ClientAction::CreateThread(CreateThreadRequest {
+            machine_id: machine,
+            project_id: Some("prj_local".into()),
+            workspace_mode: WorkspaceMode::MainDir,
+            base: None,
+            worktree: None,
+            runtime: RuntimeId::Claude,
+            model: None,
+            permission_mode: PermissionMode::AutoEdit,
+            title: None,
+            initial_prompt: None,
+            effort: None,
+            role: None,
+            home: None,
+            successor: None,
+            brief: None,
+            ticket: None,
+            tickets: vec![],
+        }))
+        .await;
+    let Ok(ActionOutcome::ThreadCreated { thread_id }) = created else { panic!("{created:?}") };
+    let drawn = || engine.all_thread_details().get(&thread_id).is_some_and(|detail| detail.timeline.iter().any(|item| item.id() == "itm_draw"));
+    assert!(wait_until(Duration::from_secs(3), drawn).await);
+    let read = engine
+        .dispatch(ClientAction::ReadAttachment { thread_id: thread_id.clone(), item_id: "itm_draw".into(), attachment_id: "att_1".into() })
+        .await;
+    assert!(matches!(&read, Ok(ActionOutcome::ProjectFile { bytes, .. }) if *bytes == picture), "{read:?}");
+    assert_eq!(state.lock().unwrap().received_ops.last().unwrap(), "fs.readAttachment");
+    engine.close().await;
+    server.abort();
 }
 
 #[tokio::test]
@@ -888,24 +989,12 @@ async fn local_direct_mode_wake_crud_restart_readback_and_structured_quota_windo
         .await
         .expect("refreshRuntimes");
 
-    engine1.disconnect_relay();
+    engine1.close().await;
     drop(engine1);
 
-    // Wait briefly for the detached local-relay reader task to drop its Arc<ClientEngine> and unlock LocalStore.
     let creds_check =
         EncryptedFileCredentialStore::open_with_key_file(&data_dir, &cred_key).unwrap();
-    let store = {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            match LocalStore::open(&data_dir, &creds_check) {
-                Ok(s) => break s,
-                Err(_) if tokio::time::Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                Err(e) => panic!("LocalStore remained locked after disconnect_relay: {e:?}"),
-            }
-        }
-    };
+    let store = LocalStore::open(&data_dir, &creds_check).unwrap();
     assert!(
         store.pending_commands(100).unwrap().is_empty(),
         "read-only wake_list / quota_refresh / runtime_refresh must never pollute outbox"
@@ -1056,9 +1145,8 @@ async fn local_use_needs_no_account_and_the_next_launch_returns_to_it() {
     assert!(!engine.state().settings.agent_setup_done);
     engine.dispatch(ClientAction::FinishAgentSetup).await.unwrap();
     assert!(engine.state().settings.agent_setup_done);
-    engine.disconnect_relay();
+    engine.close().await;
     drop(engine);
-    tokio::time::sleep(Duration::from_millis(200)).await;
 
     let again = local_engine(&tmp.0, &tmp.0);
     assert_eq!(again.state().auth_state, AuthState::LocalOnly);

@@ -122,6 +122,8 @@ export interface Machine {
   /** The machine lists the folders of its threads without a project, and deletes them. */
   supportsScratchDirectories?: boolean;
   supportsProjectRemoval?: boolean;
+  /** The machine hands out the files of its messages that the account's storage does not have. */
+  supportsAttachmentRead?: boolean;
   supportsThreadDeletion?: boolean;
   /** URLs the machine asks for usage figures, and what they last said. */
   usageSources?: readonly UsageSourceReport[];
@@ -600,6 +602,17 @@ export interface ApprovalTask {
   where: string[];
 }
 
+/** What the machine found in the text of a command. A machine from before this says nothing. */
+export interface ApprovalEffects {
+  /** Why it asks although this conversation runs ordinary commands without asking. */
+  why?: string;
+  reads: string[];
+  writes: string[];
+  deletes: string[];
+  /** It also runs something whose files the text does not tell. */
+  more: boolean;
+}
+
 export interface ApprovalItem {
   kind: "approval";
   id: string;
@@ -614,6 +627,7 @@ export interface ApprovalItem {
   /** Set by the source when `command` is everything being approved, so it can be answered from its text alone. */
   commandComplete?: true;
   reason: string;
+  effects?: ApprovalEffects;
   state: ApprovalState;
   onceOnly?: boolean;
   /** The scopes that the machine offers besides this one time. */
@@ -899,6 +913,8 @@ export interface ThreadSnapshot {
   runUsage?: RunUsage[];
   changedFiles?: string[];
   fileDiffs?: UnifiedFileDiff[];
+  /** Rises when a file that was only on its machine has reached the account's storage. */
+  attachmentsReady?: number;
 }
 
 export interface AttentionItem {

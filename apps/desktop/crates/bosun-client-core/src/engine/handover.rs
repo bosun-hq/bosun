@@ -75,7 +75,7 @@ impl ClientEngine {
         let relay = d.state.settings.relay_url.clone();
         let (account, own, list) = (list.account().to_owned(), d.identity.clone(), list.clone());
         let engine = self.clone();
-        tokio::spawn(async move {
+        self.in_background(async move {
             // Nobody waits for this here. The joining device tells its person how it goes.
             match run_pair_sponsor_ws(&relay, &account, &own, list, &rv, &device, &role, expires_at).await {
                 Ok(entries) => {

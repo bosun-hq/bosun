@@ -36,7 +36,7 @@ const codeOf = (error: unknown) => (error as { code?: unknown } | null)?.code;
 export function fileReadError(error: unknown, machineName: string): { message: string; retry: boolean; away?: boolean } {
   const machine = machineName || "目标机器";
   switch (codeOf(error)) {
-    case "offline": case "not_sent": case "mailbox_full":
+    case "offline": case "target_offline": case "not_sent": case "mailbox_full":
       return { message: `${machine} 离线，上线后可查看`, retry: true, away: true };
     case "permission_denied": case "forbidden": case "denied": case "not_allowed": case "not_client":
       return { message: "没有权限", retry: false };
@@ -109,7 +109,12 @@ export function useFilePreview(
   // What could not be read while the machine was away is read when it is back.
   const again = useCallback(() => setAttempt(count => count + 1), []);
   const { away } = state;
-  useEffect(() => { if (reachable && away) again(); }, [reachable, away, again]);
+  const wasReachable = useRef(reachable);
+  useEffect(() => {
+    const back = reachable && !wasReachable.current;
+    wasReachable.current = reachable;
+    if (back && away) again();
+  }, [reachable, away, again]);
 
   return { ...(state.path === path ? state : { phase: "loading" as const }), again };
 }

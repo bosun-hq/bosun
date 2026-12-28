@@ -273,9 +273,10 @@ fn load(engine: &ClientEngine, d: &mut EngineData, thread: &str, snapshot: Snaps
     let token = Arc::new(());
     let current = Arc::downgrade(&token);
     d.snapshots.starts.insert(thread.to_owned(), Start::Loading { _token: token });
-    let (engine, thread) = (engine.clone(), thread.to_owned());
+    let (owner, thread) = (engine.clone(), thread.to_owned());
     let loads = d.snapshots.loads.clone();
-    tokio::spawn(async move {
+    engine.in_background(async move {
+        let engine = owner;
         let _slot = loads.acquire().await;
         if current.strong_count() == 0 {
             return;

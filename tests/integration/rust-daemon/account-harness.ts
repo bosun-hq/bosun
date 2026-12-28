@@ -28,7 +28,7 @@ class LineSocket {
   static async open(path: string, receive: (message: Json) => void): Promise<LineSocket> {
     const line = new LineSocket(receive);
     const decoder = new TextDecoder();
-    line.socket = await Bun.connect({ unix: path, socket: {
+    const connect = () => Bun.connect({ unix: path, socket: {
       data(_, bytes) {
         const lines = (line.rest + decoder.decode(bytes, { stream: true })).split("\n");
         line.rest = lines.pop()!;
@@ -37,6 +37,13 @@ class LineSocket {
       drain() { line.flush(); },
       close() { line.readyState = WebSocket.CLOSED; },
     } });
+    // The file of a socket is there a moment before the daemon listens on it.
+    for (const end = Date.now() + 5000; !line.socket; await Bun.sleep(10)) {
+      line.socket = await connect().catch(error => {
+        if (error.code !== "ECONNREFUSED" || Date.now() > end) throw error;
+        return undefined;
+      });
+    }
     line.readyState = WebSocket.OPEN;
     return line;
   }
@@ -115,14 +122,16 @@ export class Daemon {
   }
 
   /** `sharedToken`: a development relay that knows no device signatures. `split`: live messages take a relay of their own. */
-  static async create({ paired = true, sharedToken = false, split = false, push, storage: withStorage = false }: {
+  static async create({ paired = true, sharedToken = false, split = false, push, storage: withStorage = false, unconfigured = false }: {
     paired?: boolean; sharedToken?: boolean; split?: boolean; push?: NonNullable<Parameters<typeof fixture>[0]>["push"]; storage?: boolean;
+    /** The account service starts without its storage, until `configureStorage`. */
+    unconfigured?: boolean;
   } = {}): Promise<Daemon> {
     const received: string[] = [];
     const storage = withStorage ? await accountStorage() : undefined;
     const live = split ? await startSplitRelay() : undefined;
     const daemon = new Daemon(await fixture({ ...live?.fixture, activatedAccountKey: true, ...(!sharedToken && { signedRelay: true, deletionFixture: true }), ...(push && { push }),
-      ...(storage && { port: storage.port, blobs: storage.blobs, metaPrune: true }),
+      ...(storage && { port: storage.port, ...(!unconfigured && { blobs: storage.blobs }), metaPrune: true }),
       observeFrame: (direction, text) => { if (direction === "received") received.push(text); } }), received);
     if (storage) daemon.storage = storage;
     daemon.liveRelay = live?.relay;
@@ -145,6 +154,9 @@ export class Daemon {
     daemon.projectId = (listed.projects ?? listed)[0].id;
     return daemon;
   }
+
+  /** Restarts the account service with the storage that was missing. */
+  configureStorage() { return this.fx.restartRelay(undefined, { blobs: this.storage!.blobs }); }
 
   get turnsLog() { return join(this.dir, "turns.jsonl"); }
   get logFile() { return join(this.dir, "daemon.log"); }

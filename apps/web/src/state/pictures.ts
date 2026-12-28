@@ -12,6 +12,8 @@ export interface PictureSource {
   /** The thread has no project folder. */
   scratch: boolean;
   machine: string;
+  /** What is in reach now. Whatever could not be read is tried again when this changes. */
+  reach?: string;
 }
 
 /** Content that was read and checked. Nothing else is ever drawn. */
@@ -20,7 +22,7 @@ export interface Picture { url: string; blob: Blob; width: number; height: numbe
 export type PictureState =
   | { phase: "loading" }
   | { phase: "ready"; picture: Picture }
-  | { phase: "error"; message: string; retry: boolean };
+  | { phase: "error"; message: string; retry: boolean; /** It is tried again without a press. */ waits: boolean };
 
 type Entry = { picture: Picture; users: number };
 
@@ -93,15 +95,18 @@ export function clearPictures(): void {
   reading = new Map();
 }
 
+/** Without another reason to try, a failed read is repeated after these times, and then no more. */
+const TRY_AGAIN = [5_000, 15_000, 45_000, 120_000, 300_000, 600_000];
+
 const FINAL = new Set(["unsupported_picture", "too_large", "not_found", "forbidden", "not_allowed"]);
 
 function failure(error: unknown): PictureState {
   const message = error instanceof ProtocolError && error.message ? error.message : "暂时读不到，请重试";
-  return { phase: "error", message, retry: canRetryRead(error) && !(error instanceof ProtocolError && FINAL.has(error.code)) };
+  return { phase: "error", message, retry: canRetryRead(error) && !(error instanceof ProtocolError && FINAL.has(error.code)), waits: false };
 }
 
 /** Reads a picture when `place` comes near the visible part of the page. */
-export function usePicture(place: RefObject<HTMLElement | null>, key: string, name: string, load: () => Promise<Uint8Array>): PictureState & { again: () => void } {
+export function usePicture(place: RefObject<HTMLElement | null>, key: string, name: string, load: () => Promise<Uint8Array>, reach = ""): PictureState & { again: () => void } {
   const [state, setState] = useState<PictureState & { key: string }>(() => {
     const known = kept.get(key);
     return { key, ...(known ? { phase: "ready", picture: known.picture } : { phase: "loading" }) };
@@ -110,6 +115,10 @@ export function usePicture(place: RefObject<HTMLElement | null>, key: string, na
   const [attempt, setAttempt] = useState(0);
   const latest = useRef(load);
   latest.current = load;
+  /** The reads that failed since the person asked, or since something came into reach. */
+  const failed = useRef({ reach, key, times: 0 });
+  /** The next read replaces a message, not a picture, so the message stays until it is over. */
+  const quiet = useRef(false);
 
   useEffect(() => {
     if (near || !place.current) return;
@@ -126,6 +135,8 @@ export function usePicture(place: RefObject<HTMLElement | null>, key: string, na
     if (!near) return;
     let held: Entry | undefined;
     let left = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (failed.current.reach !== reach || failed.current.key !== key) failed.current = { reach, key, times: 0 };
     const show = (entry: Entry) => {
       held = entry;
       entry.users++;
@@ -135,18 +146,29 @@ export function usePicture(place: RefObject<HTMLElement | null>, key: string, na
     const known = kept.get(key);
     if (known) show(known);
     else {
-      setState({ key, phase: "loading" });
+      if (!quiet.current) setState({ key, phase: "loading" });
+      quiet.current = false;
       read(key, name, () => latest.current()).then(
         entry => { if (!left) show(entry); },
-        (error: unknown) => { if (!left) setState({ key, ...failure(error) }); },
+        (error: unknown) => {
+          if (left) return;
+          const why = failure(error) as Extract<PictureState, { phase: "error" }>;
+          const wait = why.retry ? TRY_AGAIN[failed.current.times++] : undefined;
+          if (wait !== undefined) timer = setTimeout(() => { quiet.current = true; setAttempt(n => n + 1); }, wait);
+          setState({ key, ...why, waits: wait !== undefined });
+        },
       );
     }
     return () => {
       left = true;
+      clearTimeout(timer);
       if (held) held.users--;
     };
-  }, [near, key, name, attempt]);
+  }, [near, key, name, attempt, reach]);
 
-  const again = useCallback(() => setAttempt(n => n + 1), []);
+  const again = useCallback(() => {
+    failed.current.times = 0;
+    setAttempt(n => n + 1);
+  }, []);
   return { ...(state.key === key ? state : { phase: "loading" as const }), again };
 }

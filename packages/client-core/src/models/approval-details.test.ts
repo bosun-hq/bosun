@@ -26,3 +26,13 @@ test("other approvals stay as they are", () => {
   expect(details({ command: "make" }, "command")).toEqual({});
   expect(approvalDetails({ type: "tool" }, nameOf)).toEqual({});
 });
+
+test("a command says in words why it asks, and names the files it touches", () => {
+  const effects = { why: "outside_project", target: "~/Desktop/a.png", reads: ["a.png", 1], writes: ["~/Desktop/a.png"], deletes: [], more: false };
+  expect(approvalDetails({ type: "command", effects }, () => undefined)).toEqual({
+    effects: { why: "会写到项目以外：~/Desktop/a.png", reads: ["a.png"], writes: ["~/Desktop/a.png"], deletes: [], more: false },
+  });
+  // A reason that this version does not know is left out. So is all of it for a machine that says nothing.
+  expect(approvalDetails({ type: "command", effects: { ...effects, why: "toString" } }, () => undefined).effects).not.toHaveProperty("why");
+  expect(approvalDetails({ type: "command" }, () => undefined)).toEqual({});
+});

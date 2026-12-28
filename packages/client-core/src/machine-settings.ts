@@ -71,6 +71,7 @@ export function readMachineReport(inventory: Readonly<Record<string, unknown>>):
     ...(inventory.workspaceAttach === true && { supportsWorkspaceList: true }),
     ...(inventory.scratchDirectoryManagement === true && { supportsScratchDirectories: true }),
     ...(inventory.projectRemoval === true && { supportsProjectRemoval: true }),
+    ...(inventory.attachmentRead === true && { supportsAttachmentRead: true }),
     ...(inventory.threadDeletion === true && { supportsThreadDeletion: true }),
     ...(inventory.threadFork === true && { supportsFork: true }),
     ...(inventory.taskOrchestrationV1 === true && { runsSubtasks: true }),

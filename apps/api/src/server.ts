@@ -2124,6 +2124,7 @@ export function serveRelay(
         }),
       }),
       ...(blobs && { metaCompact: true }),
+      attachments: blobs !== undefined,
       ...(account && threadDeletion(account) && { threadDelete: true }),
       ...(direct && { relayTransport: true, relayOrigin: direct.origin, minRelayTransportVersion: 1 }),
     }) });
@@ -2415,7 +2416,10 @@ export function serveRelay(
       return onRecoverySupport(ws, msg, text, bytes);
     }
     if (typeof msg.t === "string" && BLOB_OPERATIONS.has(msg.t)) {
-      if (!blobs) return invalid("unknown_type");
+      if (!blobs) {
+        const known = typeof msg.id === "string" && msg.id.length >= 1 && msg.id.length <= 128;
+        return known ? void send(ws, { v: 0, t: "rejected", id: msg.id, code: "storage_unavailable" }) : invalid("unknown_type");
+      }
       const member = blobMember(ws);
       const handle = async () => {
         const reply = await blobs.handle(member, msg);
@@ -2586,6 +2590,10 @@ export function serveRelay(
           return trackWrite(blobs.handleBetterUploadDownload(req, authenticateUploadDevice(clientIp())));
         }
         if (url.pathname === "/health") return health(url.pathname);
+        // What this deployment can do, for whoever set it up. It says nothing about how it is configured.
+        if (url.pathname === "/v0/capabilities" && req.method === "GET") {
+          return Response.json({ attachments: blobs !== undefined }, { headers: { "Cache-Control": "no-store" } });
+        }
         if (url.pathname === "/metrics") {
           if (opts.metrics === false) return new Response(null, { status: 404 });
           const metrics = { websocket_connections: connections.size, authenticated_connections: authenticated, ...stats };

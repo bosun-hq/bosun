@@ -1,3 +1,4 @@
+import { inScratchFolder } from "./scratch.ts";
 // Content-first file inspection, decode safety limits, and project-path normalization.
 // Never trusts file extensions alone, never executes SVG/HTML, never escapes §5.6 project boundaries,
 // and never exposes absolute host paths or usernames.
@@ -427,7 +428,9 @@ export function resolveProjectImagePath(
   }
 
   let relativeRaw: string;
-  if (candidate.startsWith("/") || candidate.startsWith("~/") || candidate === "~") {
+  const own = inScratchFolder(candidate);
+  if (own !== undefined) relativeRaw = own;
+  else if (candidate.startsWith("/") || candidate.startsWith("~/") || candidate === "~") {
     const normRoot = normalizeRoot(projectRoot);
     if (!normRoot || candidate.startsWith("~")) {
       return { kind: "denied", reason: "outside_project", message: "目录外路径，无法读取" };
