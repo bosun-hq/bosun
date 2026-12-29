@@ -39,7 +39,7 @@
     },
     "apps/bosund": {
       "name": "@bosun/bosund",
-      "version": "0.1.10",
+      "version": "0.1.11",
       "bin": {
         "bosun": "./src/cli.ts",
       },
@@ -78,7 +78,7 @@
     },
     "apps/web": {
       "name": "@bosun/web",
-      "version": "0.1.10",
+      "version": "0.1.11",
       "dependencies": {
         "@bosun/client-core": "workspace:*",
         "@bosun/crypto": "workspace:*",

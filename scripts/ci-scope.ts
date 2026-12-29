@@ -37,7 +37,7 @@ export const lanes = {
   "ios-app": [
     "apps/ios", "apps/web", "packages", "apps/client/nsh.json", "apps/client/assets/brand",
     "scripts/app-icons.ts", "scripts/build-ios-app.ts", "scripts/package-ios-release.py",
-    "scripts/test_package_ios_release.py", ".github/scripts/test-ios-app.sh",
+    "scripts/test_package_ios_release.py", ".github/scripts/test-ios-app.sh", ".github/scripts/install-xcodegen.sh",
   ],
 } as const;
 export type Lane = keyof typeof lanes;
