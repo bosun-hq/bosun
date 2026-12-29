@@ -1,10 +1,31 @@
 // Node's fs API copies an explicit list of artifacts into the release directory.
-import { copyFileSync, rmSync } from "node:fs";
+import { chmodSync, copyFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { VERSION as daemonVersion } from "../apps/bosund/src/version";
 import { sha256 } from "./bosund-artifact";
 import { releaseDirectory } from "./package-bosund";
 import { clientVersion, command, git, repo, requireFile, stageOutput, stableTag } from "./release-tools";
+
+const DEFAULT_INSTALLER_ACCOUNT_URL = "https://relay.bosun.sh";
+
+function renderInstallScript(template: string, values: Record<string, string>): string {
+  for (const name of Object.keys(values)) {
+    const marker = `@${name}@`;
+    if (!template.includes(marker) || template.indexOf(marker) !== template.lastIndexOf(marker)) {
+      throw new Error(`Installer template must contain exactly one ${marker} marker.`);
+    }
+  }
+  const rendered = template.replace(/@(BOSUN_[A-Z_0-9]+)@/g, (_, name: string) => {
+    const value = values[name];
+    if (value === undefined) throw new Error(`Unexpected installer template marker: ${name}`);
+    if (name === "BOSUN_RELEASE_PUBLIC_KEY") return value;
+    return value.replaceAll("'", "'\"'\"'");
+  });
+  if (rendered.includes("@BOSUN_")) {
+    throw new Error("Installer template left an unreplaced @BOSUN_ marker.");
+  }
+  return rendered;
+}
 
 export function checkReleaseTag(tag: string): string {
   if (!stableTag.test(tag)) throw new Error("Expected a stable release tag vMAJOR.MINOR.PATCH.");
@@ -61,7 +82,7 @@ export function releaseNotes(tag: string, head: string, repository: string, cwd 
     "",
     "- macOS Apple Silicon desktop ZIP and Homebrew cask (Developer ID signed and notarized)",
     "- Ubuntu 24.04 x86-64 desktop app (.deb and portable tarball)",
-    "- Daemon and CLI for macOS Apple Silicon and Linux x86-64, with a Homebrew formula",
+    "- Daemon and CLI for macOS Apple Silicon and Linux x86-64, with a Homebrew formula and verified `install.sh`",
     "",
     "Verify downloads with `shasum -a 256 -c SHA256SUMS`.",
     "",
@@ -150,9 +171,26 @@ export async function stageRelease(
       "",
     ].join("\n"));
 
+    const linuxArchive = `bosun-${version}-linux-x64.tar.gz`;
+    const darwinArchive = `bosun-${version}-darwin-arm64.tar.gz`;
+    const installer = "install.sh";
+    const installerTemplate = await Bun.file(join(repo, "scripts/install-machine-cli.sh")).text();
+    const installerPath = join(staging, installer);
+    await Bun.write(installerPath, renderInstallScript(installerTemplate, {
+      BOSUN_RELEASE_URL: distribution.href,
+      BOSUN_ACCOUNT_URL: DEFAULT_INSTALLER_ACCOUNT_URL,
+      BOSUN_LINUX_X64_ARCHIVE: linuxArchive,
+      BOSUN_LINUX_X64_SHA256: await sha256(join(staging, linuxArchive)),
+      BOSUN_DARWIN_ARM64_ARCHIVE: darwinArchive,
+      BOSUN_DARWIN_ARM64_SHA256: await sha256(join(staging, darwinArchive)),
+      BOSUN_REQUIRE_SIGNATURE: "0",
+      BOSUN_RELEASE_PUBLIC_KEY: "",
+    }));
+    chmodSync(installerPath, 0o755);
+
     const notes = "RELEASE_NOTES.md";
     await Bun.write(join(staging, notes), releaseNotes(tag, head, repository));
-    const assets = [...clientAssets.map(([, asset]) => asset), ...daemonAssets, cask, notes];
+    const assets = [...clientAssets.map(([, asset]) => asset), ...daemonAssets, cask, installer, notes];
     await Bun.write(join(staging, "SHA256SUMS"), await checksumManifest(staging, assets));
   });
 }

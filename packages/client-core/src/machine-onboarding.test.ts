@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import {
   BOSUN_CLI_RELEASE,
+  BOSUN_HOMEBREW_FORMULA,
+  BOSUN_LATEST_INSTALLER_URL,
+  buildMachineCurlJoinCommand,
+  buildMachineHomebrewJoinCommand,
   buildMachineInstallAndJoinCommand,
   formatInviteCountdown,
   MACHINE_CLI_PLATFORMS,
@@ -71,6 +75,35 @@ describe("machine-onboarding helpers", () => {
     const combined = buildMachineInstallAndJoinCommand(release, inviteCmd);
     expect(combined).toContain(linux!.installCommand);
     expect(combined).toContain(`&& ~/.local/bin/${inviteCmd}`);
+  });
+
+  test("buildMachineHomebrewJoinCommand builds macOS and Linux Homebrew install, join, and service commands", () => {
+    const inviteCmd = "bosun join --invite AbCdEfGhIjKlMnOpQrStUv --relay 'wss://relay.bosun.test'";
+    expect(buildMachineHomebrewJoinCommand(null, "darwin-arm64")).toBeNull();
+    expect(buildMachineHomebrewJoinCommand("echo nope", "darwin-arm64")).toBeNull();
+    expect(buildMachineHomebrewJoinCommand(`${inviteCmd}\nrm -rf /`, "darwin-arm64")).toBeNull();
+
+    expect(buildMachineHomebrewJoinCommand(inviteCmd, "darwin-arm64")).toBe(
+      `brew install ${BOSUN_HOMEBREW_FORMULA} && ${inviteCmd} && bosun service install --bin "$(brew --prefix bosun)/bin/bosun"`,
+    );
+    expect(buildMachineHomebrewJoinCommand(inviteCmd, "linux-x64")).toBe(
+      `brew install ${BOSUN_HOMEBREW_FORMULA} && ${inviteCmd} && bosun service install --headless --bin "$(brew --prefix bosun)/bin/bosun"`,
+    );
+  });
+
+  test("buildMachineCurlJoinCommand builds safe temp-file curl install+join command and rejects unsafe URLs", () => {
+    const inviteCmd = "bosun join --invite AbCdEfGhIjKlMnOpQrStUv --relay 'wss://relay.bosun.test'";
+    expect(buildMachineCurlJoinCommand(null)).toBeNull();
+    expect(buildMachineCurlJoinCommand("echo nope")).toBeNull();
+    expect(buildMachineCurlJoinCommand(`${inviteCmd}\nrm -rf /`)).toBeNull();
+    expect(buildMachineCurlJoinCommand(inviteCmd, "http://example.com/install.sh")).toBeNull();
+    expect(buildMachineCurlJoinCommand(inviteCmd, "https://example.com/other.sh")).toBeNull();
+
+    const curlCmd = buildMachineCurlJoinCommand(inviteCmd);
+    expect(curlCmd).toBe(
+      `(tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl -fsSL --proto '=https' --proto-redir '=https' '${BOSUN_LATEST_INSTALLER_URL}' -o "$tmp" && sh "$tmp" --skip-join) && ~/.local/bin/${inviteCmd}`,
+    );
+    expect(curlCmd).not.toContain("| sh");
   });
 
   test("formatInviteCountdown formats remaining minutes:seconds and expired state", () => {

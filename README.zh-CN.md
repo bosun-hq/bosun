@@ -28,9 +28,9 @@ Bosun 是一款连接自己机器上编码 Agent 的原生客户端。在 Mac �
 
 ## 安装
 
-1. 为常用设备安装客户端。已发布的安装包见 [GitHub Releases](https://github.com/bosun-hq/bosun/releases)，从源码构建见[打包指南](docs/packaging.md)。
-2. 在运行 Agent 的机器上安装支持的运行时并登录，然后安装 [Bosun 守护进程](docs/packaging.md#daemon-artifact)。
-3. 登录客户端，在 Agent 所在机器上执行 `bosun join`，然后在客户端的**连接机器**入口批准配对。在机器上运行 `bosun status` 可以查看守护进程和检测到的运行时。
+1. 为常用设备安装客户端。Apple Silicon Mac 可通过 Homebrew 安装（`brew install --cask bosun-hq/tap/bosun-desktop`），已发布的安装包见 [GitHub Releases](https://github.com/bosun-hq/bosun/releases)，从源码构建见[打包指南](docs/packaging.md)。
+2. 在运行 Agent 的机器上安装支持的运行时并登录，然后通过 Homebrew（`brew install bosun-hq/tap/bosun`，见 [bosun-hq/homebrew-tap](https://github.com/bosun-hq/homebrew-tap)）或带 SHA-256 校验的 `curl` 脚本（`https://github.com/bosun-hq/bosun/releases/latest/download/install.sh`）安装 Bosun CLI 与守护进程（支持 Apple Silicon Mac 与 x86-64 Linux，也可参阅[守护进程构建说明](docs/packaging.md#daemon-artifact)）。
+3. 登录客户端，打开**连接机器**并在目标机器运行生成的一次性命令（或手动执行 `bosun join` 与 `bosun service install --bin "$(brew --prefix bosun)/bin/bosun"`）。在机器上运行 `bosun status` 可以查看守护进程和检测到的运行时。
 
 无桌面环境的 Linux 服务器可以通过 SSH 按[服务器配对指南](docs/linux-client.md#headless-servers)操作。
 

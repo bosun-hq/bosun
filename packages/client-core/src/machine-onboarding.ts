@@ -45,6 +45,15 @@ export interface MachineCliReleaseConfig {
  */
 export const BOSUN_CLI_RELEASE: MachineCliReleaseConfig | null = null;
 
+/** Official public Homebrew tap and formula/cask identifiers (`bosun-hq/homebrew-tap`). */
+export const BOSUN_HOMEBREW_TAP = "bosun-hq/tap";
+export const BOSUN_HOMEBREW_FORMULA = `${BOSUN_HOMEBREW_TAP}/bosun`;
+export const BOSUN_HOMEBREW_CASK = `${BOSUN_HOMEBREW_TAP}/bosun-desktop`;
+export const BOSUN_HOMEBREW_TAP_URL = "https://github.com/bosun-hq/homebrew-tap";
+export const BOSUN_RELEASES_URL = "https://github.com/bosun-hq/bosun/releases";
+export const BOSUN_LATEST_INSTALLER_URL =
+  "https://github.com/bosun-hq/bosun/releases/latest/download/install.sh";
+
 const INVITE_HOST = /^[a-z0-9.:[\]-]+$/i;
 const INVITE_LOCATOR = /^[A-Za-z0-9_-]{22}$/;
 const RELEASE_HOST = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/i;
@@ -189,6 +198,46 @@ export function buildMachineInstallAndJoinCommand(
   const downloads = machinePlatformDownloads(release, "linux-x64");
   if (!downloads) return null;
   return `${downloads.installCommand} && ~/.local/bin/${inviteCommand}`;
+}
+
+/**
+ * Builds the copyable one-time Homebrew install + join + background service registration command
+ * backed by the public `bosun-hq/homebrew-tap` formula (`darwin-arm64` and `linux-x64`).
+ * Pins the service executable to Homebrew's stable `opt` path so `brew upgrade` keeps it working.
+ */
+export function buildMachineHomebrewJoinCommand(
+  inviteCommand: string | null,
+  platform: MachineCliPlatform,
+): string | null {
+  if (!inviteCommand || !inviteCommand.startsWith("bosun join ") || /[\u0000-\u001f\u007f]/.test(inviteCommand)) {
+    return null;
+  }
+  const serviceFlags = platform === "linux-x64" ? " --headless" : "";
+  return `brew install ${BOSUN_HOMEBREW_FORMULA} && ${inviteCommand} && bosun service install${serviceFlags} --bin "$(brew --prefix bosun)/bin/bosun"`;
+}
+
+/**
+ * Builds the copyable one-time curl install + join command using the verified release `install.sh`
+ * (`darwin-arm64` and `linux-x64`). Downloads to a temp file and checks `curl` exit status before
+ * executing `sh`, verifying the pinned SHA-256 archive checksum inside `install.sh`.
+ */
+export function buildMachineCurlJoinCommand(
+  inviteCommand: string | null,
+  installerUrl = BOSUN_LATEST_INSTALLER_URL,
+): string | null {
+  if (!inviteCommand || !inviteCommand.startsWith("bosun join ") || /[\u0000-\u001f\u007f]/.test(inviteCommand)) {
+    return null;
+  }
+  if (!installerUrl.endsWith("/install.sh")) return null;
+  let baseUrl: string | null;
+  try {
+    baseUrl = validateCliReleaseUrl(installerUrl.slice(0, -"install.sh".length));
+  } catch {
+    return null;
+  }
+  if (!baseUrl) return null;
+  const safeInstallerUrl = `${baseUrl}install.sh`;
+  return `(tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl -fsSL --proto '=https' --proto-redir '=https' '${safeInstallerUrl}' -o "$tmp" && sh "$tmp" --skip-join) && ~/.local/bin/${inviteCommand}`;
 }
 
 export function formatInviteCountdown(expiresAtMs: number, nowMs = Date.now()): string {
