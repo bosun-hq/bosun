@@ -428,6 +428,76 @@ describe("a live main chat", () => {
   });
 });
 
+describe("back to the newest message", () => {
+  const FRAME = 16;
+  /** A view of 500 over 3000, where time only passes in `frames`. */
+  const open = () => {
+    let now = 0;
+    let height = 3000;
+    const queue = new Map<number, FrameRequestCallback>();
+    let ids = 0;
+    vi.spyOn(Element.prototype, "scrollHeight", "get").mockImplementation(() => height);
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(() => 500);
+    vi.stubGlobal("requestAnimationFrame", (run: FrameRequestCallback) => (queue.set(++ids, run), ids));
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => void queue.delete(id));
+    const live = liveThread("thr_bosun_main");
+    setWidth(1440);
+    render(<App initialSource={demo} />);
+    fireEvent.click(screen.getByTestId(`project-row:${BOSUN}`));
+    const list = screen.getByTestId("thread-screen").querySelector<HTMLElement>(".scroll-body")!;
+    fireEvent.scroll(list);
+    list.scrollTop = 2000;
+    fireEvent.scroll(list);
+    const frames = (count: number) => Array.from({ length: count }, () => act(() => {
+      now += FRAME;
+      const due = [...queue.values()];
+      queue.clear();
+      for (const run of due) run(now);
+      fireEvent.scroll(list);
+    })).map(() => list.scrollTop);
+    return { list, live, frames, grow: (to: number) => live.change(() => { height = to; }) };
+  };
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("glides there, also when an answer grows on the way", () => {
+    const { list, frames, grow } = open();
+    fireEvent.click(screen.getByTestId("to-newest"));
+    expect(list.scrollTop).toBe(2000);
+    frames(6);
+    expect(list.scrollTop).toBeGreaterThan(2000);
+    expect(list.scrollTop).toBeLessThan(2500);
+    const before = list.scrollTop;
+    grow(3100);
+    expect(list.scrollTop).toBe(before);
+    frames(40);
+    // The test page does not stop at its end: 3100 is what the view asks for once it is there.
+    expect(list.scrollTop).toBe(3100);
+    expect(screen.queryByTestId("to-newest")).not.toBeInTheDocument();
+  });
+
+  it("stops where it is when the user scrolls on the way", () => {
+    const { list, frames, grow } = open();
+    fireEvent.click(screen.getByTestId("to-newest"));
+    frames(4);
+    const at = list.scrollTop;
+    fireEvent.wheel(list);
+    grow(3100);
+    frames(40);
+    expect(list.scrollTop).toBe(at);
+    expect(screen.getByTestId("to-newest")).toBeInTheDocument();
+  });
+
+  it("goes there at once for who wants no motion", () => {
+    vi.spyOn(window, "matchMedia").mockImplementation(query => ({ matches: query.includes("reduced-motion"), media: query, addEventListener() {}, removeEventListener() {} }) as unknown as MediaQueryList);
+    const { list } = open();
+    fireEvent.click(screen.getByTestId("to-newest"));
+    expect(list.scrollTop).toBe(3000);
+  });
+});
+
 describe("drafts of a project", () => {
   const INFERENCE = "project:inference-engine";
   const input = () => screen.getByTestId("composer-input");
