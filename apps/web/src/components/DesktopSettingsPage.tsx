@@ -72,7 +72,7 @@ const NAVIGATION: readonly NavItem[] = [
   { id: "projects", label: "项目与工作区", group: 1, keywords: "仓库 工作树 branch 清理" },
   { id: "permissions", label: "权限与 MCP", group: 1, keywords: "审批规则 权限上限 自动编辑 严格审批 服务器" },
   { id: "general", label: "通用与外观", group: 2, keywords: "主题 配色 深色 浅色 跟随系统 发送快捷键 快捷键" },
-  { id: "chat", label: "对话与通知", group: 2, keywords: "聊天 排队 插话 通知 Web Push 推送 锁屏" },
+  { id: "chat", label: "对话与通知", group: 2, keywords: "聊天 语音输入 麦克风 听写 排队 插话 通知 Web Push 推送 锁屏" },
   { id: "usage-sources", label: "用量与来源", group: 3, keywords: "用量 图表样式 泳道 堆叠 累计 矩阵 来源" },
   { id: "privacy", label: "隐私、存储与导入", group: 3, keywords: "隐私与加密 端到端加密 中继 存储 S3 附件 发布网站 导入 历史会话 关于 版本" },
 ];
@@ -270,9 +270,9 @@ export function DesktopSettingsPage({
   };
 
   const handleResetChat = () => {
-    const { subtaskReplies, toolDisplay, executionLocation, announce, syncDrafts } = DEFAULT_CHAT;
+    const { subtaskReplies, toolDisplay, executionLocation, announce, syncDrafts, voiceLanguage } = DEFAULT_CHAT;
     setDuringRun("queue");
-    setChat({ subtaskReplies, toolDisplay, executionLocation, announce, syncDrafts });
+    setChat({ subtaskReplies, toolDisplay, executionLocation, announce, syncDrafts, voiceLanguage });
   };
 
   const connectionState = source.connection();

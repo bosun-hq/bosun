@@ -1043,6 +1043,9 @@ function BosunShell({
         }
       } else if (pressed("model") && !desktopSettings) {
         open("model-trigger");
+      } else if (pressed("voice") && !desktopSettings) {
+        open("voice-finish");
+        open("voice-start");
       } else if (pressed("project-picker") && creatingThread && !desktopSettings) {
         open("new-thread-project-btn");
         open("new-thread-scratch-only");

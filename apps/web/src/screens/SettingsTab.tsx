@@ -28,6 +28,8 @@ import { LoginMethodsPage } from "../settings/LoginMethodsPage.tsx";
 import { CLEANUP_CHOICES, SplitMachine } from "../settings/MachinePage.tsx";
 import { ImportPage } from "../settings/ImportPage.tsx";
 import { StateDot } from "../settings/parts.tsx";
+import { PhoneVoiceGroup } from "../settings/VoiceSettings.tsx";
+import { canListen } from "../voice/microphone.ts";
 import { PrivacyPage } from "../settings/PrivacyPage.tsx";
 import { PhoneStorage } from "../settings/StoragePage.tsx";
 import { PhoneUsageAccess, usageAgents } from "../settings/UsageSourcesPage.tsx";
@@ -405,6 +407,7 @@ export function SettingsTab({
           </div>
         </Group>
         <p className="settings-note">{DRAFT_SYNC_NOTE}</p>
+        {canListen() && <PhoneVoiceGroup />}
         <Group label="回复生成中再发消息">
           <PickerRow testId="settings-during-run" label="默认行为" value={duringRun} choices={DURING_RUN} onChange={setDuringRun} />
           <PickerRow testId="settings-subtask-replies" label="回复子任务发给" value={chat.subtaskReplies} choices={SUBTASK_REPLIES}

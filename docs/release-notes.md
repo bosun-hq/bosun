@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The composer takes speech in Chinese and English: a microphone next to the send button, or ⌘⇧E, records, shows the words as they are said, and puts the text into the box to be checked and sent. The recognition runs on the device with TinyASR, and the recording is neither uploaded nor kept. The first use downloads about 76 MB of models from GitHub. The language, and the models with their size, are under 设置 › 对话. A browser needs WebAssembly SIMD and a secure page; elsewhere the microphone is not shown.
 - A generated picture opens on the computer that made it, also before a sign-in and while the server is away. If the account has no storage or cannot reach it, the file waits on that computer and is sent by itself later, with a growing delay between tries. Other devices show it when it arrives, and until then say why it is missing. A server reports whether it stores files at `GET /v0/capabilities`, and it answers a file request without storage with an error of that request. Both sides also work with 0.1.7. Files and snapshots of a conversation also reach the storage of an account that has thread deletion turned off, which refused them before.
 - Pictures that an agent draws or a tool returns are shown. Earlier versions looked for them under a wrong name and said that they were not synced to this device yet, also when they were. No picture has to be made again. A picture that the storage refuses waits on its computer like one that cannot reach it.
 - The card for a file change of Antigravity shows the path and the change.

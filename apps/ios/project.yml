@@ -56,7 +56,7 @@ targets:
                 UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).SceneDelegate
         # The system's file picker offers the camera for attachments.
         NSCameraUsageDescription: 拍照或录像，作为附件发送给你的 agent。
-        NSMicrophoneUsageDescription: 录像时录下声音，作为附件发送给你的 agent。
+        NSMicrophoneUsageDescription: 语音输入时把你说的话变成文字，录音不离开这台设备。录像时录下声音，作为附件发送给你的 agent。
   BosunTests:
     type: bundle.unit-test
     platform: iOS

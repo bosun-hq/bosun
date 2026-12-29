@@ -6,7 +6,9 @@ import { UsageLimitSettings } from "../components/UsageLimits.tsx";
 import { DesktopSegGroup } from "../screens/UsageTab.tsx";
 import { usePreferences, type AnnouncePreference, type SubtaskReplyTarget, type ToolDisplayPreference } from "../state/preferences.tsx";
 import { shortcutHint } from "../state/shortcuts.ts";
+import { canListen } from "../voice/microphone.ts";
 import { Row, Section } from "./parts.tsx";
+import { VoiceSection } from "./VoiceSettings.tsx";
 
 export const TOOL_DISPLAYS: readonly { id: ToolDisplayPreference; label: string }[] = [
   { id: "all", label: "全部显示" }, { id: "failures", label: "隐藏成功的调用" }, { id: "focus", label: "专注模式" },
@@ -29,6 +31,7 @@ export function ChatPage({ source }: { source: BosunDataSource }) {
           <Toggle testId="chat-setting:syncDrafts" label="跨设备同步草稿" checked={chat.syncDrafts} onChange={syncDrafts => setChat({ syncDrafts })} />
         </Row>
       </Section>
+      {canListen() && <VoiceSection />}
       <Section title="回复生成中再发消息">
         <Row label="默认行为"
           detail={`插话会让当前回复立刻参考新消息；排队会等这轮结束再发。按 ${shortcutHint("alternate-send", { modEnter: sendKey === "mod_enter" })} 对单条消息用另一种。`}>

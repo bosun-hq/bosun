@@ -11,6 +11,7 @@ pub mod app_window;
 pub mod config;
 pub mod first_copy;
 mod page_storage;
+mod voice_models;
 pub mod quit;
 pub mod runtime_bridge;
 pub mod startup_problem;
