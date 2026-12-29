@@ -5,15 +5,10 @@ set -euo pipefail
 
 out="$1"
 if ! command -v xcodegen >/dev/null; then
-  # Homebrew has no build of XcodeGen for Intel Macs and compiles it there, which takes about ten minutes.
-  tools="$(mktemp -d "$RUNNER_TEMP/bosun-xcodegen.XXXXXX")"
-  curl --fail --silent --show-error --location --retry 3 --output "$tools/xcodegen.zip" \
-    https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
-  echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  $tools/xcodegen.zip" | shasum -a 256 -c
-  unzip -q "$tools/xcodegen.zip" -d "$tools"
-  export PATH="$tools/xcodegen/bin:$PATH"
   # The later steps of the job build the app too.
-  echo "$tools/xcodegen/bin" >> "$GITHUB_PATH"
+  tools="$(mktemp -d "$RUNNER_TEMP/bosun-xcodegen.XXXXXX")"
+  bin="$(bash "$(dirname "$0")/install-xcodegen.sh" "$tools")"
+  export PATH="$bin:$PATH"
 fi
 xcodegen --version
 xcodebuild -version
