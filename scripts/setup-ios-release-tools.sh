@@ -8,7 +8,8 @@ case "$(uname -m)" in
   x86_64) asc=amd64 sum=7430c11ecb5d6ef1b8f660c8ebe846f1719fe6c1d1aeaea393445797a4ce3ae4 ;;
   *) echo "No App Store Connect CLI for $(uname -m)" >&2; exit 1 ;;
 esac
-curl --fail --silent --show-error --location --output "$tools/asc" \
+curl --fail --silent --show-error --location --connect-timeout 20 --max-time 180 --retry 3 --retry-all-errors \
+  --output "$tools/asc" \
   "https://github.com/rudrankriyam/App-Store-Connect-CLI/releases/download/6.6.1/asc_6.6.1_macOS_$asc"
 printf '%s  %s\n' "$sum" "$tools/asc" | shasum -a 256 -c
 chmod 0755 "$tools/asc"
