@@ -18249,14 +18249,16 @@ done
                     .filter(|p| p.starts_with("[result of "))
                     .cloned()
                     .collect();
-                let reply = if child_results.len() >= 2 {
+                // One turn takes every result that waits, so a prompt can carry both.
+                let results: usize = child_results.iter().map(|p| p.matches("[result of ").count()).sum();
+                let reply = if results >= 2 {
                     format!(
                         "FINAL_PARENT_SUMMARY: combined {} child replies -> {}",
-                        child_results.len(),
+                        results,
                         child_results.join(" | ")
                     )
                 } else {
-                    format!("Received {} child reply so far; awaiting remaining.", child_results.len())
+                    format!("Received {} child reply so far; awaiting remaining.", results)
                 };
                 if let Some(ref tx) = events_tx {
                     let _ = tx.send(TurnEvent::AssistantMessageCompleted {
@@ -18557,7 +18559,7 @@ done
         // Inspect committed parent thread eventlog records:
         // - 2 completed `kind: "task"` cards (`.a1` attempts, `state: "done"`, exact `result.summary`)
         // - 2 `itm_task_result_<attempt>` `user_message` receipts (`origin: "agent"`, `[result of tsk_...]`)
-        // - parent adapter saw 3 turns (initial + 2 child-result wakeups)
+        // - parent adapter saw 2 or 3 turns (initial + 1 or 2 child-result wakeups)
         let parent_records: Vec<RecordBody> = daemon
             .events
             .read_records(&parent_tid, 0, 0, 512)
@@ -18616,7 +18618,9 @@ done
         assert!(all_receipt_text.contains("CODEX_CHILD_REPLY_ALPHA"));
         assert!(all_receipt_text.contains("AGY_CHILD_REPLY_BETA"));
 
-        assert_eq!(seen_prompts.lock().unwrap().len(), 3);
+        // The first turn, then one turn for both results or one for each.
+        let turns = seen_prompts.lock().unwrap().len();
+        assert!((2..=3).contains(&turns), "{turns} turns");
 
         drop(client);
         daemon.shutdown().await;
