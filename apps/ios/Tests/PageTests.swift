@@ -95,13 +95,21 @@ final class PageTests: XCTestCase {
 
     func testAPreviewHasNoBridgeAndNoAccessToThePage() async throws {
         let result = try await evaluate("""
-        const frame = document.createElement("iframe");
-        frame.sandbox = "allow-scripts";
-        frame.srcdoc = "<p>preview</p>";
-        await new Promise(resolve => { frame.onload = resolve; document.body.append(frame); });
-        const reachable = frame.contentDocument !== null;
-        frame.remove();
-        return reachable;
+        // On a busy test machine WebKit has cancelled this load (-999), and then the frame never reports one.
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const frame = document.createElement("iframe");
+          frame.sandbox = "allow-scripts";
+          frame.srcdoc = "<p>preview</p>";
+          const loaded = await new Promise(resolve => {
+            frame.onload = () => resolve(true);
+            setTimeout(resolve, 60_000, false);
+            document.body.append(frame);
+          });
+          const reachable = frame.contentDocument !== null;
+          frame.remove();
+          if (loaded) return reachable;
+        }
+        throw new Error("The preview did not load");
         """)
         XCTAssertEqual(result as? Bool, false)
     }
