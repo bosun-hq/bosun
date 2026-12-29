@@ -14501,9 +14501,9 @@ fn offered_scopes(data: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Codex takes words with a refusal only for some requests, and then as the next message.
+/// Codex and Antigravity take only a choice. Where the machine can, it sends the words as the next message.
 fn decline_note(data: &Value) -> Option<String> {
-    if data.pointer("/native/provider").and_then(Value::as_str) != Some("codex") {
+    if !matches!(data.pointer("/native/provider").and_then(Value::as_str), Some("codex" | "agy")) {
         return None;
     }
     let next_turn = data.pointer("/action/declineFeedback").and_then(Value::as_str) == Some("next_turn");

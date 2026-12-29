@@ -6,8 +6,9 @@
 - When something hangs up on the app in place of its background service, the notice and 重新启动 stay until the service answers. Once nobody holds the socket any more, the app starts the service once by itself. It never ends a process that is not its own service.
 - A picture that a storage did not take is tried again every minute at most, instead of every ten, and at once when the machine connects, when the storage takes another file, or when someone opens it. A generated picture that your own S3 storage refuses is kept and sent there later, too.
 - An allow rule for a command now also counts for Codex and Claude Code, when every command in the text matches a rule and is written in plain words. Deny and ask rules still come first, and what needs a person, such as `git push`, still asks. A rule for one command no longer applies to every command of Codex, which runs each of them in a shell.
-- Refusing a request sends the reason you typed, also with the 拒绝 button and by key.
+- Refusing a request sends the reason you typed, also with the 拒绝 button and by key. Antigravity takes only a yes or a no, so your words reach it as the next message, as with Codex.
 - What was typed for a new conversation before a sign-in is there after it.
+- When adding a machine is cut off, the window says so in Chinese.
 - The usage page no longer mentions old machines without usage.
 - Linking GitHub or Google goes on when you leave the page in the app.
 - Antigravity says which rule keeps it from running, and its card shows what a write replaces.

@@ -4,7 +4,7 @@ use super::integrity::{is_known_edit, Breach, GrantIntegrity};
 use super::questions::{self, Questions};
 use super::silence::Silence;
 use super::*;
-use crate::approvals::{PermissionRule, RuleEffect};
+use crate::approvals::{NATIVE_DECLINE_FEEDBACK, PermissionRule, RuleEffect};
 use crate::engine::late_tools::Finish;
 use crate::native_children::NativeChildren;
 use crate::runtimes::agent_group::AgentGroupGuard;
@@ -924,7 +924,7 @@ impl Link {
             };
             let root = ctx.project_root.clone().unwrap_or_else(|| self.cwd.clone());
             let bound = bound_action(&merged);
-            let (mut policy, kind, label, action, summary, mut detail, exact_key) =
+            let (mut policy, kind, label, mut action, summary, mut detail, exact_key) =
                 build_acp_policy_and_binding(&bound, &self.cwd, &root, ctx.project_id.as_deref());
             if matches!(policy.kind, Some(ActionKind::Edit | ActionKind::Create)) {
                 // An edit of an unknown shape may touch more than the path it names.
@@ -947,6 +947,9 @@ impl Link {
             // Only one-time choices: Bosun never selects or offers `allow_always`.
             let choices = vec![ApprovalChoice::ApproveOnce, ApprovalChoice::Decline, ApprovalChoice::Cancel];
             let cwd = self.cwd.to_string_lossy().into_owned();
+            // The CLI takes only the choice. What the person writes with a refusal follows as the next message.
+            action["declineFeedback"] = json!(NATIVE_DECLINE_FEEDBACK);
+            detail["action"] = action.clone();
             let details = PendingApprovalDetails {
                 item_id: item_id.clone(),
                 run_id: None,

@@ -4793,6 +4793,7 @@ fn queue_native_decline_feedback(
     shared: &EngineShared,
     thread: &str,
     run: &str,
+    runtime: RuntimeId,
     resolution: &ApprovalResolution,
 ) -> bool {
     let Some(feedback) = resolution.feedback.as_deref() else {
@@ -4802,10 +4803,10 @@ fn queue_native_decline_feedback(
         return false;
     }
     let current = shared.threads.lock().unwrap().get(thread).is_some_and(|state| {
-        state.runtime == RuntimeId::Codex && state.active_run.as_deref() == Some(run)
+        state.runtime == runtime && state.active_run.as_deref() == Some(run)
     });
     let enabled = !shared.config.lock().unwrap().disabled_runtimes
-        .iter().any(|runtime| runtime == "codex");
+        .iter().any(|disabled| disabled == runtime.as_str());
     if !current || !enabled {
         return false;
     }
@@ -4821,7 +4822,7 @@ fn queue_native_decline_feedback(
         "from": resolution.by,
         "origin": "user",
         "delivery": "queue",
-        "runtime": "codex",
+        "runtime": runtime.as_str(),
         "approvalRequest": resolution.request,
     });
     let Ok(ack) = queue.enqueue(thread, &data, QueueVia::User) else {
@@ -6855,7 +6856,7 @@ impl EngineTurnDispatcher {
                                     continue;
                                 }
                                 if details.plan_hash.is_none() && resolution.feedback.is_some() {
-                                    if runtime != RuntimeId::Codex
+                                    if details.runtime.as_deref() != Some(runtime.as_str())
                                         || !details.supports_native_decline_feedback()
                                         || details.item_id != resolution.item_id
                                         || resolution.cancelled
@@ -6864,7 +6865,7 @@ impl EngineTurnDispatcher {
                                     {
                                         resolution.feedback = None;
                                     } else if !queue_native_decline_feedback(
-                                        &stream_shared, &stream_tid, &stream_run, &resolution,
+                                        &stream_shared, &stream_tid, &stream_run, runtime, &resolution,
                                     ) {
                                         resolution.feedback = None;
                                         let _ = stream_shared.emit_thread_record(&stream_tid, &RecordBody {

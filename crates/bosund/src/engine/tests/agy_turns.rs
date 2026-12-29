@@ -74,3 +74,53 @@ async fn an_edit_shows_its_files_only_when_the_text_before_is_known() {
     assert_eq!((&unknown.data["server"], &unknown.data["name"]), (&json!("agy"), &json!("edit (prior content unknown)")));
     f.daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn the_words_of_a_refusal_follow_as_the_next_message() {
+    let mut f = Fixture::agy(r#"
+      say "$line" >> "$dir/prompts"
+      if [ $n != 2 ]; then
+        say '{"jsonrpc":"2.0","id":90,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t'$n'","name":"run_command","kind":"execute","rawInput":{"CommandLine":"make"}},"options":[{"kind":"allow_once","name":"y","optionId":"yes"},{"kind":"reject_once","name":"n","optionId":"no"}]}}'
+        IFS= read -r answer; say "$answer" >> "$dir/answers"
+      fi
+      end"#).await;
+    let thread = f.thread.clone();
+    let decline = |card: &RecordBody, words: Option<&str>| {
+        let mut body = json!({ "op": "approve", "thread": thread, "request": card.data["request"], "bind": card.data["bind"],
+            "decision": "decline", "scope": "once" });
+        if let Some(words) = words {
+            body["feedback"] = json!(words);
+        }
+        body
+    };
+    let waiting = |f: &Fixture, at: usize| f.of_kind("approval_request").into_iter().filter(|r| r.status == "waiting").nth(at);
+
+    f.send("go").await;
+    let card = f.wait(|f| waiting(f, 0)).await;
+    assert_eq!(card.data["action"]["declineFeedback"], "next_turn");
+    let reply = f.command(decline(&card, Some("Use ninja"))).await;
+    assert_eq!(reply["outcome"], "accepted", "{reply}");
+    f.ended(2).await;
+    let refused = f.row("approval_request", "declined").unwrap();
+    assert_eq!(
+        (&refused.data["resolution"]["feedback"], &refused.data["resolution"]["feedbackDelivery"]),
+        (&json!("Use ninja"), &json!("queued")),
+    );
+    let said = f.of_kind("user_message").into_iter().filter(|r| r.data["approvalRequest"] == card.data["request"]).count();
+    assert_eq!(said, 1);
+    let prompts = std::fs::read_to_string(f.tmp.path().join("prompts")).unwrap();
+    assert_eq!((prompts.lines().count(), prompts.lines().nth(1).unwrap().contains("Use ninja")), (2, true), "{prompts}");
+    // The CLI got its own answer and nothing else.
+    let answers = std::fs::read_to_string(f.tmp.path().join("answers")).unwrap();
+    assert!(answers.contains(r#""optionId":"no""#) && !answers.contains("ninja"), "{answers}");
+
+    // Without words nothing follows.
+    f.send("again").await;
+    let card = f.wait(|f| waiting(f, 1)).await;
+    let reply = f.command(decline(&card, None)).await;
+    assert_eq!(reply["outcome"], "accepted", "{reply}");
+    f.ended(3).await;
+    let prompts = std::fs::read_to_string(f.tmp.path().join("prompts")).unwrap();
+    assert_eq!(prompts.lines().count(), 3, "{prompts}");
+    f.daemon.shutdown().await;
+}

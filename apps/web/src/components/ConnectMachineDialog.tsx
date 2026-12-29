@@ -21,6 +21,7 @@ import {
   buildMachineInstallAndJoinCommand,
   formatInviteCountdown,
   MACHINE_CLI_PLATFORMS,
+  PAIRING_ERROR_TEXT,
   machinePlatformDownloads,
   visibleMachineRuntimes,
   type BosunDataSource,
@@ -85,9 +86,10 @@ function onboardingErrorMessage(err: unknown): string {
     if (err.code === "disconnected") return "当前未连接到中继服务器，请等待连接恢复后重试。";
     if (err.code === "rv_busy") return "该一次性配对码已被使用或撤销，请重新生成。";
     if (err.code === "duplicate_device") return "这台机器已在当前账号设备列表中。";
-    if (err.message) return err.message;
+    if (PAIRING_ERROR_TEXT[err.code]) return PAIRING_ERROR_TEXT[err.code]!;
   }
-  return err instanceof Error && err.message ? err.message : "机器配对未能完成，请重试。";
+  // An error without Chinese was written for the log.
+  return err instanceof Error && /\p{Script=Han}/u.test(err.message) ? err.message : "机器配对未能完成，请重试。";
 }
 
 export function ConnectMachineDialog({

@@ -1,4 +1,5 @@
 import React from "react";
+import { ProtocolError } from "@bosun/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import {
@@ -349,6 +350,19 @@ describe("ConnectMachineDialog & all onboarding entry points", () => {
       `bosun join --invite ${invites[0]!.locator} --relay 'wss://beta.bosun.test'`,
     );
     expect(screen.queryByTestId("connect-verified-downloads")).toBeNull();
+  });
+
+  it.each([
+    [new ProtocolError("pair_closed", "relay connection closed during pairing"), "连接已断开，机器没有加入。请重新生成命令。"],
+    [new ProtocolError("invalid", "unexpected rendezvous response"), "机器配对未能完成，请重试。"],
+    [new TypeError("Failed to fetch"), "机器配对未能完成，请重试。"],
+  ])("says in Chinese why pairing stopped (%s)", async (error, text) => {
+    const { source, inviteMachine } = makeOnboardingSource({ machines: [], connected: true });
+    inviteMachine.mockRejectedValue(error);
+    render(<ConnectMachineDialog open desktop source={source} cliRelease={null} onClose={() => {}} />);
+    const alert = await screen.findByTestId("connect-machine-error");
+    expect(alert).toHaveTextContent(text);
+    expect(alert).not.toHaveTextContent(error.message);
   });
 
   describe("in the desktop app", () => {

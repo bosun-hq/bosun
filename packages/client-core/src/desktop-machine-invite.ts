@@ -9,8 +9,8 @@ type Dispatch = (action: Record<string, unknown>, init?: { keepalive?: boolean }
 /** One step of `MachineInviteStage` in the engine. */
 type Stage = { stage: "waiting" | "digits" | "confirm" | "paired" | "failed" } & Outcome;
 
-/** Codes without a text of their own in the dialog. The host's own errors are English and for logs. */
-const ERROR_TEXT: Readonly<Record<string, string>> = {
+/** Codes without a text of their own in the dialog. The errors of the host and of the relay are English and for logs. */
+export const PAIRING_ERROR_TEXT: Readonly<Record<string, string>> = {
   cancelled: "本次机器配对已取消，请重新生成命令。",
   pair_closed: "与目标机器的连接已断开，机器没有加入。请重新生成命令。",
   revoked: "这台机器已被移出账号，不能用原来的身份重新加入。",
@@ -19,7 +19,7 @@ const ERROR_TEXT: Readonly<Record<string, string>> = {
   rate_limit: "请求过于频繁，请稍后再试。",
 };
 
-const failure = (code: string) => new ProtocolError(code, ERROR_TEXT[code] ?? "机器配对未能完成，请重试。");
+const failure = (code: string) => new ProtocolError(code, PAIRING_ERROR_TEXT[code] ?? "机器配对未能完成，请重试。");
 
 const text = (value: unknown): string => {
   if (typeof value !== "string" || !value) throw failure("failed");

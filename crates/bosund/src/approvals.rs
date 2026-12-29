@@ -1187,9 +1187,14 @@ pub(crate) const NATIVE_DECLINE_FEEDBACK: &str = "next_turn";
 pub(crate) const MAX_NATIVE_DECLINE_FEEDBACK: usize = 4096;
 
 impl PendingApprovalDetails {
+    /// Codex and Antigravity take only a choice as the answer. What the person writes has to follow as a message.
+    fn takes_no_words_itself(&self) -> bool {
+        self.native["provider"] == "codex" || self.native["provider"] == "agy"
+    }
+
     pub(crate) fn supports_native_decline_feedback(&self) -> bool {
-        self.runtime.as_deref() == Some("codex")
-            && self.native["provider"] == "codex"
+        self.takes_no_words_itself()
+            && self.runtime.as_deref() == self.native["provider"].as_str()
             && self.action["declineFeedback"] == NATIVE_DECLINE_FEEDBACK
     }
 
@@ -1562,7 +1567,7 @@ impl InteractionBroker {
         if !same_bind(&pending.bind, bind) {
             return Err("bind_mismatch");
         }
-        if pending.details.native["provider"] == "codex"
+        if pending.details.takes_no_words_itself()
             && pending.details.plan_hash.is_none()
             && feedback.as_ref().is_some_and(|text| {
                 !pending.details.supports_native_decline_feedback()

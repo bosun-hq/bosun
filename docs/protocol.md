@@ -4045,9 +4045,9 @@ Rules stay local and are never delegated
 to other machines through subtasks. For a decline with `feedback`, deliver
 the text to the requesting session as a message with `origin: "user"`.
 
-Native Codex approvals may bind `action.declineFeedback: "next_turn"`. A
+Native Codex and Antigravity approvals may bind `action.declineFeedback: "next_turn"`. A
 client can explicitly decline once and include up to 4096 UTF-8 bytes of
-nonblank feedback. The machine replies with Codex's ordinary native
+nonblank feedback. The machine replies with the runtime's ordinary native
 decline, then delivers the feedback as a queued user message on the same
 thread. The signed receipt includes `resolution.feedback` and
 `resolution.feedbackDelivery: "queued"` only when the follow-up is queued.

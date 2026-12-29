@@ -8,9 +8,12 @@ test("offers what the record lists, and nothing wider", () => {
   expect(approvalOffers({ ...claude, choices: ["approve_once", "decline"], scope: ["once"] })).toEqual({ onceOnly: true, scopes: [] });
   // A record that lists only one of the two does not allow the session.
   expect(approvalOffers({ choices: ["approve_once", "decline"], scope: ["once", "session"] }).onceOnly).toBe(true);
-  const codex = { choices: ["approve_once", "decline"], scope: ["once"], native: { provider: "codex" } };
-  expect(approvalOffers(codex).declineNote).toBe("none");
-  expect(approvalOffers({ ...codex, action: { declineFeedback: "next_turn" } }).declineNote).toBe("next_turn");
+  for (const provider of ["codex", "agy"]) {
+    const card = { choices: ["approve_once", "decline"], scope: ["once"], native: { provider } };
+    // An earlier machine would drop the words of Antigravity, so the card has no field for them.
+    expect(approvalOffers(card).declineNote).toBe("none");
+    expect(approvalOffers({ ...card, action: { declineFeedback: "next_turn" } }).declineNote).toBe("next_turn");
+  }
 });
 
 test("a rule for the project or the machine is one approval with that scope", () => {
