@@ -73,6 +73,26 @@ final class PageTests: XCTestCase {
         XCTAssertEqual(result as? String, "blocked false")
     }
 
+    func testVoiceInputStartsItsWorkerAndItsAudioThread() async throws {
+        let result = try await evaluate("""
+        const entry = document.querySelector("script[type=module]").src;
+        const code = await (await fetch(entry)).text();
+        const asset = name => new URL(code.match(new RegExp(name + "-[\\\\w-]+\\\\.js"))[0], entry).href;
+        await new OfflineAudioContext(1, 1, 48000).audioWorklet.addModule(asset("microphone-worklet"));
+        await WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+        const worker = new Worker(asset("worker"), { type: "module" });
+        const answer = await new Promise((resolve, reject) => {
+          worker.onmessage = event => resolve(event.data);
+          worker.onerror = () => reject(new Error("The worker did not start"));
+          worker.postMessage({ type: "start", id: 1, choice: "zh", host: null });
+        });
+        worker.terminate();
+        return [answer.type, answer.message].join(" ");
+        """)
+        // It got as far as looking for the models, which are not downloaded.
+        XCTAssertEqual(result as? String, "failed silero_vad.onnx.gz is missing")
+    }
+
     func testAPreviewHasNoBridgeAndNoAccessToThePage() async throws {
         let result = try await evaluate("""
         const frame = document.createElement("iframe");

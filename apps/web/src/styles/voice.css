@@ -1,0 +1,34 @@
+/* Voice input: the microphone in the composer, and the bar that takes the place of the toolbar while it is on. */
+.voice-start { display: inline-flex; flex: 0 0 auto; }
+.voice-start > button[data-open] { background: var(--fill); }
+.composer-textarea[hidden], .composer-toolbar[hidden] { display: none; }
+
+/* Stands above the whole composer. */
+.voice-setup { position: absolute; right: 0; bottom: calc(100% + 8px); z-index: 52; display: flex; flex-direction: column; gap: 8px; width: min(320px, calc(100vw - 32px)); padding: 16px; border: 1px solid var(--hairline); border-radius: 16px; background: var(--popover); box-shadow: var(--shadow-popover); cursor: auto; }
+.voice-setup strong { color: var(--title); font-size: 14px; font-weight: 500; line-height: 20px; }
+.voice-setup p { margin: 0; color: var(--description); font-size: 13px; line-height: 20px; }
+.voice-setup__actions { display: flex; justify-content: flex-end; gap: 4px; padding-top: 4px; }
+
+.voice-text { overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.composer-box .voice-text.composer-textarea--tall { min-height: 66px; }
+.voice-text__new { animation: voice-in 260ms var(--ease-out); transition: color 300ms var(--ease-out); }
+.voice-text__new[data-pending], .voice-text__hint { color: var(--helper); }
+.voice-text__caret { display: inline-block; width: 2px; height: 1.1em; margin-left: 2px; border-radius: 1px; background: var(--ring); vertical-align: -0.18em; animation: voice-caret 1.1s ease-in-out infinite; }
+
+.voice-bar:focus { outline: none; }
+.voice-bar > .kit-spinner { margin-left: 8px; }
+.voice-bar { animation: voice-in 180ms var(--ease-out); }
+.voice-language { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 4px; height: 32px; padding: 0 8px 0 10px; border-radius: 999px; color: var(--subtitle); font-size: 13.5px; font-weight: 500; }
+.voice-language:hover, .voice-language[aria-expanded="true"] { background: var(--fill-weak); color: var(--title); }
+.composer-toolbar--mobile .voice-language { height: 40px; }
+.voice-wave { flex: 1 1 0; width: 0; min-width: 0; height: 24px; margin: 0 8px; color: var(--subtitle); }
+.voice-clock { flex: 0 0 auto; min-width: 32px; margin-right: 4px; color: var(--description); font-size: 13px; line-height: 20px; text-align: right; font-variant-numeric: tabular-nums; }
+.voice-status { flex: 0 0 auto; padding: 0 8px; color: var(--description); font-size: 13px; line-height: 20px; font-variant-numeric: tabular-nums; }
+.voice-progress { flex: 0 1 200px; min-width: 0; height: 4px; margin-right: 8px; overflow: hidden; border-radius: 2px; background: var(--fill); }
+.voice-progress > div { height: 100%; background: var(--primary); }
+
+@keyframes voice-in { from { opacity: 0; } }
+@keyframes voice-caret { 50% { opacity: .15; } }
+@media (prefers-reduced-motion: reduce) {
+  .voice-bar, .voice-text__new, .voice-text__caret { animation: none; transition: none; }
+}

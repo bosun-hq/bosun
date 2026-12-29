@@ -167,7 +167,8 @@ extension PageViewController: WKNavigationDelegate, WKUIDelegate {
         _ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
         initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType
     ) async -> WKPermissionDecision {
-        .deny
+        // Voice input records in the page. iOS asks the person as well, the first time. A preview gets nothing.
+        PageAssets.isPage(frame) && type == .microphone ? .grant : .deny
     }
 }
 

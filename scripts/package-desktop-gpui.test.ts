@@ -228,6 +228,10 @@ describe("package-desktop-gpui.ts", () => {
     const opts = parseArgs(["--target", "macos", "--dry-run"], repoRoot, {});
     const plistWithIcon = buildInfoPlist(opts, true);
     expect(plistWithIcon).toContain("<key>CFBundleIconFile</key>\n  <string>AppIcon</string>");
+    // Without either of these macOS refuses the microphone to voice input.
+    expect(plistWithIcon).toContain("<key>NSMicrophoneUsageDescription</key>");
+    expect(readFileSync(join(repoRoot, "scripts", "bosun-desktop-macos.entitlements"), "utf8"))
+      .toMatch(/<key>com\.apple\.security\.device\.audio-input<\/key>\s*<true\/>/);
     const plistWithoutIcon = buildInfoPlist(opts, false);
     expect(plistWithoutIcon).not.toContain("CFBundleIconFile");
 
@@ -246,6 +250,7 @@ describe("package-desktop-gpui.ts", () => {
     const signLogIdx = logs.findIndex(line => line.includes("/usr/bin/codesign"));
     expect(icnsLogIdx).toBeGreaterThan(-1);
     expect(signLogIdx).toBeGreaterThan(icnsLogIdx);
+    expect(logs.some(line => line.includes("--entitlements") && line.includes("bosun-desktop-macos.entitlements") && line.endsWith("Bosun.app"))).toBe(true);
     expect(logs.some(line => line.includes("app-icon-macos.svg"))).toBe(false);
     expect(logs.some(line => line.includes("Contents/Resources/bosun.build.json"))).toBe(true);
     expect(logs.some(line => line.includes("Contents/Helpers/bosun.build.json"))).toBe(false);

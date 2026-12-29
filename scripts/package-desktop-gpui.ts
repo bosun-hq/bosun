@@ -479,6 +479,8 @@ function escapePlistXml(value: string): string {
     .replace(/'/g, "&apos;");
 }
 
+const appEntitlements = (repoRoot: string) => join(repoRoot, "scripts", "bosun-desktop-macos.entitlements");
+
 /** Why the system asks for these folders. The background service carries the same texts. */
 function folderUsage(): string {
   const text = readFileSync(join(import.meta.dir, "../crates/bosund/Info.plist"), "utf8");
@@ -537,6 +539,8 @@ ${apiOriginEntry}  <key>LSMinimumSystemVersion</key>
   <true/>
   <key>NSLocalNetworkUsageDescription</key>
   <string>用来在本地网络里直接连接你的其他电脑。</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>语音输入时把你说的话变成文字，录音不离开这台电脑。</string>
 ${folderUsage()}  <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsLocalNetworking</key>
@@ -688,7 +692,7 @@ export async function packageDesktopGpui(opts: PackageOptions): Promise<string> 
           console.log(`[dry-run] refresh ${destHelperManifest} sha256 after helper signing`);
         }
         const appRuntimeArgs = identity === "-" ? ["--timestamp=none"] : ["--options", "runtime", "--timestamp"];
-        console.log(`[dry-run] ${codesign} --force ${appRuntimeArgs.join(" ")} --identifier ${opts.bundleId} --sign ${identity} -- ${appDir}`);
+        console.log(`[dry-run] ${codesign} --force ${appRuntimeArgs.join(" ")} --entitlements ${appEntitlements(opts.repoRoot)} --identifier ${opts.bundleId} --sign ${identity} -- ${appDir}`);
       }
       return appDir;
     }
@@ -744,7 +748,7 @@ export async function packageDesktopGpui(opts: PackageOptions): Promise<string> 
         await writeBundledHelperManifest(destCli, helperSourceManifest, destHelperManifest);
       }
       await runStep(
-        [codesign, "--force", ...appRuntimeArgs, "--identifier", opts.bundleId, "--sign", identity, "--", appDir],
+        [codesign, "--force", ...appRuntimeArgs, "--entitlements", appEntitlements(opts.repoRoot), "--identifier", opts.bundleId, "--sign", identity, "--", appDir],
         opts.repoRoot,
         false,
       );

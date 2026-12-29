@@ -41,12 +41,23 @@ fn leaves_app(from: &str, to: &str) -> bool {
     opens_outside(to) && origin(from).is_some() && origin(from) != origin(to)
 }
 
+/// Whether the app's own page asks for the microphone, and for nothing else. Neither a preview nor another site gets it.
+/// macOS asks the person as well, the first time.
+#[cfg(any(target_os = "macos", test))]
+fn may_record(page: &str, origin: &str, main_frame: bool, capture: isize) -> bool {
+    const MICROPHONE: isize = 1;
+    main_frame
+        && capture == MICROPHONE
+        && origin.starts_with("http://127.0.0.1:")
+        && page.strip_prefix(origin).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use std::ffi::{CStr, c_char, c_int, c_void};
     use std::sync::OnceLock;
 
-    use super::{EditAction, leaves_app, opens_outside};
+    use super::{EditAction, leaves_app, may_record, opens_outside};
     use block2::Block;
     use gpui::Window;
     use objc2::encode::{Encode, Encoding};
@@ -369,6 +380,19 @@ mod imp {
                     on_navigation
                         as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut Block<dyn Fn(isize)>),
                 );
+                builder.add_method(
+                    sel!(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:),
+                    on_media_capture
+                        as extern "C" fn(
+                            *mut AnyObject,
+                            Sel,
+                            *mut AnyObject,
+                            *mut AnyObject,
+                            *mut AnyObject,
+                            isize,
+                            *mut Block<dyn Fn(isize)>,
+                        ),
+                );
             }
             builder.register()
         })
@@ -379,7 +403,12 @@ mod imp {
             if url.is_null() {
                 return None;
             }
-            let text: *mut AnyObject = msg_send![url, absoluteString];
+            text_of(msg_send![url, absoluteString])
+        }
+    }
+
+    unsafe fn text_of(text: *mut AnyObject) -> Option<String> {
+        unsafe {
             if text.is_null() {
                 return None;
             }
@@ -455,6 +484,35 @@ mod imp {
             }
             if let Some(decide) = decide.as_ref() {
                 decide.call((policy,));
+            }
+        }
+    }
+
+    /// Voice input records in the page.
+    extern "C" fn on_media_capture(
+        _this: *mut AnyObject,
+        _cmd: Sel,
+        webview: *mut AnyObject,
+        origin: *mut AnyObject,
+        frame: *mut AnyObject,
+        capture: isize,
+        decide: *mut Block<dyn Fn(isize)>,
+    ) {
+        const GRANT: isize = 1;
+        const DENY: isize = 2;
+        unsafe {
+            let allowed = !webview.is_null() && !origin.is_null() && !frame.is_null() && {
+                let main: Bool = msg_send![frame, isMainFrame];
+                let port: isize = msg_send![origin, port];
+                match (address_of(msg_send![webview, URL]), text_of(msg_send![origin, protocol]), text_of(msg_send![origin, host])) {
+                    (Some(page), Some(scheme), Some(host)) => {
+                        may_record(&page, &format!("{scheme}://{host}:{port}"), main.as_bool(), capture)
+                    }
+                    _ => false,
+                }
+            };
+            if let Some(decide) = decide.as_ref() {
+                decide.call((if allowed { GRANT } else { DENY },));
             }
         }
     }
@@ -781,7 +839,7 @@ pub fn attach_desktop_webview(
 
 #[cfg(test)]
 mod link_tests {
-    use super::{leaves_app, opens_outside};
+    use super::{leaves_app, may_record, opens_outside};
 
     #[test]
     fn only_web_and_mail_addresses_open_outside() {
@@ -806,6 +864,21 @@ mod link_tests {
         // The first page of the window.
         assert!(!leaves_app("", "http://127.0.0.1:49152/"));
         assert!(!leaves_app("about:blank", "http://127.0.0.1:49152/"));
+    }
+
+    #[test]
+    fn only_the_page_of_the_app_may_record() {
+        let (page, origin) = ("http://127.0.0.1:49152/", "http://127.0.0.1:49152");
+        assert!(may_record(page, origin, true, 1));
+        assert!(may_record("http://127.0.0.1:49152", origin, true, 1));
+        // The camera, alone or with the microphone, and a frame inside the page.
+        assert!(!may_record(page, origin, true, 0));
+        assert!(!may_record(page, origin, true, 2));
+        assert!(!may_record(page, origin, false, 1));
+        for other in ["http://127.0.0.1:4915", "http://127.0.0.1:3000", "https://example.com", "", "://:0"] {
+            assert!(!may_record(page, other, true, 1), "{other}");
+        }
+        assert!(!may_record("https://example.com/", "https://example.com", true, 1));
     }
 }
 

@@ -7,6 +7,7 @@ import {
   type ThreadId,
   type UsageChartStyle,
 } from "@bosun/client-core";
+import type { VoiceLanguageChoice } from "../voice/engine.ts";
 
 export type DuringRunPreference = "queue" | "steer";
 /** Which tool rows a thread shows: all of them, those that failed or still run, or none. */
@@ -30,12 +31,14 @@ export interface ChatPreferences {
   remindLimit: boolean;
   /** Shows what is typed here and not sent on the account's other devices. */
   syncDrafts: boolean;
+  /** What is spoken in the composer. */
+  voiceLanguage: VoiceLanguageChoice;
 }
 
-export const DEFAULT_CHAT: ChatPreferences = { subtaskReplies: "child", toolDisplay: "all", executionLocation: true, announce: "status", statusInTitle: false, remindLimit: true, syncDrafts: false };
+export const DEFAULT_CHAT: ChatPreferences = { subtaskReplies: "child", toolDisplay: "all", executionLocation: true, announce: "status", statusInTitle: false, remindLimit: true, syncDrafts: false, voiceLanguage: "auto" };
 
 function readChat(raw: Partial<ChatPreferences> | undefined): ChatPreferences {
-  const { subtaskReplies, toolDisplay, executionLocation, announce, statusInTitle, remindLimit, syncDrafts } = raw && typeof raw === "object" ? raw : {};
+  const { subtaskReplies, toolDisplay, executionLocation, announce, statusInTitle, remindLimit, syncDrafts, voiceLanguage } = raw && typeof raw === "object" ? raw : {};
   return {
     subtaskReplies: subtaskReplies === "parent" ? "parent" : "child",
     toolDisplay: toolDisplay === "failures" || toolDisplay === "focus" ? toolDisplay : "all",
@@ -44,6 +47,7 @@ function readChat(raw: Partial<ChatPreferences> | undefined): ChatPreferences {
     statusInTitle: statusInTitle === true,
     remindLimit: remindLimit !== false,
     syncDrafts: syncDrafts === true,
+    voiceLanguage: voiceLanguage === "zh" || voiceLanguage === "en" ? voiceLanguage : "auto",
   };
 }
 

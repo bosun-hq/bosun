@@ -10,10 +10,12 @@ final class PageAssets: NSObject, WKURLSchemeHandler {
     static let host = "bosun.localhost"
     static let start = URL(string: "\(scheme)://\(host)/")!
 
-    /// The same rules as in the desktop app. The page reaches the network only through the bridge.
+    /// The same rules as in the desktop app. The page reaches the network only through the bridge, except for the speech
+    /// models of voice input (`apps/web/src/voice/models.ts`).
     private static let policy = [
-        "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline'", "img-src 'self' data: blob:",
-        "font-src 'self' data:", "connect-src 'self'", "frame-src 'self' blob: data:", "frame-ancestors 'none'",
+        "default-src 'self'", "script-src 'self' 'wasm-unsafe-eval'", "style-src 'self' 'unsafe-inline'", "img-src 'self' data: blob:",
+        "font-src 'self' data:", "connect-src 'self' https://raw.githubusercontent.com/dkaraush/tinyasr/",
+        "frame-src 'self' blob: data:", "frame-ancestors 'none'",
         "base-uri 'self'", "object-src 'none'",
     ].joined(separator: "; ")
 
