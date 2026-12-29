@@ -1,4 +1,5 @@
 import { useContext, useId, useRef, useState } from "react";
+import { itemOfStep } from "@bosun/client-core";
 
 import { MessageLinksContext } from "../markdown/context.ts";
 import type { WorkRow } from "../timeline/work.ts";
@@ -26,7 +27,7 @@ export function GeneratedImage({ row: { step, turn } }: { row: Extract<WorkRow, 
   if (files.length > 1) held.current = false;
   return (
     <div className="drawing" data-testid={`generated-image:${step.id}`}>
-      {files.length ? <MessageFiles itemId={step.id} files={files} large frame={held.current ? DRAWN : undefined} /> : (
+      {files.length ? <MessageFiles itemId={itemOfStep(step.id)} files={files} large frame={held.current ? DRAWN : undefined} /> : (
         <div className="pic" data-large data-state={state === "running" ? "loading" : "none"} style={{ width: DRAWN.width, aspectRatio: `${DRAWN.width} / ${DRAWN.height}` }}>
           <div className="pic-wait" role="status">
             {state === "running" ? <Spinner /> : <Icon name={state === "ok" ? "image" : "image-off"} size={16} />}

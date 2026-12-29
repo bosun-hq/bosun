@@ -3784,7 +3784,7 @@ impl DaemonBlobBackend {
                 }
                 Err(err)
                     if preserve_on_writer
-                        && (matches!(err, S3StorageError::StorageUnavailable(_))
+                        && (matches!(err, S3StorageError::StorageUnavailable(_) | S3StorageError::AccessDenied(_))
                             || is_refused_scope(&err)
                             || err.is_retryable()) =>
                 {
@@ -4729,10 +4729,8 @@ mod tests {
             Err(S3StorageError::StorageUnavailable(_))
         ));
         assert!(backend.store_synced_tool_image(Some(THREAD), plain).await.unwrap().1);
-        assert!(matches!(
-            backend.store_synced_tool_image(Some(THREAD), plain).await,
-            Err(S3StorageError::AccessDenied(_))
-        ));
+        // A storage that refuses today can take it later.
+        assert!(backend.store_synced_tool_image(Some(THREAD), plain).await.unwrap().1);
         responder.await.unwrap();
     }
 

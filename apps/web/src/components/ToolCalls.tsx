@@ -1,4 +1,5 @@
 import { Fragment, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { itemOfStep } from "@bosun/client-core";
 
 import { pathInProject } from "../files/paths.ts";
 import { copyText, useFlash } from "../markdown/CodeBlock.tsx";
@@ -176,7 +177,7 @@ function CallLine({ call, tiled, turn }: { call: ToolCall; tiled: boolean; turn:
           </button>
         )}
       </div>
-      {call.attachments && <div className="work-files"><MessageFiles itemId={call.id} files={call.attachments} /></div>}
+      {call.attachments && <div className="work-files"><MessageFiles itemId={itemOfStep(call.id)} files={call.attachments} /></div>}
       {open && (thought
         ? <div className="work-detail"><div className="work-thought">{opens(thought) && <MarkdownBody markdown={thought.text} streaming={thought.mode === "streaming"} size="card" />}</div></div>
         : <CallDetail call={call} state={state} />)}
