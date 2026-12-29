@@ -25,8 +25,8 @@ pub(crate) struct BlobUploads {
     wake: Notify,
     /// Something changed that makes a refused file worth another try soon.
     restarted: AtomicBool,
-    /// Files the account got since the start. Asking for one again sends nothing.
-    sent: Mutex<HashSet<String>>,
+    /// Files that the account got since the start, by thread and blob. Asking for one again sends nothing.
+    sent: Mutex<HashSet<(String, String)>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -121,6 +121,12 @@ impl EngineShared {
                 forget();
                 continue;
             };
+            let key = (thread.clone(), reference.blob.clone());
+            if self.blob_uploads.sent.lock().unwrap().contains(&key) {
+                // Someone asked for it just as it arrived there.
+                forget();
+                continue;
+            }
             if away.contains(&reference.storage_id) {
                 continue;
             }
@@ -131,9 +137,12 @@ impl EngineShared {
             }
             match backend.publish_local_blob(&account, scoped.then_some(thread.as_str()), &reference).await {
                 Ok(sent) => {
+                    // Before it is forgotten, or a device that asks in between has it sent and announced twice.
+                    if sent {
+                        self.blob_uploads.sent.lock().unwrap().insert(key);
+                    }
                     forget();
                     if sent {
-                        self.blob_uploads.sent.lock().unwrap().insert(reference.blob.clone());
                         // Devices that looked for it in vain look again.
                         let fields = Map::from_iter([("blob".to_owned(), json!(reference.blob))]);
                         self.emit_thread_frame(&original, "attachment_ready", fields);
@@ -198,10 +207,14 @@ impl EngineShared {
 
     fn send_again(&self, thread: &str, entry: &Value, blob: &str) {
         let copy = self.account_copy_of(thread);
-        if self.blob_uploads.sent.lock().unwrap().contains(blob) || copy.is_none() && !self.is_relay_thread(thread) {
+        if copy.is_none() && !self.is_relay_thread(thread) {
             return;
         }
-        self.queue_blobs(copy.as_deref().unwrap_or(thread), &[entry.to_string()]);
+        let target = copy.as_deref().unwrap_or(thread);
+        if self.blob_uploads.sent.lock().unwrap().contains(&(target.to_owned(), blob.to_owned())) {
+            return;
+        }
+        self.queue_blobs(target, &[entry.to_string()]);
         // Someone looks at it now, so the waits start over.
         self.send_blobs(true);
     }

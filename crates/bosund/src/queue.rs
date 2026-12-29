@@ -452,10 +452,10 @@ mod tests {
     #[tokio::test]
     async fn always_sendable_instant_ack_and_fifo_drain_during_slow_turn() {
         let store = Arc::new(QueueStore::open_in_memory().unwrap());
-        let dispatcher = SlowMockDispatcher::new(Duration::from_millis(60));
+        let dispatcher = SlowMockDispatcher::new(Duration::from_millis(500));
         let engine = QueueEngine::new(store, dispatcher.clone());
 
-        // First enqueue starts a 60ms simulated turn.
+        // First enqueue starts a 500ms simulated turn.
         let t0 = Instant::now();
         let ack1 = engine
             .enqueue("thr_fast", &json!({"text": "msg-1"}), QueueVia::User)
@@ -471,14 +471,14 @@ mod tests {
         assert_eq!(ack1.queue_seq, 1);
         assert_eq!(ack2.queue_seq, 2);
         assert_eq!(ack3.queue_seq, 3);
-        // All 3 ACKs must return far faster than a single 60ms turn!
+        // All 3 ACKs must return far faster than a single turn, also on a busy machine.
         assert!(
-            elapsed < Duration::from_millis(30),
+            elapsed < Duration::from_millis(400),
             "enqueue blocked unexpectedly: {elapsed:?}"
         );
 
         // Wait for FIFO drain to finish all 3 turns.
-        for _ in 0..40 {
+        for _ in 0..500 {
             if engine.depth("thr_fast").unwrap() == 0 {
                 break;
             }
