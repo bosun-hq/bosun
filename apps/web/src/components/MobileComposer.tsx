@@ -51,6 +51,10 @@ import { ModePicker } from "./ModePicker.tsx";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { ChoiceSheet } from "./Sheets.tsx";
 import { useProjectFiles, type ProjectFiles } from "./useProjectFiles.ts";
+import { VoiceBar, VoiceButton, VoiceText } from "./VoiceInput.tsx";
+import { insertText } from "../voice/insertText.ts";
+import { canListen } from "../voice/microphone.ts";
+import { useVoiceInput } from "../voice/useVoiceInput.ts";
 
 import "../styles/composer.css";
 
@@ -637,6 +641,18 @@ export function MobileComposer({
     });
   };
 
+  // Speech goes to the cursor, or to the end while nobody has been in the box.
+  const [insertAt, setInsertAt] = useState<number | null>(null);
+  const placeForVoice = () => Math.min(insertAt ?? text.length, text.length);
+  const voice = useVoiceInput(said => {
+    const next = insertText(text, placeForVoice(), said);
+    const edited = reconcileMentionEdit(text, next.text, mentions, { composing: false, prevCursor: placeForVoice() });
+    commitDraft({ ...next, tokens: edited.tokens });
+    setInsertAt(next.cursor);
+  });
+  const speaking = voice.view !== "idle" && voice.view !== "setup";
+  const offersVoice = useMemo(canListen, []);
+
   // Edits in front of the instruction keep the `@` names where they are.
   const dispatchPicker = useDispatchPicker(dispatchTo ?? [], choice => {
     const next = dispatchDraft(text, choice);
@@ -926,6 +942,7 @@ export function MobileComposer({
               <textarea
                 ref={textareaRef}
                 className={`composer-textarea${tallInput ? " composer-textarea--tall" : ""}`}
+                hidden={speaking}
                 data-testid="composer-input"
                 rows={tallInput ? 3 : desktop ? 2 : 1}
                 placeholder={resolvedPlaceholder}
@@ -934,16 +951,22 @@ export function MobileComposer({
                 onBlur={() => setFocused(false)}
                 onPaste={handlePaste}
                 onKeyDown={handleKeyDown}
-                onSelect={e => setCursor(e.currentTarget.selectionStart ?? e.currentTarget.value.length)}
+                onSelect={e => {
+                  const at = e.currentTarget.selectionStart ?? e.currentTarget.value.length;
+                  setCursor(at);
+                  setInsertAt(at);
+                }}
                 onCompositionStart={() => setComposing(true)}
                 onCompositionEnd={() => setComposing(false)}
                 onChange={e => handleChange(e.currentTarget)}
               />
+              {speaking && <VoiceText voice={voice} before={text.slice(0, placeForVoice())} after={text.slice(placeForVoice())} tall={tallInput} />}
             </div>
 
             {/* Single flat flex row (`apps/client/src/ui/Composer.tsx:493`):
                 `[+] [Mode] (spacer on desktop) [Model (only remaining space on mobile)] [ActionSlot]` */}
-            <div className={desktop ? "composer-toolbar composer-toolbar--desktop" : "composer-toolbar composer-toolbar--mobile"}>
+            {speaking && <VoiceBar voice={voice} desktop={desktop} />}
+            <div className={desktop ? "composer-toolbar composer-toolbar--desktop" : "composer-toolbar composer-toolbar--mobile"} hidden={speaking}>
               {sendsFiles && (
                 <>
                   <input
@@ -991,6 +1014,8 @@ export function MobileComposer({
                 <Button testId="save-todo-thread" compact variant="tertiary" label="存为待做" busyLabel="保存中…" busy={saving} disabled={submitDisabled || sending} onClick={() => saveTodo()} />
               )}
 
+              {offersVoice && <VoiceButton voice={voice} desktop={desktop} />}
+
               <ActionSlot
                 mode={actionMode}
                 ready={canSubmit}
@@ -1005,6 +1030,7 @@ export function MobileComposer({
           </div>
         </div>
 
+        {voice.error && <p role="alert" data-testid="voice-error" className="bosun-composer-error">{voice.error}</p>}
         {saveError && <p role="alert" data-testid="composer-save-error" className="bosun-composer-error">{saveError}</p>}
         {desktop && locationRow}
         {stopError && (

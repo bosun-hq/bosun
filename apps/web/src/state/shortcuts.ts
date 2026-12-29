@@ -16,6 +16,7 @@ export const SHORTCUTS = [
   { id: "send", label: "发送消息", chord: (p: ShortcutPrefs) => (p.modEnter ? "mod+enter" : "enter") },
   { id: "newline", label: "换行", chord: (p: ShortcutPrefs) => (p.modEnter ? "enter" : "shift+enter") },
   { id: "alternate-send", label: "回复生成中对单条消息用另一种方式发送", chord: (p: ShortcutPrefs) => (p.modEnter ? "mod+shift+enter" : "mod+enter") },
+  { id: "voice", label: "语音输入，再按一次完成", chord: "mod+shift+e" },
   { id: "search", label: "搜索线程、消息和命令", chord: "mod+k" },
   { id: "new-thread", label: "新线程", chord: "mod+n" },
   { id: "next-waiting", label: "下一个等你处理的事项", chord: "mod+shift+a" },

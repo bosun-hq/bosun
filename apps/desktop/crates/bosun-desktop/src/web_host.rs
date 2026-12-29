@@ -37,6 +37,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use zeroize::Zeroizing;
 
 use crate::page_storage::PageStorage;
+use crate::voice_models::VoiceModels;
 use crate::runtime_bridge::RuntimeBridge;
 
 const MAX_HEADER_BYTES: usize = 32 * 1024;
@@ -45,6 +46,9 @@ const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// most 64 MiB of plaintext per message plus the JSON around it). Requests without the launch
 /// token keep the small limit, so an unauthenticated local process cannot make the host buffer this.
 const MAX_ACTION_BODY_BYTES: usize = 96 * 1024 * 1024;
+const VOICE_MODELS_PATH: &str = "/api/desktop/voice-models";
+/// The page downloads the speech models of voice input itself (`apps/web/src/voice/models.ts`), and reaches no other site.
+const VOICE_MODEL_SOURCE: &str = "https://raw.githubusercontent.com/dkaraush/tinyasr/";
 
 /// One-time page-open links live under this path: `GET /__bosun/open/<secret>`.
 const BOOTSTRAP_PATH_PREFIX: &str = "/__bosun/open/";
@@ -255,6 +259,7 @@ impl DesktopWebHost {
         let (choose_folder, folder_requests) = mpsc::unbounded_channel();
         let folder_chooser = Arc::new(AtomicBool::new(false));
 
+        let voice_models = VoiceModels::new(data_dir.as_deref());
         let mut page_storage = PageStorage::open(data_dir);
         if let Some((account, copies)) = engine.copies_of_earlier_threads() {
             page_storage = page_storage.rename_threads(&account, &copies);
@@ -270,6 +275,7 @@ impl DesktopWebHost {
                 web_dist: canonical_dist.clone(),
                 engine,
                 page_storage,
+                voice_models,
                 look_now: watch::Sender::new(()),
                 choose_folder,
                 folder_chooser: Arc::clone(&folder_chooser),
@@ -345,6 +351,7 @@ struct HostContext {
     web_dist: PathBuf,
     engine: ClientEngine,
     page_storage: PageStorage,
+    voice_models: VoiceModels,
     /// Tells the windows to look now, because one of them did something and waits to see it.
     look_now: watch::Sender<()>,
     choose_folder: mpsc::UnboundedSender<FolderReply>,
@@ -423,12 +430,13 @@ async fn read_http_request(
         .get("content-length")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    let authenticated_action = method == "POST"
-        && target == "/api/desktop/action"
+    let large_body = (method == "POST" && target == "/api/desktop/action")
+        || (method == "PUT" && target.starts_with(VOICE_MODELS_PATH));
+    let authenticated_large_body = large_body
         && headers
             .get("x-bosun-desktop-token")
             .is_some_and(|provided| constant_time_eq(provided.as_bytes(), token.as_bytes()));
-    let body_limit = if authenticated_action {
+    let body_limit = if authenticated_large_body {
         MAX_ACTION_BODY_BYTES
     } else {
         MAX_BODY_BYTES
@@ -538,6 +546,10 @@ async fn handle_connection(mut stream: TcpStream, ctx: Arc<HostContext>) -> Resu
             return Ok(());
         }
 
+        if let Some(rest) = path.strip_prefix(VOICE_MODELS_PATH) {
+            return answer_voice_models(&mut stream, &req, rest, &ctx).await;
+        }
+
         match (req.method.as_str(), path.as_str()) {
             ("GET", "/api/desktop/state") => {
                 let payload = build_bridge_snapshot(&ctx);
@@ -590,6 +602,48 @@ async fn handle_connection(mut stream: TcpStream, ctx: Arc<HostContext>) -> Resu
 
     let page_allowed = ctx.page_access.has_session_cookie(&req);
     serve_static_asset(&mut stream, &path, req.method == "HEAD", &ctx, page_allowed).await
+}
+
+/// The speech models that the page downloaded: a list at the path itself, and one file under each hash.
+async fn answer_voice_models(
+    stream: &mut TcpStream,
+    req: &ParsedRequest,
+    rest: &str,
+    ctx: &HostContext,
+) -> Result<(), std::io::Error> {
+    let models = &ctx.voice_models;
+    let done = match (req.method.as_str(), rest.strip_prefix('/')) {
+        ("GET", None) if rest.is_empty() => {
+            return write_json_response(stream, 200, "OK", &json!({ "files": models.list() })).await;
+        }
+        ("GET", Some(name)) => match models.read(name) {
+            Ok(bytes) => {
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                stream.write_all(header.as_bytes()).await?;
+                stream.write_all(&bytes).await?;
+                return stream.flush().await;
+            }
+            Err(err) => Err(err),
+        },
+        ("PUT", Some(name)) => models.write(name, &req.body),
+        ("DELETE", Some(name)) => models.remove(name),
+        _ => {
+            return write_json_response(stream, 405, "Method Not Allowed", &json!({ "error": "unsupported voice model request" })).await;
+        }
+    };
+    match done {
+        Ok(()) => write_json_response(stream, 200, "OK", &json!({ "ok": true })).await,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            write_json_response(stream, 404, "Not Found", &json!({ "error": "no such model" })).await
+        }
+        Err(err) => {
+            tracing::warn!("voice model request failed: {err}");
+            write_json_response(stream, 500, "Internal Server Error", &json!({ "error": "not saved" })).await
+        }
+    }
 }
 
 /// Answer for an HTML entry request that is neither a valid one-time link nor from the app's own
@@ -677,7 +731,7 @@ async fn serve_html_entry(
     };
     let body = patched.into_bytes();
     let csp = format!(
-        "default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self' blob: data:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+        "default-src 'self'; script-src 'self' 'nonce-{nonce}' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' {VOICE_MODEL_SOURCE}; frame-src 'self' blob: data:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
     );
     let set_cookie = if opening {
         // Session cookie (no Max-Age): WebKit keeps it in memory for this run and does not write
@@ -2746,6 +2800,7 @@ fn content_type_for(path: &Path) -> &'static str {
         Some("svg") => "image/svg+xml",
         Some("png") => "image/png",
         Some("ico") => "image/x-icon",
+        Some("wasm") => "application/wasm",
         Some("woff2") => "font/woff2",
         Some("woff") => "font/woff",
         Some("ttf") => "font/ttf",
@@ -4597,6 +4652,46 @@ mod tests {
     }
 
     #[test]
+    fn keeps_the_speech_models_that_the_page_downloaded() {
+        let tmp = std::env::temp_dir().join(format!("bosun-voice-host-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("index.html"), "<html><head></head></html>").unwrap();
+        let bridge = RuntimeBridge::new(ClientEngine::new_demo()).unwrap();
+        let host = DesktopWebHost::start_with_data(&bridge, tmp.clone(), Some(tmp.join("data"))).unwrap();
+        let addr = host.addr();
+        let name = "a1".repeat(32);
+        bridge.block_on(async {
+            let call = async |method: &str, path: &str, token: &str, body: &str| {
+                let (status, _, answer) = raw_http(
+                    addr,
+                    &format!(
+                        "{method} {VOICE_MODELS_PATH}{path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Bosun-Desktop-Token: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        addr.port(),
+                        body.len()
+                    ),
+                )
+                .await;
+                (status, answer)
+            };
+            let token = host.token_for_test();
+            let file = format!("/{name}");
+            assert_eq!(call("GET", "", "wrong", "").await.0, 401);
+            assert_eq!(call("PUT", &file, "wrong", "model").await.0, 401);
+            assert_eq!(call("GET", "", token, "").await, (200, r#"{"files":[]}"#.to_owned()));
+            assert_eq!(call("GET", &file, token, "").await.0, 404);
+            assert_eq!(call("PUT", &file, token, "model").await.0, 200);
+            assert_eq!(call("GET", &file, token, "").await, (200, "model".to_owned()));
+            assert_eq!(call("GET", "", token, "").await.1, format!(r#"{{"files":["{name}"]}}"#));
+            assert_eq!(call("PUT", "/../page-storage.json", token, "x").await.0, 404);
+            assert_eq!(call("POST", &file, token, "x").await.0, 405);
+            assert_eq!(call("DELETE", &file, token, "").await.0, 200);
+            assert_eq!(call("DELETE", &file, token, "").await.0, 404);
+        });
+        drop(host);
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
     fn only_a_token_authenticated_action_may_send_a_large_body() {
         use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
@@ -4615,6 +4710,8 @@ mod tests {
                 (format!("POST /api/desktop/action HTTP/1.1\r\nContent-Length: {big}\r\n\r\n"), false),
                 (format!("POST /api/desktop/other HTTP/1.1\r\nX-Bosun-Desktop-Token: {token}\r\nContent-Length: {big}\r\n\r\n"), false),
                 (format!("POST /api/desktop/action HTTP/1.1\r\nX-Bosun-Desktop-Token: {token}\r\nContent-Length: {}\r\n\r\n", MAX_ACTION_BODY_BYTES + 1), false),
+                (format!("PUT {VOICE_MODELS_PATH}/a HTTP/1.1\r\nX-Bosun-Desktop-Token: {token}\r\nContent-Length: {big}\r\n\r\n"), true),
+                (format!("PUT {VOICE_MODELS_PATH}/a HTTP/1.1\r\nX-Bosun-Desktop-Token: wrong\r\nContent-Length: {big}\r\n\r\n"), false),
             ];
             for (head, accepted) in cases {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
