@@ -118,12 +118,15 @@ export async function webAndMachine(cluster: ReplicaCluster, web: Route, machine
 
 export type WebAndMachine = Awaited<ReturnType<typeof webAndMachine>>;
 
-/** The page refuses a message while it is offline and tells the person. This is the person who tries again. */
+/**
+ * The page refuses a message while it is offline, and the machine while a turn runs, and both tell the person. This is
+ * the person who tries again. Neither kept the message.
+ */
 export async function sendUntilTaken({ session }: Pick<WebAndMachine, "session">, thread: string, text: string) {
   for (;;) {
     try { return await session.sendMessage(thread, text); }
     catch (error) {
-      if ((error as { code?: string }).code !== "offline") throw error;
+      if (!["offline", "busy"].includes((error as { code?: string }).code ?? "")) throw error;
       await Bun.sleep(50);
     }
   }
