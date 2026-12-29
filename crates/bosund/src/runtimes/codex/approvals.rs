@@ -150,12 +150,21 @@ impl ApprovalRequests {
             Value::Array(parts) => {
                 let argv: Vec<String> =
                     parts.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
-                policy_action = ApprovalPolicyAction::command("Bash", argv.clone());
+                match shell_script_argv(&argv) {
+                    Some((shell, script)) => {
+                        policy_action.shell_segments = parse_shell_command_segments(&script);
+                        policy_action.shell = Some(shell);
+                    }
+                    None => policy_action = ApprovalPolicyAction::command("Bash", argv.clone()),
+                }
                 policy_action.needs_person = risky_command::argv_needs_person(&argv, &place);
                 (argv.join(" "), json!(argv))
             }
             Value::String(shell) => {
-                policy_action.shell_segments = parse_shell_command_segments(shell);
+                // Codex names the shell that runs the command, which says nothing about the command.
+                let script = shell_script(shell);
+                policy_action.shell_segments = parse_shell_command_segments(script.as_ref().map_or(shell, |(_, script)| script));
+                policy_action.shell = script.map(|(shell, _)| shell);
                 policy_action.needs_person = risky_command::needs_person(shell, &place);
                 (shell.clone(), json!({ "shell": shell }))
             }

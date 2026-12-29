@@ -888,6 +888,10 @@ pub async fn seal_tool_images(
     seal_tool_images_with_outcome(images, backend, destination).await.0
 }
 
+fn is_access_denied(err: &S3StorageError) -> bool {
+    matches!(err, S3StorageError::AccessDenied(_) | S3StorageError::ServerError { status: 401 | 403, .. })
+}
+
 /// Preserve successful attachments while reporting access failures once per batch.
 /// Never include provider diagnostics, object identifiers or credentials in the outcome.
 pub(crate) async fn seal_tool_images_with_outcome(
@@ -901,13 +905,15 @@ pub(crate) async fn seal_tool_images_with_outcome(
         let stored = match destination {
             ToolImageDestination::Local => backend
                 .store_local_attachment_blob(&img.bytes)
-                .map(|reference| (reference, false)),
+                .map(|reference| (reference, None)),
             ToolImageDestination::Relay { managed_thread } => {
                 backend.store_synced_tool_image(managed_thread, &img.bytes).await
             }
         };
         match stored {
-            Ok((reference, writer_local)) => {
+            Ok((reference, refused)) => {
+                // The account's storage takes it later. Only the person can give the key of an own one its rights.
+                access_denied |= reference.storage_id.is_some() && refused.as_ref().is_some_and(is_access_denied);
                 let mut map = Map::new();
                 map.insert("id".to_owned(), Value::String(new_attachment_id()));
                 map.insert("name".to_owned(), Value::String(img.name.clone()));
@@ -918,7 +924,7 @@ pub(crate) async fn seal_tool_images_with_outcome(
                 if let Some(sid) = reference.storage_id {
                     map.insert("storageId".to_owned(), Value::String(sid));
                 }
-                if writer_local {
+                if refused.is_some() {
                     map.insert("writerLocal".to_owned(), Value::Bool(true));
                 }
                 map.insert("width".to_owned(), Value::from(img.width));
@@ -926,10 +932,7 @@ pub(crate) async fn seal_tool_images_with_outcome(
                 sealed.push(Value::Object(map));
             }
             Err(err) => {
-                access_denied |= matches!(
-                    err,
-                    S3StorageError::AccessDenied(_) | S3StorageError::ServerError { status: 401 | 403, .. }
-                );
+                access_denied |= is_access_denied(&err);
                 warn!(code = err.code(), "failed to store a tool image attachment");
             }
         }

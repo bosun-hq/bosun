@@ -382,11 +382,13 @@ function OpenApproval({ item, highlighted, onApprove, machine, runtime, place, o
   const nextTurn = item.declineNote === "next_turn";
   const face = (decision: Pressed, label: string, working: string) => (sending === decision ? working : label);
 
+  // What the person wrote goes along, whichever way they refuse.
+  const decline = () => send("decline", words || undefined);
   const onKeyDown = (event: KeyboardEvent) => {
     if ((event.key !== "Backspace" && event.key !== "Escape") || event.repeat || !(event.target as HTMLElement).closest("[data-decides]")) return;
     event.preventDefault();
     event.stopPropagation();
-    if (!locked) void send("decline");
+    if (!locked) void decline();
   };
 
   return (
@@ -411,7 +413,7 @@ function OpenApproval({ item, highlighted, onApprove, machine, runtime, place, o
               <Choice testId={`allow-menu:${id}`} label="允许更多" trailing="chevron-down" disabled={locked} onClick={() => setMenu(!menu)} />
             </span>
           )}
-          <Choice testId={`decline-btn:${id}`} label={face("decline", "拒绝", "正在拒绝…")} hint="⌫ Esc" decides busy={sending === "decline"} disabled={locked} onClick={() => send("decline")} />
+          <Choice testId={`decline-btn:${id}`} label={face("decline", "拒绝", "正在拒绝…")} hint="⌫ Esc" decides busy={sending === "decline"} disabled={locked} onClick={decline} />
           {item.canStopTurn && (
             <Choice testId={`stop-turn:${id}`} label={face("cancel", "停止这一轮", "正在停止…")} decides busy={sending === "cancel"} disabled={locked} onClick={() => send("cancel")} />
           )}

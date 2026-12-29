@@ -3316,6 +3316,8 @@ pub struct ApprovalPolicyAction {
     pub argv: Option<Vec<String>>,
     pub argv_segments: Option<Vec<Vec<String>>>,
     pub shell_segments: Option<Vec<Vec<String>>>,
+    /// The shell that the runtime itself starts to run `shell_segments`.
+    pub shell: Option<String>,
     pub mcp: Option<McpActionRef>,
     /// True only for an independently classified read-only MCP tool.
     pub read_only: bool,
@@ -3437,6 +3439,10 @@ fn rule_matches(rule: &PermissionRule, action: &ApprovalPolicyAction) -> bool {
             if let Some(segments) = command_segments(action) {
                 return segments.iter().any(|seg| argv_matches(argv, seg));
             }
+            let base = |program: &str| Path::new(program).file_name().map(ToOwned::to_owned);
+            if action.shell.as_deref().is_some_and(|shell| base(shell) == base(&argv[0])) {
+                return true;
+            }
             match &action.shell_segments {
                 None => true,
                 Some(segs) if segs.is_empty() => true,
@@ -3530,7 +3536,14 @@ pub fn evaluate_approval_policy(
         return RuleEffect::Ask;
     }
     if kind == ActionKind::Command {
-        let Some(segments) = command_segments(action) else {
+        // Shell text counts only where every command in it is plain words, and never for what needs a person.
+        let shell_text = || {
+            let segments = action.shell_segments.as_ref().filter(|segments| !segments.is_empty() && !action.needs_person)?;
+            Some(segments.iter().map(Vec::as_slice).collect::<Vec<_>>())
+        };
+        let from_argv = command_segments(action);
+        let is_shell_text = from_argv.is_none();
+        let Some(segments) = from_argv.or_else(shell_text) else {
             return RuleEffect::Ask;
         };
         let allows: Vec<&[String]> = rules
@@ -3553,6 +3566,9 @@ pub fn evaluate_approval_policy(
             } else {
                 RuleEffect::Ask
             };
+        }
+        if is_shell_text {
+            return RuleEffect::Ask;
         }
     }
     if remembered
@@ -3919,10 +3935,12 @@ impl PermissionPolicyStore {
             .any(|rule| rule.effect == RuleEffect::Ask && rule_matches(rule, action))
     }
 
-    /// Whether any rule here asks or denies. A runtime that doesn't ask for every action can't
+    /// The rules here that ask or deny. A runtime that doesn't ask for every action can't
     /// enforce one.
-    pub(crate) fn has_restrictive_rule(&self, context: &PolicyEvalContext) -> bool {
-        self.applicable_rules(context).iter().any(|rule| rule.effect != RuleEffect::Allow)
+    pub(crate) fn restrictive_rules(&self, context: &PolicyEvalContext) -> Vec<PermissionRule> {
+        let mut rules = self.applicable_rules(context);
+        rules.retain(|rule| rule.effect != RuleEffect::Allow);
+        rules
     }
 
     /// Creates a new patterned rule or updates an existing revision (`permission_rule_edit`).

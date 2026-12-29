@@ -40,7 +40,7 @@ use crate::runtimes::discovery::find_runtime_binary;
 use crate::runtimes::{
     ensure_loopback_no_proxy, format_attachment_prompt_suffix, is_image_attachment,
     is_native_secret_prompt, merge_extra_env, model_effort_str, new_interaction_id,
-    parse_shell_command_segments, scrubbed_base_env, AdapterError, AdapterFuture, McpFailures, RuntimeAdapter,
+    parse_shell_command_segments, scrubbed_base_env, shell_script, shell_script_argv, AdapterError, AdapterFuture, McpFailures, RuntimeAdapter,
     RuntimeInteractionCtx, RuntimeSessionConfig, RuntimeSessionExtras, TaskMcpEndpointConfig,
     TurnEvent, TurnRequest, TurnResult,
 };

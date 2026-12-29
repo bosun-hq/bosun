@@ -4,7 +4,7 @@ use super::integrity::{is_known_edit, Breach, GrantIntegrity};
 use super::questions::{self, Questions};
 use super::silence::Silence;
 use super::*;
-use crate::approvals::RuleEffect;
+use crate::approvals::{PermissionRule, RuleEffect};
 use crate::engine::late_tools::Finish;
 use crate::native_children::NativeChildren;
 use crate::runtimes::agent_group::AgentGroupGuard;
@@ -328,8 +328,12 @@ impl Link {
 
     /// The CLI doesn't ask for every action, so it can't run where a rule asks or denies.
     pub(super) fn rules_apply(&self) -> bool {
+        !self.restrictive_rules().is_empty()
+    }
+
+    pub(super) fn restrictive_rules(&self) -> Vec<PermissionRule> {
         let hooks = guard(&self.hooks);
-        hooks.interaction_ctx.as_ref().is_some_and(|ctx| ctx.permissions.has_restrictive_rule(&self.policy_scope(ctx)))
+        hooks.interaction_ctx.as_ref().map_or_else(Vec::new, |ctx| ctx.permissions.restrictive_rules(&self.policy_scope(ctx)))
     }
 
     /// Why the CLI may not go on, although it did nothing wrong here.
@@ -1168,8 +1172,38 @@ fn edit_paths(call: &Value) -> impl Iterator<Item = PathBuf> + '_ {
     blocks.filter(|b| b["type"] == "diff").filter_map(|b| b["path"].as_str().map(PathBuf::from))
 }
 
+/// The most of a file that a card compares with what replaces it.
+const BEFORE_LIMIT: u64 = 1024 * 1024;
+
+/// The call with the text that each write replaces. The CLI leaves it out when it asks. Text that is only added
+/// replaces nothing, and a file with credentials is not repeated.
+pub(super) fn with_text_before(call: &Value, cwd: &Path) -> Value {
+    let mut call = call.clone();
+    if call["rawInput"]["Append"] == true {
+        return call;
+    }
+    for block in call["content"].as_array_mut().into_iter().flatten() {
+        if block["type"] != "diff" || block["oldText"].is_string() {
+            continue;
+        }
+        let Some(path) = block["path"].as_str().map(|path| cwd.join(path)) else { continue };
+        let is_small = path.symlink_metadata().is_ok_and(|file| file.is_file() && file.len() <= BEFORE_LIMIT);
+        if !is_small
+            || crate::runtimes::risky_command::is_credential_file(&path)
+            || crate::runtimes::risky_command::is_credential(&path.to_string_lossy())
+        {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            block["oldText"] = json!(text);
+        }
+    }
+    call
+}
+
 /// What a card shows of an edit that waits for an answer. A file that is there without the text before is overwritten.
 pub(super) fn approval_changes(call: &Value, cwd: &Path) -> Option<Value> {
+    let call = with_text_before(call, cwd);
     let blocks = call["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "diff");
     let changes: Value = blocks.filter_map(|block| {
         let (path, after) = (block["path"].as_str()?, block["newText"].as_str()?);

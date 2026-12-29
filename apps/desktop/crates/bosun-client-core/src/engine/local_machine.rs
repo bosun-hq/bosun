@@ -20,6 +20,8 @@ const GONE_LOOKS: u32 = 2;
 /// After so many looks at a daemon that runs, an earlier end of it no longer counts.
 const STEADY_LOOKS: u32 = 30;
 const LOOK_EVERY: Duration = Duration::from_secs(10);
+/// A start that takes longer than this is told, so that the computer is not just offline without a word.
+const SLOW_START: Duration = Duration::from_secs(5);
 /// How often a new daemon is started in place of one that gave no answer.
 const START_TRIES: u32 = 3;
 const PAIR_TIMEOUT: Duration = Duration::from_secs(15);
@@ -400,8 +402,22 @@ impl ClientEngine {
         // Between the end of the old one and the start of the new one nothing may cut this short.
         let replacing = tokio::spawn(replace_silent_daemon(daemon.clone()));
         let result = replacing.await.unwrap_or_else(|_| Err(local_error("local_service_failed")));
+        self.inner.daemon_is_stuck.store(result.is_err(), std::sync::atomic::Ordering::Relaxed);
         self.local_machine_fault(result.is_err().then_some(LocalMachineFault::Failed));
         result.map(|()| true)
+    }
+
+    /// Waits for a start of the daemon, and says that it takes a while when it does.
+    #[cfg(unix)]
+    pub(super) async fn tell_if_slow<T>(&self, start: impl Future<Output = T>) -> T {
+        let mut start = std::pin::pin!(start);
+        if let Ok(done) = tokio::time::timeout(SLOW_START, &mut start).await {
+            return done;
+        }
+        self.local_machine_fault(Some(LocalMachineFault::Restarting));
+        let done = start.await;
+        self.clear_local_machine_fault(LocalMachineFault::Restarting);
+        done
     }
 
     /// Starts the daemon again for an app that is used without an account, which connects again by itself.
@@ -432,6 +448,10 @@ impl ClientEngine {
         #[cfg(unix)]
         loop {
             tokio::time::sleep(LOOK_EVERY).await;
+            if self.inner.daemon_is_stuck.load(std::sync::atomic::Ordering::Relaxed) {
+                self.look_at_stuck_daemon().await;
+                continue;
+            }
             let (daemon, local_only) = {
                 let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
                 let local_only = matches!(d.state.auth_state, AuthState::LocalOnly);
@@ -464,6 +484,41 @@ impl ClientEngine {
             if matches!(replaced, Ok(true)) && !local_only {
                 let _ = self.reconcile_local_machine_and_offer(false).await;
             }
+        }
+    }
+
+    /// Something holds the daemon's socket, gives no answer and could not be ended. The line about it stays until
+    /// the daemon answers. Once nobody is at the socket, the daemon is started again, one time.
+    #[cfg(unix)]
+    async fn look_at_stuck_daemon(&self) {
+        let (daemon, local_only) = {
+            let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            if d.local_machine_reconcile_in_flight {
+                return;
+            }
+            (LocalDaemon::of(&d), matches!(d.state.auth_state, AuthState::LocalOnly))
+        };
+        let asked = daemon.clone();
+        let Ok(status) = blocking(move || Ok(asked.inspect())).await else { return };
+        if status.silent || status.refuses {
+            return;
+        }
+        let stuck = &self.inner.daemon_is_stuck;
+        stuck.store(false, std::sync::atomic::Ordering::Relaxed);
+        let done = if local_only {
+            status.running || self.start_killed_daemon(&daemon).await.is_ok()
+        } else {
+            // It also starts the daemon, if the person agreed to that before.
+            match self.reconcile_local_machine_and_offer(false).await {
+                Ok(Outcome::Skipped | Outcome::NotSignedIn) => {
+                    stuck.store(true, std::sync::atomic::Ordering::Relaxed);
+                    false
+                }
+                done => done.is_ok(),
+            }
+        };
+        if done && self.has_local_machine_fault() {
+            self.local_machine_fault(None);
         }
     }
 
@@ -793,10 +848,11 @@ impl ClientEngine {
                 self.local_machine_step(LocalMachineStep::Starting);
                 let daemon = target.daemon.clone();
                 let old = status.commit.clone();
-                let started = blocking(move || {
-                    daemon.wait(child, |status| status.running && ready(status) && (!replace || status.commit != old))
-                })
-                .await;
+                let started = self
+                    .tell_if_slow(blocking(move || {
+                        daemon.wait(child, |status| status.running && ready(status) && (!replace || status.commit != old))
+                    }))
+                    .await;
                 status = match started {
                     Ok(status) => status,
                     Err(err) => {

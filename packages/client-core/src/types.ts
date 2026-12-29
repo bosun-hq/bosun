@@ -951,6 +951,8 @@ export interface UsageFilter {
   machineId: MachineId | null;
   runtime: RuntimeLabel | null;
   account?: string | null;
+  /** Machines that nobody uses any more. What they lack is not mentioned, unless one of them is picked. */
+  retired?: ReadonlySet<MachineId>;
 }
 
 export interface UsageMachineRow {

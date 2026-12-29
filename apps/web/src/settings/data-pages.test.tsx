@@ -29,6 +29,7 @@ function storage(options: Partial<LiveUserS3StorageOptions> = {}) {
     publishSetting: async value => { saved.push(value); },
     nextHlc: () => ({ wall: 1, n: 0, dev: "d" }),
     blobFetch: bucket(),
+    lookupHost: async () => ["203.0.113.7"],
     ...options,
   });
   return { port, saved };

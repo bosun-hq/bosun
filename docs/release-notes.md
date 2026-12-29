@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- 回到最新 glides to the newest message instead of jumping there, and scrolling, touching or typing on the way stops it.
+- When something hangs up on the app in place of its background service, the notice and 重新启动 stay until the service answers. Once nobody holds the socket any more, the app starts the service once by itself. It never ends a process that is not its own service.
+- A picture that a storage did not take is tried again every minute at most, instead of every ten, and at once when the machine connects, when the storage takes another file, or when someone opens it. A generated picture that your own S3 storage refuses is kept and sent there later, too.
+- An allow rule for a command now also counts for Codex and Claude Code, when every command in the text matches a rule and is written in plain words. Deny and ask rules still come first, and what needs a person, such as `git push`, still asks. A rule for one command no longer applies to every command of Codex, which runs each of them in a shell.
+- Refusing a request sends the reason you typed, also with the 拒绝 button and by key.
+- What was typed for a new conversation before a sign-in is there after it.
+- The usage page no longer mentions old machines without usage.
+- Linking GitHub or Google goes on when you leave the page in the app.
+- Antigravity says which rule keeps it from running, and its card shows what a write replaces.
 - The composer takes speech in Chinese and English: a microphone next to the send button, or ⌘⇧E, records, shows the words as they are said, and puts the text into the box to be checked and sent. The recognition runs on the device with TinyASR, and the recording is neither uploaded nor kept. The first use downloads about 76 MB of models from GitHub. The language, and the models with their size, are under 设置 › 对话. A browser needs WebAssembly SIMD and a secure page; elsewhere the microphone is not shown.
 - A generated picture opens on the computer that made it, also before a sign-in and while the server is away. If the account has no storage or cannot reach it, the file waits on that computer and is sent by itself later, with a growing delay between tries. Other devices show it when it arrives, and until then say why it is missing. A server reports whether it stores files at `GET /v0/capabilities`, and it answers a file request without storage with an error of that request. Both sides also work with 0.1.7. Files and snapshots of a conversation also reach the storage of an account that has thread deletion turned off, which refused them before.
 - Pictures that an agent draws or a tool returns are shown. Earlier versions looked for them under a wrong name and said that they were not synced to this device yet, also when they were. No picture has to be made again. A picture that the storage refuses waits on its computer like one that cannot reach it.

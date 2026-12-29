@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { DemoDataSource, loadDrafts, MemoryLocalStore, type StoredDraft, type ThreadSnapshot } from "@bosun/client-core";
 import { App } from "./App.tsx";
 import { PreferencesProvider } from "./state/preferences.tsx";
-import { clearDrafts, keepDrafts, openDrafts, sendKept } from "./state/drafts.ts";
+import { browserDraftStore, clearDrafts, keepDrafts, openDrafts, sendKept } from "./state/drafts.ts";
 
 const threadId = "thr_kv_cache";
 let source: DemoDataSource;
@@ -158,6 +158,31 @@ describe("drafts on this device", () => {
     keepDrafts({ new: { text: "太晚了" } });
     await settle();
     expect(await textsOf("acc_a")).toEqual([]);
+  });
+
+  it("come along when the person signs in, once and only for new conversations", async () => {
+    const unsigned = browserDraftStore(window.localStorage);
+    let close = openDrafts("", unsigned, entries => entries);
+    await settle();
+    keepDrafts({ new: { text: "登录前写的" }, "pane_1::t": { threadId: "t", text: "本机会话里的" } });
+    close();
+    await store.updateSetting("acc_a", "drafts.v0", () => [{ id: "new", text: "账号里已有的", at: 1 }]);
+
+    const seen: StoredDraft[] = [];
+    close = openDrafts("acc_a", store, entries => (seen.push(...entries), entries), unsigned);
+    keepDrafts({});
+    await waitFor(() => expect(seen.map(d => d.text)).toEqual(["账号里已有的", "登录前写的"]));
+    expect(seen[1]!.id).toMatch(/^new#/);
+    close();
+    expect((await loadDrafts(unsigned, "")).map(d => d.text)).toEqual(["本机会话里的"]);
+
+    // The next account does not get them.
+    const other: StoredDraft[] = [];
+    close = openDrafts("acc_b", store, entries => (other.push(...entries), entries), unsigned);
+    await settle();
+    close();
+    expect(other).toEqual([]);
+    window.localStorage.removeItem("bosun.web.drafts.v1");
   });
 
   it("only remove what this page had", async () => {

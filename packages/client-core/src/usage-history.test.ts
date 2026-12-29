@@ -222,6 +222,11 @@ describe("usage history of the machines", () => {
   test("says why the numbers of a machine that reported are zero or may be low", () => {
     const usage = report([], { source: SOURCE_A });
     expect(usageHistory([machine("mac", { usage })], ALL, NOW).capabilities.notes).toEqual(["在“mac”上没有找到用量记录。"]);
+    // One that was replaced is only named when the person picks it.
+    const both = [machine("mac", { usage }), machine("gone", { usage }), machine("never")];
+    const retired = new Set(["gone", "never"]);
+    expect(usageHistory(both, { ...ALL, retired }, NOW).capabilities.notes).toEqual(["在“mac”上没有找到用量记录。"]);
+    expect(usageHistory(both, { ...ALL, retired, machineId: "gone" }, NOW).capabilities.notes).toEqual(["在“gone”上没有找到用量记录。"]);
     const failed = usageHistory([machine("mac", { usage: report([{ input: 5, output: 5 }]), usageImport: "failed" })], ALL, NOW);
     expect([failed.totalTokens, failed.capabilities.notes]).toEqual([10, ["读取“mac”的最新用量失败，可以刷新重试。"]]);
   });

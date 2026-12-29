@@ -17,7 +17,8 @@ use crate::thread_ops::{decrypt_blob_reference, BlobReference};
 use crate::upgrade::DirectRouteTarget;
 
 const FIRST_WAIT: Duration = Duration::from_secs(5);
-const LONGEST_WAIT: Duration = Duration::from_secs(10 * 60);
+/// Nothing tells when a storage is back, and one small request a minute finds out.
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 pub(crate) struct BlobUploads {
@@ -108,6 +109,8 @@ impl EngineShared {
             return Pass::Over;
         };
         let mut pass = Pass::Over;
+        // Storages that do not answer now: the one of the account, or the user's own by its id.
+        let mut away: HashSet<Option<String>> = HashSet::new();
         for (thread, blob) in pending {
             let forget = || {
                 if let Err(err) = self.events.remove_unsent_blob(&thread, &blob) {
@@ -118,6 +121,9 @@ impl EngineShared {
                 forget();
                 continue;
             };
+            if away.contains(&reference.storage_id) {
+                continue;
+            }
             // It may belong to another account that this machine was in.
             let original = self.original_thread(&thread);
             if original == thread && !self.is_relay_thread(&thread) {
@@ -140,9 +146,12 @@ impl EngineShared {
                 Err(err) => {
                     warn!(%thread, code = err.code(), "a file did not reach the account yet");
                     pass = Pass::Again;
-                    // The others would meet the same.
-                    if err.is_retryable() || matches!(err, S3StorageError::StorageUnavailable(_)) {
-                        break;
+                    // The others for the same storage would meet the same.
+                    if reference.storage_id.is_some()
+                        || err.is_retryable()
+                        || matches!(err, S3StorageError::StorageUnavailable(_))
+                    {
+                        away.insert(reference.storage_id.clone());
                     }
                 }
             }
@@ -180,7 +189,8 @@ impl EngineShared {
         })?;
         let bytes = decrypt_blob_reference(&reference, &sealed.ok_or("not_found")?).map_err(|_| "unavailable")?;
         // Another device asks here when the storage did not have it.
-        if reference.storage_id.is_none() && (route == DirectRouteTarget::Remote || entry["writerLocal"] == true) {
+        let kept_here = entry["writerLocal"] == true;
+        if kept_here || reference.storage_id.is_none() && route == DirectRouteTarget::Remote {
             self.send_again(thread, entry, &reference.blob);
         }
         Ok(bytes)
@@ -192,6 +202,8 @@ impl EngineShared {
             return;
         }
         self.queue_blobs(copy.as_deref().unwrap_or(thread), &[entry.to_string()]);
+        // Someone looks at it now, so the waits start over.
+        self.send_blobs(true);
     }
 }
 
@@ -211,9 +223,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn waits_grow_to_ten_minutes() {
+    fn waits_grow_to_a_minute() {
         let waits: Vec<u64> = (1..=9).map(|failures| wait_after(failures).as_secs()).collect();
-        assert_eq!(waits, [5, 10, 20, 40, 80, 160, 320, 600, 600]);
+        assert_eq!(waits, [5, 10, 20, 40, 60, 60, 60, 60, 60]);
         assert_eq!(wait_after(u32::MAX), LONGEST_WAIT);
     }
 

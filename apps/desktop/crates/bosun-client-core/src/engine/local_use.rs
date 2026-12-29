@@ -156,7 +156,7 @@ impl ClientEngine {
         // A sign-out may have been cut off before the daemon heard of it.
         self.finish_leaving_account().await;
         let engine = self.clone();
-        blocking(move || {
+        let started = blocking(move || {
             let mut status = daemon.inspect();
             if status.refuses {
                 // Only its end helps, and that would end its work.
@@ -181,8 +181,11 @@ impl ClientEngine {
             daemon
                 .wait(child, |new| new.socket_path.is_some() && (!replace || new.commit != status.commit))
                 .map(|_| ())
-        })
-        .await?;
+        });
+        #[cfg(unix)]
+        self.tell_if_slow(started).await?;
+        #[cfg(not(unix))]
+        started.await?;
 
         self.connect_local_relay_internal(Some(socket))
             .await

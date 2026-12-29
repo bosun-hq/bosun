@@ -22,6 +22,17 @@ const OPERATIONS: &[&str] = &[
 /// The list as it was at the last sign-in or answer, so the account page can name the methods without asking.
 const SETTING_KNOWN: &str = "login-methods.v0";
 
+/// How long a link that was opened in the browser may take. Its page is good for five minutes, and the person then
+/// signs in at GitHub or Google. The account service finishes it only while the session that asked is there.
+const LINK_TIME: Duration = Duration::from_secs(10 * 60);
+
+/// A link that the person may be finishing in the browser.
+#[derive(Clone)]
+pub(super) struct OpenLink {
+    provider: String,
+    until: tokio::time::Instant,
+}
+
 impl ClientEngine {
     /// Reads the list with the session of a sign-in that just finished, then ends that session.
     pub(super) fn retire_sign_in_session(&self, client: AccountHttpClient, account_id: String, cookie: String) {
@@ -56,6 +67,21 @@ impl ClientEngine {
                 return Err(EngineError::InvalidInput("not signed in".into()));
             };
             let account_id = account_id.clone();
+            if operation == "close" {
+                guard.login_methods_open = false;
+                let now = tokio::time::Instant::now();
+                if let Some(until) = guard.login_link.as_ref().map(|link| link.until).filter(|until| *until > now) {
+                    drop(guard);
+                    let engine = self.clone();
+                    self.in_background(async move {
+                        tokio::time::sleep_until(until).await;
+                        engine.end_left_login_session().await;
+                    });
+                    return Ok(ActionOutcome::Ok);
+                }
+            } else if operation != "known" {
+                guard.login_methods_open = true;
+            }
             let cookie = if operation == "close" {
                 guard.login_methods_session.take()
             } else {
@@ -98,6 +124,10 @@ impl ClientEngine {
             guard.login_methods_session = None;
         }
         self.note_login_methods(&account_id, &reply);
+        if reply.status == 200 {
+            let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            guard.login_link.take_if(|link| reply.body[&link.provider].as_array().is_some_and(|all| !all.is_empty()));
+        }
         if operation == "/email/finish"
             && reply.status == 200
             && let Some(address) = reply.body.pointer("/email/address").and_then(Value::as_str)
@@ -110,9 +140,27 @@ impl ClientEngine {
                 return Err(EngineError::InvalidInput("unexpected link address".into()));
             }
             self.open_oauth_browser(url)?;
+            let provider = operation.trim_start_matches('/').trim_end_matches("/link").to_owned();
+            self.inner.data.lock().unwrap_or_else(|e| e.into_inner()).login_link =
+                Some(OpenLink { provider, until: tokio::time::Instant::now() + LINK_TIME });
             reply.body = Value::Null;
         }
         Ok(ActionOutcome::LoginMethods { status: reply.status, body: reply.body, retry_after: reply.retry_after })
+    }
+
+    /// The page was left during a link. Its session ends now, unless the person is back on the page.
+    async fn end_left_login_session(&self) {
+        let (cookie, account_url) = {
+            let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let waits = guard.login_link.as_ref().is_some_and(|link| link.until > tokio::time::Instant::now());
+            if guard.login_methods_open || waits {
+                return;
+            }
+            (guard.login_methods_session.take(), guard.state.settings.account_url.clone())
+        };
+        if let (Some(cookie), Ok(client)) = (cookie, AccountHttpClient::new(&account_url)) {
+            let _ = client.sign_out(&cookie).await;
+        }
     }
 
     fn rename_sign_in(&self, account_id: &str, address: &str) -> Result<(), EngineError> {

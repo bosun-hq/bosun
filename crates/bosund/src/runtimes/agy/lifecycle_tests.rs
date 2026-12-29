@@ -313,7 +313,8 @@ async fn a_rule_the_cli_cannot_enforce_keeps_it_from_running() {
             1,
         )
         .unwrap();
-    assert_eq!(failure(f.run().await.0).message, outcome::RULES);
+    let message = failure(f.run().await.0).message;
+    assert!(message.contains("“禁止”命令“rm”。") && message.contains("权限与 MCP"), "{message}");
 }
 
 /// `question` reports a call of the question tool, and `form` asks with it.

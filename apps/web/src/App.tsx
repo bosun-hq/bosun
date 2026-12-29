@@ -652,7 +652,7 @@ function BosunShell({
         setProjectDrafts(prev => putDraftBack(prev, entry.id, draft));
         return entry;
       });
-    });
+    }, activeSource instanceof DesktopBridgeDataSource && accountStore ? browserDraftStore(window.localStorage) : undefined);
   }, [activeSource, notesAccount, accountStore]);
   useEffect(() =>
     keepDrafts({

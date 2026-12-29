@@ -4162,6 +4162,10 @@ async fn seal_extracted_images_meta(
     let kept: Vec<String> =
         attachments.iter().filter(|file| file["writerLocal"] == true).map(Value::to_string).collect();
     shared.queue_blobs(thread_id, &kept);
+    if shared.thread_route(thread_id) == DirectRouteTarget::Remote && attachments.len() > kept.len() {
+        // The storage took one just now, so it takes those that wait, too.
+        shared.send_blobs(true);
+    }
     if access_denied {
         // The tool itself succeeded. Report the separate upload failure without failing the run.
         let _ = shared.emit_thread_record(
@@ -16005,7 +16009,7 @@ done
             secret_access_key: "secret".into(), force_path_style: true, allow_insecure_local: true,
             updated_at: 1, key_rotated_at: None,
         })).unwrap();
-        assert!(seal_extracted_images_meta(shared, tid, &images).await.is_empty());
+        assert_eq!(seal_extracted_images_meta(shared, tid, &images).await.len(), 2);
         tokio::time::timeout(Duration::from_secs(2), server).await.unwrap().unwrap();
         client.send_json(&json!({ "v": 0, "t": "sub", "thread": tid, "epoch": 0, "after": 0 })).unwrap();
         let key = shared.threads.lock().unwrap()[tid].thread_key;
@@ -23213,7 +23217,7 @@ done
         // A live turn keeps the parent's queue busy. Without this, the result of the first child can
         // start a turn of its own while the next child is still being spawned, and end this one.
         let queue = daemon.shared.current_queue_engine().unwrap();
-        let first_turn = queue.lock_mutation(&parent_tid).await;
+        let _turn = queue.lock_mutation(&parent_tid).await;
 
         // A. Spawn 3 routine in-scope local children (same workspace `proj_a`) -> 0 approval cards!
         let mut child_tasks = Vec::new();
@@ -23281,11 +23285,7 @@ done
             "3 routine in-scope children under AutoEdit must prompt 0 times"
         );
 
-        drop(first_turn);
-
-        // Allow any child-result wakeup turns on `parent_tid` to settle, then bind a clean active
-        // parent turn (`run_scope_2`) for subsequent policy assertions.
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Bind a clean active parent turn (`run_scope_2`) for the policy assertions that follow.
         drop(_guard);
         let (endpoint, _guard2) = mcp.begin_turn(crate::task_mcp::ActiveTurnBinding {
             thread_id: parent_tid.clone(),
@@ -23299,9 +23299,6 @@ done
             task_id: None,
             attempt_id: None,
         });
-
-        // A live turn keeps the parent's queue busy, so no child result starts another one.
-        let _turn = queue.lock_mutation(&parent_tid).await;
 
         // B. Unrelated local registered project (`proj_b != proj_a`) starts without a card.
         let auth_b = endpoint.auth_header.clone();

@@ -3,6 +3,7 @@ import { Check, ChevronDown, RefreshCw, X } from "lucide-react";
 import {
   compactNumber,
   formatMoney,
+  hasUsage,
   quotaEmptyText,
   quotaObservationDigest,
   refreshFailureText,
@@ -307,7 +308,7 @@ export function UsageBarLeft({
   // Old machines have a history, and no quota that counts.
   const machineOptions = [
     ...active.map(m => ({ id: m.id, label: m.name })),
-    ...(controller.tab === "limits" ? [] : inactive.map(entry => ({ id: entry.machine.id, label: oldMachineName(entry) }))),
+    ...(controller.tab === "limits" ? [] : inactive.filter(({ machine }) => hasUsage(machine)).map(entry => ({ id: entry.machine.id, label: oldMachineName(entry) }))),
   ];
   const runtimeOptions = availableRuntimes.map(rt => ({ id: rt, label: rt }));
 
@@ -444,11 +445,11 @@ export function UsageTab({
   };
 
   const { active: machines, inactive } = useMachineRoster(source);
-  const oldMachines = tab === "limits" ? [] : inactive;
+  const oldMachines = tab === "limits" ? [] : inactive.filter(({ machine }) => hasUsage(machine));
   const machineId = machines.some(m => m.id === pickedMachineId) || oldMachines.some(({ machine }) => machine.id === pickedMachineId) ? pickedMachineId : null;
   const shownMachines = machineId ? machines.filter(m => m.id === machineId) : machines;
-  const data = source.usage({ range, machineId, runtime, account });
   const hidden = new Set(inactive.map(({ machine }) => machine.id));
+  const data = source.usage({ range, machineId, runtime, account, retired: hidden });
   const limitsData = hidden.size > 0 ? { ...data, limits: data.limits.filter(limit => !hidden.has(limit.machineId ?? "")) } : data;
   const caps = data.capabilities ?? {
     ranges: ["24h", "7d", "30d", "90d"] as readonly UsageRange[],

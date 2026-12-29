@@ -3,6 +3,8 @@ import { DemoDataSource } from "@bosun/client-core";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "./App.tsx";
 import { ModelPicker } from "./components/ModelPicker.tsx";
+import { UsageTab } from "./screens/UsageTab.tsx";
+import { PreferencesProvider } from "./state/preferences.tsx";
 import { machinesInUse } from "./state/machine-roster.ts";
 
 const OLD = "dev_build_arm_02";
@@ -35,6 +37,25 @@ it("hides an offline machine from the counts and choices, and shows it again", (
   click("settings-machine-restore");
   expect(screen.queryByTestId("settings-inactive-machines")).toBeNull();
   expect(machinesInUse(source).map(m => m.id)).toContain(OLD);
+  source.close();
+});
+
+it("names an old machine on the usage page only when it has usage", () => {
+  const source = new DemoDataSource();
+  localStorage.setItem("bosun.web.retired-machines.v1", JSON.stringify({ [source.accountId ?? source.mode]: [OLD] }));
+  const old = source.machines().find(machine => machine.id === OLD)!;
+  const rows = () => {
+    render(<PreferencesProvider><UsageTab source={source} desktop={false} /></PreferencesProvider>);
+    click("usage-filter-machine");
+    const shown = screen.queryByText(`${old.name}（已停用）`) !== null;
+    cleanup();
+    return shown;
+  };
+  const day = { day: "2026-12-01", runtime: "codex", input: 1, output: 1, costUsd: 0, requests: 1, unpriced: 0 };
+  delete old.usage;
+  expect(rows()).toBe(false);
+  old.usage = { history: { at: Date.now(), from: day.day, through: day.day, days: [day] } } as unknown as NonNullable<typeof old.usage>;
+  expect(rows()).toBe(true);
   source.close();
 });
 

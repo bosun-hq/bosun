@@ -3693,6 +3693,12 @@ impl DaemonBlobBackend {
         let Some(ciphertext) = ciphertext else {
             return Ok(false);
         };
+        if let Some(storage) = reference.storage_id.as_deref() {
+            // The message names this storage. When it is not set up any more, no device looks there.
+            let Some(config) = self.user_s3.config_for_storage_id(storage) else { return Ok(false) };
+            UserS3Client::new(config)?.upload_sealed_blob(reference, &ciphertext, self.timeout).await?;
+            return Ok(true);
+        }
         let storage = self.account_storage()?;
         if storage.account != account {
             return Err(S3StorageError::StorageUnavailable("the machine changed its account".into()));
@@ -3744,12 +3750,12 @@ impl DaemonBlobBackend {
             .map(|(reference, _)| reference)
     }
 
-    /// Preserve generated media on its writer when the account's storage is unavailable.
+    /// Keeps generated media on this machine when the storage does not take it, and then says why.
     pub(crate) async fn store_synced_tool_image(
         &self,
         thread: Option<&str>,
         plaintext: &[u8],
-    ) -> Result<(BlobReference, bool), S3StorageError> {
+    ) -> Result<(BlobReference, Option<S3StorageError>), S3StorageError> {
         self.store_attachment_blob(thread, plaintext, true).await
     }
 
@@ -3758,19 +3764,34 @@ impl DaemonBlobBackend {
         thread: Option<&str>,
         plaintext: &[u8],
         preserve_on_writer: bool,
-    ) -> Result<(BlobReference, bool), S3StorageError> {
-        let (reference, ciphertext) = seal_blob(plaintext)
+    ) -> Result<(BlobReference, Option<S3StorageError>), S3StorageError> {
+        let (mut reference, ciphertext) = seal_blob(plaintext)
             .map_err(|e| S3StorageError::IntegrityFailed(e.to_string()))?;
 
         if let Some(cfg) = self.user_s3.active_upload_config() {
-            let client = UserS3Client::new(cfg)?;
-            let uploaded = client
-                .upload_sealed_blob(&reference, &ciphertext, self.timeout)
-                .await?;
-            let _ = store_local_ciphertext(&self.local_blobs, &uploaded.blob, &ciphertext);
-            return Ok((uploaded, false));
+            let storage_id = cfg.storage_id.clone();
+            let sent = match UserS3Client::new(cfg) {
+                Ok(client) => client.upload_sealed_blob(&reference, &ciphertext, self.timeout).await,
+                Err(err) => Err(err),
+            };
+            return match sent {
+                Ok(uploaded) => {
+                    let _ = store_local_ciphertext(&self.local_blobs, &uploaded.blob, &ciphertext);
+                    Ok((uploaded, None))
+                }
+                Err(err @ (S3StorageError::IntegrityFailed(_) | S3StorageError::SizeExceeded(_))) => Err(err),
+                Err(err) if preserve_on_writer => {
+                    tracing::warn!(code = err.code(), "keeping the generated image until the user's storage takes it");
+                    store_local_ciphertext(&self.local_blobs, &reference.blob, &ciphertext)?;
+                    // It waits for the storage the user chose, and goes to no other.
+                    reference.storage_id = Some(storage_id);
+                    Ok((reference, Some(err)))
+                }
+                Err(err) => Err(err),
+            };
         }
 
+        let mut refused = None;
         let bu_opt = self.better_upload.read().unwrap().clone();
         if let Some(bu_cfg) = bu_opt {
             let client = BetterUploadClient::new(bu_cfg)?;
@@ -3780,7 +3801,7 @@ impl DaemonBlobBackend {
             {
                 Ok(uploaded) => {
                     let _ = store_local_ciphertext(&self.local_blobs, &uploaded.blob, &ciphertext);
-                    return Ok((uploaded, false));
+                    return Ok((uploaded, None));
                 }
                 Err(err)
                     if preserve_on_writer
@@ -3789,13 +3810,14 @@ impl DaemonBlobBackend {
                             || err.is_retryable()) =>
                 {
                     tracing::warn!(code = err.code(), "keeping the generated image on its writer");
+                    refused = Some(err);
                 }
                 Err(err) => return Err(err),
             }
         }
 
         store_local_ciphertext(&self.local_blobs, &reference.blob, &ciphertext)?;
-        Ok((reference, preserve_on_writer))
+        Ok((reference, refused))
     }
 
     /// Downloads an attachment blob with local cache fast-path and cross-device remote lookup:
@@ -4717,8 +4739,8 @@ mod tests {
             }),
         );
         let plain = b"fixture generated image plaintext";
-        let (reference, writer_local) = backend.store_synced_tool_image(Some(THREAD), plain).await.unwrap();
-        assert!(writer_local);
+        let (reference, refused) = backend.store_synced_tool_image(Some(THREAD), plain).await.unwrap();
+        assert!(refused.is_some());
         assert!(reference.storage_id.is_none());
         let ciphertext = cache.get_ciphertext(&reference.blob).unwrap().unwrap();
         assert_eq!(&ciphertext[..4], b"BSB0");
@@ -4728,10 +4750,36 @@ mod tests {
             backend.publish_local_blob("acc_other", None, &reference).await,
             Err(S3StorageError::StorageUnavailable(_))
         ));
-        assert!(backend.store_synced_tool_image(Some(THREAD), plain).await.unwrap().1);
+        assert!(backend.store_synced_tool_image(Some(THREAD), plain).await.unwrap().1.is_some());
         // A storage that refuses today can take it later.
-        assert!(backend.store_synced_tool_image(Some(THREAD), plain).await.unwrap().1);
+        assert!(backend.store_synced_tool_image(Some(THREAD), plain).await.unwrap().1.is_some());
         responder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_image_the_own_storage_refuses_waits_and_goes_there_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let local_blobs = Arc::new(
+            LocalEncryptedBlobStore::new(dir.path(), Arc::new(|| Utc::now().timestamp_millis())).unwrap(),
+        );
+        let user_s3 = Arc::new(DaemonUserS3Storage::new(dir.path().to_path_buf(), TEST_ACC.to_owned()));
+        let backend = DaemonBlobBackend::new(user_s3.clone(), local_blobs.clone(), None);
+        // Nobody listens there any more.
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        user_s3.set_config(Some(sample_s3_config(&format!("http://{closed}"), true))).unwrap();
+        let plain = b"generated while the storage was away";
+        assert!(backend.upload_attachment_blob(None, plain).await.is_err());
+        let (reference, refused) = backend.store_synced_tool_image(None, plain).await.unwrap();
+        assert!(refused.is_some() && local_blobs.has(&reference.blob));
+        assert_eq!(reference.storage_id.as_deref(), Some(TEST_STG));
+        assert!(backend.publish_local_blob(TEST_ACC, None, &reference).await.is_err());
+
+        let (endpoint, objects, server) =
+            spawn_mock_sigv4_s3("bosun-blobs", "us-east-1", "AKIA_BOSUN_TEST_KEY", "SecretKey_NeverLeak_987654321").await;
+        user_s3.set_config(Some(sample_s3_config(&endpoint, true))).unwrap();
+        assert!(backend.publish_local_blob(TEST_ACC, None, &reference).await.unwrap());
+        assert_eq!(objects.lock().unwrap().len(), 1);
+        server.abort();
     }
 
     #[tokio::test]

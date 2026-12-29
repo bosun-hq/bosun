@@ -14,7 +14,7 @@ export * from "./models/limit-reset.ts";
 export * from "./models/loading-copy.ts";
 export * from "./models/quota-view-model.ts";
 export * from "./models/quota-error.ts";
-export { bucketTitle, isUsageAllowed, usageConsentRequests } from "./models/usage-history.ts";
+export { bucketTitle, hasUsage, isUsageAllowed, usageConsentRequests } from "./models/usage-history.ts";
 export * from "./models/usage-heatmap.ts";
 export * from "./models/status.ts";
 export * from "./models/run-usage.ts";

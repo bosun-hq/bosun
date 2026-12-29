@@ -1443,7 +1443,19 @@ async fn sign_in_methods_use_their_own_session_and_open_links_in_the_browser() {
         other => panic!("expected SignedIn, got {other:?}"),
     }
     assert!(ask("/../../accounts", json!({})).await.is_err(), "only known requests go out");
+    // The page is left while the person links GitHub in the browser. The service finishes that only with the session.
     ask("close", json!({})).await.unwrap();
+    assert_eq!(server_state.lock().unwrap().sign_out_calls, 1);
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(599)).await;
+    tokio::time::resume();
+    assert_eq!(server_state.lock().unwrap().sign_out_calls, 1);
+    for _ in 0..300 {
+        if server_state.lock().unwrap().sign_out_calls > 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 
     let st = server_state.lock().unwrap();
     assert_eq!(st.sign_out_calls, 2);
