@@ -303,7 +303,7 @@ test("the workflow assembles a fixture using its reachable distribution director
     for (const directory of ["scripts", "apps/client", "apps/bosund/src", "input/linux", "input/macos", "input/daemons"]) {
       mkdirSync(join(root, directory), { recursive: true });
     }
-    for (const file of ["bosund-artifact.ts", "package-bosund.ts", "release-tools.ts", "stage-release.ts"]) {
+    for (const file of ["bosund-artifact.ts", "install-machine-cli.sh", "package-bosund.ts", "release-tools.ts", "stage-release.ts"]) {
       copyFileSync(join(import.meta.dir, file), join(root, "scripts", file));
     }
     await Bun.write(join(root, "apps/client/nsh.json"), JSON.stringify({ id: "dev.bosun.client", version: "1.2.3" }));
@@ -392,8 +392,17 @@ test("the workflow assembles a fixture using its reachable distribution director
     expect(cask).toContain(`sha256 "${await sha256(join(output, zip))}"`);
     expect(cask).toContain("depends_on arch: :arm64");
     expect(cask).toContain('app "Bosun.app"');
-    expect(sums).toHaveLength(8);
+    const installer = await Bun.file(join(output, "install.sh")).text();
+    expect(installer).not.toContain("@BOSUN_");
+    expect(installer).toContain(`release_url='${distribution}/'`);
+    expect(installer).toContain(`linux_archive='bosun-1.2.3-linux-x64.tar.gz'`);
+    expect(installer).toContain(`darwin_archive='bosun-1.2.3-darwin-arm64.tar.gz'`);
+    expect(installer).toContain(`linux_sha='${await sha256(join(output, "bosun-1.2.3-linux-x64.tar.gz"))}'`);
+    expect(installer).toContain(`darwin_sha='${await sha256(join(output, "bosun-1.2.3-darwin-arm64.tar.gz"))}'`);
+    expect(Bun.spawnSync(["/bin/sh", "-n", join(output, "install.sh")]).exitCode).toBe(0);
+    expect(sums).toHaveLength(9);
     expect(sums).toContain(`${await sha256(join(output, "bosun.rb"))}  bosun.rb`);
+    expect(sums).toContain(`${await sha256(join(output, "install.sh"))}  install.sh`);
     for (const line of sums) {
       const [sum, name] = line.split("  ");
       expect(sum).toBe(await sha256(join(output, name!)));
