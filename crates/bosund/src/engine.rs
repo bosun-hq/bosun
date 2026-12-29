@@ -23206,6 +23206,11 @@ done
             .parse()
             .unwrap();
 
+        // A live turn keeps the parent's queue busy. Without this, the result of the first child can
+        // start a turn of its own while the next child is still being spawned, and end this one.
+        let queue = daemon.shared.current_queue_engine().unwrap();
+        let first_turn = queue.lock_mutation(&parent_tid).await;
+
         // A. Spawn 3 routine in-scope local children (same workspace `proj_a`) -> 0 approval cards!
         let mut child_tasks = Vec::new();
         for idx in 1..=3 {
@@ -23272,6 +23277,8 @@ done
             "3 routine in-scope children under AutoEdit must prompt 0 times"
         );
 
+        drop(first_turn);
+
         // Allow any child-result wakeup turns on `parent_tid` to settle, then bind a clean active
         // parent turn (`run_scope_2`) for subsequent policy assertions.
         tokio::time::sleep(Duration::from_millis(120)).await;
@@ -23290,7 +23297,6 @@ done
         });
 
         // A live turn keeps the parent's queue busy, so no child result starts another one.
-        let queue = daemon.shared.current_queue_engine().unwrap();
         let _turn = queue.lock_mutation(&parent_tid).await;
 
         // B. Unrelated local registered project (`proj_b != proj_a`) starts without a card.
