@@ -217,6 +217,42 @@ describe("voice input", () => {
     expect(screen.getByTestId("voice-language")).toHaveTextContent("自动识别");
   });
 
+  it("keeps what was said when the next language has to be downloaded first", async () => {
+    keep("zh");
+    window.localStorage.setItem("bosun.web.ui-prefs.v1", JSON.stringify({ chat: { voiceLanguage: "zh" } }));
+    fake.download = async files => { for (const file of files) fake.kept.add(file.sha256); };
+    onSend.mockClear();
+    render(<Composer start="已有草稿。" />);
+    for (const [text, draft] of [["说到一半", "已有草稿。说到一半"], [new Error("broke off"), "已有草稿。说到一半，听到的"]] as const) {
+      await record();
+      act(() => fake.hear!({ settled: "，听到", pending: "的" }));
+      fake.text = text;
+      fireEvent.click(screen.getByTestId("voice-language"));
+      fireEvent.click(screen.getByTestId("voice-language:en"));
+      await screen.findByTestId("voice-setup");
+      expect(input()).toHaveValue(draft);
+      expect(fake.open).toBe(0);
+      // Enter answers the question and does not send the draft.
+      await new Promise(requestAnimationFrame);
+      expect(screen.getByTestId("voice-download")).toHaveFocus();
+      if (text instanceof Error) break;
+      // Back to Chinese, for the same with a recognition that breaks off.
+      fireEvent.click(screen.getByTestId("voice-download"));
+      await screen.findByTestId("voice-finish");
+      expect(input()).toHaveValue(draft);
+      fireEvent.click(screen.getByTestId("voice-language"));
+      fireEvent.click(screen.getByTestId("voice-language:zh"));
+      await waitFor(() => expect(fake.choices.at(-1)).toBe("zh"));
+      fireEvent.click(screen.getByTestId("voice-cancel"));
+      for (const file of filesFor("en")) if (!filesFor("zh").includes(file)) fake.kept.delete(file.sha256);
+    }
+    fake.text = "and English";
+    fireEvent.click(screen.getByTestId("voice-download"));
+    fireEvent.click(await screen.findByTestId("voice-finish"));
+    await waitFor(() => expect(input()).toHaveValue("已有草稿。说到一半，听到的and English"));
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
   it("is not offered where it cannot work", () => {
     fake.supported = false;
     render(<Composer />);

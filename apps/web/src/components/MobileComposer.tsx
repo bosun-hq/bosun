@@ -628,15 +628,17 @@ export function MobileComposer({
     }
   };
 
-  const commitDraft = (next: { text: string; cursor: number; tokens: MentionToken[] }) => {
+  const commitDraft = (next: { text: string; cursor: number; tokens: MentionToken[] }, focus = true) => {
     setText(next.text);
     setCursor(next.cursor);
     setMentions(next.tokens);
     setDismissedTrigger(null);
     requestAnimationFrame(() => {
       const el = textareaRef.current;
-      el?.focus();
-      el?.setSelectionRange(next.cursor, next.cursor);
+      if (focus) {
+        el?.focus();
+        el?.setSelectionRange(next.cursor, next.cursor);
+      }
       autoResize(el);
     });
   };
@@ -644,10 +646,10 @@ export function MobileComposer({
   // Speech goes to the cursor, or to the end while nobody has been in the box.
   const [insertAt, setInsertAt] = useState<number | null>(null);
   const placeForVoice = () => Math.min(insertAt ?? text.length, text.length);
-  const voice = useVoiceInput(said => {
+  const voice = useVoiceInput((said, { focus } = { focus: true }) => {
     const next = insertText(text, placeForVoice(), said);
     const edited = reconcileMentionEdit(text, next.text, mentions, { composing: false, prevCursor: placeForVoice() });
-    commitDraft({ ...next, tokens: edited.tokens });
+    commitDraft({ ...next, tokens: edited.tokens }, focus);
     setInsertAt(next.cursor);
   });
   const speaking = voice.view !== "idle" && voice.view !== "setup";

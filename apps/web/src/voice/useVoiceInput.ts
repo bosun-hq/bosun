@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { mobileShell } from "../mobile/shell.ts";
 import { usePreferences } from "../state/preferences.tsx";
 import { desktopHost } from "./desktopHost.ts";
@@ -49,7 +50,7 @@ export interface VoiceInput {
 }
 
 /** One composer's voice input: downloads the models the first time, records, and hands over the text. */
-export function useVoiceInput(onText: (text: string) => void): VoiceInput {
+export function useVoiceInput(onText: (text: string, more?: { focus: boolean }) => void): VoiceInput {
   const { chat, setChat } = usePreferences();
   const language = chat.voiceLanguage;
   const [view, setView] = useState<VoiceView>("idle");
@@ -83,6 +84,12 @@ export function useVoiceInput(onText: (text: string) => void): VoiceInput {
     setView("idle");
     setError(message);
   };
+
+  /** Leaves the recording with its text. The box is drawn at once, because the cursor can only go to a visible one. */
+  const deliver = (text: string, leave: () => void, focus = true) => flushSync(() => {
+    leave();
+    if (text) latest.current.onText(text, { focus });
+  });
 
   const record = async (choice: VoiceLanguageChoice) => {
     stop();
@@ -126,8 +133,7 @@ export function useVoiceInput(onText: (text: string) => void): VoiceInput {
   const giveUp = () => {
     const { settled, pending } = latest.current.heard;
     const text = (settled + pending).trim();
-    end(text ? "识别中断了，只留下了前面的文字。" : "没有识别出来。请再试一次。");
-    if (text) latest.current.onText(text);
+    deliver(text, () => end(text ? "识别中断了，只留下了前面的文字。" : "没有识别出来。请再试一次。"));
   };
 
   const finish = async () => {
@@ -139,11 +145,28 @@ export function useVoiceInput(onText: (text: string) => void): VoiceInput {
     try {
       const text = await mine.recognition.finish();
       if (run.current !== mine) return;
-      end(text ? undefined : "没有听到说话。检查麦克风后再试一次。");
-      if (text) latest.current.onText(text);
+      deliver(text, () => end(text ? undefined : "没有听到说话。检查麦克风后再试一次。"));
     } catch {
       if (run.current === mine) giveUp();
     }
+  };
+
+  /** Ends a recording to ask for the models of another language. What was said so far goes into the box first. */
+  const askFor = async (missing: ModelFile[], mine: NonNullable<typeof run.current>) => {
+    mine.recording = false;
+    mine.microphone?.close();
+    setView("finishing");
+    const text = await mine.recognition!.finish().catch(() => {
+      const { settled, pending } = latest.current.heard;
+      return (settled + pending).trim();
+    });
+    if (run.current !== mine) return;
+    // The focus stays with the question, so that Enter answers it and does not send the draft.
+    deliver(text, () => {
+      stop();
+      setFiles(missing);
+      setView("setup");
+    }, false);
   };
 
   /** Records, or asks for the models first. */
@@ -189,9 +212,7 @@ export function useVoiceInput(onText: (text: string) => void): VoiceInput {
       void missingFiles(openModelStore(desktopHost()), next).then(missing => {
         if (run.current !== mine) return;
         if (missing.length === 0) return mine.recognition?.use(next);
-        stop();
-        setFiles(missing);
-        setView("setup");
+        return askFor(missing, mine);
       }, () => { if (run.current === mine) giveUp(); });
     },
     start: () => { if (view === "idle") void begin(language); },
