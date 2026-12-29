@@ -44,15 +44,16 @@ export async function inviteMachineOnDesktop(dispatch: Dispatch, signal?: AbortS
   const id = text(created.id);
   const lifetime = new AbortController();
   let closed = false;
-  const close = () => {
+  const end = (reason: ProtocolError) => {
     if (closed) return;
     closed = true;
     globalThis.removeEventListener?.("pagehide", close);
     signal?.removeEventListener("abort", close);
-    lifetime.abort(failure("cancelled"));
+    lifetime.abort(reason);
     // The page can be on its way out, so the request must outlive it.
     void send({ kind: "cancelMachineInvite", id }, { keepalive: true }).catch(() => {});
   };
+  const close = () => end(failure("cancelled"));
   // A reload drops the dialog, but not the engine that holds the room.
   globalThis.addEventListener?.("pagehide", close);
   signal?.addEventListener("abort", close, { once: true });
@@ -97,53 +98,76 @@ export async function inviteMachineOnDesktop(dispatch: Dispatch, signal?: AbortS
     }
   };
 
-  const expect = async (stage: Stage["stage"], seen: Stage["stage"], active: AbortSignal): Promise<Stage> => {
-    const next = await after(seen, active);
+  const expect = async (stage: Stage["stage"], left: Promise<Stage>): Promise<Stage> => {
+    const next = await left;
     if (next.stage === stage) return next;
     throw failure(next.stage === "failed" && typeof next.code === "string" ? next.code : "failed");
   };
 
-  const refuse = async (question: Record<string, unknown>, seen: Stage["stage"], active: AbortSignal): Promise<void> => {
+  const refuse = async (question: Record<string, unknown>, left: Promise<Stage>): Promise<void> => {
     // The machine is told of the refusal before the room closes. It may also have refused first.
     const code = await send({ kind: "answerMachineInvite", id, ...question, accept: false })
-      .then(() => after(seen, active))
+      .then(() => left)
       .then(end => end.code, (err: ProtocolError) => err.code);
     if (code !== "declined") throw failure(typeof code === "string" ? code : "failed");
   };
 
   const once = () => {
     let done = false;
-    return () => {
-      if (done) throw new ProtocolError("invalid", "配对确认已提交");
-      done = true;
+    return {
+      isDone: () => done,
+      decide: () => {
+        if (done) throw new ProtocolError("invalid", "配对确认已提交");
+        done = true;
+      },
     };
+  };
+
+  /** Follows the engine while the person looks at the question `seen`, which the machine can end at any time. */
+  const question = (seen: Stage["stage"]) => {
+    const { decide, isDone } = once();
+    const left = after(seen, lifetime.signal);
+    const stopped = left
+      .then(
+        next => next.stage === "failed"
+          ? failure(typeof next.code === "string" ? next.code : "failed")
+          : new Promise<never>(() => {}),
+        (err: ProtocolError) => err,
+      )
+      .then(reason => {
+        // After an answer the step that waits for the engine ends the invite.
+        if (!isDone()) end(reason);
+        return reason;
+      });
+    return { decide, left, stopped };
   };
 
   const candidate = (shown: Stage): MachineInviteCandidate => {
     const machine = { device: text(shown.device), name: text(shown.name), platform: text(shown.platform) };
-    const decide = once();
+    const { decide, left, stopped } = question("confirm");
     return {
       ...machine,
       role: "machine",
       expiresAt,
+      stopped,
       close,
       confirm: confirmSignal => {
         decide();
-        return step(confirmSignal, async active => {
+        return step(confirmSignal, async () => {
           await send({ kind: "answerMachineInvite", id, machine: machine.device, accept: true });
-          const paired = await expect("paired", "confirm", active);
+          const paired = await expect("paired", left);
           if (paired.device !== machine.device) throw failure("failed");
           return machine;
         }, true);
       },
       decline: declineSignal => {
         decide();
-        return step(declineSignal, active => refuse({ machine: machine.device }, "confirm", active), true);
+        return step(declineSignal, () => refuse({ machine: machine.device }, left), true);
       },
     };
   };
 
-  const startComparing = once();
+  const { decide: startComparing } = once();
   return {
     locator,
     command,
@@ -152,25 +176,26 @@ export async function inviteMachineOnDesktop(dispatch: Dispatch, signal?: AbortS
     close,
     compare: async (compareSignal): Promise<MachineInviteSasPrompt> => {
       startComparing();
-      const { digits: sas } = await step(compareSignal, active => expect("digits", "waiting", active));
+      const { digits: sas } = await step(compareSignal, active => expect("digits", after("waiting", active)));
       if (typeof sas !== "string" || !/^\d{6}$/.test(sas)) {
         close();
         throw new ProtocolError("failed", "配对验证码格式无效");
       }
-      const decide = once();
+      const { decide, left, stopped } = question("digits");
       return {
         sas,
         expiresAt,
+        stopped,
         close,
         confirm: async (matches, decisionSignal) => {
           decide();
-          return step(decisionSignal, async active => {
+          return step(decisionSignal, async () => {
             if (!matches) {
-              await refuse({}, "digits", active);
+              await refuse({}, left);
               return null;
             }
             await send({ kind: "answerMachineInvite", id, accept: true });
-            return candidate(await expect("confirm", "digits", active));
+            return candidate(await expect("confirm", left));
           }, !matches);
         },
       };

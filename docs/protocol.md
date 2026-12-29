@@ -7791,7 +7791,9 @@ filesystem, command or network confinement for it.
   no `exitCode`. An `edit` whose diff carries `oldText` is a `file_change`
   `update`; one without it is an `add` only when the file did not exist
   when the call was first reported and exists after it completed, and
-  otherwise a `tool_call` named `edit (prior content unknown)`. Any other
+  otherwise a `tool_call` named `edit (prior content unknown)`. A refused
+  `edit` is a `file_change` with status `declined` and the changes that its
+  request showed, or only the paths when it named no change. Any other
   call is a bounded `tool_call` with server `agy`. A call still running
   when its prompt's result arrives keeps its row, and its later updates
   in the same process finish that row in the run it started in, until

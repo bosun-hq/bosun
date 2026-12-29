@@ -76,6 +76,38 @@ async fn an_edit_shows_its_files_only_when_the_text_before_is_known() {
 }
 
 #[tokio::test]
+async fn a_refused_edit_shows_its_file_and_no_raw_data() {
+    let mut f = Fixture::agy(r#"
+      ask() { say '{"jsonrpc":"2.0","id":9'$1',"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t'$1'","name":"write_file","kind":"edit","locations":[{"path":"'"$dir/$2"'"}],"rawInput":{"Path":"'"$dir/$2"'","Content":"new"}'"$3"'},"options":[{"kind":"allow_once","name":"y","optionId":"yes"},{"kind":"reject_once","name":"n","optionId":"no"}]}}'; IFS= read -r answer; }
+      diff() { say ',"content":[{"type":"diff","path":"'"$dir/$1"'","newText":"new"}]'; }
+      failed() { update '{"sessionUpdate":"tool_call_update","toolCallId":"t'$1'","status":"failed","content":[{"type":"content","content":{"type":"text","text":"denied"}}]}'; }
+      echo x > "$dir/old.txt"
+      ask 1 old.txt "$(diff old.txt)"; failed 1
+      ask 2 new.txt "$(diff new.txt)"; edit t2 failed "$dir/new.txt"
+      ask 3 bare.txt; end; failed 3"#).await;
+    f.send("go").await;
+    for at in 0..3 {
+        let card = f.wait(|f| f.of_kind("approval_request").into_iter().filter(|r| r.status == "waiting").nth(at)).await;
+        let reply = f.command(json!({ "op": "approve", "thread": f.thread, "request": card.data["request"], "bind": card.data["bind"],
+            "decision": "decline", "scope": "once" })).await;
+        assert_eq!(reply["outcome"], "accepted", "{reply}");
+    }
+    let rows = f.wait(|f| {
+        let rows: Vec<_> = f.of_kind("file_change").into_iter().filter(|r| r.status == "declined").collect();
+        (rows.len() == 3).then_some(rows)
+    }).await;
+    let shown: Vec<_> = rows.iter().map(|r| {
+        let change = &r.data["changes"][0];
+        (change["path"].as_str().unwrap().rsplit('/').next().unwrap(), change["kind"].as_str().unwrap(), change["diff"].as_str().unwrap_or(""))
+    }).collect();
+    assert_eq!(shown[0], ("old.txt", "update", "@@\n-x\n+new\n"));
+    assert_eq!((shown[1].0, shown[1].1), ("new.txt", "add"));
+    assert_eq!(shown[2], ("bare.txt", "add", ""));
+    assert!(f.of_kind("tool_call").is_empty());
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
 async fn the_words_of_a_refusal_follow_as_the_next_message() {
     let mut f = Fixture::agy(r#"
       say "$line" >> "$dir/prompts"

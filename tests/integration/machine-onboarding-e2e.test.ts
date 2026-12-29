@@ -131,6 +131,36 @@ describe("Live Loopback E2E: Machine Onboarding (WebLiveSession.inviteMachine <-
     }
   });
 
+  test("says that the machine stopped while the person still compares", async () => {
+    const auth = testAccountAuth("open");
+    const relay = startRelay({ dbPath: ":memory:", accountAuth: auth.options, webOrigins: ["http://localhost:5173"] });
+    const machineHome = makeTempMachineHome("bosun-onboard-stopped-");
+    let session: WebLiveSession | null = null;
+    try {
+      await relay.ready;
+      session = (await createSignedInWebSession(relay.port!, "onboard-stopped@example.test", auth.sent)).session;
+      const invite = await session.inviteMachine();
+      const joining = joinMachine({
+        paths: bosunPaths(machineHome.dir),
+        env: { HOME: machineHome.dir, BOSUN_HOME: machineHome.dir },
+        platform: "linux",
+        wordsOnly: false,
+        invite: invite.locator,
+        relayOverride: invite.relayOrigin,
+        confirm: async () => false,
+        out: () => {},
+        err: () => {},
+      });
+      joining.catch(() => {});
+      expect(await (await invite.compare()).stopped).toMatchObject({ code: "declined" });
+      await expect(joining).rejects.toThrow();
+    } finally {
+      session?.close();
+      await relay.stop();
+      machineHome.cleanup();
+    }
+  });
+
   test("handles candidate decline cleanly without AbortError and does not enroll the machine", async () => {
     const auth = testAccountAuth("open");
     const relay = startRelay({

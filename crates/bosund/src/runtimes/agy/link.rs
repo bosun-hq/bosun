@@ -148,7 +148,8 @@ pub(super) struct Link {
     late: StdMutex<HashMap<String, Value>>,
     /// Calls that ended, or that nothing is shown of any more.
     closed: StdMutex<HashSet<String>>,
-    refused: StdMutex<HashSet<String>>,
+    /// The calls that were refused, each with the changes it asked for.
+    refused: StdMutex<HashMap<String, Option<Value>>>,
     /// An action was declined and the CLI has said nothing since.
     unanswered_decline: AtomicBool,
     /// Files an edit names that did not exist when it was first reported.
@@ -723,11 +724,12 @@ impl Link {
         };
         guard(&self.closed).insert(call_id.to_owned());
         let Some(children) = self.children() else { return };
-        let status = if ok { "completed" } else if guard(&self.refused).contains(call_id) { "declined" } else { "failed" };
+        let refused = guard(&self.refused).remove(call_id).filter(|_| !ok);
+        let status = if ok { "completed" } else if refused.is_some() { "declined" } else { "failed" };
         let row = (merged["kind"] == "edit").then(|| {
             let absent = guard(&self.absent).remove(call_id).unwrap_or_default();
             let (changes, input) = edit_row(&merged, &absent, ok, &self.cwd);
-            match changes {
+            match refused.flatten().or(changes) {
                 Some(changes) => ("file_change", json!({ "changes": changes })),
                 None => ("tool_call", json!({ "server": "agy", "name": UNKNOWN_EDIT, "input": input, "output": null })),
             }
@@ -796,8 +798,9 @@ impl Link {
 
     fn show_edit(&self, call_id: String, name: &str, merged: &Value, ok: bool) {
         let absent = guard(&self.absent).remove(&call_id).unwrap_or_default();
+        let refused = guard(&self.refused).remove(&call_id).flatten().filter(|_| !ok);
         let (changes, input) = edit_row(merged, &absent, ok, &self.cwd);
-        let (kind, name, input, output, diff) = match changes {
+        let (kind, name, input, output, diff) = match refused.or(changes) {
             Some(changes) => {
                 let changes = json!({ "changes": changes });
                 ("file_change", name, changes.clone(), changes, extract_acp_tool_diff(merged.get("content"), &self.cwd))
@@ -900,7 +903,7 @@ impl Link {
         if allowed {
             guard(&self.refused).remove(tool);
         } else {
-            guard(&self.refused).insert(tool.to_owned());
+            guard(&self.refused).insert(tool.to_owned(), refused_changes(merged, &self.cwd));
             self.unanswered_decline.store(true, Ordering::SeqCst);
             self.emit(TurnEvent::ToolCallDeclined { call_id: tool.to_owned() });
         }
@@ -1218,6 +1221,23 @@ pub(super) fn approval_changes(call: &Value, cwd: &Path) -> Option<Value> {
     }).collect();
     let shown = crate::runtimes::approval_display::changes(&changes, cwd);
     shown.as_array().is_some_and(|all| !all.is_empty()).then_some(shown)
+}
+
+/// What a refused edit would have changed. Nothing ran, so the files are still as they were. The CLI can leave
+/// the change out, and its later report can replace it with an error; the paths are known all the same.
+fn refused_changes(call: &Value, cwd: &Path) -> Option<Value> {
+    if call["kind"] != "edit" {
+        return None;
+    }
+    approval_changes(call, cwd).or_else(|| {
+        let paths = call["locations"].as_array().into_iter().flatten().filter_map(|place| place["path"].as_str());
+        let changes: Value = paths.map(|path| {
+            let kind = if cwd.join(path).symlink_metadata().is_ok() { "update" } else { "add" };
+            json!({ "path": path, "kind": kind, "diff": "" })
+        }).collect();
+        let shown = crate::runtimes::approval_display::changes(&changes, cwd);
+        shown.as_array().is_some_and(|all| !all.is_empty()).then_some(shown)
+    })
 }
 
 /// The changes of an edit that ended. Without the text before, or evidence that the file is new, what it

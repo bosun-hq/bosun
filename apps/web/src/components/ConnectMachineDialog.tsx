@@ -126,6 +126,7 @@ export function ConnectMachineDialog({
   const platformRef = useRef<MachineCliPlatform>(platform);
   platformRef.current = platform;
   const runIdRef = useRef(0);
+  const answeringRef = useRef(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
 
@@ -219,6 +220,22 @@ export function ConnectMachineDialog({
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
   }, [open, cliRelease, startFreshInvite, revokeActiveInvite]);
+
+  // The machine can go away while the person compares or decides. An answer reports that by itself.
+  const question = stage.kind === "sas" ? stage.sasPrompt : stage.kind === "confirm" ? stage.candidate : null;
+  useEffect(() => {
+    if (!question) return;
+    answeringRef.current = false;
+    const myRun = runIdRef.current;
+    void question.stopped.then(reason => {
+      if (runIdRef.current !== myRun || answeringRef.current) return;
+      activeInviteRef.current = null;
+      setStage({
+        kind: reason instanceof ProtocolError && reason.code === "expired" ? "expired" : "error",
+        message: onboardingErrorMessage(reason),
+      });
+    });
+  }, [question]);
 
   const retryConnection = async () => {
     if (reconnecting) return;
@@ -336,6 +353,7 @@ export function ConnectMachineDialog({
     if (stage.kind !== "sas" || busyAction) return;
     const { sasPrompt, invite } = stage;
     const myRun = runIdRef.current;
+    answeringRef.current = true;
     setBusyAction(true);
     try {
       const candidate = await sasPrompt.confirm(matches);
@@ -362,6 +380,7 @@ export function ConnectMachineDialog({
     if (stage.kind !== "confirm" || busyAction) return;
     const { candidate } = stage;
     const myRun = runIdRef.current;
+    answeringRef.current = true;
     setBusyAction(true);
     try {
       if (!approve) {

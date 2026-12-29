@@ -219,6 +219,7 @@ describe("ConnectMachineDialog & all onboarding entry points", () => {
     await act(async () => {
       activeInv.sasDeferred.resolve({
         sas: "482913",
+        stopped: new Promise(() => {}),
         expiresAt: Date.now() + 180_000,
         close: () => {
           activeInv.closed = true;
@@ -239,6 +240,7 @@ describe("ConnectMachineDialog & all onboarding entry points", () => {
         name: "gpu-worker-01",
         platform: "linux",
         role: "machine",
+        stopped: new Promise(() => {}),
         expiresAt: Date.now() + 150_000,
         close: () => {
           activeInv.closed = true;
@@ -367,8 +369,10 @@ describe("ConnectMachineDialog & all onboarding entry points", () => {
 
   describe("in the desktop app", () => {
     const machine = { device: "dev_box", name: "build-box", platform: "linux" };
-    const openInDesktop = (machineInvites: boolean) => {
-      const stages = [{ stage: "digits", digits: "012345" }, { stage: "confirm", ...machine }, { stage: "paired", ...machine }];
+    const digits = { stage: "digits", digits: "012345" };
+    const confirm = { stage: "confirm", ...machine };
+    type Stage = Record<string, string>;
+    const openInDesktop = (machineInvites: boolean, stages: (Stage | Promise<Stage>)[] = [digits, confirm, { stage: "paired", ...machine }]) => {
       const kinds: string[] = [];
       const source = new DesktopBridgeDataSource(
         { baseUrl: "http://127.0.0.1:45679", token: "t", client: "bosun-desktop", machineInvites },
@@ -386,7 +390,7 @@ describe("ConnectMachineDialog & all onboarding entry points", () => {
             kinds.push(kind);
             const outcome = kind === "createMachineInvite"
               ? { id: "inv_1", locator: "A".repeat(22), relayUrl: "wss://relay.bosun.test/ws", expiresAt: Date.now() + 300_000 }
-              : kind === "pollMachineInvite" ? { invite: stages.shift() } : {};
+              : kind === "pollMachineInvite" ? { invite: await stages.shift() } : {};
             return Response.json({ ok: true, outcome });
           },
         },
@@ -404,6 +408,19 @@ describe("ConnectMachineDialog & all onboarding entry points", () => {
       expect((await screen.findByTestId("connect-machine-paired")).textContent).toContain("build-box 已加入账号");
       close();
     });
+
+    it.each([["connect-sas-digits", [digits]], ["connect-candidate-name", [digits, confirm]]])(
+      "says at once that the machine went away (%s)", async (shown, stages) => {
+        const gone = deferred<Stage>();
+        const { kinds, close } = openInDesktop(true, [...stages, gone.promise]);
+        await screen.findByTestId("connect-sas-digits");
+        if (stages.length > 1) fireEvent.click(screen.getByTestId("connect-sas-approve"));
+        await screen.findByTestId(shown);
+        gone.resolve({ stage: "failed", code: "pair_closed" });
+        expect(await screen.findByTestId("connect-machine-error")).toHaveTextContent("连接已断开，机器没有加入。请重新生成命令。");
+        await waitFor(() => expect(kinds.at(-1)).toBe("cancelMachineInvite"));
+        close();
+      });
 
     it("says that a host without machine invites cannot do it", async () => {
       const { kinds, close } = openInDesktop(false);

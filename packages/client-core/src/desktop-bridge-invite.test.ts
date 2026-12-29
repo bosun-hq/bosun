@@ -12,6 +12,8 @@ afterEach(() => bridge?.close());
 function open(stages: Reply[] = [], options: { machineInvites?: boolean; authState?: unknown; relayUrl?: string; connectionState?: string } = {}) {
   const actions: Record<string, any>[] = [];
   const keptAlive: string[] = [];
+  let answered = () => {};
+  let answer = new Promise<void>(resolve => { answered = resolve; });
   bridge = new DesktopBridgeDataSource(
     { baseUrl: "http://127.0.0.1:45679", token: "t", client: "bosun-desktop", machineInvites: options.machineInvites ?? true },
     {
@@ -33,8 +35,14 @@ function open(stages: Reply[] = [], options: { machineInvites?: boolean; authSta
             kind: "machineInviteCreated", id: "inv_1", locator: LOCATOR, relayUrl: options.relayUrl ?? "wss://relay.bosun.test/ws", expiresAt: Date.now() + 300_000,
           } });
         }
+        if (action.kind === "answerMachineInvite") answered();
         if (action.kind !== "pollMachineInvite") return Response.json({ ok: true, outcome: { kind: "ok" } });
         const next = stages.shift() ?? await new Promise<Reply>(() => {});
+        // Only an answer leads from a question to the next stage. A failure can come at any time.
+        if (["digits", "confirm"].includes(action.seen) && "invite" in next && (next.invite.stage !== "failed" || next.invite.code === "declined")) {
+          await answer;
+          answer = new Promise(resolve => { answered = resolve; });
+        }
         if ("code" in next) return Response.json({ ok: false, error: `Machine invite failed (${next.code})`, code: next.code }, { status: 400 });
         return Response.json({ ok: true, outcome: { kind: "machineInvite", ...next } });
       },
@@ -90,13 +98,13 @@ describe("inviting a machine from the desktop app", () => {
   test("a no is told to the machine before the room closes", async () => {
     const first = open([digits, failed("declined")]);
     expect(await (await (await bridge.inviteMachine!()).compare()).confirm(false)).toBeNull();
-    expect(first.actions.at(-3)).toEqual({ kind: "answerMachineInvite", id: "inv_1", accept: false });
-    expect(first.kinds().slice(-2)).toEqual(["pollMachineInvite", "cancelMachineInvite"]);
+    expect(first.actions.at(-2)).toEqual({ kind: "answerMachineInvite", id: "inv_1", accept: false });
+    expect(first.kinds().slice(-3)).toEqual(["pollMachineInvite", "answerMachineInvite", "cancelMachineInvite"]);
 
     const second = open([digits, confirm, failed("declined")]);
     const candidate = await (await (await bridge.inviteMachine!()).compare()).confirm(true);
     await candidate!.decline();
-    expect(second.actions.at(-3)).toEqual({ kind: "answerMachineInvite", id: "inv_1", machine: "dev_box", accept: false });
+    expect(second.actions.at(-2)).toEqual({ kind: "answerMachineInvite", id: "inv_1", machine: "dev_box", accept: false });
   });
 
   test("any failure ends the invite and keeps its code for the dialog", async () => {
@@ -111,6 +119,18 @@ describe("inviting a machine from the desktop app", () => {
       expect(error?.code).toBe(code);
       expect(error?.message).not.toContain("Machine invite failed");
       expect(kinds().at(-1)).toBe("cancelMachineInvite");
+    }
+  });
+
+  test("a machine that goes away during a question is reported without an answer", async () => {
+    for (const [stages, asks] of [[[digits], 0], [[digits, confirm], 1]] as [Reply[], number][]) {
+      const { kinds } = open([...stages, failed("pair_closed")]);
+      const prompt = await (await bridge.inviteMachine!()).compare();
+      const question = asks ? (await prompt.confirm(true))! : prompt;
+      expect(await question.stopped).toMatchObject({ code: "pair_closed" });
+      expect(kinds().filter(kind => kind === "answerMachineInvite")).toHaveLength(asks);
+      expect(kinds().at(-1)).toBe("cancelMachineInvite");
+      await expect((question.confirm as () => Promise<unknown>)()).rejects.toMatchObject({ code: "pair_closed" });
     }
   });
 

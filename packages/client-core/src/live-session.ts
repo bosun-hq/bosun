@@ -3423,6 +3423,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
         })();
         // Prevent unhandled rejection if caller closes before awaiting `done`.
         done.catch(() => {});
+        const stopped = done.then(() => new Promise<never>(() => {}), (err: unknown) => err);
 
         try {
           const sas = await receivePrompt(comparison.ready, done, waiting);
@@ -3432,6 +3433,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
           return {
             sas,
             expiresAt,
+            stopped,
             close,
             confirm: async (matches: boolean, decisionSignal?: AbortSignal): Promise<MachineInviteCandidate | null> => {
               const stepSig = decisionSignal ? AbortSignal.any([decisionSignal, active]) : active;
@@ -3455,6 +3457,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
                   platform: machine.platform,
                   role: "machine",
                   expiresAt,
+                  stopped,
                   close,
                   confirm: async (confirmSig?: AbortSignal) => {
                     const finalSig = confirmSig ? AbortSignal.any([confirmSig, active]) : active;

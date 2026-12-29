@@ -97,7 +97,7 @@ describe.skipIf(!hasRustDaemon)("the desktop app invites a machine", () => {
         },
       },
     });
-    return { exited: proc.exited, screen: () => screen };
+    return { exited: proc.exited, stop: () => proc.kill("SIGKILL"), screen: () => screen };
   }
   const yes: [RegExp, string][] = [[/match the approving device\?/, "y"], [/Join account acc_\w+ through ws:\/\/127/, "y"]];
   test("a machine joins with the command, and no other can use it", async () => {
@@ -128,6 +128,12 @@ describe.skipIf(!hasRustDaemon)("the desktop app invites a machine", () => {
     const refusing = run(there.command, [[/match the approving device\?/, "n"]]);
     await expect((await there.compare()).confirm(true)).rejects.toMatchObject({ code: "declined" });
     expect(await refusing.exited).toBe(1);
+
+    const cut = await source.inviteMachine!();
+    const dying = run(cut.command, []);
+    const shown = await cut.compare();
+    dying.stop();
+    expect(await shown.stopped).toMatchObject({ code: "pair_closed" });
 
     const closed = await source.inviteMachine!();
     const left = run(closed.command, yes);

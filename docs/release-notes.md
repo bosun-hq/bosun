@@ -8,7 +8,8 @@
 - An allow rule for a command now also counts for Codex and Claude Code, when every command in the text matches a rule and is written in plain words. Deny and ask rules still come first, and what needs a person, such as `git push`, still asks. A rule for one command no longer applies to every command of Codex, which runs each of them in a shell.
 - Refusing a request sends the reason you typed, also with the 拒绝 button and by key. Antigravity takes only a yes or a no, so your words reach it as the next message, as with Codex.
 - What was typed for a new conversation before a sign-in is there after it.
-- When adding a machine is cut off, the window says so in Chinese.
+- When adding a machine is cut off, the window says so in Chinese, and at once, also while you compare the digits.
+- A file change of Antigravity that you refused shows its path and the change instead of raw data.
 - The usage page no longer mentions old machines without usage.
 - Linking GitHub or Google goes on when you leave the page in the app.
 - A newly installed Antigravity no longer disappears for some seconds after a refresh.
