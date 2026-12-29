@@ -28,9 +28,9 @@ Bosun is a native client for coding agents on your own machines. Run Claude Code
 
 ## Installation
 
-1. Install a client build for your device. See [GitHub Releases](https://github.com/bosun-hq/bosun/releases) for published builds and the [packaging guide](docs/packaging.md) to build from source.
-2. Install and sign in to a supported runtime on the machine where the agent will run. Install the [Bosun daemon](docs/packaging.md#daemon-artifact) on that machine.
-3. Sign in to the client. Run `bosun join` on the agent machine and approve it in the client under **Connect a machine**. Run `bosun status` on the machine to see the daemon and detected runtimes.
+1. Install a client build for your device. On Apple Silicon macOS you can install via Homebrew (`brew install --cask bosun-hq/tap/bosun-desktop`), or see [GitHub Releases](https://github.com/bosun-hq/bosun/releases) for published builds and the [packaging guide](docs/packaging.md) to build from source.
+2. Install and sign in to a supported runtime on the machine where the agent will run. Install the [Bosun daemon and CLI](https://github.com/bosun-hq/homebrew-tap) on that machine via Homebrew (`brew install bosun-hq/tap/bosun`) or the verified `curl` installer (`https://github.com/bosun-hq/bosun/releases/latest/download/install.sh`) on Apple Silicon macOS or x86-64 Linux (or see [Daemon artifact](docs/packaging.md#daemon-artifact)).
+3. Sign in to the client, open **Connect a machine**, and run the generated one-time command on the agent machine (or run `bosun join` and `bosun service install --bin "$(brew --prefix bosun)/bin/bosun"`). Run `bosun status` on the machine to see the daemon and detected runtimes.
 
 For a headless Linux machine, follow the [server enrollment steps](docs/linux-client.md#headless-servers) over SSH.
 

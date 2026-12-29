@@ -10132,6 +10132,16 @@ pre.bosun-server-preview__frame {
   color: var(--description);
 }
 
+.bosun-connect-modal__subtext a {
+  color: var(--subtitle);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.bosun-connect-modal__subtext a:hover {
+  color: var(--title);
+}
+
 .bosun-connect-modal__countdown-row {
   display: inline-flex;
   align-items: center;

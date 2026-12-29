@@ -14,6 +14,10 @@ import {
 } from "lucide-react";
 import {
   BOSUN_CLI_RELEASE,
+  BOSUN_HOMEBREW_TAP_URL,
+  BOSUN_LATEST_INSTALLER_URL,
+  buildMachineCurlJoinCommand,
+  buildMachineHomebrewJoinCommand,
   buildMachineInstallAndJoinCommand,
   formatInviteCountdown,
   MACHINE_CLI_PLATFORMS,
@@ -42,7 +46,15 @@ type OnboardingStage =
   | { kind: "offline" }
   | { kind: "unsupported" };
 
-type InstallMode = "install_and_join" | "existing_cli";
+type InstallMode = "install_and_join" | "homebrew" | "curl" | "existing_cli";
+
+function defaultInstallMode(
+  cliRelease: MachineCliReleaseConfig | null,
+  platform: MachineCliPlatform,
+): InstallMode {
+  if (cliRelease) return "install_and_join";
+  return platform === "darwin-arm64" ? "homebrew" : "curl";
+}
 
 /** The app brings the command line program along, but not in the shell's search path. */
 const MACOS_APP_CLI = "/Applications/Bosun.app/Contents/Helpers/bosun";
@@ -98,7 +110,7 @@ export function ConnectMachineDialog({
 }) {
   const [platform, setPlatform] = useState<MachineCliPlatform>(() => defaultPlatform());
   const [installMode, setInstallMode] = useState<InstallMode>(() =>
-    cliRelease ? "install_and_join" : "existing_cli",
+    defaultInstallMode(cliRelease, defaultPlatform()),
   );
   const [stage, setStage] = useState<OnboardingStage>({ kind: "idle" });
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -109,6 +121,8 @@ export function ConnectMachineDialog({
   const [machinesTick, setMachinesTick] = useState(0);
 
   const activeInviteRef = useRef<MachineInviteHandle | null>(null);
+  const platformRef = useRef<MachineCliPlatform>(platform);
+  platformRef.current = platform;
   const runIdRef = useRef(0);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -196,7 +210,7 @@ export function ConnectMachineDialog({
       setRefreshMsg(null);
       return;
     }
-    setInstallMode(cliRelease ? "install_and_join" : "existing_cli");
+    setInstallMode(defaultInstallMode(cliRelease, platformRef.current));
     void startFreshInvite();
     return () => {
       revokeActiveInvite();
@@ -267,14 +281,34 @@ export function ConnectMachineDialog({
   );
 
   const directJoinCommand = stage.kind === "waiting" ? stage.invite.command : null;
-  const installAndJoinCommand = useMemo(
+  const customInstallCommand = useMemo(
     () => buildMachineInstallAndJoinCommand(cliRelease, directJoinCommand),
     [cliRelease, directJoinCommand],
   );
+  const homebrewJoinCommand = useMemo(
+    () => buildMachineHomebrewJoinCommand(directJoinCommand, platform),
+    [directJoinCommand, platform],
+  );
+  const curlJoinCommand = useMemo(
+    () => buildMachineCurlJoinCommand(directJoinCommand),
+    [directJoinCommand],
+  );
   const activeCommand =
-    installMode === "install_and_join" && installAndJoinCommand
-      ? installAndJoinCommand
-      : directJoinCommand;
+    installMode === "install_and_join" && customInstallCommand
+      ? customInstallCommand
+      : installMode === "homebrew" && homebrewJoinCommand
+        ? homebrewJoinCommand
+        : installMode === "curl" && curlJoinCommand
+          ? curlJoinCommand
+          : directJoinCommand;
+
+  const handlePlatformChange = (nextPlatform: MachineCliPlatform) => {
+    setPlatform(nextPlatform);
+    setCopyState("idle");
+    if (!cliRelease && installMode !== "existing_cli") {
+      setInstallMode(defaultInstallMode(null, nextPlatform));
+    }
+  };
 
   const pairedMachineRecord = useMemo(() => {
     void machinesTick;
@@ -392,7 +426,7 @@ export function ConnectMachineDialog({
             size="sm"
             touch={!desktop}
             value={platform}
-            onChange={setPlatform}
+            onChange={handlePlatformChange}
             items={MACHINE_CLI_PLATFORMS.map(item => ({
               id: item.id,
               label: item.shortLabel,
@@ -482,7 +516,7 @@ export function ConnectMachineDialog({
             </div>
           </div>
 
-          {cliRelease && (
+          {(cliRelease ? customInstallCommand : homebrewJoinCommand && curlJoinCommand) && (
             <SegmentedControl<InstallMode>
               label="选择命令类型"
               testId="connect-command-mode"
@@ -493,10 +527,18 @@ export function ConnectMachineDialog({
                 setInstallMode(next);
                 setCopyState("idle");
               }}
-              items={[
-                { id: "install_and_join", label: "首次安装并连接", testId: "connect-mode:install_and_join" },
-                { id: "existing_cli", label: "已安装 CLI", testId: "connect-mode:existing_cli" },
-              ]}
+              items={
+                cliRelease
+                  ? [
+                      { id: "install_and_join", label: "首次安装并连接", testId: "connect-mode:install_and_join" },
+                      { id: "existing_cli", label: "已安装 CLI", testId: "connect-mode:existing_cli" },
+                    ]
+                  : [
+                      { id: "homebrew", label: "Homebrew", testId: "connect-mode:homebrew" },
+                      { id: "curl", label: "curl", testId: "connect-mode:curl" },
+                      { id: "existing_cli", label: "已安装 CLI", testId: "connect-mode:existing_cli" },
+                    ]
+              }
             />
           )}
 
@@ -528,16 +570,58 @@ export function ConnectMachineDialog({
 
           {!cliRelease && (
             <p className="bosun-connect-modal__subtext" data-testid="connect-release-unhosted-note">
-              {platform === "darwin-arm64" ? (
+              {installMode === "homebrew" ? (
+                platform === "darwin-arm64" ? (
+                  <>
+                    通过 Homebrew（
+                    <a href={BOSUN_HOMEBREW_TAP_URL} target="_blank" rel="noopener noreferrer">
+                      bosun-hq/homebrew-tap
+                    </a>
+                    ）安装 CLI 并自动注册 launchd 后台服务；没有 Homebrew 可切换到 <code className="mono">curl</code>。
+                    如果那台 Mac 已安装 Bosun 桌面应用，可直接登录同一账号自动连接，或切到“已安装 CLI”把开头的{" "}
+                    <code className="mono">bosun</code> 换成 <code className="mono">{MACOS_APP_CLI}</code>。
+                  </>
+                ) : (
+                  <>
+                    通过 Homebrew（
+                    <a href={BOSUN_HOMEBREW_TAP_URL} target="_blank" rel="noopener noreferrer">
+                      bosun-hq/homebrew-tap
+                    </a>
+                    ）在 {platformInfo.shortLabel} 上安装 CLI 并配置 systemd 后台服务；未安装 Homebrew 可切换到{" "}
+                    <code className="mono">curl</code>。
+                  </>
+                )
+              ) : installMode === "curl" ? (
+                platform === "darwin-arm64" ? (
+                  <>
+                    通过官方脚本（
+                    <a href={BOSUN_LATEST_INSTALLER_URL} target="_blank" rel="noopener noreferrer">
+                      install.sh
+                    </a>
+                    ）校验 SHA-256 后安装到 <code className="mono">~/.local/bin/bosun</code> 并配置 launchd 后台服务；也可切到{" "}
+                    <code className="mono">Homebrew</code>，或使用已安装的 Bosun 桌面应用（
+                    <code className="mono">{MACOS_APP_CLI}</code>）。
+                  </>
+                ) : (
+                  <>
+                    通过官方脚本（
+                    <a href={BOSUN_LATEST_INSTALLER_URL} target="_blank" rel="noopener noreferrer">
+                      install.sh
+                    </a>
+                    ）校验 SHA-256 后安装到 <code className="mono">~/.local/bin/bosun</code> 并配置 systemd 后台服务（
+                    {platformInfo.shortLabel}，无需 Homebrew）。
+                  </>
+                )
+              ) : platform === "darwin-arm64" ? (
                 <>
-                  那台 Mac 还没有 Bosun？在上面安装 Bosun 桌面应用并登录这个账号（服务器地址要和这里一样），应用会询问是否连接那台 Mac，不需要运行命令。
-                  如果更想用命令，安装应用后把开头的 <code className="mono">bosun</code> 换成{" "}
-                  <code className="mono">{MACOS_APP_CLI}</code>。
+                  运行前请确保目标 Mac 已安装 Bosun CLI；未安装时可切到 <code className="mono">Homebrew</code> 或{" "}
+                  <code className="mono">curl</code>。如果只安装了 Bosun 桌面应用，可直接登录同一账号，或把开头的{" "}
+                  <code className="mono">bosun</code> 换成 <code className="mono">{MACOS_APP_CLI}</code>。
                 </>
               ) : (
                 <>
-                  运行前，那台机器上要先装好 Bosun 命令行程序（{platformInfo.shortLabel}）。
-                  你的服务器没有提供下载，请向部署它的人要安装包。
+                  运行前请确保目标机器（{platformInfo.shortLabel}）已安装 Bosun CLI；未安装时可切到{" "}
+                  <code className="mono">curl</code> 或 <code className="mono">Homebrew</code>。
                 </>
               )}
             </p>

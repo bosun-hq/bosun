@@ -292,8 +292,8 @@ describe("ConnectMachineDialog & all onboarding entry points", () => {
     expect(refreshMachines).toHaveBeenCalled();
   });
 
-  it("hides download hosts when unhosted (null release) and handles offline retry cleanly", async () => {
-    const { source, setConnected, inviteMachine } = makeOnboardingSource({ machines: [], connected: false });
+  it("supports Homebrew, curl, and existing CLI modes when cliRelease is null and handles offline retry cleanly", async () => {
+    const { source, invites, setConnected, inviteMachine } = makeOnboardingSource({ machines: [], connected: false });
 
     render(
       <ConnectMachineDialog
@@ -312,13 +312,43 @@ describe("ConnectMachineDialog & all onboarding entry points", () => {
     setConnected(true);
     fireEvent.click(screen.getByTestId("connect-machine-retry-btn"));
     expect(await screen.findByTestId("connect-machine-waiting")).toBeTruthy();
-    // Without a download, the note still says how to get Bosun on that machine.
+
+    // macOS defaults to Homebrew install + join + launchd service registration.
     fireEvent.click(screen.getByTestId("connect-platform:darwin-arm64"));
+    expect(screen.getByTestId("connect-invite-command").textContent).toBe(
+      `brew install bosun-hq/tap/bosun && bosun join --invite ${invites[0]!.locator} --relay 'wss://beta.bosun.test' && bosun service install --bin "$(brew --prefix bosun)/bin/bosun"`,
+    );
     expect(screen.getByTestId("connect-release-unhosted-note").textContent).toContain("/Applications/Bosun.app/Contents/Helpers/bosun");
+
+    // macOS also supports curl mode using verified latest install.sh (without piping into sh).
+    fireEvent.click(screen.getByTestId("connect-mode:curl"));
+    expect(screen.getByTestId("connect-invite-command").textContent).toContain(
+      "https://github.com/bosun-hq/bosun/releases/latest/download/install.sh",
+    );
+    expect(screen.getByTestId("connect-invite-command").textContent).not.toContain("| sh");
+    expect(screen.getByTestId("connect-invite-command").textContent).toContain(
+      `&& ~/.local/bin/bosun join --invite ${invites[0]!.locator} --relay 'wss://beta.bosun.test'`,
+    );
+
+    // Linux defaults to curl mode, and also supports Homebrew (--headless) mode.
     fireEvent.click(screen.getByTestId("connect-platform:linux-x64"));
+    expect(screen.getByTestId("connect-invite-command").textContent).toContain(
+      "https://github.com/bosun-hq/bosun/releases/latest/download/install.sh",
+    );
     expect(screen.getByTestId("connect-release-unhosted-note").textContent).toContain("Linux (x86_64)");
+
+    fireEvent.click(screen.getByTestId("connect-mode:homebrew"));
+    expect(screen.getByTestId("connect-invite-command").textContent).toBe(
+      `brew install bosun-hq/tap/bosun && bosun join --invite ${invites[0]!.locator} --relay 'wss://beta.bosun.test' && bosun service install --headless --bin "$(brew --prefix bosun)/bin/bosun"`,
+    );
+
+    // Switching to existing CLI shows the direct bosun join command.
+    expect(screen.getByTestId("connect-command-mode")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("connect-mode:existing_cli"));
+    expect(screen.getByTestId("connect-invite-command").textContent).toBe(
+      `bosun join --invite ${invites[0]!.locator} --relay 'wss://beta.bosun.test'`,
+    );
     expect(screen.queryByTestId("connect-verified-downloads")).toBeNull();
-    expect(screen.queryByTestId("connect-command-mode")).toBeNull();
   });
 
   describe("in the desktop app", () => {
