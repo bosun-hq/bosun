@@ -34,8 +34,10 @@ jobs:
   macos:
     needs: validate-signing-ref
     environment: bosun-release-signing
-    runs-on: macos-26
-    timeout-minutes: 90
+    # GitHub cancels a job after 15 minutes when its arm64 macOS pool has no free runner. The Intel pool has them, so
+    # this cross-compiles for Apple Silicon, like the release candidate.
+    runs-on: macos-26-intel
+    timeout-minutes: 120
     outputs:
       packages-id: ${{ steps.packages.outputs.artifact-id }}
       daemon-id: ${{ steps.daemon.outputs.artifact-id }}
@@ -50,8 +52,7 @@ jobs:
           bun-version: 1.4.3
       - name: Install the pinned macOS build tools
         run: |
-          test "$(uname -m)" = arm64
-          rustup toolchain install 1.100.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal --target aarch64-apple-darwin
           bash scripts/setup-ios-release-tools.sh --asc-only
       - run: bun install --frozen-lockfile
       - name: Build, sign and notarize the macOS packages
@@ -102,9 +103,9 @@ jobs:
           # The app replaces the running daemon of an earlier version when this differs.
           BOSUN_BUILD_COMMIT="$GITHUB_SHA" CARGO_TARGET_DIR="$signing/cargo-bosund" \
             bun scripts/build-bosund.ts darwin-arm64 dist/release/daemons/bosun-darwin-arm64
+          # This runner cannot start the arm64 daemon. Start it on an Apple Silicon Mac before handing the release out.
           test "$(/usr/bin/lipo -archs dist/release/daemons/bosun-darwin-arm64)" = arm64
-          dist/release/daemons/bosun-darwin-arm64 version
-          dist/release/daemons/bosun-darwin-arm64 __check-event-loop-watchdog
+          codesign --verify --strict dist/release/daemons/bosun-darwin-arm64
           # The app ships the same daemon build, signed again inside the bundle.
           BOSUN_CLI_BIN="$PWD/dist/release/daemons/bosun-darwin-arm64" \
             bun scripts/package-macos-release.ts dist/release/macos

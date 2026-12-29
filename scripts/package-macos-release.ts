@@ -93,9 +93,9 @@ export async function releaseRunner(contents: string, metadata: Record<string, u
 }
 
 async function packageRelease({ output, staging: release }: ReturnType<typeof releaseInputs>): Promise<void> {
-  if (process.platform !== "darwin" || process.arch !== "arm64") {
-    throw new Error("Build the macOS release on Apple Silicon.");
-  }
+  if (process.platform !== "darwin") throw new Error("Build the macOS release on a Mac.");
+  // The desktop app is cross-compiled elsewhere. The legacy client starts its own runner.
+  if (release && process.arch !== "arm64") throw new Error("Build the staging client on Apple Silicon.");
   if (!stableTag.test(`v${clientVersion}`)) throw new Error("Invalid client version.");
   if (process.env.NSH_RUNTIME) throw new Error("Unset NSH_RUNTIME to build the Bosun native runner.");
   if (release) checkNsh();

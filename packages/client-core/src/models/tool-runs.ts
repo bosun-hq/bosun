@@ -95,6 +95,9 @@ function foundNothing(data: Record<string, unknown>): boolean {
 const resultText = (value: unknown): string =>
   typeof value === "string" ? value : value == null ? "" : mcpText(value) ?? JSON.stringify(value, null, 2);
 
+/** The record that a step of `toolRunOf` comes from. Its files are kept under that name. */
+export const itemOfStep = (step: string): string => step.replace(/:0$/, "");
+
 /** What an agent ran: a command, or a tool of an MCP server. */
 export function toolRunOf(body: Pick<RecordBody, "kind" | "item" | "status" | "data">, ts: number): ToolRunItem | null {
   const data = (body.data ?? {}) as Record<string, unknown>;

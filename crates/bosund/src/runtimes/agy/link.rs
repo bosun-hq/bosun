@@ -962,7 +962,7 @@ impl Link {
                 cwd: Some(cwd),
                 path: None,
                 command: None,
-                changes: None,
+                changes: approval_changes(&bound, &self.cwd),
                 plan_hash: None,
                 plan_modes: Vec::new(),
                 exact_action_key: exact_key,
@@ -1166,6 +1166,21 @@ const CARD_ACTION_BYTES: usize = 391_680;
 fn edit_paths(call: &Value) -> impl Iterator<Item = PathBuf> + '_ {
     let blocks = call["content"].as_array().into_iter().flatten();
     blocks.filter(|b| b["type"] == "diff").filter_map(|b| b["path"].as_str().map(PathBuf::from))
+}
+
+/// What a card shows of an edit that waits for an answer. A file that is there without the text before is overwritten.
+pub(super) fn approval_changes(call: &Value, cwd: &Path) -> Option<Value> {
+    let blocks = call["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "diff");
+    let changes: Value = blocks.filter_map(|block| {
+        let (path, after) = (block["path"].as_str()?, block["newText"].as_str()?);
+        let before = block["oldText"].as_str();
+        if before.is_none() && cwd.join(path).symlink_metadata().is_err() {
+            return Some(json!({ "path": path, "kind": "add", "diff": after }));
+        }
+        Some(json!({ "path": path, "kind": "update", "diff": unified_diff_hunk(before.unwrap_or(""), after) }))
+    }).collect();
+    let shown = crate::runtimes::approval_display::changes(&changes, cwd);
+    shown.as_array().is_some_and(|all| !all.is_empty()).then_some(shown)
 }
 
 /// The changes of an edit that ended. Without the text before, or evidence that the file is new, what it

@@ -16,7 +16,8 @@ jobs:
 
   signing-preflight:
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.deleted == false
-    runs-on: macos-26
+    # GitHub cancels a job after 15 minutes when its arm64 macOS pool has no free runner. The Intel pool has them.
+    runs-on: macos-26-intel
     environment: bosun-ios-release
     timeout-minutes: 4
     steps:
@@ -45,7 +46,8 @@ jobs:
 
   testflight:
     needs: [preflight, signing-preflight]
-    runs-on: macos-26
+    # GitHub cancels a job after 15 minutes when its arm64 macOS pool has no free runner. The Intel pool has them.
+    runs-on: macos-26-intel
     environment: bosun-ios-release
     timeout-minutes: 90
     env:

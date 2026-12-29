@@ -152,3 +152,28 @@ async fn a_narrower_mode_takes_antigravity_out_of_its_review_with_the_next_turn(
     f.run().await.0.unwrap();
     assert_eq!(modes_set(&f), ["auto", "default", "auto"]);
 }
+
+#[test]
+fn a_card_says_which_files_an_edit_changes_and_how() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("there.txt"), "old\n").unwrap();
+    let there = dir.path().join("there.txt");
+    let call = json!({ "content": [
+        { "type": "diff", "path": there, "oldText": "old\n", "newText": "new\n" },
+        { "type": "diff", "path": there, "newText": "over\n" },
+        { "type": "diff", "path": "/elsewhere/new.txt", "newText": "x\u{202e}" },
+        { "type": "content", "content": { "type": "text", "text": "note" } },
+    ] });
+    let shown = link::approval_changes(&call, dir.path()).unwrap();
+    let rows: Vec<_> = shown.as_array().unwrap().iter()
+        .map(|change| (change["path"].as_str().unwrap(), change["kind"].as_str().unwrap(), change["diff"].as_str().unwrap()))
+        .collect();
+    assert_eq!(rows.len(), 3);
+    assert_eq!((rows[0].0, rows[0].1), ("there.txt", "update"));
+    assert!(rows[0].2.contains("-old") && rows[0].2.contains("+new"), "{rows:?}");
+    // What stood there before is not known, but the file is not new.
+    assert_eq!((rows[1].0, rows[1].1), ("there.txt", "update"));
+    assert_eq!((rows[2].0, rows[2].1), ("/elsewhere/new.txt", "add"));
+    assert!(rows[2].2.contains("+x\\u{202e}"), "{rows:?}");
+    assert!(link::approval_changes(&json!({ "content": [] }), dir.path()).is_none());
+}

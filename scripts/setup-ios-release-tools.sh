@@ -3,15 +3,19 @@ set -euo pipefail
 
 tools="$(mktemp -d "$RUNNER_TEMP/bosun-ios-tools.XXXXXXXX")"
 printf 'BOSUN_IOS_TOOLS=%s\n' "$tools" >> "$GITHUB_ENV"
+case "$(uname -m)" in
+  arm64) asc=arm64 sum=63cf0cb8f16ce3976d844b135befc4906fe8a4c702ada4beda80a9b6a566d16e ;;
+  x86_64) asc=amd64 sum=7430c11ecb5d6ef1b8f660c8ebe846f1719fe6c1d1aeaea393445797a4ce3ae4 ;;
+  *) echo "No App Store Connect CLI for $(uname -m)" >&2; exit 1 ;;
+esac
 curl --fail --silent --show-error --location --output "$tools/asc" \
-  https://github.com/rudrankriyam/App-Store-Connect-CLI/releases/download/6.6.1/asc_6.6.1_macOS_arm64
-printf '63cf0cb8f16ce3976d844b135befc4906fe8a4c702ada4beda80a9b6a566d16e  %s\n' "$tools/asc" | shasum -a 256 -c
+  "https://github.com/rudrankriyam/App-Store-Connect-CLI/releases/download/6.6.1/asc_6.6.1_macOS_$asc"
+printf '%s  %s\n' "$sum" "$tools/asc" | shasum -a 256 -c
 chmod 0755 "$tools/asc"
 ASC_BYPASS_KEYCHAIN=1 ASC_TELEMETRY_DISABLED=1 "$tools/asc" --version | grep -E '(^|[^0-9.])6\.6\.1([^0-9.]|$)'
 printf '%s\n' "$tools" >> "$GITHUB_PATH"
 if [[ "${1:-}" == --asc-only ]]; then exit 0; fi
 
-test "$(uname -m)" = arm64
 xcodebuild -version
 xcode="$(xcodebuild -version | awk '/^Xcode / {print $2}')"
 test "${xcode%%.*}" -ge 26

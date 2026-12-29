@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import type { AttachmentMeta, BosunDataSource, ToolRunItem } from "@bosun/client-core";
+import { toolRunOf, type AttachmentMeta, type BosunDataSource, type ToolRunItem } from "@bosun/client-core";
 import { ProtocolError } from "@bosun/protocol";
 
 import { MessageLinksContext } from "../markdown/context.ts";
@@ -9,6 +9,7 @@ import { timelineRows } from "../timeline/work.ts";
 import { GeneratedImage } from "./GeneratedImage.tsx";
 import { MarkdownBody } from "./MarkdownBody.tsx";
 import { MessageFiles } from "./Pictures.tsx";
+import { ToolRunRow } from "./ToolCalls.tsx";
 
 const PNG = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="), c => c.charCodeAt(0));
 const file = (id: string, more: Partial<AttachmentMeta> = {}): AttachmentMeta => ({ id, name: `${id}.png`, bytes: 70, kind: "image", mime: "image/png", ...more });
@@ -94,6 +95,29 @@ test("a picture that the agent drew stands on its own row in each state", async 
   await screen.findByRole("button", { name: /查看图片 cat\.png/ });
   fireEvent.click(screen.getByRole("button", { name: "生成的图片" }));
   expect(screen.getByText("提示词：一只猫")).toBeTruthy();
+});
+
+test("the picture of a tool is read under the name of its record", async () => {
+  const attachments = [{ id: "att_1", name: "cat.png", mime: "image/png", size: 70, blob: "b", fileKey: "k" }];
+  for (const [item, data] of [
+    ["itm_drawn", { server: "codex", name: "imageGeneration", input: { prompt: "一只猫" }, attachments }],
+    ["itm_shot", { server: "browser", name: "screenshot", input: {}, attachments }],
+  ] as const) {
+    const row = timelineRows([toolRunOf({ kind: "tool_call", item, status: "completed", data }, 1)!], false)[0];
+    if (row?.kind !== "drawing" && row?.kind !== "calls") throw new Error("no row for the tool");
+    // A device knows a file only under its record.
+    const readAttachment = vi.fn(async (_thread: string, from: string) => {
+      if (from !== item) throw new ProtocolError("attachment_not_synced", "还没同步到这台设备");
+      return PNG;
+    });
+    const view = show({ readAttachment }, row.kind === "drawing" ? <GeneratedImage row={row} /> : <ToolRunRow row={row} waiting={false} desktop />);
+    const run = screen.queryByRole("button", { name: /工作记录/ });
+    if (run) fireEvent.click(run);
+    await screen.findByRole("button", { name: /查看图片 cat\.png/ });
+    expect(readAttachment).toHaveBeenCalledWith("t", item, "att_1");
+    view.unmount();
+    clearPictures();
+  }
 });
 
 test("the place of a drawn picture has one size from the first moment to the picture, whatever comes in between", async () => {
