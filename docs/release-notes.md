@@ -11,6 +11,7 @@
 - When adding a machine is cut off, the window says so in Chinese.
 - The usage page no longer mentions old machines without usage.
 - Linking GitHub or Google goes on when you leave the page in the app.
+- A newly installed Antigravity no longer disappears for some seconds after a refresh.
 - Antigravity says which rule keeps it from running, and its card shows what a write replaces.
 - The composer takes speech in Chinese and English: a microphone next to the send button, or ⌘⇧E, records, shows the words as they are said, and puts the text into the box to be checked and sent. The recognition runs on the device with TinyASR, and the recording is neither uploaded nor kept. The first use downloads about 76 MB of models from GitHub. The language, and the models with their size, are under 设置 › 对话. A browser needs WebAssembly SIMD and a secure page; elsewhere the microphone is not shown.
 - A generated picture opens on the computer that made it, also before a sign-in and while the server is away. If the account has no storage or cannot reach it, the file waits on that computer and is sent by itself later, with a growing delay between tries. Other devices show it when it arrives, and until then say why it is missing. A server reports whether it stores files at `GET /v0/capabilities`, and it answers a file request without storage with an error of that request. Both sides also work with 0.1.7. Files and snapshots of a conversation also reach the storage of an account that has thread deletion turned off, which refused them before.

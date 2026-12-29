@@ -1514,6 +1514,33 @@ pub(crate) fn reconcile_agy_discovery_summary(
     }
 }
 
+/// Antigravity for the inventory while its own CLI is being asked. `lists` starts with the newest look. One that
+/// saw no CLI where there is one now, or the other way round, is out of date.
+fn agy_as_last_seen(binary_path: Option<PathBuf>, lists: &[&[DiscoveredRuntime]]) -> DiscoveredRuntime {
+    let installed = binary_path.is_some();
+    let seen = lists.iter().copied().flatten().find(|r| r.id == RuntimeId::Agy && r.installed == installed);
+    seen.cloned().unwrap_or_else(|| DiscoveredRuntime {
+        id: RuntimeId::Agy,
+        display_name: RuntimeId::Agy.display_name().to_owned(),
+        installed,
+        binary_path,
+        summary: crate::protocol::RuntimeSummary {
+            id: RuntimeId::Agy,
+            version: None,
+            login: LoginState::Unknown,
+            api_key_auth: None,
+            login_probe_failed: None,
+            account_count: None,
+            healthy: Some(installed),
+            limits: Vec::new(),
+            quota_groups: None,
+            models: None,
+            build_state: None,
+            relays_questions: None,
+        },
+    })
+}
+
 pub(crate) type SharedPorts = Arc<crate::ports::Ports<crate::ports::EngineHost>>;
 
 pub(crate) struct EngineShared {
@@ -7615,46 +7642,9 @@ impl EngineSession {
                     probe_one(RuntimeId::Claude, Some(&shared.usage_store)),
                     probe_one(RuntimeId::Codex, Some(&shared.usage_store)),
                 );
-                let prev_agy = self
-                    .cached_runtimes
-                    .as_ref()
-                    .and_then(|list| list.iter().find(|r| r.id == RuntimeId::Agy).cloned())
-                    .or_else(|| {
-                        shared
-                            .cached_runtimes
-                            .lock()
-                            .unwrap()
-                            .iter()
-                            .find(|r| r.id == RuntimeId::Agy)
-                            .cloned()
-                    });
-                let agy = if let Some(prev) = prev_agy {
-                    prev
-                } else {
-                    let home = user_home();
-                    let bin = find_runtime_binary(RuntimeId::Agy, &home);
-                    let installed = bin.is_some();
-                    DiscoveredRuntime {
-                        id: RuntimeId::Agy,
-                        display_name: RuntimeId::Agy.display_name().to_owned(),
-                        installed,
-                        binary_path: bin,
-                        summary: crate::protocol::RuntimeSummary {
-                            id: RuntimeId::Agy,
-                            version: None,
-                            login: LoginState::Unknown,
-                            api_key_auth: None,
-                            login_probe_failed: None,
-                            account_count: None,
-                            healthy: Some(installed),
-                            limits: Vec::new(),
-                            quota_groups: None,
-                            models: None,
-                            build_state: None,
-                            relays_questions: None,
-                        },
-                    }
-                };
+                let latest = shared.cached_runtimes.lock().unwrap().clone();
+                let bin = find_runtime_binary(RuntimeId::Agy, &user_home());
+                let agy = agy_as_last_seen(bin, &[&latest, self.cached_runtimes.as_deref().unwrap_or_default()]);
                 vec![claude, codex, agy]
             };
             self.cached_runtimes = Some(found.clone());
@@ -15402,6 +15392,25 @@ done
         assert_eq!(completed_asst_count, 2, "must not emit duplicate merged fallback assistant_message");
 
         daemon.shutdown().await;
+    }
+
+    #[test]
+    fn a_new_antigravity_stays_listed_while_it_is_asked() {
+        let bin = || Some(PathBuf::from("/home/me/bin/agy"));
+        let missing = agy_as_last_seen(None, &[]);
+        let mut found = agy_as_last_seen(bin(), &[]);
+        assert_eq!((missing.installed, found.installed), (false, true));
+        found.summary.version = Some("1.5.25".to_owned());
+        let (missing, found) = ([missing], [found]);
+        let version = |bin, lists: &[&[DiscoveredRuntime]]| {
+            let agy = agy_as_last_seen(bin, lists);
+            (agy.installed, agy.summary.version)
+        };
+        // The other connection looked before it was installed.
+        assert_eq!(version(bin(), &[&found, &missing]), (true, Some("1.5.25".to_owned())));
+        // Neither has seen it yet, or it was just removed.
+        assert_eq!(version(bin(), &[&missing, &missing]), (true, None));
+        assert_eq!(version(None, &[&found, &found]), (false, None));
     }
 
     #[cfg(unix)]
