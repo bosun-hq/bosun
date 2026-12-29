@@ -15937,7 +15937,7 @@ done
     }
 
     #[tokio::test]
-    async fn denied_tool_image_upload_reports_one_safe_signed_error_without_fallback() {
+    async fn a_refused_picture_waits_for_the_account_and_an_own_bucket_reports_it_once() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let tmp = tempdir().unwrap();
         let daemon = start_test_daemon(tmp.path()).await;
@@ -15955,26 +15955,32 @@ done
         let head = daemon.events.head(tid).unwrap().unwrap();
         daemon.events.confirm_uplink(tid, (head.epoch, head.seq)).unwrap();
         shared.uplink_resume();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            for _ in 0..2 {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                let mut buf = [0; 4096];
-                loop {
-                    let n = stream.read(&mut buf).await.unwrap();
-                    assert!(n > 0);
-                    request.extend_from_slice(&buf[..n]);
-                    if let Some(i) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                        if serde_json::from_slice::<Value>(&request[i + 4..]).is_ok() {
-                            break;
+        async fn refusing() -> (String, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    let mut buf = [0; 4096];
+                    loop {
+                        let n = stream.read(&mut buf).await.unwrap();
+                        assert!(n > 0);
+                        request.extend_from_slice(&buf[..n]);
+                        if let Some(i) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&request[..i]).to_ascii_lowercase();
+                            let length = head.lines().find_map(|line| line.strip_prefix("content-length:")?.trim().parse().ok());
+                            if length.is_none_or(|length: usize| request.len() >= i + 4 + length) {
+                                break;
+                            }
                         }
                     }
+                    stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 7\r\nConnection: close\r\n\r\nprivate").await.unwrap();
                 }
-                stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 7\r\nConnection: close\r\n\r\nprivate").await.unwrap();
-            }
-        });
+            });
+            (origin, server)
+        }
+        let (origin, server) = refusing().await;
         shared.blob_backend.lock().unwrap().as_ref().unwrap().set_better_upload(
             Some(BetterUploadConfig {
                 origin, account: bundle.account.clone(), device: daemon.identity.device.clone(),
@@ -15985,8 +15991,21 @@ done
             name: "private.png".to_owned(), bytes: b"fixture".to_vec(),
             mime: "image/png", width: 1, height: 1,
         };
-        let sealed = seal_extracted_images_meta(shared, tid, &[image.clone(), image]).await;
-        assert!(sealed.is_empty());
+        let images = [image.clone(), image];
+        // The storage of the account can take them later, so they stay on this machine until then.
+        assert_eq!(seal_extracted_images_meta(shared, tid, &images).await.len(), 2);
+        tokio::time::timeout(Duration::from_secs(2), server).await.unwrap().unwrap();
+        assert_eq!(daemon.events.unsent_blobs().unwrap().len(), 2);
+        // Only the person can give a key of an own bucket the right to write.
+        let (endpoint, server) = refusing().await;
+        shared.user_s3.set_config(Some(crate::s3_storage::UserS3StorageConfig {
+            v: 1, storage_id: "stg_aaaaaaaaaaaaaaaaaaaaaaaaaa".into(), enabled: true,
+            provider: crate::s3_storage::S3Provider::Custom, endpoint, region: "us-east-1".into(),
+            bucket: "pictures".into(), prefix: String::new(), access_key_id: "key".into(),
+            secret_access_key: "secret".into(), force_path_style: true, allow_insecure_local: true,
+            updated_at: 1, key_rotated_at: None,
+        })).unwrap();
+        assert!(seal_extracted_images_meta(shared, tid, &images).await.is_empty());
         tokio::time::timeout(Duration::from_secs(2), server).await.unwrap().unwrap();
         client.send_json(&json!({ "v": 0, "t": "sub", "thread": tid, "epoch": 0, "after": 0 })).unwrap();
         let key = shared.threads.lock().unwrap()[tid].thread_key;
