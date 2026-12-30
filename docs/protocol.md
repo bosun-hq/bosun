@@ -7830,13 +7830,18 @@ filesystem, command or network confinement for it.
   of every tool image. The session ID is the one the writer recorded. It
   reads plain files directly in the folder and follows no symbolic link.
   A run that handed nothing on, or whose calls failed, takes nothing. If
-  the answer names some of the images, only those are taken. If it names
-  none and there are more images than calls, none is.
+  the answer names some of the images, only those are taken. An image is
+  named by its whole file name (also percent-encoded), not as the end or
+  start of another name, and not under a folder other than the session's.
+  If it names none and there are more images than calls, none is.
 - **Private folder.** In records and streamed text of the CLI the path of
   `brain` is written `[antigravity]`, as a scratch folder is `[scratch]`.
   Nothing can be read by such a path. A client opens a link to
   `[antigravity]/<session ID>/<name>` as the attachment of that name in
-  the same thread, and shows it as plain text when there is none.
+  the same thread, and shows it as plain text when there is none. It
+  takes the attachment of the turn of the message, else of an earlier
+  turn, from the record that brought it; where several fit and the whole
+  name does not tell them apart, the link stays plain text.
 - **Lifecycle.** Closing a process ends its stdin first, then sends
   SIGTERM after 2 seconds and SIGKILL 2 seconds later; the writer awaits
   its exit before it opens the same conversation again. The writer closes

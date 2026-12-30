@@ -1232,6 +1232,7 @@ export function DesktopTopBar({
   projectTabs,
   detailsOpen,
   terminalOpen,
+  terminalHistoryOnly = false,
   splitOpen,
   canGoBack,
   canGoForward,
@@ -1265,6 +1266,8 @@ export function DesktopTopBar({
   projectTabs?: React.ReactNode;
   detailsOpen: boolean;
   terminalOpen: boolean;
+  /** The thread has no project: its bottom panel only lists what the agent ran. */
+  terminalHistoryOnly?: boolean;
   splitOpen: boolean;
   canGoBack: boolean;
   canGoForward: boolean;
@@ -1285,6 +1288,7 @@ export function DesktopTopBar({
   usageLeft?: React.ReactNode;
   usageActions?: React.ReactNode;
 }) {
+  const bottomPanel = terminalHistoryOnly ? "底部面板：智能体运行过的命令" : "底部面板：终端";
   const macInset = isMacDesktopBridge();
   const routeTitle =
     activeRoute === "new"
@@ -1438,9 +1442,9 @@ export function DesktopTopBar({
           <button
             type="button"
             className={`bosun-chrome-icon-btn${activeRoute === "threads" && terminalOpen ? " bosun-chrome-icon-btn--active" : ""}`}
-            aria-label="底部面板"
+            aria-label={bottomPanel}
             aria-pressed={activeRoute === "threads" && terminalOpen}
-            title="底部面板"
+            title={bottomPanel}
             disabled={activeRoute !== "threads" || !thread}
             data-testid="toggle-terminal"
             onClick={onToggleTerminal}

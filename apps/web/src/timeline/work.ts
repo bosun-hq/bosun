@@ -22,8 +22,11 @@ export type WorkRow =
   | { kind: "calls"; id: string; calls: ToolCall[]; /** The turn it belongs to still works. */ turn: boolean; /** The agent works in it now. */ trailing: boolean }
   | { kind: "thought"; id: string; parts: ThoughtPart[] }
   | { kind: "files"; id: string; files: FileChange[]; turn: boolean }
-  /** A picture that the agent drew. `retried`: the agent asked the same subtask for it again. `broughtBy`: the step that has the files, when it is not `step`. */
-  | { kind: "drawing"; id: string; step: ToolStep; turn: boolean; retried?: boolean; broughtBy?: string }
+  /**
+   * A picture that the agent drew. `retried`: the agent asked the same subtask for it again. `broughtBy`: the step that has the
+   * files, when it is not `step`. `inReply`: for a card that brought nothing, the image links of the answers of its turn.
+   */
+  | { kind: "drawing"; id: string; step: ToolStep; turn: boolean; retried?: boolean; broughtBy?: string; inReply?: ReplyImage[] }
   /** The end of a turn that changed several files. */
   | { kind: "rollup"; id: string; files: ChangedFile[] }
   | WarningsRow;
@@ -91,6 +94,8 @@ export function joinHandedOn(items: readonly TimelineItem[]): { items: readonly 
   if (!items.some(item => item.kind === "tool_run" && item.steps.some(step => step.generatedImage?.handedOn))) return { items, retried, brought };
   const out: TimelineItem[] = [];
   for (const item of items) {
+    // A new turn hands its images on anew, even to a subtask with the same ID. A message sent into the turn does not.
+    if (startsTurn(item)) open.clear();
     const step = item.kind === "tool_run" && item.steps.length === 1 ? item.steps[0]! : undefined;
     const at = step?.agentTask === undefined ? undefined : open.get(step.agentTask);
     if (at !== undefined && step) {
@@ -110,16 +115,133 @@ export function joinHandedOn(items: readonly TimelineItem[]): { items: readonly 
   return { items: out, retried, brought };
 }
 
-/** The image that Antigravity drew under this name. A machine corrects the ending where it does not fit what is in the file. */
-export function drawnUnder(items: readonly TimelineItem[], name: string): { itemId: string; id: string; name: string } | undefined {
+/**
+ * The image that Antigravity drew under this name, for a link in the message `messageId`. A machine corrects the ending where
+ * it does not fit what is in the file. The image is the one of the turn of the message, or else one of an earlier turn, and is
+ * read from the record that brought it. Where more than one fits and the whole name does not tell them apart, there is none.
+ */
+export function drawnUnder(all: readonly TimelineItem[], name: string, messageId?: string): { itemId: string; id: string; name: string } | undefined {
+  const { items, brought } = joinHandedOn(all);
   const stem = (file: string) => file.replace(/\.[^.]*$/, "");
-  for (const item of items.toReversed()) {
+  const found: { turn: number; itemId: string; id: string; name: string }[] = [];
+  let turn = 0;
+  let messageTurn: number | undefined;
+  for (const item of items) {
+    if (startsTurn(item)) turn++;
+    if (messageId !== undefined && item.id === messageId && item.kind !== "tool_run") messageTurn = turn;
     if (item.kind !== "tool_run") continue;
     for (const step of item.steps) {
-      const file = step.generatedImage?.handedOn && step.attachments?.find(file => file.kind === "image" && stem(file.name) === stem(name));
-      if (file) return { itemId: itemOfStep(step.id), id: file.id, name: file.name };
+      if (!step.generatedImage?.handedOn) continue;
+      const from = itemOfStep(item.steps.length === 1 ? brought.get(item.id) ?? step.id : step.id);
+      for (const file of step.attachments ?? []) {
+        if (file.kind === "image" && stem(file.name) === stem(name)) found.push({ turn, itemId: from, id: file.id, name: file.name });
+      }
     }
   }
+  const only = (list: typeof found) => {
+    const ids = new Set(list.map(file => `${file.itemId}\n${file.id}`));
+    if (ids.size === 1) return list[0];
+    const whole = list.filter(file => file.name === name);
+    return new Set(whole.map(file => `${file.itemId}\n${file.id}`)).size === 1 ? whole[0] : undefined;
+  };
+  const pick = (list: typeof found) => {
+    const file = only(list);
+    return file && { itemId: file.itemId, id: file.id, name: file.name };
+  };
+  if (messageId === undefined) return pick(found);
+  // A message that is not in the thread has no turn, and so no image.
+  if (messageTurn === undefined) return undefined;
+  const here = found.filter(file => file.turn === messageTurn);
+  // A later turn drew its images after the message was written.
+  return here.length ? pick(here) : pick(found.filter(file => file.turn < messageTurn!));
+}
+
+/** A link of an answer to an image that is no file of Antigravity's folder. The card of a drawing can point to it. */
+export type ReplyImage = { href: string; label: string };
+
+const IMAGE_FILE = /\.(?:png|jpe?g|gif|webp|bmp|avif|heic)$/i;
+/** How Antigravity names what the person gave it. */
+const GIVEN = /^(?:media__|uploaded_)/;
+
+/**
+ * The links to image files in a text, once per file. Addresses of the web, of Antigravity's folder and of what the person gave
+ * are left out: these are no image that was drawn and saved by the agent.
+ */
+export function replyImages(md: string): ReplyImage[] {
+  const out: ReplyImage[] = [];
+  const seen = new Set<string>();
+  for (const [, label = "", href = ""] of withoutCode(md).matchAll(/!?\[([^\]\n]*)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"\n]*")?\s*\)/g)) {
+    const key = imageKey(href);
+    if (key === undefined || seen.has(key)) continue;
+    seen.add(key);
+    out.push({ href, label: label.trim() || key.split("/").at(-1)! });
+  }
+  return out;
+}
+
+const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+/** Code within a paragraph: a run of backticks to the same run, not over an empty line. */
+const CODE_SPAN = /(`+)(?!`)(?:[^\n]|\n(?![ \t]*\n))*?[^`\n]\1(?!`)/g;
+
+/** A reply without its code. A link in a code block or in a code span is an example, and names no file. */
+function withoutCode(md: string): string {
+  if (!md.includes("`") && !md.includes("~~~")) return md;
+  const lines: string[] = [];
+  let fence: { char: string; len: number } | undefined;
+  for (const line of md.replace(/\r\n?/g, "\n").split("\n")) {
+    const mark = FENCE.exec(line);
+    if (fence) {
+      if (mark && mark[1]![0] === fence.char && mark[1]!.length >= fence.len && !mark[2]!.trim()) fence = undefined;
+      lines.push("");
+    } else if (mark && !(mark[1]![0] === "`" && mark[2]!.includes("`"))) {
+      fence = { char: mark[1]![0]!, len: mark[1]!.length };
+      lines.push("");
+    } else lines.push(line);
+  }
+  return lines.join("\n").replace(CODE_SPAN, " ");
+}
+
+/** The file that a link to a saved image names, the same however it is written; nothing for any other link. */
+function imageKey(href: string): string | undefined {
+  if (/^[a-z][\w+.-]*:/i.test(href) && !/^file:/i.test(href)) return undefined;
+  let path: string;
+  try {
+    path = decodeURIComponent(href.replace(/[?#].*$/, ""));
+  } catch {
+    return undefined;
+  }
+  path = path.replace(/^file:\/\//i, "").replace(/^(?:\.\/)+/, "").replace(/^\[scratch\]\//i, "");
+  if (/^\[antigravity\](?:\/|$)/i.test(path)) return undefined;
+  const file = path.split("/").at(-1) ?? "";
+  return IMAGE_FILE.test(file) && !GIVEN.test(file) ? path : undefined;
+}
+
+/**
+ * For each card of an image that was handed on and brought nothing, the image links of the answers after it in its turn. A
+ * turn with more than one such card gives them none: nothing says which link is whose.
+ */
+function imagesInReply(items: readonly TimelineItem[]): ReadonlyMap<string, ReplyImage[]> {
+  const out = new Map<string, ReplyImage[]>();
+  let cards: string[] = [];
+  let links: ReplyImage[] = [];
+  const close = () => {
+    if (cards.length === 1) out.set(cards[0]!, links);
+    cards = [];
+    links = [];
+  };
+  for (const item of items) {
+    if (startsTurn(item)) close();
+    if (item.kind === "tool_run") {
+      const step = item.steps.find(entry => entry.generatedImage);
+      if (step?.generatedImage?.handedOn && step.status === "ok" && !step.attachments?.length) cards.push(item.id);
+    } else if (item.kind === "assistant" && cards.length) {
+      for (const link of replyImages(item.md)) {
+        if (!links.some(known => imageKey(known.href) === imageKey(link.href))) links.push(link);
+      }
+    }
+  }
+  close();
+  return out;
 }
 
 /** The images of the turn that goes on that were handed on and have not come yet. */
@@ -194,6 +316,7 @@ export function stopTaken(items: readonly TimelineItem[]): boolean {
  */
 export function timelineRows(all: readonly TimelineItem[], working: boolean): TimelineRow[] {
   const { items, retried, brought } = joinHandedOn(all);
+  const inReply = imagesInReply(items);
   const rows: TimelineRow[] = [];
   const lastTurn = working ? items.findLastIndex(startsTurn) : items.length;
   let run: (ToolCall | ThoughtPart)[] = [];
@@ -249,7 +372,8 @@ export function timelineRows(all: readonly TimelineItem[], working: boolean): Ti
         closeChanges();
         inTurn = index > lastTurn;
         rows.push({ kind: "drawing", id: item.id, step: drawing, turn: inTurn, ...(retried.has(item.id) && { retried: true }),
-          ...(brought.has(item.id) && { broughtBy: brought.get(item.id)! }) });
+          ...(brought.has(item.id) && { broughtBy: brought.get(item.id)! }),
+          ...((inReply.get(item.id)?.length ?? 0) > 0 && { inReply: inReply.get(item.id)! }) });
         return;
       }
       const edits = item.steps.flatMap(step => step.diff

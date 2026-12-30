@@ -694,7 +694,7 @@ dependencies = [
 
 [[package]]
 name = "bosun-client-core"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "base64 0.22.1",
  "bosun-crypto",
@@ -732,7 +732,7 @@ dependencies = [
 
 [[package]]
 name = "bosun-crypto"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "base64 0.22.1",
  "blake2",
@@ -755,7 +755,7 @@ dependencies = [
 
 [[package]]
 name = "bosun-desktop"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "async-channel",
  "block2 0.6.2",
@@ -785,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "bosun-protocol"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "bosun-crypto",
  "hex",

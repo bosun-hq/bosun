@@ -8,7 +8,7 @@ import { countLines, highlightCode, languageOfPath, runsByLine, type CodeRun } f
 import { copyText, useFlash } from "../markdown/CodeBlock.tsx";
 import { MessageLinksContext, type MessageLinks } from "../markdown/context.ts";
 import { isApple, isShortcut, shortcutHint } from "../state/shortcuts.ts";
-import { usePicture, type Picture } from "../state/pictures.ts";
+import { forgetPicture, keptPicture, usePicture } from "../state/pictures.ts";
 import { Icon } from "./Icon.tsx";
 import { ActionButton, Button, Spinner } from "./kit.tsx";
 import { Lightbox } from "./Lightbox.tsx";
@@ -139,24 +139,80 @@ function Failed({ message, retry, again }: { message: string; retry: boolean; ag
   );
 }
 
-function ImagePreview({ source, threadId, asked: { path }, reachable, onEdit, onClose }: PreviewProps) {
+/**
+ * A file of the project can be replaced under the same path, so each time the person asks for it is a read of its own.
+ * Pictures that messages hold do not change, and keep their one read.
+ */
+const askedReads = new WeakMap<Asked, number>();
+let lastAsk = 0;
+function readOf(asked: Asked): number {
+  let read = askedReads.get(asked);
+  if (read === undefined) askedReads.set(asked, read = ++lastAsk);
+  return read;
+}
+
+/**
+ * The newest read of each project picture that was shown, so that it can stand in while the computer is out of reach.
+ * Only a few are remembered, and one is forgotten as soon as its picture is let go: trimmed, replaced, or all at sign-out.
+ */
+const LATEST = 16;
+const latest = new Map<string, string>();
+function latestOf(base: string): string | undefined {
+  for (const [path, key] of latest) if (!keptPicture(key)) latest.delete(path);
+  return latest.get(base);
+}
+function showLatest(base: string, key: string): void {
+  const before = latestOf(base);
+  latest.delete(base);
+  latest.set(base, key);
+  if (before && before !== key) forgetPicture(before);
+  for (const [path, old] of latest) {
+    if (latest.size <= LATEST) break;
+    latest.delete(path);
+    forgetPicture(old);
+  }
+}
+
+function ImagePreview({ source, threadId, asked, reachable, onEdit, onClose }: PreviewProps) {
+  const { path } = asked;
   const box = useRef<HTMLDivElement>(null);
-  const [open, setOpen] = useState<Picture>();
-  const state = usePicture(box, `${threadId}\nproject\n${path}`, path, () => source.readProjectImage!(threadId, path), String(reachable));
-  const picture = state.phase === "ready" ? state.picture : undefined;
+  const base = `${threadId}\nproject\n${path}`;
+  const key = `${base}\nread ${readOf(asked)}`;
+  /** The read whose picture is open large. A newer read closes it. */
+  const [open, setOpen] = useState<string>();
+  const state = usePicture(box, key, path, () => source.readProjectImage!(threadId, path), String(reachable));
+  const fresh = state.phase === "ready" ? state.picture : undefined;
+
+  // Once this read is shown, it is the version of the path, and the one before goes.
+  useEffect(() => { if (fresh) showLatest(base, key); }, [fresh, base, key]);
+  // A read that was left before it was shown goes too, also when it answers late. Remounting in place keeps it.
+  const here = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    here.current = key;
+    return () => {
+      here.current = undefined;
+      setTimeout(() => { if (here.current !== key && latest.get(base) !== key) forgetPicture(key); }, 0);
+    };
+  }, [base, key]);
+
+  // Out of reach, the last version that was read is better than nothing, and it says what it is.
+  const shown = latestOf(base);
+  const stale = !fresh && !reachable && shown && shown !== key ? keptPicture(shown) : undefined;
+  const picture = fresh ?? stale;
   return (
     <>
-      <Head path={path} onEdit={onEdit} onClose={onClose} {...(picture ? { badge: `${picture.width}×${picture.height}`, save: () => saveBlob(source, nameOf(path), picture.blob) } : {})} />
+      <Head path={path} onEdit={onEdit} onClose={onClose} {...(picture ? { badge: `${picture.width}×${picture.height}${stale ? " · 此前读取" : ""}`, save: () => saveBlob(source, nameOf(path), picture.blob) } : {})} />
       <div ref={box} className="file-preview__body">
-        {state.phase === "loading" && <Loading />}
-        {state.phase === "error" && <Failed {...state} />}
+        {stale && <p className="file-preview__note" data-testid="file-preview-stale" role="status">现在读不到这台电脑，下面是此前读到的版本，可能不是最新</p>}
+        {!stale && state.phase === "loading" && <Loading />}
+        {!stale && state.phase === "error" && <Failed message={state.message} retry={state.retry} again={state.again} />}
         {picture && (
-          <button type="button" className="file-preview__image" aria-label={`查看大图 ${path}`} data-testid="file-preview-open-lightbox" onClick={() => setOpen(picture)}>
+          <button type="button" className="file-preview__image" aria-label={`查看大图 ${path}`} data-testid="file-preview-open-lightbox" onClick={() => setOpen(key)}>
             <img src={picture.url} alt={nameOf(path)} draggable={false} />
           </button>
         )}
       </div>
-      {open && <Lightbox shown={[{ id: path, name: nameOf(path), picture: open }]} at={0} source={source} onClose={() => setOpen(undefined)} />}
+      {picture && open === key && <Lightbox shown={[{ id: path, name: nameOf(path), picture }]} at={0} source={source} onClose={() => setOpen(undefined)} />}
     </>
   );
 }

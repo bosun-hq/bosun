@@ -16,11 +16,15 @@ export function glideToEnd(el: HTMLElement, onEnd: () => void): (() => void) | u
   if (way < 2 || still()) return;
   const lasts = SHORTEST_MS + (LONGEST_MS - SHORTEST_MS) * (way / (el.clientHeight * MOST_SCREENS));
   let began: number | undefined;
+  let before = 1;
   let frame = requestAnimationFrame(function step(now) {
     began ??= now;
     const left = 1 - Math.min(1, (now - began) / lasts);
-    // What is left of the way, not a place: the end can move.
-    el.scrollTop = end() - way * left ** 3;
+    // A share of the way that is left from here. What was sent can come in, and the input can shrink, after the start:
+    // a way that was measured before that would first throw the view back or ahead.
+    const rest = Math.min(end() - el.scrollTop, el.clientHeight * MOST_SCREENS);
+    el.scrollTop = end() - rest * (left / before) ** 3;
+    before = left;
     if (left > 0) frame = requestAnimationFrame(step);
     else onEnd();
   });

@@ -138,3 +138,160 @@ describe("switching the model", () => {
     expect(buildModelChoice(catalog, "a").effort).toBe("medium");
   });
 });
+
+describe.each([390, 1280])("another runtime of a session at %ipx", width => {
+  const codex: Model[] = [{ id: "sol", label: "Sol", default: true, efforts: ALL.slice(0, 4), defaultEffort: "medium" }, { id: "luna", label: "Luna", efforts: ALL.slice(0, 3) }];
+  const LITE: Model = { id: "lite", label: "Lite", noEfforts: true };
+  const both = () => {
+    const machine = machineWith("codex", codex);
+    return { ...machine, runtimes: machine.runtimes.map(r => (r.id === "agy" ? { ...r, login: "logged_in", healthy: true, models: [NEON, CARBON, LITE] } : r)) } as typeof machine;
+  };
+  const SOL = { runtimeId: "codex", runtime: "Codex", model: "sol", effort: "medium" } as ModelChoice;
+  const start = (more: { running?: boolean; inThread?: boolean; onSelect?: (choice: ModelChoice) => void | Promise<void> } = {}) => {
+    localStorage.clear();
+    Object.defineProperty(window, "innerWidth", { value: width, writable: true, configurable: true });
+    const onSelect = vi.fn(more.onSelect ?? (async () => {}));
+    const machine = both();
+    const picker = (value: ModelChoice, running = more.running ?? false) =>
+      <ModelPicker machine={machine} value={value} inThread={more.inThread ?? true} running={running} onSelect={onSelect} />;
+    const view = render(picker(SOL));
+    fireEvent.click(screen.getByTestId("model-trigger"));
+    return { onSelect, update: (value: ModelChoice, running?: boolean) => view.rerender(picker(value, running)) };
+  };
+  const tab = (id: string) => fireEvent.click(screen.getByTestId(`model-runtime:${id}`));
+  const pick = (id: string) => fireEvent.click(screen.getByTestId(`model-option:${id}`));
+  const checked = () => screen.queryByRole("option", { selected: true })?.textContent ?? "";
+
+  it("takes a model and its level in one go, and hands both on when it is confirmed", async () => {
+    const { onSelect, update } = start();
+    tab("agy");
+    pick("carbon");
+    expect(screen.getByTestId("model-list")).toBeInTheDocument();
+    expect(checked()).toContain("Carbon");
+    expect(screen.getAllByTestId(/^model-effort:/).map(level => level.textContent)).toEqual(["低", "中", "高"]);
+    fireEvent.keyDown(slider()!, { key: "End" });
+    expect(slider()).toHaveAttribute("aria-valuetext", "高");
+    // Nothing is changed before that, and the trigger says so.
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(screen.getByTestId("model-trigger")).toHaveTextContent("Sol");
+    fireEvent.click(screen.getByTestId("model-switch-confirm"));
+    const wanted = { runtimeId: "agy", runtime: "Antigravity", model: "carbon", effort: "high" } as ModelChoice;
+    expect(onSelect.mock.calls).toEqual([[wanted]]);
+    update(wanted);
+    await waitFor(() => expect(screen.queryByTestId("model-switch-confirm")).toBeNull());
+    fireEvent.click(screen.getByTestId("model-trigger"));
+    expect(checked()).toContain("Carbon");
+    expect(slider()).toHaveAttribute("aria-valuetext", "高");
+    // Back to Codex with what it ran with.
+    tab("codex");
+    expect(checked()).toContain("Sol");
+    expect(slider()).toHaveAttribute("aria-valuetext", "中");
+    fireEvent.click(screen.getByTestId("model-switch-confirm"));
+    expect(onSelect).toHaveBeenLastCalledWith(SOL);
+  });
+
+  it("offers no level for a model that has none, and never asks to pick a model first", () => {
+    start();
+    tab("agy");
+    expect(checked()).toContain("Neon");
+    expect(slider()).not.toBeNull();
+    pick("lite");
+    expect(slider()).toBeNull();
+    expect(screen.getByTestId("model-no-effort")).toHaveTextContent("Lite 没有思考强度可调");
+    pick("neon");
+    expect(slider()).toHaveAttribute("aria-valuetext", "高");
+  });
+
+  it("keeps an unconfirmed pick in sight after it was closed, until it is cancelled", () => {
+    const { onSelect } = start();
+    tab("agy");
+    pick("carbon");
+    if (width < 600) fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+    else fireEvent.mouseDown(document.body);
+    expect(screen.getByTestId("model-trigger")).toHaveTextContent("Sol 中待确认");
+    fireEvent.click(screen.getByTestId("model-trigger"));
+    expect(checked()).toContain("Carbon");
+    fireEvent.click(screen.getByTestId("model-switch-cancel"));
+    expect(checked()).toContain("Sol");
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it("waits for the end of a running turn, and says so", () => {
+    const { onSelect, update } = start({ running: true });
+    tab("agy");
+    pick("carbon");
+    expect(screen.getByTestId("model-switch")).toHaveTextContent("这一轮结束后才能换到 Antigravity");
+    expect(screen.getByTestId("model-switch-confirm")).toBeDisabled();
+    update(SOL, false);
+    fireEvent.click(screen.getByTestId("model-switch-confirm"));
+    expect(onSelect).toHaveBeenCalledTimes(1);
+  });
+
+  it("tells why the machine refused, and keeps the pick", async () => {
+    start({ onSelect: () => Promise.reject(Object.assign(new Error("no"), { code: "busy" })) });
+    tab("agy");
+    pick("carbon");
+    fireEvent.click(screen.getByTestId("model-switch-confirm"));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("还没有处理完，结束后再换到 Antigravity"));
+    expect(checked()).toContain("Carbon");
+    expect(screen.getByTestId("model-switch-confirm")).toBeEnabled();
+  });
+
+  it("applies the last of several quick picks, also when the first one fails or its report comes late", async () => {
+    const answers: { resolve: () => void; reject: (cause: Error) => void }[] = [];
+    const { onSelect, update } = start({ onSelect: () => new Promise<void>((resolve, reject) => answers.push({ resolve, reject })) });
+    pick("luna");
+    pick("sol");
+    pick("luna");
+    fireEvent.keyDown(slider()!, { key: "End" });
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    answers[0]!.reject(new Error("lost"));
+    await waitFor(() => expect(onSelect).toHaveBeenCalledTimes(2));
+    expect(onSelect).toHaveBeenLastCalledWith(expect.objectContaining({ model: "luna", effort: "high" }));
+    // An older state of the thread arrives in between.
+    update({ ...SOL, effort: "low" });
+    expect(checked()).toContain("Luna");
+    expect(slider()).toHaveAttribute("aria-valuetext", "高");
+    answers[1]!.resolve();
+    update({ ...SOL, model: "luna", effort: "high" });
+    await waitFor(() => expect(checked()).toContain("Luna"));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("keeps a pick for another runtime while an earlier change is still being saved", async () => {
+    let saved = () => {};
+    const { onSelect } = start({ onSelect: () => new Promise<void>(resolve => { saved = resolve; }) });
+    pick("luna");
+    tab("agy");
+    pick("neon");
+    pick("carbon");
+    expect(checked()).toContain("Carbon");
+    saved();
+    await waitFor(() => expect(screen.getByTestId("model-switch-confirm")).toBeEnabled());
+    expect(checked()).toContain("Carbon");
+    fireEvent.click(screen.getByTestId("model-switch-confirm"));
+    expect(onSelect).toHaveBeenLastCalledWith(expect.objectContaining({ runtimeId: "agy", model: "carbon" }));
+    expect(screen.getByTestId("model-switch-confirm")).toHaveTextContent("切换中…");
+    expect(screen.getByTestId("model-option:neon")).toBeDisabled();
+  });
+
+  it("is taken at once in a new session, with a level picked right after it", async () => {
+    const answers: (() => void)[] = [];
+    const { onSelect, update } = start({ inThread: false, onSelect: () => new Promise<void>(resolve => answers.push(resolve)) });
+    tab("agy");
+    pick("carbon");
+    fireEvent.keyDown(slider()!, { key: "End" });
+    // The new runtime is reported before the answer to the change.
+    update({ runtimeId: "agy", runtime: "Antigravity", model: "carbon" });
+    expect(slider()).toHaveAttribute("aria-valuetext", "高");
+    answers[0]!();
+    await waitFor(() => expect(onSelect).toHaveBeenCalledTimes(2));
+    expect(onSelect).toHaveBeenLastCalledWith({ runtimeId: "agy", runtime: "Antigravity", model: "carbon", effort: "high" });
+  });
+});
+
+it("names a model that left the list instead of asking for one", () => {
+  open(1280, "agy", [NEON, CARBON], { model: "gone" });
+  expect(screen.getByTestId("model-no-effort")).toHaveTextContent("gone 不在这台机器的模型列表里");
+  expect(screen.queryByRole("option", { selected: true })).toBeNull();
+});

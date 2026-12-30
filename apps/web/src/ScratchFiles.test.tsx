@@ -1,10 +1,11 @@
 // The files that a thread without a project made, opened from its messages.
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { DemoDataSource, toolRunOf, type ThreadSnapshot } from "@bosun/client-core";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { DemoDataSource, toolRunOf, type ThreadSnapshot, type TimelineItem } from "@bosun/client-core";
 import { ProtocolError } from "@bosun/protocol";
 import { App } from "./App.tsx";
 import { clearPictures } from "./state/pictures.ts";
+import { NO_PROJECT_TERMINAL } from "./state/terminals.ts";
 
 const PNG = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="), c => c.charCodeAt(0));
 const THREAD = "thr_web_push";
@@ -133,4 +134,49 @@ it("the link to an image that Antigravity drew opens the image of the thread, an
   for (const label of ["没有收下的", "上一级", "原来的路径"]) expect(screen.getByText(label).closest("button, a[href]")).toBeNull();
   expect(readFile).not.toHaveBeenCalled();
   expect(readProjectImage.mock.calls.map(([, path]) => path)).not.toContainEqual(expect.stringContaining("apple"));
+});
+
+it("the entries to the bottom panel of a thread without a project say that it only shows what the agent ran", () => {
+  render(<App initialSource={source} />);
+  fireEvent.click(screen.getByTestId(`thread-row:${THREAD}`));
+  const input = screen.getByTestId("composer-input") as HTMLTextAreaElement;
+  fireEvent.focus(input);
+  fireEvent.change(input, { target: { value: "/ter", selectionStart: 4 } });
+  expect(screen.getByTestId("composer-menu-cmd:terminal").textContent).toContain("无项目会话不能打开交互终端");
+  fireEvent.change(input, { target: { value: "", selectionStart: 0 } });
+  fireEvent.click(screen.getByTestId("desktop-search-btn"));
+  fireEvent.change(screen.getByTestId("command-palette-input"), { target: { value: "命令记录" } });
+  const entry = screen.getByTestId("palette:command:toggle-terminal");
+  expect(entry.textContent).toContain("查看命令记录");
+  expect(entry.textContent).not.toContain("打开终端");
+  fireEvent.click(entry);
+  expect(screen.getByTestId("terminal-unavailable").textContent).toBe(NO_PROJECT_TERMINAL);
+  expect(screen.queryByTestId("terminal-add")).toBeNull();
+  expect(screen.getByTestId("terminal-log")).toBeInTheDocument();
+});
+
+it("an old drawing that brought nothing points to the image that the answer of its turn saved, as the answer opens it", async () => {
+  const snap = (source as unknown as { threadsMap: Map<string, ThreadSnapshot> }).threadsMap.get(THREAD)!;
+  snap.summary.running = false;
+  snap.items.push(
+    { kind: "user", id: "itm_ask_poster", ts: Date.now(), md: "画一张海报" } as unknown as TimelineItem,
+    // As v0.1.11 recorded it: the call ended empty, and the retry has no ID that ties it to the call.
+    toolRunOf({ item: "itm_old_draw", kind: "tool_call", status: "completed", data: {
+      server: "agy", name: "invoke_subagent", input: { TypeName: "image-generator" }, output: null,
+    } }, Date.now())!,
+    toolRunOf({ item: "itm_retry", kind: "tool_call", status: "completed", data: { server: "agy", name: "send_message", input: { Message: "again" }, output: null } }, Date.now())!,
+    { kind: "assistant", id: "itm_final_poster", ts: Date.now(), streaming: false,
+      md: "[海报](file://[scratch]/output/final.png) [提示词](file://[scratch]/output/prompt.txt)" },
+  );
+  const readProjectImage = vi.fn(async (_thread: string, _path: string) => PNG);
+  Object.assign(source, { readProjectImage, readAttachment: vi.fn(async () => PNG) });
+  render(<App initialSource={source} />);
+  fireEvent.click(screen.getByTestId(`thread-row:${THREAD}`));
+  const card = await screen.findByTestId("generated-image-reply:itm_old_draw:0");
+  await waitFor(() => expect(within(card).getByRole("button", { name: "查看图片 海报" })).toBeInTheDocument());
+  expect(card.textContent).toBe("回复里的图片：海报");
+  expect(screen.getByTestId("generated-image:itm_old_draw:0").textContent).not.toContain("没有收到图片");
+  fireEvent.click(within(card).getByText("海报").closest("button")!);
+  await screen.findByTestId("file-preview-open-lightbox");
+  expect(readProjectImage).toHaveBeenCalledWith(THREAD, "output/final.png");
 });

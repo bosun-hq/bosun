@@ -102,8 +102,9 @@ button.work-line[aria-expanded="true"]:not([data-thought]) { background: var(--f
 .work-tile[data-empty] { background: none; }
 
 .work-detail { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin: 0 10px 6px 34px; animation: bosun-fade-in 220ms var(--ease-out); }
-.work-command { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.work-command code { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--description); font-family: var(--font-mono); font-size: 12px; line-height: 16px; }
+.work-command { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+/* The row above has it on one line. Opened, all of it is there, as it was typed. */
+.work-command code { flex: 1; min-width: 0; max-height: 240px; overflow-y: auto; padding-block: 5px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--description); font-family: var(--font-mono); font-size: 12px; line-height: 16px; }
 .work-copy { display: inline-flex; align-items: center; justify-content: center; gap: 4px; flex-shrink: 0; width: 78px; height: 26px; border-radius: 6px; color: var(--description); font-size: 12px; line-height: 16px; }
 .work-copy:hover { background: var(--fill-weak); }
 .work-copy:active { background: var(--fill); }
@@ -224,6 +225,9 @@ button.work-line[aria-expanded="true"]:not([data-thought]) { background: var(--f
 .work-files .msg-chips { justify-content: flex-start; margin-top: 6px; }
 
 .drawing { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; max-width: 100%; }
+.drawing__note { margin: 0 0 8px; color: var(--description); font-size: 12.5px; line-height: 18px; }
+.reply-picture { margin: 0; max-width: 100%; }
+.reply-picture figcaption { margin-top: 4px; color: var(--description); font-size: 12px; line-height: 16px; }
 .drawing__caption { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; color: var(--description); font-size: 12px; line-height: 16px; }
 .drawing__caption:hover { color: var(--subtitle); }
 .drawing__details { display: flex; flex-direction: column; gap: 4px; max-width: min(480px, 100%); padding: 8px 10px; border-radius: 8px; background: var(--fill-weak); color: var(--subtitle); font-size: 12px; line-height: 18px; overflow-wrap: anywhere; white-space: pre-wrap; animation: bosun-fade-in 180ms var(--ease-out); }

@@ -186,3 +186,16 @@
   margin-top: 2px;
   color: #cc6666;
 }
+
+/* A command keeps its lines and indentation; a long line wraps, and a long script scrolls in its own place. */
+.terminal-log pre.terminal-log__command {
+  margin: 0;
+  max-height: 24em;
+  overflow-y: auto;
+  tab-size: 4;
+}
+
+.terminal-log__note {
+  margin-top: 2px;
+  color: var(--terminal-dim);
+}

@@ -53,6 +53,8 @@ export type LocalCommandCapabilities = {
   stopState?: "running" | "idle" | "omit";
   /** Desktop threads with terminal entry only; never true on iOS or NewThread. */
   canTerminal: boolean;
+  /** The thread has no project, so its bottom panel only lists what the agent ran: no interactive terminal is offered. */
+  terminalHistoryOnly?: boolean;
   /** 派给另一台机器: only a writable, non-scratch thread whose writer advertises `taskOrchestrationV1` (data/dispatch-targets). */
   canDispatch?: boolean;
 };
@@ -710,7 +712,10 @@ export function buildLocalCommands(caps: LocalCommandCapabilities): LocalCommand
     list.push({ id: "stop", name: "stop", command: "/stop", description: "当前没有正在运行的任务", icon: "stopCircle", disabled: true });
   }
   if (caps.canTerminal) {
-    list.push({ id: "terminal", name: "terminal", command: "/terminal", description: "打开或关闭底部终端", icon: "terminal" });
+    list.push({
+      id: "terminal", name: "terminal", command: "/terminal", icon: "terminal",
+      description: caps.terminalHistoryOnly ? "查看智能体运行过的命令（无项目会话不能打开交互终端）" : "打开或关闭底部终端",
+    });
   }
   if (caps.canDispatch) {
     list.push({ id: "dispatch", name: "dispatch", command: "/dispatch", description: "派给另一台机器", icon: "server" });

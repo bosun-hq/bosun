@@ -5,7 +5,7 @@ import { Lightbox } from "../components/Lightbox.tsx";
 import { PictureWait } from "../components/Pictures.tsx";
 import { usePicture, type PictureSource } from "../state/pictures.ts";
 import { drawnImage } from "../files/paths.ts";
-import { MessageLinksContext, useMessageText } from "./context.ts";
+import { MessageItemContext, MessageLinksContext, useMessageText } from "./context.ts";
 import { DrawnImageLink } from "./DrawnImageLink.tsx";
 import { parseWebUrl } from "./web-url.ts";
 
@@ -19,11 +19,15 @@ function reason(src: string): string {
   return `${/^[a-z][a-z0-9+.-]*:/i.test(src.trim()) ? "无法确认的地址" : "相对路径"} · 未加载`;
 }
 
-/** A picture of the thread's project, read from its machine. */
+/**
+ * A picture of the thread's project, read from its machine. A later answer can link to the same path after the file was
+ * replaced, so each message reads it for itself.
+ */
 function ProjectPicture({ from, path, name }: { from: PictureSource; path: string; name: string }) {
   const box = useRef<HTMLSpanElement>(null);
   const [open, setOpen] = useState(false);
-  const state = usePicture(box, `${from.threadId}\nproject\n${path}`, path, () => from.source.readProjectImage!(from.threadId, path), from.reach);
+  const messageId = useContext(MessageItemContext);
+  const state = usePicture(box, `${from.threadId}\nmessage ${messageId ?? ""}\n${path}`, path, () => from.source.readProjectImage!(from.threadId, path), from.reach);
   return (
     <span ref={box} className="pic pic--project" data-state={state.phase} data-testid={`project-picture:${path}`}>
       {state.phase === "ready" ? (

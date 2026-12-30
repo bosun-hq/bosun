@@ -113,7 +113,7 @@ import { isShortcut, type ShortcutId } from "./state/shortcuts.ts";
 import { useWindowStatus } from "./state/useWindowStatus.ts";
 import { PhoneTabPage, type PhoneTab } from "./components/PhonePage.tsx";
 import { TerminalDock } from "./components/TerminalPanel.tsx";
-import { Terminals } from "./state/terminals.ts";
+import { Terminals, withoutProject } from "./state/terminals.ts";
 import { PanelOpenersProvider, RightPanel, type PanelOpeners } from "./components/RightPanel.tsx";
 import {
   activeTab,
@@ -1982,6 +1982,7 @@ function BosunShell({
               : {})}
             detailsOpen={detailsOpen}
             terminalOpen={terminalOpen}
+            terminalHistoryOnly={Boolean(activeThreadSummary && withoutProject(activeThreadSummary))}
             splitOpen={splitOpen}
             canGoBack={historyIdx > 0}
             canGoForward={historyIdx >= 0 && historyIdx < history.length - 1}
@@ -2397,6 +2398,7 @@ function BosunShell({
           threadOpen={desktopRoute === "threads" && Boolean(activeThreadSummary)}
           splitOpen={splitOpen}
           terminalOpen={terminalOpen}
+          terminalHistoryOnly={Boolean(activeThreadSummary && withoutProject(activeThreadSummary))}
           canArchiveCurrent={Boolean(
             desktopRoute === "threads" &&
               activeThreadSummary &&
