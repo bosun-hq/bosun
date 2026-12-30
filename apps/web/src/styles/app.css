@@ -5902,6 +5902,15 @@ button.status-list__line:hover,
   visibility: hidden;
 }
 
+/* The rail is still there to be touched. */
+.bosun-think[data-unset] .bosun-think__rail::before {
+  content: "";
+  position: absolute;
+  inset: 1px 0;
+  border-radius: 2px;
+  background: var(--fill-medium);
+}
+
 .bosun-model-dropped {
   padding: 0 18px 10px;
   font-size: 12.5px;
