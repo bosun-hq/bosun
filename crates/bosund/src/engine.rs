@@ -24051,6 +24051,13 @@ done
             daemon.shared.threads.lock().unwrap().get(&plan_tid).unwrap().mode,
             PermissionMode::AutoEdit
         );
+        // The mode that a plan was approved with is a change like any other.
+        let head = daemon.shared.events.head(&plan_tid).unwrap().unwrap();
+        let log = daemon.shared.events.read_records(&plan_tid, head.epoch, 0, 1024).unwrap();
+        let told: Vec<Value> = log.iter().map(|r| serde_json::from_str::<RecordBody>(&r.payload_json).unwrap())
+            .filter(|r| r.kind == "notice" && r.data["code"] == "settings_changed").map(|r| r.data).collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!((&told[0]["from"]["mode"], &told[0]["mode"]), (&json!("approval_required"), &json!("auto_edit")));
 
         // Replay the identical plan approval with a new command id -> rejected `already_resolved`,
         // 0 additional runtime stdin responses, and mode unchanged!

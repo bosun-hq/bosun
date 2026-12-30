@@ -498,7 +498,7 @@ async fn handle_thread_create(
     if shared.cannot_run(parsed.runtime).await {
         return session.send_rejected(shared, sender, cmd_id, "runtime_unavailable");
     }
-    match RunSettings::default().patched(body, &shared.models_of(parsed.runtime)) {
+    match RunSettings::default().patched(body, parsed.runtime, &shared.models_of(parsed.runtime)) {
         Ok(settings) => (parsed.model, parsed.effort) = (settings.model, settings.effort),
         Err(reason) => return session.send_rejected(shared, sender, cmd_id, reason),
     }
@@ -1431,16 +1431,7 @@ async fn handle_approve(
             if res.decision == ApprovalChoice::ApproveOnce {
                 if let Some(eff_mode) = res.effective_mode {
                     let applied = shared.permissions.set_thread_mode(&parsed.thread, eff_mode);
-                    {
-                        let mut threads = shared.threads.lock().unwrap();
-                        if let Some(st) = threads.get_mut(&parsed.thread) {
-                            st.mode = applied;
-                        }
-                    }
-                    if let Some((adapter, _)) = shared.supervisor.get_adapter(&parsed.thread).await {
-                        adapter.update_mode(applied);
-                    }
-                    emit_thread_header_update(shared, &parsed.thread);
+                    apply_thread_mode(shared, &parsed.thread, applied).await;
                 }
             }
             let reply = build_approve_reply(cmd_id, now_ms, Ok(()), ckpt.as_ref());
@@ -1684,7 +1675,7 @@ async fn handle_thread_settings(
             return session.send_rejected(shared, sender, cmd_id, "unsupported_setting");
         }
         let before = RunSettings::of(st);
-        let settings = match before.patched(body, &shared.models_of(st.runtime)) {
+        let settings = match before.patched(body, st.runtime, &shared.models_of(st.runtime)) {
             Ok(settings) => settings,
             Err(reason) => return session.send_rejected(shared, sender, cmd_id, reason),
         };
@@ -1723,34 +1714,62 @@ async fn handle_thread_settings(
 
     let new_mode = updated_mode.filter(|mode| *mode != mode_before);
     if changed || new_mode.is_some() {
-        let running = active_run.is_some();
-        let mut data = json!({
-            "code": "settings_changed", "model": settings.model, "effort": settings.effort_str(), "fast": settings.fast,
-            "from": { "model": before.model, "effort": before.effort_str(), "fast": before.fast },
-            "running": running,
-        });
-        if let Some(mode) = new_mode {
-            data["mode"] = json!(permission_mode_wire_str(mode));
-            data["from"]["mode"] = json!(permission_mode_wire_str(mode_before));
-        }
-        data["after"] = json!(active_run.or_else(|| shared.events.latest_run(thread).ok().flatten()));
-        let _ = shared.emit_thread_record(
-            thread,
-            &RecordBody {
-                item: gen_id("ntc"),
-                kind: "notice".to_owned(),
-                run: None,
-                ts: Utc::now().timestamp_millis(),
-                status: "completed".to_owned(),
-                data,
-                native: None,
-            },
-        );
+        let mode = new_mode.map(|mode| (mode_before, mode));
+        note_settings_change(shared, thread, &before, &settings, mode, active_run);
     }
 
     let mut extra = Map::new();
     extra.insert("thread".into(), json!(thread));
     session.send_accepted(shared, sender, cmd_id, "applied", extra);
+}
+
+/// Writes into the conversation what changed about a thread, from what and to what. `mode` is the permission mode
+/// before and after, if it changed.
+fn note_settings_change(
+    shared: &EngineShared,
+    thread: &str,
+    before: &RunSettings,
+    settings: &RunSettings,
+    mode: Option<(PermissionMode, PermissionMode)>,
+    active_run: Option<String>,
+) {
+    let mut data = json!({
+        "code": "settings_changed", "model": settings.model, "effort": settings.effort_str(), "fast": settings.fast,
+        "from": { "model": before.model, "effort": before.effort_str(), "fast": before.fast },
+        "running": active_run.is_some(),
+    });
+    if let Some((from, to)) = mode {
+        data["mode"] = json!(permission_mode_wire_str(to));
+        data["from"]["mode"] = json!(permission_mode_wire_str(from));
+    }
+    data["after"] = json!(active_run.or_else(|| shared.events.latest_run(thread).ok().flatten()));
+    let _ = shared.emit_thread_record(
+        thread,
+        &RecordBody {
+            item: gen_id("ntc"),
+            kind: "notice".to_owned(),
+            run: None,
+            ts: Utc::now().timestamp_millis(),
+            status: "completed".to_owned(),
+            data,
+            native: None,
+        },
+    );
+}
+
+/// Takes over the mode that a person gave a thread, in the running session, the header and the conversation.
+async fn apply_thread_mode(shared: &EngineShared, thread: &str, mode: PermissionMode) {
+    let changed = shared.threads.lock().unwrap().get_mut(thread).and_then(|st| {
+        let before = std::mem::replace(&mut st.mode, mode);
+        (before != mode).then(|| (before, RunSettings::of(st), st.active_run.clone()))
+    });
+    if let Some((adapter, _)) = shared.supervisor.get_adapter(thread).await {
+        adapter.update_mode(mode);
+    }
+    emit_thread_header_update(shared, thread);
+    if let Some((before, settings, active_run)) = changed {
+        note_settings_change(shared, thread, &settings, &settings, Some((before, mode)), active_run);
+    }
 }
 
 async fn handle_thread_runtime_switch(
@@ -1823,7 +1842,7 @@ async fn handle_thread_runtime_switch(
         return session.send_rejected(shared, sender, cmd_id, "runtime_unavailable");
     }
 
-    match RunSettings::default().patched(body, &shared.models_of(parsed.runtime)) {
+    match RunSettings::default().patched(body, parsed.runtime, &shared.models_of(parsed.runtime)) {
         Ok(settings) => (parsed.effort, parsed.model) = (settings.effort_str(), settings.model),
         Err(_) => return session.send_rejected(shared, sender, cmd_id, "unsupported_target"),
     }
@@ -2958,13 +2977,7 @@ async fn handle_permission_command(
         match resp {
             PermissionCommandResponse::Permission(PermissionResult::Mode { mode }) => {
                 if let Some(tid) = body.get("thread").and_then(Value::as_str) {
-                    if let Some(st) = shared.threads.lock().unwrap().get_mut(tid) {
-                        st.mode = *mode;
-                    }
-                    if let Some((adapter, _)) = shared.supervisor.get_adapter(tid).await {
-                        adapter.update_mode(*mode);
-                    }
-                    emit_thread_header_update(shared, tid);
+                    apply_thread_mode(shared, tid, *mode).await;
                     if *mode == PermissionMode::FullAccess {
                         let _ = shared
                             .interactions

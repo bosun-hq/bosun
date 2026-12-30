@@ -323,7 +323,7 @@ export function defaultEffortForModel(model: ModelOption | undefined): string | 
 /** A new Codex session starts at medium, whatever its model says. */
 function startingEffort(runtime: RuntimeId, model: ModelOption | undefined): string | undefined {
   const medium = runtime === "codex" && model?.efforts?.some(e => e.id === "medium");
-  return medium ? "medium" : defaultEffortForModel(model);
+  return medium ? "medium" : runtime === "codex" ? defaultEffortForModel(model) : undefined;
 }
 
 export function buildModelChoice(

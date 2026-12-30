@@ -522,7 +522,7 @@ export function ModelPicker({
 
         {/* The level's place stays the same size, so that the list doesn't move when another model is picked. */}
         {levels.length > 0 ? (
-          <ThinkingLevel levels={levels} value={currentEffort} onChange={handleSelectEffort} />
+          <ThinkingLevel levels={levels} value={currentEffort} picked={levels.some(level => level.id === pickedEffort)} onChange={handleSelectEffort} />
         ) : activeCatalog && selectedModel && isOrchestrator(activeCatalog.runtimeId, selectedModel) ? (
           <div className="bosun-think bosun-think--none" data-testid="model-orchestrator">
             <span>规划和执行用哪个模型、各用多少强度，请在那台机器的 agy 里用 /model 设置。Antigravity 没有让 Bosun 读取或修改它们。</span>

@@ -160,7 +160,7 @@ export function ModelSheet({
                       background: isSelected ? "var(--fill-weak)" : "transparent",
                     }}
                     onClick={() => {
-                      onSelect(buildModelChoice(activeCatalog, model.id, currentEffort));
+                      onSelect(buildModelChoice(activeCatalog, model.id, value?.runtimeId === activeCatalog.runtimeId ? value.effort : undefined));
                       onClose();
                     }}
                   >

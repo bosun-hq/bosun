@@ -5,6 +5,8 @@ export interface ThinkingLevelProps {
   levels: readonly { id: string; label: string }[];
   /** None while the agent decides, and does not say what it takes. */
   value: string | undefined;
+  /** False while `value` is only what the model takes by default. */
+  picked: boolean;
   /** Called once per choice: when a drag ends, or for each key. */
   onChange: (id: string) => void;
 }
@@ -34,7 +36,7 @@ const RAIL = { side: 28, bottom: 62, wave: 64 };
 const partOf = (index: number, count: number) => (index + 1) / count;
 
 /** The thinking level of a model: a slider with a wave for its rail. Nothing is redrawn once the wave rests. */
-export function ThinkingLevel({ levels, value, onChange }: ThinkingLevelProps) {
+export function ThinkingLevel({ levels, value, picked, onChange }: ThinkingLevelProps) {
   const [dragged, setDragged] = useState<string | null>(null);
   const shown = dragged ?? value;
   const set = levels.findIndex(l => l.id === shown);
@@ -171,7 +173,7 @@ export function ThinkingLevel({ levels, value, onChange }: ThinkingLevelProps) {
     press.current = null;
     setDragged(null);
     wake(Math.max(0, levels.findIndex(l => l.id === (id ?? value))));
-    if (id && id !== value) onChange(id);
+    if (id && (id !== value || !picked)) onChange(id);
   };
 
   const onKeyDown = (e: React.KeyboardEvent) => {
@@ -189,7 +191,7 @@ export function ThinkingLevel({ levels, value, onChange }: ThinkingLevelProps) {
       <div className="bosun-think__text">
         <span className="bosun-think__title">思考强度</span>
         <span className="bosun-think__level" data-testid="model-effort-label">{label}</span>
-        <span className="bosun-think__note">{shown === undefined ? "没有选过，由智能体自己决定" : NOTES[shown]}</span>
+        <span className="bosun-think__note">{shown === undefined ? "没有选过，由智能体自己决定" : dragged === null && !picked ? "没有选过，这是模型的默认强度" : NOTES[shown]}</span>
       </div>
       <div
         className="bosun-think__slider"

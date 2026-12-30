@@ -32,6 +32,85 @@ done
     }
 }
 
+/// What the thread changed to and from, in the order of the conversation.
+fn changes(f: &Fixture) -> Vec<Value> {
+    f.of_kind("notice").into_iter().filter(|r| r.data["code"] == "settings_changed").map(|r| r.data).collect()
+}
+
+#[tokio::test]
+async fn a_level_that_nobody_picked_is_neither_sent_nor_taken_along() {
+    let mut f = Fixture::agy(r#"end ;;
+    *'"method":"session/set_config_option"'*) say "$line" >> "$dir/set"
+      field() { say "$line" | sed -n 's/.*"'"$1"'":"\([^"]*\)".*/\1/p'; }
+      if [ "$(field configId)" = model ]; then model=$(field value); else level=$(field value); fi
+      option() { printf '{"id":"%s","type":"select","currentValue":"%s","options":[%s]}' "$1" "$2" "$3"; }
+      reply '{"configOptions":['"$(option model "$model" '{"value":"neon"},{"value":"carbon"}'),$(option thought_level "${level:-high}" '{"value":"low"},{"value":"high"}')"']}'"#).await;
+    let models: Vec<crate::protocol::RuntimeModel> = serde_json::from_value(json!([
+        { "id": "neon", "label": "Neon", "default": true, "efforts": ["low", "high", "xhigh"], "defaultEffort": "high" },
+        { "id": "carbon", "label": "Carbon", "efforts": ["low", "high"] },
+    ])).unwrap();
+    {
+        let mut runtimes = f.daemon.shared.cached_runtimes.lock().unwrap();
+        *runtimes = fixture_v1_runtimes();
+        runtimes.iter_mut().find(|r| r.id == RuntimeId::Agy).unwrap().summary.models = Some(models);
+    }
+    let thread = f.thread.clone();
+    let settings = |body: Value| {
+        let mut command = json!({ "op": "thread_settings", "thread": thread });
+        command.as_object_mut().unwrap().extend(body.as_object().unwrap().clone());
+        command
+    };
+    let set = |f: &Fixture| -> Vec<(String, String)> {
+        std::fs::read_to_string(f.tmp.path().join("set")).unwrap_or_default().lines().map(|line| {
+            let params = serde_json::from_str::<Value>(line).unwrap()["params"].clone();
+            (params["configId"].as_str().unwrap().to_owned(), params["value"].as_str().unwrap().to_owned())
+        }).filter(|(id, _)| id != "mode").collect()
+    };
+    for (at, (model, sent)) in [("neon", "neon"), ("carbon", "carbon")].into_iter().enumerate() {
+        let reply = f.command(settings(json!({ "model": model }))).await;
+        assert_eq!(reply["outcome"], "accepted", "{reply}");
+        f.send("go").await;
+        assert_eq!(f.ended(at + 1).await.status, "completed");
+        let set = set(&f);
+        assert_eq!(set.last().unwrap(), &("model".to_owned(), sent.to_owned()));
+        assert!(set.iter().all(|(id, _)| id == "model"), "{set:?}");
+    }
+    assert_eq!(changes(&f).last().unwrap()["effort"], Value::Null);
+    // One that was picked is sent, and goes along.
+    f.command(settings(json!({ "effort": "low" }))).await;
+    f.command(settings(json!({ "model": "neon" }))).await;
+    f.send("go").await;
+    f.ended(3).await;
+    assert_eq!(set(&f).last().unwrap(), &("thought_level".to_owned(), "low".to_owned()));
+    let last = changes(&f).pop().unwrap();
+    assert_eq!((&last["model"], &last["effort"], &last["from"]["effort"]), (&json!("neon"), &json!("low"), &json!("low")));
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_change_of_the_permissions_alone_is_told_in_the_conversation() {
+    let mut f = Fixture::agy(r#"while [ ! -e "$dir/go" ]; do sleep 0.05; done; end"#).await;
+    let thread = f.thread.clone();
+    let choose = |mode: &str| json!({ "op": "permission_mode_set", "thread": thread, "mode": mode });
+    f.send("go").await;
+    let run = f.wait(|f| f.row("run", "running")).await.item;
+    for mode in ["auto_edit", "auto_edit"] {
+        let reply = f.command(choose(mode)).await;
+        assert_eq!(reply["outcome"], "accepted", "{reply}");
+    }
+    let told = changes(&f);
+    assert_eq!(told.len(), 1, "the same mode again is no change: {told:?}");
+    assert_eq!((&told[0]["from"]["mode"], &told[0]["mode"]), (&json!("approval_required"), &json!("auto_edit")));
+    assert_eq!((&told[0]["running"], &told[0]["after"]), (&json!(true), &json!(run)));
+    assert_eq!(told[0]["from"]["model"], told[0]["model"]);
+    std::fs::write(f.tmp.path().join("go"), "").unwrap();
+    f.ended(1).await;
+    f.command(choose("approval_required")).await;
+    let told = changes(&f);
+    assert_eq!((&told[1]["from"]["mode"], &told[1]["mode"], &told[1]["running"]), (&json!("auto_edit"), &json!("approval_required"), &json!(false)));
+    f.daemon.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_tool_that_ends_after_its_turn_finishes_its_row() {
     let mut f = Fixture::agy(r#"

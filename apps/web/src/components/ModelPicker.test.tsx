@@ -92,6 +92,38 @@ describe("switching the model", () => {
     expect(screen.queryByTestId("model-effort-dropped")).toBeNull();
   });
 
+  it("does not take a model's own default for a picked level", () => {
+    const haiku = { id: "haiku", label: "Haiku", default: true, noEfforts: true };
+    const { onSelect, update } = open(1280, "agy", [haiku, NEON, CARBON].map((m, i) => ({ ...m, default: i === 0 })), { model: "haiku" });
+    const list = [haiku, { ...NEON, default: false }, CARBON];
+    fireEvent.click(screen.getByTestId("model-option:neon"));
+    const neon = onSelect.mock.calls[0]![0];
+    expect(neon).toEqual({ runtimeId: "agy", runtime: "Antigravity", model: "neon" });
+    update(list, neon);
+    // Its default is in sight, and said to be one.
+    expect(slider()).toHaveAttribute("aria-valuetext", "高");
+    expect(screen.getByText("没有选过，这是模型的默认强度")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("model-option:carbon"));
+    const carbon = onSelect.mock.calls[1]![0];
+    expect(carbon).toEqual({ runtimeId: "agy", runtime: "Antigravity", model: "carbon" });
+    update(list, carbon);
+    expect(slider()).toHaveAttribute("aria-valuetext", "默认");
+    expect(screen.queryByTestId("model-effort-dropped")).toBeNull();
+  });
+
+  it("takes the default along once it was picked", () => {
+    const { onSelect, update } = open(1280, "agy", [NEON, CARBON], { model: "neon" });
+    slider()!.focus();
+    fireEvent.keyDown(slider()!, { key: "ArrowRight" });
+    update([NEON, CARBON], onSelect.mock.calls[0]![0]);
+    fireEvent.keyDown(slider()!, { key: "ArrowLeft" });
+    expect(onSelect.mock.calls[1]![0]).toMatchObject({ model: "neon", effort: "high" });
+    update([NEON, CARBON], onSelect.mock.calls[1]![0]);
+    expect(screen.queryByText("没有选过，这是模型的默认强度")).toBeNull();
+    fireEvent.click(screen.getByTestId("model-option:carbon"));
+    expect(onSelect.mock.calls[2]![0]).toMatchObject({ model: "carbon", effort: "high" });
+  });
+
   it("tells when the next model lacks the picked level", () => {
     const { onSelect, update } = open(1280, "agy", [NEON, CARBON], { model: "neon", effort: "xhigh" });
     fireEvent.click(screen.getByTestId("model-option:carbon"));
