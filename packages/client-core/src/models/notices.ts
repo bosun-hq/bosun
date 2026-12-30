@@ -104,7 +104,7 @@ function agentNotice(code: string): Shown | undefined {
     case "mode_changed":
       return card("warning", `${name} 自行切换了模式`, "Bosun 没有要求这次切换，这一轮已停止。");
     case "rules_changed":
-      return card("warning", "一条适用于此线程的权限规则在这一轮中生效", "这一轮已取消；已经执行的操作无法撤销。");
+      return card("warning", "一条适用于此线程的权限规则在这一轮中生效", `这一轮已取消；已经执行的操作无法撤销。有“每次询问”或“禁止”的规则时 ${name} 不能运行，可以在设置的“权限与 MCP”里查看和撤销。`);
     case "unmediated_action":
       return card("danger", `${name} 报告了未经批准的操作`,
         `它报告的操作与批准的不同，或者询问过的操作未经批准就完成。这台机器上的 Bosun 已停用这个版本的 ${name} CLI。`);

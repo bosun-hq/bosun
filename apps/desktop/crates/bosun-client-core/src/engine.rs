@@ -2307,6 +2307,9 @@ struct EngineData {
     pending_oauth: Option<PendingOAuthSignIn>,
     /// The HTTP session that changes sign-in methods. Lives in memory only.
     login_methods_session: Option<Zeroizing<String>>,
+    /// Whether the page for them is on the screen.
+    login_methods_open: bool,
+    login_link: Option<login_methods::OpenLink>,
     /// Active outgoing secondary-device pairing task (Mac as Joiner).
     active_pairing_join: Option<ActivePairingJoin>,
     /// Active incoming device-approval decision responders (Mac as Sponsor).
@@ -2399,6 +2402,8 @@ struct EngineInner {
     daemon_replacement: tokio::sync::Mutex<()>,
     /// A newer daemon waits for the work of the running one.
     daemon_update_waits: std::sync::atomic::AtomicBool,
+    /// What holds the daemon's socket gives no answer and could not be ended.
+    daemon_is_stuck: std::sync::atomic::AtomicBool,
     tx: broadcast::Sender<AppState>,
     watch_tx: watch::Sender<AppState>,
     direct: broadcast::Sender<DirectEvent>,
@@ -2497,6 +2502,8 @@ impl ClientEngine {
                 switch_answer: None,
                 pending_oauth: None,
                 login_methods_session: None,
+                login_methods_open: false,
+                login_link: None,
                 active_pairing_join: None,
                 machine_invite: None,
                 seen_join_announcements: HashSet::new(),
@@ -2525,6 +2532,7 @@ impl ClientEngine {
                 oauth_returned: Arc::default(),
                 daemon_replacement: tokio::sync::Mutex::default(),
                 daemon_update_waits: Default::default(),
+                daemon_is_stuck: Default::default(),
             tx,
             watch_tx,
             device_removal: Default::default(),
@@ -2909,6 +2917,8 @@ impl ClientEngine {
             switch_answer: None,
             pending_oauth: None,
             login_methods_session: None,
+            login_methods_open: false,
+            login_link: None,
             active_pairing_join: None,
             machine_invite: None,
             seen_join_announcements: HashSet::new(),
@@ -2961,6 +2971,7 @@ impl ClientEngine {
                 oauth_returned: Arc::default(),
                 daemon_replacement: tokio::sync::Mutex::default(),
                 daemon_update_waits: Default::default(),
+                daemon_is_stuck: Default::default(),
                 tx,
                 watch_tx,
                 device_removal: Default::default(),
@@ -7785,6 +7796,7 @@ impl ClientEngine {
             d.pending_account_session = None;
             d.pending_oauth = None;
             d.login_methods_session = None;
+            d.login_link = None;
             if let Some(mut active) = d.active_pairing_join.take() {
                 if let Some(cancel) = active.cancel_tx.take() {
                     let _ = cancel.send(());
@@ -14489,9 +14501,9 @@ fn offered_scopes(data: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Codex takes words with a refusal only for some requests, and then as the next message.
+/// Codex and Antigravity take only a choice. Where the machine can, it sends the words as the next message.
 fn decline_note(data: &Value) -> Option<String> {
-    if data.pointer("/native/provider").and_then(Value::as_str) != Some("codex") {
+    if !matches!(data.pointer("/native/provider").and_then(Value::as_str), Some("codex" | "agy")) {
         return None;
     }
     let next_turn = data.pointer("/action/declineFeedback").and_then(Value::as_str) == Some("next_turn");

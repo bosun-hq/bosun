@@ -136,14 +136,16 @@ describe.skipIf(!hasRustDaemon)("pictures of a Rust daemon", () => {
 
       // Closed and opened again while the storage is still away.
       await daemon.stop("SIGKILL");
+      const tries = () => daemon.log().split("a file did not reach the account yet").length;
+      const before = tries();
       daemon.start();
-      await until(() => daemon.log().split("a file did not reach the account yet").length > 2, 20_000, "another try");
+      await until(() => tries() > before, 20_000, "another try");
       expect(unsent()).toBe(1);
 
       if (outage === "offline") {
         state.down = false;
-        // Somebody presses "try again" on the other device.
-        expect((await fromMachine(client, thread, path)).bytes.equals(bytes)).toBe(true);
+        // Somebody presses "try again" on the other device, more than once, also while the file is on its way.
+        for (let n = 0; n < 4; n++) expect((await fromMachine(client, thread, path)).bytes.equals(bytes)).toBe(true);
       } else {
         await daemon.configureStorage();
         await reconnect(client);

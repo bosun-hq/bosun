@@ -17,8 +17,8 @@ export function approvalOffers(data: Record<string, unknown>): Pick<ApprovalItem
     ...(session ? {} : { onceOnly: true }),
     scopes,
     ...(choices?.includes("cancel") ? { canStopTurn: true as const } : {}),
-    // Codex takes words only for some requests, and then as the next message.
-    ...(native?.provider !== "codex" ? {} : { declineNote: action?.declineFeedback === "next_turn" ? "next_turn" as const : "none" as const }),
+    // Codex and Antigravity take only a choice. Where the machine can, it sends the words as the next message.
+    ...(native?.provider !== "codex" && native?.provider !== "agy" ? {} : { declineNote: action?.declineFeedback === "next_turn" ? "next_turn" as const : "none" as const }),
   };
 }
 

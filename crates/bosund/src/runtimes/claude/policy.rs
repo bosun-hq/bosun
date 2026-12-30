@@ -395,6 +395,47 @@ mod tests {
     }
 
     #[test]
+    fn an_allowed_command_runs_without_a_question_unless_something_else_is_in_it() {
+        let mut s = setup(PermissionMode::ApprovalRequired);
+        let rule = |words: &[&str], effect| {
+            let rule = crate::approvals::RuleInput {
+                target: crate::approvals::RuleTarget::Machine,
+                effect,
+                tool: "Bash".to_owned(),
+                pattern: crate::approvals::RulePattern::ArgvPrefix { argv: words.iter().map(|word| word.to_string()).collect() },
+            };
+            s.ctx.permissions.upsert_rule(rule, None, None, "dev", &words.join("_"), 1).unwrap();
+        };
+        rule(&["pnpm"], RuleEffect::Allow);
+        rule(&["git"], RuleEffect::Allow);
+        rule(&["pnpm", "publish"], RuleEffect::Deny);
+        rule(&["pnpm", "add"], RuleEffect::Ask);
+        for mode in [PermissionMode::ApprovalRequired, PermissionMode::AutoEdit] {
+            s.ctx.mode = mode;
+            let own = mode == PermissionMode::ApprovalRequired;
+            // In automatic mode Claude's own check decides about the rest.
+            let bash = |command: &str| {
+                s.hook("Bash", json!({ "command": command }), json!({ "permission_mode": if own { "default" } else { "auto" } }))
+            };
+            for command in ["pnpm test", "pnpm test && pnpm build"] {
+                assert_eq!(bash(command), "allow", "{mode:?} {command}");
+            }
+            for command in [
+                "pnpm test && rm x", "pnpm test | tee x", "./pnpm test", "git push",
+            ] {
+                assert_eq!(bash(command), if own { "ask" } else { "none" }, "{mode:?} {command}");
+            }
+            // Where a rule denies something, what cannot be read is denied, too.
+            for command in ["pnpm test > /etc/x", "pnpm $(rm x)", "env pnpm test", "bash -c 'pnpm test'"] {
+                assert_eq!(bash(command), "deny", "{mode:?} {command}");
+            }
+            assert_eq!(bash("pnpm publish"), "deny");
+            assert_eq!(bash("pnpm test && pnpm publish"), "deny");
+            assert_eq!(bash("pnpm add x"), "ask");
+        }
+    }
+
+    #[test]
     fn full_access_still_honours_the_persons_rules() {
         let s = setup(PermissionMode::FullAccess);
         for (word, effect) in [("rm", RuleEffect::Deny), ("git", RuleEffect::Ask)] {

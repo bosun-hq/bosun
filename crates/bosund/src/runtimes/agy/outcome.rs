@@ -2,12 +2,12 @@
 
 use serde_json::Value;
 
+use crate::approvals::{PermissionRule, RuleEffect, RulePattern};
 use crate::protocol::RuntimeId;
 use crate::runtimes::codex::failure::public_detail;
 use crate::runtimes::{AdapterError, SessionLoss};
 use crate::thread_ops::{FailureClass, RunFailure};
 
-pub(super) const RULES: &str = "Antigravity cannot enforce Bosun approval rules";
 pub(super) const DRIFT: &str = "Antigravity left its approval mode; the turn was stopped";
 pub(super) const UNMEDIATED: &str =
     "Antigravity reported an action that did not match Bosun's answer to its request";
@@ -21,6 +21,28 @@ pub(super) fn failed(class: FailureClass, retryable: bool, message: impl Into<St
 
 pub(super) fn permission(message: &str) -> AdapterError {
     failed(FailureClass::PermissionError, false, message)
+}
+
+/// Names the rule that keeps the CLI from running, and what the person can do.
+pub(super) fn rules(rules: &[PermissionRule]) -> AdapterError {
+    const SHOWN: usize = 80;
+    let name = rules.first().map_or_else(String::new, |rule| {
+        let effect = if rule.effect == RuleEffect::Deny { "禁止" } else { "每次询问" };
+        let (kind, what) = match &rule.pattern {
+            RulePattern::ArgvPrefix { argv } => ("命令", argv.join(" ")),
+            RulePattern::PathGlob { glob } => ("文件", glob.clone()),
+            RulePattern::McpTool { server, name } => ("工具", format!("{server} / {name}")),
+        };
+        let mut shown: String = what.chars().take(SHOWN).collect();
+        if shown.len() < what.len() {
+            shown.push('…');
+        }
+        let more = if rules.len() > 1 { format!("等 {} 条规则", rules.len()) } else { String::new() };
+        format!("现在有“{effect}”{kind}“{shown}”{more}。")
+    });
+    permission(&format!(
+        "Antigravity 不会在每次操作前都询问，所以有“每次询问”或“禁止”的规则时不能运行。{name}可以在设置的“权限与 MCP”里撤销，或换一个智能体来处理。"
+    ))
 }
 
 pub(super) fn gone() -> AdapterError {

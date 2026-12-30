@@ -713,6 +713,24 @@ pub(crate) fn build_unified_diff(path: &str, kind: &str, old_text: &str, new_tex
 /// Parses shell source into conservative command segments for restrictive `ArgvPrefix` matching,
 /// matching `parseApprovalCommandSegments` in `apps/bosund/src/approval-command-segments.ts`.
 pub(crate) fn parse_shell_command_segments(source: &str) -> Option<Vec<Vec<String>>> {
+    split_shell_commands(source, true)
+}
+
+/// The shell and the script of a command that is no more than `<shell> -c <script>`. Codex runs every command so.
+pub(crate) fn shell_script(source: &str) -> Option<(String, String)> {
+    let mut commands = split_shell_commands(source, false)?;
+    let argv = commands.pop().filter(|_| commands.is_empty())?;
+    shell_script_argv(&argv)
+}
+
+pub(crate) fn shell_script_argv(argv: &[String]) -> Option<(String, String)> {
+    let [shell, flag, script] = argv else { return None };
+    let known = matches!(shell.rsplit('/').next(), Some("sh" | "bash" | "zsh" | "dash" | "ksh"));
+    (known && matches!(flag.as_str(), "-c" | "-lc")).then(|| (shell.clone(), script.clone()))
+}
+
+/// `plain_only` refuses commands that start another one, whose name says nothing about what runs.
+fn split_shell_commands(source: &str, plain_only: bool) -> Option<Vec<Vec<String>>> {
     const MAX_SOURCE_LENGTH: usize = 16_384;
     const MAX_SEGMENTS: usize = 64;
     const MAX_ARGUMENTS: usize = 256;
@@ -763,7 +781,7 @@ pub(crate) fn parse_shell_command_segments(source: &str) -> Option<Vec<Vec<Strin
         }
         let cmd = &argv[0];
         let base = cmd.rsplit('/').next().unwrap_or("");
-        if base.is_empty() || OPAQUE.contains(&base) {
+        if base.is_empty() || (plain_only && OPAQUE.contains(&base)) {
             return false;
         }
         if let Some(eq_idx) = cmd.find('=') {

@@ -156,6 +156,10 @@ export function usageCalendar(machines: readonly Machine[], filter: Selection, n
   });
 }
 
+/** Whether a machine ever reported usage. */
+export const hasUsage = ({ usage }: Machine): boolean =>
+  !!(usage?.history?.days.length || usage?.extended?.days.length || usage?.extended?.hours.length || usage?.calendar?.days.length);
+
 export function usageHistory(machines: readonly Machine[], filter: Selection & { range: UsageRange | "calendar" }, now: number): UsageHistory {
   const hourly = filter.range === "24h";
   const relevant = USAGE_RUNTIMES.filter(rt => {
@@ -302,18 +306,21 @@ export function usageHistory(machines: readonly Machine[], filter: Selection & {
     row.shareTokens = totalTokens > 0 ? row.tokens / totalTokens : 0;
   }
 
-  const notes = missing.map(m =>
+  const isOld = (machine: Machine) => !filter.machineId && filter.retired?.has(machine.id) === true;
+  const notes = missing.filter(m => !isOld(m)).map(m =>
     m.usageImport === "running" ? `正在读取“${m.name}”的历史用量。`
       : m.usageImport === "failed" ? `读取“${m.name}”的历史用量失败，可以刷新重试。`
         : m.usage?.history ? `“${m.name}”没有按小时的用量。`
           : `“${m.name}”还没有上报历史用量。`);
   for (const { machine } of reports) {
+    if (isOld(machine)) continue;
     const days = machine.usage!.extended?.days ?? machine.usage!.history!.days;
     if (machine.usageImport === "failed") notes.push(`读取“${machine.name}”的最新用量失败，可以刷新重试。`);
     else if (!days.some(row => relevant.includes(row.runtime))) notes.push(`在“${machine.name}”上没有找到用量记录。`);
   }
   for (const report of used) {
     const { name } = report.machine;
+    if (isOld(report.machine)) continue;
     if (now - report.at >= USAGE_STALE_MS) notes.push(`“${name}”的用量只统计到 ${scanTime(report.at)}。`);
     else if (report.incomplete) notes.push(`“${name}”按小时的用量不完整。`);
     if (!hourly && keys[0]! < report.from) notes.push(`“${name}”只有 ${bucketLabel(report.from, false)} 以后的用量。`);

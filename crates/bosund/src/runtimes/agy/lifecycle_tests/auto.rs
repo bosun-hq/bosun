@@ -171,9 +171,20 @@ fn a_card_says_which_files_an_edit_changes_and_how() {
     assert_eq!(rows.len(), 3);
     assert_eq!((rows[0].0, rows[0].1), ("there.txt", "update"));
     assert!(rows[0].2.contains("-old") && rows[0].2.contains("+new"), "{rows:?}");
-    // What stood there before is not known, but the file is not new.
+    // The CLI does not say what stood there before, but the file does.
+    assert!(rows[1].2.contains("-old") && rows[1].2.contains("+over"), "{rows:?}");
     assert_eq!((rows[1].0, rows[1].1), ("there.txt", "update"));
     assert_eq!((rows[2].0, rows[2].1), ("/elsewhere/new.txt", "add"));
     assert!(rows[2].2.contains("+x\\u{202e}"), "{rows:?}");
     assert!(link::approval_changes(&json!({ "content": [] }), dir.path()).is_none());
+
+    // Text that is added replaces nothing, and a file with keys is not repeated.
+    std::fs::write(dir.path().join(".env"), "KEY=1\n").unwrap();
+    for (path, append) in [("there.txt", true), (".env", false)] {
+        let call = json!({ "rawInput": { "Append": append },
+            "content": [{ "type": "diff", "path": dir.path().join(path), "newText": "more\n" }] });
+        let shown = link::approval_changes(&call, dir.path()).unwrap();
+        let diff = shown[0]["diff"].as_str().unwrap();
+        assert!(diff.contains("+more") && !diff.contains("\n-"), "{path} {diff}");
+    }
 }

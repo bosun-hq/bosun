@@ -1632,7 +1632,9 @@ export class Bosund {
       .catch(error => this.log(`T3 publication paused error=${errorName(error)}`))
       .finally(() => {
         this.t3Publication = undefined;
-        if (this.nativeHistoryActive && (consentRevision !== this.nativeHistoryConsentRevision ||
+        // The next session asked while this one was still ending, and found it busy.
+        if (session !== this.session) this.publishT3();
+        else if (this.nativeHistoryActive && (consentRevision !== this.nativeHistoryConsentRevision ||
             revision !== this.nativeHistoryRegistryRevision)) this.publishT3();
       });
   }

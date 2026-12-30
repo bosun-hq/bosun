@@ -3643,7 +3643,7 @@ The storage of the account can lack a file that a message names: it was off or a
 
 A client reads from the storage first, and from the machine when that fails for any reason. The app on the writer's own computer asks the writer first, over the local socket (§11.15), which needs neither an account nor a server. A reader checks the length against the `size` of the entry.
 
-**Sending it later.** A writer keeps every file that the storage of the account did not take, including those with `writerLocal: true`, in a durable list and sends the same ciphertext under the same `blob` once it can. It tries again after 5 s, 10 s, 20 s and so on up to every 10 min, at once when it connects, and at once when a client asks for such a file. A file that cannot be read on the writer stays on the list. The storage answers a `blob` that it already has without another upload. Then the writer sends the frame `{ kind: "attachment_ready", blob }` (§4) to the thread, and readers that failed to read a file try again. The record does not change, so a reader ignores `writerLocal` until the storage and the machine have both failed.
+**Sending it later.** A writer keeps every file that the storage of the account did not take, including those with `writerLocal: true`, in a durable list and sends the same ciphertext under the same `blob` once it can. It tries again after 5 s, 10 s, 20 s and so on up to every minute, at once when it connects, when the storage takes another file, and when a client asks for such a file. An entry with a `storageId` waits for that storage of the user and goes to no other; when it is not set up any more, the file stays on the writer. A file that cannot be read on the writer stays on the list. The storage answers a `blob` that it already has without another upload. Then the writer sends the frame `{ kind: "attachment_ready", blob }` (§4) to the thread, and readers that failed to read a file try again. The record does not change, so a reader ignores `writerLocal` until the storage and the machine have both failed.
 
 ### 5.7 Usage limits and auto-resume
 
@@ -4045,9 +4045,9 @@ Rules stay local and are never delegated
 to other machines through subtasks. For a decline with `feedback`, deliver
 the text to the requesting session as a message with `origin: "user"`.
 
-Native Codex approvals may bind `action.declineFeedback: "next_turn"`. A
+Native Codex and Antigravity approvals may bind `action.declineFeedback: "next_turn"`. A
 client can explicitly decline once and include up to 4096 UTF-8 bytes of
-nonblank feedback. The machine replies with Codex's ordinary native
+nonblank feedback. The machine replies with the runtime's ordinary native
 decline, then delivers the feedback as a queued user message on the same
 thread. The signed receipt includes `resolution.feedback` and
 `resolution.feedbackDelivery: "queued"` only when the follow-up is queued.
@@ -7791,7 +7791,9 @@ filesystem, command or network confinement for it.
   no `exitCode`. An `edit` whose diff carries `oldText` is a `file_change`
   `update`; one without it is an `add` only when the file did not exist
   when the call was first reported and exists after it completed, and
-  otherwise a `tool_call` named `edit (prior content unknown)`. Any other
+  otherwise a `tool_call` named `edit (prior content unknown)`. A refused
+  `edit` is a `file_change` with status `declined` and the changes that its
+  request showed, or only the paths when it named no change. Any other
   call is a bounded `tool_call` with server `agy`. A call still running
   when its prompt's result arrives keeps its row, and its later updates
   in the same process finish that row in the run it started in, until

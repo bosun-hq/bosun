@@ -342,6 +342,77 @@ async fn automatic_mode_is_left_to_the_reviewer_of_codex_where_there_is_one() {
     }
 }
 
+/// Codex runs every command in a shell. A rule is about what runs in it, not about that shell.
+#[tokio::test]
+async fn a_rule_is_held_against_the_command_inside_the_shell_of_codex() {
+    use crate::approvals::{RuleInput, RulePattern, RuleTarget};
+    let zsh = |script: &str| json!(format!("/bin/zsh -lc '{script}'"));
+    let deny = (RuleEffect::Deny, vec!["git", "push"]);
+    let allow = (RuleEffect::Allow, vec!["pnpm"]);
+    let ask = (RuleEffect::Ask, vec!["pnpm", "add"]);
+    let shell = (RuleEffect::Deny, vec!["zsh"]);
+    for (mode, rules, command, expected) in [
+        (PermissionMode::AutoEdit, vec![&deny], zsh("ls -la"), "accept"),
+        (PermissionMode::AutoEdit, vec![&deny], json!(["/bin/zsh", "-lc", "ls -la"]), "accept"),
+        (PermissionMode::AutoEdit, vec![&deny], zsh("git push"), "decline"),
+        (PermissionMode::AutoEdit, vec![&deny], zsh("ls && git push origin"), "decline"),
+        (PermissionMode::AutoEdit, vec![&deny], json!(["/bin/zsh", "-lc", "git push"]), "decline"),
+        // What cannot be read could be anything.
+        (PermissionMode::AutoEdit, vec![&deny], zsh("$tool push"), "decline"),
+        (PermissionMode::AutoEdit, vec![&deny], zsh("bash -c \"git push\""), "decline"),
+        (PermissionMode::AutoEdit, vec![&shell], zsh("ls"), "decline"),
+        (PermissionMode::ApprovalRequired, vec![&allow, &deny, &ask], zsh("pnpm test"), "accept"),
+        (PermissionMode::ApprovalRequired, vec![&allow, &deny, &ask], zsh("pnpm add x"), "card"),
+        (PermissionMode::ApprovalRequired, vec![&allow], zsh("pnpm test && rm x"), "card"),
+        (PermissionMode::ApprovalRequired, vec![&allow], zsh("pnpm test > /etc/x"), "card"),
+        (PermissionMode::ApprovalRequired, vec![&allow], zsh("ls"), "card"),
+        (PermissionMode::ApprovalRequired, vec![&allow, &deny], zsh("pnpm test && git push"), "decline"),
+    ] {
+        let case = format!("{mode:?} {rules:?} {command}");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("request"), command.to_string()).unwrap();
+        let mut config = fake(dir.path(), &format!(
+            r#"*'"method":"turn/start"'*) {START}
+              printf '{{"id":901,"method":"item/commandExecution/requestApproval","params":{{"threadId":"native-1","turnId":"t1","itemId":"a","command":%s,"cwd":"%s"}}}}\n' "$(cat request)" "$PWD"
+              IFS= read -r answer; printf '%s\n' "$answer" >> answers
+              {DONE};;"#
+        ));
+        config.cwd = dir.path().to_owned();
+        config.mode = mode;
+        let permissions = Arc::new(PermissionPolicyStore::open(dir.path(), "dev", PermissionMode::FullAccess).unwrap());
+        for (i, (effect, argv)) in rules.into_iter().enumerate() {
+            let rule = RuleInput {
+                target: RuleTarget::Machine, tool: "Bash".to_owned(), effect: *effect,
+                pattern: RulePattern::ArgvPrefix { argv: argv.iter().map(|word| word.to_string()).collect() },
+            };
+            permissions.upsert_rule(rule, None, None, "phone", &format!("cmd_{i}"), 1).unwrap();
+        }
+        let broker = Arc::new(InteractionBroker::new("dev", Some(Arc::clone(&permissions))));
+        let adapter = Arc::new(CodexAdapter::new());
+        adapter.set_interaction_ctx(RuntimeInteractionCtx {
+            broker: Arc::clone(&broker), permissions, project_id: None, project_root: Some(dir.path().to_owned()), mode,
+        });
+        adapter.start_or_resume(config).await.unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let running = tokio::spawn({
+            let adapter = Arc::clone(&adapter);
+            async move { adapter.send_turn(TurnRequest { prompt: "go".to_owned(), model: None }, Some(tx)).await }
+        });
+        let mut asked = false;
+        while let Some(event) = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await.expect("the turn must end") {
+            if let TurnEvent::ApprovalRequested { request_id, bind, .. } = event {
+                asked = true;
+                broker.resolve_approval("thr_1", &request_id, &bind, ApprovalChoice::Decline, ApprovalScope::Once, None, None, "phone").unwrap();
+            }
+        }
+        running.await.unwrap().unwrap();
+        let answer: Value = serde_json::from_str(std::fs::read_to_string(dir.path().join("answers")).unwrap().trim()).unwrap();
+        let decision = if asked { "card" } else { answer["result"]["decision"].as_str().unwrap() };
+        assert_eq!(decision, expected, "{case}");
+        adapter.shutdown().await.unwrap();
+    }
+}
+
 /// A choice for the session holds for exactly the command on the card.
 #[tokio::test]
 async fn a_command_remembered_for_the_session_asks_once_and_another_one_asks_again() {

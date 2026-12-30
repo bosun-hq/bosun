@@ -951,6 +951,8 @@ export interface UsageFilter {
   machineId: MachineId | null;
   runtime: RuntimeLabel | null;
   account?: string | null;
+  /** Machines that nobody uses any more. What they lack is not mentioned, unless one of them is picked. */
+  retired?: ReadonlySet<MachineId>;
 }
 
 export interface UsageMachineRow {
@@ -1142,6 +1144,8 @@ export interface MachineInviteCandidate {
   readonly platform: string;
   readonly role: "machine";
   readonly expiresAt: number;
+  /** Resolves with the reason when pairing stops while the person still decides. */
+  readonly stopped: Promise<unknown>;
   confirm(signal?: AbortSignal): Promise<{ device: string; name: string; platform: string }>;
   decline(signal?: AbortSignal): Promise<void>;
   close(): void;
@@ -1150,6 +1154,8 @@ export interface MachineInviteCandidate {
 export interface MachineInviteSasPrompt {
   readonly sas: string;
   readonly expiresAt: number;
+  /** Resolves with the reason when pairing stops while the person still compares. */
+  readonly stopped: Promise<unknown>;
   confirm(matches: boolean, signal?: AbortSignal): Promise<MachineInviteCandidate | null>;
   close(): void;
 }

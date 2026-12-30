@@ -1514,6 +1514,33 @@ pub(crate) fn reconcile_agy_discovery_summary(
     }
 }
 
+/// Antigravity for the inventory while its own CLI is being asked. `lists` starts with the newest look. One that
+/// saw no CLI where there is one now, or the other way round, is out of date.
+fn agy_as_last_seen(binary_path: Option<PathBuf>, lists: &[&[DiscoveredRuntime]]) -> DiscoveredRuntime {
+    let installed = binary_path.is_some();
+    let seen = lists.iter().copied().flatten().find(|r| r.id == RuntimeId::Agy && r.installed == installed);
+    seen.cloned().unwrap_or_else(|| DiscoveredRuntime {
+        id: RuntimeId::Agy,
+        display_name: RuntimeId::Agy.display_name().to_owned(),
+        installed,
+        binary_path,
+        summary: crate::protocol::RuntimeSummary {
+            id: RuntimeId::Agy,
+            version: None,
+            login: LoginState::Unknown,
+            api_key_auth: None,
+            login_probe_failed: None,
+            account_count: None,
+            healthy: Some(installed),
+            limits: Vec::new(),
+            quota_groups: None,
+            models: None,
+            build_state: None,
+            relays_questions: None,
+        },
+    })
+}
+
 pub(crate) type SharedPorts = Arc<crate::ports::Ports<crate::ports::EngineHost>>;
 
 pub(crate) struct EngineShared {
@@ -4162,6 +4189,10 @@ async fn seal_extracted_images_meta(
     let kept: Vec<String> =
         attachments.iter().filter(|file| file["writerLocal"] == true).map(Value::to_string).collect();
     shared.queue_blobs(thread_id, &kept);
+    if shared.thread_route(thread_id) == DirectRouteTarget::Remote && attachments.len() > kept.len() {
+        // The storage took one just now, so it takes those that wait, too.
+        shared.send_blobs(true);
+    }
     if access_denied {
         // The tool itself succeeded. Report the separate upload failure without failing the run.
         let _ = shared.emit_thread_record(
@@ -4789,6 +4820,7 @@ fn queue_native_decline_feedback(
     shared: &EngineShared,
     thread: &str,
     run: &str,
+    runtime: RuntimeId,
     resolution: &ApprovalResolution,
 ) -> bool {
     let Some(feedback) = resolution.feedback.as_deref() else {
@@ -4798,10 +4830,10 @@ fn queue_native_decline_feedback(
         return false;
     }
     let current = shared.threads.lock().unwrap().get(thread).is_some_and(|state| {
-        state.runtime == RuntimeId::Codex && state.active_run.as_deref() == Some(run)
+        state.runtime == runtime && state.active_run.as_deref() == Some(run)
     });
     let enabled = !shared.config.lock().unwrap().disabled_runtimes
-        .iter().any(|runtime| runtime == "codex");
+        .iter().any(|disabled| disabled == runtime.as_str());
     if !current || !enabled {
         return false;
     }
@@ -4817,7 +4849,7 @@ fn queue_native_decline_feedback(
         "from": resolution.by,
         "origin": "user",
         "delivery": "queue",
-        "runtime": "codex",
+        "runtime": runtime.as_str(),
         "approvalRequest": resolution.request,
     });
     let Ok(ack) = queue.enqueue(thread, &data, QueueVia::User) else {
@@ -6851,7 +6883,7 @@ impl EngineTurnDispatcher {
                                     continue;
                                 }
                                 if details.plan_hash.is_none() && resolution.feedback.is_some() {
-                                    if runtime != RuntimeId::Codex
+                                    if details.runtime.as_deref() != Some(runtime.as_str())
                                         || !details.supports_native_decline_feedback()
                                         || details.item_id != resolution.item_id
                                         || resolution.cancelled
@@ -6860,7 +6892,7 @@ impl EngineTurnDispatcher {
                                     {
                                         resolution.feedback = None;
                                     } else if !queue_native_decline_feedback(
-                                        &stream_shared, &stream_tid, &stream_run, &resolution,
+                                        &stream_shared, &stream_tid, &stream_run, runtime, &resolution,
                                     ) {
                                         resolution.feedback = None;
                                         let _ = stream_shared.emit_thread_record(&stream_tid, &RecordBody {
@@ -7610,46 +7642,9 @@ impl EngineSession {
                     probe_one(RuntimeId::Claude, Some(&shared.usage_store)),
                     probe_one(RuntimeId::Codex, Some(&shared.usage_store)),
                 );
-                let prev_agy = self
-                    .cached_runtimes
-                    .as_ref()
-                    .and_then(|list| list.iter().find(|r| r.id == RuntimeId::Agy).cloned())
-                    .or_else(|| {
-                        shared
-                            .cached_runtimes
-                            .lock()
-                            .unwrap()
-                            .iter()
-                            .find(|r| r.id == RuntimeId::Agy)
-                            .cloned()
-                    });
-                let agy = if let Some(prev) = prev_agy {
-                    prev
-                } else {
-                    let home = user_home();
-                    let bin = find_runtime_binary(RuntimeId::Agy, &home);
-                    let installed = bin.is_some();
-                    DiscoveredRuntime {
-                        id: RuntimeId::Agy,
-                        display_name: RuntimeId::Agy.display_name().to_owned(),
-                        installed,
-                        binary_path: bin,
-                        summary: crate::protocol::RuntimeSummary {
-                            id: RuntimeId::Agy,
-                            version: None,
-                            login: LoginState::Unknown,
-                            api_key_auth: None,
-                            login_probe_failed: None,
-                            account_count: None,
-                            healthy: Some(installed),
-                            limits: Vec::new(),
-                            quota_groups: None,
-                            models: None,
-                            build_state: None,
-                            relays_questions: None,
-                        },
-                    }
-                };
+                let latest = shared.cached_runtimes.lock().unwrap().clone();
+                let bin = find_runtime_binary(RuntimeId::Agy, &user_home());
+                let agy = agy_as_last_seen(bin, &[&latest, self.cached_runtimes.as_deref().unwrap_or_default()]);
                 vec![claude, codex, agy]
             };
             self.cached_runtimes = Some(found.clone());
@@ -15399,6 +15394,25 @@ done
         daemon.shutdown().await;
     }
 
+    #[test]
+    fn a_new_antigravity_stays_listed_while_it_is_asked() {
+        let bin = || Some(PathBuf::from("/home/me/bin/agy"));
+        let missing = agy_as_last_seen(None, &[]);
+        let mut found = agy_as_last_seen(bin(), &[]);
+        assert_eq!((missing.installed, found.installed), (false, true));
+        found.summary.version = Some("1.5.25".to_owned());
+        let (missing, found) = ([missing], [found]);
+        let version = |bin, lists: &[&[DiscoveredRuntime]]| {
+            let agy = agy_as_last_seen(bin, lists);
+            (agy.installed, agy.summary.version)
+        };
+        // The other connection looked before it was installed.
+        assert_eq!(version(bin(), &[&found, &missing]), (true, Some("1.5.25".to_owned())));
+        // Neither has seen it yet, or it was just removed.
+        assert_eq!(version(bin(), &[&missing, &missing]), (true, None));
+        assert_eq!(version(None, &[&found, &found]), (false, None));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn signed_native_codex_decline_feedback_stays_on_its_thread_and_runs_once() {
@@ -16005,7 +16019,7 @@ done
             secret_access_key: "secret".into(), force_path_style: true, allow_insecure_local: true,
             updated_at: 1, key_rotated_at: None,
         })).unwrap();
-        assert!(seal_extracted_images_meta(shared, tid, &images).await.is_empty());
+        assert_eq!(seal_extracted_images_meta(shared, tid, &images).await.len(), 2);
         tokio::time::timeout(Duration::from_secs(2), server).await.unwrap().unwrap();
         client.send_json(&json!({ "v": 0, "t": "sub", "thread": tid, "epoch": 0, "after": 0 })).unwrap();
         let key = shared.threads.lock().unwrap()[tid].thread_key;
@@ -23213,7 +23227,7 @@ done
         // A live turn keeps the parent's queue busy. Without this, the result of the first child can
         // start a turn of its own while the next child is still being spawned, and end this one.
         let queue = daemon.shared.current_queue_engine().unwrap();
-        let first_turn = queue.lock_mutation(&parent_tid).await;
+        let _turn = queue.lock_mutation(&parent_tid).await;
 
         // A. Spawn 3 routine in-scope local children (same workspace `proj_a`) -> 0 approval cards!
         let mut child_tasks = Vec::new();
@@ -23281,11 +23295,7 @@ done
             "3 routine in-scope children under AutoEdit must prompt 0 times"
         );
 
-        drop(first_turn);
-
-        // Allow any child-result wakeup turns on `parent_tid` to settle, then bind a clean active
-        // parent turn (`run_scope_2`) for subsequent policy assertions.
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Bind a clean active parent turn (`run_scope_2`) for the policy assertions that follow.
         drop(_guard);
         let (endpoint, _guard2) = mcp.begin_turn(crate::task_mcp::ActiveTurnBinding {
             thread_id: parent_tid.clone(),
@@ -23299,9 +23309,6 @@ done
             task_id: None,
             attempt_id: None,
         });
-
-        // A live turn keeps the parent's queue busy, so no child result starts another one.
-        let _turn = queue.lock_mutation(&parent_tid).await;
 
         // B. Unrelated local registered project (`proj_b != proj_a`) starts without a card.
         let auth_b = endpoint.auth_header.clone();

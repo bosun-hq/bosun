@@ -42,6 +42,7 @@ import { ApprovalBatchBar, ApprovalReviewControl } from "../components/ApprovalC
 import { ActiveBrowserShareBanner, ThreadWakeBar } from "../components/AutomationPanels.tsx";
 import { ChoiceSelect, SearchInput } from "../components/FormControls.tsx";
 import { FileChangesCard, TurnFiles } from "../components/FileChanges.tsx";
+import { glideToEnd } from "../components/glide.ts";
 import type { FollowText } from "../components/LiveMarkdown.tsx";
 import { AssistantMessage, TaskResult, UserMessage } from "../components/Messages.tsx";
 import { GeneratedImage } from "../components/GeneratedImage.tsx";
@@ -316,8 +317,22 @@ export function ThreadScreen({
     held.current = null;
     scrollRef.current?.querySelector<HTMLElement>(":scope > .timeline--desktop")?.style.removeProperty("margin-top");
   };
+  // Runs while the view glides to the newest message. It follows the end by itself.
+  const glide = useRef<(() => void) | undefined>(undefined);
+  const stopGlide = () => {
+    glide.current?.();
+    glide.current = undefined;
+  };
+  // The user takes over on the way: the view stays where it is.
+  const interruptGlide = () => {
+    const el = scrollRef.current;
+    if (!glide.current || !el) return;
+    stopGlide();
+    lastTop.current = el.scrollTop;
+    follow(el.scrollHeight - el.scrollTop - el.clientHeight < 2);
+  };
   const showNewest = () => {
-    if (holdCard()) return;
+    if (glide.current || holdCard()) return;
     const before = held.current;
     if (before) {
       releaseCard();
@@ -341,12 +356,25 @@ export function ThreadScreen({
     lastTop.current = el.scrollTop;
   };
   const goToNewest = () => {
+    stopGlide();
     releaseCard();
     follow(true);
     showNewest();
   };
+  const glideToNewest = () => {
+    const el = scrollRef.current;
+    stopGlide();
+    releaseCard();
+    follow(true);
+    glide.current = el ? glideToEnd(el, () => {
+      glide.current = undefined;
+      showNewest();
+    }) : undefined;
+    showNewest();
+  };
 
   const jumpToItem = (itemId: string) => {
+    stopGlide();
     if (pendingApprovals.some(item => item.id === itemId)) setAskedApproval(itemId);
     setHighlightedId(itemId);
     const el = document.getElementById(`timeline-item-${itemId}`);
@@ -394,6 +422,7 @@ export function ThreadScreen({
 
   useLayoutEffect(() => {
     goToNewest();
+    return stopGlide;
   }, [threadId]);
   useLayoutEffect(showNewest);
   // Text that is still being written, pictures and the composer change the height without a render of this screen.
@@ -975,16 +1004,22 @@ export function ThreadScreen({
           const below = el.scrollHeight - el.scrollTop - el.clientHeight;
           const up = el.scrollTop < lastTop.current;
           lastTop.current = el.scrollTop;
+          if (glide.current) return;
           const card = held.current && openCard();
           if (card) held.current = { ...card, since: held.current!.since };
           if (below < 2 || (!up && below < 80)) follow(true);
           else if (up) follow(false);
         }}
+        onWheel={interruptGlide}
+        onTouchStart={interruptGlide}
+        onPointerDown={interruptGlide}
+        onKeyDown={interruptGlide}
         onClickCapture={e => {
           // What the user opens stays where it is instead of making room for the end of the page.
           const toggle = (e.target as Element).closest("[aria-expanded]");
           if (toggle?.getAttribute("aria-expanded") !== "false" || toggle.hasAttribute("aria-haspopup")) return;
           const el = e.currentTarget;
+          stopGlide();
           following.current = false;
           held.current = null;
           requestAnimationFrame(() => follow(el.scrollHeight - el.scrollTop - el.clientHeight < 2));
@@ -1050,7 +1085,7 @@ export function ThreadScreen({
         </MessageLinksContext.Provider>
         {awayFromNewest && (
           <div className="bosun-to-newest">
-            <button type="button" className="btn btn--secondary btn--sm" data-testid="to-newest" onClick={goToNewest}>
+            <button type="button" className="btn btn--secondary btn--sm" data-testid="to-newest" onClick={glideToNewest}>
               <ArrowDown size={16} strokeWidth={1.8} aria-hidden="true" />
               回到最新
             </button>
@@ -1183,7 +1218,7 @@ export function ThreadScreen({
         replyTo={replyTask && { runtime: replyTask.runtime, label: `回复子任务 · ${replyTask.machine} · ${replyTask.runtime}`, onRemove: () => setReplyTo(undefined) }}
         onSend={(text, attachments) => {
           if (reply) return reply(text, attachments);
-          goToNewest();
+          glideToNewest();
           return deliver(text, attachments, full => source.sendMessage(threadId, full, attachments));
         }}
         onSteer={(text, attachments) => reply ? reply(text, attachments) : deliver(text, attachments, full => source.steer(threadId, full, attachments))}

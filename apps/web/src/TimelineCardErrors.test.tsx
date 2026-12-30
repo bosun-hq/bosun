@@ -79,6 +79,17 @@ describe("Refused card actions", () => {
     expect(reason).toHaveValue("Use trash instead");
   });
 
+  it.each([
+    ["the button", () => fireEvent.click(screen.getByTestId("decline-btn:apr_1"))],
+    ["the key", () => fireEvent.keyDown(screen.getByTestId("decline-btn:apr_1"), { key: "Escape" })],
+  ])("sends the typed reason with %s, too", async (_, press) => {
+    const onApprove = vi.fn().mockResolvedValue(undefined);
+    render(<ApprovalCard item={approval} onApprove={onApprove} />);
+    fireEvent.change(screen.getByTestId("deny-feedback:apr_1"), { target: { value: "先别删" } });
+    press();
+    await waitFor(() => expect(onApprove).toHaveBeenCalledWith("apr_1", "decline", "先别删"));
+  });
+
   it("shows why skipping a question was refused and lets it be answered", async () => {
     const question: QuestionItem = {
       kind: "question",

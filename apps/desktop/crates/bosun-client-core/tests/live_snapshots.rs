@@ -727,9 +727,14 @@ async fn a_card_for_a_subtask_shows_what_would_run_and_takes_one_approval() {
         "request": "req_2", "bind": "b", "type": "command", "command": "make", "action": { "command": "make" }, "scope": ["once", "session", "machine"],
         "choices": ["approve_once", "approve_session", "decline", "cancel"], "native": { "provider": "codex" },
     }));
+    h.write("ap3", "approval_request", "waiting", json!({
+        "request": "req_3", "bind": "b", "type": "command", "scope": ["once"],
+        "action": { "server": "agy", "name": "run_command", "input": {}, "declineFeedback": "next_turn" }, "native": { "provider": "agy" },
+    }));
     let engine = h.connect("live").await;
-    h.shown(&engine, "ap2").await;
+    h.shown(&engine, "ap3").await;
     let cards = json!(h.detail(&engine).unwrap().timeline);
+    assert_eq!(cards[2]["decline_note"], "next_turn");
     assert_eq!((&cards[0]["once_only"], &cards[0]["action"]), (&json!(true), &action));
     assert_eq!((&cards[1]["once_only"], &cards[1]["action"]), (&json!(false), &Value::Null));
     assert_eq!((&cards[0]["scopes"], &cards[0]["can_stop_turn"]), (&json!([]), &json!(false)));

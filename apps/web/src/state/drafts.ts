@@ -107,6 +107,21 @@ export function keepDrafts(drafts: Drafts): void {
   if (scope?.saved) timer ??= setTimeout(flush, WRITE_MS);
 }
 
+/** Another new conversation's input box: `new`, or `new:` and its project, with `#` and a random part when there are several. */
+const anotherBox = (id: string) => `${id.replace(/#[0-9a-f-]{36}$/, "")}#${crypto.randomUUID()}`;
+
+/**
+ * Moves what was typed for new conversations before there was an account into the account that signed in. Drafts of a
+ * conversation stay, because that conversation is not in the account.
+ */
+export async function adoptUnsignedDrafts(from: AccountSettingsStore, to: AccountSettingsStore, account: string): Promise<void> {
+  const typed = (await loadDrafts(from, "")).filter(entry => !entry.threadId && !entry.sent);
+  if (typed.length === 0) return;
+  const taken = new Set((await loadDrafts(to, account)).map(entry => entry.id));
+  await changeDrafts(to, account, { put: typed.map(entry => (taken.has(entry.id) ? { ...entry, id: anotherBox(entry.id) } : entry)) });
+  await changeDrafts(from, "", { remove: typed.map(entry => entry.id) });
+}
+
 /**
  * Brings back what the signed-in account left unsent on this device. `restore` gets it once, and can give an entry
  * another input box when its own is gone. The result ends this, and leaves everything on the device.
@@ -115,6 +130,8 @@ export function openDrafts(
   account: string,
   store: AccountSettingsStore,
   restore: (entries: readonly StoredDraft[]) => readonly StoredDraft[],
+  /** Where drafts from before the sign-in are, if they are to come along. */
+  unsigned?: AccountSettingsStore,
 ): () => void {
   const at: Scope = {
     account,
@@ -131,7 +148,8 @@ export function openDrafts(
   };
   window.addEventListener("pagehide", flush);
   document.addEventListener("visibilitychange", hide);
-  void loadDrafts(store, account).catch(() => []).then(entries => {
+  const adopted = unsigned && account ? adoptUnsignedDrafts(unsigned, store, account).catch(() => {}) : Promise.resolve();
+  void adopted.then(() => loadDrafts(store, account)).catch(() => []).then(entries => {
     if (scope !== at) return;
     const written = entries.filter(entry => !entry.sent);
     const placed = restore(written);

@@ -1981,3 +1981,104 @@ async fn a_new_mac_starts_the_daemon_only_after_the_person_agrees() {
     engine.disconnect_relay();
     srv_handle.abort();
 }
+
+/// Something that is not the daemon holds its socket and hangs up. That is told within seconds and stays told, it is
+/// left alone, and the daemon is started once nobody is at the socket.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_socket_that_hangs_up_is_told_at_once_and_the_daemon_starts_when_it_is_gone() {
+    use bosun_client_core::state::LocalMachineFault;
+    use std::os::unix::fs::PermissionsExt;
+
+    let mac_client = create_device(DeviceRole::Client);
+    let bundle = create_local_identity_bundle(&mac_client, None, 1_765_000_000_000).unwrap();
+    let account_id = bundle.account.clone();
+    let relay_state = Arc::new(Mutex::new(SharedRelayState {
+        account_id: account_id.clone(),
+        entries: bundle.entries.clone(),
+        grants: bundle.grants.clone(),
+        discoveries: HashMap::new(),
+        online: vec![],
+    }));
+    let (http_origin, ws_url, srv_handle) = start_shared_mock_relay(relay_state).await;
+
+    let app_data = TempDirGuard::new("bsn_stuck_app");
+    let key_file = app_data.0.join("cred.key");
+    std::fs::write(&key_file, [44u8; 32]).unwrap();
+    let creds = Arc::new(EncryptedFileCredentialStore::open_with_key_file(&app_data.0, &key_file).unwrap());
+    let daemon_home = TempDirGuard::new("bsn_stuck_hm");
+    let sock_dir = TempDirGuard::new("bsn_stuck_sk");
+    std::fs::set_permissions(&sock_dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let scripts_dir = TempDirGuard::new("bsn_stuck_cli");
+    let started = scripts_dir.0.join("started");
+    let cli = scripts_dir.0.join("bosun");
+    std::fs::write(&cli, format!("#!/bin/sh\ntouch \"{}\"\nexit 1\n", started.display())).unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let open = || {
+        let config = || LiveEngineConfig {
+            data_dir: Some(app_data.0.clone()),
+            credentials: creds.clone(),
+            account_id: Some(account_id.clone()),
+            email: Some("owner@example.test".into()),
+            device_identity: Some(mac_client.clone()),
+            relay_url: ws_url.clone(),
+            account_url: http_origin.clone(),
+            local_daemon_home: Some(daemon_home.0.clone()),
+            local_socket_dir: Some(sock_dir.0.clone()),
+            bundled_cli_bin: Some(cli.clone()),
+            local_machine_auto_provision: true,
+            ..Default::default()
+        };
+        let relay_url = ws_url.clone();
+        async move {
+            let engine = support::reopened(config).await;
+            engine.dispatch(ClientAction::ConnectLiveRelay { relay_url }).await.unwrap();
+            connected(&engine).await;
+            engine
+        }
+    };
+
+    // The person agreed in an earlier run.
+    let engine = open().await;
+    assert_eq!(failure(&engine).await, "local_service_failed");
+    engine.disconnect_relay();
+    drop(engine);
+    std::fs::remove_file(&started).unwrap();
+
+    let path = sock_dir.0.join("local-relay.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let fake = tokio::spawn(async move {
+        loop {
+            drop(listener.accept().await);
+        }
+    });
+
+    let engine = open().await;
+    let watching = engine.clone();
+    let watch = tokio::spawn(async move { watching.watch_local_machine().await });
+    let fault = || engine.state().settings.local_machine.and_then(|local| local.fault);
+    let within = |limit: u64, done: &dyn Fn() -> bool| {
+        let end = std::time::Instant::now() + Duration::from_secs(limit);
+        while !done() {
+            assert!(std::time::Instant::now() < end, "it took over {limit} s, and the fault is {:?}", fault());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    tokio::task::block_in_place(|| within(6, &|| fault() == Some(LocalMachineFault::Failed)));
+    // The next look of the app at its daemon comes in this time.
+    for _ in 0..120 {
+        assert_eq!(fault(), Some(LocalMachineFault::Failed));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!started.exists());
+    assert!(!fake.is_finished());
+
+    fake.abort();
+    let _ = fake.await;
+    std::fs::remove_file(&path).unwrap();
+    tokio::task::block_in_place(|| within(15, &|| started.exists()));
+    watch.abort();
+    engine.disconnect_relay();
+    srv_handle.abort();
+}

@@ -838,7 +838,11 @@ pub fn inspect_local_daemon(
     {
         if let Some(sock_dir) = resolve_local_socket_dir(socket_dir_override) {
             let sock_path = sock_dir.join("local-relay.sock");
-            if let Ok(mut client) = LocalPairClient::connect_path(&sock_path, LOCAL_RELAY_MAX_BYTES) {
+            let client = LocalPairClient::connect_path(&sock_path, LOCAL_RELAY_MAX_BYTES);
+            if matches!(client, Err(EditorError::HungUp)) {
+                (status.running, status.refuses) = (true, true);
+            }
+            if let Ok(mut client) = client {
                 let probe = json!({ "v": 0, "t": "local_status" }).to_string();
                 // Writing to a daemon that hung up fails, and reading then says that it did.
                 let _ = client.send_line(&probe);
@@ -1338,8 +1342,16 @@ pub fn connect_verified_unix_stream(path: &Path) -> Result<(UnixStream, (u64, u6
         .connect_timeout(&addr, Duration::from_secs(2))
         .map_err(|_| EditorError::LocalPairUnavailable)?;
     let stream = UnixStream::from(socket);
-    if !peer_uid_matches(&stream, uid) {
-        return Err(EditorError::LocalPairUnavailable);
+    match peer_uid(&stream) {
+        Ok(peer) if peer == uid => {}
+        // macOS no longer tells who the other end was once it has hung up.
+        Err(err) => {
+            return Err(match socket_error(err) {
+                EditorError::HungUp => EditorError::HungUp,
+                _ => EditorError::LocalPairUnavailable,
+            });
+        }
+        Ok(_) => return Err(EditorError::LocalPairUnavailable),
     }
     if validate_pair_socket_identity(path, uid)? != inode {
         return Err(EditorError::LocalPairUnavailable);
@@ -1384,17 +1396,21 @@ fn validate_pair_socket_identity(path: &Path, uid: u32) -> Result<(u64, u64), Ed
 }
 
 #[cfg(unix)]
-fn peer_uid_matches(stream: &UnixStream, expected_uid: u32) -> bool {
+fn peer_uid(stream: &UnixStream) -> std::io::Result<libc::uid_t> {
     #[cfg(target_os = "macos")]
     {
         let (mut peer_uid, mut peer_gid) = (0, 0);
-        let status = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut peer_uid, &mut peer_gid) };
-        status == 0 && peer_uid == expected_uid
+        if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut peer_uid, &mut peer_gid) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(peer_uid)
     }
     #[cfg(target_os = "linux")]
     {
         socket_option::<libc::ucred>(stream, libc::SOL_SOCKET, libc::SO_PEERCRED)
-            .is_some_and(|peer| peer.uid == expected_uid && peer.pid > 0)
+            .filter(|peer| peer.pid > 0)
+            .map(|peer| peer.uid)
+            .ok_or_else(|| std::io::Error::other("no peer"))
     }
 }
 

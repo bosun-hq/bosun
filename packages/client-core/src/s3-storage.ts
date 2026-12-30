@@ -5,7 +5,7 @@ import {
 } from "@bosun/crypto";
 import {
   maskAccessKeyId, S3ClientError, UserS3Client,
-  type S3TestResult, type S3TransferOptions,
+  type S3TestResult, type S3TransferOptions, type UserS3ClientOptions,
 } from "@bosun/crypto/s3-client";
 import {
   readUserS3StorageSetting, USER_S3_SETTING_FIELD,
@@ -212,6 +212,8 @@ export interface LiveUserS3StorageOptions {
   nextHlc?: (previous?: Hlc) => Hlc;
   removedDevices?: () => readonly { name: string; at: number }[];
   blobFetch?: typeof fetch;
+  /** Resolves the host of a bucket, where the runtime can. */
+  lookupHost?: UserS3ClientOptions["lookupHost"];
   now?: () => number;
 }
 
@@ -232,6 +234,11 @@ export class LiveUserS3Storage implements UserS3StoragePort {
 
   constructor(private readonly opts: LiveUserS3StorageOptions) {
     this.now = opts.now ?? Date.now;
+  }
+
+  private clientOptions(): UserS3ClientOptions {
+    const { blobFetch, lookupHost } = this.opts;
+    return { ...(blobFetch && { fetch: blobFetch }), ...(lookupHost && { lookupHost }) };
   }
 
   refresh(): void {
@@ -262,9 +269,7 @@ export class LiveUserS3Storage implements UserS3StoragePort {
       this.unsupported = false;
       this.cachedConfig = state.config;
       this.cachedCanonical = nextCanonical;
-      this.cachedClient = new UserS3Client(state.config, {
-        ...(this.opts.blobFetch && { fetch: this.opts.blobFetch }),
-      });
+      this.cachedClient = new UserS3Client(state.config, this.clientOptions());
     }
     this.emitIfChanged();
   }
@@ -358,7 +363,7 @@ export class LiveUserS3Storage implements UserS3StoragePort {
     try {
       if (draft) {
         const probeConfig = buildConfigFromDraft(draft, this.now(), this.cachedConfig, opts?.rotateOnly);
-        client = new UserS3Client(probeConfig, { ...(this.opts.blobFetch && { fetch: this.opts.blobFetch }) });
+        client = new UserS3Client(probeConfig, this.clientOptions());
       } else if (this.cachedClient) {
         client = this.cachedClient;
       } else {
@@ -402,7 +407,7 @@ export class LiveUserS3Storage implements UserS3StoragePort {
     // Apply immediately so the active client sees the committed edit without waiting for roundtrip lag.
     this.cachedConfig = config;
     this.cachedCanonical = canonicalize(config);
-    this.cachedClient = new UserS3Client(config, { ...(this.opts.blobFetch && { fetch: this.opts.blobFetch }) });
+    this.cachedClient = new UserS3Client(config, this.clientOptions());
     this.unsupported = false;
     this.lastSuccessAt = this.now();
     this.lastFailure = undefined;

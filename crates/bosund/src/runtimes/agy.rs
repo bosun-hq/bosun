@@ -829,7 +829,7 @@ fn build_acp_policy_and_binding(
             } else {
                 ActionKind::Edit
             };
-            let diff = extract_acp_tool_diff(merged_call.get("content"), cwd);
+            let diff = extract_acp_tool_diff(link::with_text_before(merged_call, cwd).get("content"), cwd);
             let pa = ApprovalPolicyAction {
                 kind: Some(action_kind),
                 tool: rule_tool.to_owned(),
@@ -1462,8 +1462,9 @@ impl RuntimeAdapter for AgyAcpAdapter {
             };
             let link = Arc::clone(&proc.link);
             let sid = self.state.lock().await.session_id.clone().ok_or_else(outcome::gone)?;
-            if link.rules_apply() {
-                return Err(outcome::permission(outcome::RULES));
+            let rules = link.restrictive_rules();
+            if !rules.is_empty() {
+                return Err(outcome::rules(&rules));
             }
 
             // Apply updated model / thought_level before running the turn.

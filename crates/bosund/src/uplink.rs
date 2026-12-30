@@ -104,6 +104,7 @@ impl EngineShared {
         }
         self.push_connect();
         self.blobs_connected();
+        self.send_blobs(true);
         self.snapshots_connected();
     }
 
