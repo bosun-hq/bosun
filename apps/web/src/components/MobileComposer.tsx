@@ -1009,6 +1009,7 @@ export function MobileComposer({
                 machine={machine}
                 value={modelChoice}
                 inThread={inThread && started}
+                running={running}
                 compact={!desktop}
                 openRequest={modelOpenReq}
                 onSelect={onModelChange}

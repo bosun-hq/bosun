@@ -173,7 +173,8 @@ it("an old drawing that brought nothing points to the image that the answer of i
   render(<App initialSource={source} />);
   fireEvent.click(screen.getByTestId(`thread-row:${THREAD}`));
   const card = await screen.findByTestId("generated-image-reply:itm_old_draw:0");
-  expect(card.textContent).toBe("图片在回复里：海报");
+  await waitFor(() => expect(within(card).getByRole("button", { name: "查看图片 海报" })).toBeInTheDocument());
+  expect(card.textContent).toBe("回复里的图片：海报");
   expect(screen.getByTestId("generated-image:itm_old_draw:0").textContent).not.toContain("没有收到图片");
   fireEvent.click(within(card).getByText("海报").closest("button")!);
   await screen.findByTestId("file-preview-open-lightbox");

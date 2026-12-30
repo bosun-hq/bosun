@@ -1,6 +1,6 @@
 // The card of an image that came back only as links of the reply.
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { toolRunOf, type BosunDataSource, type TimelineItem } from "@bosun/client-core";
 import { MessageLinksContext } from "../markdown/context.ts";
 import { replyImages, timelineRows, type TimelineRow } from "../timeline/work.ts";
@@ -13,7 +13,7 @@ const draw = toolRunOf({ item: "d", kind: "tool_call", status: "completed", data
 } }, 1)!;
 const LIST = { name: "这一轮回复里的图片" };
 
-function card(md: string, projectRoot = "") {
+function card(md: string, projectRoot = "", readProjectImage?: (thread: string, path: string) => Promise<Uint8Array>) {
   const rows = timelineRows([
     { kind: "user", id: "u", ts: 0, md: "draw" } as unknown as TimelineItem,
     draw,
@@ -21,7 +21,7 @@ function card(md: string, projectRoot = "") {
   ], false);
   const row = rows.find(entry => entry.kind === "drawing") as Extract<TimelineRow, { kind: "drawing" }>;
   const openFile = vi.fn();
-  const source = { readAttachment: async () => new Uint8Array() } as unknown as BosunDataSource;
+  const source = { readAttachment: async () => new Uint8Array(), ...(readProjectImage && { readProjectImage }) } as unknown as BosunDataSource;
   const view = render(
     <MessageLinksContext.Provider value={{ openFile, pictures: { source, threadId: "t" as never, projectRoot, scratch: !projectRoot, machine: "m" } }}>
       <GeneratedImage row={row} />
@@ -87,4 +87,31 @@ it("in a project, its own absolute paths count and others do not, and a path for
   expect(text()).not.toContain("/home/me");
   fireEvent.click(pic.querySelector("button")!);
   expect(openFile).toHaveBeenCalledWith("out/poster.png", undefined);
+});
+
+const PNG = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="), c => c.charCodeAt(0));
+
+beforeEach(() => vi.stubGlobal("IntersectionObserver", undefined));
+afterEach(() => vi.unstubAllGlobals());
+
+it("shows the images themselves where the project can be read, one large and several to choose from", async () => {
+  const read = vi.fn(async (_thread: string, path: string) => {
+    if (path.includes("gone")) throw Object.assign(new Error("gone"), { code: "not_found" });
+    return PNG;
+  });
+  const { text, openFile } = card("成品 [海报](output/final.png)，参考图 [参考](output/gone.png)。", "", read);
+  expect(text()).toContain("这一轮的回复里有 2 张，无法确定哪张是生成的");
+  expect(text()).not.toContain("没有收到图片");
+  await waitFor(() => expect(screen.getByRole("button", { name: "查看图片 海报" })).toBeInTheDocument());
+  // One that cannot be read keeps its link, and does not take the other with it.
+  expect(screen.queryByRole("button", { name: "查看图片 参考" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "参考" }));
+  expect(openFile).toHaveBeenCalledWith("output/gone.png", undefined);
+  fireEvent.click(screen.getByRole("button", { name: "查看图片 海报" }));
+  expect(screen.getByRole("dialog")).toBeInTheDocument();
+  cleanup();
+
+  const one = card("[海报](output/only.png) 和 [提示词](output/prompt.txt)", "", read);
+  expect(one.text()).toContain("回复里的图片：海报");
+  await waitFor(() => expect(screen.getByRole("button", { name: "查看图片 海报" })).toBeInTheDocument());
 });

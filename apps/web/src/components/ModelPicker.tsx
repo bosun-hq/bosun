@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, ChevronLeft, X } from "lucide-react";
+import { Check, ChevronDown } from "lucide-react";
 import {
   buildModelChoice,
   defaultEffortForModel,
@@ -21,12 +21,15 @@ import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { ThinkingLevel } from "./ThinkingLevel.tsx";
 import { usePopoverPlacement } from "./usePopoverPlacement.ts";
 import { ActionButton, Button } from "./kit.tsx";
+import { rememberChoice, rememberedChoice } from "../state/last-model.ts";
 
 export interface ModelPickerProps {
   machine: Machine | null | undefined;
   value: ModelChoice | null;
   /** True inside an existing thread (runtime switch asks confirmation). */
   inThread?: boolean;
+  /** A turn is running. The machine changes the runtime of a thread only between turns. */
+  running?: boolean;
   /** Compact mobile trigger that takes only remaining toolbar width without overlapping siblings. */
   compact?: boolean;
   /** Incrementing signal to open the picker programmatically (e.g. `/model`). */
@@ -86,13 +89,16 @@ function UnreadRuntime({ name, reachable, onRecheck }: { name: string; reachable
  *   real context/description, real per-model `efforts` (zero fake effort levels), and real
  *   `fastOutput` availability (hidden when unsupported by the selected model).
  * - The thinking level is Bosun's own control (`ThinkingLevel`), always in view under the list.
- *   Picking a model keeps the picker open, so that its level can be set next.
- * - Syncs active runtime tab cleanly on open/machine/value change so there is zero stale model state.
+ *   Picking a model keeps the picker open, so that its level can be set next, also for another runtime.
+ * - Inside a thread another runtime takes over only when that is confirmed, in the same picker. Until then the model
+ *   and level picked for it are only noted here, and the trigger keeps naming what the thread runs on.
+ * - Each runtime opens with what was used last with it on this device.
  */
 export function ModelPicker({
   machine,
   value: givenValue,
   inThread = false,
+  running = false,
   compact = false,
   openRequest = 0,
   onSelect,
@@ -101,6 +107,7 @@ export function ModelPicker({
 }: ModelPickerProps) {
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState<RuntimeId | null>(null);
+  /** What was picked for another runtime of this thread, and is not confirmed yet. */
   const [pendingSwitch, setPendingSwitch] = useState<ModelChoice | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -111,8 +118,8 @@ export function ModelPicker({
   const rootRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const lastOpenReq = useRef(openRequest);
-  /** The level just chosen, shown until the thread reports it. */
-  const [draftEffort, setDraftEffort] = useState<string | null>(null);
+  /** The choice just made, shown until the thread reports it. */
+  const [draft, setDraft] = useState<ModelChoice | null>(null);
   const inFlight = useRef(false);
   const queued = useRef<ModelChoice | null>(null);
 
@@ -129,19 +136,37 @@ export function ModelPicker({
 
   // A session started without a model runs on its agent's default, so that one is shown with its thinking levels.
   const value = useMemo<ModelChoice | null>(() => {
-    if (!givenValue || givenValue.model) return givenValue;
+    if (!givenValue) return givenValue;
     const catalog = catalogs.find(c => c.runtimeId === givenValue.runtimeId);
+    // Some agents say "default" when nobody picked a model.
+    const named = givenValue.model && (givenValue.model !== "default" || catalog?.models.some(m => m.id === "default"));
+    if (named) return givenValue;
     const model = catalog?.models.find(m => m.id === catalog.defaultModel);
     return model ? { ...givenValue, model: model.id } : givenValue;
   }, [givenValue, catalogs]);
 
   // Reset active tab whenever machine or chosen runtime changes so stale tabs never linger
+  const machineId = useRef(machine?.id);
   useEffect(() => {
+    const moved = machineId.current !== machine?.id;
+    machineId.current = machine?.id;
     setTab(null);
+    // The change that was asked for here arrives before its answer. What was picked after it still counts.
+    if (inFlight.current && !moved) return;
     setPendingSwitch(null);
+    setDraft(null);
     setError(null);
     queued.current = null;
   }, [machine?.id, value?.runtimeId]);
+
+  // What was read is done with. A failure that comes while the picker is closed waits for the next look.
+  useEffect(() => { if (!open) setError(null); }, [open]);
+
+  /** Opens on what waits for its confirmation, or else on what is used. */
+  const show = () => {
+    setTab(pendingSwitch?.runtimeId ?? value?.runtimeId ?? catalogs[0]?.runtimeId ?? null);
+    setOpen(true);
+  };
 
   useEffect(() => {
     if (openRequest > lastOpenReq.current) {
@@ -151,10 +176,7 @@ export function ModelPicker({
         onOpenMachineSettings?.();
         return;
       }
-      setTab(value?.runtimeId ?? catalogs[0]?.runtimeId ?? null);
-      setError(null);
-      setPendingSwitch(null);
-      setOpen(true);
+      show();
     }
   }, [openRequest, machine, catalogs, value?.runtimeId, onOpenMachineSettings]);
 
@@ -180,88 +202,118 @@ export function ModelPicker({
     return catalogs.find(c => c.runtimeId === preferred) ?? catalogs[0] ?? null;
   }, [catalogs, tab, value?.runtimeId]);
 
-  const isViewingSelectedRuntime = Boolean(
-    activeCatalog && value && activeCatalog.runtimeId === value.runtimeId,
-  );
+  /** What the picker shows for the runtime in view: the pick on its way, what is used, or what was used last with it. */
+  const shown = useMemo<ModelChoice | null>(() => {
+    if (!activeCatalog) return null;
+    const { runtimeId } = activeCatalog;
+    if (draft?.runtimeId === runtimeId) return draft;
+    if (value?.runtimeId === runtimeId) return value;
+    if (pendingSwitch?.runtimeId === runtimeId) return pendingSwitch;
+    return activeCatalog.models.length > 0 ? rememberedChoice(activeCatalog) : null;
+  }, [activeCatalog, draft, value, pendingSwitch]);
+  /** The runtime in view is not the one in use. */
+  const elsewhere = Boolean(activeCatalog && value && activeCatalog.runtimeId !== (draft ?? value).runtimeId);
 
-  const selectedModel = useMemo(() => {
-    if (!activeCatalog || !isViewingSelectedRuntime) return undefined;
-    // Exact runtime + model match (`apps/client/src/ui/ModelPicker.tsx:107`):
-    // NEVER fall back to default/first model when an explicit model is missing from the catalog,
-    // so a vanished thread model never gets a false checkmark or silent model switch on effort/fast click.
-    return activeCatalog.models.find(m => m.id === value?.model);
-  }, [activeCatalog, isViewingSelectedRuntime, value?.model]);
+  // Exact match only: a model that left the catalog gets neither a false checkmark nor another model's levels.
+  const selectedModel = activeCatalog?.models.find(m => m.id === shown?.model);
 
   // Without a level of its own the session runs at the model's default, which not every agent names.
-  const reportedEffort = useMemo(
-    () => selectedModel?.efforts?.find(e => e.id === value?.effort)?.id ?? defaultEffortForModel(selectedModel),
-    [selectedModel, value?.effort],
-  );
-  const currentEffort =
-    draftEffort && selectedModel?.efforts?.some(e => e.id === draftEffort) ? draftEffort : reportedEffort;
+  const levelOf = (choice: ModelChoice | null) =>
+    selectedModel?.efforts?.find(e => e.id === choice?.effort)?.id ?? defaultEffortForModel(selectedModel);
+  const currentEffort = levelOf(shown);
   // Only a level that was picked goes along to another model.
-  const pickedEffort = draftEffort ?? value?.effort;
+  const pickedEffort = shown?.effort;
   /** What was said last about a level that the new model lacks. */
   const [dropped, setDropped] = useState<{ model: string; text: string } | null>(null);
 
-  useEffect(() => setDraftEffort(null), [machine?.id, value?.runtimeId, value?.model]);
+  const reported = Boolean(draft && value && draft.runtimeId === value.runtimeId && draft.model === value.model
+    && (!draft.effort || draft.effort === value.effort) && Boolean(draft.fast) === Boolean(value.fast));
   useEffect(() => {
-    if (!draftEffort || busy) return;
-    if (draftEffort === reportedEffort || error) {
-      setDraftEffort(null);
+    if (!draft || busy) return;
+    if (reported) {
+      setDraft(null);
       return;
     }
     // The thread's own report can come a moment after the machine accepts the change.
-    const timer = setTimeout(() => setDraftEffort(null), 3000);
+    const timer = setTimeout(() => setDraft(null), 3000);
     return () => clearTimeout(timer);
-  }, [draftEffort, reportedEffort, busy, error]);
+  }, [draft, reported, busy]);
 
   // What is picked keeps its name while its agent's sign-in cannot be read.
   const named = useMemo(() => [...catalogs, ...unreadCatalogs(machine)], [catalogs, machine]);
-  const visibleChoice = Boolean(value && named.some(c => c.runtimeId === value.runtimeId));
-  const triggerParts = value && visibleChoice ? modelChoiceParts(value, named) : null;
-  const triggerLabel = value && visibleChoice ? formatModelChoiceLabel(value, named) : "选择模型";
+  const used = draft ?? value;
+  const visibleChoice = Boolean(used && named.some(c => c.runtimeId === used.runtimeId));
+  const triggerParts = used && visibleChoice ? modelChoiceParts(used, named) : null;
+  const triggerLabel = used && visibleChoice ? formatModelChoiceLabel(used, named) : "选择模型";
+  /** The runtime of the thread is being changed. Nothing else is taken until that is over. */
+  const switching = busy && pendingSwitch !== null;
+  /** What the closed picker still has to say. */
+  const unsettled = open ? null : error ? "未切换" : pendingSwitch ? "待确认" : null;
 
+  /** Hands a choice on. One that is made while the last is still being saved goes next, and only the newest does. */
   const applyChoice = (choice: ModelChoice, closeAfter: boolean): Promise<void> | undefined => {
-    if (inFlight.current) return;
+    if (inFlight.current) {
+      queued.current = choice;
+      return;
+    }
     setError(null);
+    const failed = (cause: unknown) => {
+      setDraft(null);
+      const code = (cause as { code?: unknown } | null)?.code;
+      setError(value && choice.runtimeId !== value.runtimeId && code === "busy"
+        ? `这一轮或排队的消息还没有处理完，结束后再换到 ${choice.runtime}。`
+        : "无法切换模型，请重试。当前设置未改变。");
+    };
+    const applied = () => {
+      // Going back to the runtime before finds what it ran with.
+      if (value && value.runtimeId !== choice.runtimeId) rememberChoice(value);
+      setPendingSwitch(null);
+      if (closeAfter) setOpen(false);
+    };
     try {
       const result = onSelect(choice);
-      if (result && typeof (result as Promise<void>).then === "function") {
-        inFlight.current = true;
-        setBusy(true);
-        return (result as Promise<void>)
-          .then(() => {
-            setPendingSwitch(null);
-            if (closeAfter) setOpen(false);
-          })
-          .catch(() => {
-            queued.current = null;
-            setError("无法切换模型，请重试。当前设置未改变。");
-          })
-          .finally(() => {
-            inFlight.current = false;
-            setBusy(false);
-            const next = queued.current;
-            queued.current = null;
-            if (next) applyChoiceRef.current(next, false);
-          });
-      } else {
-        setPendingSwitch(null);
-        if (closeAfter) setOpen(false);
+      if (!result || typeof result.then !== "function") {
+        applied();
+        return;
       }
-    } catch {
-      setError("无法切换模型，请重试。当前设置未改变。");
+      inFlight.current = true;
+      setBusy(true);
+      return result
+        // What was picked meanwhile counts, not what became of the pick before it.
+        .then(applied, cause => { if (!queued.current) failed(cause); })
+        .finally(() => {
+          inFlight.current = false;
+          setBusy(false);
+          const next = queued.current;
+          queued.current = null;
+          if (next) void applyChoiceRef.current(next, false);
+        });
+    } catch (cause) {
+      failed(cause);
     }
   };
 
   const applyChoiceRef = useRef(applyChoice);
   applyChoiceRef.current = applyChoice;
 
+  /** Every pick of a model, a level or the speed comes through here. */
+  const choose = (choice: ModelChoice, closeAfter = false) => {
+    if (switching) return;
+    if (inThread && value && choice.runtimeId !== value.runtimeId) {
+      setError(null);
+      setPendingSwitch(choice);
+      return;
+    }
+    // Without a report to wait for there is nothing to bridge.
+    const done = applyChoice(choice, closeAfter);
+    if (done || inFlight.current) setDraft(choice);
+    return done;
+  };
+
   const handleSelectModel = (catalog: ModelCatalog, modelId?: string) => {
-    const sameRuntime = value?.runtimeId === catalog.runtimeId;
-    const wanted = sameRuntime ? pickedEffort : undefined;
-    const nextChoice = buildModelChoice(catalog, modelId, wanted, sameRuntime ? value?.fast : false);
+    const same = shown?.runtimeId === catalog.runtimeId;
+    const wanted = same ? pickedEffort : undefined;
+    const nextChoice = buildModelChoice(catalog, modelId, wanted, same ? shown?.fast : false);
     const next = catalog.models.find(m => m.id === nextChoice.model);
     setDropped(wanted && next && nextChoice.effort !== wanted && !next.effortsUnread
       ? {
@@ -271,33 +323,31 @@ export function ModelPicker({
           : `${next.name} 不能调思考强度，「${effortLabel(wanted)}」不再生效`,
       }
       : null);
-    if (inThread && value && catalog.runtimeId !== value.runtimeId) {
-      setPendingSwitch(nextChoice);
-      if (!isNarrow) setOpen(false);
-      return;
-    }
-    void applyChoice(nextChoice, !modelId);
+    void choose(nextChoice, !modelId);
   };
 
   const handleSelectEffort = (effortId: string) => {
     if (!activeCatalog || !selectedModel) return;
-    const nextChoice = buildModelChoice(activeCatalog, selectedModel.id, effortId, value?.fast);
-    setDraftEffort(effortId);
     setDropped(null);
-    // A level chosen while the last one is still being saved goes next.
-    if (inFlight.current) queued.current = nextChoice;
-    else void applyChoice(nextChoice, false);
+    void choose(buildModelChoice(activeCatalog, selectedModel.id, effortId, shown?.fast));
   };
 
   const handleToggleFast = (): Promise<void> | undefined => {
-    if (!activeCatalog || !selectedModel || !selectedModel.fastOutput) return;
-    const nextChoice = buildModelChoice(
-      activeCatalog,
-      selectedModel.id,
-      pickedEffort,
-      !value?.fast,
-    );
-    return applyChoice(nextChoice, false);
+    if (!activeCatalog || !selectedModel?.fastOutput) return;
+    return choose(buildModelChoice(activeCatalog, selectedModel.id, pickedEffort, !shown?.fast));
+  };
+
+  /** Goes over to the runtime in view, with what the picker shows for it. */
+  const takeOver = (): Promise<void> | undefined => {
+    if (!shown || switching) return;
+    if (inThread) setPendingSwitch(shown);
+    return applyChoice(shown, true);
+  };
+  const cancelSwitch = () => {
+    setPendingSwitch(null);
+    setError(null);
+    setDropped(null);
+    setTab(value?.runtimeId ?? null);
   };
 
   // The native client's keys: ⌥1 to ⌥4 pick a model, ↑ and ↓ move between them, ← and → change the thinking level.
@@ -312,7 +362,7 @@ export function ModelPicker({
     const digit = /^Digit([1-4])$/.exec(e.code);
     if (e.altKey && digit) {
       const model = activeCatalog.models[Number(digit[1]) - 1];
-      if (!model || busy) return;
+      if (!model) return;
       e.preventDefault();
       handleSelectModel(activeCatalog, model.id);
     } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -471,14 +521,14 @@ export function ModelPicker({
         >
           {activeCatalog.models.length > 0 ? (
             activeCatalog.models.map((m, idx) => {
-              const selected = isViewingSelectedRuntime && selectedModel?.id === m.id;
+              const selected = selectedModel?.id === m.id;
               return (
                 <button
                   key={`${activeCatalog.runtimeId}:${m.id}`}
                   type="button"
                   role="option"
                   aria-selected={selected}
-                  disabled={busy}
+                  disabled={switching}
                   title={m.description}
                   data-testid={`model-option:${m.id}`}
                   className={`bosun-model-row${selected ? " bosun-model-row--selected" : ""}`}
@@ -509,7 +559,7 @@ export function ModelPicker({
                 type="button"
                 className="btn btn--secondary btn--sm"
                 data-testid="model-use-default"
-                disabled={busy}
+                disabled={switching}
                 onClick={() => handleSelectModel(activeCatalog, undefined)}
               >
                 使用默认模型
@@ -536,7 +586,9 @@ export function ModelPicker({
           />
         ) : anyLevels ? (
           <div className="bosun-think bosun-think--none" data-testid="model-no-effort">
-            {selectedModel ? `${selectedModel.name} 没有思考强度可调` : "选一个模型后，在这里调思考强度"}
+            {selectedModel ? `${selectedModel.name} 没有思考强度可调`
+              : shown?.model ? `${shown.model} 不在这台机器的模型列表里。选一个模型后，可以在这里调思考强度`
+              : "选一个模型后，可以在这里调思考强度"}
           </div>
         ) : null}
 
@@ -548,7 +600,7 @@ export function ModelPicker({
           <ActionButton
             type="button"
             role="switch"
-            aria-checked={Boolean(value?.fast)}
+            aria-checked={Boolean(shown?.fast)}
             disabled={busy}
             data-testid="model-fast"
             className={`bosun-model-fast${mobileLayout ? " bosun-model-fast--mobile" : ""}`}
@@ -556,14 +608,39 @@ export function ModelPicker({
           >
             <span className="bosun-model-fast__name">快速输出</span>
             <span className="bosun-model-fast__note">更快，额度消耗更多</span>
-            <span className={`bosun-switch${value?.fast ? " bosun-switch--on" : ""}`}>
+            <span className={`bosun-switch${shown?.fast ? " bosun-switch--on" : ""}`}>
               <span className="bosun-switch__thumb" />
             </span>
           </ActionButton>
         )}
 
+        {elsewhere && shown && value && (
+          <div className="bosun-model-switch" data-testid="model-switch">
+            <span className="bosun-model-switch__text">
+              {!inThread ? `还在用 ${triggerLabel}`
+                : running ? `这一轮结束后才能换到 ${shown.runtime}`
+                : `下一条消息起由 ${shown.runtime} 继续。现在是 ${triggerLabel}`}
+            </span>
+            {inThread && pendingSwitch && (
+              <button type="button" className="btn btn--ghost btn--sm" data-testid="model-switch-cancel" disabled={busy} onClick={cancelSwitch}>
+                取消
+              </button>
+            )}
+            <ActionButton
+              type="button"
+              className="btn btn--primary btn--sm"
+              data-testid="model-switch-confirm"
+              aria-label={`换到 ${formatModelChoiceLabel(shown, catalogs)}`}
+              disabled={busy || (inThread && running)}
+              onClick={takeOver}
+            >
+              {switching ? "切换中…" : `换到 ${activeCatalog.shortLabel}`}
+            </ActionButton>
+          </div>
+        )}
+
         {error && (
-          <div style={{ padding: "0 12px 10px", fontSize: 12.5, color: "var(--danger)" }}>
+          <div role="alert" style={{ padding: "0 18px 10px", fontSize: 12.5, color: "var(--danger)" }}>
             {error}
           </div>
         )}
@@ -583,22 +660,16 @@ export function ModelPicker({
         aria-expanded={open}
         title={triggerLabel}
         className={`bosun-model-pill${compact ? " bosun-model-pill--compact" : ""}${open ? " bosun-model-pill--open" : ""}`}
-        onClick={() => {
-          if (!open) {
-            setTab(value?.runtimeId ?? catalogs[0]?.runtimeId ?? null);
-            setPendingSwitch(null);
-            setError(null);
-          }
-          setOpen(prev => !prev);
-        }}
+        onClick={() => (open ? setOpen(false) : show())}
       >
-        {visibleChoice && value && <RuntimeLogo runtime={value.runtime} size={compact ? 14 : 14} />}
+        {visibleChoice && used && <RuntimeLogo runtime={used.runtime} size={14} />}
         <span className="bosun-model-pill__text truncate">
           <span>{triggerParts ? triggerParts.name : "选择模型"}</span>
           {triggerParts?.effort && (
             <span className="bosun-model-pill__effort">{` ${triggerParts.effort}`}</span>
           )}
         </span>
+        {unsettled && <span className="bosun-model-pill__note" data-state={error ? "error" : undefined} role="status">{unsettled}</span>}
         <ChevronDown size={compact ? 11 : 12} strokeWidth={1.8} style={{ color: "var(--description)", flexShrink: 0 }} />
       </button>
 
@@ -618,112 +689,14 @@ export function ModelPicker({
       {isNarrow && (
         <BottomSheet
           open={open}
-          title={pendingSwitch ? `换到 ${pendingSwitch.runtime}` : "选择模型"}
+          title="选择模型"
           onClose={() => {
-            if (!busy) {
-              setPendingSwitch(null);
-              setOpen(false);
-            }
+            if (!switching) setOpen(false);
           }}
           testId="model-sheet"
         >
-          {pendingSwitch ? (
-            <div data-testid="model-switch" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              <div className="bosun-mode-sheet-card" style={{ padding: "12px 14px", display: "flex", alignItems: "center", gap: 12 }}>
-                <RuntimeLogo runtime={pendingSwitch.runtime} size={22} />
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div style={{ fontSize: 15, fontWeight: 600, color: "var(--title)" }}>
-                    {formatModelChoiceLabel(pendingSwitch, catalogs)}
-                  </div>
-                  <div style={{ fontSize: 12.5, color: "var(--description)", marginTop: 2 }}>
-                    下一条消息将切换到 {pendingSwitch.runtime} 继续当前对话。
-                  </div>
-                </div>
-              </div>
-              <div style={{ display: "flex", gap: 8 }}>
-                <button
-                  type="button"
-                  className="btn btn--secondary"
-                  style={{ flex: 1 }}
-                  disabled={busy}
-                  onClick={() => setPendingSwitch(null)}
-                >
-                  <ChevronLeft size={16} strokeWidth={1.8} />
-                  <span>返回</span>
-                </button>
-                <ActionButton
-                  type="button"
-                  className="btn btn--primary"
-                  style={{ flex: 2 }}
-                  disabled={busy}
-                  data-testid="model-switch-confirm"
-                  onClick={() => applyChoice(pendingSwitch, true)}
-                >
-                  {busy ? "切换中…" : "确认切换"}
-                </ActionButton>
-              </div>
-            </div>
-          ) : (
-            renderPickerContent(true)
-          )}
+          {renderPickerContent(true)}
         </BottomSheet>
-      )}
-
-      {/* Desktop runtime handover confirmation dialog (`apps/client/src/ui/ModelPicker.tsx:414-456`) */}
-      {!isNarrow && pendingSwitch && (
-        <div
-          className="bosun-dialog-backdrop"
-          onClick={() => {
-            if (!busy) setPendingSwitch(null);
-          }}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label={`切换到 ${pendingSwitch.runtime}`}
-            data-testid="model-switch-dialog"
-            className="bosun-dialog"
-            onClick={e => e.stopPropagation()}
-          >
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600, color: "var(--title)" }}>
-                切换到 {pendingSwitch.runtime}
-              </h3>
-              <button
-                type="button"
-                className="bosun-icon-btn"
-                aria-label="关闭"
-                onClick={() => { if (!busy) setPendingSwitch(null); }}
-              >
-                <X size={15} strokeWidth={1.8} />
-              </button>
-            </div>
-            <p style={{ margin: 0, fontSize: 14, lineHeight: 1.6, color: "var(--body)" }}>
-              下一条消息将交接给 {pendingSwitch.runtime}（{formatModelChoiceLabel(pendingSwitch, catalogs)}）继续执行。
-            </p>
-            {error && <div style={{ fontSize: 13, color: "var(--danger)" }}>{error}</div>}
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              <button
-                type="button"
-                className="btn btn--ghost btn--sm"
-                data-testid="model-switch-cancel"
-                disabled={busy}
-                onClick={() => setPendingSwitch(null)}
-              >
-                取消
-              </button>
-              <ActionButton
-                type="button"
-                className="btn btn--primary btn--sm"
-                data-testid="model-switch-confirm"
-                disabled={busy}
-                onClick={() => applyChoice(pendingSwitch, true)}
-              >
-                {busy ? "切换中…" : "切换"}
-              </ActionButton>
-            </div>
-          </div>
-        </div>
       )}
     </div>
   );

@@ -224,6 +224,9 @@ button.work-line[aria-expanded="true"]:not([data-thought]) { background: var(--f
 .work-files .msg-chips { justify-content: flex-start; margin-top: 6px; }
 
 .drawing { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; max-width: 100%; }
+.drawing__note { margin: 0 0 8px; color: var(--description); font-size: 12.5px; line-height: 18px; }
+.reply-picture { margin: 0; max-width: 100%; }
+.reply-picture figcaption { margin-top: 4px; color: var(--description); font-size: 12px; line-height: 16px; }
 .drawing__caption { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; color: var(--description); font-size: 12px; line-height: 16px; }
 .drawing__caption:hover { color: var(--subtitle); }
 .drawing__details { display: flex; flex-direction: column; gap: 4px; max-width: min(480px, 100%); padding: 8px 10px; border-radius: 8px; background: var(--fill-weak); color: var(--subtitle); font-size: 12px; line-height: 18px; overflow-wrap: anywhere; white-space: pre-wrap; animation: bosun-fade-in 180ms var(--ease-out); }

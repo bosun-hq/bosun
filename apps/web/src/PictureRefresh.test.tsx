@@ -132,3 +132,23 @@ it("closing and opening the picture again reads it again", async () => {
   fireEvent.click(screen.getByTestId("file-preview-download"));
   await waitFor(() => expect(saveFile).toHaveBeenCalledWith("one.png", SMALL));
 });
+
+it("a later answer shows the file as it is now, and the earlier one keeps what it showed", async () => {
+  const items = (source as unknown as { threadsMap: Map<string, ThreadSnapshot> }).threadsMap.get(THREAD)!.items;
+  // In a project the pictures of a message are read on their own.
+  const { location } = (source as unknown as { threadsMap: Map<string, ThreadSnapshot> }).threadsMap.get(THREAD)!.summary;
+  Object.assign(location, { workspaceMode: "main", path: "/work", projectId: source.machines()[0]!.projects[0]!.id });
+  items.push({ kind: "assistant", id: "itm_draft", ts: Date.now(), streaming: false, md: "![初稿](out/poster.png)" });
+  let disk = BIG;
+  const { paths } = start(async () => disk);
+  await waitFor(() => expect(screen.getByRole("button", { name: "查看图片 初稿" })).toBeInTheDocument());
+  const draft = () => screen.getByRole("button", { name: "查看图片 初稿" }).querySelector("img")!.getAttribute("src");
+  const before = draft();
+  disk = SMALL;
+  items.push({ kind: "assistant", id: "itm_final", ts: Date.now(), streaming: false, md: "![终稿](out/poster.png)" });
+  act(() => (source as unknown as { emit: (event: object) => void }).emit({ type: "thread", threadId: THREAD }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "查看图片 终稿" })).toBeInTheDocument());
+  expect(paths()).toEqual(["out/poster.png", "out/poster.png"]);
+  expect(screen.getByRole("button", { name: "查看图片 终稿" }).querySelector("img")!.getAttribute("src")).not.toBe(before);
+  expect(draft()).toBe(before);
+});

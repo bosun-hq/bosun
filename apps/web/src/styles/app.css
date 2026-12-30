@@ -5911,6 +5911,39 @@ button.status-list__line:hover,
   background: var(--fill-medium);
 }
 
+/* Another runtime is in view: what the thread runs on now, and the way over. */
+.bosun-model-switch {
+  flex-shrink: 0;
+  min-height: 48px;
+  padding: 8px 12px 8px 18px;
+  border-top: 1px solid var(--hairline);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bosun-model-switch__text {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--description);
+}
+
+.bosun-model-switch .btn {
+  flex-shrink: 0;
+}
+
+.bosun-model-pill__note {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  color: var(--warning-fg);
+}
+
+.bosun-model-pill__note[data-state="error"] {
+  color: var(--danger);
+}
+
 .bosun-model-dropped {
   padding: 0 18px 10px;
   font-size: 12.5px;
