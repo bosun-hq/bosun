@@ -155,7 +155,7 @@ const TASK_END_TEXT: Readonly<Record<string, string>> = {
 
 /** An agent that is signed out says so in English. */
 export const saysSignedOut = (raw: string): boolean => SIGNED_OUT.test(raw);
-const SIGNED_OUT = /\bnot logged in\b|\blogged out\b|please run \/login/i;
+const SIGNED_OUT = /\bnot logged in\b|\blogged out\b|please run \/login|\brequires sign-?in\b/i;
 
 /** What the programs behind the agents say in English, and what the person can do about it. */
 const PROGRAM_ERRORS: readonly (readonly [RegExp, string])[] = [
@@ -164,6 +164,14 @@ const PROGRAM_ERRORS: readonly (readonly [RegExp, string])[] = [
   [/\bstopped before the turn ended\b|\bdisconnected before\b/i, "和智能体的连接断开了，没有完成。请重试。"],
   [/\breached the output token limit\b/i, "回复太长，超过了模型一次能写的长度。可以让它分几次完成。"],
   [/^Claude (?:provider failed|returned an error result|reported an error)$/i, "模型服务没有正常回应。可以稍后重试，或换一个模型。"],
+  [/\brejected the (?:model|thought level|thinking level)\b/i, "智能体没有接受所选的模型或思考强度，消息没有发出。请重新选择，再发送。"],
+  [/\bissue with the selected model\b|\bmodel\b.{0,80}\b(?:not found|does not exist|not available|not supported)\b/i, "这个账号现在用不了所选的模型。请换一个模型，再重试。"],
+  [/\bprompt is too long\b|\bcontext (?:window|length)\b.{0,40}\bexceed|\bexceed\w*\b.{0,60}\bcontext (?:window|length)\b/i, "对话太长，超过了模型一次能读的长度。可以先压缩上下文，或开一个新线程继续。"],
+  [/\breached the request limit for one turn\b/i, "这一轮的步骤太多，智能体先停下了。发一条「继续」可以接着做。"],
+  [/\brefused to continue\b/i, "智能体拒绝继续这个请求。可以换一种说法，或换一个模型。"],
+  [/\boverloaded\b|\bservice unavailable\b|\bhigh demand\b|\bat capacity\b|\b(?:503|529)\b/i, "模型服务现在很忙，没有完成。可以等一会儿再试，或换一个模型。"],
+  [/\bresource[ _]?(?:has been )?exhausted\b|\bquota\b|\brate.?limit|\btoo many requests\b|\b429\b/i, "模型服务说请求太多，或者额度用完了。请在用量里看看还剩多少，等一会儿再试，或换一个模型。"],
+  [/\btimed? ?out\b/i, "等模型服务等得太久，没有完成。请重试。"],
   [/^Claude rejected the request$/i, "智能体没有接受这个请求。请检查所选的模型和设置，再重试。"],
 ];
 

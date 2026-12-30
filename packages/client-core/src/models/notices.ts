@@ -63,6 +63,9 @@ const BY_CODE: Record<string, Shown | ((data: Data, nameOf?: MachineNameOf) => S
   native_secret_unsupported: card("warning", "已拒绝直接索要机密", "请让智能体改用 request_secret 工具。"),
   mcp_elicitation_unsupported: card("warning", "已取消一个 MCP 输入请求", "Bosun 无法显示它。"),
   unsupported_tool_input: card("warning", "已拒绝一次无法确认的调用", "Bosun 看不清它要做什么，没有批准。"),
+  // A newer daemon can say more than these two.
+  approval_outdated: data => card("warning", "批准没有生效，操作没有执行", /polic/i.test(text(data.text))
+    ? "等待期间权限变了，现在的规则不允许这个操作。" : "等待期间文件变了，和你看到的不一样。让智能体再试一次就行。"),
   plan_changed: card("warning", "计划已变化或无法读取", "请让智能体重新提交审阅。"),
   plan_unavailable: card("warning", "无法读取这个会话的计划", "请让智能体写出可读的计划再提交。"),
   record_too_large: card("warning", "计划太长，无法完整显示", "请让智能体提交更短的计划。"),
