@@ -17,8 +17,8 @@ pub(crate) struct ScratchStreams {
     tails: Mutex<HashMap<(String, String, String), String>>,
 }
 
-/// The names of one scratch folder, longest first.
-pub(crate) struct ScratchPrivacy(Vec<String>);
+/// The names of one scratch folder, longest first, and how a link starts to a file in it.
+pub(crate) struct ScratchPrivacy(Vec<String>, Vec<String>);
 
 impl ScratchPrivacy {
     /// `None` for a folder that is not a scratch folder of this daemon.
@@ -33,11 +33,14 @@ impl ScratchPrivacy {
             .collect();
         names.sort_by_key(|name| std::cmp::Reverse(name.len()));
         names.dedup();
-        Some(Self(names))
+        // The same folder has the same words whether it was named by its path or as a link.
+        let links = names.iter().filter(|name| name.starts_with('/')).map(|name| format!("file://{name}/")).collect();
+        Some(Self(names, links))
     }
 
     fn text(&self, text: &str) -> String {
-        self.0.iter().fold(text.to_owned(), |text, name| text.replace(name, REDACTED))
+        let text = self.1.iter().fold(text.to_owned(), |text, link| text.replace(link, &format!("{REDACTED}/")));
+        self.0.iter().fold(text, |text, name| text.replace(name, REDACTED))
     }
 
     fn hides(&self, text: &str) -> bool {
@@ -73,7 +76,7 @@ impl ScratchPrivacy {
         let starts = |name: &String| {
             name.char_indices().map(|(at, _)| at).rfind(|at| *at > 0 && text.ends_with(&name[..*at])).unwrap_or(0)
         };
-        self.0.iter().map(starts).max().unwrap_or(0)
+        self.0.iter().chain(&self.1).map(starts).max().unwrap_or(0)
     }
 
     pub(crate) fn record(&self, body: &RecordBody) -> RecordBody {
@@ -186,6 +189,17 @@ mod tests {
             "childThread": "thr_abc",
         }));
         assert_eq!(sent.native, Some(json!({ "id": "n1" })));
+    }
+
+    #[test]
+    fn a_link_to_a_file_in_the_folder_is_its_path() {
+        let link = "[图](file:///home/me/.bosun/scratch/thr_abc/output/a.png) [别处](file:///home/me/.bosun/scratch/thr_abcd/b) [外面](file:///etc/hosts)";
+        let shown = privacy().text(link);
+        assert!(shown.starts_with("[图]([scratch]/output/a.png) "), "{shown}");
+        assert!(shown.ends_with("[外面](file:///etc/hosts)"), "{shown}");
+        let streams = ScratchStreams::default();
+        let sent: String = link.split_inclusive(|c| c == '/' || c == 'i').map(|piece| delta(&privacy(), &streams, "itm_1", piece)).collect();
+        assert_eq!(sent, shown);
     }
 
     #[test]

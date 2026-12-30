@@ -32,14 +32,14 @@ export function linkedFile(href: string, root: string, folder = ""): { path: str
   } catch {
     return;
   }
-  if (/^[a-z][a-z\d+.-]*:/i.test(written) || written.startsWith("//")) return;
-  let path: string | undefined = written;
   // A machine names its folder for a thread without a project only by this word.
   const own = inScratchFolder(written);
   if (own !== undefined) {
     written = own;
     folder = "";
   }
+  if (/^[a-z][a-z\d+.-]*:/i.test(written) || written.startsWith("//")) return;
+  let path: string | undefined = written;
   if (!written.startsWith("/")) {
     const parts: string[] = [];
     for (const part of `${folder}/${written}`.split("/")) {

@@ -3,7 +3,8 @@ import { drawThinkingWave, thinkingDepth, type Rgb } from "./thinking-wave.ts";
 
 export interface ThinkingLevelProps {
   levels: readonly { id: string; label: string }[];
-  value: string;
+  /** None while the agent decides, and does not say what it takes. */
+  value: string | undefined;
   /** Called once per choice: when a drag ends, or for each key. */
   onChange: (id: string) => void;
 }
@@ -36,8 +37,10 @@ const partOf = (index: number, count: number) => (index + 1) / count;
 export function ThinkingLevel({ levels, value, onChange }: ThinkingLevelProps) {
   const [dragged, setDragged] = useState<string | null>(null);
   const shown = dragged ?? value;
-  const at = Math.max(0, levels.findIndex(l => l.id === shown));
+  const set = levels.findIndex(l => l.id === shown);
+  const at = Math.max(0, set);
   const last = levels.length - 1;
+  const label = levels[set]?.label ?? "默认";
   const place = (index: number) => partOf(index, levels.length);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -167,14 +170,13 @@ export function ThinkingLevel({ levels, value, onChange }: ThinkingLevelProps) {
   const endDrag = (id: string | null) => {
     press.current = null;
     setDragged(null);
-    const chosen = id ?? value;
-    wake(Math.max(0, levels.findIndex(l => l.id === chosen)));
+    wake(Math.max(0, levels.findIndex(l => l.id === (id ?? value))));
     if (id && id !== value) onChange(id);
   };
 
   const onKeyDown = (e: React.KeyboardEvent) => {
     if (e.altKey || e.metaKey || e.ctrlKey) return;
-    const to = { ArrowLeft: at - 1, ArrowRight: at + 1, Home: 0, End: last }[e.key];
+    const to = { ArrowLeft: Math.max(set, 0) - (set < 0 ? 0 : 1), ArrowRight: set + 1, Home: 0, End: last }[e.key];
     if (to === undefined) return;
     e.preventDefault();
     const level = levels[to];
@@ -182,22 +184,22 @@ export function ThinkingLevel({ levels, value, onChange }: ThinkingLevelProps) {
   };
 
   return (
-    <div className="bosun-think">
+    <div className="bosun-think" data-unset={set < 0 || undefined}>
       <canvas ref={canvasRef} className="bosun-think__wave" aria-hidden="true" />
       <div className="bosun-think__text">
         <span className="bosun-think__title">思考强度</span>
-        <span className="bosun-think__level" data-testid="model-effort-label">{levels[at]?.label}</span>
-        {NOTES[shown] && <span className="bosun-think__note">{NOTES[shown]}</span>}
+        <span className="bosun-think__level" data-testid="model-effort-label">{label}</span>
+        <span className="bosun-think__note">{shown === undefined ? "没有选过，由智能体自己决定" : NOTES[shown]}</span>
       </div>
       <div
         className="bosun-think__slider"
         role="slider"
         tabIndex={0}
         aria-label="思考强度"
-        aria-valuemin={0}
+        aria-valuemin={set < 0 ? -1 : 0}
         aria-valuemax={last}
-        aria-valuenow={at}
-        aria-valuetext={levels[at]?.label}
+        aria-valuenow={set}
+        aria-valuetext={label}
         data-testid="model-sheet-effort"
         onKeyDown={onKeyDown}
         onPointerDown={e => {
@@ -224,7 +226,7 @@ export function ThinkingLevel({ levels, value, onChange }: ThinkingLevelProps) {
           {levels.map((level, i) => (
             <span
               key={level.id}
-              className={`bosun-think__name${i === at ? " bosun-think__name--on" : ""}`}
+              className={`bosun-think__name${i === set ? " bosun-think__name--on" : ""}`}
               style={{ left: `${place(i) * 100}%` }}
               data-testid={`model-effort:${level.id}`}
             >

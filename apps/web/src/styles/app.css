@@ -5887,10 +5887,25 @@ button.status-list__line:hover,
 
 .bosun-think--none {
   display: grid;
-  place-items: center;
+  place-content: center;
+  justify-items: center;
+  gap: 8px;
   padding: 0 18px;
   font-size: 13px;
   text-align: center;
+  color: var(--description);
+}
+
+/* No level is set, so nothing marks one. */
+.bosun-think[data-unset] .bosun-think__knob,
+.bosun-think[data-unset] .bosun-think__wave {
+  visibility: hidden;
+}
+
+.bosun-model-dropped {
+  padding: 0 18px 10px;
+  font-size: 12.5px;
+  line-height: 18px;
   color: var(--description);
 }
 

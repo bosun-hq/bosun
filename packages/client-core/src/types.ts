@@ -218,6 +218,8 @@ export interface ModelOption {
   description?: string;
   efforts?: { id: string; label: string }[];
   defaultEffort?: string;
+  /** The machine could not read yet whether the model has levels, and which. */
+  effortsUnread?: boolean;
   fastOutput?: boolean;
 }
 

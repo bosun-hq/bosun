@@ -20,7 +20,9 @@ beforeEach(() => {
   const snap = (source as unknown as { threadsMap: Map<string, ThreadSnapshot> }).threadsMap.get(THREAD)!;
   const { projectId: _, ...location } = snap.summary.location;
   snap.summary.location = { ...location, workspaceMode: "scratch", path: "" };
-  const md = "[高清图](./output/poster.png) [提示词](output/prompt.txt) [遮住的路径]([scratch]/output/prompt.txt) [没读过](output/other.txt) [外面](../../private.txt) [别处](/etc/hosts)";
+  const md = "[高清图](./output/poster.png) [提示词](output/prompt.txt) [遮住的路径]([scratch]/output/prompt.txt) [没读过](output/other.txt) [外面](../../private.txt) [别处](/etc/hosts) " +
+    "[地址里的图](file://[scratch]/output/new%20year.png) [地址里的文字](file://%5Bscratch%5D/output/prompt.txt) " +
+    "![画在里面](file://[scratch]/output/inline.png) [越过去](file://[scratch]//etc/hosts) [别的主机](file://host/output/a.png) [爬出去](file://[scratch]/../private.txt) [本机文件](file:///etc/hosts)";
   snap.items.push({ kind: "assistant", id: "itm_links", ts: Date.now(), md, streaming: false });
 });
 afterEach(() => {
@@ -77,9 +79,28 @@ it("a path that the machine shortened opens as well", async () => {
   await waitFor(() => expect(read).toHaveBeenCalledWith(THREAD, "output/prompt.txt"));
 });
 
+it("the address of a file in the folder of the thread opens it", async () => {
+  const picture = vi.fn(async () => PNG);
+  Object.assign(source, { readProjectImage: picture });
+  open("地址里的图");
+  await screen.findByTestId("file-preview-open-lightbox");
+  expect(picture).toHaveBeenCalledWith(THREAD, "output/new year.png");
+  const read = vi.spyOn(source, "readFile").mockResolvedValue({ text: "x", truncated: false });
+  fireEvent.click(screen.getByText("地址里的文字").closest("button")!);
+  await waitFor(() => expect(read).toHaveBeenCalledWith(THREAD, "output/prompt.txt"));
+});
+
+it("a picture that a message holds by its address is shown in it", async () => {
+  const read = vi.fn(async (_thread: string, _path: string) => PNG);
+  Object.assign(source, { readProjectImage: read });
+  render(<App initialSource={source} />);
+  fireEvent.click(screen.getByTestId(`thread-row:${THREAD}`));
+  await waitFor(() => expect(read).toHaveBeenCalledWith(THREAD, "output/inline.png"));
+});
+
 it("a path outside the folder of the thread is plain text", () => {
   open("提示词");
-  for (const label of ["外面", "别处"]) expect(screen.getByText(label).closest("button, a[href], [role=button]")).toBeNull();
+  for (const label of ["外面", "别处", "别的主机", "爬出去", "越过去", "本机文件"]) expect(screen.getByText(label).closest("button, a[href], [role=button]")).toBeNull();
 });
 
 it.each([

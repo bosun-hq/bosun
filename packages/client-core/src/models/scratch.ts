@@ -4,10 +4,13 @@ import type { RemovalFailure } from "./project-removal.ts";
 
 export type { ScratchDirectory };
 
-/** At the limit the machine stops counting, so the size is at least this much. */
-/** The path in the scratch folder of a thread that a message names. Undefined for any other path. */
-export const inScratchFolder = (path: string): string | undefined => path.startsWith("[scratch]/") ? path.slice("[scratch]/".length) : undefined;
+/**
+ * The path in the scratch folder of a thread that a message names. Undefined for any other path. Machines of 0.1.14 and
+ * before leave the scheme of a link in front of the folder's name; `file://` with any other host is a link to elsewhere.
+ */
+export const inScratchFolder = (path: string): string | undefined => /^(?:file:\/\/)?\[scratch\]\/(.*)$/s.exec(path)?.[1];
 
+/** At the limit the machine stops counting, so the size is at least this much. */
 export const scratchAtLimit = (bytes: number | null): boolean => bytes !== null && bytes >= MAX_SCRATCH_BYTES;
 
 export function scratchSizeText(bytes: number | null): string {
