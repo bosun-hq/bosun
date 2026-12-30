@@ -18,6 +18,7 @@ test("a command shows what ran, its output and how it ended", () => {
     expect(command("a", shell).steps[0]!.code).toBe(shell);
   }
   expect(record("b", "command", { command: ["git", "status"] }, "failed")!.steps[0]).toMatchObject({ code: "git status", status: "failed" });
+  expect(command("b", "make", "declined").steps[0]!.status).toBe("declined");
 });
 
 test("the tools of other servers are shown, and Bosun's own have their own cards", () => {

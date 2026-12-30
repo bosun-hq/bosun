@@ -53,17 +53,19 @@ impl LateTools {
         Ok(())
     }
 
-    pub(crate) fn finish(&self, shared: &EngineShared, thread: &str, call: &str, finish: Finish) {
+    /// Returns the row that was written, if any.
+    pub(crate) fn finish(&self, shared: &EngineShared, thread: &str, call: &str, finish: Finish) -> Option<String> {
         let key = (thread.to_owned(), call.to_owned());
         let mut open = self.0.lock().unwrap();
-        let Some(late) = open.get_mut(&key) else { return };
+        let late = open.get_mut(&key)?;
         let ready = late.tracked.is_some() || finish.row.is_some();
         late.finish = Some(finish);
-        if ready {
-            let late = open.remove(&key).unwrap();
-            drop(open);
-            write(shared, thread, call, late);
+        if !ready {
+            return None;
         }
+        let late = open.remove(&key).unwrap();
+        drop(open);
+        write(shared, thread, call, late)
     }
 
     /// Nothing more will be reported, about `call` or about every call of the thread.
@@ -78,8 +80,8 @@ impl LateTools {
     }
 }
 
-fn write(shared: &EngineShared, thread: &str, call: &str, late: Late) {
-    let Some(finish) = late.finish else { return };
+fn write(shared: &EngineShared, thread: &str, call: &str, late: Late) -> Option<String> {
+    let finish = late.finish?;
     let saved = late.tracked.as_ref().and_then(|tracked| {
         let row = shared.events.latest_record_of_item(thread, &tracked.item_id).ok()??;
         Some((serde_json::from_str::<RecordBody>(&row).ok()?, tracked.started_at.elapsed().as_millis() as u64))
@@ -102,9 +104,10 @@ fn write(shared: &EngineShared, thread: &str, call: &str, late: Late) {
             }
             body
         }
-        _ => return,
+        _ => return None,
     };
     body.ts = Utc::now().timestamp_millis();
     body.status = finish.status.to_owned();
     let _ = shared.emit_thread_record(thread, &body);
+    Some(body.item)
 }

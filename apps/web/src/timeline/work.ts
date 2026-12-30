@@ -1,6 +1,7 @@
 import type { NoticeItem, ReasoningItem, TimelineItem, ToolRunItem, ToolStep, UnifiedFileDiff } from "@bosun/client-core";
+import { itemOfStep } from "@bosun/client-core";
 import type { ToolDisplayPreference } from "../state/preferences.tsx";
-import type { ToolCall } from "./tool-run.ts";
+import { callState, type CallState, type ToolCall } from "./tool-run.ts";
 
 /** One thought of the runtime. Several without anything between them are one row. */
 export type ThoughtPart = { id: string; text: string; ms: number; streaming: boolean; startedAt: number };
@@ -21,8 +22,8 @@ export type WorkRow =
   | { kind: "calls"; id: string; calls: ToolCall[]; /** The turn it belongs to still works. */ turn: boolean; /** The agent works in it now. */ trailing: boolean }
   | { kind: "thought"; id: string; parts: ThoughtPart[] }
   | { kind: "files"; id: string; files: FileChange[]; turn: boolean }
-  /** A picture that the agent drew. */
-  | { kind: "drawing"; id: string; step: ToolStep; turn: boolean }
+  /** A picture that the agent drew. `retried`: the agent asked the same subtask for it again. `broughtBy`: the step that has the files, when it is not `step`. */
+  | { kind: "drawing"; id: string; step: ToolStep; turn: boolean; retried?: boolean; broughtBy?: string }
   /** The end of a turn that changed several files. */
   | { kind: "rollup"; id: string; files: ChangedFile[] }
   | WarningsRow;
@@ -78,6 +79,63 @@ export function filterToolSteps(items: readonly TimelineItem[], show: ToolDispla
   });
 }
 
+/**
+ * An image that was handed on to a subtask, with what came of it: a later call that names the same subtask brings the image
+ * or asks for it again. Without such an ID nothing is matched, as one image would be taken for another. `brought` has, by the
+ * ID of the card, the step whose files the image is one of.
+ */
+export function joinHandedOn(items: readonly TimelineItem[]): { items: readonly TimelineItem[]; retried: ReadonlySet<string>; brought: ReadonlyMap<string, string> } {
+  const retried = new Set<string>();
+  const brought = new Map<string, string>();
+  const open = new Map<string, number>();
+  if (!items.some(item => item.kind === "tool_run" && item.steps.some(step => step.generatedImage?.handedOn))) return { items, retried, brought };
+  const out: TimelineItem[] = [];
+  for (const item of items) {
+    const step = item.kind === "tool_run" && item.steps.length === 1 ? item.steps[0]! : undefined;
+    const at = step?.agentTask === undefined ? undefined : open.get(step.agentTask);
+    if (at !== undefined && step) {
+      const card = out[at] as ToolRunItem;
+      if (step.attachments?.length) {
+        out[at] = { ...card, steps: [{ ...card.steps[0]!, attachments: step.attachments }] };
+        brought.set(card.id, step.id);
+        // The next image of this subtask is another one.
+        open.delete(step.agentTask!);
+        continue;
+      }
+      retried.add(card.id);
+      if (step.generatedImage) continue;
+    } else if (step?.agentTask !== undefined && step.generatedImage?.handedOn && !step.attachments?.length) open.set(step.agentTask, out.length);
+    out.push(item);
+  }
+  return { items: out, retried, brought };
+}
+
+/** The image that Antigravity drew under this name. A machine corrects the ending where it does not fit what is in the file. */
+export function drawnUnder(items: readonly TimelineItem[], name: string): { itemId: string; id: string; name: string } | undefined {
+  const stem = (file: string) => file.replace(/\.[^.]*$/, "");
+  for (const item of items.toReversed()) {
+    if (item.kind !== "tool_run") continue;
+    for (const step of item.steps) {
+      const file = step.generatedImage?.handedOn && step.attachments?.find(file => file.kind === "image" && stem(file.name) === stem(name));
+      if (file) return { itemId: itemOfStep(step.id), id: file.id, name: file.name };
+    }
+  }
+}
+
+/** The images of the turn that goes on that were handed on and have not come yet. */
+export const waitsForImage = (rows: readonly TimelineRow[]): boolean =>
+  rows.some(row => row.kind === "drawing" && drawingState(row) === "waiting");
+
+export type DrawingState = CallState | "waiting" | "unsure";
+
+/** Handing an image on ends at once, so its end says nothing about the image. */
+export function drawingState({ step, turn }: Pick<Extract<WorkRow, { kind: "drawing" }>, "step" | "turn">): DrawingState {
+  const state = callState(step, turn);
+  if (state !== "ok" || step.attachments?.length) return state;
+  if (step.generatedImage?.handedOn) return turn ? "waiting" : "unsure";
+  return step.output ? "ok" : "unsure";
+}
+
 /** Whether a message starts a turn. One that was sent into a running turn does not. */
 const startsTurn = (item: TimelineItem) => item.kind === "user" && !item.steer;
 
@@ -130,27 +188,12 @@ export function stopTaken(items: readonly TimelineItem[]): boolean {
 }
 
 /**
- * Puts the note about a switch of agents above the turn that the new agent answered first. The machine writes it when that
- * turn is over, because only then it knows that the new agent has the conversation.
- */
-export function switchesInPlace(items: readonly TimelineItem[]): readonly TimelineItem[] {
-  const isSwitch = (item: TimelineItem) => item.kind === "notice" && item.code === "runtime_handoff";
-  if (!items.some(isSwitch)) return items;
-  const out: TimelineItem[] = [];
-  for (const item of items) {
-    const turn = isSwitch(item) ? out.findLastIndex(startsTurn) : -1;
-    if (turn < 0) out.push(item);
-    else out.splice(turn, 0, item);
-  }
-  return out;
-}
-
-/**
  * The rows of a thread. Commands, tools and thoughts that follow each other are one row, and so are file changes. A row has
  * the ID of the first thing in it, so it stays the same row while it grows. `working` is whether the thread has a turn that
  * runs: what says "running" anywhere else never said how it ended.
  */
-export function timelineRows(items: readonly TimelineItem[], working: boolean): TimelineRow[] {
+export function timelineRows(all: readonly TimelineItem[], working: boolean): TimelineRow[] {
+  const { items, retried, brought } = joinHandedOn(all);
   const rows: TimelineRow[] = [];
   const lastTurn = working ? items.findLastIndex(startsTurn) : items.length;
   let run: (ToolCall | ThoughtPart)[] = [];
@@ -205,7 +248,8 @@ export function timelineRows(items: readonly TimelineItem[], working: boolean): 
         closeRun();
         closeChanges();
         inTurn = index > lastTurn;
-        rows.push({ kind: "drawing", id: item.id, step: drawing, turn: inTurn });
+        rows.push({ kind: "drawing", id: item.id, step: drawing, turn: inTurn, ...(retried.has(item.id) && { retried: true }),
+          ...(brought.has(item.id) && { broughtBy: brought.get(item.id)! }) });
         return;
       }
       const edits = item.steps.flatMap(step => step.diff

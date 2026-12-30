@@ -61,6 +61,9 @@ pub struct ModelOptionView {
     pub efforts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
+    /// The agent said that this model has no levels, which is more than that it named none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_efforts: bool,
     #[serde(default)]
     pub fast_output: bool,
     pub is_default: bool,

@@ -26,6 +26,9 @@ impl<A: RuntimeAdapter> RuntimeAdapter for Scripted<A> {
         // Claude's own files stay in the fixture too.
         let state = self.script.with_file_name("claude-state").to_string_lossy().into_owned();
         extras.extra_env.entry("CLAUDE_CONFIG_DIR".to_owned()).or_insert(state);
+        if self.runtime_id() == RuntimeId::Agy {
+            extras.extra_env.entry("HOME".to_owned()).or_insert(self.script.with_file_name("agy-home").to_string_lossy().into_owned());
+        }
         self.inner.set_session_extras(extras);
     }
     fn update_mode(&self, mode: PermissionMode) {

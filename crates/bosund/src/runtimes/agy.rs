@@ -50,6 +50,7 @@ use crate::store::UsageStore;
 mod integrity;
 #[cfg(all(test, unix))]
 mod lifecycle_tests;
+pub(crate) mod drawn;
 mod link;
 mod outcome;
 mod quarantine;
@@ -671,46 +672,41 @@ fn map_acp_tool_kind(raw_kind: Option<&str>) -> &'static str {
     }
 }
 
+fn is_image_block(block: &Value) -> bool {
+    matches!(block["type"].as_str(), Some("image" | "output_image"))
+}
+
+/// What a call returned: `rawOutput`, or the texts of its content. Pictures are only in the content, so they come
+/// with either.
 fn extract_acp_tool_output(call: &Value) -> Value {
-    if let Some(raw_out) = call.get("rawOutput") {
-        if !raw_out.is_null() {
-            return raw_out.clone();
-        }
+    let blocks = call["content"].as_array().into_iter().flatten();
+    let (mut images, others): (Vec<_>, Vec<_>) =
+        blocks.map(|entry| entry.get("content").unwrap_or(entry)).partition(|block| is_image_block(block));
+    let texts: Vec<_> = others.iter().filter_map(|block| block["text"].as_str()).filter(|text| !text.is_empty()).collect();
+    let output = match call.get("rawOutput").filter(|raw| !raw.is_null()) {
+        Some(raw) => raw.clone(),
+        None if texts.is_empty() => Value::Null,
+        None => json!(texts.join("\n")),
+    };
+    if images.is_empty() {
+        return output;
     }
-    if let Some(arr) = call.get("content").and_then(Value::as_array) {
-        let mut texts = Vec::new();
-        let mut image_blocks = Vec::new();
-        for entry in arr {
-            let block = entry.get("content").unwrap_or(entry);
-            if matches!(
-                block.get("type").and_then(Value::as_str),
-                Some("image" | "output_image")
-            ) {
-                image_blocks.push(block.clone());
-                continue;
-            }
-            if let Some(t) = block
-                .get("text")
-                .or_else(|| entry.get("text"))
-                .and_then(Value::as_str)
-            {
-                if !t.is_empty() {
-                    texts.push(t.to_owned());
-                }
-            }
-        }
-        if !image_blocks.is_empty() {
-            let mut combined = image_blocks;
-            if !texts.is_empty() {
-                combined.push(json!({ "type": "text", "text": texts.join("\n") }));
-            }
-            return Value::Array(combined);
-        }
-        if !texts.is_empty() {
-            return Value::String(texts.join("\n"));
-        }
-    }
-    Value::Null
+    let text = match output {
+        Value::Null => None,
+        Value::String(text) => Some(text),
+        other => Some(other.to_string()),
+    };
+    let text = text.filter(|text| !text.is_empty()).map(|text| json!({ "type": "text", "text": text }));
+    images.extend(&text);
+    json!(images)
+}
+
+/// The pictures of a message chunk, checked like those of a tool. `None` when it has no picture.
+fn extract_acp_chunk_images(update: &Value) -> Option<Vec<crate::tool_images::ExtractedImage>> {
+    let content = &update["content"];
+    let blocks = content.as_array().map_or(std::slice::from_ref(content), Vec::as_slice);
+    let images: Vec<_> = blocks.iter().filter(|block| is_image_block(block)).collect();
+    (!images.is_empty()).then(|| crate::tool_images::extract_tool_images(&json!(images), None).0)
 }
 
 fn merge_acp_tool_call(existing: Option<&Value>, update: &Value) -> Value {
@@ -1027,9 +1023,26 @@ pub fn parse_acp_session_updates(params: &Value) -> Vec<TurnEvent> {
         return Vec::new();
     };
     match kind {
-        "agent_message_chunk" => extract_acp_chunk_text(update)
-            .map(|t| vec![TurnEvent::TextDelta { text: t }])
-            .unwrap_or_default(),
+        "agent_message_chunk" => {
+            let mut out: Vec<_> = extract_acp_chunk_text(update).map(|text| TurnEvent::TextDelta { text }).into_iter().collect();
+            match extract_acp_chunk_images(update) {
+                None => {}
+                Some(images) if images.is_empty() => out.push(TurnEvent::Notice {
+                    level: "info".into(),
+                    code: "agy_picture_unreadable".into(),
+                    text: "Antigravity sent a picture that Bosun cannot show".into(),
+                }),
+                Some(images) => out.push(TurnEvent::Item {
+                    item: crate::engine::gen_id("itm"),
+                    kind: "assistant_message".into(),
+                    status: "completed".into(),
+                    data: json!({ "text": "" }),
+                    native: None,
+                    images,
+                }),
+            }
+            out
+        }
         "agent_thought_chunk" => extract_acp_chunk_text(update)
             .map(|t| vec![TurnEvent::ReasoningDelta { text: t }])
             .unwrap_or_default(),
@@ -1388,6 +1401,10 @@ impl RuntimeAdapter for AgyAcpAdapter {
         self.hooks.lock().unwrap_or_else(|e| e.into_inner()).children = Some(children);
     }
 
+    fn set_level_notes(&self, notes: super::LevelNotes) {
+        self.hooks.lock().unwrap_or_else(|e| e.into_inner()).level_notes = Some(notes);
+    }
+
     fn set_attachments(&self, paths: Vec<PathBuf>) {
         let mut g = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
         g.attachments = paths;
@@ -1496,7 +1513,13 @@ impl RuntimeAdapter for AgyAcpAdapter {
             let attachments = self.take_attachments();
             let mut prompt_blocks: Vec<Value> = Vec::new();
             let mut non_image_files: Vec<PathBuf> = Vec::new();
+            let mut given = Vec::new();
             for path in &attachments {
+                if let Some(bytes) = std::fs::File::open(path).ok().and_then(|file| {
+                    crate::tool_images::read_bounded_regular_file(file, crate::tool_images::MAX_TOOL_IMAGE_BYTES)
+                }) {
+                    given.push(crate::crypto::sha256_parts(&[&bytes]).to_vec());
+                }
                 let image = link.images.load(Ordering::SeqCst).then(|| crate::tool_images::encode_image_file_base64(path));
                 if let Some((b64, mime, _, _)) = image.flatten() {
                     prompt_blocks.push(json!({
@@ -1519,6 +1542,7 @@ impl RuntimeAdapter for AgyAcpAdapter {
             // and form questions can be resolved mid-turn without deadlocking!
             let (tap_tx, mut tap_rx) = mpsc::unbounded_channel::<TurnEvent>();
             link.turn_begins(tap_tx);
+            link.given(given);
 
             let forward_outer = events_tx.clone();
             let forward_model = active_model.clone();

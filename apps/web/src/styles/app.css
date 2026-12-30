@@ -5887,10 +5887,34 @@ button.status-list__line:hover,
 
 .bosun-think--none {
   display: grid;
-  place-items: center;
+  place-content: center;
+  justify-items: center;
+  gap: 8px;
   padding: 0 18px;
   font-size: 13px;
   text-align: center;
+  color: var(--description);
+}
+
+/* No level is set, so nothing marks one. */
+.bosun-think[data-unset] .bosun-think__knob,
+.bosun-think[data-unset] .bosun-think__wave {
+  visibility: hidden;
+}
+
+/* The rail is still there to be touched. */
+.bosun-think[data-unset] .bosun-think__rail::before {
+  content: "";
+  position: absolute;
+  inset: 1px 0;
+  border-radius: 2px;
+  background: var(--fill-medium);
+}
+
+.bosun-model-dropped {
+  padding: 0 18px 10px;
+  font-size: 12.5px;
+  line-height: 18px;
   color: var(--description);
 }
 

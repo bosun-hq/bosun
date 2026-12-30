@@ -101,3 +101,17 @@ test("the desktop app keeps the request of a fork that got no answer, and trusts
   expect(calls[0]).toMatchObject({ kind: "forkThread", thread: source, item: "itm_a", workspace: "worktree" });
   expect(calls[1]).toEqual(calls[0]!);
 });
+
+test("the desktop app shows a switch of runtimes from the record of the daemon", () => {
+  const id = "thr_" + "b".repeat(26);
+  const data = {
+    code: "runtime_switched", runtimeEpoch: 1, from: { runtime: "codex", model: "gpt", effort: "max", mode: "auto_edit" },
+    to: { runtime: "agy", model: "gemini-4-carbon", effort: null, mode: "auto_edit" },
+  };
+  const summary = { machineId: "dev_a", machineName: "A", runtime: "agy", permissionMode: "auto_edit", workspaceMode: "main_dir", updatedAtMs: 1, id, title: id };
+  const bridge = new DesktopBridgeDataSource({ baseUrl: "http://127.0.0.1:1", token: "t", client: "bosun-desktop" }, {
+    state: { machines: [], threads: [], projects: [], subtasks: [] },
+    threadDetails: { [id]: { summary, timeline: [{ kind: "notice", id: "ntc_s", tone: "info", text: "", ts_ms: 7, data }], queuedMessages: [], turns: {} } },
+  } as never, {});
+  expect(bridge.thread(id)!.items).toMatchObject([{ kind: "notice", id: "ntc_s", ts: 7, title: "换到 Antigravity", change: { kind: "runtime", epoch: 1 } }]);
+});

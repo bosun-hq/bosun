@@ -400,7 +400,7 @@ export function resolveProjectImagePath(
     // Only allow local file:///... or file://localhost/...
     if (/^file:\/\/localhost\//i.test(candidate)) {
       candidate = candidate.slice("file://localhost".length);
-    } else if (/^file:\/\/\//i.test(candidate)) {
+    } else if (/^file:\/\/(?:\/|\[scratch\]\/|%5Bscratch%5D\/)/i.test(candidate)) {
       candidate = candidate.slice("file://".length);
     } else {
       return { kind: "denied", reason: "outside_project", message: "目录外路径，无法读取" };

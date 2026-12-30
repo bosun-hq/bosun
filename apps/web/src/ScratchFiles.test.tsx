@@ -1,7 +1,7 @@
 // The files that a thread without a project made, opened from its messages.
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { DemoDataSource, type ThreadSnapshot } from "@bosun/client-core";
+import { DemoDataSource, toolRunOf, type ThreadSnapshot } from "@bosun/client-core";
 import { ProtocolError } from "@bosun/protocol";
 import { App } from "./App.tsx";
 import { clearPictures } from "./state/pictures.ts";
@@ -20,7 +20,9 @@ beforeEach(() => {
   const snap = (source as unknown as { threadsMap: Map<string, ThreadSnapshot> }).threadsMap.get(THREAD)!;
   const { projectId: _, ...location } = snap.summary.location;
   snap.summary.location = { ...location, workspaceMode: "scratch", path: "" };
-  const md = "[高清图](./output/poster.png) [提示词](output/prompt.txt) [遮住的路径]([scratch]/output/prompt.txt) [没读过](output/other.txt) [外面](../../private.txt) [别处](/etc/hosts)";
+  const md = "[高清图](./output/poster.png) [提示词](output/prompt.txt) [遮住的路径]([scratch]/output/prompt.txt) [没读过](output/other.txt) [外面](../../private.txt) [别处](/etc/hosts) " +
+    "[地址里的图](file://[scratch]/output/new%20year.png) [地址里的文字](file://%5Bscratch%5D/output/prompt.txt) " +
+    "![画在里面](file://[scratch]/output/inline.png) [越过去](file://[scratch]//etc/hosts) [别的主机](file://host/output/a.png) [爬出去](file://[scratch]/../private.txt) [本机文件](file:///etc/hosts)";
   snap.items.push({ kind: "assistant", id: "itm_links", ts: Date.now(), md, streaming: false });
 });
 afterEach(() => {
@@ -77,9 +79,28 @@ it("a path that the machine shortened opens as well", async () => {
   await waitFor(() => expect(read).toHaveBeenCalledWith(THREAD, "output/prompt.txt"));
 });
 
+it("the address of a file in the folder of the thread opens it", async () => {
+  const picture = vi.fn(async () => PNG);
+  Object.assign(source, { readProjectImage: picture });
+  open("地址里的图");
+  await screen.findByTestId("file-preview-open-lightbox");
+  expect(picture).toHaveBeenCalledWith(THREAD, "output/new year.png");
+  const read = vi.spyOn(source, "readFile").mockResolvedValue({ text: "x", truncated: false });
+  fireEvent.click(screen.getByText("地址里的文字").closest("button")!);
+  await waitFor(() => expect(read).toHaveBeenCalledWith(THREAD, "output/prompt.txt"));
+});
+
+it("a picture that a message holds by its address is shown in it", async () => {
+  const read = vi.fn(async (_thread: string, _path: string) => PNG);
+  Object.assign(source, { readProjectImage: read });
+  render(<App initialSource={source} />);
+  fireEvent.click(screen.getByTestId(`thread-row:${THREAD}`));
+  await waitFor(() => expect(read).toHaveBeenCalledWith(THREAD, "output/inline.png"));
+});
+
 it("a path outside the folder of the thread is plain text", () => {
   open("提示词");
-  for (const label of ["外面", "别处"]) expect(screen.getByText(label).closest("button, a[href], [role=button]")).toBeNull();
+  for (const label of ["外面", "别处", "别的主机", "爬出去", "越过去", "本机文件"]) expect(screen.getByText(label).closest("button, a[href], [role=button]")).toBeNull();
 });
 
 it.each([
@@ -89,4 +110,27 @@ it.each([
   open("没读过");
   const shown = await screen.findByTestId("file-preview-error");
   expect(shown.textContent).toContain(words);
+});
+
+it("the link to an image that Antigravity drew opens the image of the thread, and nothing by its path", async () => {
+  const snap = (source as unknown as { threadsMap: Map<string, ThreadSnapshot> }).threadsMap.get(THREAD)!;
+  snap.items.push(
+    toolRunOf({ item: "itm_draw", kind: "tool_call", status: "completed", data: {
+      server: "agy", name: "invoke_subagent", input: { TypeName: "image-generator" }, output: null,
+      attachments: [{ id: "att_1", name: "red apple_17.png", mime: "image/png", size: 70, blob: "b", fileKey: "k" }],
+    } }, Date.now())!,
+    { kind: "assistant", id: "itm_drawn", ts: Date.now(), streaming: false,
+      md: "[红苹果](file://[antigravity]/c-1/red%20apple_17.jpg) ![写成图片]([antigravity]/c-1/red%20apple_17.png) [没有收下的]([antigravity]/c-1/other.jpg) [上一级]([antigravity]/c-1/../c-2/red%20apple_17.jpg) [原来的路径](file:///Users/me/.gemini/antigravity-cli/brain/c-1/red%20apple_17.jpg)" },
+  );
+  const readAttachment = vi.fn(async () => PNG);
+  const readFile = vi.spyOn(source, "readFile");
+  const readProjectImage = vi.fn(async (_thread: string, _path: string) => PNG);
+  Object.assign(source, { readAttachment, readProjectImage });
+  open("红苹果");
+  await screen.findByRole("dialog");
+  expect(readAttachment).toHaveBeenCalledWith(THREAD, "itm_draw", "att_1");
+  expect(screen.getByText("写成图片").closest("button")).toBeTruthy();
+  for (const label of ["没有收下的", "上一级", "原来的路径"]) expect(screen.getByText(label).closest("button, a[href]")).toBeNull();
+  expect(readFile).not.toHaveBeenCalled();
+  expect(readProjectImage.mock.calls.map(([, path]) => path)).not.toContainEqual(expect.stringContaining("apple"));
 });

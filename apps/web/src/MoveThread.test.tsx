@@ -76,6 +76,9 @@ describe("moving a thread to another machine", () => {
     expect(screen.getByTestId("project-tabs")).toBeInTheDocument();
 
     expect(screen.getByTestId("thread-earlier")).toHaveTextContent("从 MacBook Pro 搬到了 gpu-box-01");
+    // Two machines of one name are told apart as in the list of machines.
+    changeMachine(GPU, { name: "MacBook Pro" });
+    expect(screen.getByTestId("thread-earlier").textContent).toMatch(/从 MacBook Pro \((\w+)\) 搬到了 MacBook Pro \((?!\1)\w+\)/);
     click("thread-earlier-open");
     expect(shown()).toBe(CHAT);
     expect(screen.getByTestId("thread-moved")).toHaveTextContent("已搬到 gpu-box-01");

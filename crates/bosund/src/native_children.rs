@@ -68,7 +68,12 @@ impl NativeChildren {
 
     pub(crate) fn finish_tool(&self, call: &str, finish: Finish) {
         if let Some(shared) = self.shared.upgrade() {
-            shared.late_tools.finish(&shared, &self.parent, call, finish);
+            let images = crate::tool_images::extract_tool_images(&finish.output, None).0;
+            let row = shared.late_tools.finish(&shared, &self.parent, call, finish);
+            if let Some(row) = row.filter(|_| !images.is_empty()) {
+                let thread = self.parent.clone();
+                tokio::spawn(async move { crate::engine::add_pictures(&shared, &thread, &row, &images).await });
+            }
         }
     }
 

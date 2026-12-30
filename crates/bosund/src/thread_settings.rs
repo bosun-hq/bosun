@@ -46,7 +46,10 @@ impl RunSettings {
 
     /// These settings with the changes that `body` names. A new model keeps the effort and speed only if
     /// it has them. While the runtime's models are unknown, nothing can be checked and nothing is dropped.
-    pub(crate) fn patched(&self, body: &Value, models: &[RuntimeModel]) -> Result<Self, &'static str> {
+    ///
+    /// An effort that nobody picked stays unset, so that it does not follow to another model as if someone had.
+    /// Codex gets the default of its catalog, because without one it takes the effort of its own config file.
+    pub(crate) fn patched(&self, body: &Value, runtime: RuntimeId, models: &[RuntimeModel]) -> Result<Self, &'static str> {
         let model = Change::read(body.get("model"), |value| value.as_str().map(str::to_owned))?;
         let effort = Change::read(body.get("effort"), |value| parse_model_effort(value.as_str()?).ok())?;
         let fast = Change::read(body.get("fast"), Value::as_bool)?;
@@ -71,6 +74,7 @@ impl RunSettings {
             Change::Set(effort) if !has_effort(effort) => return Err("unsupported_setting"),
             Change::Set(effort) => Some(effort),
             Change::Keep if !changed || self.effort.is_some_and(has_effort) => self.effort,
+            Change::Keep if self.effort.is_none() && runtime != RuntimeId::Codex => None,
             Change::Keep | Change::Reset => default_effort,
         };
         let fast = match fast {
@@ -153,19 +157,33 @@ mod tests {
     #[test]
     fn a_new_model_drops_what_it_lacks_and_refuses_what_was_asked_for() {
         let big = settings("big", ModelEffort::High, true);
-        let small = big.patched(&json!({ "model": "small" }), &models()).unwrap();
+        let small = big.patched(&json!({ "model": "small" }), RuntimeId::Codex, &models()).unwrap();
         assert_eq!(small, settings("small", ModelEffort::Low, false));
-        assert_eq!(small.patched(&json!({ "model": null }), &models()).unwrap(), settings("big", ModelEffort::Low, false));
+        assert_eq!(small.patched(&json!({ "model": null }), RuntimeId::Codex, &models()).unwrap(), settings("big", ModelEffort::Low, false));
         for patch in [
             json!({ "model": "other" }), json!({ "model": "small", "effort": "high" }), json!({ "model": "small", "fast": true }),
             json!({ "effort": "extreme" }), json!({ "fast": 1 }),
         ] {
-            assert_eq!(big.patched(&patch, &models()), Err("unsupported_setting"), "{patch}");
+            assert_eq!(big.patched(&patch, RuntimeId::Codex, &models()), Err("unsupported_setting"), "{patch}");
         }
-        assert_eq!(big.patched(&json!({ "effort": null, "fast": null }), &models()).unwrap(), settings("big", ModelEffort::High, false));
+        assert_eq!(big.patched(&json!({ "effort": null, "fast": null }), RuntimeId::Codex, &models()).unwrap(), settings("big", ModelEffort::High, false));
         let new = RunSettings::default();
-        assert_eq!(new.patched(&json!({}), &models()).unwrap(), settings("big", ModelEffort::High, false));
-        assert_eq!(big.patched(&json!({ "model": "other" }), &[]).unwrap(), settings("other", ModelEffort::High, true));
+        assert_eq!(new.patched(&json!({}), RuntimeId::Codex, &models()).unwrap(), settings("big", ModelEffort::High, false));
+        assert_eq!(big.patched(&json!({ "model": "other" }), RuntimeId::Codex, &[]).unwrap(), settings("other", ModelEffort::High, true));
+    }
+
+    #[test]
+    fn an_effort_that_nobody_picked_does_not_follow_to_another_model() {
+        let patched = |from: &RunSettings, body: Value| from.patched(&body, RuntimeId::Agy, &models()).unwrap();
+        let new = patched(&RunSettings::default(), json!({}));
+        assert_eq!(new, RunSettings { model: Some("big".into()), effort: None, fast: false });
+        let small = patched(&new, json!({ "model": "small" }));
+        assert_eq!(small, RunSettings { model: Some("small".into()), effort: None, fast: false });
+        assert_eq!(patched(&small, json!({ "model": "big" })), new);
+        // A picked one does, and where the next model lacks it, that model's default takes its place in the session.
+        let picked = patched(&small, json!({ "effort": "low" }));
+        assert_eq!(patched(&picked, json!({ "model": "big" })), settings("big", ModelEffort::Low, false));
+        assert_eq!(patched(&settings("big", ModelEffort::High, false), json!({ "model": "small" })), settings("small", ModelEffort::Low, false));
     }
 
     #[test]

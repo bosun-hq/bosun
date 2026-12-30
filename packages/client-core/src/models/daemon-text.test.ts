@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { daemonText, subtaskText, taskAttemptNumber, taskEndText } from "./daemon-text.ts";
+import { noticeItem } from "./notices.ts";
+import { daemonText, programErrorText, subtaskText, taskAttemptNumber, taskEndText } from "./daemon-text.ts";
 
 test("says that something was cancelled in the user's language", () => {
   expect(daemonText("Cancelled")).toBe("已取消");
@@ -32,4 +33,34 @@ test("the words of an agent stay as they are", () => {
 test("reads the number of an attempt", () => {
   expect(taskAttemptNumber("tsk_1.a2")).toBe(2);
   expect(taskAttemptNumber("tsk_1")).toBeUndefined();
+});
+
+test.each([
+  ["Antigravity requires sign-in", "还没有登录"],
+  ["Not logged in · Please run /login", "还没有登录"],
+  ["Antigravity rejected the thought level", "没有接受所选的模型或思考强度"],
+  ["There's an issue with the selected model (claude-opus-5-6). It may not exist or you may not have access to it.", "用不了所选的模型"],
+  ["The model `gpt-x` does not exist or you do not have access to it.", "用不了所选的模型"],
+  ["Prompt is too long", "对话太长"],
+  ["Antigravity reached the output token limit", "回复太长"],
+  ["Antigravity reached the request limit for one turn", "步骤太多"],
+  ["Antigravity refused to continue", "拒绝继续"],
+  ["API Error: 529 Overloaded", "很忙"],
+  ["Selected model is at capacity. Please try a different model.", "很忙"],
+  ["Resource has been exhausted (e.g. check quota).", "额度用完"],
+  ["exceeded retry limit, last status: 429 Too Many Requests", "额度用完"],
+  ["Provider request timed out", "等得太久"],
+  ["Codex app-server disconnected before the turn ended", "连接断开"],
+])("says what helps after %p", (raw, words) => {
+  expect(programErrorText(raw)).toContain(words);
+});
+
+test("a grant that came too late says why", () => {
+  const said = (text: string) => noticeItem("notice", "n", { code: "approval_outdated", level: "warning", text }, 1);
+  expect(said("The file changed while the request waited. Try again.")).toMatchObject({ title: "批准没有生效，操作没有执行", body: expect.stringContaining("文件变了") });
+  expect(said("Bosun policy denies this action.")).toMatchObject({ body: expect.stringContaining("规则不允许") });
+});
+
+test("does not guess at an error that it does not know", () => {
+  for (const raw of ["Provider rejected the request", "model quoted 4290 tokens", "exit status 1"]) expect(programErrorText(raw)).toBeUndefined();
 });

@@ -10713,6 +10713,7 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, acco
                                         supports_effort,
                                         efforts,
                                         default_effort,
+                                        no_efforts: m.get("noEfforts").and_then(Value::as_bool).unwrap_or(false),
                                         fast_output,
                                         is_default,
                                     })

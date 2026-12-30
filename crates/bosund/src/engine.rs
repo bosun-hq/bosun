@@ -1403,7 +1403,11 @@ pub(crate) struct AgyProbeState {
     pub(crate) last_verified_login_at: Option<i64>,
     pub(crate) last_probe_failed: bool,
     pub(crate) last_probe_failed_at: Option<i64>,
+    /// When the levels of its models were last asked for.
+    pub(crate) levels_asked_at: Option<i64>,
 }
+
+const AGY_LEVELS_RETRY_MS: i64 = 30 * 60_000;
 
 impl AgyProbeState {
     fn resolve_version(&mut self, probed: Option<String>, now_ms: i64) -> Option<String> {
@@ -1756,6 +1760,12 @@ impl EngineShared {
             let mut state = self.runtime_sign_in.lock().unwrap();
             (state.agy_told(signed_in, by), state.agy_signed_out())
         };
+        if changed && signed_out {
+            let version = self.agy_probe_state.lock().unwrap().last_good_version.clone();
+            if let Some(version) = version {
+                self.usage_store.forget_model_levels(RuntimeId::Agy, &version);
+            }
+        }
         if !signed_out {
             self.agy_probe_state.lock().unwrap().record_verified_login(Utc::now().timestamp_millis());
         }
@@ -1763,6 +1773,17 @@ impl EngineShared {
             info!(runtime = "agy", signed_in, "the sign-in changed");
             self.discovery_notify.notify_one();
         }
+    }
+
+    /// Takes what a running session reports about the levels of its model.
+    fn level_notes(self: &Arc<Self>) -> crate::runtimes::LevelNotes {
+        let shared = Arc::downgrade(self);
+        Arc::new(move |version, model, levels| {
+            let Some(shared) = shared.upgrade() else { return };
+            if shared.usage_store.note_model_levels(RuntimeId::Agy, version, model, levels) {
+                shared.discovery_notify.notify_one();
+            }
+        })
     }
 
     /// Whether a session opens, or none if the CLI did not tell.
@@ -3232,7 +3253,11 @@ impl EngineShared {
     }
 
     fn scratch_privacy(&self, state: &ThreadRuntimeState) -> Option<ScratchPrivacy> {
-        if state.project_id.is_some() { None } else { ScratchPrivacy::of(&self.paths.home, &state.cwd) }
+        let scratch = if state.project_id.is_some() { None } else { ScratchPrivacy::of(&self.paths.home, &state.cwd) };
+        if state.runtime != RuntimeId::Agy {
+            return scratch;
+        }
+        Some(scratch.unwrap_or_default().and_agy(crate::runtimes::agy::drawn::folder(&crate::config::user_home())))
     }
 
     /// Emits a signed/sealed ephemeral `FrameEnvelope` (`t: "frm"`) for live turn streaming.
@@ -4222,6 +4247,21 @@ async fn attach_images(shared: &EngineShared, thread_id: &str, images: &[Extract
     if !sealed.is_empty() {
         data["attachments"] = json!(sealed);
     }
+}
+
+/// Puts pictures into a row that is written already.
+pub(crate) async fn add_pictures(shared: &EngineShared, thread: &str, item: &str, images: &[ExtractedImage]) {
+    let sealed = seal_extracted_images_meta(shared, thread, images).await;
+    let saved = shared.events.latest_record_of_item(thread, item).ok().flatten();
+    let Some(mut row) = saved.and_then(|row| serde_json::from_str::<RecordBody>(&row).ok()) else { return };
+    if sealed.is_empty() || !row.data.is_object() {
+        return;
+    }
+    let mut files = row.data["attachments"].as_array().cloned().unwrap_or_default();
+    files.extend(sealed.iter().map(|file| json!(file)));
+    row.data["attachments"] = json!(files);
+    row.ts = Utc::now().timestamp_millis();
+    let _ = shared.emit_thread_record(thread, &row);
 }
 
 async fn prepare_tool_completion_images(
@@ -5369,6 +5409,9 @@ impl EngineTurnDispatcher {
             });
             adapter.update_mode(mode);
             adapter.set_native_children(Arc::new(crate::native_children::NativeChildren::new(&self.shared, thread_id)));
+            if runtime == RuntimeId::Agy {
+                adapter.set_level_notes(self.shared.level_notes());
+            }
             adapter.set_billing_gate(Arc::new(crate::runtimes::billing::BillingGate {
                 prefs: Arc::clone(&self.shared.machine_prefs),
                 events: Arc::clone(&self.shared.events),
@@ -5641,6 +5684,8 @@ impl EngineTurnDispatcher {
                 let mut native_reasoning: HashMap<String, ActiveReasoningSegment> = HashMap::new();
                 let mut tool_calls: HashMap<String, TrackedToolCall> = HashMap::new();
                 let mut declined_calls: std::collections::HashSet<String> = Default::default();
+                // The rows of the tools that ended in this turn, by their calls.
+                let mut ended_tools: HashMap<String, String> = HashMap::new();
                 // One checklist per turn, updated in place and closed with the turn.
                 let mut checklist: Option<RecordBody> = None;
                 let mut pending_approvals: HashMap<String, (String, PendingApprovalDetails)> =
@@ -6337,6 +6382,7 @@ impl EngineTurnDispatcher {
                                     if crate::task_outcome::is_submission(&server, &name) {
                                         output = crate::task_outcome::shown_submission(is_error);
                                     }
+                                    ended_tools.insert(call_id, item_id.clone());
                                     let duration_ms = Some(started_at.elapsed().as_millis() as u64);
                                     let ok = !is_error && !is_interrupted;
                                     let (sanitized_output, sealed_attachments) =
@@ -6523,6 +6569,12 @@ impl EngineTurnDispatcher {
                                         }
                                     }
                                 }
+                            }
+                        }
+                        TurnEvent::ToolCallPictures { call_id, images } => {
+                            let running = tool_calls.get(&call_id).map(|call| &call.item_id);
+                            if let Some(item) = ended_tools.get(&call_id).or(running) {
+                                add_pictures(&stream_shared, &stream_tid, item, &images).await;
                             }
                         }
                         TurnEvent::ToolCallDeclined { call_id } => {
@@ -10697,9 +10749,21 @@ async fn ask_agy(shared: Arc<EngineShared>, manual: bool) -> Answer {
     };
 
     let signed_out = shared.runtime_sign_in.lock().unwrap().agy_signed_out();
+    let known = shared.usage_store.load_models(RuntimeId::Agy, Some(&ver)).ok().flatten();
+    let now = Utc::now().timestamp_millis();
     let ask_catalog = manual
         || signed_out
-        || shared.usage_store.load_models(RuntimeId::Agy, Some(&ver)).ok().flatten().is_none();
+        || match &known {
+            None => true,
+            // Levels that could not be read are asked for again, but not each time.
+            Some(models) => {
+                crate::runtimes::catalog::has_unread_levels(models)
+                    && shared.agy_probe_state.lock().unwrap().levels_asked_at.is_none_or(|at| now - at >= AGY_LEVELS_RETRY_MS)
+            }
+        };
+    if ask_catalog {
+        shared.agy_probe_state.lock().unwrap().levels_asked_at = Some(now);
+    }
     let mut signed_in = None;
     if ask_catalog {
         signed_in = ask_agy_catalog(&shared, &bin, Some(&ver)).await;
@@ -10766,7 +10830,7 @@ async fn ask_agy_catalog(shared: &EngineShared, bin: &Path, ver: Option<&str>) -
     }
     let effective_ver = res.version.as_deref().or(ver);
     if let (Some(ver), Some(models)) = (effective_ver, res.models.as_ref().filter(|models| !models.is_empty())) {
-        if shared.usage_store.save_models(RuntimeId::Agy, ver, models).is_ok() {
+        if shared.usage_store.save_models_keeping_levels(RuntimeId::Agy, ver, models).is_ok() {
             info!(runtime = "agy", version = %ver, count = models.len(), "cached agy model catalog");
         }
     }
@@ -15023,8 +15087,16 @@ done
             .unwrap().expect("selection alone cannot confirm context delivery");
         assert_eq!(source, "codex");
         let head = events.head(&thread_id).unwrap().unwrap();
-        let log = events.read_records(&thread_id, head.epoch, head.seq - 1, 1).unwrap();
-        assert_eq!(serde_json::from_str::<RecordBody>(&log[0].payload_json).unwrap().kind, "thread");
+        let log = events.read_records(&thread_id, head.epoch, head.seq - 2, 2).unwrap();
+        let log: Vec<RecordBody> = log.iter().map(|r| serde_json::from_str(&r.payload_json).unwrap()).collect();
+        assert_eq!(log[0].kind, "thread");
+        // The place of the switch is on record at once, before the new runtime has had a turn.
+        assert_eq!((log[1].kind.as_str(), &log[1].data["code"]), ("notice", &json!("runtime_switched")));
+        assert_eq!(log[1].data["runtimeEpoch"], 1);
+        assert_eq!(log[1].data["from"]["runtime"], "codex");
+        assert_eq!(log[1].data["from"]["mode"], "full_access");
+        assert_eq!(log[1].data["to"]["runtime"], "agy");
+        assert_eq!(log[1].data["to"]["mode"], "auto_edit");
 
         // Verify fail-closed: `read_only` -> `agy` MUST still reject with `unsupported_target`!
         let ro_desc = ThreadDescriptor::new(&bundle.account, &daemon.identity.device).unwrap();
@@ -22687,6 +22759,7 @@ done
             last_verified_login_at: Some(now_ms - 60_000),
             last_probe_failed: false,
             last_probe_failed_at: None,
+            levels_asked_at: None,
         };
         let fresh_quota = mk_quota(now_ms - 60_000, now_ms + 86_400_000, 0.91);
         reconcile_agy_discovery_summary(
@@ -22726,6 +22799,7 @@ done
             last_verified_login_at: None,
             last_probe_failed: true,
             last_probe_failed_at: Some(now_ms - 1_000),
+            levels_asked_at: None,
         };
         reconcile_agy_discovery_summary(
             &mut rt_failed,
@@ -22746,6 +22820,7 @@ done
             last_verified_login_at: Some(now_ms),
             last_probe_failed: false,
             last_probe_failed_at: Some(now_ms - 10_000),
+            levels_asked_at: None,
         };
         let recovered_quota = mk_quota(now_ms, now_ms + 6 * 86_400_000, 0.91);
         reconcile_agy_discovery_summary(
@@ -24004,6 +24079,13 @@ done
             daemon.shared.threads.lock().unwrap().get(&plan_tid).unwrap().mode,
             PermissionMode::AutoEdit
         );
+        // The mode that a plan was approved with is a change like any other.
+        let head = daemon.shared.events.head(&plan_tid).unwrap().unwrap();
+        let log = daemon.shared.events.read_records(&plan_tid, head.epoch, 0, 1024).unwrap();
+        let told: Vec<Value> = log.iter().map(|r| serde_json::from_str::<RecordBody>(&r.payload_json).unwrap())
+            .filter(|r| r.kind == "notice" && r.data["code"] == "settings_changed").map(|r| r.data).collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!((&told[0]["from"]["mode"], &told[0]["mode"]), (&json!("approval_required"), &json!("auto_edit")));
 
         // Replay the identical plan approval with a new command id -> rejected `already_resolved`,
         // 0 additional runtime stdin responses, and mode unchanged!

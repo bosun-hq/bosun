@@ -1,4 +1,5 @@
 import { runtimeLimitIsCurrent, type RuntimeSummary } from "@bosun/identity";
+import { daemonText } from "./daemon-text.ts";
 import type { Machine, ModelCatalog, ModelChoice, ModelOption, PermissionMode, RuntimeId, RuntimeLabel } from "../types.ts";
 
 export interface RuntimeMetadata {
@@ -283,9 +284,11 @@ function catalogsOf(rows: readonly RuntimeSummary[], now: number): ModelCatalog[
     const models: ModelOption[] = (row.models ?? []).map(m => ({
       id: m.id,
       name: modelName(m.label),
-      ...(m.description !== undefined ? { description: m.description } : {}),
+      ...(m.description !== undefined ? { description: daemonText(m.description) } : {}),
       ...(m.efforts ? { efforts: m.efforts.map(id => ({ id, label: effortLabel(id) })) } : {}),
       ...(m.defaultEffort !== undefined ? { defaultEffort: m.defaultEffort } : {}),
+      // It tells the levels of one model at a time. The others name all of them at once.
+      ...(row.id === ANTIGRAVITY && !m.efforts?.length && !m.noEfforts ? { effortsUnread: true } : {}),
       ...(m.fast ? { fastOutput: true } : {}),
     }));
     const defaultModel = row.models?.find(m => m.default)?.id ?? models[0]?.id;
@@ -305,11 +308,22 @@ function catalogsOf(rows: readonly RuntimeSummary[], now: number): ModelCatalog[
   });
 }
 
+/**
+ * Whether the model hands its work to two others. Antigravity keeps which ones, and their levels, in its own settings for the
+ * whole machine. It neither tells them over ACP nor takes them for one session.
+ */
+export const isOrchestrator = (runtime: RuntimeId, model: Pick<ModelOption, "id"> | undefined): boolean =>
+  runtime === ANTIGRAVITY && !!model && /(^|-)orchestrator(-|$)/.test(model.id);
+
+/** The level a model runs with that nobody picked one for: its own default, if the agent names it. */
 export function defaultEffortForModel(model: ModelOption | undefined): string | undefined {
-  if (!model?.efforts?.length) return undefined;
-  const medium = model.efforts.find(e => e.id === "medium")?.id;
-  const advertised = model.efforts.find(e => e.id === model.defaultEffort)?.id;
-  return medium ?? advertised ?? model.efforts[0]?.id;
+  return model?.efforts?.find(e => e.id === model.defaultEffort)?.id;
+}
+
+/** A new Codex session starts at medium, whatever its model says. */
+function startingEffort(runtime: RuntimeId, model: ModelOption | undefined): string | undefined {
+  const medium = runtime === "codex" && model?.efforts?.some(e => e.id === "medium");
+  return medium ? "medium" : runtime === "codex" ? defaultEffortForModel(model) : undefined;
 }
 
 export function buildModelChoice(
@@ -323,7 +337,7 @@ export function buildModelChoice(
     ?? catalog.models[0];
   const resolvedEffort = effort && model?.efforts?.some(e => e.id === effort)
     ? effort
-    : defaultEffortForModel(model);
+    : startingEffort(catalog.runtimeId, model);
   const resolvedFast = model?.fastOutput ? Boolean(fast) : undefined;
   return {
     runtimeId: catalog.runtimeId,

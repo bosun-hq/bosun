@@ -30,6 +30,7 @@ export * from "./models/attachment-errors.ts";
 export * from "./models/media-safety.ts";
 export { runStage, runStageText, type RunStage } from "./models/run-stage.ts";
 export * from "./models/notices.ts";
+export * from "./models/thread-changes.ts";
 export { itemOfStep, toolRunOf } from "./models/tool-runs.ts";
 export * from "./models/step-list.ts";
 export * from "./models/usage-limits.ts";

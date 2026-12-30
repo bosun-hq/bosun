@@ -89,8 +89,11 @@ test("a picture that the agent drew stands on its own row in each state", async 
   expect(screen.getByText("正在生成图片…")).toBeTruthy();
   show(source, row(run("failed", { output: "太多请求" })));
   expect(screen.getByText("图片生成失败")).toBeTruthy();
-  show(source, row(run("ok")));
+  show(source, row(run("ok", { output: "/tmp/cat.png" })));
   expect(screen.getByText("图片已生成，附件未同步")).toBeTruthy();
+  // Without any result nobody knows that there is an image.
+  show(source, row(run("ok")));
+  expect(screen.getByText("没有收到图片")).toBeTruthy();
   show(source, row(run("ok", { attachments: [file("cat")] })));
   await screen.findByRole("button", { name: /查看图片 cat\.png/ });
   fireEvent.click(screen.getByRole("button", { name: "生成的图片" }));

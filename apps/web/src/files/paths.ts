@@ -32,14 +32,14 @@ export function linkedFile(href: string, root: string, folder = ""): { path: str
   } catch {
     return;
   }
-  if (/^[a-z][a-z\d+.-]*:/i.test(written) || written.startsWith("//")) return;
-  let path: string | undefined = written;
   // A machine names its folder for a thread without a project only by this word.
   const own = inScratchFolder(written);
   if (own !== undefined) {
     written = own;
     folder = "";
   }
+  if (/^[a-z][a-z\d+.-]*:/i.test(written) || written.startsWith("//")) return;
+  let path: string | undefined = written;
   if (!written.startsWith("/")) {
     const parts: string[] = [];
     for (const part of `${folder}/${written}`.split("/")) {
@@ -54,6 +54,21 @@ export function linkedFile(href: string, root: string, folder = ""): { path: str
   if (!path) return;
   const line = Number(position?.[1] ?? position?.[2]);
   return line ? { path, line } : { path };
+}
+
+/**
+ * The name of an image in the folder where Antigravity keeps the files of a conversation, and nothing for a link to elsewhere.
+ * A machine names that folder only by this word, and nothing in it can be read by its path: the thread has the images that it
+ * took from there. The name is empty for anything in it that is no such file.
+ */
+export function drawnImage(href: string): string | undefined {
+  const inside = /^(?:file:\/\/)?(?:\[|%5B)antigravity(?:\]|%5D)(?:\/(.*))?$/is.exec(href);
+  if (!inside) return;
+  try {
+    return decodeURIComponent(/^[\w-]+\/([^/?#]+)$/.exec(inside[1] ?? "")?.[1] ?? "");
+  } catch {
+    return "";
+  }
 }
 
 export type FileMark = "M" | "A";

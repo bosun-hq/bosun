@@ -2,6 +2,9 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, ChevronLeft, X } from "lucide-react";
 import {
   buildModelChoice,
+  defaultEffortForModel,
+  effortLabel,
+  isOrchestrator,
   formatModelChoiceLabel,
   modelChoiceParts,
   runtimeCatalogs,
@@ -34,13 +37,36 @@ export interface ModelPickerProps {
   onRecheck?: (() => Promise<void>) | undefined;
 }
 
-/** An agent that cannot be offered, because its sign-in could not be read. */
-function UnreadRuntime({ name, reachable, onRecheck }: { name: string; reachable: boolean; onRecheck: () => Promise<void> }) {
-  const [state, setState] = useState<"idle" | "busy" | "failed">("idle");
+function useRecheck(onRecheck: () => Promise<void>) {
+  const [state, setState] = useState<"idle" | "busy" | "failed" | "done">("idle");
   const check = async () => {
     setState("busy");
-    await onRecheck().then(() => setState("idle"), () => setState("failed"));
+    await onRecheck().then(() => setState("done"), () => setState("failed"));
   };
+  return { state, check };
+}
+
+/** A model whose levels the machine has not read yet. That says nothing about whether it has any. */
+function UnreadLevels({ name, reachable, onRecheck }: { name: string; reachable: boolean; onRecheck?: (() => Promise<void>) | undefined }) {
+  const { state, check } = useRecheck(onRecheck ?? (() => Promise.resolve()));
+  const text = state === "busy" ? `正在读取 ${name} 的思考强度…`
+    : !reachable ? `机器离线，暂时读不到 ${name} 的思考强度`
+    : state === "failed" ? `没有读到 ${name} 的思考强度，请重试`
+    : state === "done" ? `还没有读到 ${name} 的思考强度。读到后会自动显示`
+    : `还不知道 ${name} 有哪些思考强度`;
+  return (
+    <div className="bosun-think bosun-think--none" data-testid="model-effort-unread" role="status">
+      <span>{text}</span>
+      {onRecheck && (
+        <Button testId="model-effort-retry" label="重新读取" busyLabel="读取中…" compact busy={state === "busy"} disabled={!reachable} onClick={check} />
+      )}
+    </div>
+  );
+}
+
+/** An agent that cannot be offered, because its sign-in could not be read. */
+function UnreadRuntime({ name, reachable, onRecheck }: { name: string; reachable: boolean; onRecheck: () => Promise<void> }) {
+  const { state, check } = useRecheck(onRecheck);
   return (
     <div className="bosun-model-unread" data-testid="model-unread">
       <span>
@@ -166,15 +192,17 @@ export function ModelPicker({
     return activeCatalog.models.find(m => m.id === value?.model);
   }, [activeCatalog, isViewingSelectedRuntime, value?.model]);
 
-  const reportedEffort = useMemo(() => {
-    if (!selectedModel?.efforts?.length) return undefined;
-    if (value?.effort && selectedModel.efforts.some(e => e.id === value.effort)) {
-      return value.effort;
-    }
-    return selectedModel.defaultEffort ?? selectedModel.efforts[0]?.id;
-  }, [selectedModel, value?.effort]);
+  // Without a level of its own the session runs at the model's default, which not every agent names.
+  const reportedEffort = useMemo(
+    () => selectedModel?.efforts?.find(e => e.id === value?.effort)?.id ?? defaultEffortForModel(selectedModel),
+    [selectedModel, value?.effort],
+  );
   const currentEffort =
     draftEffort && selectedModel?.efforts?.some(e => e.id === draftEffort) ? draftEffort : reportedEffort;
+  // Only a level that was picked goes along to another model.
+  const pickedEffort = draftEffort ?? value?.effort;
+  /** What was said last about a level that the new model lacks. */
+  const [dropped, setDropped] = useState<{ model: string; text: string } | null>(null);
 
   useEffect(() => setDraftEffort(null), [machine?.id, value?.runtimeId, value?.model]);
   useEffect(() => {
@@ -232,12 +260,17 @@ export function ModelPicker({
 
   const handleSelectModel = (catalog: ModelCatalog, modelId?: string) => {
     const sameRuntime = value?.runtimeId === catalog.runtimeId;
-    const nextChoice = buildModelChoice(
-      catalog,
-      modelId,
-      sameRuntime ? currentEffort : undefined,
-      sameRuntime ? value?.fast : false,
-    );
+    const wanted = sameRuntime ? pickedEffort : undefined;
+    const nextChoice = buildModelChoice(catalog, modelId, wanted, sameRuntime ? value?.fast : false);
+    const next = catalog.models.find(m => m.id === nextChoice.model);
+    setDropped(wanted && next && nextChoice.effort !== wanted && !next.effortsUnread
+      ? {
+        model: next.id,
+        text: next.efforts?.length
+          ? `${next.name} 没有「${effortLabel(wanted)}」，已改用${nextChoice.effort ? `「${effortLabel(nextChoice.effort)}」` : "它的默认强度"}`
+          : `${next.name} 不能调思考强度，「${effortLabel(wanted)}」不再生效`,
+      }
+      : null);
     if (inThread && value && catalog.runtimeId !== value.runtimeId) {
       setPendingSwitch(nextChoice);
       if (!isNarrow) setOpen(false);
@@ -250,6 +283,7 @@ export function ModelPicker({
     if (!activeCatalog || !selectedModel) return;
     const nextChoice = buildModelChoice(activeCatalog, selectedModel.id, effortId, value?.fast);
     setDraftEffort(effortId);
+    setDropped(null);
     // A level chosen while the last one is still being saved goes next.
     if (inFlight.current) queued.current = nextChoice;
     else void applyChoice(nextChoice, false);
@@ -260,7 +294,7 @@ export function ModelPicker({
     const nextChoice = buildModelChoice(
       activeCatalog,
       selectedModel.id,
-      currentEffort,
+      pickedEffort,
       !value?.fast,
     );
     return applyChoice(nextChoice, false);
@@ -295,7 +329,7 @@ export function ModelPicker({
       if ((document.activeElement as HTMLElement | null)?.closest("[role=tablist], [role=slider]")) return;
       e.preventDefault();
       const at = selectedModel.efforts.findIndex(x => x.id === currentEffort);
-      const next = selectedModel.efforts[at + (e.key === "ArrowRight" ? 1 : -1)];
+      const next = selectedModel.efforts[at < 0 ? 0 : at + (e.key === "ArrowRight" ? 1 : -1)];
       if (next) handleSelectEffort(next.id);
     }
   };
@@ -487,13 +521,28 @@ export function ModelPicker({
         {unread}
 
         {/* The level's place stays the same size, so that the list doesn't move when another model is picked. */}
-        {levels.length > 0 && currentEffort ? (
-          <ThinkingLevel levels={levels} value={currentEffort} onChange={handleSelectEffort} />
+        {levels.length > 0 ? (
+          <ThinkingLevel levels={levels} value={currentEffort} picked={levels.some(level => level.id === pickedEffort)} onChange={handleSelectEffort} />
+        ) : activeCatalog && selectedModel && isOrchestrator(activeCatalog.runtimeId, selectedModel) ? (
+          <div className="bosun-think bosun-think--none" data-testid="model-orchestrator">
+            <span>规划和执行用哪个模型、各用多少强度，请在那台机器的 agy 里用 /model 设置。Antigravity 没有让 Bosun 读取或修改它们。</span>
+          </div>
+        ) : selectedModel?.effortsUnread ? (
+          <UnreadLevels
+            key={selectedModel.id}
+            name={selectedModel.name}
+            reachable={machine.online && !machine.presenceUnknown}
+            onRecheck={onRecheck}
+          />
         ) : anyLevels ? (
           <div className="bosun-think bosun-think--none" data-testid="model-no-effort">
             {selectedModel ? `${selectedModel.name} 没有思考强度可调` : "选一个模型后，在这里调思考强度"}
           </div>
         ) : null}
+
+        {dropped && dropped.model === selectedModel?.id && (
+          <div className="bosun-model-dropped" role="status" data-testid="model-effort-dropped">{dropped.text}</div>
+        )}
 
         {showFastToggle && (
           <ActionButton

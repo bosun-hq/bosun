@@ -1310,6 +1310,13 @@ shown are required and no other fields are emitted.
   `method` is `native | tagged_prefix`. `workspace` is
   `same | different | unknown`. `level` is `info` for `same` and
   `warning` otherwise.
+- `{ code: "runtime_switched", runtimeEpoch, from, to }`, right after the thread
+  header that commits a switch. `from` and `to` are
+  `{ runtime, model, effort, mode }`, with null for a model or effort that nobody
+  picked. It gives the switch its place in the conversation, because the header is
+  one item that is written over. It says that the switch was made, not that the new
+  runtime has the conversation: only `runtime_handoff` with the same `runtimeEpoch`
+  says that. A client shows one row for both.
 - `{ code: "recall_audit", level: "info", tool, scope, disposition: "allowed" }`.
 - `{ code: "recall_denied", level: "warning", tool, scope, disposition: "denied", reason }`.
   For both recall records, `tool` is
@@ -2406,7 +2413,8 @@ header. A child thread keeps its mode.
 thread the writer validates the advertised mode, applies the strictest of
 the request, the machine cap and any inherited child ceiling, then
 durably records and publishes the effective mode by updating the thread
-header item. An active run, pending approval or dispatch in progress
+header item. A change of the mode, also with the approval of a plan, appends the
+same `settings_changed` notice as `thread_settings`. An active run, pending approval or dispatch in progress
 returns `busy`. Imported history returns `read_only_thread`. Do not
 accept the change unless the adapter can apply it before its next tool
 invocation. Store the change and final command outcome atomically.
@@ -3909,9 +3917,9 @@ clients, expiry, disconnect and teardown with an outstanding connect.
 ### 5.9 Model, reasoning effort and fast output (#299)
 
 - **Values.** `model` is a model id from the target runtime's catalog (§11.5.2). `effort` is one of `low`, `medium`, `high`, `xhigh`, `max`, and is valid only when the catalog entry lists it. `fast` is a boolean, valid only when the entry has `fast: true`. A client never sends a value the catalog does not offer; the target rejects one with `unsupported_setting` and changes nothing.
-- **Defaults.** An omitted `model` uses the runtime's default; an omitted `effort` uses the entry's `defaultEffort`; an omitted `fast` is `false`. The thread header records the resolved values. Replay of `thread_create` compares against the **creation intent** (the values in the original command), never against the thread's current settings, so a later `thread_settings` change cannot turn an exact create replay into `thread_exists`.
+- **Defaults.** An omitted `model` uses the runtime's default; an omitted `effort` uses the entry's `defaultEffort` for Codex and stays null for the other runtimes, which then run at their own default; an omitted `fast` is `false`. The thread header records the resolved values, so an effort in it for those runtimes was picked, or took the place of a picked one that the model lacks. Replay of `thread_create` compares against the **creation intent** (the values in the original command), never against the thread's current settings, so a later `thread_settings` change cannot turn an exact create replay into `thread_exists`.
 - **`thread_settings`.** Client op addressed to the thread's writer. At least one of `model`, `effort`, `fast` or `profile`. It is a **patch**: an omitted field keeps its current value; a field set to `null` resets it to the default for the thread's resulting model (`model: null` → the runtime default model). When `model` changes, an `effort` or `fast` value the new model's entry does not support is reset to that entry's default (`defaultEffort`, `fast: false`) unless the same command sets a supported value. `fast: false` is always accepted, even for an entry without fast support, so a client can clear a value it set earlier.
-- **Recorded values.** The writer records the resolved values after applying the patch. A command that changes nothing still succeeds and appends no notice. The writer validates against its current catalog, then durably records the new values and appends a `notice` item with code `settings_changed` and `data: { model, effort, fast, after }`. `after` is the id of the most recent run when the change was committed, or `null` if the thread has no run yet; the new values apply to the first run started after the notice. If a run is active, it keeps its values and `after` names it. The change applies to the **next** turn: a running turn keeps its values. The adapter keeps the native session and passes the new model or effort on the next turn when the runtime supports it. If the runtime cannot change the model inside a session, the writer rejects with `unsupported_setting` and nothing changes. Idempotent by command id. A runtime change requires the signed switch in §10.3.
+- **Recorded values.** The writer records the resolved values after applying the patch. A command that changes nothing still succeeds and appends no notice. The writer validates against its current catalog, then durably records the new values and appends a `notice` item with code `settings_changed` and `data: { model, effort, fast, mode?, from, running, after }`. `from` holds the values before the change, with `mode` only when the permission mode changed too; a change of the mode alone also appends the notice. `running` says whether a run was active: the mode counts for it at once, the rest from the next one. A notice without `from`, from an older writer, does not say what changed. `after` is the id of the most recent run when the change was committed, or `null` if the thread has no run yet; the new values apply to the first run started after the notice. If a run is active, it keeps its values and `after` names it. The change applies to the **next** turn: a running turn keeps its values. The adapter keeps the native session and passes the new model or effort on the next turn when the runtime supports it. If the runtime cannot change the model inside a session, the writer rejects with `unsupported_setting` and nothing changes. Idempotent by command id. A runtime change requires the signed switch in §10.3.
 - **Profile threads and adoption.** A writer that implements §10.4
   accepts three more optional fields: `expectedRuntime` (a runtime id),
   `expectedRuntimeEpoch` (a nonnegative safe integer) and `profile`. On
@@ -7790,7 +7798,8 @@ filesystem, command or network confinement for it.
 - **Records.** An `execute` call is a `command` with `{ shell }` source and
   no `exitCode`. An `edit` whose diff carries `oldText` is a `file_change`
   `update`; one without it is an `add` only when the file did not exist
-  when the call was first reported and exists after it completed, and
+  when the call was first reported, or when it last asked, and exists
+  after it completed, and
   otherwise a `tool_call` named `edit (prior content unknown)`. A refused
   `edit` is a `file_change` with status `declined` and the changes that its
   request showed, or only the paths when it named no change. Any other
@@ -7808,6 +7817,26 @@ filesystem, command or network confinement for it.
   oldest first. A call that ran without asking has no request to clear
   this, so it ages out; tool call IDs are unique per call, and if the CLI
   reused one, the new call's updates would not be recorded until then.
+  One thing is still taken from such an update while a run is active:
+  images that the run has not shown yet are added to the `attachments` of
+  the call's row, since a call that hands an image on ends before the
+  image exists.
+- **Drawn images.** The CLI (as of 1.6.4) keeps an image that its
+  `image-generator` subagent drew only in
+  `~/.gemini/antigravity-cli/brain/<session ID>/`, and reports nothing
+  but a link in its answer. When a run that handed an image on ends, the
+  writer adds the images that are new in that folder since the run began
+  to the `attachments` of the calls that handed them on, with the checks
+  of every tool image. The session ID is the one the writer recorded. It
+  reads plain files directly in the folder and follows no symbolic link.
+  A run that handed nothing on, or whose calls failed, takes nothing. If
+  the answer names some of the images, only those are taken. If it names
+  none and there are more images than calls, none is.
+- **Private folder.** In records and streamed text of the CLI the path of
+  `brain` is written `[antigravity]`, as a scratch folder is `[scratch]`.
+  Nothing can be read by such a path. A client opens a link to
+  `[antigravity]/<session ID>/<name>` as the attachment of that name in
+  the same thread, and shows it as plain text when there is none.
 - **Lifecycle.** Closing a process ends its stdin first, then sends
   SIGTERM after 2 seconds and SIGKILL 2 seconds later; the writer awaits
   its exit before it opens the same conversation again. The writer closes
@@ -8355,7 +8384,7 @@ inventory. A window whose reset has passed is left out of `runtimes[].limits`, a
 
 Both live in the encrypted discovery inventory (§11.5); the relay never reads them, and older readers ignore them. **Malformed optional fields:** a reader validates `models` per runtime and `discovered` as a whole; an invalid `models` array is treated as absent for that runtime (offer only the runtime default), an invalid `discovered` array as absent, and neither invalidates the rest of the inventory — the same rule as the usage extension (§11.5.1).
 
-- **Model catalog.** Each `runtimes[]` entry may carry `models: [{ id, label, description?, default?, efforts?, defaultEffort?, fast? }]`, at most 32. `id` is the runtime's own model id; `label` is at most 40 characters and `description` at most 80; `efforts` is a non-empty subset of `low`, `medium`, `high`, `xhigh`, `max` in that order, and `defaultEffort` is one of them; exactly one entry has `default: true`. The adapter reads the catalog from the installed runtime and the account it is logged in with. It never hard-codes one; an unknown catalog is omitted, and clients then offer only the runtime default. For signed-in `dsh` and supported `agy`, discovery reads model configuration options or ACP model state from a temporary session in a writer-owned empty directory. The writer closes the session or process without sending a prompt and caches the result for the runtime version. For `agy`, the writer also publishes version-scoped observations from successful session opens and configuration changes of a supported version. It publishes a default model only from `session/new`, and efforts only when observed for that model and named like a Bosun effort; a model reported without a `thought_level` option has no `efforts`. `fast` is never offered. Another reported version requires a fresh catalog.
+- **Model catalog.** Each `runtimes[]` entry may carry `models: [{ id, label, description?, default?, efforts?, defaultEffort?, noEfforts?, fast? }]`, at most 32. `id` is the runtime's own model id; `label` is at most 40 characters and `description` at most 80; `efforts` is a non-empty subset of `low`, `medium`, `high`, `xhigh`, `max` in that order, and `defaultEffort` is one of them; exactly one entry has `default: true`. The adapter reads the catalog from the installed runtime and the account it is logged in with. It never hard-codes one; an unknown catalog is omitted, and clients then offer only the runtime default. For signed-in `dsh` and supported `agy`, discovery reads model configuration options or ACP model state from a temporary session in a writer-owned empty directory. The writer closes the session or process without sending a prompt and caches the result for the runtime version. For `agy`, the writer also publishes version-scoped observations from successful session opens and configuration changes of a supported version. It publishes a default model only from `session/new`, and efforts only when observed for that model and named like a Bosun effort; a model reported without a `thought_level` option has no `efforts` and gets `noEfforts: true`. An `agy` model with neither has not told its efforts yet, and clients say so instead of calling it a model without efforts. The probe makes each listed model current once in its temporary session, with 5 seconds for a step and 20 for all, and restores the first one; it never changes a session of a person. Efforts that were read stay when a later probe cannot read them. `defaultEffort` is only what the runtime itself names as the default: the effort that is current after a switch is not one. For `claude`, a limit in the person's own settings (`maxEffortLevel`, also per model) also bounds `efforts`, and a newer model that the installed version does not list is added only for Anthropic's own service, with a `description` that says that it is not proven. `fast` is never offered. Another reported version requires a fresh catalog.
 - **Discovered projects.** The inventory may carry `discovered: [{ candidate, name, path, remote?, branch?, lastUsedAt, runtimes }]`, at most 50, newest first. The machine finds them in its own recent runtime sessions (Claude Code and Codex session directories). `candidate` is `"cand_"` + base32(HMAC-SHA256(account key secret, utf8("bosun/project-candidate/v0" + NUL + realpath)))[0:26]. `path` is for display and is home-relative when under the home directory. A candidate that is already registered, gone, inside the Bosun home or the credential denylist (§5.6), or too broad (a home or filesystem root) is not listed.
 - **`project_add`.** The machine resolves `candidate` against its own current discovery set and registers that path locally and pins the registered root for terminal access under §5.12 when it can be safely pinned. The command carries no path, so a client can only add a directory the machine itself proposed. It replies `accepted/applied` with the new project id. Resolution: the machine maps `candidate` to a path **only** through candidates it has itself advertised in its signed inventory within the last 24 hours (the current set plus that memory); it never recomputes a candidate id from a path, so a client that derives an id for a guessed path gets `unknown_candidate`, so a candidate that was registered concurrently, or advertised before a reconnect, still resolves. If that path is already registered, the reply is `duplicate` with the existing project id (this is a success for the client). If the candidate maps to a path that no longer exists, is no longer a readable git directory, or now falls under an exclusion, the reply is `not_readable`. Only a candidate the machine never advertised, or advertised more than 24 hours ago, is `unknown_candidate`. Errors carry no path. The machine republishes the inventory after any change to its project registry, whether from this command or the CLI.
 

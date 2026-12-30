@@ -1,8 +1,8 @@
 import { expect, test } from "vitest";
 import type { TimelineItem, ToolStep } from "@bosun/client-core";
 
-import { runHeader } from "./tool-run.ts";
-import { settleStops, switchesInPlace, timelineRows, turnAnswers } from "./work.ts";
+import { runHeader, runMarks } from "./tool-run.ts";
+import { settleStops, timelineRows, turnAnswers } from "./work.ts";
 
 const shell = (id: string, status: ToolStep["status"] = "ok"): TimelineItem => ({
   kind: "tool_run", id, summary: id, quiet: true, ts: 1,
@@ -32,7 +32,7 @@ test("only the turn that works has live runs, and a steering message does not en
 });
 
 test("a turn that changed several files ends with them, once it is over", () => {
-  const items = [user("u"), edit("a", "x.ts"), answer("m"), edit("b", "y.ts"), edit("c", "x.ts"), edit("d", "z.ts", "failed"), answer("n")];
+  const items = [user("u"), edit("a", "x.ts"), answer("m"), edit("b", "y.ts"), edit("c", "x.ts"), edit("d", "z.ts", "failed"), edit("e", "w.ts", "declined"), answer("n")];
   const last = timelineRows(items, false).at(-1)!;
   expect(last.kind === "rollup" && last.files.map(file => [file.path, file.added, file.changes.length])).toEqual([["x.ts", 4, 2], ["y.ts", 2, 1]]);
   expect(timelineRows(items, true).some(row => row.kind === "rollup")).toBe(false);
@@ -68,18 +68,15 @@ test("says once that a run was stopped", () => {
   expect(titles([ask("1"), stop, ask("2")], true)).toEqual(["已停止生成"]);
 });
 
-test("shows a switch of agents above the turn that the new agent answered first", () => {
-  const change = (id: string): TimelineItem => ({ kind: "notice", id, tone: "info", title: "已切换运行时", body: "", quiet: true, code: "runtime_handoff", ts: 1 });
-  const order = (items: TimelineItem[]) => switchesInPlace(items).map(item => item.id);
-  expect(order([user("1"), answer("a"), user("2"), user("more", true), shell("s"), answer("b"), change("c"), user("3"), answer("d")]))
-    .toEqual(["1", "a", "c", "2", "more", "s", "b", "3", "d"]);
-  expect(order([user("1"), answer("a"), change("c"), user("2"), answer("b"), change("e")])).toEqual(["c", "1", "a", "e", "2", "b"]);
-  expect(order([answer("a"), change("c")])).toEqual(["a", "c"]);
-});
-
 test("folds what the agent warns about by itself", () => {
   const warn = (id: string, title: string) => ({ kind: "notice", id, ts: 1, tone: "warning", title, body: "", code: "configWarning" });
   expect(timelineRows([warn("1", "a"), warn("2", "a"), warn("3", "b")] as never, false)).toEqual([
     { kind: "warnings", id: "warnings:1", config: true, lines: [{ text: "a", count: 2 }, { text: "b", count: 1 }] },
   ]);
+});
+
+test("a refused command is counted as refused, not as failed", () => {
+  const [row] = timelineRows([shell("a"), shell("b", "failed"), shell("c", "declined")], false);
+  const header = runHeader(row!.kind === "calls" ? row!.calls : [], { live: false });
+  expect([header.succeeded, runMarks(header)]).toEqual([false, "1 个失败、1 个已拒绝"]);
 });

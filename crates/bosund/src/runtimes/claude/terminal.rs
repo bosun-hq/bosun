@@ -6,10 +6,15 @@ use std::path::Path;
 use std::time::Duration;
 use tokio::process::Command;
 
+/// Every start of a session waits for this.
+const START_WAIT: Duration = Duration::from_secs(1);
+/// Without an answer a conversation is not branched, and on a busy machine `ps` can take more than a second.
+const BRANCH_WAIT: Duration = Duration::from_secs(10);
+
 pub(super) const OCCUPIED: &str = "Close this session in the terminal before resuming it in Bosun";
 
 pub(super) async fn has_session_open(session: &str, executable: &Path, state: &Path) -> bool {
-    let Some(processes) = ps("uid=,pid=,args=").await else { return false };
+    let Some(processes) = ps("uid=,pid=,args=", START_WAIT).await else { return false };
     let uid = unsafe { libc::getuid() };
     processes.lines().any(|line| {
         let mut rest = line.trim_start();
@@ -27,7 +32,7 @@ pub(super) async fn has_session_open(session: &str, executable: &Path, state: &P
 /// its arguments.
 pub(crate) async fn none_runs(executable: &Path) -> bool {
     let Ok(real) = std::fs::canonicalize(executable) else { return false };
-    let Some(processes) = ps("pid=,comm=").await.filter(|out| out.ends_with('\n')) else { return false };
+    let Some(processes) = ps("pid=,comm=", BRANCH_WAIT).await.filter(|out| out.ends_with('\n')) else { return false };
     let names = [executable.file_name(), real.file_name()];
     !processes.lines().any(|line| {
         let (pid, command) = line.trim().split_once(char::is_whitespace).unwrap_or(("", line));
@@ -36,7 +41,7 @@ pub(crate) async fn none_runs(executable: &Path) -> bool {
     })
 }
 
-async fn ps(columns: &str) -> Option<String> {
+async fn ps(columns: &str, wait: Duration) -> Option<String> {
     let ps = Command::new("/bin/ps")
         .args(["-axo", columns])
         .env_clear()
@@ -44,7 +49,7 @@ async fn ps(columns: &str) -> Option<String> {
         .env("LC_ALL", "C")
         .kill_on_drop(true)
         .output();
-    let output = tokio::time::timeout(Duration::from_secs(1), ps).await.ok()?.ok()?;
+    let output = tokio::time::timeout(wait, ps).await.ok()?.ok()?;
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 

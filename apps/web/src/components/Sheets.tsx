@@ -42,7 +42,7 @@ export function ModelSheet({
   const currentEffort =
     value?.runtimeId === activeCatalog?.runtimeId && value?.effort
       ? value.effort
-      : activeModel?.defaultEffort ?? activeModel?.efforts?.[0]?.id;
+      : activeModel?.defaultEffort;
 
   return (
     <BottomSheet open={open} title="选择模型" onClose={onClose} testId="model-sheet">
@@ -160,7 +160,7 @@ export function ModelSheet({
                       background: isSelected ? "var(--fill-weak)" : "transparent",
                     }}
                     onClick={() => {
-                      onSelect(buildModelChoice(activeCatalog, model.id, currentEffort));
+                      onSelect(buildModelChoice(activeCatalog, model.id, value?.runtimeId === activeCatalog.runtimeId ? value.effort : undefined));
                       onClose();
                     }}
                   >
@@ -193,7 +193,7 @@ export function ModelSheet({
               <SegmentedControl
                 label="思考强度"
                 testId="model-sheet-effort"
-                value={currentEffort ?? activeModel.efforts[0]!.id}
+                value={currentEffort ?? ""}
                 onChange={effort => {
                   onSelect(buildModelChoice(activeCatalog, activeModel.id, effort));
                 }}

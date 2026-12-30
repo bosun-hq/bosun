@@ -23,13 +23,21 @@ impl Fixture {
     }
 
     async fn in_mode(mode: PermissionMode, script: &str, session: Option<&str>) -> Self {
+        Self::with_settings(mode, script, session, json!({})).await
+    }
+
+    /// `settings` are the person's own settings of Claude Code.
+    async fn with_settings(mode: PermissionMode, script: &str, session: Option<&str>, settings: Value) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        std::fs::create_dir(&config).unwrap();
+        std::fs::write(config.join("settings.json"), settings.to_string()).unwrap();
         let stub = dir.path().join("claude");
         crate::test_program::write(&stub, format!("{HELPERS}{script}")).unwrap();
         let permissions =
             Arc::new(PermissionPolicyStore::open(dir.path(), "dev", PermissionMode::FullAccess).unwrap());
         let broker = Arc::new(InteractionBroker::new("dev", Some(Arc::clone(&permissions))));
-        let adapter = Arc::new(ClaudeAdapter::new());
+        let adapter = Arc::new(ClaudeAdapter::with_config_dir(config));
         adapter.set_interaction_ctx(RuntimeInteractionCtx {
             broker: Arc::clone(&broker),
             permissions,
@@ -628,6 +636,45 @@ ask r1 Bash '{{"command":"make"}}'; IFS= read -r a; log "$a"
         let hook = &log[log.len() - 2]["response"]["response"];
         assert_eq!(hook["hookSpecificOutput"]["permissionDecision"].as_str(), back.then_some("allow"), "{case}");
         assert_eq!(log.last().unwrap()["response"]["response"]["behavior"], "allow", "{case}");
+    }
+}
+
+/// Behind a gateway nothing checks calls for Claude Code, so Bosun never asks for that mode. It allows what automatic mode
+/// allows, asks about the rest once, and refuses what the mode forbids.
+#[tokio::test]
+async fn behind_a_gateway_bosun_decides_in_automatic_mode_from_the_first_call() {
+    let gateway = json!({ "env": { "ANTHROPIC_BASE_URL": "https://gateway.example" } });
+    for (mode, command, asked, decision) in [
+        (PermissionMode::AutoEdit, "make", false, "allow"),
+        (PermissionMode::AutoEdit, "git push origin main", true, "allow"),
+        (PermissionMode::ReadOnly, "make", false, "deny"),
+    ] {
+        let case = format!("{mode:?} {command}");
+        // The second line is the prompt: a request for a mode in between would be read in its place.
+        let script = format!(r#"log() {{ say "$1" >> "$(dirname "$0")/log"; }}
+IFS= read -r _initialize; IFS= read -r a; log "$a"
+say '{{"type":"control_response","response":{{"subtype":"success","request_id":"ini_1","response":{{"claude_code_version":"2.1.358","account":{{"apiProvider":"firstParty"}}}}}}}}'
+say '{{"type":"system","subtype":"init","session_id":"s1","model":"m"}}'
+say '{{"type":"control_request","request_id":"h1","request":{{"subtype":"hook_callback","input":{{"hook_event_name":"PreToolUse","permission_mode":"acceptEdits","tool_name":"Bash","tool_use_id":"tu_1","tool_input":{{"command":"{command}"}}}}}}}}'
+IFS= read -r a; log "$a"
+case "$a" in *'"allow"'*|*'"deny"'*) ;; *) ask 1 Bash '{{"command":"{command}"}}'; IFS= read -r a; log "$a" ;; esac
+result u1 ok
+"#);
+        let f = Fixture::with_settings(mode, &script, None, gateway.clone()).await;
+        let (turn, mut rx) = f.start();
+        if asked {
+            let (request, bind) = next_approval(&mut rx).await;
+            f.broker.resolve_approval("thr", &request, &bind, ApprovalChoice::ApproveOnce, ApprovalScope::Once, None, None, "phone").unwrap();
+        }
+        let answer = tokio::time::timeout(Duration::from_secs(20), turn).await.expect(&case).unwrap().unwrap();
+        assert_eq!(answer.text, "ok", "{case}");
+        let more = std::iter::from_fn(|| rx.try_recv().ok()).any(|e| matches!(e, TurnEvent::ApprovalRequested { .. }));
+        assert!(!more, "{case}: asked again");
+        let log: Vec<Value> = f.log().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(log[0]["type"], "user", "{case}: {log:?}");
+        let last = &log.last().unwrap()["response"]["response"];
+        let answer = if asked { &last["behavior"] } else { &last["hookSpecificOutput"]["permissionDecision"] };
+        assert_eq!((log.len(), answer.as_str()), (if asked { 3 } else { 2 }, Some(decision)), "{case}: {log:?}");
     }
 }
 

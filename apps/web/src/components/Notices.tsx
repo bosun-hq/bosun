@@ -15,6 +15,7 @@ export function Notice({ item, working, location }: {
   if (item.quiet) {
     return (
       <div className="notice-line" data-testid={`notice-line:${item.id}`} data-tone={item.tone}>
+        {item.code === "interrupt_requested" && <Icon name="stop" size={14} color="var(--description)" />}
         {item.tone === "warning" && <Icon name="alert" size={14} color="var(--warning-fg)" />}
         <span>{item.title}</span>
       </div>

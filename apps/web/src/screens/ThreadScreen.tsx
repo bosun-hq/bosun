@@ -31,6 +31,8 @@ import {
   type UserItem,
   type WorkTaskTarget,
   withoutRepeatedQuestions,
+  placeChanges,
+  runtimeCatalogs,
   runStage,
   runStageText,
   type ThreadSummary,
@@ -50,7 +52,8 @@ import { ThinkingLine, ThoughtLine, ToolRunRow } from "../components/ToolCalls.t
 import { ForkedCard, ForkLines, ForkUncertainCard } from "../components/Fork.tsx";
 import { useThreadActions } from "../components/ThreadActions.tsx";
 import { Notice, Warnings } from "../components/Notices.tsx";
-import { filterToolSteps, settleStops, switchesInPlace, stopTaken, timelineRows, wentOn, turnAnswers, type TimelineRow } from "../timeline/work.ts";
+import { ThreadChangeRow } from "../components/ThreadChangeRow.tsx";
+import { drawingState, drawnUnder, filterToolSteps, settleStops, stopTaken, timelineRows, waitsForImage, wentOn, turnAnswers, type TimelineRow } from "../timeline/work.ts";
 import { PromptNav } from "../components/PromptNav.tsx";
 import { type SubtaskReplyTarget, usePreferences } from "../state/preferences.tsx";
 import { MessageLinksContext } from "../markdown/context.ts";
@@ -112,13 +115,28 @@ function subtaskResultTitle(items: readonly TimelineItem[], result: NonNullable<
 }
 
 /** How far a row stands from the next one. */
-function rowSpacing({ kind }: TimelineRow): "message" | "work" | "card" {
+function rowSpacing(row: TimelineRow): "message" | "work" | "card" {
+  const { kind } = row;
+  if (row.kind === "notice" && row.change) return "card";
   if (kind === "user" || kind === "assistant" || kind === "notice" || kind === "warnings" || kind === "thread_result") return "message";
   return kind === "thought" || kind === "calls" || kind === "files" || kind === "rollup" || kind === "drawing" ? "work" : "card";
 }
 
 /** From then on an open request keeps its place. */
 const CARD_SETTLES_MS = 600;
+
+/** An answer that says nothing new for this long gets a line that the work goes on. */
+const SILENT_MS = 8_000;
+
+/** Mounted anew with every new word of the answer, so it only shows when none came for a while. */
+function SilentLine() {
+  const [silent, setSilent] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setSilent(true), SILENT_MS);
+    return () => clearTimeout(timer);
+  }, []);
+  return silent ? <div data-row="work"><ThinkingLine label="仍在处理" /></div> : null;
+}
 
 export function ThreadScreen({
   source,
@@ -228,6 +246,7 @@ export function ThreadScreen({
   const messageLinks = useMemo(() => ({
     ...(onOpenThread ? { openThread: (id: string) => onOpenThread(id as ThreadId) } : {}),
     pictures: { source, threadId, projectRoot, scratch: workspaceMode === "scratch" && !opensFiles, machine: machineName, reach },
+    drawn: (name: string) => drawnUnder(source.thread(threadId)?.items ?? [], name),
     ...(opensFiles ? { openFile: (path: string, line?: number) => latestOpeners.current.openFile?.(threadId, path, line) } : {}),
     ...(opensDiff ? { openDiff: (path: string) => latestOpeners.current.openDiff?.(threadId, path) } : {}),
     ...(opensGitHub ? {
@@ -371,6 +390,12 @@ export function ThreadScreen({
       showNewest();
     }) : undefined;
     showNewest();
+  };
+
+  // What the person sends is at the end, also while an answer is being written.
+  const say: typeof deliver = (...message) => {
+    glideToNewest();
+    return deliver(...message);
   };
 
   const jumpToItem = (itemId: string) => {
@@ -554,8 +579,9 @@ export function ThreadScreen({
   };
 
   const findNeedle = findQuery.trim().toLowerCase();
+  const placed = placeChanges(settleStops(withoutRepeatedQuestions(items), summary.running), summary.running);
   const visibleItems = (() => {
-    const shownItems = switchesInPlace(settleStops(withoutRepeatedQuestions(items), summary.running));
+    const shownItems = placed.items;
     if (!findNeedle) return shownItems;
     return shownItems.filter(item => {
       if (item.kind === "user" || item.kind === "assistant") {
@@ -586,6 +612,7 @@ export function ThreadScreen({
 
   // A search looks through everything, so it also shows what the settings hide.
   const shownItems = findNeedle ? visibleItems : filterToolSteps(visibleItems, chat.toolDisplay);
+  const catalogs = runtimeCatalogs(machine);
   const offline = isMachineOffline(machine ?? undefined, source.connection() === "connected");
   // An answer without a word yet is not a row: the line of the run stands there until it has one.
   const rows = timelineRows(
@@ -599,14 +626,18 @@ export function ThreadScreen({
   const stopping = summary.running && stopTaken(items);
   const working = summary.running && !stopping && summary.waiting.length === 0 && !findNeedle;
   const stage = runStage(snapshot);
-  const thinkingWords = wentOn(rows) ? "继续思考中" : "思考中";
+  // The image can come long after the agent wrote its last word about it.
+  const awaitsImage = working && !offline && waitsForImage(rows);
+  const thinkingWords = awaitsImage ? "等待图片" : wentOn(rows) ? "继续思考中" : "思考中";
   // The agent thinks on in its last row: after a thought, or after calls that all ended. That row says so, and no second one.
   const thinksIn = working && (lastRow?.kind === "thought" ||
     (lastRow?.kind === "calls" && !(desktop && lastRow.calls.length === 1) && lastRow.calls.every(call => call.status !== "running")))
     ? lastRow.id : undefined;
   // Something that moves already says that the agent works.
+  const lastWords = working && lastRow?.kind === "assistant" && lastRow.streaming ? lastRow : undefined;
   const thinking = working && !thinksIn && !(
-    (lastRow?.kind === "assistant" && lastRow.streaming) ||
+    (lastWords && !awaitsImage) ||
+    (lastRow?.kind === "drawing" && (drawingState(lastRow) === "running" || drawingState(lastRow) === "waiting")) ||
     (lastRow?.kind === "calls" && lastRow.calls.some(call => call.status === "running")) ||
     (lastRow?.kind === "files" && lastRow.files.some(file => file.status === "running"))
   );
@@ -909,6 +940,7 @@ export function ThreadScreen({
         );
 
       case "notice": {
+        if (item.change) return <ThreadChangeRow item={item} catalogs={catalogs} />;
         if (item.limit) return <LimitNotice item={item} source={source} thread={summary} />;
         if (item.code === "limit_resumed") return <LimitDivider item={item} />;
         const fork = provenFork(item.fork, summary.forkedFrom);
@@ -926,7 +958,7 @@ export function ThreadScreen({
       }
 
       case "drawing":
-        return <GeneratedImage row={item} />;
+        return <GeneratedImage row={item} offline={offline} />;
 
       case "warnings":
         return <Warnings row={item} />;
@@ -1045,8 +1077,17 @@ export function ThreadScreen({
           })}
 
           {(thinking || (preparing && !thinksIn)) && (
-            <div data-row="work"><ThinkingLine label={!thinking ? "已送达，正在准备" : stage === "thinking" ? thinkingWords : runStageText(stage, summary.location.runtime)} /></div>
+            <div data-row="work"><ThinkingLine label={!thinking ? "已送达，正在准备" : awaitsImage ? thinkingWords : stage === "thinking" ? thinkingWords : runStageText(stage, summary.location.runtime)} /></div>
           )}
+
+          {lastWords && !awaitsImage && !offline && (
+            <SilentLine key={`${lastWords.id}:${lastWords.md.length}`} />
+          )}
+
+          {/* They count for the next message, so they stand between this turn and what waits. */}
+          {!findNeedle && placed.waiting.map(item => (
+            <div key={item.id} data-row="card"><ThreadChangeRow item={item} catalogs={catalogs} /></div>
+          ))}
 
           {/* Queued messages render as right-aligned dashed bubbles at the end of the timeline (`apps/client/src/ui/QueuedBubbles.tsx`) */}
           <QueuedBubbles
@@ -1218,11 +1259,10 @@ export function ThreadScreen({
         replyTo={replyTask && { runtime: replyTask.runtime, label: `回复子任务 · ${replyTask.machine} · ${replyTask.runtime}`, onRemove: () => setReplyTo(undefined) }}
         onSend={(text, attachments) => {
           if (reply) return reply(text, attachments);
-          glideToNewest();
-          return deliver(text, attachments, full => source.sendMessage(threadId, full, attachments));
+          return say(text, attachments, full => source.sendMessage(threadId, full, attachments));
         }}
-        onSteer={(text, attachments) => reply ? reply(text, attachments) : deliver(text, attachments, full => source.steer(threadId, full, attachments))}
-        onQueue={(text, attachments) => reply ? reply(text, attachments) : deliver(text, attachments, full => source.queueMessage(threadId, full, attachments))}
+        onSteer={(text, attachments) => reply ? reply(text, attachments) : say(text, attachments, full => source.steer(threadId, full, attachments))}
+        onQueue={(text, attachments) => reply ? reply(text, attachments) : say(text, attachments, full => source.queueMessage(threadId, full, attachments))}
         onInterrupt={() => source.interrupt(threadId)}
         {...(onNewThread ? { onNewThread } : {})}
         {...(onToggleTerminal ? { onToggleTerminal } : {})}
