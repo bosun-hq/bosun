@@ -100,7 +100,7 @@ function CallDetail({ call, state }: { call: ToolCall; state: CallState }) {
     <div className="work-detail">
       {call.code && (
         <div className="work-command">
-          <code title={call.code}>{call.code}</code>
+          <code tabIndex={0}>{call.code}</code>
           <CopyButton label={call.kind === "shell" ? "复制命令" : "复制参数"} text={call.code} />
         </div>
       )}

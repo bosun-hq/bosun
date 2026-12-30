@@ -102,8 +102,9 @@ button.work-line[aria-expanded="true"]:not([data-thought]) { background: var(--f
 .work-tile[data-empty] { background: none; }
 
 .work-detail { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin: 0 10px 6px 34px; animation: bosun-fade-in 220ms var(--ease-out); }
-.work-command { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.work-command code { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--description); font-family: var(--font-mono); font-size: 12px; line-height: 16px; }
+.work-command { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+/* The row above has it on one line. Opened, all of it is there, as it was typed. */
+.work-command code { flex: 1; min-width: 0; max-height: 240px; overflow-y: auto; padding-block: 5px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--description); font-family: var(--font-mono); font-size: 12px; line-height: 16px; }
 .work-copy { display: inline-flex; align-items: center; justify-content: center; gap: 4px; flex-shrink: 0; width: 78px; height: 26px; border-radius: 6px; color: var(--description); font-size: 12px; line-height: 16px; }
 .work-copy:hover { background: var(--fill-weak); }
 .work-copy:active { background: var(--fill); }

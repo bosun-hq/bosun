@@ -1982,6 +1982,7 @@ function BosunShell({
               : {})}
             detailsOpen={detailsOpen}
             terminalOpen={terminalOpen}
+            terminalHistoryOnly={Boolean(activeThreadSummary && withoutProject(activeThreadSummary))}
             splitOpen={splitOpen}
             canGoBack={historyIdx > 0}
             canGoForward={historyIdx >= 0 && historyIdx < history.length - 1}
