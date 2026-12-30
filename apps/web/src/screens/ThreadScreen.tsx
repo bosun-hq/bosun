@@ -53,7 +53,7 @@ import { ForkedCard, ForkLines, ForkUncertainCard } from "../components/Fork.tsx
 import { useThreadActions } from "../components/ThreadActions.tsx";
 import { Notice, Warnings } from "../components/Notices.tsx";
 import { ThreadChangeRow } from "../components/ThreadChangeRow.tsx";
-import { drawingState, filterToolSteps, settleStops, stopTaken, timelineRows, waitsForImage, wentOn, turnAnswers, type TimelineRow } from "../timeline/work.ts";
+import { drawingState, drawnUnder, filterToolSteps, settleStops, stopTaken, timelineRows, waitsForImage, wentOn, turnAnswers, type TimelineRow } from "../timeline/work.ts";
 import { PromptNav } from "../components/PromptNav.tsx";
 import { type SubtaskReplyTarget, usePreferences } from "../state/preferences.tsx";
 import { MessageLinksContext } from "../markdown/context.ts";
@@ -246,6 +246,7 @@ export function ThreadScreen({
   const messageLinks = useMemo(() => ({
     ...(onOpenThread ? { openThread: (id: string) => onOpenThread(id as ThreadId) } : {}),
     pictures: { source, threadId, projectRoot, scratch: workspaceMode === "scratch" && !opensFiles, machine: machineName, reach },
+    drawn: (name: string) => drawnUnder(source.thread(threadId)?.items ?? [], name),
     ...(opensFiles ? { openFile: (path: string, line?: number) => latestOpeners.current.openFile?.(threadId, path, line) } : {}),
     ...(opensDiff ? { openDiff: (path: string) => latestOpeners.current.openDiff?.(threadId, path) } : {}),
     ...(opensGitHub ? {

@@ -107,14 +107,14 @@ export function changeNote(change: ThreadChange): string {
   return now ? "立即生效" : "从下一条消息开始";
 }
 
-/** The whole change as one sentence, for a screen reader. */
-export function changeSummary(change: ThreadChange): string {
+/** The whole change as one sentence, for a screen reader. `text` says a value as the page shows it. */
+export function changeSummary(change: ThreadChange, text: typeof settingText = settingText): string {
   if (change.kind === "runtime") {
     const { from, to } = change;
-    return [`从 ${from.runtime} 换到 ${to.runtime}`, to.model ? `模型 ${settingText("model", to)}` : "", to.effort ? `思考强度 ${settingText("effort", to)}` : "",
+    return [`从 ${from.runtime} 换到 ${to.runtime}`, to.model ? `模型 ${text("model", to)}` : "", to.effort ? `思考强度 ${text("effort", to)}` : "",
       changeNote(change)].filter(Boolean).join("，");
   }
-  return [...changedSettings(change).map(key => `${SETTING_NAMES[key]}从${settingText(key, change.from)}改为${settingText(key, change.to)}`), changeNote(change)].join("，");
+  return [...changedSettings(change).map(key => `${SETTING_NAMES[key]}从${text(key, change.from)}改为${text(key, change.to)}`), changeNote(change)].join("，");
 }
 
 const isReceipt = (item: TimelineItem): item is NoticeItem => item.kind === "notice" && item.code === "runtime_handoff";

@@ -7821,6 +7821,22 @@ filesystem, command or network confinement for it.
   images that the run has not shown yet are added to the `attachments` of
   the call's row, since a call that hands an image on ends before the
   image exists.
+- **Drawn images.** The CLI (as of 1.6.4) keeps an image that its
+  `image-generator` subagent drew only in
+  `~/.gemini/antigravity-cli/brain/<session ID>/`, and reports nothing
+  but a link in its answer. When a run that handed an image on ends, the
+  writer adds the images that are new in that folder since the run began
+  to the `attachments` of the calls that handed them on, with the checks
+  of every tool image. The session ID is the one the writer recorded. It
+  reads plain files directly in the folder and follows no symbolic link.
+  A run that handed nothing on, or whose calls failed, takes nothing. If
+  the answer names some of the images, only those are taken. If it names
+  none and there are more images than calls, none is.
+- **Private folder.** In records and streamed text of the CLI the path of
+  `brain` is written `[antigravity]`, as a scratch folder is `[scratch]`.
+  Nothing can be read by such a path. A client opens a link to
+  `[antigravity]/<session ID>/<name>` as the attachment of that name in
+  the same thread, and shows it as plain text when there is none.
 - **Lifecycle.** Closing a process ends its stdin first, then sends
   SIGTERM after 2 seconds and SIGKILL 2 seconds later; the writer awaits
   its exit before it opens the same conversation again. The writer closes

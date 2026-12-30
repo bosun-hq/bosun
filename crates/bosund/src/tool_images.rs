@@ -821,6 +821,14 @@ pub fn read_confined_project_image(project_root: &Path, raw_path: &str) -> Optio
     read_confined_image_under(&root_real, &candidate, Some(lexical), true)
 }
 
+/// Reads `components` below `root`, none of which may be a link.
+pub(crate) fn read_image_at(root: &Path, components: &[&str]) -> Option<ExtractedImage> {
+    let root = fs::canonicalize(root).ok()?;
+    let bytes = read_bounded_regular_file(open_confined_regular_file(&root, components)?, MAX_TOOL_IMAGE_BYTES)?;
+    let VerifiedRasterImage { mime, width, height } = detect_raster_image(&bytes)?;
+    Some(ExtractedImage { bytes, name: safe_image_name(components.last().copied(), mime, 0), mime, width, height })
+}
+
 fn codex_generated_images_dir() -> PathBuf {
     let codex_home = std::env::var_os("CODEX_HOME")
         .filter(|v| !v.is_empty())

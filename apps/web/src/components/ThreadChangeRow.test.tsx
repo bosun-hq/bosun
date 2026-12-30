@@ -1,7 +1,7 @@
 import React from "react";
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, expect, test } from "vitest";
-import { noticeItem } from "@bosun/client-core";
+import { noticeItem, type ModelCatalog } from "@bosun/client-core";
 import { ThreadChangeRow } from "./ThreadChangeRow.tsx";
 
 afterEach(cleanup);
@@ -29,6 +29,20 @@ test("a switch of runtimes names both, the model and the time", () => {
   expect(waves(container)).toEqual([5, 1.5]);
   // Read as one sentence.
   expect(container.querySelector(".sr-only")!.textContent).toMatch(/^从 Codex 换到 Antigravity，模型 gemini-4-carbon，从下一条消息接手/);
+});
+
+test("a screen reader hears the name of a model that the page shows, and not its ID", () => {
+  const catalogs = [{ runtime: "Antigravity", models: [{ id: "gemini-4-carbon", name: "Gemini 4 Carbon" }, { id: "gemini-4-neon", name: "Gemini 4 Neon" }] }] as unknown as ModelCatalog[];
+  const switched = noticeItem("notice", "s", {
+    code: "runtime_switched", runtimeEpoch: 1, from: { runtime: "codex", model: "gpt-6.3-astra" }, to: { runtime: "agy", model: "gemini-4-carbon" },
+  }, at)!;
+  const changed = noticeItem("notice", "c", {
+    code: "settings_changed", model: "gemini-4-neon", effort: null, fast: false, from: { model: "gemini-4-carbon", effort: null, fast: false }, running: false,
+  }, at)!;
+  const { container } = render(<><ThreadChangeRow item={switched} catalogs={catalogs} /><ThreadChangeRow item={changed} catalogs={catalogs} /></>);
+  const said = [...container.querySelectorAll(".sr-only")].map(text => text.textContent);
+  expect(said[0]).toContain("模型 Gemini 4 Carbon，");
+  expect(said[1]).toContain("模型从Gemini 4 Carbon改为Gemini 4 Neon");
 });
 
 test("settings of the same runtime are one line with the old and the new values", () => {

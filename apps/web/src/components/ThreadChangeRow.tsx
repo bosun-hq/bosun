@@ -15,11 +15,11 @@ export function ThreadChangeRow({ item, catalogs = [] }: { item: NoticeItem; cat
   const change = item.change!;
   const { from, to } = change;
   const time = formatClock(item.ts);
-  const summary = `${changeSummary(change)}，${time}`;
   const valueText = (setting: ChangedSetting, value: ThreadSettings) => {
     const models = catalogs.filter(catalog => change.kind !== "runtime" || catalog.runtime === to.runtime).flatMap(catalog => catalog.models);
     return (setting === "model" && models.find(entry => entry.id === value.model)?.name) || settingText(setting, value);
   };
+  const summary = `${changeSummary(change, valueText)}，${time}`;
   if (change.kind === "runtime") {
     const target = [to.model ? valueText("model", to) : "", to.effort ? `强度${valueText("effort", to)}` : ""].filter(Boolean).join(" ");
     return (

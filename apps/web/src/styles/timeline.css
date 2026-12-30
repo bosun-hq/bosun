@@ -171,8 +171,8 @@ button.work-line[aria-expanded="true"]:not([data-thought]) { background: var(--f
   .work-chevron { transition: none; }
 }
 
-.notice-line { display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 24px; padding: 0; font-size: 14px; line-height: 20px; color: var(--description); text-align: left; }
-.notice-line > span { min-width: 0; }
+.notice-line { max-width: 100%; display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 24px; padding: 0; font-size: 14px; line-height: 20px; color: var(--description); text-align: left; }
+.notice-line > span { min-width: 0; overflow-wrap: anywhere; }
 .notice-line:not([data-tone="warning"]):not(button) { padding-left: 18px; }
 .notice-line:not([data-tone="warning"]):has(> svg) { padding-left: 0; }
 .notice-line > svg, .notice-line > .icon { flex-shrink: 0; }

@@ -3253,7 +3253,11 @@ impl EngineShared {
     }
 
     fn scratch_privacy(&self, state: &ThreadRuntimeState) -> Option<ScratchPrivacy> {
-        if state.project_id.is_some() { None } else { ScratchPrivacy::of(&self.paths.home, &state.cwd) }
+        let scratch = if state.project_id.is_some() { None } else { ScratchPrivacy::of(&self.paths.home, &state.cwd) };
+        if state.runtime != RuntimeId::Agy {
+            return scratch;
+        }
+        Some(scratch.unwrap_or_default().and_agy(crate::runtimes::agy::drawn::folder(&crate::config::user_home())))
     }
 
     /// Emits a signed/sealed ephemeral `FrameEnvelope` (`t: "frm"`) for live turn streaming.
@@ -6568,7 +6572,8 @@ impl EngineTurnDispatcher {
                             }
                         }
                         TurnEvent::ToolCallPictures { call_id, images } => {
-                            if let Some(item) = ended_tools.get(&call_id) {
+                            let running = tool_calls.get(&call_id).map(|call| &call.item_id);
+                            if let Some(item) = ended_tools.get(&call_id).or(running) {
                                 add_pictures(&stream_shared, &stream_tid, item, &images).await;
                             }
                         }

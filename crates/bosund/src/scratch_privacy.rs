@@ -1,5 +1,6 @@
 //! Keeps the path of a scratch folder on this machine (protocol §5.2.1). Clients see `[scratch]`, and
 //! files in the folder by their relative path, in finished records as in text that is still streamed.
+//! The folder in which Antigravity keeps the files of its conversations is `[antigravity]` in the same way.
 
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -9,6 +10,7 @@ use std::sync::Mutex;
 use crate::protocol::RecordBody;
 
 const REDACTED: &str = "[scratch]";
+const AGY_REDACTED: &str = "[antigravity]";
 const MAX_STREAMS: usize = 64;
 
 /// The end of each streamed text that may be the start of a path, by thread, part and item.
@@ -17,8 +19,9 @@ pub(crate) struct ScratchStreams {
     tails: Mutex<HashMap<(String, String, String), String>>,
 }
 
-/// The names of one scratch folder, longest first, and how a link starts to a file in it.
-pub(crate) struct ScratchPrivacy(Vec<String>, Vec<String>);
+/// The names of the folders, each with its word and longest first, and how a link starts to a file in one.
+#[derive(Default)]
+pub(crate) struct ScratchPrivacy(Vec<(String, &'static str)>, Vec<(String, &'static str)>);
 
 impl ScratchPrivacy {
     /// `None` for a folder that is not a scratch folder of this daemon.
@@ -26,25 +29,30 @@ impl ScratchPrivacy {
         let inside = cwd.strip_prefix(home.join("scratch")).ok()?;
         let name = inside.components().next()?.as_os_str();
         let folder = home.join("scratch").join(name);
-        let mut names: Vec<String> = [folder.canonicalize().ok(), Some(folder), Some(Path::new("scratch").join(name))]
-            .into_iter()
-            .flatten()
-            .map(|path: PathBuf| path.to_string_lossy().into_owned())
-            .collect();
-        names.sort_by_key(|name| std::cmp::Reverse(name.len()));
-        names.dedup();
+        Some(Self::default().and([folder.canonicalize().ok(), Some(folder), Some(Path::new("scratch").join(name))], REDACTED))
+    }
+
+    /// Hides `folder` of Antigravity as well.
+    pub(crate) fn and_agy(self, folder: PathBuf) -> Self {
+        self.and([folder.canonicalize().ok(), Some(folder)], AGY_REDACTED)
+    }
+
+    fn and(mut self, paths: impl IntoIterator<Item = Option<PathBuf>>, word: &'static str) -> Self {
+        self.0.extend(paths.into_iter().flatten().map(|path| (path.to_string_lossy().into_owned(), word)));
+        self.0.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+        self.0.dedup();
         // The same folder has the same words whether it was named by its path or as a link.
-        let links = names.iter().filter(|name| name.starts_with('/')).map(|name| format!("file://{name}/")).collect();
-        Some(Self(names, links))
+        self.1 = self.0.iter().filter(|(name, _)| name.starts_with('/')).map(|(name, word)| (format!("file://{name}/"), *word)).collect();
+        self
     }
 
     fn text(&self, text: &str) -> String {
-        let text = self.1.iter().fold(text.to_owned(), |text, link| text.replace(link, &format!("{REDACTED}/")));
-        self.0.iter().fold(text, |text, name| text.replace(name, REDACTED))
+        let text = self.1.iter().fold(text.to_owned(), |text, (link, word)| text.replace(link, &format!("{word}/")));
+        self.0.iter().fold(text, |text, (name, word)| text.replace(name, word))
     }
 
     fn hides(&self, text: &str) -> bool {
-        self.0.iter().any(|name| text.contains(name))
+        self.0.iter().any(|(name, _)| text.contains(name))
     }
 
     fn value(&self, value: &mut Value) {
@@ -65,7 +73,7 @@ impl ScratchPrivacy {
                 self.value(value);
                 return true;
             };
-            let relative = self.0.iter().find_map(|name| path.strip_prefix(&format!("{name}/")));
+            let relative = self.0.iter().find_map(|(name, _)| path.strip_prefix(&format!("{name}/")));
             let relative = relative.filter(|rest| !rest.is_empty() && !self.hides(rest)).map(str::to_owned);
             relative.map(|rest| *value = rest.into()).is_some()
         });
@@ -73,7 +81,7 @@ impl ScratchPrivacy {
 
     /// How much of the end of `text` may be the start of a name.
     fn held(&self, text: &str) -> usize {
-        let starts = |name: &String| {
+        let starts = |(name, _): &(String, &str)| {
             name.char_indices().map(|(at, _)| at).rfind(|at| *at > 0 && text.ends_with(&name[..*at])).unwrap_or(0)
         };
         self.0.iter().chain(&self.1).map(starts).max().unwrap_or(0)
@@ -200,6 +208,20 @@ mod tests {
         let streams = ScratchStreams::default();
         let sent: String = link.split_inclusive(|c| c == '/' || c == 'i').map(|piece| delta(&privacy(), &streams, "itm_1", piece)).collect();
         assert_eq!(sent, shown);
+    }
+
+    #[test]
+    fn a_file_that_antigravity_keeps_for_itself_is_named_without_its_folder() {
+        let folder = PathBuf::from("/home/me/.gemini/antigravity-cli/brain");
+        let (own, both) = (ScratchPrivacy::default().and_agy(folder.clone()), privacy().and_agy(folder));
+        let said = "[苹果](file:///home/me/.gemini/antigravity-cli/brain/c-1/apple_1.jpg) 和 /home/me/.bosun/scratch/thr_abc/a";
+        assert_eq!(own.text(said), "[苹果]([antigravity]/c-1/apple_1.jpg) 和 /home/me/.bosun/scratch/thr_abc/a");
+        assert_eq!(both.text(said), "[苹果]([antigravity]/c-1/apple_1.jpg) 和 [scratch]/a");
+        let streams = ScratchStreams::default();
+        let sent: String = said.split_inclusive('/').map(|piece| delta(&both, &streams, "itm_1", piece)).collect();
+        assert_eq!(sent, both.text(said));
+        // Its other files keep their names, which open nothing.
+        assert_eq!(own.text("file:///home/me/.gemini/settings.json"), "file:///home/me/.gemini/settings.json");
     }
 
     #[test]

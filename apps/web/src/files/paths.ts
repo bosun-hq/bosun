@@ -56,6 +56,21 @@ export function linkedFile(href: string, root: string, folder = ""): { path: str
   return line ? { path, line } : { path };
 }
 
+/**
+ * The name of an image in the folder where Antigravity keeps the files of a conversation, and nothing for a link to elsewhere.
+ * A machine names that folder only by this word, and nothing in it can be read by its path: the thread has the images that it
+ * took from there. The name is empty for anything in it that is no such file.
+ */
+export function drawnImage(href: string): string | undefined {
+  const inside = /^(?:file:\/\/)?(?:\[|%5B)antigravity(?:\]|%5D)(?:\/(.*))?$/is.exec(href);
+  if (!inside) return;
+  try {
+    return decodeURIComponent(/^[\w-]+\/([^/?#]+)$/.exec(inside[1] ?? "")?.[1] ?? "");
+  } catch {
+    return "";
+  }
+}
+
 export type FileMark = "M" | "A";
 
 /** The project files that the thread changed. A file that it added and edited later is still a new one. */

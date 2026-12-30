@@ -1,5 +1,6 @@
 //! One `agy acp` process: its requests, its reports, and the answers Bosun gives it.
 
+use super::drawn::Drawn;
 use super::integrity::{is_known_edit, Breach, GrantIntegrity};
 use super::questions::{self, Questions};
 use super::silence::Silence;
@@ -145,6 +146,7 @@ pub(super) struct Link {
     speaking: StdMutex<Option<(String, String)>>,
     /// Hashes of the pictures this turn has shown.
     pictures: StdMutex<HashSet<Vec<u8>>>,
+    drawn: StdMutex<Drawn>,
     tools: StdMutex<HashMap<String, Value>>,
     started: StdMutex<HashSet<String>>,
     /// Calls that were still running when their turn ended, as last reported.
@@ -391,11 +393,19 @@ impl Link {
         *guard(&self.events) = Some(events);
         *guard(&self.speaking) = None;
         guard(&self.pictures).clear();
+        let home = guard(&self.hooks).extras.extra_env.get("HOME").map_or_else(user_home, PathBuf::from);
+        let session = guard(&self.session).clone().unwrap_or_default();
+        *guard(&self.drawn) = Drawn::begin(&home, &session);
         guard(&self.halt).take_if(|halt| *halt == Halt::Rules);
         guard(&self.integrity).window_started();
         self.told_unasked.store(false, Ordering::SeqCst);
         guard(&self.silence).heard();
         self.accepting.store(true, Ordering::SeqCst);
+    }
+
+    /// Hashes of the files that the person sent with the message. They are no answer.
+    pub(super) fn given(&self, files: Vec<Vec<u8>>) {
+        guard(&self.pictures).extend(files);
     }
 
     /// Answers everything still open, checks the turn's refusals and closes its event stream.
@@ -424,6 +434,11 @@ impl Link {
                 Some(state) => drop(guard(&self.late).insert(call, state)),
                 None => drop(guard(&self.closed).insert(call)),
             }
+        }
+        let drawn = std::mem::take(&mut *guard(&self.drawn));
+        let known = guard(&self.pictures).clone();
+        for (call_id, images) in drawn.collect(&known).await {
+            self.emit(TurnEvent::ToolCallPictures { call_id, images });
         }
         *guard(&self.events) = None;
     }
@@ -655,8 +670,9 @@ impl Link {
             self.unanswered_decline.store(false, Ordering::SeqCst);
             return self.picture(event);
         }
-        if matches!(event, TurnEvent::TextDelta { .. }) {
+        if let TurnEvent::TextDelta { text } = &event {
             self.unanswered_decline.store(false, Ordering::SeqCst);
+            guard(&self.drawn).heard(text);
         }
         let now = update["messageId"].as_str().map(|id| (kind.to_owned(), id.to_owned()));
         let before = std::mem::replace(&mut *guard(&self.speaking), now.clone());
@@ -736,6 +752,7 @@ impl Link {
         let mut images = crate::tool_images::extract_tool_images(&extract_acp_tool_output(update), None).0;
         images.retain(|image| guard(&self.pictures).insert(crate::crypto::sha256_parts(&[&image.bytes]).to_vec()));
         if !images.is_empty() {
+            guard(&self.drawn).settle(&call_id);
             self.emit(TurnEvent::ToolCallPictures { call_id, images });
         }
     }
@@ -811,6 +828,9 @@ impl Link {
             }
             return;
         }
+        if first && Drawn::hands_on(&name, &merged["rawInput"]) {
+            guard(&self.drawn).wait_for(&call_id);
+        }
         if first {
             let mut input = merged.get("rawInput").or_else(|| merged.get("args")).cloned().unwrap_or(Value::Null);
             if merged["kind"] == "execute" && !input["CommandLine"].is_string() && !input["command"].is_string() {
@@ -836,6 +856,9 @@ impl Link {
             let output = extract_acp_tool_output(merged);
             let images = crate::tool_images::extract_tool_images(&output, None).0;
             guard(&self.pictures).extend(images.iter().map(|image| crate::crypto::sha256_parts(&[&image.bytes]).to_vec()));
+            if !ok || !images.is_empty() {
+                guard(&self.drawn).settle(&call_id);
+            }
             self.emit(TurnEvent::ToolCallCompleted {
                 call_id: call_id.clone(),
                 name,
@@ -1385,6 +1408,7 @@ impl AcpProcess {
             events: Default::default(),
             speaking: Default::default(),
             pictures: Default::default(),
+            drawn: Default::default(),
             tools: Default::default(),
             started: Default::default(),
             closed: Default::default(),

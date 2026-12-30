@@ -31,7 +31,7 @@ import { Icon } from "./Icon.tsx";
 import { StatusDot } from "./Primitives.tsx";
 import { useModalFocus } from "./useModalFocus.ts";
 import { ActionButton } from "./kit.tsx";
-import { machinesInUse, replacedBy } from "../state/machine-roster.ts";
+import { listedName, machinesInUse, replacedBy } from "../state/machine-roster.ts";
 
 /** Whether this thread can be carried on by another machine. */
 export function canMoveThread(source: BosunDataSource, thread: ThreadSummary | null | undefined): boolean {
@@ -605,11 +605,12 @@ export function EarlierPartLink({
     ? before
     : source.threads().find(t => t.id === thread.id)?.earlier?.at(-1);
   if (!previous) return null;
+  const [from, to] = [previous, thread].map(({ location }) => listedName(source, location.machineId) ?? location.machineName);
   return (
     <div className="bosun-earlier">
       <ChangeDivider
         testId="thread-earlier"
-        summary={`从 ${previous.location.machineName} 搬到了 ${thread.location.machineName}`}
+        summary={`从 ${from} 搬到了 ${to}`}
         action={onOpenThread && (
           <button type="button" className="bosun-inline-action" data-testid="thread-earlier-open" onClick={() => onOpenThread(previous.id)}>
             查看之前的对话
@@ -617,9 +618,9 @@ export function EarlierPartLink({
         )}
       >
         <span className="change-divider__part">
-          <span className="change-divider__old"><Icon name="monitor" size={15} />{previous.location.machineName}</span>
+          <span className="change-divider__old"><Icon name="monitor" size={15} />{from}</span>
           <ChangeArrow />
-          <b><Icon name="monitor" size={15} />{thread.location.machineName}</b>
+          <b><Icon name="monitor" size={15} />{to}</b>
         </span>
       </ChangeDivider>
       {empty && !isThreadHandedOver(thread) && <p>之前的对话已经交给新机器，发一条消息就能接着做。</p>}

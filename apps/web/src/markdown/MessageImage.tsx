@@ -4,7 +4,9 @@ import { Icon } from "../components/Icon.tsx";
 import { Lightbox } from "../components/Lightbox.tsx";
 import { PictureWait } from "../components/Pictures.tsx";
 import { usePicture, type PictureSource } from "../state/pictures.ts";
+import { drawnImage } from "../files/paths.ts";
 import { MessageLinksContext, useMessageText } from "./context.ts";
+import { DrawnImageLink } from "./DrawnImageLink.tsx";
 import { parseWebUrl } from "./web-url.ts";
 
 /** Why a picture is not shown, and where it would come from. */
@@ -41,6 +43,8 @@ function ProjectPicture({ from, path, name }: { from: PictureSource; path: strin
 export function MessageImage({ src = "", alt = "" }: { src?: string | undefined; alt?: string | undefined }) {
   const { pictures: from } = useContext(MessageLinksContext);
   const { streaming } = useMessageText();
+  const drawn = drawnImage(src);
+  if (drawn !== undefined) return <DrawnImageLink name={drawn}>{alt || drawn || "图片"}</DrawnImageLink>;
   const place = from?.source.readProjectImage ? resolveProjectImagePath(src, from.projectRoot, { scratch: from.scratch, ...(from.folder ? { baseDir: from.folder } : {}) }) : undefined;
   if (from && place?.kind === "project" && !streaming) return <ProjectPicture from={from} path={place.relativePath} name={alt || place.name} />;
   const why = place?.kind === "denied" ? place.message : place?.kind === "project" ? "回复完成后读取" : reason(src);

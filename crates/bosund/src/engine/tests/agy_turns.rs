@@ -32,6 +32,83 @@ done
     }
 }
 
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+/// A turn of a script that keeps images in the folder of its conversation, as agy 1.6.4 does: `hand` a drawing on,
+/// `draw` a file whose bytes differ by its second word, and `tell` the answer.
+fn drawing(turn: &str) -> String {
+    format!(r#"
+      brain="$HOME/.gemini/antigravity-cli/brain"; mkdir -p "$brain/s1" "$brain/s2"
+      hand() {{ for s in in_progress "${{2:-completed}}"; do update '{{"sessionUpdate":"tool_call_update","toolCallId":"'"$1"'","name":"invoke_subagent","kind":"other","status":"'"$s"'","rawInput":{{"TypeName":"image-generator"}},"rawOutput":null}}'; done; }}
+      draw() {{ printf '%s' '{PNG}' | base64 -d > "$brain/$1"; printf '%s' "$2" >> "$brain/$1"; }}
+      tell() {{ update '{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"'"$1"'"}}}}'; }}
+      {turn}
+      end"#)
+}
+
+/// The names of the images in the last state of each tool row.
+fn drawn(f: &Fixture) -> Vec<Vec<String>> {
+    let mut rows: Vec<RecordBody> = Vec::new();
+    for row in f.of_kind("tool_call") {
+        match rows.iter_mut().find(|known| known.item == row.item) {
+            Some(known) => *known = row,
+            None => rows.push(row),
+        }
+    }
+    rows.iter().map(|r| r.data["attachments"].as_array().into_iter().flatten()
+        .map(|file| file["name"].as_str().unwrap().to_owned()).collect()).collect()
+}
+
+async fn drawn_by(turn: &str) -> Vec<Vec<String>> {
+    let mut f = Fixture::agy(&drawing(turn)).await;
+    f.send("draw").await;
+    assert_eq!(f.ended(1).await.status, "completed");
+    let rows = drawn(&f);
+    f.daemon.shutdown().await;
+    rows
+}
+
+#[tokio::test]
+async fn an_image_that_is_only_in_the_folder_of_the_conversation_goes_to_the_call_that_handed_it_on() {
+    let mut f = Fixture::agy(&drawing(r#"
+      if [ $n = 1 ]; then hand t1; sleep 0.6; draw s1/apple_1.jpg a; tell "![apple](file://$brain/s1/apple_1.jpg)"; else hand t2; tell "nothing"; fi"#)).await;
+    f.send("draw").await;
+    f.ended(1).await;
+    assert_eq!(drawn(&f), [["apple_1.png"]], "named by what is in it");
+    let row = f.of_kind("tool_call").pop().unwrap();
+    assert_eq!((row.status.as_str(), &row.data["attachments"][0]["width"]), ("completed", &json!(1)));
+    // An image of an earlier turn is no new one.
+    f.send("again").await;
+    f.ended(2).await;
+    assert_eq!(drawn(&f), [vec!["apple_1.png".to_owned()], vec![]]);
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn only_new_images_of_the_own_conversation_are_taken() {
+    let none: [Vec<String>; 1] = [vec![]];
+    // Without a drawing that was handed on, nothing is.
+    assert!(drawn_by(r#"draw s1/a.png a; tell "[a](file://$brain/s1/a.png)""#).await.is_empty());
+    assert_eq!(drawn_by(r#"hand t1 failed; draw s1/a.png a"#).await, none);
+    assert_eq!(drawn_by(r#"hand t1; draw s2/a.png a; draw a.png b; tell "$brain/s2/a.png $brain/s1/../s2/a.png""#).await, none);
+    assert_eq!(drawn_by(r#"hand t1; draw s2/a.png a; ln -s "$brain/s2/a.png" "$brain/s1/a.png"; tell a.png"#).await, none);
+    assert_eq!(drawn_by(r#"hand t1; rm -r "$brain/s1"; draw s2/a.png a; ln -s "$brain/s2" "$brain/s1"; tell a.png"#).await, none);
+    assert_eq!(drawn_by(r#"hand t1; echo "no image" > "$brain/s1/a.png"; draw s1/media__1.png a; tell a.png"#).await, none);
+}
+
+#[tokio::test]
+async fn several_images_go_to_their_calls_and_a_doubtful_one_to_none() {
+    let rows = |rows: &[&[&str]]| rows.iter().map(|row| row.iter().map(|&name| name.to_owned()).collect::<Vec<_>>()).collect::<Vec<_>>();
+    let both = r#"hand t1; hand t2; draw s1/a.png a; sleep 0.05; draw s1/b.png b"#;
+    assert_eq!(drawn_by(both).await, rows(&[&["a.png"], &["b.png"]]));
+    // The first try brought none.
+    assert_eq!(drawn_by("hand t1 failed; hand t2; draw s1/a.png a").await, rows(&[&[], &["a.png"]]));
+    assert_eq!(drawn_by("hand t1; hand t2; draw s1/a.png a").await, rows(&[&[], &["a.png"]]));
+    // One call and two images: the one that the answer names, or none.
+    assert_eq!(drawn_by("hand t1; draw s1/shot.png a; draw s1/b.png b; tell b.png").await, rows(&[&["b.png"]]));
+    assert_eq!(drawn_by("hand t1; draw s1/shot.png a; draw s1/b.png b").await, rows(&[&[]]));
+}
+
 /// What the thread changed to and from, in the order of the conversation.
 fn changes(f: &Fixture) -> Vec<Value> {
     f.of_kind("notice").into_iter().filter(|r| r.data["code"] == "settings_changed").map(|r| r.data).collect()
@@ -137,7 +214,6 @@ async fn a_tool_that_ends_after_its_turn_finishes_its_row() {
 
 #[tokio::test]
 async fn an_image_that_comes_after_its_call_has_ended_goes_into_the_row_of_the_call() {
-    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
     let mut f = Fixture::agy(&format!(r#"
       call() {{ update '{{"sessionUpdate":"tool_call_update","toolCallId":"'"$1"'","name":"invoke_subagent","kind":"other","status":"'"$2"'","rawInput":{{"TypeName":"image-generator"}}'"$3"'}}'; }}
       image=',"content":[{{"type":"content","content":{{"type":"image","mimeType":"image/png","data":"{PNG}"}}}}]'

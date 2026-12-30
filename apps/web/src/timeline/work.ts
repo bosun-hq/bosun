@@ -1,4 +1,5 @@
 import type { NoticeItem, ReasoningItem, TimelineItem, ToolRunItem, ToolStep, UnifiedFileDiff } from "@bosun/client-core";
+import { itemOfStep } from "@bosun/client-core";
 import type { ToolDisplayPreference } from "../state/preferences.tsx";
 import { callState, type CallState, type ToolCall } from "./tool-run.ts";
 
@@ -107,6 +108,18 @@ export function joinHandedOn(items: readonly TimelineItem[]): { items: readonly 
     out.push(item);
   }
   return { items: out, retried, brought };
+}
+
+/** The image that Antigravity drew under this name. A machine corrects the ending where it does not fit what is in the file. */
+export function drawnUnder(items: readonly TimelineItem[], name: string): { itemId: string; id: string; name: string } | undefined {
+  const stem = (file: string) => file.replace(/\.[^.]*$/, "");
+  for (const item of items.toReversed()) {
+    if (item.kind !== "tool_run") continue;
+    for (const step of item.steps) {
+      const file = step.generatedImage?.handedOn && step.attachments?.find(file => file.kind === "image" && stem(file.name) === stem(name));
+      if (file) return { itemId: itemOfStep(step.id), id: file.id, name: file.name };
+    }
+  }
 }
 
 /** The images of the turn that goes on that were handed on and have not come yet. */

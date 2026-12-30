@@ -13,11 +13,15 @@ export interface PullRequestPreview {
   offline: boolean;
 }
 
+export interface DrawnImage { itemId: string; id: string; name: string }
+
 export interface MessageLinks {
   /** Opens a thread that a `bosun://thread/…` link names. */
   openThread?: (threadId: string) => void;
   /** Reads the pictures of the thread's messages and of its project. */
   pictures?: PictureSource;
+  /** The image of the thread that Antigravity drew under this name. */
+  drawn?: (name: string) => DrawnImage | undefined;
   /** Opens a file of the thread's project, by its path from there. Missing where files cannot be shown. */
   openFile?: (path: string, line?: number) => void;
   /** Opens what the thread changed, at a file. */

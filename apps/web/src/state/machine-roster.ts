@@ -75,6 +75,9 @@ export function machinesInUse(source: BosunDataSource): Machine[] {
   return partition(source, stored()).active;
 }
 
+/** What the lists of machines call this one: two that share a name have a tag. */
+export const listedName = (source: BosunDataSource, id: MachineId): string | undefined => partition(source, stored()).all.find(m => m.id === id)?.name;
+
 /** The current machine that took over from this old enrollment, if one did. */
 export const replacedBy = (source: BosunDataSource, id: MachineId): Machine | undefined => replacedMachines(partition(source, stored())).get(id);
 

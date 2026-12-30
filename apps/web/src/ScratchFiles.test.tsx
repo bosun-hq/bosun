@@ -1,7 +1,7 @@
 // The files that a thread without a project made, opened from its messages.
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { DemoDataSource, type ThreadSnapshot } from "@bosun/client-core";
+import { DemoDataSource, toolRunOf, type ThreadSnapshot } from "@bosun/client-core";
 import { ProtocolError } from "@bosun/protocol";
 import { App } from "./App.tsx";
 import { clearPictures } from "./state/pictures.ts";
@@ -110,4 +110,27 @@ it.each([
   open("没读过");
   const shown = await screen.findByTestId("file-preview-error");
   expect(shown.textContent).toContain(words);
+});
+
+it("the link to an image that Antigravity drew opens the image of the thread, and nothing by its path", async () => {
+  const snap = (source as unknown as { threadsMap: Map<string, ThreadSnapshot> }).threadsMap.get(THREAD)!;
+  snap.items.push(
+    toolRunOf({ item: "itm_draw", kind: "tool_call", status: "completed", data: {
+      server: "agy", name: "invoke_subagent", input: { TypeName: "image-generator" }, output: null,
+      attachments: [{ id: "att_1", name: "red apple_17.png", mime: "image/png", size: 70, blob: "b", fileKey: "k" }],
+    } }, Date.now())!,
+    { kind: "assistant", id: "itm_drawn", ts: Date.now(), streaming: false,
+      md: "[红苹果](file://[antigravity]/c-1/red%20apple_17.jpg) ![写成图片]([antigravity]/c-1/red%20apple_17.png) [没有收下的]([antigravity]/c-1/other.jpg) [上一级]([antigravity]/c-1/../c-2/red%20apple_17.jpg) [原来的路径](file:///Users/me/.gemini/antigravity-cli/brain/c-1/red%20apple_17.jpg)" },
+  );
+  const readAttachment = vi.fn(async () => PNG);
+  const readFile = vi.spyOn(source, "readFile");
+  const readProjectImage = vi.fn(async (_thread: string, _path: string) => PNG);
+  Object.assign(source, { readAttachment, readProjectImage });
+  open("红苹果");
+  await screen.findByRole("dialog");
+  expect(readAttachment).toHaveBeenCalledWith(THREAD, "itm_draw", "att_1");
+  expect(screen.getByText("写成图片").closest("button")).toBeTruthy();
+  for (const label of ["没有收下的", "上一级", "原来的路径"]) expect(screen.getByText(label).closest("button, a[href]")).toBeNull();
+  expect(readFile).not.toHaveBeenCalled();
+  expect(readProjectImage.mock.calls.map(([, path]) => path)).not.toContainEqual(expect.stringContaining("apple"));
 });

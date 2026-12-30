@@ -50,6 +50,7 @@ use crate::store::UsageStore;
 mod integrity;
 #[cfg(all(test, unix))]
 mod lifecycle_tests;
+pub(crate) mod drawn;
 mod link;
 mod outcome;
 mod quarantine;
@@ -1512,7 +1513,13 @@ impl RuntimeAdapter for AgyAcpAdapter {
             let attachments = self.take_attachments();
             let mut prompt_blocks: Vec<Value> = Vec::new();
             let mut non_image_files: Vec<PathBuf> = Vec::new();
+            let mut given = Vec::new();
             for path in &attachments {
+                if let Some(bytes) = std::fs::File::open(path).ok().and_then(|file| {
+                    crate::tool_images::read_bounded_regular_file(file, crate::tool_images::MAX_TOOL_IMAGE_BYTES)
+                }) {
+                    given.push(crate::crypto::sha256_parts(&[&bytes]).to_vec());
+                }
                 let image = link.images.load(Ordering::SeqCst).then(|| crate::tool_images::encode_image_file_base64(path));
                 if let Some((b64, mime, _, _)) = image.flatten() {
                     prompt_blocks.push(json!({
@@ -1535,6 +1542,7 @@ impl RuntimeAdapter for AgyAcpAdapter {
             // and form questions can be resolved mid-turn without deadlocking!
             let (tap_tx, mut tap_rx) = mpsc::unbounded_channel::<TurnEvent>();
             link.turn_begins(tap_tx);
+            link.given(given);
 
             let forward_outer = events_tx.clone();
             let forward_model = active_model.clone();
