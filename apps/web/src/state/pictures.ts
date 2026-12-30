@@ -88,6 +88,27 @@ function read(key: string, name: string, load: () => Promise<Uint8Array>): Promi
   return started;
 }
 
+/** The picture that is kept under `key`, if it is still kept. */
+export function keptPicture(key: string): Picture | undefined {
+  return kept.get(key)?.picture;
+}
+
+/**
+ * Lets go of one picture that nothing draws, for content that has a newer read.
+ * A read that is still going is let go when it is over, so a late answer does not stay behind.
+ */
+export function forgetPicture(key: string): void {
+  const pending = reading.get(key);
+  if (pending) {
+    void pending.then(() => forgetPicture(key), () => {});
+    return;
+  }
+  const entry = kept.get(key);
+  if (!entry || entry.users) return;
+  kept.delete(key);
+  URL.revokeObjectURL(entry.picture.url);
+}
+
 /** Pictures belong to the account's threads, so they go when it signs out. */
 export function clearPictures(): void {
   for (const { picture } of kept.values()) URL.revokeObjectURL(picture.url);

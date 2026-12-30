@@ -281,6 +281,8 @@ export interface CommandPaletteProps {
   threadOpen: boolean;
   splitOpen: boolean;
   terminalOpen: boolean;
+  /** The thread has no project: its bottom panel only lists what the agent ran. */
+  terminalHistoryOnly?: boolean;
   canArchiveCurrent: boolean;
   isMobile?: boolean;
   onClose: () => void;
@@ -317,6 +319,7 @@ export function CommandPalette({
   threadOpen,
   splitOpen,
   terminalOpen,
+  terminalHistoryOnly = false,
   canArchiveCurrent,
   isMobile = false,
   onClose,
@@ -837,8 +840,15 @@ export function CommandPalette({
         ? [
             {
               id: "toggle-terminal" as const,
-              label: terminalOpen ? "关闭终端" : "打开终端",
-              description: "展开或收起当前会话底部的命令输出面板",
+              ...(terminalHistoryOnly
+                ? {
+                    label: terminalOpen ? "关闭命令记录" : "查看命令记录",
+                    description: "无项目会话不能打开交互终端，只能查看智能体运行过的命令",
+                  }
+                : {
+                    label: terminalOpen ? "关闭终端" : "打开终端",
+                    description: "展开或收起当前会话底部的命令输出面板",
+                  }),
               keywords: ["terminal", "console", "shell", "toggle", "终端"],
               shortcut: shortcutHint("terminal"),
             },
@@ -897,6 +907,7 @@ export function CommandPalette({
       splitOpen,
       onToggleTerminal,
       terminalOpen,
+      terminalHistoryOnly,
       theme,
       canArchiveCurrent,
       onArchiveCurrent,

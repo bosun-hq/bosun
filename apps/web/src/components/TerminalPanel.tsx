@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import type { TerminalErrorCode, TerminalTabs, TerminalTabView, ThreadSnapshot } from "@bosun/client-core";
-import type { Terminals } from "../state/terminals.ts";
+import { isThreadHandedOver, type TerminalErrorCode, type TerminalTabs, type TerminalTabView, type ThreadSnapshot, type ToolStep } from "@bosun/client-core";
+import { NO_PROJECT_TERMINAL, withoutProject, type Terminals } from "../state/terminals.ts";
 import { Icon } from "./Icon.tsx";
 import type { TerminalSurface } from "./terminal-surface.ts";
 import "../styles/terminal.css";
@@ -175,28 +175,58 @@ export function TerminalUnavailable({ terminals, snapshot }: { terminals: Termin
   const { summary } = snapshot;
   const machine = terminals?.machine(summary);
   const policy = machine?.terminalPolicy;
-  const text = !terminals?.offered(summary) ? "这个线程不能打开终端"
+  const text = withoutProject(summary) ? NO_PROJECT_TERMINAL
+    : summary.location.machineRemoved ? "这个会话所在的机器已移除，不能打开终端"
+    : isThreadHandedOver(summary) ? "这个会话已经或正在移到别的机器，不能在这里打开终端"
+    : terminals && !machine ? "找不到这个会话所在的机器，暂时无法打开终端"
+    : !terminals?.offered(summary) ? "这个客户端不能打开终端"
     : policy && (policy.localOverride ?? policy.mode) === "disabled"
       ? policy.localOverride ? "这台机器在本机关闭了终端访问" : "这台机器已关闭终端访问。可以在设置的机器页打开“允许从客户端打开终端”。"
       : machine?.online ? ADD_FAILURE.unsupported : ADD_FAILURE.offline;
   return <div className="terminal__status" data-testid="terminal-unavailable">{text}</div>;
 }
 
+/** The command of a step that ran one, as it was typed. Tools that are no shell are not commands, whatever their input is. */
+function commandOf(step: ToolStep): string | undefined {
+  if (step.kind !== "shell") return undefined;
+  const typed = step.code || step.call?.target || step.title;
+  return typed.trim() ? typed : undefined;
+}
+
+/** How a recorded command ended, when that is not simply well. A command that found nothing is not a failure. */
+function endOf(step: ToolStep): { text: string; tone: "dim" | "bad" } | undefined {
+  if (step.status === "running") return { text: "进行中，尚未结束", tone: "dim" };
+  if (step.status === "declined") return { text: "已拒绝，没有运行", tone: "bad" };
+  if (step.status === "interrupted") return { text: "已中断", tone: "bad" };
+  if (step.call?.noMatches) return undefined;
+  if (step.exitCode !== undefined && step.exitCode !== 0) return { text: `退出码 ${step.exitCode}`, tone: "bad" };
+  if (step.status === "failed") return { text: step.exitCode === undefined ? "失败，没有退出码" : "失败", tone: "bad" };
+  return undefined;
+}
+
 /** What the agent of the thread ran, as it was recorded. */
 function CommandLog({ snapshot }: { snapshot: ThreadSnapshot }) {
   const commands = useMemo(() => snapshot.items.flatMap(item => item.kind === "tool_run"
-    ? item.steps.filter(step => step.kind === "shell" || step.code)
+    ? item.steps.flatMap(step => {
+      const command = commandOf(step);
+      return command === undefined ? [] : [{ step, command }];
+    })
     : []), [snapshot.items]);
   return (
     <div className="terminal-log mono" data-testid="terminal-log">
       {commands.length === 0 && <div className="terminal-log__empty">智能体还没有运行过命令。</div>}
-      {commands.map(step => (
-        <div key={step.id} className="terminal-log__entry">
-          <div className="terminal-log__command">$ {step.code ?? step.title}</div>
-          {step.output && <pre>{step.output}</pre>}
-          {step.exitCode !== undefined && step.exitCode !== 0 && <div className="terminal-log__exit">退出码 {step.exitCode}</div>}
-        </div>
-      ))}
+      {commands.map(({ step, command }) => {
+        const end = endOf(step);
+        return (
+          <div key={step.id} className="terminal-log__entry" data-testid={`terminal-log-entry:${step.id}`} data-status={step.status}>
+            {/* Lines and their indentation stay as they were typed. */}
+            <pre className="terminal-log__command">{`$ ${command}`}</pre>
+            {step.output && <pre>{step.output}</pre>}
+            {step.outputTruncated && <div className="terminal-log__note">输出已截断，只记录了开头部分</div>}
+            {end && <div className={end.tone === "bad" ? "terminal-log__exit" : "terminal-log__note"}>{end.text}</div>}
+          </div>
+        );
+      })}
     </div>
   );
 }

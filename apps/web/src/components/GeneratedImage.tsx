@@ -2,6 +2,8 @@ import { useContext, useId, useRef, useState } from "react";
 import { itemOfStep } from "@bosun/client-core";
 
 import { MessageLinksContext } from "../markdown/context.ts";
+import { linkedFile } from "../files/paths.ts";
+import { MessageLink } from "../markdown/MessageLink.tsx";
 import { drawingState, type DrawingState, type WorkRow } from "../timeline/work.ts";
 import { Icon } from "./Icon.tsx";
 import { DRAWN, MessageFiles } from "./Pictures.tsx";
@@ -14,6 +16,15 @@ const instead: Record<DrawingState, string> = {
 };
 const words: Record<DrawingState, string> = {
   waiting: "已派发，图片还没有返回", unsure: "没有收到图片，也没有收到失败的消息", running: "进行中", ok: "已完成", failed: "失败", declined: "已拒绝", interrupted: "已中断", unknown: "已中断" };
+
+/** The images of the reply that the details list, one by one; the rest are only in the reply. */
+const CHOICES = 6;
+
+/** What a link of the reply is called here: its own words, or the name of its file, never a whole path. */
+function shownName(label: string): string {
+  const parts = label.trim().replace(/[\\/]+$/, "").split(/[\\/]/);
+  return parts.length > 1 ? parts.at(-1) || "图片" : label.trim() || "图片";
+}
 
 /** A picture that the agent drew, with what it was asked for behind the line under it. */
 export function GeneratedImage({ row, offline = false }: {
@@ -30,6 +41,12 @@ export function GeneratedImage({ row, offline = false }: {
   const cut = going && offline;
   const files = pictures?.source.readAttachment ? step.attachments?.filter(file => file.kind === "image") ?? [] : [];
   const prompt = step.generatedImage?.prompt;
+  // The call brought nothing, but the answer of its turn links to an image. Only a single one is pointed to.
+  // A link counts only when it names a file of the thread's folder, the same way that a link of the message opens it.
+  const linked = !files.length && state === "unsure" && !cut && pictures
+    ? row.inReply?.filter(link => linkedFile(link.href, pictures.projectRoot, pictures.folder)) ?? [] : [];
+  const reply = linked.length ? linked : undefined;
+  const only = reply?.length === 1 ? reply[0] : undefined;
   // Who watched the place while the agent drew keeps it as it is, so that nothing around it moves when the picture comes.
   const held = useRef(files.length === 0);
   if (files.length > 1) held.current = false;
@@ -38,8 +55,14 @@ export function GeneratedImage({ row, offline = false }: {
       {files.length ? <MessageFiles itemId={itemOfStep(row.broughtBy ?? step.id)} files={files} large frame={held.current ? DRAWN : undefined} /> : (
         <div className="pic" data-large data-state={going && !cut ? "loading" : "none"} style={{ width: DRAWN.width, aspectRatio: `${DRAWN.width} / ${DRAWN.height}` }}>
           <div className="pic-wait" role="status">
-            {going && !cut ? <Spinner /> : <Icon name={state === "ok" || cut ? "image" : "image-off"} size={16} />}
-            <span>{cut ? "机器离线，图片状态未知" : row.retried && going ? "正在重试，等待图片…" : instead[state]}</span>
+            {going && !cut ? <Spinner /> : <Icon name={state === "ok" || cut || reply ? "image" : "image-off"} size={16} />}
+            <span data-testid={reply ? `generated-image-reply:${step.id}` : undefined}>
+              {cut ? "机器离线，图片状态未知"
+                : row.retried && going ? "正在重试，等待图片…"
+                : only ? <>图片在回复里：<MessageLink href={only.href}>{shownName(only.label)}</MessageLink></>
+                : reply ? `回复里有 ${reply.length} 个图片链接，无法确定是哪一张`
+                : instead[state]}
+            </span>
           </div>
         </div>
       )}
@@ -50,8 +73,22 @@ export function GeneratedImage({ row, offline = false }: {
       {open && (
         <div id={details} className="drawing__details">
           {prompt && <p>提示词：{prompt}</p>}
-          <p>状态：{files.length ? words.ok : cut ? "机器离线，重新连上后更新" : words[state]}</p>
-          {state === "unsure" && <p>图片可能在回复的链接里。</p>}
+          <p>状态：{files.length ? words.ok : cut ? "机器离线，重新连上后更新" : reply ? "调用记录没有附带图片" : words[state]}</p>
+          {only && <p>这一轮的回复里只有这一个图片链接。</p>}
+          {reply && !only && (
+            <>
+              <p>这一轮的回复里有 {reply.length} 个图片链接，无法确定哪一张是生成的图片，可在下方分别查看。</p>
+              <ul aria-label="这一轮回复里的图片" style={{ margin: 0, paddingLeft: 18 }}>
+                {reply.slice(0, CHOICES).map((link, at) => (
+                  <li key={`${at}:${link.href}`} style={{ overflowWrap: "anywhere", wordBreak: "break-word" }}>
+                    <MessageLink href={link.href}><span style={{ overflowWrap: "anywhere" }}>{shownName(link.label)}</span></MessageLink>
+                  </li>
+                ))}
+              </ul>
+              {reply.length > CHOICES && <p>另有 {reply.length - CHOICES} 个图片链接，请在回复正文中查看。</p>}
+            </>
+          )}
+          {state === "unsure" && !reply && <p>图片可能在回复的链接里。</p>}
           {state === "failed" && step.output && step.output !== "[image]" && <p>{step.output}</p>}
         </div>
       )}

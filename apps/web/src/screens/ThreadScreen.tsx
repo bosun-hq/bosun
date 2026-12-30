@@ -56,7 +56,8 @@ import { ThreadChangeRow } from "../components/ThreadChangeRow.tsx";
 import { drawingState, drawnUnder, filterToolSteps, settleStops, stopTaken, timelineRows, waitsForImage, wentOn, turnAnswers, type TimelineRow } from "../timeline/work.ts";
 import { PromptNav } from "../components/PromptNav.tsx";
 import { type SubtaskReplyTarget, usePreferences } from "../state/preferences.tsx";
-import { MessageLinksContext } from "../markdown/context.ts";
+import { MessageItemContext, MessageLinksContext } from "../markdown/context.ts";
+import { withoutProject } from "../state/terminals.ts";
 import { canOpenLinkedFiles } from "../files/paths.ts";
 import { usePanelOpeners } from "../state/panel-openers.ts";
 import { machinesInUse } from "../state/machine-roster.ts";
@@ -246,7 +247,7 @@ export function ThreadScreen({
   const messageLinks = useMemo(() => ({
     ...(onOpenThread ? { openThread: (id: string) => onOpenThread(id as ThreadId) } : {}),
     pictures: { source, threadId, projectRoot, scratch: workspaceMode === "scratch" && !opensFiles, machine: machineName, reach },
-    drawn: (name: string) => drawnUnder(source.thread(threadId)?.items ?? [], name),
+    drawn: (name: string, messageId?: string) => drawnUnder(source.thread(threadId)?.items ?? [], name, messageId),
     ...(opensFiles ? { openFile: (path: string, line?: number) => latestOpeners.current.openFile?.(threadId, path, line) } : {}),
     ...(opensDiff ? { openDiff: (path: string) => latestOpeners.current.openDiff?.(threadId, path) } : {}),
     ...(opensGitHub ? {
@@ -822,6 +823,7 @@ export function ThreadScreen({
         const live = !!item.streaming && summary.running;
         const open = live || (item.id === answers.tail && summary.running);
         return (
+          <MessageItemContext.Provider value={item.id}>
           <AssistantMessage
             item={item}
             phone={!desktop}
@@ -836,6 +838,7 @@ export function ThreadScreen({
             {...(chat.executionLocation && item.id === answers.tail ? { meta: `${summary.location.machineName} · ${item.runtime ?? summary.location.runtime}` } : {})}
             {...(item.streaming && offline ? { warning: "联系不上，可能还在继续" } : {})}
           />
+          </MessageItemContext.Provider>
         );
       }
 
@@ -1265,7 +1268,7 @@ export function ThreadScreen({
         onQueue={(text, attachments) => reply ? reply(text, attachments) : say(text, attachments, full => source.queueMessage(threadId, full, attachments))}
         onInterrupt={() => source.interrupt(threadId)}
         {...(onNewThread ? { onNewThread } : {})}
-        {...(onToggleTerminal ? { onToggleTerminal } : {})}
+        {...(onToggleTerminal ? { onToggleTerminal, terminalHistoryOnly: withoutProject(summary) } : {})}
         onOpenMachineSettings={() => onOpenMachineSettings(summary.location.machineId, "runtimes")}
         onRecheckRuntimes={source.refreshRuntimes ? () => source.refreshRuntimes!(summary.location.machineId) : undefined}
         {...(limits.strip
