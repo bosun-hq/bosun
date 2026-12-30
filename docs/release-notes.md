@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Each model of Antigravity has its own thinking levels, which Bosun reads one by one in a session of its own. Until they are read the picker says so and offers to read them again, instead of saying that the model has none. A level is sent only if someone picked it; otherwise the picker says 默认.
+- The planner and executor of an Orchestrator, and their levels, are chosen with `/model` in `agy` on that machine. Antigravity offers no way to read or set them over its protocol, and the picker says so.
+- A change of the runtime is a card in the conversation at once, between the last turn and the first message for the new one, and it says when the new runtime has the conversation. A change of the model, the level, fast output or the permissions is one line with the old and the new value. Both need Bosun of this version on the machine of the conversation; changes from before have no old values and stay as they were.
+- An image that Antigravity hands to a subtask keeps its place from the moment it is handed on. The card says that it waits, that it is tried again, or that no image came, and never that it is done without one. Its internal messages are short lines. Images that arrive inside a message or next to a tool's own output are no longer lost.
+- An answer that says nothing new for 8 seconds says 仍在处理.
+- Links to `file://[scratch]/…` in a conversation without a project open like `[scratch]/…`. Paths outside that folder and other hosts stay blocked.
+- The effort limit in your own Claude Code settings also counts in the model picker. A newer Claude model that the installed Claude Code does not list says so, and is not added behind a gateway or a cloud provider.
+- Overload, quota, timeouts, a conversation that is too long, a model that the account lacks, and a sign-in that Antigravity asks for are explained in Chinese, with what to do. The original text stays under 详情.
 - A message that you send while an answer is being written also takes the view to the newest message.
 - A command or file change that you refused is marked 已拒绝 instead of 失败.
 - A conversation of Claude Code is also branched on a machine that is so busy that its list of processes takes some seconds.

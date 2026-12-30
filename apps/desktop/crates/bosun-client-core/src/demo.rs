@@ -74,6 +74,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     reported: None,
                     models: vec![
                         ModelOptionView {
+                            no_efforts: false,
                             id: "claude-sonnet-4-6".into(),
                             label: "Claude Sonnet 4.6".into(),
                             description: Some("200k 上下文 · 均衡代码修改与工具编排".into()),
@@ -85,6 +86,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                             is_default: true,
                         },
                         ModelOptionView {
+                            no_efforts: false,
                             id: "claude-opus-4-6".into(),
                             label: "Claude Opus 4.6".into(),
                             description: Some("200k 上下文 · 复杂架构设计与深度推理".into()),
@@ -121,6 +123,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     reported: None,
                     models: vec![
                         ModelOptionView {
+                            no_efforts: false,
                             id: "gpt-5.3-codex".into(),
                             label: "GPT-5.3 Codex".into(),
                             description: Some("272k 上下文 · 代码生成与终端排障".into()),
@@ -132,6 +135,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                             is_default: true,
                         },
                         ModelOptionView {
+                            no_efforts: false,
                             id: "gpt-5.4".into(),
                             label: "GPT-5.4".into(),
                             description: Some("400k 上下文 · 长上下文架构分析".into()),
@@ -168,6 +172,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     api_key_auth: false,
                     reported: None,
                     models: vec![ModelOptionView {
+                        no_efforts: false,
                         id: "gemini-2.5-pro".into(),
                         label: "Gemini 2.5 Pro".into(),
                         description: Some("1M 上下文".into()),
@@ -230,6 +235,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     api_key_auth: false,
                     reported: None,
                     models: vec![ModelOptionView {
+                        no_efforts: false,
                         id: "claude-sonnet-4-6".into(),
                         label: "Claude Sonnet 4.6".into(),
                         description: Some("200k 上下文 · 常规开发与验证".into()),
