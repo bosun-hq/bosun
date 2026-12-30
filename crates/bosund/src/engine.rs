@@ -4245,6 +4245,21 @@ async fn attach_images(shared: &EngineShared, thread_id: &str, images: &[Extract
     }
 }
 
+/// Puts pictures into a row that is written already.
+pub(crate) async fn add_pictures(shared: &EngineShared, thread: &str, item: &str, images: &[ExtractedImage]) {
+    let sealed = seal_extracted_images_meta(shared, thread, images).await;
+    let saved = shared.events.latest_record_of_item(thread, item).ok().flatten();
+    let Some(mut row) = saved.and_then(|row| serde_json::from_str::<RecordBody>(&row).ok()) else { return };
+    if sealed.is_empty() || !row.data.is_object() {
+        return;
+    }
+    let mut files = row.data["attachments"].as_array().cloned().unwrap_or_default();
+    files.extend(sealed.iter().map(|file| json!(file)));
+    row.data["attachments"] = json!(files);
+    row.ts = Utc::now().timestamp_millis();
+    let _ = shared.emit_thread_record(thread, &row);
+}
+
 async fn prepare_tool_completion_images(
     shared: &EngineShared,
     thread_id: &str,
@@ -5665,6 +5680,8 @@ impl EngineTurnDispatcher {
                 let mut native_reasoning: HashMap<String, ActiveReasoningSegment> = HashMap::new();
                 let mut tool_calls: HashMap<String, TrackedToolCall> = HashMap::new();
                 let mut declined_calls: std::collections::HashSet<String> = Default::default();
+                // The rows of the tools that ended in this turn, by their calls.
+                let mut ended_tools: HashMap<String, String> = HashMap::new();
                 // One checklist per turn, updated in place and closed with the turn.
                 let mut checklist: Option<RecordBody> = None;
                 let mut pending_approvals: HashMap<String, (String, PendingApprovalDetails)> =
@@ -6361,6 +6378,7 @@ impl EngineTurnDispatcher {
                                     if crate::task_outcome::is_submission(&server, &name) {
                                         output = crate::task_outcome::shown_submission(is_error);
                                     }
+                                    ended_tools.insert(call_id, item_id.clone());
                                     let duration_ms = Some(started_at.elapsed().as_millis() as u64);
                                     let ok = !is_error && !is_interrupted;
                                     let (sanitized_output, sealed_attachments) =
@@ -6547,6 +6565,11 @@ impl EngineTurnDispatcher {
                                         }
                                     }
                                 }
+                            }
+                        }
+                        TurnEvent::ToolCallPictures { call_id, images } => {
+                            if let Some(item) = ended_tools.get(&call_id) {
+                                add_pictures(&stream_shared, &stream_tid, item, &images).await;
                             }
                         }
                         TurnEvent::ToolCallDeclined { call_id } => {

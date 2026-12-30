@@ -7817,6 +7817,10 @@ filesystem, command or network confinement for it.
   oldest first. A call that ran without asking has no request to clear
   this, so it ages out; tool call IDs are unique per call, and if the CLI
   reused one, the new call's updates would not be recorded until then.
+  One thing is still taken from such an update while a run is active:
+  images that the run has not shown yet are added to the `attachments` of
+  the call's row, since a call that hands an image on ends before the
+  image exists.
 - **Lifecycle.** Closing a process ends its stdin first, then sends
   SIGTERM after 2 seconds and SIGKILL 2 seconds later; the writer awaits
   its exit before it opens the same conversation again. The writer closes

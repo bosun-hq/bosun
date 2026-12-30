@@ -136,6 +136,30 @@ async fn a_tool_that_ends_after_its_turn_finishes_its_row() {
 }
 
 #[tokio::test]
+async fn an_image_that_comes_after_its_call_has_ended_goes_into_the_row_of_the_call() {
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let mut f = Fixture::agy(&format!(r#"
+      call() {{ update '{{"sessionUpdate":"tool_call_update","toolCallId":"'"$1"'","name":"invoke_subagent","kind":"other","status":"'"$2"'","rawInput":{{"TypeName":"image-generator"}}'"$3"'}}'; }}
+      image=',"content":[{{"type":"content","content":{{"type":"image","mimeType":"image/png","data":"{PNG}"}}}}]'
+      call t1 in_progress; call t1 completed; sleep 0.1; call t1 completed "$image"; call t1 completed "$image"; call t2 in_progress; end
+      sleep 0.2; call t2 completed "$image""#)).await;
+    f.send("go").await;
+    f.ended(1).await;
+    let files = |r: &RecordBody| r.data["attachments"].as_array().map_or(0, Vec::len);
+    // The second one was still running when the turn ended.
+    f.wait(|f| (f.of_kind("tool_call").iter().filter(|r| files(r) == 1).count() == 2).then_some(())).await;
+    let rows = f.of_kind("tool_call");
+    let mut items: Vec<_> = rows.iter().map(|r| r.item.clone()).collect();
+    items.sort();
+    items.dedup();
+    assert_eq!(items.len(), 2, "no row of its own: {rows:#?}");
+    let with: Vec<_> = rows.iter().filter(|r| files(r) > 0).collect();
+    assert!(with.iter().all(|r| r.status == "completed" && r.data["input"]["TypeName"] == "image-generator"));
+    assert_ne!(with[0].item, with[1].item, "the same image is not added twice");
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
 async fn an_edit_shows_its_files_only_when_the_text_before_is_known() {
     let mut f = Fixture::agy(r#"
       echo x > "$dir/old.txt"

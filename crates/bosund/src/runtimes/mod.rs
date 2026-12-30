@@ -174,6 +174,12 @@ pub enum TurnEvent {
         call_id: String,
         message: String,
     },
+    /// A call that has ended brought pictures after all.
+    ToolCallPictures {
+        call_id: String,
+        #[serde(skip)]
+        images: Vec<crate::tool_images::ExtractedImage>,
+    },
     /// Bosun or the person refused this call. Its completion follows.
     ToolCallDeclined {
         call_id: String,

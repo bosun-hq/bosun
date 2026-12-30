@@ -707,7 +707,9 @@ impl Link {
             let merged = merge_acp_tool_call(Some(&before), update);
             self.tell_unasked(&call_id, &merged);
             self.late_update(&call_id, merged);
-        } else if !guard(&self.closed).contains(&call_id) {
+        } else if guard(&self.closed).contains(&call_id) {
+            self.pictures_after_the_end(call_id, update);
+        } else {
             if guard(&self.events).is_some() {
                 let merged = self.merge(&call_id, update);
                 self.tool_changed.notify_waiters();
@@ -723,6 +725,18 @@ impl Link {
             self.breached(&breach).await;
         } else if let Some(halt) = self.fence().filter(|_| self.accepting.load(Ordering::SeqCst)) {
             self.stop(halt).await;
+        }
+    }
+
+    /// A call that hands an image on ends at once, so it can report the image when it is over.
+    fn pictures_after_the_end(&self, call_id: String, update: &Value) {
+        if guard(&self.events).is_none() || update["status"] == "failed" {
+            return;
+        }
+        let mut images = crate::tool_images::extract_tool_images(&extract_acp_tool_output(update), None).0;
+        images.retain(|image| guard(&self.pictures).insert(crate::crypto::sha256_parts(&[&image.bytes]).to_vec()));
+        if !images.is_empty() {
+            self.emit(TurnEvent::ToolCallPictures { call_id, images });
         }
     }
 

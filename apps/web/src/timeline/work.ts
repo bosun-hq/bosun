@@ -21,8 +21,8 @@ export type WorkRow =
   | { kind: "calls"; id: string; calls: ToolCall[]; /** The turn it belongs to still works. */ turn: boolean; /** The agent works in it now. */ trailing: boolean }
   | { kind: "thought"; id: string; parts: ThoughtPart[] }
   | { kind: "files"; id: string; files: FileChange[]; turn: boolean }
-  /** A picture that the agent drew. `retried`: the agent asked the same subtask for it again. */
-  | { kind: "drawing"; id: string; step: ToolStep; turn: boolean; retried?: boolean }
+  /** A picture that the agent drew. `retried`: the agent asked the same subtask for it again. `broughtBy`: the step that has the files, when it is not `step`. */
+  | { kind: "drawing"; id: string; step: ToolStep; turn: boolean; retried?: boolean; broughtBy?: string }
   /** The end of a turn that changed several files. */
   | { kind: "rollup"; id: string; files: ChangedFile[] }
   | WarningsRow;
@@ -80,12 +80,14 @@ export function filterToolSteps(items: readonly TimelineItem[], show: ToolDispla
 
 /**
  * An image that was handed on to a subtask, with what came of it: a later call that names the same subtask brings the image
- * or asks for it again. Without such an ID nothing is matched, as one image would be taken for another.
+ * or asks for it again. Without such an ID nothing is matched, as one image would be taken for another. `brought` has, by the
+ * ID of the card, the step whose files the image is one of.
  */
-export function joinHandedOn(items: readonly TimelineItem[]): { items: readonly TimelineItem[]; retried: ReadonlySet<string> } {
+export function joinHandedOn(items: readonly TimelineItem[]): { items: readonly TimelineItem[]; retried: ReadonlySet<string>; brought: ReadonlyMap<string, string> } {
   const retried = new Set<string>();
+  const brought = new Map<string, string>();
   const open = new Map<string, number>();
-  if (!items.some(item => item.kind === "tool_run" && item.steps.some(step => step.generatedImage?.handedOn))) return { items, retried };
+  if (!items.some(item => item.kind === "tool_run" && item.steps.some(step => step.generatedImage?.handedOn))) return { items, retried, brought };
   const out: TimelineItem[] = [];
   for (const item of items) {
     const step = item.kind === "tool_run" && item.steps.length === 1 ? item.steps[0]! : undefined;
@@ -94,6 +96,9 @@ export function joinHandedOn(items: readonly TimelineItem[]): { items: readonly 
       const card = out[at] as ToolRunItem;
       if (step.attachments?.length) {
         out[at] = { ...card, steps: [{ ...card.steps[0]!, attachments: step.attachments }] };
+        brought.set(card.id, step.id);
+        // The next image of this subtask is another one.
+        open.delete(step.agentTask!);
         continue;
       }
       retried.add(card.id);
@@ -101,7 +106,7 @@ export function joinHandedOn(items: readonly TimelineItem[]): { items: readonly 
     } else if (step?.agentTask !== undefined && step.generatedImage?.handedOn && !step.attachments?.length) open.set(step.agentTask, out.length);
     out.push(item);
   }
-  return { items: out, retried };
+  return { items: out, retried, brought };
 }
 
 /** The images of the turn that goes on that were handed on and have not come yet. */
@@ -175,7 +180,7 @@ export function stopTaken(items: readonly TimelineItem[]): boolean {
  * runs: what says "running" anywhere else never said how it ended.
  */
 export function timelineRows(all: readonly TimelineItem[], working: boolean): TimelineRow[] {
-  const { items, retried } = joinHandedOn(all);
+  const { items, retried, brought } = joinHandedOn(all);
   const rows: TimelineRow[] = [];
   const lastTurn = working ? items.findLastIndex(startsTurn) : items.length;
   let run: (ToolCall | ThoughtPart)[] = [];
@@ -230,7 +235,8 @@ export function timelineRows(all: readonly TimelineItem[], working: boolean): Ti
         closeRun();
         closeChanges();
         inTurn = index > lastTurn;
-        rows.push({ kind: "drawing", id: item.id, step: drawing, turn: inTurn, ...(retried.has(item.id) && { retried: true }) });
+        rows.push({ kind: "drawing", id: item.id, step: drawing, turn: inTurn, ...(retried.has(item.id) && { retried: true }),
+          ...(brought.has(item.id) && { broughtBy: brought.get(item.id)! }) });
         return;
       }
       const edits = item.steps.flatMap(step => step.diff

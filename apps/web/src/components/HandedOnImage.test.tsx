@@ -1,6 +1,6 @@
 // Images that Antigravity hands on to a subagent. The records have the shape of those of agy 1.6.6.
-import { cleanup, render, screen } from "@testing-library/react";
-import { afterEach, expect, it } from "vitest";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
 import type { ItemStatus } from "@bosun/protocol";
 import { toolRunOf, type BosunDataSource, type TimelineItem } from "@bosun/client-core";
 import { MessageLinksContext } from "../markdown/context.ts";
@@ -8,7 +8,7 @@ import { filterToolSteps, timelineRows, waitsForImage } from "../timeline/work.t
 import { GeneratedImage } from "./GeneratedImage.tsx";
 import { ToolRunRow } from "./ToolCalls.tsx";
 
-afterEach(cleanup);
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 const PNG = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="), c => c.charCodeAt(0));
 const FILE = { attachments: [{ id: "att_1", name: "cat.png", mime: "image/png", size: 70, blob: "b", fileKey: "k" }] };
@@ -68,6 +68,33 @@ it("follows a subtask only by its ID", () => {
   expect(text).toContain("正在重试，等待图片…");
   const steps = rows.flatMap(row => row.kind === "drawing" ? [[row.id, row.retried ?? false, row.step.attachments?.length ?? 0]] : []);
   expect(steps).toEqual([["a", true, 0], ["b", false, 1]]);
+});
+
+it("reads an image that a later call brought from the record of that call", async () => {
+  cleanup();
+  const bring = call("m", "send_message", { Recipient: "c-2" }, "completed", FILE);
+  const more = call("n", "send_message", { Recipient: "c-2" }, "completed", { attachments: [{ ...FILE.attachments[0], id: "att_2" }] });
+  const rows = timelineRows([draw("d", "completed", { output: { conversationId: "c-2" } }), bring, more], false);
+  const drawing = rows.find(row => row.kind === "drawing")!;
+  // Like the live session, which has the files of each record under its own ID.
+  const files: Record<string, string> = { m: "att_1", n: "att_2" };
+  const readAttachment = vi.fn(async (_thread: string, item: string, id: string) => {
+    if (files[item] !== id) throw new Error("attachment_not_synced");
+    return PNG;
+  });
+  vi.stubGlobal("IntersectionObserver", undefined);
+  URL.createObjectURL = vi.fn(() => "blob:cat");
+  URL.revokeObjectURL = vi.fn();
+  const source = { readAttachment } as unknown as BosunDataSource;
+  render(
+    <MessageLinksContext.Provider value={{ pictures: { source, threadId: "t" as never, projectRoot: "", scratch: false, machine: "m" } }}>
+      <GeneratedImage row={drawing} />
+    </MessageLinksContext.Provider>,
+  );
+  await waitFor(() => expect(readAttachment).toHaveBeenCalledWith("t", "m", "att_1"));
+  await waitFor(() => expect(screen.getByRole("button", { name: /查看图片 cat\.png/ })).toBeTruthy());
+  // A second image of the same subtask does not take the place of the first.
+  expect(rows.filter(row => row.kind !== "drawing")).toMatchObject([{ kind: "calls", calls: [{ attachments: [{ id: "att_2" }] }] }]);
 });
 
 it("says what Antigravity does inside without its own words", () => {

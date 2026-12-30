@@ -35,7 +35,7 @@ export function GeneratedImage({ row, offline = false }: {
   if (files.length > 1) held.current = false;
   return (
     <div className="drawing" data-testid={`generated-image:${step.id}`}>
-      {files.length ? <MessageFiles itemId={itemOfStep(step.id)} files={files} large frame={held.current ? DRAWN : undefined} /> : (
+      {files.length ? <MessageFiles itemId={itemOfStep(row.broughtBy ?? step.id)} files={files} large frame={held.current ? DRAWN : undefined} /> : (
         <div className="pic" data-large data-state={going && !cut ? "loading" : "none"} style={{ width: DRAWN.width, aspectRatio: `${DRAWN.width} / ${DRAWN.height}` }}>
           <div className="pic-wait" role="status">
             {going && !cut ? <Spinner /> : <Icon name={state === "ok" || cut ? "image" : "image-off"} size={16} />}
