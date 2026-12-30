@@ -125,10 +125,22 @@ fn uses_gateway(state: &Path, cwd: &Path) -> bool {
     [state.join("settings.json"), cwd.join(".claude/settings.json"), cwd.join(".claude/settings.local.json")]
         .iter()
         .filter_map(|file| serde_json::from_slice::<Value>(&std::fs::read(file).ok()?).ok())
-        .any(|settings| {
-            settings["env"]["ANTHROPIC_BASE_URL"].as_str()
-                .is_some_and(|url| !url.is_empty() && url.trim_end_matches('/') != "https://api.anthropic.com")
-        })
+        .any(|settings| names_gateway(&settings))
+}
+
+/// Whether these settings send requests somewhere else than to Anthropic.
+pub(super) fn names_gateway(settings: &Value) -> bool {
+    settings["env"]["ANTHROPIC_BASE_URL"].as_str()
+        .is_some_and(|url| !url.is_empty() && url.trim_end_matches('/') != "https://api.anthropic.com")
+}
+
+/// The person's own settings of Claude Code, or none when they can't be read. A test has none.
+pub(super) fn own_settings() -> Value {
+    if cfg!(test) {
+        return json!({});
+    }
+    std::fs::read(claude_config_dir().join("settings.json")).ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_else(|| json!({}))
 }
 
 /// Claude Code refused a call because nothing checks calls in this session.
@@ -2141,6 +2153,8 @@ pub struct ClaudeAdapter {
     hooks: Arc<StdMutex<ClaudeHooks>>,
     active_stdin: Arc<Mutex<Option<Arc<Mutex<ChildStdin>>>>>,
     alive: Arc<AtomicBool>,
+    /// Where Claude Code keeps the person's settings.
+    config_dir: PathBuf,
     /// Claude Code can't check calls itself here, so automatic mode stays with Bosun's rules.
     unreviewed: Arc<AtomicBool>,
     interrupt_flag: Arc<AtomicBool>,
@@ -2152,7 +2166,13 @@ pub struct ClaudeAdapter {
 
 impl ClaudeAdapter {
     pub fn new() -> Self {
+        // A test must not depend on the settings of whoever runs it.
+        Self::with_config_dir(if cfg!(test) { PathBuf::from("/nonexistent/.claude") } else { claude_config_dir() })
+    }
+
+    fn with_config_dir(config_dir: PathBuf) -> Self {
         Self {
+            config_dir,
             group: AgentGroup::default(),
             state: Mutex::new(ClaudeState {
                 process: None,
@@ -2249,7 +2269,7 @@ impl ClaudeAdapter {
         let launch = self.launch(config)?;
         #[cfg(unix)]
         if let Some(session) = &config.native_session_id {
-            if terminal::has_session_open(session, &launch.binary, &claude_config_dir()).await {
+            if terminal::has_session_open(session, &launch.binary, &self.config_dir).await {
                 return Err(AdapterError::Failed(
                     RuntimeId::Claude,
                     RunFailure::generic(FailureClass::PermissionError, true, terminal::OCCUPIED),
@@ -2312,7 +2332,7 @@ impl ClaudeAdapter {
                 },
             });
             write_claude_stdin(&stdin, &initialize).await;
-            if uses_gateway(&claude_config_dir(), &launch.cwd) {
+            if uses_gateway(&self.config_dir, &launch.cwd) {
                 self.unreviewed.store(true, Ordering::SeqCst);
             }
             // Before the first message, since the check belongs to the request. A CLI that knows no such mode, or

@@ -1,4 +1,5 @@
 import { runtimeLimitIsCurrent, type RuntimeSummary } from "@bosun/identity";
+import { daemonText } from "./daemon-text.ts";
 import type { Machine, ModelCatalog, ModelChoice, ModelOption, PermissionMode, RuntimeId, RuntimeLabel } from "../types.ts";
 
 export interface RuntimeMetadata {
@@ -283,7 +284,7 @@ function catalogsOf(rows: readonly RuntimeSummary[], now: number): ModelCatalog[
     const models: ModelOption[] = (row.models ?? []).map(m => ({
       id: m.id,
       name: modelName(m.label),
-      ...(m.description !== undefined ? { description: m.description } : {}),
+      ...(m.description !== undefined ? { description: daemonText(m.description) } : {}),
       ...(m.efforts ? { efforts: m.efforts.map(id => ({ id, label: effortLabel(id) })) } : {}),
       ...(m.defaultEffort !== undefined ? { defaultEffort: m.defaultEffort } : {}),
       // It tells the levels of one model at a time. The others name all of them at once.

@@ -659,6 +659,9 @@ async fn probe_codex_live_inner(binary: &Path, read_usage: bool) -> CodexLivePro
 const NEWER_CLAUDE_MODELS: [(&str, &str); 2] =
     [("claude-opus-5-6", "Opus 5.6"), ("claude-sonnet-5-6", "Sonnet 5.6")];
 
+/// Nothing proves that the account has these models. The client says this in the person's language.
+const UNLISTED_CLAUDE_MODEL: &str = "Not listed by this Claude Code. Your account may not have it.";
+
 /// Adds the models above after the one they succeed. A provider with names of its own keeps the list it gave, and so
 /// does a list without the family.
 fn add_newer_claude_models(rows: &mut Vec<Value>) {
@@ -685,7 +688,7 @@ fn add_newer_claude_models(rows: &mut Vec<Value>) {
         if known >= newer {
             continue;
         }
-        let mut row = json!({ "value": id, "resolvedModel": id, "displayName": label });
+        let mut row = json!({ "value": id, "resolvedModel": id, "displayName": label, "description": UNLISTED_CLAUDE_MODEL });
         // Fast output is left out: this Claude Code does not know whether the model has it.
         for key in ["supportedEffortLevels", "defaultEffort"] {
             if let Some(value) = rows[at].get(key) {
@@ -698,11 +701,22 @@ fn add_newer_claude_models(rows: &mut Vec<Value>) {
 
 /// The models to offer from the ones that a Claude Code listed in its `initialize` answer. Every reader of that list
 /// goes through here. `settings` is the answer to `get_settings`, where the reader asked for it.
-pub fn read_claude_models(mut rows: Vec<Value>, settings: Option<&Value>) -> Option<Vec<RuntimeModel>> {
-    add_newer_claude_models(&mut rows);
-    if let Some(settings) = settings {
-        super::effort_caps::apply(&mut rows, settings);
+pub fn read_claude_models(rows: Vec<Value>, settings: Option<&Value>) -> Option<Vec<RuntimeModel>> {
+    read_claude_models_with(rows, settings, &super::claude::own_settings())
+}
+
+/// `own` are the person's settings of Claude Code. The probe leaves them out, so that it starts nothing of theirs, but a turn
+/// has them: the limit on the effort counts there, and a gateway has the models that it has.
+fn read_claude_models_with(mut rows: Vec<Value>, settings: Option<&Value>, own: &Value) -> Option<Vec<RuntimeModel>> {
+    let mut settings = settings.filter(|settings| settings.is_object()).cloned().unwrap_or_else(|| json!({}));
+    let elsewhere = settings["applied"]["apiProvider"].as_str().is_some_and(|provider| provider != "firstParty");
+    if !elsewhere && !super::claude::names_gateway(own) {
+        add_newer_claude_models(&mut rows);
     }
+    let mut sources = settings["sources"].as_array().cloned().unwrap_or_else(|| vec![json!({ "settings": settings["effective"] })]);
+    sources.push(json!({ "settings": own }));
+    settings["sources"] = json!(sources);
+    super::effort_caps::apply(&mut rows, &settings);
     normalize_claude_models(&rows)
 }
 
@@ -1364,9 +1378,12 @@ done
         assert_eq!(ids(old.clone()), [
             "default", "opus", "claude-opus-5-6", "fable", "sonnet", "claude-sonnet-5-6", "claude-opus-4-8",
         ]);
-        let models = read_claude_models(old, None).unwrap();
+        let models = read_claude_models_with(old.clone(), None, &json!({})).unwrap();
         let opus = models.iter().find(|model| model.id == "claude-opus-5-6").unwrap();
         assert_eq!(opus.label, "Opus 5.6");
+        // It is offered, and not said to be proven.
+        assert_eq!(opus.description.as_deref(), Some(UNLISTED_CLAUDE_MODEL));
+        assert!(models.iter().filter(|model| model.id != opus.id && model.id != "claude-sonnet-5-6").all(|model| model.description.is_none()));
         assert_eq!(opus.efforts, Some(vec![ModelEffort::Low, ModelEffort::High]));
         assert_eq!((opus.default, opus.fast), (None, None));
 
@@ -1377,6 +1394,30 @@ done
         ] {
             let before: Vec<_> = rows.iter().map(|row| row["value"].as_str().unwrap().to_owned()).collect();
             assert_eq!(ids(rows), before);
+        }
+    }
+
+    /// The answers are what Claude Code 2.1.358 gave without a login, shortened.
+    #[test]
+    fn the_settings_of_the_person_limit_what_the_probe_lists() {
+        let rows = || vec![json!({ "value": "opus", "resolvedModel": "claude-opus-5-5",
+            "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"] })];
+        let said = |provider: &str| json!({ "effective": { "disableAllHooks": true }, "applied": { "model": "claude-opus-5-5", "effort": "medium", "apiProvider": provider },
+            "sources": [{ "source": "flagSettings", "settings": { "disableAllHooks": true } }] });
+        let read = |provider: &str, own: Value| read_claude_models_with(rows(), Some(&said(provider)), &own).unwrap();
+
+        let free = read("firstParty", json!({}));
+        assert_eq!(free.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(), ["opus", "claude-opus-5-6"]);
+        assert_eq!(free[0].efforts.as_ref().unwrap().len(), 5);
+        // It told no default of this model, so none is made up.
+        assert_eq!(free[0].default_effort, None);
+
+        let limited = read("firstParty", json!({ "maxEffortLevel": "high" }));
+        assert_eq!(limited[0].efforts, Some(vec![ModelEffort::Low, ModelEffort::Medium, ModelEffort::High]));
+
+        // Another provider has the models that it lists.
+        for (provider, own) in [("bedrock", json!({})), ("firstParty", json!({ "env": { "ANTHROPIC_BASE_URL": "https://gateway.example" } }))] {
+            assert_eq!(read(provider, own).len(), 1, "{provider}");
         }
     }
 

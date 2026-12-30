@@ -186,6 +186,7 @@ const EXACT_TEXT: Readonly<Record<string, string>> = {
   "Waiting for tool approval on target": "等待批准操作",
   "Waiting for input on target": "等待回复",
   "Bosun restarted before the task started": "任务开始前 Bosun 重启了",
+  "Not listed by this Claude Code. Your account may not have it.": "这台机器上的 Claude Code 没有列出它，你的账号不一定能用",
   "Interrupted by a Bosun restart": "因 Bosun 重启而中断",
   "Run interrupted by user": "你停止了这次运行",
   "Interrupted during previous shutdown.": "因上次关闭而中断",

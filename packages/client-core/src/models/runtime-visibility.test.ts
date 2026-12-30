@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { RuntimeSummary } from "@bosun/identity";
 
-import { choiceProblem, choiceProblemText, tightestWindow, unreadRuntimes } from "./runtime-visibility.ts";
+import { choiceProblem, choiceProblemText, runtimeCatalogs, tightestWindow, unreadRuntimes } from "./runtime-visibility.ts";
 
 type Row = Pick<RuntimeSummary, "limits" | "quotaGroups">;
 const window = (remaining: number | null, limited = false) => ({ window: "weekly", remaining, limited, resetAt: Date.now() + 60_000 });
@@ -48,4 +48,11 @@ test("says what keeps a picked agent or model from running", () => {
   expect(problem({ runtimes: [{ ...codex, models: [] }] }, { runtimeId: "codex", model: "gpt-4" })).toBeNull();
   expect(problem({ runtimes: [{ ...codex, login: "unknown", loginProbeFailed: true }] })).toBeNull();
   expect(choiceProblemText("model_gone", { runtimeId: "codex", model: "gpt-4" }, "mini")).toBe("mini 上的 Codex 已经没有模型 gpt-4。请重新选择模型。");
+});
+
+test("a model that the runtime did not list says so in the person's language", () => {
+  const [catalog] = runtimeCatalogs({ runtimes: [{ id: "claude", state: "ready", models: [
+    { id: "claude-opus-5-6", label: "Opus 5.6", description: "Not listed by this Claude Code. Your account may not have it." },
+  ] }] } as never);
+  expect(catalog!.models[0]!.description).toStartWith("这台机器上的 Claude Code 没有列出它");
 });
