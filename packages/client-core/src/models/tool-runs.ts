@@ -10,6 +10,7 @@ import { mcpText, redact, stepApp, stepAppOf, stepArgs, stepFailure, stepResult,
 function stepStatus(status: unknown): ToolStep["status"] {
   if (status === "completed") return "ok";
   if (status === "running" || status === "pending" || status === "waiting") return "running";
+  if (status === "declined") return "declined";
   return status === "interrupted" || status === "cancelled" ? "interrupted" : "failed";
 }
 
@@ -161,7 +162,7 @@ export function toolRunOf(body: Pick<RecordBody, "kind" | "item" | "status" | "d
   ].join("，");
   const args = app ? stepArgs(data.input) : [];
   const output = app
-    ? status === "failed" ? stepFailure(data.error ?? data.output) : stepResult(name, data.output) ?? ""
+    ? status === "failed" || status === "declined" ? stepFailure(data.error ?? data.output) : stepResult(name, data.output) ?? ""
     : resultText(data.error ?? data.output);
   const generated = isImageGeneration(server, name);
   const prompt = generated ? clipText(plainValue(text(input.prompt)), 2_000) : "";

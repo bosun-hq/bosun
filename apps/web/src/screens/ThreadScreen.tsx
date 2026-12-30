@@ -373,6 +373,12 @@ export function ThreadScreen({
     showNewest();
   };
 
+  // What the person sends is at the end, also while an answer is being written.
+  const say: typeof deliver = (...message) => {
+    glideToNewest();
+    return deliver(...message);
+  };
+
   const jumpToItem = (itemId: string) => {
     stopGlide();
     if (pendingApprovals.some(item => item.id === itemId)) setAskedApproval(itemId);
@@ -1218,11 +1224,10 @@ export function ThreadScreen({
         replyTo={replyTask && { runtime: replyTask.runtime, label: `回复子任务 · ${replyTask.machine} · ${replyTask.runtime}`, onRemove: () => setReplyTo(undefined) }}
         onSend={(text, attachments) => {
           if (reply) return reply(text, attachments);
-          glideToNewest();
-          return deliver(text, attachments, full => source.sendMessage(threadId, full, attachments));
+          return say(text, attachments, full => source.sendMessage(threadId, full, attachments));
         }}
-        onSteer={(text, attachments) => reply ? reply(text, attachments) : deliver(text, attachments, full => source.steer(threadId, full, attachments))}
-        onQueue={(text, attachments) => reply ? reply(text, attachments) : deliver(text, attachments, full => source.queueMessage(threadId, full, attachments))}
+        onSteer={(text, attachments) => reply ? reply(text, attachments) : say(text, attachments, full => source.steer(threadId, full, attachments))}
+        onQueue={(text, attachments) => reply ? reply(text, attachments) : say(text, attachments, full => source.queueMessage(threadId, full, attachments))}
         onInterrupt={() => source.interrupt(threadId)}
         {...(onNewThread ? { onNewThread } : {})}
         {...(onToggleTerminal ? { onToggleTerminal } : {})}

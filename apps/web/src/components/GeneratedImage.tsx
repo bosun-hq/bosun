@@ -10,9 +10,9 @@ import { Chevron } from "./ToolCalls.tsx";
 import { Spinner } from "./kit.tsx";
 
 const instead: Record<CallState, string> = {
-  running: "正在生成图片…", ok: "图片已生成，附件未同步", failed: "图片生成失败", interrupted: "图片生成已中断", unknown: "图片生成已中断",
+  running: "正在生成图片…", ok: "图片已生成，附件未同步", failed: "图片生成失败", declined: "图片生成已拒绝", interrupted: "图片生成已中断", unknown: "图片生成已中断",
 };
-const words: Record<CallState, string> = { running: "进行中", ok: "已完成", failed: "失败", interrupted: "已中断", unknown: "已中断" };
+const words: Record<CallState, string> = { running: "进行中", ok: "已完成", failed: "失败", declined: "已拒绝", interrupted: "已中断", unknown: "已中断" };
 
 /** A picture that the agent drew, with what it was asked for behind the line under it. */
 export function GeneratedImage({ row: { step, turn } }: { row: Extract<WorkRow, { kind: "drawing" }> }) {

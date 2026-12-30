@@ -96,7 +96,7 @@ button.work-line[aria-expanded="true"]:not([data-thought]) { background: var(--f
 .work-state[data-state="failed"] { color: var(--danger); }
 .work-state[data-state="running"] { color: var(--info-fg); }
 .work-state[data-state="running"] svg { animation: work-spin 1s linear infinite; }
-.work-state[data-state="interrupted"] { color: var(--description); }
+.work-state[data-state="declined"], .work-state[data-state="interrupted"] { color: var(--description); }
 .work-state[data-state="unknown"]::before { content: ""; width: 6px; height: 6px; border: 1px solid var(--helper); border-radius: 50%; }
 .work-tile { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 18px; height: 18px; border-radius: 6px; background: var(--fill); color: var(--description); }
 .work-tile[data-empty] { background: none; }

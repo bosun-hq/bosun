@@ -307,6 +307,14 @@ describe("Bug 2: WebLiveSession authoritative run lifecycle (no premature runnin
         },
       }));
       h.pushLive(h.seal({
+        item: "codex:fc_refused",
+        kind: "file_change",
+        status: "declined",
+        ts: now + 7,
+        run: "run_1",
+        data: { changes: [{ path: "refused.txt", kind: "add", diff: "no\n" }] },
+      }));
+      h.pushLive(h.seal({
         item: "codex:final_1",
         kind: "assistant_message",
         status: "completed",
@@ -315,6 +323,8 @@ describe("Bug 2: WebLiveSession authoritative run lifecycle (no premature runnin
         data: { text: "Done creating smoke.txt." },
       }));
       await h.waitUntil(() => session.thread(h.threadId)?.items.some(i => i.id === "codex:final_1") === true);
+      const refused = session.thread(h.threadId)!.items.find(i => i.id === "codex:fc_refused");
+      expect(refused?.kind === "tool_run" && refused.steps[0]!.status).toBe("declined");
       expect(session.thread(h.threadId)?.summary.running).toBe(true);
 
       // 5. Terminal run record arrives -> NOW running flips cleanly to false!
@@ -739,6 +749,14 @@ describe("Bug 3: Unified diff & changedFiles mapping, deduplication, and stale-e
               ts_ms: 1_002,
             },
             {
+              kind: "file_edit",
+              id: "fe_refused",
+              path: "refused.txt",
+              diff: "@@ -0,0 +1,1 @@\n+no\n",
+              status: "declined",
+              ts_ms: 1_002,
+            },
+            {
               kind: "approval_request",
               id: "apr_pending",
               request_id: "apr_pending",
@@ -779,6 +797,8 @@ describe("Bug 3: Unified diff & changedFiles mapping, deduplication, and stale-e
       expect(snap.fileDiffs![1]).toMatchObject({ path: "src/config.ts", added: 1, removed: 1 });
       // Denied approval diff (.env) is preserved on its card for auditability, NEVER leaks into fileDiffs/changedFiles!
       expect(snap.fileDiffs!.some(d => d.path === ".env")).toBe(false);
+      const refused = snap.items.find(i => i.id === "fe_refused");
+      expect(refused?.kind === "tool_run" && refused.steps[0]!.status).toBe("declined");
       const pendingCard = snap.items.find(i => i.kind === "approval" && i.id === "apr_pending");
       expect(pendingCard?.kind === "approval" ? pendingCard.diffs?.[0]?.path : undefined).toBe("src/config.ts");
       expect(pendingCard?.kind === "approval" ? pendingCard.command : "").toBe("编辑 src/config.ts");

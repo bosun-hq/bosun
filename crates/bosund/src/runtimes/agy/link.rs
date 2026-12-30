@@ -752,10 +752,8 @@ impl Link {
         let first = guard(&self.started).insert(call_id.clone());
         if merged["kind"] == "edit" {
             if first {
-                // The first report of a call names its files, but doesn't carry the change yet.
-                let named = merged["locations"].as_array().into_iter().flatten().filter_map(|l| l["path"].as_str().map(PathBuf::from));
-                let missing = edit_paths(merged).chain(named).filter(|path| path.symlink_metadata().is_err()).collect();
-                guard(&self.absent).insert(call_id.clone(), missing);
+                // A call that asked first can have written its files by now.
+                guard(&self.absent).entry(call_id.clone()).or_insert_with(|| missing_files(merged));
             }
             // What an edit did is known when it ends, so it has no row before that.
             if let Some(ok) = done {
@@ -886,6 +884,9 @@ impl Link {
             return;
         }
         self.merge(&tool, tool_call);
+        if merged["kind"] == "edit" {
+            guard(&self.absent).insert(tool.clone(), missing_files(&merged));
+        }
         let link = Arc::clone(self);
         let answer = tokio::spawn(async move { link.answer_permission(id, tool, allow_once, reject_once).await });
         guard(&self.answers).push(answer);
@@ -1176,6 +1177,13 @@ const CARD_ACTION_BYTES: usize = 391_680;
 fn edit_paths(call: &Value) -> impl Iterator<Item = PathBuf> + '_ {
     let blocks = call["content"].as_array().into_iter().flatten();
     blocks.filter(|b| b["type"] == "diff").filter_map(|b| b["path"].as_str().map(PathBuf::from))
+}
+
+/// The files of an edit that are not there yet. The first report of a call names its files, but doesn't carry the
+/// change.
+fn missing_files(call: &Value) -> HashSet<PathBuf> {
+    let named = call["locations"].as_array().into_iter().flatten().filter_map(|l| l["path"].as_str().map(PathBuf::from));
+    edit_paths(call).chain(named).filter(|path| path.symlink_metadata().is_err()).collect()
 }
 
 /// The most of a file that a card compares with what replaces it.

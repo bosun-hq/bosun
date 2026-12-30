@@ -1873,6 +1873,8 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
         const statusRaw = String(raw.status ?? "completed").toLowerCase();
         const status = statusRaw === "failed" || statusRaw === "error"
           ? "failed"
+          : statusRaw === "declined"
+          ? "declined"
           : statusRaw === "running"
             ? "running"
             : "ok";
@@ -1907,8 +1909,10 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
               return single ? [single] : [];
             })();
         const statusRaw = String(raw.status ?? "completed").toLowerCase();
-        const stepStatus = statusRaw === "failed" || statusRaw === "declined" || statusRaw === "error"
+        const stepStatus = statusRaw === "failed" || statusRaw === "error"
           ? "failed" as const
+          : statusRaw === "declined"
+          ? "declined" as const
           : statusRaw === "interrupted" || statusRaw === "cancelled"
             ? "interrupted" as const
             : statusRaw === "running" || statusRaw === "pending"

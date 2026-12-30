@@ -7790,7 +7790,8 @@ filesystem, command or network confinement for it.
 - **Records.** An `execute` call is a `command` with `{ shell }` source and
   no `exitCode`. An `edit` whose diff carries `oldText` is a `file_change`
   `update`; one without it is an `add` only when the file did not exist
-  when the call was first reported and exists after it completed, and
+  when the call was first reported, or when it last asked, and exists
+  after it completed, and
   otherwise a `tool_call` named `edit (prior content unknown)`. A refused
   `edit` is a `file_change` with status `declined` and the changes that its
   request showed, or only the paths when it named no change. Any other

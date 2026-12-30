@@ -366,6 +366,7 @@ function liveThread(id: string) {
   demo.thread = asked => (asked === id ? live : thread(asked));
   return {
     items: live.items,
+    summary: live.summary,
     change: (apply: () => void) =>
       act(() => {
         apply();
@@ -458,6 +459,7 @@ describe("back to the newest message", () => {
     return { list, live, frames, grow: (to: number) => live.change(() => { height = to; }) };
   };
   afterEach(() => {
+    window.localStorage.removeItem("bosun.web.ui-prefs.v1");
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -475,6 +477,21 @@ describe("back to the newest message", () => {
     frames(40);
     // The test page does not stop at its end: 3100 is what the view asks for once it is there.
     expect(list.scrollTop).toBe(3100);
+    expect(screen.queryByTestId("to-newest")).not.toBeInTheDocument();
+  });
+
+  it.each(["queue", "steer"])("goes there for a message that is sent while an answer is written (%s)", async duringRun => {
+    window.localStorage.setItem("bosun.web.ui-prefs.v1", JSON.stringify({ duringRun }));
+    const { list, live, frames, grow } = open();
+    live.change(() => { live.summary.running = true; });
+    expect(screen.getByTestId("to-newest")).toBeInTheDocument();
+    fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "再看一下" } });
+    fireEvent.click(screen.getByTestId(`${duringRun}-btn`));
+    frames(6);
+    expect(list.scrollTop).toBeGreaterThan(2000);
+    grow(3200);
+    frames(40);
+    expect(list.scrollTop).toBe(3200);
     expect(screen.queryByTestId("to-newest")).not.toBeInTheDocument();
   });
 

@@ -29,7 +29,7 @@ function outputHead(text: string): string {
 }
 
 const stateWords: Record<CallState, string> = {
-  running: "进行中", ok: "已完成", failed: "失败", interrupted: "已中断", unknown: "未完成",
+  running: "进行中", ok: "已完成", failed: "失败", declined: "已拒绝", interrupted: "已中断", unknown: "未完成",
 };
 
 export function Chevron({ open, size = 14 }: { open: boolean; size?: number }) {
@@ -42,7 +42,7 @@ export function StateMark({ state }: { state: CallState }) {
   return (
     <span className="work-state" data-state={state} aria-hidden="true">
       {state === "ok" && <Icon name="check" size={14} />}
-      {state === "failed" && <Icon name="x" size={14} />}
+      {(state === "failed" || state === "declined") && <Icon name="x" size={14} />}
       {state === "running" && <Icon name="spinner" size={14} />}
       {state === "interrupted" && <Icon name="stop-circle" size={14} />}
     </span>
@@ -147,7 +147,7 @@ function CallLine({ call, tiled, turn }: { call: ToolCall; tiled: boolean; turn:
       <span className="work-line__text">{line}</span>
       {call.noMatches && <span className="work-line__note">无匹配</span>}
       {exit && <span className="work-line__note work-line__note--bad">退出码 {exit}</span>}
-      {(state === "interrupted" || state === "unknown") && <span className="work-line__note">{stateWords[state]}</span>}
+      {(state === "declined" || state === "interrupted" || state === "unknown") && <span className="work-line__note">{stateWords[state]}</span>}
       {(call.duration || elapsed) && <span className="work-line__note tabular">{call.duration || elapsed}</span>}
       {canOpen && <Chevron open={open} />}
     </>
@@ -232,7 +232,7 @@ function CallList({ calls, turn, auto = false, onClose }: { calls: readonly Tool
 
   const rows = calls.filter(call => !call.thought || thoughtOf(call.thought).mode !== "none");
   const steps: WindowStep[] = rows.map(call => ({
-    id: call.id, failed: call.status === "failed", running: call.status === "running" && turn,
+    id: call.id, failed: call.status === "failed" || call.status === "declined", running: call.status === "running" && turn,
   }));
   const view = windowOf(steps, state, auto);
   const byId = new Map(rows.map(call => [call.id, call]));
@@ -369,7 +369,7 @@ export function ToolRunRow({ row, waiting, desktop, thinking }: {
     return <div className="work" data-testid={`tool-run:${row.id}`}><CallList calls={calls} turn={turn} /></div>;
   }
   const marks = runMarks(header);
-  const showMarks = header.failed > 0 || header.interrupted > 0 || (header.waiting > 0 && header.count > header.waiting);
+  const showMarks = header.failed > 0 || header.declined > 0 || header.interrupted > 0 || (header.waiting > 0 && header.count > header.waiting);
   const close = () => {
     setChosen(false);
     requestAnimationFrame(() => head.current?.scrollIntoView?.({ block: "nearest" }));

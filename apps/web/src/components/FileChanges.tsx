@@ -14,7 +14,10 @@ const ROLLUP_FILES = 20;
 
 const verbs = { add: "新建", update: "修改", delete: "删除" } as const;
 const icons = { add: "plus", update: "edit", delete: "file" } as const;
-const notes = { interrupted: "已中断", failed: "失败", running: "未完成" } as const;
+const notes = { interrupted: "已中断", failed: "失败", declined: "已拒绝", running: "未完成" } as const;
+
+/** An edit that was refused or failed changed nothing. */
+const changedNothing = ({ status }: FileChange) => status === "failed" || status === "declined" || status === "interrupted";
 
 const nameOf = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
 
@@ -47,8 +50,7 @@ function FileCard({ change, turn, nested, notesFor }: { change: FileChange; turn
   const running = change.status === "running" && turn;
   const note = change.status === "ok" || running ? "" : notes[change.status];
   const { diff } = change;
-  // An edit that was refused or failed changed nothing.
-  const undone = change.status === "failed" || change.status === "interrupted";
+  const undone = changedNothing(change);
   const { openFile, openDiff, pictures } = useContext(MessageLinksContext);
   const place = change.kind === "delete" ? undefined : pathInProject(diff.movedTo ?? change.path, pictures?.projectRoot ?? "");
   const verb = diff.movedTo ? "重命名" : verbs[change.kind];
@@ -68,8 +70,8 @@ function FileCard({ change, turn, nested, notesFor }: { change: FileChange; turn
           title={change.path}
           onClick={() => setOpen(!open)}
         >
-          {change.status === "running" || change.status === "failed"
-            ? <StateMark state={running ? "running" : change.status === "failed" ? "failed" : "unknown"} />
+          {change.status === "running" || change.status === "failed" || change.status === "declined"
+            ? <StateMark state={change.status !== "running" ? change.status : running ? "running" : "unknown"} />
             : <span className="work-file__icon" data-kind={change.kind}><Icon name={diff.movedTo ? "file" : icons[change.kind]} size={14} /></span>}
           <span className="work-line__text">
             <span className="work-verb">{verb} </span>
@@ -102,7 +104,7 @@ export function FileChangesCard({ row, notesFor }: { row: Extract<WorkRow, { kin
   const [open, setOpen] = useState(false);
   const { files, turn } = row;
   const grouped = files.length > 1;
-  const total = (side: "added" | "removed") => files.reduce((sum, file) => sum + (file.status === "failed" || file.status === "interrupted" ? 0 : file.diff[side]), 0);
+  const total = (side: "added" | "removed") => files.reduce((sum, file) => sum + (changedNothing(file) ? 0 : file.diff[side]), 0);
   return (
     <div className="work-card" data-testid={`files:${row.id}`}>
       {grouped && (

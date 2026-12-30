@@ -35,7 +35,7 @@ export function runClauses(calls: readonly Pick<ToolCall, "kind">[]): { kind: To
 }
 
 /** A call's state as the row draws it. A call still `running` once its turn is over is `unknown`: the record never settled. */
-export type CallState = "running" | "ok" | "failed" | "interrupted" | "unknown";
+export type CallState = "running" | "ok" | "failed" | "declined" | "interrupted" | "unknown";
 
 export function callState(call: Pick<ToolCall, "status">, live: boolean, streaming = false): CallState {
   if (streaming) return "running";
@@ -62,6 +62,7 @@ export type RunHeader = {
   /** Calls that are not thoughts. */
   count: number;
   failed: number;
+  declined: number;
   interrupted: number;
   /** Calls paused waiting on user approval (not actively executing). */
   waiting: number;
@@ -85,6 +86,7 @@ export function runHeader(calls: readonly ToolCall[], context: { live: boolean; 
   const states = work.map(call => callState(call, waitingApproval ? false : turn));
   const live = !waitingApproval && (context.live || states.includes("running") || !!context.thinking);
   const failed = states.filter(state => state === "failed").length;
+  const declined = states.filter(state => state === "declined").length;
   const interrupted = states.filter(state => state === "interrupted").length;
   const waiting = waitingApproval ? work.filter(call => call.status === "running").length : 0;
   const displayWork = waitingApproval ? work.filter(call => call.status !== "running") : work;
@@ -108,16 +110,17 @@ export function runHeader(calls: readonly ToolCall[], context: { live: boolean; 
   }
   const last = work.at(-1);
   return {
-    sentence, count: work.length, failed, interrupted, waiting, live,
+    sentence, count: work.length, failed, declined, interrupted, waiting, live,
     succeeded: !live && !waitingApproval && work.length > 0 && states.every(state => state === "ok"),
     latest: live && last ? callLabel(last) : null,
   };
 }
 
 /** "1 个失败、2 个已中断", for the header's marks. */
-export function runMarks(header: Pick<RunHeader, "failed" | "interrupted"> & { waiting?: number }): string {
+export function runMarks(header: Pick<RunHeader, "failed" | "declined" | "interrupted"> & { waiting?: number }): string {
   return [
     header.failed ? `${header.failed} 个失败` : "",
+    header.declined ? `${header.declined} 个已拒绝` : "",
     header.interrupted ? `${header.interrupted} 个已中断` : "",
     header.waiting ? `${header.waiting} 条待审批` : "",
   ].filter(Boolean).join("、");

@@ -76,6 +76,24 @@ async fn an_edit_shows_its_files_only_when_the_text_before_is_known() {
 }
 
 #[tokio::test]
+async fn a_new_file_of_a_call_that_first_reported_itself_by_asking_is_an_add() {
+    let mut f = Fixture::agy(r#"
+      say '{"jsonrpc":"2.0","id":91,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t1","name":"write_file","kind":"edit","locations":[{"path":"'"$dir/new.txt"'"}],"rawInput":{"Path":"'"$dir/new.txt"'","Content":"new"},"content":[{"type":"diff","path":"'"$dir/new.txt"'","newText":"new"}]},"options":[{"kind":"allow_once","name":"y","optionId":"yes"},{"kind":"reject_once","name":"n","optionId":"no"}]}}'
+      IFS= read -r answer; echo new > "$dir/new.txt"; edit t1 completed "$dir/new.txt"; end"#).await;
+    f.send("go").await;
+    let card = f.wait(|f| f.row("approval_request", "waiting")).await;
+    let reply = f.command(json!({ "op": "approve", "thread": f.thread, "request": card.data["request"], "bind": card.data["bind"],
+        "decision": "approve_once", "scope": "once" })).await;
+    assert_eq!(reply["outcome"], "accepted", "{reply}");
+    f.ended(1).await;
+    let row = f.row("file_change", "completed").expect("a file change");
+    let change = &row.data["changes"][0];
+    assert_eq!((&change["kind"], &change["diff"]), (&json!("add"), &json!("@@\n+new\n")));
+    assert!(f.of_kind("tool_call").is_empty());
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_refused_edit_shows_its_file_and_no_raw_data() {
     let mut f = Fixture::agy(r#"
       ask() { say '{"jsonrpc":"2.0","id":9'$1',"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t'$1'","name":"write_file","kind":"edit","locations":[{"path":"'"$dir/$2"'"}],"rawInput":{"Path":"'"$dir/$2"'","Content":"new"}'"$3"'},"options":[{"kind":"allow_once","name":"y","optionId":"yes"},{"kind":"reject_once","name":"n","optionId":"no"}]}}'; IFS= read -r answer; }

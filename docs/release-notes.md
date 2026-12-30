@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A message that you send while an answer is being written also takes the view to the newest message.
+- A command or file change that you refused is marked 已拒绝 instead of 失败.
+- A new file of Antigravity shows its path and content also when it asked for it without a report before.
 - 回到最新 glides to the newest message instead of jumping there, and scrolling, touching or typing on the way stops it.
 - When something hangs up on the app in place of its background service, the notice and 重新启动 stay until the service answers. Once nobody holds the socket any more, the app starts the service once by itself. It never ends a process that is not its own service.
 - A picture that a storage did not take is tried again every minute at most, instead of every ten, and at once when the machine connects, when the storage takes another file, or when someone opens it. A generated picture that your own S3 storage refuses is kept and sent there later, too.

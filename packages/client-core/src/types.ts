@@ -505,7 +505,8 @@ export type ToolStepKind = "read" | "search" | "shell" | "edit" | "web" | "mcp" 
 export interface ToolStep {
   id: string;
   kind: ToolStepKind;
-  status: "ok" | "failed" | "running" | "interrupted";
+  /** `declined`: the request for it was refused, so it did not run. */
+  status: "ok" | "failed" | "declined" | "running" | "interrupted";
   title: string;
   code?: string;
   duration: string;

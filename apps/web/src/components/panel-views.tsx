@@ -78,7 +78,7 @@ function changesOf(snapshot: ThreadSnapshot) {
   if (byPath.size === 0) {
     for (const item of snapshot.items) {
       if (item.kind === "tool_run") {
-        for (const step of item.steps) if (step.status !== "failed" && step.status !== "interrupted") put(step.diff);
+        for (const step of item.steps) if (step.status !== "failed" && step.status !== "declined" && step.status !== "interrupted") put(step.diff);
       } else if (item.kind === "approval" && item.state === "pending") {
         item.diffs?.forEach(put);
       }

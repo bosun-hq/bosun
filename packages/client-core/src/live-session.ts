@@ -720,7 +720,9 @@ function recordBodyToTimelineItem(
             ? "running"
             : body.status === "interrupted" || body.status === "cancelled"
               ? "interrupted"
-              : "failed";
+              : body.status === "declined"
+                ? "declined"
+                : "failed";
       const verbOf = (kind: "add" | "update" | "delete") =>
         kind === "add" ? "新建" : kind === "delete" ? "删除" : "编辑";
       const steps: ToolStep[] = diffs.map((diff, idx) => ({

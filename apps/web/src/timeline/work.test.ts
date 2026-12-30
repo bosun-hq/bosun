@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 import type { TimelineItem, ToolStep } from "@bosun/client-core";
 
-import { runHeader } from "./tool-run.ts";
+import { runHeader, runMarks } from "./tool-run.ts";
 import { settleStops, switchesInPlace, timelineRows, turnAnswers } from "./work.ts";
 
 const shell = (id: string, status: ToolStep["status"] = "ok"): TimelineItem => ({
@@ -32,7 +32,7 @@ test("only the turn that works has live runs, and a steering message does not en
 });
 
 test("a turn that changed several files ends with them, once it is over", () => {
-  const items = [user("u"), edit("a", "x.ts"), answer("m"), edit("b", "y.ts"), edit("c", "x.ts"), edit("d", "z.ts", "failed"), answer("n")];
+  const items = [user("u"), edit("a", "x.ts"), answer("m"), edit("b", "y.ts"), edit("c", "x.ts"), edit("d", "z.ts", "failed"), edit("e", "w.ts", "declined"), answer("n")];
   const last = timelineRows(items, false).at(-1)!;
   expect(last.kind === "rollup" && last.files.map(file => [file.path, file.added, file.changes.length])).toEqual([["x.ts", 4, 2], ["y.ts", 2, 1]]);
   expect(timelineRows(items, true).some(row => row.kind === "rollup")).toBe(false);
@@ -82,4 +82,10 @@ test("folds what the agent warns about by itself", () => {
   expect(timelineRows([warn("1", "a"), warn("2", "a"), warn("3", "b")] as never, false)).toEqual([
     { kind: "warnings", id: "warnings:1", config: true, lines: [{ text: "a", count: 2 }, { text: "b", count: 1 }] },
   ]);
+});
+
+test("a refused command is counted as refused, not as failed", () => {
+  const [row] = timelineRows([shell("a"), shell("b", "failed"), shell("c", "declined")], false);
+  const header = runHeader(row!.kind === "calls" ? row!.calls : [], { live: false });
+  expect([header.succeeded, runMarks(header)]).toEqual([false, "1 个失败、1 个已拒绝"]);
 });

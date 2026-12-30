@@ -488,7 +488,7 @@ export function formatApprovalCommand(
 
 /**
  * Derive authoritative, deduplicated `fileDiffs` and `changedFiles` from a thread's timeline.
- * - Applied/in-progress `tool_run` diffs (`status !== "failed" && status !== "interrupted"`)
+ * - Applied/in-progress `tool_run` diffs (not failed, declined or interrupted)
  *   update the latest entry per normalized path.
  * - `approval` diffs are included ONLY while `item.state === "pending"` (declined, cancelled,
  *   and superseded approvals never linger as stale entries).
@@ -512,7 +512,7 @@ export function collectAuthoritativeFileDiffs(
     if (item.kind === "tool_run") {
       for (const step of item.steps) {
         if (!step.diff || !step.diff.path) continue;
-        if (step.status === "failed" || step.status === "interrupted") continue;
+        if (step.status === "failed" || step.status === "declined" || step.status === "interrupted") continue;
         upsert(step.diff);
       }
     } else if (item.kind === "approval" && item.state === "pending" && item.diffs?.length) {
