@@ -110,6 +110,8 @@ export function ModelPicker({
   /** What was picked for another runtime of this thread, and is not confirmed yet. */
   const [pendingSwitch, setPendingSwitch] = useState<ModelChoice | null>(null);
   const [busy, setBusy] = useState(false);
+  /** The runtime of the thread is being changed. Nothing else is taken until that is over. */
+  const [switching, setSwitching] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isNarrow, setIsNarrow] = useState<boolean>(() =>
     typeof window !== "undefined" ? window.innerWidth < 600 : false,
@@ -245,8 +247,6 @@ export function ModelPicker({
   const visibleChoice = Boolean(used && named.some(c => c.runtimeId === used.runtimeId));
   const triggerParts = used && visibleChoice ? modelChoiceParts(used, named) : null;
   const triggerLabel = used && visibleChoice ? formatModelChoiceLabel(used, named) : "选择模型";
-  /** The runtime of the thread is being changed. Nothing else is taken until that is over. */
-  const switching = busy && pendingSwitch !== null;
   /** What the closed picker still has to say. */
   const unsettled = open ? null : error ? "未切换" : pendingSwitch ? "待确认" : null;
 
@@ -267,7 +267,8 @@ export function ModelPicker({
     const applied = () => {
       // Going back to the runtime before finds what it ran with.
       if (value && value.runtimeId !== choice.runtimeId) rememberChoice(value);
-      setPendingSwitch(null);
+      // Another runtime can have been picked while this was on its way. That still waits for its confirmation.
+      setPendingSwitch(pending => (pending?.runtimeId === choice.runtimeId ? null : pending));
       if (closeAfter) setOpen(false);
     };
     try {
@@ -340,8 +341,12 @@ export function ModelPicker({
   /** Goes over to the runtime in view, with what the picker shows for it. */
   const takeOver = (): Promise<void> | undefined => {
     if (!shown || switching) return;
-    if (inThread) setPendingSwitch(shown);
-    return applyChoice(shown, true);
+    if (!inThread) return applyChoice(shown, true);
+    setPendingSwitch(shown);
+    const done = applyChoice(shown, true);
+    if (!done) return;
+    setSwitching(true);
+    return done.finally(() => setSwitching(false));
   };
   const cancelSwitch = () => {
     setPendingSwitch(null);
@@ -619,7 +624,7 @@ export function ModelPicker({
             <span className="bosun-model-switch__text">
               {!inThread ? `还在用 ${triggerLabel}`
                 : running ? `这一轮结束后才能换到 ${shown.runtime}`
-                : `下一条消息起由 ${shown.runtime} 继续。现在是 ${triggerLabel}`}
+                : `下一条消息起由 ${shown.runtime} 继续${visibleChoice ? `。现在是 ${triggerLabel}` : ""}`}
             </span>
             {inThread && pendingSwitch && (
               <button type="button" className="btn btn--ghost btn--sm" data-testid="model-switch-cancel" disabled={busy} onClick={cancelSwitch}>

@@ -258,6 +258,23 @@ describe.each([390, 1280])("another runtime of a session at %ipx", width => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it("keeps a pick for another runtime while an earlier change is still being saved", async () => {
+    let saved = () => {};
+    const { onSelect } = start({ onSelect: () => new Promise<void>(resolve => { saved = resolve; }) });
+    pick("luna");
+    tab("agy");
+    pick("neon");
+    pick("carbon");
+    expect(checked()).toContain("Carbon");
+    saved();
+    await waitFor(() => expect(screen.getByTestId("model-switch-confirm")).toBeEnabled());
+    expect(checked()).toContain("Carbon");
+    fireEvent.click(screen.getByTestId("model-switch-confirm"));
+    expect(onSelect).toHaveBeenLastCalledWith(expect.objectContaining({ runtimeId: "agy", model: "carbon" }));
+    expect(screen.getByTestId("model-switch-confirm")).toHaveTextContent("切换中…");
+    expect(screen.getByTestId("model-option:neon")).toBeDisabled();
+  });
+
   it("is taken at once in a new session, with a level picked right after it", async () => {
     const answers: (() => void)[] = [];
     const { onSelect, update } = start({ inThread: false, onSelect: () => new Promise<void>(resolve => answers.push(resolve)) });
