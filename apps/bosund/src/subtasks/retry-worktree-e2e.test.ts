@@ -99,7 +99,8 @@ async function scenario(fn: (f: Fixture, adapters: ScriptedAdapters, daemon: Dae
 
 /** Everything of the ended attempt's worktree that a retry must leave as it was. */
 async function snapshot(daemon: Daemon, child: string) {
-  const workspace = row(daemon.store, child)!;
+  // The size is only as new as the last look at the tree, which can come after this. The files themselves are compared below.
+  const { bytes: _measured, ...workspace } = row(daemon.store, child)! as NonNullable<ReturnType<typeof row>> & { bytes?: number };
   const read = (file: string) => new Bun.CryptoHasher("sha256").update(readFileSync(file)).digest("hex");
   return {
     workspace,
@@ -134,7 +135,7 @@ for (const format of ["sha1", "sha256"] as const) {
       const child = next.data.childThread as string;
       expect(child).not.toBe(old.child);
       const turn = await childTurn(adapters, next);
-      const workspace = row(daemon.store, child)!;
+      const workspace = row(daemon.store, child)! as NonNullable<ReturnType<typeof row>> & { bytes?: number };
       expect(workspace).toMatchObject({ baseCommit: daemon.commit, branch: `bosun/${child}`, requestedBase: daemon.commit });
       expect(await fixtureGit(workspace.path, "rev-parse", "HEAD")).toBe(daemon.commit);
       expect(await fixtureGit(workspace.path, "status", "--porcelain")).toBe("");
