@@ -57,6 +57,12 @@ describe.each([390, 1280])("the levels of an Antigravity model at %ipx", width =
     open(width, "agy", [NEON, { id: "conductor", label: "Conductor", noEfforts: true }], { model: "conductor" });
     expect(screen.getByTestId("model-no-effort")).toHaveTextContent("Conductor 没有思考强度可调");
   });
+
+  it("of an Orchestrator belong to two other models, which Antigravity keeps to itself", () => {
+    open(width, "agy", [NEON, { id: "gemini-pro-orchestrator", label: "Orchestrator", noEfforts: true }], { model: "gemini-pro-orchestrator" });
+    expect(screen.getByTestId("model-orchestrator")).toHaveTextContent("请在那台机器的 agy 里用 /model 设置");
+    expect(slider()).toBeNull();
+  });
 });
 
 it("cannot read levels from a machine that is offline", () => {

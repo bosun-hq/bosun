@@ -308,6 +308,13 @@ function catalogsOf(rows: readonly RuntimeSummary[], now: number): ModelCatalog[
   });
 }
 
+/**
+ * Whether the model hands its work to two others. Antigravity keeps which ones, and their levels, in its own settings for the
+ * whole machine. It neither tells them over ACP nor takes them for one session.
+ */
+export const isOrchestrator = (runtime: RuntimeId, model: Pick<ModelOption, "id"> | undefined): boolean =>
+  runtime === ANTIGRAVITY && !!model && /(^|-)orchestrator(-|$)/.test(model.id);
+
 /** The level a model runs with that nobody picked one for: its own default, if the agent names it. */
 export function defaultEffortForModel(model: ModelOption | undefined): string | undefined {
   return model?.efforts?.find(e => e.id === model.defaultEffort)?.id;

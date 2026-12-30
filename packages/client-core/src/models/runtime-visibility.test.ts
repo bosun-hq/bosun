@@ -51,7 +51,7 @@ test("says what keeps a picked agent or model from running", () => {
 });
 
 test("a model that the runtime did not list says so in the person's language", () => {
-  const [catalog] = runtimeCatalogs({ runtimes: [{ id: "claude", state: "ready", models: [
+  const [catalog] = runtimeCatalogs({ runtimes: [{ id: "claude", version: "1", login: "logged_in", healthy: true, limits: [], models: [
     { id: "claude-opus-5-6", label: "Opus 5.6", description: "Not listed by this Claude Code. Your account may not have it." },
   ] }] } as never);
   expect(catalog!.models[0]!.description).toStartWith("这台机器上的 Claude Code 没有列出它");
